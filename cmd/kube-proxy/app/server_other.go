@@ -38,9 +38,3 @@ func (s *ProxyServer) platformSetup(ctx context.Context) error {
 	// Not reached
 	return nil
 }
-
-// platformCleanup removes stale kube-proxy rules that can be safely removed.
-func platformCleanup(ctx context.Context, mode kubeproxyconfig.ProxyMode, cleanupAndExit bool) error {
-	// No cleanup needed
-	return nil
-}
