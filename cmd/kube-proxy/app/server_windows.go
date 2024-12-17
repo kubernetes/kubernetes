@@ -22,7 +22,6 @@ package app
 
 import (
 	"context"
-	"errors"
 
 	// Enable pprof HTTP handlers.
 	_ "net/http/pprof"
@@ -45,13 +44,5 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 // Proxier. It should fill in any platform-specific fields and perform other
 // platform-specific setup.
 func (s *ProxyServer) platformSetup(ctx context.Context) error {
-	return nil
-}
-
-// platformCleanup removes stale kube-proxy rules that can be safely removed.
-func platformCleanup(ctx context.Context, mode kubeproxyconfig.ProxyMode, cleanupAndExit bool) error {
-	if cleanupAndExit {
-		return errors.New("--cleanup-and-exit is not implemented on Windows")
-	}
 	return nil
 }
