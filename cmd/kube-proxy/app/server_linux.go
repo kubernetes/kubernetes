@@ -22,14 +22,15 @@ package app
 
 import (
 	"context"
-	"errors"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
-	"k8s.io/kubernetes/pkg/proxy/iptables"
-	"k8s.io/kubernetes/pkg/proxy/ipvs"
-	"k8s.io/kubernetes/pkg/proxy/nftables"
+
+	// Register the Linux proxy backends.
+	_ "k8s.io/kubernetes/pkg/proxy/iptables"
+	_ "k8s.io/kubernetes/pkg/proxy/ipvs"
+	_ "k8s.io/kubernetes/pkg/proxy/nftables"
 )
 
 var defaultedMode bool
@@ -59,34 +60,5 @@ func (s *ProxyServer) platformSetup(ctx context.Context) error {
 		s.Recorder.Eventf(s.NodeRef, nil, v1.EventTypeWarning, "KubeProxyDefaultMode", "StartKubeProxy", message)
 	}
 
-	return nil
-}
-
-// isIPTablesBased checks whether mode is based on iptables rather than nftables
-func isIPTablesBased(mode kubeproxyconfig.ProxyMode) bool {
-	return mode == kubeproxyconfig.ProxyModeIPTables || mode == kubeproxyconfig.ProxyModeIPVS
-}
-
-// platformCleanup removes stale kube-proxy rules that can be safely removed. If
-// cleanupAndExit is true, it will attempt to remove rules from all known kube-proxy
-// modes. If it is false, it will only remove rules that are definitely not in use by the
-// currently-configured mode.
-func platformCleanup(ctx context.Context, mode kubeproxyconfig.ProxyMode, cleanupAndExit bool) error {
-	var encounteredError bool
-
-	// Clean up iptables and ipvs rules if switching to nftables, or if cleanupAndExit
-	if !isIPTablesBased(mode) || cleanupAndExit {
-		encounteredError = iptables.CleanupLeftovers(ctx) || encounteredError
-		encounteredError = ipvs.CleanupLeftovers(ctx) || encounteredError
-	}
-
-	// Clean up nftables rules when switching to iptables or ipvs, or if cleanupAndExit
-	if isIPTablesBased(mode) || cleanupAndExit {
-		encounteredError = nftables.CleanupLeftovers(ctx) || encounteredError
-	}
-
-	if encounteredError {
-		return errors.New("encountered an error while tearing down rules")
-	}
 	return nil
 }
