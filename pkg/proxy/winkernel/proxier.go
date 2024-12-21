@@ -680,8 +680,8 @@ type closeable interface {
 	Close() error
 }
 
-// Proxier implements proxy.Provider
-var _ proxy.Provider = &Proxier{}
+// Proxier implements proxy.Proxier
+var _ proxy.Proxier = &Proxier{}
 
 // NewProxier returns a new single-stack winkernel proxier.
 func NewProxier(
@@ -841,8 +841,7 @@ func NewDualStackProxier(
 	nodeIPs map[v1.IPFamily]net.IP,
 	recorder events.EventRecorder,
 	healthzServer *healthcheck.ProxyHealthServer,
-) (proxy.Provider, error) {
-
+) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
 	ipv4Proxier, err := NewProxier(config, v1.IPv4Protocol,
 		nodeName, nodeIPs[v1.IPv4Protocol], recorder, healthzServer)
