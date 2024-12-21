@@ -127,10 +127,10 @@ func (s *ProxyServer) platformCheckSupported(ctx context.Context) (ipv4Supported
 	return
 }
 
-// createProxier creates the proxy.Provider
-func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, dualStack, initOnly bool) (proxy.Provider, error) {
+// createProxier creates the Proxier
+func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, dualStack, initOnly bool) (proxy.Proxier, error) {
 	logger := klog.FromContext(ctx)
-	var proxier proxy.Provider
+	var proxier proxy.Proxier
 	var err error
 
 	localDetectors := proxyutil.GetLocalTrafficDetectors(ctx, config, s.NodeManager)
