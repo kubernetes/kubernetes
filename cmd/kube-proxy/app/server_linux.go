@@ -141,7 +141,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 			logger.Error(nil, message)
 			s.Recorder.Eventf(s.NodeRef, nil, v1.EventTypeWarning, "KubeProxyDefaultMode", "StartKubeProxy", message)
 		}
-		logger.Info("Using iptables Proxier")
 		ipts := utiliptables.NewBestEffort(ctx, utiliptables.DetectHostMode)
 
 		if dualStack {
@@ -188,7 +187,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 		}
 		ipts := utiliptables.NewBestEffort(ctx, utiliptables.DetectHostMode)
 
-		logger.Info("Using ipvs Proxier")
 		message := "The ipvs proxier has been deprecated and will be disabled by default in Kubernetes 1.40 and removed in Kubernetes 1.43. Migrate to the 'nftables' proxier instead."
 		logger.Error(nil, message)
 		s.Recorder.Eventf(s.NodeRef, nil, v1.EventTypeWarning, "IPVSDeprecation", "StartKubeProxy", message)
@@ -228,8 +226,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 			return nil, fmt.Errorf("unable to create proxier: %v", err)
 		}
 	} else if config.Mode == kubeproxyconfig.ProxyModeNFTables {
-		logger.Info("Using nftables Proxier")
-
 		if dualStack {
 			// TODO this has side effects that should only happen when Run() is invoked.
 			proxier, err = nftables.NewDualStackProxier(

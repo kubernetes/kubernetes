@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -185,6 +186,15 @@ type ProxyServer struct {
 func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, master string, initOnly bool, flagzReader flagz.Reader) (*ProxyServer, error) {
 	logger := klog.FromContext(ctx)
 
+	backend := proxy.Backends[config.Mode]
+	if backend == nil {
+		if len(proxy.Backends) == 0 {
+			return nil, fmt.Errorf(runtime.GOOS + "/" + runtime.GOARCH + "is unsupported")
+		}
+		return nil, fmt.Errorf("unknown proxy backend %q", config.Mode)
+	}
+	logger.Info("Using proxy backend", "backend", config.Mode)
+
 	s := &ProxyServer{
 		Config: config,
 		flagz:  flagzReader,
@@ -234,6 +244,10 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 		logger.Info("Successfully retrieved NodeIPs", "NodeIPs", s.NodeIPs)
 	}
 	s.podCIDRs = s.NodeManager.PodCIDRs()
+
+	if err := backend.Init(ctx, config, s.NodeManager); err != nil {
+		return nil, fmt.Errorf("could not initialize proxy backend: %w", err)
+	}
 
 	config.NodePortAddresses = expandNodePortAddressKeywords(config.NodePortAddresses, s.NodeIPs)
 
