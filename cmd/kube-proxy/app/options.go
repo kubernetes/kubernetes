@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	goruntime "runtime"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"k8s.io/kube-proxy/config/v1alpha1"
 	"k8s.io/kubernetes/pkg/cluster/ports"
 	"k8s.io/kubernetes/pkg/kubelet/qos"
+	"k8s.io/kubernetes/pkg/proxy"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
 	proxyconfigscheme "k8s.io/kubernetes/pkg/proxy/apis/config/scheme"
 	kubeproxyconfigv1alpha1 "k8s.io/kubernetes/pkg/proxy/apis/config/v1alpha1"
@@ -364,6 +366,16 @@ func (o *Options) Validate() error {
 // Run runs the specified ProxyServer.
 func (o *Options) Run(ctx context.Context) error {
 	defer close(o.errCh)
+
+	backend := proxy.Backends[o.config.Mode]
+	if backend == nil {
+		if len(proxy.Backends) == 0 {
+			return fmt.Errorf(goruntime.GOOS + "/" + goruntime.GOARCH + "is unsupported")
+		}
+		return fmt.Errorf("unknown proxy backend %q", o.config.Mode)
+	}
+	o.logger.Info("Using proxy backend", "backend", o.config.Mode)
+
 	if len(o.WriteConfigTo) > 0 {
 		return o.writeConfigFile()
 	}
@@ -375,7 +387,7 @@ func (o *Options) Run(ctx context.Context) error {
 	// We ignore err otherwise; the cleanup is best-effort, and the backends will have
 	// logged messages if they failed in interesting ways.
 
-	proxyServer, err := newProxyServer(ctx, o.config, o.master, o.InitAndExit, o.flagz)
+	proxyServer, err := newProxyServer(ctx, backend, o.config, o.master, o.InitAndExit, o.flagz)
 	if err != nil {
 		return err
 	}

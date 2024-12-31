@@ -182,7 +182,7 @@ type ProxyServer struct {
 }
 
 // newProxyServer creates a ProxyServer based on the given config
-func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, master string, initOnly bool, flagzReader flagz.Reader) (*ProxyServer, error) {
+func newProxyServer(ctx context.Context, backend proxy.Backend, config *kubeproxyconfig.KubeProxyConfiguration, master string, initOnly bool, flagzReader flagz.Reader) (*ProxyServer, error) {
 	logger := klog.FromContext(ctx)
 
 	s := &ProxyServer{
@@ -234,6 +234,10 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 		logger.Info("Successfully retrieved NodeIPs", "NodeIPs", s.NodeIPs)
 	}
 	s.podCIDRs = s.NodeManager.PodCIDRs()
+
+	if err := backend.Init(ctx, config, s.NodeManager); err != nil {
+		return nil, fmt.Errorf("could not initialize proxy backend: %w", err)
+	}
 
 	config.NodePortAddresses = expandNodePortAddressKeywords(config.NodePortAddresses, s.NodeIPs)
 
