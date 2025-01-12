@@ -30,7 +30,6 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
-	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/iptables"
 	"k8s.io/kubernetes/pkg/proxy/ipvs"
 	utilipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
@@ -61,10 +60,6 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 // Proxier. It should fill in any platform-specific fields and perform other
 // platform-specific setup.
 func (s *ProxyServer) platformSetup(ctx context.Context) error {
-	if err := conntrack.SetSysctls(ctx, &s.Config.Linux.Conntrack); err != nil {
-		return fmt.Errorf("could not set conntrack parameters from kube-proxy configuration: %w", err)
-	}
-
 	return nil
 }
 
@@ -74,7 +69,7 @@ func isIPTablesBased(mode kubeproxyconfig.ProxyMode) bool {
 }
 
 // createProxier creates the Proxier
-func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, dualStack, initOnly bool) (proxy.Proxier, error) {
+func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, dualStack bool) (proxy.Proxier, error) {
 	logger := klog.FromContext(ctx)
 	var proxier proxy.Proxier
 	var err error
@@ -101,7 +96,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 				s.NodeIPs,
 				s.Recorder,
 				s.HealthzServer,
-				initOnly,
 			)
 		} else {
 			// Create a single-stack proxier if and only if the node does not support dual-stack (i.e, no iptables support).
@@ -118,7 +112,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 				s.NodeIPs[s.PrimaryIPFamily],
 				s.Recorder,
 				s.HealthzServer,
-				initOnly,
 			)
 		}
 
@@ -140,13 +133,11 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 				ipts,
 				ipvsInterface,
 				ipsetInterface,
-				utilsysctl.New(),
 				localDetectors,
 				s.NodeName,
 				s.NodeIPs,
 				s.Recorder,
 				s.HealthzServer,
-				initOnly,
 			)
 		} else {
 			proxier, err = ipvs.NewProxier(
@@ -156,13 +147,11 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 				ipts[utiliptables.Protocol(s.PrimaryIPFamily)],
 				ipvsInterface,
 				ipsetInterface,
-				utilsysctl.New(),
 				localDetectors[s.PrimaryIPFamily],
 				s.NodeName,
 				s.NodeIPs[s.PrimaryIPFamily],
 				s.Recorder,
 				s.HealthzServer,
-				initOnly,
 			)
 		}
 		if err != nil {
@@ -179,7 +168,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 				s.NodeIPs,
 				s.Recorder,
 				s.HealthzServer,
-				initOnly,
 			)
 		} else {
 			// Create a single-stack proxier if and only if the node does not support dual-stack
@@ -193,7 +181,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 				s.NodeIPs[s.PrimaryIPFamily],
 				s.Recorder,
 				s.HealthzServer,
-				initOnly,
 			)
 		}
 

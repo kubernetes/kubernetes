@@ -35,10 +35,8 @@ import (
 	discovery "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
-	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
@@ -50,7 +48,6 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/metrics"
 	"k8s.io/kubernetes/pkg/proxy/runner"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
-	utilkernel "k8s.io/kubernetes/pkg/util/kernel"
 	netutils "k8s.io/utils/net"
 	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
 )
@@ -95,17 +92,6 @@ const (
 	defaultDummyDevice = "kube-ipvs0"
 )
 
-// In IPVS proxy mode, the following flags need to be set
-const (
-	sysctlVSConnTrack             = "net/ipv4/vs/conntrack"
-	sysctlConnReuse               = "net/ipv4/vs/conn_reuse_mode"
-	sysctlExpireNoDestConn        = "net/ipv4/vs/expire_nodest_conn"
-	sysctlExpireQuiescentTemplate = "net/ipv4/vs/expire_quiescent_template"
-	sysctlForward                 = "net/ipv4/ip_forward"
-	sysctlArpIgnore               = "net/ipv4/conf/all/arp_ignore"
-	sysctlArpAnnounce             = "net/ipv4/conf/all/arp_announce"
-)
-
 // NewDualStackProxier returns a new Proxier for dual-stack operation
 func NewDualStackProxier(
 	ctx context.Context,
@@ -113,30 +99,25 @@ func NewDualStackProxier(
 	ipts map[utiliptables.Protocol]utiliptables.Interface,
 	ipvs utilipvs.Interface,
 	ipset utilipset.Interface,
-	sysctl utilsysctl.Interface,
 	localDetectors map[v1.IPFamily]proxyutil.LocalTrafficDetector,
 	nodeName string,
 	nodeIPs map[v1.IPFamily]net.IP,
 	recorder events.EventRecorder,
 	healthzServer *healthcheck.ProxyHealthServer,
-	initOnly bool,
 ) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := NewProxier(ctx, config, v1.IPv4Protocol, ipts[utiliptables.ProtocolIPv4], ipvs, ipset, sysctl,
+	ipv4Proxier, err := NewProxier(ctx, config, v1.IPv4Protocol, ipts[utiliptables.ProtocolIPv4], ipvs, ipset,
 		localDetectors[v1.IPv4Protocol], nodeName, nodeIPs[v1.IPv4Protocol], recorder,
-		healthzServer, initOnly)
+		healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv4 proxier: %v", err)
 	}
 
-	ipv6Proxier, err := NewProxier(ctx, config, v1.IPv6Protocol, ipts[utiliptables.ProtocolIPv6], ipvs, ipset, sysctl,
+	ipv6Proxier, err := NewProxier(ctx, config, v1.IPv6Protocol, ipts[utiliptables.ProtocolIPv6], ipvs, ipset,
 		localDetectors[v1.IPv6Protocol], nodeName, nodeIPs[v1.IPv6Protocol], recorder,
-		healthzServer, initOnly)
+		healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv6 proxier: %v", err)
-	}
-	if initOnly {
-		return nil, nil
 	}
 
 	// Return a meta-proxier that dispatch calls between the two
@@ -246,80 +227,13 @@ func NewProxier(
 	ipt utiliptables.Interface,
 	ipvs utilipvs.Interface,
 	ipset utilipset.Interface,
-	sysctl utilsysctl.Interface,
 	localDetector proxyutil.LocalTrafficDetector,
 	nodeName string,
 	nodeIP net.IP,
 	recorder events.EventRecorder,
 	healthzServer *healthcheck.ProxyHealthServer,
-	initOnly bool,
 ) (*Proxier, error) {
 	logger := klog.LoggerWithValues(klog.FromContext(ctx), "ipFamily", ipFamily)
-	// Set the conntrack sysctl we need for
-	if err := proxyutil.EnsureSysctl(sysctl, sysctlVSConnTrack, 1); err != nil {
-		return nil, err
-	}
-
-	kernelVersion, err := utilkernel.GetVersion()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get kernel version: %w", err)
-	}
-
-	if kernelVersion.LessThan(version.MustParseGeneric(utilkernel.IPVSConnReuseModeMinSupportedKernelVersion)) {
-		logger.Error(nil, "Can't set sysctl, kernel version doesn't satisfy minimum version requirements", "sysctl", sysctlConnReuse, "minimumKernelVersion", utilkernel.IPVSConnReuseModeMinSupportedKernelVersion)
-	} else if kernelVersion.AtLeast(version.MustParseGeneric(utilkernel.IPVSConnReuseModeFixedKernelVersion)) {
-		// https://github.com/kubernetes/kubernetes/issues/93297
-		logger.V(2).Info("Left as-is", "sysctl", sysctlConnReuse)
-	} else {
-		// Set the connection reuse mode
-		if err := proxyutil.EnsureSysctl(sysctl, sysctlConnReuse, 0); err != nil {
-			return nil, err
-		}
-	}
-
-	// Set the expire_nodest_conn sysctl we need for
-	if err := proxyutil.EnsureSysctl(sysctl, sysctlExpireNoDestConn, 1); err != nil {
-		return nil, err
-	}
-
-	// Set the expire_quiescent_template sysctl we need for
-	if err := proxyutil.EnsureSysctl(sysctl, sysctlExpireQuiescentTemplate, 1); err != nil {
-		return nil, err
-	}
-
-	// Set the ip_forward sysctl we need for
-	if err := proxyutil.EnsureSysctl(sysctl, sysctlForward, 1); err != nil {
-		return nil, err
-	}
-
-	if config.IPVS.StrictARP {
-		// Set the arp_ignore sysctl we need for
-		if err := proxyutil.EnsureSysctl(sysctl, sysctlArpIgnore, 1); err != nil {
-			return nil, err
-		}
-
-		// Set the arp_announce sysctl we need for
-		if err := proxyutil.EnsureSysctl(sysctl, sysctlArpAnnounce, 2); err != nil {
-			return nil, err
-		}
-	}
-
-	// Configure IPVS timeouts if any one of the timeout parameters have been set.
-	// This is the equivalent to running ipvsadm --set, a value of 0 indicates the
-	// current system timeout should be preserved
-	tcpTimeout := config.IPVS.TCPTimeout.Duration
-	tcpFinTimeout := config.IPVS.TCPFinTimeout.Duration
-	udpTimeout := config.IPVS.UDPTimeout.Duration
-	if tcpTimeout > 0 || tcpFinTimeout > 0 || udpTimeout > 0 {
-		if err := ipvs.ConfigureTimeouts(tcpTimeout, tcpFinTimeout, udpTimeout); err != nil {
-			logger.Error(err, "Failed to configure IPVS timeouts")
-		}
-	}
-
-	if initOnly {
-		logger.Info("System initialized and --init-only specified")
-		return nil, nil
-	}
 
 	// Generate the masquerade mark to use for SNAT rules.
 	masqueradeValue := 1 << uint(*config.IPTables.MasqueradeBit)
