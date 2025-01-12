@@ -26,6 +26,7 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
+	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	"sigs.k8s.io/knftables"
@@ -88,4 +89,16 @@ func (backend *Backend) IPFamilySupport() (ipv4Supported, ipv6Supported, dualSta
 	ipv6Supported = backend.nfts[v1.IPv6Protocol] != nil
 	dualStackSupported = ipv4Supported && ipv6Supported
 	return
+}
+
+// PrivilegedInit performs any host initialization steps that require full root
+// privileges, *if they have not already been performed*. When using `--init-only`, this
+// will be called first from a privileged kube-proxy process, and then a second time from
+// an unprivileged kube-proxy process; the second call must not return an error if the
+// first call correctly initialized everything. (Assumes Init() has been called.)
+func (backend *Backend) PrivilegedInit(ctx context.Context, initOnly bool) error {
+	if err := conntrack.SetSysctls(ctx, &backend.config.Linux.Conntrack); err != nil {
+		return fmt.Errorf("could not set conntrack parameters from kube-proxy configuration: %w", err)
+	}
+	return nil
 }
