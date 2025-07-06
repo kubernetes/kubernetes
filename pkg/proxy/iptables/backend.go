@@ -23,11 +23,13 @@ import (
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/events"
 	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
+	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
@@ -95,4 +97,53 @@ func (backend *Backend) PrivilegedInit(ctx context.Context, initOnly bool) error
 	}
 
 	return nil
+}
+
+// NewProxier creates a new IPTables proxier. (Assumes Init() has been called.)
+func (backend *Backend) NewProxier(
+	ctx context.Context,
+	recorder events.EventRecorder,
+	healthzServer *healthcheck.ProxyHealthServer,
+) (proxy.Proxier, error) {
+	var proxier proxy.Proxier
+	var err error
+
+	nodeIPs := backend.nodeManager.NodeIPs()
+	localDetectors := proxyutil.GetLocalTrafficDetectors(ctx, backend.config, backend.nodeManager)
+
+	if len(backend.ipts) == 2 {
+		// TODO this has side effects that should only happen when Run() is invoked.
+		proxier, err = NewDualStackProxier(
+			ctx,
+			backend.config,
+			backend.ipts,
+			utilsysctl.New(),
+			localDetectors,
+			backend.nodeManager.Name(),
+			nodeIPs,
+			recorder,
+			healthzServer,
+		)
+	} else {
+		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
+
+		// TODO this has side effects that should only happen when Run() is invoked.
+		proxier, err = NewProxier(
+			ctx,
+			backend.config,
+			primaryIPFamily,
+			backend.ipts[primaryIPFamily],
+			utilsysctl.New(),
+			localDetectors[primaryIPFamily],
+			backend.nodeManager.Name(),
+			nodeIPs[primaryIPFamily],
+			recorder,
+			healthzServer,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("unable to create proxier: %w", err)
+	}
+
+	return proxier, nil
 }

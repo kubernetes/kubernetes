@@ -114,6 +114,7 @@ func localhostNodePortRejectChainName(protocol v1.Protocol) string {
 func NewDualStackProxier(
 	ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
+	nfts map[v1.IPFamily]knftables.Interface,
 	localDetectors map[v1.IPFamily]proxyutil.LocalTrafficDetector,
 	nodeName string,
 	nodeIPs map[v1.IPFamily]net.IP,
@@ -121,14 +122,14 @@ func NewDualStackProxier(
 	healthzServer *healthcheck.ProxyHealthServer,
 ) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := NewProxier(ctx, config, v1.IPv4Protocol,
+	ipv4Proxier, err := NewProxier(ctx, config, v1.IPv4Protocol, nfts[v1.IPv4Protocol],
 		localDetectors[v1.IPv4Protocol], nodeName, nodeIPs[v1.IPv4Protocol],
 		recorder, healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv4 proxier: %v", err)
 	}
 
-	ipv6Proxier, err := NewProxier(ctx, config, v1.IPv6Protocol,
+	ipv6Proxier, err := NewProxier(ctx, config, v1.IPv6Protocol, nfts[v1.IPv6Protocol],
 		localDetectors[v1.IPv6Protocol], nodeName, nodeIPs[v1.IPv6Protocol],
 		recorder, healthzServer)
 	if err != nil {
@@ -217,6 +218,7 @@ var _ proxy.Proxier = &Proxier{}
 func NewProxier(ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipFamily v1.IPFamily,
+	nft knftables.Interface,
 	localDetector proxyutil.LocalTrafficDetector,
 	nodeName string,
 	nodeIP net.IP,
@@ -224,11 +226,6 @@ func NewProxier(ctx context.Context,
 	healthzServer *healthcheck.ProxyHealthServer,
 ) (*Proxier, error) {
 	logger := klog.LoggerWithValues(klog.FromContext(ctx), "ipFamily", ipFamily)
-
-	nft, err := getNFTablesInterface(ipFamily)
-	if err != nil {
-		return nil, err
-	}
 
 	// Generate the masquerade mark to use for SNAT rules.
 	masqueradeValue := 1 << uint(*config.NFTables.MasqueradeBit)

@@ -24,11 +24,13 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/client-go/tools/events"
 	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
+	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	iptablesproxy "k8s.io/kubernetes/pkg/proxy/iptables"
 	utilipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
 	utilipvs "k8s.io/kubernetes/pkg/proxy/ipvs/util"
@@ -168,4 +170,63 @@ func (backend *Backend) PrivilegedInit(ctx context.Context, initOnly bool) error
 	}
 
 	return nil
+}
+
+// NewProxier creates a new IPVS proxier. (Assumes Init() has been called.)
+func (backend *Backend) NewProxier(
+	ctx context.Context,
+	recorder events.EventRecorder,
+	healthzServer *healthcheck.ProxyHealthServer,
+) (proxy.Proxier, error) {
+	var proxier proxy.Proxier
+	var err error
+
+	message := "The ipvs proxier has been deprecated and will be disabled by default in Kubernetes 1.40 and removed in Kubernetes 1.43. Migrate to the 'nftables' proxier instead."
+	klog.FromContext(ctx).Error(nil, message)
+	nodeRef := &v1.ObjectReference{
+		APIVersion: "v1",
+		Kind:       "Node",
+		Name:       backend.nodeManager.Name(),
+		Namespace:  "",
+	}
+	recorder.Eventf(nodeRef, nil, v1.EventTypeWarning, "IPVSDeprecation", "StartKubeProxy", message)
+
+	nodeIPs := backend.nodeManager.NodeIPs()
+	localDetectors := proxyutil.GetLocalTrafficDetectors(ctx, backend.config, backend.nodeManager)
+
+	if len(backend.ipts) == 2 {
+		proxier, err = NewDualStackProxier(
+			ctx,
+			backend.config,
+			backend.ipts,
+			backend.ipvs,
+			backend.ipset,
+			localDetectors,
+			backend.nodeManager.Name(),
+			nodeIPs,
+			recorder,
+			healthzServer,
+		)
+	} else {
+		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
+
+		proxier, err = NewProxier(
+			ctx,
+			backend.config,
+			primaryIPFamily,
+			backend.ipts[primaryIPFamily],
+			backend.ipvs,
+			backend.ipset,
+			localDetectors[primaryIPFamily],
+			backend.nodeManager.Name(),
+			nodeIPs[primaryIPFamily],
+			recorder,
+			healthzServer,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("unable to create proxier: %w", err)
+	}
+
+	return proxier, nil
 }
