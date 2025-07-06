@@ -28,6 +28,8 @@ import (
 	"golang.org/x/time/rate"
 
 	v1 "k8s.io/api/core/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/proxy"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
@@ -35,6 +37,7 @@ import (
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	proxyutiltest "k8s.io/kubernetes/pkg/proxy/util/testing"
 	netutils "k8s.io/utils/net"
+	"sigs.k8s.io/knftables"
 )
 
 // TestProxyRulesInUserNS verifies that the nftables proxier can install real
@@ -45,7 +48,11 @@ import (
 //
 // See https://github.com/kubernetes/kubernetes/issues/130926
 func TestProxyRulesInUserNS(t *testing.T) {
-	nft, err := getNFTablesInterface(v1.IPv4Protocol)
+	var options []knftables.Option
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.NFTablesNetlink) {
+		options = append(options, knftables.UseNetlink)
+	}
+	nft, err := knftables.New(knftables.IPv4Family, kubeProxyTable, options...)
 	if err != nil {
 		t.Skipf("nftables not available: %v", err)
 	}

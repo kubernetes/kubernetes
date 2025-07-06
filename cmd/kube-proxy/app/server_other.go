@@ -23,7 +23,6 @@ package app
 import (
 	"context"
 
-	"k8s.io/kubernetes/pkg/proxy"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
 )
 
@@ -38,12 +37,6 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 func (s *ProxyServer) platformSetup(ctx context.Context) error {
 	// Not reached
 	return nil
-}
-
-// createProxier creates the proxy.Proxier
-func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, dualStackMode bool) (proxy.Proxier, error) {
-	// Not reached
-	return nil, nil
 }
 
 // platformCleanup removes stale kube-proxy rules that can be safely removed.
