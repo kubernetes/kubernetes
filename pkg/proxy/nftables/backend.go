@@ -23,10 +23,14 @@ import (
 	"fmt"
 
 	"k8s.io/api/core/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
+	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	"sigs.k8s.io/knftables"
@@ -57,7 +61,12 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 	backend.nodeManager = nodeManager
 
 	backend.nfts = map[v1.IPFamily]knftables.Interface{}
-	nft, err := getNFTablesInterface(v1.IPv4Protocol)
+	var options []knftables.Option
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.NFTablesNetlink) {
+		options = append(options, knftables.UseNetlink)
+	}
+
+	nft, err := knftables.New(knftables.IPv4Family, kubeProxyTable, options...)
 	if err == nil {
 		backend.nfts[v1.IPv4Protocol] = nft
 	} else {
@@ -66,7 +75,7 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 
 	err = proxyutil.CheckKernelIPv6()
 	if err == nil {
-		nft, err = getNFTablesInterface(v1.IPv6Protocol)
+		nft, err = knftables.New(knftables.IPv6Family, kubeProxyTable, options...)
 	}
 	if err == nil {
 		backend.nfts[v1.IPv6Protocol] = nft
@@ -101,4 +110,51 @@ func (backend *Backend) PrivilegedInit(ctx context.Context, initOnly bool) error
 		return fmt.Errorf("could not set conntrack parameters from kube-proxy configuration: %w", err)
 	}
 	return nil
+}
+
+// NewProxier creates a new NFTables proxier. (Assumes Init() has been called.)
+func (backend *Backend) NewProxier(
+	ctx context.Context,
+	recorder events.EventRecorder,
+	healthzServer *healthcheck.ProxyHealthServer,
+) (proxy.Proxier, error) {
+	var proxier proxy.Proxier
+	var err error
+
+	nodeIPs := backend.nodeManager.NodeIPs()
+	localDetectors := proxyutil.GetLocalTrafficDetectors(ctx, backend.config, backend.nodeManager)
+
+	if len(backend.nfts) == 2 {
+		// TODO this has side effects that should only happen when Run() is invoked.
+		proxier, err = NewDualStackProxier(
+			ctx,
+			backend.config,
+			backend.nfts,
+			localDetectors,
+			backend.nodeManager.Name(),
+			nodeIPs,
+			recorder,
+			healthzServer,
+		)
+	} else {
+		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
+
+		// TODO this has side effects that should only happen when Run() is invoked.
+		proxier, err = NewProxier(
+			ctx,
+			backend.config,
+			primaryIPFamily,
+			backend.nfts[primaryIPFamily],
+			localDetectors[primaryIPFamily],
+			backend.nodeManager.Name(),
+			nodeIPs[primaryIPFamily],
+			recorder,
+			healthzServer,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("unable to create proxier: %w", err)
+	}
+
+	return proxier, nil
 }

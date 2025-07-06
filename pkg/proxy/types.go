@@ -22,8 +22,10 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/config"
+	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 )
 
@@ -45,6 +47,10 @@ type Backend interface {
 	// must not return an error if the first call correctly initialized everything.
 	// (Assumes Init() has been called.)
 	PrivilegedInit(ctx context.Context, initOnly bool) error
+
+	// NewProxier creates the proxy.Proxier for a Backend. (Assumes Init() has been
+	// called.)
+	NewProxier(ctx context.Context, recorder events.EventRecorder, healthzServer *healthcheck.ProxyHealthServer) (Proxier, error)
 }
 
 // Backends gives the set of available backends

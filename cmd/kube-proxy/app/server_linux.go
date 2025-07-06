@@ -23,20 +23,13 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	v1 "k8s.io/api/core/v1"
-	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/proxy"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/iptables"
 	"k8s.io/kubernetes/pkg/proxy/ipvs"
-	utilipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
-	utilipvs "k8s.io/kubernetes/pkg/proxy/ipvs/util"
 	"k8s.io/kubernetes/pkg/proxy/nftables"
-	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
-	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
 )
 
 var defaultedMode bool
@@ -60,136 +53,18 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 // Proxier. It should fill in any platform-specific fields and perform other
 // platform-specific setup.
 func (s *ProxyServer) platformSetup(ctx context.Context) error {
+	if defaultedMode {
+		message := "No kube-proxy mode specified: defaulting to 'iptables'. Note that in Kubernetes 1.40 the default mode will switch to 'nftables'. If you wish to continue using 'iptables' mode, you must explicitly specify 'mode: iptables' in the kube-proxy config file, or '--proxy-mode iptables' on the kube-proxy command line."
+		klog.FromContext(ctx).Error(nil, message)
+		s.Recorder.Eventf(s.NodeRef, nil, v1.EventTypeWarning, "KubeProxyDefaultMode", "StartKubeProxy", message)
+	}
+
 	return nil
 }
 
 // isIPTablesBased checks whether mode is based on iptables rather than nftables
 func isIPTablesBased(mode kubeproxyconfig.ProxyMode) bool {
 	return mode == kubeproxyconfig.ProxyModeIPTables || mode == kubeproxyconfig.ProxyModeIPVS
-}
-
-// createProxier creates the Proxier
-func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, dualStack bool) (proxy.Proxier, error) {
-	logger := klog.FromContext(ctx)
-	var proxier proxy.Proxier
-	var err error
-
-	localDetectors := proxyutil.GetLocalTrafficDetectors(ctx, config, s.NodeManager)
-
-	if config.Mode == kubeproxyconfig.ProxyModeIPTables {
-		if defaultedMode {
-			message := "No kube-proxy mode specified: defaulting to 'iptables'. Note that in Kubernetes 1.40 the default mode will switch to 'nftables'. If you wish to continue using 'iptables' mode, you must explicitly specify 'mode: iptables' in the kube-proxy config file, or '--proxy-mode iptables' on the kube-proxy command line."
-			logger.Error(nil, message)
-			s.Recorder.Eventf(s.NodeRef, nil, v1.EventTypeWarning, "KubeProxyDefaultMode", "StartKubeProxy", message)
-		}
-		ipts := utiliptables.NewBestEffort(ctx, utiliptables.DetectHostMode)
-
-		if dualStack {
-			// TODO this has side effects that should only happen when Run() is invoked.
-			proxier, err = iptables.NewDualStackProxier(
-				ctx,
-				config,
-				ipts,
-				utilsysctl.New(),
-				localDetectors,
-				s.NodeName,
-				s.NodeIPs,
-				s.Recorder,
-				s.HealthzServer,
-			)
-		} else {
-			// Create a single-stack proxier if and only if the node does not support dual-stack (i.e, no iptables support).
-
-			// TODO this has side effects that should only happen when Run() is invoked.
-			proxier, err = iptables.NewProxier(
-				ctx,
-				config,
-				s.PrimaryIPFamily,
-				ipts[utiliptables.Protocol(s.PrimaryIPFamily)],
-				utilsysctl.New(),
-				localDetectors[s.PrimaryIPFamily],
-				s.NodeName,
-				s.NodeIPs[s.PrimaryIPFamily],
-				s.Recorder,
-				s.HealthzServer,
-			)
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("unable to create proxier: %v", err)
-		}
-	} else if config.Mode == kubeproxyconfig.ProxyModeIPVS {
-		ipsetInterface := utilipset.New()
-		ipvsInterface := utilipvs.New()
-		ipts := utiliptables.NewBestEffort(ctx, utiliptables.DetectHostMode)
-
-		message := "The ipvs proxier has been deprecated and will be disabled by default in Kubernetes 1.40 and removed in Kubernetes 1.43. Migrate to the 'nftables' proxier instead."
-		logger.Error(nil, message)
-		s.Recorder.Eventf(s.NodeRef, nil, v1.EventTypeWarning, "IPVSDeprecation", "StartKubeProxy", message)
-		if dualStack {
-			proxier, err = ipvs.NewDualStackProxier(
-				ctx,
-				config,
-				ipts,
-				ipvsInterface,
-				ipsetInterface,
-				localDetectors,
-				s.NodeName,
-				s.NodeIPs,
-				s.Recorder,
-				s.HealthzServer,
-			)
-		} else {
-			proxier, err = ipvs.NewProxier(
-				ctx,
-				config,
-				s.PrimaryIPFamily,
-				ipts[utiliptables.Protocol(s.PrimaryIPFamily)],
-				ipvsInterface,
-				ipsetInterface,
-				localDetectors[s.PrimaryIPFamily],
-				s.NodeName,
-				s.NodeIPs[s.PrimaryIPFamily],
-				s.Recorder,
-				s.HealthzServer,
-			)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("unable to create proxier: %v", err)
-		}
-	} else if config.Mode == kubeproxyconfig.ProxyModeNFTables {
-		if dualStack {
-			// TODO this has side effects that should only happen when Run() is invoked.
-			proxier, err = nftables.NewDualStackProxier(
-				ctx,
-				config,
-				localDetectors,
-				s.NodeName,
-				s.NodeIPs,
-				s.Recorder,
-				s.HealthzServer,
-			)
-		} else {
-			// Create a single-stack proxier if and only if the node does not support dual-stack
-			// TODO this has side effects that should only happen when Run() is invoked.
-			proxier, err = nftables.NewProxier(
-				ctx,
-				config,
-				s.PrimaryIPFamily,
-				localDetectors[s.PrimaryIPFamily],
-				s.NodeName,
-				s.NodeIPs[s.PrimaryIPFamily],
-				s.Recorder,
-				s.HealthzServer,
-			)
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("unable to create proxier: %v", err)
-		}
-	}
-
-	return proxier, nil
 }
 
 // platformCleanup removes stale kube-proxy rules that can be safely removed. If
