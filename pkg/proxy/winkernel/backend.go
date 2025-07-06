@@ -22,8 +22,10 @@ import (
 	"context"
 	"fmt"
 
+	"k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
+	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 )
 
@@ -80,4 +82,42 @@ func (backend *Backend) PrivilegedInit(ctx context.Context, initOnly bool) error
 	// This is still called as part of setup even when not using initOnly. In that
 	// case, there is nothing to do on Windows.
 	return nil
+}
+
+// NewProxier creates a new winkernel proxier. (Assumes Init() has been called.)
+func (backend *Backend) NewProxier(
+	ctx context.Context,
+	recorder events.EventRecorder,
+	healthzServer *healthcheck.ProxyHealthServer,
+) (proxy.Proxier, error) {
+	var proxier proxy.Proxier
+	var err error
+
+	nodeIPs := backend.nodeManager.NodeIPs()
+
+	if backend.dualStackSupported {
+		proxier, err = NewDualStackProxier(
+			backend.config,
+			backend.nodeManager.Name(),
+			nodeIPs,
+			recorder,
+			healthzServer,
+		)
+	} else {
+		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
+
+		proxier, err = NewProxier(
+			backend.config,
+			primaryIPFamily,
+			backend.nodeManager.Name(),
+			nodeIPs[primaryIPFamily],
+			recorder,
+			healthzServer,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("unable to create proxier: %w", err)
+	}
+
+	return proxier, nil
 }
