@@ -2934,6 +2934,7 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 		kl.dnsConfigurer.CheckLimitsForResolvConf(klog.FromContext(ctx))
 	}
 
+	restorePending := utilfeature.DefaultFeatureGate.Enabled(features.NotEvictPodOnKubeletRestart)
 	for {
 		if err := kl.runtimeState.runtimeErrors(); err != nil {
 			logger.Error(err, "Skipping pod synchronization")
@@ -2944,6 +2945,20 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 		}
 		// reset backoff if we have a success
 		duration = base
+
+		// Use the same runtime readiness check as normal pod updates so static
+		// pods do not wait for an additional startup polling interval.
+		if restorePending {
+			restorePending = false
+			pendingUpdates, err := kl.restorePodState(ctx, updates)
+			if err != nil {
+				logger.Error(err, "Failed to restore checkpointed pods")
+				return
+			}
+			for _, update := range pendingUpdates {
+				kl.dispatchPodUpdate(ctx, update, handler)
+			}
+		}
 
 		kl.syncLoopMonitor.Store(kl.clock.Now())
 		if !kl.syncLoopIteration(ctx, updates, handler, syncTicker.C, housekeepingTicker.C, plegCh) {
@@ -2997,32 +3012,7 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 			return false
 		}
 
-		switch u.Op {
-		case kubetypes.ADD:
-			logger.V(2).Info("SyncLoop ADD", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			// After restarting, kubelet will get all existing pods through
-			// ADD as if they are new pods. These pods will then go through the
-			// admission process and *may* be rejected. This can be resolved
-			// once we have checkpointing.
-			handler.HandlePodAdditions(ctx, u.Pods)
-		case kubetypes.UPDATE:
-			logger.V(2).Info("SyncLoop UPDATE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			handler.HandlePodUpdates(ctx, u.Pods)
-		case kubetypes.REMOVE:
-			logger.V(2).Info("SyncLoop REMOVE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			handler.HandlePodRemoves(ctx, u.Pods)
-		case kubetypes.RECONCILE:
-			logger.V(4).Info("SyncLoop RECONCILE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			handler.HandlePodReconcile(ctx, u.Pods)
-		case kubetypes.DELETE:
-			logger.V(2).Info("SyncLoop DELETE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			// DELETE is treated as a UPDATE because of graceful deletion.
-			handler.HandlePodUpdates(ctx, u.Pods)
-		default:
-			logger.Error(nil, "Invalid operation type received", "operation", u.Op)
-		}
-
-		kl.sourcesReady.AddSource(u.Source)
+		kl.dispatchPodUpdate(ctx, u, handler)
 	case e := <-plegCh:
 		if isSyncPodWorthy(e) {
 			// PLEG event for a pod; sync it.
@@ -3175,9 +3165,55 @@ func sortPodsForAdmission(pods []*v1.Pod, hasAllocatedResources func(types.UID) 
 	})
 }
 
+// dispatchPodUpdate is shared with startup reconciliation so static pod sources
+// can make progress while the API server is unavailable.
+func (kl *Kubelet) dispatchPodUpdate(ctx context.Context, u kubetypes.PodUpdate, handler SyncHandler) {
+	logger := klog.FromContext(ctx)
+	switch u.Op {
+	case kubetypes.ADD:
+		logger.V(2).Info("SyncLoop ADD", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+		handler.HandlePodAdditions(ctx, u.Pods)
+	case kubetypes.UPDATE:
+		logger.V(2).Info("SyncLoop UPDATE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+		handler.HandlePodUpdates(ctx, u.Pods)
+	case kubetypes.REMOVE:
+		logger.V(2).Info("SyncLoop REMOVE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+		handler.HandlePodRemoves(ctx, u.Pods)
+	case kubetypes.RECONCILE:
+		logger.V(4).Info("SyncLoop RECONCILE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+		handler.HandlePodReconcile(ctx, u.Pods)
+	case kubetypes.DELETE:
+		logger.V(2).Info("SyncLoop DELETE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+		// DELETE is treated as a UPDATE because of graceful deletion.
+		handler.HandlePodUpdates(ctx, u.Pods)
+	default:
+		logger.Error(nil, "Invalid operation type received", "operation", u.Op)
+	}
+
+	kl.sourcesReady.AddSource(u.Source)
+}
+
 // HandlePodAdditions is the callback in SyncHandler for pods being added from
 // a config source.
 func (kl *Kubelet) HandlePodAdditions(ctx context.Context, pods []*v1.Pod) {
+	if utilfeature.DefaultFeatureGate.Enabled(features.NotEvictPodOnKubeletRestart) {
+		var newPods []*v1.Pod
+		var existingPods []*v1.Pod
+		for _, pod := range pods {
+			if previous, found := kl.podManager.GetPodByUID(pod.UID); found {
+				// A rejected pod may still have an allocation from before the restart.
+				if !kl.isAdmittedPodTerminal(previous) {
+					existingPods = append(existingPods, pod)
+				}
+			} else {
+				newPods = append(newPods, pod)
+			}
+		}
+		// The first informer ADD also contains pods restored from the checkpoint.
+		// Treat them as updates so they cannot be rejected by a second admission.
+		kl.HandlePodUpdates(ctx, existingPods)
+		pods = newPods
+	}
 	start := kl.clock.Now()
 	logger := klog.FromContext(ctx)
 	sortPodsForAdmission(pods, kl.allocationManager.HasPodAllocatedResources)

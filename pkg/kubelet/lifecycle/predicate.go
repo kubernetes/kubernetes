@@ -188,7 +188,7 @@ func (w *predicateAdmitHandler) Admit(ctx context.Context, attrs *PodAdmitAttrib
 	// the Resource Class API in the future.
 	podWithoutMissingExtendedResources := removeMissingExtendedResources(admitPod, nodeInfo)
 
-	reasons := w.generalFilter(ctx, podWithoutMissingExtendedResources, nodeInfo)
+	reasons := w.generalFilter(ctx, podWithoutMissingExtendedResources, nodeInfo, attrs.SkipNodeAffinity)
 	fit := len(reasons) == 0
 	if !fit && !attrs.DryRun {
 		reasons, err = w.admissionFailureHandler.HandleAdmissionFailure(ctx, admitPod, reasons, attrs)
@@ -282,10 +282,10 @@ func predicateFailureRejectionType(reason PredicateFailureReason) RejectionType 
 }
 
 // generalFilter checks a group of filterings that the kubelet cares about.
-func (w *predicateAdmitHandler) generalFilter(ctx context.Context, pod *v1.Pod, nodeInfo *schedulerframework.NodeInfo) []PredicateFailureReason {
+func (w *predicateAdmitHandler) generalFilter(ctx context.Context, pod *v1.Pod, nodeInfo *schedulerframework.NodeInfo, skipNodeAffinity bool) []PredicateFailureReason {
 	logger := klog.FromContext(ctx)
 
-	reasons := generalFilter(logger, pod, nodeInfo)
+	reasons := generalFilter(logger, pod, nodeInfo, skipNodeAffinity)
 	for _, r := range reasons {
 		if r.GetReason() != nodeaffinity.ErrReasonPod {
 			return reasons
@@ -301,7 +301,7 @@ func (w *predicateAdmitHandler) generalFilter(ctx context.Context, pod *v1.Pod, 
 			return reasons
 		}
 		nodeInfo.SetNode(node)
-		reasons = generalFilter(logger, pod, nodeInfo)
+		reasons = generalFilter(logger, pod, nodeInfo, skipNodeAffinity)
 	}
 
 	return reasons
@@ -452,7 +452,7 @@ func (e *PredicateFailureError) GetReason() string {
 }
 
 // generalFilter checks a group of filterings that the kubelet cares about.
-func generalFilter(logger klog.Logger, pod *v1.Pod, nodeInfo *schedulerframework.NodeInfo) []PredicateFailureReason {
+func generalFilter(logger klog.Logger, pod *v1.Pod, nodeInfo *schedulerframework.NodeInfo, skipNodeAffinity bool) []PredicateFailureReason {
 	var reasons []PredicateFailureReason
 	for _, r := range helper.Fits(pod, nodeInfo, nil, helper.ResourceRequestsOptions{
 		EnablePodLevelResources:           utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources),
@@ -466,8 +466,10 @@ func generalFilter(logger klog.Logger, pod *v1.Pod, nodeInfo *schedulerframework
 			Capacity:     r.Capacity,
 		})
 	}
-	if matches, _ := corev1nodeaffinity.GetRequiredNodeAffinity(pod).Match(nodeInfo.Node()); !matches {
-		reasons = append(reasons, &PredicateFailureError{nodeaffinity.Name, nodeaffinity.ErrReasonPod})
+	if !skipNodeAffinity {
+		if matches, _ := corev1nodeaffinity.GetRequiredNodeAffinity(pod).Match(nodeInfo.Node()); !matches {
+			reasons = append(reasons, &PredicateFailureError{nodeaffinity.Name, nodeaffinity.ErrReasonPod})
+		}
 	}
 	if !nodename.Fits(pod, nodeInfo) {
 		reasons = append(reasons, &PredicateFailureError{nodename.Name, nodename.ErrReason})
