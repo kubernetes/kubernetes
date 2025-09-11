@@ -36,8 +36,12 @@ func init() {
 	proxy.Backends[proxyconfigapi.ProxyModeNFTables] = &Backend{}
 }
 
-// Init initializes the NFTables backend.
+// Init initializes the NFTables backend and applies backend-specific config defaults.
 func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error {
+	// If NodePortAddresses is unspecified, default to `--nodeport-addresses primary`
+	if len(config.NodePortAddresses) == 0 {
+		config.NodePortAddresses = []string{proxyconfigapi.NodePortAddressesPrimary}
+	}
 	backend.config = config
 	backend.nodeManager = nodeManager
 
