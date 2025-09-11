@@ -374,6 +374,9 @@ func (o *Options) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("unknown proxy backend %q", o.config.Mode)
 	}
+	if err := backend.ApplyDefaults(ctx, o.config); err != nil {
+		return fmt.Errorf("could not initialize proxy backend: %w", err)
+	}
 	o.logger.Info("Using proxy backend", "backend", o.config.Mode)
 
 	if len(o.WriteConfigTo) > 0 {

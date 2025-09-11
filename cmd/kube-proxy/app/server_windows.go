@@ -41,9 +41,6 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 	if config.Mode == "" {
 		config.Mode = kubeproxyconfig.ProxyModeKernelspace
 	}
-	if config.Winkernel.RootHnsEndpointName == "" {
-		config.Winkernel.RootHnsEndpointName = "cbr0"
-	}
 }
 
 // platformSetup is called after setting up the ProxyServer, but before creating the

@@ -29,6 +29,9 @@ import (
 
 // Backend represents an entire proxy backend (e.g., nftables, winkernel).
 type Backend interface {
+	// ApplyDefaults applies backend-specific config defaults
+	ApplyDefaults(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration) error
+
 	// Init initializes the selected backend.
 	Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error
 }
