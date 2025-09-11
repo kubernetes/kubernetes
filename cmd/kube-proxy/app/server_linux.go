@@ -52,10 +52,6 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 		defaultedMode = true
 	}
 
-	if config.Mode == kubeproxyconfig.ProxyModeNFTables && len(config.NodePortAddresses) == 0 {
-		config.NodePortAddresses = []string{kubeproxyconfig.NodePortAddressesPrimary}
-	}
-
 	if config.DetectLocalMode == "" {
 		o.logger.V(4).Info("Defaulting detect-local-mode", "localModeClusterCIDR", string(kubeproxyconfig.LocalModeClusterCIDR))
 		config.DetectLocalMode = kubeproxyconfig.LocalModeClusterCIDR

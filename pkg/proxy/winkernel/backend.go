@@ -36,8 +36,11 @@ func init() {
 	proxy.Backends[proxyconfigapi.ProxyModeKernelspace] = &Backend{}
 }
 
-// Init initializes the winkernel backend.
+// Init initializes the winkernel backend and applies backend-specific config defaults.
 func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error {
+	if config.Winkernel.RootHnsEndpointName == "" {
+		config.Winkernel.RootHnsEndpointName = "cbr0"
+	}
 	backend.config = config
 	backend.nodeManager = nodeManager
 

@@ -327,12 +327,6 @@ func NewProxier(
 
 	logger.V(2).Info("Record nodeIP and family", "nodeIP", nodeIP, "family", ipFamily)
 
-	scheduler := config.IPVS.Scheduler
-	if len(scheduler) == 0 {
-		logger.Info("IPVS scheduler not specified, use rr by default")
-		scheduler = defaultScheduler
-	}
-
 	nodePortAddresses := proxyutil.NewNodePortAddresses(ipFamily, config.NodePortAddresses)
 
 	serviceHealthServer := healthcheck.NewServiceHealthServer(nodeName, recorder, nodePortAddresses, healthzServer, ipFamily)
@@ -363,7 +357,7 @@ func NewProxier(
 		serviceHealthServer:   serviceHealthServer,
 		healthzServer:         healthzServer,
 		ipvs:                  ipvs,
-		ipvsScheduler:         scheduler,
+		ipvsScheduler:         config.IPVS.Scheduler,
 		iptablesData:          bytes.NewBuffer(nil),
 		filterChainsData:      bytes.NewBuffer(nil),
 		natChains:             proxyutil.NewLineBuffer(),
