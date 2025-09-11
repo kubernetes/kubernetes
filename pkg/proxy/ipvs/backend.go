@@ -21,6 +21,7 @@ package ipvs
 import (
 	"context"
 
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
@@ -34,6 +35,15 @@ type Backend struct {
 
 func init() {
 	proxy.Backends[proxyconfigapi.ProxyModeIPVS] = &Backend{}
+}
+
+// ApplyDefaults applies backend-specific config defaults
+func (backend *Backend) ApplyDefaults(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration) error {
+	if config.IPVS.Scheduler == "" {
+		klog.FromContext(ctx).Info("IPVS scheduler not specified. Using default.", "scheduler", defaultScheduler)
+		config.IPVS.Scheduler = defaultScheduler
+	}
+	return nil
 }
 
 // Init initializes the IPVS backend.
