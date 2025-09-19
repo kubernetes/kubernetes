@@ -23,15 +23,20 @@ import (
 	"fmt"
 
 	"k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
+	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
+	"sigs.k8s.io/knftables"
 )
 
 // Backend implements the NFTables backend
 type Backend struct {
 	config      *proxyconfigapi.KubeProxyConfiguration
 	nodeManager nodemanager.NodeManager
+
+	nfts map[v1.IPFamily]knftables.Interface
 }
 
 func init() {
@@ -50,12 +55,42 @@ func (backend *Backend) ApplyDefaults(ctx context.Context, config *proxyconfigap
 // Init initializes the NFTables backend, and confirms that the backend can run on this
 // node with this config. Init initializes the NFTables backend.
 func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error {
+	logger := klog.FromContext(ctx)
+
 	backend.config = config
 	backend.nodeManager = nodeManager
 
-	if _, err := getNFTablesInterface(v1.IPv4Protocol); err != nil {
+	backend.nfts = map[v1.IPFamily]knftables.Interface{}
+	nft, err := getNFTablesInterface(v1.IPv4Protocol)
+	if err == nil {
+		backend.nfts[v1.IPv4Protocol] = nft
+	} else {
 		return fmt.Errorf("no nftables support on this host: %w", err)
 	}
 
+	err = proxyutil.CheckKernelIPv6()
+	if err == nil {
+		nft, err = getNFTablesInterface(v1.IPv6Protocol)
+	}
+	if err == nil {
+		backend.nfts[v1.IPv6Protocol] = nft
+	} else {
+		logger.Info("No nftables support for family", "family", v1.IPv6Protocol, "error", err)
+	}
+
+	if err = checkNFTablesSupport(); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// IPFamilySupport indicates whether this backend, running on this host, can support
+// single-stack IPv4, single-stack IPv6, and/or dual stack. (Assumes Init() has been
+// called.)
+func (backend *Backend) IPFamilySupport() (ipv4Supported, ipv6Supported, dualStackSupported bool) {
+	ipv4Supported = backend.nfts[v1.IPv4Protocol] != nil
+	ipv6Supported = backend.nfts[v1.IPv6Protocol] != nil
+	dualStackSupported = ipv4Supported && ipv6Supported
+	return
 }
