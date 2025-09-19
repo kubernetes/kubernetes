@@ -32,6 +32,11 @@ type Backend interface {
 	// Init initializes the selected backend, applies backend-specific config
 	// defaults, and confirms that the backend can run on this node with this config.
 	Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error
+
+	// IPFamilySupport indicates whether this backend, running on this host, can
+	// support single-stack IPv4, single-stack IPv6, and/or dual stack. (Assumes
+	// Init() has been called.)
+	IPFamilySupport() (ipv4Supported, ipv6Supported, dualStackSupported bool)
 }
 
 // Backends gives the set of available backends

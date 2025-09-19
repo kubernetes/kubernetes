@@ -30,6 +30,8 @@ import (
 type Backend struct {
 	config      *proxyconfigapi.KubeProxyConfiguration
 	nodeManager nodemanager.NodeManager
+
+	dualStackSupported bool
 }
 
 func init() {
@@ -49,5 +51,18 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 		return err
 	}
 
+	compatTester := DualStackCompatTester{}
+	backend.dualStackSupported = compatTester.DualStackCompatible(backend.config.Winkernel.NetworkName)
+
 	return nil
 }
+
+// IPFamilySupport indicates whether this backend, running on this host, can support
+// single-stack IPv4, single-stack IPv6, and/or dual stack. (Assumes Init() has been
+// called.)
+func (backend *Backend) IPFamilySupport() (ipv4Supported, ipv6Supported, dualStackSupported bool) {
+	// winkernel always supports both single-stack IPv4 and single-stack IPv6,
+	// but may not support dual-stack.
+	return true, true, backend.dualStackSupported
+}
+
