@@ -22,18 +22,25 @@ import (
 	"context"
 	"fmt"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
+	iptablesproxy "k8s.io/kubernetes/pkg/proxy/iptables"
 	utilipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
 	utilipvs "k8s.io/kubernetes/pkg/proxy/ipvs/util"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
+	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
 )
 
 // Backend implements the IPVS backend
 type Backend struct {
 	config      *proxyconfigapi.KubeProxyConfiguration
 	nodeManager nodemanager.NodeManager
+
+	ipts  map[v1.IPFamily]utiliptables.Interface
+	ipvs  utilipvs.Interface
+	ipset utilipset.Interface
 }
 
 func init() {
@@ -52,14 +59,30 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 	backend.config = config
 	backend.nodeManager = nodeManager
 
-	ipvs := utilipvs.New()
-	if ipvs == nil {
+	backend.ipvs = utilipvs.New()
+	if backend.ipvs == nil {
 		return fmt.Errorf("IPVS not supported by the kernel")
 	}
-	ipset := utilipset.New()
-	if err := CanUseIPVSProxier(ctx, ipvs, ipset, config.IPVS.Scheduler); err != nil {
+	backend.ipset = utilipset.New()
+	if err := CanUseIPVSProxier(ctx, backend.ipvs, backend.ipset, config.IPVS.Scheduler); err != nil {
 		return err
 	}
 
+	ipts, err := iptablesproxy.NewIPTablesInterfaces(ctx)
+	if err != nil {
+		return fmt.Errorf("iptables (required for ipvs) is not available on this host: %w", err)
+	}
+	backend.ipts = ipts
+
 	return nil
+}
+
+// IPFamilySupport indicates whether this backend, running on this host, can support
+// single-stack IPv4, single-stack IPv6, and/or dual stack. (Assumes Init() has been
+// called.)
+func (backend *Backend) IPFamilySupport() (ipv4Supported, ipv6Supported, dualStackSupported bool) {
+	ipv4Supported = backend.ipts[v1.IPv4Protocol] != nil
+	ipv6Supported = backend.ipts[v1.IPv6Protocol] != nil
+	dualStackSupported = ipv4Supported && ipv6Supported
+	return
 }
