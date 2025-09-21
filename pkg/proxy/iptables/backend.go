@@ -113,7 +113,7 @@ func (backend *Backend) NewProxier(
 
 	if len(backend.ipts) == 2 {
 		// TODO this has side effects that should only happen when Run() is invoked.
-		proxier, err = NewDualStackProxier(
+		proxier, err = newDualStackProxier(
 			ctx,
 			backend.config,
 			backend.ipts,
@@ -128,7 +128,7 @@ func (backend *Backend) NewProxier(
 		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
 
 		// TODO this has side effects that should only happen when Run() is invoked.
-		proxier, err = NewProxier(
+		proxier, err = newProxier(
 			ctx,
 			backend.config,
 			primaryIPFamily,
@@ -163,5 +163,5 @@ func (backend *Backend) Cleanup(ctx context.Context, config *proxyconfigapi.Kube
 		return false
 	}
 
-	return CleanupLeftovers(ctx)
+	return cleanupLeftovers(ctx)
 }
