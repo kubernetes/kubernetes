@@ -85,7 +85,7 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 		return fmt.Errorf("IPVS not supported by the kernel")
 	}
 	backend.ipset = utilipset.New()
-	if err := CanUseIPVSProxier(ctx, backend.ipvs, backend.ipset, config.IPVS.Scheduler); err != nil {
+	if err := canUseIPVSProxier(ctx, backend.ipvs, backend.ipset, config.IPVS.Scheduler); err != nil {
 		return err
 	}
 
@@ -198,7 +198,7 @@ func (backend *Backend) NewProxier(
 	localDetectors := proxyutil.GetLocalTrafficDetectors(ctx, backend.config, backend.nodeManager)
 
 	if len(backend.ipts) == 2 {
-		proxier, err = NewDualStackProxier(
+		proxier, err = newDualStackProxier(
 			ctx,
 			backend.config,
 			backend.ipts,
@@ -213,7 +213,7 @@ func (backend *Backend) NewProxier(
 	} else {
 		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
 
-		proxier, err = NewProxier(
+		proxier, err = newProxier(
 			ctx,
 			backend.config,
 			primaryIPFamily,
@@ -251,5 +251,5 @@ func (backend *Backend) Cleanup(ctx context.Context, config *proxyconfigapi.Kube
 		return false
 	}
 
-	return CleanupLeftovers(ctx)
+	return cleanupLeftovers(ctx)
 }
