@@ -53,11 +53,11 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 	backend.config = config
 	backend.nodeManager = nodeManager
 
-	if _, err := CanUseWinKernelProxier(WindowsKernelCompatTester{}); err != nil {
+	if _, err := canUseWinKernelProxier(windowsKernelCompatTester{}); err != nil {
 		return err
 	}
 
-	compatTester := DualStackCompatTester{}
+	compatTester := dualStackCompatTester{}
 	backend.dualStackSupported = compatTester.DualStackCompatible(backend.config.Winkernel.NetworkName)
 
 	return nil
@@ -107,7 +107,7 @@ func (backend *Backend) NewProxier(
 	}
 
 	if backend.dualStackSupported {
-		proxier, err = NewDualStackProxier(
+		proxier, err = newDualStackProxier(
 			backend.config,
 			backend.nodeManager.Name(),
 			nodeIPs,
@@ -115,7 +115,7 @@ func (backend *Backend) NewProxier(
 			healthzServer,
 		)
 	} else {
-		proxier, err = NewProxier(
+		proxier, err = newProxier(
 			backend.config,
 			primaryIPFamily,
 			backend.nodeManager.Name(),

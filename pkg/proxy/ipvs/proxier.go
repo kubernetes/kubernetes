@@ -92,8 +92,8 @@ const (
 	defaultDummyDevice = "kube-ipvs0"
 )
 
-// NewDualStackProxier returns a new Proxier for dual-stack operation
-func NewDualStackProxier(
+// newDualStackProxier returns a new Proxier for dual-stack operation
+func newDualStackProxier(
 	ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipts map[v1.IPFamily]utiliptables.Interface,
@@ -106,14 +106,14 @@ func NewDualStackProxier(
 	healthzServer *healthcheck.ProxyHealthServer,
 ) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := NewProxier(ctx, config, v1.IPv4Protocol, ipts[v1.IPv4Protocol], ipvs, ipset,
+	ipv4Proxier, err := newProxier(ctx, config, v1.IPv4Protocol, ipts[v1.IPv4Protocol], ipvs, ipset,
 		localDetectors[v1.IPv4Protocol], nodeName, nodeIPs[v1.IPv4Protocol], recorder,
 		healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv4 proxier: %v", err)
 	}
 
-	ipv6Proxier, err := NewProxier(ctx, config, v1.IPv6Protocol, ipts[v1.IPv6Protocol], ipvs, ipset,
+	ipv6Proxier, err := newProxier(ctx, config, v1.IPv6Protocol, ipts[v1.IPv6Protocol], ipvs, ipset,
 		localDetectors[v1.IPv6Protocol], nodeName, nodeIPs[v1.IPv6Protocol], recorder,
 		healthzServer)
 	if err != nil {
@@ -219,8 +219,8 @@ type Proxier struct {
 // Proxier implements proxy.Proxier
 var _ proxy.Proxier = &Proxier{}
 
-// NewProxier returns a new single-stack IPVS proxier.
-func NewProxier(
+// newProxier returns a new single-stack IPVS proxier.
+func newProxier(
 	ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipFamily v1.IPFamily,
