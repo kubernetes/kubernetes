@@ -41,7 +41,8 @@ func (backend *Backend) ApplyDefaults(ctx context.Context, config *proxyconfigap
 	return nil
 }
 
-// Init initializes the IPTables backend.
+// Init initializes the IPTables backend, and confirms that the backend can run on this
+// node with this config.
 func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error {
 	backend.config = config
 	backend.nodeManager = nodeManager

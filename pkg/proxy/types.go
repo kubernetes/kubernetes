@@ -32,7 +32,8 @@ type Backend interface {
 	// ApplyDefaults applies backend-specific config defaults
 	ApplyDefaults(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration) error
 
-	// Init initializes the selected backend.
+	// Init initializes the selected backend, and confirms that the backend can run on
+	// this node with this config.
 	Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error
 }
 
