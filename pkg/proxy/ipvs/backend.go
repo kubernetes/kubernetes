@@ -20,10 +20,13 @@ package ipvs
 
 import (
 	"context"
+	"fmt"
 
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
+	utilipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
+	utilipvs "k8s.io/kubernetes/pkg/proxy/ipvs/util"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 )
 
@@ -37,7 +40,8 @@ func init() {
 	proxy.Backends[proxyconfigapi.ProxyModeIPVS] = &Backend{}
 }
 
-// Init initializes the IPVS backend and applies backend-specific config defaults.
+// Init initializes the IPVS backend, applies backend-specific config defaults, and
+// confirms that the backend can run on this node with this config.
 func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error {
 	logger := klog.FromContext(ctx)
 
@@ -47,6 +51,15 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 	}
 	backend.config = config
 	backend.nodeManager = nodeManager
+
+	ipvs := utilipvs.New()
+	if ipvs == nil {
+		return fmt.Errorf("IPVS not supported by the kernel")
+	}
+	ipset := utilipset.New()
+	if err := CanUseIPVSProxier(ctx, ipvs, ipset, config.IPVS.Scheduler); err != nil {
+		return err
+	}
 
 	return nil
 }
