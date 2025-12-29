@@ -178,9 +178,6 @@ func (s *ProxyServer) createProxier(ctx context.Context, config *kubeproxyconfig
 	} else if config.Mode == kubeproxyconfig.ProxyModeIPVS {
 		ipsetInterface := utilipset.New()
 		ipvsInterface := utilipvs.New()
-		if err := ipvs.CanUseIPVSProxier(ctx, ipvsInterface, ipsetInterface, config.IPVS.Scheduler); err != nil {
-			return nil, fmt.Errorf("can't use the IPVS proxier: %v", err)
-		}
 		ipts := utiliptables.NewBestEffort(ctx, utiliptables.DetectHostMode)
 
 		message := "The ipvs proxier has been deprecated and will be disabled by default in Kubernetes 1.40 and removed in Kubernetes 1.43. Migrate to the 'nftables' proxier instead."

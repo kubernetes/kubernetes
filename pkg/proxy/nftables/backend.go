@@ -20,7 +20,9 @@ package nftables
 
 import (
 	"context"
+	"fmt"
 
+	"k8s.io/api/core/v1"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
@@ -36,7 +38,8 @@ func init() {
 	proxy.Backends[proxyconfigapi.ProxyModeNFTables] = &Backend{}
 }
 
-// Init initializes the NFTables backend and applies backend-specific config defaults.
+// Init initializes the NFTables backend, applies backend-specific config defaults, and
+// confirms that the backend can run on this node with this config.
 func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubeProxyConfiguration, nodeManager nodemanager.NodeManager) error {
 	// If NodePortAddresses is unspecified, default to `--nodeport-addresses primary`
 	if len(config.NodePortAddresses) == 0 {
@@ -44,6 +47,10 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 	}
 	backend.config = config
 	backend.nodeManager = nodeManager
+
+	if _, err := getNFTablesInterface(v1.IPv4Protocol); err != nil {
+		return fmt.Errorf("no nftables support on this host: %w", err)
+	}
 
 	return nil
 }
