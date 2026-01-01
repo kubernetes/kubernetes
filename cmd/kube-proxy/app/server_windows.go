@@ -23,12 +23,10 @@ package app
 import (
 	"context"
 	"errors"
-	"net"
 
 	// Enable pprof HTTP handlers.
 	_ "net/http/pprof"
 
-	v1 "k8s.io/api/core/v1"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
 
 	// Register the Windows proxy backend.
@@ -47,12 +45,6 @@ func (o *Options) platformApplyDefaults(config *kubeproxyconfig.KubeProxyConfigu
 // Proxier. It should fill in any platform-specific fields and perform other
 // platform-specific setup.
 func (s *ProxyServer) platformSetup(ctx context.Context) error {
-	// Preserve backward-compatibility with the old secondary IP behavior
-	if s.PrimaryIPFamily == v1.IPv4Protocol {
-		s.NodeIPs[v1.IPv6Protocol] = net.IPv6zero
-	} else {
-		s.NodeIPs[v1.IPv4Protocol] = net.IPv4zero
-	}
 	return nil
 }
 
