@@ -21,7 +21,9 @@ package winkernel
 import (
 	"context"
 	"fmt"
+	"net"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
@@ -94,6 +96,14 @@ func (backend *Backend) NewProxier(
 	var err error
 
 	nodeIPs := backend.nodeManager.NodeIPs()
+	primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
+
+	// Preserve backward-compatibility with the old secondary IP behavior
+	if primaryIPFamily == v1.IPv4Protocol {
+		nodeIPs[v1.IPv6Protocol] = net.IPv6zero
+	} else {
+		nodeIPs[v1.IPv4Protocol] = net.IPv4zero
+	}
 
 	if backend.dualStackSupported {
 		proxier, err = NewDualStackProxier(
@@ -104,8 +114,6 @@ func (backend *Backend) NewProxier(
 			healthzServer,
 		)
 	} else {
-		primaryIPFamily := backend.nodeManager.PrimaryIPFamily()
-
 		proxier, err = NewProxier(
 			backend.config,
 			primaryIPFamily,
