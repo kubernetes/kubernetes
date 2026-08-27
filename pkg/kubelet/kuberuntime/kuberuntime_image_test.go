@@ -372,6 +372,7 @@ func TestPullWithSecrets(t *testing.T) {
 		}
 
 		fakeManager.imagePuller = images.NewImageManager(
+			tCtx,
 			fakeManager.recorder,
 			builtInKeyRing,
 			fakeManager,
@@ -464,6 +465,7 @@ func TestPullWithSecretsWithError(t *testing.T) {
 			}
 
 			fakeManager.imagePuller = images.NewImageManager(
+				tCtx,
 				fakeManager.recorder,
 				&credentialprovider.BasicDockerKeyring{},
 				fakeManager,

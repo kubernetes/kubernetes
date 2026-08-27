@@ -76,7 +76,7 @@ func makeExpectedConfig(_ *testing.T, tCtx context.Context, m *kubeGenericRuntim
 		Labels:      newContainerLabels(container, pod),
 		Annotations: newContainerAnnotations(tCtx, container, pod, restartCount, opts),
 		Devices:     makeDevices(opts),
-		Mounts:      m.makeMounts(opts, container),
+		Mounts:      m.makeMounts(tCtx, opts, container),
 		LogPath:     containerLogsPath,
 		Stdin:       container.Stdin,
 		StdinOnce:   container.StdinOnce,

@@ -1146,7 +1146,7 @@ func (s *Server) getAttach(request *restful.Request, response *restful.Response)
 	params := getExecRequestParams(request)
 	streamOpts, err := remotecommandserver.NewOptions(request.Request)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithContext(request.Request.Context(), err, "Invalid request options")
 		response.WriteError(http.StatusBadRequest, err)
 		return
 	}
@@ -1183,7 +1183,7 @@ func (s *Server) getExec(request *restful.Request, response *restful.Response) {
 	params := getExecRequestParams(request)
 	streamOpts, err := remotecommandserver.NewOptions(request.Request)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithContext(request.Request.Context(), err, "Invalid request options")
 		response.WriteError(http.StatusBadRequest, err)
 		return
 	}
@@ -1262,7 +1262,7 @@ func (s *Server) getPortForward(request *restful.Request, response *restful.Resp
 	} else {
 		portForwardOptions, err = portforward.NewV4Options(request.Request)
 		if err != nil {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithContext(request.Request.Context(), err, "Invalid port forward options")
 			response.WriteError(http.StatusBadRequest, err) //nolint:errcheck
 			return
 		}

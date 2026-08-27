@@ -18,6 +18,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -54,7 +55,7 @@ func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName t
 		client: &http.Client{Timeout: 10 * time.Second},
 	}
 	logger.V(1).Info("Watching URL", "URL", url)
-	go wait.Until(func() { config.run(logger) }, period, wait.NeverStop)
+	go wait.UntilWithContext(klog.NewContext(context.Background(), logger), func(context.Context) { config.run(logger) }, period)
 }
 
 func (s *sourceURL) run(logger klog.Logger) {
