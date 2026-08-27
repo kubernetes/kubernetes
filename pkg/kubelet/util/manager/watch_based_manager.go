@@ -223,7 +223,7 @@ func (c *objectCache) newStore() *cacheStore {
 	return &cacheStore{store, sync.Mutex{}, false}
 }
 
-func (c *objectCache) newReflectorLocked(namespace, name string) *objectCacheItem {
+func (c *objectCache) newReflectorLocked(logger klog.Logger, namespace, name string) *objectCacheItem {
 	fieldSelector := fields.Set{"metadata.name": name}.AsSelector().String()
 	listFunc := func(options metav1.ListOptions) (runtime.Object, error) {
 		options.FieldSelector = fieldSelector
@@ -273,7 +273,9 @@ func (c *objectCache) AddReference(namespace, name string, referencedFrom types.
 	defer c.lock.Unlock()
 	item, exists := c.items[key]
 	if !exists {
-		item = c.newReflectorLocked(namespace, name)
+		// TODO needs to be resolved together with replacing Run(i.stopCh)
+		// with RunWithContext - more conceptual work needed...
+		item = c.newReflectorLocked(klog.TODO(), namespace, name)
 		c.items[key] = item
 	}
 	item.refMap[referencedFrom]++
