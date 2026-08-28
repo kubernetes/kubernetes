@@ -76,6 +76,7 @@ func (f *fakeOpenAPIClient) Paths() (map[string]openapi.GroupVersion, error) {
 // given discovery path key (e.g. "apis/apps/v1").
 func embeddedSchema(t *testing.T, gvKey string) []byte {
 	t.Helper()
+	//nolint:logcheck // Embedded file client needs no context. Returning a concrete implementation instead of the interface would have made that clear and would have avoided the linter report.
 	paths, err := openapitest.NewEmbeddedFileClient().Paths()
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +85,7 @@ func embeddedSchema(t *testing.T, gvKey string) []byte {
 	if !ok {
 		t.Fatalf("no embedded test schema for %q", gvKey)
 	}
+	//nolint:logcheck // Embedded file client needs no context.
 	data, err := gv.Schema("application/json")
 	if err != nil {
 		t.Fatal(err)

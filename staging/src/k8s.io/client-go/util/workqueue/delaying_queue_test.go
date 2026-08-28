@@ -231,6 +231,7 @@ func BenchmarkDelayingQueue_AddAfter(b *testing.B) {
 }
 
 func waitForAdded(q DelayingInterface, depth int) error {
+	//nolint:logcheck // helper has no test context
 	return wait.Poll(1*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 		if q.Len() == depth {
 			return true, nil
@@ -241,6 +242,7 @@ func waitForAdded(q DelayingInterface, depth int) error {
 }
 
 func waitForWaitingQueueToFill(q DelayingInterface) error {
+	//nolint:logcheck // helper has no test context
 	return wait.Poll(1*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 		if len(q.(*pausableDelayingType[any]).waitingForAddCh) == 0 {
 			return true, nil

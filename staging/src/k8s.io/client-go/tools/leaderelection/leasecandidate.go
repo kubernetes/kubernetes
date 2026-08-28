@@ -102,7 +102,7 @@ type CandidateConfig struct {
 // WARNING: This is an ALPHA feature. Ensure that the CoordinatedLeaderElection
 // feature gate is on.
 //
-// Contextual logging: NewCandidateWithConfig and logger should be used instead of NewCandidate in code which supports contextual logging.
+//logcheck:context // NewCandidateWithConfig and logger should be used instead of NewCandidate in code which supports contextual logging.
 func NewCandidate(
 	clientset kubernetes.Interface,
 	candidateNamespace string,

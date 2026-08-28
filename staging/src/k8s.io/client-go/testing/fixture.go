@@ -359,7 +359,7 @@ var _ ObjectTracker = &tracker{}
 // NewObjectTracker returns an ObjectTracker that can be used to keep track
 // of objects for the fake clientset. Mostly useful for unit tests.
 //
-// Contextual logging: NewObjectTrackerWithLogger should be used instead of NewObjectTracker in code which supports contextual logging.
+//logcheck:context // NewObjectTrackerWithLogger should be used instead of NewObjectTracker in code which supports contextual logging.
 func NewObjectTracker(scheme ObjectScheme, decoder runtime.Decoder) ObjectTracker {
 	return NewObjectTrackerWithLogger(klog.Background(), scheme, decoder)
 }
@@ -861,6 +861,7 @@ func (t *managedFieldObjectTracker) Create(gvr schema.GroupVersionResource, obj 
 	if err != nil {
 		return err
 	}
+	//nolint:logcheck // Mapper for testing probably doesn't need a context.
 	gvk, err := t.mapper().KindFor(gvr)
 	if err != nil {
 		return err
@@ -905,6 +906,7 @@ func (t *managedFieldObjectTracker) Update(gvr schema.GroupVersionResource, obj 
 	if err != nil {
 		return err
 	}
+	//nolint:logcheck // Mapper for testing probably doesn't need a context.
 	gvk, err := t.mapper().KindFor(gvr)
 	if err != nil {
 		return err
@@ -935,6 +937,7 @@ func (t *managedFieldObjectTracker) Patch(gvr schema.GroupVersionResource, patch
 	if err != nil {
 		return err
 	}
+	//nolint:logcheck // Mapper for testing probably doesn't need a context.
 	gvk, err := t.mapper().KindFor(gvr)
 	if err != nil {
 		return err
@@ -964,6 +967,7 @@ func (t *managedFieldObjectTracker) Apply(gvr schema.GroupVersionResource, apply
 	if err != nil {
 		return err
 	}
+	//nolint:logcheck // Mapper for testing probably doesn't need a context.
 	gvk, err := t.mapper().KindFor(gvr)
 	if err != nil {
 		return err

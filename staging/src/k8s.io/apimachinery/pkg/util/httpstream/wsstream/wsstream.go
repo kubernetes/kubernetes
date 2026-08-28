@@ -54,6 +54,7 @@ func IsWebSocketRequestWithTunnelingProtocol(req *http.Request) bool {
 	return streamws.IsWebSocketRequestWithTunnelingProtocol(req)
 }
 
+//logcheck:context // IgnoreReceivesWithLogger should be used instead of IgnoreReceives in code which uses contextual logging.
 func IgnoreReceives(ws *websocket.Conn, timeout time.Duration) {
 	streamws.IgnoreReceivesWithLogger(klog.Background(), ws, timeout)
 }
@@ -82,6 +83,7 @@ func NewDefaultReaderProtocols() map[string]ReaderProtocolConfig {
 
 type Reader = streamws.Reader
 
+//logcheck:context // NewReaderWithLogger should be used instead of NewReader in code which uses contextual logging.
 func NewReader(r io.Reader, ping bool, protocols map[string]ReaderProtocolConfig) *Reader {
 	//nolint:logcheck // Intentionally using the non-contextual variant here.
 	return streamws.NewReader(r, ping, protocols)

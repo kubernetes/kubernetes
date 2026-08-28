@@ -62,6 +62,8 @@ func PollUntilContextTimeout(ctx context.Context, interval, timeout time.Duratio
 // Deprecated: This method does not return errors from context, use PollUntilContextTimeout.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextTimeout should be used instead of Poll in code which supports contextual logging.
 func Poll(interval, timeout time.Duration, condition ConditionFunc) error {
 	return PollWithContext(context.Background(), interval, timeout, condition.WithContext())
 }
@@ -94,6 +96,8 @@ func PollWithContext(ctx context.Context, interval, timeout time.Duration, condi
 // Deprecated: This method does not return errors from context, use PollUntilContextCancel.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextCancel should be used instead of PollUntil in code which supports contextual logging.
 func PollUntil(interval time.Duration, condition ConditionFunc, stopCh <-chan struct{}) error {
 	return PollUntilWithContext(ContextForChannel(stopCh), interval, condition.WithContext())
 }
@@ -121,6 +125,8 @@ func PollUntilWithContext(ctx context.Context, interval time.Duration, condition
 // Deprecated: This method does not return errors from context, use PollUntilContextCancel.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextCancel should be used instead of PollInfinite in code which supports contextual logging.
 func PollInfinite(interval time.Duration, condition ConditionFunc) error {
 	return PollInfiniteWithContext(context.Background(), interval, condition.WithContext())
 }
@@ -153,6 +159,8 @@ func PollInfiniteWithContext(ctx context.Context, interval time.Duration, condit
 // Deprecated: This method does not return errors from context, use PollUntilContextTimeout.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextTimeout should be used instead of PollImmediate in code which supports contextual logging.
 func PollImmediate(interval, timeout time.Duration, condition ConditionFunc) error {
 	return PollImmediateWithContext(context.Background(), interval, timeout, condition.WithContext())
 }
@@ -183,6 +191,8 @@ func PollImmediateWithContext(ctx context.Context, interval, timeout time.Durati
 // Deprecated: This method does not return errors from context, use PollUntilContextCancel.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextCancel should be used instead of PollImmediateUntil in code which supports contextual logging.
 func PollImmediateUntil(interval time.Duration, condition ConditionFunc, stopCh <-chan struct{}) error {
 	return PollImmediateUntilWithContext(ContextForChannel(stopCh), interval, condition.WithContext())
 }
@@ -210,6 +220,8 @@ func PollImmediateUntilWithContext(ctx context.Context, interval time.Duration, 
 // Deprecated: This method does not return errors from context, use PollUntilContextCancel.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextCancel should be used instead of PollImmediateInfinite in code which supports contextual logging.
 func PollImmediateInfinite(interval time.Duration, condition ConditionFunc) error {
 	return PollImmediateInfiniteWithContext(context.Background(), interval, condition.WithContext())
 }

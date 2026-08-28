@@ -299,7 +299,7 @@ func TestConfigToExecClusterRoundtrip(t *testing.T) {
 		expected.QPS = 0.0
 		expected.Burst = 0
 		expected.RateLimiter = nil
-		expected.WarningHandler = nil
+		expected.WarningHandler = nil //nolint:logcheck // Intentionally testing old field.
 		expected.WarningHandlerWithContext = nil
 		expected.Timeout = 0
 		expected.Dial = nil

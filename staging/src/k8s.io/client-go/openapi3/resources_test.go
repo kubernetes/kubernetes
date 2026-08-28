@@ -61,6 +61,7 @@ type countingGroupVersion struct {
 
 func (c *countingGroupVersion) Schema(contentType string) ([]byte, error) {
 	c.schemaCalls.Add(1)
+	//nolint:logcheck // Implementing the non-context interface.
 	return c.delegate.Schema(contentType)
 }
 
@@ -358,6 +359,7 @@ func TestResources_SupportsQueryParam(t *testing.T) {
 
 func TestResources_CachingAndHashInvalidation(t *testing.T) {
 	embedded := openapitest.NewEmbeddedFileClient()
+	//nolint:logcheck // Test of the non-context API.
 	embeddedPaths, err := embedded.Paths()
 	require.NoError(t, err)
 
@@ -515,6 +517,7 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 
 func TestResources_ConcurrentAccess(t *testing.T) {
 	embedded := openapitest.NewEmbeddedFileClient()
+	//nolint:logcheck // Test of the non-context API.
 	embeddedPaths, err := embedded.Paths()
 	require.NoError(t, err)
 
