@@ -24,7 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-helpers/resource"
 	fwk "k8s.io/kube-scheduler/framework"
-	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
@@ -202,7 +201,7 @@ func FitsRequest(podRequest *framework.Resource, nodeInfo fwk.NodeInfo, ignoredE
 				isIgnored = ignoredResourceGroups.Has(prefix)
 			}
 		}
-		if isIgnored && v1helper.IsExtendedResourceName(rName) {
+		if isIgnored && resource.IsExtendedResourceName(rName) {
 			continue
 		}
 
