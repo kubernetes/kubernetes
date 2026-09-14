@@ -19,11 +19,11 @@ package prober
 import (
 	"context"
 	"math/rand"
+	"sync"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/klog/v2"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/prober/results"
 )
@@ -56,6 +56,7 @@ type containerBoundWorkerOptions struct {
 	adopted bool
 
 	onExit             func(*containerBoundWorker)
+	mutable            bool
 	onStartupSucceeded func(*containerBoundWorker)
 }
 
@@ -65,7 +66,18 @@ type containerBoundWorker struct {
 	probeTarget
 	probeType kubecontainer.ProbeType
 
+	// Each attempt keeps the immutable spec it started with.
 	spec *v1.Probe
+
+	// mu orders spec updates, scheduling and result publication. The handler runs
+	// outside the lock so an update can cancel a pending probe.
+	mu            sync.Mutex
+	updated       chan struct{}
+	cancelAttempt context.CancelFunc
+	due           time.Time
+	completed     time.Time
+	hasProbed     bool
+	hold          bool
 
 	prober         *prober
 	resultsManager results.Manager
@@ -95,104 +107,121 @@ func newContainerBoundWorker(ctx context.Context, opts containerBoundWorkerOptio
 	w.ctx, w.cancel = context.WithCancel(ctx)
 
 	w.spec = probeSpec(opts.probeType, &w.container)
-
+	w.due = time.Now().Add(w.firstProbeDelay(w.spec))
 	w.probeResultState = newProbeResultState(opts.probeType, w.pod, w.container)
-
+	if opts.mutable {
+		w.updated = make(chan struct{}, 1)
+	}
 	return w
 }
 
-// run probes the container until the worker is stopped or a probe result
-// terminates it. It is expected to be called in its own goroutine.
+// run owns the timer and executes at most one attempt at a time, including when
+// a removed probe is re-enabled before its old handler returns.
 func (w *containerBoundWorker) run() {
 	defer func() {
 		w.cancel()
 		if w.onExit != nil {
 			w.onExit(w)
 		}
-		// Cached results are preserved upon worker exit until container teardown.
 	}()
 
-	if !w.wait(w.firstProbeDelay()) {
-		return
-	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		w.mu.Lock()
+		var tick <-chan time.Time
+		if w.spec != nil && !w.hold {
+			timer.Reset(time.Until(w.due))
+			tick = timer.C
+		} else {
+			timer.Stop()
+		}
+		w.mu.Unlock()
 
-	probeTicker := time.NewTicker(time.Duration(w.spec.PeriodSeconds) * time.Second)
-	defer probeTicker.Stop()
-
-	for w.doProbe() {
 		select {
 		case <-w.ctx.Done():
 			return
-		case <-probeTicker.C:
+		case <-w.updated:
+		case <-tick:
+			if !w.doProbe() {
+				return
+			}
 		}
 	}
 }
 
+func probePeriod(spec *v1.Probe) time.Duration {
+	return time.Duration(max(spec.PeriodSeconds, 1)) * time.Second
+}
+
 // firstProbeDelay calculates the delay before the first probe run, accounting for
 // container start time and adding jitter for adopted containers.
-func (w *containerBoundWorker) firstProbeDelay() time.Duration {
-	period := time.Duration(w.spec.PeriodSeconds) * time.Second
-	initialDelay := time.Duration(w.spec.InitialDelaySeconds) * time.Second
+func (w *containerBoundWorker) firstProbeDelay(spec *v1.Probe) time.Duration {
+	initialDelay := time.Duration(spec.InitialDelaySeconds) * time.Second
 	if initialDelay == 0 {
 		// Avoid probing immediately after StartContainer, before the application can initialize.
 		initialDelay = time.Second
 	}
 	delay := max(time.Until(w.startedAt.Add(initialDelay)), 0)
 	if w.adopted {
-		delay += time.Duration(rand.Float64() * float64(period))
+		delay += time.Duration(rand.Float64() * float64(probePeriod(spec)))
 	}
 	return delay
 }
 
-// wait sleeps for d, reporting whether the worker should keep going.
-func (w *containerBoundWorker) wait(d time.Duration) bool {
-	if d <= 0 {
-		return w.ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-w.ctx.Done():
-		return false
-	case <-timer.C:
+func (w *containerBoundWorker) doProbe() (keepGoing bool) {
+	keepGoing = true
+	defer func() { _ = recover() }()
+	defer runtime.HandleCrashWithContext(w.ctx)
+
+	w.mu.Lock()
+	start := time.Now()
+	spec := w.spec
+	if spec == nil || w.hold || start.Before(w.due) || w.ctx.Err() != nil {
+		w.mu.Unlock()
 		return true
 	}
+	ctx := w.ctx
+	if w.updated != nil {
+		ctx, w.cancelAttempt = context.WithCancel(ctx)
+		defer w.cancelAttempt()
+	}
+	target := w.probeTarget
+	w.hasProbed = true
+	// Preserve the fixed ticker cadence when mutable probes are disabled, even
+	// if a slow handler misses one or more ticks.
+	period := probePeriod(spec)
+	w.due = start.Add(period - start.Sub(w.due)%period)
+	w.mu.Unlock()
+
+	result, err := w.prober.probe(ctx, w.probeType, spec, target.pod, target.podIP(), target.container, target.containerID)
+	terminal := w.finishProbe(ctx, result, err, start)
+	if terminal && w.probeType == kubecontainer.StartupProbe && result == results.Success && w.onStartupSucceeded != nil {
+		// The callback takes the manager lock, which precedes the worker lock.
+		w.onStartupSucceeded(w)
+	}
+	return !terminal || w.updated != nil
 }
 
-// doProbe probes the container once and records the result.
-// Returns whether the worker should continue.
-func (w *containerBoundWorker) doProbe() (keepGoing bool) {
-	ctx := w.ctx
-	defer func() { _ = recover() }() // Actually eat panics (HandleCrash takes care of logging)
-	defer runtime.HandleCrashWithContext(ctx, func(ctx context.Context, _ interface{}) { keepGoing = true })
-
-	startTime := time.Now()
-	result, err := w.prober.probe(ctx, w.probeType, w.pod, w.podIP(), w.container, w.containerID)
-	if err != nil || ctx.Err() != nil {
-		// Prober error, or a cancelled probe: throw away the result.
-		return true
+func (w *containerBoundWorker) finishProbe(ctx context.Context, result results.Result, err error, start time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.cancelAttempt = nil
+	if ctx.Err() != nil {
+		// Cancellation also invalidates results from handlers that ignored it.
+		return false
 	}
 
-	if !w.recordResult(result, w.spec, startTime) {
-		return true
+	spec := w.spec
+	if w.updated != nil {
+		w.completed = time.Now()
+		w.due = w.completed.Add(probePeriod(spec))
+	}
+	if err != nil || !w.recordResult(result, spec, start) {
+		return false
 	}
 
 	w.resultsManager.Set(ctx, w.containerID, result, w.pod)
-
-	switch {
-	case w.probeType == kubecontainer.StartupProbe:
-		// Startup worker exits once completed; on success it activates readiness/liveness workers.
-		if result == results.Success && w.onStartupSucceeded != nil {
-			w.onStartupSucceeded(w)
-		}
-		return false
-
-	case w.probeType == kubecontainer.LivenessProbe && result == results.Failure:
-		// Stop worker immediately on terminal failure to avoid redundant probing before container kill.
-		klog.FromContext(ctx).V(3).Info("Liveness probe failed past its threshold, stopping probe worker",
-			"pod", klog.KObj(w.pod), "podUID", w.pod.UID, "containerName", w.container.Name, "containerID", w.containerID.String())
-		return false
-	}
-
-	return true
+	w.hold = w.probeType == kubecontainer.StartupProbe || isTerminalResult(w.probeType, result)
+	return w.hold
 }

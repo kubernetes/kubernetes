@@ -240,21 +240,13 @@ func TestProbe(t *testing.T) {
 			}
 			testID := fmt.Sprintf("%d-%s", i, pType)
 			testContainer := v1.Container{Env: test.env}
-			switch pType {
-			case liveness:
-				testContainer.LivenessProbe = test.probe
-			case readiness:
-				testContainer.ReadinessProbe = test.probe
-			case startup:
-				testContainer.StartupProbe = test.probe
-			}
 			if test.execError {
 				prober.exec = fakeExecProber{test.execResult, errors.New("exec error")}
 			} else {
 				prober.exec = fakeExecProber{test.execResult, nil}
 			}
 
-			result, err := prober.probe(ctx, pType, &v1.Pod{}, "", testContainer, containerID)
+			result, err := prober.probe(ctx, pType, test.probe, &v1.Pod{}, "", testContainer, containerID)
 
 			if test.expectError {
 				require.Error(t, err, "[%s] Expected probe error but no error was returned.", testID)
@@ -267,7 +259,7 @@ func TestProbe(t *testing.T) {
 			if len(test.expectCommand) > 0 {
 				prober.exec = execprobe.New()
 				prober.runner = &containertest.FakeContainerCommandRunner{}
-				_, err := prober.probe(ctx, pType, &v1.Pod{}, "", testContainer, containerID)
+				_, err := prober.probe(ctx, pType, test.probe, &v1.Pod{}, "", testContainer, containerID)
 				require.NoError(t, err, "[%s] Didn't expect probe error ", testID)
 
 				if !reflect.DeepEqual(test.expectCommand, prober.runner.(*containertest.FakeContainerCommandRunner).Cmd) {
