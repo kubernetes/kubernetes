@@ -108,6 +108,7 @@ const (
 const (
 	ContainerUnhealthy    = "Unhealthy"
 	ContainerProbeWarning = "ProbeWarning"
+	ContainerProbeChanged = "ContainerProbeChanged"
 )
 
 // Pod worker event reason list

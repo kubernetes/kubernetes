@@ -3049,10 +3049,13 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 		logger.V(4).Info("SyncLoop (SYNC) pods", "total", len(podsToSync), "pods", klog.KObjSlice(podsToSync))
 		handler.HandlePodSyncs(ctx, podsToSync)
 	case update := <-kl.livenessManager.Updates():
-		if update.Result == proberesults.Failure {
+		if update.Result == proberesults.Failure && kl.livenessManager.IsCurrent(update) {
 			handleProbeSync(ctx, kl, update, handler, "liveness", "unhealthy")
 		}
 	case update := <-kl.readinessManager.Updates():
+		if !kl.readinessManager.IsCurrent(update) {
+			break
+		}
 		ready := update.Result == proberesults.Success
 		kl.statusManager.SetContainerReadiness(logger, update.PodUID, update.ContainerID, ready)
 
@@ -3062,6 +3065,9 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 		}
 		handleProbeSync(ctx, kl, update, handler, "readiness", status)
 	case update := <-kl.startupManager.Updates():
+		if !kl.startupManager.IsCurrent(update) {
+			break
+		}
 		started := update.Result == proberesults.Success
 		kl.statusManager.SetContainerStartup(logger, update.PodUID, update.ContainerID, started)
 
@@ -3937,6 +3943,12 @@ func (kl *Kubelet) ResumeRelist(podUID types.UID) bool {
 }
 
 var _ allocation.PodProvider = &Kubelet{}
+
+// ResetContainerBackoff lets a corrected probe take effect even when reverting
+// to a configuration with an unexpired backoff entry.
+func (kl *Kubelet) ResetContainerBackoff(pod *v1.Pod, container *v1.Container) {
+	kl.crashLoopBackOff.Reset(kuberuntime.GetBackoffKey(pod, container))
+}
 
 // SyncPodNow triggers an immediate pod sync and on-demand PLEG relist.
 func (kl *Kubelet) SyncPodNow(ctx context.Context, pod *v1.Pod) {

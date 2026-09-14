@@ -81,16 +81,8 @@ func (pb *prober) recordContainerEvent(ctx context.Context, pod *v1.Pod, contain
 }
 
 // probe probes the container.
-func (pb *prober) probe(ctx context.Context, probeType probeType, pod *v1.Pod, podIP string, container v1.Container, containerID kubecontainer.ContainerID) (results.Result, error) {
-	var probeSpec *v1.Probe
-	switch probeType {
-	case readiness:
-		probeSpec = container.ReadinessProbe
-	case liveness:
-		probeSpec = container.LivenessProbe
-	case startup:
-		probeSpec = container.StartupProbe
-	default:
+func (pb *prober) probe(ctx context.Context, probeType probeType, probeSpec *v1.Probe, pod *v1.Pod, podIP string, container v1.Container, containerID kubecontainer.ContainerID) (results.Result, error) {
+	if probeType != readiness && probeType != liveness && probeType != startup {
 		return results.Failure, fmt.Errorf("unknown probe type: %q", probeType)
 	}
 
