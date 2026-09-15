@@ -521,7 +521,7 @@ func TestValidateResourceSlice(t *testing.T) {
 		},
 		"missing-pool-name": {
 			wantFailures: field.ErrorList{
-				field.Required(field.NewPath("spec", "pool", "name"), ""),
+				field.Required(field.NewPath("spec", "pool", "name"), "").MarkAlpha().MarkCoveredByDeclarative(),
 			},
 			slice: func() *resourceapi.ResourceSlice {
 				slice := testResourceSlice(goodName, goodName, driverName, 1)
@@ -2402,7 +2402,7 @@ func TestValidateResourceSliceUpdate(t *testing.T) {
 			},
 		},
 		"invalid-update-pool": {
-			wantFailures:     field.ErrorList{field.Invalid(field.NewPath("spec", "pool", "name"), validResourceSlice.Spec.Pool.Name+"-updated", "field is immutable")},
+			wantFailures:     field.ErrorList{field.Invalid(field.NewPath("spec", "pool", "name"), validResourceSlice.Spec.Pool.Name+"-updated", "field is immutable").WithOrigin("immutable").MarkAlpha().MarkCoveredByDeclarative()},
 			oldResourceSlice: validResourceSlice,
 			update: func(slice *resourceapi.ResourceSlice) *resourceapi.ResourceSlice {
 				slice.Spec.Pool.Name += "-updated"
