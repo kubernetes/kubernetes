@@ -4003,6 +4003,15 @@
   componentEndpoints:
   - component: kubelet
     endpoint: /metrics
+- name: image_volume_digest_missing
+  subsystem: kubelet
+  help: Number of image volume mounts of running containers for which the kubelet
+    reports no image digest.
+  type: Gauge
+  stabilityLevel: ALPHA
+  componentEndpoints:
+  - component: kubelet
+    endpoint: /metrics
 - name: imagemanager_image_mustpull_checks_total
   subsystem: kubelet
   help: Counter for how many times kubelet checked whether credentials need to be

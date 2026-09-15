@@ -4681,6 +4681,94 @@ func TestConvertToAPIContainerStatusesWithImageVolumeDigest(t *testing.T) {
 	}
 }
 
+func TestUpdateImageVolumeDigestMissingMetric(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ImageVolumeWithDigest, true)
+	_ = legacyregistry.Register(metrics.ImageVolumeDigestMissing)
+	const (
+		imageVolumeName = "image-volume"
+		imageDigest     = "sha256:abcd1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd"
+	)
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-pod", UID: "my-pod-uid"},
+		Spec: v1.PodSpec{
+			Volumes: []v1.Volume{
+				{Name: imageVolumeName, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "registry.k8s.io/example:1.2.3"}}},
+				{Name: "empty-dir", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
+			},
+		},
+	}
+	running := v1.ContainerState{Running: &v1.ContainerStateRunning{}}
+	terminated := v1.ContainerState{Terminated: &v1.ContainerStateTerminated{}}
+	containerStatuses := func(state v1.ContainerState, volumeName, imageRef string) []v1.ContainerStatus {
+		mount := v1.VolumeMountStatus{Name: volumeName, MountPath: "/mnt"}
+		if imageRef != "" {
+			mount.VolumeStatus = &v1.VolumeStatus{Image: &v1.ImageVolumeStatus{ImageRef: imageRef}}
+		}
+		return []v1.ContainerStatus{{Name: "container", State: state, VolumeMounts: []v1.VolumeMountStatus{mount}}}
+	}
+
+	tests := []struct {
+		name           string
+		previousStatus *v1.PodStatus
+		status         v1.PodStatus
+		expected       float64
+	}{
+		{
+			name:     "digest reported",
+			status:   v1.PodStatus{ContainerStatuses: containerStatuses(running, imageVolumeName, imageDigest)},
+			expected: 0,
+		},
+		{
+			name:     "digest missing",
+			status:   v1.PodStatus{ContainerStatuses: containerStatuses(running, imageVolumeName, "")},
+			expected: 1,
+		},
+		{
+			name: "digest missing in init and ephemeral containers",
+			status: v1.PodStatus{
+				InitContainerStatuses:      containerStatuses(running, imageVolumeName, ""),
+				EphemeralContainerStatuses: containerStatuses(running, imageVolumeName, ""),
+			},
+			expected: 2,
+		},
+		{
+			name:     "container not running",
+			status:   v1.PodStatus{ContainerStatuses: containerStatuses(terminated, imageVolumeName, "")},
+			expected: 0,
+		},
+		{
+			name:     "not an image volume",
+			status:   v1.PodStatus{ContainerStatuses: containerStatuses(running, "empty-dir", "")},
+			expected: 0,
+		},
+		{
+			name:           "digest reported after it was missing",
+			previousStatus: &v1.PodStatus{ContainerStatuses: containerStatuses(running, imageVolumeName, "")},
+			status:         v1.PodStatus{ContainerStatuses: containerStatuses(running, imageVolumeName, imageDigest)},
+			expected:       0,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			if test.previousStatus != nil {
+				kl.statusManager.SetPodStatus(tCtx.Logger(), pod, *test.previousStatus)
+				kl.updateImageVolumeDigestMissingMetric([]*v1.Pod{pod})
+			}
+			kl.statusManager.SetPodStatus(tCtx.Logger(), pod, test.status)
+			kl.updateImageVolumeDigestMissingMetric([]*v1.Pod{pod})
+
+			value, err := testutil.GetGaugeMetricValue(metrics.ImageVolumeDigestMissing)
+			require.NoError(t, err)
+			assert.InDelta(t, test.expected, value, 0.001)
+		})
+	}
+}
+
 func TestConvertToAPIContainerStatusesVolumeMounts(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	rroDisabled := v1.RecursiveReadOnlyDisabled
