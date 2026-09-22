@@ -78280,9 +78280,24 @@ func schema_k8sio_kubelet_config_v1beta1_KubeletConfiguration(ref common.Referen
 					},
 					"memoryManagerPolicy": {
 						SchemaProps: spec.SchemaProps{
-							Description: "memoryManagerPolicy is the name of the policy to use by memory manager. Requires the MemoryManager feature gate to be enabled. Default: \"none\"",
+							Description: "memoryManagerPolicy is the name of the policy to use by memory manager. Refer to [Memory Manager policies](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/#policies) doc for more information. Default: \"none\"",
 							Type:        []string{"string"},
 							Format:      "",
+						},
+					},
+					"memoryManagerPolicyOptions": {
+						SchemaProps: spec.SchemaProps{
+							Description: "memoryManagerPolicyOptions is a set of key=value which allows to set extra options to fine tune the behaviour of the memory manager policies. Refer to [Memory Manager policy options](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/#memory-manager-policy-options) doc for more information. Default: nil",
+							Type:        []string{"object"},
+							AdditionalProperties: &spec.SchemaOrBool{
+								Allows: true,
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
 						},
 					},
 					"topologyManagerPolicy": {

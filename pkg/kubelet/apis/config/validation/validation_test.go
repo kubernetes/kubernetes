@@ -102,9 +102,10 @@ func TestValidateKubeletConfiguration(t *testing.T) {
 	featureGate := utilfeature.DefaultFeatureGate.DeepCopy()
 	logsapi.AddFeatureGates(featureGate)
 
-	var defaultPodSysctlsUnsupportedErrMsg string
+	var defaultPodSysctlsUnsupportedErrMsg, memoryManagerPolicyOptionsUnsupportedErrMsg string
 	if goruntime.GOOS == "windows" {
 		defaultPodSysctlsUnsupportedErrMsg = "invalid configuration: defaultPodSysctls is not supported on Windows"
+		memoryManagerPolicyOptionsUnsupportedErrMsg = "invalid configuration: memoryManagerPolicyOptions is not supported on Windows"
 	} else if goruntime.GOOS != "linux" {
 		defaultPodSysctlsUnsupportedErrMsg = "invalid configuration: defaultPodSysctls is only supported on linux"
 	}
@@ -342,6 +343,29 @@ func TestValidateKubeletConfiguration(t *testing.T) {
 			return conf
 		},
 		errMsg: "invalid configuration: topologyManagerScope (--topology-manager-scope) \"invalid-scope\" must be one of: \"container\", or \"pod\"",
+	}, {
+		name: "specify MemoryManagerPolicyOptions without MemoryManagerPolicy",
+		configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {
+			conf.MemoryManagerPolicyOptions = map[string]string{"memory-drift-tolerance": "auto"}
+			return conf
+		},
+		errMsg: "invalid configuration: memoryManagerPolicyOptions must not be set with memoryManagerPolicy (--memory-manager-policy) \"\"",
+	}, {
+		name: "specify MemoryManagerPolicyOptions with the None MemoryManagerPolicy",
+		configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {
+			conf.MemoryManagerPolicy = kubeletconfig.NoneMemoryManagerPolicy
+			conf.MemoryManagerPolicyOptions = map[string]string{"memory-drift-tolerance": "auto"}
+			return conf
+		},
+		errMsg: "invalid configuration: memoryManagerPolicyOptions must not be set with memoryManagerPolicy (--memory-manager-policy) \"None\"",
+	}, {
+		name: "specify MemoryManagerPolicyOptions with the Static MemoryManagerPolicy",
+		configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {
+			conf.MemoryManagerPolicy = "Static"
+			conf.MemoryManagerPolicyOptions = map[string]string{"memory-drift-tolerance": "auto"}
+			return conf
+		},
+		errMsg: memoryManagerPolicyOptionsUnsupportedErrMsg,
 	}, {
 		name: "ShutdownGracePeriodCriticalPods is greater than ShutdownGracePeriod",
 		configure: func(conf *kubeletconfig.KubeletConfiguration) *kubeletconfig.KubeletConfiguration {

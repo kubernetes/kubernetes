@@ -163,7 +163,7 @@ func TestMemoryManagerRestoreState(t *testing.T) {
 
 			// Create new manager
 			sDir := t.TempDir()
-			mgr, err := NewManager(logger, string(PolicyTypeStatic), &machineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, affinity)
+			mgr, err := NewManager(logger, string(PolicyTypeStatic), nil, &machineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, affinity)
 			if err != nil {
 				t.Fatalf("could not create manager: %v", err)
 			}
@@ -208,7 +208,7 @@ func TestMemoryManagerRestoreState(t *testing.T) {
 
 			// Re-create manager to simulate restart
 			restoredAffinity := topologymanager.NewFakeManager(logger)
-			mgr2, err := NewManager(logger, string(PolicyTypeStatic), &machineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, restoredAffinity)
+			mgr2, err := NewManager(logger, string(PolicyTypeStatic), nil, &machineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, restoredAffinity)
 			if err != nil {
 				t.Fatalf("could not create manager 2: %v", err)
 			}
@@ -289,6 +289,7 @@ func TestMemoryManagerRestoreStateWithMemoryDrift(t *testing.T) {
 		t.Skip("Memory Manager static policy is not available on Windows")
 	}
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, false)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MemoryManagerDriftTolerance, true)
 
 	tCtx := ktesting.Init(t)
 	logger, ctx := ktesting.NewTestContext(t)
@@ -308,7 +309,7 @@ func TestMemoryManagerRestoreStateWithMemoryDrift(t *testing.T) {
 	activePods := func() []*v1.Pod { return []*v1.Pod{pod} }
 
 	machineInfo := returnMachineInfo()
-	mgr, err := NewManager(logger, string(PolicyTypeStatic), &machineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, affinity)
+	mgr, err := NewManager(logger, string(PolicyTypeStatic), nil, &machineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, affinity)
 	if err != nil {
 		t.Fatalf("could not create manager: %v", err)
 	}
@@ -331,11 +332,10 @@ func TestMemoryManagerRestoreStateWithMemoryDrift(t *testing.T) {
 	rebootedMachineInfo.Topology[0].Memory -= 4 * mb
 	rebootedMachineInfo.Topology[1].Memory -= 4 * mb
 
-	mgr2, err := NewManager(logger, string(PolicyTypeStatic), &rebootedMachineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, affinity)
+	mgr2, err := NewManager(logger, string(PolicyTypeStatic), map[string]string{MemoryDriftTolerance: "256Mi"}, &rebootedMachineInfo, nodeAllocatableReservation, systemReservedMemory, sDir, affinity)
 	if err != nil {
 		t.Fatalf("could not create manager after reboot: %v", err)
 	}
-	mgr2.(*manager).policy.(*staticPolicy).maxMemoryDrift = testMemoryDriftBound
 	if err := mgr2.Start(tCtx, activePods, &sourcesReadyStub{}, mockPodStatusProvider{}, mockRuntimeService{}, containermap.NewContainerMap()); err != nil {
 		t.Fatalf("manager should start after a small NUMA node memory drift: %v", err)
 	}
