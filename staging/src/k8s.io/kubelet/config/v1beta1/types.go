@@ -496,10 +496,16 @@ type KubeletConfiguration struct {
 	// +optional
 	CPUManagerReconcilePeriod metav1.Duration `json:"cpuManagerReconcilePeriod,omitempty"`
 	// memoryManagerPolicy is the name of the policy to use by memory manager.
-	// Requires the MemoryManager feature gate to be enabled.
+	// Refer to [Memory Manager policies](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/#policies) doc for more information.
 	// Default: "none"
 	// +optional
 	MemoryManagerPolicy string `json:"memoryManagerPolicy,omitempty"`
+	// memoryManagerPolicyOptions is a set of key=value which allows to set extra options
+	// to fine tune the behaviour of the memory manager policies.
+	// Refer to [Memory Manager policy options](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/#memory-manager-policy-options) doc for more information.
+	// Default: nil
+	// +optional
+	MemoryManagerPolicyOptions map[string]string `json:"memoryManagerPolicyOptions,omitempty"`
 	// topologyManagerPolicy is the name of the topology manager policy to use.
 	// Valid values include:
 	//
