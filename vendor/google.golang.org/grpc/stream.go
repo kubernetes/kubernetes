@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/internal/balancerload"
 	"google.golang.org/grpc/internal/binarylog"
 	"google.golang.org/grpc/internal/channelz"
+	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpcutil"
 	imetadata "google.golang.org/grpc/internal/metadata"
 	iresolver "google.golang.org/grpc/internal/resolver"
@@ -328,9 +329,8 @@ func newClientStream(ctx context.Context, desc *StreamDesc, cc *ClientConn, meth
 	}
 
 	mc := &emptyMethodConfig
-	var onCommit func()
 	newStream := func(ctx context.Context, opts ...CallOption) (ClientStream, error) {
-		return newClientStreamWithParams(ctx, desc, cc, method, mc, onCommit, nameResolutionDelayed, opts...)
+		return newClientStreamWithParams(ctx, desc, cc, method, mc, nameResolutionDelayed, opts...)
 	}
 
 	rpcInfo := iresolver.RPCInfo{Context: ctx, Method: method, Authority: cc.authority}
@@ -351,16 +351,6 @@ func newClientStream(ctx context.Context, desc *StreamDesc, cc *ClientConn, meth
 			ctx = rpcConfig.Context
 		}
 		mc = &rpcConfig.MethodConfig
-
-		if rpcConfig.OnCommitted != nil {
-			onCommit = rpcConfig.OnCommitted
-			// Register an OnFinish CallOption with the OnCommitted callback to
-			// ensure it is invoked on stream termination, even if the stream
-			// fails early before committing. Implementations of OnCommitted are
-			// expected to be idempotent (e.g., guarded by sync.Once), since both
-			// onCommit and OnFinish may run for a single RPC.
-			opts = append(opts, OnFinish(func(error) { rpcConfig.OnCommitted() }))
-		}
 
 		if rpcConfig.Interceptor != nil {
 			rpcInfo.Context = nil
@@ -386,7 +376,7 @@ func newClientStream(ctx context.Context, desc *StreamDesc, cc *ClientConn, meth
 	return &clientStreamWrapper{ClientStream: cs, desc: desc}, nil
 }
 
-func newClientStreamWithParams(ctx context.Context, desc *StreamDesc, cc *ClientConn, method string, mc *serviceconfig.MethodConfig, onCommit func(), nameResolutionDelayed bool, opts ...CallOption) (_ ClientStream, err error) {
+func newClientStreamWithParams(ctx context.Context, desc *StreamDesc, cc *ClientConn, method string, mc *serviceconfig.MethodConfig, nameResolutionDelayed bool, opts ...CallOption) (_ ClientStream, err error) {
 	callInfo := defaultCallInfo()
 	if mc.WaitForReady != nil {
 		callInfo.failFast = !*mc.WaitForReady
@@ -466,7 +456,6 @@ func newClientStreamWithParams(ctx context.Context, desc *StreamDesc, cc *Client
 		compressorV1:        compressorV1,
 		cancel:              cancel,
 		firstAttempt:        true,
-		onCommit:            onCommit,
 		nameResolutionDelay: nameResolutionDelayed,
 	}
 	if !cc.dopts.disableRetry {
@@ -520,21 +509,35 @@ func newClientStreamWithParams(ctx context.Context, desc *StreamDesc, cc *Client
 	}
 
 	if desc != unaryStreamDesc {
-		// Listen on cc and stream contexts to cleanup when the user closes the
-		// ClientConn or cancels the stream context.  In all other cases, an error
-		// should already be injected into the recv buffer by the transport, which
-		// the client will eventually receive, and then we will cancel the stream's
-		// context in clientStream.finish.
-		go func() {
-			select {
-			case <-cc.ctx.Done():
-				cs.finish(ErrClientConnClosing)
-			case <-ctx.Done():
-				cs.finish(toRPCErr(ctx.Err()))
-			}
-		}()
+		// Register callbacks on the cc and stream contexts to clean up when the
+		// user closes the ClientConn or cancels the stream context. In all other
+		// cases, an error should already be injected into the recv buffer by the
+		// transport, which the client will eventually receive, and then we will
+		// cancel the stream's context and stop these callbacks in
+		// clientStream.finish.
+		cs.registerCancellationHandlers()
 	}
 	return cs, nil
+}
+
+// registerCancellationHandlers registers callbacks to clean up the stream when the
+// RPC context expires or the ClientConn is closed.
+func (cs *clientStream) registerCancellationHandlers() {
+	// Hold mu so that a callback firing before registration completes (e.g.
+	// because its context is already done) cannot run finish() concurrently
+	// with the assignments below.
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	onCtxDone := func() {
+		if cs.cc.ctx.Err() != nil {
+			cs.finish(ErrClientConnClosing)
+			return
+		}
+		cs.finish(toRPCErr(cs.ctx.Err()))
+	}
+
+	cs.stopStreamWatcher = context.AfterFunc(cs.ctx, onCtxDone)
+	cs.stopConnWatcher = context.AfterFunc(cs.cc.ctx, onCtxDone)
 }
 
 // newAttemptLocked creates a new csAttempt without a transport or stream.
@@ -714,9 +717,11 @@ type clientStream struct {
 	// place where we need to check if the attempt is nil.
 	attempt *csAttempt
 	// TODO(hedging): hedging will have multiple attempts simultaneously.
-	onCommit         func()
 	replayBuffer     []replayOp // operations to replay on retry
 	replayBufferSize int        // current size of replayBuffer
+
+	stopStreamWatcher func() bool // stops the callback registered to run on RPC context expiration
+	stopConnWatcher   func() bool // stops the callback registered to run on ClientConn context expiration
 
 	// Bool fields are grouped at the tail to eliminate the alignment padding
 	// that would otherwise follow each bool when the next field is pointer- or
@@ -785,8 +790,8 @@ type csAttempt struct {
 }
 
 func (cs *clientStream) commitAttemptLocked() {
-	if !cs.committed && cs.onCommit != nil {
-		cs.onCommit()
+	if cs.committed {
+		return
 	}
 	cs.committed = true
 	for _, op := range cs.replayBuffer {
@@ -1200,6 +1205,12 @@ func (cs *clientStream) finish(err error) {
 		return
 	}
 	cs.finished = true
+	if cs.stopStreamWatcher != nil {
+		cs.stopStreamWatcher()
+	}
+	if cs.stopConnWatcher != nil {
+		cs.stopConnWatcher()
+	}
 	cs.commitAttemptLocked()
 	attemptCreated := cs.attempt != nil
 	if attemptCreated {
@@ -1478,26 +1489,41 @@ func newNonRetryClientStream(ctx context.Context, desc *StreamDesc, method strin
 	as.parser = parser{r: s, bufferPool: ac.dopts.copts.BufferPool}
 	ac.incrCallsStarted()
 	if desc != unaryStreamDesc {
-		// Listen on stream context to cleanup when the stream context is
-		// canceled.  Also listen for the addrConn's context in case the
-		// addrConn is closed or reconnects to a different address.  In all
-		// other cases, an error should already be injected into the recv
+		// Register a callback on the stream context to clean up when the stream
+		// context is canceled. Also register one on the addrConn's context in
+		// case the addrConn is closed or reconnects to a different address. In
+		// all other cases, an error should already be injected into the recv
 		// buffer by the transport, which the client will eventually receive,
-		// and then we will cancel the stream's context in
-		// addrConnStream.finish.
-		go func() {
-			ac.mu.Lock()
-			acCtx := ac.ctx
-			ac.mu.Unlock()
-			select {
-			case <-acCtx.Done():
-				as.finish(status.Error(codes.Canceled, "grpc: the SubConn is closing"))
-			case <-ctx.Done():
-				as.finish(toRPCErr(ctx.Err()))
-			}
-		}()
+		// and then we will cancel the stream's context and stop these callbacks
+		// in addrConnStream.finish.
+		as.registerCancellationHandlers()
 	}
 	return &clientStreamWrapper{ClientStream: as, desc: desc}, nil
+}
+
+// registerCancellationHandlers registers callbacks to clean up the stream when the
+// RPC context expires or the SubConn is closed.
+func (as *addrConnStream) registerCancellationHandlers() {
+	as.ac.mu.Lock()
+	acCtx := as.ac.ctx
+	as.ac.mu.Unlock()
+
+	// Hold mu so that a callback firing before registration completes (e.g.
+	// because its context is already done) cannot run finish() concurrently
+	// with the assignments below.
+	as.mu.Lock()
+	defer as.mu.Unlock()
+
+	onCtxDone := func() {
+		if acCtx.Err() != nil {
+			as.finish(status.Error(codes.Canceled, "grpc: the SubConn is closing"))
+			return
+		}
+		as.finish(toRPCErr(as.ctx.Err()))
+	}
+
+	as.stopStreamWatcher = context.AfterFunc(as.ctx, onCtxDone)
+	as.stopConnWatcher = context.AfterFunc(acCtx, onCtxDone)
 }
 
 type addrConnStream struct {
@@ -1519,6 +1545,9 @@ type addrConnStream struct {
 	// mu guards finished and is held for the entire finish method.
 	mu     sync.Mutex
 	parser parser
+
+	stopStreamWatcher func() bool // stops the callback registered to run on RPC context expiration
+	stopConnWatcher   func() bool // stops the callback registered to run on SubConn context expiration
 
 	// Bool fields are grouped at the tail to eliminate the alignment padding
 	// that would otherwise follow each bool when the next field is pointer- or
@@ -1661,6 +1690,13 @@ func (as *addrConnStream) finish(err error) {
 		return
 	}
 	as.finished = true
+	if as.stopStreamWatcher != nil {
+		as.stopStreamWatcher()
+	}
+	if as.stopConnWatcher != nil {
+		as.stopConnWatcher()
+	}
+
 	if err == io.EOF {
 		// Ending a stream with EOF indicates a success.
 		err = nil
@@ -1971,6 +2007,14 @@ func (ss *serverStream) RecvMsg(m any) (err error) {
 		// Subsequent messages should be received by subsequent RecvMsg calls.
 		return nil
 	}
+
+	if !ss.desc.ServerStreams && !envconfig.EnableUnaryRequestCardinalityCheck {
+		// Unary RPC with the cardinality check disabled: do not wait for the
+		// client to half-close. If it still has not half-closed when the
+		// status is written, the transport resets the stream.
+		return nil
+	}
+
 	// Special handling for non-client-stream rpcs.
 	// This recv expects EOF or errors, so we don't collect inPayload.
 	if err := recv(&ss.p, ss.codec, ss.s, ss.decompressorV0, m, ss.maxReceiveMessageSize, nil, ss.decompressorV1, true); err == io.EOF {
