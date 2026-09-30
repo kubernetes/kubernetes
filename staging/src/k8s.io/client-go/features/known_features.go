@@ -32,7 +32,6 @@ import (
 // across the file.
 const (
 	// owner: @michaelasp
-	// beta: v1.36
 	//
 	// Allow the client to process events atomically rather than a stream of
 	// events for items popped off the FIFO.
@@ -139,6 +138,7 @@ const (
 var defaultVersionedKubernetesFeatureGates = map[Feature]VersionedSpecs{
 	AtomicFIFO: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: Beta},
+		{Version: version.MustParse("1.39"), Default: true, PreRelease: GA, LockToDefault: true},
 	},
 	ClientsAllowCARotation: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: Beta},
