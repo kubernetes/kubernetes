@@ -224,38 +224,35 @@ func (m *kubeGenericRuntimeManager) generateLinuxContainerResources(ctx context.
 			utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) &&
 			pod.Spec.Resources != nil &&
 			!pod.Spec.Resources.Limits.Memory().IsZero()
-		if m.memoryThrottlingFactor != nil && !skipContainerMemoryHigh && (memoryRequestSpec != memoryLimitSpec || memoryRequestSpec == 0) {
-			memoryLimitVal := memoryLimitSpec
-			if _, exists := extraNodeAllocatableLimits[v1.ResourceMemory]; exists && memoryLimit != nil && memoryLimitSpec != 0 {
+		if m.memoryThrottlingFactor != nil && !skipContainerMemoryHigh {
+			var memoryLimitForThrottling int64
+			switch {
+			case memoryLimitSpec == 0:
+				allocatable := m.getNodeAllocatable()
+				memoryLimitForThrottling = allocatable.Memory().Value()
+			case memoryRequestSpec < memoryLimitSpec:
 				// memoryLimit computed above should include DRA already.
 				// We use the DRA-inflated memory limit to calculate the throttling threshold (memory.high)
 				// so that Burstable pods are not throttled early at their standard Spec limit.
 				// However, the QoS classification remains strictly based on the pure spec requests and limits
 				// and does not consider DRA. With DRA node allocatable claims, we continue to
-				// 1. Skip setting memory.high for guaranteed pods.
-				// 2. Set memory.high based on node memory capacity for besteffort pods.
-				memoryLimitVal = memoryLimit.Value()
+				// 1. Set memory.high=max when the memory request equals the nonzero limit.
+				// 2. Set memory.high based on node allocatable memory for BestEffort pods.
+				memoryLimitForThrottling = memoryLimit.Value()
 			}
+			// CRI updates leave omitted keys untouched. Default to "max" to clear a stale throttle
+			// after a resize, including when the container has no memory limit and node allocatable
+			// memory is unavailable or zero.
+			unified[cm.Cgroup2MemoryHigh] = cm.Cgroup2MaxMemoryHigh
 			// The formula for memory.high for container cgroup is modified in Alpha stage of the feature in K8s v1.27.
 			// It will be set based on formula:
 			// `memory.high=floor[(requests.memory + memory throttling factor * (limits.memory or node allocatable memory - requests.memory))/pageSize] * pageSize`
 			// More info: https://git.k8s.io/enhancements/keps/sig-node/2570-memory-qos
-			memoryHigh := int64(0)
-			if memoryLimitVal != 0 {
-				memoryHigh = int64(math.Floor(
-					float64(memoryRequest)+
-						(float64(memoryLimitVal)-float64(memoryRequest))*float64(*m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
-			} else {
-				allocatable := m.getNodeAllocatable()
-				allocatableMemory, ok := allocatable[v1.ResourceMemory]
-				if ok && allocatableMemory.Value() > 0 {
-					memoryHigh = int64(math.Floor(
-						float64(memoryRequest)+
-							(float64(allocatableMemory.Value())-float64(memoryRequest))*(*m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
+			if memoryLimitForThrottling > memoryRequest {
+				memoryHigh := int64((float64(memoryRequest)+float64(memoryLimitForThrottling-memoryRequest)*(*m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
+				if memoryHigh > memoryRequest {
+					unified[cm.Cgroup2MemoryHigh] = strconv.FormatInt(memoryHigh, 10)
 				}
-			}
-			if memoryHigh != 0 && memoryHigh > memoryRequest {
-				unified[cm.Cgroup2MemoryHigh] = strconv.FormatInt(memoryHigh, 10)
 			}
 		}
 		if len(unified) > 0 {
@@ -275,7 +272,7 @@ func (m *kubeGenericRuntimeManager) generateLinuxContainerResources(ctx context.
 		if lcr.Unified == nil {
 			lcr.Unified = map[string]string{}
 		}
-		lcr.Unified[cm.Cgroup2MemoryHigh] = "max"
+		lcr.Unified[cm.Cgroup2MemoryHigh] = cm.Cgroup2MaxMemoryHigh
 	}
 
 	return lcr
