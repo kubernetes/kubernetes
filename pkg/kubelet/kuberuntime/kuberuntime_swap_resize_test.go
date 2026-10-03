@@ -424,7 +424,7 @@ func TestLimitedSwapUnchangedWithoutSwapLimit(t *testing.T) {
 			name:       "pod-level request below limit",
 			podMemory:  podLevelMemory("1Gi", "2Gi"),
 			containers: []v1.Container{burstableContainer("c1", "512Mi", ""), {Name: "c2", Image: "busybox"}},
-			expected:   []expectation{{kubetypes.LimitedSwap, swapFor(gi / 2)}, {kubetypes.LimitedSwap, cm.Cgroup2MaxSwapLimit}},
+			expected:   []expectation{{kubetypes.LimitedSwap, swapFor(gi / 2)}, {kubetypes.LimitedSwap, cm.Cgroup2Max}},
 		},
 		{
 			name:       "pod-level request equals limit",
@@ -727,7 +727,7 @@ func TestUpdatePodContainerResourcesPinsSwap(t *testing.T) {
 			resourceName: v1.ResourceMemory,
 			current:      resourceRequirements{cpuRequest: 100, cpuLimit: 100, memoryRequest: gi, memoryLimit: 4 * gi, swapLimit: swapLimitMax},
 			desired:      resourceRequirements{cpuRequest: 100, cpuLimit: 100, memoryRequest: gi, memoryLimit: 2 * gi, swapLimit: gi / 16},
-			expectedSwap: cm.Cgroup2MaxSwapLimit,
+			expectedSwap: cm.Cgroup2Max,
 		},
 		{
 			name: "LimitedSwap swap update of a resize that adds limits.swap", behavior: kubetypes.LimitedSwap,
