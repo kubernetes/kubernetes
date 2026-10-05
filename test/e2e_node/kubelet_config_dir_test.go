@@ -120,7 +120,6 @@ shutdownGracePeriodByPodPriority:
   - priority: 6
     shutdownGracePeriodSeconds: 30
 featureGates:
-  KubeletServiceAccountTokenForCredentialProviders: true
   PodAndContainerStatsFromCRI: false`)
 			framework.ExpectNoError(os.WriteFile(filepath.Join(configDir, "20-kubelet.conf"), contents, 0755))
 			ginkgo.By("Restarting the kubelet")
@@ -173,7 +172,6 @@ featureGates:
 				overrides = map[string]bool{}
 			}
 			overrides["PodAndContainerStatsFromCRI"] = false
-			overrides["KubeletServiceAccountTokenForCredentialProviders"] = true
 			initialConfig.FeatureGates = overrides
 			// Compare the expected config with the merged config
 			gomega.Expect(initialConfig).To(gomega.BeComparableTo(mergedConfig), "Merged kubelet config does not match the expected configuration.")
