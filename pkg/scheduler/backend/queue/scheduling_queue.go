@@ -536,6 +536,23 @@ func (p *PriorityQueue) isEventOfInterest(logger klog.Logger, event fwk.ClusterE
 	return false
 }
 
+// hasNonGatingRejectors returns true if any Pod in the entity has pending plugins
+// or was rejected by a plugin other than its gating plugin.
+func hasNonGatingRejectors(entity framework.QueuedEntityInfo) bool {
+	if entity.HasPodsWithPendingPlugins() {
+		return true
+	}
+	for pInfo := range entity.ForEachPodInfo() {
+		// A gated pod always has its GatingPlugin in UnschedulablePlugins,
+		// so > 1 means at least one other plugin previously rejected it.
+		if pInfo.UnschedulablePlugins.Len() > 1 ||
+			(pInfo.UnschedulablePlugins.Len() == 1 && !pInfo.UnschedulablePlugins.Has(pInfo.GatingPlugin)) {
+			return true
+		}
+	}
+	return false
+}
+
 // isPodGroupMember returns true if the pod is a member of a pod group.
 func (p *PriorityQueue) isPodGroupMember(pod *v1.Pod) bool {
 	if p.isInPlacePodVerticalScalingSchedulerPreemptionEnabled {
@@ -1830,9 +1847,12 @@ func (p *PriorityQueue) moveEntitiesToActiveOrBackoffQueue(logger klog.Logger, e
 		// As an optimization, we avoid re-evaluating gated entities for events unrelated to their gating plugin.
 		// However, wildcard events (e.g., periodic flushes) always trigger re-evaluation to entities pods don't
 		// get stuck due to incomplete or incorrect queueing hints.
-		if entity.Gated() && !framework.ClusterEventIsWildCard(event) && !framework.MatchAnyClusterEvent(event, entity.GetGatingPluginEvents()) {
-			// This event doesn't interest the gating plugin of this Pod,
-			// which means this event never moves this Pod to activeQ.
+		if entity.Gated() &&
+			!framework.ClusterEventIsWildCard(event) &&
+			!framework.MatchAnyClusterEvent(event, entity.GetGatingPluginEvents()) &&
+			!hasNonGatingRejectors(entity) {
+			// This event doesn't interest the gating plugin, and no other plugin
+			// previously rejected a Pod in this entity.
 			continue
 		}
 

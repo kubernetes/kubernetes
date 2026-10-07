@@ -11724,3 +11724,85 @@ func TestPreQueueingHint_MultiProfileNarrowing(t *testing.T) {
 		t.Errorf("expected 0 pods in unschedulable, got %d", got)
 	}
 }
+
+func TestGatedPodEventOfInterestForPreviouslyRejectedPlugin(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	const (
+		gatingPlugin = "preEnqueuePlugin"
+		failedPlugin = "fooPlugin"
+	)
+
+	queueingHintMap := makeEmptyQueueingHintMapPerProfile()
+	queueingHintMap[""][nodeAdd] = []*QueueingHintFunction{
+		{
+			PluginName:     failedPlugin,
+			QueueingHintFn: queueHintReturnQueue,
+		},
+	}
+	queueingHintMap[""][framework.EventAssignedPodAdd] = []*QueueingHintFunction{
+		{
+			PluginName:     gatingPlugin,
+			QueueingHintFn: queueHintReturnQueue,
+		},
+	}
+
+	preEnqPlugin := &preEnqueuePlugin{allowlists: []string{"gated-with-prior-rejection"}}
+	preEnqMap := map[string]map[string]fwk.PreEnqueuePlugin{
+		"": {
+			gatingPlugin: preEnqPlugin,
+		},
+	}
+
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	q := NewTestQueue(
+		ctx,
+		newDefaultQueueSort(),
+		WithClock(fakeClock),
+		WithQueueingHintMapPerProfile(queueingHintMap),
+		WithPreEnqueuePluginMap(preEnqMap),
+	)
+
+	// Pod 1: previously rejected by failedPlugin, then gated by preEnqueuePlugin.
+	podWithPriorRejection := st.MakePod().
+		Name("gated-with-prior-rejection").
+		Namespace("ns").
+		UID("gated-with-prior-rejection").
+		Label("gated-with-prior-rejection", "true").
+		Obj()
+	putPodToUnschedulable(t, ctx, q, podWithPriorRejection, failedPlugin)
+	fakeClock.Step(2 * time.Second)
+	// Now gate podWithPriorRejection in PreEnqueue and trigger nodeAdd so
+	// moveToActiveQ runs PreEnqueue and marks the pod as gated by gatingPlugin.
+	preEnqPlugin.allowlists = nil
+	q.MoveAllToActiveOrBackoffQueue(logger, nodeAdd, nil, st.MakeNode().Name("node1").Obj(), nil)
+
+	// Pod 2: gated solely by preEnqueuePlugin with no prior rejecting plugins.
+	purelyGatedPod := st.MakePod().
+		Name("purely-gated").
+		Namespace("ns").
+		UID("purely-gated").
+		Label("purely-gated", "true").
+		Obj()
+	q.Add(ctx, purelyGatedPod)
+
+	if got := len(q.UnschedulablePods()); got != 2 {
+		t.Fatalf("expected 2 pods in unschedulableQ before unblocking, got %d", got)
+	}
+
+	// Unblock both pods in PreEnqueue, advance past backoff, then fire nodeAdd (which interests failedPlugin, not gatingPlugin).
+	fakeClock.Step(2 * time.Second)
+	preEnqPlugin.allowlists = []string{"gated-with-prior-rejection", "purely-gated"}
+	q.MoveAllToActiveOrBackoffQueue(logger, nodeAdd, nil, st.MakeNode().Name("node2").Obj(), nil)
+
+	activePods := q.PodsInActiveQ()
+	if len(activePods) != 1 || activePods[0].Name != podWithPriorRejection.Name {
+		t.Fatalf("expected only %q in activeQ, got %v", podWithPriorRejection.Name, activePods)
+	}
+	unschedPods := q.UnschedulablePods()
+	if len(unschedPods) != 1 || unschedPods[0].Name != purelyGatedPod.Name {
+		t.Fatalf("expected only %q in unschedulableQ, got %v", purelyGatedPod.Name, unschedPods)
+	}
+}
