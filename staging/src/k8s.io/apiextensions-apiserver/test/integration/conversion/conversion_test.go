@@ -336,12 +336,16 @@ func testWebhookConverter(t *testing.T, watchCache bool) {
 		t.Run(test.group, func(t *testing.T) {
 			upCh, handler := closeOnCall(test.handler)
 
-			// Inject the logic for this specific test case
-			proxyHandler.set(handler)
-			defer proxyHandler.set(nil)
+			// Inject the logic for this specific test case at a unique path so delayed
+			// requests for older configurations do not signal readiness.
+			proxyHandler.set("/convert/"+test.group, handler)
+			defer proxyHandler.set("", nil)
 
-			// Configure the CRD to use the shared webhook server
-			ctc.setConversionWebhook(t, webhookClientConfig, test.reviewVersions)
+			// Configure the CRD to use the shared webhook server.
+			clientConfig := webhookClientConfig.DeepCopy()
+			endpoint := strings.TrimSuffix(*clientConfig.URL, "/convert") + "/convert/" + test.group
+			clientConfig.URL = &endpoint
+			ctc.setConversionWebhook(t, clientConfig, test.reviewVersions)
 			defer ctc.removeConversionWebhook(t)
 
 			// wait until new webhook is called the first time
@@ -1646,24 +1650,27 @@ func TestWebhookConversion_WhitespaceCABundleEtcdBypass(t *testing.T) {
 // server instance across multiple test cases that require different behaviors.
 type dynamicWebhookHandler struct {
 	mu       sync.RWMutex
+	path     string
 	delegate http.Handler
 }
 
 // ServeHTTP implements http.Handler. It delegates the request to the currently
-// configured handler. If no handler is set, it returns an internal server error.
+// configured handler. If no handler is set or the request targets a different
+// path, it returns an internal server error.
 func (h *dynamicWebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if h.delegate != nil {
+	if h.delegate != nil && r.URL.Path == h.path {
 		h.delegate.ServeHTTP(w, r)
 	} else {
 		http.Error(w, "unexpected call", http.StatusInternalServerError)
 	}
 }
 
-// set safely swaps the underlying delegate handler.
-func (h *dynamicWebhookHandler) set(delegate http.Handler) {
+// set safely swaps the underlying delegate handler and its active path.
+func (h *dynamicWebhookHandler) set(path string, delegate http.Handler) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.path = path
 	h.delegate = delegate
 }

@@ -51,6 +51,7 @@ func StartConversionWebhookServer(handler http.Handler) (func(), *apiextensionsv
 
 	webhookMux := http.NewServeMux()
 	webhookMux.Handle("/convert", handler)
+	webhookMux.Handle("/convert/", handler)
 	webhookServer := httptest.NewUnstartedServer(webhookMux)
 	webhookServer.TLS = &tls.Config{
 		RootCAs:      roots,
