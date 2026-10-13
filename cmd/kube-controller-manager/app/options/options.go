@@ -27,7 +27,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apiserver/pkg/server/flagz"
-	apiserveroptions "k8s.io/apiserver/pkg/server/options"
+	apiserveroptions "k8s.io/apiserver/pkg/server/serving/options"
 	"k8s.io/apiserver/pkg/util/compatibility"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
@@ -59,6 +59,11 @@ import (
 	// add the kubernetes feature gates
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 )
+
+func init() {
+	// Config reads these gates; k8s.io/apiserver/pkg/server used to register them as a side effect of being imported.
+	utilruntime.Must(metricsfeatures.AddFeatureGates(utilfeature.DefaultMutableFeatureGate))
+}
 
 const (
 	// KubeControllerManagerUserAgent is the userAgent name when starting kube-controller managers.
