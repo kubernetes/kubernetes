@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package serving
 
 import (
 	"crypto/tls"
@@ -80,7 +80,7 @@ func TestSecureServingIdentityHeaders(t *testing.T) {
 			}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-			for _, count := range []int{1000, maxHeaderValueCount - 50, maxHeaderValueCount + 1} {
+			for _, count := range []int{1000, MaxHeaderValueCount - 50, MaxHeaderValueCount + 1} {
 				req, err := http.NewRequest(http.MethodGet, "https://"+listener.Addr().String(), nil)
 				if err != nil {
 					t.Fatal(err)
@@ -99,7 +99,7 @@ func TestSecureServingIdentityHeaders(t *testing.T) {
 					t.Errorf("%d headers: protocol = %s, want HTTP/%d", count, resp.Proto, tc.protocol)
 				}
 				want := http.StatusOK
-				if count > maxHeaderValueCount {
+				if count > MaxHeaderValueCount {
 					want = http.StatusRequestHeaderFieldsTooLarge
 				}
 				if resp.StatusCode != want {

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package serving
 
 import (
 	"context"
@@ -40,9 +40,10 @@ import (
 const (
 	defaultKeepAlivePeriod = 3 * time.Minute
 
+	// MaxHeaderValueCount is the http.Server.MaxHeaderValueCount that Serve sets.
 	// 1 MiB MaxHeaderBytes / 64 bytes per value (~16 for header and ~48 for value) bounds tiny-header floods
 	// while allowing thousands of identity groups sent one per header line.
-	maxHeaderValueCount = 16384
+	MaxHeaderValueCount = 16384
 )
 
 // tlsConfig produces the tls.Config to serve with.
@@ -179,7 +180,7 @@ func (s *SecureServingInfo) Serve(handler http.Handler, shutdownTimeout time.Dur
 		ReadHeaderTimeout: 32 * time.Second, // just shy of requestTimeoutUpperBound
 	}
 
-	secureServer.MaxHeaderValueCount = maxHeaderValueCount
+	secureServer.MaxHeaderValueCount = MaxHeaderValueCount
 
 	if !s.DisableHTTP2 {
 		// At least 99% of serialized resources in surveyed clusters were smaller than 256kb.
