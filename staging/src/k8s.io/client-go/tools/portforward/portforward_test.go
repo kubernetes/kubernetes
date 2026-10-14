@@ -18,13 +18,17 @@ package portforward
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +36,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/httpstream"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 type fakeDialer struct {
@@ -52,6 +57,8 @@ type fakeConnection struct {
 	dataStream  *fakeStream
 	errorStream *fakeStream
 	streamCount int
+	// createErr, if set, is returned by CreateStream for streams of that type.
+	createErr map[string]error
 }
 
 func newFakeConnection() *fakeConnection {
@@ -63,6 +70,9 @@ func newFakeConnection() *fakeConnection {
 }
 
 func (c *fakeConnection) CreateStream(headers http.Header) (httpstream.Stream, error) {
+	if err := c.createErr[headers.Get(v1.StreamType)]; err != nil {
+		return nil, err
+	}
 	switch headers.Get(v1.StreamType) {
 	case v1.StreamTypeData:
 		c.streamCount++
@@ -519,37 +529,213 @@ func TestHandleConnection(t *testing.T) {
 }
 
 func TestHandleConnectionSendsRemoteError(t *testing.T) {
-	out := bytes.NewBufferString("")
-	errOut := bytes.NewBufferString("")
+	tests := []struct {
+		name        string
+		remoteError string
+		expectClose bool
+	}{
+		{
+			name:        "unknown error ends the session",
+			remoteError: "error",
+			expectClose: true,
+		},
+		{
+			name:        "pod is gone (containerd)",
+			remoteError: `error forwarding port 2222 to pod abc, uid : network namespace for sandbox "abc" is closed`,
+			expectClose: true,
+		},
+		{
+			name:        "pod is gone (cri-o)",
+			remoteError: "error forwarding port 2222 to pod abc, uid : sandbox abc is not running",
+			expectClose: true,
+		},
+		{
+			name:        "nothing listens on the target port",
+			remoteError: `error forwarding port 2222 to pod abc, uid : failed to execute portforward in network namespace "/var/run/netns/cni-abc": failed to connect to localhost:2222 inside namespace "abc", IPv4: dial tcp4 127.0.0.1:2222: connect: connection refused IPv6 dial tcp6: address localhost: no suitable address found `,
+			expectClose: true,
+		},
+		{
+			name:        "target resets a single connection",
+			remoteError: `error forwarding port 2222 to pod abc, uid : failed to execute portforward in network namespace "/var/run/netns/cni-abc": writeto tcp4 127.0.0.1:40078->127.0.0.1:2222: read tcp4 127.0.0.1:40078->127.0.0.1:2222: read: connection reset by peer`,
+			expectClose: false,
+		},
+		{
+			name:        "target closes a single connection while it is written to",
+			remoteError: `error forwarding port 2222 to pod abc, uid : failed to execute portforward in network namespace "/var/run/netns/cni-abc": write tcp4 127.0.0.1:40078->127.0.0.1:2222: write: broken pipe`,
+			expectClose: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			out := bytes.NewBufferString("")
+			errOut := bytes.NewBufferString("")
 
-	pf, err := New(&fakeDialer{}, []string{":2222"}, nil, nil, out, errOut)
+			pf, err := New(&fakeDialer{}, []string{":2222"}, nil, nil, out, errOut)
+			if err != nil {
+				t.Fatalf("error while calling New: %s", err)
+			}
+
+			// Setup fake local connection
+			localConnection := &fakeConn{
+				sendBuffer:    bytes.NewBufferString(""),
+				receiveBuffer: bytes.NewBufferString(""),
+			}
+
+			// Setup fake remote connection to return an error message on the error stream
+			remoteDataToSend := bytes.NewBufferString("")
+			remoteDataReceived := bytes.NewBufferString("")
+			remoteErrorToSend := bytes.NewBufferString(test.remoteError)
+			remoteConnection := newFakeConnection()
+			remoteConnection.dataStream.readFunc = remoteDataToSend.Read
+			remoteConnection.dataStream.writeFunc = remoteDataReceived.Write
+			remoteConnection.errorStream.readFunc = remoteErrorToSend.Read
+			pf.streamConn = remoteConnection
+
+			pf.handleConnection(localConnection, ForwardedPort{Local: 1111, Remote: 2222})
+
+			assert.Equal(t, 0, remoteConnection.streamCount, "stream count should be zero")
+			assert.Equal(t, "", remoteDataReceived.String())
+			assert.Equal(t, "", localConnection.receiveBuffer.String())
+			assert.Equal(t, "Handling connection for 1111\n", out.String())
+			assert.Equal(t, test.expectClose, remoteConnection.closed, "port-forward connection closed")
+		})
+	}
+}
+
+// scriptedConnection is a httpstream.Connection whose error streams return
+// the scripted messages, one per forwarded connection, and whose data streams
+// are empty. Unlike fakeConnection it can be used from several goroutines.
+type scriptedConnection struct {
+	lock          sync.Mutex
+	errorMessages []string
+	closed        bool
+	closeChan     chan bool
+}
+
+func (c *scriptedConnection) CreateStream(headers http.Header) (httpstream.Stream, error) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.closed {
+		return nil, errors.New("connection closed")
+	}
+	message := ""
+	if headers.Get(v1.StreamType) == v1.StreamTypeError && len(c.errorMessages) > 0 {
+		message = c.errorMessages[0]
+		c.errorMessages = c.errorMessages[1:]
+	}
+	return &fakeStream{
+		headers:   headers,
+		readFunc:  bytes.NewBufferString(message).Read,
+		writeFunc: func(p []byte) (int, error) { return len(p), nil },
+	}, nil
+}
+
+func (c *scriptedConnection) Close() error {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if !c.closed {
+		c.closed = true
+		close(c.closeChan)
+	}
+	return nil
+}
+
+func (c *scriptedConnection) CloseChan() <-chan bool                     { return c.closeChan }
+func (c *scriptedConnection) RemoveStreams(streams ...httpstream.Stream) {}
+func (c *scriptedConnection) SetIdleTimeout(timeout time.Duration)       {}
+
+// TestForwardPortsEndsWhenPodIsGone verifies that the session survives a
+// target that resets every connection, and that it still ends once the remote
+// side reports that the pod is gone. In the latter case creating streams keeps
+// working, so the error message is the only signal.
+func TestForwardPortsEndsWhenPodIsGone(t *testing.T) {
+	connectionReset := `error forwarding port 5000 to pod abc, uid : failed to execute portforward in network namespace "/var/run/netns/cni-abc": read tcp4 127.0.0.1:40078->127.0.0.1:5000: read: connection reset by peer`
+	podGone := `error forwarding port 5000 to pod abc, uid : network namespace for sandbox "abc" is closed`
+
+	conn := &scriptedConnection{
+		closeChan:     make(chan bool),
+		errorMessages: []string{connectionReset, connectionReset, connectionReset, podGone},
+	}
+	dialer := &fakeDialer{conn: conn, negotiatedProtocol: PortForwardProtocolV1Name}
+
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+	readyChan := make(chan struct{})
+	errChan := make(chan error, 1)
+
+	pf, err := NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{":5000"}, stopChan, readyChan, io.Discard, io.Discard)
 	if err != nil {
-		t.Fatalf("error while calling New: %s", err)
+		t.Fatalf("failed to create new PortForwarder: %s", err)
+	}
+	go func() {
+		errChan <- pf.ForwardPorts()
+	}()
+	<-pf.Ready
+
+	ports, err := pf.GetPorts()
+	if err != nil {
+		t.Fatalf("failed to get ports: %s", err)
+	}
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(ports[0].Local)))
+
+	// connect dials the forwarded port and waits until the port forwarder is
+	// done with the connection and closes it.
+	connect := func() {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", address, wait.ForeverTestTimeout)
+		if err != nil {
+			t.Fatalf("failed to connect to the forwarded port: %s", err)
+		}
+		defer c.Close() //nolint:errcheck
+		if err := c.SetDeadline(time.Now().Add(wait.ForeverTestTimeout)); err != nil {
+			t.Fatalf("failed to set deadline: %s", err)
+		}
+		if _, err := io.Copy(io.Discard, c); err != nil {
+			t.Fatalf("forwarded connection was not closed: %s", err)
+		}
 	}
 
-	// Setup fake local connection
-	localConnection := &fakeConn{
-		sendBuffer:    bytes.NewBufferString(""),
-		receiveBuffer: bytes.NewBufferString(""),
+	for i := 0; i < 3; i++ {
+		connect()
+		select {
+		case err := <-errChan:
+			t.Fatalf("ForwardPorts returned after connection %d was reset by the target: %v", i+1, err)
+		default:
+		}
 	}
 
-	// Setup fake remote connection to return an error message on the error stream
-	remoteDataToSend := bytes.NewBufferString("")
-	remoteDataReceived := bytes.NewBufferString("")
-	remoteErrorToSend := bytes.NewBufferString("error")
-	remoteConnection := newFakeConnection()
-	remoteConnection.dataStream.readFunc = remoteDataToSend.Read
-	remoteConnection.dataStream.writeFunc = remoteDataReceived.Write
-	remoteConnection.errorStream.readFunc = remoteErrorToSend.Read
-	pf.streamConn = remoteConnection
+	connect()
+	select {
+	case err := <-errChan:
+		if !errors.Is(err, ErrLostConnectionToPod) {
+			t.Fatalf("unexpected error from ForwardPorts: %v", err)
+		}
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("ForwardPorts did not return after the remote side reported that the pod is gone")
+	}
+}
 
-	// Test handleConnection, using go-routine because it needs to be able to write to unbuffered pf.errorChan
-	pf.handleConnection(localConnection, ForwardedPort{Local: 1111, Remote: 2222})
+func TestHandleConnectionClosesStreamConnWhenStreamCreationFails(t *testing.T) {
+	for _, streamType := range []string{v1.StreamTypeError, v1.StreamTypeData} {
+		t.Run(streamType, func(t *testing.T) {
+			pf, err := New(&fakeDialer{}, []string{":2222"}, nil, nil, bytes.NewBufferString(""), bytes.NewBufferString(""))
+			if err != nil {
+				t.Fatalf("error while calling New: %s", err)
+			}
+			localConnection := &fakeConn{
+				sendBuffer:    bytes.NewBufferString(""),
+				receiveBuffer: bytes.NewBufferString(""),
+			}
+			remoteConnection := newFakeConnection()
+			remoteConnection.errorStream.readFunc = bytes.NewBufferString("").Read
+			remoteConnection.createErr = map[string]error{streamType: errors.New("connection closed")}
+			pf.streamConn = remoteConnection
 
-	assert.Equal(t, 0, remoteConnection.streamCount, "stream count should be zero")
-	assert.Equal(t, "", remoteDataReceived.String())
-	assert.Equal(t, "", localConnection.receiveBuffer.String())
-	assert.Equal(t, "Handling connection for 1111\n", out.String())
+			pf.handleConnection(localConnection, ForwardedPort{Local: 1111, Remote: 2222})
+
+			assert.True(t, remoteConnection.closed, "port-forward connection should be closed when a stream cannot be created")
+		})
+	}
 }
 
 func TestWaitForConnectionExitsOnStreamConnClosed(t *testing.T) {
