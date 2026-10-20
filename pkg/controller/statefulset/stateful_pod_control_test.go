@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -541,6 +542,90 @@ func TestStatefulPodControlUpdatePodConflictSuccess(t *testing.T) {
 	}
 	if !identityMatches(set, pod) {
 		t.Error("Name update failed identity does not match")
+	}
+}
+
+// A Pod update conflict retries the whole update; claim writes from the first
+// attempt are not yet in the lister and must not be repeated.
+func TestStatefulPodControlUpdatePodConflictSkipsClaimWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// existingClaims seeds unowned claims and drifts the Pod's identity instead of its
+		// storage, so the first attempt updates the claims instead of creating them.
+		existingClaims bool
+	}{
+		{name: "missing claims are created once"},
+		{name: "unowned claims are updated once", existingClaims: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			set := newStatefulSet(3)
+			set.Spec.PersistentVolumeClaimRetentionPolicy = &apps.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: apps.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  apps.RetainPersistentVolumeClaimRetentionPolicyType,
+			}
+			pod := newStatefulSetPod(set, 0)
+			pod.UID = "existing-pod"
+			pvcs := getPersistentVolumeClaims(set, pod)
+			// The claim indexer never sees the controller's writes, to model informer lag.
+			claimIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			if tc.existingClaims {
+				for k := range pvcs {
+					claim := pvcs[k]
+					require.NoError(t, claimIndexer.Add(&claim))
+				}
+				pod.Labels[apps.StatefulSetPodNameLabel] = "goo-0"
+			} else {
+				pod.Spec.Volumes = slices.DeleteFunc(pod.Spec.Volumes, func(v v1.Volume) bool {
+					_, ok := pvcs[v.Name]
+					return ok
+				})
+			}
+			// The conflict retry re-reads this copy, so the drift is still there.
+			podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, podIndexer.Add(pod.DeepCopy()))
+			fakeClient := &fake.Clientset{}
+			control := NewStatefulPodControl(fakeClient, corelisters.NewPodLister(podIndexer), corelisters.NewPersistentVolumeClaimLister(claimIndexer), record.NewFakeRecorder(10), consistency.NewNoopConsistencyStore())
+			created, updated := map[string]int{}, map[string]int{}
+			fakeClient.AddReactor("create", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
+				claim := action.(core.CreateAction).GetObject().(*v1.PersistentVolumeClaim)
+				if created[claim.Name]++; created[claim.Name] > 1 {
+					return true, nil, apierrors.NewAlreadyExists(action.GetResource().GroupResource(), claim.Name)
+				}
+				// Lagged storage updates must still stamp the StatefulSet owner at creation.
+				if want := []metav1.OwnerReference{*metav1.NewControllerRef(set, controllerKind)}; !reflect.DeepEqual(want, claim.OwnerReferences) {
+					return true, nil, fmt.Errorf("unexpected PVC owner references: got %v, want %v", claim.OwnerReferences, want)
+				}
+				return true, claim, nil
+			})
+			fakeClient.AddReactor("update", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
+				claim := action.(core.UpdateAction).GetObject().(*v1.PersistentVolumeClaim)
+				// A repeat update carries the stale resourceVersion from the lister.
+				if updated[claim.Name]++; updated[claim.Name] > 1 {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), claim.Name, errors.New("the object has been modified"))
+				}
+				return true, claim, nil
+			})
+			podUpdates := 0
+			fakeClient.AddReactor("update", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				if podUpdates++; podUpdates == 1 {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), pod.Name, errors.New("conflict"))
+				}
+				return true, action.(core.UpdateAction).GetObject(), nil
+			})
+			require.NoError(t, control.UpdateStatefulPod(ctx, set, pod))
+			assert.Equal(t, 2, podUpdates, "pod update should be retried once after the conflict")
+			once := map[string]int{}
+			for _, claim := range pvcs {
+				once[claim.Name] = 1
+			}
+			wantCreated, wantUpdated := once, map[string]int{}
+			if tc.existingClaims {
+				wantCreated, wantUpdated = map[string]int{}, once
+			}
+			assert.Equal(t, wantCreated, created, "claim creates")
+			assert.Equal(t, wantUpdated, updated, "claim updates")
+		})
 	}
 }
 

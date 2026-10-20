@@ -173,7 +173,18 @@ func (spc *StatefulPodControl) CreateStatefulPod(ctx context.Context, set *apps.
 }
 
 func (spc *StatefulPodControl) UpdateStatefulPod(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod) error {
+	return spc.updateStatefulPod(ctx, set, pod, false)
+}
+
+// updateStatefulPod is UpdateStatefulPod for callers that already reconciled pod's claims in
+// this sync (claimsReconciled). The claim lister lags those writes, so re-checking claims here
+// would re-issue the create or ownerRef update and fail with AlreadyExists or Conflict.
+func (spc *StatefulPodControl) updateStatefulPod(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod, claimsReconciled bool) error {
 	attemptedUpdate := false
+	// Claim writes are tracked across attempts for the same reason: a Pod update conflict
+	// must not repeat them against the same lagged lister.
+	claimsCreated := claimsReconciled
+	retentionReconciled := claimsReconciled
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		// assume the Pod is consistent
 		consistent := true
@@ -187,22 +198,28 @@ func (spc *StatefulPodControl) UpdateStatefulPod(ctx context.Context, set *apps.
 		if !storageMatches(set, pod) {
 			updateStorage(set, pod)
 			consistent = false
-			if err := spc.createPersistentVolumeClaims(ctx, set, pod); err != nil {
-				spc.recordPodEvent("update", set, pod, err)
-				return err
+			if !claimsCreated {
+				if err := spc.createPersistentVolumeClaims(ctx, set, pod); err != nil {
+					spc.recordPodEvent("update", set, pod, err)
+					return err
+				}
+				claimsCreated = true
 			}
 		}
 		// if the Pod's PVCs are not consistent with the StatefulSet's PVC deletion policy, update the PVC
 		// and dirty the pod.
-		if match, err := spc.ClaimsMatchRetentionPolicy(ctx, set, pod); err != nil {
-			spc.recordPodEvent("update", set, pod, err)
-			return err
-		} else if !match {
-			if err := spc.UpdatePodClaimForRetentionPolicy(ctx, set, pod); err != nil {
+		if !retentionReconciled {
+			if match, err := spc.ClaimsMatchRetentionPolicy(ctx, set, pod); err != nil {
 				spc.recordPodEvent("update", set, pod, err)
 				return err
+			} else if !match {
+				if err := spc.UpdatePodClaimForRetentionPolicy(ctx, set, pod); err != nil {
+					spc.recordPodEvent("update", set, pod, err)
+					return err
+				}
+				consistent = false
 			}
-			consistent = false
+			retentionReconciled = true
 		}
 
 		// if the Pod is not dirty, do nothing
