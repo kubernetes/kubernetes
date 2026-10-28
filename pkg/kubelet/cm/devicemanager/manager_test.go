@@ -1869,6 +1869,50 @@ func TestRestartableInitContainerDeviceAllocation(t *testing.T) {
 	}
 }
 
+func TestAllocatePodRestartableInitContainerDeviceAllocation(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	res := TestResource{
+		resourceName: "domain1.com/resource1",
+		devs:         checkpoint.DevicesPerNUMA{0: {"dev1", "dev2", "dev3", "dev4", "dev5", "dev6"}},
+	}
+	container := func(name string, count int64) v1.Container {
+		return v1.Container{
+			Name: name,
+			Resources: v1.ResourceRequirements{
+				Limits: v1.ResourceList{v1.ResourceName(res.resourceName): *resource.NewQuantity(count, resource.DecimalSI)},
+			},
+		}
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: uuid.NewUUID()},
+		Spec: v1.PodSpec{
+			InitContainers: []v1.Container{container("init", 3), container("sidecar1", 1), container("sidecar2", 2)},
+			Containers:     []v1.Container{container("app1", 1), container("app2", 2)},
+		},
+	}
+	pod.Spec.InitContainers[1].RestartPolicy = new(v1.ContainerRestartPolicyAlways)
+	pod.Spec.InitContainers[2].RestartPolicy = new(v1.ContainerRestartPolicyAlways)
+
+	pods := activePodsStub{activePods: []*v1.Pod{pod}}
+	manager, err := getTestManager(logger, t.TempDir(), pods.getActivePods, []TestResource{res})
+	require.NoError(t, err)
+	require.NoError(t, manager.AllocatePod(logger, pod, lifecycle.AddOperation))
+
+	devices := func(name string, count int) sets.Set[string] {
+		t.Helper()
+		ids := manager.podDevices.containerDevices(string(pod.UID), name, res.resourceName)
+		require.Len(t, ids, count, "devices allocated to %s", name)
+		return ids
+	}
+	// Sidecars can reuse the completed init container's devices, but run alongside the app containers.
+	initDevices := devices("init", 3)
+	sidecars := devices("sidecar1", 1).Union(devices("sidecar2", 2))
+	apps := devices("app1", 1).Union(devices("app2", 2))
+	require.Equal(t, initDevices, sidecars)
+	require.Len(t, apps, 3)
+	require.Empty(t, sidecars.Intersection(apps))
+}
+
 func TestUpdatePluginResources(t *testing.T) {
 	pod := &v1.Pod{}
 	pod.UID = types.UID("testPod")
@@ -2795,9 +2839,9 @@ func TestLifecycleAllocatePod(t *testing.T) {
 		skipped     bool
 	}{
 		{
-			description: "DeviceManager skips all pod-level operations including AddOperation",
+			description: "DeviceManager processes pod-level AddOperation",
 			operation:   lifecycle.AddOperation,
-			skipped:     true,
+			skipped:     false,
 		},
 		{
 			description: "DeviceManager skips all pod-level operations including ResizeOperation",
@@ -2849,7 +2893,7 @@ func TestLifecycleAllocatePod(t *testing.T) {
 				t.Fatalf("Should have had a ktesting LogSink, got %T", logger.GetSink())
 			}
 			logs := underlier.GetBuffer().String()
-			expectedLog := "Device Manager does not support pod level resource allocation"
+			expectedLog := "Container-level device allocation for pod skipped, Device Manager supports only add operation"
 			if testCase.skipped {
 				if !strings.Contains(logs, expectedLog) {
 					t.Errorf("Expected log '%s' not found in logs: %s", expectedLog, logs)
@@ -2858,9 +2902,193 @@ func TestLifecycleAllocatePod(t *testing.T) {
 				if strings.Contains(logs, expectedLog) {
 					t.Errorf("Unexpected log '%s' found in logs: %s", expectedLog, logs)
 				}
+				devices := testManager.podDevices.containerDevices(string(pod.UID), pod.Spec.Containers[0].Name, res.resourceName)
+				require.Len(t, devices, 2)
 			}
 		})
 	}
+}
+
+func newPreStartTestManager(t *testing.T, logger klog.Logger) (*wrappedManagerImpl, *MockEndpoint, *atomic.Int32, *activePodsStub) {
+	t.Helper()
+	res := TestResource{
+		resourceName: "domain1.com/resource1",
+		devs:         checkpoint.DevicesPerNUMA{0: {"dev1"}},
+	}
+	podsStub := &activePodsStub{}
+	testManager, err := getTestManager(logger, t.TempDir(), podsStub.getActivePods, []TestResource{res})
+	require.NoError(t, err)
+
+	var allocateCalls atomic.Int32
+	allocateStub := allocateStubFunc()
+	endpoint := &MockEndpoint{
+		allocateFunc: func(devs []string) (*pluginapi.AllocateResponse, error) {
+			allocateCalls.Add(1)
+			return allocateStub(devs)
+		},
+		initChan: make(chan []string, 1),
+	}
+	testManager.endpoints[res.resourceName] = endpointInfo{
+		e:    endpoint,
+		opts: &pluginapi.DevicePluginOptions{PreStartRequired: true},
+	}
+	return testManager, endpoint, &allocateCalls, podsStub
+}
+
+func TestAllocatePodPreStartRequiredContainerStart(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	manager, endpoint, calls, pods := newPreStartTestManager(t, logger)
+	pod := makePod(v1.ResourceList{"domain1.com/resource1": resource.MustParse("1")})
+	pods.updateActivePods([]*v1.Pod{pod})
+
+	// PreStartContainer needs the device IDs before the start-time fallback allocation.
+	require.NoError(t, manager.AllocatePod(logger, pod, lifecycle.AddOperation))
+	require.Equal(t, int32(1), calls.Load())
+	opts, err := manager.GetDeviceRunContainerOptions(ctx, pod, &pod.Spec.Containers[0])
+	require.NoError(t, err)
+	require.NotNil(t, opts)
+	require.Len(t, endpoint.initChan, 1)
+	require.Equal(t, []string{"dev1"}, <-endpoint.initChan)
+	require.Equal(t, int32(1), calls.Load(), "container start must reuse the admission allocation")
+}
+
+func TestAllocatePodCachesDevicesBeforeContainerStart(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+
+	res := TestResource{
+		resourceName:     "domain1.com/resource1",
+		resourceQuantity: resource.MustParse("1"),
+		devs:             checkpoint.DevicesPerNUMA{0: {"dev1", "dev2", "dev3", "dev4"}},
+		topology:         true,
+	}
+	podsStub := activePodsStub{}
+	testManager, err := getTestManager(logger, t.TempDir(), podsStub.getActivePods, []TestResource{res})
+	require.NoError(t, err)
+
+	// Count Allocate RPCs to distinguish admission-time allocation from the
+	// fallback re-allocation in GetDeviceRunContainerOptions.
+	var allocateCalls atomic.Int32
+	allocate := allocateStubFunc()
+	testManager.endpoints[res.resourceName] = endpointInfo{
+		e: &MockEndpoint{allocateFunc: func(devs []string) (*pluginapi.AllocateResponse, error) {
+			allocateCalls.Add(1)
+			return allocate(devs)
+		}},
+		opts: &pluginapi.DevicePluginOptions{PreStartRequired: false},
+	}
+
+	podCount := len(res.devs[0])
+	pods := make([]*v1.Pod, 0, podCount)
+	for range podCount {
+		pod := makePod(v1.ResourceList{v1.ResourceName(res.resourceName): res.resourceQuantity})
+		pods = append(pods, pod)
+		// HandlePodAdditions adds each pod to podManager before admitting it.
+		podsStub.updateActivePods(pods)
+		require.NoError(t, testManager.AllocatePod(logger, pod, lifecycle.AddOperation))
+	}
+	require.Equal(t, int32(podCount), allocateCalls.Load())
+
+	// Pod workers can start containers concurrently. Each start should use the
+	// allocation cached during admission instead of issuing another Allocate RPC.
+	options := make([]*DeviceRunContainerOptions, len(pods))
+	errs := make([]error, len(pods))
+	var wg sync.WaitGroup
+	for i, pod := range pods {
+		wg.Go(func() {
+			options[i], errs[i] = testManager.GetDeviceRunContainerOptions(tCtx, pod, &pod.Spec.Containers[0])
+		})
+	}
+	wg.Wait()
+	for i, pod := range pods {
+		require.NoError(t, errs[i], "starting pod %s", pod.UID)
+		require.NotNil(t, options[i], "device options for pod %s", pod.UID)
+	}
+	require.Equal(t, int32(podCount), allocateCalls.Load(), "container start should use the cached device allocation")
+}
+
+func TestAllocatePodCheckpointRecovery(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	manager, _, calls, pods := newPreStartTestManager(t, logger)
+	pod := makePod(v1.ResourceList{"domain1.com/resource1": resource.MustParse("1")})
+	pods.updateActivePods([]*v1.Pod{pod})
+	require.NoError(t, manager.AllocatePod(logger, pod, lifecycle.AddOperation))
+	expected := manager.podDevices.containerDevices(string(pod.UID), pod.Spec.Containers[0].Name, "domain1.com/resource1").Clone()
+	require.Len(t, expected, 1)
+
+	// Recreate the manager from the admission checkpoint before any container starts.
+	restored, err := getTestManager(logger, manager.socketdir, pods.getActivePods, nil)
+	require.NoError(t, err)
+	require.NoError(t, restored.readCheckpoint(logger))
+	// Plugin re-registration makes the devices healthy again after recovery.
+	restored.healthyDevices = manager.healthyDevices
+	restored.allDevices = manager.allDevices
+	restored.endpoints = manager.endpoints
+	require.Equal(t, expected, restored.podDevices.containerDevices(string(pod.UID), pod.Spec.Containers[0].Name, "domain1.com/resource1"))
+	require.Equal(t, expected, restored.allocatedDevices["domain1.com/resource1"])
+	require.NoError(t, restored.AllocatePod(logger, pod, lifecycle.AddOperation))
+	opts, err := restored.GetDeviceRunContainerOptions(ctx, pod, &pod.Spec.Containers[0])
+	require.NoError(t, err)
+	require.NotNil(t, opts)
+	require.Equal(t, int32(1), calls.Load(), "recovery and container start must preserve the admission allocation")
+}
+
+func TestAllocatePodReservesNUMADevicesAcrossAdmissions(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+
+	// One device on NUMA node 0, three devices on node 1: a second pod can
+	// only be served from node 0 if the first pod's device is not reserved.
+	res := TestResource{
+		resourceName:     "domain1.com/resource1",
+		resourceQuantity: *resource.NewQuantity(int64(1), resource.DecimalSI),
+		devs:             checkpoint.DevicesPerNUMA{0: []string{"dev1"}, 1: []string{"dev2", "dev3", "dev4"}},
+		topology:         true,
+	}
+	podsStub := &activePodsStub{}
+	testManager, err := getTestManager(logger, t.TempDir(), podsStub.getActivePods, []TestResource{res})
+	require.NoError(t, err)
+	testManager.numaNodes = []int{0, 1}
+
+	// Pin pod1 to the only device on node 0 so allocation order cannot affect the test.
+	node0, err := bitmask.NewBitMask(0)
+	require.NoError(t, err)
+	node1, err := bitmask.NewBitMask(1)
+	require.NoError(t, err)
+	testManager.topologyAffinityStore = topologymanager.NewFakeManagerWithHint(logger, &topologymanager.TopologyHint{
+		NUMANodeAffinity: node0,
+		Preferred:        true,
+	})
+
+	pod1 := makePod(v1.ResourceList{v1.ResourceName(res.resourceName): res.resourceQuantity})
+	pod2 := makePod(v1.ResourceList{v1.ResourceName(res.resourceName): res.resourceQuantity})
+	podsStub.updateActivePods([]*v1.Pod{pod1, pod2})
+
+	require.NoError(t, testManager.AllocatePod(logger, pod1, lifecycle.AddOperation))
+	require.Equal(t, sets.New[string]("dev1"), testManager.podDevices.podDevices(string(pod1.UID), res.resourceName))
+
+	// The reservation must affect pod2's hints before pod1 starts.
+	hints := testManager.GetPodTopologyHints(logger, pod2, lifecycle.AddOperation)
+	deviceHints, ok := hints[res.resourceName]
+	require.True(t, ok, "expected hints for %s, got %v", res.resourceName, hints)
+
+	node1Preferred := false
+	for _, hint := range deviceHints {
+		if hint.NUMANodeAffinity == nil {
+			continue
+		}
+		require.Falsef(t, hint.NUMANodeAffinity.IsEqual(node0),
+			"NUMA node 0 is exhausted by pod1's admission-time reservation but is still offered: %v", deviceHints)
+		if hint.NUMANodeAffinity.IsEqual(node1) && hint.Preferred {
+			node1Preferred = true
+		}
+	}
+	require.True(t, node1Preferred, "NUMA node 1 must be the preferred hint, got %v", deviceHints)
+
+	// pod2 admission takes a node 1 device; pod1 keeps the node 0 device.
+	require.NoError(t, testManager.AllocatePod(logger, pod2, lifecycle.AddOperation))
+	require.Equal(t, sets.New[string]("dev1"), testManager.podDevices.podDevices(string(pod1.UID), res.resourceName))
+	pod2Devices := testManager.podDevices.podDevices(string(pod2.UID), res.resourceName)
+	require.Len(t, pod2Devices, 1)
+	require.Subset(t, sets.New[string]("dev2", "dev3", "dev4"), pod2Devices)
 }
 
 // --- Socket-level endpoint lifecycle tests ---
