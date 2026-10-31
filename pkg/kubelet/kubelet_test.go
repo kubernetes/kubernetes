@@ -7259,6 +7259,79 @@ func TestSyncPodPrunedContainersRequeue(t *testing.T) {
 	}
 }
 
+type recordingSyncPodRuntime struct {
+	kubecontainer.Runtime
+	pod *v1.Pod
+}
+
+func (r *recordingSyncPodRuntime) SyncPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, pullSecrets []v1.Secret, backOff *flowcontrol.Backoff, restartAllContainers bool) kubecontainer.PodSyncResult {
+	r.pod = pod
+	return r.Runtime.SyncPod(ctx, pod, podStatus, pullSecrets, backOff, restartAllContainers)
+}
+
+func TestSyncPodRestartRemovedContainer(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.ContainerRestartRules:                true,
+		features.NodeDeclaredFeatures:                 true,
+		features.RestartAllContainersOnContainerExits: true,
+	})
+	for _, tc := range []struct {
+		name       string
+		restartAll bool
+	}{
+		{name: "ordinary container GC"},
+		{name: "first sync after RestartAllContainers cleanup", restartAll: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+			testKubelet := newTestKubelet(t, false)
+			defer testKubelet.Cleanup()
+			kubelet := testKubelet.kubelet
+			runtime := &recordingSyncPodRuntime{Runtime: kubelet.containerRuntime}
+			kubelet.containerRuntime = runtime
+			pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
+				RestartPolicy: v1.RestartPolicyAlways,
+				Containers: []v1.Container{
+					{Name: "never", RestartPolicy: new(v1.ContainerRestartPolicyNever)},
+					{Name: "on-failure", RestartPolicy: new(v1.ContainerRestartPolicyOnFailure)},
+					{Name: "running"},
+				},
+			})
+			pod.Status = v1.PodStatus{
+				Phase: v1.PodRunning,
+				ContainerStatuses: []v1.ContainerStatus{
+					{Name: "never", State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 0}}},
+					{Name: "on-failure", State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 0}}},
+					{Name: "running", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}},
+				},
+			}
+			originalPod := pod.DeepCopy()
+			kubelet.podManager.SetPods([]*v1.Pod{pod})
+			oldStatus := pod.Status.DeepCopy()
+			podStatus := &kubecontainer.PodStatus{}
+			if tc.restartAll {
+				// Cleanup has completed, but the pod watch still reports the previous execution.
+				oldStatus.Conditions = []v1.PodCondition{{Type: v1.AllContainersRestarting, Status: v1.ConditionTrue}}
+			} else {
+				// GC removed both completed containers while the third kept running.
+				podStatus.ContainerStatuses = []*kubecontainer.Status{{Name: "running", State: kubecontainer.ContainerStateRunning}}
+			}
+			kubelet.statusManager.SetPodStatus(logger, pod, *oldStatus)
+
+			isTerminal, _, err := kubelet.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, podStatus, 0)
+			require.NoError(t, err)
+			require.False(t, isTerminal)
+			require.NotNil(t, runtime.pod)
+			for i := range pod.Spec.Containers {
+				container := &pod.Spec.Containers[i]
+				restart := kubecontainer.ShouldContainerBeRestarted(logger, container, runtime.pod, podStatus)
+				require.Equal(t, tc.restartAll, restart, "restart decision for %s", container.Name)
+			}
+			require.Equal(t, originalPod, pod, "SyncPod must not mutate the pod from the watch")
+		})
+	}
+}
+
 func cleanUpTempDir(t *testing.T, tempDir, originalLogsDir string) {
 	t.Helper()
 	ContainerLogsDir = originalLogsDir

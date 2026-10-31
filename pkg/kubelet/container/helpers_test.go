@@ -411,6 +411,20 @@ func TestShouldContainerBeRestarted(t *testing.T) {
 				{Name: "succeed"},
 				{Name: "failed"},
 				{Name: "unknown"},
+				{Name: "removed-succeed"},
+				{Name: "removed-failed"},
+			},
+		},
+		Status: v1.PodStatus{
+			ContainerStatuses: []v1.ContainerStatus{
+				{
+					Name:  "removed-succeed",
+					State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 0}},
+				},
+				{
+					Name:  "removed-failed",
+					State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 1}},
+				},
 			},
 		},
 	}
@@ -457,11 +471,13 @@ func TestShouldContainerBeRestarted(t *testing.T) {
 
 	// test policies
 	expected := map[string][]bool{
-		"no-history": {true, true, true},
-		"alive":      {false, false, false},
-		"succeed":    {false, false, true},
-		"failed":     {false, true, true},
-		"unknown":    {true, true, true},
+		"no-history":      {true, true, true},
+		"alive":           {false, false, false},
+		"succeed":         {false, false, true},
+		"failed":          {false, true, true},
+		"unknown":         {true, true, true},
+		"removed-succeed": {false, false, true},
+		"removed-failed":  {false, true, true},
 	}
 	for _, c := range pod.Spec.Containers {
 		for i, policy := range policies {
@@ -477,21 +493,11 @@ func TestShouldContainerBeRestarted(t *testing.T) {
 
 	// test deleted pod
 	pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-	expected = map[string][]bool{
-		"no-history": {false, false, false},
-		"alive":      {false, false, false},
-		"succeed":    {false, false, false},
-		"failed":     {false, false, false},
-		"unknown":    {false, false, false},
-	}
 	for _, c := range pod.Spec.Containers {
-		for i, policy := range policies {
+		for _, policy := range policies {
 			pod.Spec.RestartPolicy = policy
-			e := expected[c.Name][i]
-			r := ShouldContainerBeRestarted(logger, &c, pod, podStatus)
-			if r != e {
-				t.Errorf("Restart for container %q with restart policy %q expected %t, got %t",
-					c.Name, policy, e, r)
+			if ShouldContainerBeRestarted(logger, &c, pod, podStatus) {
+				t.Errorf("Container %q with restart policy %q should not restart during pod deletion", c.Name, policy)
 			}
 		}
 	}
