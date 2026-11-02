@@ -56,11 +56,17 @@ func deleteRange(ctx context.Context, txnWrite mvcc.TxnWrite, dr *pb.DeleteRange
 	return resp, nil
 }
 
-// mkGteRange determines if the range end is a >= range. This works around grpc
-// sending empty byte strings as nil; >= is encoded in the range end as '\0'.
-// If it is a GTE range, then []byte{} is returned to indicate the empty byte
-// string (vs nil being no byte string).
+// mkGteRange turns the API range end into what MVCC expects.
+// An empty end means just the start key, so we return nil. We check the length
+// because the protobuf decoder can give us a non-nil empty slice when the
+// request explicitly includes an empty range end.
+//
+// A single zero byte means all keys from the start key on, so we return a
+// non-nil empty slice. We use any other end directly as the exclusive upper bound.
 func mkGteRange(rangeEnd []byte) []byte {
+	if len(rangeEnd) == 0 {
+		return nil
+	}
 	if len(rangeEnd) == 1 && rangeEnd[0] == 0 {
 		return []byte{}
 	}

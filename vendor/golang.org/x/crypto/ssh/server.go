@@ -175,7 +175,8 @@ func skKeyWithoutUP(pubKey PublicKey) PublicKey {
 	return &c
 }
 
-// ServerConfig holds server specific configuration data.
+// ServerConfig holds server specific configuration data. It must not be
+// modified after having been passed to an SSH function.
 type ServerConfig struct {
 	// Config contains configuration shared between client and server.
 	Config
@@ -279,6 +280,10 @@ type ServerConfig struct {
 // AddHostKey adds a private key as a host key. If an existing host
 // key exists with the same public key format, it is replaced. Each server
 // config must have at least one host key.
+//
+// Host keys are used for every key exchange, including those performed
+// after the connection is established, and their methods may be called
+// concurrently by different connections.
 func (s *ServerConfig) AddHostKey(key Signer) {
 	for i, k := range s.hostKeys {
 		if k.PublicKey().Type() == key.PublicKey().Type() {
