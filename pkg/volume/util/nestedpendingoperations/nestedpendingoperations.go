@@ -26,6 +26,7 @@ package nestedpendingoperations
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
@@ -353,9 +354,17 @@ func (grm *nestedPendingOperations) Wait() {
 	grm.lock.Lock()
 	defer grm.lock.Unlock()
 
-	for len(grm.operations) > 0 {
+	for grm.hasPendingOperations() {
 		grm.cond.Wait()
 	}
+}
+
+// hasPendingOperations returns true if any operation is currently pending.
+// Assumes lock has been acquired by caller.
+func (grm *nestedPendingOperations) hasPendingOperations() bool {
+	return slices.ContainsFunc(grm.operations, func(op operation) bool {
+		return op.operationPending
+	})
 }
 
 type operationKey struct {
