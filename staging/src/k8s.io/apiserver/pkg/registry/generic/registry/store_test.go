@@ -497,11 +497,11 @@ func TestNewStoreKeyFuncsPreservesCustomReverseKeyFunc(t *testing.T) {
 }
 
 func getPodAttrs(obj runtime.Object) (labels.Set, fields.Set, error) {
-	accessor, err := meta.Accessor(obj)
+	_, fieldSet, err := storage.DefaultNamespaceScopedAttr(obj)
 	if err != nil {
 		return nil, nil, err
 	}
-	return labels.Set{"name": accessor.GetName()}, nil, nil
+	return labels.Set{"name": fieldSet["metadata.name"]}, fieldSet, nil
 }
 
 // matchPodName returns selection predicate that matches any pod with name in the set.
@@ -622,6 +622,52 @@ func TestStoreList(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStoreListClusterWideNamespaceFieldSelectorPaging(t *testing.T) {
+	for _, cacheEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cacheEnabled=%t", cacheEnabled), func(t *testing.T) {
+			destroy, registry := newTestGenericStoreRegistry(t, scheme, cacheEnabled)
+			defer destroy()
+
+			ctx := genericapirequest.NewContext()
+			want := []string{"a1", "a2", "z1", "z2"}
+			for ns, names := range map[string][]string{"test": want, "other": {"other-pod"}} {
+				var pods []runtime.Object
+				for _, name := range names {
+					pods = append(pods, &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}})
+				}
+				prefix := registry.KeyRootFunc(genericapirequest.WithNamespace(ctx, ns))
+				require.NoError(t, storagetesting.CreateObjList(prefix, registry.Storage.Storage, pods))
+			}
+
+			predicate := storage.SelectionPredicate{
+				Field:    fields.OneTermEqualSelector("metadata.namespace", "test"),
+				GetAttrs: getPodAttrs,
+			}
+			// With the wrong key prefix, continuing after a2 repeats items and
+			// continuing after z1 skips them because a2 < test < z1.
+			for _, limit := range []int64{2, 3} {
+				t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+					checkPage := func(token string, expected []string) string {
+						t.Helper()
+						list, err := registry.ListPredicate(ctx, predicate, &metainternalversion.ListOptions{Limit: limit, Continue: token})
+						require.NoError(t, err)
+						page := list.(*example.PodList)
+						var names []string
+						for _, pod := range page.Items {
+							names = append(names, pod.Name)
+						}
+						require.Equal(t, expected, names)
+						return page.Continue
+					}
+					token := checkPage("", want[:limit])
+					require.NotEmpty(t, token)
+					require.Empty(t, checkPage(token, want[limit:]))
+				})
+			}
+		})
 	}
 }
 
