@@ -489,7 +489,7 @@ var _ = SIGDescribe("CPU Manager Metrics", framework.WithSerial(), feature.CPUMa
 
 			// This spec can run without the other CPU Manager suites.
 			e2enodeCgroupV2Enabled = IsCgroup2UnifiedMode()
-			e2enodeCgroupDriver = newCfg.CgroupDriver
+			e2enodeCgroupDriver = cgroupDriver
 			runtime, _, err := getCRIClient(ctx)
 			framework.ExpectNoError(err, "Failed to get CRI client")
 			version, err := runtime.Version(ctx, "")

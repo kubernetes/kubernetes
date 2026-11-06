@@ -123,7 +123,7 @@ var _ = SIGDescribe("CPU Manager with InPlacePodVerticalScalingExclusiveCPUs ena
 		e2enodeCgroupV2Enabled = IsCgroup2UnifiedMode()
 		framework.Logf("cgroup V2 enabled: %v", e2enodeCgroupV2Enabled)
 
-		e2enodeCgroupDriver = oldCfg.CgroupDriver
+		e2enodeCgroupDriver = cgroupDriver
 		framework.Logf("cgroup driver: %s", e2enodeCgroupDriver)
 
 		runtime, _, err := getCRIClient(ctx)
