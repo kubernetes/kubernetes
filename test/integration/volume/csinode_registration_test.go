@@ -230,7 +230,7 @@ func TestCSINodeDriverRegistrations(t *testing.T) {
 }
 
 // newNodeInfoManager returns the nodeinfomanager of a kubelet that starts on the given node.
-func newNodeInfoManager(t *testing.T, client clientset.Interface, nodeName string) nodeinfomanager.Interface {
+func newNodeInfoManager(t *testing.T, client clientset.Interface, nodeName string) *nodeinfomanager.NodeInfoManager {
 	t.Helper()
 	host := volumetest.NewFakeVolumeHostWithCSINodeName(t, t.TempDir(), client, nil, nodeName, nil, nil)
 	return nodeinfomanager.NewNodeInfoManager(types.NodeName(nodeName), host, nil)
