@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/ktesting"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2444,4 +2445,33 @@ func conflictOnceReactor(tracker clienttesting.ObjectTracker, update func(*stora
 		}
 		return true, nil, errors.NewConflict(storage.Resource("csinodes"), name, goerrors.New("the object has been modified"))
 	}
+}
+
+func TestRetryDoesNotRetryInvalidError(t *testing.T) {
+	invalidErr := errors.NewInvalid(storage.SchemeGroupVersion.WithKind("CSINode").GroupKind(), "node1", nil)
+	conflictErr := errors.NewConflict(storage.Resource("csinodes"), "node1", goerrors.New("the object has been modified"))
+
+	t.Run("first attempt", func(t *testing.T) {
+		calls := 0
+		err := retry(ktesting.Init(t), func(context.Context) error {
+			calls++
+			return invalidErr
+		})
+		require.ErrorIs(t, err, invalidErr)
+		assert.Equal(t, 1, calls, "attempts")
+	})
+
+	t.Run("after a conflict", func(t *testing.T) {
+		calls := 0
+		err := retry(ktesting.Init(t), func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return conflictErr
+			}
+			return invalidErr
+		})
+		// The retried conflict does not explain the failure, only the invalid error does.
+		require.Equal(t, invalidErr, err)
+		assert.Equal(t, 2, calls, "attempts")
+	})
 }

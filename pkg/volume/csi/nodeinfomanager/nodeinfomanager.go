@@ -132,24 +132,13 @@ func (nim *NodeInfoManager) InstallCSIDriverRegistration(ctx context.Context, dr
 
 	registration := storagev1.CSINodeDriverRegistration{Name: driverName, NodeID: driverNodeID}
 	var nodeInfo *storagev1.CSINode
-	var updateErrs []error
-	err := wait.ExponentialBackoffWithContext(ctx, updateBackoff, func(ctx context.Context) (bool, error) {
+	err := retry(ctx, func(ctx context.Context) error {
 		var err error
 		nodeInfo, err = nim.tryInstallCSIDriverRegistration(ctx, csiKubeClient, registration)
-		if errors.IsInvalid(err) {
-			return false, err
-		}
-		if err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
+		return err
 	})
-	if errors.IsInvalid(err) {
-		return fmt.Errorf("error updating CSINode object with CSI driver registration: %w", err)
-	}
 	if err != nil {
-		return fmt.Errorf("error updating CSINode object with CSI driver registration: %w; caused by: %w", err, utilerrors.NewAggregate(updateErrs))
+		return fmt.Errorf("error updating CSINode object with CSI driver registration: %w", err)
 	}
 
 	if !slices.Contains(nodeInfo.Spec.DriverRegistrations, registration) {
@@ -233,18 +222,37 @@ func (nim *NodeInfoManager) UninstallCSIDriver(driverName string) error {
 }
 
 func (nim *NodeInfoManager) updateNode(updateFuncs ...nodeUpdateFunc) error {
-	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if err := nim.tryUpdateNode(updateFuncs...); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating node: %v; caused by: %v", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(context.TODO(), func(context.Context) error {
+		return nim.tryUpdateNode(updateFuncs...)
+	}); err != nil {
+		return fmt.Errorf("error updating node: %w", err)
 	}
 	return nil
+}
+
+// retry calls fn until it succeeds, ctx is done, or updateBackoff runs out.
+// Errors of the failed attempts are appended to the returned one, unless an attempt was rejected as
+// invalid: retrying that cannot help, so it is returned alone.
+func retry(ctx context.Context, fn func(context.Context) error) error {
+	var errs []error
+	err := wait.ExponentialBackoffWithContext(ctx, updateBackoff, func(ctx context.Context) (bool, error) {
+		err := fn(ctx)
+		if err == nil {
+			return true, nil
+		}
+		if errors.IsInvalid(err) {
+			return false, err
+		}
+		errs = append(errs, err)
+		return false, nil
+	})
+	if err == nil {
+		return nil
+	}
+	if errors.IsInvalid(err) || len(errs) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w; caused by: %w", err, utilerrors.NewAggregate(errs))
 }
 
 // updateNode repeatedly attempts to update the corresponding node object
@@ -443,16 +451,10 @@ func (nim *NodeInfoManager) updateCSINode(
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if err := nim.tryUpdateCSINode(csiKubeClient, driverName, driverNodeID, maxAttachLimit, topology, registering); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating CSINode: %v; caused by: %v", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(context.TODO(), func(context.Context) error {
+		return nim.tryUpdateCSINode(csiKubeClient, driverName, driverNodeID, maxAttachLimit, topology, registering)
+	}); err != nil {
+		return fmt.Errorf("error updating CSINode: %w", err)
 	}
 	return nil
 }
@@ -498,16 +500,15 @@ func (nim *NodeInfoManager) InitializeCSINodeWithAnnotation() error {
 		return goerrors.New("error getting CSI client")
 	}
 
-	var lastErr error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if lastErr = nim.tryInitializeCSINodeWithAnnotation(csiKubeClient); lastErr != nil {
-			klog.V(2).Infof("Failed to publish CSINode: %v", lastErr)
-			return false, nil
+	err := retry(context.TODO(), func(context.Context) error {
+		err := nim.tryInitializeCSINodeWithAnnotation(csiKubeClient)
+		if err != nil {
+			klog.V(2).Infof("Failed to publish CSINode: %v", err)
 		}
-		return true, nil
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("error updating CSINode annotation: %v; caused by: %v", err, lastErr)
+		return fmt.Errorf("error updating CSINode annotation: %w", err)
 	}
 
 	return nil
@@ -764,16 +765,10 @@ func (nim *NodeInfoManager) uninstallDriverFromCSINode(
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if err := nim.tryUninstallDriverFromCSINode(csiKubeClient, csiDriverName); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating CSINode: %v; caused by: %v", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(context.TODO(), func(context.Context) error {
+		return nim.tryUninstallDriverFromCSINode(csiKubeClient, csiDriverName)
+	}); err != nil {
+		return fmt.Errorf("error updating CSINode: %w", err)
 	}
 	return nil
 }
@@ -865,16 +860,10 @@ func (nim *NodeInfoManager) UpdateCSINodeStorageHealth(ctx context.Context, driv
 		return goerrors.New("error getting CSI client")
 	}
 
-	var updateErrs []error
-	err := wait.ExponentialBackoffWithContext(ctx, updateBackoff, func(ctx context.Context) (bool, error) {
-		if err := nim.tryUpdateCSINodeStorageHealth(ctx, csiKubeClient, driverName, conditions); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating CSINode status: %w; caused by: %w", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(ctx, func(ctx context.Context) error {
+		return nim.tryUpdateCSINodeStorageHealth(ctx, csiKubeClient, driverName, conditions)
+	}); err != nil {
+		return fmt.Errorf("error updating CSINode status: %w", err)
 	}
 	return nil
 }
