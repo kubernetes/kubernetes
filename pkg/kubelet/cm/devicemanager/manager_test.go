@@ -887,6 +887,7 @@ func (a *activePodsStub) updateActivePods(newPods []*v1.Pod) {
 }
 
 type MockEndpoint struct {
+	preStartContainerFunc      func(devs []string) (*pluginapi.PreStartContainerResponse, error)
 	getPreferredAllocationFunc func(available, mustInclude []string, size int) (*pluginapi.PreferredAllocationResponse, error)
 	allocateFunc               func(devs []string) (*pluginapi.AllocateResponse, error)
 	initChan                   chan []string
@@ -894,6 +895,9 @@ type MockEndpoint struct {
 }
 
 func (m *MockEndpoint) preStartContainer(_ context.Context, devs []string) (*pluginapi.PreStartContainerResponse, error) {
+	if m.preStartContainerFunc != nil {
+		return m.preStartContainerFunc(devs)
+	}
 	m.initChan <- devs
 	return &pluginapi.PreStartContainerResponse{}, nil
 }
@@ -1930,6 +1934,102 @@ func TestUpdatePluginResources(t *testing.T) {
 	as.Equal(2, int(allocatableScalarResources[v1.ResourceName(resourceName2)]))
 }
 
+func TestGetDeviceRunContainerOptionsDeferredAllocation(t *testing.T) {
+	first := TestResource{resourceName: "example.com/device", devs: checkpoint.DevicesPerNUMA{0: {"dev1"}}}
+	second := TestResource{resourceName: "example.com/second-device", devs: checkpoint.DevicesPerNUMA{0: {"dev2"}}}
+	for _, tc := range []struct {
+		name             string
+		preStartRequired bool
+		resources        []TestResource
+		allocateErr      error
+		preStartErr      error
+		wantCalls        []string
+		wantCachedCalls  []string
+	}{
+		{
+			name:             "allocate all resources before PreStart",
+			resources:        []TestResource{first, second},
+			preStartRequired: true,
+			wantCalls:        []string{"Allocate", "Allocate", "PreStartContainer", "PreStartContainer"},
+			wantCachedCalls:  []string{"PreStartContainer", "PreStartContainer"},
+		},
+		{
+			name:      "no PreStart",
+			resources: []TestResource{first},
+			wantCalls: []string{"Allocate"},
+		},
+		{
+			name:             "allocation failure",
+			preStartRequired: true,
+			resources:        []TestResource{first},
+			allocateErr:      fmt.Errorf("test allocation failure"),
+			wantCalls:        []string{"Allocate"},
+		},
+		{
+			name:             "PreStart failure",
+			preStartRequired: true,
+			resources:        []TestResource{first},
+			preStartErr:      fmt.Errorf("test PreStart failure"),
+			wantCalls:        []string{"Allocate", "PreStartContainer"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			limits := v1.ResourceList{}
+			for _, res := range tc.resources {
+				limits[v1.ResourceName(res.resourceName)] = resource.MustParse("1")
+			}
+			pod := makePod(limits)
+			container := &pod.Spec.Containers[0]
+			pods := activePodsStub{activePods: []*v1.Pod{pod}}
+			manager, err := getTestManager(logger, t.TempDir(), pods.getActivePods, tc.resources)
+			require.NoError(t, err)
+
+			var calls []string
+			for _, res := range tc.resources {
+				endpoint := &MockEndpoint{
+					allocateFunc: func(devs []string) (*pluginapi.AllocateResponse, error) {
+						calls = append(calls, "Allocate")
+						require.Equal(t, res.devs[0], devs)
+						if tc.allocateErr != nil {
+							return nil, tc.allocateErr
+						}
+						return allocateStubFunc()(devs)
+					},
+					preStartContainerFunc: func(devs []string) (*pluginapi.PreStartContainerResponse, error) {
+						calls = append(calls, "PreStartContainer")
+						require.Equal(t, res.devs[0], devs)
+						return &pluginapi.PreStartContainerResponse{}, tc.preStartErr
+					},
+				}
+				manager.endpoints[res.resourceName] = endpointInfo{
+					e:    endpoint,
+					opts: &pluginapi.DevicePluginOptions{PreStartRequired: tc.preStartRequired},
+				}
+			}
+
+			// Start with an empty cache so the fallback must allocate before PreStartContainer.
+			opts, err := manager.GetDeviceRunContainerOptions(ctx, pod, container)
+			require.Equal(t, tc.wantCalls, calls)
+			if tc.allocateErr != nil {
+				require.ErrorIs(t, err, tc.allocateErr)
+				return
+			}
+			if tc.preStartErr != nil {
+				require.ErrorContains(t, err, tc.preStartErr.Error())
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, opts)
+
+			calls = nil
+			_, err = manager.GetDeviceRunContainerOptions(ctx, pod, container)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCachedCalls, calls)
+		})
+	}
+}
+
 func TestDevicePreStartContainer(t *testing.T) {
 	logger, tCtx := ktesting.NewTestContext(t)
 	// Ensures that if device manager is indicated to invoke `PreStartContainer` RPC
@@ -2630,6 +2730,7 @@ func TestGetDeviceRunContainerOptionsWithDRAResourceAndStaleDevicePluginState(t 
 			}
 
 			testManager := &ManagerImpl{
+				activePods: func() []*v1.Pod { return nil },
 				endpoints:  make(map[string]endpointInfo),
 				podDevices: newPodDevices(),
 				allocatedDevices: map[string]sets.Set[string]{
