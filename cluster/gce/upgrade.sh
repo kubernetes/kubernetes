@@ -77,6 +77,7 @@ function print-node-version-info() {
 }
 
 function upgrade-master() {
+  check-master-image
   local num_masters
   num_masters=$(get-master-replicas-count)
   if [[ "${num_masters}" -gt 1 ]]; then
