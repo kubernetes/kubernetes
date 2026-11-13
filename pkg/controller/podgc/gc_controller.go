@@ -366,5 +366,11 @@ func (gcc *PodGCController) markFailedAndDeletePodWithCondition(ctx context.Cont
 			return err
 		}
 	}
-	return gcc.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+	// The pod comes from the informer cache and may have been replaced by a pod
+	// with the same name (for example a StatefulSet pod) before this delete,
+	// whether or not the status patch above ran. Pin the delete to the UID PodGC
+	// observed.
+	opts := metav1.NewDeleteOptions(0)
+	opts.Preconditions = metav1.NewUIDPreconditions(string(pod.UID))
+	return gcc.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, *opts)
 }
