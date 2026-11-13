@@ -198,7 +198,7 @@ func (ba *BalancedAllocation) ScoreExtensions() fwk.ScoreExtensions {
 }
 
 // NewBalancedAllocation initializes a new plugin and returns it.
-func NewBalancedAllocation(_ context.Context, baArgs runtime.Object, h fwk.Handle, fts feature.Features) (fwk.Plugin, error) {
+func NewBalancedAllocation(ctx context.Context, baArgs runtime.Object, h fwk.Handle, fts feature.Features) (fwk.Plugin, error) {
 	args, ok := baArgs.(*config.NodeResourcesBalancedAllocationArgs)
 	if !ok {
 		return nil, fmt.Errorf("want args to be of type NodeResourcesBalancedAllocationArgs, got %T", baArgs)
@@ -208,7 +208,7 @@ func NewBalancedAllocation(_ context.Context, baArgs runtime.Object, h fwk.Handl
 		return nil, err
 	}
 
-	return &BalancedAllocation{
+	pl := &BalancedAllocation{
 		handle: h,
 		resourceAllocationScorer: resourceAllocationScorer{
 			Name:                      BalancedAllocationName,
@@ -221,7 +221,13 @@ func NewBalancedAllocation(_ context.Context, baArgs runtime.Object, h fwk.Handl
 			enableDRANodeAllocatableResources:             fts.EnableDRANodeAllocatableResources,
 			draManager:                                    h.SharedDRAManager(),
 		},
-	}, nil
+	}
+	if fts.EnableDRAExtendedResource {
+		if err := pl.DRACaches.initialize(ctx, h, fts); err != nil {
+			return nil, err
+		}
+	}
+	return pl, nil
 }
 
 func balancedResourceScorer(requested, allocated, allocatable []int64) int64 {

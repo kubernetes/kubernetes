@@ -18,11 +18,13 @@ package noderesources
 
 import (
 	"context"
-	"strings"
+	"fmt"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/klog/v2"
@@ -34,20 +36,128 @@ import (
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
 )
 
 // scorer is decorator for resourceAllocationScorer
 type scorer func(strategy *config.ScoringStrategy) *resourceAllocationScorer
 
-// DRACaches holds various caches used for DRA-related computations
+// DRACaches is shared by parallel Score workers across scheduling cycles.
 type DRACaches struct {
-	// celCache is a cache for compiled CEL expressions used in device class selectors.
-	celCache *cel.Cache
-	// Cache for DeviceMatches results to avoid expensive repeated evaluations
-	deviceMatchCache sync.Map // map[deviceMatchCacheKey]bool
-	// Cache for NodeMatches results to avoid expensive repeated node selector evaluations
-	nodeMatchCache sync.Map // map[nodeMatchCacheKey]bool
+	celCache           *cel.Cache
+	deviceMatchCache   sync.Map // map[types.UID]*sliceMatchResults
+	resourceSliceStore cache.Store
+}
+
+func (c *DRACaches) initialize(ctx context.Context, h fwk.Handle, fts feature.Features) error {
+	c.celCache = cel.NewCache(10, cel.Features{
+		EnableConsumableCapacity: fts.EnableDRAConsumableCapacity,
+		EnableListTypeAttributes: fts.EnableDRAListTypeAttributes,
+	})
+	return c.watchResourceSlices(ctx, draapi.NewInformerForResourceSlice(h.SharedInformerFactory()))
+}
+
+// Each generation gets its own results so in-flight workers can finish scoring older snapshots.
+type sliceMatchResults struct {
+	generation int64
+	name       string
+	results    sync.Map // map[deviceMatchKey]bool
+}
+
+func (c *DRACaches) matchResultsForSlice(slice *draapi.ResourceSlice) *sliceMatchResults {
+	match, published := c.loadMatchResultsForSlice(slice)
+	if published && c.resourceSliceStore != nil {
+		// The informer may already have delivered an update or deletion before publication.
+		if current, err := c.isCurrent(slice.UID, match); err != nil || !current {
+			c.deviceMatchCache.CompareAndDelete(slice.UID, match)
+		}
+	}
+	return match
+}
+
+func (c *DRACaches) loadMatchResultsForSlice(slice *draapi.ResourceSlice) (*sliceMatchResults, bool) {
+	// Test slices may lack UIDs and must not share a cache entry.
+	if slice.UID == "" {
+		return nil, false
+	}
+	var fresh *sliceMatchResults
+	for {
+		value, ok := c.deviceMatchCache.Load(slice.UID)
+		if ok && value.(*sliceMatchResults).generation == slice.Generation {
+			return value.(*sliceMatchResults), false
+		}
+		if fresh == nil {
+			fresh = &sliceMatchResults{generation: slice.Generation, name: slice.Name}
+		}
+		if !ok {
+			if _, loaded := c.deviceMatchCache.LoadOrStore(slice.UID, fresh); !loaded {
+				return fresh, true
+			}
+			continue
+		}
+		// Never replace newer results with an older snapshot.
+		if value.(*sliceMatchResults).generation > slice.Generation {
+			return fresh, false
+		}
+		if c.deviceMatchCache.CompareAndSwap(slice.UID, value, fresh) {
+			return fresh, true
+		}
+	}
+}
+
+func (c *DRACaches) isCurrent(uid types.UID, entry *sliceMatchResults) (bool, error) {
+	obj, exists, err := c.resourceSliceStore.GetByKey(entry.name)
+	if err != nil || !exists {
+		return false, err
+	}
+	slice, _ := obj.(*draapi.ResourceSlice)
+	return slice != nil && slice.UID == uid && slice.Generation == entry.generation, nil
+}
+
+// invalidateDeviceMatchCache preserves results published for a newer generation
+// while an older informer notification was still queued.
+func (c *DRACaches) invalidateDeviceMatchCache(slice *draapi.ResourceSlice) {
+	if value, ok := c.deviceMatchCache.Load(slice.UID); ok && value.(*sliceMatchResults).generation <= slice.Generation {
+		c.deviceMatchCache.CompareAndDelete(slice.UID, value)
+	}
+}
+
+// A tombstone without an object requires a scan. Keep any same-name replacement.
+func (c *DRACaches) invalidateDeviceMatchCacheByName(name string) {
+	c.deviceMatchCache.Range(func(key, value any) bool {
+		entry := value.(*sliceMatchResults)
+		if entry.name != name {
+			return true
+		}
+		if current, err := c.isCurrent(key.(types.UID), entry); err == nil && !current {
+			c.deviceMatchCache.CompareAndDelete(key, entry)
+		}
+		return true
+	})
+}
+
+func (c *DRACaches) watchResourceSlices(ctx context.Context, informer draapi.ResourceSliceIndexInformer) error {
+	c.resourceSliceStore = informer.GetStore()
+	registration, err := informer.AddTypedEventHandler(draapi.ResourceSliceHandlerFuncs{
+		UpdateFunc: func(oldSlice, newSlice *draapi.ResourceSlice) {
+			if oldSlice.UID != newSlice.UID || oldSlice.Generation != newSlice.Generation {
+				c.invalidateDeviceMatchCache(oldSlice)
+			}
+		},
+		DeleteFunc: func(deleted draapi.DeletedResourceSlice) {
+			if deleted.OptionalObj != nil {
+				c.invalidateDeviceMatchCache(deleted.OptionalObj)
+			} else {
+				c.invalidateDeviceMatchCacheByName(deleted.GetName())
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("register ResourceSlice match cache invalidation handler: %w", err)
+	}
+	context.AfterFunc(ctx, func() { _ = informer.RemoveEventHandler(registration) })
+	return nil
 }
 
 // resourceAllocationScorer contains information to calculate resource allocation score.
@@ -64,76 +174,18 @@ type resourceAllocationScorer struct {
 	resources    []config.ResourceSpec
 	draFeatures  structured.Features
 	draManager   fwk.SharedDRAManager
-	// Caches for DRA-related computations
 	DRACaches
 }
 
-// buildNodeMatchCacheKey creates a string cache key for node matching results
-// Using a string key is significantly faster than struct keys with sync.Map
-func buildNodeMatchCacheKey(nodeName string, nodeNameToMatch string, allNodesMatch bool, nodeSelectorHash string) string {
-	// Pre-allocate sufficient capacity to avoid reallocation
-	var b strings.Builder
-	b.Grow(len(nodeName) + len(nodeNameToMatch) + len(nodeSelectorHash) + 4)
-
-	b.WriteString(nodeName)
-	b.WriteByte('|')
-	b.WriteString(nodeNameToMatch)
-	b.WriteByte('|')
-	if allNodesMatch {
-		b.WriteByte('1')
-	} else {
-		b.WriteByte('0')
-	}
-	b.WriteByte('|')
-	b.WriteString(nodeSelectorHash)
-
-	return b.String()
+// Driver and pool are fixed within the ResourceSlice owning these results.
+type deviceMatchKey struct {
+	expression string
+	device     draapi.UniqueString
 }
 
-// buildDeviceMatchCacheKey creates a string cache key for device matching results
-// Using a string key is significantly faster than struct keys with sync.Map
-// This concatenates expression|driver|poolName|deviceName with pipe separators
-func buildDeviceMatchCacheKey(expression string, driver string, poolName string, deviceName string) string {
-	// Pre-allocate sufficient capacity to avoid reallocation
-	var b strings.Builder
-	b.Grow(len(expression) + len(driver) + len(poolName) + len(deviceName) + 3)
-
-	b.WriteString(expression)
-	b.WriteByte('|')
-	b.WriteString(driver)
-	b.WriteByte('|')
-	b.WriteString(poolName)
-	b.WriteByte('|')
-	b.WriteString(deviceName)
-
-	return b.String()
-}
-
-// nodeMatches is a cached wrapper around structured.NodeMatches
+// Evaluate the selector on each call because node labels can change between cycles.
 func (r *resourceAllocationScorer) nodeMatches(node *v1.Node, nodeNameToMatch string, allNodesMatch bool, nodeSelector *v1.NodeSelector) (bool, error) {
-
-	var nodeName string
-	if node != nil {
-		nodeName = node.Name
-	}
-
-	nodeSelectorStr := nodeSelector.String()
-	key := buildNodeMatchCacheKey(nodeName, nodeNameToMatch, allNodesMatch, nodeSelectorStr)
-
-	// Check cache first
-	if matches, ok := r.nodeMatchCache.Load(key); ok {
-		return matches.(bool), nil
-	}
-
-	// Call the original function
-	matches, err := structured.NodeMatches(r.draFeatures, node, nodeNameToMatch, allNodesMatch, nodeSelector)
-
-	// Cache the result (even if there was an error, to avoid repeated failures)
-	if err == nil {
-		r.nodeMatchCache.Store(key, matches)
-	}
-
-	return matches, err
+	return structured.NodeMatches(r.draFeatures, node, nodeNameToMatch, allNodesMatch, nodeSelector)
 }
 
 // score will use `scorer` function to calculate the score.
@@ -482,6 +534,8 @@ func (r *resourceAllocationScorer) deviceMatchesClass(ctx context.Context, slice
 		return true, nil
 	}
 
+	match := r.matchResultsForSlice(slice)
+
 	// Lazily create the CEL device only when needed (first CEL selector that's not cached)
 	var celDevice cel.Device
 	celDeviceCreated := false
@@ -492,15 +546,14 @@ func (r *resourceAllocationScorer) deviceMatchesClass(ctx context.Context, slice
 			continue
 		}
 
-		// TODO (?): use UniqueString
-		key := buildDeviceMatchCacheKey(selector.CEL.Expression, slice.Spec.Driver.String(), slice.Spec.Pool.Name.String(), device.Name.String())
-
-		// Check if result is already cached
-		if matches, ok := r.deviceMatchCache.Load(key); ok {
-			if !matches.(bool) {
-				return false, nil
+		key := deviceMatchKey{expression: selector.CEL.Expression, device: device.Name}
+		if match != nil {
+			if matches, ok := match.results.Load(key); ok {
+				if !matches.(bool) {
+					return false, nil
+				}
+				continue // This selector matches, check the next one
 			}
-			continue // This selector matches, check the next one
 		}
 
 		// Cache miss - need to evaluate CEL expression
@@ -522,12 +575,17 @@ func (r *resourceAllocationScorer) deviceMatchesClass(ctx context.Context, slice
 		}
 
 		matches, _, err := result.DeviceMatches(ctx, celDevice)
-		if err != nil || !matches {
+		if err != nil {
 			return false, err
 		}
 
 		// Cache the result for future use
-		r.deviceMatchCache.Store(key, matches)
+		if match != nil {
+			match.results.Store(key, matches)
+		}
+		if !matches {
+			return false, nil
+		}
 	}
 
 	return true, nil
