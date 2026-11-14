@@ -51,11 +51,11 @@ func NewWorkArgs(name, namespace string) *WorkArgs {
 
 // TimedWorker is a responsible for executing a function no earlier than at FireAt time.
 type TimedWorker struct {
-	WorkItem  *WorkArgs
-	CreatedAt time.Time
-	FireAt    time.Time
-	Timer     clock.Timer
-	cancelled atomic.Bool
+	WorkItem           *WorkArgs
+	CreatedAt          time.Time
+	FireAt             time.Time
+	Timer              clock.Timer
+	startedOrCancelled atomic.Bool
 }
 
 // createWorker creates a TimedWorker that will execute `f` not earlier than `fireAt`.
@@ -70,7 +70,7 @@ func createWorker(ctx context.Context, wg *sync.WaitGroup, args *WorkArgs, creat
 		FireAt:    fireAt,
 	}
 
-	// This dance with the cancelled flag is here so that we can be sure that once TimedWorker.Cancel returns,
+	// This dance with the startedOrCancelled flag is here so that we can be sure that once TimedWorker.Cancel returns,
 	// we either never get to any processing, or the thread is already registered with the WaitGroup.
 	// Otherwise, the following sequence can happen:
 	//   1. TimedWorker.Timer fires and gets to go wrapper().
@@ -81,7 +81,7 @@ func createWorker(ctx context.Context, wg *sync.WaitGroup, args *WorkArgs, creat
 	// So in our case we can still get to starting an unregistered goroutine, but it will exit immediately.
 	wrapper := func() {
 		wg.Go(func() {
-			if worker.cancelled.Load() {
+			if !worker.startedOrCancelled.CompareAndSwap(false, true) {
 				return
 			}
 			if err := f(ctx, fireAt, args); err != nil {
@@ -97,14 +97,13 @@ func createWorker(ctx context.Context, wg *sync.WaitGroup, args *WorkArgs, creat
 	return &worker
 }
 
-// Cancel cancels the execution of function by the `TimedWorker`
-func (w *TimedWorker) Cancel() {
-	if w != nil {
-		// Mark the worker as cancelled.
-		// This ensures the worker is either already running or unstarted on return from Cancel.
-		w.cancelled.Store(true)
-		w.Timer.Stop()
+// Cancel reports whether it prevented scheduled work from starting.
+func (w *TimedWorker) Cancel() bool {
+	if w == nil || !w.startedOrCancelled.CompareAndSwap(false, true) {
+		return false
 	}
+	w.Timer.Stop()
+	return true
 }
 
 // TimedWorkerQueue keeps a set of TimedWorkers that are still wait for execution.
@@ -134,9 +133,9 @@ func (q *TimedWorkerQueue) getWrappedWorkerFunc(key string) func(ctx context.Con
 		logger.V(4).Info("Firing worker", "item", key, "firedTime", fireAt)
 		err := q.workFunc(ctx, fireAt, args)
 		q.Lock()
-		defer q.Unlock()
 		logger.V(4).Info("Worker finished, removing", "item", key, "err", err)
 		delete(q.workers, key)
+		defer q.Unlock()
 		return err
 	}
 }
@@ -176,31 +175,29 @@ func (q *TimedWorkerQueue) UpdateWork(ctx context.Context, args *WorkArgs, creat
 			logger.V(4).Info("Keeping existing work, same time", "item", key, "createTime", worker.CreatedAt, "firedTime", worker.FireAt)
 			return
 		}
+		if !worker.Cancel() {
+			return
+		}
 		logger.V(4).Info("Replacing existing work", "item", key, "createTime", worker.CreatedAt, "firedTime", worker.FireAt)
-		worker.Cancel()
 	}
 	logger.V(4).Info("Adding TimedWorkerQueue item and to be fired at firedTime", "item", key, "createTime", createdAt, "firedTime", fireAt)
 	worker := createWorker(ctx, &q.workerWG, args, createdAt, fireAt, q.getWrappedWorkerFunc(key), q.clock)
 	q.workers[key] = worker
 }
 
-// CancelWork removes scheduled function execution from the queue. Returns true if work was cancelled.
-// The key must be the same as the one returned by WorkArgs.KeyFromWorkArgs, i.e.
-// the result of NamespacedName.String.
+// CancelWork reports whether it cancelled pending work. Running workers keep
+// their keys until they finish so that AddWork cannot start a duplicate.
+// The key must be the same as the one returned by WorkArgs.KeyFromWorkArgs.
 func (q *TimedWorkerQueue) CancelWork(logger klog.Logger, key string) bool {
 	q.Lock()
 	defer q.Unlock()
 	worker, found := q.workers[key]
-	result := false
-	if found {
-		logger.V(4).Info("Cancelling TimedWorkerQueue item", "item", key, "time", time.Now())
-		if worker != nil {
-			result = true
-			worker.Cancel()
-		}
-		delete(q.workers, key)
+	if !found || !worker.Cancel() {
+		return false
 	}
-	return result
+	logger.V(4).Info("Cancelling TimedWorkerQueue item", "item", key, "time", time.Now())
+	delete(q.workers, key)
+	return true
 }
 
 // GetWorkerUnsafe returns a TimedWorker corresponding to the given key.
