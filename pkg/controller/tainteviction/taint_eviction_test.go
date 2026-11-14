@@ -138,6 +138,10 @@ func TestFilterNoExecuteTaints(t *testing.T) {
 }
 
 func TestCreatePod(t *testing.T) {
+	terminating := testutil.NewPod("terminating", "node1")
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+
 	testCases := []struct {
 		description  string
 		pod          *corev1.Pod
@@ -165,6 +169,13 @@ func TestCreatePod(t *testing.T) {
 			},
 			expectPatch:  true,
 			expectDelete: true,
+		},
+		{
+			description: "terminating on tainted Node",
+			pod:         terminating,
+			taintedNodes: map[string][]corev1.Taint{
+				"node1": {createNoExecuteTaint(1)},
+			},
 		},
 		{
 			description: "schedule on tainted Node with finite toleration",
@@ -1047,5 +1058,16 @@ func TestPodDeletionsLatencyObservedInSeconds(t *testing.T) {
 	// Exactly one sample was added, so the difference of the sums is that sample's value.
 	if observed := sumAfter - sumBefore; observed < elapsed.Seconds() || observed > elapsed.Seconds()+1 {
 		t.Errorf("observed latency = %v seconds, want between %v and %v", observed, elapsed.Seconds(), elapsed.Seconds()+1)
+	}
+}
+
+func TestDeletePodHandlerPodNotFound(t *testing.T) {
+	fakeClientset := fake.NewSimpleClientset()
+	handler := deletePodHandler(fakeClientset, nil, "taint-eviction-controller")
+	if err := handler(context.Background(), time.Now(), NewWorkArgs("pod1", "default")); err != nil {
+		t.Errorf("expected no error for an already deleted pod, got %v", err)
+	}
+	if got := len(fakeClientset.Actions()); got != 1 {
+		t.Errorf("expected a single get without retries, got %d actions: %v", got, fakeClientset.Actions())
 	}
 }
