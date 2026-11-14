@@ -57,6 +57,7 @@ const (
 	UpdateWorkerSize     = 8
 	podUpdateChannelSize = 1
 	retries              = 5
+	disruptionReason     = "DeletionByTaintManager"
 )
 
 type nodeUpdateItem struct {
@@ -64,9 +65,8 @@ type nodeUpdateItem struct {
 }
 
 type podUpdateItem struct {
-	podName      string
-	podNamespace string
-	nodeName     string
+	pod      NamespacedObject
+	nodeName string
 }
 
 func hash(val string, max int) int {
@@ -114,7 +114,11 @@ func deletePodHandler(c clientset.Interface, emitEventFunc func(types.Namespaced
 		}
 		var err error
 		for i := 0; i < retries; i++ {
-			err = addConditionAndDeletePod(ctx, c, name, ns)
+			err = addConditionAndDeletePod(ctx, c, name, ns, args.Object.UID)
+			if apierrors.IsNotFound(err) {
+				klog.FromContext(ctx).V(4).Info("Pod already deleted", "controller", controllerName, "pod", args.Object)
+				return nil
+			}
 			if err == nil {
 				metrics.PodDeletionsTotal.Inc()
 				metrics.PodDeletionsLatency.Observe(time.Since(fireAt).Seconds())
@@ -126,17 +130,21 @@ func deletePodHandler(c clientset.Interface, emitEventFunc func(types.Namespaced
 	}
 }
 
-func addConditionAndDeletePod(ctx context.Context, c clientset.Interface, name, ns string) (err error) {
+func addConditionAndDeletePod(ctx context.Context, c clientset.Interface, name, ns string, uid types.UID) (err error) {
 	pod, err := c.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return err
+	}
+	if uid != "" && pod.UID != uid {
+		// The pod was recreated under the same name; that one gets its own eviction.
+		return apierrors.NewNotFound(v1.Resource("pods"), name)
 	}
 	newStatus := pod.Status.DeepCopy()
 	updated := apipod.UpdatePodCondition(newStatus, &v1.PodCondition{
 		Type:               v1.DisruptionTarget,
 		ObservedGeneration: apipod.CalculatePodConditionObservedGeneration(&pod.Status, pod.Generation, v1.DisruptionTarget),
 		Status:             v1.ConditionTrue,
-		Reason:             "DeletionByTaintManager",
+		Reason:             disruptionReason,
 		Message:            "Taint manager: deleting due to NoExecute taint",
 	})
 	if updated {
@@ -144,7 +152,8 @@ func addConditionAndDeletePod(ctx context.Context, c clientset.Interface, name, 
 			return err
 		}
 	}
-	return c.CoreV1().Pods(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	// Guards against recreation between the Get and the Delete; the retry then sees the new UID.
+	return c.CoreV1().Pods(ns).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(pod.UID))})
 }
 
 func getNoExecuteTaints(taints []v1.Taint) []v1.Taint {
@@ -293,8 +302,8 @@ func (tc *Controller) Run(ctx context.Context) {
 		logger.Info("Shutting down controller", "controller", tc.name)
 		tc.nodeUpdateQueue.ShutDown()
 		tc.podUpdateQueue.ShutDown()
-		tc.taintEvictionQueue.CancelAndWait()
 		wg.Wait()
+		tc.taintEvictionQueue.CancelAndWait()
 	}()
 
 	// wait for the cache to be synced
@@ -387,34 +396,29 @@ func (tc *Controller) worker(ctx context.Context, worker int) {
 
 // PodUpdated is used to notify NoExecuteTaintManager about Pod changes.
 func (tc *Controller) PodUpdated(oldPod *v1.Pod, newPod *v1.Pod) {
-	podName := ""
-	podNamespace := ""
-	nodeName := ""
-	oldTolerations := []v1.Toleration{}
-	if oldPod != nil {
-		podName = oldPod.Name
-		podNamespace = oldPod.Namespace
-		nodeName = oldPod.Spec.NodeName
-		oldTolerations = oldPod.Spec.Tolerations
-	}
-	newTolerations := []v1.Toleration{}
-	if newPod != nil {
-		podName = newPod.Name
-		podNamespace = newPod.Namespace
-		nodeName = newPod.Spec.NodeName
-		newTolerations = newPod.Spec.Tolerations
-	}
-
-	if oldPod != nil && newPod != nil && helper.Semantic.DeepEqual(oldTolerations, newTolerations) && oldPod.Spec.NodeName == newPod.Spec.NodeName {
+	if newPod == nil {
+		if oldPod != nil {
+			tc.enqueuePodUpdate(oldPod)
+		}
 		return
 	}
-	updateItem := podUpdateItem{
-		podName:      podName,
-		podNamespace: podNamespace,
-		nodeName:     nodeName,
+	if oldPod != nil {
+		if oldPod.UID != newPod.UID {
+			// A relist can report a same-name replacement as an update.
+			tc.enqueuePodUpdate(oldPod)
+		} else if oldPod.Spec.NodeName == newPod.Spec.NodeName && helper.Semantic.DeepEqual(oldPod.Spec.Tolerations, newPod.Spec.Tolerations) {
+			return
+		}
 	}
+	tc.enqueuePodUpdate(newPod)
+}
 
-	tc.podUpdateQueue.Add(updateItem)
+func (tc *Controller) enqueuePodUpdate(pod *v1.Pod) {
+	tc.podUpdateQueue.Add(podUpdateItem{pod: podReference(pod), nodeName: pod.Spec.NodeName})
+}
+
+func podReference(pod *v1.Pod) NamespacedObject {
+	return NamespacedObject{NamespacedName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, UID: pod.UID}
 }
 
 // NodeUpdated is used to notify NoExecuteTaintManager about Node changes.
@@ -442,65 +446,63 @@ func (tc *Controller) NodeUpdated(oldNode *v1.Node, newNode *v1.Node) {
 	tc.nodeUpdateQueue.Add(updateItem)
 }
 
-func (tc *Controller) cancelWorkWithEvent(logger klog.Logger, nsName types.NamespacedName) {
-	if tc.taintEvictionQueue.CancelWork(logger, nsName.String()) {
-		tc.emitCancelPodDeletionEvent(nsName)
+func (tc *Controller) cancelWorkWithEvent(logger klog.Logger, pod NamespacedObject) {
+	if tc.taintEvictionQueue.cancelPendingWork(logger, pod.String()) {
+		tc.emitCancelPodDeletionEvent(pod.NamespacedName)
 	}
 }
 
-func (tc *Controller) processPodOnNode(
-	ctx context.Context,
-	podNamespacedName types.NamespacedName,
-	nodeName string,
-	tolerations []v1.Toleration,
-	taints []v1.Taint,
-	now time.Time,
-) {
+func (tc *Controller) processPodOnNode(ctx context.Context, pod *v1.Pod, taints []v1.Taint, now time.Time) {
 	logger := klog.FromContext(ctx)
-	if len(taints) == 0 {
-		tc.cancelWorkWithEvent(logger, podNamespacedName)
+	podRef := podReference(pod)
+	if alreadyEvicted(pod) {
+		tc.cancelWorkWithEvent(logger, podRef)
+		return
 	}
-	allTolerated, usedTolerations := v1helper.GetMatchingTolerations(logger, taints, tolerations)
+	workArgs := &WorkArgs{Object: podRef}
+	if len(taints) == 0 {
+		tc.cancelWorkWithEvent(logger, podRef)
+	}
+	allTolerated, usedTolerations := v1helper.GetMatchingTolerations(logger, taints, pod.Spec.Tolerations)
 	if !allTolerated {
-		logger.V(2).Info("Not all taints are tolerated after update for pod on node", "pod", podNamespacedName.String(), "node", klog.KRef("", nodeName))
+		logger.V(2).Info("Not all taints are tolerated after update for pod on node", "pod", podRef, "node", klog.KRef("", pod.Spec.NodeName))
 		// We're canceling scheduled work (if any), as we're going to delete the Pod right away.
-		tc.cancelWorkWithEvent(logger, podNamespacedName)
-		tc.taintEvictionQueue.AddWork(ctx, NewWorkArgs(podNamespacedName.Name, podNamespacedName.Namespace), now, now)
+		tc.cancelWorkWithEvent(logger, podRef)
+		tc.taintEvictionQueue.AddWork(ctx, workArgs, now, now)
 		return
 	}
 	minTolerationTime := getMinTolerationTime(usedTolerations)
 	// getMinTolerationTime returns negative value to denote infinite toleration.
 	if minTolerationTime < 0 {
-		logger.V(4).Info("Current tolerations for pod tolerate forever, cancelling any scheduled deletion", "pod", podNamespacedName.String())
-		tc.cancelWorkWithEvent(logger, podNamespacedName)
+		logger.V(4).Info("Current tolerations for pod tolerate forever, cancelling any scheduled deletion", "pod", podRef)
+		tc.cancelWorkWithEvent(logger, podRef)
 		return
 	}
 
 	startTime := now
 	triggerTime := startTime.Add(minTolerationTime)
-	scheduledEviction := tc.taintEvictionQueue.GetWorkerUnsafe(podNamespacedName.String())
+	scheduledEviction := tc.taintEvictionQueue.GetWorkerUnsafe(workArgs.KeyFromWorkArgs())
 	if scheduledEviction != nil {
 		startTime = scheduledEviction.CreatedAt
 		if startTime.Add(minTolerationTime).Before(triggerTime) {
 			return
 		}
-		tc.cancelWorkWithEvent(logger, podNamespacedName)
+		tc.cancelWorkWithEvent(logger, podRef)
 	}
-	tc.taintEvictionQueue.AddWork(ctx, NewWorkArgs(podNamespacedName.Name, podNamespacedName.Namespace), startTime, triggerTime)
+	tc.taintEvictionQueue.AddWork(ctx, workArgs, startTime, triggerTime)
 }
 
 func (tc *Controller) handlePodUpdate(ctx context.Context, podUpdate podUpdateItem) {
-	pod, err := tc.podLister.Pods(podUpdate.podNamespace).Get(podUpdate.podName)
+	podRef := podUpdate.pod
+	pod, err := tc.podLister.Pods(podRef.Namespace).Get(podRef.Name)
 	logger := klog.FromContext(ctx)
+	if apierrors.IsNotFound(err) || (err == nil && pod.UID != podRef.UID) {
+		logger.V(4).Info("Noticed pod deletion", "pod", podRef)
+		tc.cancelWorkWithEvent(logger, podRef)
+		return
+	}
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// Delete
-			podNamespacedName := types.NamespacedName{Namespace: podUpdate.podNamespace, Name: podUpdate.podName}
-			logger.V(4).Info("Noticed pod deletion", "pod", podNamespacedName)
-			tc.cancelWorkWithEvent(logger, podNamespacedName)
-			return
-		}
-		utilruntime.HandleError(fmt.Errorf("could not get pod %s/%s: %v", podUpdate.podName, podUpdate.podNamespace, err))
+		utilruntime.HandleError(fmt.Errorf("could not get pod %s: %w", podRef, err))
 		return
 	}
 
@@ -509,9 +511,8 @@ func (tc *Controller) handlePodUpdate(ctx context.Context, podUpdate podUpdateIt
 		return
 	}
 
-	// Create or Update
-	podNamespacedName := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
-	logger.V(4).Info("Noticed pod update", "pod", podNamespacedName)
+	logger.V(4).Info("Noticed pod update", "pod", podRef)
+
 	nodeName := pod.Spec.NodeName
 	if nodeName == "" {
 		return
@@ -527,7 +528,7 @@ func (tc *Controller) handlePodUpdate(ctx context.Context, podUpdate podUpdateIt
 	if !ok {
 		return
 	}
-	tc.processPodOnNode(ctx, podNamespacedName, nodeName, pod.Spec.Tolerations, taints, time.Now())
+	tc.processPodOnNode(ctx, pod, taints, time.Now())
 }
 
 func (tc *Controller) handleNodeUpdate(ctx context.Context, nodeUpdate nodeUpdateItem) {
@@ -574,17 +575,24 @@ func (tc *Controller) handleNodeUpdate(ctx context.Context, nodeUpdate nodeUpdat
 	// Short circuit, to make this controller a bit faster.
 	if len(taints) == 0 {
 		logger.V(4).Info("All taints were removed from the node. Cancelling all evictions...", "node", klog.KObj(node))
-		for i := range pods {
-			tc.cancelWorkWithEvent(logger, types.NamespacedName{Namespace: pods[i].Namespace, Name: pods[i].Name})
+		for _, pod := range pods {
+			tc.cancelWorkWithEvent(logger, podReference(pod))
 		}
 		return
 	}
 
 	now := time.Now()
 	for _, pod := range pods {
-		podNamespacedName := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
-		tc.processPodOnNode(ctx, podNamespacedName, node.Name, pod.Spec.Tolerations, taints, now)
+		tc.processPodOnNode(ctx, pod, taints, now)
 	}
+}
+
+func alreadyEvicted(pod *v1.Pod) bool {
+	if pod.DeletionTimestamp == nil {
+		return false
+	}
+	_, cond := apipod.GetPodCondition(&pod.Status, v1.DisruptionTarget)
+	return cond != nil && cond.Status == v1.ConditionTrue && cond.Reason == disruptionReason
 }
 
 func (tc *Controller) emitPodDeletionEvent(nsName types.NamespacedName) {
