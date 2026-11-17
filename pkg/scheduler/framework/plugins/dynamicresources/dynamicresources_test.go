@@ -1253,6 +1253,9 @@ type result struct {
 	// allocatable resources expected to be recorded in CycleState for the node
 	// during Filter.
 	extraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
+
+	// allocations, when set, checks per-claim cycle results without ignoring device identity.
+	allocations []*resourceapi.AllocationResult
 }
 
 // change contains functions for modifying objects of a certain type. These
@@ -1327,6 +1330,15 @@ type prepare struct {
 }
 
 type testPluginCase struct {
+	// pods runs ordered attempts in one environment, with independent CycleStates.
+	// Environment configuration belongs to the outer case; each entry supplies
+	// its Pod, phase preparation and expectations, and whether to stop at Reserve.
+	// Attempts stopped at Reserve keep their allocations pending for later Pods.
+	pods []testPluginCase
+
+	// reserveOnly stops before binding so a later Pod can reuse pending allocations.
+	reserveOnly bool
+
 	// patchTestCase gets called right before the test case is tested.
 	// It can be used to update time stamps in those test cases
 	// which are sensitive to the current time.
@@ -1718,76 +1730,6 @@ func TestFilterReusesPendingAllocationRequiresDRAOptionalNodeOperations(t *testi
 	assert.True(t, statusWithFeature.IsSuccess(), "expected success when node has DRAOptionalNodeOperations feature")
 }
 
-// TestReserveMixedPendingAndFreshClaims covers a Pod whose first claim reuses
-// a pending allocation made by another Pod of the same PodGroup, while its
-// second claim needs a fresh allocation. Reserve maps the results collected in
-// Filter onto the claims by position, so each result must end up on its own
-// claim: the pending claim keeps the pending allocation's device, the fresh
-// claim gets a different one.
-func TestReserveMixedPendingAndFreshClaims(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	featuregatetesting.SetFeatureGatesDuringTest(tCtx, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.DRAWorkloadResourceClaims: true,
-		features.GenericWorkload:           true,
-	})
-
-	feats := feature.Features{
-		EnableDRAWorkloadResourceClaims: true,
-	}
-
-	pod := st.MakePod().Name(podName).Namespace(namespace).
-		UID(podUID).
-		PodResourceClaims(v1.PodResourceClaim{Name: resourceName, ResourceClaimName: &claimName}).
-		PodResourceClaims(v1.PodResourceClaim{Name: resourceName2, ResourceClaimName: &claimName2}).
-		PodGroupName(podGroupName).
-		Obj()
-
-	testCtx := setup(tCtx, &config.DynamicResourcesArgs{}, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{pendingPodGroupClaim, claim2}, []*resourceapi.DeviceClass{deviceClass}, []*schedulingapi.PodGroup{podGroupWithClaimName}, []apiruntime.Object{largeWorkerNodeSlice}, feats, false, nil)
-
-	pendingClaim, err := testCtx.draManager.ResourceClaims().Get(namespace, claimName)
-	if err != nil {
-		t.Fatalf("Get claim: %v", err)
-	}
-	pendingClaimAllocated := pendingClaim.DeepCopy()
-	// "instance-1" is the device the other Pod reserved for the shared claim.
-	pendingClaimAllocated.Status.Allocation = allocationResult.DeepCopy()
-	tCtx.ExpectNoError(testCtx.draManager.ResourceClaims().SignalClaimPendingAllocation(pendingClaimAllocated.UID, pendingClaimAllocated))
-
-	podGroupCycleState := framework.NewCycleState()
-	podGroupCycleState.Write(stateKey, &podGroupStateData{
-		pendingAllocations: map[types.UID]sets.Set[types.UID]{
-			pendingClaimAllocated.UID: sets.New(types.UID("previous-pod")),
-		},
-	})
-	cycleState := framework.NewCycleState()
-	cycleState.SetPodGroupCycleState(podGroupCycleState)
-	testCtx.state = cycleState
-
-	nodeInfo := framework.NewNodeInfo()
-	nodeInfo.SetNode(workerNode)
-
-	if _, status := testCtx.p.PreFilter(tCtx, testCtx.state, pod, []fwk.NodeInfo{nodeInfo}); !status.IsSuccess() {
-		t.Fatalf("PreFilter status: %v", status)
-	}
-	if status := testCtx.p.Filter(tCtx, testCtx.state, pod, nodeInfo); !status.IsSuccess() {
-		t.Fatalf("Filter status: %v", status)
-	}
-	if status := testCtx.p.Reserve(tCtx, testCtx.state, pod, nodeName); !status.IsSuccess() {
-		t.Fatalf("Reserve status: %v", status)
-	}
-
-	pluginState, err := getStateData(testCtx.state)
-	if err != nil {
-		t.Fatalf("getStateData: %v", err)
-	}
-	if got := pluginState.informationsForClaim[0].allocation.Devices.Results[0].Device; got != "instance-1" {
-		t.Errorf("claim with pending allocation: got device %q, want instance-1", got)
-	}
-	if got := pluginState.informationsForClaim[1].allocation.Devices.Results[0].Device; got != "instance-2" {
-		t.Errorf("claim needing fresh allocation: got device %q, want instance-2", got)
-	}
-}
-
 // TestUnreserveSharedPendingAllocation covers two Pods of a PodGroup which
 // share a pending allocation. The first Pod stores the allocation in PreBind
 // and then times out waiting for binding conditions. The second Pod fails in
@@ -1920,6 +1862,45 @@ func TestUnreserveExtendedResourceClaimAfterAllocationInPreBind(t *testing.T) {
 
 func testPlugin(tCtx ktesting.TContext, preemption bool) {
 	testcases := map[string]testPluginCase{
+		"reserve-mixed-pending-and-fresh-claims": func() testPluginCase {
+			// Reserve must keep the shared device on the first claim and assign a new one to the second.
+			pod := groupedPodWithClaimName2.DeepCopy()
+			pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, v1.PodResourceClaim{Name: resourceName2, ResourceClaimName: &claimName2})
+			freshAllocation := allocationResult.DeepCopy()
+			freshAllocation.Devices.Results[0].Device = "instance-2"
+			freshClaim := st.FromResourceClaim(claim2).Allocation(freshAllocation).Obj()
+			pending := result{inFlightClaims: []metav1.Object{allocatedPodGroupClaim}}
+			return testPluginCase{
+				featureOverrides: featuregatetesting.FeatureOverrides{features.DRAWorkloadResourceClaims: true, features.GenericWorkload: true},
+				claims:           []*resourceapi.ResourceClaim{pendingPodGroupClaim, claim2},
+				classes:          []*resourceapi.DeviceClass{deviceClass},
+				podGroups:        []*schedulingapi.PodGroup{podGroupWithClaimName},
+				objs:             []apiruntime.Object{largeWorkerNodeSlice},
+				pods: []testPluginCase{
+					{
+						pod:         groupedPodWithClaimName,
+						reserveOnly: true,
+						want: want{reserve: result{
+							inFlightClaims: pending.inFlightClaims,
+							allocations:    []*resourceapi.AllocationResult{allocationResult},
+						}},
+					},
+					{
+						pod:         pod,
+						reserveOnly: true,
+						want: want{
+							preenqueue: pending,
+							prefilter:  pending,
+							filter:     perNodeResult{nodeName: pending},
+							reserve: result{
+								inFlightClaims: []metav1.Object{allocatedPodGroupClaim, freshClaim},
+								allocations:    []*resourceapi.AllocationResult{allocationResult, freshAllocation},
+							},
+						},
+					},
+				},
+			}
+		}(),
 		"empty-with-extended-resources-disabled": {
 			emulatedVersion:  "1.36",
 			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAExtendedResource: false},
@@ -5365,6 +5346,26 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				tCtx.ExpectNoError(testCtx.draManager.ResourceClaims().SignalClaimPendingAllocation(claim.UID, claim))
 			}
 
+			testCtx.runPods(tCtx, tc, feats, preemption)
+		})
+	}
+}
+
+func (testCtx *testContext) runPods(tCtx ktesting.TContext, scenario testPluginCase, feats feature.Features, preemption bool) {
+	tCtx.Helper()
+	pods := scenario.pods
+	if len(pods) == 0 {
+		pods = []testPluginCase{scenario}
+	}
+	podGroupState := testCtx.state.GetPodGroupCycleState()
+	for i, tc := range pods {
+		if i > 0 {
+			state := framework.NewCycleState()
+			state.SetPodGroupCycleState(podGroupState)
+			testCtx.state = state
+		}
+		// Pod attempts depend on each other and must not be filtered out by go test -run.
+		tCtx.Step(tc.pod.Name, func(tCtx ktesting.TContext) {
 			initialObjects := testCtx.listAll(tCtx)
 			var registry compbasemetrics.KubeRegistry
 			if tc.metrics != nil {
@@ -5476,6 +5477,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				})
 				if status.Code() != fwk.Success {
 					unschedulable = true
+				} else if tc.reserveOnly {
+					state := testCtx.state
+					tCtx.CleanupCtx(func(tCtx ktesting.TContext) {
+						testCtx.p.Unreserve(tCtx, state, tc.pod, selectedNodeName)
+					})
+					return
 				}
 			}
 
@@ -5531,8 +5538,8 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			} else if len(potentialNodes) == 0 {
 				initialObjects = testCtx.listAll(tCtx)
 				initialObjects = testCtx.updateAPIServer(tCtx, initialObjects, tc.prepare.postfilter)
-				if len(tc.podGroups) > 0 {
-					pgInfo := tf.NewLeafPodGroupInfo(tc.podGroups[0], tc.pod)
+				if len(scenario.podGroups) > 0 {
+					pgInfo := tf.NewLeafPodGroupInfo(scenario.podGroups[0], tc.pod)
 					mockSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 						return nil, fwk.NewStatus(fwk.Unschedulable)
 					}
@@ -5560,6 +5567,9 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				tc.metrics(tCtx, registry)
 			}
 		})
+		if tCtx.Failed() {
+			return
+		}
 	}
 }
 
@@ -5602,6 +5612,15 @@ func (tc *testContext) verify(tCtx ktesting.TContext, expected result, initialOb
 		assert.Equal(tCtx, expected.status.Code().String(), status.Code().String(), "status code")
 	} else {
 		assert.Equal(tCtx, expected.status, status)
+	}
+	if expected.allocations != nil {
+		state, err := getStateData(tc.state)
+		require.NoError(tCtx, err)
+		var allocations []*resourceapi.AllocationResult
+		for _, info := range state.informationsForClaim {
+			allocations = append(allocations, info.allocation)
+		}
+		assert.Equal(tCtx, expected.allocations, allocations, "per-claim allocations")
 	}
 	objects := tc.listAll(tCtx)
 	wantObjects := update(initialObjects, expected.changes)
