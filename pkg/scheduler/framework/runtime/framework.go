@@ -1977,6 +1977,10 @@ func (f *frameworkImpl) FlushBatch() {
 	f.batch.flush()
 }
 
+func (f *frameworkImpl) BatchKeepsHigherRanks() bool {
+	return f.batch.KeepsHigherRanks()
+}
+
 // InvalidateNodeRanks implements framework.NodeRankInvalidator.
 func (f *frameworkImpl) InvalidateNodeRanks() {
 	f.batch.InvalidateNodeRanks()

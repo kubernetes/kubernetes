@@ -1832,6 +1832,159 @@ func TestBatchRescoreRankedConsecutivePods(t *testing.T) {
 	}
 }
 
+// TestBatchRankInvalidationBackoff verifies that KeepsHigherRanks backs off after
+// consecutive zero-hit rank-invalidated flushes and resets on a hit, explicit flush,
+// non-rank-invalidation flush, or cycle change.
+func TestBatchRankInvalidationBackoff(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	testFwk, lister, err := newBatchTestFramework(ctx, nil, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(blockingPodID("1"))}}
+	pod2 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: types.UID(blockingPodID("2"))}}
+	n3Info := framework.NewNodeInfo(pod1)
+	n3Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n3", UID: "n3"}})
+	lister.nodes = nodeInfoLister{n3Info}
+
+	sig := fwk.PodSignature("sig")
+	newPGState := func() *framework.CycleState {
+		s := framework.NewCycleState()
+		s.SetPodGroupCycleState(framework.NewCycleState())
+		return s
+	}
+
+	seedRanked := func(b *OpportunisticBatch, cycle int64, nodes ...string) {
+		b.StoreScheduleResults(ctx, sig, "", "n3", newRankedTestNodes(nodes), cycle)
+	}
+
+	t.Run("backs off on second consecutive zero-hit rank_invalidated flush and resets on hit", func(t *testing.T) {
+		batch := newOpportunisticBatch(testFwk, true, time.Minute)
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected KeepsHigherRanks() = true initially")
+		}
+
+		// 1st zero-hit rank_invalidated flush: still keeps higher ranks.
+		seedRanked(batch, 1, "n1", "n2")
+		batch.InvalidateNodeRanks()
+		if hint := batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1); hint != "" {
+			t.Fatalf("got hint %q, want empty after invalidation", hint)
+		}
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected KeepsHigherRanks() = true after a single zero-hit rank_invalidated flush")
+		}
+
+		// 2nd consecutive zero-hit rank_invalidated flush: backs off immediately.
+		seedRanked(batch, 1, "n1", "n2")
+		batch.InvalidateNodeRanks()
+		if hint := batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1); hint != "" {
+			t.Fatalf("got hint %q, want empty after second invalidation", hint)
+		}
+		if batch.KeepsHigherRanks() {
+			t.Fatal("expected KeepsHigherRanks() = false after two consecutive zero-hit rank_invalidated flushes")
+		}
+
+		// Staying in the same cycle with an empty batch keeps backoff active.
+		batch.StoreScheduleResults(ctx, sig, "", "n3", nil, 1)
+		if hint := batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1); hint != "" {
+			t.Fatalf("got hint %q, want empty when batch is empty", hint)
+		}
+		if batch.KeepsHigherRanks() {
+			t.Fatal("expected KeepsHigherRanks() = false to persist across empty batches in the same cycle")
+		}
+
+		// Caching lowest-rank nodes and getting a hit resets backoff.
+		seedRanked(batch, 1, "n1", "n2")
+		hint := batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1)
+		if hint != "n1" {
+			t.Fatalf("got hint %q, want %q", hint, "n1")
+		}
+		batch.StoreScheduleResults(ctx, sig, hint, hint, nil, 1)
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected KeepsHigherRanks() = true after batch hit")
+		}
+
+		// A rank_invalidated flush of a batch that already had a hit does not increment the streak.
+		batch.InvalidateNodeRanks()
+		if hint := batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1); hint != "" {
+			t.Fatalf("got hint %q, want empty after invalidation", hint)
+		}
+		if batch.consecutiveZeroHitRankFlushes != 0 {
+			t.Errorf("consecutiveZeroHitRankFlushes = %d, want 0 after flushing a batch that had a hit", batch.consecutiveZeroHitRankFlushes)
+		}
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected KeepsHigherRanks() = true")
+		}
+	})
+
+	t.Run("explicit flush resets backoff", func(t *testing.T) {
+		batch := newOpportunisticBatch(testFwk, true, time.Minute)
+		for range rankInvalidationBackoffThreshold {
+			seedRanked(batch, 1, "n1")
+			batch.InvalidateNodeRanks()
+			batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1)
+		}
+		if batch.KeepsHigherRanks() {
+			t.Fatal("expected backoff to be active")
+		}
+		batch.flush()
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected explicit flush to reset backoff")
+		}
+	})
+
+	t.Run("non-rank-invalidation flush resets backoff", func(t *testing.T) {
+		batch := newOpportunisticBatch(testFwk, true, time.Minute)
+		for range rankInvalidationBackoffThreshold {
+			seedRanked(batch, 1, "n1")
+			batch.InvalidateNodeRanks()
+			batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1)
+		}
+		if batch.KeepsHigherRanks() {
+			t.Fatal("expected backoff to be active")
+		}
+		seedRanked(batch, 1, "n1")
+		// Different signature triggers BatchFlushPodIncompatible.
+		if hint := batch.GetNodeHint(ctx, pod2, fwk.PodSignature("other"), newPGState(), 1); hint != "" {
+			t.Fatalf("got hint %q, want empty", hint)
+		}
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected pod_incompatible flush to reset backoff")
+		}
+	})
+
+	t.Run("cycle change or ordinary cycle resets backoff and does not increment streak", func(t *testing.T) {
+		batch := newOpportunisticBatch(testFwk, true, time.Minute)
+		for range rankInvalidationBackoffThreshold {
+			seedRanked(batch, 1, "n1")
+			batch.InvalidateNodeRanks()
+			batch.GetNodeHint(ctx, pod2, sig, newPGState(), 1)
+		}
+		if batch.KeepsHigherRanks() {
+			t.Fatal("expected backoff to be active")
+		}
+		seedRanked(batch, 1, "n1")
+		if hint := batch.GetNodeHint(ctx, pod2, sig, newPGState(), 2); hint != "" {
+			t.Fatalf("got hint %q, want empty on new cycle", hint)
+		}
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected cycle change to reset backoff")
+		}
+
+		// Two single-pod PodGroups across consecutive cycles must not trigger backoff.
+		seedRanked(batch, 2, "n1")
+		batch.GetNodeHint(ctx, pod2, sig, newPGState(), 3)
+		seedRanked(batch, 3, "n1")
+		batch.GetNodeHint(ctx, pod2, sig, framework.NewCycleState(), 3)
+		if !batch.KeepsHigherRanks() {
+			t.Fatal("expected cycle boundary flushes not to trigger backoff")
+		}
+	})
+}
+
 type podGroupPostFilterCallbackPlugin struct {
 	name string
 	fh   fwk.Handle

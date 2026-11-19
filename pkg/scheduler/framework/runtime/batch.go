@@ -56,6 +56,12 @@ type OpportunisticBatch struct {
 	// rankInvalidation tracks pending node rank invalidations reported by plugins.
 	rankInvalidation rankInvalidation
 
+	// consecutiveZeroHitRankFlushes counts consecutive ranked batches that were flushed
+	// due to rank invalidation without serving any used hint. Once it reaches
+	// rankInvalidationBackoffThreshold, KeepsHigherRanks returns false until hits resume
+	// or a flush/cycle change resets the streak.
+	consecutiveZeroHitRankFlushes int
+
 	// Used primarily for tests, count the total pods we
 	// have successfully batched.
 	batchedPods int64
@@ -127,6 +133,8 @@ type batchState struct {
 	// popping a hint without calling StoreScheduleResults, the next GetNodeHint
 	// flushes the batch instead of skipping the popped candidate.
 	hintPending bool
+	// hadHit reports whether this batch has served at least one used hint.
+	hadHit bool
 }
 
 type schedulingCycle struct {
@@ -139,6 +147,11 @@ type schedulingCycle struct {
 const (
 	// DefaultMaxBatchAge defines the default maximum duration a batch state is considered valid.
 	DefaultMaxBatchAge = 500 * time.Millisecond
+	// rankInvalidationBackoffThreshold is the number of consecutive zero-hit rank-invalidated
+	// flushes before seeding pods stop keeping feasible nodes beyond the lowest rank.
+	// Using 2 avoids backing off on disjoint multi-node victim groups, which hit after a single
+	// invalidation once a victim group is condemned.
+	rankInvalidationBackoffThreshold = 2
 )
 
 // SetDisabled disables or re-enables opportunistic batching and clears any cached batch state.
@@ -166,6 +179,13 @@ func (b *OpportunisticBatch) flush() {
 	b.state = nil
 	b.lastCycle = schedulingCycle{}
 	b.rankInvalidation.reset()
+	b.consecutiveZeroHitRankFlushes = 0
+}
+
+// KeepsHigherRanks reports whether a pod seeding a batch should keep feasible nodes
+// beyond the lowest rank.
+func (b *OpportunisticBatch) KeepsHigherRanks() bool {
+	return b != nil && !b.disabled && b.consecutiveZeroHitRankFlushes < rankInvalidationBackoffThreshold
 }
 
 // InvalidateNodeRanks records that node ranks may have changed since a RankNodes plugin
@@ -213,6 +233,11 @@ func (b *OpportunisticBatch) GetNodeHint(ctx context.Context, pod *v1.Pod, signa
 	// Invalidations are taken even when there is nothing to drop,
 	// so that they can't hit a state that is created after them.
 	allRanksInvalidated, invalidatedNode := b.rankInvalidation.take()
+
+	// Backoff is scoped to a single PodGroup scheduling cycle.
+	if !state.IsPodGroupSchedulingCycle() || cycleCount != b.lastCycle.cycleCount {
+		b.consecutiveZeroHitRankFlushes = 0
+	}
 
 	// If we don't have state that we can use, then return an empty hint.
 	// The state is dropped, otherwise the following pods would find it unusable again and
@@ -270,7 +295,9 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, signature
 	if hintedNode == chosenNode {
 		if b.state != nil {
 			b.state.hintPending = false
+			b.state.hadHit = true
 		}
+		b.consecutiveZeroHitRankFlushes = 0
 		logger.V(4).Info("OpportunisticBatch skipping set state because hint was provided",
 			"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "chosenNode", chosenNode)
 		metrics.BatchAttemptStats.WithLabelValues(b.handle.ProfileName(), metrics.BatchAttemptHintUsed).Inc()
@@ -316,6 +343,9 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, signature
 // logUnusableState our batch state because we can't keep it up to date.
 // Record the reason for our invalidation in the stats.
 func (b *OpportunisticBatch) logUnusableState(logger klog.Logger, cycleCount int64, reason string, err ...error) {
+	if reason != metrics.BatchFlushRankInvalidated {
+		b.consecutiveZeroHitRankFlushes = 0
+	}
 	metrics.BatchCacheFlushed.WithLabelValues(b.handle.ProfileName(), reason).Inc()
 	keysAndValues := []any{"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "reason", reason}
 	if joinedErr := errors.Join(err...); joinedErr != nil {
@@ -366,8 +396,16 @@ func (b *OpportunisticBatch) batchStateCompatible(ctx context.Context, pod *v1.P
 	// Ranked batches belong to one PodGroup scheduling cycle and hold only while no
 	// node other than the previously chosen one had its rank invalidated.
 	if b.state.sortedNodes.Ranked() {
+		if !state.IsPodGroupSchedulingCycle() || cycleCount != b.lastCycle.cycleCount {
+			b.consecutiveZeroHitRankFlushes = 0
+			b.logUnusableState(logger, cycleCount, metrics.BatchFlushRankInvalidated)
+			return false
+		}
 		otherNodeInvalidated := allRanksInvalidated || (invalidatedNode != "" && invalidatedNode != b.lastCycle.chosenNode)
-		if otherNodeInvalidated || !state.IsPodGroupSchedulingCycle() || cycleCount != b.lastCycle.cycleCount {
+		if otherNodeInvalidated {
+			if !b.state.hadHit {
+				b.consecutiveZeroHitRankFlushes++
+			}
 			b.logUnusableState(logger, cycleCount, metrics.BatchFlushRankInvalidated)
 			return false
 		}
