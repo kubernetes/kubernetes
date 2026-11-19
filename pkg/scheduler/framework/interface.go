@@ -471,6 +471,12 @@ type Framework interface {
 	// (such as a narrowed placement) or reverts tentative reservations from a failed evaluation.
 	FlushBatch()
 
+	// BatchKeepsHigherRanks reports whether a pod seeding a batch should keep feasible
+	// nodes beyond the lowest rank. It returns false when opportunistic batching is
+	// unavailable or has backed off after consecutive zero-hit ranked batch flushes
+	// (rank_invalidated, pod_incompatible, or pod_nominated within a PodGroup scheduling cycle).
+	BatchKeepsHigherRanks() bool
+
 	// RunRawScorePlugins runs only the Score() phase of each active scoring plugin for a single node,
 	// without NormalizeScore or weighting and returns pre-NormalizeScore values.
 	RunRawScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
