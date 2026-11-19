@@ -387,6 +387,21 @@ type NominatedNodeNameGetter interface {
 	TracksNominationInMemory(pod *v1.Pod) bool
 }
 
+// NodeRankInvalidator is implemented by the handle that the framework passes to plugins.
+// It lets a plugin report that the order returned by a RankNodesPlugin no longer holds,
+// typically from Reserve or Unreserve, where the state that the ranks are derived from changes.
+// The framework then stops reusing cached ranks that no longer hold.
+type NodeRankInvalidator interface {
+	// InvalidateNodeRanks reports that the ranks of multiple or unspecified nodes may have changed.
+	// It is safe for concurrent use.
+	InvalidateNodeRanks()
+	// InvalidateNodeRank reports that the rank of nodeName alone may have changed.
+	// If nodeName is the node chosen for the previous pod, opportunistic batching can still
+	// reuse the remaining cached candidates, re-ranking only when nodeName remains feasible.
+	// It is safe for concurrent use.
+	InvalidateNodeRank(nodeName string)
+}
+
 // Framework manages the set of plugins in use by the scheduling framework.
 // Configured plugins are called at specified points in a scheduling context.
 type Framework interface {
@@ -394,6 +409,7 @@ type Framework interface {
 	NominatedNodeNameGetter
 	NominationExtensionsRunner
 	VictimExtensionsRunner
+	NodeRankInvalidator
 
 	// PreEnqueuePlugins returns the registered preEnqueue plugins.
 	PreEnqueuePlugins() []fwk.PreEnqueuePlugin
