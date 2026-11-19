@@ -177,7 +177,8 @@ func newBatchTestFramework(ctx context.Context, scorePl *configurableScorePlugin
 }
 
 type testSortedScoredNodes struct {
-	Nodes []string
+	Nodes    []string
+	IsRanked bool
 }
 
 var _ framework.SortedScoredNodes = &testSortedScoredNodes{}
@@ -192,12 +193,31 @@ func (t *testSortedScoredNodes) Len() int {
 	return len(t.Nodes)
 }
 
+func (t *testSortedScoredNodes) Ranked() bool {
+	return t.IsRanked
+}
+
+func (t *testSortedScoredNodes) TopRanked() (string, int, bool) {
+	if !t.IsRanked || len(t.Nodes) == 0 {
+		return "", 0, false
+	}
+	return t.Nodes[0], 0, true
+}
+
+func (t *testSortedScoredNodes) LastPoppedRank(string) (int, bool) {
+	return 0, false
+}
+
 func (t *testSortedScoredNodes) UnorderedList() []fwk.NodePluginScores {
 	result := make([]fwk.NodePluginScores, len(t.Nodes))
 	for i, name := range t.Nodes {
 		result[i] = fwk.NodePluginScores{Name: name}
 	}
 	return result
+}
+
+func (t *testSortedScoredNodes) UnorderedRanks() []int {
+	return nil
 }
 
 func newTestNodes(n []string) *testSortedScoredNodes {

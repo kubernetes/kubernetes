@@ -158,8 +158,19 @@ func NewPodsToActivate() *PodsToActivate {
 type SortedScoredNodes interface {
 	Pop() fwk.NodePluginScores
 	Len() int
+	// Ranked reports whether the nodes are ordered by node rank first.
+	Ranked() bool
+	// TopRanked returns the name and rank of the next node Pop would return,
+	// or ok=false if the list is empty or not ranked.
+	TopRanked() (nodeName string, rank int, ok bool)
+	// LastPoppedRank returns the rank of the node most recently returned by Pop,
+	// if that node was nodeName and the list is ranked.
+	LastPoppedRank(nodeName string) (int, bool)
 	// UnorderedList returns all nodes in heap-internal order (not sorted by score).
 	UnorderedList() []fwk.NodePluginScores
+	// UnorderedRanks returns the ranks corresponding to UnorderedList in the same
+	// heap-internal order, or nil if the nodes are not ranked.
+	UnorderedRanks() []int
 }
 
 // NodeWithRank associates a NodeInfo with a non-negative integer rank.
