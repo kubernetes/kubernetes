@@ -51,7 +51,6 @@ type OpportunisticBatch struct {
 	lastCycle   schedulingCycle
 	handle      batchHandle
 	maxBatchAge time.Duration
-	disabled    bool
 
 	// rankInvalidation tracks pending node rank invalidations reported by plugins.
 	rankInvalidation rankInvalidation
@@ -154,20 +153,6 @@ const (
 	rankInvalidationBackoffThreshold = 2
 )
 
-// SetDisabled disables or re-enables opportunistic batching and clears any cached batch state.
-func (b *OpportunisticBatch) SetDisabled(disabled bool) {
-	if b == nil {
-		return
-	}
-	b.disabled = disabled
-	b.flush()
-}
-
-// IsDisabled reports whether opportunistic batching is currently disabled.
-func (b *OpportunisticBatch) IsDisabled() bool {
-	return b == nil || b.disabled
-}
-
 // flush drops the cached results without counting a flush in the metrics. It is meant for
 // callers whose cluster view changes (such as switching placements) or that revert tentative
 // reservations after a failed evaluation: nothing is wrong with the results, they just no
@@ -185,7 +170,7 @@ func (b *OpportunisticBatch) flush() {
 // KeepsHigherRanks reports whether a pod seeding a batch should keep feasible nodes
 // beyond the lowest rank.
 func (b *OpportunisticBatch) KeepsHigherRanks() bool {
-	return b != nil && !b.disabled && b.consecutiveZeroHitRankFlushes < rankInvalidationBackoffThreshold
+	return b != nil && b.consecutiveZeroHitRankFlushes < rankInvalidationBackoffThreshold
 }
 
 // InvalidateNodeRanks records that node ranks may have changed since a RankNodes plugin
@@ -212,7 +197,7 @@ func (b *OpportunisticBatch) InvalidateNodeRank(nodeName string) {
 // was invalidated) and competes with the cached candidates, otherwise the cached order is reused as it stands. Returns
 // "" and drops the state when it can't be used.
 func (b *OpportunisticBatch) GetNodeHint(ctx context.Context, pod *v1.Pod, signature fwk.PodSignature, state fwk.CycleState, cycleCount int64) string {
-	if b.disabled {
+	if b == nil {
 		return ""
 	}
 	logger := klog.FromContext(ctx)
@@ -267,7 +252,7 @@ func (b *OpportunisticBatch) GetNodeHint(ctx context.Context, pod *v1.Pod, signa
 
 // StoreScheduleResults stores results from scheduling for use as a batch later.
 func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes framework.SortedScoredNodes, cycleCount int64) {
-	if b.disabled {
+	if b == nil {
 		return
 	}
 	logger := klog.FromContext(ctx)
