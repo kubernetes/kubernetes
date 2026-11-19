@@ -60,6 +60,11 @@ type batchState struct {
 	signature    fwk.PodSignature
 	sortedNodes  framework.SortedScoredNodes
 	creationTime time.Time
+	// hintPending is set when GetNodeHint pops a candidate from sortedNodes and
+	// cleared when StoreScheduleResults commits the result. If a pod fails after
+	// popping a hint without calling StoreScheduleResults, the next GetNodeHint
+	// flushes the batch instead of skipping the popped candidate.
+	hintPending bool
 }
 
 type schedulingCycle struct {
@@ -78,13 +83,24 @@ func (b *OpportunisticBatch) SetDisabled(disabled bool) {
 		return
 	}
 	b.disabled = disabled
-	b.state = nil
-	b.lastCycle = schedulingCycle{}
+	b.flush()
 }
 
 // IsDisabled reports whether opportunistic batching is currently disabled.
 func (b *OpportunisticBatch) IsDisabled() bool {
 	return b == nil || b.disabled
+}
+
+// flush drops the cached results without counting a flush in the metrics. It is meant for
+// callers whose cluster view changes (such as switching placements) or that revert tentative
+// reservations after a failed evaluation: nothing is wrong with the results, they just no
+// longer describe the snapshot state.
+func (b *OpportunisticBatch) flush() {
+	if b == nil {
+		return
+	}
+	b.state = nil
+	b.lastCycle = schedulingCycle{}
 }
 
 // GetNodeHint provides a hint for the pod based on the filtering and scoring results of previous cycles. Caching works
@@ -127,6 +143,7 @@ func (b *OpportunisticBatch) GetNodeHint(ctx context.Context, pod *v1.Pod, signa
 	// Otherwise, pop the head of the list in our state and return it as
 	// a hint. Also record it in our data to compare on storage.
 	hint = b.state.sortedNodes.Pop().Name
+	b.state.hintPending = true
 	logger.V(3).Info("OpportunisticBatch provided node hint",
 		"profile", b.handle.ProfileName(), "pod", klog.KObj(pod), "cycleCount", cycleCount, "hint", hint,
 		"remainingNodes", b.state.sortedNodes.Len())
@@ -151,6 +168,9 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, signature
 		"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "hintedNode", hintedNode, "chosenNode", chosenNode)
 
 	if hintedNode == chosenNode {
+		if b.state != nil {
+			b.state.hintPending = false
+		}
 		logger.V(4).Info("OpportunisticBatch skipping set state because hint was provided",
 			"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "chosenNode", chosenNode)
 		metrics.BatchAttemptStats.WithLabelValues(b.handle.ProfileName(), metrics.BatchAttemptHintUsed).Inc()
@@ -213,15 +233,13 @@ func (b *OpportunisticBatch) batchStateCompatible(ctx context.Context, pod *v1.P
 	}
 	logger := klog.FromContext(ctx)
 
-	// In this case, a previous pod was scheduled by another profile or failed to schedule,
+	// In this case, a previous pod was scheduled by another profile or failed to schedule
+	// (including popping a hint without committing a result in StoreScheduleResults),
 	// meaning we can't use the state anymore.
-	if cycleCount != b.lastCycle.cycleCount+1 {
-		// In case of PodGroup scheduling cycle, multiple pods can share the same cycle count.
-		// The batch state can be reused in that case.
-		if !b.genericWorkloadEnabled || cycleCount != b.lastCycle.cycleCount {
-			b.logUnusableState(logger, cycleCount, metrics.BatchFlushPodSkipped)
-			return false
-		}
+	sameCycleAllowed := b.genericWorkloadEnabled && cycleCount == b.lastCycle.cycleCount
+	if b.state.hintPending || (cycleCount != b.lastCycle.cycleCount+1 && !sameCycleAllowed) {
+		b.logUnusableState(logger, cycleCount, metrics.BatchFlushPodSkipped)
+		return false
 	}
 
 	// Pods with a nominated node should bypass opportunistic batching.
