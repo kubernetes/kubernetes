@@ -10429,6 +10429,104 @@ func TestMakeEnvironmentVariablesWithFileKeyRef(t *testing.T) {
 	}
 }
 
+// TestMakeEnvironmentVariablesWithFileKeyRefSymlinks verifies that a FileKeyRef
+// is resolved inside its volume: a symlink that leads out of the volume is
+// rejected, and a symlink that stays inside the volume is followed.
+func TestMakeEnvironmentVariablesWithFileKeyRefSymlinks(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("creating symlinks requires elevated privileges on Windows")
+	}
+	tCtx := ktesting.Init(t)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EnvFiles, true)
+
+	// Layout:
+	//   <tmp>/outside/secret.env       a file that the pod must not read
+	//   <tmp>/vol/real/app.env         a file inside the volume
+	//   <tmp>/vol/inside -> real       relative symlink that stays inside
+	//   <tmp>/vol/abs -> <tmp>/outside absolute symlink that leaves the volume
+	//   <tmp>/vol/abs-in -> /real      absolute symlink (rejected even if re-rooted inside)
+	//   <tmp>/vol/abs-host -> <tmp>/vol/real absolute symlink to host path inside volume
+	//   <tmp>/vol/rel -> ../outside    relative symlink that leaves the volume
+	//   <tmp>/vol/file.env -> ../outside/secret.env
+	//   <tmp>/vol/dangling -> ../outside/missing.env
+	tmpDir := t.TempDir()
+	outside := filepath.Join(tmpDir, "outside")
+	vol := filepath.Join(tmpDir, "vol")
+	require.NoError(t, os.MkdirAll(outside, 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(vol, "real"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.env"), []byte("KEY='leaked'\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(vol, "real", "app.env"), []byte("KEY='benign'\n"), 0644))
+	require.NoError(t, os.Symlink("real", filepath.Join(vol, "inside")))
+	require.NoError(t, os.Symlink(outside, filepath.Join(vol, "abs")))
+	require.NoError(t, os.Symlink("/real", filepath.Join(vol, "abs-in")))
+	require.NoError(t, os.Symlink(filepath.Join(vol, "real"), filepath.Join(vol, "abs-host")))
+	require.NoError(t, os.Symlink(filepath.Join("..", "outside"), filepath.Join(vol, "rel")))
+	require.NoError(t, os.Symlink(filepath.Join("..", "outside", "secret.env"), filepath.Join(vol, "file.env")))
+	require.NoError(t, os.Symlink(filepath.Join("..", "outside", "missing.env"), filepath.Join(vol, "dangling")))
+
+	testCases := []struct {
+		name          string
+		path          string
+		optional      bool
+		expectedValue string
+		expectedError bool
+	}{
+		{name: "regular file", path: "real/app.env", expectedValue: "benign"},
+		{name: "symlink that stays inside the volume", path: "inside/app.env", expectedValue: "benign"},
+		{name: "absolute directory symlink that leaves the volume", path: "abs/secret.env", expectedError: true},
+		{name: "absolute symlink targeting volume-relative path is rejected", path: "abs-in/app.env", expectedError: true},
+		{name: "absolute symlink targeting host path inside volume is rejected", path: "abs-host/app.env", expectedError: true},
+		{name: "relative directory symlink that leaves the volume", path: "rel/secret.env", expectedError: true},
+		{name: "file symlink that leaves the volume", path: "file.env", expectedError: true},
+		{name: "leading slash path is rejected", path: "/real/app.env", expectedError: true},
+		{name: "optional does not hide leading slash path", path: "/real/app.env", optional: true, expectedError: true},
+		{name: "optional does not hide a symlink that leaves the volume", path: "abs/secret.env", optional: true, expectedError: true},
+		{name: "optional does not hide a dangling symlink that leaves the volume", path: "dangling", optional: true, expectedError: true},
+		{name: "optional does not hide a dotdot path that leaves the volume", path: "../outside/secret.env", optional: true, expectedError: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			container := &v1.Container{
+				Env: []v1.EnvVar{{
+					Name: "KEY",
+					ValueFrom: &v1.EnvVarSource{
+						FileKeyRef: &v1.FileKeySelector{
+							VolumeName: "config-volume",
+							Path:       tc.path,
+							Key:        "KEY",
+							Optional:   new(tc.optional),
+						},
+					},
+				}},
+			}
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-namespace", UID: "test-pod-uid"},
+				Spec: v1.PodSpec{
+					Containers:         []v1.Container{*container},
+					EnableServiceLinks: new(false),
+				},
+			}
+			podVolumes := kubecontainer.VolumeMap{
+				"config-volume": {Mounter: &testVolumeMounter{path: vol}},
+			}
+
+			envs, err := kl.makeEnvironmentVariables(tCtx, pod, container, "192.168.1.1", []string{"192.168.1.1"}, podVolumes)
+			if tc.expectedError {
+				require.ErrorContains(t, err, "couldn't parse env file")
+				assert.Empty(t, envs)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []kubecontainer.EnvVar{{Name: "KEY", Value: tc.expectedValue}}, envs)
+		})
+	}
+}
+
 type Envs []kubecontainer.EnvVar
 
 func (e Envs) Len() int           { return len(e) }
