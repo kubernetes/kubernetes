@@ -25,7 +25,9 @@ import (
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	draapi "k8s.io/dynamic-resource-allocation/api"
+	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/klog/v2"
 	configv1 "k8s.io/kube-scheduler/config/v1"
@@ -68,7 +70,11 @@ type FrameworkComponents struct {
 	// DRA components required for registering event handlers.
 	resourceClaimCache   *assumecache.AssumeCache
 	resourceSliceTracker *resourceslicetracker.Tracker
-	draManager           fwk.SharedDRAManager
+	draManager           *dynamicresources.DefaultDRAManager
+
+	// registeredHandlers holds the informer event handler registrations created
+	// by FrameworkComponents so callers can wait for their initial sync.
+	registeredHandlers []cache.ResourceEventHandlerRegistration
 
 	// podGroupHierarchyTracker tracks the known pods of each PodGroup and the ready child
 	// groups of each CompositePodGroup.
@@ -86,17 +92,51 @@ var defaultComponentsOptions = schedulerOptions{
 }
 
 // NewFrameworkComponents initializes the shared dependencies required across
-// scheduler framework profiles.
+// scheduler framework profiles for standalone consumers.
+//
+// Note that scheduler.New does not call NewFrameworkComponents; it calls the
+// unexported newFrameworkComponents directly and wires event handlers itself
+// via addAllEventHandlers.
 //
 // Callers must invoke NewFrameworkComponents before starting the shared
 // informer factory so that any required informers are registered prior to Start().
+//
+// NewFrameworkComponents calls metrics.Register(), which registers all
+// scheduler metrics in the global legacyregistry. Callers must not invoke
+// metrics.InitMetrics() because reassigning the package-level metric variables
+// causes a data race.
 func NewFrameworkComponents(ctx context.Context, client clientset.Interface, informerFactory informers.SharedInformerFactory, opts ...Option) (*FrameworkComponents, error) {
 	options := defaultComponentsOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
 
-	return newFrameworkComponents(ctx, client, informerFactory, options)
+	metrics.Register()
+
+	comps, err := newFrameworkComponents(ctx, client, informerFactory, options)
+	if err != nil {
+		return nil, err
+	}
+
+	// Standalone callers do not invoke scheduler.New / addAllEventHandlers, so
+	// register extendedResourceCache on the DeviceClasses informer here.
+	// scheduler.New instead chains its queue event handler onto
+	// extendedResourceCache before registering it on the informer.
+	if feature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) {
+		logger := klog.FromContext(ctx)
+		erCache := comps.draManager.DeviceClassResolver().(*extendedresourcecache.ExtendedResourceCache)
+		reg, err := informerFactory.Resource().V1().DeviceClasses().Informer().AddEventHandlerWithOptions(
+			erCache,
+			cache.HandlerOptions{Logger: &logger},
+		)
+		if err != nil {
+			comps.resourceSliceTracker.Stop()
+			return nil, fmt.Errorf("couldn't add event handler for DeviceClass extendedResourceCache: %w", err)
+		}
+		comps.registeredHandlers = append(comps.registeredHandlers, reg)
+	}
+
+	return comps, nil
 }
 
 func newFrameworkComponents(ctx context.Context,
@@ -145,6 +185,11 @@ func newFrameworkComponents(ctx context.Context,
 	}
 	draManager := dynamicresources.NewDRAManager(ctx, resourceClaimCache, resourceSliceTracker, informerFactory)
 
+	registeredHandlers := []cache.ResourceEventHandlerRegistration{
+		resourceSliceTracker,
+		draManager.ClaimHandlerRegistration(),
+	}
+
 	var apiDispatcher *apidispatcher.APIDispatcher
 	if feature.DefaultFeatureGate.Enabled(features.SchedulerAsyncAPICalls) {
 		apiDispatcher = apidispatcher.New(client, int(options.parallelism), apicalls.Relevances)
@@ -166,6 +211,7 @@ func newFrameworkComponents(ctx context.Context,
 		resourceClaimCache:       resourceClaimCache,
 		resourceSliceTracker:     resourceSliceTracker,
 		draManager:               draManager,
+		registeredHandlers:       registeredHandlers,
 		podGroupHierarchyTracker: podGroupHierarchyTracker,
 		client:                   client,
 		informerFactory:          informerFactory,
@@ -178,11 +224,20 @@ func (c *FrameworkComponents) GetCache() internalcache.Cache {
 	return c.cache
 }
 
+// WaitForHandlersSync waits for all informer event handlers registered by
+// FrameworkComponents (such as DRA caches and trackers) to finish processing
+// their initial informer lists.
+func (c *FrameworkComponents) WaitForHandlersSync(ctx context.Context) error {
+	return waitForHandlersSync(ctx, c.registeredHandlers)
+}
+
 // NewFrameworkMap builds the map of scheduling framework profiles from the
 // resolved configurations and shared components.
 //
-// It must run before the informer factory is started because it instantiates
-// informers (such as CSINodes) that Start() would otherwise never run.
+// It must run at least once before the informer factory is started because
+// plugin initialization instantiates informers (such as CSINodes) and registers
+// informer indexers (such as DynamicResources's podResourceClaimIndex) that
+// cannot be added after Start().
 //
 // snapshot is injected into every framework profile as its SharedLister;
 // Scheduler passes the scheduler's internal cache snapshot, while library
@@ -190,6 +245,10 @@ func (c *FrameworkComponents) GetCache() internalcache.Cache {
 //
 // opts allows callers to pass additional framework options (such as custom
 // PreemptionManager or other runtime options) to customize the framework.
+//
+// Callers that invoke NewFrameworkMap multiple times against the same
+// FrameworkComponents must call Close on discarded profile maps to release
+// per-profile plugin resources.
 func NewFrameworkMap(
 	ctx context.Context,
 	c *FrameworkComponents,
@@ -209,7 +268,7 @@ func NewFrameworkMap(
 		frameworkruntime.WithClientSet(c.client),
 		frameworkruntime.WithKubeConfig(c.options.kubeConfig),
 		frameworkruntime.WithInformerFactory(c.informerFactory),
-		frameworkruntime.WithSharedDRAManager(c.draManager),
+		frameworkruntime.WithSharedDRAManager(c.draManager.WithIsolatedInFlightAllocations()),
 		frameworkruntime.WithSharedPodGroupHierarchyTracker(c.podGroupHierarchyTracker),
 		frameworkruntime.WithSnapshotSharedLister(snapshot),
 		frameworkruntime.WithMutableSnapshotLister(snapshot),
