@@ -279,7 +279,10 @@ func (p *cadvisorStatsProvider) ListPodCPUAndMemoryStats(ctx context.Context) ([
 			podStats.Memory = memory
 			podStats.Swap = cadvisorInfoToSwapStats(podInfo)
 		}
-		result = append(result, *podStats)
+		// Only report stats for pods known to the kubelet, mirroring ListPodStats.
+		if _, found := p.statusProvider.GetPodStatus(podUID); found {
+			result = append(result, *podStats)
+		}
 	}
 
 	return result, nil
