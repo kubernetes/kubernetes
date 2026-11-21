@@ -28,6 +28,7 @@ import (
 	"golang.org/x/time/rate"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/runner"
@@ -62,19 +63,24 @@ func TestProxyRulesInUserNS(t *testing.T) {
 	networkInterfacer.AddInterfaceAddr(&itf, addrs)
 
 	fp := &Proxier{
-		ipFamily:            v1.IPv4Protocol,
-		nftables:            nft,
-		masqueradeMark:      "0x4000",
-		masqueradeRule:      "mark set mark or 0x4000",
-		conntrack:           conntrack.NewFake(),
-		localDetector:       detectLocal,
-		nodeName:            testNodeName,
+		nftables:  nft,
+		conntrack: conntrack.NewFake(),
+
 		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
-		nodeIP:              netutils.ParseIPSloppy(testNodeIP),
-		nodePortAddresses:   proxyutil.NewNodePortAddresses(v1.IPv4Protocol, nodePortAddresses),
-		networkInterfacer:   networkInterfacer,
-		serviceCIDRs:        serviceCIDRs,
-		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		logger:         klog.FromContext(t.Context()),
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: networkInterfacer,
+
+		ipFamily:          v1.IPv4Protocol,
+		masqueradeMark:    "0x4000",
+		masqueradeRule:    "mark set mark or 0x4000",
+		localDetector:     detectLocal,
+		nodeName:          testNodeName,
+		nodeIP:            netutils.ParseIPSloppy(testNodeIP),
+		nodePortAddresses: proxyutil.NewNodePortAddresses(v1.IPv4Protocol, nodePortAddresses),
+		serviceCIDRs:      serviceCIDRs,
 	}
 	fp.init()
 	fp.setInitialized(true)
