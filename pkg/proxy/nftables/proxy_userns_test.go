@@ -90,7 +90,7 @@ func TestProxyRulesInUserNS(t *testing.T) {
 		serviceNodePorts:    newNFTElementStorage("map", serviceNodePortsMap),
 		hairpinConnections:  newNFTElementStorage("set", hairpinConnectionsSet),
 	}
-	fp.setInitialized(true)
+	fp.initialized.Store(true)
 	fp.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", fp.syncProxyRules, 0, 30*time.Second, time.Minute)
 
 	if err := fp.syncProxyRules(); err != nil {

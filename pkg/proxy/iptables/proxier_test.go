@@ -138,7 +138,7 @@ func NewFakeProxier(ipt utiliptables.Interface) *Proxier {
 			metrics.LocalhostNodePortAcceptedNFAcctCounter:     true,
 		},
 	}
-	p.setInitialized(true)
+	p.initialized.Store(true)
 	p.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", p.syncProxyRules, 0, 30*time.Second, time.Minute)
 	return p
 }
