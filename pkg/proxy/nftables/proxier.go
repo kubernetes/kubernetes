@@ -143,75 +143,80 @@ func NewDualStackProxier(
 
 // Proxier is an nftables-based proxy
 type Proxier struct {
-	// ipFamily defines the IP family which this proxier is tracking.
-	ipFamily v1.IPFamily
+	// Interfaces to the nftables and conntrack subsystems
+	nftables  knftables.Interface
+	conntrack conntrack.Interface
 
-	// endpointsChanges and serviceChanges contains all changes to endpoints and
-	// services that happened since nftables was synced. For a single object,
-	// changes are accumulated, i.e. previous is state from before all of them,
-	// current is state after applying all of those.
-	endpointsChanges *proxy.EndpointsChangeTracker
+	// Service/Endpoint change trackers. These are updated by the
+	// Service/EndpointSlice informers, but have their own internal locks and so don't
+	// require holding the Proxier's mutex.
 	serviceChanges   *proxy.ServiceChangeTracker
+	endpointsChanges *proxy.EndpointsChangeTracker
 
-	mu             sync.Mutex // protects the following fields
-	svcPortMap     proxy.ServicePortMap
-	endpointsMap   proxy.EndpointsMap
-	topologyLabels map[string]string
-	// endpointSlicesSynced, and servicesSynced are set to true
-	// when corresponding objects are synced after startup. This is used to avoid
-	// updating nftables with some partial data after kube-proxy restart.
-	endpointSlicesSynced bool
-	servicesSynced       bool
-	lastFullSync         time.Time
-	needFullSync         bool
-	initialized          atomic.Bool
-	syncRunner           *runner.BoundedFrequencyRunner // governs calls to syncProxyRules
-	syncPeriod           time.Duration
-	flushed              bool
+	// syncRunner governs calls to syncProxyRules
+	syncRunner *runner.BoundedFrequencyRunner
 
-	// These are effectively const and do not need the mutex to be held.
-	nftables       knftables.Interface
-	masqueradeAll  bool
-	masqueradeMark string
-	masqueradeRule string
-	conntrack      conntrack.Interface
-	localDetector  proxyutil.LocalTrafficDetector
-	nodeName       string
-	nodeIP         net.IP
-
-	serviceHealthServer healthcheck.ServiceHealthServer
+	// The proxy-wide healthz server and the HealthCheckNodePort server
 	healthzServer       *healthcheck.ProxyHealthServer
-
-	// nodePortAddresses selects the interfaces where nodePort works.
-	nodePortAddresses *proxyutil.NodePortAddresses
-	// networkInterfacer defines an interface for several net library functions.
-	// Inject for test purpose.
-	networkInterfacer proxyutil.NetworkInterfacer
-
-	// staleChains contains information about chains to be deleted later
-	staleChains map[string]time.Time
-
-	// serviceCIDRs is a comma separated list of ServiceCIDRs belonging to the IPFamily
-	// which proxier is operating on, can be directly consumed by knftables.
-	serviceCIDRs string
-
-	logger         klog.Logger
-	logRateLimiter *rate.Limiter
-
-	clusterIPs          *nftElementStorage
-	serviceIPs          *nftElementStorage
-	firewallIPs         *nftElementStorage
-	noEndpointServices  *nftElementStorage
-	noEndpointNodePorts *nftElementStorage
-	serviceNodePorts    *nftElementStorage
-	hairpinConnections  *nftElementStorage
-
-	// localhostNodePortRejects holds the (proto . port) keys of localhost NodePorts
-	// that kube-proxy rejects rather than serving.
-	localhostNodePortRejects *nftElementStorage
+	serviceHealthServer healthcheck.ServiceHealthServer
 
 	// localhostNodePortProxy handles userspace proxying of NodePorts on localhost
 	localhostNodePortProxy *localnodeportproxy.LocalNodePortProxy
+
+	// logging
+	logger         klog.Logger
+	logRateLimiter *rate.Limiter
+
+	// Fields that exist only to be overridden by unit tests
+	networkInterfacer proxyutil.NetworkInterfacer
+
+	// Configuration
+	ipFamily          v1.IPFamily
+	masqueradeAll     bool
+	masqueradeMark    string
+	masqueradeRule    string
+	localDetector     proxyutil.LocalTrafficDetector
+	nodeName          string
+	nodeIP            net.IP
+	nodePortAddresses *proxyutil.NodePortAddresses
+	syncPeriod        time.Duration
+
+	// All of the fields above are constant after construction time and can be
+	// accessed without any locking. Everything after this point is mutable and may be
+	// accessed from different threads, so they should only be accessed when `mu` is
+	// held.
+	mu sync.Mutex
+
+	// Initialization/sync status
+	initialized          atomic.Bool
+	servicesSynced       bool
+	endpointSlicesSynced bool
+	needFullSync         bool
+	lastFullSync         time.Time
+	flushed              bool
+
+	// Service and Endpoint maps; these are updated from the change trackers at the
+	// start of each sync.
+	svcPortMap   proxy.ServicePortMap
+	endpointsMap proxy.EndpointsMap
+
+	// Topology and ServiceCIDR info, updated by the Node and ServiceCIDR informers
+	topologyLabels map[string]string
+	serviceCIDRs   string
+
+	// The nftElementStorages keep track of set/map elements between syncs, so we can
+	// optimize partial syncs.
+	clusterIPs               *nftElementStorage
+	serviceIPs               *nftElementStorage
+	firewallIPs              *nftElementStorage
+	noEndpointServices       *nftElementStorage
+	noEndpointNodePorts      *nftElementStorage
+	serviceNodePorts         *nftElementStorage
+	hairpinConnections       *nftElementStorage
+	localhostNodePortRejects *nftElementStorage
+
+	// staleChains contains information about chains to be deleted later
+	staleChains map[string]time.Time
 }
 
 // Proxier implements proxy.Provider
@@ -253,28 +258,35 @@ func NewProxier(ctx context.Context,
 	minSyncPeriod := config.MinSyncPeriod.Duration
 
 	proxier := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		syncPeriod:               syncPeriod,
-		nftables:                 nft,
-		masqueradeAll:            config.Linux.MasqueradeAll,
-		masqueradeMark:           masqueradeMark,
-		masqueradeRule:           fmt.Sprintf("mark set mark or %s", masqueradeMark),
-		conntrack:                conntrack.New(),
-		localDetector:            localDetector,
-		nodeName:                 nodeName,
-		nodeIP:                   nodeIP,
-		serviceHealthServer:      serviceHealthServer,
-		healthzServer:            healthzServer,
-		nodePortAddresses:        nodePortAddresses,
-		networkInterfacer:        proxyutil.RealNetwork{},
-		staleChains:              make(map[string]time.Time),
-		logger:                   logger,
-		logRateLimiter:           rate.NewLimiter(rate.Every(24*time.Hour), 1),
+		nftables:  nft,
+		conntrack: conntrack.New(),
+
+		serviceChanges:   proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
+		endpointsChanges: proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
+
+		healthzServer:       healthzServer,
+		serviceHealthServer: serviceHealthServer,
+
+		logger:         logger,
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: proxyutil.RealNetwork{},
+
+		ipFamily:          ipFamily,
+		masqueradeAll:     config.Linux.MasqueradeAll,
+		masqueradeMark:    masqueradeMark,
+		masqueradeRule:    fmt.Sprintf("mark set mark or %s", masqueradeMark),
+		localDetector:     localDetector,
+		nodeName:          nodeName,
+		nodeIP:            nodeIP,
+		nodePortAddresses: nodePortAddresses,
+		syncPeriod:        syncPeriod,
+
+		needFullSync: true,
+
+		svcPortMap:   make(proxy.ServicePortMap),
+		endpointsMap: make(proxy.EndpointsMap),
+
 		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
 		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
 		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
@@ -283,6 +295,8 @@ func NewProxier(ctx context.Context,
 		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
 		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
 		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
+
+		staleChains: make(map[string]time.Time),
 	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {

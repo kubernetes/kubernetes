@@ -115,26 +115,34 @@ func NewFakeProxier(ipFamily v1.IPFamily) (*knftables.Fake, *Proxier) {
 		nodeIP = netutils.ParseIPSloppy(testNodeIPv6)
 	}
 	p := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, testNodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		nftables:                 nft,
-		masqueradeMark:           "0x4000",
-		masqueradeRule:           "mark set mark or 0x4000",
-		conntrack:                conntrack.NewFake(),
-		localDetector:            detectLocal,
-		nodeName:                 testNodeName,
-		serviceHealthServer:      healthcheck.NewFakeServiceHealthServer(),
-		nodeIP:                   nodeIP,
-		nodePortAddresses:        proxyutil.NewNodePortAddresses(ipFamily, nodePortAddresses),
-		networkInterfacer:        networkInterfacer,
-		staleChains:              make(map[string]time.Time),
-		serviceCIDRs:             serviceCIDRs,
-		logger:                   klog.TODO(), // klog.FromContext(t.Context())
-		logRateLimiter:           rate.NewLimiter(rate.Every(24*time.Hour), 1),
+		nftables:  nft,
+		conntrack: conntrack.NewFake(),
+
+		serviceChanges:   proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
+		endpointsChanges: proxy.NewEndpointsChangeTracker(ipFamily, testNodeName, newEndpointInfo, nil),
+
+		// No unit tests require healthzServer to be set
+		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
+
+		logger:         klog.TODO(), // klog.FromContext(t.Context())
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: networkInterfacer,
+
+		ipFamily:          ipFamily,
+		masqueradeMark:    "0x4000",
+		masqueradeRule:    "mark set mark or 0x4000",
+		localDetector:     detectLocal,
+		nodeName:          testNodeName,
+		nodeIP:            nodeIP,
+		nodePortAddresses: proxyutil.NewNodePortAddresses(ipFamily, nodePortAddresses),
+
+		needFullSync: true,
+
+		svcPortMap:   make(proxy.ServicePortMap),
+		endpointsMap: make(proxy.EndpointsMap),
+		serviceCIDRs: serviceCIDRs,
+
 		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
 		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
 		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
@@ -143,6 +151,8 @@ func NewFakeProxier(ipFamily v1.IPFamily) (*knftables.Fake, *Proxier) {
 		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
 		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
 		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
+
+		staleChains: make(map[string]time.Time),
 	}
 	p.initialized.Store(true)
 	p.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", p.syncProxyRules, 0, 30*time.Second, time.Minute)
