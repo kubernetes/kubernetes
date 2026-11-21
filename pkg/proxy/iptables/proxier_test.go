@@ -109,17 +109,21 @@ func NewFakeProxier(ipt utiliptables.Interface) *Proxier {
 	networkInterfacer.AddInterfaceAddr(&itf1, addrs1)
 
 	p := &Proxier{
-		ipFamily:            ipfamily,
-		iptables:            ipt,
-		masqueradeMark:      "0x4000",
-		conntrack:           conntrack.NewFake(),
-		localDetector:       detectLocal,
-		nodeName:            testNodeName,
+		iptables:  ipt,
+		conntrack: conntrack.NewFake(),
+
 		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
-		nodeIP:              netutils.ParseIPSloppy(testNodeIP),
-		localhostNodePorts:  true,
-		nodePortAddresses:   proxyutil.NewNodePortAddresses(ipfamily, nil),
-		networkInterfacer:   networkInterfacer,
+
+		networkInterfacer: networkInterfacer,
+
+		ipFamily:           ipfamily,
+		masqueradeMark:     "0x4000",
+		localDetector:      detectLocal,
+		nodeName:           testNodeName,
+		nodeIP:             netutils.ParseIPSloppy(testNodeIP),
+		localhostNodePorts: true,
+		nodePortAddresses:  proxyutil.NewNodePortAddresses(ipfamily, nil),
+
 		nfAcctCounters: map[string]bool{
 			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: true,
 			metrics.LocalhostNodePortAcceptedNFAcctCounter:     true,

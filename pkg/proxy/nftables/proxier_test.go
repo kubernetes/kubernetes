@@ -115,20 +115,24 @@ func NewFakeProxier(ipFamily v1.IPFamily) (*knftables.Fake, *Proxier) {
 		nodeIP = netutils.ParseIPSloppy(testNodeIPv6)
 	}
 	p := &Proxier{
-		ipFamily:            ipFamily,
-		nftables:            nft,
-		masqueradeMark:      "0x4000",
-		masqueradeRule:      "mark set mark or 0x4000",
-		conntrack:           conntrack.NewFake(),
-		localDetector:       detectLocal,
-		nodeName:            testNodeName,
+		nftables:  nft,
+		conntrack: conntrack.NewFake(),
+
 		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
-		nodeIP:              nodeIP,
-		nodePortAddresses:   proxyutil.NewNodePortAddresses(ipFamily, nodePortAddresses),
-		networkInterfacer:   networkInterfacer,
-		serviceCIDRs:        serviceCIDRs,
-		logger:              klog.TODO(), // klog.FromContext(t.Context())
-		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		logger:         klog.TODO(), // klog.FromContext(t.Context())
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: networkInterfacer,
+
+		ipFamily:          ipFamily,
+		masqueradeMark:    "0x4000",
+		masqueradeRule:    "mark set mark or 0x4000",
+		localDetector:     detectLocal,
+		nodeName:          testNodeName,
+		nodeIP:            nodeIP,
+		nodePortAddresses: proxyutil.NewNodePortAddresses(ipFamily, nodePortAddresses),
+		serviceCIDRs:      serviceCIDRs,
 	}
 	p.init()
 	p.initialized.Store(true)
