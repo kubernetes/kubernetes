@@ -38,5 +38,5 @@ var (
 const (
 	defaultKubeBinaryVersion = "1.39"
 	kubePatchVersion         = 0
-	kubePreReleaseVersion    = "alpha.0"
+	kubePreReleaseVersion    = "alpha.1"
 )
