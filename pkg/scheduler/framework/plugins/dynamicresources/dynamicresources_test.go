@@ -7831,3 +7831,99 @@ func TestNew_PodResourceClaimIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateResourceClaimAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		workloadClaims   bool
+		groupAlias       string
+		wantGroupBinding bool
+	}{
+		{name: "workload-claims-disabled"},
+		{name: "workload-claims-enabled", workloadClaims: true},
+		{name: "podgroup-binding-after-duplicate", workloadClaims: true, groupAlias: resourceName2},
+		{name: "same-claim-pod-binding-first", workloadClaims: true, groupAlias: "alias", wantGroupBinding: true},
+		{name: "same-claim-podgroup-binding-first", workloadClaims: true, groupAlias: resourceName, wantGroupBinding: true},
+	} {
+		for _, allocated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/allocated=%t", tc.name, allocated), func(t *testing.T) {
+				tCtx := ktesting.Init(t)
+				featuregatetesting.SetFeatureGatesDuringTest(tCtx, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.DRAWorkloadResourceClaims: tc.workloadClaims,
+					features.GenericWorkload:           true,
+				})
+				pod := podWithClaimName.DeepCopy()
+				pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, v1.PodResourceClaim{Name: "alias", ResourceClaimName: &claimName})
+				claim := pendingClaim.DeepCopy()
+				if allocated {
+					claim = allocatedClaim.DeepCopy()
+				}
+				claims := []*resourceapi.ResourceClaim{claim}
+				var groups []*schedulingapi.PodGroup
+				deviceSlice := workerNodeSlice
+				if tc.groupAlias != "" {
+					pod.Spec.SchedulingGroup = &v1.PodSchedulingGroup{PodGroupName: new(podGroupName)}
+					group := podGroupWithClaimName.DeepCopy()
+					group.Spec.ResourceClaims[0].Name = tc.groupAlias
+					groups = append(groups, group)
+					if tc.groupAlias == resourceName2 {
+						// A distinct claim after the duplicate must keep its PodGroup binding.
+						pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, v1.PodResourceClaim{Name: resourceName2, ResourceClaimName: &claimName2})
+						group.Spec.ResourceClaims[0].ResourceClaimName = &claimName2
+						claims = append(claims, pendingClaim2.DeepCopy())
+						deviceSlice = largeWorkerNodeSlice.DeepCopy()
+						deviceSlice.Spec.Devices = deviceSlice.Spec.Devices[:2]
+					}
+				}
+				testCtx := setup(tCtx, nil, []*v1.Node{workerNode}, claims, []*resourceapi.DeviceClass{deviceClass}, groups, []apiruntime.Object{deviceSlice}, feature.Features{
+					EnableDRAWorkloadResourceClaims:    tc.workloadClaims,
+					EnableDRADeviceBindingConditions:   true,
+					EnableDRAResourceClaimDeviceStatus: true,
+					EnableDRASchedulerFilterTimeout:    true,
+				}, false, nil)
+				_, status := testCtx.p.PreFilter(tCtx, testCtx.state, pod, testCtx.nodeInfos)
+				require.True(t, status.IsSuccess(), "PreFilter: %v", status.AsError())
+				status = testCtx.p.Filter(tCtx, testCtx.state, pod, testCtx.nodeInfos[0])
+				require.True(t, status.IsSuccess(), "Filter: %v", status.AsError())
+				status = testCtx.p.Reserve(tCtx, testCtx.state, pod, nodeName)
+				require.True(t, status.IsSuccess(), "Reserve: %v", status.AsError())
+				status = testCtx.p.PreBind(tCtx, testCtx.state, pod, nodeName)
+				require.True(t, status.IsSuccess(), "PreBind: %v", status.AsError())
+				client := testCtx.client.ResourceV1().ResourceClaims(namespace)
+				stored, err := client.Get(tCtx, claim.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.NotNil(t, stored.Status.Allocation)
+				assert.Len(t, stored.Status.Allocation.Devices.Results, 1)
+				require.Len(t, stored.Status.ReservedFor, 1)
+				if tc.wantGroupBinding {
+					assert.Equal(t, []resourceapi.ResourceClaimConsumerReference{podGroupReservation}, stored.Status.ReservedFor)
+				} else {
+					assert.Equal(t, pod.UID, stored.Status.ReservedFor[0].UID)
+				}
+
+				// Repeated Unreserve must preserve other consumers and PodGroup reservations.
+				otherConsumer := resourceapi.ResourceClaimConsumerReference{Resource: "pods", Name: "other-pod", UID: "other-pod-uid"}
+				stored.Status.ReservedFor = append(stored.Status.ReservedFor, otherConsumer)
+				_, err = client.UpdateStatus(tCtx, stored, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				testCtx.p.Unreserve(tCtx, testCtx.state, pod, nodeName)
+				testCtx.p.Unreserve(tCtx, testCtx.state, pod, nodeName)
+				stored, err = client.Get(tCtx, claim.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.NotNil(t, stored.Status.Allocation)
+				expectedReservations := []resourceapi.ResourceClaimConsumerReference{otherConsumer}
+				if tc.wantGroupBinding {
+					expectedReservations = []resourceapi.ResourceClaimConsumerReference{podGroupReservation, otherConsumer}
+				}
+				assert.Equal(t, expectedReservations, stored.Status.ReservedFor)
+				assert.Empty(t, testCtx.listInFlightClaims())
+				if tc.groupAlias == resourceName2 {
+					stored, err := client.Get(tCtx, claimName2, metav1.GetOptions{})
+					require.NoError(t, err)
+					require.NotNil(t, stored.Status.Allocation)
+					assert.Equal(t, []resourceapi.ResourceClaimConsumerReference{podGroupReservation}, stored.Status.ReservedFor)
+				}
+			})
+		}
+	}
+}
