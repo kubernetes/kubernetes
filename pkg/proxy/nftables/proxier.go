@@ -207,8 +207,8 @@ type Proxier struct {
 	// optimize partial syncs.
 	cachedElements map[string]*nftElementStorage
 
-	// staleChains contains information about chains to be deleted later
-	staleChains map[string]time.Time
+	persistentChains sets.Set[string]
+	staleChains      map[string]time.Time
 }
 
 // Proxier implements proxy.Provider
@@ -305,6 +305,7 @@ func (proxier *Proxier) init() {
 		localhostNodePortRejectMap: newNFTElementStorage("map", localhostNodePortRejectMap),
 	}
 
+	proxier.persistentChains = sets.New[string]()
 	proxier.staleChains = make(map[string]time.Time)
 }
 
@@ -465,6 +466,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Table{
 		Comment: new("rules for kube-proxy"),
 	})
+	proxier.persistentChains.Clear()
 
 	// Do an extra "add+delete" once to ensure all previous base chains in the table
 	// will be recreated. Otherwise, altering properties (e.g. priority) of these
@@ -490,12 +492,12 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		}
 		tx.Add(chain)
 		tx.Flush(chain)
+		proxier.persistentChains.Insert(bc.name)
 	}
 
 	// Create and flush ordinary chains and add rules jumping to them
-	createdChains := sets.New[string]()
 	for _, c := range nftablesJumpChains {
-		ensureChain(c.dstChain, tx, createdChains, false)
+		ensureChain(c.dstChain, tx, proxier.persistentChains, false)
 		tx.Add(&knftables.Rule{
 			Chain: c.srcChain,
 			Rule: knftables.Concat(
@@ -507,7 +509,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 
 	// Ensure all of our other "top-level" chains exist
 	for _, chain := range []string{servicesChain, clusterIPsCheckChain, masqueradingChain} {
-		ensureChain(chain, tx, createdChains, false)
+		ensureChain(chain, tx, proxier.persistentChains, false)
 	}
 
 	// add hairpin-connections set
@@ -619,6 +621,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Chain: rejectChain,
 		Rule:  "reject",
 	})
+	proxier.persistentChains.Insert(rejectChain)
 
 	tx.Add(&knftables.Rule{
 		Chain: serviceEndpointsCheckChain,
@@ -658,7 +661,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		counter := metrics.LocalhostNodePortRejectedCounterName(protocol)
 		tx.Add(&knftables.Counter{Name: counter})
 		chain := localhostNodePortRejectChainName(protocol)
-		ensureChain(chain, tx, createdChains, false)
+		ensureChain(chain, tx, proxier.persistentChains, false)
 		tx.Add(&knftables.Rule{
 			Chain: chain,
 			Rule:  knftables.Concat("counter name", fmt.Sprintf("%q", counter), "reject"),
@@ -680,7 +683,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Comment: new("destinations that are subject to LoadBalancerSourceRanges"),
 	})
 
-	ensureChain(firewallCheckChain, tx, createdChains, false)
+	ensureChain(firewallCheckChain, tx, proxier.persistentChains, false)
 	tx.Add(&knftables.Rule{
 		Chain: firewallCheckChain,
 		Rule: knftables.Concat(
@@ -997,14 +1000,6 @@ func servicePortEndpointChainNameBase(servicePortName *proxy.ServicePortName, pr
 	// length of 252, well over chainNameBaseLengthMax (240), so truncation is
 	// theoretically possible (though incredibly unlikely).
 	return hashAndTruncate(name)
-}
-
-func isServiceChainName(chainString string) bool {
-	// The chains returned from servicePortChainNameBase and
-	// servicePortEndpointChainNameBase will always have at least one "/" in them.
-	// Since none of our "stock" chain names use slashes, we can distinguish them this
-	// way.
-	return strings.Contains(chainString, "/")
 }
 
 func isAffinitySetName(set string) bool {
@@ -1795,15 +1790,17 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	// now, and record the time that they become stale in staleChains so they can be
 	// deleted later.
 	for chain := range existingChains {
-		if isServiceChainName(chain) {
-			if !activeChains.Has(chain) {
-				tx.Flush(&knftables.Chain{
-					Name: chain,
-				})
-				proxier.staleChains[chain] = start
-			} else {
-				delete(proxier.staleChains, chain)
-			}
+		switch {
+		case proxier.persistentChains.Has(chain):
+			continue
+		case activeChains.Has(chain):
+			// No longer stale if it was before.
+			delete(proxier.staleChains, chain)
+		default:
+			tx.Flush(&knftables.Chain{
+				Name: chain,
+			})
+			proxier.staleChains[chain] = start
 		}
 	}
 
