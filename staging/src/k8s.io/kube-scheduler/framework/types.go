@@ -544,19 +544,24 @@ type Resource interface {
 type ImageStateSummary struct {
 	// Size of the image
 	Size int64
-	// Used to track how many nodes have this image, it is computed from the Nodes field below
-	// during the execution of Snapshot.
+	// Used to track how many nodes have this image. Maintained directly by the scheduler cache
+	// (or computed from Nodes during Snapshot when Nodes is non-nil).
 	NumNodes int
-	// A set of node names for nodes having this image present. This field is used for
-	// keeping track of the nodes during update/add/remove events.
+	// A set of node names for nodes having this image present. Left nil by the in-tree
+	// scheduler cache (which tracks node membership via internal bitsets), and consulted
+	// by Snapshot only when non-nil.
 	Nodes sets.Set[string]
 }
 
 // Snapshot returns a copy without Nodes field of ImageStateSummary
 func (iss *ImageStateSummary) Snapshot() *ImageStateSummary {
+	numNodes := iss.NumNodes
+	if iss.Nodes != nil {
+		numNodes = iss.Nodes.Len()
+	}
 	return &ImageStateSummary{
 		Size:     iss.Size,
-		NumNodes: iss.Nodes.Len(),
+		NumNodes: numNodes,
 	}
 }
 
