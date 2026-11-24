@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -38,6 +39,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 	csitrans "k8s.io/csi-translation-lib"
 	csilibplugins "k8s.io/csi-translation-lib/plugins"
+	"k8s.io/klog/v2"
+	klogtesting "k8s.io/klog/v2/ktesting"
 	"k8s.io/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -662,14 +665,23 @@ func TestCSILimits(t *testing.T) {
 				randomVolumeIDPrefix: rand.String(32),
 				translator:           csiTranslator,
 			}
-			_, gotPreFilterStatus := p.PreFilter(ctx, nil, test.newPod, nil)
+			state := framework.NewCycleState()
+			_, gotPreFilterStatus := p.PreFilter(ctx, state, test.newPod, nil)
 			if diff := cmp.Diff(test.wantPreFilterStatus, gotPreFilterStatus, statusCmpOpts...); diff != "" {
 				t.Errorf("PreFilter status does not match (-want, +got):\n%s", diff)
 			}
 			if gotPreFilterStatus.Code() != fwk.Skip {
-				gotStatus := p.Filter(ctx, nil, test.newPod, node)
+				gotStatus := p.Filter(ctx, state, test.newPod, node)
 				if diff := cmp.Diff(test.wantStatus, gotStatus, statusCmpOpts...); diff != "" {
-					t.Errorf("Filter status does not match (-want, +got):\n%s", diff)
+					t.Errorf("Filter status with CycleState does not match (-want, +got):\n%s", diff)
+				}
+				gotClonedStatus := p.Filter(ctx, state.Clone(), test.newPod, node)
+				if diff := cmp.Diff(test.wantStatus, gotClonedStatus, statusCmpOpts...); diff != "" {
+					t.Errorf("Filter status with cloned CycleState does not match (-want, +got):\n%s", diff)
+				}
+				gotFallbackStatus := p.Filter(ctx, nil, test.newPod, node)
+				if diff := cmp.Diff(test.wantStatus, gotFallbackStatus, statusCmpOpts...); diff != "" {
+					t.Errorf("Filter fallback status does not match (-want, +got):\n%s", diff)
 				}
 			}
 		})
@@ -1396,15 +1408,368 @@ func TestVolumeLimitScalingGate(t *testing.T) {
 			}
 
 			// Ensure PreFilter doesn't skip
-			_, preStatus := p.PreFilter(ctx, nil, newPod, nil)
+			state := framework.NewCycleState()
+			_, preStatus := p.PreFilter(ctx, state, newPod, nil)
 			if preStatus.Code() == fwk.Skip {
 				t.Fatalf("unexpected PreFilter Skip")
 			}
-			gotStatus := p.Filter(ctx, nil, newPod, node)
-
+			gotStatus := p.Filter(ctx, state, newPod, node)
 			if diff := cmp.Diff(tt.wantStatus, gotStatus, statusCmpOpts...); diff != "" {
-				t.Errorf("Filter status does not match (-want, +got):\n%s", diff)
+				t.Errorf("Filter status with CycleState does not match (-want, +got):\n%s", diff)
+			}
+			gotFallbackStatus := p.Filter(ctx, nil, newPod, node)
+			if diff := cmp.Diff(tt.wantStatus, gotFallbackStatus, statusCmpOpts...); diff != "" {
+				t.Errorf("Filter fallback status does not match (-want, +got):\n%s", diff)
 			}
 		})
 	}
+}
+
+type errCSIDriverLister struct {
+	err error
+}
+
+func (l errCSIDriverLister) Get(string) (*storagev1.CSIDriver, error) {
+	return nil, l.err
+}
+
+func (l errCSIDriverLister) List(labels.Selector) ([]*storagev1.CSIDriver, error) {
+	return nil, l.err
+}
+
+func TestCSILimitsPreFilterCycleStateParity(t *testing.T) {
+	t.Run("multi-node CycleState immutability and concurrent Clone", func(t *testing.T) {
+		newPod := st.MakePod().PVC("csi-ebs.csi.aws.com-0").PVC("csi-ebs.csi.aws.com-0").Obj()
+		statelessPod := st.MakePod().Name("stateless").Obj()
+		missingPVCPod := st.MakePod().Name("missing-pvc").PVC("does-not-exist").Obj()
+		sharedPodA := st.MakePod().Name("shared-a").PVC("csi-ebs.csi.aws.com-0").Obj()
+		sharedPodADup := st.MakePod().Name("shared-a-dup").PVC("csi-ebs.csi.aws.com-0").Obj()
+		existingPod1 := st.MakePod().Name("existing-1").PVC("csi-ebs.csi.aws.com-1").Obj()
+		existingPod2 := st.MakePod().Name("existing-2").PVC("csi-ebs.csi.aws.com-2").Obj()
+		inlineExistingPod := st.MakePod().Name("inline-existing").Volume(v1.Volume{
+			Name: "aws-inline",
+			VolumeSource: v1.VolumeSource{
+				//nolint:staticcheck // SA1019: intentionally testing deprecated in-tree AWSElasticBlockStore CSI migration
+				AWSElasticBlockStore: &v1.AWSElasticBlockStoreVolumeSource{VolumeID: "aws-inline-vol"},
+			},
+		}).Obj()
+
+		makeNode := func(name string, limit int32, pods ...*v1.Pod) (*framework.NodeInfo, *storagev1.CSINode) {
+			ni := framework.NewNodeInfo(pods...)
+			ni.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+			cn := &storagev1.CSINode{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec: storagev1.CSINodeSpec{
+					Drivers: []storagev1.CSINodeDriver{
+						{
+							Name:        ebsCSIDriverName,
+							NodeID:      name,
+							Allocatable: &storagev1.VolumeNodeResources{Count: new(limit)},
+						},
+					},
+				},
+			}
+			enableMigrationOnNode(cn, csilibplugins.AWSEBSInTreePluginName)
+			return ni, cn
+		}
+
+		// nodeA: over limit (3 attached vs limit 1), but newPod shares csi-ebs.csi.aws.com-0 -> newCount == 0 -> Success.
+		nodeA, csiNodeA := makeNode("node-a", 1, statelessPod, missingPVCPod, sharedPodA, sharedPodADup, existingPod1, existingPod2)
+		// nodeB: at limit (1 existing pod + 1 VolumeAttachment = 2 vs limit 2), newCount == 1 -> Unschedulable.
+		nodeB, csiNodeB := makeNode("node-b", 2, existingPod1)
+		// nodeC: under limit (1 inline migratable existing pod + 1 PVC pod = 2 vs limit 3), newCount == 1 -> Success.
+		nodeC, csiNodeC := makeNode("node-c", 3, inlineExistingPod, existingPod1)
+
+		pvNameB := "csi-ebs.csi.aws.com-2"
+		vaB := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-node-b"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				NodeName: "node-b",
+				Attacher: ebsCSIDriverName,
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvNameB},
+			},
+		}
+		fakecli := fake.NewClientset(csiNodeA, csiNodeB, csiNodeC, vaB)
+		informerFactory := informers.NewSharedInformerFactory(fakecli, 0)
+		if err := informerFactory.Storage().V1().VolumeAttachments().Informer().AddIndexers(cache.Indexers{vaIndexKey: volumeAttachmentIndexer}); err != nil {
+			t.Fatal(err)
+		}
+		// Register CSINode informer before starting.
+		csiNodeLister := informerFactory.Storage().V1().CSINodes().Lister()
+		_, ctx := ktesting.NewTestContext(t)
+		informerFactory.StartWithContext(ctx)
+		informerFactory.WaitForCacheSyncWithContext(ctx)
+
+		p := &CSILimits{
+			csiManager:               NewCSIManager(csiNodeLister),
+			pvLister:                 getFakeCSIPVLister("csi", ebsCSIDriverName),
+			pvcLister:                getFakeCSIPVCLister("csi", scName, ebsCSIDriverName),
+			scLister:                 getFakeCSIStorageClassLister(scName, ebsCSIDriverName),
+			vaLister:                 informerFactory.Storage().V1().VolumeAttachments().Lister(),
+			vaIndexer:                informerFactory.Storage().V1().VolumeAttachments().Informer().GetIndexer(),
+			csiDriverLister:          getFakeCSIDriverListerWithPreventPodSchedulingIfMissing(ebsCSIDriverName),
+			enableVolumeLimitScaling: true,
+			randomVolumeIDPrefix:     rand.String(32),
+			translator:               csitrans.New(),
+		}
+
+		nodes := []fwk.NodeInfo{nodeA, nodeB, nodeC}
+		wantCodes := []fwk.Code{fwk.Success, fwk.Unschedulable, fwk.Success}
+
+		state := framework.NewCycleState()
+		_, preStatus := p.PreFilter(ctx, state, newPod, nodes)
+		if !preStatus.IsSuccess() {
+			t.Fatalf("unexpected PreFilter status: %v", preStatus)
+		}
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				cloned := state.Clone()
+				for i, n := range nodes {
+					gotState := p.Filter(ctx, state, newPod, n)
+					gotClone := p.Filter(ctx, cloned, newPod, n)
+					gotFallback := p.Filter(ctx, nil, newPod, n)
+					if gotState.Code() != wantCodes[i] {
+						t.Errorf("node %d CycleState code = %v, want %v", i, gotState.Code(), wantCodes[i])
+					}
+					if diff := cmp.Diff(gotFallback, gotState, statusCmpOpts...); diff != "" {
+						t.Errorf("node %d CycleState parity mismatch:\n%s", i, diff)
+					}
+					if diff := cmp.Diff(gotFallback, gotClone, statusCmpOpts...); diff != "" {
+						t.Errorf("node %d cloned CycleState parity mismatch:\n%s", i, diff)
+					}
+				}
+			})
+		}
+		wg.Wait()
+	})
+
+	t.Run("multi-limited CSI drivers and CSIDriver lister error", func(t *testing.T) {
+		multiPod := st.MakePod().
+			PVC("csi-ebs.csi.aws.com-0").
+			PVC("csi-ebs.csi.aws.com-1").
+			PVC("csi-pd.csi.storage.gke.io-0").
+			Obj()
+		existingGCEPod := st.MakePod().Name("existing-gce").PVC("csi-pd.csi.storage.gke.io-1").Obj()
+		drivers := []string{ebsCSIDriverName, gceCSIDriverName}
+
+		for _, limit := range []int32{2, 3} {
+			node, csiNode := getNodeWithPodAndVolumeLimits("csinode", []*v1.Pod{existingGCEPod}, limit, drivers...)
+			fakecli := buildFakeClientWithVALister(1, gceCSIDriverName)
+			informerFactory := informers.NewSharedInformerFactory(fakecli, 0)
+			if err := informerFactory.Storage().V1().VolumeAttachments().Informer().AddIndexers(cache.Indexers{vaIndexKey: volumeAttachmentIndexer}); err != nil {
+				t.Fatal(err)
+			}
+			_, ctx := ktesting.NewTestContext(t)
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			p := &CSILimits{
+				csiManager:               NewCSIManager(getFakeCSINodeLister(csiNode)),
+				pvLister:                 getFakeCSIPVLister("csi", drivers...),
+				pvcLister:                getFakeCSIPVCLister("csi", scName, drivers...),
+				scLister:                 getFakeCSIStorageClassLister(scName, ebsCSIDriverName),
+				vaLister:                 informerFactory.Storage().V1().VolumeAttachments().Lister(),
+				vaIndexer:                informerFactory.Storage().V1().VolumeAttachments().Informer().GetIndexer(),
+				csiDriverLister:          getFakeCSIDriverListerWithPreventPodSchedulingIfMissing(drivers...),
+				enableVolumeLimitScaling: true,
+				randomVolumeIDPrefix:     rand.String(32),
+				translator:               csitrans.New(),
+			}
+
+			state := framework.NewCycleState()
+			_, preStatus := p.PreFilter(ctx, state, multiPod, []fwk.NodeInfo{node})
+			if !preStatus.IsSuccess() {
+				t.Fatalf("unexpected PreFilter status: %v", preStatus)
+			}
+			gotWithState := p.Filter(ctx, state, multiPod, node)
+			gotWithoutState := p.Filter(ctx, nil, multiPod, node)
+			if diff := cmp.Diff(gotWithoutState, gotWithState, statusCmpOpts...); diff != "" {
+				t.Errorf("limit=%d multi-driver parity mismatch (-withoutState +withState):\n%s", limit, diff)
+			}
+
+			// Verify CSIDriverLister non-NotFound error parity.
+			p.csiDriverLister = errCSIDriverLister{err: errors.New("synthetic csidriver lister failure")}
+			errState := framework.NewCycleState()
+			_, _ = p.PreFilter(ctx, errState, multiPod, []fwk.NodeInfo{node})
+			gotErrWithState := p.Filter(ctx, errState, multiPod, node)
+			gotErrWithoutState := p.Filter(ctx, nil, multiPod, node)
+			if diff := cmp.Diff(gotErrWithoutState, gotErrWithState, statusCmpOpts...); diff != "" {
+				t.Errorf("CSIDriverLister error parity mismatch (-withoutState +withState):\n%s", diff)
+			}
+		}
+	})
+
+	t.Run("V(5) limit logging parity", func(t *testing.T) {
+		newPod := st.MakePod().PVC("csi-ebs.csi.aws.com-0").Obj()
+		hasLimitLog := func(t *testing.T, existing []*v1.Pod, useCycleState bool) bool {
+			t.Helper()
+			logger := klogtesting.NewLogger(t, klogtesting.NewConfig(klogtesting.Verbosity(5), klogtesting.BufferLogs(true)))
+			ctx := klog.NewContext(t.Context(), logger)
+			node, csiNode := getNodeWithPodAndVolumeLimits("csinode", existing, 2, ebsCSIDriverName)
+			fakecli := buildFakeClientWithVALister(0, ebsCSIDriverName)
+			informerFactory := informers.NewSharedInformerFactory(fakecli, 0)
+			if err := informerFactory.Storage().V1().VolumeAttachments().Informer().AddIndexers(cache.Indexers{vaIndexKey: volumeAttachmentIndexer}); err != nil {
+				t.Fatal(err)
+			}
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			p := &CSILimits{
+				csiManager:           NewCSIManager(getFakeCSINodeLister(csiNode)),
+				pvLister:             getFakeCSIPVLister("csi", ebsCSIDriverName),
+				pvcLister:            getFakeCSIPVCLister("csi", scName, ebsCSIDriverName),
+				scLister:             getFakeCSIStorageClassLister(scName, ebsCSIDriverName),
+				vaIndexer:            informerFactory.Storage().V1().VolumeAttachments().Informer().GetIndexer(),
+				randomVolumeIDPrefix: rand.String(32),
+				translator:           csitrans.New(),
+			}
+
+			var state fwk.CycleState
+			if useCycleState {
+				state = framework.NewCycleState()
+				_, _ = p.PreFilter(ctx, state, newPod, []fwk.NodeInfo{node})
+			}
+			if st := p.Filter(ctx, state, newPod, node); !st.IsSuccess() {
+				t.Fatalf("unexpected Filter status: %v", st)
+			}
+			underlier, ok := logger.GetSink().(klogtesting.Underlier)
+			if !ok {
+				t.Fatal("expected klogtesting.Underlier log sink")
+			}
+			for _, entry := range underlier.GetBuffer().Data() {
+				if entry.Message == "Found plugin volume limits" {
+					return true
+				}
+			}
+			return false
+		}
+
+		// Empty node (newCount == 1): both CycleState fast path and Fallback must log at V(5).
+		if !hasLimitLog(t, nil, true) || !hasLimitLog(t, nil, false) {
+			t.Errorf("expected V(5) 'Found plugin volume limits' log on empty node when newCount > 0")
+		}
+		// Shared RWX volume already attached (newCount == 0): neither path should log at V(5).
+		sharedExisting := []*v1.Pod{st.MakePod().Name("existing-shared").PVC("csi-ebs.csi.aws.com-0").Obj()}
+		if hasLimitLog(t, sharedExisting, true) || hasLimitLog(t, sharedExisting, false) {
+			t.Errorf("unexpected V(5) 'Found plugin volume limits' log when newCount == 0")
+		}
+	})
+}
+
+func BenchmarkCSILimitsFilter(b *testing.B) {
+	ctx := b.Context()
+	newPod := st.MakePod().Namespace("default").PVC("csi-ebs.csi.aws.com-0").Obj()
+
+	var objs []runtime.Object
+	objs = append(objs,
+		&storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: scName},
+			Provisioner: ebsCSIDriverName,
+		},
+		&storagev1.CSIDriver{
+			ObjectMeta: metav1.ObjectMeta{Name: ebsCSIDriverName},
+		},
+	)
+	for j := range 4 {
+		volName := fmt.Sprintf("csi-%s-%d", ebsCSIDriverName, j)
+		objs = append(objs,
+			&v1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: volName},
+				Spec: v1.PersistentVolumeSpec{
+					PersistentVolumeSource: v1.PersistentVolumeSource{
+						CSI: &v1.CSIPersistentVolumeSource{
+							Driver:       ebsCSIDriverName,
+							VolumeHandle: volName,
+						},
+					},
+				},
+			},
+			&v1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: volName},
+				Spec:       v1.PersistentVolumeClaimSpec{VolumeName: volName},
+			},
+		)
+	}
+
+	const numNodes = 100
+	nodes := make([]fwk.NodeInfo, numNodes)
+	for i := range numNodes {
+		nodeName := fmt.Sprintf("node-%d", i)
+		objs = append(objs, &storagev1.CSINode{
+			ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+			Spec: storagev1.CSINodeSpec{
+				Drivers: []storagev1.CSINodeDriver{
+					{
+						Name:        ebsCSIDriverName,
+						NodeID:      nodeName,
+						Allocatable: &storagev1.VolumeNodeResources{Count: new(int32(10))},
+					},
+				},
+			},
+		})
+		pods := make([]*v1.Pod, 0, 21)
+		for pIdx := range 20 {
+			pods = append(pods, st.MakePod().Namespace("default").Name(fmt.Sprintf("%s-stateless-%d", nodeName, pIdx)).Obj())
+		}
+		pods = append(pods, st.MakePod().Namespace("default").Name(fmt.Sprintf("%s-csi", nodeName)).PVC("csi-ebs.csi.aws.com-1").Obj())
+		ni := framework.NewNodeInfo(pods...)
+		ni.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})
+		nodes[i] = ni
+	}
+
+	fakecli := fake.NewClientset(objs...)
+	informerFactory := informers.NewSharedInformerFactory(fakecli, 0)
+	if err := informerFactory.Storage().V1().VolumeAttachments().Informer().AddIndexers(cache.Indexers{vaIndexKey: volumeAttachmentIndexer}); err != nil {
+		b.Fatal(err)
+	}
+	pvLister := informerFactory.Core().V1().PersistentVolumes().Lister()
+	pvcLister := informerFactory.Core().V1().PersistentVolumeClaims().Lister()
+	scLister := informerFactory.Storage().V1().StorageClasses().Lister()
+	vaLister := informerFactory.Storage().V1().VolumeAttachments().Lister()
+	csiDriverLister := informerFactory.Storage().V1().CSIDrivers().Lister()
+	csiNodeLister := informerFactory.Storage().V1().CSINodes().Lister()
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	p := &CSILimits{
+		csiManager:               NewCSIManager(csiNodeLister),
+		pvLister:                 pvLister,
+		pvcLister:                pvcLister,
+		scLister:                 scLister,
+		vaLister:                 vaLister,
+		vaIndexer:                informerFactory.Storage().V1().VolumeAttachments().Informer().GetIndexer(),
+		csiDriverLister:          csiDriverLister,
+		enableVolumeLimitScaling: true,
+		randomVolumeIDPrefix:     rand.String(32),
+		translator:               csitrans.New(),
+	}
+
+	b.Run("Fallback", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, n := range nodes {
+				if st := p.Filter(ctx, nil, newPod, n); !st.IsSuccess() {
+					b.Fatalf("unexpected Filter status: %v", st)
+				}
+			}
+		}
+	})
+
+	b.Run("PreFilterCycleState", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			state := framework.NewCycleState()
+			_, preStatus := p.PreFilter(ctx, state, newPod, nodes)
+			if !preStatus.IsSuccess() {
+				b.Fatalf("unexpected PreFilter status: %v", preStatus)
+			}
+			for _, n := range nodes {
+				if st := p.Filter(ctx, state, newPod, n); !st.IsSuccess() {
+					b.Fatalf("unexpected Filter status: %v", st)
+				}
+			}
+		}
+	})
 }
