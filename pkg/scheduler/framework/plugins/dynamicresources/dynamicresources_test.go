@@ -1838,12 +1838,14 @@ func TestUnreserveSharedPendingAllocation(t *testing.T) {
 	require.ErrorIs(tCtx, status.AsError(), ErrDeviceBindingTimeout, "PreBind of the Pod which stores the allocation")
 	status = testCtx.p.PreBind(tCtx, states[1], pods[1], nodeName)
 	require.ErrorContains(tCtx, status.AsError(), "got allocated elsewhere in the meantime", "PreBind of the other Pod")
+	require.Len(tCtx, testCtx.listInFlightClaims(), 1, "the second Pod still holds its share")
 	storedClaim, err := testCtx.client.ResourceV1().ResourceClaims(namespace).Get(tCtx, claimName, metav1.GetOptions{})
 	tCtx.ExpectNoError(err, "get claim")
 	require.NotNil(tCtx, storedClaim.Status.Allocation, "allocation stored by PreBind")
 	testCtx.assumeAheadOfInformer(tCtx, claimBeforePreBind, storedClaim)
 
 	testCtx.p.Unreserve(tCtx, states[0], pods[0], nodeName)
+	require.Len(tCtx, testCtx.listInFlightClaims(), 1, "the first Unreserve must not release the second share")
 	testCtx.p.Unreserve(tCtx, states[1], pods[1], nodeName)
 
 	assert.Empty(tCtx, testCtx.listInFlightClaims(), "in-flight claims")
