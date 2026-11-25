@@ -1365,9 +1365,8 @@ type testPluginCase struct {
 	metrics          func(ktesting.TContext, compbasemetrics.Gatherer)
 }
 
-// TestConsumedCapacityPreBindHandoff checks that a second claim fits before,
-// during, and after the first allocation moves from pending to persisted.
-// PreBind can defer pending-allocation cleanup while waiting for binding conditions.
+// TestConsumedCapacityPreBindHandoff checks that a second claim fits before
+// and after the first allocation moves from pending to persisted.
 func TestConsumedCapacityPreBindHandoff(t *testing.T) {
 	testConsumedCapacityPreBindHandoff(ktesting.Init(t))
 }
@@ -1396,16 +1395,11 @@ func testConsumedCapacityPreBindHandoff(tCtx ktesting.TContext) {
 	require.True(tCtx, status.IsSuccess(), "one pending allocation consumes two of four shares: %v", status)
 	state, err := getStateData(cycle)
 	require.NoError(tCtx, err)
-	// PreBind may wait for binding conditions after persisting the allocation.
-	persisted, cleanup, err := tc.p.bindClaim(tCtx, state, 0, podWithClaimName, nodeName)
+	persisted, err := tc.p.bindClaim(tCtx, state, 0, podWithClaimName, nodeName)
 	require.NoError(tCtx, err)
 	require.NotNil(tCtx, persisted.Status.Allocation)
-	require.NotNil(tCtx, cleanup)
 	_, status = filter(secondPod)
-	require.True(tCtx, status.IsSuccess(), "the persisted allocation must not be counted again while still pending: %v", status)
-	cleanup()
-	_, status = filter(secondPod)
-	require.True(tCtx, status.IsSuccess(), "the persisted allocation remains counted once after cleanup: %v", status)
+	require.True(tCtx, status.IsSuccess(), "the persisted allocation must be counted once: %v", status)
 }
 
 // TestSharedCounterPreBindHandoff checks that capacity and counter consumption
@@ -1469,13 +1463,72 @@ func testSharedCounterPreBindHandoff(tCtx ktesting.TContext) {
 	checkConsumption("pending")
 	state, err := getStateData(cycle)
 	require.NoError(tCtx, err)
-	persisted, cleanup, err := tc.p.bindClaim(tCtx, state, 0, podWithClaimName, nodeName)
+	persisted, err := tc.p.bindClaim(tCtx, state, 0, podWithClaimName, nodeName)
 	require.NoError(tCtx, err)
 	require.NotNil(tCtx, persisted.Status.Allocation)
-	require.NotNil(tCtx, cleanup)
-	checkConsumption("persisted but still pending")
-	cleanup()
-	checkConsumption("after cleanup")
+	checkConsumption("persisted")
+}
+
+// TestPreBindWaitDoesNotHoldDeletedClaimDevices covers a pod which waits in
+// PreBind for binding conditions after its claim got stored. Once that claim
+// is deleted, another pod must be able to allocate the device before
+// Unreserve of the waiting pod runs.
+func TestPreBindWaitDoesNotHoldDeletedClaimDevices(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	feats := feature.Features{
+		EnableDRADeviceBindingConditions:   true,
+		EnableDRAResourceClaimDeviceStatus: true,
+		EnableDRASchedulerFilterTimeout:    true,
+	}
+	testCtx := setup(tCtx, nil, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{pendingClaim, claim2}, []*resourceapi.DeviceClass{deviceClass}, nil, []apiruntime.Object{fabricSlice}, feats, false, nil)
+	otherPod := st.MakePod().Name("other-pod").Namespace(namespace).UID("other-pod-uid").
+		PodResourceClaims(v1.PodResourceClaim{Name: resourceName, ResourceClaimName: &claimName2}).
+		Obj()
+
+	state := framework.NewCycleState()
+	_, status := testCtx.p.PreFilter(tCtx, state, podWithClaimName, testCtx.nodeInfos)
+	require.True(tCtx, status.IsSuccess(), "PreFilter: %v", status.AsError())
+	status = testCtx.p.Filter(tCtx, state, podWithClaimName, testCtx.nodeInfos[0])
+	require.True(tCtx, status.IsSuccess(), "Filter: %v", status.AsError())
+	status = testCtx.p.Reserve(tCtx, state, podWithClaimName, nodeName)
+	require.True(tCtx, status.IsSuccess(), "Reserve: %v", status.AsError())
+
+	// Nothing sets the binding conditions, so PreBind waits until the claim is gone.
+	preBindCtx, cancel := context.WithCancel(tCtx)
+	preBindDone := make(chan *fwk.Status, 1)
+	go func() {
+		preBindDone <- testCtx.p.PreBind(preBindCtx, state, podWithClaimName, nodeName)
+	}()
+	defer func() {
+		cancel()
+		<-preBindDone
+		testCtx.p.Unreserve(tCtx, state, podWithClaimName, nodeName)
+	}()
+
+	err := wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, time.Minute, true, func(ctx context.Context) (bool, error) {
+		stored, err := testCtx.client.ResourceV1().ResourceClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+		return err == nil && stored.Status.Allocation != nil, nil
+	})
+	tCtx.ExpectNoError(err, "wait for PreBind to store the allocation")
+
+	// The pod got deleted and the garbage collector removes its claim.
+	tCtx.ExpectNoError(testCtx.client.ResourceV1().ResourceClaims(namespace).Delete(tCtx, claimName, metav1.DeleteOptions{}), "delete claim")
+	err = wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, time.Minute, true, func(context.Context) (bool, error) {
+		_, err := testCtx.draManager.ResourceClaims().Get(namespace, claimName)
+		return err != nil, nil
+	})
+	tCtx.ExpectNoError(err, "wait for the claim deletion in the assume cache")
+
+	var lastStatus *fwk.Status
+	err = wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
+		otherState := framework.NewCycleState()
+		if _, lastStatus = testCtx.p.PreFilter(tCtx, otherState, otherPod, testCtx.nodeInfos); !lastStatus.IsSuccess() {
+			return false, nil
+		}
+		lastStatus = testCtx.p.Filter(tCtx, otherState, otherPod, testCtx.nodeInfos[0])
+		return lastStatus.IsSuccess(), nil
+	})
+	require.NoError(tCtx, err, "other pod still cannot use the device, last status: %v, in-flight claims: %v", lastStatus, testCtx.listInFlightClaims())
 }
 
 // TestResourceSliceUpdatePreservesSharedCounterAllocation verifies that slice
@@ -3206,10 +3259,9 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					inFlightClaims: []metav1.Object{extendedResourceClaimNoName},
 				},
 				prebind: result{
-					inFlightClaims: []metav1.Object{addAllocationTimestamp(extendedResourceClaimNoName)},
-					assumedClaim:   addAllocationTimestamp(reserve(extendedResourceClaim, podWithExtendedResourceName)),
-					added:          []metav1.Object{addAllocationTimestamp(reserve(extendedResourceClaim, podWithExtendedResourceName))},
-					status:         fwk.NewStatus(fwk.Error, `patch error`),
+					assumedClaim: addAllocationTimestamp(reserve(extendedResourceClaim, podWithExtendedResourceName)),
+					added:        []metav1.Object{addAllocationTimestamp(reserve(extendedResourceClaim, podWithExtendedResourceName))},
+					status:       fwk.NewStatus(fwk.Error, `patch error`),
 				},
 				postbind: result{
 					assumedClaim: reserve(extendedResourceClaim, podWithExtendedResourceName),
@@ -3555,8 +3607,7 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					}()},
 				},
 				prebind: result{
-					inFlightClaims: []metav1.Object{bindClaim},
-					assumedClaim:   reserve(bindClaim, podWithClaimName),
+					assumedClaim: reserve(bindClaim, podWithClaimName),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							return reserve(bindClaim, podWithClaimName)
@@ -3587,8 +3638,7 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					}()},
 				},
 				prebind: result{
-					inFlightClaims: []metav1.Object{bindClaim},
-					assumedClaim:   reserve(bindClaim, podWithClaimName),
+					assumedClaim: reserve(bindClaim, podWithClaimName),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							return reserve(bindClaim, podWithClaimName)
@@ -3632,7 +3682,6 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				},
 				prebind: result{
 					inFlightClaims: []metav1.Object{
-						addAllocationTimestamp(allocatedClaim),
 						addAllocationTimestamp(st.FromResourceClaim(pendingClaim2).Allocation(allocationResult).Obj()),
 					},
 					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithTwoClaimNames)),
@@ -3701,8 +3750,9 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					},
 				},
 				prebind: result{
+					// The first claim's pending allocation was released right after
+					// its allocation got stored, so only the second one is in flight.
 					inFlightClaims: []metav1.Object{
-						addAllocationTimestamp(allocatedClaim),
 						addAllocationTimestamp(st.FromResourceClaim(pendingClaim2).Allocation(allocationResult).Obj()),
 					},
 					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithTwoClaimNames)),
