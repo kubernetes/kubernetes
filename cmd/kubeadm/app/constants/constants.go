@@ -720,3 +720,20 @@ func GetAPIServerVirtualIP(svcSubnetList string) (net.IP, error) {
 	}
 	return internalAPIServerVirtualIP, nil
 }
+
+// OverrideVersionsForTest replaces MinimumControlPlaneVersion and CurrentKubernetesVersion
+// (nil leaves a value unchanged) and returns a function that restores the originals,
+// e.g. for t.Cleanup. It modifies globals without locking, so callers must not run in parallel.
+// It must only be used from tests.
+func OverrideVersionsForTest(minControlPlane, current *version.Version) (restore func()) {
+	origMin, origCurrent := MinimumControlPlaneVersion, CurrentKubernetesVersion
+	if minControlPlane != nil {
+		MinimumControlPlaneVersion = minControlPlane
+	}
+	if current != nil {
+		CurrentKubernetesVersion = current
+	}
+	return func() {
+		MinimumControlPlaneVersion, CurrentKubernetesVersion = origMin, origCurrent
+	}
+}
