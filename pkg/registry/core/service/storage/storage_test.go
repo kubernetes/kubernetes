@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	machineryutilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apiserver/pkg/registry/generic"
+	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	genericregistrytest "k8s.io/apiserver/pkg/registry/generic/testing"
 	"k8s.io/apiserver/pkg/registry/rest"
 	svctest "k8s.io/kubernetes/pkg/api/service/testing"
@@ -6904,6 +6905,41 @@ func TestUpdateDryRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFinishUnknownKeepsAllocations checks that nothing is released if we
+// don't know whether the Service was persisted.
+func TestFinishUnknownKeepsAllocations(t *testing.T) {
+	storage, _, cleanup := newStorage(t, []api.IPFamily{api.IPv4Protocol})
+	defer cleanup()
+	ctx := genericregistrytest.NewNamespaceScopeContext(storage.Store, metav1.NamespaceDefault)
+
+	// create allocates a ClusterIP and a NodePort
+	svc := svctest.MakeService("foo", svctest.SetTypeNodePort)
+	finish, err := storage.beginCreate(ctx, svc, &metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	finish(ctx, genericregistry.FinishUnknown)
+	clusterIP, nodePort := svc.Spec.ClusterIP, svc.Spec.Ports[0].NodePort
+	if !ipIsAllocated(t, storage.alloc.serviceIPAllocatorsByFamily[api.IPv4Protocol], clusterIP) {
+		t.Errorf("expected ClusterIP %s to be allocated after the create", clusterIP)
+	}
+	if !portIsAllocated(t, storage.alloc.serviceNodePorts, nodePort) {
+		t.Errorf("expected NodePort %d to be allocated after the create", nodePort)
+	}
+
+	// changing the type to ClusterIP releases the NodePort
+	update := svc.DeepCopy()
+	svctest.SetTypeClusterIP(update)
+	finish, err = storage.beginUpdate(ctx, update, svc, &metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	finish(ctx, genericregistry.FinishUnknown)
+	if !portIsAllocated(t, storage.alloc.serviceNodePorts, nodePort) {
+		t.Errorf("expected NodePort %d to be allocated after the update", nodePort)
 	}
 }
 
