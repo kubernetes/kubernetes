@@ -1296,9 +1296,13 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent(t *testing.T) {
 	}
 
 	q.Add(ctx, highPriNominatedPodInfo.Pod)
-	err := q.AddUnschedulablePodIfNotPresent(ctx, newQueuedPodInfoForLookup(unschedulablePodInfo.Pod, "plugin"), q.SchedulingCycle())
+	pInfo := newQueuedPodInfoForLookup(unschedulablePodInfo.Pod, "plugin")
+	err := q.AddUnschedulablePodIfNotPresent(ctx, pInfo, q.SchedulingCycle())
 	if err != nil {
 		t.Fatalf("unexpected error from AddUnschedulablePodIfNotPresent: %v", err)
+	}
+	if q.activeQ.isLastPoppedEntity(pInfo) {
+		t.Errorf("Requeued pod %s is still marked as the last popped entity", pInfo.Pod.Name)
 	}
 	if p, err := q.Pop(logger); err != nil {
 		t.Errorf("Pop failed: %v", err)
@@ -9229,6 +9233,8 @@ func TestAddUnschedulablePodIfNotPresentPodGroupMember(t *testing.T) {
 	p3 := st.MakePod().Name("pod3").Namespace("ns1").UID("pod3").Label("allow", "").PodGroupName(pgName).Obj()
 	gatedP3 := st.MakePod().Name("pod3").Namespace("ns1").UID("pod3").PodGroupName(pgName).Obj()
 
+	single := st.MakePod().Name("single").Namespace("ns1").UID("single").Label("allow", "").Obj()
+	singleInfo := &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(single)}
 	pInfo1 := &framework.QueuedPodInfo{
 		PodInfo: mustNewPodInfo(p1),
 		QueueingParams: framework.QueueingParams{
@@ -9272,6 +9278,13 @@ func TestAddUnschedulablePodIfNotPresentPodGroupMember(t *testing.T) {
 			initialState:          statePopped,
 			podsToAdd:             []*framework.QueuedPodInfo{pInfo1},
 			expectedPodsInPending: 1,
+		},
+		{
+			name:                  "group members stay pending after an unrelated pod is requeued",
+			initialPods:           []*v1.Pod{p1, p2},
+			initialState:          statePopped,
+			podsToAdd:             []*framework.QueuedPodInfo{singleInfo, pInfo1, pInfo2},
+			expectedPodsInPending: 2,
 		},
 		{
 			name:                  "single pod group member added with no plugins (consecutive error) to pending",
@@ -9371,8 +9384,9 @@ func TestAddUnschedulablePodIfNotPresentPodGroupMember(t *testing.T) {
 
 			setupInitialPodGroupState(t, ctx, q, tt.initialPods, tt.initialState, podGroup)
 
+			pgLookup := newQueuedPodGroupInfoForLookup(podGroup.Namespace, podGroup.Name, fwk.PodGroupKeyType)
 			if tt.clearLastPopped {
-				q.activeQ.clearPoppedEntity()
+				q.activeQ.clearPoppedEntityIfMatches(pgLookup)
 			}
 
 			if tt.deletePodGroup {
@@ -9388,8 +9402,6 @@ func TestAddUnschedulablePodIfNotPresentPodGroupMember(t *testing.T) {
 			}
 
 			// Verify conditions
-			pgLookup := newQueuedPodGroupInfoForLookup(podGroup.Namespace, podGroup.Name, fwk.PodGroupKeyType)
-
 			if inActive := q.activeQ.has(pgLookup); inActive != tt.expectedInActiveQ {
 				t.Errorf("Expected pod group in activeQ: %v, got %v", tt.expectedInActiveQ, inActive)
 			}
