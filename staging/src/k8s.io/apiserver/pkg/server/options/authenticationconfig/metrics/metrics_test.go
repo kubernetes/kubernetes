@@ -17,8 +17,11 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
@@ -85,42 +88,31 @@ func TestRecordAuthenticationConfigAutomaticReloadSuccess(t *testing.T) {
 
 func TestAuthenticationConfigAutomaticReloadLastTimestampSeconds(t *testing.T) {
 	testCases := []struct {
-		expectedValue string
-		resultLabel   string
-		timestamp     int64
+		resultLabel string
+		record      func(string)
 	}{
-		{
-			expectedValue: `
-                # HELP apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds [BETA] Timestamp of the last automatic reload of authentication configuration split by status and apiserver identity.
-                # TYPE apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds gauge
-                apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds{apiserver_id_hash="sha256:14f9d63e669337ac6bfda2e2162915ee6a6067743eddd4e5c374b572f951ff37",status="failure"} 1.689101941e+09
-            `,
-			resultLabel: "failure",
-			timestamp:   1689101941,
-		},
-		{
-			expectedValue: `
-                # HELP apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds [BETA] Timestamp of the last automatic reload of authentication configuration split by status and apiserver identity.
-                # TYPE apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds gauge
-                apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds{apiserver_id_hash="sha256:14f9d63e669337ac6bfda2e2162915ee6a6067743eddd4e5c374b572f951ff37",status="success"} 1.689101941e+09
-            `,
-			resultLabel: "success",
-			timestamp:   1689101941,
-		},
+		{resultLabel: "failure", record: RecordAuthenticationConfigAutomaticReloadFailure},
+		{resultLabel: "success", record: func(id string) { RecordAuthenticationConfigAutomaticReloadSuccess(id, testConfigData) }},
 	}
-
-	metrics := []string{
-		namespace + "_" + subsystem + "_automatic_reload_last_timestamp_seconds",
-	}
+	metricName := namespace + "_" + subsystem + "_automatic_reload_last_timestamp_seconds"
 	RegisterMetrics()
-
 	for _, tc := range testCases {
-		authenticationConfigAutomaticReloadLastTimestampSeconds.Reset()
-		authenticationConfigAutomaticReloadLastTimestampSeconds.WithLabelValues(tc.resultLabel, testAPIServerIDHash).Set(float64(tc.timestamp))
-
-		if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(tc.expectedValue), metrics...); err != nil {
-			t.Fatal(err)
-		}
+		t.Run(tc.resultLabel, func(t *testing.T) {
+			ResetMetricsForTest()
+			t.Cleanup(ResetMetricsForTest)
+			synctest.Test(t, func(t *testing.T) {
+				timestamp := float64(time.Now().UnixNano()) / 1e9
+				tc.record(testAPIServerID)
+				expectedValue := fmt.Sprintf(`
+# HELP apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds [BETA] Timestamp of the last automatic reload of authentication configuration split by status and apiserver identity.
+# TYPE apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds gauge
+apiserver_authentication_config_controller_automatic_reload_last_timestamp_seconds{apiserver_id_hash=%q,status=%q} %g
+`, testAPIServerIDHash, tc.resultLabel, timestamp)
+				if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(expectedValue), metricName); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
 	}
 }
 
