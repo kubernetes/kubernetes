@@ -36,10 +36,9 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// TestQueueWaitTimeLatencyTracker tests the queue wait times recorded by the P&F latency tracker
-// when calling Handle.
-func TestQueueWaitTimeLatencyTracker(t *testing.T) {
-	metrics.Register()
+// startTestController starts a controller that classifies the returned RequestDigest into "test-pl".
+func startTestController(t *testing.T, serverConcurrencyLimit int) (*configController, *eventclock.Fake, RequestDigest) {
+	t.Helper()
 
 	var fsObj *flowcontrol.FlowSchema
 	var plcObj *flowcontrol.PriorityLevelConfiguration
@@ -100,8 +99,7 @@ func TestQueueWaitTimeLatencyTracker(t *testing.T) {
 	clientset := clientsetfake.NewSimpleClientset(cfgObjs...)
 	informerFactory := informers.NewSharedInformerFactory(clientset, time.Second)
 	flowcontrolClient := clientset.FlowcontrolV1()
-	startTime := time.Now()
-	clk, _ := eventclock.NewFake(startTime, 0, nil)
+	clk, _ := eventclock.NewFake(time.Now(), 0, nil)
 	controller := newTestableController(TestableConfig{
 		Name:                   "Controller",
 		Clock:                  clk,
@@ -109,14 +107,14 @@ func TestQueueWaitTimeLatencyTracker(t *testing.T) {
 		FoundToDangling:        func(found bool) bool { return !found },
 		InformerFactory:        informerFactory,
 		FlowcontrolClient:      flowcontrolClient,
-		ServerConcurrencyLimit: 24,
+		ServerConcurrencyLimit: serverConcurrencyLimit,
 		ReqsGaugeVec:           metrics.PriorityLevelConcurrencyGaugeVec,
 		ExecSeatsGaugeVec:      metrics.PriorityLevelExecutionSeatsGaugeVec,
 		QueueSetFactory:        fqs.NewQueueSetFactory(clk),
 	})
 
 	stopCh := make(chan struct{})
-	defer close(stopCh)
+	t.Cleanup(func() { close(stopCh) })
 
 	informerFactory.Start(stopCh)
 	status := informerFactory.WaitForCacheSync(stopCh)
@@ -133,7 +131,7 @@ func TestQueueWaitTimeLatencyTracker(t *testing.T) {
 		return controller.hasPriorityLevelState(plcObj.Name), nil
 	})
 	if err != nil {
-		t.Errorf("expected the controller to reconcile the priority level configuration object: %s, error: %s", plcObj.Name, err)
+		t.Fatalf("expected the controller to reconcile the priority level configuration object: %s, error: %s", plcObj.Name, err)
 	}
 
 	reqInfo := &request.RequestInfo{
@@ -141,16 +139,25 @@ func TestQueueWaitTimeLatencyTracker(t *testing.T) {
 		Path:              "/foobar",
 		Verb:              "GET",
 	}
+	rd := RequestDigest{
+		RequestInfo: reqInfo,
+		User:        testUser{name: username},
+	}
+	return controller, clk, rd
+}
+
+// TestQueueWaitTimeLatencyTracker tests the queue wait times recorded by the P&F latency tracker
+// when calling Handle.
+func TestQueueWaitTimeLatencyTracker(t *testing.T) {
+	metrics.Register()
+
+	controller, clk, rd := startTestController(t, 24)
+
 	noteFn := func(fs *flowcontrol.FlowSchema, plc *flowcontrol.PriorityLevelConfiguration, fd string) {}
 	workEstr := func() fcrequest.WorkEstimate { return fcrequest.WorkEstimate{InitialSeats: 1} }
 
-	flowUser := testUser{name: "test-user"}
-	rd := RequestDigest{
-		RequestInfo: reqInfo,
-		User:        flowUser,
-	}
-
 	// Add 1 second to the fake clock during QueueNoteFn
+	startTime := clk.Now()
 	newTime := startTime.Add(time.Second)
 	qnf := fq.QueueNoteFn(func(bool) { clk.FakePassiveClock.SetTime(newTime) })
 	ctx := request.WithLatencyTrackers(context.Background())
@@ -158,7 +165,7 @@ func TestQueueWaitTimeLatencyTracker(t *testing.T) {
 
 	latencyTracker, ok := request.LatencyTrackersFrom(ctx)
 	if !ok {
-		t.Fatalf("error getting latency tracker: %v", err)
+		t.Fatalf("error getting latency tracker")
 	}
 
 	expectedLatency := time.Second // newTime - startTime
