@@ -469,7 +469,7 @@ func (mutators *migrateMutators) addEmpty(in []any) {
 }
 
 // defaultMutators returns the default list of mutators for known configuration objects.
-// In case certain fileds need to be mutated during migration, it must be defined here.
+// In case certain fields need to be mutated during migration, it must be defined here.
 func defaultMigrateMutators() migrateMutators {
 	return defaultEmptyMigrateMutators()
 }

@@ -2498,7 +2498,7 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), func() {
 			// Delete the first pod
 			b.DeletePodAndWaitForNotFound(tCtx, pod)
 
-			// There shoud not be available devices for pod2.
+			// There should not be available devices for pod2.
 			b.TestPod(tCtx, pod2)
 		})
 	}
