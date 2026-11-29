@@ -1807,7 +1807,7 @@ func incrementImageVolumeMetrics(err error, msg string, container *v1.Container,
 
 	for _, m := range container.VolumeMounts {
 		if _, exists := imageVolumes[m.Name]; exists {
-			if errors.Is(err, ErrCreateContainer) && strings.HasPrefix(msg, crierror.ErrImageVolumeMountFailed.Error()) {
+			if errors.Is(err, ErrCreateContainer) && strings.Contains(msg, crierror.ErrImageVolumeMountFailed.Error()) {
 				metrics.ImageVolumeMountedErrorsTotal.Inc()
 			} else if err == nil ||
 				errors.Is(err, ErrCreateContainer) ||
