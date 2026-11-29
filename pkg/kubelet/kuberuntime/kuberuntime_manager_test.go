@@ -4966,7 +4966,7 @@ func TestIncrementImageVolumeMetrics(t *testing.T) {
 			`,
 		},
 		"with image pull error": {
-			err: fmt.Errorf("image pull failed: unauthorized"),
+			err: imagetypes.ErrImagePull,
 			msg: "Failed to pull image",
 			volumeMounts: []v1.VolumeMount{
 				{Name: "mount1"},
