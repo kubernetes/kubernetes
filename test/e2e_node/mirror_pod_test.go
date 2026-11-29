@@ -314,7 +314,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -337,7 +337,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -360,7 +360,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -758,17 +758,6 @@ func validateMirrorPod(ctx context.Context, cl clientset.Interface, mirrorPod *v
 		return fmt.Errorf("unexpected mirror pod %q owner ref: %v", mirrorPod.Name, cmp.Diff(expectedOwnerRef, ref))
 	}
 
-	return nil
-}
-
-func checkMirrorPodRecreated(ctx context.Context, cl clientset.Interface, name, namespace string, oUID types.UID) error {
-	pod, err := cl.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("expected the mirror pod %q to appear: %w", name, err)
-	}
-	if pod.UID == oUID {
-		return fmt.Errorf("expected the uid of mirror pod %q to be changed, got %q", name, pod.UID)
-	}
 	return nil
 }
 
