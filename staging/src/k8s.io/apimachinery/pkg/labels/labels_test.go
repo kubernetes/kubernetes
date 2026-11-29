@@ -17,6 +17,7 @@ limitations under the License.
 package labels
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -226,6 +227,60 @@ func TestLabelSelectorParse(t *testing.T) {
 
 		if !Equals(Set(labels), test.labels) {
 			t.Errorf("expected: %s but got: %s", test.labels, labels)
+		}
+
+		if test.valid {
+			validatedLabels, err := ConvertValidatedSelectorToLabelsMap(test.selector)
+			if err != nil {
+				t.Errorf("selector: %s, expected no error but got: %s", test.selector, err)
+			}
+
+			if !Equals(Set(validatedLabels), test.labels) {
+				t.Errorf("expected: %s but got: %s", validatedLabels, labels)
+			}
+		}
+	}
+}
+
+func BenchmarkLabelsEncodingDecoding(b *testing.B) {
+	decoders := []struct {
+		name   string
+		decode func(string) (Set, error)
+	}{
+		{"ConvertSelectorToLabelsMap", func(s string) (Set, error) { return ConvertSelectorToLabelsMap(s) }},
+		{"ConvertValidatedSelectorToLabelsMap", ConvertValidatedSelectorToLabelsMap},
+	}
+
+	for _, n := range []int{1, 4, 8, 20} {
+		labels := Set{}
+		for i := range n {
+			labels[fmt.Sprintf("example.com/key-%d", i)] = fmt.Sprintf("value-%d", i)
+		}
+		encoded := labels.String()
+
+		b.Run(fmt.Sprintf("op=Encode/labels=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = labels.String()
+			}
+		})
+
+		for _, d := range decoders {
+			if got, err := d.decode(encoded); err != nil || !Equals(got, labels) {
+				b.Fatalf("%s(%q) = %v, %v; want %v", d.name, encoded, got, err, labels)
+			}
+			b.Run(fmt.Sprintf("op=Decode/func=%s/labels=%d", d.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_, _ = d.decode(encoded)
+				}
+			})
+			b.Run(fmt.Sprintf("op=RoundTrip/func=%s/labels=%d", d.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_, _ = d.decode(labels.String())
+				}
+			})
 		}
 	}
 }

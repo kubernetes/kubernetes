@@ -116,7 +116,7 @@ func GetPodUpdateProjectionKey(oldObj, newObj any) (PodProjectionKey, bool) {
 
 // GetServicesToUpdate returns the keys of the services whose endpoints may be affected by the pod event behind key.
 func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectionKey) (sets.Set[string], error) {
-	newLabels, err := labels.ConvertSelectorToLabelsMap(key.Labels)
+	newLabels, err := labels.ConvertValidatedSelectorToLabelsMap(key.Labels)
 	if err != nil {
 		return nil, fmt.Errorf("invalid new labels %q in pod projection key for namespace %q: %w",
 			key.Labels, key.Namespace, err)
@@ -129,7 +129,7 @@ func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectio
 
 	// If the pod's labels changed in an update event, we'll need to consider all the affected services.
 	if key.LabelsChanged {
-		oldLabels, err := labels.ConvertSelectorToLabelsMap(key.OldLabels)
+		oldLabels, err := labels.ConvertValidatedSelectorToLabelsMap(key.OldLabels)
 		if err != nil {
 			return nil, fmt.Errorf("invalid old labels %q in pod projection key for namespace %q: %w",
 				key.OldLabels, key.Namespace, err)
