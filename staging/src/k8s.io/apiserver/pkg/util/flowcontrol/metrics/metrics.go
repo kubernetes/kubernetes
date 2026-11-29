@@ -549,7 +549,7 @@ func ObserveQueueLength(ctx context.Context, priorityLevel, flowSchema string, l
 	apiserverRequestQueueLength.WithContext(ctx).WithLabelValues(priorityLevel, flowSchema).Observe(float64(length))
 }
 
-// ObserveWaitingDuration observes the queue length for flow control
+// ObserveWaitingDuration observes the time a request spent waiting in its queue
 func ObserveWaitingDuration(ctx context.Context, priorityLevel, flowSchema, execute string, waitTime time.Duration) {
 	apiserverRequestWaitingSeconds.WithContext(ctx).WithLabelValues(priorityLevel, flowSchema, execute).Observe(waitTime.Seconds())
 }
