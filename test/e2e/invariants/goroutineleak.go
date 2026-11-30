@@ -43,7 +43,7 @@ import (
 
 // checks for goroutines which the Go runtime has determined can never be
 // unblocked, in other words permanently leaked goroutines
-const invariantGoroutineLeaksContainerText = "should enable checking for goroutine leaks"
+const invariantGoroutineLeaksContainerText = "enable checking for goroutine leaks"
 
 // defaultGoroutineLeakNodesRE is the default regular expression for which
 // nodes should have their kubelet checked.
@@ -107,7 +107,7 @@ func (d podDialer) DialPod(ctx context.Context, namespace, podName string, port 
 	})
 }
 
-var _ = framework.SIGDescribe("testing")("Invariant Goroutine Leaks", func() {
+var _ = framework.SIGDescribe("testing")(framework.WithLabel("Invariant"), "Goroutine Leaks", func() {
 	// these tests are sentinels for selecting the report after suite logic,
 	// with one test per component
 	//
@@ -131,7 +131,7 @@ var _ = framework.SIGDescribe("testing")("Invariant Goroutine Leaks", func() {
 	})
 })
 
-var _ = ginkgo.ReportAfterSuite("Invariant Goroutine Leaks", func(ctx ginkgo.SpecContext, report ginkgo.Report) {
+var _ = ginkgo.ReportAfterSuite("[Invariant] Goroutine Leaks", func(ctx ginkgo.SpecContext, report ginkgo.Report) {
 	// skip early if we are in dry-run mode and didn't really run any tests
 	if report.SuiteConfig.DryRun {
 		return
@@ -151,6 +151,7 @@ var _ = ginkgo.ReportAfterSuite("Invariant Goroutine Leaks", func(ctx ginkgo.Spe
 	}
 	// skip if all of the associated "tests" were skipped
 	if components.Len() == 0 {
+		ginkgo.Skip("sentinel tests were disabled or skipped -> no component checks enabled")
 		return
 	}
 	// otherwise actually check invariants now
