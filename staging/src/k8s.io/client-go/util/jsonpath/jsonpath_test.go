@@ -949,3 +949,53 @@ func TestStep(t *testing.T) {
 		t,
 	)
 }
+
+func TestArraySubscriptOverMultipleInputs(t *testing.T) {
+	var data interface{}
+	err := json.Unmarshal([]byte(`{"items":[{"tags":["x","y"]},{"tags":[]},{"tags":["z"]}]}`), &data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testJSONPath(
+		[]jsonpathTest{
+			{
+				"test tags, an empty array in the middle does not stop the evaluation",
+				`{.items[*].tags[*]}`,
+				data,
+				"x y z",
+				false,
+			},
+			{
+				"test tags, an empty array in the middle does not stop the evaluation with output template",
+				`{range .items[*].tags[*]}{@}{" "}{end}`,
+				data,
+				"x y z ",
+				false,
+			},
+			{
+				"test tags[0:0], it equals the empty set for every input",
+				`{.items[*].tags[0:0]}`,
+				data,
+				"",
+				false,
+			},
+			{
+				"test tags[:0], it equals the empty set for every input",
+				`{.items[*].tags[:0]}`,
+				data,
+				"",
+				false,
+			},
+			{
+				"test tags[-3:-3], an empty range with a negative index yields nothing",
+				`{.items[*].tags[-3:-3]}`,
+				data,
+				"",
+				false,
+			},
+		},
+		false,
+		t,
+	)
+}
