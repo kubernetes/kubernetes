@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	podutil "k8s.io/kubernetes/pkg/api/pod"
@@ -144,140 +145,131 @@ func TestValidateTopologySpreadConstraintLabelSelectorOption(t *testing.T) {
 	}
 }
 
-func TestOldPodViolatesMatchLabelKeysValidationOption(t *testing.T) {
-	testCases := []struct {
-		name                               string
-		oldPodSpec                         *core.PodSpec
-		matchLabelKeysEnabled              bool
-		matchLabelKeysSelectorMergeEnabled bool
-		wantOption                         bool
+func TestTopologySpreadMatchLabelKeysValidationOptions(t *testing.T) {
+	path := field.NewPath("spec", "topologySpreadConstraints")
+	legacy := core.TopologySpreadConstraint{
+		MaxSkew:           1,
+		TopologyKey:       "zone",
+		WhenUnsatisfiable: core.DoNotSchedule,
+		MatchLabelKeys:    []string{"app"},
+		LabelSelector:     &metav1.LabelSelector{},
+	}
+	merged := *legacy.DeepCopy()
+	merged.LabelSelector.MatchExpressions = []metav1.LabelSelectorRequirement{{
+		Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"test"},
+	}}
+	invalid := *merged.DeepCopy()
+	invalid.LabelSelector.MatchExpressions = append(invalid.LabelSelector.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key: "app", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"other"},
+	})
+
+	for _, tc := range []struct {
+		name              string
+		matchLabelKeys    bool
+		selectorMerge     bool
+		oldConstraint     *core.TopologySpreadConstraint
+		wantMergedAllowed bool
 	}{
 		{
-			name:                               "Create",
-			oldPodSpec:                         &core.PodSpec{},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: true,
-			wantOption:                         false,
+			name:           "create with legacy validation",
+			matchLabelKeys: true,
 		},
 		{
-			name: "UpdateInvalidMatchLabelKeys",
-			oldPodSpec: &core.PodSpec{
-				TopologySpreadConstraints: []core.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value1"},
-							},
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value2", "value3"},
-							},
-						},
-					},
-				}},
-			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: true,
-			wantOption:                         true,
+			name:           "legacy validation for stored unmerged selector",
+			matchLabelKeys: true,
+			oldConstraint:  &legacy,
 		},
 		{
-			name: "UpdateValidMatchLabelKeys",
-			oldPodSpec: &core.PodSpec{
-				TopologySpreadConstraints: []core.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value1"},
-							},
-						},
-					},
-				}},
-			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: true,
-			wantOption:                         false,
+			name:              "disabling selector merge accepts stored merged selector",
+			matchLabelKeys:    true,
+			oldConstraint:     &merged,
+			wantMergedAllowed: true,
 		},
-	}
-
-	for _, tc := range testCases {
+		{
+			name: "create with both gates disabled",
+		},
+		{
+			name:              "disabling both gates accepts stored merged selector",
+			oldConstraint:     &merged,
+			wantMergedAllowed: true,
+		},
+		{
+			name:              "create with selector merge validation",
+			matchLabelKeys:    true,
+			selectorMerge:     true,
+			wantMergedAllowed: true,
+		},
+		{
+			name:              "enabling selector merge on a stored unmerged selector",
+			matchLabelKeys:    true,
+			selectorMerge:     true,
+			oldConstraint:     &legacy,
+			wantMergedAllowed: true,
+		},
+		{
+			name:              "stored invalid selector cannot tighten selector merge validation",
+			matchLabelKeys:    true,
+			selectorMerge:     true,
+			oldConstraint:     &invalid,
+			wantMergedAllowed: true,
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.MatchLabelKeysInPodTopologySpread:              tc.matchLabelKeysEnabled,
-				features.MatchLabelKeysInPodTopologySpreadSelectorMerge: tc.matchLabelKeysSelectorMergeEnabled,
+				features.MatchLabelKeysInPodTopologySpread:              tc.matchLabelKeys,
+				features.MatchLabelKeysInPodTopologySpreadSelectorMerge: tc.selectorMerge,
 			})
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&core.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.OldPodViolatesMatchLabelKeysValidation {
-				t.Errorf("Got OldPodViolatesMatchLabelKeysValidation=%t, want %t", gotOptions.OldPodViolatesMatchLabelKeysValidation, tc.wantOption)
+
+			var oldSpec *core.PodSpec
+			if tc.oldConstraint != nil {
+				oldSpec = &core.PodSpec{TopologySpreadConstraints: []core.TopologySpreadConstraint{*tc.oldConstraint}}
+			}
+			opts := GetValidationOptionsFromPodSpecAndMeta(nil, oldSpec, nil, nil)
+			if errs := validateTopologySpreadConstraints([]core.TopologySpreadConstraint{legacy}, path, opts); len(errs) != 0 {
+				t.Errorf("unmerged selector was rejected: %v", errs)
+			}
+			if errs := validateTopologySpreadConstraints([]core.TopologySpreadConstraint{merged}, path, opts); (len(errs) == 0) != tc.wantMergedAllowed {
+				t.Errorf("merged selector allowed = %t, want %t (errors: %v)", len(errs) == 0, tc.wantMergedAllowed, errs)
+			}
+			if errs := validateTopologySpreadConstraints([]core.TopologySpreadConstraint{invalid}, path, opts); len(errs) == 0 {
+				t.Error("selector rejected by both validators was allowed")
 			}
 		})
 	}
 }
 
-func TestOldPodViolatesLegacyMatchLabelKeysValidationOption(t *testing.T) {
-	testCases := []struct {
-		name                               string
-		oldPodSpec                         *core.PodSpec
-		matchLabelKeysEnabled              bool
-		matchLabelKeysSelectorMergeEnabled bool
-		wantOption                         bool
-	}{
-		{
-			name:                               "Create",
-			oldPodSpec:                         &core.PodSpec{},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: false,
-			wantOption:                         false,
-		},
-		{
-			name: "UpdateInvalidMatchLabelKeys",
-			oldPodSpec: &core.PodSpec{
-				TopologySpreadConstraints: []core.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value1"},
-							},
-						},
-					},
-				}},
-			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: false,
-			wantOption:                         true,
-		},
-		{
-			name: "UpdateValidMatchLabelKeys",
-			oldPodSpec: &core.PodSpec{
-				TopologySpreadConstraints: []core.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector:  &metav1.LabelSelector{},
-				}},
-			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: false,
-			wantOption:                         false,
-		},
+func TestPodValidationOptionsSELinuxMountEmulation(t *testing.T) {
+	policy := core.SELinuxChangePolicyMountOption
+	podSpec := &core.PodSpec{
+		SecurityContext: &core.PodSecurityContext{SELinuxChangePolicy: &policy},
 	}
+	path := field.NewPath("spec", "securityContext", "seLinuxChangePolicy")
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.MatchLabelKeysInPodTopologySpread:              tc.matchLabelKeysEnabled,
-				features.MatchLabelKeysInPodTopologySpreadSelectorMerge: tc.matchLabelKeysSelectorMergeEnabled,
-			})
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&core.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.OldPodViolatesLegacyMatchLabelKeysValidation {
-				t.Errorf("Got OldPodViolatesLegacyMatchLabelKeysValidation=%t, want %t", gotOptions.OldPodViolatesLegacyMatchLabelKeysValidation, tc.wantOption)
+	for _, tc := range []struct {
+		emulationVersion string
+		wantCreate       bool
+	}{
+		{emulationVersion: "1.36", wantCreate: false},
+		{emulationVersion: "1.37", wantCreate: true},
+	} {
+		t.Run(tc.emulationVersion, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse(tc.emulationVersion))
+
+			for _, tt := range []struct {
+				name    string
+				oldSpec *core.PodSpec
+				allowed bool
+			}{
+				{name: "create", allowed: tc.wantCreate},
+				{name: "update without stored policy", oldSpec: &core.PodSpec{}, allowed: tc.wantCreate},
+				{name: "update with stored policy", oldSpec: podSpec, allowed: true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					opts := GetValidationOptionsFromPodSpecAndMeta(podSpec, tt.oldSpec, nil, nil)
+					if errs := validateSELinuxChangePolicy(&policy, path, opts); (len(errs) == 0) != tt.allowed {
+						t.Errorf("MountOption allowed = %t, want %t (errors: %v)", len(errs) == 0, tt.allowed, errs)
+					}
+				})
 			}
 		})
 	}
@@ -915,7 +907,7 @@ func TestAllowTaintTolerationComparisonOperators(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.TaintTolerationComparisonOperators, test.featureEnabled)
-			actual := allowTaintTolerationComparisonOperators(test.oldPodSpec)
+			actual := GetValidationOptionsFromPodSpecAndMeta(nil, test.oldPodSpec, nil, nil).AllowTaintTolerationComparisonOperators
 			if test.expected != actual {
 				t.Errorf("expected %v, got %v", test.expected, actual)
 			}
@@ -1428,9 +1420,6 @@ func TestAllowPodNetwork(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NetworkIsolatedPods, tc.enabled)
-			if got := allowPodNetwork(tc.oldPodSpec); got != tc.want {
-				t.Errorf("allowPodNetwork() = %v, want %v", got, tc.want)
-			}
 			opts := GetValidationOptionsFromPodSpecAndMeta(&core.PodSpec{}, tc.oldPodSpec, nil, nil)
 			if opts.AllowPodNetwork != tc.want {
 				t.Errorf("AllowPodNetwork = %v, want %v", opts.AllowPodNetwork, tc.want)

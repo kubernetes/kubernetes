@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	metavalidation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/component-base/featuregate"
 	podutil "k8s.io/kubernetes/pkg/api/pod"
 	"k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/core/helper"
@@ -61,14 +62,10 @@ type PodValidationOptions struct {
 	DynamicNodeLocalEphemeralVolumesEnabled bool
 	// Allow invalid label-value in RequiredNodeSelector
 	AllowInvalidLabelValueInRequiredNodeAffinity bool
-	// Allow feature of MatchLabelKeys in TopologySpreadConstraints
-	AllowMatchLabelKeysInPodTopologySpread bool
-	// Allow merging selectors built from MatchLabelKeys into LabelSelector of TopologySpreadConstraints
-	AllowMatchLabelKeysInPodTopologySpreadSelectorMerge bool
-	// OldPod has invalid MatchLabelKeys in TopologySpreadConstraints against current(>=v1.34) validation
-	OldPodViolatesMatchLabelKeysValidation bool
-	// OldPod has invalid MatchLabelKeys in TopologySpreadConstraints against legacy(<v1.34) validation
-	OldPodViolatesLegacyMatchLabelKeysValidation bool
+	// Validate topology spread MatchLabelKeys using the selector merge rules.
+	UseTopologySpreadSelectorMergeValidation bool
+	// Stored constraints whose unchanged selectors and match label keys may use the alternate selector merge rules.
+	oldTopologySpreadConstraints []core.TopologySpreadConstraint
 	// Allows containers to consume environment variables via environment variable files.
 	AllowEnvFilesValidation bool
 	// Allows containers have restart policy and restart policy rules.
@@ -154,28 +151,6 @@ func hasInvalidTopologySpreadConstraintLabelSelector(spec *core.PodSpec) bool {
 	return false
 }
 
-// hasInvalidTopologySpreadConstrainMatchLabelKeys return true if spec.TopologySpreadConstraints have any entry with invalid MatchLabelKeys
-func hasInvalidTopologySpreadConstrainMatchLabelKeys(spec *core.PodSpec) bool {
-	for _, constraint := range spec.TopologySpreadConstraints {
-		errs := ValidateMatchLabelKeysAndMismatchLabelKeys(nil, constraint.MatchLabelKeys, nil, constraint.LabelSelector)
-		if len(errs) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// hasLegacyInvalidTopologySpreadConstrainMatchLabelKeys return true if spec.TopologySpreadConstraints have any entry with invalid MatchLabelKeys against legacy validation
-func hasLegacyInvalidTopologySpreadConstrainMatchLabelKeys(spec *core.PodSpec) bool {
-	for _, constraint := range spec.TopologySpreadConstraints {
-		errs := ValidateMatchLabelKeysInTopologySpread(nil, constraint.MatchLabelKeys, constraint.LabelSelector)
-		if len(errs) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // hasNonLocalProjectedTokenPath return true if spec.Volumes have any entry with non-local projected token path
 func hasNonLocalProjectedTokenPath(spec *core.PodSpec) bool {
 	for _, volume := range spec.Volumes {
@@ -194,148 +169,99 @@ func hasNonLocalProjectedTokenPath(spec *core.PodSpec) bool {
 	return false
 }
 
-// GetValidationOptionsFromPodSpecAndMeta returns validation options based on pod specs and metadata
-func GetValidationOptionsFromPodSpecAndMeta(podSpec, oldPodSpec *core.PodSpec, podMeta, oldPodMeta *metav1.ObjectMeta) PodValidationOptions {
-	// default pod validation options based on feature gate
-	opts := PodValidationOptions{
-		AllowInvalidPodDeletionCost: !utilfeature.DefaultFeatureGate.Enabled(features.PodDeletionCost),
-		// Do not allow pod spec to use non-integer multiple of huge page unit size default
-		AllowIndivisibleHugePagesValues:                     false,
-		AllowInvalidLabelValueInSelector:                    false,
-		AllowInvalidTopologySpreadConstraintLabelSelector:   false,
-		AllowNamespacedSysctlsForHostNetAndHostIPC:          false,
-		AllowNonLocalProjectedTokenPath:                     false,
-		PodLevelResourcesEnabled:                            utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources),
-		AllowPodPIDLimit:                                    utilfeature.DefaultFeatureGate.Enabled(features.PerPodPIDLimit),
-		AllowInvalidLabelValueInRequiredNodeAffinity:        false,
-		AllowMatchLabelKeysInPodTopologySpread:              utilfeature.DefaultFeatureGate.Enabled(features.MatchLabelKeysInPodTopologySpread),
-		AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: utilfeature.DefaultFeatureGate.Enabled(features.MatchLabelKeysInPodTopologySpreadSelectorMerge),
-		InPlacePodLevelResourcesVerticalScalingEnabled:      utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling),
-		InPlacePodVerticalScalingMemoryBackedVolumesEnabled: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes),
-		DynamicContainersEnabled:                            utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers),
-		DynamicNodeLocalEphemeralVolumesEnabled:             utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes),
-		OldPodViolatesMatchLabelKeysValidation:              false,
-		OldPodViolatesLegacyMatchLabelKeysValidation:        false,
-		AllowContainerRestartPolicyRules:                    utilfeature.DefaultFeatureGate.Enabled(features.ContainerRestartRules),
-		AllowUserNamespacesWithVolumeDevices:                false,
-		// This also allows restart rules on sidecar containers.
-		AllowRestartAllContainers:                               utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits),
-		AllowImageVolumeWithDigest:                              utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest),
-		AllowExistingRestartContainerForNonSidecarInitContainer: hasRestartContainerForNonSidecarInitContainer(oldPodSpec),
-		AllowSysAdminWhenPrivilegeEscalationFalse:               false,
-		AllowMLDSAPodCertificateKeyTypes:                        utilfeature.DefaultFeatureGate.Enabled(features.PodCertificateMLDSA),
-		AllowSecurityProfileOCI:                                 utilfeature.DefaultFeatureGate.Enabled(features.SecurityProfileOCI),
-		AllowInitContainerLimitsExceedingPodLimits:              !utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourcesFixInitContainerLimits),
-		AllowWorkloadControlledSwap:                             utilfeature.DefaultFeatureGate.Enabled(features.WorkloadControlledSwap),
-	}
-
-	opts.AllowEnvFilesValidation = useAllowEnvFilesValidation(oldPodSpec)
-	opts.AllowUserNamespacesHostNetworkSupport = useAllowUserNamespacesHostNetworkSupport(oldPodSpec)
-	opts.AllowPodNetwork = allowPodNetwork(oldPodSpec)
-
-	opts.AllowOnlyRecursiveSELinuxChangePolicy = useOnlyRecursiveSELinuxChangePolicy(oldPodSpec)
-	opts.AllowTaintTolerationComparisonOperators = allowTaintTolerationComparisonOperators(oldPodSpec)
-
+// GetValidationOptionsFromPodSpecAndMeta returns the feature gate defaults for
+// pod validation, with allowances for data in the existing pod spec and metadata.
+func GetValidationOptionsFromPodSpecAndMeta(_ *core.PodSpec, oldPodSpec *core.PodSpec, _ *metav1.ObjectMeta, oldPodMeta *metav1.ObjectMeta) PodValidationOptions {
+	opts := podValidationOptionsForFeatureGates(utilfeature.DefaultFeatureGate)
 	if oldPodSpec != nil {
-		// if old spec used non-integer multiple of huge page unit size, we must allow it
-		opts.AllowIndivisibleHugePagesValues = usesIndivisibleHugePagesValues(oldPodSpec)
-
-		opts.AllowInvalidLabelValueInSelector = hasInvalidLabelValueInAffinitySelector(oldPodSpec)
-		opts.AllowInvalidLabelValueInRequiredNodeAffinity = hasInvalidLabelValueInRequiredNodeAffinity(oldPodSpec)
-		// if old spec has invalid labelSelector in topologySpreadConstraint, we must allow it
-		opts.AllowInvalidTopologySpreadConstraintLabelSelector = hasInvalidTopologySpreadConstraintLabelSelector(oldPodSpec)
-		if opts.AllowMatchLabelKeysInPodTopologySpread {
-			if opts.AllowMatchLabelKeysInPodTopologySpreadSelectorMerge {
-				// If old spec has invalid MatchLabelKeys, we must set true
-				opts.OldPodViolatesMatchLabelKeysValidation = hasInvalidTopologySpreadConstrainMatchLabelKeys(oldPodSpec)
-			} else {
-				// If old spec has invalid MatchLabelKeys against legacy validation, we must set true
-				opts.OldPodViolatesLegacyMatchLabelKeysValidation = hasLegacyInvalidTopologySpreadConstrainMatchLabelKeys(oldPodSpec)
-			}
-		}
-		// if old spec has an invalid projected token volume path, we must allow it
-		opts.AllowNonLocalProjectedTokenPath = hasNonLocalProjectedTokenPath(oldPodSpec)
-
-		// if old spec has invalid sysctl with hostNet or hostIPC, we must allow it when update
-		if oldPodSpec.SecurityContext != nil && len(oldPodSpec.SecurityContext.Sysctls) != 0 {
-			for _, s := range oldPodSpec.SecurityContext.Sysctls {
-				err := ValidateHostSysctl(s.Name, oldPodSpec, nil)
-				if err != nil {
-					opts.AllowNamespacedSysctlsForHostNetAndHostIPC = true
-					break
-				}
-			}
-		}
-
-		// If old pod already has a PID limit, allow it even if the gate is now off
-		opts.AllowPodPIDLimit = opts.AllowPodPIDLimit || podPIDLimitInUse(oldPodSpec)
-
-		opts.AllowContainerRestartPolicyRules = opts.AllowContainerRestartPolicyRules || podutil.ContainerRestartRulesInUse(oldPodSpec)
-		opts.AllowRestartAllContainers = opts.AllowRestartAllContainers || restartAllContainersActionInUse(oldPodSpec)
-
-		// If old spec has userns and volume devices (doesn't work), we still allow
-		// modifications to it.
-		opts.AllowUserNamespacesWithVolumeDevices = hasUserNamespacesWithVolumeDevices(oldPodSpec)
-
-		// If old spec already had an image volume with empty reference, allow it
-		opts.AllowEmptyImageVolumeReference = hasEmptyImageVolumeReference(oldPodSpec)
-
-		opts.AllowSysAdminWhenPrivilegeEscalationFalse = useAllowSysAdminWhenPrivilegeEscalationFalse(oldPodSpec)
-
-		// If old spec has a projected pod certificate requesting an ML-DSA key type, allow it
-		opts.AllowMLDSAPodCertificateKeyTypes = opts.AllowMLDSAPodCertificateKeyTypes || hasMLDSAPodCertificateProjection(oldPodSpec.Volumes)
-
-		// If old spec uses a seccomp profile of type OCI, allow it
-		opts.AllowSecurityProfileOCI = opts.AllowSecurityProfileOCI || seccompProfileOCIInUse(oldPodSpec)
-
-		// If old spec has init container limits exceeding pod-level limits, allow it on update
-		opts.AllowInitContainerLimitsExceedingPodLimits = opts.AllowInitContainerLimitsExceedingPodLimits || hasInitContainerLimitsExceedingPodLimits(oldPodSpec)
-
-		// If old spec already had swap limits configured, allow updates to the pod
-		opts.AllowWorkloadControlledSwap = opts.AllowWorkloadControlledSwap || swapLimitInUse(oldPodSpec)
+		opts.allowExistingPodSpec(oldPodSpec)
 	}
 	if oldPodMeta != nil && !opts.AllowInvalidPodDeletionCost {
-		// This is an update, so validate only if the existing object was valid.
-		_, err := helper.GetDeletionCostFromPodAnnotations(oldPodMeta.Annotations)
-		opts.AllowInvalidPodDeletionCost = err != nil
+		if _, err := helper.GetDeletionCostFromPodAnnotations(oldPodMeta.Annotations); err != nil {
+			opts.AllowInvalidPodDeletionCost = true
+		}
 	}
-
 	return opts
 }
 
-func useAllowUserNamespacesHostNetworkSupport(oldPodSpec *core.PodSpec) bool {
-	// Return true early if feature gate is enabled
-	if utilfeature.DefaultFeatureGate.Enabled(features.UserNamespacesHostNetworkSupport) {
-		return true
+// Options for grandfathered data start at their zero value unless controlled by
+// a feature gate. ResourceIsPod is set by callers that validate a Pod resource.
+func podValidationOptionsForFeatureGates(gates featuregate.FeatureGate) PodValidationOptions {
+	return PodValidationOptions{
+		AllowInvalidPodDeletionCost:                         !gates.Enabled(features.PodDeletionCost),
+		AllowOnlyRecursiveSELinuxChangePolicy:               !gates.Enabled(features.SELinuxMount),
+		PodLevelResourcesEnabled:                            gates.Enabled(features.PodLevelResources),
+		AllowPodPIDLimit:                                    gates.Enabled(features.PerPodPIDLimit),
+		InPlacePodLevelResourcesVerticalScalingEnabled:      gates.Enabled(features.InPlacePodLevelResourcesVerticalScaling),
+		InPlacePodVerticalScalingMemoryBackedVolumesEnabled: gates.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes),
+		DynamicContainersEnabled:                            gates.Enabled(features.DynamicContainers),
+		DynamicNodeLocalEphemeralVolumesEnabled:             gates.Enabled(features.DynamicNodeLocalEphemeralVolumes),
+		UseTopologySpreadSelectorMergeValidation: gates.Enabled(features.MatchLabelKeysInPodTopologySpread) &&
+			gates.Enabled(features.MatchLabelKeysInPodTopologySpreadSelectorMerge),
+		AllowEnvFilesValidation:                    gates.Enabled(features.EnvFiles),
+		AllowContainerRestartPolicyRules:           gates.Enabled(features.ContainerRestartRules),
+		AllowTaintTolerationComparisonOperators:    gates.Enabled(features.TaintTolerationComparisonOperators),
+		AllowUserNamespacesHostNetworkSupport:      gates.Enabled(features.UserNamespacesHostNetworkSupport),
+		AllowPodNetwork:                            gates.Enabled(features.NetworkIsolatedPods),
+		AllowRestartAllContainers:                  gates.Enabled(features.RestartAllContainersOnContainerExits),
+		AllowImageVolumeWithDigest:                 gates.Enabled(features.ImageVolumeWithDigest),
+		AllowSecurityProfileOCI:                    gates.Enabled(features.SecurityProfileOCI),
+		AllowMLDSAPodCertificateKeyTypes:           gates.Enabled(features.PodCertificateMLDSA),
+		AllowInitContainerLimitsExceedingPodLimits: !gates.Enabled(features.PodLevelResourcesFixInitContainerLimits),
+		AllowWorkloadControlledSwap:                gates.Enabled(features.WorkloadControlledSwap),
 	}
-
-	if oldPodSpec == nil || oldPodSpec.HostUsers == nil {
-		return false
-	}
-
-	// If a pod with user namespaces and hostNetwork already exists in the cluster,
-	// this allows it to continue using the UserNamespacesHostNetworkSupport
-	// validation logic even after the feature gate is disabled.
-	userNamespaces := !*oldPodSpec.HostUsers
-	return oldPodSpec.HostNetwork && userNamespaces
 }
 
-func useAllowEnvFilesValidation(oldPodSpec *core.PodSpec) bool {
-	// Return true early if feature gate is enabled
-	if utilfeature.DefaultFeatureGate.Enabled(features.EnvFiles) {
-		return true
-	}
+// allowExistingPodSpec adds compatibility allowances to the feature gate defaults.
+func (opts *PodValidationOptions) allowExistingPodSpec(oldPodSpec *core.PodSpec) {
+	opts.AllowIndivisibleHugePagesValues = opts.AllowIndivisibleHugePagesValues || usesIndivisibleHugePagesValues(oldPodSpec)
+	opts.AllowInvalidLabelValueInSelector = opts.AllowInvalidLabelValueInSelector || hasInvalidLabelValueInAffinitySelector(oldPodSpec)
+	opts.AllowInvalidLabelValueInRequiredNodeAffinity = opts.AllowInvalidLabelValueInRequiredNodeAffinity || hasInvalidLabelValueInRequiredNodeAffinity(oldPodSpec)
+	opts.AllowInvalidTopologySpreadConstraintLabelSelector = opts.AllowInvalidTopologySpreadConstraintLabelSelector || hasInvalidTopologySpreadConstraintLabelSelector(oldPodSpec)
+	opts.oldTopologySpreadConstraints = oldPodSpec.TopologySpreadConstraints
+	opts.AllowNonLocalProjectedTokenPath = opts.AllowNonLocalProjectedTokenPath || hasNonLocalProjectedTokenPath(oldPodSpec)
+	opts.AllowNamespacedSysctlsForHostNetAndHostIPC = opts.AllowNamespacedSysctlsForHostNetAndHostIPC || hasNamespacedSysctlsForHostNetAndHostIPC(oldPodSpec)
+	opts.AllowPodPIDLimit = opts.AllowPodPIDLimit || podPIDLimitInUse(oldPodSpec)
+	opts.AllowContainerRestartPolicyRules = opts.AllowContainerRestartPolicyRules || podutil.ContainerRestartRulesInUse(oldPodSpec)
+	opts.AllowRestartAllContainers = opts.AllowRestartAllContainers || restartAllContainersActionInUse(oldPodSpec)
+	opts.AllowExistingRestartContainerForNonSidecarInitContainer = opts.AllowExistingRestartContainerForNonSidecarInitContainer || hasRestartContainerForNonSidecarInitContainer(oldPodSpec)
+	opts.AllowUserNamespacesWithVolumeDevices = opts.AllowUserNamespacesWithVolumeDevices || hasUserNamespacesWithVolumeDevices(oldPodSpec)
+	opts.AllowEmptyImageVolumeReference = opts.AllowEmptyImageVolumeReference || hasEmptyImageVolumeReference(oldPodSpec)
+	opts.AllowSysAdminWhenPrivilegeEscalationFalse = opts.AllowSysAdminWhenPrivilegeEscalationFalse || sysAdminWithPrivilegeEscalationFalseInUse(oldPodSpec)
+	opts.AllowMLDSAPodCertificateKeyTypes = opts.AllowMLDSAPodCertificateKeyTypes || hasMLDSAPodCertificateProjection(oldPodSpec.Volumes)
+	opts.AllowSecurityProfileOCI = opts.AllowSecurityProfileOCI || seccompProfileOCIInUse(oldPodSpec)
+	opts.AllowInitContainerLimitsExceedingPodLimits = opts.AllowInitContainerLimitsExceedingPodLimits || hasInitContainerLimitsExceedingPodLimits(oldPodSpec)
+	opts.AllowWorkloadControlledSwap = opts.AllowWorkloadControlledSwap || swapLimitInUse(oldPodSpec)
+	opts.AllowEnvFilesValidation = opts.AllowEnvFilesValidation || envFilesInUse(oldPodSpec)
+	opts.AllowUserNamespacesHostNetworkSupport = opts.AllowUserNamespacesHostNetworkSupport || userNamespacesHostNetworkInUse(oldPodSpec)
+	opts.AllowPodNetwork = opts.AllowPodNetwork || podutil.PodNetworkInUse(oldPodSpec)
+	opts.AllowTaintTolerationComparisonOperators = opts.AllowTaintTolerationComparisonOperators || taintTolerationComparisonOperatorsInUse(oldPodSpec)
 
-	if oldPodSpec == nil {
-		return false
-	}
+	// An existing SELinux change policy permits all supported policy values.
+	opts.AllowOnlyRecursiveSELinuxChangePolicy = opts.AllowOnlyRecursiveSELinuxChangePolicy && !podutil.SELinuxChangePolicyInUse(oldPodSpec)
+}
 
-	for c := range podutil.ContainerIter(oldPodSpec, podutil.AllContainers) {
+func hasNamespacedSysctlsForHostNetAndHostIPC(spec *core.PodSpec) bool {
+	if spec.SecurityContext != nil {
+		for _, sysctl := range spec.SecurityContext.Sysctls {
+			if ValidateHostSysctl(sysctl.Name, spec, nil) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func userNamespacesHostNetworkInUse(spec *core.PodSpec) bool {
+	return spec.HostNetwork && spec.HostUsers != nil && !*spec.HostUsers
+}
+
+func envFilesInUse(spec *core.PodSpec) bool {
+	for c := range podutil.ContainerIter(spec, podutil.AllContainers) {
 		if hasEnvFileKeyRef(c.Env) {
 			return true
 		}
 	}
-
 	return false
 }
 
@@ -348,12 +274,8 @@ func hasEnvFileKeyRef(envs []core.EnvVar) bool {
 	return false
 }
 
-func useAllowSysAdminWhenPrivilegeEscalationFalse(oldPodSpec *core.PodSpec) bool {
-	if oldPodSpec == nil {
-		return false
-	}
-
-	for c := range podutil.ContainerIter(oldPodSpec, podutil.AllContainers) {
+func sysAdminWithPrivilegeEscalationFalseInUse(spec *core.PodSpec) bool {
+	for c := range podutil.ContainerIter(spec, podutil.AllContainers) {
 		if hasSysAdminAndPrivilegeEscalationFalse(c.SecurityContext) {
 			return true
 		}
@@ -464,20 +386,6 @@ func hasInvalidLabelValueInRequiredNodeAffinity(spec *core.PodSpec) bool {
 	return helper.HasInvalidLabelValueInNodeSelectorTerms(spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms)
 }
 
-func useOnlyRecursiveSELinuxChangePolicy(oldPodSpec *core.PodSpec) bool {
-	if utilfeature.DefaultFeatureGate.Enabled(features.SELinuxMount) {
-		// All policies are allowed
-		return false
-	}
-
-	if podutil.SELinuxChangePolicyInUse(oldPodSpec) {
-		// The old pod spec has *any* policy: we need to keep that object update-able.
-		return false
-	}
-	// No feature gate + no value in the old object -> only Recursive is allowed
-	return true
-}
-
 func taintTolerationComparisonOperatorsInUse(podSpec *core.PodSpec) bool {
 	if podSpec == nil {
 		return false
@@ -486,16 +394,6 @@ func taintTolerationComparisonOperatorsInUse(podSpec *core.PodSpec) bool {
 		if toleration.Operator == core.TolerationOpLt || toleration.Operator == core.TolerationOpGt {
 			return true
 		}
-	}
-	return false
-}
-
-func allowTaintTolerationComparisonOperators(oldPodSpec *core.PodSpec) bool {
-	// allow the operators if the feature gate is enabled or the old pod spec uses
-	// comparison operators
-	if utilfeature.DefaultFeatureGate.Enabled(features.TaintTolerationComparisonOperators) ||
-		taintTolerationComparisonOperatorsInUse(oldPodSpec) {
-		return true
 	}
 	return false
 }
@@ -593,13 +491,6 @@ func seccompProfileOCIInUse(podSpec *core.PodSpec) bool {
 		return true
 	})
 	return inUse
-}
-
-// allowPodNetwork returns true when spec.podNetwork may be set: the
-// NetworkIsolatedPods gate is enabled, or the existing object already sets it
-// so that it stays valid after the gate is disabled.
-func allowPodNetwork(oldPodSpec *core.PodSpec) bool {
-	return utilfeature.DefaultFeatureGate.Enabled(features.NetworkIsolatedPods) || podutil.PodNetworkInUse(oldPodSpec)
 }
 
 // hasInitContainerLimitsExceedingPodLimits returns true if any init container limit

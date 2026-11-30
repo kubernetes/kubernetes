@@ -15833,6 +15833,86 @@ func TestValidatePodTemplateUpdate(t *testing.T) {
 	}
 }
 
+func TestValidatePodTemplateUpdateTopologySpreadMatchLabelKeys(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.MatchLabelKeysInPodTopologySpread:              true,
+		features.MatchLabelKeysInPodTopologySpreadSelectorMerge: false,
+	})
+	stored := core.TopologySpreadConstraint{
+		MaxSkew:           1,
+		TopologyKey:       "zone",
+		WhenUnsatisfiable: core.DoNotSchedule,
+		MatchLabelKeys:    []string{"app"},
+		LabelSelector: &metav1.LabelSelector{
+			MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"test"},
+			}},
+		},
+	}
+	old := &core.PodTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "template", Namespace: "ns", ResourceVersion: "1"},
+		Template:   core.PodTemplateSpec{Spec: podtest.MakePodSpec(podtest.SetTopologySpreadConstraints(stored))},
+	}
+	constraintsPath := field.NewPath("template", "spec", "topologySpreadConstraints")
+
+	for _, tc := range []struct {
+		name      string
+		update    func(*[]core.TopologySpreadConstraint)
+		wantError *field.Path
+	}{
+		{
+			name: "change max skew while keeping stored selector and keys",
+			update: func(constraints *[]core.TopologySpreadConstraint) {
+				(*constraints)[0].MaxSkew = 2
+			},
+		},
+		{
+			name: "add constraint with a different topology key",
+			update: func(constraints *[]core.TopologySpreadConstraint) {
+				added := stored
+				added.TopologyKey = "rack"
+				*constraints = append(*constraints, added)
+			},
+			wantError: constraintsPath.Index(1).Child("matchLabelKeys").Index(0),
+		},
+		{
+			name: "add constraint with a different unsatisfiable action",
+			update: func(constraints *[]core.TopologySpreadConstraint) {
+				added := stored
+				added.WhenUnsatisfiable = core.ScheduleAnyway
+				*constraints = append(*constraints, added)
+			},
+			wantError: constraintsPath.Index(1).Child("matchLabelKeys").Index(0),
+		},
+		{
+			name: "modify stored label selector",
+			update: func(constraints *[]core.TopologySpreadConstraint) {
+				(*constraints)[0].LabelSelector.MatchExpressions[0].Values = []string{"other"}
+			},
+			wantError: constraintsPath.Index(0).Child("matchLabelKeys").Index(0),
+		},
+		{
+			name: "modify stored match label keys",
+			update: func(constraints *[]core.TopologySpreadConstraint) {
+				(*constraints)[0].MatchLabelKeys = []string{"app", "other"}
+			},
+			wantError: constraintsPath.Index(0).Child("matchLabelKeys").Index(0),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newTemplate := old.DeepCopy()
+			tc.update(&newTemplate.Template.Spec.TopologySpreadConstraints)
+			opts := GetValidationOptionsFromPodTemplate(&newTemplate.Template, &old.Template)
+			errs := ValidatePodTemplateUpdate(newTemplate, old, opts)
+			var wantErrs field.ErrorList
+			if tc.wantError != nil {
+				wantErrs = append(wantErrs, field.Invalid(tc.wantError, nil, "").WithOrigin("duplicatedLabelKeys"))
+			}
+			field.ErrorMatcher{}.ByType().ByField().ByOrigin().Test(t, wantErrs, errs)
+		})
+	}
+}
+
 func TestValidatePodStatusUpdate(t *testing.T) {
 	linuxContainerUserMaxUID := int64(math.MaxUint32)
 	linuxContainerUserInvalidUID := linuxContainerUserMaxUID + 1
@@ -26610,10 +26690,11 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 	honor := core.NodeInclusionPolicyHonor
 
 	testCases := []struct {
-		name            string
-		constraints     []core.TopologySpreadConstraint
-		opts            PodValidationOptions
-		wantFieldErrors field.ErrorList
+		name                 string
+		constraints          []core.TopologySpreadConstraint
+		useStoredConstraints bool
+		opts                 PodValidationOptions
+		wantFieldErrors      field.ErrorList
 	}{{
 		name: "all required fields ok",
 		constraints: []core.TopologySpreadConstraint{{
@@ -26778,11 +26859,10 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 			field.Invalid(fieldPathMatchLabelKeys.Index(0), nil, "").WithOrigin("format=k8s-label-key"),
 		},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
+			UseTopologySpreadSelectorMergeValidation: true,
 		},
 	}, {
-		name: "key in MatchLabelKeys isn't correctly defined when AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is false",
+		name: "key in MatchLabelKeys isn't correctly defined when UseTopologySpreadSelectorMergeValidation is false",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -26794,8 +26874,7 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 			field.Invalid(fieldPathMatchLabelKeys.Index(0), nil, "").WithOrigin("format=k8s-label-key"),
 		},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: false,
+			UseTopologySpreadSelectorMergeValidation: false,
 		},
 	}, {
 		name: "key exists in both MatchLabelKeys and LabelSelector",
@@ -26823,11 +26902,10 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		// TODO: This expected message is not perfect, and will be fixed in #129900.
 		wantFieldErrors: field.ErrorList{field.Invalid(subFldPath0.Index(0), nil, "").WithOrigin("duplicatedLabelKeys")},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
+			UseTopologySpreadSelectorMergeValidation: true,
 		},
 	}, {
-		name: "key exists in both MatchLabelKeys and LabelSelector when AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is false",
+		name: "key exists in both MatchLabelKeys and LabelSelector when UseTopologySpreadSelectorMergeValidation is false",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -26847,8 +26925,7 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 			field.Invalid(fieldPathMatchLabelKeys.Index(0), nil, "").WithOrigin("duplicatedLabelKeys"),
 		},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: false,
+			UseTopologySpreadSelectorMergeValidation: false,
 		},
 	}, {
 		name: "key in MatchLabelKeys is forbidden to be specified when LabelSelector is not set",
@@ -26862,11 +26939,10 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 			field.Forbidden(fieldPathMatchLabelKeys, ""),
 		},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
+			UseTopologySpreadSelectorMergeValidation: true,
 		},
 	}, {
-		name: "key in MatchLabelKeys is forbidden to be specified when LabelSelector is not set and AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is false",
+		name: "key in MatchLabelKeys is forbidden to be specified when LabelSelector is not set and UseTopologySpreadSelectorMergeValidation is false",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -26877,8 +26953,7 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 			field.Forbidden(fieldPathMatchLabelKeys, ""),
 		},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: false,
+			UseTopologySpreadSelectorMergeValidation: false,
 		},
 	}, {
 		name: "invalid MatchLabels set on LabelSelector when AllowInvalidTopologySpreadConstraintLabelSelector is false",
@@ -26893,9 +26968,8 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 			field.Invalid(labelSelectorField.Child("matchLabels"), nil, "").WithOrigin("format=k8s-label-key"),
 		},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
-			AllowInvalidTopologySpreadConstraintLabelSelector:   false,
+			UseTopologySpreadSelectorMergeValidation:          true,
+			AllowInvalidTopologySpreadConstraintLabelSelector: false,
 		},
 	}, {
 		name: "invalid MatchLabels set on LabelSelector when AllowInvalidTopologySpreadConstraintLabelSelector is true",
@@ -26908,9 +26982,8 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		}},
 		wantFieldErrors: nil,
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
-			AllowInvalidTopologySpreadConstraintLabelSelector:   true,
+			UseTopologySpreadSelectorMergeValidation:          true,
+			AllowInvalidTopologySpreadConstraintLabelSelector: true,
 		},
 	}, {
 		name: "valid MatchLabels set on LabelSelector when AllowInvalidTopologySpreadConstraintLabelSelector is false",
@@ -26923,12 +26996,11 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		}},
 		wantFieldErrors: nil,
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
-			AllowInvalidTopologySpreadConstraintLabelSelector:   false,
+			UseTopologySpreadSelectorMergeValidation:          true,
+			AllowInvalidTopologySpreadConstraintLabelSelector: false,
 		},
 	}, {
-		name: "invalid MatchLabelKeys when OldPodViolatesMatchLabelKeysValidation is false",
+		name: "invalid MatchLabelKeys for a new constraint with selector merge enabled",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -26953,12 +27025,10 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		// TODO: This expected message is not perfect, and will be fixed in #129900.
 		wantFieldErrors: field.ErrorList{field.Invalid(subFldPath0.Index(0), nil, "").WithOrigin("duplicatedLabelKeys")},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
-			OldPodViolatesMatchLabelKeysValidation:              false,
+			UseTopologySpreadSelectorMergeValidation: true,
 		},
 	}, {
-		name: "invalid MatchLabelKeys when OldPodViolatesMatchLabelKeysValidation is true",
+		name: "stored MatchLabelKeys invalid under both validation rules",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -26980,14 +27050,13 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 				},
 			},
 		}},
-		wantFieldErrors: field.ErrorList{field.Invalid(subFldPath0.Child("matchLabelKeys").Index(0), nil, "").WithOrigin("duplicatedLabelKeys")},
+		useStoredConstraints: true,
+		wantFieldErrors:      field.ErrorList{field.Invalid(subFldPath0.Child("matchLabelKeys").Index(0), nil, "").WithOrigin("duplicatedLabelKeys")},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
-			OldPodViolatesMatchLabelKeysValidation:              true,
+			UseTopologySpreadSelectorMergeValidation: true,
 		},
 	}, {
-		name: "valid MatchLabelKeys when OldPodViolatesMatchLabelKeysValidation is false",
+		name: "valid MatchLabelKeys for a new constraint with selector merge enabled",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -27006,12 +27075,10 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		}},
 		wantFieldErrors: nil,
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
-			OldPodViolatesMatchLabelKeysValidation:              false,
+			UseTopologySpreadSelectorMergeValidation: true,
 		},
 	}, {
-		name: "invalid MatchLabelKeys when AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is false and OldPodViolatesLegacyMatchLabelKeysValidation is false",
+		name: "invalid MatchLabelKeys for a new constraint with selector merge disabled",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -27029,12 +27096,10 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		}},
 		wantFieldErrors: field.ErrorList{field.Invalid(fieldPathMatchLabelKeys.Index(0), nil, "").WithOrigin("duplicatedLabelKeys")},
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: false,
-			OldPodViolatesLegacyMatchLabelKeysValidation:        false,
+			UseTopologySpreadSelectorMergeValidation: false,
 		},
 	}, {
-		name: "invalid MatchLabelKeys when AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is false and OldPodViolatesLegacyMatchLabelKeysValidation is true",
+		name: "stored MatchLabelKeys accepted after disabling selector merge",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -27051,14 +27116,12 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 				},
 			},
 		}},
-		wantFieldErrors: nil,
+		useStoredConstraints: true,
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: false,
-			OldPodViolatesLegacyMatchLabelKeysValidation:        true,
+			UseTopologySpreadSelectorMergeValidation: false,
 		},
 	}, {
-		name: "valid MatchLabelKeys when AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is false and OldPodViolatesLegacyMatchLabelKeysValidation is false",
+		name: "valid MatchLabelKeys for a new constraint with selector merge disabled",
 		constraints: []core.TopologySpreadConstraint{{
 			MaxSkew:           1,
 			TopologyKey:       "k8s.io/zone",
@@ -27070,43 +27133,18 @@ func TestValidateTopologySpreadConstraints(t *testing.T) {
 		}},
 		wantFieldErrors: nil,
 		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              true,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: false,
-			OldPodViolatesLegacyMatchLabelKeysValidation:        false,
-		},
-	}, {
-		name: "invalid MatchLabelKeys when AllowMatchLabelKeysInPodTopologySpread is false and AllowMatchLabelKeysInPodTopologySpreadSelectorMerge is true",
-		constraints: []core.TopologySpreadConstraint{{
-			MaxSkew:           1,
-			TopologyKey:       "k8s.io/zone",
-			WhenUnsatisfiable: core.DoNotSchedule,
-			MatchLabelKeys:    []string{"foo"},
-			LabelSelector: &metav1.LabelSelector{
-				MatchExpressions: []metav1.LabelSelectorRequirement{
-					{
-						Key:      "foo",
-						Operator: metav1.LabelSelectorOpNotIn,
-						Values:   []string{"value1"},
-					},
-					{
-						Key:      "foo",
-						Operator: metav1.LabelSelectorOpNotIn,
-						Values:   []string{"value2", "value3"},
-					},
-				},
-			},
-		}},
-		wantFieldErrors: field.ErrorList{field.Invalid(subFldPath0.Child("matchLabelKeys").Index(0), nil, "").WithOrigin("duplicatedLabelKeys")},
-		opts: PodValidationOptions{
-			AllowMatchLabelKeysInPodTopologySpread:              false,
-			AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: true,
+			UseTopologySpreadSelectorMergeValidation: false,
 		},
 	},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			errs := validateTopologySpreadConstraints(tc.constraints, fieldPath, tc.opts)
+			opts := tc.opts
+			if tc.useStoredConstraints {
+				opts.oldTopologySpreadConstraints = tc.constraints
+			}
+			errs := validateTopologySpreadConstraints(tc.constraints, fieldPath, opts)
 			matcher := field.ErrorMatcher{}.ByType().ByField().ByOrigin().RequireOriginWhenInvalid()
 			matcher.Test(t, tc.wantFieldErrors, errs)
 		})
