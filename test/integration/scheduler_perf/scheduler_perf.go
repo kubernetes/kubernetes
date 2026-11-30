@@ -242,6 +242,8 @@ func InitTests() error {
 	flag.BoolVar(&enableBlockProfile, "perf-blockprofile", false, "write a block profile for each test")
 	flag.BoolVar(&enableMutexProfile, "perf-mutexprofile", false, "write a mutex profile for each test")
 	flag.BoolVar(&enableTrace, "perf-trace", false, "write an execution trace for each test")
+	flag.StringVar(&thresholdHistoryURL, "threshold-history-url", "", "URL of a Prow job history page (e.g. https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master). If set, thresholds are checked against the median of the same measurement in previous runs of that job instead of the current run.")
+	flag.IntVar(&thresholdHistoryRuns, "threshold-history-runs", 10, "number of previous runs to use for the median when -threshold-history-url is set")
 	flag.BoolVar(&withDataItemsUniqueID, "with-data-items-unique-id", true, "include a unique run ID in the names of files written to -data-items-dir")
 
 	// This would fail if we hadn't removed the logging flags above.
@@ -1036,8 +1038,9 @@ func valueWithinThreshold(value, threshold float64, expectLower bool) bool {
 }
 
 // applyThreshold adds the threshold to data item with metric specified via metricSelector and verifies that
-// this metrics value is within threshold.
-func applyThreshold(items []DataItem, threshold float64, metricSelector thresholdMetricSelector) error {
+// this metrics value is within threshold. If baseline is not nil and returns a value for an item,
+// that value is compared against the threshold instead of the value measured in the current run.
+func applyThreshold(items []DataItem, threshold float64, metricSelector thresholdMetricSelector, baseline func(item DataItem, dataBucket string) (float64, bool)) error {
 	if threshold == 0 {
 		return nil
 	}
@@ -1054,11 +1057,18 @@ func applyThreshold(items []DataItem, threshold float64, metricSelector threshol
 			errs = append(errs, fmt.Errorf("%s: no data present for %q metric %q bucket", item.Labels["Name"], metricSelector.Name, dataBucket))
 			continue
 		}
+		what := "got"
+		if baseline != nil {
+			if median, ok := baseline(item, dataBucket); ok {
+				dataItem = median
+				what = "got median of previous and current runs"
+			}
+		}
 		if !valueWithinThreshold(dataItem, threshold, metricSelector.ExpectLower) {
 			if metricSelector.ExpectLower {
-				errs = append(errs, fmt.Errorf("%s: expected %q %q to be lower: got %f, want %f", item.Labels["Name"], metricSelector.Name, dataBucket, dataItem, threshold))
+				errs = append(errs, fmt.Errorf("%s: expected %q %q to be lower: %s %f, want %f", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, threshold))
 			} else {
-				errs = append(errs, fmt.Errorf("%s: expected %q %q to be higher: got %f, want %f", item.Labels["Name"], metricSelector.Name, dataBucket, dataItem, threshold))
+				errs = append(errs, fmt.Errorf("%s: expected %q %q to be higher: %s %f, want %f", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, threshold))
 			}
 		}
 	}
