@@ -742,7 +742,8 @@ func (cpg *createPodGroups) isValidTemplate(allowParameterization bool) error {
 	if cpg.CreatePodsOp.Count != 0 || cpg.CreatePodsOp.CountParam != "" || cpg.CreatePodsOp.CountMultiplierParam != "" || cpg.CreatePodsOp.Namespace != nil {
 		return fmt.Errorf("createPodsOp: count, countParam, countMultiplierParam and namespace cannot be set")
 	}
-	if err := cpg.CreatePodsOp.isValid(allowParameterization); err != nil {
+	// The pods get fully validated when patched.
+	if err := cpg.CreatePodsOp.isValid(true); err != nil {
 		return fmt.Errorf("createPodsOp: %w", err)
 	}
 	return nil

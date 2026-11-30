@@ -30,11 +30,14 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/ktesting"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	"k8s.io/utils/ptr"
 )
@@ -532,6 +535,32 @@ func TestRunOp(t *testing.T) {
 			},
 		},
 		{
+			name: "Create PodGroups with Pods in steady state with DurationParam",
+			workload: &Workload{
+				Params: params{
+					params: map[string]any{
+						"duration": "500ms",
+					},
+					isUsed: map[string]bool{},
+				},
+			},
+			op: &createPodGroups{
+				Opcode:       createPodGroupsOpcode,
+				Namespace:    "namespace-0",
+				TemplatePath: *newPodGroupTemplateFile(t, "namespace-0"),
+				Count:        1,
+				PodsPerGroup: 2,
+				CreatePodsOp: &createPodsOp{
+					PodTemplatePath: newScheduledPodTemplateFile(t, "namespace-0"),
+					SteadyState:     true,
+					DurationParam:   "$duration",
+				},
+			},
+			verifyFuncs: []verifyFunc{
+				verifyCount(1),
+			},
+		},
+		{
 			name: "Create PodGroups with PodsPerGroup but no Pods",
 			op: &createPodGroups{
 				Opcode:       createPodGroupsOpcode,
@@ -986,10 +1015,19 @@ func TestRunOp(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)
 			client := fake.NewSimpleClientset()
+			// The fake client doesn't handle generateName.
+			client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				pod := action.(clienttesting.CreateAction).GetObject().(*v1.Pod)
+				if pod.Name == "" && pod.GenerateName != "" {
+					pod.Name = pod.GenerateName + rand.String(5)
+				}
+				return false, nil, nil
+			})
 			tCtx = tCtx.WithClients(nil, nil, client, nil)
 
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 			podInformer := informerFactory.Core().V1().Pods()
+			podInformer.Informer()
 			podGroupInformer := informerFactory.Scheduling().V1beta1().PodGroups()
 			podGroupInformer.Informer()
 			compositePodGroupInformer := informerFactory.Scheduling().V1beta1().CompositePodGroups()
@@ -1766,6 +1804,26 @@ func newPodInGroupTemplateFile(t *testing.T, namespace string) *string {
 			Labels:    map[string]string{"group": "gang-{{DivideInt .Index .podsPerGroup}}"},
 		},
 		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:  "pause",
+					Image: "registry.k8s.io/pause:latest",
+				},
+			},
+		},
+	}
+	return createObjTemplateFile(t, pod)
+}
+
+// newScheduledPodTemplateFile returns a pod template with nodeName set, so the pods count as scheduled right away.
+func newScheduledPodTemplateFile(t *testing.T, namespace string) *string {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "pod-",
+			Namespace:    namespace,
+		},
+		Spec: v1.PodSpec{
+			NodeName: "node-0",
 			Containers: []v1.Container{
 				{
 					Name:  "pause",
