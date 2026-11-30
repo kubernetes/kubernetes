@@ -323,7 +323,7 @@ func TestApplyThreshold(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := applyThreshold(tt.items, tt.threshold, tt.selector)
+			err := applyThreshold(tt.items, tt.threshold, tt.selector, nil)
 			if err != nil {
 				if !tt.wantErr {
 					t.Errorf("Expected no error in applyThreshold, but got: %v", err)

@@ -224,6 +224,17 @@ It is possible to use other metric by configuring `thresholdMetricSelector` per 
 
 If the actual metric value is below the threshold, the test will fail.
 
+### Checking against the median of previous runs
+
+A single slow periodic run can fail a threshold. With
+`-threshold-history-url=https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`
+the test downloads the results of the most recent finished runs of that job
+(`-threshold-history-runs`, default 10) and compares the median of the
+corresponding measurement against the threshold instead of the current value.
+A `file://` URL pointing to a local directory with the layout `<build ID>/finished.json` and
+`<build ID>/artifacts/*.json` (see `testdata/history`) also works.
+If the history cannot be loaded or has no matching data, the current value is used.
+
 ### How to calculate the threshold
 
 The current values for scheduling throughput thresholds were calculated through an analysis of historical data, taking the minimum average value from the most recent 250 test runs.
