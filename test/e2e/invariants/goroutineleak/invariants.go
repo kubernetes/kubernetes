@@ -106,10 +106,14 @@ type Result struct {
 	Total int
 	// Leaks are the distinct stacks, most frequent first.
 	Leaks []Leak
-	// Err is non-nil when the component could not be scraped. This is treated
-	// as a failure because otherwise the check could stop working for a
-	// component without anyone noticing.
+	// Err is non-nil when the component could not be scraped. Unless Optional
+	// is set, this is treated as a failure because otherwise the check could
+	// stop working for a component without anyone noticing.
 	Err error
+	// Optional is set when failing to scrape the component is acceptable
+	// because the environment is not known to support it. A scrape error is
+	// then reported but does not fail the invariant. Leaks still do.
+	Optional bool
 }
 
 // profileType is the sample type of the goroutineleak profile, see
@@ -316,6 +320,8 @@ func Report(results []Result) string {
 
 	for _, r := range results {
 		switch {
+		case r.Err != nil && r.Optional:
+			checked = append(checked, fmt.Sprintf("%s (skipped: %v)", r.Component, r.Err))
 		case r.Err != nil:
 			failed = append(failed, fmt.Sprintf("%s (%v)", r.Component, r.Err))
 		case r.Total == 0:
@@ -352,7 +358,9 @@ func Failure(results []Result) string {
 	var leaked, failed int
 	for _, r := range results {
 		if r.Err != nil {
-			failed++
+			if !r.Optional {
+				failed++
+			}
 			continue
 		}
 		leaked += r.Total
@@ -369,6 +377,7 @@ If not, you can also search for an existing GitHub issue before filing a new iss
 If this failed in a periodic CI job, please file a bug against the SIG which owns
 the component named above. The invariant itself is owned by SIG Testing.
 
-If a component cannot be reached in a job, then that job must skip its sub-test.`,
+If a component cannot be reached in a job, then that job must not select
+the corresponding Feature:Metrics<component> sub-test.`,
 		leaked, failed, Report(results))
 }
