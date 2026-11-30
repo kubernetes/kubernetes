@@ -224,6 +224,18 @@ It is possible to use other metric by configuring `thresholdMetricSelector` per 
 
 If the actual metric value is below the threshold, the test will fail.
 
+### Checking against the median of previous runs
+
+A single slow periodic run can fail a threshold. With
+`-threshold-history-url=gs://kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`
+the test reads the results of the most recent finished runs of that job
+(`-threshold-history-runs`, default 10) from that public GCS bucket via the
+GCS JSON API and compares the median of the
+corresponding measurement against the threshold instead of the current value.
+If the history cannot be loaded because of a network or server problem or has
+no matching data, the current value is used. An invalid URL, an unknown job or
+unparseable history data fail the test.
+
 ### How to calculate the threshold
 
 The current values for scheduling throughput thresholds were calculated through an analysis of historical data, taking the minimum average value from the most recent 250 test runs.
