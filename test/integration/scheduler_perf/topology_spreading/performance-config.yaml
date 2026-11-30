@@ -52,7 +52,7 @@
       measurePods: 2000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 460
+    threshold: 589 # 0.1% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 5000
@@ -93,7 +93,7 @@
       measurePods: 2000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 340
+    threshold: 665 # 0.2% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 5000
@@ -140,7 +140,7 @@
       measurePods: 10000
   - name: 5000Nodes_50000Pods
     labels: [performance]
-    threshold: 160
+    threshold: 325 # 0.8% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 5000
@@ -173,7 +173,7 @@
       measurePods: 400
   - name: 5000Nodes
     labels: [performance, short]
-    threshold: 270
+    threshold: 409 # 0.2% below median of last 20 runs (below all 10-run medians)
     params:
       taintNodes: 1000
       normalNodes: 4000
