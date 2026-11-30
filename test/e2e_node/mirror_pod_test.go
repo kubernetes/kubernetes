@@ -145,7 +145,7 @@ var _ = SIGDescribe("MirrorPod", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.BeNil())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 	})
 	ginkgo.Context("when create a mirror pod without changes", func() {
@@ -199,7 +199,7 @@ var _ = SIGDescribe("MirrorPod", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.BeNil())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 	})
 	ginkgo.Context("when recreating a static pod", func() {
@@ -272,7 +272,7 @@ var _ = SIGDescribe("MirrorPod", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.BeNil())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 
 		})
 
@@ -380,7 +380,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 	})
 })
@@ -406,7 +406,7 @@ var _ = SIGDescribe("MirrorPod with EnvFiles", framework.WithNodeConformance(), 
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should be able to consume variables from a file", func(ctx context.Context) {
@@ -832,7 +832,7 @@ var _ = SIGDescribe("MirrorPod", framework.WithFeatureGate(features.ChangeContai
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 
 		f.It("should not change container status with a readiness probe", f.WithNodeConformance(), func(ctx context.Context) {
