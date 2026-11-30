@@ -56,7 +56,7 @@
       measurePods: 1000
   - name: 5000Nodes_10000Pods
     labels: [performance]
-    threshold: 680
+    threshold: 1103 # 0.4% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 1000
@@ -65,7 +65,7 @@
     featureGates:
       SchedulerAsyncAPICalls: false
     labels: [performance]
-    threshold: 790
+    threshold: 1007 # 0.1% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 5000
@@ -74,14 +74,14 @@
     featureGates:
       SchedulerAsyncAPICalls: true
     labels: [performance]
-    threshold: 790
+    threshold: 1007 # 0.1% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 5000
       measurePods: 50000
   - name: 5000Nodes_50000Pods_NodeDeclaredFeaturesDisabled
     labels: [performance]
-    threshold: 790
+    threshold: 1049 # 0.1% below median of last 20 runs (below all 10-run medians)
     featureGates:
       NodeDeclaredFeatures: false
     params:
@@ -116,7 +116,7 @@
       measurePods: 10
   - name: 15000Nodes
     labels: [performance]
-    threshold: 1100
+    threshold: 1547 # 0.8% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 15000
       measurePods: 30000
@@ -154,7 +154,7 @@
       measurePods: 2000
   - name: 5000Nodes_10000Pods
     labels: [performance]
-    threshold: 710
+    threshold: 1092 # 0.8% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       measurePods: 10000
@@ -197,7 +197,7 @@
       measurePods: 10
   - name: 1Node_10000GatedPods
     labels: [performance]
-    threshold: 910
+    threshold: 1529 # 0.4% below median of last 20 runs (below all 10-run medians)
     params:
       gatedPods: 10000
       deletingPods: 20000
@@ -240,7 +240,7 @@
       measurePods: 1000
   - name: 5000Node_5000DeletingPods
     labels: [performance]
-    threshold: 830
+    threshold: 1467 # 1.5% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       deletingPods: 5000
@@ -281,7 +281,7 @@
     featureGates:
       DRAExtendedResource: true
     labels: [performance]
-    threshold: 180
+    threshold: 234 # 0.3% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithExtendedResource: 5000
       nodesWithoutExtendedResource: 0

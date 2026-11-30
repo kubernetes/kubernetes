@@ -70,7 +70,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FCompatibilityGroups%2Fempty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_compatibilitygroups: 105 # 40% below median of last 30 runs
+      dra_compatibilitygroups: 177 # 0.2% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -82,7 +82,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FCompatibilityGroups%2Fhalf_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_compatibilitygroups: 130 # 20% below median of last 30 runs
+      dra_compatibilitygroups: 163 # 0.5% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -94,7 +94,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FCompatibilityGroups%2Ffull_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_compatibilitygroups: 156 # 20% below median of last 30 runs
+      dra_compatibilitygroups: 196 # 0.3% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -106,7 +106,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FCompatibilityGroups%2Fempty_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_compatibilitygroups: 111 # 20% below median of last 30 runs
+      dra_compatibilitygroups: 139 # 0.4% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -118,7 +118,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FCompatibilityGroups%2Fhalf_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_compatibilitygroups: 97 # 20% below median of last 30 runs
+      dra_compatibilitygroups: 121 # 1.3% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -130,7 +130,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FCompatibilityGroups%2Ffull_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_compatibilitygroups: 129 # 20% below median of last 30 runs
+      dra_compatibilitygroups: 160 # 1.1% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0

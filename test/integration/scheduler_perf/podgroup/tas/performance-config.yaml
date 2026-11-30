@@ -64,7 +64,7 @@
     # SLO: minimum pod scheduling throughput (pods/sec, SchedulingThroughput average).
     # Calibrated from a benchmark run (adaptive ~630 pods/sec vs ~113 with the limit disabled);
     # set well above the no-limit baseline and below normal variance to catch a real regression.
-    threshold: 400
+    threshold: 616 # 1.0% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       nodesPerRack: 100
@@ -82,7 +82,7 @@
   - name: 5000Nodes_50Racks_1500Groups_6000Pods
     labels: [performance]
     # Calibrated (adaptive ~574 pods/sec vs ~111 with the limit disabled).
-    threshold: 350
+    threshold: 571 # 0.8% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       nodesPerRack: 100
@@ -99,7 +99,7 @@
       CompositePodGroup: true
   - name: 5000Nodes_50Racks_2250Groups_9000Pods
     labels: [performance]
-    threshold: 331 # 40% below median of last 30 runs
+    threshold: 543 # 0.9% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       nodesPerRack: 100
@@ -117,7 +117,7 @@
   - name: 5000Nodes_50Racks_3Groups_3000Pods_1000PerGroup
     labels: [performance]
     # Calibrated (adaptive ~975 pods/sec vs ~224 with the limit disabled).
-    threshold: 550
+    threshold: 914 # 3.6% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       nodesPerRack: 100
@@ -136,7 +136,7 @@
     labels: [performance]
     # Calibrated (adaptive ~625 pods/sec vs ~139 with the limit disabled); conservative due to
     # higher run-to-run variance on the low-gang-count workloads.
-    threshold: 350
+    threshold: 999 # 0.1% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       nodesPerRack: 100
@@ -155,7 +155,7 @@
     labels: [performance]
     # Calibrated (adaptive ~642 pods/sec vs ~132 with the limit disabled); conservative due to
     # higher run-to-run variance on the low-gang-count workloads.
-    threshold: 350
+    threshold: 909 # 2.9% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       nodesPerRack: 100
