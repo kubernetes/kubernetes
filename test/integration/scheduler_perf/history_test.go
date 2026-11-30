@@ -139,7 +139,11 @@ func TestHistoryBaseline(t *testing.T) {
 		f.addRun("2127037366639005696", "SUCCESS", "dra", 200)
 		f.addRun("2127097765040230400", "SUCCESS", "dra", 210)
 		f.addRun("2127158165010124800", "FAILURE", "dra", 190)
-		f.addRun("2127218562572488704", "SUCCESS", "dra_experimental", 5)
+		f.addRun("2127218562572488704", "SUCCESS", "dra_experimental", 4)
+		f.addRun("2127218562572488705", "SUCCESS", "dra_experimental", 6)
+		f.addRun("2127218562572488706", "SUCCESS", "dra_experimental", 8)
+		f.addRun("2127218562572488707", "SUCCESS", "dra_experimental", 10)
+		f.addRun("2127000000000000000", "SUCCESS", "dra", 230)
 		f.addRun("2127278960810135552", "SUCCESS", "dra", 220)
 		f[testJob+"/2127339160810135552/started.json"] = "{}"
 		return f
@@ -152,27 +156,27 @@ func TestHistoryBaseline(t *testing.T) {
 		current      float64
 		item         string
 		handler      http.HandlerFunc
-		want         float64
+		want         float64 // 0 = no median, only the current value is available
 		wantErr      bool
 		wantFallback bool
 	}{
 		"median-of-four-runs-plus-current-odd": {
 			runs: 4, current: 100, want: 200,
 		},
-		"median-of-three-runs-plus-current-even": {
-			runs: 3, current: 500, want: 215,
+		"median-of-five-runs-plus-current-even": {
+			runs: 5, current: 500, want: 215,
+		},
+		"too-few-runs-for-median": {
+			runs: 3, current: 100,
 		},
 		"topic-prefix-of-other-topic-is-ignored": {
-			topic: "dra_experimental", runs: 10, current: 7, want: 6,
-		},
-		"limit-applies-to-usable-runs": {
-			runs: 1, current: 100, want: 160,
+			topic: "dra_experimental", runs: 10, current: 100, want: 8,
 		},
 		"no-runs-requested": {
-			runs: 0, current: 123, want: 123,
+			runs: 0, current: 123,
 		},
 		"unknown-metric": {
-			runs: 10, current: 100, item: "NoSuchCase/namespace-1", want: 100,
+			runs: 10, current: 100, item: "NoSuchCase/namespace-1",
 		},
 		"stale-runs-beyond-inspected-builds-are-ignored": {
 			objects: func() fakeGCS {
@@ -182,10 +186,10 @@ func TestHistoryBaseline(t *testing.T) {
 				}
 				return f
 			}(),
-			runs: 4, current: 100, want: 100,
+			runs: 4, current: 100,
 		},
 		"unknown-topic": {
-			topic: "other", runs: 10, current: 100, want: 100,
+			topic: "other", runs: 10, current: 100,
 		},
 		"invalid-url-fails": {
 			historyURL: "https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/job", runs: 10, current: 100, wantErr: true,
@@ -256,7 +260,7 @@ func TestHistoryBaseline(t *testing.T) {
 				t.Fatal("history mode not active")
 			}
 			got, _, ok := baseline(DataItem{Data: map[string]float64{"Average": tc.current}, Labels: map[string]string{"Metric": "SchedulingThroughput", "Name": item}}, "Average")
-			if !ok || math.Abs(got-tc.want) > 1e-9 {
+			if ok != (tc.want != 0) || math.Abs(got-tc.want) > 1e-9 {
 				t.Errorf("got %f (found=%v), want %f", got, ok, tc.want)
 			}
 		})

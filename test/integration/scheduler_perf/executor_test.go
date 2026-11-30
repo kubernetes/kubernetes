@@ -1629,6 +1629,11 @@ func TestMetricThreshold(t *testing.T) {
 		},
 	}
 
+	// Check against the exact threshold.
+	oldMargin := thresholdSafetyMargin
+	t.Cleanup(func() { thresholdSafetyMargin = oldMargin })
+	thresholdSafetyMargin = 0
+
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)

@@ -40,6 +40,9 @@ var (
 	thresholdHistoryURL string
 	// thresholdHistoryRuns is the number of previous runs to use.
 	thresholdHistoryRuns int
+	// thresholdSafetyMargin is the percentage by which thresholds get relaxed
+	// when no median is available.
+	thresholdSafetyMargin float64
 
 	historyCache   = map[string][]DataItems{}
 	historyCacheMu sync.Mutex
@@ -52,6 +55,11 @@ const (
 	// minInspectedBuilds is the minimum number of most recent builds
 	// which are checked for runs of a topic.
 	minInspectedBuilds = 20
+
+	// minMedianValues is the minimum number of values, including the current
+	// one, for which a median is considered meaningful. With fewer values it is
+	// too sensitive to individual slow runs.
+	minMedianValues = 5
 
 	// historyTimeout limits loading the history as a whole,
 	// historyRequestTimeout a single HTTP request.
@@ -101,7 +109,7 @@ func historyBaseline(tCtx ktesting.TContext, topicName string) (baselineFunc, er
 		if v, ok := item.Data[bucket]; ok {
 			values = append(values, v)
 		}
-		if len(values) == 0 {
+		if len(values) < minMedianValues {
 			return 0, 0, false
 		}
 		return median(values), len(values), true

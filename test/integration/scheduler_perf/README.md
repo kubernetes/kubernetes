@@ -223,23 +223,6 @@ By default, these are defined for the `Average` statistic of the `SchedulingThro
 It is possible to use other metric by configuring `thresholdMetricSelector` per test case or workload. 
 
 If the actual metric value is below the threshold, the test will fail.
-
-### Checking against the median of previous runs
-
-A single slow periodic run can fail a threshold. With
-`-threshold-history-url=gs://kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`
-the test reads the results of the most recent finished runs of that job
-(`-threshold-history-runs`, default 10) from that public GCS bucket via the
-GCS JSON API and compares the median of the
-corresponding measurement against the threshold instead of the current value.
-If the history cannot be loaded because of a network or server problem or has
-no matching data, the current value is used. An invalid URL, an unknown job or
-unparseable history data fail the test.
-
-### How to calculate the threshold
-
-The current values for scheduling throughput thresholds were calculated through an analysis of historical data, taking the minimum average value from the most recent 250 test runs.
-
 It's important to note that any test failure will result in a workflow failure,
 and consecutive workflow failures will raise an alert.
 Our goal is to set the thresholds somewhat pessimistically to minimize flakiness.
@@ -247,6 +230,36 @@ Our goal is to set the thresholds somewhat pessimistically to minimize flakiness
 Thresholds should be adjusted based on the flakiness level and minima observed in the future. 
 Remember to set the value for newly added test cases as well, 
 but after collecting some data on workload characteristics.
+
+### Checking against the median of previous runs
+
+A single slow periodic run can fail a threshold. With
+`-threshold-history-url=gs://kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`
+the test reads the results of the most recent finished runs of that job
+(`-threshold-history-runs`, default 10, at least 4) from that public GCS bucket via the
+GCS JSON API and compares the median of the
+corresponding measurement against the threshold instead of the current value.
+If the history cannot be loaded because of a network or server problem or has
+no matching data, the current value is used. An invalid URL, an unknown job or
+unparseable history data fail the test. A median requires at least five values
+including the current one, which is why `-threshold-history-runs` must be at
+least 4.
+
+### How to calculate the threshold
+
+The current values for scheduling throughput thresholds were calculated through an analysis of historical data, taking the minimum average value from the most recent 250 test runs.
+
+### Safety margin without history
+
+If no median is available (no `-threshold-history-url`, loading the history
+failed because of a network or server problem, or there are fewer than five
+matching measurements including the current one), only the current measurement
+is checked. An invalid URL, an
+unknown job or unparseable history data fail the test instead. A single measurement is noisy, so the threshold gets relaxed by
+`-threshold-safety-margin` percent (default 40): a minimum throughput of 100
+then becomes 60 and a maximum of 100 becomes 166.7 (100 / (1 - 0.4)).
+`-threshold-safety-margin=0` checks against the exact threshold and
+`-threshold-safety-margin=100` effectively disables the check.
 
 ### How to determine the failed workload
 
