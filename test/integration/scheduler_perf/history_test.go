@@ -65,7 +65,7 @@ func TestHistoryBaselineFromFiles(t *testing.T) {
 		runs    int
 		item    string
 		current float64
-		want    float64
+		want    float64 // 0 = no median, only the current value is available
 	}{
 		"four-runs-plus-current-odd": {
 			runs:    4,
@@ -95,13 +95,13 @@ func TestHistoryBaselineFromFiles(t *testing.T) {
 			runs:    10,
 			item:    "NoSuchCase/namespace-1",
 			current: 100,
-			want:    100,
+			want:    0,
 		},
 		"no-runs": {
 			runs:    0,
 			item:    "empty_500nodes/test",
 			current: 123,
-			want:    123,
+			want:    0,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -120,7 +120,7 @@ func TestHistoryBaselineFromFiles(t *testing.T) {
 				t.Fatal("history mode not active")
 			}
 			got, ok := baseline(DataItem{Data: map[string]float64{"Average": tc.current}, Labels: map[string]string{"Metric": "SchedulingThroughput", "Name": prefix + tc.item}}, "Average")
-			if !ok || math.Abs(got-tc.want) > 1e-9 {
+			if ok != (tc.want != 0) || math.Abs(got-tc.want) > 1e-9 {
 				t.Errorf("got %f (found=%v), want %f", got, ok, tc.want)
 			}
 		})

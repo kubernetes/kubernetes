@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -244,6 +245,7 @@ func InitTests() error {
 	flag.BoolVar(&enableTrace, "perf-trace", false, "write an execution trace for each test")
 	flag.StringVar(&thresholdHistoryURL, "threshold-history-url", "", "URL of a Prow job history page (e.g. https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master). If set, thresholds are checked against the median of the same measurement in previous runs of that job instead of the current run.")
 	flag.IntVar(&thresholdHistoryRuns, "threshold-history-runs", 10, "number of previous runs to use for the median when -threshold-history-url is set")
+	flag.Float64Var(&thresholdSafetyMargin, "threshold-safety-margin", 40, "percentage by which a threshold gets relaxed when only the value of the current run is available, i.e. no median of previous runs. 0 checks against the exact threshold, 100 effectively disables the check.")
 	flag.BoolVar(&withDataItemsUniqueID, "with-data-items-unique-id", true, "include a unique run ID in the names of files written to -data-items-dir")
 
 	// This would fail if we hadn't removed the logging flags above.
@@ -1057,18 +1059,40 @@ func applyThreshold(items []DataItem, threshold float64, metricSelector threshol
 			errs = append(errs, fmt.Errorf("%s: no data present for %q metric %q bucket", item.Labels["Name"], metricSelector.Name, dataBucket))
 			continue
 		}
-		what := "got"
+		what := ""
+		effectiveThreshold := threshold
 		if baseline != nil {
 			if median, ok := baseline(item, dataBucket); ok {
 				dataItem = median
 				what = "got median of previous and current runs"
 			}
 		}
-		if !valueWithinThreshold(dataItem, threshold, metricSelector.ExpectLower) {
+		if what == "" {
+			// A single measurement is noisy, so be more lenient.
+			what = "got single value"
+			margin := thresholdSafetyMargin / 100
+			switch {
+			case margin >= 1:
+				// Anything passes.
+				effectiveThreshold = math.Inf(1)
+				if !metricSelector.ExpectLower {
+					effectiveThreshold = math.Inf(-1)
+				}
+			case metricSelector.ExpectLower:
+				effectiveThreshold = threshold / (1 - margin)
+			default:
+				effectiveThreshold = threshold * (1 - margin)
+			}
+		}
+		if !valueWithinThreshold(dataItem, effectiveThreshold, metricSelector.ExpectLower) {
+			want := fmt.Sprintf("%f", effectiveThreshold)
+			if effectiveThreshold != threshold {
+				want += fmt.Sprintf(" (threshold %f adjusted by %.0f%% safety margin because no median is available)", threshold, thresholdSafetyMargin)
+			}
 			if metricSelector.ExpectLower {
-				errs = append(errs, fmt.Errorf("%s: expected %q %q to be lower: %s %f, want %f", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, threshold))
+				errs = append(errs, fmt.Errorf("%s: expected %q %q to be lower: %s %f, want %s", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, want))
 			} else {
-				errs = append(errs, fmt.Errorf("%s: expected %q %q to be higher: %s %f, want %f", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, threshold))
+				errs = append(errs, fmt.Errorf("%s: expected %q %q to be higher: %s %f, want %s", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, want))
 			}
 		}
 	}

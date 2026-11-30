@@ -223,6 +223,13 @@ By default, these are defined for the `Average` statistic of the `SchedulingThro
 It is possible to use other metric by configuring `thresholdMetricSelector` per test case or workload. 
 
 If the actual metric value is below the threshold, the test will fail.
+It's important to note that any test failure will result in a workflow failure,
+and consecutive workflow failures will raise an alert.
+Our goal is to set the thresholds somewhat pessimistically to minimize flakiness.
+
+Thresholds should be adjusted based on the flakiness level and minima observed in the future. 
+Remember to set the value for newly added test cases as well, 
+but after collecting some data on workload characteristics.
 
 ### Checking against the median of previous runs
 
@@ -239,13 +246,15 @@ If the history cannot be loaded or has no matching data, the current value is us
 
 The current values for scheduling throughput thresholds were calculated through an analysis of historical data, taking the minimum average value from the most recent 250 test runs.
 
-It's important to note that any test failure will result in a workflow failure,
-and consecutive workflow failures will raise an alert.
-Our goal is to set the thresholds somewhat pessimistically to minimize flakiness.
+### Safety margin without history
 
-Thresholds should be adjusted based on the flakiness level and minima observed in the future. 
-Remember to set the value for newly added test cases as well, 
-but after collecting some data on workload characteristics.
+If no median is available (no `-threshold-history-url`, loading the history
+failed, or there are no matching previous runs), only the current measurement
+is checked. A single measurement is noisy, so the threshold gets relaxed by
+`-threshold-safety-margin` percent (default 40): a minimum throughput of 100
+then becomes 60 and a maximum of 100 becomes 166.7 (100 / (1 - 0.4)).
+`-threshold-safety-margin=0` checks against the exact threshold and
+`-threshold-safety-margin=100` effectively disables the check.
 
 ### How to determine the failed workload
 
