@@ -106,6 +106,9 @@ func ToJSON(data []byte) ([]byte, error) {
 type YAMLToJSONDecoder struct {
 	reader      Reader
 	inputOffset int
+	// pending is a chunk that was read ahead while looking for the document
+	// after a directive-only chunk, and is returned by the next read.
+	pending []byte
 }
 
 // NewYAMLToJSONDecoder decodes YAML documents from the provided
@@ -123,7 +126,7 @@ func NewYAMLToJSONDecoder(r io.Reader) *YAMLToJSONDecoder {
 // an error. The decoding rules match json.Unmarshal, not
 // yaml.Unmarshal.
 func (d *YAMLToJSONDecoder) Decode(into interface{}) error {
-	bytes, err := d.reader.Read()
+	bytes, err := d.read()
 	if err != nil && err != io.EOF { //nolint:errorlint
 		return err
 	}
@@ -136,6 +139,78 @@ func (d *YAMLToJSONDecoder) Decode(into interface{}) error {
 	}
 	d.inputOffset += len(bytes)
 	return err
+}
+
+// read returns the next document from the reader.
+//
+// YAMLReader treats every "---" line as a separator, so a stream such as
+//
+//	%YAML 1.1
+//	---
+//	kind: ConfigMap
+//
+// comes back as a chunk holding only the directive, followed by the document
+// it belongs to. A directive is not a document and cannot be parsed alone, so
+// read rejoins the two. YAMLReader itself is left alone because its callers
+// may depend on how it splits a stream.
+func (d *YAMLToJSONDecoder) read() ([]byte, error) {
+	if d.pending != nil {
+		chunk := d.pending
+		d.pending = nil
+		return chunk, nil
+	}
+	chunk, err := d.reader.Read()
+	if err != nil || !isDirectiveOnly(chunk) {
+		return chunk, err
+	}
+	next, err := d.reader.Read()
+	if err == io.EOF { //nolint:errorlint
+		// Nothing follows the directives; leave the chunk as it is.
+		return chunk, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if startsWithSeparator(next) {
+		// The directives belong to an empty document ("%YAML 1.1\n---\n---\n...").
+		// Joining would make yaml.Unmarshal stop after that empty document and
+		// drop the next one, so keep both chunks as they are.
+		d.pending = next
+		return chunk, nil
+	}
+	joined := make([]byte, 0, len(chunk)+len(separator)+1+len(next))
+	joined = append(joined, chunk...)
+	joined = append(joined, separator+"\n"...)
+	return append(joined, next...), nil
+}
+
+// isDirectiveOnly reports whether chunk holds at least one YAML directive
+// (%YAML or %TAG) and otherwise only comments and blank lines. Document
+// content cannot start with '%', so such a chunk is never a document.
+func isDirectiveOnly(chunk []byte) bool {
+	hasDirective := false
+	for _, line := range strings.Split(string(chunk), "\n") {
+		switch trimmed := strings.TrimSpace(line); {
+		case len(trimmed) == 0, strings.HasPrefix(trimmed, "#"):
+		case strings.HasPrefix(line, "%"):
+			hasDirective = true
+		default:
+			return false
+		}
+	}
+	return hasDirective
+}
+
+// startsWithSeparator reports whether the first line of chunk is a "---"
+// document separator, which YAMLReader keeps when no content precedes it.
+func startsWithSeparator(chunk []byte) bool {
+	line, _, _ := strings.Cut(string(chunk), "\n")
+	rest, ok := strings.CutPrefix(line, separator)
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return len(rest) == 0 || strings.HasPrefix(rest, "#")
 }
 
 func (d *YAMLToJSONDecoder) InputOffset() int {

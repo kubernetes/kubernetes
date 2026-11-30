@@ -267,6 +267,113 @@ stuff: 3
 	}
 }
 
+func TestDecodeYAMLWithDirective(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		// want holds each decoded document, or "error" for a failed Decode.
+		want []string
+	}{
+		{
+			name:  "YAML 1.1 directive",
+			input: "%YAML 1.1\n---\nstuff: 1\n",
+			want:  []string{`yaml.generic{"stuff":1}`},
+		},
+		{
+			name:  "TAG directive",
+			input: "%TAG !e! tag:example.com,2000:\n---\nstuff: 2\n",
+			want:  []string{`yaml.generic{"stuff":2}`},
+		},
+		{
+			name:  "directive followed by a second document",
+			input: "%YAML 1.1\n---\nstuff: 1\n---\nstuff: 2\n",
+			want:  []string{`yaml.generic{"stuff":1}`, `yaml.generic{"stuff":2}`},
+		},
+		{
+			name:  "comments around a directive",
+			input: "# header\n%YAML 1.1\n# more\n---\nstuff: 1\n",
+			want:  []string{`yaml.generic{"stuff":1}`},
+		},
+		{
+			name:  "directive in the middle of a stream",
+			input: "stuff: 1\n---\n%YAML 1.1\n---\nstuff: 2\n",
+			want:  []string{`yaml.generic{"stuff":1}`, `yaml.generic{"stuff":2}`},
+		},
+		{
+			// The directives are not joined to an empty document, so the
+			// document after it is still decoded.
+			name:  "directive before an empty document",
+			input: "%YAML 1.1\n---\n---\nstuff: 1\n",
+			want:  []string{"error", `yaml.generic{"stuff":1}`},
+		},
+	}
+	decoders := map[string]func(io.Reader) interface{ Decode(interface{}) error }{
+		"YAMLToJSONDecoder": func(r io.Reader) interface{ Decode(interface{}) error } { return NewYAMLToJSONDecoder(r) },
+		"YAMLOrJSONDecoder": func(r io.Reader) interface{ Decode(interface{}) error } { return NewYAMLOrJSONDecoder(r, 100) },
+	}
+	for _, tt := range tests {
+		for decoderName, newDecoder := range decoders {
+			t.Run(tt.name+"/"+decoderName, func(t *testing.T) {
+				d := newDecoder(strings.NewReader(tt.input))
+				var got []string
+				for range len(tt.want) + 1 {
+					obj := generic{}
+					err := d.Decode(&obj)
+					if err == io.EOF { //nolint:errorlint
+						break
+					}
+					if err != nil {
+						got = append(got, "error")
+						continue
+					}
+					got = append(got, fmt.Sprintf("%#v", obj))
+				}
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Errorf("expected %q, got %q", tt.want, got)
+				}
+			})
+		}
+	}
+}
+
+// YAMLReader is used directly outside this package, so the decoders handle
+// directives without changing how it splits a stream.
+func TestYAMLReaderSplitsDirectivesUnchanged(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			name:  "directive is returned as its own chunk",
+			input: "%YAML 1.1\n---\nstuff: 1\n---\nother: 2\n",
+			want:  []string{"%YAML 1.1\n", "stuff: 1\n", "other: 2\n"},
+		},
+		{
+			name:  "comment-only first chunk",
+			input: "# header\n---\nstuff: 1\n",
+			want:  []string{"# header\n", "stuff: 1\n"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := NewYAMLReader(bufio.NewReader(bytes.NewReader([]byte(tt.input))))
+			for i, want := range tt.want {
+				got, err := reader.Read()
+				if err != nil {
+					t.Fatalf("document %d: unexpected error: %v", i, err)
+				}
+				if string(got) != want {
+					t.Errorf("document %d: expected %q, got %q", i, want, string(got))
+				}
+			}
+			if got, err := reader.Read(); err != io.EOF { //nolint:errorlint
+				t.Errorf("expected io.EOF after %d documents, got %q, %v", len(tt.want), got, err)
+			}
+		})
+	}
+}
+
 func TestDecodeBrokenYAML(t *testing.T) {
 	s := NewYAMLOrJSONDecoder(bytes.NewReader([]byte(`---
 stuff: 1
