@@ -706,7 +706,7 @@ func TestCSILimitsUnrelatedDrivers(t *testing.T) {
 				Indexer: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{vaIndexKey: volumeAttachmentIndexer}),
 			}
 			va := st.MakeVolumeAttachment().Name("va").NodeName(node.Node().Name).Attacher(ebsCSIDriverName).
-				Source(storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("csi-ebs.csi.aws.com-0")}).Obj()
+				Source(storagev1.VolumeAttachmentSource{PersistentVolumeName: new("csi-ebs.csi.aws.com-0")}).Obj()
 			if err := vaIndexer.Add(va); err != nil {
 				t.Fatal(err)
 			}
