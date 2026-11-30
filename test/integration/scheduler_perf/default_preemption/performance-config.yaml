@@ -106,7 +106,7 @@
       measurePods: 500
   - name: 5000Nodes
     labels: [performance]
-    threshold: 570
+    threshold: 923 # 1.5% below median of last 20 runs (below all 10-run medians)
     featureGates:
       SchedulerAsyncPreemption: false
     params:
@@ -114,7 +114,7 @@
       initPods: 20000
       measurePods: 5000
   - name: 5000Nodes_AsyncPreemptionEnabled
-    threshold: 570
+    threshold: 901 # 0.4% below median of last 20 runs (below all 10-run medians)
     labels: [performance]
     featureGates:
       SchedulerAsyncPreemption: true
@@ -127,7 +127,7 @@
     featureGates:
       SchedulerAsyncAPICalls: true
     labels: [performance]
-    threshold: 570
+    threshold: 887 # 0.9% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 20000
@@ -181,7 +181,7 @@
       measurePods: 1000
   - name: 5kNodes/100Init/10kPods
     labels: [performance]
-    threshold: 590
+    threshold: 1052 # 0.7% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 100
@@ -190,14 +190,14 @@
     featureGates:
       SchedulerAsyncAPICalls: true
     labels: [performance]
-    threshold: 590
+    threshold: 1056 # 0.2% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 100
       measurePods: 10000
   - name: 5kNodes/20kInit/10kPods
     labels: [performance]
-    threshold: 600
+    threshold: 943 # 0.3% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 20000
@@ -206,7 +206,7 @@
     featureGates:
       SchedulerAsyncAPICalls: true
     labels: [performance]
-    threshold: 600
+    threshold: 938 # 0.4% below median of last 20 runs (below all 10-run medians)
     params:
       initNodes: 5000
       initPods: 20000

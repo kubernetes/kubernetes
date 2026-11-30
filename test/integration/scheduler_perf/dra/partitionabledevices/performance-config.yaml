@@ -90,7 +90,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionable%2Fempty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 145 # 20% below median of last 30 runs
+      dra_partitionabledevices: 180 # 1.3% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -102,7 +102,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionable%2Fhalf_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 134 # 20% below median of last 30 runs
+      dra_partitionabledevices: 167 # 1.0% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -114,7 +114,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionable%2Ffull_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 156 # 20% below median of last 30 runs
+      dra_partitionabledevices: 195 # 0.6% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -126,7 +126,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionable%2Fempty_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 118 # 20% below median of last 30 runs
+      dra_partitionabledevices: 148 # 1.0% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -138,7 +138,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionable%2Fhalf_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 104 # 20% below median of last 30 runs
+      dra_partitionabledevices: 130 # 0.8% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -150,7 +150,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionable%2Ffull_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 129 # 20% below median of last 30 runs
+      dra_partitionabledevices: 161 # 0.8% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -232,7 +232,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionableBacktracking%2Fempty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 35 # 20% below median of last 30 runs
+      dra_partitionabledevices: 43 # 2.4% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -244,7 +244,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionableBacktracking%2Fhalf_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 29 # 20% below median of last 30 runs
+      dra_partitionabledevices: 36 # 2.7% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -256,7 +256,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionableBacktracking%2Ffull_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 103 # 20% below median of last 30 runs
+      dra_partitionabledevices: 128 # 0.7% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -268,7 +268,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionableBacktracking%2Fempty_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 20 # 20% below median of last 30 runs
+      dra_partitionabledevices: 25 # 3.6% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -280,7 +280,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionableBacktracking%2Fhalf_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 16 # 20% below median of last 30 runs
+      dra_partitionabledevices: 20 # 4.3% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
@@ -292,7 +292,7 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FPartitionableBacktracking%2Ffull_1000nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_partitionabledevices: 66 # 20% below median of last 30 runs
+      dra_partitionabledevices: 82 # 1.1% below median of last 20 runs (below all 10-run medians)
     params:
       nodesWithDRA: 1000
       nodesWithoutDRA: 0
