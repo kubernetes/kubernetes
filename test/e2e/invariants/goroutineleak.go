@@ -25,11 +25,13 @@ import (
 	"net"
 	"regexp"
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2emetrics "k8s.io/kubernetes/test/e2e/framework/metrics"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -113,13 +115,18 @@ var _ = framework.SIGDescribe("testing")("Invariant Goroutine Leaks", func() {
 	// be opted-out, they do not run when selecting Conformance, and they can be
 	// tagged Flaky if we encounter issues with them
 	ginkgo.Describe(invariantGoroutineLeaksContainerText, func() {
-		for _, component := range []string{
-			goroutineleak.ComponentAPIServer,
-			goroutineleak.ComponentKubelet,
-			goroutineleak.ComponentControllerManager,
-			goroutineleak.ComponentScheduler,
+		ginkgo.It(goroutineleak.ComponentAPIServer, func() {})
+
+		// Metrics grabbing is not supported in all environments. The
+		// variant without the feature label checks for leaks, but ignores
+		// scrape errors. The variant with the label requires scraping to work.
+		for component, label := range map[string]interface{}{
+			goroutineleak.ComponentKubelet:           feature.MetricsKubelet,
+			goroutineleak.ComponentControllerManager: feature.MetricsKubeControllerManager,
+			goroutineleak.ComponentScheduler:         feature.MetricsKubeScheduler,
 		} {
 			ginkgo.It(component, func() {})
+			ginkgo.It(component, label, func() {})
 		}
 	})
 })
@@ -131,9 +138,15 @@ var _ = ginkgo.ReportAfterSuite("Invariant Goroutine Leaks", func(ctx ginkgo.Spe
 	}
 	// check which 'should enable checking for goroutine leaks' "tests" we ran
 	components := sets.New[string]()
+	required := sets.New[string]()
 	for _, spec := range report.SpecReports {
 		if slices.Contains(spec.ContainerHierarchyTexts, invariantGoroutineLeaksContainerText) && spec.State.Is(ginkgotypes.SpecStatePassed) {
-			components.Insert(spec.LeafNodeText)
+			// WithFeature appends " [Feature:...]" to the leaf text.
+			component, _, _ := strings.Cut(spec.LeafNodeText, " ")
+			components.Insert(component)
+			if slices.ContainsFunc(spec.Labels(), func(l string) bool { return strings.HasPrefix(l, "Feature:Metrics") }) {
+				required.Insert(component)
+			}
 		}
 	}
 	// skip if all of the associated "tests" were skipped
@@ -141,10 +154,10 @@ var _ = ginkgo.ReportAfterSuite("Invariant Goroutine Leaks", func(ctx ginkgo.Spe
 		return
 	}
 	// otherwise actually check invariants now
-	checkInvariantGoroutineLeaks(ctx, components)
+	checkInvariantGoroutineLeaks(ctx, components, required)
 })
 
-func checkInvariantGoroutineLeaks(ctx context.Context, components sets.Set[string]) {
+func checkInvariantGoroutineLeaks(ctx context.Context, components, required sets.Set[string]) {
 	config, err := framework.LoadConfig()
 	if err != nil {
 		framework.Failf("error loading client config: %v", err)
@@ -159,10 +172,12 @@ func checkInvariantGoroutineLeaks(ctx context.Context, components sets.Set[strin
 		results = append(results, goroutineleak.CheckAPIServer(ctx, c))
 	}
 	if components.Has(goroutineleak.ComponentKubelet) {
-		results = append(results, goroutineleak.CheckKubelets(ctx, c, enabledGoroutineLeakCheck.nodes.re)...)
+		results = append(results, markOptional(goroutineleak.CheckKubelets(ctx, c, enabledGoroutineLeakCheck.nodes.re), !required.Has(goroutineleak.ComponentKubelet))...)
 	}
-	if controlPlane := components.Intersection(sets.New(goroutineleak.ComponentControllerManager, goroutineleak.ComponentScheduler)); controlPlane.Len() > 0 {
-		results = append(results, checkControlPlanePods(ctx, c, config, controlPlane)...)
+	for _, component := range []string{goroutineleak.ComponentControllerManager, goroutineleak.ComponentScheduler} {
+		if components.Has(component) {
+			results = append(results, markOptional(checkControlPlanePods(ctx, c, config, sets.New(component)), !required.Has(component))...)
+		}
 	}
 
 	// Report what was checked, including components which reported no leaks,
@@ -173,6 +188,13 @@ func checkInvariantGoroutineLeaks(ctx context.Context, components sets.Set[strin
 	if failure := goroutineleak.Failure(results); failure != "" {
 		framework.Failf("%s", failure)
 	}
+}
+
+func markOptional(results []goroutineleak.Result, optional bool) []goroutineleak.Result {
+	for i := range results {
+		results[i].Optional = optional
+	}
+	return results
 }
 
 func checkControlPlanePods(ctx context.Context, c clientset.Interface, config *restclient.Config, components sets.Set[string]) []goroutineleak.Result {

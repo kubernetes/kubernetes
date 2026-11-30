@@ -193,6 +193,23 @@ func TestFailureReportsScrapeErrors(t *testing.T) {
 	}
 }
 
+// TestFailureOptional ensures that Optional only tolerates scrape errors, not
+// leaks.
+func TestFailureOptional(t *testing.T) {
+	scrapeErr := []Result{{Component: "kubelet/node-1", Err: errors.New("connection refused"), Optional: true}}
+	if got := Failure(scrapeErr); got != "" {
+		t.Errorf("expected no failure for optional scrape error, got:\n%s", got)
+	}
+	if report := Report(scrapeErr); !strings.Contains(report, "kubelet/node-1 (skipped: connection refused)") || strings.Contains(report, "Failed:") {
+		t.Errorf("report should list optional scrape error as skipped:\n%s", report)
+	}
+
+	leaks := []Result{{Component: "kubelet/node-1", Total: 1, Leaks: []Leak{{Count: 1, Function: "foo.run", Location: "foo.go:1"}}, Optional: true}}
+	if got := Failure(leaks); !strings.Contains(got, "1 leaked goroutine(s)") {
+		t.Errorf("expected failure for leaks in optional component, got:\n%s", got)
+	}
+}
+
 func TestFailureReportsLeaks(t *testing.T) {
 	results := []Result{
 		{Component: "kube-apiserver", Total: 3, Leaks: []Leak{{Count: 3, Function: "foo.run", Location: "foo.go:1"}}},
