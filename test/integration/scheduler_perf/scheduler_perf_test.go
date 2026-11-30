@@ -264,11 +264,11 @@ func TestApplyThreshold(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "value exactly equals threshold, should fail",
+			name: "value below threshold minus safety margin, should fail",
 			items: []DataItem{
 				{
 					Labels: map[string]string{"Metric": "Throughput"},
-					Data:   map[string]float64{"Average": 50},
+					Data:   map[string]float64{"Average": 30},
 				},
 			},
 			threshold: 50,
@@ -303,11 +303,11 @@ func TestApplyThreshold(t *testing.T) {
 			items: []DataItem{
 				{
 					Labels: map[string]string{"Metric": "Throughput", "ID": "1"},
-					Data:   map[string]float64{"Average": 65},
+					Data:   map[string]float64{"Average": 90},
 				},
 				{
 					Labels: map[string]string{"Metric": "Throughput", "ID": "2"},
-					Data:   map[string]float64{"Average": 75},
+					Data:   map[string]float64{"Average": 100},
 				},
 			},
 			threshold: 50,
@@ -341,6 +341,40 @@ func TestApplyThreshold(t *testing.T) {
 				if tt.wantErr {
 					t.Errorf("Expected error %v in applyThreshold, but got nil", tt.wantErr)
 				}
+			}
+		})
+	}
+}
+
+func TestApplyThresholdSafetyMargin(t *testing.T) {
+	for name, tc := range map[string]struct {
+		margin      float64
+		value       float64
+		expectLower bool
+		wantErr     bool
+	}{
+		"zero-margin-higher-below":  {margin: 0, value: 99, wantErr: true},
+		"zero-margin-higher-above":  {margin: 0, value: 101},
+		"zero-margin-lower-above":   {margin: 0, value: 101, expectLower: true, wantErr: true},
+		"zero-margin-lower-below":   {margin: 0, value: 99, expectLower: true},
+		"margin-higher-within":      {margin: 40, value: 61},
+		"margin-higher-below":       {margin: 40, value: 59, wantErr: true},
+		"margin-lower-within":       {margin: 40, value: 166, expectLower: true},
+		"margin-lower-above":        {margin: 40, value: 167, expectLower: true, wantErr: true},
+		"full-margin-higher-passes": {margin: 100, value: 0.001},
+		"full-margin-lower-passes":  {margin: 100, value: 1e9, expectLower: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := thresholdSafetyMargin
+			t.Cleanup(func() { thresholdSafetyMargin = old })
+			thresholdSafetyMargin = tc.margin
+			items := []DataItem{{
+				Labels: map[string]string{"Metric": "Throughput"},
+				Data:   map[string]float64{"Average": tc.value},
+			}}
+			err := applyThreshold(items, 100, thresholdMetricSelector{Name: "Throughput", DataBucket: "Average", ExpectLower: tc.expectLower}, nil)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("wantErr=%v, got %v", tc.wantErr, err)
 			}
 		})
 	}

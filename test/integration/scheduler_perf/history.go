@@ -41,6 +41,9 @@ var (
 	thresholdHistoryURL string
 	// thresholdHistoryRuns is the number of previous runs to use.
 	thresholdHistoryRuns int
+	// thresholdSafetyMargin is the percentage by which thresholds get relaxed
+	// when no median is available.
+	thresholdSafetyMargin float64
 
 	historyCache   = map[string][]DataItems{}
 	historyCacheMu sync.Mutex
@@ -87,7 +90,8 @@ func historyBaseline(tCtx ktesting.TContext, topicName string) func(DataItem, st
 		if v, ok := item.Data[bucket]; ok {
 			values = append(values, v)
 		}
-		if len(values) == 0 {
+		if len(values) < 2 {
+			// Only the current run, not a median.
 			return 0, false
 		}
 		return median(values), true
