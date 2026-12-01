@@ -105,7 +105,10 @@ kube::util::trap_add() {
     local new_cmd
 
     # Grab the currently defined trap commands for this trap
-    existing_cmd=$(trap -p "${trap_add_name}" |  awk -F"'" '{print $2}')
+    existing_cmd=$(trap -p "${trap_add_name}")
+    existing_cmd=${existing_cmd#trap -- }
+    # Decode the shell quoting emitted by trap -p without running the handler.
+    eval "existing_cmd=${existing_cmd% *}"
 
     if [[ -z "${existing_cmd}" ]]; then
       new_cmd="${trap_add_cmd}"
