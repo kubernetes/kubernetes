@@ -65,4 +65,15 @@ limitations under the License.
 // provide two variants of its DaemonSet deployment. In the variant with
 // support for rolling updates, `maxSurge` can be set to a non-zero
 // value. Administrators have to be careful about running the right variant.
+//
+// A DRA driver which has to remember what it prepared must store that
+// itself, for example in a file in the plugin data directory. The format
+// of such a file is an API between versions of the driver and should be
+// versioned. A checksum, if there is one, should cover the bytes as
+// stored. A checksum of the in-memory representation breaks whenever a
+// type changes.
+//
+// The k8s.io/kubernetes module is not supported as a library, see its
+// README. In particular, the checkpointmanager of the kubelet should not
+// be used for this.
 package kubeletplugin
