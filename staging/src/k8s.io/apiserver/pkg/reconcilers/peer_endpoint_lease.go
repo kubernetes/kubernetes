@@ -110,8 +110,9 @@ type PeerEndpointLeaseController struct {
 
 	client kubernetes.Interface
 
-	lock   sync.Mutex
-	stopCh chan struct{} // closed by Stop()
+	lock     sync.Mutex
+	stopCh   chan struct{} // closed by Stop()
+	stopOnce sync.Once
 }
 
 func New(serverId string, peeraddress string,
@@ -160,36 +161,34 @@ func (c *PeerEndpointLeaseController) Run(stopCh <-chan struct{}) {
 
 // Stop cleans up this apiserver's peer endpoint leases.
 func (c *PeerEndpointLeaseController) Stop() {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	select {
-	case <-c.stopCh:
-		return // only close once
-	default:
+	c.stopOnce.Do(func() {
 		close(c.stopCh)
-	}
-	finishedReconciling := make(chan struct{})
-	go func() {
-		defer close(finishedReconciling)
-		klog.Infof("Shutting down peer endpoint lease reconciler")
-		// stop reconciliation
-		c.reconciler.StopReconciling()
+		finishedReconciling := make(chan struct{})
+		go func() {
+			defer close(finishedReconciling)
+			klog.Infof("Shutting down peer endpoint lease reconciler")
+			// stop reconciliation
+			c.reconciler.StopReconciling()
 
-		// Ensure that there will be no race condition with the ReconcileEndpointLeases.
-		if err := c.reconciler.RemoveLease(c.serverId); err != nil {
-			klog.Errorf("Unable to remove peer endpoint leases: %v", err)
+			// Ensure that there will be no race condition with the ReconcileEndpointLeases.
+			// The lock is taken under the timeout below, since an update in flight
+			// holds it for as long as etcd does not answer.
+			c.lock.Lock()
+			defer c.lock.Unlock()
+			if err := c.reconciler.RemoveLease(c.serverId); err != nil {
+				klog.Errorf("Unable to remove peer endpoint leases: %v", err)
+			}
+			c.reconciler.Destroy()
+		}()
+
+		select {
+		case <-finishedReconciling:
+			// done
+		case <-time.After(2 * c.endpointInterval):
+			// don't block server shutdown forever if we can't reach etcd to remove ourselves
+			klog.Warning("peer_endpoint_controller's RemoveEndpoints() timed out")
 		}
-		c.reconciler.Destroy()
-	}()
-
-	select {
-	case <-finishedReconciling:
-		// done
-	case <-time.After(2 * c.endpointInterval):
-		// don't block server shutdown forever if we can't reach etcd to remove ourselves
-		klog.Warning("peer_endpoint_controller's RemoveEndpoints() timed out")
-	}
+	})
 }
 
 // UpdatePeerEndpointLeases attempts to update the peer endpoint leases.
