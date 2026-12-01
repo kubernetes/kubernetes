@@ -1110,31 +1110,6 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
-- name: priority_level_request_utilization
-  subsystem: flowcontrol
-  namespace: apiserver
-  help: Observations, at the end of every nanosecond, of number of requests (as a
-    fraction of the relevant limit) waiting or in any stage of execution (but only
-    initial stage for WATCHes)
-  type: TimingRatioHistogram
-  stabilityLevel: ALPHA
-  labels:
-  - phase
-  - priority_level
-  buckets:
-  - 0
-  - 0.001
-  - 0.003
-  - 0.01
-  - 0.03
-  - 0.1
-  - 0.25
-  - 0.5
-  - 0.75
-  - 1
-  componentEndpoints:
-  - component: kube-apiserver
-    endpoint: /metrics
 - name: read_vs_write_current_requests
   subsystem: flowcontrol
   namespace: apiserver
@@ -1174,34 +1149,6 @@
   labels:
   - flow_schema
   - priority_level
-  componentEndpoints:
-  - component: kube-apiserver
-    endpoint: /metrics
-- name: request_execution_seconds
-  subsystem: flowcontrol
-  namespace: apiserver
-  help: Duration of initial stage (for a WATCH) or any (for a non-WATCH) stage of
-    request execution in the API Priority and Fairness subsystem
-  type: Histogram
-  stabilityLevel: ALPHA
-  labels:
-  - flow_schema
-  - priority_level
-  - type
-  buckets:
-  - 0
-  - 0.005
-  - 0.02
-  - 0.05
-  - 0.1
-  - 0.2
-  - 0.5
-  - 1
-  - 2
-  - 5
-  - 10
-  - 15
-  - 30
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
@@ -1276,28 +1223,6 @@
   - 100
   - 1000
   - 10000
-  componentEndpoints:
-  - component: kube-apiserver
-    endpoint: /metrics
-- name: work_estimated_seats
-  subsystem: flowcontrol
-  namespace: apiserver
-  help: Number of estimated seats (maximum of initial and final seats) associated
-    with requests in API Priority and Fairness
-  type: Histogram
-  stabilityLevel: ALPHA
-  labels:
-  - flow_schema
-  - priority_level
-  buckets:
-  - 1
-  - 2
-  - 4
-  - 8
-  - 16
-  - 32
-  - 64
-  - 100
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
@@ -7867,6 +7792,31 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
+- name: priority_level_request_utilization
+  subsystem: flowcontrol
+  namespace: apiserver
+  help: Observations, at the end of every nanosecond, of number of requests (as a
+    fraction of the relevant limit) waiting or in any stage of execution (but only
+    initial stage for WATCHes)
+  type: TimingRatioHistogram
+  stabilityLevel: BETA
+  labels:
+  - phase
+  - priority_level
+  buckets:
+  - 0
+  - 0.001
+  - 0.003
+  - 0.01
+  - 0.03
+  - 0.1
+  - 0.25
+  - 0.5
+  - 0.75
+  - 1
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
 - name: priority_level_seat_utilization
   subsystem: flowcontrol
   namespace: apiserver
@@ -7908,6 +7858,34 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
+- name: request_execution_seconds
+  subsystem: flowcontrol
+  namespace: apiserver
+  help: Duration of initial stage (for a WATCH) or any (for a non-WATCH) stage of
+    request execution in the API Priority and Fairness subsystem
+  type: Histogram
+  stabilityLevel: BETA
+  labels:
+  - flow_schema
+  - priority_level
+  - type
+  buckets:
+  - 0
+  - 0.005
+  - 0.02
+  - 0.05
+  - 0.1
+  - 0.2
+  - 0.5
+  - 1
+  - 2
+  - 5
+  - 10
+  - 15
+  - 30
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
 - name: request_wait_duration_seconds
   subsystem: flowcontrol
   namespace: apiserver
@@ -7932,6 +7910,28 @@
   - 10
   - 15
   - 30
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
+- name: work_estimated_seats
+  subsystem: flowcontrol
+  namespace: apiserver
+  help: Number of estimated seats (maximum of initial and final seats) associated
+    with requests in API Priority and Fairness
+  type: Histogram
+  stabilityLevel: BETA
+  labels:
+  - flow_schema
+  - priority_level
+  buckets:
+  - 1
+  - 2
+  - 4
+  - 8
+  - 16
+  - 32
+  - 64
+  - 100
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
