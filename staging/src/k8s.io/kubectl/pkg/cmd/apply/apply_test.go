@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1383,6 +1384,106 @@ func TestApplyCSAMigration(t *testing.T) {
 			require.Empty(t, errBuf)
 			require.Equal(t, 4, applies, "only a single call to server-side apply should have been performed")
 			require.Equal(t, targetPatches, patches, "no more json patches should have been needed")
+		})
+	}
+}
+
+func TestApplyCSAMigrationDryRun(t *testing.T) {
+	cmdtesting.InitTestErrorHandler(t)
+	manifest := filepath.Join(t.TempDir(), "cm.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cm
+  namespace: test
+data:
+  a: "1"
+`), 0644))
+	pathCM := "/namespaces/test/configmaps/cm"
+
+	tests := []struct {
+		name           string
+		fieldManager   string
+		openAPI        testOpenAPISchema
+		subresource    string
+		wantAnnotation bool
+		wantWarning    string
+	}{
+		// The default manager keeps the annotation through kubectl-last-applied.
+		{name: "default manager", fieldManager: "kubectl", openAPI: FakeOpenAPISchema, wantAnnotation: true},
+		{name: "other manager", fieldManager: "other", openAPI: FakeOpenAPISchema},
+		{name: "subresource", fieldManager: "other", openAPI: FakeOpenAPISchema, subresource: "status"},
+		{name: "no OpenAPI V3", fieldManager: "other", openAPI: AlwaysErrorsOpenAPISchema,
+			wantWarning: "Warning: failed to preview the managed fields migration to Server-Side Apply"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Dry-run apply result: the client-side apply manager still owns data.b.
+			dryRunCM := []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"test","resourceVersion":"1",
+"annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{}"},
+"managedFields":[
+{"manager":"` + tc.fieldManager + `","operation":"Apply","apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:data":{"f:a":{}}}},
+{"manager":"kubectl-client-side-apply","operation":"Update","apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:data":{".":{},"f:a":{},"f:b":{}},"f:metadata":{"f:annotations":{".":{},"f:kubectl.kubernetes.io/last-applied-configuration":{}}}}}]},
+"data":{"a":"1","b":"2"}}`)
+
+			var updated *unstructured.Unstructured
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			defer tf.Cleanup()
+			tf.UnstructuredClient = &fake.RESTClient{
+				NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					require.Equal(t, "All", req.URL.Query().Get("dryRun"), "%s %s", req.Method, req.URL)
+					switch p, m := req.URL.Path, req.Method; {
+					case p == path.Join(pathCM, tc.subresource) && m == "PATCH" && req.Header.Get("Content-Type") == string(types.ApplyPatchType):
+						bodyCM := io.NopCloser(bytes.NewReader(dryRunCM))
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: bodyCM}, nil
+					case p == pathCM && m == "PUT" && updated == nil:
+						body, err := io.ReadAll(req.Body)
+						require.NoError(t, err)
+						updated = &unstructured.Unstructured{}
+						require.NoError(t, json.Unmarshal(body, &updated.Object))
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader(body))}, nil
+					default:
+						t.Fatalf("unexpected request: %s %s %s", req.Method, req.URL, req.Header.Get("Content-Type"))
+						return nil, nil
+					}
+				}),
+			}
+			tf.OpenAPIV3ClientFunc = tc.openAPI.OpenAPIV3ClientFunc
+			tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+
+			ioStreams, _, buf, errBuf := genericiooptions.NewTestIOStreams()
+			cmd := NewCmdApply("kubectl", tf, ioStreams)
+			require.NoError(t, cmd.Flags().Set("filename", manifest))
+			require.NoError(t, cmd.Flags().Set("server-side", "true"))
+			require.NoError(t, cmd.Flags().Set("dry-run", "server"))
+			require.NoError(t, cmd.Flags().Set("field-manager", tc.fieldManager))
+			require.NoError(t, cmd.Flags().Set("output", "json"))
+			require.NoError(t, cmd.Flags().Set("subresource", tc.subresource))
+			cmd.Run(cmd, []string{})
+
+			printed := &unstructured.Unstructured{}
+			require.NoError(t, json.Unmarshal(buf.Bytes(), &printed.Object))
+			if tc.wantWarning != "" || tc.subresource != "" {
+				// No preview: the dry-run apply result is printed.
+				require.Nil(t, updated)
+				require.Equal(t, map[string]interface{}{"a": "1", "b": "2"}, printed.Object["data"])
+				if tc.wantWarning == "" {
+					require.Empty(t, errBuf.String())
+				} else {
+					require.Contains(t, errBuf.String(), tc.wantWarning)
+				}
+				return
+			}
+			require.Empty(t, errBuf.String())
+			require.NotNil(t, updated, "the migrated object should be sent as a dry-run update")
+			require.Equal(t, map[string]interface{}{"a": "1"}, updated.Object["data"])
+			_, hasAnnotation := updated.GetAnnotations()[corev1.LastAppliedConfigAnnotation]
+			require.Equal(t, tc.wantAnnotation, hasAnnotation)
+			for _, entry := range updated.GetManagedFields() {
+				require.NotEqual(t, FieldManagerClientSideApply, entry.Manager)
+			}
+			require.Equal(t, map[string]interface{}{"a": "1"}, printed.Object["data"])
 		})
 	}
 }

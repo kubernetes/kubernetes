@@ -175,6 +175,7 @@ var (
 	warningMigrationLastAppliedFailed    = "Warning: failed to migrate kubectl.kubernetes.io/last-applied-configuration for Server-Side Apply. This is non-fatal and will be retried next time you apply. Error: %[1]s\n"
 	warningMigrationPatchFailed          = "Warning: server rejected managed fields migration to Server-Side Apply. This is non-fatal and will be retried next time you apply. Error: %[1]s\n"
 	warningMigrationReapplyFailed        = "Warning: failed to re-apply configuration after performing Server-Side Apply migration. This is non-fatal and will be retried next time you apply. Error: %[1]s\n"
+	warningMigrationPreviewFailed        = "Warning: failed to preview the managed fields migration to Server-Side Apply. The dry-run result may include fields that a real apply removes. Error: %[1]s\n"
 )
 
 var ApplySetToolVersion = version.Get().GitVersion
@@ -620,7 +621,14 @@ See https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts`
 		//
 		// To check beforehand means 2 requests for most operations, and 3
 		// requests in worst case.
-		if err = o.saveLastApplyAnnotationIfNecessary(helper, info); err != nil {
+		//
+		// A dry run does not persist the migration, so the second apply
+		// would not see it. Preview the result instead.
+		if o.DryRunStrategy == cmdutil.DryRunServer {
+			if err := o.previewMigration(helper, info, data); err != nil {
+				fmt.Fprintf(o.ErrOut, warningMigrationPreviewFailed, err.Error()) //nolint:errcheck
+			}
+		} else if err = o.saveLastApplyAnnotationIfNecessary(helper, info); err != nil {
 			fmt.Fprintf(o.ErrOut, warningMigrationLastAppliedFailed, err.Error())
 		} else if performedMigration, err := o.migrateToSSAIfNecessary(helper, info); err != nil {
 			// Print-error as a warning.
@@ -895,6 +903,20 @@ func lastAppliedAnnotationObject(obj runtime.Object, gvk schema.GroupVersionKind
 		corev1.LastAppliedConfigAnnotation: originalAnnotation,
 	})
 	return justAnnotation, nil
+}
+
+// previewMigration replaces the dry-run result in info with the result of
+// the managed fields migration, if one is needed.
+func (o *ApplyOptions) previewMigration(helper *resource.Helper, info *resource.Info, data []byte) error {
+	// PreviewMigration models an apply to the main resource.
+	if len(o.Subresource) > 0 {
+		return nil
+	}
+	obj, err := PreviewMigration(helper, o.OpenAPIV3Root, info.Object, data, o.FieldManager, o.ForceConflicts)
+	if err != nil {
+		return err
+	}
+	return info.Refresh(obj, false)
 }
 
 // Check if the returned object needs to have its kubectl-client-side-apply

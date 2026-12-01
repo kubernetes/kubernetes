@@ -18,7 +18,10 @@ package diff
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,9 +29,16 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/resource"
+	"k8s.io/client-go/openapi/openapitest"
+	"k8s.io/client-go/openapi3"
+	"k8s.io/client-go/rest/fake"
+	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
 	"k8s.io/utils/exec"
 )
 
@@ -716,6 +726,109 @@ metadata:
 			actualToContent, _ := os.ReadFile(filepath.Join(diff.To.Dir.Name, obj.Name()))
 			if string(actualToContent) != tc.expectedToContent {
 				t.Fatalf("File has %q, expected %q", string(actualToContent), tc.expectedToContent)
+			}
+		})
+	}
+}
+
+func TestInfoObjectMergedServerSideMigration(t *testing.T) {
+	const (
+		applied = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"test"},"data":{"a":"1"}}`
+		ssa     = `{"manager":"kubectl","operation":"Apply","apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:data":{"f:a":{}}}}`
+		csa     = `{"manager":"kubectl-client-side-apply","operation":"Update","apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{"f:data":{".":{},"f:a":{},"f:b":{}},"f:metadata":{"f:annotations":{".":{},"f:kubectl.kubernetes.io/last-applied-configuration":{}}}}}`
+	)
+	dryRunResult := func(managedFields string) []byte {
+		return []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"test","resourceVersion":"1",
+"annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{}"},"managedFields":[` + managedFields + `]},"data":{"a":"1","b":"2"}}`)
+	}
+	tests := []struct {
+		name         string
+		patched      []byte
+		updateStatus int
+		wantRequests []string
+		wantData     map[string]interface{}
+		wantWarning  string
+	}{
+		{
+			name:         "migration",
+			patched:      dryRunResult(ssa + "," + csa),
+			updateStatus: http.StatusOK,
+			wantRequests: []string{http.MethodPatch, http.MethodPut},
+			wantData:     map[string]interface{}{"a": "1"},
+		},
+		{
+			name:         "no migration",
+			patched:      dryRunResult(ssa),
+			wantRequests: []string{http.MethodPatch},
+			wantData:     map[string]interface{}{"a": "1", "b": "2"},
+		},
+		{
+			name:         "update rejected",
+			patched:      dryRunResult(ssa + "," + csa),
+			updateStatus: http.StatusForbidden,
+			wantRequests: []string{http.MethodPatch, http.MethodPut},
+			wantData:     map[string]interface{}{"a": "1", "b": "2"},
+			wantWarning:  "Warning: failed to preview the managed fields migration to Server-Side Apply",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			client := &fake.RESTClient{
+				NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					requests = append(requests, req.Method)
+					if req.URL.Query().Get("dryRun") != "All" {
+						t.Errorf("%s %s is not a dry run", req.Method, req.URL)
+					}
+					switch req.Method {
+					case http.MethodPatch:
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader(tc.patched))}, nil
+					case http.MethodPut:
+						return &http.Response{StatusCode: tc.updateStatus, Header: cmdtesting.DefaultHeader(), Body: req.Body}, nil
+					}
+					t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+					return nil, nil
+				}),
+			}
+			local := &unstructured.Unstructured{}
+			if err := json.Unmarshal([]byte(applied), &local.Object); err != nil {
+				t.Fatal(err)
+			}
+			streams, _, _, errOut := genericiooptions.NewTestIOStreams()
+			obj := InfoObject{
+				LocalObj: local,
+				Info: &resource.Info{
+					Client: client,
+					Mapping: &meta.RESTMapping{
+						Resource:         schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+						GroupVersionKind: schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+						Scope:            meta.RESTScopeNamespace,
+					},
+					Namespace: "test",
+					Name:      "cm",
+					Object:    local.DeepCopy(),
+				},
+				OpenAPIV3Root:   openapi3.NewRootAndResources(openapitest.NewEmbeddedFileClient()),
+				ServerSideApply: true,
+				FieldManager:    "kubectl",
+				IOStreams:       streams,
+			}
+
+			merged, err := obj.Merged()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.wantRequests, requests); diff != "" {
+				t.Errorf("requests (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantData, merged.(*unstructured.Unstructured).Object["data"]); diff != "" {
+				t.Errorf("data (-want +got):\n%s", diff)
+			}
+			if tc.wantWarning == "" && errOut.Len() > 0 {
+				t.Errorf("unexpected warning: %s", errOut.String())
+			} else if !strings.Contains(errOut.String(), tc.wantWarning) {
+				t.Errorf("warning %q does not contain %q", errOut.String(), tc.wantWarning)
 			}
 		})
 	}
