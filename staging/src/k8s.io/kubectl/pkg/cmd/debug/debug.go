@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/distribution/reference"
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/watch"
@@ -791,6 +793,35 @@ func (o *DebugOptions) generatePodCopyWithDebugContainer(pod *corev1.Pod) (*core
 	}
 	if !o.SameNode {
 		copied.Spec.NodeName = ""
+	}
+
+	// Overrides for container names that don't exist in the pod would otherwise
+	// be silently dropped while applying the image mutations below.
+	if len(o.SetImages) > 0 {
+		var unknown []string
+		for name := range o.SetImages {
+			if name == "*" {
+				continue
+			}
+			found := false
+			for _, c := range copied.Spec.Containers {
+				if c.Name == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				unknown = append(unknown, name)
+			}
+		}
+		if len(unknown) > 0 {
+			slices.Sort(unknown)
+			errs := make([]error, 0, len(unknown))
+			for _, name := range unknown {
+				errs = append(errs, fmt.Errorf("unable to find container named %q", name))
+			}
+			return nil, "", utilerrors.NewAggregate(errs)
+		}
 	}
 
 	// Apply image mutations
