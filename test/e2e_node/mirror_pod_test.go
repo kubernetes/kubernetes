@@ -356,7 +356,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			uid := pod.UID
 
 			ginkgo.By("updating initContainer image")
-			framework.ExpectNoError(createStaticPodWithInitContainer(podPath, staticPodName, ns, imageutils.GetPauseImageName(), imageutils.GetPauseImageName(), v1.RestartPolicyAlways))
+			framework.ExpectNoError(createStaticPodWithInitContainer(podPath, staticPodName, ns, imageutils.GetPauseImageName(), imageutils.GetE2EImage(imageutils.BusyBox), v1.RestartPolicyAlways))
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
@@ -626,8 +626,9 @@ func createStaticPodWithActiveDeadlineSeconds(dir, name, namespace, image string
 func createStaticPodWithInitContainer(dir, name, namespace, image, initImage string, restart v1.RestartPolicy) error {
 	podSpec := v1.PodSpec{
 		InitContainers: []v1.Container{{
-			Name:  "init-test",
-			Image: initImage,
+			Name:    "init-test",
+			Image:   initImage,
+			Command: []string{"sh", "-c", "true"},
 		}},
 		Containers: []v1.Container{{
 			Name:  "test",
