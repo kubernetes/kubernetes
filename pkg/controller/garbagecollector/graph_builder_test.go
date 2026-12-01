@@ -19,6 +19,10 @@ package garbagecollector
 import (
 	"reflect"
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 )
 
 func TestGetAlternateOwnerIdentity(t *testing.T) {
@@ -206,6 +210,149 @@ func TestGetAlternateOwnerIdentity(t *testing.T) {
 			alternate := getAlternateOwnerIdentity(tc.deps, tc.verifiedAbsent)
 			if !reflect.DeepEqual(alternate, tc.expectedAlternate) {
 				t.Errorf("expected\n%#v\ngot\n%#v", tc.expectedAlternate, alternate)
+			}
+		})
+	}
+}
+
+func TestCanIgnoreUpdate(t *testing.T) {
+	now := metav1.Now()
+	ownerA := metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: "p1", UID: "u1", BlockOwnerDeletion: ptr.To(true)}
+	ownerB := metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: "p2", UID: "u2"}
+
+	makeObj := func(uid types.UID, owners []metav1.OwnerReference, deleting bool) *metav1.PartialObjectMetadata {
+		obj := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "default",
+				Name:            "item",
+				UID:             uid,
+				OwnerReferences: owners,
+			},
+		}
+		if deleting {
+			obj.DeletionTimestamp = &now
+		}
+		return obj
+	}
+
+	observedNode := &node{identity: makeID("v1", "ConfigMap", "default", "item", "uid-observed"), virtual: false}
+	virtualNode := &node{identity: makeID("v1", "ConfigMap", "default", "item", "uid-virtual"), virtual: true}
+
+	gb := &GraphBuilder{
+		uidToNode: &concurrentUIDToNode{
+			uidToNode: map[types.UID]*node{
+				observedNode.identity.UID: observedNode,
+				virtualNode.identity.UID:  virtualNode,
+			},
+		},
+	}
+
+	tests := []struct {
+		name string
+		old  interface{}
+		new  interface{}
+		want bool
+	}{
+		{
+			name: "observed no-op update ignored",
+			old:  makeObj("uid-observed", []metav1.OwnerReference{ownerA}, false),
+			new:  makeObj("uid-observed", []metav1.OwnerReference{ownerA}, false),
+			want: true,
+		},
+		{
+			name: "unrecorded node not ignored",
+			old:  makeObj("uid-missing", nil, false),
+			new:  makeObj("uid-missing", nil, false),
+			want: false,
+		},
+		{
+			name: "virtual unobserved node not ignored",
+			old:  makeObj("uid-virtual", nil, false),
+			new:  makeObj("uid-virtual", nil, false),
+			want: false,
+		},
+		{
+			name: "uid change not ignored",
+			old:  makeObj("uid-observed", nil, false),
+			new:  makeObj("uid-other", nil, false),
+			want: false,
+		},
+		{
+			name: "ownerRefs change not ignored",
+			old:  makeObj("uid-observed", []metav1.OwnerReference{ownerA}, false),
+			new:  makeObj("uid-observed", []metav1.OwnerReference{ownerB}, false),
+			want: false,
+		},
+		{
+			name: "blockOwnerDeletion change not ignored",
+			old:  makeObj("uid-observed", []metav1.OwnerReference{ownerA}, false),
+			new:  makeObj("uid-observed", []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "p1", UID: "u1", BlockOwnerDeletion: ptr.To(false)}}, false),
+			want: false,
+		},
+		{
+			name: "deletion transition not ignored",
+			old:  makeObj("uid-observed", nil, false),
+			new:  makeObj("uid-observed", nil, true),
+			want: false,
+		},
+		{
+			name: "already deleting object not ignored",
+			old:  makeObj("uid-observed", nil, true),
+			new:  makeObj("uid-observed", nil, true),
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := gb.canIgnoreUpdate(tc.old, tc.new); got != tc.want {
+				t.Errorf("canIgnoreUpdate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReferencesDiffsFastPaths(t *testing.T) {
+	ref := func(uid types.UID, block bool) metav1.OwnerReference {
+		return metav1.OwnerReference{
+			APIVersion:         "v1",
+			Kind:               "Owner",
+			Name:               string(uid),
+			UID:                uid,
+			BlockOwnerDeletion: ptr.To(block),
+		}
+	}
+
+	r1 := ref("u1", true)
+	r1Unblocked := ref("u1", false)
+	r2 := ref("u2", true)
+	r3 := ref("u3", true)
+	r4 := ref("u4", false)
+	r5 := ref("u5", true)
+
+	tests := []struct {
+		name        string
+		oldRefs     []metav1.OwnerReference
+		newRefs     []metav1.OwnerReference
+		wantAdded   []metav1.OwnerReference
+		wantRemoved []metav1.OwnerReference
+		wantChanged []ownerRefPair
+	}{
+		{name: "both empty"},
+		{name: "single equal", oldRefs: []metav1.OwnerReference{r1}, newRefs: []metav1.OwnerReference{r1}},
+		{name: "single changed", oldRefs: []metav1.OwnerReference{r1}, newRefs: []metav1.OwnerReference{r1Unblocked}, wantChanged: []ownerRefPair{{oldRef: r1, newRef: r1Unblocked}}},
+		{name: "single replaced", oldRefs: []metav1.OwnerReference{r1}, newRefs: []metav1.OwnerReference{r2}, wantAdded: []metav1.OwnerReference{r2}, wantRemoved: []metav1.OwnerReference{r1}},
+		{name: "small mixed", oldRefs: []metav1.OwnerReference{r1, r2}, newRefs: []metav1.OwnerReference{r2, r1Unblocked, r3}, wantAdded: []metav1.OwnerReference{r3}, wantChanged: []ownerRefPair{{oldRef: r1, newRef: r1Unblocked}}},
+		{name: "duplicate old uid deduped on remove", oldRefs: []metav1.OwnerReference{r1, r1}, newRefs: nil, wantRemoved: []metav1.OwnerReference{r1}},
+		{name: "more than 4 refs", oldRefs: []metav1.OwnerReference{r1, r2, r3, r4, r5}, newRefs: []metav1.OwnerReference{r1, r2, r3, r4}, wantRemoved: []metav1.OwnerReference{r5}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			added, removed, changed := referencesDiffs(tc.oldRefs, tc.newRefs)
+			if !reflect.DeepEqual(added, tc.wantAdded) || !reflect.DeepEqual(removed, tc.wantRemoved) || !reflect.DeepEqual(changed, tc.wantChanged) {
+				t.Errorf("referencesDiffs() = (added=%v, removed=%v, changed=%v), want (added=%v, removed=%v, changed=%v)",
+					added, removed, changed, tc.wantAdded, tc.wantRemoved, tc.wantChanged)
 			}
 		})
 	}
