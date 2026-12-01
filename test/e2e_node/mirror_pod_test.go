@@ -380,7 +380,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 	})
 })
