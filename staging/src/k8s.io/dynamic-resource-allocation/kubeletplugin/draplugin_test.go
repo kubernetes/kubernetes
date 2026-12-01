@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path"
 	"strings"
 	"testing"
@@ -430,4 +431,25 @@ func TestMinHealthCheckTimeout(t *testing.T) {
 			require.Equal(t, tc.want, minHealthCheckTimeout(tc.report))
 		})
 	}
+}
+
+func TestWriteFileAtomically(t *testing.T) {
+	dir := t.TempDir()
+	name := path.Join(dir, "state.json")
+
+	for _, data := range []string{"old", "new"} {
+		require.NoError(t, WriteFileAtomically(name, []byte(data), 0600))
+		got, err := os.ReadFile(name)
+		require.NoError(t, err)
+		require.Equal(t, data, string(got))
+	}
+
+	info, err := os.Stat(name)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+	// No temporary file is left behind.
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
 }

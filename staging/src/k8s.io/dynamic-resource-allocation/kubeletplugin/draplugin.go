@@ -774,7 +774,7 @@ type MetadataFileOperations struct {
 
 func defaultMetadataFileOperations(ops MetadataFileOperations) MetadataFileOperations {
 	if ops.WriteFile == nil {
-		ops.WriteFile = writeFileAtomically
+		ops.WriteFile = WriteFileAtomically
 	}
 	if ops.ReadFile == nil {
 		ops.ReadFile = os.ReadFile
@@ -794,7 +794,11 @@ func defaultMetadataFileOperations(ops MetadataFileOperations) MetadataFileOpera
 	return ops
 }
 
-func writeFileAtomically(name string, data []byte, perm os.FileMode) error {
+// WriteFileAtomically replaces the named file with data. It writes a
+// temporary file in the same directory, syncs it, renames it into place and
+// syncs the directory, so a crash leaves either the old or the new content.
+// DRA drivers can use it to persist their state.
+func WriteFileAtomically(name string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(name)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(name)+".*.tmp")
 	if err != nil {

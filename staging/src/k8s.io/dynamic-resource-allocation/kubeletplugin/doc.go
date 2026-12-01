@@ -71,7 +71,8 @@ limitations under the License.
 // of such a file is an API between versions of the driver and should be
 // versioned. A checksum, if there is one, should cover the bytes as
 // stored. A checksum of the in-memory representation breaks whenever a
-// type changes.
+// type changes. [WriteFileAtomically] replaces a file such that a crash
+// leaves either the old or the new content.
 //
 // The k8s.io/kubernetes module is not supported as a library, see its
 // README. In particular, the checkpointmanager of the kubelet should not
