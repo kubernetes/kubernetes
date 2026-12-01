@@ -342,6 +342,21 @@ func (c *cache) ByIndex(indexName, indexedValue string) ([]interface{}, error) {
 	return c.cacheStorage.ByIndex(indexName, indexedValue)
 }
 
+// ByIndexCount returns the number of stored objects whose set of indexed values
+// for the named index includes the given indexed value without allocating a result slice.
+func (c *cache) ByIndexCount(indexName, indexedValue string) (int, error) {
+	if counter, ok := c.cacheStorage.(interface {
+		ByIndexCount(indexName, indexedValue string) (int, error)
+	}); ok {
+		return counter.ByIndexCount(indexName, indexedValue)
+	}
+	objs, err := c.cacheStorage.ByIndex(indexName, indexedValue)
+	if err != nil {
+		return 0, err
+	}
+	return len(objs), nil
+}
+
 func (c *cache) AddIndexers(newIndexers Indexers) error {
 	return c.cacheStorage.AddIndexers(newIndexers)
 }
