@@ -849,3 +849,41 @@ func TestSortersTreatTwoMissingFieldValuesAsEqual(t *testing.T) {
 		t.Fatalf("TableSorter must treat two missing field values as equal")
 	}
 }
+
+func TestSortersRejectUnsortableFieldsWithError(t *testing.T) {
+	unstructuredObjs := []runtime.Object{
+		toUnstructuredOrDie([]byte(`{"metadata":{"name":"pod-a"},"status":{"phase":"Running"}}`)),
+		toUnstructuredOrDie([]byte(`{"metadata":{"name":"pod-b"},"status":{"phase":"Pending"}}`)),
+	}
+	if _, err := SortObjects(nil, unstructuredObjs, ".status"); err == nil {
+		t.Fatalf("expected error sorting unstructured objects by non-scalar .status, got nil")
+	}
+
+	table := &metav1.Table{}
+	for _, obj := range unstructuredObjs {
+		table.Rows = append(table.Rows, metav1.TableRow{Object: runtime.RawExtension{Object: obj}})
+	}
+	if _, err := NewTableSorter(table, "{.status}"); err == nil {
+		t.Fatalf("expected error from NewTableSorter for non-scalar {.status}, got nil")
+	}
+
+	// Verify when the first row is missing the field and a later row has an unsortable map.
+	partialTable := &metav1.Table{
+		Rows: []metav1.TableRow{
+			{Object: runtime.RawExtension{Object: toUnstructuredOrDie([]byte(`{"metadata":{"name":"pod-a"}}`))}},
+			{Object: runtime.RawExtension{Object: toUnstructuredOrDie([]byte(`{"metadata":{"name":"pod-b"},"status":{"phase":"Running"}}`))}},
+		},
+	}
+	if _, err := NewTableSorter(partialTable, "{.status}"); err == nil {
+		t.Fatalf("expected error from NewTableSorter when second row has non-scalar {.status}, got nil")
+	}
+
+	// Verify typed struct field that is unsortable (e.g. map field .metadata.labels) returns an error.
+	podObjs := []runtime.Object{
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Labels: map[string]string{"k": "v"}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", Labels: map[string]string{"k": "w"}}},
+	}
+	if _, err := SortObjects(nil, podObjs, ".metadata.labels"); err == nil {
+		t.Fatalf("expected error sorting pods by map field .metadata.labels, got nil")
+	}
+}
