@@ -18,6 +18,8 @@ package tracing
 
 import (
 	"context"
+	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -106,7 +108,11 @@ func ContextWithSpan(ctx context.Context, s *Span) context.Context {
 // span_id when span is recording and sampled. If ctx already carries a span
 // logger from an outer span, the previous trace_id and span_id are replaced
 // (or cleared if span is nil, not recording, or not sampled) while preserving
-// any other values or names added to the logger.
+// any other values or names added to the logger. For native slog.Handler-backed
+// loggers (logr.FromSlogHandler, klog.SetSlogLogger, logr.NewContextWithSlogLogger),
+// WithValues, WithAttrs, WithGroup, and verbosity are preserved; however,
+// WithName and WithCallDepth applied on the logr.Logger wrapper cannot be
+// preserved across re-wrapping because logr.Underlier only exposes slog.Handler.
 func ContextWithSpanLogger(ctx context.Context, span trace.Span) context.Context {
 	if ctx == nil {
 		return nil
@@ -129,7 +135,13 @@ func ContextWithSpanLogger(ctx context.Context, span trace.Span) context.Context
 		return ctx
 	}
 
-	if existing, ok := sink.(*spanLogSink); ok {
+	switch existing := sink.(type) {
+	case *spanSlogSink:
+		if existing.hasSpan == hasSpan && (!hasSpan || (existing.traceID == traceID && existing.spanID == spanID)) {
+			return ctx
+		}
+		return klog.NewContext(ctx, logger.WithSink(existing.withSpan(traceID, spanID, hasSpan)))
+	case *spanLogSink:
 		if existing.hasSpan == hasSpan && (!hasSpan || (existing.traceID == traceID && existing.spanID == spanID)) {
 			return ctx
 		}
@@ -141,6 +153,34 @@ func ContextWithSpanLogger(ctx context.Context, span trace.Span) context.Context
 		}))
 	}
 
+	// Preserve native slog.Handler-backed loggers (from logr.FromSlogHandler,
+	// klog.SetSlogLogger, or logr.NewContextWithSlogLogger) by wrapping the
+	// underlying slog.Handler directly so logr.ToSlogHandler continues to
+	// unwrap it without degrading level filtering (such as WARN) or Record.PC.
+	// Note: logr.Underlier does not expose logr's internal slogSink name or
+	// callDepth fields, so those are not carried across re-wrapping.
+	if u, ok := sink.(logr.Underlier); ok {
+		h := u.GetUnderlying()
+		if h == nil {
+			return ctx
+		}
+		if existing, ok := h.(*spanSlogHandler); ok {
+			if existing.hasSpan == hasSpan && (!hasSpan || (existing.traceID == traceID && existing.spanID == spanID)) {
+				return ctx
+			}
+			return klog.NewContext(ctx, logr.FromSlogHandler(existing.withSpan(traceID, spanID, hasSpan)).V(logger.GetV()))
+		}
+		if !hasSpan {
+			return ctx
+		}
+		return klog.NewContext(ctx, logr.FromSlogHandler(&spanSlogHandler{
+			base:    h,
+			traceID: traceID,
+			spanID:  spanID,
+			hasSpan: true,
+		}).V(logger.GetV()))
+	}
+
 	if !hasSpan {
 		return ctx
 	}
@@ -148,18 +188,37 @@ func ContextWithSpanLogger(ctx context.Context, span trace.Span) context.Context
 	if cd, ok := sink.(logr.CallDepthLogSink); ok {
 		sink = cd.WithCallDepth(1)
 	}
-	return klog.NewContext(ctx, logger.WithSink(&spanLogSink{
+	return klog.NewContext(ctx, logger.WithSink(wrapSpanSink(sink, traceID, spanID, true)))
+}
+
+func wrapSpanSink(sink logr.LogSink, traceID trace.TraceID, spanID trace.SpanID, hasSpan bool) logr.LogSink {
+	if ss, ok := sink.(logr.SlogSink); ok {
+		return &spanSlogSink{
+			sink:    ss,
+			traceID: traceID,
+			spanID:  spanID,
+			hasSpan: hasSpan,
+		}
+	}
+	return &spanLogSink{
 		sink:    sink,
 		traceID: traceID,
 		spanID:  spanID,
-		hasSpan: true,
-	}))
+		hasSpan: hasSpan,
+	}
 }
 
 var (
 	_ logr.LogSink                = (*spanLogSink)(nil)
 	_ logr.CallDepthLogSink       = (*spanLogSink)(nil)
 	_ logr.CallStackHelperLogSink = (*spanLogSink)(nil)
+
+	_ logr.LogSink                = (*spanSlogSink)(nil)
+	_ logr.CallDepthLogSink       = (*spanSlogSink)(nil)
+	_ logr.CallStackHelperLogSink = (*spanSlogSink)(nil)
+	_ logr.SlogSink               = (*spanSlogSink)(nil)
+
+	_ slog.Handler = (*spanSlogHandler)(nil)
 )
 
 // spanLogSink wraps a logr.LogSink to inject the active span's trace_id and
@@ -198,7 +257,7 @@ func (s *spanLogSink) Info(level int, msg string, keysAndValues ...any) {
 		s.sink.Info(level, msg, "trace_id", s.traceID, "span_id", s.spanID)
 		return
 	}
-	s.sink.Info(level, msg, s.withSpanKVs(keysAndValues)...)
+	s.sink.Info(level, msg, withSpanKVs(s.traceID, s.spanID, keysAndValues)...)
 }
 
 func (s *spanLogSink) Error(err error, msg string, keysAndValues ...any) {
@@ -213,26 +272,20 @@ func (s *spanLogSink) Error(err error, msg string, keysAndValues ...any) {
 		s.sink.Error(err, msg, "trace_id", s.traceID, "span_id", s.spanID)
 		return
 	}
-	s.sink.Error(err, msg, s.withSpanKVs(keysAndValues)...)
+	s.sink.Error(err, msg, withSpanKVs(s.traceID, s.spanID, keysAndValues)...)
 }
 
 func (s *spanLogSink) WithValues(keysAndValues ...any) logr.LogSink {
-	clone := *s
-	clone.sink = s.sink.WithValues(keysAndValues...)
-	return &clone
+	return wrapSpanSink(s.sink.WithValues(keysAndValues...), s.traceID, s.spanID, s.hasSpan)
 }
 
 func (s *spanLogSink) WithName(name string) logr.LogSink {
-	clone := *s
-	clone.sink = s.sink.WithName(name)
-	return &clone
+	return wrapSpanSink(s.sink.WithName(name), s.traceID, s.spanID, s.hasSpan)
 }
 
 func (s *spanLogSink) WithCallDepth(depth int) logr.LogSink {
 	if cd, ok := s.sink.(logr.CallDepthLogSink); ok {
-		clone := *s
-		clone.sink = cd.WithCallDepth(depth)
-		return &clone
+		return wrapSpanSink(cd.WithCallDepth(depth), s.traceID, s.spanID, s.hasSpan)
 	}
 	return s
 }
@@ -244,9 +297,400 @@ func (s *spanLogSink) GetCallStackHelper() func() {
 	return noopHelper
 }
 
-func (s *spanLogSink) withSpanKVs(keysAndValues []any) []any {
+func withSpanKVs(traceID trace.TraceID, spanID trace.SpanID, keysAndValues []any) []any {
 	kvs := make([]any, 0, 4+len(keysAndValues))
-	kvs = append(kvs, "trace_id", s.traceID, "span_id", s.spanID)
+	kvs = append(kvs, "trace_id", traceID, "span_id", spanID)
 	kvs = append(kvs, keysAndValues...)
 	return kvs
+}
+
+func spanSlogAttrs(traceID trace.TraceID, spanID trace.SpanID) []slog.Attr {
+	return []slog.Attr{
+		slog.String("trace_id", traceID.String()),
+		slog.String("span_id", spanID.String()),
+	}
+}
+
+func recordWithSpan(record slog.Record, traceID trace.TraceID, spanID trace.SpanID) slog.Record {
+	r := slog.NewRecord(record.Time, record.Level, record.Message, record.PC)
+	r.AddAttrs(
+		slog.String("trace_id", traceID.String()),
+		slog.String("span_id", spanID.String()),
+	)
+	record.Attrs(func(attr slog.Attr) bool {
+		r.AddAttrs(attr)
+		return true
+	})
+	return r
+}
+
+type slogSinkOpKind int
+
+const (
+	slogSinkOpGroup slogSinkOpKind = iota
+	slogSinkOpAttrs
+	slogSinkOpValues
+	slogSinkOpName
+	slogSinkOpCallDepth
+)
+
+type slogSinkOp struct {
+	kind      slogSinkOpKind
+	str       string
+	attrs     []slog.Attr
+	values    []any
+	callDepth int
+}
+
+func appendSlogSinkOp(existing []slogSinkOp, op slogSinkOp) []slogSinkOp {
+	ops := make([]slogSinkOp, len(existing)+1)
+	copy(ops, existing)
+	ops[len(existing)] = op
+	return ops
+}
+
+// spanSlogSink wraps a logr.SlogSink (such as textlogger or zapr) to inject
+// trace_id and span_id while preserving native logr.SlogSink behavior (WARN
+// severity, record.PC caller attribution, and WithGroup; note that upstream
+// klog/v2's fallback klogger.Handle ignores WithAttrs values, so grouped
+// klogger calls inherit that upstream behavior). Methods call the underlying
+// sink directly rather than embedding spanLogSink so the call depth offset
+// remains exactly 1 frame.
+type spanSlogSink struct {
+	sink      logr.SlogSink
+	ops       []slogSinkOp
+	effective logr.SlogSink // non-nil only when len(ops) > 0
+	traceID   trace.TraceID
+	spanID    trace.SpanID
+	hasSpan   bool
+}
+
+func (s *spanSlogSink) withSpan(traceID trace.TraceID, spanID trace.SpanID, hasSpan bool) *spanSlogSink {
+	next := &spanSlogSink{
+		sink:    s.sink,
+		ops:     s.ops,
+		traceID: traceID,
+		spanID:  spanID,
+		hasSpan: hasSpan,
+	}
+	if len(next.ops) > 0 {
+		next.effective = next.buildEffective()
+	}
+	return next
+}
+
+func (s *spanSlogSink) buildEffective() logr.SlogSink {
+	cur := s.sink
+	if s.hasSpan {
+		cur = cur.WithAttrs(spanSlogAttrs(s.traceID, s.spanID))
+	}
+	for _, op := range s.ops {
+		switch op.kind {
+		case slogSinkOpGroup:
+			cur = cur.WithGroup(op.str)
+		case slogSinkOpAttrs:
+			cur = cur.WithAttrs(slices.Clone(op.attrs))
+		case slogSinkOpValues:
+			if ss, ok := cur.WithValues(slices.Clone(op.values)...).(logr.SlogSink); ok {
+				cur = ss
+			}
+		case slogSinkOpName:
+			if ss, ok := cur.WithName(op.str).(logr.SlogSink); ok {
+				cur = ss
+			}
+		case slogSinkOpCallDepth:
+			if cd, ok := cur.(logr.CallDepthLogSink); ok {
+				if ss, ok := cd.WithCallDepth(op.callDepth).(logr.SlogSink); ok {
+					cur = ss
+				}
+			}
+		}
+	}
+	return cur
+}
+
+func (s *spanSlogSink) Init(logr.RuntimeInfo) {}
+
+func (s *spanSlogSink) Enabled(level int) bool {
+	if s.effective != nil {
+		return s.effective.Enabled(level)
+	}
+	return s.sink.Enabled(level)
+}
+
+func (s *spanSlogSink) Info(level int, msg string, keysAndValues ...any) {
+	if s.effective != nil {
+		if h, ok := s.effective.(logr.CallStackHelperLogSink); ok {
+			h.GetCallStackHelper()()
+		}
+		s.effective.Info(level, msg, keysAndValues...)
+		return
+	}
+	if h, ok := s.sink.(logr.CallStackHelperLogSink); ok {
+		h.GetCallStackHelper()()
+	}
+	if !s.hasSpan {
+		s.sink.Info(level, msg, keysAndValues...)
+		return
+	}
+	if len(keysAndValues) == 0 {
+		s.sink.Info(level, msg, "trace_id", s.traceID, "span_id", s.spanID)
+		return
+	}
+	s.sink.Info(level, msg, withSpanKVs(s.traceID, s.spanID, keysAndValues)...)
+}
+
+func (s *spanSlogSink) Error(err error, msg string, keysAndValues ...any) {
+	if s.effective != nil {
+		if h, ok := s.effective.(logr.CallStackHelperLogSink); ok {
+			h.GetCallStackHelper()()
+		}
+		s.effective.Error(err, msg, keysAndValues...)
+		return
+	}
+	if h, ok := s.sink.(logr.CallStackHelperLogSink); ok {
+		h.GetCallStackHelper()()
+	}
+	if !s.hasSpan {
+		s.sink.Error(err, msg, keysAndValues...)
+		return
+	}
+	if len(keysAndValues) == 0 {
+		s.sink.Error(err, msg, "trace_id", s.traceID, "span_id", s.spanID)
+		return
+	}
+	s.sink.Error(err, msg, withSpanKVs(s.traceID, s.spanID, keysAndValues)...)
+}
+
+func (s *spanSlogSink) Handle(ctx context.Context, record slog.Record) error {
+	if s.effective != nil {
+		return s.effective.Handle(ctx, record)
+	}
+	if !s.hasSpan {
+		return s.sink.Handle(ctx, record)
+	}
+	return s.sink.Handle(ctx, recordWithSpan(record, s.traceID, s.spanID))
+}
+
+func (s *spanSlogSink) WithAttrs(attrs []slog.Attr) logr.SlogSink {
+	if len(attrs) == 0 {
+		return s
+	}
+	if len(s.ops) == 0 {
+		clone := *s
+		clone.sink = s.sink.WithAttrs(attrs)
+		return &clone
+	}
+	return &spanSlogSink{
+		sink:      s.sink,
+		ops:       appendSlogSinkOp(s.ops, slogSinkOp{kind: slogSinkOpAttrs, attrs: slices.Clone(attrs)}),
+		effective: s.effective.WithAttrs(attrs),
+		traceID:   s.traceID,
+		spanID:    s.spanID,
+		hasSpan:   s.hasSpan,
+	}
+}
+
+func (s *spanSlogSink) WithGroup(name string) logr.SlogSink {
+	if name == "" {
+		return s
+	}
+	ops := appendSlogSinkOp(s.ops, slogSinkOp{kind: slogSinkOpGroup, str: name})
+	next := &spanSlogSink{
+		sink:    s.sink,
+		ops:     ops,
+		traceID: s.traceID,
+		spanID:  s.spanID,
+		hasSpan: s.hasSpan,
+	}
+	if s.effective != nil {
+		next.effective = s.effective.WithGroup(name)
+	} else {
+		next.effective = next.buildEffective()
+	}
+	return next
+}
+
+func (s *spanSlogSink) WithValues(keysAndValues ...any) logr.LogSink {
+	if len(keysAndValues) == 0 {
+		return s
+	}
+	if len(s.ops) == 0 {
+		return wrapSpanSink(s.sink.WithValues(keysAndValues...), s.traceID, s.spanID, s.hasSpan)
+	}
+	nextEff := s.effective.WithValues(keysAndValues...)
+	if ss, ok := nextEff.(logr.SlogSink); ok {
+		return &spanSlogSink{
+			sink:      s.sink,
+			ops:       appendSlogSinkOp(s.ops, slogSinkOp{kind: slogSinkOpValues, values: slices.Clone(keysAndValues)}),
+			effective: ss,
+			traceID:   s.traceID,
+			spanID:    s.spanID,
+			hasSpan:   s.hasSpan,
+		}
+	}
+	return nextEff
+}
+
+func (s *spanSlogSink) WithName(name string) logr.LogSink {
+	if len(s.ops) == 0 {
+		return wrapSpanSink(s.sink.WithName(name), s.traceID, s.spanID, s.hasSpan)
+	}
+	nextEff := s.effective.WithName(name)
+	if ss, ok := nextEff.(logr.SlogSink); ok {
+		return &spanSlogSink{
+			sink:      s.sink,
+			ops:       appendSlogSinkOp(s.ops, slogSinkOp{kind: slogSinkOpName, str: name}),
+			effective: ss,
+			traceID:   s.traceID,
+			spanID:    s.spanID,
+			hasSpan:   s.hasSpan,
+		}
+	}
+	return nextEff
+}
+
+func (s *spanSlogSink) WithCallDepth(depth int) logr.LogSink {
+	if len(s.ops) == 0 {
+		if cd, ok := s.sink.(logr.CallDepthLogSink); ok {
+			return wrapSpanSink(cd.WithCallDepth(depth), s.traceID, s.spanID, s.hasSpan)
+		}
+		return s
+	}
+	if cd, ok := s.effective.(logr.CallDepthLogSink); ok {
+		nextEff := cd.WithCallDepth(depth)
+		if ss, ok := nextEff.(logr.SlogSink); ok {
+			return &spanSlogSink{
+				sink:      s.sink,
+				ops:       appendSlogSinkOp(s.ops, slogSinkOp{kind: slogSinkOpCallDepth, callDepth: depth}),
+				effective: ss,
+				traceID:   s.traceID,
+				spanID:    s.spanID,
+				hasSpan:   s.hasSpan,
+			}
+		}
+		return nextEff
+	}
+	return s
+}
+
+func (s *spanSlogSink) GetCallStackHelper() func() {
+	target := s.sink
+	if s.effective != nil {
+		target = s.effective
+	}
+	if h, ok := target.(logr.CallStackHelperLogSink); ok {
+		return h.GetCallStackHelper()
+	}
+	return noopHelper
+}
+
+type slogHandlerOp struct {
+	group string
+	attrs []slog.Attr
+}
+
+// spanSlogHandler wraps a native slog.Handler (from logr.FromSlogHandler,
+// klog.SetSlogLogger, or logr.NewContextWithSlogLogger) so that
+// logr.ToSlogHandler continues to unwrap it directly. This preserves native
+// slog level filtering (e.g. WARN when configured at slog.LevelWarn),
+// Record.PC, context propagation, and WithGroup behavior while avoiding
+// duplicate trace_id/span_id keys across nested spans.
+type spanSlogHandler struct {
+	base      slog.Handler
+	ops       []slogHandlerOp
+	effective slog.Handler // non-nil only when len(ops) > 0
+	traceID   trace.TraceID
+	spanID    trace.SpanID
+	hasSpan   bool
+}
+
+func (s *spanSlogHandler) withSpan(traceID trace.TraceID, spanID trace.SpanID, hasSpan bool) *spanSlogHandler {
+	next := &spanSlogHandler{
+		base:    s.base,
+		ops:     s.ops,
+		traceID: traceID,
+		spanID:  spanID,
+		hasSpan: hasSpan,
+	}
+	if len(next.ops) > 0 {
+		next.effective = next.buildEffective()
+	}
+	return next
+}
+
+func (s *spanSlogHandler) buildEffective() slog.Handler {
+	h := s.base
+	if s.hasSpan {
+		h = h.WithAttrs(spanSlogAttrs(s.traceID, s.spanID))
+	}
+	for _, op := range s.ops {
+		if op.group != "" {
+			h = h.WithGroup(op.group)
+		} else if len(op.attrs) > 0 {
+			h = h.WithAttrs(slices.Clone(op.attrs))
+		}
+	}
+	return h
+}
+
+func (s *spanSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	if s.effective != nil {
+		return s.effective.Enabled(ctx, level)
+	}
+	return s.base.Enabled(ctx, level)
+}
+
+func (s *spanSlogHandler) Handle(ctx context.Context, record slog.Record) error {
+	if s.effective != nil {
+		return s.effective.Handle(ctx, record)
+	}
+	if !s.hasSpan {
+		return s.base.Handle(ctx, record)
+	}
+	return s.base.Handle(ctx, recordWithSpan(record, s.traceID, s.spanID))
+}
+
+func (s *spanSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return s
+	}
+	if len(s.ops) == 0 {
+		clone := *s
+		clone.base = s.base.WithAttrs(attrs)
+		return &clone
+	}
+	ops := make([]slogHandlerOp, len(s.ops)+1)
+	copy(ops, s.ops)
+	ops[len(s.ops)] = slogHandlerOp{attrs: slices.Clone(attrs)}
+	return &spanSlogHandler{
+		base:      s.base,
+		ops:       ops,
+		effective: s.effective.WithAttrs(attrs),
+		traceID:   s.traceID,
+		spanID:    s.spanID,
+		hasSpan:   s.hasSpan,
+	}
+}
+
+func (s *spanSlogHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return s
+	}
+	ops := make([]slogHandlerOp, len(s.ops)+1)
+	copy(ops, s.ops)
+	ops[len(s.ops)] = slogHandlerOp{group: name}
+	next := &spanSlogHandler{
+		base:    s.base,
+		ops:     ops,
+		traceID: s.traceID,
+		spanID:  s.spanID,
+		hasSpan: s.hasSpan,
+	}
+	if s.effective != nil {
+		next.effective = s.effective.WithGroup(name)
+	} else {
+		next.effective = next.buildEffective()
+	}
+	return next
 }
