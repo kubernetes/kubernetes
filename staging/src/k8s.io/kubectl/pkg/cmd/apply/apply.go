@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -826,42 +827,12 @@ func (o *ApplyOptions) saveLastApplyAnnotationIfNecessary(
 
 	// Send an apply patch with the last-applied-annotation
 	// so that it is not orphaned by SSA in the following patch:
-	accessor, err := meta.Accessor(info.Object)
-	if err != nil {
+	justAnnotation, err := lastAppliedAnnotationObject(info.Object, info.Mapping.GroupVersionKind)
+	if err != nil || justAnnotation == nil {
 		return err
 	}
 
-	// Get the current annotations from the object.
-	annots := accessor.GetAnnotations()
-	if annots == nil {
-		annots = map[string]string{}
-	}
-
 	fieldManager := fieldManagerLastAppliedAnnotation
-	originalAnnotation, hasAnnotation := annots[corev1.LastAppliedConfigAnnotation]
-
-	// If the annotation does not already exist, we do not do anything
-	if !hasAnnotation {
-		return nil
-	}
-
-	// If there is already an SSA field manager which owns the field, then there
-	// is nothing to do here.
-	if owners := csaupgrade.FindFieldsOwners(
-		accessor.GetManagedFields(),
-		metav1.ManagedFieldsOperationApply,
-		lastAppliedAnnotationFieldPath,
-	); len(owners) > 0 {
-		return nil
-	}
-
-	justAnnotation := &unstructured.Unstructured{}
-	justAnnotation.SetGroupVersionKind(info.Mapping.GroupVersionKind)
-	justAnnotation.SetName(accessor.GetName())
-	justAnnotation.SetNamespace(accessor.GetNamespace())
-	justAnnotation.SetAnnotations(map[string]string{
-		corev1.LastAppliedConfigAnnotation: originalAnnotation,
-	})
 
 	modified, err := runtime.Encode(unstructured.UnstructuredJSONScheme, justAnnotation)
 	if err != nil {
@@ -882,6 +853,48 @@ func (o *ApplyOptions) saveLastApplyAnnotationIfNecessary(
 	}
 
 	return info.Refresh(newObj, false)
+}
+
+// lastAppliedAnnotationObject returns an object of kind gvk holding only the
+// last-applied-configuration annotation of obj. It returns nil if obj has no
+// such annotation or an apply manager already owns it.
+func lastAppliedAnnotationObject(obj runtime.Object, gvk schema.GroupVersionKind) (*unstructured.Unstructured, error) {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return nil, err
+	}
+
+	// Get the current annotations from the object.
+	annots := accessor.GetAnnotations()
+	if annots == nil {
+		annots = map[string]string{}
+	}
+
+	originalAnnotation, hasAnnotation := annots[corev1.LastAppliedConfigAnnotation]
+
+	// If the annotation does not already exist, we do not do anything
+	if !hasAnnotation {
+		return nil, nil
+	}
+
+	// If there is already an SSA field manager which owns the field, then there
+	// is nothing to do here.
+	if owners := csaupgrade.FindFieldsOwners(
+		accessor.GetManagedFields(),
+		metav1.ManagedFieldsOperationApply,
+		lastAppliedAnnotationFieldPath,
+	); len(owners) > 0 {
+		return nil, nil
+	}
+
+	justAnnotation := &unstructured.Unstructured{}
+	justAnnotation.SetGroupVersionKind(gvk)
+	justAnnotation.SetName(accessor.GetName())
+	justAnnotation.SetNamespace(accessor.GetNamespace())
+	justAnnotation.SetAnnotations(map[string]string{
+		corev1.LastAppliedConfigAnnotation: originalAnnotation,
+	})
+	return justAnnotation, nil
 }
 
 // Check if the returned object needs to have its kubectl-client-side-apply
@@ -908,24 +921,7 @@ func (o *ApplyOptions) migrateToSSAIfNecessary(
 		return false, err
 	}
 
-	// To determine which field managers were used by kubectl for client-side-apply
-	// we search for a manager used in `Update` operations which owns the
-	// last-applied-annotation.
-	//
-	// This is the last client-side-apply manager which changed the field.
-	//
-	// There may be multiple owners if multiple managers wrote the same exact
-	// configuration. In this case there are multiple owners, we want to migrate
-	// them all.
-	csaManagers := csaupgrade.FindFieldsOwners(
-		accessor.GetManagedFields(),
-		metav1.ManagedFieldsOperationUpdate,
-		lastAppliedAnnotationFieldPath)
-
-	managerNames := sets.New[string]()
-	for _, entry := range csaManagers {
-		managerNames.Insert(entry.Manager)
-	}
+	managerNames := findCSAManagers(accessor.GetManagedFields())
 
 	// Re-attempt patch as many times as it is conflicting due to ResourceVersion
 	// test failing
@@ -974,6 +970,23 @@ func (o *ApplyOptions) migrateToSSAIfNecessary(
 	// max retries was hit
 	// Return the last error witnessed (which will be a conflict)
 	return false, err
+}
+
+// findCSAManagers returns the managers that own the last-applied-configuration
+// annotation through an Update, which is how client-side apply writes it.
+// Several managers own it if they wrote the same configuration, and all of
+// them are migrated.
+func findCSAManagers(managedFields []metav1.ManagedFieldsEntry) sets.Set[string] {
+	csaManagers := csaupgrade.FindFieldsOwners(
+		managedFields,
+		metav1.ManagedFieldsOperationUpdate,
+		lastAppliedAnnotationFieldPath)
+
+	managerNames := sets.New[string]()
+	for _, entry := range csaManagers {
+		managerNames.Insert(entry.Manager)
+	}
+	return managerNames
 }
 
 func (o *ApplyOptions) shouldPrintObject() bool {
