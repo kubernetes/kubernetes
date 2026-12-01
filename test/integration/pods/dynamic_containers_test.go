@@ -199,6 +199,58 @@ func TestDynamicContainersDisabled(t *testing.T) {
 	}
 }
 
+func TestMutableContainerProbesNodeAdmission(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.DynamicContainers:      true,
+		features.ContainerScopedProbes:  true,
+		features.MutableContainerProbes: true,
+	})
+	ctx := t.Context()
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	t.Cleanup(server.TearDownFn)
+	client := clientset.NewForConfigOrDie(server.ClientConfig)
+	ns := framework.CreateNamespaceOrDie(client, "mutable-probes-admission", t)
+	defer framework.DeleteNamespaceOrDie(client, ns, t)
+
+	const nodeName = "mutable-probes-node"
+	createDynamicContainersNode(ctx, t, client, nodeName, []string{dynamiccontainers.DynamicContainersFeatureGate})
+	pods := client.CoreV1().Pods(ns.Name)
+	pod := createRunningPod(ctx, t, client, ns.Name, dynamicContainersTestPod("probed", nodeName))
+	change := pod.DeepCopy()
+	change.Spec.Containers[0].ReadinessProbe = &v1.Probe{ProbeHandler: v1.ProbeHandler{Exec: &v1.ExecAction{Command: []string{"true"}}}}
+
+	_, err := pods.UpdateDynamic(ctx, pod.Name, change, metav1.UpdateOptions{})
+	if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "pod update requires features MutableContainerProbes") {
+		t.Fatalf("Expected an admission error for missing MutableContainerProbes, got %v", err)
+	}
+
+	node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.Status.DeclaredFeatures = append(node.Status.DeclaredFeatures, string(features.MutableContainerProbes))
+	if _, err := client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Failed to declare MutableContainerProbes on node: %v", err)
+	}
+	// Admission reads node capabilities from an informer.
+	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		updated, err := pods.UpdateDynamic(ctx, pod.Name, change, metav1.UpdateOptions{})
+		if apierrors.IsForbidden(err) && strings.Contains(err.Error(), "pod update requires features MutableContainerProbes") {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if updated.Spec.Containers[0].ReadinessProbe == nil {
+			t.Fatal("Successful pods/dynamic update did not persist the readiness probe")
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("Expected a probe update to succeed once the node declared MutableContainerProbes: %v", err)
+	}
+}
+
 // TestDynamicContainersAdmission verifies that the first-party admission plugins are invoked on
 // updates through pods/dynamic.
 func TestDynamicContainersAdmission(t *testing.T) {
