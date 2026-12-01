@@ -464,8 +464,8 @@ message CgroupNamespace {
     // CONTAINER creates a new cgroup namespace for each container, rooted at the container's own cgroup.
     // POD is not supported, as a cgroup namespace shared by all containers in a pod would be rooted at
     // the cgroup of one of the containers, not at the cgroup of each container.
-    // The runtime MUST fail container creation for POD or TARGET, and for NODE with CGROUP_MOUNT_MODE_READ_WRITE
-    // when the container is not privileged.
+    // The runtime MUST fail container creation for POD or TARGET, for NODE with CGROUP_MOUNT_MODE_READ_WRITE
+    // when the container is not privileged, and for NODE when the user namespace mode is POD.
     NamespaceMode mode = 1;
 }
 
@@ -495,7 +495,8 @@ message NamespaceOption {
     // do not set a user namespace.
     UserNamespace userns_options = 5;
     // CgroupnsOptions for this container.
-    // The struct must be nil for LinuxSandboxSecurityContext.
+    // The struct must be nil for LinuxSandboxSecurityContext. The runtime MUST fail
+    // RunPodSandbox if the struct is not nil for LinuxSandboxSecurityContext.
     // If the struct is nil for LinuxContainerSecurityContext, the runtime's default mode
     // must be applied for backward compatibility.
     CgroupNamespace cgroupns_options = 6;
@@ -2129,7 +2130,8 @@ message RuntimeHandlerFeatures {
     bool user_namespaces = 2;
 
     // cgroup_namespaces is set to true if the runtime handler supports CONTAINER and NODE for
-    // privileged and non-privileged containers, and fails container creation otherwise.
+    // privileged and non-privileged containers, subject to the restrictions documented in
+    // CgroupNamespace.Mode, and fails container creation otherwise.
     bool cgroup_namespaces = 3;
 }
 
