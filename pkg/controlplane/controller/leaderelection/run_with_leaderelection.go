@@ -21,12 +21,21 @@ import (
 	"os"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
+)
+
+const (
+	namespaceWaitInterval              = 100 * time.Millisecond
+	defaultNamespaceWaitRequestTimeout = 5 * time.Second
+	namespaceWaitLogInterval           = 10 * time.Second
 )
 
 type LeaderElectionTimers struct {
@@ -50,6 +59,24 @@ func RunWithLeaderElection(ctx context.Context, config *rest.Config, newRunnerFn
 	}
 	identity := hostname + "_" + string(uuid.NewUUID())
 
+	logger := klog.FromContext(ctx)
+	if config == nil {
+		logger.Error(nil, "Cannot start leader election: rest config is nil", "controller", controllerName)
+		return
+	}
+	clientConfig := rest.AddUserAgent(rest.CopyConfig(config), controllerName)
+	if clientConfig.Timeout <= 0 {
+		clientConfig.Timeout = defaultNamespaceWaitRequestTimeout
+	}
+	coreClient, err := corev1client.NewForConfig(clientConfig)
+	if err != nil {
+		logger.Error(err, "Cannot start leader election: failed to create corev1 client", "controller", controllerName)
+		return
+	}
+	if err := waitForNamespace(ctx, coreClient.Namespaces(), metav1.NamespaceSystem); err != nil {
+		return
+	}
+
 	wait.UntilWithContext(ctx, func(ctx context.Context) {
 		callbacks := leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(ctx context.Context) {
@@ -67,7 +94,7 @@ func RunWithLeaderElection(ctx context.Context, config *rest.Config, newRunnerFn
 
 		rl, err := resourcelock.NewFromKubeconfig(
 			"leases",
-			"kube-system",
+			metav1.NamespaceSystem,
 			controllerName,
 			resourcelock.ResourceLockConfig{
 				Identity: identity,
@@ -95,4 +122,41 @@ func RunWithLeaderElection(ctx context.Context, config *rest.Config, newRunnerFn
 		}
 		le.Run(ctx)
 	}, timers.RetryPeriod)
+}
+
+// waitForNamespace waits until the named namespace exists or ctx is canceled.
+// This avoids triggering leader election's retry backoff on startup if the
+// system namespaces controller has not created it yet.
+func waitForNamespace(ctx context.Context, client corev1client.NamespaceInterface, namespace string) error {
+	logger := klog.FromContext(ctx)
+	lastNotFoundLog := time.Now()
+	var lastErrLog time.Time
+	return wait.PollUntilContextCancel(ctx, namespaceWaitInterval, true, func(ctx context.Context) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		_, err := client.Get(ctx, namespace, metav1.GetOptions{})
+		if err == nil {
+			return true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if apierrors.IsNotFound(err) {
+			if time.Since(lastNotFoundLog) >= namespaceWaitLogInterval {
+				logger.Info("Still waiting for namespace before starting leader election", "namespace", namespace, "controller", controllerName)
+				lastNotFoundLog = time.Now()
+			} else {
+				logger.V(4).Info("Waiting for namespace before starting leader election", "namespace", namespace)
+			}
+		} else {
+			if lastErrLog.IsZero() || time.Since(lastErrLog) >= namespaceWaitLogInterval {
+				logger.Error(err, "Failed to get namespace before starting leader election, will retry", "namespace", namespace, "controller", controllerName)
+				lastErrLog = time.Now()
+			} else {
+				logger.V(4).Info("Failed to get namespace before starting leader election, will retry", "namespace", namespace, "err", err)
+			}
+		}
+		return false, nil
+	})
 }
