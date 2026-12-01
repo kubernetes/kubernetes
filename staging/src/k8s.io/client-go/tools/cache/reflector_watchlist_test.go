@@ -723,7 +723,7 @@ func TestWatchListDoesNotRetainInitialWatcher(t *testing.T) {
 				return initial, nil
 			},
 		}
-		r := NewReflectorWithOptions(lw, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), ReflectorOptions{Logger: &logger})
+		r := NewReflectorWithOptions(lw, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), ReflectorOptions{})
 		returned := false
 		go func() {
 			if err := r.ListAndWatchWithContext(ctx); err != nil {
