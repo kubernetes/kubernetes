@@ -75,8 +75,8 @@ type controller struct {
 	newLeasePostProcessFunc ProcessLeaseFunc
 
 	reconcilingLock sync.Mutex
-	// stopCh is closed by Stop so that a sync stuck retrying a lease create
-	// releases reconcilingLock instead of blocking Stop forever.
+	// stopCh is closed by Stop so that a sync in flight releases
+	// reconcilingLock instead of blocking Stop forever.
 	stopCh   chan struct{}
 	stopOnce sync.Once
 }
@@ -129,8 +129,7 @@ func (c *controller) Stop() {
 		return
 	}
 
-	// Unblock a sync stuck in backoffEnsureLease, which holds the lock
-	// acquired below.
+	// Unblock a sync in flight, which holds the lock acquired below.
 	c.stopOnce.Do(func() { close(c.stopCh) })
 	// Ensure that there will be no race condition with the sync.
 	c.reconcilingLock.Lock()
@@ -150,6 +149,17 @@ func (c *controller) Run(ctx context.Context) {
 		klog.FromContext(ctx).Info("lease controller has nil lease client, will not claim or renew leases")
 		return
 	}
+	// Stop cancels the sync's context, so that a request in flight, which
+	// holds reconcilingLock, ends at once.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-c.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	wait.JitterUntilWithContext(ctx, c.sync, c.renewInterval, 0.04, true)
 }
 
@@ -263,6 +273,9 @@ func (c *controller) retryUpdateLease(ctx context.Context, base *coordinationv1.
 				base, _ = c.backoffEnsureLease(ctx)
 				continue
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if i > 0 && c.onRepeatedHeartbeatFailure != nil {
 			c.onRepeatedHeartbeatFailure()
