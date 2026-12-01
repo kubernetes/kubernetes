@@ -465,13 +465,10 @@ func CloneRequest(req *http.Request) *http.Request {
 
 // CloneHeader creates a deep copy of an http.Header.
 func CloneHeader(in http.Header) http.Header {
-	out := make(http.Header, len(in))
-	for key, values := range in {
-		newValues := make([]string, len(values))
-		copy(newValues, values)
-		out[key] = newValues
+	if len(in) == 0 {
+		return make(http.Header)
 	}
-	return out
+	return in.Clone()
 }
 
 // WarningHeader contains a single RFC2616 14.46 warnings header

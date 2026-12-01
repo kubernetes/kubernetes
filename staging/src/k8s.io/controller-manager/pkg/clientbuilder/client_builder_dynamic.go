@@ -205,7 +205,7 @@ func (t *DynamicControllerClientBuilder) DiscoveryClient(name string) (discovery
 	// in just a few seconds, unless the builder is already configured with higher limits.
 	clientConfig.Burst = max(clientConfig.Burst, 200)
 	clientConfig.QPS = max(clientConfig.QPS, 20)
-	return clientset.NewForConfig(clientConfig)
+	return discovery.NewDiscoveryClientForConfig(clientConfig)
 }
 
 func (t *DynamicControllerClientBuilder) DiscoveryClientOrDie(name string) discovery.DiscoveryInterface {

@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -685,4 +687,118 @@ func TestDebuggingRoundTripper(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTPWrappersForConfigCoalesced(t *testing.T) {
+	t.Run("conflict basic and bearer", func(t *testing.T) {
+		_, err := HTTPWrappersForConfig(&Config{
+			Username:    "u",
+			BearerToken: "t",
+		}, &testRoundTripper{})
+		if err == nil {
+			t.Fatal("expected error when both basic and bearer auth are configured")
+		}
+	})
+
+	t.Run("bearer user-agent impersonate single clone", func(t *testing.T) {
+		base := &testRoundTripper{}
+		rt, err := HTTPWrappersForConfig(&Config{
+			BearerToken: "secret-tok",
+			UserAgent:   "kcm/test",
+			Impersonate: ImpersonationConfig{
+				UserName: "alice",
+				UID:      "uid-1",
+				Groups:   []string{"g1", "g2"},
+				Extra: map[string][]string{
+					"example.com/scope": {"read", "write"},
+				},
+			},
+		}, base)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		orig := &http.Request{Header: http.Header{"Accept": {"application/json"}}}
+		_, err = rt.RoundTrip(orig)
+		if err != nil {
+			t.Fatalf("unexpected roundtrip error: %v", err)
+		}
+		if base.Request == orig {
+			t.Fatal("expected request to be cloned")
+		}
+		if orig.Header.Get("Authorization") != "" || orig.Header.Get("User-Agent") != "" {
+			t.Fatalf("original request headers were mutated: %v", orig.Header)
+		}
+		if got := base.Request.Header.Get("Authorization"); got != "Bearer secret-tok" {
+			t.Errorf("Authorization = %q, want %q", got, "Bearer secret-tok")
+		}
+		if got := base.Request.Header.Get("User-Agent"); got != "kcm/test" {
+			t.Errorf("User-Agent = %q, want %q", got, "kcm/test")
+		}
+		if got := base.Request.Header.Get(ImpersonateUserHeader); got != "alice" {
+			t.Errorf("Impersonate-User = %q, want alice", got)
+		}
+		if got := base.Request.Header.Get(ImpersonateUIDHeader); got != "uid-1" {
+			t.Errorf("Impersonate-Uid = %q, want uid-1", got)
+		}
+		if !reflect.DeepEqual(base.Request.Header[ImpersonateGroupHeader], []string{"g1", "g2"}) {
+			t.Errorf("Impersonate-Group = %v, want [g1 g2]", base.Request.Header[ImpersonateGroupHeader])
+		}
+		wantExtraKey := ImpersonateUserExtraHeaderPrefix + "Example.com%2fscope"
+		if !reflect.DeepEqual(base.Request.Header[wantExtraKey], []string{"read", "write"}) {
+			t.Errorf("%s = %v, want [read write]", wantExtraKey, base.Request.Header[wantExtraKey])
+		}
+	})
+
+	t.Run("preset headers skip cloning", func(t *testing.T) {
+		base := &testRoundTripper{}
+		rt, err := HTTPWrappersForConfig(&Config{
+			Username:  "user",
+			Password:  "pass",
+			UserAgent: "kcm/test",
+		}, base)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		req := &http.Request{Header: http.Header{
+			"Authorization": {"Bearer preset"},
+			"User-Agent":    {"custom-ua"},
+		}}
+		_, err = rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if base.Request != req {
+			t.Fatal("expected no request clone when all configured headers are already present")
+		}
+	})
+
+	t.Run("token file eager error and read", func(t *testing.T) {
+		_, err := HTTPWrappersForConfig(&Config{
+			BearerTokenFile: filepath.Join(t.TempDir(), "missing"),
+		}, &testRoundTripper{})
+		if err == nil {
+			t.Fatal("expected error reading missing token file")
+		}
+
+		tokFile := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(tokFile, []byte("file-tok\n"), 0600); err != nil {
+			t.Fatalf("write token file: %v", err)
+		}
+		base := &testRoundTripper{}
+		rt, err := HTTPWrappersForConfig(&Config{
+			BearerTokenFile: tokFile,
+			UserAgent:       "kcm/test",
+		}, base)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_, err = rt.RoundTrip(&http.Request{Header: make(http.Header)})
+		if err != nil {
+			t.Fatalf("unexpected roundtrip error: %v", err)
+		}
+		if got := base.Request.Header.Get("Authorization"); got != "Bearer file-tok" {
+			t.Errorf("Authorization = %q, want %q", got, "Bearer file-tok")
+		}
+	})
 }

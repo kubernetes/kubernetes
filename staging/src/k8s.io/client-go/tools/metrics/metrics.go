@@ -276,6 +276,15 @@ type noopResolverLatency struct{}
 func (n noopResolverLatency) Observe(ctx context.Context, host string, latency time.Duration) {
 }
 
+// HasResolverLatency reports whether a non-noop ResolverLatency metric has been registered.
+func HasResolverLatency() bool {
+	if ResolverLatency == nil {
+		return false
+	}
+	_, isNoop := ResolverLatency.(noopResolverLatency)
+	return !isNoop
+}
+
 type noopSize struct{}
 
 func (noopSize) Observe(context.Context, string, string, float64) {}

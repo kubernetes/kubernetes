@@ -144,7 +144,7 @@ func (b SimpleControllerClientBuilder) DiscoveryClient(name string) (discovery.D
 	// in just a few seconds, unless the builder is already configured with higher limits.
 	clientConfig.Burst = max(clientConfig.Burst, 200)
 	clientConfig.QPS = max(clientConfig.QPS, 20)
-	return clientset.NewForConfig(clientConfig)
+	return discovery.NewDiscoveryClientForConfig(clientConfig)
 }
 
 // DiscoveryClientOrDie returns a discovery.DiscoveryInterface built from the ClientBuilder with no error.

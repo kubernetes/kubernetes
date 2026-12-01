@@ -200,7 +200,7 @@ func (r *withRetry) Before(ctx context.Context, request *Request) error {
 		return ctx.Err()
 	}
 
-	url := request.URL()
+	_, isNoBackoff := request.backoff.(*NoBackoff)
 	// r.retryAfter represents the retry after parameters calculated
 	// from the (response, err) tuple from the last attempt, so 'Before'
 	// can apply these retry after parameters prior to the next attempt.
@@ -208,15 +208,18 @@ func (r *withRetry) Before(ctx context.Context, request *Request) error {
 	if r.retryAfter == nil {
 		// we do a backoff sleep before the first attempt is made,
 		// (preserving current behavior).
-		if request.backoff != nil {
-			request.backoff.SleepWithContext(ctx, request.backoff.CalculateBackoffWithContext(ctx, url))
+		if request.backoff != nil && !isNoBackoff {
+			request.backoff.SleepWithContext(ctx, request.backoff.CalculateBackoffWithContext(ctx, request.URL()))
 		}
 		return nil
 	}
 
 	// if we are here, we have made attempt(s) at least once before.
 	if request.backoff != nil {
-		delay := request.backoff.CalculateBackoffWithContext(ctx, url)
+		var delay time.Duration
+		if !isNoBackoff {
+			delay = request.backoff.CalculateBackoffWithContext(ctx, request.URL())
+		}
 		if r.retryAfter.Wait > delay {
 			delay = r.retryAfter.Wait
 		}
@@ -231,7 +234,9 @@ func (r *withRetry) Before(ctx context.Context, request *Request) error {
 		return err
 	}
 
-	klog.FromContext(ctx).V(4).Info("Got a Retry-After response", "delay", r.retryAfter.Wait, "attempt", r.retryAfter.Attempt, "url", request.URL())
+	if loggerV := klog.FromContext(ctx).V(4); loggerV.Enabled() {
+		loggerV.Info("Got a Retry-After response", "delay", r.retryAfter.Wait, "attempt", r.retryAfter.Attempt, "url", request.URL())
+	}
 	return nil
 }
 
@@ -256,11 +261,13 @@ func (r *withRetry) After(ctx context.Context, request *Request, resp *http.Resp
 		updateRequestRetryMetric(ctx, request, resp, err)
 	}
 
-	if request.c.base != nil {
-		if err != nil {
-			request.backoff.UpdateBackoffWithContext(ctx, request.URL(), err, 0)
-		} else {
-			request.backoff.UpdateBackoffWithContext(ctx, request.URL(), err, resp.StatusCode)
+	if request.c.base != nil && request.backoff != nil {
+		if _, isNoBackoff := request.backoff.(*NoBackoff); !isNoBackoff {
+			if err != nil {
+				request.backoff.UpdateBackoffWithContext(ctx, request.URL(), err, 0)
+			} else {
+				request.backoff.UpdateBackoffWithContext(ctx, request.URL(), err, resp.StatusCode)
+			}
 		}
 	}
 }

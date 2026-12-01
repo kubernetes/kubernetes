@@ -350,8 +350,7 @@ func RESTClientFor(config *Config) (*RESTClient, error) {
 	}
 
 	// Validate config.Host before constructing the transport/client so we can fail fast.
-	// ServerURL will be obtained later in RESTClientForConfigAndClient()
-	_, _, err := DefaultServerUrlFor(config)
+	baseURL, versionedAPIPath, err := DefaultServerUrlFor(config)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +360,7 @@ func RESTClientFor(config *Config) (*RESTClient, error) {
 		return nil, err
 	}
 
-	return RESTClientForConfigAndClient(config, httpClient)
+	return restClientForConfigAndClient(config, httpClient, baseURL, versionedAPIPath)
 }
 
 // RESTClientForConfigAndClient returns a RESTClient that satisfies the requested attributes on a
@@ -384,6 +383,12 @@ func RESTClientForConfigAndClient(config *Config, httpClient *http.Client) (*RES
 	if err != nil {
 		return nil, err
 	}
+
+	return restClientForConfigAndClient(config, httpClient, baseURL, versionedAPIPath)
+}
+
+func restClientForConfigAndClient(config *Config, httpClient *http.Client, baseURL *url.URL, versionedAPIPath string) (*RESTClient, error) {
+	metrics.EnsureRegistered()
 
 	rateLimiter := config.RateLimiter
 	if rateLimiter == nil {
@@ -442,8 +447,7 @@ func UnversionedRESTClientFor(config *Config) (*RESTClient, error) {
 	}
 
 	// Validate config.Host before constructing the transport/client so we can fail fast.
-	// ServerURL will be obtained later in UnversionedRESTClientForConfigAndClient()
-	_, _, err := DefaultServerUrlFor(config)
+	baseURL, versionedAPIPath, err := DefaultServerUrlFor(config)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +457,7 @@ func UnversionedRESTClientFor(config *Config) (*RESTClient, error) {
 		return nil, err
 	}
 
-	return UnversionedRESTClientForConfigAndClient(config, httpClient)
+	return unversionedRESTClientForConfigAndClient(config, httpClient, baseURL, versionedAPIPath)
 }
 
 // UnversionedRESTClientForConfigAndClient is the same as RESTClientForConfigAndClient,
@@ -468,6 +472,10 @@ func UnversionedRESTClientForConfigAndClient(config *Config, httpClient *http.Cl
 		return nil, err
 	}
 
+	return unversionedRESTClientForConfigAndClient(config, httpClient, baseURL, versionedAPIPath)
+}
+
+func unversionedRESTClientForConfigAndClient(config *Config, httpClient *http.Client, baseURL *url.URL, versionedAPIPath string) (*RESTClient, error) {
 	rateLimiter := config.RateLimiter
 	if rateLimiter == nil {
 		qps := config.QPS

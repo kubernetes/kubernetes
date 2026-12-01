@@ -43,6 +43,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/net/http2"
 
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -4332,4 +4333,191 @@ func TestTryThrottleWithInfoContextDeadline(t *testing.T) {
 	err := r.tryThrottleWithInfo(ctx, "")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.NotContains(t, err.Error(), "client rate limiter")
+}
+
+type errReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	if !e.done && len(e.data) > 0 {
+		e.done = true
+		n := copy(p, e.data)
+		return n, nil
+	}
+	return 0, e.err
+}
+
+func TestReadAllResponseBody(t *testing.T) {
+	t.Run("exact content length", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("abcd"), 64)
+		got, err := readAllResponseBody(bytes.NewReader(payload), int64(len(payload)))
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+	})
+
+	t.Run("shorter than content length", func(t *testing.T) {
+		payload := []byte("short")
+		got, err := readAllResponseBody(bytes.NewReader(payload), 1024)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+	})
+
+	t.Run("overflows declared content length", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("0123456789abcdef"), 16)
+		got, err := readAllResponseBody(bytes.NewReader(payload), 8)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+	})
+
+	t.Run("zero content length with non-empty body", func(t *testing.T) {
+		payload := []byte("non-empty body with unset ContentLength")
+		got, err := readAllResponseBody(bytes.NewReader(payload), 0)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+	})
+
+	t.Run("empty body returns non-nil slice", func(t *testing.T) {
+		for _, cl := range []int64{-1, 0} {
+			got, err := readAllResponseBody(bytes.NewReader(nil), cl)
+			require.NoError(t, err)
+			assert.NotNil(t, got)
+			assert.Empty(t, got)
+		}
+	})
+
+	t.Run("oversized chunked body and no pool aliasing", func(t *testing.T) {
+		big := bytes.Repeat([]byte("X"), responseBodyPoolMaxKeepCap+4096)
+		gotBig, err := readAllResponseBody(bytes.NewReader(big), -1)
+		require.NoError(t, err)
+		assert.Equal(t, big, gotBig)
+
+		first, err := readAllResponseBody(bytes.NewReader([]byte("first-payload")), -1)
+		require.NoError(t, err)
+		second, err := readAllResponseBody(bytes.NewReader([]byte("second-payload")), -1)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("first-payload"), first)
+		assert.Equal(t, []byte("second-payload"), second)
+	})
+
+	t.Run("preserves raw http2.StreamError", func(t *testing.T) {
+		streamErr := http2.StreamError{StreamID: 7, Code: http2.ErrCodeCancel}
+		for _, cl := range []int64{-1, 100} {
+			_, err := readAllResponseBody(&errReader{data: []byte("partial"), err: streamErr}, cl)
+			_, isStreamErr := err.(http2.StreamError)
+			assert.True(t, isStreamErr, "expected raw http2.StreamError for cl=%d, got %T: %v", cl, err, err)
+		}
+	})
+}
+
+func TestFastPathURLTemplateAndConcurrency(t *testing.T) {
+	cases := []struct {
+		name         string
+		baseURL      string
+		apiPath      string
+		setup        func(*Request) *Request
+		wantURL      string
+		wantTemplate string
+	}{
+		{
+			name:    "core namespaced pod status with timeout microseconds",
+			baseURL: "https://127.0.0.1:6443",
+			apiPath: "/api/v1",
+			setup: func(r *Request) *Request {
+				return r.Namespace("ns-a").Resource("Pods").Name("pod-1").SubResource("status").
+					Param("fieldManager", "kcm").
+					Param("timeout", "ignored").
+					Timeout(5 * time.Microsecond)
+			},
+			wantURL:      "https://127.0.0.1:6443/api/v1/namespaces/ns-a/pods/pod-1/status?fieldManager=kcm&timeout=5%C2%B5s",
+			wantTemplate: "https://127.0.0.1:6443/api/v1/namespaces/%7Bnamespace%7D/pods/%7Bname%7D/status?fieldManager=%7Bvalue%7D&timeout=5%C2%B5s",
+		},
+		{
+			name:    "named group with proxy base path",
+			baseURL: "https://10.0.0.1:6443/proxy/sub/",
+			apiPath: "/apis/apps/v1",
+			setup: func(r *Request) *Request {
+				return r.Namespace("default").Resource("deployments").Name("web").SubResource("finalize")
+			},
+			wantURL:      "https://10.0.0.1:6443/proxy/sub/apis/apps/v1/namespaces/default/deployments/web/finalize",
+			wantTemplate: "https://10.0.0.1:6443/proxy/sub/apis/apps/v1/namespaces/%7Bnamespace%7D/deployments/%7Bname%7D/finalize",
+		},
+		{
+			name:    "empty base path keeps relative template parity",
+			baseURL: "",
+			apiPath: "/api/v1",
+			setup: func(r *Request) *Request {
+				return r.Resource("nodes").Name("node-1").SubResource("status")
+			},
+			wantURL:      "/api/v1/nodes/node-1/status",
+			wantTemplate: "api/v1/nodes/%7Bname%7D/status",
+		},
+		{
+			name:    "non-api prefix drops query in template",
+			baseURL: "https://127.0.0.1:6443",
+			apiPath: "/healthz",
+			setup: func(r *Request) *Request {
+				return r.Param("verbose", "true")
+			},
+			wantURL:      "https://127.0.0.1:6443/healthz?verbose=true",
+			wantTemplate: "https://127.0.0.1:6443/healthz?verbose=%7Bvalue%7D",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var c *RESTClient
+			if tc.baseURL == "" {
+				c = &RESTClient{
+					base:             &url.URL{},
+					versionedAPIPath: tc.apiPath,
+					content:          requestClientContentConfigProvider{base: defaultContentConfig()},
+				}
+			} else {
+				u, err := url.Parse(tc.baseURL)
+				require.NoError(t, err)
+				c, err = NewRESTClient(u, tc.apiPath, defaultContentConfig(), nil, nil)
+				require.NoError(t, err)
+				assert.True(t, c.hostIsIP)
+				assert.True(t, c.fastBaseURL)
+			}
+			r := tc.setup(NewRequest(c).Verb("GET"))
+			assert.Equal(t, tc.wantURL, r.URL().String())
+			tmpl := r.finalURLTemplate()
+			assert.Equal(t, tc.wantTemplate, tmpl.String())
+		})
+	}
+
+	t.Run("concurrent Do on fast-path RESTClient", func(t *testing.T) {
+		base, err := url.Parse("https://127.0.0.1:6443")
+		require.NoError(t, err)
+		client := clientForFunc(func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, "POST", req.Method)
+			assert.Equal(t, "127.0.0.1:6443", req.Host)
+			assert.Equal(t, "/api/v1/namespaces/ns1/pods", req.URL.Path)
+			assert.Equal(t, int64(2), req.ContentLength)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 2,
+				Header:        http.Header{"Content-Type": []string{"application/json"}},
+				Body:          io.NopCloser(bytes.NewReader([]byte("{}"))),
+			}, nil
+		})
+		rc, err := NewRESTClient(base, "/api/v1", defaultContentConfig(), nil, client)
+		require.NoError(t, err)
+
+		req := rc.Post().Namespace("ns1").Resource("pods").Body([]byte("{}"))
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res := req.Do(context.Background())
+				assert.NoError(t, res.Error())
+			}()
+		}
+		wg.Wait()
+	})
 }

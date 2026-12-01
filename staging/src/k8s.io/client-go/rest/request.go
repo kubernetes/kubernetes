@@ -30,6 +30,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,7 +144,9 @@ func NewRequest(c *RESTClient) *Request {
 	}
 
 	var pathPrefix string
-	if c.base != nil {
+	if c.defaultPathPrefix != "" {
+		pathPrefix = c.defaultPathPrefix
+	} else if c.base != nil {
 		pathPrefix = path.Join("/", c.base.Path, c.versionedAPIPath)
 	} else {
 		pathPrefix = path.Join("/", c.versionedAPIPath)
@@ -203,13 +206,49 @@ func (r *Request) UseProtobufAsDefault() *Request {
 	return r
 }
 
+func defaultAcceptForContentType(contentType string) string {
+	switch contentType {
+	case runtime.ContentTypeJSON:
+		return "application/json, */*"
+	case runtime.ContentTypeProtobuf:
+		return "application/vnd.kubernetes.protobuf, */*"
+	case runtime.ContentTypeCBOR:
+		return "application/cbor, */*"
+	default:
+		return contentType + ", */*"
+	}
+}
+
+func canonicalHeaderKey(key string) string {
+	switch key {
+	case "Accept", "Content-Type", "User-Agent", "Authorization":
+		return key
+	default:
+		return http.CanonicalHeaderKey(key)
+	}
+}
+
 func (r *Request) setAcceptHeader() {
+	var accept string
 	switch {
 	case len(r.contentConfig.AcceptContentTypes) > 0:
-		r.SetHeader("Accept", r.contentConfig.AcceptContentTypes)
+		accept = r.contentConfig.AcceptContentTypes
 	case len(r.contentConfig.ContentType) > 0:
-		r.SetHeader("Accept", r.contentConfig.ContentType+", */*")
+		accept = defaultAcceptForContentType(r.contentConfig.ContentType)
+	default:
+		return
 	}
+	if r.contentConfig.DropManagedFields {
+		accept = cachedAcceptDroppingManagedFields(accept)
+	}
+	if r.headers == nil {
+		r.headers = make(http.Header, 2)
+	}
+	if existing := r.headers["Accept"]; len(existing) == 1 {
+		existing[0] = accept
+		return
+	}
+	r.headers["Accept"] = []string{accept}
 }
 
 // Verb sets the verb this request will use.
@@ -262,7 +301,7 @@ func (r *Request) Resource(resource string) *Request {
 // Deprecated: BackoffManager.Sleep ignores the caller's context. Use BackOffWithContext and BackoffManagerWithContext instead.
 func (r *Request) BackOff(manager BackoffManager) *Request {
 	if manager == nil {
-		r.backoff = &NoBackoff{}
+		r.backoff = noBackoff
 		return r
 	}
 
@@ -274,7 +313,7 @@ func (r *Request) BackOff(manager BackoffManager) *Request {
 // or defaults to the stub implementation if nil is provided.
 func (r *Request) BackOffWithContext(manager BackoffManagerWithContext) *Request {
 	if manager == nil {
-		r.backoff = &NoBackoff{}
+		r.backoff = noBackoff
 		return r
 	}
 
@@ -462,15 +501,26 @@ func (r *Request) setParam(paramName, value string) *Request {
 
 func (r *Request) SetHeader(key string, values ...string) *Request {
 	if r.headers == nil {
-		r.headers = http.Header{}
+		r.headers = make(http.Header, 2)
 	}
 	if r.contentConfig.DropManagedFields && strings.EqualFold(key, "Accept") && len(values) > 0 {
-		values = []string{acceptDroppingManagedFields(strings.Join(values, ","))}
+		var joined string
+		if len(values) == 1 {
+			joined = values[0]
+		} else {
+			joined = strings.Join(values, ",")
+		}
+		r.headers["Accept"] = []string{cachedAcceptDroppingManagedFields(joined)}
+		return r
 	}
-	r.headers.Del(key)
-	for _, value := range values {
-		r.headers.Add(key, value)
+	canonicalKey := canonicalHeaderKey(key)
+	if len(values) == 0 {
+		delete(r.headers, canonicalKey)
+		return r
 	}
+	copied := make([]string, len(values))
+	copy(copied, values)
+	r.headers[canonicalKey] = copied
 	return r
 }
 
@@ -551,40 +601,312 @@ func (r *Request) Error() error {
 	return r.err
 }
 
+func (r *Request) baseHost() string {
+	if r.c != nil && r.c.base != nil {
+		return r.c.base.Host
+	}
+	return ""
+}
+
+func toLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b >= 'A' && b <= 'Z') || b >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func isCleanPath(s string) bool {
+	n := len(s)
+	if n == 0 || s[n-1] == '/' {
+		return false
+	}
+	i := 0
+	if s[0] == '/' {
+		i = 1
+	}
+	for i < n {
+		if s[i] == '/' {
+			return false
+		}
+		start := i
+		for i < n && s[i] != '/' {
+			i++
+		}
+		segLen := i - start
+		if (segLen == 1 && s[start] == '.') || (segLen == 2 && s[start] == '.' && s[start+1] == '.') {
+			return false
+		}
+		if i < n {
+			i++
+		}
+	}
+	return true
+}
+
+func cleanBasePrefix(prefix string) (string, bool) {
+	if prefix == "" || prefix == "/" {
+		return prefix, true
+	}
+	if prefix[len(prefix)-1] == '/' {
+		prefix = prefix[:len(prefix)-1]
+		if prefix == "" {
+			return "/", true
+		}
+	}
+	return prefix, isCleanPath(prefix)
+}
+
+func isCleanRelativeSegment(s string) bool {
+	return len(s) == 0 || (s[0] != '/' && isCleanPath(s))
+}
+
+func (r *Request) buildPath() string {
+	hasNS := r.namespaceSet && len(r.namespace) > 0
+	hasRes := len(r.resource) != 0
+	hasName := len(r.resourceName) != 0
+	hasSubres := len(r.subresource) != 0
+	hasSubpath := len(r.subpath) != 0
+	if !hasNS && !hasRes && !hasName && !hasSubres && !hasSubpath {
+		return r.pathPrefix
+	}
+
+	var res string
+	if hasRes {
+		res = toLowerASCIIFast(r.resource)
+	}
+
+	if base, ok := cleanBasePrefix(r.pathPrefix); ok &&
+		(!hasNS || isCleanRelativeSegment(r.namespace)) &&
+		(!hasRes || isCleanRelativeSegment(res)) &&
+		(!hasName || isCleanRelativeSegment(r.resourceName)) &&
+		(!hasSubres || isCleanRelativeSegment(r.subresource)) &&
+		(!hasSubpath || isCleanRelativeSegment(r.subpath)) {
+		totalLen := len(base)
+		if hasNS {
+			totalLen += 1 + len("namespaces") + 1 + len(r.namespace)
+		}
+		if hasRes {
+			totalLen += 1 + len(res)
+		}
+		if hasName {
+			totalLen += 1 + len(r.resourceName)
+		}
+		if hasSubres {
+			totalLen += 1 + len(r.subresource)
+		}
+		if hasSubpath {
+			totalLen += 1 + len(r.subpath)
+		}
+		var b strings.Builder
+		b.Grow(totalLen)
+		b.WriteString(base)
+		needSlash := len(base) > 0 && base != "/"
+		if hasNS {
+			if needSlash {
+				b.WriteByte('/')
+			}
+			b.WriteString("namespaces/")
+			b.WriteString(r.namespace)
+			needSlash = true
+		}
+		if hasRes {
+			if needSlash {
+				b.WriteByte('/')
+			}
+			b.WriteString(res)
+			needSlash = true
+		}
+		if hasName {
+			if needSlash {
+				b.WriteByte('/')
+			}
+			b.WriteString(r.resourceName)
+			needSlash = true
+		}
+		if hasSubres {
+			if needSlash {
+				b.WriteByte('/')
+			}
+			b.WriteString(r.subresource)
+			needSlash = true
+		}
+		if hasSubpath {
+			if needSlash {
+				b.WriteByte('/')
+			}
+			b.WriteString(r.subpath)
+		}
+		return b.String()
+	}
+
+	p := r.pathPrefix
+	if hasNS {
+		p = path.Join(p, "namespaces", r.namespace)
+	}
+	if hasRes {
+		p = path.Join(p, res)
+	}
+	// Join trims trailing slashes, so preserve r.pathPrefix's trailing slash for backwards compatibility if nothing was changed
+	if hasName || hasSubpath || hasSubres {
+		p = path.Join(p, r.resourceName, r.subresource, r.subpath)
+	}
+	return p
+}
+
+func (r *Request) encodeQuery() string {
+	if len(r.params) == 0 {
+		if r.timeout == 0 {
+			return ""
+		}
+		return "timeout=" + url.QueryEscape(r.timeout.String())
+	}
+	if r.timeout == 0 {
+		return r.params.Encode()
+	}
+
+	var keyBuf [8]string
+	keys := keyBuf[:0]
+	hasTimeout := false
+	for k := range r.params {
+		keys = append(keys, k)
+		if k == "timeout" {
+			hasTimeout = true
+		}
+	}
+	if !hasTimeout {
+		keys = append(keys, "timeout")
+	}
+	slices.Sort(keys)
+
+	var buf strings.Builder
+	for _, k := range keys {
+		if k == "timeout" {
+			if buf.Len() > 0 {
+				buf.WriteByte('&')
+			}
+			buf.WriteString("timeout=")
+			buf.WriteString(url.QueryEscape(r.timeout.String()))
+			continue
+		}
+		vs := r.params[k]
+		if len(vs) == 0 {
+			continue
+		}
+		keyEscaped := url.QueryEscape(k)
+		for _, v := range vs {
+			if buf.Len() > 0 {
+				buf.WriteByte('&')
+			}
+			buf.WriteString(keyEscaped)
+			buf.WriteByte('=')
+			buf.WriteString(url.QueryEscape(v))
+		}
+	}
+	return buf.String()
+}
+
+func (r *Request) buildURL() url.URL {
+	var finalURL url.URL
+	if r.c != nil && r.c.base != nil {
+		finalURL = *r.c.base
+	}
+	finalURL.Path = r.buildPath()
+	finalURL.RawQuery = r.encodeQuery()
+	return finalURL
+}
+
 // URL returns the current working URL. Check the result of Error() to ensure
 // that the returned URL is valid.
 func (r *Request) URL() *url.URL {
-	p := r.pathPrefix
-	if r.namespaceSet && len(r.namespace) > 0 {
-		p = path.Join(p, "namespaces", r.namespace)
-	}
-	if len(r.resource) != 0 {
-		p = path.Join(p, strings.ToLower(r.resource))
-	}
-	// Join trims trailing slashes, so preserve r.pathPrefix's trailing slash for backwards compatibility if nothing was changed
-	if len(r.resourceName) != 0 || len(r.subpath) != 0 || len(r.subresource) != 0 {
-		p = path.Join(p, r.resourceName, r.subresource, r.subpath)
-	}
+	finalURL := r.buildURL()
+	return &finalURL
+}
 
-	finalURL := &url.URL{}
-	if r.c.base != nil {
-		*finalURL = *r.c.base
+func splitSlashInto(dst []string, s string) []string {
+	for {
+		i := strings.IndexByte(s, '/')
+		if i < 0 {
+			return append(dst, s)
+		}
+		dst = append(dst, s[:i])
+		s = s[i+1:]
 	}
-	finalURL.Path = p
+}
 
-	query := url.Values{}
-	for key, values := range r.params {
-		for _, value := range values {
-			query.Add(key, value)
+func joinCleanPrefixAndSegments(prefix string, segments []string) string {
+	base, ok := cleanBasePrefix(prefix)
+	if ok {
+		totalLen := len(base)
+		for _, seg := range segments {
+			if seg == "" {
+				continue
+			}
+			if !isCleanRelativeSegment(seg) {
+				ok = false
+				break
+			}
+			totalLen += 1 + len(seg)
+		}
+		if ok {
+			var b strings.Builder
+			b.Grow(totalLen)
+			b.WriteString(base)
+			needSlash := len(base) > 0 && base != "/"
+			for _, seg := range segments {
+				if seg == "" {
+					continue
+				}
+				if needSlash {
+					b.WriteByte('/')
+				}
+				b.WriteString(seg)
+				needSlash = true
+			}
+			return b.String()
 		}
 	}
+	return path.Join(prefix, path.Join(segments...))
+}
 
-	// timeout is handled specially here.
-	if r.timeout != 0 {
-		query.Set("timeout", r.timeout.String())
+func (r *Request) encodeTemplateParams() string {
+	if len(r.params) == 0 {
+		if r.timeout == 0 {
+			return ""
+		}
+		return "timeout=" + url.QueryEscape(r.timeout.String())
 	}
-	finalURL.RawQuery = query.Encode()
-	return finalURL
+
+	var keyBuf [8]string
+	keys := keyBuf[:0]
+	hasTimeout := false
+	for k := range r.params {
+		keys = append(keys, k)
+		if k == "timeout" {
+			hasTimeout = true
+		}
+	}
+	if r.timeout != 0 && !hasTimeout {
+		keys = append(keys, "timeout")
+	}
+	slices.Sort(keys)
+
+	var buf strings.Builder
+	for _, k := range keys {
+		if buf.Len() > 0 {
+			buf.WriteByte('&')
+		}
+		if r.timeout != 0 && k == "timeout" {
+			buf.WriteString("timeout=")
+			buf.WriteString(url.QueryEscape(r.timeout.String()))
+			continue
+		}
+		buf.WriteString(url.QueryEscape(k))
+		buf.WriteString("=%7Bvalue%7D")
+	}
+	return buf.String()
 }
 
 // finalURLTemplate is similar to URL(), but will make all specific parameter values equal
@@ -592,34 +914,38 @@ func (r *Request) URL() *url.URL {
 // parameters will be reset. This creates a copy of the url so as not to change the
 // underlying object.
 func (r Request) finalURLTemplate() url.URL {
-	newParams := url.Values{}
-	v := []string{"{value}"}
-	for k := range r.params {
-		newParams[k] = v
-	}
-	r.params = newParams
-	u := r.URL()
-	if u == nil {
-		return url.URL{}
-	}
+	return r.finalURLTemplateForPath(r.buildPath())
+}
 
-	segments := strings.Split(u.Path, "/")
+func (r *Request) finalURLTemplateForPath(uPath string) url.URL {
+	var u url.URL
+	if r.c != nil && r.c.base != nil {
+		u = *r.c.base
+	}
+	u.Path = uPath
+
+	var segBuf [16]string
+	var segments []string
 	groupIndex := 0
 	index := 0
 	trimmedBasePath := ""
-	if r.c.base != nil && strings.Contains(u.Path, r.c.base.Path) {
-		p := strings.TrimPrefix(u.Path, r.c.base.Path)
-		if !strings.HasPrefix(p, "/") {
-			p = "/" + p
+	if r.c != nil && r.c.base != nil && strings.Contains(uPath, r.c.base.Path) {
+		p := strings.TrimPrefix(uPath, r.c.base.Path)
+		if strings.HasPrefix(p, "/") {
+			segments = splitSlashInto(segBuf[:0], p)
+		} else {
+			segments = splitSlashInto(append(segBuf[:0], ""), p)
 		}
 		// store the base path that we have trimmed so we can append it
 		// before returning the URL
 		trimmedBasePath = r.c.base.Path
-		segments = strings.Split(p, "/")
 		groupIndex = 1
+	} else {
+		segments = splitSlashInto(segBuf[:0], uPath)
 	}
 	if len(segments) <= 2 {
-		return *u
+		u.RawQuery = r.encodeTemplateParams()
+		return u
 	}
 
 	const CoreGroupPrefix = "api"
@@ -639,7 +965,7 @@ func (r Request) finalURLTemplate() url.URL {
 		// if a wrong API groups name is encountered, return the {prefix} for url.Path
 		u.Path = "/{prefix}"
 		u.RawQuery = ""
-		return *u
+		return u
 	}
 	// switch segLength := len(segments) - index; segLength {
 	switch {
@@ -664,11 +990,19 @@ func (r Request) finalURLTemplate() url.URL {
 			segments[index+3] = "{name}"
 		}
 	}
-	u.Path = path.Join(trimmedBasePath, path.Join(segments...))
-	return *u
+	u.Path = joinCleanPrefixAndSegments(trimmedBasePath, segments)
+	u.RawQuery = r.encodeTemplateParams()
+	return u
 }
 
 func (r *Request) tryThrottleWithInfo(ctx context.Context, retryInfo string) error {
+	if r.rateLimiter == nil {
+		return nil
+	}
+	return r.tryThrottleWithURLTemplate(ctx, retryInfo, nil, r.finalURLTemplate())
+}
+
+func (r *Request) tryThrottleWithURLTemplate(ctx context.Context, retryInfo string, reqURL *url.URL, urlTemplate url.URL) error {
 	if r.rateLimiter == nil {
 		return nil
 	}
@@ -686,15 +1020,18 @@ func (r *Request) tryThrottleWithInfo(ctx context.Context, retryInfo string) err
 		if retryInfo == "" {
 			retryInfo = "client-side throttling, not priority and fairness"
 		}
-		klog.FromContext(ctx).V(3).Info("Waited before sending request", "delay", latency, "reason", retryInfo, "verb", r.verb, "URL", r.URL())
+		if reqURL == nil {
+			reqURL = r.URL()
+		}
+		klog.FromContext(ctx).V(3).Info("Waited before sending request", "delay", latency, "reason", retryInfo, "verb", r.verb, "URL", reqURL)
 
 		if latency > extraLongThrottleLatency {
 			// If the rate limiter latency is very high, the log message should be printed at a higher log level,
 			// but we use a throttled logger to prevent spamming.
-			globalThrottledLogger.info(klog.FromContext(ctx), "Waited before sending request", "delay", latency, "reason", retryInfo, "verb", r.verb, "URL", r.URL())
+			globalThrottledLogger.info(klog.FromContext(ctx), "Waited before sending request", "delay", latency, "reason", retryInfo, "verb", r.verb, "URL", reqURL)
 		}
 	}
-	metrics.RateLimiterLatency.Observe(ctx, r.verb, r.finalURLTemplate(), latency)
+	metrics.RateLimiterLatency.Observe(ctx, r.verb, urlTemplate, latency)
 
 	return err
 }
@@ -786,7 +1123,6 @@ func (r *Request) Watch(ctx context.Context) (watch.Interface, error) {
 		return false
 	}
 	retry := r.retryFn(r.maxRetries)
-	url := r.URL().String()
 	for {
 		if err := retry.Before(ctx, r); err != nil {
 			return nil, retry.WrapPreviousError(err)
@@ -818,7 +1154,7 @@ func (r *Request) Watch(ctx context.Context) (watch.Interface, error) {
 			if err := result.Error(); err != nil {
 				return true, err
 			}
-			return true, fmt.Errorf("for request %s, got status: %v", url, resp.StatusCode)
+			return true, fmt.Errorf("for request %s, got status: %v", r.URL().String(), resp.StatusCode)
 		}()
 		if done {
 			if isErrRetryableFunc(req, err) {
@@ -836,7 +1172,7 @@ func (r *Request) Watch(ctx context.Context) (watch.Interface, error) {
 
 func (r *Request) newStreamWatcher(ctx context.Context, resp *http.Response) (watch.Interface, error) {
 	contentType := resp.Header.Get("Content-Type")
-	mediaType, params, err := mime.ParseMediaType(contentType)
+	mediaType, params, err := parseMediaTypeFast(contentType)
 	if err != nil {
 		klog.FromContext(ctx).V(4).Info("Unexpected content type from the server", "contentType", contentType, "err", err)
 	}
@@ -921,7 +1257,6 @@ func (r *Request) Stream(ctx context.Context) (io.ReadCloser, error) {
 	}
 
 	retry := r.retryFn(r.maxRetries)
-	url := r.URL().String()
 	for {
 		if err := retry.Before(ctx, r); err != nil {
 			return nil, err
@@ -954,7 +1289,7 @@ func (r *Request) Stream(ctx context.Context) (io.ReadCloser, error) {
 				if err := result.Error(); err != nil {
 					return true, err
 				}
-				return true, fmt.Errorf("%d while accessing %v: %s", result.statusCode, url, string(result.body))
+				return true, fmt.Errorf("%d while accessing %v: %s", result.statusCode, r.URL().String(), string(result.body))
 			}()
 			if done {
 				return nil, transformErr
@@ -990,11 +1325,204 @@ func (r *Request) requestPreflightCheck() error {
 	return nil
 }
 
+const (
+	maxPreallocResponseBodyBytes = 16 << 20
+	responseBodyPoolInitialCap   = 4 << 10
+	responseBodyPoolMaxKeepCap   = 256 << 10
+)
+
+var responseBodyBufPool = sync.Pool{
+	New: func() any {
+		b := new(bytes.Buffer)
+		b.Grow(responseBodyPoolInitialCap)
+		return b
+	},
+}
+
+func readAllResponseBody(r io.Reader, contentLength int64) ([]byte, error) {
+	if contentLength > 0 && contentLength <= maxPreallocResponseBodyBytes {
+		buf := make([]byte, int(contentLength)+1)
+		n := 0
+		for n < len(buf) {
+			readN, err := r.Read(buf[n:])
+			n += readN
+			if err != nil {
+				if err == io.EOF {
+					return buf[:n:n], nil
+				}
+				return buf[:n:n], err
+			}
+		}
+		overflow := bytes.NewBuffer(buf)
+		_, err := overflow.ReadFrom(r)
+		return overflow.Bytes(), err
+	}
+
+	buf := responseBodyBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	_, err := buf.ReadFrom(r)
+	n := buf.Len()
+	var out []byte
+	if n == 0 {
+		out = []byte{}
+	} else {
+		out = make([]byte, n)
+		copy(out, buf.Bytes())
+	}
+	buf.Reset()
+	if buf.Cap() <= responseBodyPoolMaxKeepCap {
+		responseBodyBufPool.Put(buf)
+	}
+	return out, err
+}
+
+func parseMediaTypeFast(contentType string) (string, map[string]string, error) {
+	switch contentType {
+	case runtime.ContentTypeJSON,
+		runtime.ContentTypeProtobuf,
+		runtime.ContentTypeCBOR,
+		runtime.ContentTypeCBORSequence,
+		"text/plain":
+		return contentType, nil, nil
+	default:
+		return mime.ParseMediaType(contentType)
+	}
+}
+
+func getNoBody() (io.ReadCloser, error) {
+	return http.NoBody, nil
+}
+
+func isFastHTTPMethod(method string) bool {
+	switch method {
+	case "", http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSimpleRequestPath(p string) bool {
+	if p == "" {
+		return true
+	}
+	if p[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		b := p[i]
+		if ('a' <= b && b <= 'z') ||
+			('A' <= b && b <= 'Z') ||
+			('0' <= b && b <= '9') ||
+			b == '/' || b == '-' || b == '.' || b == '_' || b == '~' ||
+			b == ':' || b == '@' || b == '!' || b == '$' || b == '&' ||
+			b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' ||
+			b == ',' || b == ';' || b == '=' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSimpleRequestQuery(q string) bool {
+	for i := 0; i < len(q); i++ {
+		b := q[i]
+		if b < 0x20 || b >= 0x7f || b == '#' {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Request) newHTTPRequest(ctx context.Context) (*http.Request, error) {
+	return r.newHTTPRequestWithURL(ctx, r.URL())
+}
+
+func (r *Request) newHTTPRequestWithURL(ctx context.Context, u *url.URL) (*http.Request, error) {
+	if r.body != nil && r.bodyBytes != nil {
+		return nil, fmt.Errorf("cannot set both body and bodyBytes")
+	}
+
+	reqCtx := ctx
+	if ctx != nil && u.Host != "" && !(r.c != nil && r.c.hostIsIP) && metrics.HasResolverLatency() {
+		reqCtx = httptrace.WithClientTrace(ctx, newDNSMetricsTrace(ctx))
+	}
+
+	if ctx != nil && r.c != nil && r.c.fastBaseURL && isFastHTTPMethod(r.verb) && isSimpleRequestPath(u.Path) && isSimpleRequestQuery(u.RawQuery) {
+		method := r.verb
+		if method == "" {
+			method = http.MethodGet
+		}
+		var (
+			rc            io.ReadCloser
+			getBody       func() (io.ReadCloser, error)
+			contentLength int64
+		)
+		switch {
+		case r.bodyBytes != nil:
+			if len(r.bodyBytes) == 0 {
+				rc = http.NoBody
+				getBody = getNoBody
+			} else {
+				bodyBytes := r.bodyBytes
+				contentLength = int64(len(bodyBytes))
+				rc = io.NopCloser(bytes.NewReader(bodyBytes))
+				getBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+				}
+			}
+		case r.body != nil:
+			var ok bool
+			rc, ok = r.body.(io.ReadCloser)
+			if !ok {
+				rc = io.NopCloser(r.body)
+			}
+			switch v := r.body.(type) {
+			case *bytes.Buffer:
+				contentLength = int64(v.Len())
+				buf := v.Bytes()
+				getBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(buf)), nil
+				}
+			case *bytes.Reader:
+				contentLength = int64(v.Len())
+				snapshot := *v
+				getBody = func() (io.ReadCloser, error) {
+					reader := snapshot
+					return io.NopCloser(&reader), nil
+				}
+			case *strings.Reader:
+				contentLength = int64(v.Len())
+				snapshot := *v
+				getBody = func() (io.ReadCloser, error) {
+					reader := snapshot
+					return io.NopCloser(&reader), nil
+				}
+			}
+			if getBody != nil && contentLength == 0 {
+				rc = http.NoBody
+				getBody = getNoBody
+			}
+		}
+
+		stackReq := http.Request{
+			Method:        method,
+			URL:           u,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        r.headers,
+			Body:          rc,
+			GetBody:       getBody,
+			ContentLength: contentLength,
+			Host:          u.Host,
+		}
+		return stackReq.WithContext(reqCtx), nil
+	}
+
 	var body io.Reader
 	switch {
-	case r.body != nil && r.bodyBytes != nil:
-		return nil, fmt.Errorf("cannot set both body and bodyBytes")
 	case r.body != nil:
 		body = r.body
 	case r.bodyBytes != nil:
@@ -1003,8 +1531,7 @@ func (r *Request) newHTTPRequest(ctx context.Context) (*http.Request, error) {
 		body = bytes.NewReader(r.bodyBytes)
 	}
 
-	url := r.URL().String()
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, newDNSMetricsTrace(ctx)), r.verb, url, body)
+	req, err := http.NewRequestWithContext(reqCtx, r.verb, u.String(), body)
 	if err != nil {
 		return nil, err
 	}
@@ -1043,8 +1570,15 @@ func newDNSMetricsTrace(ctx context.Context) *httptrace.ClientTrace {
 func (r *Request) request(ctx context.Context, fn func(*http.Request, *http.Response)) error {
 	// Metrics for total request latency
 	start := time.Now()
+	var (
+		urlTemplate    url.URL
+		hasURLTemplate bool
+	)
 	defer func() {
-		metrics.RequestLatency.Observe(ctx, r.verb, r.finalURLTemplate(), time.Since(start))
+		if !hasURLTemplate {
+			urlTemplate = r.finalURLTemplate()
+		}
+		metrics.RequestLatency.Observe(ctx, r.verb, urlTemplate, time.Since(start))
 	}()
 
 	if r.err != nil {
@@ -1061,10 +1595,14 @@ func (r *Request) request(ctx context.Context, fn func(*http.Request, *http.Resp
 		client = http.DefaultClient
 	}
 
+	reqURLVal := r.buildURL()
+	urlTemplate = r.finalURLTemplateForPath(reqURLVal.Path)
+	hasURLTemplate = true
+
 	// Throttle the first try before setting up the timeout configured on the
 	// client. We don't want a throttled client to return timeouts to callers
 	// before it makes a single request.
-	if err := r.tryThrottle(ctx); err != nil {
+	if err := r.tryThrottleWithURLTemplate(ctx, "", &reqURLVal, urlTemplate); err != nil {
 		return err
 	}
 
@@ -1094,7 +1632,8 @@ func (r *Request) request(ctx context.Context, fn func(*http.Request, *http.Resp
 		if err := retry.Before(ctx, r); err != nil {
 			return retry.WrapPreviousError(err)
 		}
-		req, err := r.newHTTPRequest(ctx)
+		attemptURL := reqURLVal
+		req, err := r.newHTTPRequestWithURL(ctx, &attemptURL)
 		if err != nil {
 			return err
 		}
@@ -1102,7 +1641,7 @@ func (r *Request) request(ctx context.Context, fn func(*http.Request, *http.Resp
 		// The value -1 or a value of 0 with a non-nil Body indicates that the length is unknown.
 		// https://pkg.go.dev/net/http#Request
 		if req.ContentLength >= 0 && !(req.Body != nil && req.ContentLength == 0) {
-			metrics.RequestSize.Observe(ctx, r.verb, r.URL().Host, float64(req.ContentLength))
+			metrics.RequestSize.Observe(ctx, r.verb, reqURLVal.Host, float64(req.ContentLength))
 		}
 		if resp != nil && resp.StatusCode == http.StatusUnsupportedMediaType {
 			r.c.content.UnsupportedMediaType(resp.Request.Header.Get("Content-Type"))
@@ -1153,7 +1692,7 @@ func (r *Request) Do(ctx context.Context) Result {
 		return Result{err: err, logger: logger}
 	}
 	if result.err == nil || len(result.body) > 0 {
-		metrics.ResponseSize.Observe(ctx, r.verb, r.URL().Host, float64(len(result.body)))
+		metrics.ResponseSize.Observe(ctx, r.verb, r.baseHost(), float64(len(result.body)))
 	}
 	return result
 }
@@ -1167,7 +1706,7 @@ func (r *Request) DoRaw(ctx context.Context) ([]byte, error) {
 
 	var result Result
 	err := r.request(ctx, func(req *http.Request, resp *http.Response) {
-		result.body, result.err = io.ReadAll(resp.Body)
+		result.body, result.err = readAllResponseBody(resp.Body, resp.ContentLength)
 		logBody(logger, 2, "Response Body", result.body)
 		if resp.StatusCode < http.StatusOK || resp.StatusCode > http.StatusPartialContent {
 			result.err = r.transformUnstructuredResponseError(resp, req, result.body)
@@ -1177,7 +1716,7 @@ func (r *Request) DoRaw(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	if result.err == nil || len(result.body) > 0 {
-		metrics.ResponseSize.Observe(ctx, r.verb, r.URL().Host, float64(len(result.body)))
+		metrics.ResponseSize.Observe(ctx, r.verb, r.baseHost(), float64(len(result.body)))
 	}
 	return result.body, result.err
 }
@@ -1187,7 +1726,7 @@ func (r *Request) transformResponse(ctx context.Context, resp *http.Response, re
 	logger := klog.FromContext(ctx)
 	var body []byte
 	if resp.Body != nil {
-		data, err := io.ReadAll(resp.Body)
+		data, err := readAllResponseBody(resp.Body, resp.ContentLength)
 		switch err.(type) {
 		case nil:
 			body = data
@@ -1226,7 +1765,7 @@ func (r *Request) transformResponse(ctx context.Context, resp *http.Response, re
 	}
 	if len(contentType) > 0 {
 		var err error
-		mediaType, params, err := mime.ParseMediaType(contentType)
+		mediaType, params, err := parseMediaTypeFast(contentType)
 		if err != nil {
 			return Result{err: errors.NewInternalError(err), logger: logger}
 		}
@@ -1379,7 +1918,7 @@ func isTextResponse(resp *http.Response) bool {
 	if len(contentType) == 0 {
 		return true
 	}
-	media, _, err := mime.ParseMediaType(contentType)
+	media, _, err := parseMediaTypeFast(contentType)
 	if err != nil {
 		return false
 	}

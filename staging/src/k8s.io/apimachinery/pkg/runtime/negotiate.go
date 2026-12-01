@@ -82,10 +82,22 @@ func (n *clientNegotiator) StreamDecoder(contentType string, params map[string]s
 	return n.serializer.DecoderToVersion(info.Serializer, n.decode), info.StreamSerializer.Serializer, info.StreamSerializer.Framer, nil
 }
 
+type clientNegotiatorCacher interface {
+	CachedClientNegotiator(gv schema.GroupVersion, newFn func() ClientNegotiator) ClientNegotiator
+}
+
 // NewClientNegotiator will attempt to retrieve the appropriate encoder, decoder, or
 // stream decoder for a given content type. Does not perform any conversion, but will
 // encode the object to the desired group, version, and kind. Use when creating a client.
 func NewClientNegotiator(serializer NegotiatedSerializer, gv schema.GroupVersion) ClientNegotiator {
+	if cacher, ok := serializer.(clientNegotiatorCacher); ok {
+		return cacher.CachedClientNegotiator(gv, func() ClientNegotiator {
+			return &clientNegotiator{
+				serializer: serializer,
+				encode:     gv,
+			}
+		})
+	}
 	return &clientNegotiator{
 		serializer: serializer,
 		encode:     gv,
