@@ -46,13 +46,238 @@ import (
 )
 
 const (
-	maxTriesPerEvent = 12
-	finishTime       = 6 * time.Minute
-	refreshTime      = 30 * time.Minute
-	maxQueuedEvents  = 1000
+	maxTriesPerEvent                = 12
+	finishTime                      = 6 * time.Minute
+	refreshTime                     = 30 * time.Minute
+	maxQueuedEvents                 = 1000
+	initialWatcherQueueCapacity     = 8
+	maxRetainedWatcherQueueCapacity = 32
 )
 
 var defaultSleepDuration = 10 * time.Second
+
+type lazyEventBroadcaster struct {
+	mu       sync.RWMutex
+	watchers []*lazyEventWatcher
+	stopped  bool
+	maxQueue int
+}
+
+func newLazyEventBroadcaster(maxQueue int) *lazyEventBroadcaster {
+	return &lazyEventBroadcaster{
+		maxQueue: maxQueue,
+	}
+}
+
+func (b *lazyEventBroadcaster) ActionOrDrop(_ watch.EventType, obj runtime.Object) (bool, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.stopped {
+		return false, fmt.Errorf("broadcaster already stopped")
+	}
+	allSent := true
+	for _, w := range b.watchers {
+		if !w.enqueue(obj) {
+			allSent = false
+		}
+	}
+	return allSent, nil
+}
+
+func (b *lazyEventBroadcaster) startWatcher(logger klog.Logger, handler func(runtime.Object)) (*lazyEventWatcher, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped {
+		return nil, fmt.Errorf("broadcaster already stopped")
+	}
+	w := &lazyEventWatcher{
+		broadcaster: b,
+		logger:      logger,
+		handler:     handler,
+		maxQueue:    b.maxQueue,
+	}
+	b.watchers = append(b.watchers, w)
+	return w, nil
+}
+
+func (b *lazyEventBroadcaster) removeWatcher(target *lazyEventWatcher) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, w := range b.watchers {
+		if w == target {
+			last := len(b.watchers) - 1
+			b.watchers[i] = b.watchers[last]
+			b.watchers[last] = nil
+			b.watchers = b.watchers[:last]
+			return
+		}
+	}
+}
+
+func (b *lazyEventBroadcaster) Shutdown() {
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return
+	}
+	b.stopped = true
+	watchers := b.watchers
+	b.watchers = nil
+	b.mu.Unlock()
+
+	for _, w := range watchers {
+		w.closeFromShutdown()
+	}
+}
+
+type lazyEventWatcher struct {
+	broadcaster *lazyEventBroadcaster
+	logger      klog.Logger
+	handler     func(runtime.Object)
+	maxQueue    int
+
+	mu           sync.Mutex
+	notify       chan struct{}
+	queue        []runtime.Object
+	head         int
+	count        int
+	started      bool
+	stopped      bool
+	closed       bool
+	notifyClosed bool
+}
+
+func (w *lazyEventWatcher) enqueue(obj runtime.Object) bool {
+	w.mu.Lock()
+	if w.stopped || w.closed {
+		w.mu.Unlock()
+		return true
+	}
+	if w.count >= w.maxQueue {
+		w.mu.Unlock()
+		return false
+	}
+	if w.count == len(w.queue) {
+		newCap := len(w.queue) * 2
+		if newCap == 0 {
+			newCap = initialWatcherQueueCapacity
+		}
+		if newCap > w.maxQueue {
+			newCap = w.maxQueue
+		}
+		newQueue := make([]runtime.Object, newCap)
+		if w.count > 0 {
+			n := copy(newQueue, w.queue[w.head:])
+			copy(newQueue[n:], w.queue[:w.head])
+		}
+		w.queue = newQueue
+		w.head = 0
+	}
+	tail := w.head + w.count
+	if tail >= len(w.queue) {
+		tail -= len(w.queue)
+	}
+	w.queue[tail] = obj
+	w.count++
+
+	if !w.started {
+		w.started = true
+		w.notify = make(chan struct{}, 1)
+		w.mu.Unlock()
+		go w.run()
+		return true
+	}
+	notify := w.notify
+	w.mu.Unlock()
+
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (w *lazyEventWatcher) pop() (runtime.Object, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.count == 0 {
+		return nil, false
+	}
+	obj := w.queue[w.head]
+	w.queue[w.head] = nil
+	w.head++
+	if w.head == len(w.queue) {
+		w.head = 0
+	}
+	w.count--
+	if w.count == 0 {
+		w.head = 0
+		if cap(w.queue) > maxRetainedWatcherQueueCapacity {
+			w.queue = nil
+		}
+	}
+	return obj, true
+}
+
+func (w *lazyEventWatcher) isDone() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped || (w.closed && w.count == 0)
+}
+
+func (w *lazyEventWatcher) closeNotifyLocked() {
+	if w.notify != nil && !w.notifyClosed {
+		w.notifyClosed = true
+		close(w.notify)
+	}
+}
+
+func (w *lazyEventWatcher) closeFromShutdown() {
+	w.mu.Lock()
+	w.closed = true
+	w.closeNotifyLocked()
+	w.mu.Unlock()
+}
+
+func (w *lazyEventWatcher) Stop() {
+	w.broadcaster.removeWatcher(w)
+	w.mu.Lock()
+	if !w.stopped {
+		w.stopped = true
+		for i := 0; i < w.count; i++ {
+			idx := w.head + i
+			if idx >= len(w.queue) {
+				idx -= len(w.queue)
+			}
+			w.queue[idx] = nil
+		}
+		w.queue = nil
+		w.head = 0
+		w.count = 0
+		w.closeNotifyLocked()
+	}
+	w.mu.Unlock()
+}
+
+func (w *lazyEventWatcher) run() {
+	defer utilruntime.HandleCrashWithLogger(w.logger)
+	for {
+		for {
+			obj, ok := w.pop()
+			if !ok {
+				break
+			}
+			w.handler(obj)
+		}
+		if w.isDone() {
+			return
+		}
+		_, ok := <-w.notify
+		if !ok {
+			continue
+		}
+	}
+}
 
 // TODO: validate impact of copying and investigate hashing
 type eventKey struct {
@@ -66,7 +291,7 @@ type eventKey struct {
 }
 
 type eventBroadcasterImpl struct {
-	*watch.Broadcaster
+	Broadcaster   *lazyEventBroadcaster
 	mu            sync.Mutex
 	eventCache    map[eventKey]*eventsv1.Event
 	sleepDuration time.Duration
@@ -122,7 +347,7 @@ func NewBroadcaster(sink EventSink) EventBroadcaster {
 // NewBroadcasterForTest Creates a new event broadcaster for test purposes.
 func newBroadcaster(sink EventSink, sleepDuration time.Duration, eventCache map[eventKey]*eventsv1.Event) EventBroadcaster {
 	return &eventBroadcasterImpl{
-		Broadcaster:   watch.NewLongQueueBroadcaster(maxQueuedEvents, watch.DropIfChannelFull),
+		Broadcaster:   newLazyEventBroadcaster(maxQueuedEvents),
 		eventCache:    eventCache,
 		sleepDuration: sleepDuration,
 		sink:          sink,
@@ -417,6 +642,9 @@ func (e *eventBroadcasterImpl) StartLogging(logger klog.Logger) (func(), error) 
 				logger.Error(nil, "unexpected type, expected eventsv1.Event")
 				return
 			}
+			if !logger.Enabled() {
+				return
+			}
 			logger.Info("Event occurred", "object", klog.KRef(event.Regarding.Namespace, event.Regarding.Name), "kind", event.Regarding.Kind, "apiVersion", event.Regarding.APIVersion, "type", event.Type, "reason", event.Reason, "action", event.Action, "note", event.Note)
 		})
 }
@@ -428,20 +656,10 @@ func (e *eventBroadcasterImpl) StartEventWatcher(eventHandler func(event runtime
 }
 
 func (e *eventBroadcasterImpl) startEventWatcher(logger klog.Logger, eventHandler func(event runtime.Object)) (func(), error) {
-	watcher, err := e.Watch()
+	watcher, err := e.Broadcaster.startWatcher(logger, eventHandler)
 	if err != nil {
 		return nil, err
 	}
-	go func() {
-		defer utilruntime.HandleCrashWithLogger(logger)
-		for {
-			watchEvent, ok := <-watcher.ResultChan()
-			if !ok {
-				return
-			}
-			eventHandler(watchEvent.Object)
-		}
-	}()
 	return watcher.Stop, nil
 }
 
@@ -458,10 +676,9 @@ func (e *eventBroadcasterImpl) startRecordingEvents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	go func() {
-		<-ctx.Done()
-		stopWatcher()
-	}()
+	if ctx.Done() != nil {
+		context.AfterFunc(ctx, stopWatcher)
+	}
 	return nil
 }
 
