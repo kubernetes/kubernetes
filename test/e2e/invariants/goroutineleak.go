@@ -43,7 +43,14 @@ import (
 
 // checks for goroutines which the Go runtime has determined can never be
 // unblocked, in other words permanently leaked goroutines
-const invariantGoroutineLeaksContainerText = "enable checking for goroutine leaks"
+const (
+	// invariantGoroutineLeaksTryText is the container for variants which
+	// ignore scrape errors.
+	invariantGoroutineLeaksTryText = "try checking for goroutine leaks"
+	// invariantGoroutineLeaksRequireText is the container for variants which
+	// fail when scraping does not work.
+	invariantGoroutineLeaksRequireText = "require checking for goroutine leaks"
+)
 
 // defaultGoroutineLeakNodesRE is the default regular expression for which
 // nodes should have their kubelet checked.
@@ -114,19 +121,27 @@ var _ = framework.SIGDescribe("testing")(framework.WithLabel("Invariant"), "Goro
 	// this allows us to run them by default in most jobs, but each of them can
 	// be opted-out, they do not run when selecting Conformance, and they can be
 	// tagged Flaky if we encounter issues with them
-	ginkgo.Describe(invariantGoroutineLeaksContainerText, func() {
+	ginkgo.Describe(invariantGoroutineLeaksRequireText, func() {
 		ginkgo.It(goroutineleak.ComponentAPIServer, func() {})
 
-		// Metrics grabbing is not supported in all environments. The
-		// variant without the feature label checks for leaks, but ignores
-		// scrape errors. The variant with the label requires scraping to work.
 		for component, label := range map[string]interface{}{
 			goroutineleak.ComponentKubelet:           feature.MetricsKubelet,
 			goroutineleak.ComponentControllerManager: feature.MetricsKubeControllerManager,
 			goroutineleak.ComponentScheduler:         feature.MetricsKubeScheduler,
 		} {
-			ginkgo.It(component, func() {})
 			ginkgo.It(component, label, func() {})
+		}
+	})
+
+	// Metrics grabbing is not supported in all environments. These variants
+	// check for leaks, but ignore scrape errors.
+	ginkgo.Describe(invariantGoroutineLeaksTryText, func() {
+		for _, component := range []string{
+			goroutineleak.ComponentKubelet,
+			goroutineleak.ComponentControllerManager,
+			goroutineleak.ComponentScheduler,
+		} {
+			ginkgo.It(component, func() {})
 		}
 	})
 })
@@ -136,15 +151,17 @@ var _ = ginkgo.ReportAfterSuite("[Invariant] Goroutine Leaks", func(ctx ginkgo.S
 	if report.SuiteConfig.DryRun {
 		return
 	}
-	// check which 'should enable checking for goroutine leaks' "tests" we ran
+	// check which 'try/require checking for goroutine leaks' "tests" we ran
 	components := sets.New[string]()
 	required := sets.New[string]()
 	for _, spec := range report.SpecReports {
-		if slices.Contains(spec.ContainerHierarchyTexts, invariantGoroutineLeaksContainerText) && spec.State.Is(ginkgotypes.SpecStatePassed) {
+		isRequire := slices.Contains(spec.ContainerHierarchyTexts, invariantGoroutineLeaksRequireText)
+		isTry := slices.Contains(spec.ContainerHierarchyTexts, invariantGoroutineLeaksTryText)
+		if (isRequire || isTry) && spec.State.Is(ginkgotypes.SpecStatePassed) {
 			// WithFeature appends " [Feature:...]" to the leaf text.
 			component, _, _ := strings.Cut(spec.LeafNodeText, " ")
 			components.Insert(component)
-			if slices.ContainsFunc(spec.Labels(), func(l string) bool { return strings.HasPrefix(l, "Feature:Metrics") }) {
+			if isRequire {
 				required.Insert(component)
 			}
 		}
