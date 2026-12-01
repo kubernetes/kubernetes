@@ -479,7 +479,11 @@ func newResourceQuotaController(ctx context.Context, controllerContext Controlle
 	}
 
 	discoveryFunc := resourceQuotaControllerDiscoveryClient.ServerPreferredNamespacedResources
-	listerFuncForResource := generic.ListerFuncForResourceFunc(controllerContext.InformerFactory.ForResource)
+	forResourceFunc := controllerContext.InformerFactory.ForResource
+	if controllerContext.ObjectOrMetadataInformerFactory != nil {
+		forResourceFunc = controllerContext.ObjectOrMetadataInformerFactory.ForResource
+	}
+	listerFuncForResource := generic.ListerFuncForResourceFunc(forResourceFunc)
 	quotaConfiguration, err := quotainstall.NewQuotaConfigurationForControllers(listerFuncForResource, controllerContext.InformerFactory)
 	if err != nil {
 		return nil, err
@@ -816,7 +820,7 @@ func newLegacyServiceAccountTokenCleanerController(ctx context.Context, controll
 	cleanUpPeriod := controllerContext.ComponentConfig.LegacySATokenCleaner.CleanUpPeriod.Duration
 	legacySATokenCleaner, err := serviceaccountcontroller.NewLegacySATokenCleaner(
 		controllerContext.InformerFactory.Core().V1().ServiceAccounts(),
-		controllerContext.InformerFactory.Core().V1().Secrets(),
+		controllerContext.saTokenSecretInformer(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		client,
 		clock.RealClock{},
