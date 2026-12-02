@@ -223,6 +223,15 @@ By default, these are defined for the `Average` statistic of the `SchedulingThro
 It is possible to use other metric by configuring `thresholdMetricSelector` per test case or workload. 
 
 If the actual metric value is below the threshold, the test will fail.
+
+A threshold can also be an expected value with a tolerance, written as a string
+such as `threshold: "417 +/- 2%"`. Then the value is treated as the expected
+median and the test fails if the actual value is outside of that range, in
+either direction. This also detects thresholds which have become too low because
+performance improved, which would otherwise hide future regressions. It works
+the same way in per-topic maps. `thresholdMetricSelector.expectLower` has no
+effect for such thresholds.
+
 It's important to note that any test failure will result in a workflow failure,
 and consecutive workflow failures will raise an alert.
 Our goal is to set the thresholds somewhat pessimistically to minimize flakiness.
@@ -258,6 +267,8 @@ is checked. An invalid URL, an
 unknown job or unparseable history data fail the test instead. A single measurement is noisy, so the threshold gets relaxed by
 `-threshold-safety-margin` percent (default 40): a minimum throughput of 100
 then becomes 60 and a maximum of 100 becomes 166.7 (100 / (1 - 0.4)).
+For a threshold with tolerance, the lower end of the range is reduced and the
+upper end increased in the same way.
 `-threshold-safety-margin=0` checks against the exact threshold and
 `-threshold-safety-margin=100` effectively disables the check.
 
