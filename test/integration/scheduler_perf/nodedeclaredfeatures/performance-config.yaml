@@ -42,7 +42,7 @@
         numNodeDeclaredFeatures: 5
     - name: 5000Nodes20DeclaredFeatures
       labels: [performance]
-      threshold: 1027 # 0.1% below median of last 20 runs (below all 10-run medians)
+      threshold: "1019 +/- 3.2%" # covers all 10-run medians (1007-1031) of the last 20 runs, plus 2% margin
       featureGates:
         NodeDeclaredFeatures: true
       params:
@@ -52,7 +52,7 @@
         numNodeDeclaredFeatures: 20
     - name: 5000Nodes40DeclaredFeatures
       labels: [performance]
-      threshold: 1021 # 0.5% below median of last 20 runs (below all 10-run medians)
+      threshold: "1017 +/- 3%" # covers all 10-run medians (1008-1027) of the last 20 runs, plus 2% margin
       featureGates:
         NodeDeclaredFeatures: true
       params:
@@ -62,7 +62,7 @@
         numNodeDeclaredFeatures: 40
     - name: 5000Nodes100DeclaredFeatures
       labels: [performance]
-      threshold: 1028 # 0.0% below median of last 20 runs (below all 10-run medians)
+      threshold: "1018 +/- 3.1%" # covers all 10-run medians (1008-1029) of the last 20 runs, plus 2% margin
       featureGates:
         NodeDeclaredFeatures: true
       params:

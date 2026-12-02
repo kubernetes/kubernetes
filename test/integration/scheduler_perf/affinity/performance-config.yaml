@@ -51,7 +51,7 @@
       measurePods: 1000
   - name: 5000Nodes_2000Pods
     labels: [performance]
-    threshold: 417 # 0.5% below median of last 20 runs (below all 10-run medians)
+    threshold: "420 +/- 3%" # covers all 10-run medians (419-422) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 1000
@@ -91,7 +91,7 @@
       initNodes: 5000
       initPods: 1000
       measurePods: 5000
-    threshold: 693 # 4.9% below median of last 20 runs (below all 10-run medians)
+    threshold: "709 +/- 10.4%" # covers all 10-run medians (650-767) of the last 20 runs, plus 2% margin
 
 - name: SchedulingPodAffinity
   defaultPodTemplatePath: ../templates/pod-with-pod-affinity.yaml
@@ -132,7 +132,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 222 # 0.3% below median of last 20 runs (below all 10-run medians)
+    threshold: "228 +/- 4.5%" # covers all 10-run medians (222-233) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000
@@ -172,7 +172,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 475 # 0.2% below median of last 20 runs (below all 10-run medians)
+    threshold: "476 +/- 3%" # covers all 10-run medians (476-477) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000
@@ -213,7 +213,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 243 # 4.9% below median of last 20 runs (below all 10-run medians)
+    threshold: "250 +/- 4.5%" # covers all 10-run medians (244-256) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000
@@ -252,7 +252,7 @@
       measurePods: 1000
   - name: 5000Nodes_10000Pods
     labels: [performance]
-    threshold: 936 # 0.7% below median of last 20 runs (below all 10-run medians)
+    threshold: "906 +/- 5.5%" # bimodal: fast runs ~945, clustered slow runs ~863, the range covers both
     params:
       initNodes: 5000
       initPods: 5000
@@ -311,7 +311,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 778 # 1.6% below median of last 20 runs (below all 10-run medians)
+    threshold: "786 +/- 3%" # covers all 10-run medians (782-790) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 2000
@@ -363,7 +363,7 @@
       measurePods: 1000
   - name: 5000Nodes_2000Pods
     labels: [performance]
-    threshold: 202 # 0.6% below median of last 20 runs (below all 10-run medians)
+    threshold: "203 +/- 3%" # covers all 10-run medians (201-204) of the last 20 runs, plus 2% margin
     params:
       initNodes: 6000
       initPodsPerNamespace: 40
@@ -416,7 +416,7 @@
       measurePods: 1000
   - name: 5000Nodes_2000Pods
     labels: [performance]
-    threshold: 300 # 0.4% below median of last 20 runs (below all 10-run medians)
+    threshold: "299 +/- 3%" # covers all 10-run medians (298-301) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPodsPerNamespace: 40
@@ -472,7 +472,7 @@
       measurePods: 1000
   - name: 5000Nodes_2000Pods
     labels: [performance]
-    threshold: 259 # 0.7% below median of last 20 runs (below all 10-run medians)
+    threshold: "258 +/- 3.2%" # covers all 10-run medians (256-261) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPodsPerNamespace: 50
@@ -524,7 +524,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 475 # 0.1% below median of last 20 runs (below all 10-run medians)
+    threshold: "452 +/- 6%" # bimodal: fast runs ~476, clustered slow runs ~435 (rarely ~367), the range covers the first two
     params:
       initNodes: 5000
       initPodsPerNamespace: 50
@@ -557,7 +557,7 @@
       measurePods: 10
   - name: 1Node_10000GatedPods
     labels: [performance]
-    threshold: 1742 # 3.0% below median of last 20 runs (below all 10-run medians)
+    threshold: "1730 +/- 6.2%" # covers all 10-run medians (1658-1803) of the last 20 runs, plus 2% margin
     params:
       gatedPods: 10000
       measurePods: 20000

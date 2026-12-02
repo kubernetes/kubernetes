@@ -233,9 +233,13 @@ the same way in per-topic maps. `thresholdMetricSelector.expectLower` has no
 effect for such thresholds.
 It's important to note that any test failure will result in a workflow failure,
 and consecutive workflow failures will raise an alert.
-Our goal is to set the thresholds somewhat pessimistically to minimize flakiness.
+The thresholds in the `performance-config.yaml` files are ranges (see above):
+the expected median plus a tolerance, chosen such that the median of 10
+consecutive periodic runs stays within the range. Besides regressions, this
+also detects improvements, so that the expected value gets updated and does not
+hide future regressions.
 
-Thresholds should be adjusted based on the flakiness level and minima observed in the future. 
+Thresholds should be adjusted based on the flakiness level and the range observed in the future. 
 Remember to set the value for newly added test cases as well, 
 but after collecting some data on workload characteristics.
 
@@ -284,7 +288,7 @@ DRA tests under `dra` as the example. This should be applicable to other
 directories because the "Average" "SchedulingThroughput" data point is
 typically what the threshold gets defined for.
 
-The last 20 runs are analyzed. The thresholds are chosen as high as possible
+The last 20 runs are analyzed. The range is chosen as narrow as possible
 while the check against the median (see above) would not have failed for any
 sliding window of 10 consecutive runs within those 20 runs.
 
@@ -316,12 +320,24 @@ sliding window of 10 consecutive runs within those 20 runs.
    in several test cases, so always match on test case *and* workload.
 
 3. **Calculate the thresholds.** For each item, calculate the median of every
-   window of 10 and of 11 consecutive runs (11 because the current run is
-   part of the median). With fewer values, use all of them. The threshold is
-   the largest integer strictly below the lowest of these medians, because the
-   value must be higher than the threshold. For workloads with several items,
-   use the lowest result. Do not exclude slow runs (for example caused by a
-   slow CI node): they happen in the real job, too. If a run is still
+   window of 10 consecutive runs. With fewer values, use all of them. The lowest and
+   highest of these medians define the range. The expected value is the
+   middle of the range, rounded to an integer (one decimal below 100). The
+   tolerance is the smallest percentage with one decimal such that
+   `value * (1 - tolerance)` and `value * (1 + tolerance)` cover the whole range,
+   but at least 1%. Then add a safety margin of 2 percentage points
+   (minimum tolerance therefore 3%): the check uses the median of 11 values
+   (10 previous runs plus the current one) and the periodic history only has
+   a limited sample of the noise. For workloads with several items, the range must cover
+   the medians of all of them. Do not exclude slow runs (for example caused by a
+   slow CI node): they happen in the real job, too.
+
+   Slow runs can be clustered (for example a day of slow nodes), in which case
+   most of a window is slow and the median is slow, too. If a workload has such
+   a "slow mode" (a sizeable share of runs, in streaks, at a similar lower
+   level), the range must also cover the individual runs of that mode, not
+   just the medians. Isolated outliers do not need to be covered. Describe
+   the modes in the comment instead of "covers all 10-run medians". If a run is still
    far below the others, look at the job log
    (`<run>/build-log.txt`, the "pods/s in last interval" lines): a short stall
    is noise, a sustained drop is a regression and must be investigated before
@@ -335,22 +351,23 @@ sliding window of 10 consecutive runs within those 20 runs.
    unrelated thresholds by a wide margin hit a slow node: retrigger instead of
    lowering all thresholds.
 
-4. **Set the thresholds.** Keep the existing form: plain numbers
-   (`threshold: 120`) stay plain, maps stay maps. In DRA, the map form is used
-   so that the key matches the topic name:
+4. **Set the thresholds.** Keep the existing structure: single values stay
+   single values, maps stay maps. Each value is a string with the expected
+   value and tolerance. In DRA, the map form is used so that the key matches
+   the topic name:
 
    ```yaml
    - name: empty_500nodes
      labels: [performance]
      threshold:
        # <perf-dash URL>
-       dra_partitionabledevices: 157 # 3.2% below median of last 20 runs (below all 10-run medians)
+       dra_partitionabledevices: "157 +/- 3.2%" # covers all 10-run medians (155-159) of the last 20 runs, plus 2% margin
    ```
 
-   The comment has the margin below the median of all values of the last 20
-   runs, with one decimal. In `dra/performance-config.yaml` also set
-   `dra_experimental` with the same value (the lower one of both
-   calculations) and the comment `same as dra above`.
+   The comment has the lowest and highest median, the number of runs and
+   the margin (`..., plus 2% margin`).
+   Calculate every topic separately, also `dra` and `dra_experimental` in
+   `dra/performance-config.yaml`.
 
 5. **Add the perf-dash URL** above each map entry for DRA, elsewhere only if requested,
    with the test case and workload substituted into this template (`BenchmarkPerfSchedulingExperimental` for
@@ -365,7 +382,7 @@ sliding window of 10 consecutive runs within those 20 runs.
    key(s), that any URL contains the right
    `<test case>/<workload>`, and run `go test ./test/integration/scheduler_perf/...`
    (at least build) to make sure the configs still load. Check that the
-   median of every window of 10 and 11 runs is above the new thresholds and
+   median of every window of 10 runs is within the new ranges and
    report that together with the table of old and new thresholds.
 
 Do not edit generated files and do not commit the downloaded JSON files.
