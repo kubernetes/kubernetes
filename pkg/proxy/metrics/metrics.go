@@ -202,22 +202,29 @@ var (
 
 	// IPTables-specific metrics
 
-	// iptablesCTStateInvalidDroppedPacketsDescription describe the metrics for the
-	// number of packets dropped by iptables which were marked INVALID by conntrack.
-	iptablesCTStateInvalidDroppedPacketsDescription = metrics.NewDesc(
-		"kubeproxy_iptables_ct_state_invalid_dropped_packets_total",
-		"Packets dropped by iptables to work around conntrack problems",
-		nil, nil, metrics.ALPHA, "")
-	IPTablesCTStateInvalidDroppedNFAcctCounter = "ct_state_invalid_dropped_pkts"
+	// IPTablesCTStateInvalidDroppedPacketsTotal is the number of packets dropped by
+	// iptables which were marked INVALID by conntrack. This metric is only registered
+	// if the nfacct subsystem is available.
+	IPTablesCTStateInvalidDroppedPacketsTotal = newCallbackMetric(
+		"iptables_ct_state_invalid_dropped_packets_total",
+		metrics.NewDesc(
+			"kubeproxy_iptables_ct_state_invalid_dropped_packets_total",
+			"Packets dropped by iptables to work around conntrack problems",
+			nil, nil, metrics.ALPHA, "",
+		),
+	)
 
-	// localhostNodePortsAcceptedPacketsDescription describe the metrics for the
-	// number of packets accepted by iptables which were destined for nodeports on
-	// loopback interface.
-	localhostNodePortsAcceptedPacketsDescription = metrics.NewDesc(
-		"kubeproxy_iptables_localhost_nodeports_accepted_packets_total",
-		"Number of packets accepted on nodeports of loopback interface",
-		nil, nil, metrics.ALPHA, "")
-	LocalhostNodePortAcceptedNFAcctCounter = "localhost_nps_accepted_pkts"
+	// IPTablesLocalhostNodePortsAcceptedPacketsTotal is the number of packets
+	// accepted by iptables which were destined for nodeports on loopback interface.
+	// This metric is only registered if the nfacct subsystem is available.
+	IPTablesLocalhostNodePortsAcceptedPacketsTotal = newCallbackMetric(
+		"iptables_localhost_nodeports_accepted_packets_total",
+		metrics.NewDesc(
+			"kubeproxy_iptables_localhost_nodeports_accepted_packets_total",
+			"Number of packets accepted on nodeports of loopback interface",
+			nil, nil, metrics.ALPHA, "",
+		),
+	)
 
 	// SyncProxyRulesIPTablesRestoreFailuresTotal is the number of iptables restore
 	// failures that the proxy has seen.
@@ -318,12 +325,20 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// localhostNodePortRejectedPacketsDescription describes the counter for packets
-	// rejected on localhost NodePorts.
-	localhostNodePortRejectedPacketsDescription = metrics.NewDesc(
-		"kubeproxy_nftables_localhost_nodeport_rejected_packets_total",
-		"Number of packets rejected for unhandled UDP/SCTP localhost NodePorts when TCP localhost NodePort proxying is enabled",
-		[]string{"ip_family", "protocol"}, nil, metrics.ALPHA, "")
+	// NFTablesLocalhostNodePortRejectedPacketsTotal is the number of packets rejected
+	// on localhost NodePorts. This metric is only registered if the
+	// KubeProxyNFTablesLocalhostNodePorts feature gate is enabled.
+	NFTablesLocalhostNodePortRejectedPacketsTotal = newCallbackMetric(
+		"nftables_localhost_nodeport_rejected_packets_total",
+		metrics.NewDesc(
+			"kubeproxy_nftables_localhost_nodeport_rejected_packets_total",
+			"Number of packets rejected for unhandled UDP/SCTP localhost NodePorts when TCP localhost NodePort proxying is enabled",
+			[]string{"ip_family", "protocol"},
+			nil,
+			metrics.ALPHA,
+			"",
+		),
+	)
 
 	// Winkernel-specific metrics
 
@@ -420,14 +435,6 @@ func RegisterMetrics(mode kubeproxyconfig.ProxyMode) {
 
 		switch mode {
 		case kubeproxyconfig.ProxyModeIPTables:
-			iptablesCTStateInvalidDroppedMetricCollector := newNFAcctMetricCollector(IPTablesCTStateInvalidDroppedNFAcctCounter, iptablesCTStateInvalidDroppedPacketsDescription)
-			if iptablesCTStateInvalidDroppedMetricCollector != nil {
-				legacyregistry.CustomMustRegister(iptablesCTStateInvalidDroppedMetricCollector)
-			}
-			localhostNodePortsAcceptedMetricsCollector := newNFAcctMetricCollector(LocalhostNodePortAcceptedNFAcctCounter, localhostNodePortsAcceptedPacketsDescription)
-			if localhostNodePortsAcceptedMetricsCollector != nil {
-				legacyregistry.CustomMustRegister(localhostNodePortsAcceptedMetricsCollector)
-			}
 			legacyregistry.MustRegister(SyncFullProxyRulesDurationSeconds)
 			legacyregistry.MustRegister(SyncPartialProxyRulesDurationSeconds)
 			legacyregistry.MustRegister(SyncProxyRulesIPTablesRestoreFailuresTotal)
@@ -450,13 +457,6 @@ func RegisterMetrics(mode kubeproxyconfig.ProxyMode) {
 			if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
 				legacyregistry.MustRegister(NFTablesLocalhostNodePortListeners)
 				legacyregistry.MustRegister(NFTablesLocalhostNodePortListenerCreationFailuresTotal)
-				rejectedCounters := make(map[string]string)
-				for _, protocol := range []v1.Protocol{v1.ProtocolTCP, v1.ProtocolUDP, v1.ProtocolSCTP} {
-					rejectedCounters[LocalhostNodePortRejectedCounterName(protocol)] = string(protocol)
-				}
-				if c := newNFTablesCounterMetricCollector(rejectedCounters, localhostNodePortRejectedPacketsDescription); c != nil {
-					legacyregistry.CustomMustRegister(c)
-				}
 			}
 			legacyregistry.MustRegister(ConntrackReconcilerSyncDurationSeconds)
 			legacyregistry.MustRegister(ConntrackReconcilerDeletedEntriesTotal)

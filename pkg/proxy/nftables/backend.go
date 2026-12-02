@@ -21,16 +21,20 @@ package nftables
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"k8s.io/api/core/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/component-base/metrics"
 	"k8s.io/klog/v2"
-	kubefeatures "k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
+	proxymetrics "k8s.io/kubernetes/pkg/proxy/metrics"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	"sigs.k8s.io/knftables"
@@ -62,7 +66,7 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 
 	backend.nfts = map[v1.IPFamily]knftables.Interface{}
 	var options []knftables.Option
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.NFTablesNetlink) {
+	if utilfeature.DefaultFeatureGate.Enabled(features.NFTablesNetlink) {
 		options = append(options, knftables.UseNetlink)
 	}
 
@@ -85,6 +89,10 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 
 	if err = checkNFTablesSupport(); err != nil {
 		return err
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
+		proxymetrics.RegisterCallbackMetric(proxymetrics.NFTablesLocalhostNodePortRejectedPacketsTotal, backend)
 	}
 
 	return nil
@@ -157,6 +165,38 @@ func (backend *Backend) NewProxier(
 	}
 
 	return proxier, nil
+}
+
+const (
+	nftCounterListTimeout                  = 2 * time.Second
+	localhostNodePortRejectedCounterPrefix = "localhost-nodeport-rejected-"
+)
+
+// CollectMetric is used to fetch nftables counter metrics
+func (backend *Backend) CollectMetric(_ string, desc *metrics.Desc, ch chan<- metrics.Metric) error {
+	// This code is not generic; it only handles the
+	// localhost-nodeport-rejected-<PROTOCOL> counters/metric.
+	for family, nft := range backend.nfts {
+		ctx, cancel := context.WithTimeout(context.Background(), nftCounterListTimeout)
+		counters, err := nft.ListCounters(ctx)
+		cancel()
+		if err != nil {
+			if knftables.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("could not list nftables counters: %w", err)
+		}
+
+		for _, c := range counters {
+			protocol, matched := strings.CutPrefix(c.Name, localhostNodePortRejectedCounterPrefix)
+			if !matched {
+				continue
+			}
+			metric, _ := metrics.NewConstMetric(desc, metrics.CounterValue, float64(*c.Packets), string(family), protocol)
+			ch <- metric
+		}
+	}
+	return nil
 }
 
 // Cleanup cleans up state left behind by a previous run of the Backend, either because

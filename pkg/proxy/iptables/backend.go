@@ -24,12 +24,14 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/component-base/metrics"
 	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy"
 	proxyconfigapi "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
+	proxymetrics "k8s.io/kubernetes/pkg/proxy/metrics"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	"k8s.io/kubernetes/pkg/proxy/util/nfacct"
@@ -37,6 +39,11 @@ import (
 )
 
 const sysctlRouteLocalnet = "net/ipv4/conf/all/route_localnet"
+
+var counterForMetric = map[string]string{
+	proxymetrics.IPTablesCTStateInvalidDroppedPacketsTotal.Name:      ctStateInvalidDroppedPacketsCounter,
+	proxymetrics.IPTablesLocalhostNodePortsAcceptedPacketsTotal.Name: localhostNodePortsAcceptedPacketsCounter,
+}
 
 // Backend implements the IPTables backend
 type Backend struct {
@@ -65,14 +72,17 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 
 	backend.nfacct, err = nfacct.New()
 	if err == nil {
-		for _, counter := range []string{ctStateInvalidDroppedPacketsCounter, localhostNodePortsAcceptedPacketsCounter} {
+		for _, counter := range counterForMetric {
 			if err = backend.nfacct.Ensure(counter); err != nil {
 				backend.nfacct = nil
 				break
 			}
 		}
 	}
-	if err != nil {
+	if err == nil {
+		proxymetrics.RegisterCallbackMetric(proxymetrics.IPTablesCTStateInvalidDroppedPacketsTotal, backend)
+		proxymetrics.RegisterCallbackMetric(proxymetrics.IPTablesLocalhostNodePortsAcceptedPacketsTotal, backend)
+	} else {
 		klog.FromContext(ctx).Info("NFAcct subsystem is not available; some metrics will not be registered", "error", err)
 	}
 
@@ -163,6 +173,17 @@ func (backend *Backend) NewProxier(
 	}
 
 	return proxier, nil
+}
+
+// CollectMetric is used to fetch nfacct counter metrics
+func (backend *Backend) CollectMetric(name string, desc *metrics.Desc, ch chan<- metrics.Metric) error {
+	val, err := backend.nfacct.Get(counterForMetric[name])
+	if err != nil {
+		return fmt.Errorf("could not read nfacct counter for metric %q: %w", name, err)
+	}
+	metric, _ := metrics.NewConstMetric(desc, metrics.CounterValue, float64(val.Packets))
+	ch <- metric
+	return nil
 }
 
 // Cleanup cleans up state left behind by a previous run of the Backend, either because
