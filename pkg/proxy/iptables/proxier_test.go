@@ -410,7 +410,7 @@ func countRules(logger klog.Logger, tableName utiliptables.Table, ruleData strin
 }
 
 func countRulesFromMetric(logger klog.Logger, tableName utiliptables.Table, ipFamily string) int {
-	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.IPTablesRulesTotal.WithLabelValues(string(tableName), ipFamily))
+	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.SyncProxyRulesIPTablesTotal.WithLabelValues(string(tableName), ipFamily))
 	if err != nil {
 		logger.Error(err, "metrics are not registered?")
 		return -1
@@ -419,7 +419,7 @@ func countRulesFromMetric(logger klog.Logger, tableName utiliptables.Table, ipFa
 }
 
 func countRulesFromLastSyncMetric(logger klog.Logger, tableName utiliptables.Table, ipFamily string) int {
-	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.IPTablesRulesLastSync.WithLabelValues(string(tableName), ipFamily))
+	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.SyncProxyRulesIPTablesLast.WithLabelValues(string(tableName), ipFamily))
 	if err != nil {
 		logger.Error(err, "metrics are not registered?")
 		return -1
@@ -6246,7 +6246,7 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	if fp.needFullSync {
 		t.Fatalf("Proxier unexpectedly already needs a full sync?")
 	}
-	partialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.IPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
+	partialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.SyncProxyRulesIPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
 	if err != nil {
 		t.Fatalf("Could not get partial restore failures metric: %v", err)
 	}
@@ -6280,7 +6280,7 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	if !fp.needFullSync {
 		t.Errorf("Proxier did not fail on previous partial resync?")
 	}
-	updatedPartialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.IPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
+	updatedPartialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.SyncProxyRulesIPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
 	if err != nil {
 		t.Errorf("Could not get partial restore failures metric: %v", err)
 	}

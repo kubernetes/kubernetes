@@ -87,7 +87,7 @@ func cleanupLeftoversForFamily(ctx context.Context, ipt utiliptables.Interface) 
 		err = ipt.Restore(ctx, natLines)
 		if err != nil {
 			logger.Error(err, "Failed to execute iptables-restore", "table", utiliptables.TableNAT)
-			metrics.IPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
+			metrics.SyncProxyRulesIPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
 			encounteredError = true
 		}
 	}
@@ -114,7 +114,7 @@ func cleanupLeftoversForFamily(ctx context.Context, ipt utiliptables.Interface) 
 		// Write it.
 		if err := ipt.Restore(ctx, filterLines); err != nil {
 			logger.Error(err, "Failed to execute iptables-restore", "table", utiliptables.TableFilter)
-			metrics.IPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
+			metrics.SyncProxyRulesIPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
 			encounteredError = true
 		}
 	}

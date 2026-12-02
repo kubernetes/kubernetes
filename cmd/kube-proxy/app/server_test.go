@@ -670,7 +670,7 @@ func TestKubeProxyNativeHistogramMetrics(t *testing.T) {
 	metricsfeatures.ApplyFeatureGates(utilfeature.DefaultFeatureGate)
 	proxymetrics.RegisterMetrics(kubeproxyconfig.ProxyModeIPTables)
 
-	proxymetrics.SyncProxyRulesLatency.WithLabelValues("4").Observe(0.001)
+	proxymetrics.SyncProxyRulesDurationSeconds.WithLabelValues("4").Observe(0.001)
 	ts := httptest.NewServer(legacyregistry.Handler())
 	defer ts.Close()
 

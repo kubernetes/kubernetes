@@ -32,9 +32,9 @@ import (
 const kubeProxySubsystem = "kubeproxy"
 
 var (
-	// SyncProxyRulesLatency is the latency of one round of kube-proxy syncing proxy
+	// SyncProxyRulesDurationSeconds is the latency of one round of kube-proxy syncing proxy
 	// rules. (With the iptables proxy, this includes both full and partial syncs.)
-	SyncProxyRulesLatency = metrics.NewHistogramVec(
+	SyncProxyRulesDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_duration_seconds",
@@ -45,8 +45,8 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncFullProxyRulesLatency is the latency of one round of full rule syncing.
-	SyncFullProxyRulesLatency = metrics.NewHistogramVec(
+	// SyncFullProxyRulesDurationSeconds is the latency of one round of full rule syncing.
+	SyncFullProxyRulesDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_full_proxy_rules_duration_seconds",
@@ -57,8 +57,8 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncPartialProxyRulesLatency is the latency of one round of partial rule syncing.
-	SyncPartialProxyRulesLatency = metrics.NewHistogramVec(
+	// SyncPartialProxyRulesDurationSeconds is the latency of one round of partial rule syncing.
+	SyncPartialProxyRulesDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_partial_proxy_rules_duration_seconds",
@@ -69,9 +69,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncProxyRulesLastTimestamp is the timestamp proxy rules were last
+	// SyncProxyRulesLastTimestampSeconds is the timestamp proxy rules were last
 	// successfully synced.
-	SyncProxyRulesLastTimestamp = metrics.NewGaugeVec(
+	SyncProxyRulesLastTimestampSeconds = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_last_timestamp_seconds",
@@ -81,14 +81,14 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// NetworkProgrammingLatency is defined as the time it took to program the network - from the time
+	// NetworkProgrammingDurationSeconds is defined as the time it took to program the network - from the time
 	// the service or pod has changed to the time the change was propagated and the proper kube-proxy
 	// rules were synced. Exported for each endpoints object that were part of the rules sync.
 	// See https://github.com/kubernetes/community/blob/master/sig-scalability/slos/network_programming_latency.md
 	// Note that the metrics is partially based on the time exported by the endpoints controller on
 	// the master machine. The measurement may be inaccurate if there is a clock drift between the
 	// node and master machine.
-	NetworkProgrammingLatency = metrics.NewHistogramVec(
+	NetworkProgrammingDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem: kubeProxySubsystem,
 			Name:      "network_programming_duration_seconds",
@@ -104,9 +104,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// EndpointChangesPending is the number of pending endpoint changes that
+	// SyncProxyRulesEndpointChangesPending is the number of pending endpoint changes that
 	// have not yet been synced to the proxy.
-	EndpointChangesPending = metrics.NewGauge(
+	SyncProxyRulesEndpointChangesPending = metrics.NewGauge(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_endpoint_changes_pending",
@@ -115,9 +115,9 @@ var (
 		},
 	)
 
-	// EndpointChangesTotal is the number of endpoint changes that the proxy
+	// SyncProxyRulesEndpointChangesTotal is the number of endpoint changes that the proxy
 	// has seen.
-	EndpointChangesTotal = metrics.NewCounter(
+	SyncProxyRulesEndpointChangesTotal = metrics.NewCounter(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_endpoint_changes_total",
@@ -126,9 +126,9 @@ var (
 		},
 	)
 
-	// ServiceChangesPending is the number of pending service changes that
+	// SyncProxyRulesServiceChangesPending is the number of pending service changes that
 	// have not yet been synced to the proxy.
-	ServiceChangesPending = metrics.NewGauge(
+	SyncProxyRulesServiceChangesPending = metrics.NewGauge(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_service_changes_pending",
@@ -137,9 +137,9 @@ var (
 		},
 	)
 
-	// ServiceChangesTotal is the number of service changes that the proxy has
+	// SyncProxyRulesServiceChangesTotal is the number of service changes that the proxy has
 	// seen.
-	ServiceChangesTotal = metrics.NewCounter(
+	SyncProxyRulesServiceChangesTotal = metrics.NewCounter(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_service_changes_total",
@@ -156,9 +156,9 @@ var (
 		nil, nil, metrics.ALPHA, "")
 	IPTablesCTStateInvalidDroppedNFAcctCounter = "ct_state_invalid_dropped_pkts"
 
-	// IPTablesRestoreFailuresTotal is the number of iptables restore failures that the proxy has
+	// SyncProxyRulesIPTablesRestoreFailuresTotal is the number of iptables restore failures that the proxy has
 	// seen.
-	IPTablesRestoreFailuresTotal = metrics.NewCounterVec(
+	SyncProxyRulesIPTablesRestoreFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_iptables_restore_failures_total",
@@ -168,9 +168,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// IPTablesPartialRestoreFailuresTotal is the number of iptables *partial* restore
+	// SyncProxyRulesIPTablesPartialRestoreFailuresTotal is the number of iptables *partial* restore
 	// failures (resulting in a fall back to a full restore) that the proxy has seen.
-	IPTablesPartialRestoreFailuresTotal = metrics.NewCounterVec(
+	SyncProxyRulesIPTablesPartialRestoreFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_iptables_partial_restore_failures_total",
@@ -180,9 +180,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// IPTablesRulesTotal is the total number of iptables rules that the iptables
+	// SyncProxyRulesIPTablesTotal is the total number of iptables rules that the iptables
 	// proxy has installed.
-	IPTablesRulesTotal = metrics.NewGaugeVec(
+	SyncProxyRulesIPTablesTotal = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_iptables_total",
@@ -192,9 +192,9 @@ var (
 		[]string{"table", "ip_family"},
 	)
 
-	// IPTablesRulesLastSync is the number of iptables rules that the iptables proxy
+	// SyncProxyRulesIPTablesLast is the number of iptables rules that the iptables proxy
 	// updated in the last sync.
-	IPTablesRulesLastSync = metrics.NewGaugeVec(
+	SyncProxyRulesIPTablesLast = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_iptables_last",
@@ -204,9 +204,9 @@ var (
 		[]string{"table", "ip_family"},
 	)
 
-	// NFTablesSyncFailuresTotal is the number of nftables sync failures that the
+	// SyncProxyRulesNFTablesSyncFailuresTotal is the number of nftables sync failures that the
 	// proxy has seen.
-	NFTablesSyncFailuresTotal = metrics.NewCounterVec(
+	SyncProxyRulesNFTablesSyncFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_nftables_sync_failures_total",
@@ -216,9 +216,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// NFTablesCleanupFailuresTotal is the number of nftables stale chain cleanup
+	// SyncProxyRulesNFTablesCleanupFailuresTotal is the number of nftables stale chain cleanup
 	// failures that the proxy has seen.
-	NFTablesCleanupFailuresTotal = metrics.NewCounterVec(
+	SyncProxyRulesNFTablesCleanupFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_nftables_cleanup_failures_total",
@@ -252,10 +252,10 @@ var (
 		[]string{"code"},
 	)
 
-	// SyncProxyRulesLastQueuedTimestamp is the last time a proxy sync was
+	// SyncProxyRulesLastQueuedTimestampSeconds is the last time a proxy sync was
 	// requested. If this is much larger than
 	// kubeproxy_sync_proxy_rules_last_timestamp_seconds, then something is hung.
-	SyncProxyRulesLastQueuedTimestamp = metrics.NewGaugeVec(
+	SyncProxyRulesLastQueuedTimestampSeconds = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_last_queued_timestamp_seconds",
@@ -278,8 +278,8 @@ var (
 		[]string{"traffic_policy", "ip_family"},
 	)
 
-	// WinKernelLBCreateFailure is the number of winkernel lb create failures that the proxy has seen.
-	WinKernelLBCreateFailure = metrics.NewCounterVec(
+	// SyncProxyRulesWinKernelLBCreateFailuresTotal is the number of winkernel lb create failures that the proxy has seen.
+	SyncProxyRulesWinKernelLBCreateFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_winkernel_lb_create_failures_total",
@@ -289,8 +289,8 @@ var (
 		[]string{"ip_family", "lb_type", "error"},
 	)
 
-	// WinKernelLBUpdateFailure is the number of winkernel lb update failures that the proxy has seen.
-	WinKernelLBUpdateFailure = metrics.NewCounterVec(
+	// SyncProxyRulesWinKernelLBUpdateFailuresTotal is the number of winkernel lb update failures that the proxy has seen.
+	SyncProxyRulesWinKernelLBUpdateFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_winkernel_lb_update_failures_total",
@@ -300,8 +300,8 @@ var (
 		[]string{"ip_family", "lb_type", "error"},
 	)
 
-	// WinKernelLBDeleteFailure is the number of winkernel lb delete failures that the proxy has seen.
-	WinKernelLBDeleteFailure = metrics.NewCounterVec(
+	// SyncProxyRulesWinKernelLBDeleteFailuresTotal is the number of winkernel lb delete failures that the proxy has seen.
+	SyncProxyRulesWinKernelLBDeleteFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "sync_proxy_rules_winkernel_lb_delete_failures_total",
@@ -319,9 +319,9 @@ var (
 		nil, nil, metrics.ALPHA, "")
 	LocalhostNodePortAcceptedNFAcctCounter = "localhost_nps_accepted_pkts"
 
-	// LocalhostNodePortListeners is the number of active localhost NodePort
+	// NFTablesLocalhostNodePortListeners is the number of active localhost NodePort
 	// userspace proxy listeners currently bound by kube-proxy.
-	LocalhostNodePortListeners = metrics.NewGaugeVec(
+	NFTablesLocalhostNodePortListeners = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "nftables_localhost_nodeport_listeners",
@@ -331,9 +331,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// LocalhostNodePortListenerCreationFailuresTotal is the number of times
+	// NFTablesLocalhostNodePortListenerCreationFailuresTotal is the number of times
 	// kube-proxy failed to bind a localhost NodePort userspace proxy listener.
-	LocalhostNodePortListenerCreationFailuresTotal = metrics.NewCounterVec(
+	NFTablesLocalhostNodePortListenerCreationFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "nftables_localhost_nodeport_listener_creation_failures_total",
@@ -350,8 +350,8 @@ var (
 		"Number of packets rejected for unhandled UDP/SCTP localhost NodePorts when TCP localhost NodePort proxying is enabled",
 		[]string{"ip_family", "protocol"}, nil, metrics.ALPHA, "")
 
-	// ReconcileConntrackFlowsLatency is the latency of one round of kube-proxy conntrack flows reconciliation.
-	ReconcileConntrackFlowsLatency = metrics.NewHistogramVec(
+	// ConntrackReconcilerSyncDurationSeconds is the latency of one round of kube-proxy conntrack flows reconciliation.
+	ConntrackReconcilerSyncDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "conntrack_reconciler_sync_duration_seconds",
@@ -362,8 +362,8 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// ReconcileConntrackFlowsDeletedEntriesTotal is the number of entries deleted by conntrack reconciler.
-	ReconcileConntrackFlowsDeletedEntriesTotal = metrics.NewCounterVec(
+	// ConntrackReconcilerDeletedEntriesTotal is the number of entries deleted by conntrack reconciler.
+	ConntrackReconcilerDeletedEntriesTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "conntrack_reconciler_deleted_entries_total",
@@ -387,18 +387,18 @@ var registerMetricsOnce sync.Once
 func RegisterMetrics(mode kubeproxyconfig.ProxyMode) {
 	registerMetricsOnce.Do(func() {
 		// Core kube-proxy metrics for all backends
-		legacyregistry.MustRegister(SyncProxyRulesLatency)
-		legacyregistry.MustRegister(SyncProxyRulesLastQueuedTimestamp)
-		legacyregistry.MustRegister(SyncProxyRulesLastTimestamp)
-		legacyregistry.MustRegister(EndpointChangesPending)
-		legacyregistry.MustRegister(EndpointChangesTotal)
-		legacyregistry.MustRegister(ServiceChangesPending)
-		legacyregistry.MustRegister(ServiceChangesTotal)
+		legacyregistry.MustRegister(SyncProxyRulesDurationSeconds)
+		legacyregistry.MustRegister(SyncProxyRulesLastQueuedTimestampSeconds)
+		legacyregistry.MustRegister(SyncProxyRulesLastTimestampSeconds)
+		legacyregistry.MustRegister(SyncProxyRulesEndpointChangesPending)
+		legacyregistry.MustRegister(SyncProxyRulesEndpointChangesTotal)
+		legacyregistry.MustRegister(SyncProxyRulesServiceChangesPending)
+		legacyregistry.MustRegister(SyncProxyRulesServiceChangesTotal)
 		legacyregistry.MustRegister(ProxyHealthzTotal)
 		legacyregistry.MustRegister(ProxyLivezTotal)
 
 		// FIXME: winkernel does not implement these
-		legacyregistry.MustRegister(NetworkProgrammingLatency)
+		legacyregistry.MustRegister(NetworkProgrammingDurationSeconds)
 		legacyregistry.MustRegister(SyncProxyRulesNoLocalEndpointsTotal)
 
 		switch mode {
@@ -411,28 +411,28 @@ func RegisterMetrics(mode kubeproxyconfig.ProxyMode) {
 			if localhostNodePortsAcceptedMetricsCollector != nil {
 				legacyregistry.CustomMustRegister(localhostNodePortsAcceptedMetricsCollector)
 			}
-			legacyregistry.MustRegister(SyncFullProxyRulesLatency)
-			legacyregistry.MustRegister(SyncPartialProxyRulesLatency)
-			legacyregistry.MustRegister(IPTablesRestoreFailuresTotal)
-			legacyregistry.MustRegister(IPTablesPartialRestoreFailuresTotal)
-			legacyregistry.MustRegister(IPTablesRulesTotal)
-			legacyregistry.MustRegister(IPTablesRulesLastSync)
-			legacyregistry.MustRegister(ReconcileConntrackFlowsLatency)
-			legacyregistry.MustRegister(ReconcileConntrackFlowsDeletedEntriesTotal)
+			legacyregistry.MustRegister(SyncFullProxyRulesDurationSeconds)
+			legacyregistry.MustRegister(SyncPartialProxyRulesDurationSeconds)
+			legacyregistry.MustRegister(SyncProxyRulesIPTablesRestoreFailuresTotal)
+			legacyregistry.MustRegister(SyncProxyRulesIPTablesPartialRestoreFailuresTotal)
+			legacyregistry.MustRegister(SyncProxyRulesIPTablesTotal)
+			legacyregistry.MustRegister(SyncProxyRulesIPTablesLast)
+			legacyregistry.MustRegister(ConntrackReconcilerSyncDurationSeconds)
+			legacyregistry.MustRegister(ConntrackReconcilerDeletedEntriesTotal)
 
 		case kubeproxyconfig.ProxyModeIPVS:
-			legacyregistry.MustRegister(IPTablesRestoreFailuresTotal)
-			legacyregistry.MustRegister(ReconcileConntrackFlowsLatency)
-			legacyregistry.MustRegister(ReconcileConntrackFlowsDeletedEntriesTotal)
+			legacyregistry.MustRegister(SyncProxyRulesIPTablesRestoreFailuresTotal)
+			legacyregistry.MustRegister(ConntrackReconcilerSyncDurationSeconds)
+			legacyregistry.MustRegister(ConntrackReconcilerDeletedEntriesTotal)
 
 		case kubeproxyconfig.ProxyModeNFTables:
-			legacyregistry.MustRegister(SyncFullProxyRulesLatency)
-			legacyregistry.MustRegister(SyncPartialProxyRulesLatency)
-			legacyregistry.MustRegister(NFTablesSyncFailuresTotal)
-			legacyregistry.MustRegister(NFTablesCleanupFailuresTotal)
+			legacyregistry.MustRegister(SyncFullProxyRulesDurationSeconds)
+			legacyregistry.MustRegister(SyncPartialProxyRulesDurationSeconds)
+			legacyregistry.MustRegister(SyncProxyRulesNFTablesSyncFailuresTotal)
+			legacyregistry.MustRegister(SyncProxyRulesNFTablesCleanupFailuresTotal)
 			if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
-				legacyregistry.MustRegister(LocalhostNodePortListeners)
-				legacyregistry.MustRegister(LocalhostNodePortListenerCreationFailuresTotal)
+				legacyregistry.MustRegister(NFTablesLocalhostNodePortListeners)
+				legacyregistry.MustRegister(NFTablesLocalhostNodePortListenerCreationFailuresTotal)
 				rejectedCounters := make(map[string]string)
 				for _, protocol := range []v1.Protocol{v1.ProtocolTCP, v1.ProtocolUDP, v1.ProtocolSCTP} {
 					rejectedCounters[LocalhostNodePortRejectedCounterName(protocol)] = string(protocol)
@@ -441,17 +441,17 @@ func RegisterMetrics(mode kubeproxyconfig.ProxyMode) {
 					legacyregistry.CustomMustRegister(c)
 				}
 			}
-			legacyregistry.MustRegister(ReconcileConntrackFlowsLatency)
-			legacyregistry.MustRegister(ReconcileConntrackFlowsDeletedEntriesTotal)
+			legacyregistry.MustRegister(ConntrackReconcilerSyncDurationSeconds)
+			legacyregistry.MustRegister(ConntrackReconcilerDeletedEntriesTotal)
 
 		case kubeproxyconfig.ProxyModeKernelspace:
 			// Winkernel prometheus metrics.
-			// Cardinality for WinKernelLBCreateFailure, WinKernelLBUpdateFailure, and WinKernelLBDeleteFailure:
+			// Cardinality for SyncProxyRulesWinKernelLBCreateFailuresTotal, SyncProxyRulesWinKernelLBUpdateFailuresTotal, and SyncProxyRulesWinKernelLBDeleteFailuresTotal:
 			// ip_family(2) x lb_type(5) x error(5) = 50 max; in practice much lower
 			// since a proxier uses a single ip_family and most error/lb_type combos never fire.
-			legacyregistry.MustRegister(WinKernelLBCreateFailure)
-			legacyregistry.MustRegister(WinKernelLBUpdateFailure)
-			legacyregistry.MustRegister(WinKernelLBDeleteFailure)
+			legacyregistry.MustRegister(SyncProxyRulesWinKernelLBCreateFailuresTotal)
+			legacyregistry.MustRegister(SyncProxyRulesWinKernelLBUpdateFailuresTotal)
+			legacyregistry.MustRegister(SyncProxyRulesWinKernelLBDeleteFailuresTotal)
 		}
 	})
 }
