@@ -153,7 +153,7 @@ func TestApplyThresholdWithBaseline(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := applyThreshold(newItems(), 100, selector, tc.baseline)
+			err := applyThreshold(newItems(), threshold{value: 100}, selector, tc.baseline)
 			if (err != nil) != tc.wantErr {
 				t.Errorf("got error %v, wantErr=%v", err, tc.wantErr)
 			}

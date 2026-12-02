@@ -758,7 +758,7 @@ func startCollectingMetrics(tCtx ktesting.TContext, collectorWG *sync.WaitGroup,
 	return collectorsList, cancel, nil
 }
 
-func stopCollectingMetrics(tCtx ktesting.TContext, collectorCancel func(string), collectorWG *sync.WaitGroup, topicName string, threshold float64, tms thresholdMetricSelector, opIndex int, collectors []testDataCollector) ([]DataItem, error) {
+func stopCollectingMetrics(tCtx ktesting.TContext, collectorCancel func(string), collectorWG *sync.WaitGroup, topicName string, threshold threshold, tms thresholdMetricSelector, opIndex int, collectors []testDataCollector) ([]DataItem, error) {
 	if b, ok := tCtx.TB().(*testing.B); ok {
 		b.StopTimer()
 	}
@@ -777,7 +777,7 @@ func stopCollectingMetrics(tCtx ktesting.TContext, collectorCancel func(string),
 	}
 	// The history is only needed when there is a threshold to check.
 	var baseline func(DataItem, string) (float64, bool)
-	if threshold != 0 {
+	if threshold.value != 0 {
 		baseline = historyBaseline(tCtx, topicName)
 	}
 	for _, items := range itemsPerCollector {

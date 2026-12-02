@@ -25,10 +25,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +326,10 @@ type Workload struct {
 	// If the measured value is below the threshold, the workload's test case will fail.
 	// If set to zero, the threshold check is disabled.
 	//
+	// Instead of a number, a string like "417 +/- 2%" may be used. Then the
+	// number is the expected median and the measured value must be within
+	// that percentage in both directions.
+	//
 	// May contain a single value or map of topic name to value.
 	// The single value is used if there is no entry in the map for the topic name.
 	// Topic names are passed to RunBenchmarkPerfScheduling. This approach
@@ -350,12 +354,12 @@ func (w *Workload) GetParam(key string) (int, error) {
 }
 
 func (w *Workload) isValid(mcc *metricsCollectorConfig) error {
-	if w.Threshold.value < 0 {
-		return fmt.Errorf("invalid Threshold=%f; should be non-negative", w.Threshold.value)
+	if err := w.Threshold.value.isValid(); err != nil {
+		return fmt.Errorf("invalid Threshold: %w", err)
 	}
 	for topicName, value := range w.Threshold.valuesByTopic {
-		if value < 0 {
-			return fmt.Errorf("invalid Threshold=%f for topic %q; should be non-negative", value, topicName)
+		if err := value.isValid(); err != nil {
+			return fmt.Errorf("invalid Threshold for topic %q: %w", topicName, err)
 		}
 	}
 
@@ -377,22 +381,73 @@ func (w *Workload) setDefaults(testCaseThresholdMetricSelector *thresholdMetricS
 	}
 }
 
+// threshold is either a bound for the measured value or an expected
+// median with a tolerance. It is encoded as a plain number (bound) or as
+// a string like "417 +/- 2%" (expected value with tolerance).
+type threshold struct {
+	value float64
+	// tolerancePercent is zero for a plain bound.
+	tolerancePercent float64
+}
+
+func (t threshold) isValid() error {
+	if t.value < 0 {
+		return fmt.Errorf("%f should be non-negative", t.value)
+	}
+	if t.tolerancePercent < 0 || t.tolerancePercent >= 100 {
+		return fmt.Errorf("tolerance %g%% should be in the range [0, 100)", t.tolerancePercent)
+	}
+	return nil
+}
+
+var thresholdWithToleranceRE = regexp.MustCompile(`^\s*([0-9.]+)\s*(?:\+/-|±)\s*([0-9.]+)\s*%\s*$`)
+
+func (t *threshold) UnmarshalJSON(text []byte) error {
+	var value float64
+	errFloat64 := json.Unmarshal(text, &value)
+	if errFloat64 == nil {
+		*t = threshold{value: value}
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(text, &str); err != nil {
+		return fmt.Errorf("expected either a number or a string like \"417 +/- 2%%\": %w", errFloat64)
+	}
+	m := thresholdWithToleranceRE.FindStringSubmatch(str)
+	if m == nil {
+		return fmt.Errorf("invalid threshold %q, expected a number or a string like \"417 +/- 2%%\"", str)
+	}
+	value, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return fmt.Errorf("invalid threshold %q: %w", str, err)
+	}
+	tolerance, err := strconv.ParseFloat(m[2], 64)
+	if err != nil {
+		return fmt.Errorf("invalid threshold %q: %w", str, err)
+	}
+	if tolerance == 0 {
+		return fmt.Errorf("invalid threshold %q: tolerance must be above 0%%, use a plain number for a bound", str)
+	}
+	*t = threshold{value: value, tolerancePercent: tolerance}
+	return nil
+}
+
 type thresholds struct {
-	value         float64
-	valuesByTopic map[string]float64
+	value         threshold
+	valuesByTopic map[string]threshold
 }
 
 func (t *thresholds) UnmarshalJSON(text []byte) error {
-	if errFloat64 := json.Unmarshal(text, &t.value); errFloat64 != nil {
-		// Not a plain number. Let's try as map.
+	if errSingle := json.Unmarshal(text, &t.value); errSingle != nil {
+		// Not a single threshold. Let's try as map.
 		if errMap := json.Unmarshal(text, &t.valuesByTopic); errMap != nil {
-			return fmt.Errorf("expected either float64 or topic name -> float64 map: %w, %w", errFloat64, errMap)
+			return fmt.Errorf("expected either a threshold or topic name -> threshold map: %w, %w", errSingle, errMap)
 		}
 	}
 	return nil
 }
 
-func (t *thresholds) Get(topicName string) float64 {
+func (t *thresholds) Get(topicName string) threshold {
 	if value, ok := t.valuesByTopic[topicName]; ok {
 		return value
 	}
@@ -1042,8 +1097,12 @@ func valueWithinThreshold(value, threshold float64, expectLower bool) bool {
 // applyThreshold adds the threshold to data item with metric specified via metricSelector and verifies that
 // this metrics value is within threshold. If baseline is not nil and returns a value for an item,
 // that value is compared against the threshold instead of the value measured in the current run.
-func applyThreshold(items []DataItem, threshold float64, metricSelector thresholdMetricSelector, baseline func(item DataItem, dataBucket string) (float64, bool)) error {
-	if threshold == 0 {
+//
+// A threshold without tolerance is a lower (or upper, with ExpectLower) bound. A threshold with
+// tolerance is the expected value, with the measured value having to be within that
+// tolerance in both directions. This also detects thresholds which are too low.
+func applyThreshold(items []DataItem, threshold threshold, metricSelector thresholdMetricSelector, baseline func(item DataItem, dataBucket string) (float64, bool)) error {
+	if threshold.value == 0 {
 		return nil
 	}
 	dataBucket := metricSelector.DataBucket
@@ -1053,50 +1112,87 @@ func applyThreshold(items []DataItem, threshold float64, metricSelector threshol
 			continue
 		}
 		thresholdItemName := dataBucket + "Threshold"
-		item.Data[thresholdItemName] = threshold
+		item.Data[thresholdItemName] = threshold.value
 		dataItem, ok := item.Data[dataBucket]
 		if !ok {
 			errs = append(errs, fmt.Errorf("%s: no data present for %q metric %q bucket", item.Labels["Name"], metricSelector.Name, dataBucket))
 			continue
 		}
 		what := ""
-		effectiveThreshold := threshold
+		relaxed := false
 		if baseline != nil {
 			if median, ok := baseline(item, dataBucket); ok {
 				dataItem = median
 				what = "got median of previous and current runs"
 			}
 		}
+		margin := 0.0
 		if what == "" {
 			// A single measurement is noisy, so be more lenient.
 			what = "got single value"
-			margin := thresholdSafetyMargin / 100
-			switch {
-			case margin >= 1:
-				// Anything passes.
-				effectiveThreshold = math.Inf(1)
-				if !metricSelector.ExpectLower {
-					effectiveThreshold = math.Inf(-1)
-				}
-			case metricSelector.ExpectLower:
-				effectiveThreshold = threshold / (1 - margin)
-			default:
-				effectiveThreshold = threshold * (1 - margin)
-			}
+			margin = thresholdSafetyMargin / 100
+			relaxed = true
 		}
-		if !valueWithinThreshold(dataItem, effectiveThreshold, metricSelector.ExpectLower) {
-			want := fmt.Sprintf("%f", effectiveThreshold)
-			if effectiveThreshold != threshold {
-				want += fmt.Sprintf(" (threshold %f adjusted by %.0f%% safety margin because no median is available)", threshold, thresholdSafetyMargin)
-			}
-			if metricSelector.ExpectLower {
-				errs = append(errs, fmt.Errorf("%s: expected %q %q to be lower: %s %f, want %s", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, want))
-			} else {
-				errs = append(errs, fmt.Errorf("%s: expected %q %q to be higher: %s %f, want %s", item.Labels["Name"], metricSelector.Name, dataBucket, what, dataItem, want))
-			}
+		var expectation, want string
+		if threshold.tolerancePercent != 0 {
+			expectation, want = checkRange(dataItem, threshold, margin, relaxed)
+		} else {
+			expectation, want = checkBound(dataItem, threshold.value, metricSelector.ExpectLower, margin, relaxed)
+		}
+		if expectation != "" {
+			errs = append(errs, fmt.Errorf("%s: expected %q %q to be %s: %s %f, want %s", item.Labels["Name"], metricSelector.Name, dataBucket, expectation, what, dataItem, want))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// checkBound returns a non-empty expectation and the wanted value if the value violates the bound.
+func checkBound(value, bound float64, expectLower bool, margin float64, relaxed bool) (expectation, want string) {
+	effective := bound
+	switch {
+	case relaxed && margin >= 1:
+		// Anything passes.
+		return "", ""
+	case relaxed && expectLower:
+		effective = bound / (1 - margin)
+	case relaxed:
+		effective = bound * (1 - margin)
+	}
+	if valueWithinThreshold(value, effective, expectLower) {
+		return "", ""
+	}
+	want = fmt.Sprintf("%f", effective)
+	if effective != bound {
+		want += fmt.Sprintf(" (threshold %f adjusted by %.0f%% safety margin because no median is available)", bound, thresholdSafetyMargin)
+	}
+	if expectLower {
+		return "lower", want
+	}
+	return "higher", want
+}
+
+// checkRange returns a non-empty expectation and the wanted range if the value is outside of the tolerance.
+func checkRange(value float64, t threshold, margin float64, relaxed bool) (expectation, want string) {
+	tolerance := t.tolerancePercent / 100
+	low := t.value * (1 - tolerance)
+	high := t.value * (1 + tolerance)
+	if relaxed {
+		if margin >= 1 {
+			// Anything passes.
+			return "", ""
+		}
+		low *= 1 - margin
+		high /= 1 - margin
+	}
+	if value >= low && value <= high {
+		return "", ""
+	}
+	want = fmt.Sprintf("[%f, %f] (threshold %f +/- %g%%", low, high, t.value, t.tolerancePercent)
+	if relaxed {
+		want += fmt.Sprintf(", adjusted by %.0f%% safety margin because no median is available", thresholdSafetyMargin)
+	}
+	want += "); if performance changed intentionally, update the threshold"
+	return "within range", want
 }
 
 func checkEmptyInFlightEvents() error {
