@@ -339,13 +339,19 @@ func (m *manager) RemoveContainer(logger klog.Logger, containerID string) error 
 func (m *manager) Admit(ctx context.Context, attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
 	logger := klog.FromContext(ctx)
 	logger.V(4).Info("Topology manager admission check", "pod", klog.KObj(attrs.Pod))
-	metrics.TopologyManagerAdmissionRequestsTotal.Inc()
+	// The admission metrics are not counted in dry run: another admit handler already
+	// rejected the pod, so the dry run is not an admission request of its own.
+	if !attrs.DryRun {
+		metrics.TopologyManagerAdmissionRequestsTotal.Inc()
+	}
 
 	startTime := time.Now()
 	// In dry run, the hint providers still garbage collect the state of inactive pods when
 	// generating hints, and the providers for which skipAllocationInDryRun holds do not allocate.
 	podAdmitResult := m.scope.Admit(ctx, attrs.Pod, attrs.Operation, attrs.DryRun)
-	metrics.TopologyManagerAdmissionDuration.Observe(float64(time.Since(startTime).Milliseconds()))
+	if !attrs.DryRun {
+		metrics.TopologyManagerAdmissionDuration.Observe(float64(time.Since(startTime).Milliseconds()))
+	}
 
 	logger.V(4).Info("Pod Admit Result", "Message", podAdmitResult.Message, "pod", klog.KObj(attrs.Pod))
 	return podAdmitResult

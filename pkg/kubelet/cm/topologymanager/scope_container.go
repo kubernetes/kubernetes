@@ -58,10 +58,12 @@ func (s *containerScope) Admit(ctx context.Context, pod *v1.Pod, operation lifec
 		logger.Info("Best TopologyHint", "bestHint", bestHint, "pod", klog.KObj(pod), "containerName", container.Name, "operation", operation)
 
 		if !admit {
-			if IsAlignmentGuaranteed(s.policy) {
-				metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(metrics.AlignScopeContainer, metrics.AlignedNUMANode).Inc()
+			if !dryRun {
+				if IsAlignmentGuaranteed(s.policy) {
+					metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(metrics.AlignScopeContainer, metrics.AlignedNUMANode).Inc()
+				}
+				metrics.TopologyManagerAdmissionErrorsTotal.Inc()
 			}
-			metrics.TopologyManagerAdmissionErrorsTotal.Inc()
 			if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) {
 				return admission.GetPodAdmitResult(NewPodLevelTopologyAffinityError("pod with pod-level resources failed admission with a container-level topology manager", operation))
 			}
@@ -77,7 +79,9 @@ func (s *containerScope) Admit(ctx context.Context, pod *v1.Pod, operation lifec
 		// that the other providers can't align.
 		err := s.allocateAlignedResources(ctx, pod, container, operation, dryRun)
 		if err != nil {
-			metrics.TopologyManagerAdmissionErrorsTotal.Inc()
+			if !dryRun {
+				metrics.TopologyManagerAdmissionErrorsTotal.Inc()
+			}
 			return admission.GetPodAdmitResult(err)
 		}
 

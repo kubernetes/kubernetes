@@ -63,7 +63,7 @@ func (s *podScope) Admit(ctx context.Context, pod *v1.Pod, operation lifecycle.O
 func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) lifecycle.PodAdmitResult {
 	logger := klog.FromContext(ctx)
 
-	bestHint, admit := s.checkAffinity(logger, pod, operation)
+	bestHint, admit := s.checkAffinity(logger, pod, operation, dryRun)
 	if !admit {
 		return admission.GetPodAdmitResult(NewTopologyAffinityError(operation))
 	}
@@ -74,7 +74,9 @@ func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod
 
 		err := s.allocateAlignedResources(ctx, pod, container, operation, dryRun)
 		if err != nil {
-			metrics.TopologyManagerAdmissionErrorsTotal.Inc()
+			if !dryRun {
+				metrics.TopologyManagerAdmissionErrorsTotal.Inc()
+			}
 			return admission.GetPodAdmitResult(err)
 		}
 	}
@@ -88,7 +90,7 @@ func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod
 func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) lifecycle.PodAdmitResult {
 	logger := klog.FromContext(ctx)
 
-	bestHint, admit := s.checkAffinity(logger, pod, operation)
+	bestHint, admit := s.checkAffinity(logger, pod, operation, dryRun)
 	if !admit {
 		return admission.GetPodAdmitResult(NewPodLevelTopologyAffinityError("pod with pod-level resources failed admission under pod-scope topology manager", operation))
 	}
@@ -107,7 +109,9 @@ func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod, oper
 	err := s.allocatePodAlignedResources(logger, pod, operation, dryRun)
 	if err != nil {
 		logger.Error(err, "Pod-level allocation failed", "pod", klog.KObj(pod))
-		metrics.TopologyManagerAdmissionErrorsTotal.Inc()
+		if !dryRun {
+			metrics.TopologyManagerAdmissionErrorsTotal.Inc()
+		}
 		return admission.GetPodAdmitResult(err)
 	}
 
@@ -117,16 +121,18 @@ func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod, oper
 	return admission.GetPodAdmitResult(nil)
 }
 
-func (s *podScope) checkAffinity(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) (TopologyHint, bool) {
+func (s *podScope) checkAffinity(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) (TopologyHint, bool) {
 	// Calculate the best NUMA affinity for the pod as a whole.
 	bestHint, admit := s.calculateAffinity(logger, pod, operation)
 	logger.Info("Best TopologyHint", "bestHint", bestHint, "pod", klog.KObj(pod), "operation", operation)
 	if !admit {
-		if IsAlignmentGuaranteed(s.policy) {
-			// Increment failure metric only if alignment was guaranteed.
-			metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(metrics.AlignScopePod, metrics.AlignedNUMANode).Inc()
+		if !dryRun {
+			if IsAlignmentGuaranteed(s.policy) {
+				// Increment failure metric only if alignment was guaranteed.
+				metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(metrics.AlignScopePod, metrics.AlignedNUMANode).Inc()
+			}
+			metrics.TopologyManagerAdmissionErrorsTotal.Inc()
 		}
-		metrics.TopologyManagerAdmissionErrorsTotal.Inc()
 
 		return TopologyHint{}, false
 	}
