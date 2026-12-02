@@ -32,8 +32,8 @@ import (
 const kubeProxySubsystem = "kubeproxy"
 
 var (
-	// SyncProxyRulesDurationSeconds is the latency of one round of kube-proxy syncing proxy
-	// rules. (With the iptables proxy, this includes both full and partial syncs.)
+	// SyncProxyRulesDurationSeconds is the latency of one round of kube-proxy syncing
+	// proxy rules (counting both full and partial syncs).
 	SyncProxyRulesDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -45,7 +45,8 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncFullProxyRulesDurationSeconds is the latency of one round of full rule syncing.
+	// SyncFullProxyRulesDurationSeconds is the latency of one round of full rule
+	// syncing, in backends that have separate full and partial syncs.
 	SyncFullProxyRulesDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -57,7 +58,8 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncPartialProxyRulesDurationSeconds is the latency of one round of partial rule syncing.
+	// SyncPartialProxyRulesDurationSeconds is the latency of one round of partial
+	// rule syncing, in backends that have separate full and partial syncs.
 	SyncPartialProxyRulesDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -69,8 +71,20 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncProxyRulesLastTimestampSeconds is the timestamp proxy rules were last
-	// successfully synced.
+	// SyncProxyRulesLastQueuedTimestampSeconds is the last time a proxy sync was
+	// requested. If this is much larger than SyncProxyRulesLastTimestampSeconds, then
+	// something is hung.
+	SyncProxyRulesLastQueuedTimestampSeconds = metrics.NewGaugeVec(
+		&metrics.GaugeOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "sync_proxy_rules_last_queued_timestamp_seconds",
+			Help:           "The last time a sync of proxy rules was queued",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"ip_family"},
+	)
+
+	// SyncProxyRulesLastTimestampSeconds is the last time a proxy sync succeeded.
 	SyncProxyRulesLastTimestampSeconds = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -81,13 +95,14 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// NetworkProgrammingDurationSeconds is defined as the time it took to program the network - from the time
-	// the service or pod has changed to the time the change was propagated and the proper kube-proxy
-	// rules were synced. Exported for each endpoints object that were part of the rules sync.
-	// See https://github.com/kubernetes/community/blob/master/sig-scalability/slos/network_programming_latency.md
-	// Note that the metrics is partially based on the time exported by the endpoints controller on
-	// the master machine. The measurement may be inaccurate if there is a clock drift between the
-	// node and master machine.
+	// NetworkProgrammingDurationSeconds is the time it took to program the network -
+	// from the time the service or pod has changed to the time the change was
+	// propagated and the proper kube-proxy rules were synced. Exported for each
+	// EndpointSlice object that was part of the rules sync. See
+	// https://github.com/kubernetes/community/blob/master/sig-scalability/slos/network_programming_latency.md
+	// Note that the metrics is partially based on the time exported by the endpoints
+	// controller on the master machine. The measurement may be inaccurate if there is
+	// a clock drift between the node and master machine.
 	NetworkProgrammingDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem: kubeProxySubsystem,
@@ -148,16 +163,64 @@ var (
 		},
 	)
 
-	// iptablesCTStateInvalidDroppedPacketsDescription describe the metrics for the number of packets dropped
-	// by iptables which were marked INVALID by conntrack.
+	// ProxyHealthzTotal is the number of returned HTTP Status for each
+	// healthz probe.
+	ProxyHealthzTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "proxy_healthz_total",
+			Help:           "Cumulative proxy healthz HTTP status",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"code"},
+	)
+
+	// ProxyLivezTotal is the number of returned HTTP Status for each
+	// livez probe.
+	ProxyLivezTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "proxy_livez_total",
+			Help:           "Cumulative proxy livez HTTP status",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"code"},
+	)
+
+	// SyncProxyRulesNoLocalEndpointsTotal is the total number of rules that do
+	// not have an available endpoint. This can be caused by an internal
+	// traffic policy with no available local workload.
+	SyncProxyRulesNoLocalEndpointsTotal = metrics.NewGaugeVec(
+		&metrics.GaugeOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "sync_proxy_rules_no_local_endpoints_total",
+			Help:           "Number of services with a Local traffic policy and no endpoints",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"traffic_policy", "ip_family"},
+	)
+
+	// IPTables-specific metrics
+
+	// iptablesCTStateInvalidDroppedPacketsDescription describe the metrics for the
+	// number of packets dropped by iptables which were marked INVALID by conntrack.
 	iptablesCTStateInvalidDroppedPacketsDescription = metrics.NewDesc(
 		"kubeproxy_iptables_ct_state_invalid_dropped_packets_total",
-		"packets dropped by iptables to work around conntrack problems",
+		"Packets dropped by iptables to work around conntrack problems",
 		nil, nil, metrics.ALPHA, "")
 	IPTablesCTStateInvalidDroppedNFAcctCounter = "ct_state_invalid_dropped_pkts"
 
-	// SyncProxyRulesIPTablesRestoreFailuresTotal is the number of iptables restore failures that the proxy has
-	// seen.
+	// localhostNodePortsAcceptedPacketsDescription describe the metrics for the
+	// number of packets accepted by iptables which were destined for nodeports on
+	// loopback interface.
+	localhostNodePortsAcceptedPacketsDescription = metrics.NewDesc(
+		"kubeproxy_iptables_localhost_nodeports_accepted_packets_total",
+		"Number of packets accepted on nodeports of loopback interface",
+		nil, nil, metrics.ALPHA, "")
+	LocalhostNodePortAcceptedNFAcctCounter = "localhost_nps_accepted_pkts"
+
+	// SyncProxyRulesIPTablesRestoreFailuresTotal is the number of iptables restore
+	// failures that the proxy has seen.
 	SyncProxyRulesIPTablesRestoreFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -168,8 +231,9 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncProxyRulesIPTablesPartialRestoreFailuresTotal is the number of iptables *partial* restore
-	// failures (resulting in a fall back to a full restore) that the proxy has seen.
+	// SyncProxyRulesIPTablesPartialRestoreFailuresTotal is the number of iptables
+	// *partial* restore failures (resulting in a fall back to a full restore) that
+	// the proxy has seen.
 	SyncProxyRulesIPTablesPartialRestoreFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -204,8 +268,10 @@ var (
 		[]string{"table", "ip_family"},
 	)
 
-	// SyncProxyRulesNFTablesSyncFailuresTotal is the number of nftables sync failures that the
-	// proxy has seen.
+	// NFTables-specific metrics
+
+	// SyncProxyRulesNFTablesSyncFailuresTotal is the number of nftables sync failures
+	// that the proxy has seen.
 	SyncProxyRulesNFTablesSyncFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -216,8 +282,8 @@ var (
 		[]string{"ip_family"},
 	)
 
-	// SyncProxyRulesNFTablesCleanupFailuresTotal is the number of nftables stale chain cleanup
-	// failures that the proxy has seen.
+	// SyncProxyRulesNFTablesCleanupFailuresTotal is the number of nftables stale
+	// chain cleanup failures that the proxy has seen.
 	SyncProxyRulesNFTablesCleanupFailuresTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
@@ -227,97 +293,6 @@ var (
 		},
 		[]string{"ip_family"},
 	)
-
-	// ProxyHealthzTotal is the number of returned HTTP Status for each
-	// healthz probe.
-	ProxyHealthzTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "proxy_healthz_total",
-			Help:           "Cumulative proxy healthz HTTP status",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"code"},
-	)
-
-	// ProxyLivezTotal is the number of returned HTTP Status for each
-	// livez probe.
-	ProxyLivezTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "proxy_livez_total",
-			Help:           "Cumulative proxy livez HTTP status",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"code"},
-	)
-
-	// SyncProxyRulesLastQueuedTimestampSeconds is the last time a proxy sync was
-	// requested. If this is much larger than
-	// kubeproxy_sync_proxy_rules_last_timestamp_seconds, then something is hung.
-	SyncProxyRulesLastQueuedTimestampSeconds = metrics.NewGaugeVec(
-		&metrics.GaugeOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "sync_proxy_rules_last_queued_timestamp_seconds",
-			Help:           "The last time a sync of proxy rules was queued",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"ip_family"},
-	)
-
-	// SyncProxyRulesNoLocalEndpointsTotal is the total number of rules that do
-	// not have an available endpoint. This can be caused by an internal
-	// traffic policy with no available local workload.
-	SyncProxyRulesNoLocalEndpointsTotal = metrics.NewGaugeVec(
-		&metrics.GaugeOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "sync_proxy_rules_no_local_endpoints_total",
-			Help:           "Number of services with a Local traffic policy and no endpoints",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"traffic_policy", "ip_family"},
-	)
-
-	// SyncProxyRulesWinKernelLBCreateFailuresTotal is the number of winkernel lb create failures that the proxy has seen.
-	SyncProxyRulesWinKernelLBCreateFailuresTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "sync_proxy_rules_winkernel_lb_create_failures_total",
-			Help:           "Cumulative proxy winkernel lb create failures",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"ip_family", "lb_type", "error"},
-	)
-
-	// SyncProxyRulesWinKernelLBUpdateFailuresTotal is the number of winkernel lb update failures that the proxy has seen.
-	SyncProxyRulesWinKernelLBUpdateFailuresTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "sync_proxy_rules_winkernel_lb_update_failures_total",
-			Help:           "Cumulative proxy winkernel lb update failures",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"ip_family", "lb_type", "error"},
-	)
-
-	// SyncProxyRulesWinKernelLBDeleteFailuresTotal is the number of winkernel lb delete failures that the proxy has seen.
-	SyncProxyRulesWinKernelLBDeleteFailuresTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      kubeProxySubsystem,
-			Name:           "sync_proxy_rules_winkernel_lb_delete_failures_total",
-			Help:           "Cumulative proxy winkernel lb delete failures",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"ip_family", "lb_type", "error"},
-	)
-
-	// localhostNodePortsAcceptedPacketsDescription describe the metrics for the number of packets accepted
-	// by iptables which were destined for nodeports on loopback interface.
-	localhostNodePortsAcceptedPacketsDescription = metrics.NewDesc(
-		"kubeproxy_iptables_localhost_nodeports_accepted_packets_total",
-		"Number of packets accepted on nodeports of loopback interface",
-		nil, nil, metrics.ALPHA, "")
-	LocalhostNodePortAcceptedNFAcctCounter = "localhost_nps_accepted_pkts"
 
 	// NFTablesLocalhostNodePortListeners is the number of active localhost NodePort
 	// userspace proxy listeners currently bound by kube-proxy.
@@ -350,19 +325,61 @@ var (
 		"Number of packets rejected for unhandled UDP/SCTP localhost NodePorts when TCP localhost NodePort proxying is enabled",
 		[]string{"ip_family", "protocol"}, nil, metrics.ALPHA, "")
 
-	// ConntrackReconcilerSyncDurationSeconds is the latency of one round of kube-proxy conntrack flows reconciliation.
+	// Winkernel-specific metrics
+
+	// SyncProxyRulesWinKernelLBCreateFailuresTotal is the number of winkernel lb
+	// create failures that the proxy has seen.
+	SyncProxyRulesWinKernelLBCreateFailuresTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "sync_proxy_rules_winkernel_lb_create_failures_total",
+			Help:           "Cumulative proxy winkernel lb create failures",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"ip_family", "lb_type", "error"},
+	)
+
+	// SyncProxyRulesWinKernelLBUpdateFailuresTotal is the number of winkernel lb
+	// update failures that the proxy has seen.
+	SyncProxyRulesWinKernelLBUpdateFailuresTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "sync_proxy_rules_winkernel_lb_update_failures_total",
+			Help:           "Cumulative proxy winkernel lb update failures",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"ip_family", "lb_type", "error"},
+	)
+
+	// SyncProxyRulesWinKernelLBDeleteFailuresTotal is the number of winkernel lb
+	// delete failures that the proxy has seen.
+	SyncProxyRulesWinKernelLBDeleteFailuresTotal = metrics.NewCounterVec(
+		&metrics.CounterOpts{
+			Subsystem:      kubeProxySubsystem,
+			Name:           "sync_proxy_rules_winkernel_lb_delete_failures_total",
+			Help:           "Cumulative proxy winkernel lb delete failures",
+			StabilityLevel: metrics.ALPHA,
+		},
+		[]string{"ip_family", "lb_type", "error"},
+	)
+
+	// Conntrack metrics
+
+	// ConntrackReconcilerSyncDurationSeconds is the latency of one round of
+	// kube-proxy conntrack flows reconciliation.
 	ConntrackReconcilerSyncDurationSeconds = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      kubeProxySubsystem,
 			Name:           "conntrack_reconciler_sync_duration_seconds",
-			Help:           "ReconcileConntrackFlowsLatency latency in seconds",
+			Help:           "Conntrack reconciler sync latency in seconds",
 			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15),
 			StabilityLevel: metrics.ALPHA,
 		},
 		[]string{"ip_family"},
 	)
 
-	// ConntrackReconcilerDeletedEntriesTotal is the number of entries deleted by conntrack reconciler.
+	// ConntrackReconcilerDeletedEntriesTotal is the number of entries deleted by
+	// conntrack reconciler.
 	ConntrackReconcilerDeletedEntriesTotal = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      kubeProxySubsystem,
