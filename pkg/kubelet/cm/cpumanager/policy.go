@@ -34,7 +34,10 @@ type Policy interface {
 	// becomes effective only if the admission succeeds; until then the policy must
 	// not change anything else, such as its internal state or metrics derived from
 	// the assignments.
-	Allocate(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission of an update. The admission
+	// then always fails, so the policy must not count it in the metrics of the
+	// allocation attempts either.
+	Allocate(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error
 	// RemoveContainer call is idempotent
 	RemoveContainer(logger klog.Logger, s state.State, podUID string, containerName string) error
 	// GetTopologyHints implements the topologymanager.HintProvider Interface

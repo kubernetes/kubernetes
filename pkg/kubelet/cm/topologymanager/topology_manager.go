@@ -154,11 +154,16 @@ type HintProvider interface {
 	// concrete resource allocations per Pod in terms of NUMA locality hints.
 	GetPodTopologyHints(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) map[string][]TopologyHint
 	// AllocatePod is called to trigger the allocation of resources to a pod.
-	AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission, see Allocate.
+	AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) error
 	// Allocate triggers resource allocation to occur on the HintProvider after
 	// all hints have been gathered and the aggregated Hint is available via a
 	// call to Store.GetAffinity().
-	Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission, which the Topology Manager
+	// runs only for an AdmitTransactionalHintProvider and an update. The
+	// provider prepares the assignment as in a real admission, but must not
+	// count it in the metrics of the admission attempts.
+	Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error
 }
 
 // AdmitTransactionalHintProvider is an optional extension of HintProvider for providers
@@ -177,7 +182,7 @@ type AdmitTransactionalHintProvider interface {
 	// was prepared for the pod, also when the Topology Manager did not get
 	// the hints of the pod or did not call Allocate and AllocatePod for it.
 	// In a dry run of an update, the Topology Manager calls Allocate and
-	// AllocatePod as in a real admission; the dry run always ends with
+	// AllocatePod with dryRun set; the dry run always ends with
 	// lifecycle.AdmitFailure.
 	CompleteAdmit(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, result lifecycle.AdmitResult)
 }

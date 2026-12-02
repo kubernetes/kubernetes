@@ -758,7 +758,7 @@ func runStaticPolicyTestCase(t *testing.T, testCase staticPolicyTest) {
 	}
 
 	container := &testCase.pod.Spec.Containers[0]
-	err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation)
+	err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation, false)
 	if !reflect.DeepEqual(err, testCase.expErr) {
 		t.Errorf("StaticPolicy Allocate() error (%v). expected add error: %q but got: %q",
 			testCase.description, testCase.expErr, err)
@@ -817,7 +817,7 @@ func TestStaticPolicyAllocateRecordsBaseline(t *testing.T) {
 	pod := makePod("testPod", "testContainer", "2000m", "2000m") // any allocation triggering exclusive CPU assignment is fine
 	container := &pod.Spec.Containers[0]                         // shortcut
 
-	if err := policy.Allocate(logger, st, pod, container, lifecycle.AddOperation); err != nil {
+	if err := policy.Allocate(logger, st, pod, container, lifecycle.AddOperation, false); err != nil {
 		t.Fatalf("Allocate() failed: %v", err)
 	}
 
@@ -875,7 +875,7 @@ func TestStaticPolicyReuseCPUs(t *testing.T) {
 
 		// allocate
 		for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
-			_ = policy.Allocate(logger, st, pod, container, lifecycle.AddOperation)
+			_ = policy.Allocate(logger, st, pod, container, lifecycle.AddOperation, false)
 		}
 		if !st.defaultCPUSet.Equals(testCase.expDefaultCPUSetAfterAdd) {
 			t.Errorf("StaticPolicy Allocate() error (%v). expected default cpuset %s but got %s",
@@ -932,7 +932,7 @@ func TestStaticPolicyDoNotReuseCPUs(t *testing.T) {
 
 		// allocate
 		for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
-			err := policy.Allocate(logger, st, pod, container, lifecycle.AddOperation)
+			err := policy.Allocate(logger, st, pod, container, lifecycle.AddOperation, false)
 			if err != nil {
 				t.Errorf("StaticPolicy Allocate() error (%v). expected no error but got %v",
 					testCase.description, err)
@@ -1289,7 +1289,7 @@ func TestStaticPolicyAddWithResvList(t *testing.T) {
 		}
 
 		container := &testCase.pod.Spec.Containers[0]
-		err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation)
+		err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation, false)
 		if !reflect.DeepEqual(err, testCase.expErr) {
 			t.Errorf("StaticPolicy Allocate() error (%v). expected add error: %v but got: %v",
 				testCase.description, testCase.expErr, err)
@@ -2059,7 +2059,7 @@ func TestStaticPolicyAddWithUncoreAlignment(t *testing.T) {
 
 			for idx := range testCase.pod.Spec.Containers {
 				container := &testCase.pod.Spec.Containers[idx]
-				err := policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation)
+				err := policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation, false)
 				if err != nil {
 					t.Fatalf("Allocate failed: pod=%q container=%q", testCase.pod.UID, container.Name)
 				}
@@ -3206,7 +3206,7 @@ func TestStaticPolicyLifecycleAllocate(t *testing.T) {
 			pod := makeMultiContainerPod(nil, []struct{ request, limit string }{{"1", "2"}})
 			container := pod.Spec.Containers[0]
 
-			err = policy.Allocate(logger, st, pod, &container, testCase.operation)
+			err = policy.Allocate(logger, st, pod, &container, testCase.operation, false)
 			require.NoError(t, err)
 
 			underlier, ok := logger.GetSink().(ktesting.Underlier)
@@ -3776,7 +3776,7 @@ func TestStaticPolicyAdmissionRejectionType(t *testing.T) {
 				defaultCPUSet: tc.defaultCPUSet,
 			}
 			pod := makePod("fakePod", "fakeContainer", tc.request, tc.request)
-			res := admission.GetPodAdmitResult(policy.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+			res := admission.GetPodAdmitResult(policy.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 			if res.Admit {
 				t.Fatalf("expected Admit=false, got %+v", res)
 			}
@@ -3829,7 +3829,7 @@ func TestStaticPolicyAddWithResizedAllocation(t *testing.T) {
 			unsatisfiable := map[string][]topologymanager.TopologyHint{string(v1.ResourceCPU): {}}
 			require.Equal(t, unsatisfiable, hints, "the hints must not be satisfiable")
 			require.Equal(t, unsatisfiable, podHints, "the pod hints must not be satisfiable")
-			require.NoError(t, policy.Allocate(logger, s, tc.pod, &tc.pod.Spec.Containers[0], lifecycle.AddOperation))
+			require.NoError(t, policy.Allocate(logger, s, tc.pod, &tc.pod.Spec.Containers[0], lifecycle.AddOperation, false))
 
 			require.Equal(t, before.GetCPUAssignments(), s.GetCPUAssignments(), "assignments")
 			require.True(t, before.GetDefaultCPUSet().Equals(s.GetDefaultCPUSet()), "expected default %s, got %s", before.GetDefaultCPUSet(), s.GetDefaultCPUSet())
@@ -3885,7 +3885,7 @@ func TestStaticPolicyAddWithResizedAllocationExclusiveCPUs(t *testing.T) {
 			pod := makePod("pod", "c1", fmt.Sprint(tc.size), fmt.Sprint(tc.size))
 			hints := policy.GetTopologyHints(logger, s, pod, &pod.Spec.Containers[0], lifecycle.AddOperation)
 			require.NotEmpty(t, hints[string(v1.ResourceCPU)], "the hints of the resize must be generated")
-			require.NoError(t, policy.Allocate(logger, s, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+			require.NoError(t, policy.Allocate(logger, s, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 
 			c1, _ := s.GetCPUSet("pod", "c1")
 			require.Equal(t, tc.size, c1.Size(), "c1 must get the allocated number of CPUs, got %s", c1)

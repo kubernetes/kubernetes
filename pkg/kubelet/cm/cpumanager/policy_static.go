@@ -968,16 +968,17 @@ func (p *staticPolicy) enforceSMTAlignment(s state.State, numCPUs int, currently
 	return nil
 }
 
-func (p *staticPolicy) Allocate(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) (rerr error) {
-	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod), "podUID", pod.UID, "containerName", container.Name, "operation", operation)
+func (p *staticPolicy) Allocate(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) (rerr error) {
+	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod), "podUID", pod.UID, "containerName", container.Name, "operation", operation, "dryRun", dryRun)
 	logger.Info("Allocate start") // V=0 for backward compatibility
 	defer logger.V(2).Info("Allocate end")
 
 	switch operation {
 	case lifecycle.AddOperation:
+		// An add is never run in dry run.
 		return p.allocateForAdd(logger, s, pod, container)
 	case lifecycle.UpdateOperation:
-		return p.allocateForResize(logger, s, pod, container, operation)
+		return p.allocateForResize(logger, s, pod, container, operation, dryRun)
 	default:
 		logger.V(2).Info("CPU Manager container-level resource allocation skipped, operation not supported by the static CPU manager policy")
 		return nil
@@ -1029,7 +1030,7 @@ func (p *staticPolicy) allocateForAdd(logger klog.Logger, s state.State, pod *v1
 			// Without InPlacePodVerticalScalingExclusiveCPUs the assignment is
 			// kept, as any other assignment present in the state.
 			logger.Info("Static policy: container already present in state with a different number of CPUs, resizing", "cpuset", cset, "requestedSize", numCPUs)
-			if err := p.allocateForResize(logger, s, pod, container, lifecycle.AddOperation); err != nil {
+			if err := p.allocateForResize(logger, s, pod, container, lifecycle.AddOperation, false); err != nil {
 				return err
 			}
 			// The resize may have changed the CPU set of the container.
@@ -1074,7 +1075,10 @@ func (p *staticPolicy) allocateForAdd(logger klog.Logger, s state.State, pod *v1
 //   - lifecycle.AddOperation: allocateForAdd, for a pod admitted again with a
 //     resize that was not applied, on the state. allocateForAdd counts the
 //     attempt, so only the metrics derived from the result are published here.
-func (p *staticPolicy) allocateForResize(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) (rerr error) {
+//
+// In a dry run of a resize, dryRun is set and the attempt is not counted: the
+// admission always fails, and another admit handler already rejected it.
+func (p *staticPolicy) allocateForResize(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) (rerr error) {
 	logger = klog.LoggerWithValues(logger, "podUID", pod.UID, "containerName", container.Name)
 
 	resizeFeasibility := p.checkResizeFeasibility(logger, s, pod, container)
@@ -1095,7 +1099,7 @@ func (p *staticPolicy) allocateForResize(logger klog.Logger, s state.State, pod 
 	}
 
 	// container belongs in an exclusively allocated pool
-	if operation == lifecycle.UpdateOperation {
+	if operation == lifecycle.UpdateOperation && !dryRun {
 		metrics.CPUManagerPinningRequestsTotal.Inc()
 		defer func() {
 			if rerr != nil {

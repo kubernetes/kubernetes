@@ -175,7 +175,7 @@ func (s *scope) allocateAlignedResources(ctx context.Context, pod *v1.Pod, conta
 		if skipAllocationInDryRun(provider, operation, dryRun) {
 			continue
 		}
-		err := provider.Allocate(ctx, pod, container, operation)
+		err := provider.Allocate(ctx, pod, container, operation, dryRun)
 		if err != nil {
 			return err
 		}
@@ -188,7 +188,7 @@ func (s *scope) allocatePodAlignedResources(logger klog.Logger, pod *v1.Pod, ope
 		if skipAllocationInDryRun(provider, operation, dryRun) {
 			continue
 		}
-		err := provider.AllocatePod(logger, pod, operation)
+		err := provider.AllocatePod(logger, pod, operation, dryRun)
 		if err != nil {
 			return err
 		}

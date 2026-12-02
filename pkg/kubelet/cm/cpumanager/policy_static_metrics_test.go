@@ -416,7 +416,7 @@ func TestStaticPolicyMetricsContainerAllocationAndRelease(t *testing.T) {
 
 	pod := makePod("podUID", "cont", "2", "2")
 
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}})
 
 	require.NoError(t, p.RemoveContainer(logger, st, "podUID", "cont"))
@@ -435,11 +435,11 @@ func TestStaticPolicyMetricsInitContainerCPUReuseCountedOnce(t *testing.T) {
 		[]struct{ request, limit string }{{"4000m", "4000m"}},
 		[]struct{ request, limit string }{{"2000m", "2000m"}})
 
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.InitContainers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.InitContainers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}})
 
 	// The app container reuses 2 CPUs of the init container, so the gauges must not change.
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}})
 
 	require.NoError(t, p.RemoveContainer(logger, st, "podUID", "initContainer-0"))
@@ -459,10 +459,10 @@ func TestStaticPolicyMetricsAllocationSkippedForContainerAlreadyInState(t *testi
 
 	pod := makePod("podUID", "cont", "2", "2")
 
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}})
 
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}})
 }
 
@@ -478,7 +478,7 @@ func TestStaticPolicyMetricsFailedContainerAllocation(t *testing.T) {
 	// More exclusive CPUs than the node has, so the allocation must fail.
 	pod := makePod("podUID", "cont", "9", "9")
 
-	require.Error(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.Error(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, idle)
 }
 
@@ -505,7 +505,7 @@ func TestStaticPolicyMetricsReleaseOfUnknownContainer(t *testing.T) {
 
 	pod := makePod("podUID", "cont", "2", "2")
 
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}})
 
 	require.NoError(t, p.RemoveContainer(logger, st, "podUID", "no-such-container"))
@@ -655,10 +655,10 @@ func TestStaticPolicyMetricsPodLevelNonIntegralCPUsWithIntegralContainer(t *test
 	require.False(t, hasPodCPUSet, "no pod-level CPU set should be allocated")
 
 	// The integral container still gets a node-scope exclusive allocation through the container-scope path.
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 9000, perNUMA: map[string]float64{"0": 2, "1": 0}})
 
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[1], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[1], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 9000, perNUMA: map[string]float64{"0": 2, "1": 0}})
 
 	require.NoError(t, p.RemoveContainer(logger, st, "mixed-pod", "gu-container"))
@@ -855,12 +855,12 @@ func TestStaticPolicyMetricsPerNUMA(t *testing.T) {
 	assertCPUMetrics(t, idle)
 
 	podA := makePod("podA", "contA", "2", "2")
-	require.NoError(t, p.Allocate(logger, st, podA, &podA.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, podA, &podA.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 9000, perNUMA: map[string]float64{"0": 2, "1": 0}})
 
 	p.affinity = topologymanager.NewFakeManagerWithHint(logger, hintNUMA1)
 	podB := makePod("podB", "contB", "2", "2")
-	require.NoError(t, p.Allocate(logger, st, podB, &podB.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, podB, &podB.Spec.Containers[0], lifecycle.AddOperation, false))
 	assertCPUMetrics(t, cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 7000, perNUMA: map[string]float64{"0": 2, "1": 2}})
 
 	// The NUMA node 0 series must drop to zero, not disappear or keep the last value.
@@ -881,8 +881,8 @@ func TestStaticPolicyMetricsRestartConsistencyContainerScope(t *testing.T) {
 	pod := makeMultiContainerPod(
 		[]struct{ request, limit string }{{"4000m", "4000m"}},
 		[]struct{ request, limit string }{{"2000m", "2000m"}})
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.InitContainers[0], lifecycle.AddOperation))
-	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.InitContainers[0], lifecycle.AddOperation, false))
+	require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	busy := readCPUMetrics(t)
 
 	// A kubelet restart recomputes the gauges from the checkpointed state, which
@@ -1020,14 +1020,14 @@ func TestStaticPolicyMetricsResize(t *testing.T) {
 		activePods:      func() []*v1.Pod { return []*v1.Pod{pod} },
 	}
 	require.NoError(t, p.Start(logger, m.state))
-	require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	allocated := cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}}
 	assertCPUMetrics(t, allocated)
 
 	resize := func(pod *v1.Pod, result lifecycle.AdmitResult) error {
 		t.Helper()
 		m.GetTopologyHints(logger, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation)
-		err := m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation)
+		err := m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation, false)
 		m.CompleteAdmit(ctx, pod, lifecycle.UpdateOperation, result)
 		return err
 	}
@@ -1067,7 +1067,7 @@ func TestStaticPolicyMetricsResize(t *testing.T) {
 	// updated at once, and the attempt is counted once.
 	before = readResizeCounters(t)
 	scaledDown := makePod("podUID", "cont", "2", "2")
-	require.NoError(t, p.Allocate(logger, m.state, scaledDown, &scaledDown.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, p.Allocate(logger, m.state, scaledDown, &scaledDown.Spec.Containers[0], lifecycle.AddOperation, false))
 	requireResizeCounters(t, before, resizeCounters{pinningRequests: 1, allocations: 1})
 	assertCPUMetrics(t, allocated)
 }
