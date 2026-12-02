@@ -19,6 +19,8 @@ package topologymanager
 import (
 	"context"
 	"fmt"
+	"math"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -28,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	basemetrics "k8s.io/component-base/metrics"
+	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/klog/v2"
 
 	cadvisorapi "github.com/google/cadvisor/lib/model"
@@ -36,6 +40,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
+	"k8s.io/kubernetes/pkg/kubelet/metrics"
 )
 
 func NewTestBitMask(sockets ...int) bitmask.BitMask {
@@ -994,59 +999,269 @@ func TestAdmitDryRun(t *testing.T) {
 		},
 		Status: v1.PodStatus{QOSClass: v1.PodQOSGuaranteed},
 	}
+	aligned := []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0), Preferred: true}}
+	notAligned := []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0, 1), Preferred: false}}
+	singleNUMANode := func() Policy { return NewSingleNumaNodePolicy(numaInfo, PolicyOptions{}) }
+
 	tcases := []struct {
-		name          string
-		scope         Scope
-		hints         []TopologyHint
-		expectedAdmit bool
+		name        string
+		scope       Scope
+		operation   lifecycle.Operation
+		dryRun      bool
+		hints       []TopologyHint
+		allocateErr error
+
+		expectedAdmit         bool
+		expectedReason        string
+		expectedRejectionType lifecycle.RejectionType
+		// expectedDryRuns is the dryRun of each allocation of the transactional provider.
+		expectedDryRuns []bool
+		// expectedAllocated tells whether the non-transactional provider allocated.
+		expectedAllocated bool
+		expectedHint      TopologyHint
+		expectedMetrics   tmAdmissionMetrics
 	}{{
-		name:          "container scope, aligned",
-		scope:         NewContainerScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
-		hints:         []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0), Preferred: true}},
+		name:            "container scope, aligned",
+		scope:           NewContainerScope(singleNUMANode()),
+		operation:       lifecycle.UpdateOperation,
+		dryRun:          true,
+		hints:           aligned,
+		expectedAdmit:   true,
+		expectedDryRuns: []bool{true},
+		expectedHint:    aligned[0],
+	}, {
+		name:                  "container scope, not aligned",
+		scope:                 NewContainerScope(singleNUMANode()),
+		operation:             lifecycle.UpdateOperation,
+		dryRun:                true,
+		hints:                 notAligned,
+		expectedReason:        ErrorTopologyAffinity,
+		expectedRejectionType: lifecycle.RejectionBlocked,
+	}, {
+		name:                  "container scope, allocation error",
+		scope:                 NewContainerScope(singleNUMANode()),
+		operation:             lifecycle.UpdateOperation,
+		dryRun:                true,
+		hints:                 aligned,
+		allocateErr:           infeasibleTestError{},
+		expectedReason:        infeasibleTestError{}.Type(),
+		expectedRejectionType: lifecycle.RejectionInfeasible,
+		expectedDryRuns:       []bool{true},
+		expectedHint:          aligned[0],
+	}, {
+		name:            "pod scope, aligned",
+		scope:           NewPodScope(singleNUMANode()),
+		operation:       lifecycle.UpdateOperation,
+		dryRun:          true,
+		hints:           aligned,
+		expectedAdmit:   true,
+		expectedDryRuns: []bool{true},
+		expectedHint:    aligned[0],
+	}, {
+		name:                  "pod scope, not aligned",
+		scope:                 NewPodScope(singleNUMANode()),
+		operation:             lifecycle.UpdateOperation,
+		dryRun:                true,
+		hints:                 notAligned,
+		expectedReason:        ErrorTopologyAffinity,
+		expectedRejectionType: lifecycle.RejectionBlocked,
+	}, {
+		name:                  "pod scope, allocation error",
+		scope:                 NewPodScope(singleNUMANode()),
+		operation:             lifecycle.UpdateOperation,
+		dryRun:                true,
+		hints:                 aligned,
+		allocateErr:           infeasibleTestError{},
+		expectedReason:        infeasibleTestError{}.Type(),
+		expectedRejectionType: lifecycle.RejectionInfeasible,
+		expectedDryRuns:       []bool{true},
+		expectedHint:          aligned[0],
+	}, {
+		name:            "none scope",
+		scope:           NewNoneScope(),
+		operation:       lifecycle.UpdateOperation,
+		dryRun:          true,
+		expectedAdmit:   true,
+		expectedDryRuns: []bool{true},
+	}, {
+		name:                  "none scope, allocation error",
+		scope:                 NewNoneScope(),
+		operation:             lifecycle.UpdateOperation,
+		dryRun:                true,
+		allocateErr:           infeasibleTestError{},
+		expectedReason:        infeasibleTestError{}.Type(),
+		expectedRejectionType: lifecycle.RejectionInfeasible,
+		expectedDryRuns:       []bool{true},
+	}, {
+		// An add is never run in dry run, but if it were, no provider would allocate.
+		name:          "dry run of an add",
+		scope:         NewContainerScope(singleNUMANode()),
+		operation:     lifecycle.AddOperation,
+		dryRun:        true,
+		hints:         aligned,
 		expectedAdmit: true,
+		expectedHint:  aligned[0],
 	}, {
-		name:          "container scope, not aligned",
-		scope:         NewContainerScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
-		hints:         []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0, 1), Preferred: false}},
-		expectedAdmit: false,
+		// The cases below are not dry runs: they check that the metrics checked above are counted.
+		name:              "not a dry run, container scope, aligned",
+		scope:             NewContainerScope(singleNUMANode()),
+		operation:         lifecycle.UpdateOperation,
+		hints:             aligned,
+		expectedAdmit:     true,
+		expectedDryRuns:   []bool{false},
+		expectedAllocated: true,
+		expectedHint:      aligned[0],
+		expectedMetrics:   tmAdmissionMetrics{requests: 1, durations: 1, aligned: 1},
 	}, {
-		name:          "pod scope, aligned",
-		scope:         NewPodScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
-		hints:         []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0), Preferred: true}},
-		expectedAdmit: true,
+		name:                  "not a dry run, container scope, not aligned",
+		scope:                 NewContainerScope(singleNUMANode()),
+		operation:             lifecycle.UpdateOperation,
+		hints:                 notAligned,
+		expectedReason:        ErrorTopologyAffinity,
+		expectedRejectionType: lifecycle.RejectionBlocked,
+		expectedMetrics:       tmAdmissionMetrics{requests: 1, errors: 1, durations: 1, alignmentFailures: 1},
 	}, {
-		name:          "pod scope, not aligned",
-		scope:         NewPodScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
-		hints:         []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0, 1), Preferred: false}},
-		expectedAdmit: false,
-	}, {
-		name:          "none scope",
-		scope:         NewNoneScope(),
-		expectedAdmit: true,
+		name:                  "not a dry run, pod scope, allocation error",
+		scope:                 NewPodScope(singleNUMANode()),
+		operation:             lifecycle.UpdateOperation,
+		hints:                 aligned,
+		allocateErr:           infeasibleTestError{},
+		expectedReason:        infeasibleTestError{}.Type(),
+		expectedRejectionType: lifecycle.RejectionInfeasible,
+		expectedDryRuns:       []bool{false},
+		expectedAllocated:     true,
+		expectedHint:          aligned[0],
+		expectedMetrics:       tmAdmissionMetrics{requests: 1, errors: 1, durations: 1},
 	}}
 
+	metrics.Register()
 	for _, tc := range tcases {
 		t.Run(tc.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)
-			tracker := &trackingHintProvider{hints: map[string][]TopologyHint{"resource": tc.hints}}
+			hints := map[string][]TopologyHint{"resource": tc.hints}
+			// The transactional provider is added after the other one, to check
+			// that skipping the other one does not stop the allocation.
+			other := &trackingHintProvider{hints: hints}
+			transactional := &trackingTransactionalHintProvider{trackingHintProvider: trackingHintProvider{hints: hints}, allocateErr: tc.allocateErr}
 			m := manager{scope: tc.scope}
-			tc.scope.AddHintProvider(tCtx.Logger(), tracker)
+			tc.scope.AddHintProvider(tCtx.Logger(), other)
+			tc.scope.AddHintProvider(tCtx.Logger(), transactional)
 
-			actual := m.Admit(tCtx, &lifecycle.PodAdmitAttributes{Pod: pod, Operation: lifecycle.UpdateOperation, DryRun: true})
+			before := readTMAdmissionMetrics(t)
+			actual := m.Admit(tCtx, &lifecycle.PodAdmitAttributes{Pod: pod, Operation: tc.operation, DryRun: tc.dryRun})
 			if actual.Admit != tc.expectedAdmit {
 				t.Errorf("Expected Admit to be %v got %v", tc.expectedAdmit, actual.Admit)
 			}
-			if !actual.Admit && actual.Reason != ErrorTopologyAffinity {
-				t.Errorf("Expected Reason to be %v got %v", ErrorTopologyAffinity, actual.Reason)
+			if actual.Reason != tc.expectedReason {
+				t.Errorf("Expected Reason to be %q got %q", tc.expectedReason, actual.Reason)
 			}
-			if tracker.allocatePodCalled || tracker.allocateContainerCalled {
-				t.Errorf("Expected no allocation in dry run")
+			if actual.RejectionType != tc.expectedRejectionType {
+				t.Errorf("Expected RejectionType to be %v got %v", tc.expectedRejectionType, actual.RejectionType)
 			}
-			if hint := tc.scope.GetAffinity(tCtx.Logger(), string(pod.UID), "c1"); hint.NUMANodeAffinity != nil {
-				t.Errorf("Expected no stored topology hint in dry run, got %v", hint)
+			if !slices.Equal(transactional.dryRuns, tc.expectedDryRuns) {
+				t.Errorf("Expected the transactional provider to allocate with dryRun %v, got %v", tc.expectedDryRuns, transactional.dryRuns)
+			}
+			if allocated := other.allocatePodCalled || other.allocateContainerCalled; allocated != tc.expectedAllocated {
+				t.Errorf("Expected the non-transactional provider to allocate: %v, got %v", tc.expectedAllocated, allocated)
+			}
+			// The hints are stored in dry run too, for the providers that allocate.
+			if hint := tc.scope.GetAffinity(tCtx.Logger(), string(pod.UID), "c1"); !reflect.DeepEqual(hint, tc.expectedHint) {
+				t.Errorf("Expected stored topology hint %v, got %v", tc.expectedHint, hint)
+			}
+			if got := readTMAdmissionMetrics(t).sub(before); !got.inDelta(tc.expectedMetrics) {
+				t.Errorf("Expected growth of the admission metrics %+v, got %+v", tc.expectedMetrics, got)
 			}
 		})
 	}
+}
+
+// trackingTransactionalHintProvider is a trackingHintProvider implementing
+// AdmitTransactionalHintProvider, which records the dryRun of its allocations.
+type trackingTransactionalHintProvider struct {
+	trackingHintProvider
+	allocateErr error
+	dryRuns     []bool
+}
+
+func (m *trackingTransactionalHintProvider) AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) error {
+	m.dryRuns = append(m.dryRuns, dryRun)
+	_ = m.trackingHintProvider.AllocatePod(logger, pod, operation, dryRun)
+	return m.allocateErr
+}
+
+func (m *trackingTransactionalHintProvider) Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error {
+	m.dryRuns = append(m.dryRuns, dryRun)
+	_ = m.trackingHintProvider.Allocate(ctx, pod, container, operation, dryRun)
+	return m.allocateErr
+}
+
+func (m *trackingTransactionalHintProvider) CompleteAdmit(_ context.Context, _ *v1.Pod, _ lifecycle.Operation, _ lifecycle.AdmitResult) {
+}
+
+// infeasibleTestError is an allocation error, such as the CPU manager returns for an
+// infeasible resize.
+type infeasibleTestError struct{}
+
+func (infeasibleTestError) Error() string { return "infeasible" }
+func (infeasibleTestError) Type() string  { return "InfeasibleTestError" }
+func (infeasibleTestError) RejectionType() lifecycle.RejectionType {
+	return lifecycle.RejectionInfeasible
+}
+
+// tmAdmissionMetrics holds the admission metrics of the Topology Manager. The alignment
+// metrics are summed over the container and the pod scope.
+type tmAdmissionMetrics struct {
+	requests          float64
+	errors            float64
+	durations         uint64
+	aligned           float64
+	alignmentFailures float64
+}
+
+func (m tmAdmissionMetrics) sub(o tmAdmissionMetrics) tmAdmissionMetrics {
+	return tmAdmissionMetrics{
+		requests:          m.requests - o.requests,
+		errors:            m.errors - o.errors,
+		durations:         m.durations - o.durations,
+		aligned:           m.aligned - o.aligned,
+		alignmentFailures: m.alignmentFailures - o.alignmentFailures,
+	}
+}
+
+// inDelta reports whether the metrics are equal to o, the counters within a small delta.
+func (m tmAdmissionMetrics) inDelta(o tmAdmissionMetrics) bool {
+	const delta = 0.001
+	inDelta := func(a, b float64) bool { return math.Abs(a-b) <= delta }
+	return inDelta(m.requests, o.requests) &&
+		inDelta(m.errors, o.errors) &&
+		m.durations == o.durations &&
+		inDelta(m.aligned, o.aligned) &&
+		inDelta(m.alignmentFailures, o.alignmentFailures)
+}
+
+func readTMAdmissionMetrics(t *testing.T) tmAdmissionMetrics {
+	t.Helper()
+	counter := func(m basemetrics.CounterMetric) float64 {
+		t.Helper()
+		v, err := testutil.GetCounterMetricValue(m)
+		if err != nil {
+			t.Fatalf("Failed to read a counter: %v", err)
+		}
+		return v
+	}
+	durations, err := testutil.GetHistogramMetricCount(metrics.TopologyManagerAdmissionDuration.ObserverMetric)
+	if err != nil {
+		t.Fatalf("Failed to read %s: %v", "topology_manager_admission_duration_ms", err)
+	}
+	var m tmAdmissionMetrics
+	m.requests = counter(metrics.TopologyManagerAdmissionRequestsTotal)
+	m.errors = counter(metrics.TopologyManagerAdmissionErrorsTotal)
+	m.durations = durations
+	for _, scope := range []string{metrics.AlignScopeContainer, metrics.AlignScopePod} {
+		m.aligned += counter(metrics.ContainerAlignedComputeResources.WithLabelValues(scope, metrics.AlignedNUMANode))
+		m.alignmentFailures += counter(metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(scope, metrics.AlignedNUMANode))
+	}
+	return m
 }
 
 // mockAdmitTransactionalHintProvider is a HintProvider implementing AdmitTransactionalHintProvider

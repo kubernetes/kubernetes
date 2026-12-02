@@ -1003,8 +1003,8 @@ func requireResizeCounters(t *testing.T, before resizeCounters, expectedGrowth r
 
 // TestStaticPolicyMetricsResize checks that a resize, which is allocated on the
 // scratch state of the admission, updates the metrics derived from its result
-// only once it is committed, and that an attempt that changes no CPUs updates
-// no metric.
+// only once it is committed, and that an attempt that changes no CPUs, or a dry
+// run, updates no metric.
 func TestStaticPolicyMetricsResize(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.InPlacePodVerticalScalingExclusiveCPUs, true)
 	logger, ctx := ktesting.NewTestContext(t)
@@ -1024,29 +1024,29 @@ func TestStaticPolicyMetricsResize(t *testing.T) {
 	allocated := cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}}
 	assertCPUMetrics(t, allocated)
 
-	resize := func(pod *v1.Pod, result lifecycle.AdmitResult) error {
+	resize := func(pod *v1.Pod, dryRun bool, result lifecycle.AdmitResult) error {
 		t.Helper()
 		m.GetTopologyHints(logger, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation)
-		err := m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation, false)
+		err := m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation, dryRun)
 		m.CompleteAdmit(ctx, pod, lifecycle.UpdateOperation, result)
 		return err
 	}
 
 	scaledUp := makePod("podUID", "cont", "4", "4")
 	before := readResizeCounters(t)
-	require.NoError(t, resize(scaledUp, lifecycle.AdmitFailure))
+	require.NoError(t, resize(scaledUp, false, lifecycle.AdmitFailure))
 	requireResizeCounters(t, before, resizeCounters{pinningRequests: 1})
 	assertCPUMetrics(t, allocated)
 
 	before = readResizeCounters(t)
-	require.NoError(t, resize(scaledUp, lifecycle.AdmitSuccess))
+	require.NoError(t, resize(scaledUp, false, lifecycle.AdmitSuccess))
 	requireResizeCounters(t, before, resizeCounters{pinningRequests: 1, allocations: 1})
 	resized := cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}}
 	assertCPUMetrics(t, resized)
 
 	// The exclusive CPUs do not change, as when only memory is resized.
 	before = readResizeCounters(t)
-	require.NoError(t, resize(scaledUp, lifecycle.AdmitSuccess))
+	require.NoError(t, resize(scaledUp, false, lifecycle.AdmitSuccess))
 	requireResizeCounters(t, before, resizeCounters{})
 	assertCPUMetrics(t, resized)
 
@@ -1054,13 +1054,25 @@ func TestStaticPolicyMetricsResize(t *testing.T) {
 	// not have the reason v1.PodReasonInfeasible, so that the allocation
 	// manager counts the rejection in pod_infeasible_resizes_total.
 	before = readResizeCounters(t)
-	err := resize(makePod("podUID", "cont", "8", "8"), lifecycle.AdmitFailure)
+	err := resize(makePod("podUID", "cont", "8", "8"), false, lifecycle.AdmitFailure)
 	require.Error(t, err)
 	result := admission.GetPodAdmitResult(err)
 	require.Equal(t, lifecycle.RejectionInfeasible, result.RejectionType)
 	require.NotEqual(t, v1.PodReasonInfeasible, result.Reason)
 	requireResizeCounters(t, before, resizeCounters{pinningRequests: 1, pinningErrors: 1})
 	assertCPUMetrics(t, resized)
+
+	// A dry run allocates as a real admission, which always fails, but it is not
+	// counted: another admit handler already rejected the resize.
+	before = readResizeCounters(t)
+	require.NoError(t, resize(makePod("podUID", "cont", "2", "2"), true, lifecycle.AdmitFailure))
+	err = resize(makePod("podUID", "cont", "8", "8"), true, lifecycle.AdmitFailure)
+	require.Error(t, err)
+	require.Equal(t, lifecycle.RejectionInfeasible, admission.GetPodAdmitResult(err).RejectionType)
+	requireResizeCounters(t, before, resizeCounters{})
+	assertCPUMetrics(t, resized)
+	cset, _ := m.state.GetCPUSet("podUID", "cont")
+	require.Equal(t, 4, cset.Size(), "a dry run must not change the state")
 
 	// A pod admitted again with a resize that was not applied, for example
 	// after a kubelet restart, is resized on the state, so the metrics are
