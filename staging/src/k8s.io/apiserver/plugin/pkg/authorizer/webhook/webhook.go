@@ -881,7 +881,7 @@ func shouldCache(attr authorizer.Attributes) bool {
 			return false
 		}
 	}
-	
+
 	labelRequirements, _ := attr.GetLabelSelector()
 	for _, requirement := range labelRequirements {
 		controlledAttrSize += int64(len(requirement.Key()))
@@ -893,7 +893,7 @@ func shouldCache(attr authorizer.Attributes) bool {
 			return false
 		}
 	}
-	
+
 	return controlledAttrSize < maxControlledAttrCacheSize
 }
 
