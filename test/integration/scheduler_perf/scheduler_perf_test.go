@@ -17,6 +17,7 @@ limitations under the License.
 package benchmark
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -106,7 +107,7 @@ func TestApplyThreshold(t *testing.T) {
 	tests := []struct {
 		name      string
 		items     []DataItem
-		threshold float64
+		threshold threshold
 		selector  thresholdMetricSelector
 		wantErr   bool
 		errCount  int
@@ -114,7 +115,7 @@ func TestApplyThreshold(t *testing.T) {
 		{
 			name:      "no items, should pass",
 			items:     []DataItem{},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "TargetMetric",
 				DataBucket: "Average",
@@ -129,7 +130,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 10},
 				},
 			},
-			threshold: 0,
+			threshold: threshold{value: 0},
 			selector: thresholdMetricSelector{
 				Name:        "TargetMetric",
 				DataBucket:  "Average",
@@ -145,7 +146,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 10},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "TargetMetric",
 				DataBucket: "Average",
@@ -160,7 +161,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 10},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "TargetMetric",
 				Labels:     map[string]string{"plugin": "bar"},
@@ -176,7 +177,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 10},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "TargetMetric",
 				Labels:     map[string]string{"plugin": "foo"},
@@ -192,7 +193,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 100},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "TargetMetric",
 				DataBucket: "99Perc",
@@ -207,7 +208,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 100},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:        "Throughput",
 				DataBucket:  "Average",
@@ -223,7 +224,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 10},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:        "Throughput",
 				DataBucket:  "Average",
@@ -239,7 +240,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 10},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:        "Latency",
 				DataBucket:  "Average",
@@ -255,7 +256,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 100},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:        "Latency",
 				DataBucket:  "Average",
@@ -271,7 +272,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 30},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "Throughput",
 				DataBucket: "Average",
@@ -290,7 +291,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 20},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:       "Throughput",
 				DataBucket: "Average",
@@ -310,7 +311,7 @@ func TestApplyThreshold(t *testing.T) {
 					Data:   map[string]float64{"Average": 100},
 				},
 			},
-			threshold: 50,
+			threshold: threshold{value: 50},
 			selector: thresholdMetricSelector{
 				Name:        "Throughput",
 				DataBucket:  "Average",
@@ -372,9 +373,74 @@ func TestApplyThresholdSafetyMargin(t *testing.T) {
 				Labels: map[string]string{"Metric": "Throughput"},
 				Data:   map[string]float64{"Average": tc.value},
 			}}
-			err := applyThreshold(items, 100, thresholdMetricSelector{Name: "Throughput", DataBucket: "Average", ExpectLower: tc.expectLower}, nil)
+			err := applyThreshold(items, threshold{value: 100}, thresholdMetricSelector{Name: "Throughput", DataBucket: "Average", ExpectLower: tc.expectLower}, nil)
 			if (err != nil) != tc.wantErr {
 				t.Errorf("wantErr=%v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestApplyThresholdWithTolerance(t *testing.T) {
+	for name, tc := range map[string]struct {
+		margin  float64
+		value   float64
+		wantErr bool
+	}{
+		"within-range-low":        {value: 98},
+		"within-range-high":       {value: 102},
+		"too-low":                 {value: 97.9, wantErr: true},
+		"too-high":                {value: 102.1, wantErr: true},
+		"margin-widens-low":       {margin: 40, value: 60},
+		"margin-widens-high":      {margin: 40, value: 170},
+		"margin-too-low":          {margin: 40, value: 58, wantErr: true},
+		"margin-too-high":         {margin: 40, value: 171, wantErr: true},
+		"full-margin-passes-low":  {margin: 100, value: 0.001},
+		"full-margin-passes-high": {margin: 100, value: 1e9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := thresholdSafetyMargin
+			t.Cleanup(func() { thresholdSafetyMargin = old })
+			thresholdSafetyMargin = tc.margin
+			items := []DataItem{{
+				Labels: map[string]string{"Metric": "Throughput"},
+				Data:   map[string]float64{"Average": tc.value},
+			}}
+			err := applyThreshold(items, threshold{value: 100, tolerancePercent: 2}, thresholdMetricSelector{Name: "Throughput", DataBucket: "Average"}, nil)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("wantErr=%v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestThresholdsUnmarshal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		input   string
+		want    thresholds
+		wantErr bool
+	}{
+		"number":         {input: `120`, want: thresholds{value: threshold{value: 120}}},
+		"with-tolerance": {input: `"417 +/- 2%"`, want: thresholds{value: threshold{value: 417, tolerancePercent: 2}}},
+		"without-spaces": {input: `"417.5+/-0.5%"`, want: thresholds{value: threshold{value: 417.5, tolerancePercent: 0.5}}},
+		"map": {
+			input: `{"a": 1, "b": "2 +/- 3%"}`,
+			want:  thresholds{valuesByTopic: map[string]threshold{"a": {value: 1}, "b": {value: 2, tolerancePercent: 3}}},
+		},
+		"missing-percent": {input: `"417 +/- 2"`, wantErr: true},
+		"zero-tolerance":  {input: `"100 +/- 0%"`, wantErr: true},
+		"garbage":         {input: `"abc"`, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got thresholds
+			err := json.Unmarshal([]byte(tc.input), &got)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("wantErr=%v, got %v", tc.wantErr, err)
+			}
+			if !tc.wantErr {
+				if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(thresholds{}, threshold{})); diff != "" {
+					t.Errorf("unexpected thresholds (-want, +got):\n%s", diff)
+				}
 			}
 		})
 	}

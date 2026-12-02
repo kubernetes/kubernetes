@@ -1650,7 +1650,7 @@ func TestMetricThreshold(t *testing.T) {
 			workload := &Workload{
 				Name: "some/workload",
 				Threshold: thresholds{
-					valuesByTopic: map[string]float64{"example": tc.thresholdValue},
+					valuesByTopic: map[string]threshold{"example": {value: tc.thresholdValue}},
 				},
 				ThresholdMetricSelector: tc.thresholdMetricSelector,
 			}
