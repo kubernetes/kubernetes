@@ -123,9 +123,9 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FSchedulingWithResourceClaimTemplate%2F5000pods_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra: 290 # 0.3% below median of last 20 runs (below all 10-run medians)
+      dra: "291 +/- 3%" # covers all 10-run medians (291-292) of the last 20 runs, plus 2% margin
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfSchedulingExperimental%2FSchedulingWithResourceClaimTemplate%2F5000pods_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_experimental: 290 # same as dra above
+      dra_experimental: "291 +/- 3%" # covers all 10-run medians (291-291) of the last 20 runs, plus 2% margin
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -151,9 +151,9 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FSchedulingWithResourceClaimTemplate%2Fempty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra: 201 # 0.7% below median of last 20 runs (below all 10-run medians)
+      dra: "203 +/- 3%" # covers all 10-run medians (202-204) of the last 20 runs, plus 2% margin
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfSchedulingExperimental%2FSchedulingWithResourceClaimTemplate%2Fempty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_experimental: 201 # same as dra above
+      dra_experimental: "202 +/- 3%" # covers all 10-run medians (201-203) of the last 20 runs, plus 2% margin
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -182,9 +182,9 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FSchedulingWithResourceClaimTemplate%2Fhalf_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra: 196 # 0.9% below median of last 20 runs (below all 10-run medians)
+      dra: "197 +/- 3%" # covers all 10-run medians (196-199) of the last 20 runs, plus 2% margin
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfSchedulingExperimental%2FSchedulingWithResourceClaimTemplate%2Fhalf_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_experimental: 196 # same as dra above
+      dra_experimental: "196 +/- 3%" # covers all 10-run medians (195-197) of the last 20 runs, plus 2% margin
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -213,9 +213,9 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FSchedulingWithResourceClaimTemplate%2Ffull_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra: 193 # 1.0% below median of last 20 runs (below all 10-run medians)
+      dra: "193 +/- 3%" # covers all 10-run medians (191-195) of the last 20 runs, plus 2% margin
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfSchedulingExperimental%2FSchedulingWithResourceClaimTemplate%2Ffull_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_experimental: 193 # same as dra above
+      dra_experimental: "194 +/- 3%" # covers all 10-run medians (192-195) of the last 20 runs, plus 2% margin
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -242,9 +242,9 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FSchedulingWithResourceClaimTemplate%2Fselector_empty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra: 189 # 0.6% below median of last 20 runs (below all 10-run medians)
+      dra: "190 +/- 3%" # covers all 10-run medians (189-191) of the last 20 runs, plus 2% margin
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfSchedulingExperimental%2FSchedulingWithResourceClaimTemplate%2Fselector_empty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_experimental: 189 # same as dra above
+      dra_experimental: "189 +/- 3%" # covers all 10-run medians (188-191) of the last 20 runs, plus 2% margin
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
@@ -277,9 +277,9 @@
     labels: [performance]
     threshold:
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2FSchedulingWithResourceClaimTemplate%2Fmatch_empty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra: 116 # 1.0% below median of last 20 runs (below all 10-run medians)
+      dra: "116 +/- 3%" # covers all 10-run medians (116-117) of the last 20 runs, plus 2% margin
       # https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfSchedulingExperimental%2FSchedulingWithResourceClaimTemplate%2Fmatch_empty_500nodes%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
-      dra_experimental: 116 # same as dra above
+      dra_experimental: "116 +/- 3.3%" # covers all 10-run medians (115-117) of the last 20 runs, plus 2% margin
     params:
       nodesWithDRA: 500
       nodesWithoutDRA: 0
