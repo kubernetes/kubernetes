@@ -794,7 +794,7 @@ func TestSpanLogSinkSlogBehavior(t *testing.T) {
 		}
 		err := slogtest.TestHandler(wrapped, func() []map[string]any {
 			var ms []map[string]any
-			for _, line := range bytes.Split(bytes.TrimSpace(slogtestBuf.Bytes()), []byte{'\n'}) {
+			for line := range bytes.SplitSeq(bytes.TrimSpace(slogtestBuf.Bytes()), []byte{'\n'}) {
 				if len(line) == 0 {
 					continue
 				}
