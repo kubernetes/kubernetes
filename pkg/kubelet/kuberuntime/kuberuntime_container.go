@@ -187,6 +187,52 @@ func calcRestartCountByLogDir(path string) (int, error) {
 	return restartCount, nil
 }
 
+var containerLogFilename = regexp.MustCompile(`^(0|[1-9][0-9]*)\.log(\.[0-9]{8}-[0-9]{6}(\.(gz|tmp))?)?$`)
+
+// cleanOrphanedContainerLogs removes logs from before the most recent orphaned attempt.
+// The caller has already started the current attempt after losing runtime state.
+func (m *kubeGenericRuntimeManager) cleanOrphanedContainerLogs(ctx context.Context, logDir string, currentAttempt int) {
+	logger := klog.FromContext(ctx)
+	entries, err := m.osInterface.ReadDir(logDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logger.Error(err, "Failed to read container log directory for orphan cleanup", "path", logDir)
+		}
+		return
+	}
+
+	logsByAttempt := make(map[int][]string)
+	var newestOrphan int
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		matches := containerLogFilename.FindStringSubmatch(name)
+		if matches == nil {
+			continue
+		}
+		attempt, err := strconv.Atoi(matches[1])
+		if err != nil || attempt >= currentAttempt {
+			continue
+		}
+		logsByAttempt[attempt] = append(logsByAttempt[attempt], name)
+		newestOrphan = max(newestOrphan, attempt)
+	}
+
+	for attempt, names := range logsByAttempt {
+		if attempt == newestOrphan {
+			continue
+		}
+		for _, name := range names {
+			path := filepath.Join(logDir, name)
+			if err := m.osInterface.Remove(path); err != nil && !os.IsNotExist(err) {
+				logger.Error(err, "Failed to remove orphaned container log", "path", path)
+			}
+		}
+	}
+}
+
 func (m *kubeGenericRuntimeManager) getPodRuntimeHandler(pod *v1.Pod) (podRuntimeHandler string, err error) {
 	// If RuntimeClassInImageCriAPI feature gate is enabled, pass runtimehandler
 	// information for the runtime class specified. If not runtime class is
@@ -240,6 +286,7 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 	// Step 2: create the container.
 	// For a new container, the RestartCount should be 0
 	restartCount := 0
+	var recoveredLogDir string
 	containerStatus := podStatus.FindContainerStatusByName(container.Name)
 	if containerStatus != nil {
 		restartCount = containerStatus.RestartCount + 1
@@ -259,6 +306,8 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 		if err != nil {
 			logger.Info("Cannot calculate restartCount from the log directory", "logDir", logDir, "err", err)
 			restartCount = 0
+		} else if restartCount != 0 {
+			recoveredLogDir = logDir
 		}
 	}
 
@@ -323,6 +372,12 @@ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandb
 
 	// Initial delays include time spent in PostStart.
 	startedAt := time.Now()
+
+	// In-place restarts deliberately retain logs after removing the runtime records.
+	// See https://github.com/kubernetes/kubernetes/pull/136963.
+	if recoveredLogDir != "" && !podutil.AllContainersCouldRestart(&pod.Spec) {
+		m.cleanOrphanedContainerLogs(ctx, recoveredLogDir, restartCount)
+	}
 
 	// Symlink container logs to the legacy container log location for cluster logging
 	// support.

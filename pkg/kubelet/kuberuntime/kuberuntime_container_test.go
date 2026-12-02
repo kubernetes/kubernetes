@@ -1152,6 +1152,75 @@ func TestRestartCountByLogDir(t *testing.T) {
 	}
 }
 
+func TestStartContainerCleansOrphanedLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		previousContainer bool
+		restartAllRule    bool
+		wantCleanup       bool
+	}{
+		{name: "disk recovery", wantCleanup: true},
+		{name: "runtime has previous attempt", previousContainer: true},
+		{name: "restart all containers rule", restartAllRule: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			fakeRuntime, _, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			m.osInterface = kubecontainer.RealOS{}
+			m.podLogsDirectory = t.TempDir()
+
+			pod := makeTestPod("pod", "ns", "pod-uid", []v1.Container{makeTestContainer("app", "busybox")})
+			if tc.restartAllRule {
+				pod.Spec.Containers = append(pod.Spec.Containers, makeTestContainer("sidecar", "busybox"))
+				pod.Spec.Containers[1].RestartPolicyRules = []v1.ContainerRestartRule{{Action: v1.ContainerRestartRuleActionRestartAllContainers}}
+			}
+			container := &pod.Spec.Containers[0]
+			logDir := BuildContainerLogsDirectory(m.podLogsDirectory, pod.Namespace, pod.Name, pod.UID, container.Name)
+			require.NoError(t, os.MkdirAll(logDir, 0755))
+			dirName := "8.log"
+			require.NoError(t, os.Mkdir(filepath.Join(logDir, dirName), 0755))
+			oldLogs := []string{"0.log", "0.log.20261201-010000", "9.log", "9.log.20261201-020000.gz", "9.log.20261201-020100.tmp"}
+			keptLogs := []string{"10.log", "10.log.20261201-030000.gz", "3.log.backup", "notes.log"}
+			for _, name := range append(oldLogs, keptLogs...) {
+				require.NoError(t, os.WriteFile(filepath.Join(logDir, name), []byte("log data"), 0600))
+			}
+
+			sandboxConfig, err := m.generatePodSandboxConfig(tCtx, pod, 0)
+			require.NoError(t, err)
+			sandboxID, err := fakeRuntime.RunPodSandbox(tCtx, sandboxConfig, "")
+			require.NoError(t, err)
+			podStatus := &kubecontainer.PodStatus{}
+			if tc.previousContainer {
+				previous := makeFakeContainer(tCtx, m, containerTemplate{
+					pod: pod, container: container, attempt: 10, state: runtimeapi.ContainerState_CONTAINER_EXITED,
+				})
+				fakeRuntime.SetFakeContainers([]*apitest.FakeContainer{previous})
+				podStatus.ContainerStatuses = []*kubecontainer.Status{m.convertToKubeContainerStatus(tCtx, pod.UID, &previous.ContainerStatus)}
+			}
+
+			_, err = m.startContainer(tCtx, sandboxID, sandboxConfig, containerStartSpec(container), pod, podStatus, nil, "", nil, nil)
+			require.NoError(t, err)
+			newContainerID := apitest.BuildContainerName(&runtimeapi.ContainerMetadata{Name: container.Name, Attempt: 11}, sandboxID)
+			require.Contains(t, fakeRuntime.Containers, newContainerID)
+			assert.NotContains(t, fakeRuntime.GetCalls(), "ContainerStatus")
+			assert.NotContains(t, fakeRuntime.GetCalls(), "ListContainers")
+
+			entries, err := os.ReadDir(logDir)
+			require.NoError(t, err)
+			var names []string
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			keptLogs = append(keptLogs, dirName)
+			if !tc.wantCleanup {
+				keptLogs = append(keptLogs, oldLogs...)
+			}
+			assert.ElementsMatch(t, keptLogs, names)
+		})
+	}
+}
+
 func TestKillContainerGracePeriod(t *testing.T) {
 	tCtx := ktesting.Init(t)
 
