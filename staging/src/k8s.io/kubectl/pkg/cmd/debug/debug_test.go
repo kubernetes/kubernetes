@@ -33,6 +33,11 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+func TestDisplayWarningWithNilPodSecurityContext(t *testing.T) {
+	o := &DebugOptions{IOStreams: genericiooptions.NewTestIOStreamsDiscard()}
+	o.displayWarning(&corev1.Container{Name: "debugger"}, &corev1.Pod{})
+}
+
 func TestGenerateDebugContainer(t *testing.T) {
 	// Slightly less randomness for testing.
 	defer func(old func(int) string) { nameSuffixFunc = old }(nameSuffixFunc)
