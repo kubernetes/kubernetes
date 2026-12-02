@@ -17,6 +17,9 @@ limitations under the License.
 package serializer
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer/json"
@@ -24,6 +27,87 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer/recognizer"
 	"k8s.io/apimachinery/pkg/runtime/serializer/versioning"
 )
+
+const maxCachedClientNegotiators = 256
+
+type clientNegotiatorCache struct {
+	entries sync.Map // map[schema.GroupVersion]*cachedClientNegotiator
+	size    atomic.Int32
+}
+
+type cachedMediaNegotiator struct {
+	mediaType        string
+	encoder          runtime.Encoder
+	decoder          runtime.Decoder
+	streamSerializer *runtime.StreamSerializerInfo
+}
+
+type cachedClientNegotiator struct {
+	entries []cachedMediaNegotiator
+}
+
+func (n *cachedClientNegotiator) lookup(contentType string) (cachedMediaNegotiator, bool) {
+	for i := range n.entries {
+		if n.entries[i].mediaType == contentType {
+			return n.entries[i], true
+		}
+	}
+	if len(contentType) == 0 && len(n.entries) > 0 {
+		return n.entries[0], true
+	}
+	return cachedMediaNegotiator{}, false
+}
+
+func (n *cachedClientNegotiator) Encoder(contentType string, params map[string]string) (runtime.Encoder, error) {
+	entry, ok := n.lookup(contentType)
+	if !ok {
+		return nil, runtime.NegotiateError{ContentType: contentType}
+	}
+	return entry.encoder, nil
+}
+
+func (n *cachedClientNegotiator) Decoder(contentType string, params map[string]string) (runtime.Decoder, error) {
+	entry, ok := n.lookup(contentType)
+	if !ok {
+		return nil, runtime.NegotiateError{ContentType: contentType}
+	}
+	return entry.decoder, nil
+}
+
+func (n *cachedClientNegotiator) StreamDecoder(contentType string, params map[string]string) (runtime.Decoder, runtime.Serializer, runtime.Framer, error) {
+	entry, ok := n.lookup(contentType)
+	if !ok {
+		return nil, nil, nil, runtime.NegotiateError{ContentType: contentType, Stream: true}
+	}
+	if entry.streamSerializer == nil {
+		return nil, nil, nil, runtime.NegotiateError{ContentType: entry.mediaType, Stream: true}
+	}
+	return entry.decoder, entry.streamSerializer.Serializer, entry.streamSerializer.Framer, nil
+}
+
+func (c *clientNegotiatorCache) getOrCreate(gv schema.GroupVersion, serializer runtime.NegotiatedSerializer, accepts []runtime.SerializerInfo) runtime.ClientNegotiator {
+	if v, ok := c.entries.Load(gv); ok {
+		return v.(*cachedClientNegotiator)
+	}
+	entries := make([]cachedMediaNegotiator, len(accepts))
+	for i, info := range accepts {
+		entries[i] = cachedMediaNegotiator{
+			mediaType:        info.MediaType,
+			encoder:          serializer.EncoderForVersion(info.Serializer, gv),
+			decoder:          serializer.DecoderToVersion(info.Serializer, nil),
+			streamSerializer: info.StreamSerializer,
+		}
+	}
+	neg := &cachedClientNegotiator{entries: entries}
+	if c.size.Load() < maxCachedClientNegotiators {
+		actual, loaded := c.entries.LoadOrStore(gv, neg)
+		if loaded {
+			return actual.(*cachedClientNegotiator)
+		}
+		c.size.Add(1)
+	}
+	return neg
+}
 
 func newSerializersForScheme(scheme *runtime.Scheme, mf json.MetaFactory, options CodecFactoryOptions) []runtime.SerializerInfo {
 	jsonSerializer := json.NewSerializerWithOptions(
@@ -106,6 +190,10 @@ type CodecFactory struct {
 	accepts   []runtime.SerializerInfo
 
 	legacySerializer runtime.Serializer
+
+	withoutConversion       runtime.NegotiatedSerializer
+	clientNegotiators       *clientNegotiatorCache
+	noConvClientNegotiators *clientNegotiatorCache
 }
 
 // CodecFactoryOptions holds the options for configuring CodecFactory behavior
@@ -214,20 +302,37 @@ func newCodecFactory(scheme *runtime.Scheme, serializers []runtime.SerializerInf
 		legacySerializer = serializers[0].Serializer
 	}
 
-	return CodecFactory{
+	cf := CodecFactory{
 		scheme:    scheme,
 		universal: recognizer.NewDecoder(decoders...),
 
 		accepts: accepts,
 
 		legacySerializer: legacySerializer,
+
+		clientNegotiators:       &clientNegotiatorCache{},
+		noConvClientNegotiators: &clientNegotiatorCache{},
 	}
+	cf.withoutConversion = WithoutConversionCodecFactory{cf}
+	return cf
 }
 
 // WithoutConversion returns a NegotiatedSerializer that performs no conversion, even if the
 // caller requests it.
 func (f CodecFactory) WithoutConversion() runtime.NegotiatedSerializer {
+	if f.withoutConversion != nil {
+		return f.withoutConversion
+	}
 	return WithoutConversionCodecFactory{f}
+}
+
+// CachedClientNegotiator returns a cached ClientNegotiator with precomputed per-media-type
+// encoders and decoders for gv.
+func (f CodecFactory) CachedClientNegotiator(gv schema.GroupVersion, newFn func() runtime.ClientNegotiator) runtime.ClientNegotiator {
+	if f.clientNegotiators == nil || f.scheme == nil {
+		return newFn()
+	}
+	return f.clientNegotiators.getOrCreate(gv, f, f.accepts)
 }
 
 // SupportedMediaTypes returns the RFC2046 media types that this factory has serializers for.
@@ -319,4 +424,13 @@ func (f WithoutConversionCodecFactory) DecoderToVersion(serializer runtime.Decod
 	return runtime.WithoutVersionDecoder{
 		Decoder: serializer,
 	}
+}
+
+// CachedClientNegotiator returns a cached ClientNegotiator with precomputed per-media-type
+// encoders and decoders for gv.
+func (f WithoutConversionCodecFactory) CachedClientNegotiator(gv schema.GroupVersion, newFn func() runtime.ClientNegotiator) runtime.ClientNegotiator {
+	if f.noConvClientNegotiators == nil || f.scheme == nil {
+		return newFn()
+	}
+	return f.noConvClientNegotiators.getOrCreate(gv, f, f.accepts)
 }

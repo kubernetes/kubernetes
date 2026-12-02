@@ -18,12 +18,14 @@ package transport
 
 import (
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptrace"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -45,30 +47,160 @@ func HTTPWrappersForConfig(config *Config, rt http.RoundTripper) (http.RoundTrip
 
 	rt = DebugWrappers(rt)
 
-	// Set authentication wrappers
-	switch {
-	case config.HasBasicAuth() && config.HasTokenAuth():
+	hasBasicAuth := config.HasBasicAuth()
+	hasTokenAuth := config.HasTokenAuth()
+	if hasBasicAuth && hasTokenAuth {
 		return nil, fmt.Errorf("username/password or bearer token may be set, but not both")
-	case config.HasTokenAuth():
-		var err error
-		rt, err = NewBearerAuthWithRefreshRoundTripper(config.BearerToken, config.BearerTokenFile, rt)
-		if err != nil {
-			return nil, err
-		}
-	case config.HasBasicAuth():
-		rt = NewBasicAuthRoundTripper(config.Username, config.Password, rt)
 	}
-	if len(config.UserAgent) > 0 {
-		rt = NewUserAgentRoundTripper(config.UserAgent, rt)
-	}
-	if len(config.Impersonate.UserName) > 0 ||
+
+	hasUserAgent := len(config.UserAgent) > 0
+	hasImpersonate := len(config.Impersonate.UserName) > 0 ||
 		len(config.Impersonate.UID) > 0 ||
 		len(config.Impersonate.Groups) > 0 ||
-		len(config.Impersonate.Extra) > 0 {
-		rt = NewImpersonatingRoundTripper(config.Impersonate, rt)
+		len(config.Impersonate.Extra) > 0
+
+	if !hasTokenAuth && !hasBasicAuth && !hasUserAgent && !hasImpersonate {
+		return rt, nil
 	}
-	return rt, nil
+
+	hw := &httpWrappersRoundTripper{
+		rt:        rt,
+		userAgent: config.UserAgent,
+	}
+	if tst, ok := rt.(*tokenSourceTransport); ok && tst.tokenSource != nil {
+		hw.tokenDelegate = tst
+	}
+
+	switch {
+	case hasTokenAuth:
+		hw.hasAuth = true
+		bearer := config.BearerToken
+		if len(config.BearerTokenFile) > 0 {
+			source := NewCachedFileTokenSource(config.BearerTokenFile)
+			if len(bearer) == 0 {
+				token, err := source.Token()
+				if err != nil {
+					return nil, err
+				}
+				bearer = token.AccessToken
+			}
+			hw.bearerSource = source
+		}
+		hw.staticAuthHeader = "Bearer " + bearer
+	case hasBasicAuth:
+		hw.hasAuth = true
+		hw.staticAuthHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(config.Username+":"+config.Password))
+	}
+
+	if hasImpersonate {
+		hw.hasImpersonate = true
+		hw.impersonateUser = config.Impersonate.UserName
+		hw.impersonateUID = config.Impersonate.UID
+		if len(config.Impersonate.Groups) > 0 {
+			hw.impersonateGroups = append([]string(nil), config.Impersonate.Groups...)
+		}
+		if len(config.Impersonate.Extra) > 0 {
+			hw.impersonateExtra = make([]impersonateExtraHeader, 0, len(config.Impersonate.Extra))
+			for k, vv := range config.Impersonate.Extra {
+				if len(vv) == 0 {
+					continue
+				}
+				hw.impersonateExtra = append(hw.impersonateExtra, impersonateExtraHeader{
+					key:    http.CanonicalHeaderKey(ImpersonateUserExtraHeaderPrefix + headerKeyEscape(k)),
+					values: append([]string(nil), vv...),
+				})
+			}
+		}
+	}
+
+	return hw, nil
 }
+
+type impersonateExtraHeader struct {
+	key    string
+	values []string
+}
+
+// httpWrappersRoundTripper coalesces config-driven auth, user-agent, and impersonation
+// header injection into a single RoundTripper so each request is cloned at most once.
+type httpWrappersRoundTripper struct {
+	rt            http.RoundTripper
+	tokenDelegate *tokenSourceTransport
+
+	hasAuth          bool
+	staticAuthHeader string `datapolicy:"token"`
+	bearerSource     oauth2.TokenSource
+	cachedBearer     atomic.Pointer[cachedAuthHeader]
+
+	userAgent string
+
+	hasImpersonate    bool
+	impersonateUser   string
+	impersonateUID    string
+	impersonateGroups []string
+	impersonateExtra  []impersonateExtraHeader
+}
+
+var _ utilnet.RoundTripperWrapper = &httpWrappersRoundTripper{}
+
+func (rt *httpWrappersRoundTripper) authorizationHeader() string {
+	if rt.bearerSource == nil {
+		return rt.staticAuthHeader
+	}
+	refreshedToken, err := rt.bearerSource.Token()
+	if err != nil {
+		return rt.staticAuthHeader
+	}
+	tok := refreshedToken.AccessToken
+	if cached := rt.cachedBearer.Load(); cached != nil && cached.accessToken == tok {
+		return cached.header
+	}
+	header := "Bearer " + tok
+	rt.cachedBearer.Store(&cachedAuthHeader{
+		accessToken: tok,
+		header:      header,
+	})
+	return header
+}
+
+func (rt *httpWrappersRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	needAuth := rt.hasAuth && len(req.Header.Get("Authorization")) == 0
+	needUA := len(rt.userAgent) > 0 && len(req.Header.Get("User-Agent")) == 0
+	needImp := rt.hasImpersonate && len(req.Header.Get(ImpersonateUserHeader)) == 0
+	if !needAuth && !needUA && !needImp {
+		return rt.rt.RoundTrip(req)
+	}
+
+	req = utilnet.CloneRequest(req)
+	if needAuth {
+		req.Header["Authorization"] = []string{rt.authorizationHeader()}
+	}
+	if needUA {
+		req.Header["User-Agent"] = []string{rt.userAgent}
+	}
+	if needImp {
+		req.Header[ImpersonateUserHeader] = []string{rt.impersonateUser}
+		if rt.impersonateUID != "" {
+			req.Header[ImpersonateUIDHeader] = []string{rt.impersonateUID}
+		}
+		if len(rt.impersonateGroups) > 0 {
+			req.Header[ImpersonateGroupHeader] = append(req.Header[ImpersonateGroupHeader], rt.impersonateGroups...)
+		}
+		for _, extra := range rt.impersonateExtra {
+			req.Header[extra.key] = append(req.Header[extra.key], extra.values...)
+		}
+	}
+	if rt.tokenDelegate != nil {
+		return rt.tokenDelegate.roundTripWithOwnedRequest(req)
+	}
+	return rt.rt.RoundTrip(req)
+}
+
+func (rt *httpWrappersRoundTripper) CancelRequest(req *http.Request) {
+	tryCancelRequest(rt.WrappedRoundTripper(), req)
+}
+
+func (rt *httpWrappersRoundTripper) WrappedRoundTripper() http.RoundTripper { return rt.rt }
 
 // DebugWrappers potentially wraps a round tripper with a wrapper that logs
 // based on the log level in the context of each individual request.

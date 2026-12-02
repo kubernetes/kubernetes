@@ -22,6 +22,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -29,6 +30,12 @@ import (
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/klog/v2"
 )
+
+type cachedAuthHeader struct {
+	tokenType   string
+	accessToken string
+	header      string
+}
 
 // TokenSourceWrapTransport returns a WrapTransport that injects bearer tokens
 // authentication from an oauth2.TokenSource.
@@ -40,6 +47,7 @@ func TokenSourceWrapTransport(ts oauth2.TokenSource) func(http.RoundTripper) htt
 				Source: ts,
 				Base:   rt,
 			},
+			tokenSource: ts,
 		}
 	}
 }
@@ -59,7 +67,8 @@ func ResettableTokenSourceWrapTransport(ts ResettableTokenSource) func(http.Roun
 				Source: ts,
 				Base:   rt,
 			},
-			src: ts,
+			src:         ts,
+			tokenSource: ts,
 		}
 	}
 }
@@ -91,14 +100,38 @@ func NewCachedTokenSource(ts oauth2.TokenSource) *cachingTokenSource {
 }
 
 type tokenSourceTransport struct {
-	base http.RoundTripper
-	ort  http.RoundTripper
-	src  ResettableTokenSource
+	base        http.RoundTripper
+	ort         http.RoundTripper
+	src         ResettableTokenSource
+	tokenSource oauth2.TokenSource
+	cachedAuth  atomic.Pointer[cachedAuthHeader]
 }
 
 var _ utilnet.RoundTripperWrapper = &tokenSourceTransport{}
 
+func (tst *tokenSourceTransport) authHeader(tok *oauth2.Token) string {
+	tokenType := tok.Type()
+	if cached := tst.cachedAuth.Load(); cached != nil && cached.accessToken == tok.AccessToken && cached.tokenType == tokenType {
+		return cached.header
+	}
+	header := tokenType + " " + tok.AccessToken
+	tst.cachedAuth.Store(&cachedAuthHeader{
+		tokenType:   tokenType,
+		accessToken: tok.AccessToken,
+		header:      header,
+	})
+	return header
+}
+
 func (tst *tokenSourceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return tst.roundTrip(req, true)
+}
+
+func (tst *tokenSourceTransport) roundTripWithOwnedRequest(req *http.Request) (*http.Response, error) {
+	return tst.roundTrip(req, false)
+}
+
+func (tst *tokenSourceTransport) roundTrip(req *http.Request, cloneReq bool) (*http.Response, error) {
 	// This is to allow --token to override other bearer token providers.
 	if req.Header.Get("Authorization") != "" {
 		return tst.base.RoundTrip(req)
@@ -107,7 +140,34 @@ func (tst *tokenSourceTransport) RoundTrip(req *http.Request) (*http.Response, e
 	// token would not be reset. Another request from user is required to reset
 	// and proceed.
 	start := time.Now()
-	resp, err := tst.ort.RoundTrip(req)
+	if tst.tokenSource == nil {
+		resp, err := tst.ort.RoundTrip(req)
+		if err == nil && resp != nil && resp.StatusCode == 401 && tst.src != nil {
+			tst.src.ResetTokenOlderThan(start)
+		}
+		return resp, err
+	}
+
+	token, err := tst.tokenSource.Token()
+	if err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+
+	if cloneReq {
+		req = utilnet.CloneRequest(req)
+	} else if req.Header == nil {
+		req.Header = make(http.Header, 1)
+	}
+	req.Header["Authorization"] = []string{tst.authHeader(token)}
+
+	base := tst.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
 	if err == nil && resp != nil && resp.StatusCode == 401 && tst.src != nil {
 		tst.src.ResetTokenOlderThan(start)
 	}
@@ -115,7 +175,7 @@ func (tst *tokenSourceTransport) RoundTrip(req *http.Request) (*http.Response, e
 }
 
 func (tst *tokenSourceTransport) CancelRequest(req *http.Request) {
-	if req.Header.Get("Authorization") != "" {
+	if req.Header.Get("Authorization") != "" || tst.tokenSource != nil {
 		tryCancelRequest(tst.base, req)
 		return
 	}

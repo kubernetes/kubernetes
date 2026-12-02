@@ -309,3 +309,58 @@ func (rt *testTransport) CancelRequest(req *http.Request) {
 		tryCancelRequest(rt.base, req)
 	}
 }
+
+func TestHTTPWrappersForConfigWithResettableTokenSource(t *testing.T) {
+	badToken := &oauth2.Token{
+		AccessToken: "bad",
+		Expiry:      time.Now().Add(time.Hour),
+	}
+	tts := &testTokenSource{tok: badToken}
+	cachedTS := NewCachedTokenSource(tts)
+	cachedTS.tok = badToken
+
+	var seenReq *http.Request
+	base := &testTransport{}
+	capture := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		seenReq = req
+		return base.RoundTrip(req)
+	})
+
+	rt, err := HTTPWrappersForConfig(&Config{
+		UserAgent:     "kcm/controller",
+		WrapTransport: ResettableTokenSourceWrapTransport(cachedTS),
+	}, capture)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	orig := &http.Request{Header: http.Header{"Accept": {"application/vnd.kubernetes.protobuf"}}}
+	resp, err := rt.RoundTrip(orig)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp == nil || resp.StatusCode != 401 {
+		t.Fatalf("expected 401 response, got %#v", resp)
+	}
+	if seenReq == orig {
+		t.Fatal("expected request to be cloned")
+	}
+	if orig.Header.Get("Authorization") != "" || orig.Header.Get("User-Agent") != "" {
+		t.Fatalf("original request mutated: %v", orig.Header)
+	}
+	if got := seenReq.Header.Get("Authorization"); got != "Bearer bad" {
+		t.Errorf("Authorization = %q, want %q", got, "Bearer bad")
+	}
+	if got := seenReq.Header.Get("User-Agent"); got != "kcm/controller" {
+		t.Errorf("User-Agent = %q, want %q", got, "kcm/controller")
+	}
+	if cachedTS.tok != nil {
+		t.Error("expected 401 response to reset cached token")
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}

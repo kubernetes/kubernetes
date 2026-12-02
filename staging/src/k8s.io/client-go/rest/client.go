@@ -20,10 +20,13 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -111,6 +114,58 @@ type RESTClient struct {
 
 	// Set specific behavior of the client.  If not set http.DefaultClient will be used.
 	Client *http.Client
+
+	// defaultPathPrefix is the precomputed default Request.pathPrefix for this client.
+	defaultPathPrefix string
+	// hostIsIP is true when base.Hostname() is a literal IP address, avoiding DNS lookup tracing.
+	hostIsIP bool
+	// fastBaseURL is true when base can be used directly without URL string/parse round-tripping.
+	fastBaseURL bool
+}
+
+const (
+	maxInternedBaseURLs              = 128
+	maxCachedDropManagedFieldsAccept = 64
+)
+
+var (
+	internedBaseURLs     sync.Map // map[url.URL]*url.URL
+	internedBaseURLCount atomic.Int32
+
+	dropManagedFieldsAcceptCache sync.Map // map[string]string
+	dropManagedFieldsAcceptCount atomic.Int32
+)
+
+func internBaseURL(u url.URL) *url.URL {
+	if u.User != nil {
+		return &u
+	}
+	if v, ok := internedBaseURLs.Load(u); ok {
+		return v.(*url.URL)
+	}
+	p := &u
+	if internedBaseURLCount.Load() < maxInternedBaseURLs {
+		actual, loaded := internedBaseURLs.LoadOrStore(u, p)
+		if loaded {
+			return actual.(*url.URL)
+		}
+		internedBaseURLCount.Add(1)
+	}
+	return p
+}
+
+func isFastBaseURL(u *url.URL) bool {
+	return u != nil &&
+		(u.Scheme == "http" || u.Scheme == "https") &&
+		u.Host != "" &&
+		!strings.HasSuffix(u.Host, ":") &&
+		u.Opaque == "" &&
+		u.User == nil &&
+		u.RawPath == "" &&
+		u.Fragment == "" &&
+		u.RawFragment == "" &&
+		!u.ForceQuery &&
+		!u.OmitHost
 }
 
 // NewRESTClient creates a new RESTClient. This client performs generic REST functions
@@ -125,14 +180,32 @@ func NewRESTClient(baseURL *url.URL, versionedAPIPath string, config ClientConte
 	base.RawQuery = ""
 	base.Fragment = ""
 
+	basePtr := internBaseURL(base)
+	_, ipErr := netip.ParseAddr(basePtr.Hostname())
+
 	return &RESTClient{
-		base:             &base,
-		versionedAPIPath: versionedAPIPath,
-		content:          requestClientContentConfigProvider{base: configureDropManagedFields(scrubCBORContentConfigIfDisabled(config))},
-		createBackoffMgr: readExpBackoffConfig,
-		rateLimiter:      rateLimiter,
-		Client:           client,
+		base:              basePtr,
+		versionedAPIPath:  versionedAPIPath,
+		content:           requestClientContentConfigProvider{base: configureDropManagedFields(scrubCBORContentConfigIfDisabled(config))},
+		createBackoffMgr:  readExpBackoffConfig,
+		rateLimiter:       rateLimiter,
+		Client:            client,
+		defaultPathPrefix: path.Join("/", basePtr.Path, versionedAPIPath),
+		hostIsIP:          ipErr == nil,
+		fastBaseURL:       isFastBaseURL(basePtr),
 	}, nil
+}
+
+func containsCBORFold(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	for i := 0; i <= len(s)-4; i++ {
+		if (s[i]|0x20) == 'c' && (s[i+1]|0x20) == 'b' && (s[i+2]|0x20) == 'o' && (s[i+3]|0x20) == 'r' {
+			return true
+		}
+	}
+	return false
 }
 
 func scrubCBORContentConfigIfDisabled(content ClientContentConfig) ClientContentConfig {
@@ -141,8 +214,14 @@ func scrubCBORContentConfigIfDisabled(content ClientContentConfig) ClientContent
 		return content
 	}
 
-	if mediatype, _, err := mime.ParseMediaType(content.ContentType); err == nil && mediatype == "application/cbor" {
-		content.ContentType = "application/json"
+	if containsCBORFold(content.ContentType) {
+		if mediatype, _, err := mime.ParseMediaType(content.ContentType); err == nil && mediatype == "application/cbor" {
+			content.ContentType = "application/json"
+		}
+	}
+
+	if !containsCBORFold(content.AcceptContentTypes) {
+		return content
 	}
 
 	clauses := goautoneg.ParseAccept(content.AcceptContentTypes)
@@ -172,6 +251,19 @@ func configureDropManagedFields(content ClientContentConfig) ClientContentConfig
 		content.Negotiator = clientNegotiatorDroppingManagedFields{content.Negotiator}
 	}
 	return content
+}
+
+func cachedAcceptDroppingManagedFields(accept string) string {
+	if v, ok := dropManagedFieldsAcceptCache.Load(accept); ok {
+		return v.(string)
+	}
+	out := acceptDroppingManagedFields(accept)
+	if dropManagedFieldsAcceptCount.Load() < maxCachedDropManagedFieldsAccept {
+		if _, loaded := dropManagedFieldsAcceptCache.LoadOrStore(accept, out); !loaded {
+			dropManagedFieldsAcceptCount.Add(1)
+		}
+	}
+	return out
 }
 
 func acceptDroppingManagedFields(accept string) string {
@@ -218,12 +310,18 @@ func (c *RESTClient) GetRateLimiter() flowcontrol.RateLimiter {
 // TODO Generalize this see #17727 .
 func readExpBackoffConfig() BackoffManagerWithContext {
 	backoffBase := os.Getenv(envBackoffBase)
+	if backoffBase == "" {
+		return noBackoff
+	}
 	backoffDuration := os.Getenv(envBackoffDuration)
+	if backoffDuration == "" {
+		return noBackoff
+	}
 
 	backoffBaseInt, errBase := strconv.ParseInt(backoffBase, 10, 64)
 	backoffDurationInt, errDuration := strconv.ParseInt(backoffDuration, 10, 64)
 	if errBase != nil || errDuration != nil {
-		return &NoBackoff{}
+		return noBackoff
 	}
 	return &URLBackoff{
 		Backoff: flowcontrol.NewBackOff(

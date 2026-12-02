@@ -107,6 +107,9 @@ func (b *URLBackoff) baseUrlKey(rawurl *url.URL) string {
 	// Simple implementation for now, just the host.
 	// We may backoff specific paths (i.e. "pods") differentially
 	// in the future.
+	if rawurl.Host != "" {
+		return rawurl.Host
+	}
 	host, err := url.Parse(rawurl.String())
 	if err != nil {
 		panic(fmt.Sprintf("Error parsing bad URL %q: %v", rawurl, err))
