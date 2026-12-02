@@ -1,0 +1,6 @@
+- [ ] Aggregated API Server client
+- [ ] Bootstrap RBAC for kube-apiserver
+- [ ] Find a different way to wire the rest config (client) to
+    cachedTokenSource.GetToken so that aggregated API servers can use it. The
+    WebhookAccessor should not have to change to accomodate it.
+- [ ] Verify correctness of `getAudience` in staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/accessors.go

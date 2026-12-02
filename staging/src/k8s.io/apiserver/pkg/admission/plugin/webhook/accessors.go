@@ -449,7 +449,7 @@ func getAudience(w WebhookAccessor) string {
 	}
 
 	path := "/"
-	port := new(int32(443))
+	port := int32(443)
 
 	if cc.Service == nil {
 		panic("unreachable, validation error")
@@ -475,7 +475,7 @@ func getAudience(w WebhookAccessor) string {
 	// resolves to "https://fooname.barspace.svc:443/"
 
 	if cc.Service.Port != nil {
-		port = cc.Service.Port
+		port = *cc.Service.Port
 	}
 
 	return fmt.Sprintf("https://%s.%s.svc:%d%s", cc.Service.Name, cc.Service.Namespace, port, path)
