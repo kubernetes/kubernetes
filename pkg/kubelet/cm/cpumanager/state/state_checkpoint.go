@@ -29,6 +29,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 	"k8s.io/kubernetes/pkg/kubelet/cm/containermap"
+	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 	"k8s.io/utils/cpuset"
 )
 
@@ -49,6 +50,11 @@ func NewCheckpointState(logger klog.Logger, stateDir, checkpointName, policyName
 	// we store a logger instance because the checkpointmanager code gets no context yet, so it's pointless to add on our outer layer
 	// since we store a checkpoint, we can use the relatively expensive "WithName".
 	logger = klog.LoggerWithName(logger, "CPUManager state checkpoint")
+	// On Windows this also sets the ACL of a new directory. The checkpoint
+	// manager in k8s.io/kubelet does not do that.
+	if err := utilfs.MkdirAll(stateDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to initialize checkpoint manager: %v", err)
+	}
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager: %v", err)

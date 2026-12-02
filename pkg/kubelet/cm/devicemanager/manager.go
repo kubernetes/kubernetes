@@ -53,6 +53,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
+	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 const nodeWithoutTopology = -1
@@ -186,6 +187,11 @@ func newManagerImpl(logger klog.Logger, socketPath string, topology []cadvisorap
 	// Before that, initializes them to perform no-op operations.
 	manager.activePods = func() []*v1.Pod { return []*v1.Pod{} }
 	manager.sourcesReady = &sourcesReadyStub{}
+	// On Windows this also sets the ACL of a new directory. The checkpoint
+	// manager in k8s.io/kubelet does not do that.
+	if err := utilfs.MkdirAll(manager.checkpointdir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to initialize checkpoint manager: %v", err)
+	}
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(manager.checkpointdir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager: %v", err)

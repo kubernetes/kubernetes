@@ -27,6 +27,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
+	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 var _ State = &stateCheckpoint{}
@@ -43,6 +44,11 @@ type stateCheckpoint struct {
 // NewCheckpointState creates new State for keeping track of memory/pod assignment with checkpoint backend
 func NewCheckpointState(logger klog.Logger, stateDir, checkpointName, policyName string) (State, error) {
 	logger = klog.LoggerWithName(logger, "Memory Manager state checkpoint")
+	// On Windows this also sets the ACL of a new directory. The checkpoint
+	// manager in k8s.io/kubelet does not do that.
+	if err := utilfs.MkdirAll(stateDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to initialize checkpoint manager: %v", err)
+	}
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager: %v", err)

@@ -30,6 +30,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
+	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 var _ State = &stateCheckpoint{}
@@ -62,6 +63,11 @@ func NewActuatedStateCheckpoint(logger klog.Logger, stateDir, checkpointName str
 }
 
 func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources bool) (State, error) {
+	// On Windows this also sets the ACL of a new directory. The checkpoint
+	// manager in k8s.io/kubelet does not do that.
+	if err := utilfs.MkdirAll(stateDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to initialize checkpoint manager for pod resource information tracking: %w", err)
+	}
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager for pod resource information tracking: %w", err)

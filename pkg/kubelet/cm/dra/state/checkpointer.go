@@ -23,6 +23,7 @@ import (
 
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	checkpointerrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
+	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 type Checkpointer interface {
@@ -42,6 +43,11 @@ func NewCheckpointer(stateDir, checkpointName string) (Checkpointer, error) {
 		return nil, fmt.Errorf("received empty string instead of checkpointName")
 	}
 
+	// On Windows this also sets the ACL of a new directory. The checkpoint
+	// manager in k8s.io/kubelet does not do that.
+	if err := utilfs.MkdirAll(stateDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to initialize checkpoint manager: %w", err)
+	}
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager: %w", err)
