@@ -5,6 +5,8 @@ package template
 
 import (
 	"errors"
+	"math"
+	"math/big"
 	"reflect"
 )
 
@@ -45,6 +47,73 @@ func basicKind(v reflect.Value) (kind, error) {
 	return invalidKind, errBadComparisonType
 }
 
+// numberClass classifies a numeric value for cross-kind comparison.
+type numberClass int
+
+const (
+	numberNegInf numberClass = iota
+	numberFinite
+	numberPosInf
+	numberNaN
+)
+
+func isNumberKind(k kind) bool {
+	return k == intKind || k == uintKind || k == floatKind
+}
+
+// numberValue returns the class of v and, for finite numbers, its exact value.
+func numberValue(v reflect.Value, k kind) (numberClass, *big.Rat) {
+	switch k {
+	case intKind:
+		return numberFinite, new(big.Rat).SetInt64(v.Int())
+	case uintKind:
+		return numberFinite, new(big.Rat).SetInt(new(big.Int).SetUint64(v.Uint()))
+	case floatKind:
+		f := v.Float()
+		switch {
+		case math.IsNaN(f):
+			return numberNaN, nil
+		case math.IsInf(f, -1):
+			return numberNegInf, nil
+		case math.IsInf(f, 1):
+			return numberPosInf, nil
+		default:
+			r := new(big.Rat)
+			if r.SetFloat64(f) == nil {
+				return numberNaN, nil
+			}
+			return numberFinite, r
+		}
+	default:
+		return numberNaN, nil
+	}
+}
+
+// compareAcrossKinds compares numeric values of different kinds by exact value.
+// Integers stay exact past the 53-bit float mantissa. NaN and non-numeric kinds
+// return errBadComparison.
+func compareAcrossKinds(v1 reflect.Value, k1 kind, v2 reflect.Value, k2 kind) (int, error) {
+	if !isNumberKind(k1) || !isNumberKind(k2) {
+		return 0, errBadComparison
+	}
+	c1, r1 := numberValue(v1, k1)
+	c2, r2 := numberValue(v2, k2)
+	if c1 == numberNaN || c2 == numberNaN {
+		return 0, errBadComparison
+	}
+	if c1 == c2 {
+		if c1 != numberFinite {
+			return 0, nil
+		}
+		return r1.Cmp(r2), nil
+	}
+	// -Inf < finite < +Inf.
+	if c1 == numberNegInf || c2 == numberPosInf {
+		return -1, nil
+	}
+	return 1, nil
+}
+
 // Equal evaluates the comparison a == b || a == c || ...
 func Equal(arg1 interface{}, arg2 ...interface{}) (bool, error) {
 	v1 := reflect.ValueOf(arg1)
@@ -63,15 +132,12 @@ func Equal(arg1 interface{}, arg2 ...interface{}) (bool, error) {
 		}
 		truth := false
 		if k1 != k2 {
-			// Special case: Can compare integer values regardless of type's sign.
-			switch {
-			case k1 == intKind && k2 == uintKind:
-				truth = v1.Int() >= 0 && uint64(v1.Int()) == v2.Uint()
-			case k1 == uintKind && k2 == intKind:
-				truth = v2.Int() >= 0 && v1.Uint() == uint64(v2.Int())
-			default:
-				return false, errBadComparison
+			// JSON numbers are float64. Filter literals such as 1 are int.
+			cmp, cmpErr := compareAcrossKinds(v1, k1, v2, k2)
+			if cmpErr != nil {
+				return false, cmpErr
 			}
+			truth = cmp == 0
 		} else {
 			switch k1 {
 			case boolKind:
@@ -118,15 +184,11 @@ func Less(arg1, arg2 interface{}) (bool, error) {
 	}
 	truth := false
 	if k1 != k2 {
-		// Special case: Can compare integer values regardless of type's sign.
-		switch {
-		case k1 == intKind && k2 == uintKind:
-			truth = v1.Int() < 0 || uint64(v1.Int()) < v2.Uint()
-		case k1 == uintKind && k2 == intKind:
-			truth = v2.Int() >= 0 && v1.Uint() < uint64(v2.Int())
-		default:
-			return false, errBadComparison
+		cmp, cmpErr := compareAcrossKinds(v1, k1, v2, k2)
+		if cmpErr != nil {
+			return false, cmpErr
 		}
+		truth = cmp < 0
 	} else {
 		switch k1 {
 		case boolKind, complexKind:
