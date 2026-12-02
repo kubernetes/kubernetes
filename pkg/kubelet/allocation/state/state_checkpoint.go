@@ -26,10 +26,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
+	"k8s.io/kubelet/pkg/checkpointmanager"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
+	"k8s.io/kubelet/pkg/checkpointmanager/errors"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 

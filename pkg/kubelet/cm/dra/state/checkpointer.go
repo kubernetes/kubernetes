@@ -21,8 +21,8 @@ import (
 	"fmt"
 	"sync"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	checkpointerrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
+	"k8s.io/kubelet/pkg/checkpointmanager"
+	checkpointerrors "k8s.io/kubelet/pkg/checkpointmanager/errors"
 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 

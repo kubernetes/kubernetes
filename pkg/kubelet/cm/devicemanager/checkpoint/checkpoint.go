@@ -20,8 +20,8 @@ import (
 	"encoding/json"
 
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+	"k8s.io/kubelet/pkg/checkpointmanager"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
 )
 
 // DeviceManagerCheckpoint defines the operations to retrieve pod devices

@@ -33,12 +33,11 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
+	utilstore "k8s.io/kubelet/pkg/util/store"
 	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig"
-	utilstore "k8s.io/kubernetes/pkg/kubelet/util/store"
 	"k8s.io/kubernetes/pkg/registry/core/service/allocator"
-	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 const (
@@ -96,7 +95,7 @@ func (m *UsernsManager) writeMappingsToFile(pod types.UID, userNs userNamespace)
 		return err
 	}
 
-	fstore, err := utilstore.NewFileStore(dir, &utilfs.DefaultFs{})
+	fstore, err := utilstore.NewFileStore(dir)
 	if err != nil {
 		return fmt.Errorf("create user namespace store: %w", err)
 	}
@@ -123,7 +122,7 @@ func (m *UsernsManager) writeMappingsToFile(pod types.UID, userNs userNamespace)
 // readMappingsFromFile reads the user namespace configuration from the pod directory.
 func (m *UsernsManager) readMappingsFromFile(pod types.UID) ([]byte, error) {
 	dir := m.kl.GetPodDir(pod)
-	fstore, err := utilstore.NewFileStore(dir, &utilfs.DefaultFs{})
+	fstore, err := utilstore.NewFileStore(dir)
 	if err != nil {
 		return nil, fmt.Errorf("create user namespace store: %w", err)
 	}

@@ -22,9 +22,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
-	utilstore "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/testing"
-	v1 "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/testing/example_checkpoint_formats/v1"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
+	utilstore "k8s.io/kubelet/pkg/checkpointmanager/testing"
+	v1 "k8s.io/kubelet/pkg/checkpointmanager/testing/example_checkpoint_formats/v1"
 )
 
 var testStore *utilstore.MemStore

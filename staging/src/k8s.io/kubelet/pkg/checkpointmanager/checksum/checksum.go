@@ -17,10 +17,11 @@ limitations under the License.
 package checksum
 
 import (
+	"fmt"
 	"hash/fnv"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
-	hashutil "k8s.io/kubernetes/pkg/util/hash"
+	"k8s.io/kubelet/pkg/checkpointmanager/errors"
+	"k8s.io/utils/dump"
 )
 
 // Checksum is the data to be stored as checkpoint
@@ -43,6 +44,7 @@ func New(data interface{}) Checksum {
 // Get returns calculated checksum of checkpoint data
 func getChecksum(data interface{}) uint64 {
 	hash := fnv.New32a()
-	hashutil.DeepHashObject(hash, data)
+	// The same as DeepHashObject of k8s.io/kubernetes/pkg/util/hash.
+	fmt.Fprintf(hash, "%v", dump.ForHash(data))
 	return uint64(hash.Sum32())
 }

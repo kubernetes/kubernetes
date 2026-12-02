@@ -19,7 +19,7 @@ package v1
 import (
 	"encoding/json"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
 )
 
 type protocol string

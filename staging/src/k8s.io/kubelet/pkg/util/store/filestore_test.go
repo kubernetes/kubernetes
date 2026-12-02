@@ -17,16 +17,16 @@ limitations under the License.
 package store
 
 import (
+	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 func TestFileStore(t *testing.T) {
-	store, err := NewFileStore("/FileStore", filesystem.NewTempFs())
+	store, err := NewFileStore(filepath.Join(t.TempDir(), "FileStore"))
 	assert.NoError(t, err)
 	testStore(t, store)
 }

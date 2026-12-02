@@ -23,10 +23,10 @@ import (
 	"strings"
 
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/kubelet/pkg/checkpointmanager"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
+	"k8s.io/kubelet/pkg/checkpointmanager/errors"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 	"k8s.io/utils/dump"
 )
 

@@ -21,8 +21,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
 const (
@@ -34,17 +32,14 @@ const (
 type FileStore struct {
 	// Absolute path to the base directory for storing data files.
 	directoryPath string
-
-	// filesystem to use.
-	filesystem utilfs.Filesystem
 }
 
 // NewFileStore returns an instance of FileStore.
-func NewFileStore(path string, fs utilfs.Filesystem) (Store, error) {
-	if err := fs.MkdirAll(path, 0755); err != nil {
+func NewFileStore(path string) (Store, error) {
+	if err := os.MkdirAll(path, 0755); err != nil {
 		return nil, err
 	}
-	return &FileStore{directoryPath: path, filesystem: fs}, nil
+	return &FileStore{directoryPath: path}, nil
 }
 
 // Write writes the given data to a file named key.
@@ -52,11 +47,11 @@ func (f *FileStore) Write(key string, data []byte) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	if err := f.filesystem.MkdirAll(f.directoryPath, 0755); err != nil {
+	if err := os.MkdirAll(f.directoryPath, 0755); err != nil {
 		return err
 	}
 
-	return writeFile(f.filesystem, f.getPathByKey(key), data)
+	return writeFile(f.getPathByKey(key), data)
 }
 
 // Read reads the data from the file named key.
@@ -64,7 +59,7 @@ func (f *FileStore) Read(key string) ([]byte, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, err
 	}
-	bytes, err := f.filesystem.ReadFile(f.getPathByKey(key))
+	bytes, err := os.ReadFile(f.getPathByKey(key))
 	if os.IsNotExist(err) {
 		return bytes, ErrKeyNotFound
 	}
@@ -76,13 +71,13 @@ func (f *FileStore) Delete(key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	return removePath(f.filesystem, f.getPathByKey(key))
+	return removePath(f.getPathByKey(key))
 }
 
 // List returns all keys in the store.
 func (f *FileStore) List() ([]string, error) {
 	keys := make([]string, 0)
-	files, err := f.filesystem.ReadDir(f.directoryPath)
+	files, err := os.ReadDir(f.directoryPath)
 	if err != nil {
 		return keys, err
 	}
@@ -100,9 +95,9 @@ func (f *FileStore) getPathByKey(key string) string {
 }
 
 // writeFile writes data to path in a single transaction.
-func writeFile(fs utilfs.Filesystem, path string, data []byte) (retErr error) {
+func writeFile(path string, data []byte) (retErr error) {
 	// Create a temporary file in the base directory of `path` with a prefix.
-	tmpFile, err := fs.TempFile(filepath.Dir(path), tmpPrefix)
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), tmpPrefix)
 	if err != nil {
 		return err
 	}
@@ -124,7 +119,7 @@ func writeFile(fs utilfs.Filesystem, path string, data []byte) (retErr error) {
 
 		// Clean up the temp file on error.
 		if retErr != nil && tmpPath != "" {
-			if err := removePath(fs, tmpPath); err != nil {
+			if err := removePath(tmpPath); err != nil {
 				retErr = fmt.Errorf("failed to remove the temporary file (%q) after error %v; remove error: %v", tmpPath, retErr, err)
 			}
 		}
@@ -147,11 +142,11 @@ func writeFile(fs utilfs.Filesystem, path string, data []byte) (retErr error) {
 		return err
 	}
 
-	return fs.Rename(tmpPath, path)
+	return os.Rename(tmpPath, path)
 }
 
-func removePath(fs utilfs.Filesystem, path string) error {
-	if err := fs.Remove(path); err != nil && !os.IsNotExist(err) {
+func removePath(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

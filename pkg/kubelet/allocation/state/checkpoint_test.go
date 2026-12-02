@@ -30,8 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
+	"k8s.io/kubelet/pkg/checkpointmanager"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
 )
 
 // Pods written to a V2 checkpoint are read back unchanged, in UID order.

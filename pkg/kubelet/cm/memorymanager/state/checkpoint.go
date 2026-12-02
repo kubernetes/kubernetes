@@ -22,9 +22,9 @@ import (
 	"hash/fnv"
 	"strings"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
+	"k8s.io/kubelet/pkg/checkpointmanager"
+	"k8s.io/kubelet/pkg/checkpointmanager/checksum"
+	"k8s.io/kubelet/pkg/checkpointmanager/errors"
 	"k8s.io/utils/dump"
 )
 

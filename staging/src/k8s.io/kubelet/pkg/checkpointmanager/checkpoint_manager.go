@@ -20,9 +20,8 @@ import (
 	"fmt"
 	"sync"
 
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
-	utilstore "k8s.io/kubernetes/pkg/kubelet/util/store"
-	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
+	"k8s.io/kubelet/pkg/checkpointmanager/errors"
+	utilstore "k8s.io/kubelet/pkg/util/store"
 )
 
 // Checkpoint provides the process checkpoint data
@@ -54,7 +53,7 @@ type impl struct {
 
 // NewCheckpointManager returns a new instance of a checkpoint manager
 func NewCheckpointManager(checkpointDir string) (CheckpointManager, error) {
-	fstore, err := utilstore.NewFileStore(checkpointDir, &utilfs.DefaultFs{})
+	fstore, err := utilstore.NewFileStore(checkpointDir)
 	if err != nil {
 		return nil, err
 	}
