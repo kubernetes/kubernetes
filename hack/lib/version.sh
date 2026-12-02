@@ -25,10 +25,11 @@
 #        "archive" indicates the tree was produced by 'git archive'
 #    KUBE_GIT_VERSION - "vX.Y" used to indicate the last release version.
 #    KUBE_GIT_MAJOR - The major part of DefaultKubeBinaryVersion
-#    KUBE_GIT_MINOR - The minor part of DefaultKubeBinaryVersion
+#    KUBE_GIT_MINOR - The minor part of DefaultKubeBinaryVersion, with a
+#        trailing "+" if KubePreReleaseVersion is not empty
 
-# Derives KUBE_GIT_MAJOR and KUBE_GIT_MINOR from DefaultKubeBinaryVersion, the
-# same way as k8s.io/component-base/version does.
+# Derives KUBE_GIT_MAJOR and KUBE_GIT_MINOR from DefaultKubeBinaryVersion and
+# KubePreReleaseVersion, the same way as k8s.io/component-base/version does.
 kube::version::set_major_minor() {
   local base_go="${KUBE_ROOT}/staging/src/k8s.io/component-base/version/base.go"
   local default_version
@@ -39,6 +40,9 @@ kube::version::set_major_minor() {
   fi
   KUBE_GIT_MAJOR="${default_version%%.*}"
   KUBE_GIT_MINOR="${default_version#*.}"
+  if grep -q '^[[:space:]]*KubePreReleaseVersion = ".\+"$' "${base_go}"; then
+    KUBE_GIT_MINOR+="+"
+  fi
 }
 
 # Prints the version of the source code (vX.Y.Z[-pre]) as defined by the
@@ -53,7 +57,7 @@ kube::version::source_version() {
     exit 1
   fi
   kube::version::set_major_minor
-  echo "v${KUBE_GIT_MAJOR}.${KUBE_GIT_MINOR}.${patch}${pre:+-${pre}}"
+  echo "v${KUBE_GIT_MAJOR}.${KUBE_GIT_MINOR%+}.${patch}${pre:+-${pre}}"
 }
 
 # Grovels through git to set a set of env variables.
@@ -98,25 +102,21 @@ kube::version::get_version_vars() {
 
     # Use git describe to find the version based on tags.
     if [[ -n ${KUBE_GIT_VERSION-} ]] || KUBE_GIT_VERSION=$("${git[@]}" describe --tags --match='v*' --abbrev=14 "${KUBE_GIT_COMMIT}^{commit}" 2>/dev/null); then
-      # This translates the "git describe" to an actual semver.org
-      # compatible semantic version that looks something like this:
-      #   v1.1.0-alpha.0.6+84c76d1142ea4d
-      #
-      # TODO: We continue calling this "git version" because so many
-      # downstream consumers are expecting it there.
-      #
-      # These regexes are painful enough in sed...
-      # We don't want to do them in pure shell, so disable SC2001
-      # shellcheck disable=SC2001
-      DASHES_IN_VERSION=$(echo "${KUBE_GIT_VERSION}" | sed "s/[^-]//g")
-      if [[ "${DASHES_IN_VERSION}" == "---" ]] ; then
-        # shellcheck disable=SC2001
-        # We have distance to subversion (v1.1.0-subversion-1-gCommitHash)
-        KUBE_GIT_VERSION=$(echo "${KUBE_GIT_VERSION}" | sed "s/-\([0-9]\{1,\}\)-g\([0-9a-f]\{14\}\)$/.\1\+\2/")
-      elif [[ "${DASHES_IN_VERSION}" == "--" ]] ; then
-        # shellcheck disable=SC2001
-        # We have distance to base tag (v1.1.0-1-gCommitHash)
-        KUBE_GIT_VERSION=$(echo "${KUBE_GIT_VERSION}" | sed "s/-g\([0-9a-f]\{14\}\)$/+\1/")
+      # The version is built from the constants in base.go, like in the
+      # binaries (see "--version=raw"). Only the distance to the previous tag
+      # comes from git. It is inserted before the pre-release part, for example
+      # v1.39.0-925.beta.0+84c76d1142ea4d. Numeric pre-release identifiers sort
+      # before alphanumeric ones, so this sorts before the pre-release itself
+      # (v1.39.0-beta.0) and orders commits by distance.
+      if [[ "${KUBE_GIT_VERSION}" =~ ^.+-([0-9]+)-g([0-9a-f]{14})$ ]]; then
+        local distance="${BASH_REMATCH[1]}" commit_hash="${BASH_REMATCH[2]}"
+        local base_version pre_release
+        base_version=$(kube::version::source_version)
+        if [[ "${base_version}" == *-* ]]; then
+          pre_release="${base_version#*-}"
+          base_version="${base_version%%-*}-${distance}.${pre_release}"
+        fi
+        KUBE_GIT_VERSION="${base_version}+${commit_hash}"
       fi
       if [[ "${KUBE_GIT_TREE_STATE}" == "dirty" ]]; then
         # git describe --dirty only considers changes to existing files, but
