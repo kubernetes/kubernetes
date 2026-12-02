@@ -1,0 +1,27 @@
+{
+  "aud": [
+    "https://webhook-server.webhook-test.svc:6096304571728/dump"
+  ],
+  "exp": 1792431704,
+  "iat": 1792431104,
+  "iss": "https://kubernetes.default.svc.cluster.local",
+  "jti": "b48ec29a-2d40-4c8d-b861-191d24afb478",
+  "kubernetes.io": {
+    "attestations": {
+      "admissionReviewAPIGroups": [
+        "*"
+      ]
+    },
+    "namespace": "kube-system",
+    "serviceaccount": {
+      "name": "webhook-auth",
+      "uid": "4ad617d2-9f0c-4b99-81b2-209233cb9af7"
+    },
+    "validatingwebhookconfiguration": {
+      "name": "header-dumping-webhook",
+      "uid": "11839e7a-304d-4537-a860-c76579e5a4ca"
+    }
+  },
+  "nbf": 1792431104,
+  "sub": "system:serviceaccount:kube-system:webhook-auth"
+}

@@ -1,0 +1,304 @@
+From cd98938bdde18ed5a98450c359e517eafbe7e2fc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Stanislav=20L=C3=A1zni=C4=8Dka?= <stlaz.devel@proton.me>
+Date: Fri, 9 Oct 2026 14:20:56 +0200
+Subject: [PATCH] wip: wire CTB provider to webhooks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Stanislav Láznička <slznika@microsoft.com>
+---
+ .../configuration/mutating_webhook_manager.go | 11 ++--
+ .../validating_webhook_manager.go             | 11 ++--
+ .../pkg/admission/plugin/webhook/accessors.go | 61 ++++++++++++++-----
+ .../plugin/webhook/generic/webhook.go         | 10 ++-
+ .../plugin/webhook/manifest/loader/loader.go  |  4 +-
+ .../dynamic_cafile_content.go                 |  1 +
+ .../apiserver/pkg/util/webhook/client.go      |  2 +-
+ 7 files changed, 71 insertions(+), 29 deletions(-)
+
+diff --git a/staging/src/k8s.io/apiserver/pkg/admission/configuration/mutating_webhook_manager.go b/staging/src/k8s.io/apiserver/pkg/admission/configuration/mutating_webhook_manager.go
+index 09546d70925..80327de5f69 100644
+--- a/staging/src/k8s.io/apiserver/pkg/admission/configuration/mutating_webhook_manager.go
++++ b/staging/src/k8s.io/apiserver/pkg/admission/configuration/mutating_webhook_manager.go
+@@ -29,6 +29,7 @@ import (
+ 	"k8s.io/apiserver/pkg/admission/plugin/webhook"
+ 	"k8s.io/apiserver/pkg/admission/plugin/webhook/generic"
+ 	"k8s.io/client-go/informers"
++	"k8s.io/client-go/kubernetes"
+ 	admissionregistrationlisters "k8s.io/client-go/listers/admissionregistration/v1"
+ 	"k8s.io/client-go/tools/cache"
+ 	"k8s.io/client-go/tools/cache/synctrack"
+@@ -53,12 +54,14 @@ type mutatingWebhookConfigurationManager struct {
+ 
+ var _ generic.Source = &mutatingWebhookConfigurationManager{}
+ 
+-func NewMutatingWebhookConfigurationManager(f informers.SharedInformerFactory, excludedWebhookResources sets.Set[schema.GroupResource]) generic.Source {
++func NewMutatingWebhookConfigurationManager(f informers.SharedInformerFactory, excludedWebhookResources sets.Set[schema.GroupResource], kubeClient kubernetes.Interface) generic.Source {
+ 	informer := f.Admissionregistration().V1().MutatingWebhookConfigurations()
+ 	manager := &mutatingWebhookConfigurationManager{
+-		lister:                        informer.Lister(),
+-		createMutatingWebhookAccessor: webhook.NewMutatingWebhookAccessor,
+-		excludedWebhookResources:      excludedWebhookResources,
++		lister: informer.Lister(),
++		createMutatingWebhookAccessor: func(uid, configurationName string, h *v1.MutatingWebhook) webhook.WebhookAccessor {
++			return webhook.NewMutatingWebhookAccessor(uid, configurationName, h, kubeClient)
++		},
++		excludedWebhookResources: excludedWebhookResources,
+ 	}
+ 	manager.lazy.Evaluate = manager.getConfiguration
+ 
+diff --git a/staging/src/k8s.io/apiserver/pkg/admission/configuration/validating_webhook_manager.go b/staging/src/k8s.io/apiserver/pkg/admission/configuration/validating_webhook_manager.go
+index 2c57ecf6dd0..5cb1542c82e 100644
+--- a/staging/src/k8s.io/apiserver/pkg/admission/configuration/validating_webhook_manager.go
++++ b/staging/src/k8s.io/apiserver/pkg/admission/configuration/validating_webhook_manager.go
+@@ -29,6 +29,7 @@ import (
+ 	"k8s.io/apiserver/pkg/admission/plugin/webhook"
+ 	"k8s.io/apiserver/pkg/admission/plugin/webhook/generic"
+ 	"k8s.io/client-go/informers"
++	"k8s.io/client-go/kubernetes"
+ 	admissionregistrationlisters "k8s.io/client-go/listers/admissionregistration/v1"
+ 	"k8s.io/client-go/tools/cache"
+ 	"k8s.io/client-go/tools/cache/synctrack"
+@@ -53,12 +54,14 @@ type validatingWebhookConfigurationManager struct {
+ 
+ var _ generic.Source = &validatingWebhookConfigurationManager{}
+ 
+-func NewValidatingWebhookConfigurationManager(f informers.SharedInformerFactory, excludedWebhookResources sets.Set[schema.GroupResource]) generic.Source {
++func NewValidatingWebhookConfigurationManager(f informers.SharedInformerFactory, excludedWebhookResources sets.Set[schema.GroupResource], kubeClient kubernetes.Interface) generic.Source {
+ 	informer := f.Admissionregistration().V1().ValidatingWebhookConfigurations()
+ 	manager := &validatingWebhookConfigurationManager{
+-		lister:                          informer.Lister(),
+-		createValidatingWebhookAccessor: webhook.NewValidatingWebhookAccessor,
+-		excludedWebhookResources:        excludedWebhookResources,
++		lister: informer.Lister(),
++		createValidatingWebhookAccessor: func(uid, configurationName string, h *v1.ValidatingWebhook) webhook.WebhookAccessor {
++			return webhook.NewValidatingWebhookAccessor(uid, configurationName, h, kubeClient)
++		},
++		excludedWebhookResources: excludedWebhookResources,
+ 	}
+ 	manager.lazy.Evaluate = manager.getConfiguration
+ 
+diff --git a/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/accessors.go b/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/accessors.go
+index 41e716b763d..c0778ad8d9b 100644
+--- a/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/accessors.go
++++ b/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/accessors.go
+@@ -27,8 +27,11 @@ import (
+ 	"k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/namespace"
+ 	"k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/object"
+ 	"k8s.io/apiserver/pkg/cel/environment"
++	"k8s.io/apiserver/pkg/server/dynamiccertificates"
+ 	webhookutil "k8s.io/apiserver/pkg/util/webhook"
++	"k8s.io/client-go/kubernetes"
+ 	"k8s.io/client-go/rest"
++	"k8s.io/klog/v2"
+ )
+ 
+ // WebhookAccessor provides a common interface to both mutating and validating webhook types.
+@@ -83,11 +86,13 @@ type WebhookAccessor interface {
+ 
+ 	// GetType returns the type of the accessor (validate or admit)
+ 	GetType() string
++
++	GetKubeClient() kubernetes.Interface
+ }
+ 
+ // NewMutatingWebhookAccessor creates an accessor for a MutatingWebhook.
+-func NewMutatingWebhookAccessor(uid, configurationName string, h *v1.MutatingWebhook) WebhookAccessor {
+-	return &mutatingWebhookAccessor{uid: uid, configurationName: configurationName, MutatingWebhook: h}
++func NewMutatingWebhookAccessor(uid, configurationName string, h *v1.MutatingWebhook, kubeClient kubernetes.Interface) WebhookAccessor {
++	return &mutatingWebhookAccessor{uid: uid, configurationName: configurationName, MutatingWebhook: h, kubeClient: kubeClient}
+ }
+ 
+ type mutatingWebhookAccessor struct {
+@@ -109,6 +114,8 @@ type mutatingWebhookAccessor struct {
+ 
+ 	compileMatcher  sync.Once
+ 	compiledMatcher matchconditions.Matcher
++
++	kubeClient kubernetes.Interface
+ }
+ 
+ func (m *mutatingWebhookAccessor) GetUID() string {
+@@ -217,9 +224,13 @@ func (m *mutatingWebhookAccessor) GetValidatingWebhook() (*v1.ValidatingWebhook,
+ 	return nil, false
+ }
+ 
++func (m *mutatingWebhookAccessor) GetKubeClient() kubernetes.Interface {
++	return m.kubeClient
++}
++
+ // NewValidatingWebhookAccessor creates an accessor for a ValidatingWebhook.
+-func NewValidatingWebhookAccessor(uid, configurationName string, h *v1.ValidatingWebhook) WebhookAccessor {
+-	return &validatingWebhookAccessor{uid: uid, configurationName: configurationName, ValidatingWebhook: h}
++func NewValidatingWebhookAccessor(uid, configurationName string, h *v1.ValidatingWebhook, kubeClient kubernetes.Interface) WebhookAccessor {
++	return &validatingWebhookAccessor{uid: uid, configurationName: configurationName, ValidatingWebhook: h, kubeClient: kubeClient}
+ }
+ 
+ type validatingWebhookAccessor struct {
+@@ -241,6 +252,8 @@ type validatingWebhookAccessor struct {
+ 
+ 	compileMatcher  sync.Once
+ 	compiledMatcher matchconditions.Matcher
++
++	kubeClient kubernetes.Interface
+ }
+ 
+ func (v *validatingWebhookAccessor) GetUID() string {
+@@ -349,27 +362,45 @@ func (v *validatingWebhookAccessor) GetValidatingWebhook() (*v1.ValidatingWebhoo
+ 	return v.ValidatingWebhook, true
+ }
+ 
++func (v *validatingWebhookAccessor) GetKubeClient() kubernetes.Interface {
++	return v.kubeClient
++}
++
+ // hookClientConfigForWebhook construct a webhookutil.ClientConfig using a WebhookAccessor to access
+-// v1beta1.MutatingWebhook and v1beta1.ValidatingWebhook API objects.  webhookutil.ClientConfig is used
++// MutatingWebhook and ValidatingWebhook API objects. webhookutil.ClientConfig is used
+ // to create a HookClient and the purpose of the config struct is to share that with other packages
+ // that need to create a HookClient.
+ func hookClientConfigForWebhook(w WebhookAccessor) webhookutil.ClientConfig {
+-	ret := webhookutil.ClientConfig{Name: w.GetName(), CABundle: w.GetClientConfig().CABundle} // FIXME: here
+-	if w.GetClientConfig().URL != nil {
+-		ret.URL = *w.GetClientConfig().URL
++	whClientConfig := w.GetClientConfig()
++
++	ret := webhookutil.ClientConfig{Name: w.GetName()} // FIXME: here
++
++	var err error
++	if caBundle := whClientConfig.CABundle; caBundle != nil {
++		ret.CABundle, err = dynamiccertificates.NewStaticCAContent(w.GetName()+"_trust", caBundle) // FIXME: gotta return error now!
++	} else if ctbSelector := whClientConfig.ClusterTrustBundle; ctbSelector != nil {
++		ret.CABundle, err = dynamiccertificates.NewDynamicCAContentFromClusterTrustBundles(w.GetKubeClient(), w.GetName()+"_trust", *ctbSelector.SignerName)
++	}
++	if err != nil {
++		klog.Error(err)
++		// FIXME: return
++	}
++
++	if whClientConfig.URL != nil {
++		ret.URL = *whClientConfig.URL
+ 	}
+-	if w.GetClientConfig().Service != nil {
++	if whClientConfig.Service != nil {
+ 		ret.Service = &webhookutil.ClientConfigService{
+-			Name:      w.GetClientConfig().Service.Name,
+-			Namespace: w.GetClientConfig().Service.Namespace,
++			Name:      whClientConfig.Service.Name,
++			Namespace: whClientConfig.Service.Namespace,
+ 		}
+-		if w.GetClientConfig().Service.Port != nil {
+-			ret.Service.Port = *w.GetClientConfig().Service.Port
++		if whClientConfig.Service.Port != nil {
++			ret.Service.Port = *whClientConfig.Service.Port
+ 		} else {
+ 			ret.Service.Port = 443
+ 		}
+-		if w.GetClientConfig().Service.Path != nil {
+-			ret.Service.Path = *w.GetClientConfig().Service.Path
++		if whClientConfig.Service.Path != nil {
++			ret.Service.Path = *whClientConfig.Service.Path
+ 		}
+ 	}
+ 	return ret
+diff --git a/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/generic/webhook.go b/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/generic/webhook.go
+index 46907bf3397..fb0539e15db 100644
+--- a/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/generic/webhook.go
++++ b/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/generic/webhook.go
+@@ -45,6 +45,7 @@ import (
+ 	webhookutil "k8s.io/apiserver/pkg/util/webhook"
+ 	"k8s.io/client-go/informers"
+ 	coreinformers "k8s.io/client-go/informers/core/v1"
++	"k8s.io/client-go/kubernetes"
+ 	clientset "k8s.io/client-go/kubernetes"
+ 	"k8s.io/component-base/featuregate"
+ )
+@@ -91,6 +92,8 @@ type Webhook struct {
+ 	// excludeVirtualResources caches whether the ExcludeAdmissionWebhookVirtualResources
+ 	// feature is enabled, set once via InspectFeatureGates to avoid a gate lookup per request.
+ 	excludeVirtualResources bool
++
++	kubeClient kubernetes.Interface // FIXME: should be just CTB-specific client
+ }
+ 
+ var (
+@@ -102,7 +105,7 @@ var (
+ 	_ admission.Interface                                  = &Webhook{}
+ )
+ 
+-type sourceFactory func(f informers.SharedInformerFactory, excludedWebhookResources sets.Set[schema.GroupResource]) Source
++type sourceFactory func(f informers.SharedInformerFactory, excludedWebhookResources sets.Set[schema.GroupResource], kubeClient kubernetes.Interface) Source
+ type dispatcherFactory func(cm *webhookutil.ClientManager) Dispatcher
+ 
+ // ReloadableSource extends Source with a method to run a reload loop
+@@ -209,6 +212,7 @@ func (a *Webhook) InspectFeatureGates(featureGates featuregate.FeatureGate) {
+ // It sets external ClientSet for admission plugins that need it
+ func (a *Webhook) SetExternalKubeClientSet(client clientset.Interface) {
+ 	a.namespaceMatcher.Client = client
++	a.kubeClient = client // FIXME: unify these?
+ }
+ 
+ // SetExternalKubeInformerFactory implements the WantsExternalKubeInformerFactory interface.
+@@ -238,9 +242,9 @@ func (a *Webhook) ValidateInitialization() error {
+ 			return fmt.Errorf("kubernetes client is not properly setup")
+ 		}
+ 		if a.excludeVirtualResources {
+-			a.apiSource = a.apiSourceFactory(a.apiSourceInformers, a.excludedAdmissionResources)
++			a.apiSource = a.apiSourceFactory(a.apiSourceInformers, a.excludedAdmissionResources, a.kubeClient)
+ 		} else {
+-			a.apiSource = a.apiSourceFactory(a.apiSourceInformers, nil)
++			a.apiSource = a.apiSourceFactory(a.apiSourceInformers, nil, nil) // TODO: consider - should we allow CTBs from static files? Probably not - we want to avoid any changes to these via API.
+ 		}
+ 	}
+ 
+diff --git a/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/manifest/loader/loader.go b/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/manifest/loader/loader.go
+index 258e5b47d70..10bd932f59d 100644
+--- a/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/manifest/loader/loader.go
++++ b/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/manifest/loader/loader.go
+@@ -187,7 +187,7 @@ func BuildValidatingAccessors(configs []*admissionregistrationv1.ValidatingWebho
+ 			n := w.Name
+ 			uid := fmt.Sprintf("manifest/%s/%s/%d", config.Name, n, names[n])
+ 			names[n]++
+-			accessors = append(accessors, webhook.NewValidatingWebhookAccessor(uid, config.Name, w))
++			accessors = append(accessors, webhook.NewValidatingWebhookAccessor(uid, config.Name, w, nil)) // TODO: I think we don't need to pass the client here since we don't allow CTBs for static admission?
+ 		}
+ 	}
+ 	return accessors
+@@ -203,7 +203,7 @@ func BuildMutatingAccessors(configs []*admissionregistrationv1.MutatingWebhookCo
+ 			n := w.Name
+ 			uid := fmt.Sprintf("manifest/%s/%s/%d", config.Name, n, names[n])
+ 			names[n]++
+-			accessors = append(accessors, webhook.NewMutatingWebhookAccessor(uid, config.Name, w))
++			accessors = append(accessors, webhook.NewMutatingWebhookAccessor(uid, config.Name, w, nil)) // TODO: I think we don't need to pass the client here since we don't allow CTBs for static admission?
+ 		}
+ 	}
+ 	return accessors
+diff --git a/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go b/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go
+index 3291d3040d8..c3d787b6924 100644
+--- a/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go
++++ b/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go
+@@ -102,6 +102,7 @@ func NewDynamicCAContentFromFile(purpose, filename string) (*DynamicFileCAConten
+ 	}, nil
+ }
+ 
++// TODO: this could probably just take a CTB client
+ func NewDynamicCAContentFromClusterTrustBundles(kubeClient kubernetes.Interface, purpose, signerName string) (*DynamicCAContent, error) {
+ 	if len(signerName) == 0 {
+ 		return nil, fmt.Errorf("missing signer name for CA bundle")
+diff --git a/staging/src/k8s.io/apiserver/pkg/util/webhook/client.go b/staging/src/k8s.io/apiserver/pkg/util/webhook/client.go
+index f5663b8fa8b..bdeae649352 100644
+--- a/staging/src/k8s.io/apiserver/pkg/util/webhook/client.go
++++ b/staging/src/k8s.io/apiserver/pkg/util/webhook/client.go
+@@ -156,7 +156,7 @@ func (cm *ClientManager) hookClientConfig(cc ClientConfig) (*rest.Config, error)
+ 		if len(cfg.TLSClientConfig.CAData) > 0 {
+ 			cfg.TLSClientConfig.CAData = append(cfg.TLSClientConfig.CAData, '\n')
+ 		}
+-		cfg.TLSClientConfig.CAData = append(cfg.TLSClientConfig.CAData, cc.CABundle...)
++		cfg.TLSClientConfig.CAData = append(cfg.TLSClientConfig.CAData, cc.CABundle.CurrentCABundleContent()...) // FIXME: this uses static content
+ 
+ 		cfg.ContentConfig.NegotiatedSerializer = cm.negotiatedSerializer
+ 		cfg.ContentConfig.ContentType = runtime.ContentTypeJSON
+-- 
+2.56.0
+

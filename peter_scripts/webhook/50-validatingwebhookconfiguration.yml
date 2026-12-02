@@ -1,0 +1,31 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: header-dumping-webhook
+webhooks:
+  - name: dump.webhook-test.svc
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    # Fail (not Ignore) so webhook dispatch errors surface in your kubectl
+    # output instead of being silently swallowed. Safe: scoped to configmaps
+    # labelled webhook=test only, so it cannot lock out the cluster.
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        name: webhook-server
+        namespace: webhook-test
+        path: /dump
+        port: 443
+      caBundle: CA_BUNDLE_PLACEHOLDER
+    # Deliberately narrow: only ConfigMaps explicitly labelled webhook=test.
+    objectSelector:
+      matchLabels:
+        webhook: test
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["configmaps"]
+        scope: "*"

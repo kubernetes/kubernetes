@@ -1,0 +1,27 @@
+---
+# The patched apiserver does a SubjectAccessReview before minting the attested
+# webhook-auth token: verb "attest", resource "admissionReviewAPIGroups" in group
+# "authentication.k8s.io", name = the attested group ("*"). Grant it here.
+# resourceNames is omitted on purpose: in RBAC resourceNames is exact-match and
+# does not treat "*" as a wildcard, so omitting it covers all names including "*".
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: webhook-auth-attest
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["admissionReviewAPIGroups"]
+    verbs: ["attest"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: webhook-auth-attest
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: webhook-auth-attest
+subjects:
+  - kind: ServiceAccount
+    name: webhook-auth
+    namespace: kube-system

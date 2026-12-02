@@ -1,0 +1,8 @@
+---
+# ServiceAccount whose token the patched apiserver mints and presents to the
+# webhook in the Authorization header.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: webhook-auth
+  namespace: kube-system

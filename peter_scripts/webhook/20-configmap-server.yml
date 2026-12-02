@@ -1,0 +1,71 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: webhook-server
+  namespace: webhook-test
+data:
+  server.py: |
+    import json
+    import ssl
+    import sys
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    # Minimal validating admission webhook whose only job is to dump the full
+    # incoming request (every header + body) to stdout so we can inspect what the
+    # kube-apiserver sends -- in particular the Authorization header.
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            # route the stdlib access log through stderr untouched
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+        def do_GET(self):
+            # health/ready probes
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length else b""
+
+            print("==================== webhook request ====================",
+                  flush=True)
+            print("%s %s" % (self.command, self.path), flush=True)
+            print("---- headers ----", flush=True)
+            for k, v in self.headers.items():
+                print("%s: %s" % (k, v), flush=True)
+            print("---- body ----", flush=True)
+            print(body.decode("utf-8", "replace"), flush=True)
+            print("=========================================================",
+                  flush=True)
+
+            uid = ""
+            try:
+                uid = json.loads(body).get("request", {}).get("uid", "")
+            except Exception:
+                pass
+
+            resp = {
+                "apiVersion": "admission.k8s.io/v1",
+                "kind": "AdmissionReview",
+                "response": {"uid": uid, "allowed": True},
+            }
+            payload = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    def main():
+        server = HTTPServer(("0.0.0.0", 8443), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile="/certs/tls.crt", keyfile="/certs/tls.key")
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        print("header-dumping webhook listening on :8443", flush=True)
+        server.serve_forever()
+
+    if __name__ == "__main__":
+        main()
