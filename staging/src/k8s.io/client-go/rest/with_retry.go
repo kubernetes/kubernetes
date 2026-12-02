@@ -227,7 +227,7 @@ func (r *withRetry) Before(ctx context.Context, request *Request) error {
 	// apiserver at least once before. This request should
 	// also be throttled with the client-internal rate limiter.
 	if err := request.tryThrottleWithInfo(ctx, r.retryAfter.Reason); err != nil {
-		r.trackPreviousError(ctx.Err())
+		r.trackPreviousError(err)
 		return err
 	}
 
