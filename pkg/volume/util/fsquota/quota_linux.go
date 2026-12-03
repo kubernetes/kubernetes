@@ -291,11 +291,8 @@ func SupportsQuotas(m mount.Interface, path string, userNamespacesEnabled bool) 
 // don't cache the result because nothing will clean it up.
 // However, do cache the device->applier map; the number of devices
 // is bounded.
+// Callers are expected to have checked enabledQuotasForMonitoring already.
 func supportsQuotasForPath(m mount.Interface, path string) (bool, error) {
-	if !enabledQuotasForMonitoring() {
-		klog.V(3).Info("supportsQuotasForPath called, but quotas disabled")
-		return false, nil
-	}
 	supportsQuotasLock.Lock()
 	defer supportsQuotasLock.Unlock()
 	if supportsQuotas, ok := supportsQuotasMap[path]; ok {
