@@ -19,6 +19,7 @@ package e2enode
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"strconv"
@@ -33,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/klog/v2"
 	corev1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
@@ -212,12 +214,39 @@ func getHugepagesTestPod(f *framework.Framework, podResources *v1.ResourceRequir
 	return pod
 }
 
+// reuseHugepages keeps preallocated pools intact when they already satisfy the request.
+func reuseHugepages(ctx context.Context, reuseIfAllocated map[string]int) (reusable, toAllocate map[string]int) {
+	reusable = make(map[string]int)
+	toAllocate = make(map[string]int)
+	for name, requested := range reuseIfAllocated {
+		path := fmt.Sprintf("%s-%dkB/%s", hugepagesDirPrefix, resourceToSize[name], hugepagesCapacityFile)
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			skipUnsupportedHugepageSize(resourceToSize[name])
+		}
+		framework.ExpectNoError(err, "reading %s", path)
+		count, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		framework.ExpectNoError(err, "parsing hugepage count in %s", path)
+		if count >= requested {
+			klog.FromContext(ctx).Info("Reusing preallocated hugepages", "resource", name, "count", count)
+			reusable[name] = count
+		} else {
+			toAllocate[name] = requested
+		}
+	}
+	return reusable, toAllocate
+}
+
+func skipUnsupportedHugepageSize(size int) {
+	e2eskipper.Skipf("skipping test because hugepages of size %d not supported", size)
+}
+
 func setHugepages(ctx context.Context, hugepages map[string]int) {
 	for hugepagesResource, count := range hugepages {
 		size := resourceToSize[hugepagesResource]
 		ginkgo.By(fmt.Sprintf("Verifying hugepages %d are supported", size))
 		if !isHugePageAvailable(size) {
-			e2eskipper.Skipf("skipping test because hugepages of size %d not supported", size)
+			skipUnsupportedHugepageSize(size)
 			return
 		}
 
@@ -357,14 +386,21 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 			mounts                 []v1.VolumeMount
 			volumes                []v1.Volume
 			hugepages              map[string]int
+			toAllocate             map[string]int
+			reusable               map[string]int
 		)
 
 		ginkgo.BeforeEach(func() {
 			testpod = nil
+			hugepages = nil
+			toAllocate = nil
+			reusable = nil
 		})
 
 		ginkgo.JustBeforeEach(func(ctx context.Context) {
-			setHugepages(ctx, hugepages)
+			hugepages = maps.Clone(toAllocate)
+			maps.Copy(hugepages, reusable)
+			setHugepages(ctx, toAllocate)
 
 			ginkgo.By("restarting kubelet to pick up pre-allocated hugepages")
 			restartKubelet(ctx, true)
@@ -383,8 +419,11 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 				ginkgo.By(fmt.Sprintf("deleting test pod %s", testpod.Name))
 				e2epod.NewPodClient(f).DeleteSync(ctx, testpod.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
 			}
-
-			releaseHugepages(ctx, hugepages)
+			releaseHugepages(ctx, toAllocate)
+			// supply the expected counts for waitForHugepages.
+			for name := range toAllocate {
+				hugepages[name] = 0
+			}
 
 			ginkgo.By("restarting kubelet to pick up pre-allocated hugepages")
 			restartKubelet(ctx, true)
@@ -419,7 +458,7 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 							},
 						},
 					}
-					hugepages = map[string]int{hugepagesResourceName2Mi: 5}
+					toAllocate = map[string]int{hugepagesResourceName2Mi: 5}
 				})
 				// run tests
 				ginkgo.It("should set correct hugetlb mount and limit under the container cgroup", func(ctx context.Context) {
@@ -453,25 +492,19 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 							},
 						},
 					}
-					hugepages = map[string]int{hugepagesResourceName2Mi: 5}
+					toAllocate = map[string]int{hugepagesResourceName2Mi: 5}
 				})
 
 				ginkgo.It("should set correct hugetlb mount and limit under the container cgroup", func(ctx context.Context) {
 					runHugePagesTests(f, ctx, testpod, expectedHugepageLimits, mounts, hugepages)
 				})
 			})
-
-			ginkgo.JustAfterEach(func() {
-				hugepages = map[string]int{hugepagesResourceName2Mi: 0}
-			})
 		})
 
 		ginkgo.Context("with the resources requests that contain multiple hugepages resources", func() {
-			ginkgo.BeforeEach(func() {
-				hugepages = map[string]int{
-					hugepagesResourceName2Mi: 5,
-					hugepagesResourceName1Gi: 1,
-				}
+			ginkgo.BeforeEach(func(ctx context.Context) {
+				reusable, toAllocate = reuseHugepages(ctx, map[string]int{hugepagesResourceName1Gi: 1})
+				toAllocate[hugepagesResourceName2Mi] = 5
 				expectedHugepageLimits = v1.ResourceList{
 					hugepagesResourceName2Mi: resource.MustParse("6Mi"),
 					hugepagesResourceName1Gi: resource.MustParse("1Gi"),
@@ -514,13 +547,6 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 
 			ginkgo.It("should set correct hugetlb mount and limit under the container cgroup", func(ctx context.Context) {
 				runHugePagesTests(f, ctx, testpod, expectedHugepageLimits, mounts, hugepages)
-			})
-
-			ginkgo.JustAfterEach(func() {
-				hugepages = map[string]int{
-					hugepagesResourceName2Mi: 0,
-					hugepagesResourceName1Gi: 0,
-				}
 			})
 		})
 	})

@@ -42,7 +42,6 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
-	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	e2enodekubelet "k8s.io/kubernetes/test/e2e_node/kubeletconfig"
 
 	"github.com/onsi/ginkgo/v2"
@@ -548,13 +547,11 @@ func hugetlbLimitFile(subsystems *cm.CgroupSubsystems, cgroupPath, hpCgroupCtrl 
 }
 
 // run1GiHugepagesTest verifies 1Gi hugepage reservation in kubelet cgroups.
-// It pre-allocates a single 1Gi page, configures system-reserved for it, and
+// It configures system-reserved for one 1Gi page and
 // checks kubepods cgroup limits, scheduler allocatable, reserved cgroup limits,
 // and QoS reconciliation stability.
 func run1GiHugepagesTest(ctx context.Context, f *framework.Framework) error {
-	if !isHugePageAvailable(hugepagesSize1G) {
-		e2eskipper.Skipf("1Gi hugepages not available on this host")
-	}
+	_, toAllocate := reuseHugepages(ctx, map[string]int{hugepagesResourceName1Gi: 1})
 
 	subsystems, err := cm.GetCgroupSubsystems()
 	if err != nil {
@@ -585,14 +582,15 @@ func run1GiHugepagesTest(ctx context.Context, f *framework.Framework) error {
 		return err
 	}
 
-	hugepages := map[string]int{hugepagesResourceName1Gi: 1} // 1 × 1Gi
-	gomega.Eventually(ctx, func() error {
-		return configureHugePages(hugepagesSize1G, 1, nil)
-	}, 2*time.Minute, framework.Poll).Should(gomega.Succeed(), "failed to allocate 1Gi hugepage")
-	ginkgo.DeferCleanup(releaseHugepages, hugepages)
+	if count, ok := toAllocate[hugepagesResourceName1Gi]; ok {
+		ginkgo.DeferCleanup(releaseHugepages, toAllocate)
+		gomega.Eventually(ctx, func() error {
+			return configureHugePages(hugepagesSize1G, count, nil)
+		}, 2*time.Minute, framework.Poll).Should(gomega.Succeed(), "failed to allocate 1Gi hugepage")
+	}
 
 	newCfg := oldCfg.DeepCopy()
-	// Reserve the single 1Gi page in system-reserved.
+	// Reserve one 1Gi page in system-reserved.
 	setDesiredConfiguration(newCfg, cgroupManager,
 		map[string]string{hugepagesResourceName1Gi: "1Gi"}, nil)
 
