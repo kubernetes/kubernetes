@@ -187,6 +187,8 @@ type DeviceAttributes struct {
 	DriverName UniqueString
 }
 
+// DeepCopy is handwritten because deepcopy-gen does not support maps with
+// UniqueString keys or values of type any in Nested.
 func (m DeviceAttributes) DeepCopy() DeviceAttributes {
 	if m.Nested == nil {
 		return DeviceAttributes{}
@@ -283,6 +285,8 @@ type DeviceCapacities struct {
 	DriverName             UniqueString
 }
 
+// DeepCopy is handwritten because deepcopy-gen does not support maps with
+// UniqueString keys.
 func (m DeviceCapacities) DeepCopy() DeviceCapacities {
 	if m.Nested == nil {
 		return DeviceCapacities{}
