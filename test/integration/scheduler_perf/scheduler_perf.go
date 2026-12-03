@@ -243,7 +243,7 @@ func InitTests() error {
 	flag.BoolVar(&enableBlockProfile, "perf-blockprofile", false, "write a block profile for each test")
 	flag.BoolVar(&enableMutexProfile, "perf-mutexprofile", false, "write a mutex profile for each test")
 	flag.BoolVar(&enableTrace, "perf-trace", false, "write an execution trace for each test")
-	flag.StringVar(&thresholdHistoryURL, "threshold-history-url", "", "GCS location of the runs of a periodic job (e.g. gs://kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master). If set, thresholds are checked against the median of the same measurement in previous runs of that job instead of the current run.")
+	flag.StringVar(&thresholdHistoryURL, "threshold-history-url", "gs://kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master", "GCS location of the runs of a periodic job (e.g. gs://kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master). If set, thresholds are checked against the median of the same measurement in previous runs of that job instead of the current run.")
 	flag.IntVar(&thresholdHistoryRuns, "threshold-history-runs", 10, "number of previous runs to use for the median when -threshold-history-url is set. At least 4 are needed because a median requires 5 values including the current run.")
 	flag.Float64Var(&thresholdSafetyMargin, "threshold-safety-margin", 40, "percentage by which a threshold gets relaxed when only the value of the current run is available, i.e. no median of previous runs. 0 checks against the exact threshold, 100 effectively disables the check.")
 	flag.BoolVar(&withDataItemsUniqueID, "with-data-items-unique-id", true, "include a unique run ID in the names of files written to -data-items-dir")
