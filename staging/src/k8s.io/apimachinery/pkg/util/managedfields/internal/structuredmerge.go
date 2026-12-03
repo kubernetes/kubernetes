@@ -18,9 +18,12 @@ package internal
 
 import (
 	"fmt"
+	"reflect"
+
 	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 	"sigs.k8s.io/structured-merge-diff/v7/merge"
 	"sigs.k8s.io/structured-merge-diff/v7/typed"
+	"sigs.k8s.io/structured-merge-diff/v7/value"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -172,14 +175,38 @@ func (f *structuredMergeManager) Apply(liveObj, patchObj runtime.Object, managed
 		return nil, managed, nil
 	}
 
-	newObj, err := f.typeConverter.TypedToObject(newObjTyped)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to convert new typed object (%v) to object: %v", objectGVKNN(patchObj), err)
+	// Preserve opaque data when only metadata changed: materializing the typed
+	// representation can round large JSON integers. Check the merged result, not
+	// the patch, because apply may prune fields previously owned by this manager.
+	var newObjVersioned runtime.Object
+	if _, unstructuredLive := liveObjVersioned.(runtime.Unstructured); !unstructuredLive {
+		allocator := value.NewFreelistAllocator()
+		merged := newObjTyped.AsValue().AsMap()
+		metadataOnly := liveObjTyped.AsValue().AsMap().ZipUsing(allocator, merged, value.Unordered, func(key string, lhs, rhs value.Value) bool {
+			// SMD equality can round an int64 when comparing it to a float64.
+			return key == "metadata" || lhs != nil && rhs != nil && reflect.DeepEqual(lhs.Unstructured(), rhs.Unstructured())
+		})
+		if metadataOnly {
+			newObjVersioned = liveObjVersioned.DeepCopyObject()
+			metadata := map[string]interface{}{"metadata": nil}
+			if v, ok := merged.Get("metadata"); ok {
+				metadata["metadata"] = v.Unstructured()
+			}
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidationTopLevel(metadata, newObjVersioned, false, metadata); err != nil {
+				return nil, nil, fmt.Errorf("failed to convert merged metadata (%v): %w", objectGVKNN(patchObj), err)
+			}
+		}
 	}
+	if newObjVersioned == nil {
+		newObj, err := f.typeConverter.TypedToObject(newObjTyped)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to convert new typed object (%v) to object: %w", objectGVKNN(patchObj), err)
+		}
 
-	newObjVersioned, err := f.toVersioned(newObj)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to convert new object (%v) to proper version: %v", objectGVKNN(patchObj), err)
+		newObjVersioned, err = f.toVersioned(newObj)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to convert new object (%v) to proper version: %w", objectGVKNN(patchObj), err)
+		}
 	}
 	f.objectDefaulter.Default(newObjVersioned)
 
