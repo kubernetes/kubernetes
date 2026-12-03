@@ -27,6 +27,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/moby/sys/mountinfo"
 	"github.com/opencontainers/selinux/go-selinux"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
@@ -181,6 +182,17 @@ func isShared(mount string, mountInfoPath string) (bool, error) {
 }
 
 func findMountInfo(path, mountInfoPath string) (mount.MountInfo, error) {
+	if mountInfoPath == procMountInfoPath {
+		// Find the mount directly (on Linux 6.13+, using statx and statmount,
+		// without reading the whole mount table).
+		info, err := mountinfo.MountOf(path)
+		if err == nil {
+			return toMountInfo(info), nil
+		}
+		// Fall back to parsing mountinfo (e.g. if path does not exist).
+		klog.V(5).Infof("Failed to find mount of %q: %v", path, err)
+	}
+
 	infos, err := mount.ParseMountInfo(mountInfoPath)
 	if err != nil {
 		return mount.MountInfo{}, err
@@ -201,6 +213,42 @@ func findMountInfo(path, mountInfoPath string) (mount.MountInfo, error) {
 		return mount.MountInfo{}, fmt.Errorf("cannot find mount point for %q", path)
 	}
 	return *info, nil
+}
+
+// toMountInfo converts mountinfo.Info to mount.MountInfo, in the same way as
+// mount.ParseMountInfo does it.
+func toMountInfo(info *mountinfo.Info) mount.MountInfo {
+	mi := mount.MountInfo{
+		ID:           info.ID,
+		ParentID:     info.Parent,
+		Major:        info.Major,
+		Minor:        info.Minor,
+		Root:         info.Root,
+		Source:       info.Source,
+		MountPoint:   info.Mountpoint,
+		FsType:       info.FSType,
+		MountOptions: splitMountOptions(info.Options),
+		SuperOptions: splitMountOptions(info.VFSOptions),
+	}
+	// Keep OptionalFields nil if there are none, as mount.ParseMountInfo does.
+	if info.Optional != "" {
+		mi.OptionalFields = strings.Fields(info.Optional)
+	}
+	return mi
+}
+
+// splitMountOptions parses comma-separated list of mount options into an array.
+// It respects double quotes - commas in them are not considered as the option separator.
+// This is the same as the function of the same name in k8s.io/mount-utils.
+func splitMountOptions(s string) []string {
+	inQuotes := false
+	return strings.FieldsFunc(s, func(r rune) bool {
+		if r == '"' {
+			inQuotes = !inQuotes
+		}
+		// Report a new field only when outside of double quotes.
+		return r == ',' && !inQuotes
+	})
 }
 
 // DoMakeRShared is common implementation of MakeRShared on Linux. It checks if

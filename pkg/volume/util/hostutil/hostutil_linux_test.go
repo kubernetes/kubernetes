@@ -21,6 +21,7 @@ package hostutil
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -271,6 +272,38 @@ func TestFindMountInfoUnsorted(t *testing.T) {
 		}
 		if mi.ID != tc.id {
 			t.Errorf("%s: expected mount ID %d, got %d (%s)", tc.path, tc.id, mi.ID, mi.MountPoint)
+		}
+	}
+}
+
+// TestFindMountInfoMountOf checks that findMountInfo returns the same result
+// when using mountinfo.MountOf (for procMountInfoPath) and when parsing a copy
+// of mountinfo.
+func TestFindMountInfoMountOf(t *testing.T) {
+	data, err := os.ReadFile(procMountInfoPath)
+	if err != nil {
+		t.Skipf("cannot read %s: %v", procMountInfoPath, err)
+	}
+	copyPath := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(copyPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/", "/proc", "/sys", "/dev", "/dev/null", "/proc/self", tmp} {
+		got, err := findMountInfo(path, procMountInfoPath)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		want, err := findMountInfo(path, copyPath)
+		if err != nil {
+			t.Fatalf("%s (parsed): %v", path, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %+v, want %+v", path, got, want)
 		}
 	}
 }
