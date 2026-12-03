@@ -239,3 +239,38 @@ func TestGetSELinuxMountContext(t *testing.T) {
 	}
 
 }
+
+// TestFindMountInfoUnsorted checks that findMountInfo finds the right mount
+// when mountinfo entries are not sorted by mount point (as it happens on
+// kernels before 6.8, e.g. "/" coming after its submounts).
+func TestFindMountInfoUnsorted(t *testing.T) {
+	info := `25 73 0:6 / /dev rw,nosuid shared:10 - devtmpfs devtmpfs rw
+23 73 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:14 - proc proc rw
+73 1 252:4 / / rw,relatime shared:1 - xfs /dev/vda4 rw
+80 73 0:40 / /mnt rw,relatime shared:20 - tmpfs tmpfs rw
+81 80 0:41 / /mnt rw,relatime - tmpfs tmpfs rw
+`
+	filename := writeFile(t, info)
+
+	for _, tc := range []struct {
+		path string
+		id   int
+	}{
+		{"/", 73},
+		{"/usr/bin", 73},
+		{"/dev", 25},
+		{"/dev/null", 25},
+		{"/devices", 73},
+		{"/proc/1/mountinfo", 23},
+		{"/mnt/foo", 81}, // The topmost one of the stacked mounts.
+	} {
+		mi, err := findMountInfo(tc.path, filename)
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.path, err)
+			continue
+		}
+		if mi.ID != tc.id {
+			t.Errorf("%s: expected mount ID %d, got %d (%s)", tc.path, tc.id, mi.ID, mi.MountPoint)
+		}
+	}
+}
