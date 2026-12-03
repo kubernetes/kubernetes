@@ -165,7 +165,8 @@ var _ = SIGDescribe("Servers with support for API chunking", func() {
 		ginkgo.By("retrieving the second page until the token expires")
 		opts.Continue = firstToken
 		var inconsistentToken string
-		wait.Poll(20*time.Second, 2*storagebackend.DefaultCompactInterval, func() (bool, error) {
+		// The watch cache can serve a compacted token for up to 15s.
+		wait.Poll(20*time.Second, 2*storagebackend.DefaultCompactInterval+time.Minute, func() (bool, error) {
 			_, err := client.List(ctx, opts)
 			if err == nil {
 				framework.Logf("Token %s has not expired yet", firstToken)
