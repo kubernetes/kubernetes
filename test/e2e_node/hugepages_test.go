@@ -359,7 +359,10 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 			hugepages              map[string]int
 		)
 
-		// setup
+		ginkgo.BeforeEach(func() {
+			testpod = nil
+		})
+
 		ginkgo.JustBeforeEach(func(ctx context.Context) {
 			setHugepages(ctx, hugepages)
 
@@ -376,8 +379,10 @@ var _ = SIGDescribe("HugePages", framework.WithSerial(), feature.HugePages, func
 
 		// we should use JustAfterEach because framework will teardown the client under the AfterEach method
 		ginkgo.JustAfterEach(func(ctx context.Context) {
-			ginkgo.By(fmt.Sprintf("deleting test pod %s", testpod.Name))
-			e2epod.NewPodClient(f).DeleteSync(ctx, testpod.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
+			if testpod != nil {
+				ginkgo.By(fmt.Sprintf("deleting test pod %s", testpod.Name))
+				e2epod.NewPodClient(f).DeleteSync(ctx, testpod.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
+			}
 
 			releaseHugepages(ctx, hugepages)
 
