@@ -179,10 +179,10 @@ func NewController(
 	return c, nil
 }
 
-func (c *Controller) enqueuePod(_ klog.Logger, obj interface{}) {
+func (c *Controller) enqueuePod(logger klog.Logger, obj interface{}) {
 	podRef, err := cache.DeletionHandlingObjectToName(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for pod %#v: %w", obj, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for pod", "object", obj)
 	}
 	c.queue.Add(podRef)
 }
@@ -402,7 +402,7 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 		return true
 	}
 
-	utilruntime.HandleError(fmt.Errorf("%v failed with: %w", item, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Sync failed", "item", item)
 	c.queue.AddRateLimited(item)
 
 	return true

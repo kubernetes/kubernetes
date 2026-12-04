@@ -18,7 +18,6 @@ package clusterroleaggregation
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -72,13 +71,13 @@ func NewClusterRoleAggregation(ctx context.Context, clusterRoleInformer rbacinfo
 
 	_, _ = clusterRoleInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			c.enqueue()
+			c.enqueue(logger)
 		},
 		UpdateFunc: func(old, cur interface{}) {
-			c.enqueue()
+			c.enqueue(logger)
 		},
 		DeleteFunc: func(uncast interface{}) {
-			c.enqueue()
+			c.enqueue(logger)
 		},
 	}, cache.HandlerOptions{Logger: &logger})
 	return c
@@ -214,19 +213,19 @@ func (c *ClusterRoleAggregationController) processNextWorkItem(ctx context.Conte
 		return true
 	}
 
-	utilruntime.HandleError(fmt.Errorf("%v failed with : %v", dsKey, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Sync failed", "key", dsKey)
 	c.queue.AddRateLimited(dsKey)
 
 	return true
 }
 
-func (c *ClusterRoleAggregationController) enqueue() {
+func (c *ClusterRoleAggregationController) enqueue(logger klog.Logger) {
 	// this is unusual, but since the set of all clusterroles is small and we don't know the dependency
 	// graph, just queue up every thing each time.  This allows errors to be selectively retried if there
 	// is a problem updating a single role
 	allClusterRoles, err := c.clusterRoleLister.List(labels.Everything())
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("Couldn't list all objects %v", err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't list all objects")
 		return
 	}
 	for _, clusterRole := range allClusterRoles {
@@ -236,7 +235,7 @@ func (c *ClusterRoleAggregationController) enqueue() {
 		}
 		key, err := controller.KeyFunc(clusterRole)
 		if err != nil {
-			utilruntime.HandleError(fmt.Errorf("Couldn't get key for object %#v: %v", clusterRole, err))
+			utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "object", klog.KObj(clusterRole))
 			return
 		}
 		c.queue.Add(key)

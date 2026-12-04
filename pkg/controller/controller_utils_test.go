@@ -1786,6 +1786,7 @@ func TestFilterPodsByOwner(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			fakeClient := fake.NewSimpleClientset()
 			sharedInformers := informers.NewSharedInformerFactory(fakeClient, 0)
 			podInformer := sharedInformers.Core().V1().Pods()
@@ -1800,7 +1801,7 @@ func TestFilterPodsByOwner(t *testing.T) {
 					t.Fatalf("failed adding Pod to indexer: %v", err)
 				}
 			}
-			gotPods, err := FilterPodsByOwner(podIndexer, tc.owner, ownerKind, !tc.ownedOnly)
+			gotPods, err := FilterPodsByOwner(tCtx, podIndexer, tc.owner, ownerKind, !tc.ownedOnly)
 			if err != nil {
 				t.Fatal(err)
 			}

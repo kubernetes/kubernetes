@@ -79,6 +79,7 @@ func NewTokensController(ctx context.Context, serviceAccounts informers.ServiceA
 	}
 
 	e := &TokensController{
+		logger: logger,
 		client: cl,
 		token:  options.TokenGenerator,
 		rootCA: options.RootCA,
@@ -145,6 +146,9 @@ func NewTokensController(ctx context.Context, serviceAccounts informers.ServiceA
 
 // TokensController manages ServiceAccountToken secrets for ServiceAccount objects
 type TokensController struct {
+	// logger is used by informer event handlers, which have no context.
+	logger klog.Logger
+
 	client clientset.Interface
 	token  serviceaccount.TokenGenerator
 
@@ -209,7 +213,7 @@ func (e *TokensController) queueServiceAccountSync(obj interface{}) {
 		e.syncServiceAccountQueue.Add(makeServiceAccountKey(serviceAccount))
 		return
 	}
-	utilruntime.HandleError(fmt.Errorf("error decoding object, invalid type: %T", obj))
+	utilruntime.HandleErrorWithLogger(e.logger, nil, "Error decoding object, invalid type", "type", fmt.Sprintf("%T", obj))
 }
 
 func (e *TokensController) queueServiceAccountUpdateSync(oldObj interface{}, newObj interface{}) {

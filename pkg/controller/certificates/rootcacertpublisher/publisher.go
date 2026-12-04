@@ -67,8 +67,8 @@ func NewPublisher(ctx context.Context, cmInformer coreinformers.ConfigMapInforme
 	}
 
 	_, _ = cmInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		DeleteFunc: e.configMapDeleted,
-		UpdateFunc: e.configMapUpdated,
+		DeleteFunc: func(obj interface{}) { e.configMapDeleted(logger, obj) },
+		UpdateFunc: func(oldObj, newObj interface{}) { e.configMapUpdated(logger, oldObj, newObj) },
 	}, cache.HandlerOptions{Logger: &logger})
 	e.cmLister = cmInformer.Lister()
 	e.cmListerSynced = cmInformer.Informer().HasSynced
@@ -127,10 +127,10 @@ func (c *Publisher) Run(ctx context.Context, workers int) {
 	<-ctx.Done()
 }
 
-func (c *Publisher) configMapDeleted(obj interface{}) {
+func (c *Publisher) configMapDeleted(logger klog.Logger, obj interface{}) {
 	cm, err := convertToCM(obj)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to convert object to ConfigMap")
 		return
 	}
 	if cm.Name != RootCACertConfigMapName {
@@ -139,10 +139,10 @@ func (c *Publisher) configMapDeleted(obj interface{}) {
 	c.queue.Add(cm.Namespace)
 }
 
-func (c *Publisher) configMapUpdated(_, newObj interface{}) {
+func (c *Publisher) configMapUpdated(logger klog.Logger, _, newObj interface{}) {
 	cm, err := convertToCM(newObj)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to convert object to ConfigMap")
 		return
 	}
 	if cm.Name != RootCACertConfigMapName {
@@ -179,7 +179,7 @@ func (c *Publisher) processNextWorkItem(ctx context.Context) bool {
 	defer c.queue.Done(key)
 
 	if err := c.syncHandler(ctx, key); err != nil {
-		utilruntime.HandleError(fmt.Errorf("syncing %q failed: %v", key, err))
+		utilruntime.HandleErrorWithContext(ctx, err, "Syncing namespace failed", "key", key)
 		c.queue.AddRateLimited(key)
 		return true
 	}
