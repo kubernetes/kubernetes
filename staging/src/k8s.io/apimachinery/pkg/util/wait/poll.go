@@ -94,6 +94,8 @@ func PollWithContext(ctx context.Context, interval, timeout time.Duration, condi
 // Deprecated: This method does not return errors from context, use PollUntilContextCancel.
 // Note that the new method will no longer return ErrWaitTimeout and instead return errors
 // defined by the context package. Will be removed in a future release.
+//
+//logcheck:context // PollUntilContextCancel should be used instead of PollUntil in code which supports contextual logging.
 func PollUntil(interval time.Duration, condition ConditionFunc, stopCh <-chan struct{}) error {
 	return PollUntilWithContext(ContextForChannel(stopCh), interval, condition.WithContext())
 }
