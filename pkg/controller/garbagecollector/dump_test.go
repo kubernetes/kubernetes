@@ -26,6 +26,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/ktesting"
 	"k8s.io/utils/dump"
 )
 
@@ -118,6 +119,7 @@ var (
 )
 
 func TestToDOTGraph(t *testing.T) {
+	logger := ktesting.Init(t).Logger()
 	tests := []struct {
 		name        string
 		uidToNode   map[types.UID]*node
@@ -132,9 +134,9 @@ func TestToDOTGraph(t *testing.T) {
 				types.UID("charlie"): charlieNode(),
 			},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -148,9 +150,9 @@ func TestToDOTGraph(t *testing.T) {
 				types.UID("charlie"): charlieNode(),
 			},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -166,9 +168,9 @@ func TestToDOTGraph(t *testing.T) {
 				types.UID("echo"):    echoNode(),
 			},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -186,12 +188,12 @@ func TestToDOTGraph(t *testing.T) {
 				types.UID("golf"):    golfNode(),
 			},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
-				NewDOTVertex(deltaNode()),
-				NewDOTVertex(foxtrotNode()),
-				NewDOTVertex(golfNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
+				NewDOTVertex(logger, deltaNode()),
+				NewDOTVertex(logger, foxtrotNode()),
+				NewDOTVertex(logger, golfNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -204,13 +206,14 @@ func TestToDOTGraph(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			actualNodes, actualEdges := toDOTNodesAndEdges(test.uidToNode)
+			actualNodes, actualEdges := toDOTNodesAndEdges(logger, test.uidToNode)
 			compareGraphs(test.expectNodes, actualNodes, test.expectEdges, actualEdges, t)
 		})
 	}
 }
 
 func TestToDOTGraphObj(t *testing.T) {
+	logger := ktesting.Init(t).Logger()
 	tests := []struct {
 		name        string
 		uidToNode   map[types.UID]*node
@@ -227,9 +230,9 @@ func TestToDOTGraphObj(t *testing.T) {
 			},
 			uids: []types.UID{types.UID("bravo")},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -270,9 +273,9 @@ func TestToDOTGraphObj(t *testing.T) {
 			},
 			uids: []types.UID{types.UID("golf")},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(deltaNode()),
-				NewDOTVertex(foxtrotNode()),
-				NewDOTVertex(golfNode()),
+				NewDOTVertex(logger, deltaNode()),
+				NewDOTVertex(logger, foxtrotNode()),
+				NewDOTVertex(logger, golfNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("delta"), T: types.UID("foxtrot")},
@@ -291,9 +294,9 @@ func TestToDOTGraphObj(t *testing.T) {
 			},
 			uids: []types.UID{types.UID("delta")},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(deltaNode()),
-				NewDOTVertex(foxtrotNode()),
-				NewDOTVertex(golfNode()),
+				NewDOTVertex(logger, deltaNode()),
+				NewDOTVertex(logger, foxtrotNode()),
+				NewDOTVertex(logger, golfNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("delta"), T: types.UID("foxtrot")},
@@ -312,12 +315,12 @@ func TestToDOTGraphObj(t *testing.T) {
 			},
 			uids: []types.UID{types.UID("delta"), types.UID("charlie")},
 			expectNodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
-				NewDOTVertex(deltaNode()),
-				NewDOTVertex(foxtrotNode()),
-				NewDOTVertex(golfNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
+				NewDOTVertex(logger, deltaNode()),
+				NewDOTVertex(logger, foxtrotNode()),
+				NewDOTVertex(logger, golfNode()),
 			},
 			expectEdges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -330,7 +333,7 @@ func TestToDOTGraphObj(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			actualNodes, actualEdges := toDOTNodesAndEdgesForObj(test.uidToNode, test.uids...)
+			actualNodes, actualEdges := toDOTNodesAndEdgesForObj(logger, test.uidToNode, test.uids...)
 			compareGraphs(test.expectNodes, actualNodes, test.expectEdges, actualEdges, t)
 		})
 	}
@@ -360,6 +363,7 @@ func compareGraphs(expectedNodes, actualNodes []*dotVertex, expectedEdges, actua
 }
 
 func TestMarshalDOT(t *testing.T) {
+	logger := ktesting.Init(t).Logger()
 	ref1 := objectReference{
 		OwnerReference: metav1.OwnerReference{
 			UID:        types.UID("ref1-[]\"\\Iñtërnâtiônàlizætiøn,🐹"),
@@ -389,12 +393,12 @@ func TestMarshalDOT(t *testing.T) {
 		{
 			file: "simple.dot",
 			nodes: []*dotVertex{
-				NewDOTVertex(alphaNode()),
-				NewDOTVertex(bravoNode()),
-				NewDOTVertex(charlieNode()),
-				NewDOTVertex(deltaNode()),
-				NewDOTVertex(foxtrotNode()),
-				NewDOTVertex(golfNode()),
+				NewDOTVertex(logger, alphaNode()),
+				NewDOTVertex(logger, bravoNode()),
+				NewDOTVertex(logger, charlieNode()),
+				NewDOTVertex(logger, deltaNode()),
+				NewDOTVertex(logger, foxtrotNode()),
+				NewDOTVertex(logger, golfNode()),
 			},
 			edges: []dotEdge{
 				{F: types.UID("alpha"), T: types.UID("bravo")},
@@ -406,8 +410,8 @@ func TestMarshalDOT(t *testing.T) {
 		{
 			file: "escaping.dot",
 			nodes: []*dotVertex{
-				NewDOTVertex(makeNode(ref1, withOwners(ref2))),
-				NewDOTVertex(makeNode(ref2)),
+				NewDOTVertex(logger, makeNode(ref1, withOwners(ref2))),
+				NewDOTVertex(logger, makeNode(ref2)),
 			},
 			edges: []dotEdge{
 				{F: types.UID(ref1.UID), T: types.UID(ref2.UID)},

@@ -116,20 +116,20 @@ func NewControllerV2(ctx context.Context, jobInformer batchv1informers.JobInform
 	}
 
 	_, _ = jobInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc:    jm.addJob,
-		UpdateFunc: jm.updateJob,
-		DeleteFunc: jm.deleteJob,
+		AddFunc:    func(obj interface{}) { jm.addJob(logger, obj) },
+		UpdateFunc: func(oldObj, newObj interface{}) { jm.updateJob(logger, oldObj, newObj) },
+		DeleteFunc: func(obj interface{}) { jm.deleteJob(logger, obj) },
 	}, cache.HandlerOptions{Logger: &logger})
 
 	_, _ = cronJobsInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			jm.enqueueController(obj)
+			jm.enqueueController(logger, obj)
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			jm.updateCronJob(logger, oldObj, newObj)
 		},
 		DeleteFunc: func(obj interface{}) {
-			jm.enqueueController(obj)
+			jm.enqueueController(logger, obj)
 		},
 	}, cache.HandlerOptions{Logger: &logger})
 
@@ -200,7 +200,7 @@ func (jm *ControllerV2) processNextWorkItem(ctx context.Context) bool {
 	requeueAfter, err := jm.sync(ctx, key)
 	switch {
 	case err != nil:
-		utilruntime.HandleError(fmt.Errorf("error syncing CronJobController %v, requeuing: %w", key, err))
+		utilruntime.HandleErrorWithContext(ctx, err, "Error syncing CronJobController, requeuing", "key", key)
 		jm.queue.AddRateLimited(key)
 	case requeueAfter != nil:
 		jm.queue.Forget(key)
@@ -228,7 +228,7 @@ func (jm *ControllerV2) sync(ctx context.Context, cronJobKey string) (*time.Dura
 		return nil, err
 	}
 
-	jobsToBeReconciled, err := jm.getCronJobJobsByIndexer(cronJob)
+	jobsToBeReconciled, err := jm.getCronJobJobsByIndexer(logger, cronJob)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +260,7 @@ func (jm *ControllerV2) sync(ctx context.Context, cronJobKey string) (*time.Dura
 	return nil, syncErr
 }
 
-func (jm *ControllerV2) getCronJobJobsByIndexer(cronJob *batchv1.CronJob) ([]*batchv1.Job, error) {
+func (jm *ControllerV2) getCronJobJobsByIndexer(logger klog.Logger, cronJob *batchv1.CronJob) ([]*batchv1.Job, error) {
 	var jobsForCronJob []*batchv1.Job
 	jobs, err := jm.jobIndexer.ByIndex(jobControllerUIDIndex, string(cronJob.UID))
 	if err != nil {
@@ -269,7 +269,7 @@ func (jm *ControllerV2) getCronJobJobsByIndexer(cronJob *batchv1.CronJob) ([]*ba
 	for _, obj := range jobs {
 		job, ok := obj.(*batchv1.Job)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("unexpected object type in job indexer: %v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type in job indexer", "object", obj)
 			continue
 		}
 		jobsForCronJob = append(jobsForCronJob, job)
@@ -299,12 +299,12 @@ func (jm *ControllerV2) resolveControllerRef(namespace string, controllerRef *me
 }
 
 // When a job is created, enqueue the controller that manages it and update it's expectations.
-func (jm *ControllerV2) addJob(obj interface{}) {
+func (jm *ControllerV2) addJob(logger klog.Logger, obj interface{}) {
 	job := obj.(*batchv1.Job)
 	if job.DeletionTimestamp != nil {
 		// on a restart of the controller, it's possible a new job shows up in a state that
 		// is already pending deletion. Prevent the job from being a creation observation.
-		jm.deleteJob(job)
+		jm.deleteJob(logger, job)
 		return
 	}
 
@@ -314,7 +314,7 @@ func (jm *ControllerV2) addJob(obj interface{}) {
 		if cronJob == nil {
 			return
 		}
-		jm.enqueueController(cronJob)
+		jm.enqueueController(logger, cronJob)
 		return
 	}
 }
@@ -323,7 +323,7 @@ func (jm *ControllerV2) addJob(obj interface{}) {
 // is updated and wake them up. If the anything of the Job have changed, we need to
 // awaken both the old and new CronJob. old and cur must be *batchv1.Job
 // types.
-func (jm *ControllerV2) updateJob(old, cur interface{}) {
+func (jm *ControllerV2) updateJob(logger klog.Logger, old, cur interface{}) {
 	curJob := cur.(*batchv1.Job)
 	oldJob := old.(*batchv1.Job)
 	if curJob.ResourceVersion == oldJob.ResourceVersion {
@@ -338,7 +338,7 @@ func (jm *ControllerV2) updateJob(old, cur interface{}) {
 	if controllerRefChanged && oldControllerRef != nil {
 		// The ControllerRef was changed. Sync the old controller, if any.
 		if cronJob := jm.resolveControllerRef(oldJob.Namespace, oldControllerRef); cronJob != nil {
-			jm.enqueueController(cronJob)
+			jm.enqueueController(logger, cronJob)
 		}
 	}
 
@@ -348,12 +348,12 @@ func (jm *ControllerV2) updateJob(old, cur interface{}) {
 		if cronJob == nil {
 			return
 		}
-		jm.enqueueController(cronJob)
+		jm.enqueueController(logger, cronJob)
 		return
 	}
 }
 
-func (jm *ControllerV2) deleteJob(obj interface{}) {
+func (jm *ControllerV2) deleteJob(logger klog.Logger, obj interface{}) {
 	job, ok := obj.(*batchv1.Job)
 
 	// When a delete is dropped, the relist will notice a job in the store not
@@ -362,12 +362,12 @@ func (jm *ControllerV2) deleteJob(obj interface{}) {
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		job, ok = tombstone.Obj.(*batchv1.Job)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Job %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a Job", "object", obj)
 			return
 		}
 	}
@@ -381,23 +381,23 @@ func (jm *ControllerV2) deleteJob(obj interface{}) {
 	if cronJob == nil {
 		return
 	}
-	jm.enqueueController(cronJob)
+	jm.enqueueController(logger, cronJob)
 }
 
-func (jm *ControllerV2) enqueueController(obj interface{}) {
+func (jm *ControllerV2) enqueueController(logger klog.Logger, obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %+v: %v", obj, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "object", obj)
 		return
 	}
 
 	jm.queue.Add(key)
 }
 
-func (jm *ControllerV2) enqueueControllerAfter(obj interface{}, t time.Duration) {
+func (jm *ControllerV2) enqueueControllerAfter(logger klog.Logger, obj interface{}, t time.Duration) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %+v: %v", obj, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "object", obj)
 		return
 	}
 
@@ -430,7 +430,7 @@ func (jm *ControllerV2) updateCronJob(logger klog.Logger, old interface{}, curr 
 		now := jm.now()
 		t := nextScheduleTimeDuration(newCJ, now, sched)
 
-		jm.enqueueControllerAfter(curr, *t)
+		jm.enqueueControllerAfter(logger, curr, *t)
 		return
 	}
 
@@ -439,7 +439,7 @@ func (jm *ControllerV2) updateCronJob(logger klog.Logger, old interface{}, curr 
 	// during the next schedule
 	// TODO: need to handle the change of spec.JobTemplate.metadata.labels explicitly
 	//   to cleanup jobs with old labels
-	jm.enqueueController(curr)
+	jm.enqueueController(logger, curr)
 }
 
 // syncCronJob reconciles a CronJob with a list of any Jobs that it created.

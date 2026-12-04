@@ -28,6 +28,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	endpointsliceutil "k8s.io/endpointslice/util"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/apis/discovery/validation"
 	netutils "k8s.io/utils/net"
 )
@@ -151,7 +152,7 @@ func epPortsToEpsPorts(epPorts []corev1.EndpointPort) []discovery.EndpointPort {
 
 // getServiceFromDeleteAction parses a Service resource from a delete
 // action.
-func getServiceFromDeleteAction(obj interface{}) *corev1.Service {
+func getServiceFromDeleteAction(logger klog.Logger, obj interface{}) *corev1.Service {
 	if service, ok := obj.(*corev1.Service); ok {
 		return service
 	}
@@ -159,12 +160,12 @@ func getServiceFromDeleteAction(obj interface{}) *corev1.Service {
 	// is unrecorded.
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 		return nil
 	}
 	service, ok := tombstone.Obj.(*corev1.Service)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Service resource: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a Service resource", "object", obj)
 		return nil
 	}
 	return service
@@ -172,7 +173,7 @@ func getServiceFromDeleteAction(obj interface{}) *corev1.Service {
 
 // getEndpointsFromDeleteAction parses an Endpoints resource from a delete
 // action.
-func getEndpointsFromDeleteAction(obj interface{}) *corev1.Endpoints {
+func getEndpointsFromDeleteAction(logger klog.Logger, obj interface{}) *corev1.Endpoints {
 	if endpoints, ok := obj.(*corev1.Endpoints); ok {
 		return endpoints
 	}
@@ -180,19 +181,19 @@ func getEndpointsFromDeleteAction(obj interface{}) *corev1.Endpoints {
 	// final state is unrecorded.
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 		return nil
 	}
 	endpoints, ok := tombstone.Obj.(*corev1.Endpoints)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not an Endpoints resource: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not an Endpoints resource", "object", obj)
 		return nil
 	}
 	return endpoints
 }
 
 // getEndpointSliceFromDeleteAction parses an EndpointSlice from a delete action.
-func getEndpointSliceFromDeleteAction(obj interface{}) *discovery.EndpointSlice {
+func getEndpointSliceFromDeleteAction(logger klog.Logger, obj interface{}) *discovery.EndpointSlice {
 	if endpointSlice, ok := obj.(*discovery.EndpointSlice); ok {
 		return endpointSlice
 	}
@@ -200,12 +201,12 @@ func getEndpointSliceFromDeleteAction(obj interface{}) *discovery.EndpointSlice 
 	// state is unrecorded.
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 		return nil
 	}
 	endpointSlice, ok := tombstone.Obj.(*discovery.EndpointSlice)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not an EndpointSlice resource: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not an EndpointSlice resource", "object", obj)
 		return nil
 	}
 	return endpointSlice

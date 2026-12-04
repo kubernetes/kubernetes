@@ -302,7 +302,7 @@ func processNextWorkItem(
 	}
 
 	queue.AddRateLimited(key)
-	utilruntime.HandleError(fmt.Errorf("%v %v failed with: %w", kind, key, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Processing failed", "kind", kind, "key", key)
 
 	return true
 }
@@ -457,8 +457,8 @@ func isPodTerminated(pod *v1.Pod) bool {
 
 // handlePodGroupUpdate handles PodGroup add/delete/update events.
 func (c *Controller) handlePodGroupUpdate(logger klog.Logger, old, new any) {
-	pg := objectOf[*schedulingv1beta1.PodGroup](new)
-	oldPg := objectOf[*schedulingv1beta1.PodGroup](old)
+	pg := objectOf[*schedulingv1beta1.PodGroup](logger, new)
+	oldPg := objectOf[*schedulingv1beta1.PodGroup](logger, old)
 
 	if pg != nil && protectionutil.IsDeletionCandidate(pg, scheduling.PodGroupProtectionFinalizer) {
 		logger.V(4).Info("Got event on PodGroup", "podGroup", klog.KObj(pg))
@@ -481,8 +481,8 @@ func (c *Controller) handleCompositePodGroupUpdate(logger klog.Logger, old, new 
 	if !c.isCompositePodGroupEnabled {
 		return
 	}
-	cpg := objectOf[*schedulingv1beta1.CompositePodGroup](new)
-	oldCpg := objectOf[*schedulingv1beta1.CompositePodGroup](old)
+	cpg := objectOf[*schedulingv1beta1.CompositePodGroup](logger, new)
+	oldCpg := objectOf[*schedulingv1beta1.CompositePodGroup](logger, old)
 
 	if cpg != nil && protectionutil.IsDeletionCandidate(cpg, scheduling.CompositePodGroupProtectionFinalizer) {
 		logger.V(4).Info("Got event on CompositePodGroup", "compositePodGroup", klog.KObj(cpg))
@@ -500,8 +500,8 @@ func (c *Controller) handleCompositePodGroupUpdate(logger klog.Logger, old, new 
 // It enqueues the referenced PodGroup only when the event could affect
 // finalizer decisions where the pod is deleted or transitioned to a terminal phase.
 func (c *Controller) handlePodChange(logger klog.Logger, old, new any) {
-	newPod := objectOf[*v1.Pod](new)
-	oldPod := objectOf[*v1.Pod](old)
+	newPod := objectOf[*v1.Pod](logger, new)
+	oldPod := objectOf[*v1.Pod](logger, old)
 
 	if newPod != nil && isPodTerminated(newPod) {
 		c.enqueuePodGroupForPod(logger, newPod)
@@ -535,7 +535,7 @@ func (c *Controller) enqueuePodGroupForPod(logger klog.Logger, pod *v1.Pod) {
 
 // objectOf extracts a typed object from an informer event payload or unwraps it
 // from a cache.DeletedFinalStateUnknown tombstone.
-func objectOf[T any](obj any) T {
+func objectOf[T any](logger klog.Logger, obj any) T {
 	var zero T
 	if obj == nil {
 		return zero
@@ -545,12 +545,12 @@ func objectOf[T any](obj any) T {
 	}
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("expected %T or DeletedFinalStateUnknown, got %T", zero, obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type, expected object or DeletedFinalStateUnknown", "expected", fmt.Sprintf("%T", zero), "got", fmt.Sprintf("%T", obj))
 		return zero
 	}
 	t, ok := tombstone.Obj.(T)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("tombstone contained unexpected object: expected %T, got %T", zero, tombstone.Obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained unexpected object", "expected", fmt.Sprintf("%T", zero), "got", fmt.Sprintf("%T", tombstone.Obj))
 		return zero
 	}
 	return t

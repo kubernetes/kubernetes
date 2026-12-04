@@ -215,7 +215,7 @@ func NewReplicaSetController(ctx context.Context, rsInformer appsinformers.Repli
 	if !utilfeature.DefaultFeatureGate.Enabled(features.WorkloadWithDeployment) {
 		return rsc, nil
 	}
-	if err := rsc.addSchedulingInformers(workloadInformer, podGroupInformer); err != nil {
+	if err := rsc.addSchedulingInformers(logger, workloadInformer, podGroupInformer); err != nil {
 		return nil, err
 	}
 	return rsc, nil
@@ -337,13 +337,13 @@ func (rsc *ReplicaSetController) Run(ctx context.Context, workers int) {
 func (rsc *ReplicaSetController) getReplicaSetsWithSameController(logger klog.Logger, rs *apps.ReplicaSet) []*apps.ReplicaSet {
 	controllerRef := metav1.GetControllerOf(rs)
 	if controllerRef == nil {
-		utilruntime.HandleError(fmt.Errorf("ReplicaSet has no controller: %v", rs))
+		utilruntime.HandleErrorWithLogger(logger, nil, "ReplicaSet has no controller", "replicaSet", klog.KObj(rs))
 		return nil
 	}
 
 	objects, err := rsc.rsIndexer.ByIndex(controllerUIDIndex, string(controllerRef.UID))
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to list ReplicaSets by controller", "replicaSet", klog.KObj(rs))
 		return nil
 	}
 	relatedRSs := make([]*apps.ReplicaSet, 0, len(objects))
@@ -359,7 +359,7 @@ func (rsc *ReplicaSetController) getReplicaSetsWithSameController(logger klog.Lo
 }
 
 // getPodReplicaSets returns a list of ReplicaSets matching the given pod.
-func (rsc *ReplicaSetController) getPodReplicaSets(pod *v1.Pod) []*apps.ReplicaSet {
+func (rsc *ReplicaSetController) getPodReplicaSets(logger klog.Logger, pod *v1.Pod) []*apps.ReplicaSet {
 	rss, err := rsc.rsLister.GetPodReplicaSets(pod)
 	if err != nil {
 		return nil
@@ -367,7 +367,7 @@ func (rsc *ReplicaSetController) getPodReplicaSets(pod *v1.Pod) []*apps.ReplicaS
 	if len(rss) > 1 {
 		// ControllerRef will ensure we don't do anything crazy, but more than one
 		// item in this list nevertheless constitutes user error.
-		utilruntime.HandleError(fmt.Errorf("user error! more than one %v is selecting pods with labels: %+v", rsc.Kind, pod.Labels))
+		utilruntime.HandleErrorWithLogger(logger, nil, "User error! More than one controller is selecting pods", "kind", rsc.Kind, "labels", pod.Labels)
 	}
 	return rss
 }
@@ -393,20 +393,20 @@ func (rsc *ReplicaSetController) resolveControllerRef(namespace string, controll
 	return rs
 }
 
-func (rsc *ReplicaSetController) enqueueRS(rs *apps.ReplicaSet) {
+func (rsc *ReplicaSetController) enqueueRS(logger klog.Logger, rs *apps.ReplicaSet) {
 	key, err := controller.KeyFunc(rs)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", rs, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "replicaSet", klog.KObj(rs))
 		return
 	}
 
 	rsc.queue.Add(key)
 }
 
-func (rsc *ReplicaSetController) enqueueRSAfter(rs *apps.ReplicaSet, duration time.Duration) {
+func (rsc *ReplicaSetController) enqueueRSAfter(logger klog.Logger, rs *apps.ReplicaSet, duration time.Duration) {
 	key, err := controller.KeyFunc(rs)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", rs, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "replicaSet", klog.KObj(rs))
 		return
 	}
 
@@ -416,7 +416,7 @@ func (rsc *ReplicaSetController) enqueueRSAfter(rs *apps.ReplicaSet, duration ti
 func (rsc *ReplicaSetController) addRS(logger klog.Logger, obj interface{}) {
 	rs := obj.(*apps.ReplicaSet)
 	logger.V(4).Info("Adding", "replicaSet", klog.KObj(rs))
-	rsc.enqueueRS(rs)
+	rsc.enqueueRS(logger, rs)
 }
 
 // callback when RS is updated
@@ -428,7 +428,7 @@ func (rsc *ReplicaSetController) updateRS(logger klog.Logger, old, cur interface
 	if curRS.UID != oldRS.UID {
 		key, err := controller.KeyFunc(oldRS)
 		if err != nil {
-			utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", oldRS, err))
+			utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "replicaSet", klog.KObj(oldRS))
 			return
 		}
 		rsc.deleteRS(logger, cache.DeletedFinalStateUnknown{
@@ -452,7 +452,7 @@ func (rsc *ReplicaSetController) updateRS(logger klog.Logger, old, cur interface
 	if *(oldRS.Spec.Replicas) != *(curRS.Spec.Replicas) {
 		logger.V(4).Info("replicaSet updated. Desired pod count change.", "replicaSet", klog.KObj(oldRS), "oldReplicas", *(oldRS.Spec.Replicas), "newReplicas", *(curRS.Spec.Replicas))
 	}
-	rsc.enqueueRS(curRS)
+	rsc.enqueueRS(logger, curRS)
 }
 
 func (rsc *ReplicaSetController) deleteRS(logger klog.Logger, obj interface{}) {
@@ -460,19 +460,19 @@ func (rsc *ReplicaSetController) deleteRS(logger klog.Logger, obj interface{}) {
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		rs, ok = tombstone.Obj.(*apps.ReplicaSet)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a ReplicaSet %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a ReplicaSet", "object", obj)
 			return
 		}
 	}
 
 	key, err := controller.KeyFunc(rs)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", rs, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "replicaSet", klog.KObj(rs))
 		return
 	}
 
@@ -519,13 +519,13 @@ func (rsc *ReplicaSetController) addPod(logger klog.Logger, obj interface{}) {
 	// them to see if anyone wants to adopt it.
 	// DO NOT observe creation because no controller should be waiting for an
 	// orphan.
-	rss := rsc.getPodReplicaSets(pod)
+	rss := rsc.getPodReplicaSets(logger, pod)
 	if len(rss) == 0 {
 		return
 	}
 	logger.V(4).Info("Orphan Pod created", "pod", klog.KObj(pod), "detail", pod)
 	for _, rs := range rss {
-		rsc.enqueueRS(rs)
+		rsc.enqueueRS(logger, rs)
 	}
 }
 
@@ -562,7 +562,7 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 	if controllerRefChanged && oldControllerRef != nil {
 		// The ControllerRef was changed. Sync the old controller, if any.
 		if rs := rsc.resolveControllerRef(oldPod.Namespace, oldControllerRef); rs != nil {
-			rsc.enqueueRS(rs)
+			rsc.enqueueRS(logger, rs)
 		}
 	}
 
@@ -573,7 +573,7 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 			return
 		}
 		logger.V(4).Info("Pod objectMeta updated.", "pod", klog.KObj(oldPod), "oldObjectMeta", oldPod.ObjectMeta, "curObjectMeta", curPod.ObjectMeta)
-		rsc.enqueueRS(rs)
+		rsc.enqueueRS(logger, rs)
 		// TODO: MinReadySeconds in the Pod will generate an Available condition to be added in
 		// the Pod status which in turn will trigger a requeue of the owning replica set thus
 		// having its status updated with the newly available replica. For now, we can fake the
@@ -586,7 +586,7 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 		// "closer" to kubelet (from the deployment to the replica set controller).
 		if !podutil.IsPodReady(oldPod) && podutil.IsPodReady(curPod) && rs.Spec.MinReadySeconds > 0 {
 			logger.V(2).Info("pod will be enqueued after a while for availability check", "duration", rs.Spec.MinReadySeconds, "kind", rsc.Kind, "pod", klog.KObj(oldPod))
-			rsc.enqueueRSAfter(rs, time.Duration(rs.Spec.MinReadySeconds)*time.Second)
+			rsc.enqueueRSAfter(logger, rs, time.Duration(rs.Spec.MinReadySeconds)*time.Second)
 		}
 		return
 	}
@@ -594,13 +594,13 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 	// Otherwise, it's an orphan. If anything changed, sync matching controllers
 	// to see if anyone wants to adopt it now.
 	if labelChanged || controllerRefChanged {
-		rss := rsc.getPodReplicaSets(curPod)
+		rss := rsc.getPodReplicaSets(logger, curPod)
 		if len(rss) == 0 {
 			return
 		}
 		logger.V(4).Info("Orphan Pod objectMeta updated.", "pod", klog.KObj(oldPod), "oldObjectMeta", oldPod.ObjectMeta, "curObjectMeta", curPod.ObjectMeta)
 		for _, rs := range rss {
-			rsc.enqueueRS(rs)
+			rsc.enqueueRS(logger, rs)
 		}
 	}
 }
@@ -617,12 +617,12 @@ func (rsc *ReplicaSetController) deletePod(logger klog.Logger, obj interface{}) 
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %+v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		pod, ok = tombstone.Obj.(*v1.Pod)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a pod %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a pod", "object", obj)
 			return
 		}
 	}
@@ -638,7 +638,7 @@ func (rsc *ReplicaSetController) deletePod(logger klog.Logger, obj interface{}) 
 	}
 	rsKey, err := controller.KeyFunc(rs)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", rs, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "replicaSet", klog.KObj(rs))
 		return
 	}
 	logger.V(4).Info("Pod deleted", "delete_by", utilruntime.GetCaller(), "deletion_timestamp", klog.SafePtr(pod.DeletionTimestamp), "pod", klog.KObj(pod))
@@ -666,7 +666,7 @@ func (rsc *ReplicaSetController) processNextWorkItem(ctx context.Context) bool {
 		return true
 	}
 
-	utilruntime.HandleError(fmt.Errorf("sync %q failed with %v", key, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Sync failed", "key", key)
 	rsc.queue.AddRateLimited(key)
 
 	return true
@@ -681,13 +681,13 @@ func (rsc *ReplicaSetController) manageReplicas(
 	rs *apps.ReplicaSet,
 	podGroup *schedulingv1beta1.PodGroup,
 ) error {
+	logger := klog.FromContext(ctx)
 	diff := len(activePods) - int(*(rs.Spec.Replicas))
 	rsKey, err := controller.KeyFunc(rs)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for %v %#v: %v", rsc.Kind, rs, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "kind", rsc.Kind, "replicaSet", klog.KObj(rs))
 		return nil
 	}
-	logger := klog.FromContext(ctx)
 	if diff < 0 {
 		diff *= -1
 		if diff > rsc.burstReplicas {
@@ -757,7 +757,9 @@ func (rsc *ReplicaSetController) manageReplicas(
 		logger.V(2).Info("Too many replicas", "replicaSet", klog.KObj(rs), "need", *(rs.Spec.Replicas), "deleting", diff)
 
 		relatedPods, err := rsc.getIndirectlyRelatedPods(logger, rs)
-		utilruntime.HandleError(err)
+		if err != nil {
+			utilruntime.HandleErrorWithLogger(logger, err, "Failed to get related pods", "replicaSet", klog.KObj(rs))
+		}
 
 		// Choose which Pods to delete, preferring those in earlier phases of startup.
 		podsToDelete := getPodsToDelete(activePods, relatedPods, diff)
@@ -844,12 +846,12 @@ func (rsc *ReplicaSetController) syncReplicaSet(ctx context.Context, key string)
 	rsNeedsSync := rsc.expectations.SatisfiedExpectations(logger, key)
 	selector, err := metav1.LabelSelectorAsSelector(rs.Spec.Selector)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("error converting pod selector to selector for rs %v/%v: %v", namespace, name, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Error converting pod selector to selector for ReplicaSet", "replicaSet", klog.KRef(namespace, name))
 		return nil
 	}
 
 	// List all pods indexed to RS UID and Orphan pods
-	allRSPods, err := controller.FilterPodsByOwner(rsc.podIndexer, &rs.ObjectMeta, rsc.Kind, true)
+	allRSPods, err := controller.FilterPodsByOwner(ctx, rsc.podIndexer, &rs.ObjectMeta, rsc.Kind, true)
 	if err != nil {
 		return err
 	}
