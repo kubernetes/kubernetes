@@ -129,7 +129,7 @@ func (c *Controller) Run(ctx context.Context, workers int) {
 
 	// Wait for all involved caches to be synced, before processing items from the queue is started
 	if !cache.WaitForNamedCacheSyncWithContext(ctx, c.informer.HasSynced) {
-		runtime.HandleError(fmt.Errorf("Timed out waiting for caches to sync"))
+		runtime.HandleErrorWithLogger(logger, errors.New("timed out waiting for caches to sync"), "Failed to start Pod controller")
 		return
 	}
 
