@@ -1,34 +1,35 @@
 <!-- BEGIN MUNGE: GENERATED_TOC -->
 
-- [v1.38.0-beta.0](#v1380-beta0)
-  - [Downloads for v1.38.0-beta.0](#downloads-for-v1380-beta0)
+- [v1.38.0-rc.0](#v1380-rc0)
+  - [Downloads for v1.38.0-rc.0](#downloads-for-v1380-rc0)
     - [Source Code](#source-code)
     - [Client Binaries](#client-binaries)
     - [Server Binaries](#server-binaries)
     - [Node Binaries](#node-binaries)
     - [Container Images](#container-images)
-  - [Changelog since v1.38.0-alpha.3](#changelog-since-v1380-alpha3)
+  - [Changelog since v1.38.0-beta.0](#changelog-since-v1380-beta0)
+  - [Urgent Upgrade Notes](#urgent-upgrade-notes)
+    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade)
   - [Changes by Kind](#changes-by-kind)
+    - [Dependency](#dependency)
     - [API Change](#api-change)
     - [Feature](#feature)
+    - [Failing Test](#failing-test)
     - [Bug or Regression](#bug-or-regression)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake)
   - [Dependencies](#dependencies)
     - [Added](#added)
     - [Changed](#changed)
     - [Removed](#removed)
-- [v1.38.0-alpha.3](#v1380-alpha3)
-  - [Downloads for v1.38.0-alpha.3](#downloads-for-v1380-alpha3)
+- [v1.38.0-beta.0](#v1380-beta0)
+  - [Downloads for v1.38.0-beta.0](#downloads-for-v1380-beta0)
     - [Source Code](#source-code-1)
     - [Client Binaries](#client-binaries-1)
     - [Server Binaries](#server-binaries-1)
     - [Node Binaries](#node-binaries-1)
     - [Container Images](#container-images-1)
-  - [Changelog since v1.38.0-alpha.2](#changelog-since-v1380-alpha2)
-  - [Urgent Upgrade Notes](#urgent-upgrade-notes)
-    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade)
+  - [Changelog since v1.38.0-alpha.3](#changelog-since-v1380-alpha3)
   - [Changes by Kind](#changes-by-kind-1)
-    - [Dependency](#dependency)
     - [API Change](#api-change-1)
     - [Feature](#feature-1)
     - [Bug or Regression](#bug-or-regression-1)
@@ -37,17 +38,18 @@
     - [Added](#added-1)
     - [Changed](#changed-1)
     - [Removed](#removed-1)
-- [v1.38.0-alpha.2](#v1380-alpha2)
-  - [Downloads for v1.38.0-alpha.2](#downloads-for-v1380-alpha2)
+- [v1.38.0-alpha.3](#v1380-alpha3)
+  - [Downloads for v1.38.0-alpha.3](#downloads-for-v1380-alpha3)
     - [Source Code](#source-code-2)
     - [Client Binaries](#client-binaries-2)
     - [Server Binaries](#server-binaries-2)
     - [Node Binaries](#node-binaries-2)
     - [Container Images](#container-images-2)
-  - [Changelog since v1.38.0-alpha.1](#changelog-since-v1380-alpha1)
+  - [Changelog since v1.38.0-alpha.2](#changelog-since-v1380-alpha2)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes-1)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-1)
   - [Changes by Kind](#changes-by-kind-2)
+    - [Dependency](#dependency-1)
     - [API Change](#api-change-2)
     - [Feature](#feature-2)
     - [Bug or Regression](#bug-or-regression-2)
@@ -56,29 +58,329 @@
     - [Added](#added-2)
     - [Changed](#changed-2)
     - [Removed](#removed-2)
-- [v1.38.0-alpha.1](#v1380-alpha1)
-  - [Downloads for v1.38.0-alpha.1](#downloads-for-v1380-alpha1)
+- [v1.38.0-alpha.2](#v1380-alpha2)
+  - [Downloads for v1.38.0-alpha.2](#downloads-for-v1380-alpha2)
     - [Source Code](#source-code-3)
     - [Client Binaries](#client-binaries-3)
     - [Server Binaries](#server-binaries-3)
     - [Node Binaries](#node-binaries-3)
     - [Container Images](#container-images-3)
-  - [Changelog since v1.37.0](#changelog-since-v1370)
+  - [Changelog since v1.38.0-alpha.1](#changelog-since-v1380-alpha1)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes-2)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-2)
   - [Changes by Kind](#changes-by-kind-3)
-    - [Dependency](#dependency-1)
     - [API Change](#api-change-3)
     - [Feature](#feature-3)
-    - [Documentation](#documentation)
     - [Bug or Regression](#bug-or-regression-3)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake-3)
   - [Dependencies](#dependencies-3)
     - [Added](#added-3)
     - [Changed](#changed-3)
     - [Removed](#removed-3)
+- [v1.38.0-alpha.1](#v1380-alpha1)
+  - [Downloads for v1.38.0-alpha.1](#downloads-for-v1380-alpha1)
+    - [Source Code](#source-code-4)
+    - [Client Binaries](#client-binaries-4)
+    - [Server Binaries](#server-binaries-4)
+    - [Node Binaries](#node-binaries-4)
+    - [Container Images](#container-images-4)
+  - [Changelog since v1.37.0](#changelog-since-v1370)
+  - [Urgent Upgrade Notes](#urgent-upgrade-notes-3)
+    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-3)
+  - [Changes by Kind](#changes-by-kind-4)
+    - [Dependency](#dependency-2)
+    - [API Change](#api-change-4)
+    - [Feature](#feature-4)
+    - [Documentation](#documentation)
+    - [Bug or Regression](#bug-or-regression-4)
+    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-4)
+  - [Dependencies](#dependencies-4)
+    - [Added](#added-4)
+    - [Changed](#changed-4)
+    - [Removed](#removed-4)
 
 <!-- END MUNGE: GENERATED_TOC -->
+
+# v1.38.0-rc.0
+
+
+## Downloads for v1.38.0-rc.0
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes.tar.gz) | 7d90b7a5c9d6da26feecb6e29a302de9403c4c29e9cf41cc50bf4e84b2a47efd76b370d02a2b78e759a4d886b79a5aeb9ac270b19062ff9806c59e7e1e4381cb
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-src.tar.gz) | d37936be897aac6fd936e5d5db3b56293d667838a049234c26ccd26a6aa33159feddfb330e7bab9d4ab705c707ae1c21304a114f341f4cf8b6d9f3e6abdb26e6
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-darwin-amd64.tar.gz) | 35a32feadf5da0eb1270ae5572e00a692717680bafed50ebe9ffe735fb3057c5221074cd3045065b83fd6d7380d47c14a91592b5eb5fbd4f3aaf8208c867bcbc
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-darwin-arm64.tar.gz) | c980ea43f633dfb68d107b82bad7d73c23112eb881963e70830cd1e825b67e74ee012a167aca68bd2dc9354b8002e0919158d8c23d793d9b41b2f7d6e999da9f
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-linux-386.tar.gz) | 04957ffa9a4fa0ff44973edb861b792c69d9389d8797c0e41059b0dabea41e710ec5380538a5e174955d89bac88faa9ffbbed99aea8b648ea0ac16f10664808d
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-linux-amd64.tar.gz) | 35ae92010d082b1fcdea67244a2c47689076e012dde43171fa2a37a02a29aa0665aec446bc19e5b6d3919c21b7fd41d465177d584d09925e318e791955d5ddf0
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-linux-arm.tar.gz) | 2bf3fa8a6fd5a16986319a300a969cb512df47cd926e0e592cd40874e61e1d4b16f4b77e099e56166f7e880ba8c0aa868080367c153482c2090058b30a0869e1
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-linux-arm64.tar.gz) | 55df07ff7a34f21f342f547032fd2d974beba9e529a433aebbf0a1fbf1d2750e89f3d8015c810e1f88c9415265a93118eb1ad9e80d2bb20c5dbc46d93160d79f
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-linux-ppc64le.tar.gz) | d9960e1c3ba6686ab109cc1a33ddc28e95726a3dccc3ce7da9ce4f30d5cef4acd3358a96c266cb75a20481330eb2a03b7198a23efda07efde8748a19074250ad
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-linux-s390x.tar.gz) | 2fc68d0d3dfb417a224589d38aa1d64a49474373394b3bca9724dd79a40a929ce0afb770a8e6ed5a30dbad0dc3a649b9b729c2ebfad2d08e0b5acf2f3e3c8b97
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-windows-386.tar.gz) | 929e1bfe572ac22746f7249acde51ec8d51adf902ff3446e0eb9da7226c709657612cf4a6f72713e6013afb982121b79901cc57d475c1cb3f1e8c37343308825
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-windows-amd64.tar.gz) | 00fe79f5af40b6581df6260be350bcb76da47b2e4aa7bb50a73c1cb31eb947df1e903c0edd39d29ff6faab74e9568e1047817c7fe15ffd2f752322d753d7075c
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-client-windows-arm64.tar.gz) | 7725fe285e67390b62937a04e00c3492d7c07144a663ac56c69fcf25a9a7466714cada83615a4f9eba6731e2aea27bbe30fb8da0f5f91bae0efbead8e615658c
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-server-linux-amd64.tar.gz) | a51798b9fd349a689b4c4f4f1e2c42936984ebe58ebbf599500aaff7f2c6aed8cc4f8c8ae262d0ce1020608b672b5604f382d707089e63ed5a540a68cef8e894
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-server-linux-arm64.tar.gz) | 39d29998d43b8312d75a5c5c520c8d3e312a09202d11d792344f3399b1fb54353afa1bf68e3d3e7246fbcb63a9ebc4ca91dc17d2459cffdcb418527e133698e5
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-server-linux-ppc64le.tar.gz) | e55dae7e2fbc98d1e923a0806651864470ea0cffec7548948e70fc656df5ebae539bf5c7199a8bbc470c5ce48f4d88249e8e7f2da2099ef80aae0aea99bcd3d3
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-server-linux-s390x.tar.gz) | 9b34ea39d47eead125e78b05417818a92273cc15e4faad3d600d3e7c38288e7a0ef1c94bd5513c9e603eb7783ec909058ea52fdba02cf3ac8025c4f72519f166
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-node-linux-amd64.tar.gz) | 42038836d8c705e770d9c06ef049a6252789cc3eeb8a7a604e05a80687e6c3fdd7000e0a3f05aa3d4baefbfab2f8891647384cd409f00ff9d4b6cbbe23d83d5b
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-node-linux-arm64.tar.gz) | a52b4c4f5772d7a95e4ecab22eb37cba3e9eda309d784b53b6ed1c2f7170a9cb192ea99918d88d63a32ec3fa0bafe0c4f8db62dacc6b54164e5607a3d0e626b8
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-node-linux-ppc64le.tar.gz) | ddbe19d654084ee3519f022c0d4bc1ce8c786a67bde49e2814cc5e3564e79849c1da4d27e88ddc9711d33e7453b1bbc031e962613d89f5f1553e9c01cc988b69
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-node-linux-s390x.tar.gz) | 0238edc722cea936251faa88dff5976bafe64b9f31940f0fd085ae1c61b863158aff5fc73ae9e33782c7b07b77b785922c6350076c1b29e369eb1cde5f088900
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.0/kubernetes-node-windows-amd64.tar.gz) | 5dae1b20610bd96e91d600a30831c8ee6f475fe75a709038105dcef86d2e89c22159f0dbfe5a224ca62164f3984eeadfbb802162617a59c0137bde27998f7e43
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.38.0-rc.0](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.38.0-rc.0](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.38.0-rc.0](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.38.0-rc.0](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.38.0-rc.0](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.38.0-rc.0](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.38.0-beta.0
+
+## Urgent Upgrade Notes
+
+### (No, really, you MUST read this before you upgrade)
+
+ - Kube-apiserver: promoted `apiserver_admission_webhook_request_total` to BETA. Added `apiserver_admission_webhook_rejection_total` and `apiserver_admission_webhook_fail_open_total` as BETA replacements for the deprecated `apiserver_admission_webhook_rejection_count` and `apiserver_admission_webhook_fail_open_count` metrics. ([#143357](https://github.com/kubernetes/kubernetes/pull/143357), [@tico88612](https://github.com/tico88612)) [SIG API Machinery and Instrumentation]
+  - On Windows, kubelet resource metrics node_memory_working_set_bytes, pod_memory_working_set_bytes, and container_memory_working_set_bytes now report committed memory instead of working set. Metric names and non-Windows behavior are unchanged. Metrics are omitted when committed-memory statistics are unavailable.
+  
+  Windows memory readings, including those consumed through metrics-server and kubectl top, may increase after upgrading without a workload change. Review affected dashboards, alert thresholds, and memory-based autoscaling configurations. ([#144030](https://github.com/kubernetes/kubernetes/pull/144030), [@rzlink](https://github.com/rzlink)) [SIG Instrumentation and Node]
+  - `k8s.io/kube-scheduler/framework.PodGroupSchedulingFunc` now accepts a `PodGroupCycleState` parameter and `k8s.io/kube-scheduler/framework.Handle` exposes a new `NewPodGroupCycleState()` method. Out-of-tree `PodGroupPostFilter` plugins invoking `PodGroupSchedulingFunc` should pass a fresh `PodGroupCycleState` from `Handle.NewPodGroupCycleState()` (or `nil`). ([#143796](https://github.com/kubernetes/kubernetes/pull/143796), [@tosi3k](https://github.com/tosi3k)) [SIG Node and Scheduling]
+ 
+## Changes by Kind
+
+### Dependency
+
+- Updated the kube-cross and go-runner build images to Go 1.27.4 and distroless-iptables to v0.11.3. ([#144304](https://github.com/kubernetes/kubernetes/pull/144304), [@jeremyrickard](https://github.com/jeremyrickard)) [SIG Release]
+
+### API Change
+
+- A new signer is added to the platform - `kubernetes.io/service-serving`. This signer can be used to automatically sign serving certificates for Pods. A pod can request its own FQDN to be added to the certificate's DNS SAN, or it can refer service(s) whose FQDNs will be used as certificate DNS SANs, or both.
+  
+  Useful for components that can benefit from broad in-cluster serving trust, like webhooks and APIServices.
+  
+  Feature-gated by `KubeServingCertificatesSigner`. ([#139409](https://github.com/kubernetes/kubernetes/pull/139409), [@stlaz](https://github.com/stlaz)) [SIG API Machinery, Apps, Auth and Testing]
+- Add an optional `name` field to PodFailurePolicy rules. Job failure condition reasons identify the matching rule; unnamed rules use their index. ([#142913](https://github.com/kubernetes/kubernetes/pull/142913), [@ameukam](https://github.com/ameukam)) [SIG API Machinery, Apps and Testing]
+- Add in-process authorization condition evaluation using CEL. ([#143024](https://github.com/kubernetes/kubernetes/pull/143024), [@luxas](https://github.com/luxas)) [SIG API Machinery, Auth, Instrumentation and Testing]
+- Add per-pod PID limits (Alpha, PerPodPIDLimit feature gate). Users can set spec.resources.limits.pids to limit the total number of processes in a pod. The effective limit is min(node podPidsLimit, pod pids limit). Requires cgroupsv2 and the PodLevelResources feature gate. ([#139277](https://github.com/kubernetes/kubernetes/pull/139277), [@BhargaviGudi](https://github.com/BhargaviGudi)) [SIG API Machinery, Apps, Autoscaling, Instrumentation, Node, Scheduling and Testing]
+- Add support for Unknown and Healthy Volumes in Health APIs ([#143644](https://github.com/kubernetes/kubernetes/pull/143644), [@gnufied](https://github.com/gnufied)) [SIG API Machinery, Apps, Node, Storage and Testing]
+- Add the alpha NodeMemoryReservationPolicy feature gate and support the Soft and Hard memory reservation policies. ([#142854](https://github.com/kubernetes/kubernetes/pull/142854), [@QiWang19](https://github.com/QiWang19)) [SIG Instrumentation, Node and Testing]
+- Added Alpha support for workload-aware scheduling in Deployments through `.spec.scheduling`, including gang scheduling, topology constraints, disruption modes, and shared resource claims. This functionality requires the `WorkloadWithDeployment` feature gate, which is disabled by default. ([#143235](https://github.com/kubernetes/kubernetes/pull/143235), [@PannagaRao](https://github.com/PannagaRao)) [SIG API Machinery, Apps, Auth, CLI, Scheduling and Testing]
+- Added a new `pods/dynamic` subresource that allows regular containers to be added to and removed from running pods, behind the `DynamicContainers` alpha feature gate. Update permission on `pods/dynamic` isn't granted by the default `admin`, `edit`, or `view` roles and must be granted explicitly. ([#143715](https://github.com/kubernetes/kubernetes/pull/143715), [@tallclair](https://github.com/tallclair)) [SIG API Machinery, Apps, Architecture, Auth, Autoscaling, Node, Scheduling and Testing]
+- Added alpha support for DRA shared consumable capacity behind the `DRASharedConsumableCapacity` feature gate. `ResourceSlice` counters can now model request-driven shared counter consumption via `valueFrom`, and the DRA scheduler now accounts for shared consumable counters across existing allocations. ([#140084](https://github.com/kubernetes/kubernetes/pull/140084), [@SchSeba](https://github.com/SchSeba)) [SIG API Machinery, Apps, Node, Scheduling and Testing]
+- Added alpha support for configuring container cgroup mounts with `securityContext.cgroupOptions.mountMode`, including rw cgroup v2 access for unprivileged containers. This feature is controlled by the
+  `CgroupOptions` feature gate, which is disabled by default. ([#137568](https://github.com/kubernetes/kubernetes/pull/137568), [@Divya063](https://github.com/Divya063)) [SIG API Machinery, Apps, Auth, Autoscaling, Node, Scheduling and Testing]
+- Added alpha support for dynamically adding and removing node-local ephemeral volumes.
+  - The following volume types are supported: `emptyDir`, `configMap`, `secret`, `projected`, `image`.
+  - You may add and remove these volume types under the `/dynamic`subresource behind the `DynamicNodeLocalEphemeralVolumes` feature gate.
+  - To use newly added volumes, you must use the `DynamicContainers` feature to add a container referencing the new volume. In this first alpha, dynamically adjusting `volumeMounts` of a preexisting container is not yet allowed. ([#143709](https://github.com/kubernetes/kubernetes/pull/143709), [@natasha41575](https://github.com/natasha41575)) [SIG API Machinery, Apps, Architecture, Auth, Autoscaling, Node, Scheduling, Storage and Testing]
+- Added an alpha `spec.podNetwork` field to Pods (feature gate `NetworkIsolatedPods`) with values `Default` and `Isolated`. `Isolated` runs the pod in a network namespace with only a loopback interface, not attached to the pod network; such pods get no pod IP, may not use hostPorts or network probes, and are only scheduled to nodes whose container runtime reports the new CRI `RuntimeFeatures.pod_network_isolated` capability. ([#143280](https://github.com/kubernetes/kubernetes/pull/143280), [@aojea](https://github.com/aojea)) [SIG API Machinery, Apps, Autoscaling, Network, Node, Scheduling and Testing]
+- Added component-helpers/auth/admission library code for webhooks to use to validate tokens from kube-apiserver and aggregated api servers for the purpose of authentication to the webhook itself. ([#140665](https://github.com/kubernetes/kubernetes/pull/140665), [@benjaminapetersen](https://github.com/benjaminapetersen)) [SIG API Machinery, Apps, Architecture, Auth, CLI, Cloud Provider, Cluster Lifecycle, Instrumentation, Network, Node, Release, Scheduling, Storage and Testing]
+- Added the `WorkloadControlledSwap` alpha feature. When enabled, pods can declare `resources.limits.swap` at container and pod level and swap limits can be changed in place through the pod `resize` subresource. ([#142885](https://github.com/kubernetes/kubernetes/pull/142885), [@ajaysundark](https://github.com/ajaysundark)) [SIG Apps, Node, Scheduling and Testing]
+- Added the `job_scheduling_object_syncs_total` metric to the Job controller. It counts the Workload and PodGroup create, update, and delete API calls made by the controller, labeled by kind, action, and result. ([#143538](https://github.com/kubernetes/kubernetes/pull/143538), [@helayoty](https://github.com/helayoty)) [SIG API Machinery, Apps, Instrumentation, Scheduling and Testing]
+- Added the alpha `CSIControllerGetNodeInfo` feature gate and the CSINode `spec.driverRegistrations` field. With the gate enabled, kubelet registers CSI drivers that advertise the `NODE_INFO_FROM_CONTROLLER` capability with only their node ID, and external-attacher reports their topology and volume attachment limit using `ControllerGetNodeInfo`. ([#142693](https://github.com/kubernetes/kubernetes/pull/142693), [@torredil](https://github.com/torredil)) [SIG API Machinery, Storage and Testing]
+- Added the alpha `DRAExtendedResourceCapacity` feature gate. When enabled, a DeviceClass can set `spec.extendedResourceCapacityRequests` so that extended resource requests consume that capacity from shareable DRA devices. ([#143779](https://github.com/kubernetes/kubernetes/pull/143779), [@shivamerla](https://github.com/shivamerla)) [SIG API Machinery, Node, Scheduling and Testing]
+- Allow specifying whether to unshare cgroup namespaces (KEP-5714) ([#143673](https://github.com/kubernetes/kubernetes/pull/143673), [@AkihiroSuda](https://github.com/AkihiroSuda)) [SIG API Machinery, Apps, Auth, Autoscaling, Node, Scheduling and Testing]
+- Fixed a bug where `pod.spec.overhead` was double-counted `k8s.io/component-helpers/resource` when evaluating
+  `pod.status.allocatedResources` and `pod.status.resources` with the `InPlacePodLevelResourcesVerticalScaling` feature gate ([#144295](https://github.com/kubernetes/kubernetes/pull/144295), [@ndixita](https://github.com/ndixita)) [SIG API Machinery, Apps, Node and Scheduling]
+- Graduate InPlacePodVerticalScalingSchedulerPreemption to beta / on by default. The scheduler 
+  will preempt lower-priority pods to make room for higher-priority pods with `Deferred` resizes. 
+  The diff from alpha includes:
+  - Custom scheduler plugins are now skipped during deferred pod resize evaluation unless they opt in via the `RelevancePlugin` (`IsRelevantForPodResize`) interface.
+  - Custom scheduler profiles that override default `Bind` plugins must enable `DeferredPodScheduling` at `Bind` to evaluate deferred pod resizes.
+  - Emit a new pod condition type `SchedulerEvaluationCompleted` with reason `DeferredPodResize` when the scheduler determines the deferred resize fits on the node.
+  - The Alpha fwk.UpdatePodScaleUp ActionType is removed.
+  - Better handling of race conditions between scheduler and kubelet.
+  - Prevent double preemption across long grace periods and scheduler restart.
+  - Prevent overpreemption when there are multiple deferred resizing pods on the same node.
+  - Emit deferred-resize-specific metrics and events during the scheduling cycle.
+  - Fix a few issues where deferred resizes need to be treated individually, rather than part of a PodGroup.
+  - Add `DeferredPodScheduling` to the list of plugins included by default. ([#143158](https://github.com/kubernetes/kubernetes/pull/143158), [@natasha41575](https://github.com/natasha41575)) [SIG API Machinery, Apps, Instrumentation, Node, Scheduling, Storage and Testing]
+- If a Job's Workload or PodGroup is missing or invalid, the Job controller sets the `SchedulingBlocked` condition and creates no new pods until the problem is fixed. Existing pods continue to be tracked. ([#143536](https://github.com/kubernetes/kubernetes/pull/143536), [@helayoty](https://github.com/helayoty)) [SIG API Machinery, Apps, Scheduling and Testing]
+- Increased the maximum allowed depth of `Workload` template and `CompositePodGroup` hierarchies from 4 to 5. ([#144193](https://github.com/kubernetes/kubernetes/pull/144193), [@mm4tt](https://github.com/mm4tt)) [SIG API Machinery, Scheduling and Testing]
+- KEP-5491: Graduate DRAListTypeAttributes feature gate to Beta ([#144150](https://github.com/kubernetes/kubernetes/pull/144150), [@everpeace](https://github.com/everpeace)) [SIG API Machinery, Node, Scheduling and Testing]
+- Kubelet now honors a shorter grace period specified in a subsequent Pod deletion request. ([#113883](https://github.com/kubernetes/kubernetes/pull/113883), [@Seaiii](https://github.com/Seaiii)) [SIG API Machinery, Apps, Auth, Cloud Provider, Network, Node, Scheduling, Storage and Testing]
+- ResourcePoolStatusRequest (alpha): Fixes device availability accounting and reports incomplete pools after bounded retries . Adds warning events and metrics for incomplete requests and processing duration. ([#143242](https://github.com/kubernetes/kubernetes/pull/143242), [@nmn3m](https://github.com/nmn3m)) [SIG API Machinery, Apps, CLI, Instrumentation, Node and Testing]
+- Suspending a Job deletes the PodGroup only, the Workload stays. On resume, the controller creates a new PodGroup before creating pods, so the Job is scheduled as a new gang. ([#143537](https://github.com/kubernetes/kubernetes/pull/143537), [@helayoty](https://github.com/helayoty)) [SIG API Machinery, Apps, Scheduling and Testing]
+- The CRI v1 API now defines per-container Linux ulimits and a runtime capability flag for reporting support. ([#137023](https://github.com/kubernetes/kubernetes/pull/137023), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG API Machinery, Apps, Auth, Autoscaling, Node, Scheduling, Storage and Testing]
+- The DRANodeAllocatableResources feature is promoted to beta. It is disabled by default in 1.38 and enabled by default when `--min-compatibility-version` is 1.38 or later.
+  - `Pod.Status.ExtraNodeAllocatableResources` replaces the alpha `Pod.Status.NodeAllocatableResourceClaimStatuses`, which is removed. Entries are keyed by `containerName` (empty for the pod-level entry) and carry `requests` and `limits`, instead of one entry per ResourceClaim. Pods that used the alpha field must be recreated after upgrading.
+  - ResourceSlice `nodeAllocatableResources` supports ephemeral-storage, in addition to cpu, memory and hugepages.
+  - The scheduler framework and the DynamicResources, NodeResourcesFit and NodeResourcesBalancedAllocation plugins account for extra node allocatable resources independent of plugin order.
+  - ResourceQuota counts extra node allocatable resources in pod usage and charges pods/status updates that add or increase them.
+  - The kubelet accounts for extra node allocatable resources in container cgroups, OOM score adjustment, eviction (including ephemeral-storage limits), preemption, eviction messages, pod-level memory.high, the memory limit decrease check and emptyDir size limits.
+  - Kubelets with the `DRANodeAllocatableResources` feature gate enabled declare the `DRAExtraNodeAllocatableResources` node feature (renamed from `DRANodeAllocatableResources`). On nodes that do not declare it, the API server rejects ResourceSlices with node allocatable devices, the scheduler does not place pods that use such devices, and the kubelet rejects pods that have extra node allocatable resources. 
+  - HPA, kubectl describe node and the scheduler's pod resource metrics include extra node allocatable resources.
+  
+  if the alpha `DRANodeAllocatableResources` feature gate was enabled, recreate pods that use devices with `nodeAllocatableResources` after upgrading. The alpha pod status field `NodeAllocatableResourceClaimStatuses` is replaced by `ExtraNodeAllocatableResources`. ([#142768](https://github.com/kubernetes/kubernetes/pull/142768), [@pravk03](https://github.com/pravk03)) [SIG API Machinery, Apps, Auth, Autoscaling, CLI, Node, Scheduling and Testing]
+- The kubelet pulls seccomp profiles of type OCI through the container runtime before starting a pod, fails pods whose profile the runtime rejects, and removes pulled profiles that no pod uses, when the Alpha SecurityProfileOCI feature gate is enabled. New metric: kubelet_security_profile_pull_duration_seconds, labeled with the result of the pull. ([#142515](https://github.com/kubernetes/kubernetes/pull/142515), [@saschagrunert](https://github.com/saschagrunert)) [SIG API Machinery, Apps, Autoscaling, CLI, Instrumentation, Node, Scheduling, Testing and Windows]
+- The structured DRA allocator now treats ResourceSlices with negative counter values as invalid instead of over-committing the counter set. ([#141705](https://github.com/kubernetes/kubernetes/pull/141705), [@piyushrajyadav](https://github.com/piyushrajyadav)) [SIG API Machinery, Node and Testing]
+- When the `LeaderElectionRecovery` feature gate is enabled, the namespace controller in kube-controller-manager pause while the controller manager is not the leader and resume when it recovers its lease. ([#143766](https://github.com/kubernetes/kubernetes/pull/143766), [@michaelasp](https://github.com/michaelasp)) [SIG API Machinery, Apps, Auth, Cloud Provider and Testing]
+- `DeviceTaintRule` now has a new boolean field `all` for `DeviceTaintRule.spec.deviceSelector`.
+  The field `all` can be set to `true` to indicate a clear intent to match every device from every driver in the cluster. 
+  The `all` field can't be set to `false`.
+  If `all: true` is set, other `deviceSelector` fields like driver, pool or device, can't be set, since all devices are selected. ([#142287](https://github.com/kubernetes/kubernetes/pull/142287), [@yogeshbendre](https://github.com/yogeshbendre)) [SIG API Machinery and Testing]
+
+### Feature
+
+- A new `--disable-pod-subresources` flag on kube-apiserver can be used to disable select pod subresources. ([#143364](https://github.com/kubernetes/kubernetes/pull/143364), [@tallclair](https://github.com/tallclair)) [SIG API Machinery, Node and Testing]
+- Add test framework for controller failure injection ([#139657](https://github.com/kubernetes/kubernetes/pull/139657), [@michaelasp](https://github.com/michaelasp)) [SIG Apps, Node and Testing]
+- Added PreemptionManager to scheduler to allow customization for preemption behavior for existing preemption plugins. ([#143751](https://github.com/kubernetes/kubernetes/pull/143751), [@brejman](https://github.com/brejman)) [SIG Scheduling]
+- Added alpha metric `kubelet_pod_requested_resizes_total` to track requested in-place pod-level resource resizes. Extended alpha metrics `kubelet_pod_resize_duration_milliseconds` and `kubelet_pod_infeasible_resizes_total` with `container_resources` and `pod_resources` boolean labels. ([#144232](https://github.com/kubernetes/kubernetes/pull/144232), [@ndixita](https://github.com/ndixita)) [SIG Instrumentation and Node]
+- Added the `CSIGlobalMountReconstruction` alpha feature gate. When enabled, kubelet asks each volume plugin for the volumes it still has staged, so a CSI volume left staged after a restart or a node reboot is unstaged instead of leaking its global mount, and CSI reconstruction and unmounting fall back to the `vol_data.json` stored beside the global mount when the pod-local copy is missing or corrupt (issues #101791 and #121937). ([#138454](https://github.com/kubernetes/kubernetes/pull/138454), [@cniackz](https://github.com/cniackz)) [SIG Node and Storage]
+- Added the `numa-allocation-strategy` Topology Manager policy option. Setting it to `most-allocated` or `least-allocated` makes the Topology Manager break ties between otherwise equally good NUMA affinities according to how
+  much of each NUMA node is already allocated, packing workloads together or spreading them out respectively. The option requires the`TopologyManagerPolicyAlphaOptions` feature gate and defaults to `none`, which
+  preserves the existing behaviour. ([#142226](https://github.com/kubernetes/kubernetes/pull/142226), [@swatisehgal](https://github.com/swatisehgal)) [SIG Node and Testing]
+- Added the alpha `DRAPreemption` feature gate for kube-scheduler. When enabled, the scheduler can preempt lower-priority pods that use exclusively allocated node-local devices in pod-owned `ResourceClaim`s (for example, from a `ResourceClaimTemplate`), and holds the freed devices for the preemptor until it gets scheduled. ([#143456](https://github.com/kubernetes/kubernetes/pull/143456), [@troychiu](https://github.com/troychiu)) [SIG Node, Scheduling and Testing]
+- Added the alpha `kubelet_topology_manager_numa_score_selection_total` metric, a counter of the NUMA node elections whose outcome the `numa-allocation-strategy` Topology Manager policy option changed, labelled by the strategy in effect. A rising counter confirms the option is actively steering placement on that node. ([#142529](https://github.com/kubernetes/kubernetes/pull/142529), [@swatisehgal](https://github.com/swatisehgal)) [SIG Instrumentation, Node and Testing]
+- Added the alpha kubelet_cri_list_streaming_total counter, exposed when the CRIListStreaming feature gate is enabled, to track CRI list streaming RPC attempts by operation type and result (success, error, or fallback to unary RPCs). ([#139500](https://github.com/kubernetes/kubernetes/pull/139500), [@bitoku](https://github.com/bitoku)) [SIG Instrumentation, Node and Testing]
+- Client-go: when MinConnectionPoolSize is set and the connection pool member chosen for a request fails to connect to the server, the request is sent once more through another member. Controlled by the new beta `ClientsAllowConnectionPoolFailureAvoidance` feature gate (enabled by default). ([#143849](https://github.com/kubernetes/kubernetes/pull/143849), [@mborsz](https://github.com/mborsz)) [SIG API Machinery]
+- Cloud-provider: Promoted the `CloudControllerManagerWatchBasedRoutesReconciliation` feature gate to beta. It remains disabled by default. ([#143876](https://github.com/kubernetes/kubernetes/pull/143876), [@lukasmetzner](https://github.com/lukasmetzner)) [SIG API Machinery and Cloud Provider]
+- DRA: when the scheduler's DRA allocator runs with a feature gate disabled, it now rejects or skips objects that use fields of that feature instead of partially honoring them. This matters after a feature gate rollback or with version skew, where ResourceSlices and ResourceClaims can still contain such fields:
+  - ResourceSlice devices with `skipNodeOperations` are no longer allocated unless DRAOptionalNodeOperations is enabled.
+  - ResourceClaims with `distinctAttribute` constraints fail allocation unless DRAConsumableCapacity is enabled.
+  - ResourceSlice devices with `bindsToNode` are skipped unless DRADeviceBindingConditions is enabled. ([#143828](https://github.com/kubernetes/kubernetes/pull/143828), [@pohly](https://github.com/pohly)) [SIG Node]
+- Enable feature gate DefaultPodSysctls by default from 1.38 ([#143575](https://github.com/kubernetes/kubernetes/pull/143575), [@VeraQin](https://github.com/VeraQin)) [SIG Node]
+- Fixed a limitation where Pod /resize sub resource didn't support updating the CPUs of in-place Guaranteed QoS Pods managed by static CPU manager policy. ([#140629](https://github.com/kubernetes/kubernetes/pull/140629), [@esotsal](https://github.com/esotsal)) [SIG API Machinery, CLI, Node and Testing]
+- Flip ConsistentGetFromCache feature gate to Beta default ([#143833](https://github.com/kubernetes/kubernetes/pull/143833), [@serathius](https://github.com/serathius)) [SIG API Machinery, Etcd, Node and Testing]
+- Graduate WatchCacheStallResume feature gate to default Beta ([#144041](https://github.com/kubernetes/kubernetes/pull/144041), [@serathius](https://github.com/serathius)) [SIG API Machinery]
+- Graduated the `DRAOptionalNodeOperations` feature gate to Beta (enabled by default), allowing DRA drivers to skip node-local `NodePrepareResources` and/or `NodeUnprepareResources` gRPC calls via `skipNodeOperations` in `ResourceSlice`. ([#143775](https://github.com/kubernetes/kubernetes/pull/143775), [@troychiu](https://github.com/troychiu)) [SIG Node, Scheduling and Testing]
+- Implement WatchCacheStallResume feature gate to resynchronize watchers in background ([#143703](https://github.com/kubernetes/kubernetes/pull/143703), [@serathius](https://github.com/serathius)) [SIG API Machinery and Etcd]
+- KEP-5491: Performance improvement on evaluating matchAttribute/distinctAttribute constraint by avoiding repeated list-to-set conversion. ([#140109](https://github.com/kubernetes/kubernetes/pull/140109), [@everpeace](https://github.com/everpeace)) [SIG Node, Scheduling and Testing]
+- Kube-apiserver has a new alpha flag, `--storage-compression-config` (KEP-6264). It points at a StorageCompressionConfiguration file that selects resources to compress before they're stored in etcd. Compressing anything requires `--min-compatibility-version` 1.38 or later. ([#144186](https://github.com/kubernetes/kubernetes/pull/144186), [@mengqiy](https://github.com/mengqiy)) [SIG API Machinery and Testing]
+- Kube-scheduler: topology-aware scheduling now respects NominatedNodeName when the root CompositePodGroup, nested CompositePodGroups, and member PodGroups select placements. ([#142545](https://github.com/kubernetes/kubernetes/pull/142545), [@KunWuLuan](https://github.com/KunWuLuan)) [SIG Scheduling and Testing]
+- Kubectl drain and uncordon will write DrainInProgress and Drained Node Conditions ([#143313](https://github.com/kubernetes/kubernetes/pull/143313), [@rthallisey](https://github.com/rthallisey)) [SIG CLI and Testing]
+- Kubelet now configures pod-level and container-level cgroup v2 swap limits (`memory.swap.max`) for pods with pod-level resources (`PodLevelResources`) when `memorySwap.swapBehavior` is set to `LimitedSwap`. ([#143760](https://github.com/kubernetes/kubernetes/pull/143760), [@ndixita](https://github.com/ndixita)) [SIG Node and Testing]
+- Kubelet: In-place pod resize requests that exceed total node allocatable are now surfaced as Infeasible instead of Deferred. Such resizes are automatically retried when Node.Status.Allocatable increases, enabling recovery when the node is later expanded. ([#143174](https://github.com/kubernetes/kubernetes/pull/143174), [@Karthik-K-N](https://github.com/Karthik-K-N)) [SIG Node]
+- Kubelet: introduced the Beta feature gate `ContainerScopedProbes` to bind probe worker lifecycles directly to container start/stop events and runtime state reconciliation. ([#144020](https://github.com/kubernetes/kubernetes/pull/144020), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG Node and Testing]
+- Promoted WatchList and WatchListClient to GA. Both feature gates are now locked enabled at the default emulation version. ([#144195](https://github.com/kubernetes/kubernetes/pull/144195), [@p0lyn0mial](https://github.com/p0lyn0mial)) [SIG API Machinery, Apps, Scheduling and Testing]
+- Reverted the EnvFiles GA graduation. EnvFiles remains Beta, enabled by default, and can be disabled through the EnvFiles feature gate. ([#143983](https://github.com/kubernetes/kubernetes/pull/143983), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG Node]
+- The CRIListStreaming feature gate graduates to beta and is enabled by default. ([#144062](https://github.com/kubernetes/kubernetes/pull/144062), [@bitoku](https://github.com/bitoku)) [SIG Node]
+- The GRPCContainerProbeTLS feature gate is now enabled by default, allowing gRPC probes to use TLS via the probe's `mode: TLS` field. ([#143889](https://github.com/kubernetes/kubernetes/pull/143889), [@amritansh1502](https://github.com/amritansh1502)) [SIG Node and Testing]
+- The H2CContainerProbe feature gate is now enabled by default, allowing HTTP probes to use HTTP/2 cleartext (h2c) via the probe's `protocol: HTTP2` field. ([#143899](https://github.com/kubernetes/kubernetes/pull/143899), [@amritansh1502](https://github.com/amritansh1502)) [SIG Apps, Instrumentation, Node and Testing]
+- The InPlacePodLevelResourcesVerticalScaling feature is now Generally Available (GA) in Kubernetes 1.37. ([#143999](https://github.com/kubernetes/kubernetes/pull/143999), [@ndixita](https://github.com/ndixita)) [SIG API Machinery, Apps, Architecture, Autoscaling, Node, Scheduling and Testing]
+- The Job controller's WAS integration (WorkloadWithJob) is promoted to beta but remains disabled by default. ([#143188](https://github.com/kubernetes/kubernetes/pull/143188), [@helayoty](https://github.com/helayoty)) [SIG Apps and Scheduling]
+- The PodCertificateRequest feature gate is unconditionally enabled in 1.38 ([#143865](https://github.com/kubernetes/kubernetes/pull/143865), [@liggitt](https://github.com/liggitt)) [SIG Auth]
+- The PodLevelResources feature is now Generally Available (GA) in Kubernetes 1.38. ([#140536](https://github.com/kubernetes/kubernetes/pull/140536), [@ndixita](https://github.com/ndixita)) [SIG API Machinery, Apps, Architecture, Autoscaling, Node, Scheduling and Testing]
+- The `ContainerStopSignals` feature gate has graduated to beta and is enabled by default. Pods can set `spec.lifecycle.stopSignal` without extra configuration. ([#143690](https://github.com/kubernetes/kubernetes/pull/143690), [@sreeram-venkitesh](https://github.com/sreeram-venkitesh)) [SIG Instrumentation, Node and Testing]
+- The `EmptyDirVolumeMode` feature gate has graduated to beta and is enabled by default. Pods can set `emptyDir.mode` (for example `01777` for the sticky bit) without extra configuration. ([#143503](https://github.com/kubernetes/kubernetes/pull/143503), [@blackjid](https://github.com/blackjid)) [SIG Node, Storage and Testing]
+- The k8s.io/cri-api, k8s.io/cri-streaming, k8s.io/streaming, k8s.io/externaljwt, k8s.io/kms, k8s.io/ktesting and k8s.io/mount-utils modules now require Go 1.26 instead of Go 1.27. ([#143990](https://github.com/kubernetes/kubernetes/pull/143990), [@dims](https://github.com/dims)) [SIG API Machinery, Architecture, Auth, Node, Release, Storage and Testing]
+- The kubelet `--system-reserved` and `--kube-reserved` flags now accept hugepage resources (e.g. `--system-reserved=hugepages-2Mi=64Mi`). 
+  Reserved hugepages are subtracted from node allocatable, allowing administrators to set aside hugepage capacity for system or host-services outside of kubernetes components. ([#142837](https://github.com/kubernetes/kubernetes/pull/142837), [@Tal-or](https://github.com/Tal-or)) [SIG Node and Testing]
+- Validate Job delegation annotations (`scheduling.k8s.io/workload-name`, `scheduling.k8s.io/group-template-name`, `scheduling.k8s.io/parent-compositepodgroup`) are immutable after the Job is created. ([#143863](https://github.com/kubernetes/kubernetes/pull/143863), [@helayoty](https://github.com/helayoty)) [SIG Apps and Scheduling]
+- With the alpha `WatchCacheStallResume` feature gate enabled, kube-apiserver exposes `apiserver_watch_cache_stalled_watchers`, `apiserver_watch_cache_watcher_stalls_total` and `apiserver_watch_cache_watcher_skipped_events_total`. ([#141451](https://github.com/kubernetes/kubernetes/pull/141451), [@nami-ant](https://github.com/nami-ant)) [SIG API Machinery and Instrumentation]
+- `InPlacePodVerticalScalingMemoryBackedVolumes` graduates to beta. The diff from alpha includes:
+  - Support for adding and removing `sizeLimit` field for `emptyDir` volumes with medium `Memory`.
+  - Add memory-backed volumes to the allocation reported by resize events.
+  - A new metric `kubelet_volume_requested_resizes_total` records this specific type of volume resize operations.
+  - Fix the sizeLimit that is recorded in the actuation checkpoint. ([#141807](https://github.com/kubernetes/kubernetes/pull/141807), [@natasha41575](https://github.com/natasha41575)) [SIG Apps, Autoscaling, Instrumentation, Node, Scheduling, Storage and Testing]
+
+### Failing Test
+
+- Fixed in-place resize of memory-backed emptyDir volumes on Linux kernels that mount tmpfs with noswap but reject a remount without it (kernels 6.4 up to 6.12.59 and 6.6.117). ([#144091](https://github.com/kubernetes/kubernetes/pull/144091), [@dims](https://github.com/dims)) [SIG Node and Storage]
+- Improved experimental DRA allocator performance for partitionable devices when DRASharedConsumableCapacity is disabled. ([#144264](https://github.com/kubernetes/kubernetes/pull/144264), [@SchSeba](https://github.com/SchSeba)) [SIG Node]
+
+### Bug or Regression
+
+- Client-go built with Go 1.27 or later reports an HTTP/2 stream reset while reading a response body as a stream error again. It was logged at error level and returned as an unexpected error. ([#144656](https://github.com/kubernetes/kubernetes/pull/144656), [@dims](https://github.com/dims)) [SIG API Machinery]
+- Client-go: Fixed a memory leak in Reflector when the WatchListClient feature is enabled. The watcher that served the initial watch-list stream, including decode buffers sized for the largest object, stayed reachable for the lifetime of the informer. ([#143839](https://github.com/kubernetes/kubernetes/pull/143839), [@ronnybaturov-redis](https://github.com/ronnybaturov-redis)) [SIG API Machinery]
+- Cloud-controller-manager now fails at startup when `--concurrent-service-syncs` is lower than 1. Before, 0 silently stopped LoadBalancer Service reconciliation and a negative value made the service controller panic. ([#143991](https://github.com/kubernetes/kubernetes/pull/143991), [@lbarrosby](https://github.com/lbarrosby)) [SIG Cloud Provider]
+- Cost estimates for rules that index a split() or findAll() result return to their Kubernetes 1.37 values. ([#144270](https://github.com/kubernetes/kubernetes/pull/144270), [@cici37](https://github.com/cici37)) [SIG API Machinery, Auth, Cloud Provider, Node and Scheduling]
+- DRA admin access: fixed a bug introduced in 1.34 where a ResourceClaim with admin access blocked its device for a later ResourceClaim without admin access in the same pod, if neither claim was allocated yet. The order is that of the pod's `spec.resourceClaims`, and the claim that the scheduler creates for extended resources comes last. ([#144115](https://github.com/kubernetes/kubernetes/pull/144115), [@thc1006](https://github.com/thc1006)) [SIG Node]
+- DRA: admin access requests no longer count against or reserve device capacity. A capacity request only acts as a filter. ([#144073](https://github.com/kubernetes/kubernetes/pull/144073), [@sunya-ch](https://github.com/sunya-ch)) [SIG Node and Scheduling]
+- DRA: during scheduling, admin access requests no longer check the partitioning of partitionable devices, i.e. they ignore counter consumption. An admin workload accessing a full device does not block a workload asking for a sub-partition (already worked), nor does a running workload block admin access (fixed now). If and how a DRA driver supports such mixed usage and whether it supports admin access at all depends on the DRA driver. ([#144119](https://github.com/kubernetes/kubernetes/pull/144119), [@SchSeba](https://github.com/SchSeba)) [SIG Node]
+- E2e.test: fix TestGetCPULimitCgroupExpectations when run from non-linux platforms ([#143368](https://github.com/kubernetes/kubernetes/pull/143368), [@BenTheElder](https://github.com/BenTheElder)) [SIG Node and Testing]
+- Fix KCM and kubelet crash because of inline vsphere volumes ([#144257](https://github.com/kubernetes/kubernetes/pull/144257), [@gnufied](https://github.com/gnufied)) [SIG Storage]
+- Fix Pod creation failures for dotted Job names under WorkloadWithJob ([#143389](https://github.com/kubernetes/kubernetes/pull/143389), [@weizhoublue](https://github.com/weizhoublue)) [SIG Apps and Testing]
+- Fix `LimitRanger` admission to evaluate `Pod`-type `min` and `max` hugepages constraints against pod-level resource requests and limits (`spec.resources`) when `PodLevelResources` is enabled, instead of falling back to the aggregated container values. Pods whose pod-level hugepages exceed `max` are now rejected even if container hugepages are within `max`, and pods whose pod-level hugepages meet `min` are now admitted even if aggregated container hugepages are below `min`. ([#143858](https://github.com/kubernetes/kubernetes/pull/143858), [@ndixita](https://github.com/ndixita)) [SIG API Machinery and Node]
+- Fix a regression in default 1.37+ configurations when `NativeHistograms` is enabled where histograms defined without explicit `Buckets` (such as kubelet's `prober_probe_duration_seconds`) omitted default classic histogram buckets (`0.005`..`10`) and exposed only `le="+Inf"`. ([#144105](https://github.com/kubernetes/kubernetes/pull/144105), [@dashpole](https://github.com/dashpole)) [SIG Architecture and Instrumentation]
+- Fix spurious "Missing actuated resource record" error log in kubelet when setting pod-level resources via in-place resize on a pod created without pod-level resources. ([#143781](https://github.com/kubernetes/kubernetes/pull/143781), [@ndixita](https://github.com/ndixita)) [SIG Node]
+- Fix validation for PodLevelResources to ensure individual init container resource limits do not exceed pod-level resource limits (gated by `PodLevelResourcesFixInitContainerLimits`, enabled by default) ([#143998](https://github.com/kubernetes/kubernetes/pull/143998), [@ndixita](https://github.com/ndixita)) [SIG Apps, Node, Scheduling and Testing]
+- Fixed DRA scheduling incorrectly rejecting requests for available device capacity while a persisted allocation remained pending during PreBind. ([#144198](https://github.com/kubernetes/kubernetes/pull/144198), [@SchSeba](https://github.com/SchSeba)) [SIG Node and Scheduling]
+- Fixed a Kubelet bug in pod-level resource status reporting where pod overhead was not properly accounted for when falling back to requested resources or could be double-added across status updates. ([#140809](https://github.com/kubernetes/kubernetes/pull/140809), [@ndixita](https://github.com/ndixita)) [SIG Node]
+- Fixed a `ResourceQuota` bug when `PodLevelResources` is enabled where setting any pod-level resource skipped per-container validation for all quota-tracked CPU and memory resources. Pods with partial `spec.resources` must now specify any remaining quota-required CPU or memory requests and limits either at the pod level or on every container and init container. ([#144273](https://github.com/kubernetes/kubernetes/pull/144273), [@ndixita](https://github.com/ndixita)) [SIG API Machinery, Node and Testing]
+- Fixed a bug in kube-scheduler where stale `.status.nominatedNodeName` was not cleared for unscheduled or unplaced `PodGroup` pods when `PodGroup` preemption failed or only partially placed the group. ([#143791](https://github.com/kubernetes/kubernetes/pull/143791), [@GFilipek](https://github.com/GFilipek)) [SIG Scheduling and Testing]
+- Fixed a bug in the DynamicResources scheduler plugin where allocation results could be assigned to the wrong ResourceClaims for a pod that combines a ResourceClaim shared with another pod of the same PodGroup (pending allocation) with a claim needing a fresh allocation. Depending on which pod's PreBind ran first, this either caused a spurious "claim got allocated elsewhere in the meantime" scheduling failure, or persisted a device allocation that violates the claim's own selectors. Allocation results are now assembled in claim order. ([#144080](https://github.com/kubernetes/kubernetes/pull/144080), [@zl86790](https://github.com/zl86790)) [SIG Node and Scheduling]
+- Fixed a bug on dual-stack nodes where a pod's `/etc/hosts` could list different pod IPs (in a different order, or with extra IPs) before and after a container restart. HTTP lifecycle hooks with no `host` set could also target a pod IP other than `status.podIP`. Both now consistently use the pod IPs reported in `status.podIPs`. ([#144163](https://github.com/kubernetes/kubernetes/pull/144163), [@tallclair](https://github.com/tallclair)) [SIG Network and Node]
+- Fixed a bug where a CustomResourceDefinition stayed `NamesAccepted=False` and was never established after a conflicting name was removed from its spec. ([#143199](https://github.com/kubernetes/kubernetes/pull/143199), [@krishhna24](https://github.com/krishhna24)) [SIG API Machinery]
+- Fixed a bug where kube-scheduler could terminate when a Pod was deleted and recreated with the same name while the scheduler's watch was disrupted, causing the informer to report the two Pods as a single update event. ([#141255](https://github.com/kubernetes/kubernetes/pull/141255), [@vshkrabkov](https://github.com/vshkrabkov)) [SIG API Machinery, Node, Scheduling and Testing]
+- Fixed a bug where, after a kubelet restart, a new pod that was created earlier than a running pod could be admitted first, take the resources of the running pod, and cause the running pod to be rejected. ([#143755](https://github.com/kubernetes/kubernetes/pull/143755), [@lukaszwojciechowski](https://github.com/lukaszwojciechowski)) [SIG Node and Testing]
+- Fixed a race at kube-apiserver startup where the coordinated leader election controller fails to create a lease before the `kube-system` namespace exists, delaying leader election on news clusters. ([#144557](https://github.com/kubernetes/kubernetes/pull/144557), [@jpbetz](https://github.com/jpbetz)) [SIG API Machinery]
+- Fixed a scheduler bug where a pod group could be scheduled with only a part of its pods. ([#144256](https://github.com/kubernetes/kubernetes/pull/144256), [@omerap12](https://github.com/omerap12)) [SIG Scheduling]
+- Fixed a scheduler bug where, with the `SchedulerPopFromBackoffQ` feature gate disabled, a single update to an unschedulable Pod could place it in two scheduling queues at once. ([#144090](https://github.com/kubernetes/kubernetes/pull/144090), [@omerap12](https://github.com/omerap12)) [SIG Scheduling]
+- Fixed a socket leak when a SPDY upgrade fails (e.g. `kubectl exec` into a non-running container), which left connections in CLOSE_WAIT on kube-apiserver. ([#143073](https://github.com/kubernetes/kubernetes/pull/143073), [@YO-WHATS-UP2](https://github.com/YO-WHATS-UP2)) [SIG API Machinery]
+- Fixed an issue in `kubectl kuberc view` where generating a default configuration file upon prompt exited immediately without displaying the preferences. ([#144074](https://github.com/kubernetes/kubernetes/pull/144074), [@muskan-creates352](https://github.com/muskan-creates352)) [SIG CLI]
+- Fixed in-place pod resize leaving the pod cgroup at its old size if the pod cgroup update failed or the kubelet restarted mid-resize. Resizing a non-running container now also resizes the pod cgroup. ([#144234](https://github.com/kubernetes/kubernetes/pull/144234), [@tallclair](https://github.com/tallclair)) [SIG Node]
+- Fixed kube-apiserver manifest-based admission reload metrics: apiserver_manifest_admission_config_controller_automatic_reloads_total{status="failure"} now counts an invalid manifest change once instead of once per filesystem event and once per minute while it stays in place, and restoring valid manifests now records a successful reload. ([#143815](https://github.com/kubernetes/kubernetes/pull/143815), [@aramase](https://github.com/aramase)) [SIG API Machinery]
+- Fixed the kubelet logging spurious "not implemented" cgroup errors for every running pod on Windows nodes when the InPlacePodLevelResourcesVerticalScaling feature gate is enabled. ([#142883](https://github.com/kubernetes/kubernetes/pull/142883), [@jesseward](https://github.com/jesseward)) [SIG Node and Windows]
+- K8s.io/apiserver library: DelegatingAuthenticationOptions applies configured anonymous authentication options in ApplyTo ([#143850](https://github.com/kubernetes/kubernetes/pull/143850), [@liggitt](https://github.com/liggitt)) [SIG API Machinery and Auth]
+- Kube-proxy now honors `conntrack.min` (`--conntrack-min`) when it is set above the default 1048576 cap on `nf_conntrack_max`. Previously the cap took precedence over `min` on nodes where `conntrack.maxPerCore` times the number of CPUs exceeded the cap. ([#143794](https://github.com/kubernetes/kubernetes/pull/143794), [@antoniodiaz02](https://github.com/antoniodiaz02)) [SIG Network]
+- Kube-proxy: Resolved a race condition where health checks for deleted `externalTrafficPolicy: Local` services returned a 200 OK. This case now correctly falls through to return a 503 Service Unavailable, consistent with the no-endpoints behavior. ([#141272](https://github.com/kubernetes/kubernetes/pull/141272), [@kiarashazarnia](https://github.com/kiarashazarnia)) [SIG Network]
+- Kubectl no longer treats arguments that contain `--kuberc=` (for example `--from-literal=flags=--kuberc=/etc/kuberc`) as the `--kuberc` flag. Previously such commands failed with "error occurred while applying preferences". ([#143939](https://github.com/kubernetes/kubernetes/pull/143939), [@Denny-Lin](https://github.com/Denny-Lin)) [SIG CLI and Testing]
+- Kubelet no longer logs an error when reading pod-level cgroup config for a pod whose cgroup has already been removed during teardown; such pods report their effective allocated resources. ([#144298](https://github.com/kubernetes/kubernetes/pull/144298), [@ndixita](https://github.com/ndixita)) [SIG Node]
+- Kubelet now uses matching mirror Pod status to restore static Pod readiness and container startup status after a kubelet restart when ChangeContainerStatusOnKubeletRestart is disabled. ([#142571](https://github.com/kubernetes/kubernetes/pull/142571), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG Node and Testing]
+- Kubelet: `kubelet_runtime_operations_errors_total` is now reported with a value of 0 for each operation type after its first call, instead of being absent until the first error. ([#143827](https://github.com/kubernetes/kubernetes/pull/143827), [@devreddy1015](https://github.com/devreddy1015)) [SIG Instrumentation and Node]
+- Kubelet: pod resizes rejected for reasons that can only be resolved by changing the pod or the node configuration (such as an unmet node declared feature, a forbidden sysctl, an AppArmor profile that can't be enforced, or a disabled PodLevelResources feature gate) are now reported with PodResizePending reason Infeasible instead of Deferred, and are not retried until the pod changes. ([#144040](https://github.com/kubernetes/kubernetes/pull/144040), [@tallclair](https://github.com/tallclair)) [SIG Node and Testing]
+- Kubernetes is now built with Go 1.27.4 ([#144027](https://github.com/kubernetes/kubernetes/pull/144027), [@BenTheElder](https://github.com/BenTheElder)) [SIG Release]
+- Metadata-only updates of ResourceClaims and ResourceClaimTemplates with opaque parameter JSON that differs only by supported formatting or encoding normalization no longer fail with "spec: field is immutable". Stored parameter bytes are preserved. ([#143923](https://github.com/kubernetes/kubernetes/pull/143923), [@zl86790](https://github.com/zl86790)) [SIG API Machinery, Node and Testing]
+- Mount-utils now correctly handles kernel-escaped mount paths when listing mounts and finding references ([#143108](https://github.com/kubernetes/kubernetes/pull/143108), [@akasakariko](https://github.com/akasakariko)) [SIG Storage]
+- The PodResizeInProgress condition and the ResizeStarted event now reflect resizes the kubelet is actually actuating. A resize of a container that isn't running no longer produces them, and the condition's observedGeneration is the generation of the resize being actuated. ([#144137](https://github.com/kubernetes/kubernetes/pull/144137), [@tallclair](https://github.com/tallclair)) [SIG Node]
+- When `InPlacePodVerticalScalingSchedulerPreemption` is enabled, Kubelet now prioritizes pending pod resizes that are eligible to preempt (`PreemptLowerPriority`) ahead of equal-priority `PreemptNever` pod resizes. ([#144031](https://github.com/kubernetes/kubernetes/pull/144031), [@natasha41575](https://github.com/natasha41575)) [SIG Node and Scheduling]
+
+### Other (Cleanup or Flake)
+
+- Added the `k8s.io/cloud-provider/events` package, which exports the event reason constants used by the cloud-provider controllers. ([#143624](https://github.com/kubernetes/kubernetes/pull/143624), [@lukasmetzner](https://github.com/lukasmetzner)) [SIG Cloud Provider and Network]
+- DRA: when the binding conditions feature is disabled, sorting ResourceSlices differently based on whether they contain binding conditions is now skipped properly. ([#143977](https://github.com/kubernetes/kubernetes/pull/143977), [@pohly](https://github.com/pohly)) [SIG Node]
+- Fixed kubelet eviction ranking and critical-pod preemption treating pods with pod-level resources as requesting zero for resources not set at the pod level (e.g. ephemeral-storage). ([#143864](https://github.com/kubernetes/kubernetes/pull/143864), [@tallclair](https://github.com/tallclair)) [SIG Apps, Autoscaling, Node, Scheduling and Storage]
+- Kubelet admission now rejects in-place pod updates that require unsupported `NodeDeclaredFeatures` during resource allocation, rather than only emitting a `FailedNodeDeclaredFeaturesCheck` warning event. ([#143919](https://github.com/kubernetes/kubernetes/pull/143919), [@tallclair](https://github.com/tallclair)) [SIG Autoscaling, Node and Scheduling]
+- The `RelaxedEnvironmentVariableValidation` feature gate has been removed. Relaxed validation of environment variable names is now always enabled. Remove this gate from existing `--feature-gates` configuration before upgrading. ([#142134](https://github.com/kubernetes/kubernetes/pull/142134), [@antcybersec](https://github.com/antcybersec)) [SIG API Machinery, Apps and Node]
+- Updated the default etcd version to 3.7.3 ([#143641](https://github.com/kubernetes/kubernetes/pull/143641), [@humblec](https://github.com/humblec)) [SIG API Machinery, Cluster Lifecycle, Etcd and Testing]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+- cel.dev/cel-go: [v0.33.2 → v0.33.4](https://github.com/cel-expr/cel-go/compare/v0.33.2...v0.33.4)
+- github.com/container-storage-interface/spec: [v1.13.0 → v1.14.0](https://github.com/container-storage-interface/spec/compare/v1.13.0...v1.14.0)
+- github.com/google/cadvisor/lib: [v0.60.6 → v0.61.0](https://github.com/google/cadvisor/compare/lib/v0.60.6...lib/v0.61.0)
+- sigs.k8s.io/apiserver-network-proxy/konnectivity-client: [v0.37.0 → v0.37.1](https://github.com/kubernetes-sigs/apiserver-network-proxy/compare/konnectivity-client/v0.37.0...konnectivity-client/v0.37.1)
+
+### Removed
+- github.com/docker/go-units: [v0.5.0](https://github.com/docker/go-units/commit/e682442797b36348f8e1f98defdbf32bac0b6c6f)
+
+
 
 # v1.38.0-beta.0
 

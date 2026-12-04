@@ -17,7 +17,9 @@ limitations under the License.
 package builder
 
 import (
+	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -383,6 +385,49 @@ func TestCRDRouteParameterBuilder(t *testing.T) {
 				assert.Equal(t, expected.expectedActions, actions)
 			})
 		}
+	}
+}
+
+// TestBuildKeepsNoHeapPerCRD builds the specs of CRDs that differ only in their group.
+func TestBuildKeepsNoHeapPerCRD(t *testing.T) {
+	build := func(i int) {
+		crd := &apiextensionsv1.CustomResourceDefinition{
+			Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+				Scope: apiextensionsv1.NamespaceScoped,
+				Group: fmt.Sprintf("group%d.example.com", i),
+				Names: apiextensionsv1.CustomResourceDefinitionNames{Kind: "Foo", Plural: "foos"},
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+					Name: "v1",
+					Subresources: &apiextensionsv1.CustomResourceSubresources{
+						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
+						Scale:  &apiextensionsv1.CustomResourceSubresourceScale{},
+					},
+				}},
+			},
+		}
+		_, err := BuildOpenAPIV2(crd, "v1", Options{V2: true})
+		require.NoError(t, err)
+		_, err = BuildOpenAPIV3(crd, "v1", Options{})
+		require.NoError(t, err)
+	}
+	build(0) // one-time allocations
+	const crds = 200
+
+	// HeapAlloc counts the whole test binary, so don't mark tests in this package t.Parallel().
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.GC() // the second run empties the sync.Pool victim caches
+	runtime.ReadMemStats(&before)
+	for i := 1; i <= crds; i++ {
+		build(i)
+	}
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	// A regexp kept for every route path costs about 40 KB per CRD; 4 KB leaves room for the collector's noise.
+	if kept := int64(after.HeapAlloc) - int64(before.HeapAlloc); kept > crds*4096 {
+		t.Fatalf("building the specs of %d CRDs left %d bytes on the heap; nothing may be kept per CRD", crds, kept)
 	}
 }
 
