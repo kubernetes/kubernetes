@@ -2392,6 +2392,12 @@ func (pl *DynamicResources) isPodReadyForBinding(state *stateData) (bool, error)
 			return false, err
 		}
 		state.claims.set(claimIndex, claim)
+		if claim.Status.Allocation == nil {
+			// Claims must be allocated before waiting for binding conditions, so a nil
+			// allocation here means it was removed while this binding cycle was active.
+			// Failing fast ends this binding cycle instead of waiting for the binding timeout.
+			return false, fmt.Errorf("%w: claim=%s was deallocated while waiting for binding conditions", ErrDeviceBindingFailed, claim.Name)
+		}
 		ready, err := pl.isClaimReadyForBinding(claim)
 		if err != nil {
 			return false, err
