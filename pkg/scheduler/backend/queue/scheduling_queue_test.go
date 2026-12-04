@@ -1084,16 +1084,27 @@ func Test_InFlightPods(t *testing.T) {
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
 				obj := make([]runtime.Object, 0, len(test.initialPods))
+				seenPodKeys := sets.New[types.NamespacedName]()
 				pgNamesSeen := sets.New[string]()
 				var podGroupsToAdd []*schedulingv1beta1.PodGroup
 				for _, p := range test.initialPods {
 					obj = append(obj, p)
+					seenPodKeys.Insert(types.NamespacedName{Namespace: p.Namespace, Name: p.Name})
 					if p.Spec.SchedulingGroup != nil && p.Spec.SchedulingGroup.PodGroupName != nil {
 						pgName := *p.Spec.SchedulingGroup.PodGroupName
 						if !pgNamesSeen.Has(pgName) {
 							pgNamesSeen.Insert(pgName)
 							pg := st.MakePodGroup().Name(pgName).Namespace(p.Namespace).Obj()
 							podGroupsToAdd = append(podGroupsToAdd, pg)
+						}
+					}
+				}
+				for _, action := range test.actions {
+					if action.podCreated != nil {
+						nn := types.NamespacedName{Namespace: action.podCreated.Namespace, Name: action.podCreated.Name}
+						if !seenPodKeys.Has(nn) {
+							seenPodKeys.Insert(nn)
+							obj = append(obj, action.podCreated)
 						}
 					}
 				}
@@ -1370,8 +1381,10 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent_PodRecreated(t *testing.T
 // rejected because the Pod that owns the namespace/name slot changed, and - just as important -
 // when it must still be accepted.
 func TestPriorityQueue_AddUnschedulablePodIfNotPresent_Superseded(t *testing.T) {
+	metrics.Register()
 	pod := st.MakePod().Name("foo").Namespace("ns").UID("old-uid").NominatedNodeName("node1").Obj()
 	recreatedPod := st.MakePod().Name("foo").Namespace("ns").UID("new-uid").Obj()
+	boundPod := st.MakePod().Name("foo").Namespace("ns").UID("old-uid").Node("node1").Obj()
 
 	tests := []struct {
 		name       string
@@ -1396,13 +1409,28 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent_Superseded(t *testing.T) 
 			wantQueued: true,
 		},
 		{
-			// podSuperseded deliberately treats a NotFound as "no information", so a Pod that
-			// was deleted while in flight is still requeued, exactly as before this check
-			// existed. Every queue test built on an empty informer relies on this.
+			// A Pod deleted while in flight (NotFound in podLister) must be dropped instead
+			// of leaking into backoffQ/unschedulableEntities during the NotFound window.
 			name:       "pod was deleted and not recreated",
 			objs:       nil,
 			plugins:    []string{"fooPlugin"},
-			wantQueued: true,
+			wantQueued: false,
+		},
+		{
+			// Done is called before PreBind/Bind, so a Pod deleted during async binding is
+			// no longer in inFlightPods but must still be rejected via podLister NotFound.
+			name:       "pod was deleted during binding after Done",
+			objs:       nil,
+			plugins:    []string{"fooPlugin"},
+			doneBefore: true,
+			wantQueued: false,
+		},
+		{
+			// A Pod bound externally (e.g., extender timeout) before requeue must be dropped.
+			name:       "pod was already bound to a node",
+			objs:       []runtime.Object{boundPod},
+			plugins:    []string{"fooPlugin"},
+			wantQueued: false,
 		},
 		{
 			// Done is called before PreBind runs, so a PreBind or Bind failure legitimately
@@ -1454,8 +1482,12 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent_Superseded(t *testing.T) 
 					q.Done(pod.UID)
 				}
 				nominationChanges = nil
+				beforeMetric, err := testutil.GetGaugeMetricValue(metrics.UnschedulableReason("fooPlugin", ""))
+				if err != nil {
+					t.Fatalf("GetGaugeMetricValue failed: %v", err)
+				}
 
-				err := q.AddUnschedulablePodIfNotPresent(ctx, newQueuedPodInfoForLookup(pod, tt.plugins...), q.SchedulingCycle())
+				err = q.AddUnschedulablePodIfNotPresent(ctx, newQueuedPodInfoForLookup(pod, tt.plugins...), q.SchedulingCycle())
 				if tt.wantErr != nil {
 					if !errors.Is(err, tt.wantErr) {
 						t.Errorf("AddUnschedulablePodIfNotPresent() error = %v, want %v", err, tt.wantErr)
@@ -1472,8 +1504,18 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent_Superseded(t *testing.T) 
 					t.Errorf("Queue holds pod UID %v, want %v", pInfo.Pod.UID, pod.UID)
 				}
 				if !tt.wantQueued {
+					afterMetric, err := testutil.GetGaugeMetricValue(metrics.UnschedulableReason("fooPlugin", ""))
+					if err != nil {
+						t.Fatalf("GetGaugeMetricValue failed: %v", err)
+					}
+					if diff := cmp.Diff(beforeMetric, afterMetric); diff != "" {
+						t.Errorf("UnschedulableReason metric leaked (-want, +got):\n%s", diff)
+					}
 					if got := q.NominatedPodsForNode(logger, "node1"); len(got) != 0 {
-						t.Errorf("Expected nomination for superseded pod to be removed, got %v", got)
+						t.Errorf("Expected nomination for stale pod to be removed, got %v", got)
+					}
+					if got := q.activeQ.listInFlightPods(); len(got) != 0 {
+						t.Errorf("Expected inFlightPods to be empty after rejecting stale pod, got %v", got)
 					}
 				}
 				if draPreemption {
@@ -1487,6 +1529,155 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent_Superseded(t *testing.T) 
 				}
 			})
 		}
+	}
+}
+
+func TestPriorityQueue_AddUnschedulablePodIfNotPresent_DeletedPodGroupMember(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	metrics.Register()
+
+	const podGroupName = "pg1"
+	oldPod := withPodGroupName(st.MakePod().Name("foo").Namespace("ns").UID("old-uid").Obj(), podGroupName)
+	recreatedPod := withPodGroupName(st.MakePod().Name("foo").Namespace("ns").UID("new-uid").Obj(), podGroupName)
+
+	informerFactory := informers.NewSharedInformerFactory(fake.NewClientset(oldPod), 0)
+	recorder := metrics.NewMetricsAsyncRecorder(10, 20*time.Microsecond, ctx.Done())
+	q := NewTestQueueWithInformerFactory(ctx, newDefaultQueueSort(), informerFactory,
+		WithMetricsRecorder(recorder), WithClock(testingclock.NewFakeClock(time.Now())))
+	q.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(st.MakePodGroup().Name(podGroupName).Namespace(oldPod.Namespace).Priority(midPriority).Obj()))
+
+	q.Add(ctx, oldPod)
+	entity, err := q.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop failed: %v", err)
+	}
+	poppedPG := entity.(*framework.QueuedPodGroupInfo)
+
+	// Delete oldPod while the PodGroup is in flight (NotFound window).
+	store := informerFactory.Core().V1().Pods().Informer().GetStore()
+	if err := store.Delete(oldPod); err != nil {
+		t.Fatalf("store.Delete failed: %v", err)
+	}
+	q.Delete(logger, oldPod)
+
+	beforeMetric, err := testutil.GetGaugeMetricValue(metrics.UnschedulableReason("fooPlugin", ""))
+	if err != nil {
+		t.Fatalf("GetGaugeMetricValue failed: %v", err)
+	}
+
+	if err := q.AddUnschedulablePodIfNotPresent(ctx, newQueuedPodInfoForLookup(oldPod, "fooPlugin"), q.SchedulingCycle()); err != nil {
+		t.Fatalf("AddUnschedulablePodIfNotPresent() error = %v, want nil", err)
+	}
+
+	afterMetric, err := testutil.GetGaugeMetricValue(metrics.UnschedulableReason("fooPlugin", ""))
+	if err != nil {
+		t.Fatalf("GetGaugeMetricValue failed: %v", err)
+	}
+	if diff := cmp.Diff(beforeMetric, afterMetric); diff != "" {
+		t.Errorf("UnschedulableReason metric leaked (-want, +got):\n%s", diff)
+	}
+	if got := q.PendingPodGroupPods(); len(got) != 0 {
+		t.Errorf("Expected pendingPodGroupPods to be empty, got %v", got)
+	}
+	if got := q.IncompletePodGroupPodsPods(); len(got) != 0 {
+		t.Errorf("Expected incompletePodGroupPods to be empty, got %v", got)
+	}
+
+	if err := q.AddAttemptedPodGroupIfNeeded(logger, poppedPG, q.SchedulingCycle(), fwk.NewStatus(fwk.Unschedulable)); err != nil {
+		t.Fatalf("AddAttemptedPodGroupIfNeeded() error = %v", err)
+	}
+	if _, ok := q.GetPodGroup(podGroupName, oldPod.Namespace); ok {
+		t.Errorf("Expected PodGroup with no live members not to be requeued")
+	}
+
+	// Replacement Pod with the same name must enter activeQ fresh without inheriting stale group state.
+	if err := store.Add(recreatedPod); err != nil {
+		t.Fatalf("store.Add failed: %v", err)
+	}
+	q.Add(ctx, recreatedPod)
+
+	activePods := q.activeQ.list()
+	if len(activePods) != 1 || activePods[0].UID != recreatedPod.UID {
+		t.Errorf("Expected only recreatedPod (UID %v) in activeQ, got %v", recreatedPod.UID, activePods)
+	}
+}
+
+func TestPriorityQueue_AddUnschedulablePodIfNotPresent_DeferredResizeBoundPod(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+
+	makeBoundPod := func(conditions ...v1.PodCondition) *v1.Pod {
+		p := st.MakePod().Name("foo").Namespace("ns").UID("uid-1").Node("node1").Obj()
+		p.Generation = 2
+		p.Status.Conditions = conditions
+		return p
+	}
+
+	deferredCond := v1.PodCondition{
+		Type:   v1.PodResizePending,
+		Status: v1.ConditionTrue,
+		Reason: v1.PodReasonDeferred,
+	}
+	evalCompletedCond := v1.PodCondition{
+		Type:               v1.SchedulerEvaluationCompleted,
+		Status:             v1.ConditionTrue,
+		Reason:             v1.PodReasonDeferredPodResize,
+		ObservedGeneration: 2,
+	}
+
+	tests := []struct {
+		name       string
+		livePod    *v1.Pod
+		wantQueued bool
+	}{
+		{
+			name:       "bound pod with pending deferred resize is requeued",
+			livePod:    makeBoundPod(deferredCond),
+			wantQueued: true,
+		},
+		{
+			name:       "bound pod with completed deferred resize evaluation is dropped",
+			livePod:    makeBoundPod(deferredCond, evalCompletedCond),
+			wantQueued: false,
+		},
+		{
+			name:       "bound pod without deferred resize is dropped",
+			livePod:    makeBoundPod(),
+			wantQueued: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			initialPod := makeBoundPod(deferredCond)
+			informerFactory := informers.NewSharedInformerFactory(fake.NewClientset(initialPod), 0)
+			recorder := metrics.NewMetricsAsyncRecorder(10, 20*time.Microsecond, ctx.Done())
+			q := NewTestQueueWithInformerFactory(ctx, newDefaultQueueSort(), informerFactory,
+				WithMetricsRecorder(recorder), WithClock(testingclock.NewFakeClock(time.Now())))
+
+			q.Add(ctx, initialPod)
+			if _, err := q.Pop(logger); err != nil {
+				t.Fatalf("Pop failed: %v", err)
+			}
+			if err := informerFactory.Core().V1().Pods().Informer().GetStore().Update(tt.livePod); err != nil {
+				t.Fatalf("store.Update failed: %v", err)
+			}
+
+			if err := q.AddUnschedulablePodIfNotPresent(ctx, newQueuedPodInfoForLookup(initialPod, "fooPlugin"), q.SchedulingCycle()); err != nil {
+				t.Fatalf("AddUnschedulablePodIfNotPresent() error = %v, want nil", err)
+			}
+			_, ok := q.GetPod(ctx, initialPod.Name, initialPod.Namespace, nil)
+			if ok != tt.wantQueued {
+				t.Errorf("Pod queued = %v, want %v", ok, tt.wantQueued)
+			}
+		})
 	}
 }
 
@@ -1620,15 +1811,19 @@ func TestPriorityQueue_AddUnschedulablePodIfNotPresent_Backoff(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(time.Now())))
 	totalNum := 10
 	expectedPods := make([]v1.Pod, 0, totalNum)
+	objs := make([]runtime.Object, 0, totalNum)
 	for i := 0; i < totalNum; i++ {
 		priority := int32(i)
 		p := st.MakePod().Name(fmt.Sprintf("pod%d", i)).Namespace(fmt.Sprintf("ns%d", i)).UID(fmt.Sprintf("upns%d", i)).Priority(priority).Obj()
 		expectedPods = append(expectedPods, *p)
+		objs = append(objs, p)
+	}
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithClock(testingclock.NewFakeClock(time.Now())))
+	for i := range expectedPods {
 		// priority is to make pods ordered in the PriorityQueue
-		q.Add(ctx, p)
+		q.Add(ctx, &expectedPods[i])
 	}
 
 	// Pop all pods except for the first one
@@ -2272,10 +2467,9 @@ func TestPriorityQueue_UpdateWhenInflight(t *testing.T) {
 		},
 	}
 	c := testingclock.NewFakeClock(time.Now())
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m), WithClock(c))
-
 	// test-pod is created and popped out from the queue
 	testPod := st.MakePod().Name("test-pod").Namespace("test-ns").UID("test-uid").Obj()
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{testPod}, WithQueueingHintMapPerProfile(m), WithClock(c))
 	q.Add(ctx, testPod)
 	if p, err := q.Pop(logger); err != nil {
 		t.Errorf("Pop failed: %v", err)
@@ -2424,7 +2618,11 @@ func TestPriorityQueue_Delete(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)
-			q := NewTestQueue(tCtx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(timestamp)))
+			objs := make([]runtime.Object, 0, len(tt.operands))
+			for _, pInfo := range tt.operands {
+				objs = append(objs, pInfo.Pod)
+			}
+			q := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), objs, WithClock(testingclock.NewFakeClock(timestamp)))
 
 			// Reset metrics for plugins used in the test
 			allPlugins := sets.New("fakePlugin", "fakePendingPlugin", "fakePlugin2")
@@ -3031,12 +3229,18 @@ func BenchmarkMoveAllToActiveOrBackoffQueue(b *testing.B) {
 
 					ctx, cancel := context.WithCancel(ctx)
 					defer cancel()
-					q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c), WithQueueingHintMapPerProfile(m))
-
-					// Init pods in unschedulableEntities.
+					pods := make([]*v1.Pod, 0, podsInUnschedulablePods)
+					objs := make([]runtime.Object, 0, podsInUnschedulablePods)
 					for j := 0; j < podsInUnschedulablePods; j++ {
 						p := podTemplates[j%len(podTemplates)].DeepCopy()
 						p.Name, p.UID = fmt.Sprintf("%v-%v", p.Name, j), types.UID(fmt.Sprintf("%v-%v", p.UID, j))
+						pods = append(pods, p)
+						objs = append(objs, p)
+					}
+					q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithClock(c), WithQueueingHintMapPerProfile(m))
+
+					// Init pods in unschedulableEntities.
+					for j, p := range pods {
 						var podInfo *framework.QueuedPodInfo
 						// The ultimate goal of composing each PodInfo is to cover the path that intersects
 						// (unschedulable) plugin names with the plugins that register the moveEvent,
@@ -3215,7 +3419,7 @@ func TestPriorityQueue_MoveAllToActiveOrBackoffQueueWithQueueingHint(t *testing.
 				names.SchedulingGates: plugin.(fwk.PreEnqueuePlugin),
 				"foo":                 &preEnqueuePlugin{allowlists: []string{"foo"}},
 			}}
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m), WithClock(cl), WithPreEnqueuePluginMap(preEnqM))
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{test.podInfo.Pod}, WithQueueingHintMapPerProfile(m), WithClock(cl), WithPreEnqueuePluginMap(preEnqM))
 			q.Add(ctx, test.podInfo.Pod)
 			if q.activeQ.len() > 0 {
 				if p, err := q.Pop(logger); err != nil {
@@ -3269,7 +3473,10 @@ func TestPriorityQueue_MoveAllToActiveOrBackoffQueue(t *testing.T) {
 			QueueingHintFn: queueHintReturnQueue,
 		},
 	}
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c), WithQueueingHintMapPerProfile(m))
+	hpp1 := clonePod(highPriorityPodInfo.Pod, "hpp1")
+	hpp2 := clonePod(highPriorityPodInfo.Pod, "hpp2")
+	objs := []runtime.Object{unschedulablePodInfo.Pod, highPriorityPodInfo.Pod, hpp1, hpp2, medPriorityPodInfo.Pod}
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithClock(c), WithQueueingHintMapPerProfile(m))
 	// To simulate the pod is failed in scheduling in the real world, Pop() the pod from activeQ before AddUnschedulablePodIfNotPresent()s below.
 	q.Add(ctx, unschedulablePodInfo.Pod)
 	if p, err := q.Pop(logger); err != nil {
@@ -3295,7 +3502,6 @@ func TestPriorityQueue_MoveAllToActiveOrBackoffQueue(t *testing.T) {
 	}
 	expectInFlightPods(t, q)
 	// Construct a Pod, but don't associate its scheduler failure to any plugin
-	hpp1 := clonePod(highPriorityPodInfo.Pod, "hpp1")
 	q.Add(ctx, hpp1)
 	if p, err := q.Pop(logger); err != nil {
 		t.Errorf("Pop failed: %v", err)
@@ -3312,7 +3518,6 @@ func TestPriorityQueue_MoveAllToActiveOrBackoffQueue(t *testing.T) {
 	}
 	expectInFlightPods(t, q)
 	// Construct another Pod, and associate its scheduler failure to plugin "barPlugin".
-	hpp2 := clonePod(highPriorityPodInfo.Pod, "hpp2")
 	q.Add(ctx, hpp2)
 	if p, err := q.Pop(logger); err != nil {
 		t.Errorf("Pop failed: %v", err)
@@ -3670,7 +3875,8 @@ func TestPriorityQueue_PendingPods(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort())
+	objs := []runtime.Object{unschedulablePodInfo.Pod, highPriorityPodInfo.Pod, medPriorityPodInfo.Pod}
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs)
 	// To simulate the pod is failed in scheduling in the real world, Pop() the pod from activeQ before AddUnschedulablePodIfNotPresent()s below.
 	q.Add(ctx, unschedulablePodInfo.Pod)
 	if p, err := q.Pop(logger); err != nil {
@@ -3852,10 +4058,16 @@ func TestRecentlyTriedPodsGoBack(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c))
-	// Add a few pods to priority queue.
+	pods := make([]*v1.Pod, 0, 5)
+	objs := make([]runtime.Object, 0, 5)
 	for i := 0; i < 5; i++ {
-		p := st.MakePod().Name(fmt.Sprintf("test-pod-%v", i)).Namespace("ns1").UID(fmt.Sprintf("tp00%v", i)).Priority(highPriority).Node("node1").NominatedNodeName("node1").Obj()
+		p := st.MakePod().Name(fmt.Sprintf("test-pod-%v", i)).Namespace("ns1").UID(fmt.Sprintf("tp00%v", i)).Priority(highPriority).NominatedNodeName("node1").Obj()
+		pods = append(pods, p)
+		objs = append(objs, p)
+	}
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithClock(c))
+	// Add a few pods to priority queue.
+	for _, p := range pods {
 		q.Add(ctx, p)
 	}
 	c.Step(time.Microsecond)
@@ -3906,12 +4118,11 @@ func TestPodFailedSchedulingMultipleTimesDoesNotBlockNewerPod(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c))
-
 	// Add an unschedulable pod to a priority queue.
 	// This makes a situation that the pod was tried to schedule
 	// and had been determined unschedulable so far
 	unschedulablePod := st.MakePod().Name("test-pod-unscheduled").Namespace("ns1").UID("tp001").Priority(highPriority).NominatedNodeName("node1").Obj()
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{unschedulablePod}, WithClock(c))
 
 	// Update pod condition to unschedulable.
 	podutil.UpdatePodCondition(&unschedulablePod.Status, &v1.PodCondition{
@@ -3991,10 +4202,9 @@ func TestHighPriorityBackoff(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort())
-
 	midPod := st.MakePod().Name("test-midpod").Namespace("ns1").UID("tp-mid").Priority(midPriority).NominatedNodeName("node1").Obj()
 	highPod := st.MakePod().Name("test-highpod").Namespace("ns1").UID("tp-high").Priority(highPriority).NominatedNodeName("node1").Obj()
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{midPod, highPod})
 	q.Add(ctx, midPod)
 	q.Add(ctx, highPod)
 	// Simulate a pod being popped by the scheduler, determined unschedulable, and
@@ -4046,9 +4256,9 @@ func TestHighPriorityFlushUnschedulableEntitiesLeftover(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c), WithQueueingHintMapPerProfile(m))
 	midPod := st.MakePod().Name("test-midpod").Namespace("ns1").UID("tp-mid").Priority(midPriority).NominatedNodeName("node1").Obj()
 	highPod := st.MakePod().Name("test-highpod").Namespace("ns1").UID("tp-high").Priority(highPriority).NominatedNodeName("node1").Obj()
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{midPod, highPod}, WithClock(c), WithQueueingHintMapPerProfile(m))
 
 	// Update pod condition to highPod.
 	podutil.UpdatePodCondition(&highPod.Status, &v1.PodCondition{
@@ -4110,9 +4320,8 @@ func TestFlushUnschedulableEntitiesLeftoverSetsFlag(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c), WithQueueingHintMapPerProfile(m))
-
 	pod := st.MakePod().Name("test-pod").Namespace("ns1").UID("tp-1").Priority(midPriority).NominatedNodeName("node1").Obj()
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod}, WithClock(c), WithQueueingHintMapPerProfile(m))
 
 	// Add pod to activeQ and pop it to simulate a scheduling attempt
 	q.Add(ctx, pod)
@@ -4246,10 +4455,9 @@ func TestFlushUnschedulablePodsLeftoverSetsFlag_GatedPod(t *testing.T) {
 			logger, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c), WithQueueingHintMapPerProfile(m), WithPreEnqueuePluginMap(preEnqM),
-				WithPodInitialBackoffDuration(backoffDuration), WithPodMaxBackoffDuration(backoffDuration))
-
 			pod := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Label(allowedLabel, "").Obj()
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod}, WithClock(c), WithQueueingHintMapPerProfile(m), WithPreEnqueuePluginMap(preEnqM),
+				WithPodInitialBackoffDuration(backoffDuration), WithPodMaxBackoffDuration(backoffDuration))
 			podInfo := &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(pod), QueueingParams: framework.QueueingParams{UnschedulablePlugins: sets.New("foo")}}
 			if tt.gatedBeforeFlush {
 				podInfo = setQueuedPodInfoGated(podInfo, preEnqueuePluginName, []fwk.ClusterEvent{})
@@ -5545,7 +5753,7 @@ func TestPerPodSchedulingMetrics(t *testing.T) {
 
 			c := testingclock.NewFakeClock(timestamp)
 			pod := st.MakePod().Name("test-pod").Namespace("test-ns").UID("test-uid").Obj()
-			queue := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c))
+			queue := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod}, WithClock(c))
 
 			test.perPodSchedulingMetricsScenario(c, queue, pod)
 			entity, err := queue.Pop(logger)
@@ -5642,7 +5850,11 @@ func TestIncomingPodsMetrics(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)
 			metrics.SchedulerQueueIncomingPods.Reset()
-			queue := NewTestQueue(tCtx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(timestamp)))
+			objs := make([]runtime.Object, 0, len(pInfos))
+			for _, pInfo := range pInfos {
+				objs = append(objs, pInfo.Pod)
+			}
+			queue := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), objs, WithClock(testingclock.NewFakeClock(timestamp)))
 			for _, op := range test.operations {
 				for _, pInfo := range pInfos {
 					op(tCtx, queue, pInfo)
@@ -5884,7 +6096,11 @@ func TestIncomingEntitiesMetrics(t *testing.T) {
 					featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, setup.features)
 					tCtx := ktesting.Init(t)
 					metrics.SchedulerQueueIncomingEntities.Reset()
-					queue := NewTestQueue(tCtx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(timestamp)))
+					objs := make([]runtime.Object, 0, len(pInfos))
+					for _, pInfo := range pInfos {
+						objs = append(objs, pInfo.Pod)
+					}
+					queue := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), objs, WithClock(testingclock.NewFakeClock(timestamp)))
 					queue.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(st.MakePodGroup().Name("pg-1").Namespace("ns-pg").Obj()))
 					if setup.cpgEnabled {
 						queue.AddGenericPodGroup(logger, fwk.NewGenericCompositePodGroup(st.MakeCompositePodGroup().Name("cpg-root").Namespace("ns-pg").Obj()))
@@ -6286,7 +6502,11 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 					featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, setup.features)
 					tCtx := ktesting.Init(t)
 					metrics.QueuedEntities.Reset()
-					queue := NewTestQueue(tCtx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(timestamp)))
+					objs := make([]runtime.Object, 0, len(pInfos))
+					for _, pInfo := range pInfos {
+						objs = append(objs, pInfo.Pod)
+					}
+					queue := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), objs, WithClock(testingclock.NewFakeClock(timestamp)))
 					queue.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(st.MakePodGroup().Name("pg-1").Namespace("ns-pg").Obj()))
 					if setup.cpgEnabled {
 						queue.AddGenericPodGroup(logger, fwk.NewGenericCompositePodGroup(st.MakeCompositePodGroup().Name("cpg-root").Namespace("ns-pg").Obj()))
@@ -6461,7 +6681,7 @@ func TestDeferredResizePodQueueMetrics(t *testing.T) {
 			metrics.PendingPodGroupPods().Set(0)
 			metrics.UnschedulableReason(unschedulablePlugin, resizePod.Spec.SchedulerName).Set(0)
 
-			queue := NewTestQueue(tCtx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(timestamp)))
+			queue := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), []runtime.Object{resizePod}, WithClock(testingclock.NewFakeClock(timestamp)))
 			tt.run(tCtx, queue)
 
 			if err := testutil.CollectAndCompare(metrics.QueuedEntities, strings.NewReader(queuedEntitiesMetricMetadata+tt.wantQueuedEntities), "scheduler_queued_entities"); err != nil {
@@ -6510,9 +6730,9 @@ func TestBackOffFlow(t *testing.T) {
 	for _, popFromBackoffQEnabled := range []bool{true, false} {
 		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SchedulerPopFromBackoffQ, popFromBackoffQEnabled)
 
-		q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(cl))
-
 		pod := st.MakePod().Name("test-pod").Namespace("test-ns").UID("test-uid").Obj()
+		q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod}, WithClock(cl))
+
 		podID := types.NamespacedName{
 			Namespace: pod.Namespace,
 			Name:      pod.Name,
@@ -6640,7 +6860,11 @@ func TestMoveAllToActiveOrBackoffQueue_PreEnqueueChecks(t *testing.T) {
 			logger, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c))
+			objs := make([]runtime.Object, 0, len(tt.podInfos))
+			for _, podInfo := range tt.podInfos {
+				objs = append(objs, podInfo.Pod)
+			}
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithClock(c))
 			for _, podInfo := range tt.podInfos {
 				// To simulate the pod is failed in scheduling in the real world, Pop() the pod from activeQ before AddUnschedulablePodIfNotPresent() below.
 				q.Add(ctx, podInfo.Pod)
@@ -7981,7 +8205,7 @@ func TestPriorityQueue_UpdateRecomputesSignature(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)
-			q := NewTestQueue(tCtx, newDefaultQueueSort(), WithPodSigners(signers))
+			q := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), []runtime.Object{pod1}, WithPodSigners(signers))
 
 			if tt.prepareFunc != nil {
 				tt.prepareFunc(tCtx, q)
@@ -9685,7 +9909,23 @@ func TestAddUnschedulablePodIfNotPresentPodGroupMember(t *testing.T) {
 				},
 			}
 
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithPreEnqueuePluginMap(preEnqueueMap))
+			seenPods := sets.New[types.NamespacedName]()
+			var objs []runtime.Object
+			for _, pod := range tt.initialPods {
+				nn := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
+				if !seenPods.Has(nn) {
+					seenPods.Insert(nn)
+					objs = append(objs, pod)
+				}
+			}
+			for _, pInfo := range tt.podsToAdd {
+				nn := types.NamespacedName{Namespace: pInfo.Pod.Namespace, Name: pInfo.Pod.Name}
+				if !seenPods.Has(nn) {
+					seenPods.Insert(nn)
+					objs = append(objs, pInfo.Pod)
+				}
+			}
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithPreEnqueuePluginMap(preEnqueueMap))
 			podGroup := st.MakePodGroup().Name(pgName).Namespace("ns1").Obj()
 
 			setupInitialPodGroupState(t, ctx, q, tt.initialPods, tt.initialState, podGroup)
@@ -11274,6 +11514,12 @@ func putPodToUnschedulable(t *testing.T, ctx context.Context, q *PriorityQueue, 
 	if err := q.AddUnschedulablePodIfNotPresent(ctx, pInfo, q.SchedulingCycle()); err != nil {
 		t.Fatalf("AddUnschedulablePodIfNotPresent failed: %v", err)
 	}
+	q.lock.RLock()
+	inQueue := q.unschedulableEntities.get(pInfo) != nil || q.backoffQ.has(pInfo) || q.activeQ.has(pInfo)
+	q.lock.RUnlock()
+	if !inQueue {
+		t.Fatalf("pod %s was not retained in queue after AddUnschedulablePodIfNotPresent", klog.KObj(pod))
+	}
 }
 
 // newQueuedPodGroupInfoForLookup builds a QueuedPodGroupInfo object for a lookup in the queue.
@@ -11682,7 +11928,11 @@ func TestPriorityQueue_PreQueueingHint(t *testing.T) {
 			m := makeEmptyQueueingHintMapPerProfile()
 			m[""][nodeAdd] = tt.hints
 
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
+			objs := make([]runtime.Object, 0, len(tt.pods))
+			for _, pod := range tt.pods {
+				objs = append(objs, pod)
+			}
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs, WithQueueingHintMapPerProfile(m))
 
 			for _, pod := range tt.pods {
 				putPodToUnschedulable(t, ctx, q, pod, "foo", "bar")
@@ -11737,10 +11987,10 @@ func TestPreQueueingHint_FlushRescue(t *testing.T) {
 		},
 	}
 
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(c), WithQueueingHintMapPerProfile(m))
-
 	pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 	pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").Obj()
+
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithClock(c), WithQueueingHintMapPerProfile(m))
 
 	// Add both pods to unschedulable (simulating failed scheduling)
 	for _, pod := range []*v1.Pod{pod1, pod2} {
@@ -11826,9 +12076,9 @@ func TestPreQueueingHint_Metrics(t *testing.T) {
 
 	recorderCtx, stopRecorder := context.WithCancel(ctx)
 	recorder := metrics.NewMetricsAsyncRecorder(10, 20*time.Microsecond, recorderCtx.Done())
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m), WithMetricsRecorder(recorder))
-
 	pod := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod}, WithQueueingHintMapPerProfile(m), WithMetricsRecorder(recorder))
+
 	putPodToUnschedulable(t, ctx, q, pod, "testPlugin")
 
 	q.MoveAllToActiveOrBackoffQueue(logger, nodeAdd, nil, st.MakeNode().Name("node1").Obj(), nil)
@@ -12030,10 +12280,10 @@ func TestPreQueueingHint_ErrorFallback(t *testing.T) {
 		},
 	}
 
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 	pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 	pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").Obj()
+
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 
 	// Add both pods to unschedulable.
 	for _, pod := range []*v1.Pod{pod1, pod2} {
@@ -12052,7 +12302,7 @@ func TestPreQueueingHint_ErrorFallback(t *testing.T) {
 
 // setupQueueForPodGroup returns a queue holding one unschedulable PodGroup with
 // members pgpod1 and pgpod2, rejected by testPlugin.
-func setupQueueForPodGroup(t *testing.T, ctx context.Context, hint fwk.PreQueueingHintFn) *PriorityQueue {
+func setupQueueForPodGroup(t *testing.T, ctx context.Context, hint fwk.PreQueueingHintFn, extraObjs ...runtime.Object) *PriorityQueue {
 	t.Helper()
 	pgName := "test-pg"
 	pod1 := st.MakePod().Name("pgpod1").Namespace("ns1").UID("pgpod1").PodGroupName(pgName).Obj()
@@ -12065,7 +12315,8 @@ func setupQueueForPodGroup(t *testing.T, ctx context.Context, hint fwk.PreQueuei
 	m[""][nodeAdd] = []*QueueingHintFunction{
 		{PluginName: "testPlugin", QueueingHintFn: queueHintReturnQueue, PreQueueingHintFn: hint},
 	}
-	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2},
+	objs := append([]runtime.Object{pod1, pod2}, extraObjs...)
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs,
 		WithQueueingHintMapPerProfile(m))
 	setupInitialPodGroupState(t, ctx, q, []*v1.Pod{pod1, pod2}, stateActive, podGroup)
 	putEntityToUnschedulable(t, q, newQueuedPodGroupInfoForLookup("ns1", pgName, fwk.PodGroupKeyType), "testPlugin")
@@ -12109,7 +12360,7 @@ func TestPreQueueingHint_GroupPreCheck(t *testing.T) {
 	tests := []struct {
 		name         string
 		gates        featuregatetesting.FeatureOverrides
-		setupQueue   func(*testing.T, context.Context, fwk.PreQueueingHintFn) *PriorityQueue
+		setupQueue   func(*testing.T, context.Context, fwk.PreQueueingHintFn, ...runtime.Object) *PriorityQueue
 		hint         fwk.PreQueueingHintResult
 		rejectUID    types.UID
 		wantHintKeys *preQueueingHintPodKeys
@@ -12213,7 +12464,7 @@ func TestPreQueueingHint_GroupPreCheck(t *testing.T) {
 			hint := func(_ klog.Logger, _, _ interface{}) (fwk.PreQueueingHintResult, error) {
 				return tt.hint, nil
 			}
-			q := tt.setupQueue(t, ctx, hint)
+			q := tt.setupQueue(t, ctx, hint, other.DeepCopy())
 
 			// An unschedulable pod that only the all-pods path collects.
 			putPodToUnschedulable(t, ctx, q, other.DeepCopy(), "testPlugin")
@@ -12285,7 +12536,7 @@ func TestPreQueueingHint_CompositePodGroupLookup(t *testing.T) {
 	// the hint narrows requeueing under CPG.
 	other := st.MakePod().Name("other").Namespace("ns1").UID("other").Obj()
 
-	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2},
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2, other},
 		WithQueueingHintMapPerProfile(m))
 
 	// Register the hierarchy (root CPG + leaf PodGroup) and its member pods.
@@ -12324,7 +12575,7 @@ func TestPreQueueingHint_CompositePodGroupLookup(t *testing.T) {
 // with two leaf PodGroups, pg1 (cpgpod1, cpgpod2) and pg2 (cpgpod3), moves the root
 // CPG entity into the unschedulable pool (rejected by "testPlugin"), and returns the
 // queue.
-func setupQueueForCPG(t *testing.T, ctx context.Context, hint fwk.PreQueueingHintFn) *PriorityQueue {
+func setupQueueForCPG(t *testing.T, ctx context.Context, hint fwk.PreQueueingHintFn, extraObjs ...runtime.Object) *PriorityQueue {
 	t.Helper()
 	logger := klog.FromContext(ctx)
 	cpgName := "root-cpg"
@@ -12339,7 +12590,8 @@ func setupQueueForCPG(t *testing.T, ctx context.Context, hint fwk.PreQueueingHin
 	m[""][nodeAdd] = []*QueueingHintFunction{
 		{PluginName: "testPlugin", QueueingHintFn: queueHintReturnQueue, PreQueueingHintFn: hint},
 	}
-	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2, pod3},
+	objs := append([]runtime.Object{pod1, pod2, pod3}, extraObjs...)
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs,
 		WithQueueingHintMapPerProfile(m))
 	q.AddGenericPodGroup(logger, fwk.NewGenericCompositePodGroup(cpg))
 	q.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(pg1))
@@ -12404,10 +12656,10 @@ func TestPreQueueingHint_WildcardSkipsNarrowing(t *testing.T) {
 		},
 	}
 
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 	pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 	pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").Obj()
+
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 
 	for _, pod := range []*v1.Pod{pod1, pod2} {
 		putPodToUnschedulable(t, ctx, q, pod, "testPlugin")
@@ -12455,10 +12707,10 @@ func TestPreQueueingHint_PerPluginNarrowing(t *testing.T) {
 		},
 	}
 
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 	pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 	pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").Obj()
+
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 
 	for _, pod := range []*v1.Pod{pod1, pod2} {
 		putPodToUnschedulable(t, ctx, q, pod, "pluginA", "pluginB")
@@ -12525,10 +12777,10 @@ func TestPreQueueingHint_NonNarrowingPluginEvaluatesAllPods(t *testing.T) {
 		},
 	}
 
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 	pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 	pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").Obj()
+
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 
 	for _, pod := range []*v1.Pod{pod1, pod2} {
 		putPodToUnschedulable(t, ctx, q, pod, "narrowingPlugin", "nonNarrowingPlugin")
@@ -12664,10 +12916,10 @@ func TestPreQueueingHint_AllPodsAndErrorPreserveNarrowing(t *testing.T) {
 				},
 			}
 
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 			pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 			pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").Obj()
+
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 
 			for _, pod := range []*v1.Pod{pod1, pod2} {
 				putPodToUnschedulable(t, ctx, q, pod, "narrowingPlugin", "pluginB")
@@ -12731,10 +12983,9 @@ func TestPreQueueingHint_SamePluginMixedRegistrations(t *testing.T) {
 			}
 			m[tt.otherProfile][nodeAdd] = append(m[tt.otherProfile][nodeAdd],
 				&QueueingHintFunction{PluginName: "testPlugin", QueueingHintFn: queueHintReturnQueue, PreQueueingHintFn: tt.other})
-			q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 			pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").Obj()
 			pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("pod2").SchedulerName(tt.otherProfile).Obj()
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 			for _, pod := range []*v1.Pod{pod1, pod2} {
 				putPodToUnschedulable(t, ctx, q, pod, "testPlugin")
 			}
@@ -12785,10 +13036,10 @@ func TestPreQueueingHint_MultiProfileNarrowing(t *testing.T) {
 	m["profile2"] = make(QueueingHintMap)
 	m["profile2"][nodeAdd] = makeHint("pod2")
 
-	q := NewTestQueue(ctx, newDefaultQueueSort(), WithQueueingHintMapPerProfile(m))
-
 	pod1 := st.MakePod().Name("pod1").Namespace("ns1").UID("1").Obj()
 	pod2 := st.MakePod().Name("pod2").Namespace("ns1").UID("2").SchedulerName("profile2").Obj()
+
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod1, pod2}, WithQueueingHintMapPerProfile(m))
 
 	for _, pod := range []*v1.Pod{pod1, pod2} {
 		putPodToUnschedulable(t, ctx, q, pod, "plugin")

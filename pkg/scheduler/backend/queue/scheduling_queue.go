@@ -110,6 +110,9 @@ type SchedulingQueue interface {
 	// AddUnschedulablePodIfNotPresent adds an unschedulable pod back to scheduling queue.
 	// The podSchedulingCycle represents the current scheduling cycle number which can be
 	// returned by calling SchedulingCycle().
+	// It skips requeueing (returning nil) if the pod has been deleted or already assigned
+	// to a node (unless awaiting deferred-resize evaluation), and returns ErrPodSuperseded
+	// if the pod was recreated with a different UID.
 	AddUnschedulablePodIfNotPresent(ctx context.Context, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error
 	// AddAttemptedPodGroupIfNeeded adds an attempted pod group back to scheduling queue.
 	// If there are no pending pods, it will not add the pod group back to the queue.
@@ -1240,7 +1243,10 @@ func (p *PriorityQueue) determineSchedulingHintForInFlightPod(logger klog.Logger
 }
 
 // AddUnschedulablePodIfNotPresent inserts a pod that cannot be scheduled into
-// the queue, unless it is already in the queue.
+// the queue, unless it is already in the queue or no longer eligible for requeueing.
+// Pods that were deleted (NotFound) or already assigned to a node (unless awaiting
+// deferred-resize evaluation) are dropped with nil error, and pods recreated with a
+// different UID are rejected with ErrPodSuperseded.
 func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(ctx context.Context, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -1254,15 +1260,33 @@ func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(ctx context.Context, pIn
 	}()
 
 	pod := pInfo.Pod
-	// Reject a Pod that was recreated under the same name while in flight. The presence
-	// checks below are keyed by type/namespace/name, so they miss a recreated Pod once it
-	// has been popped (letting the stale Pod take its slot) and never match PodGroup members.
-	if p.podSuperseded(logger, pod) {
+	clearNomination := func() {
 		// Use the private nominator helper while holding p.lock; calling public
 		// DeleteNominatedPodIfExists would re-acquire p.lock and deadlock under DRAPreemption.
 		p.nominator.deleteNominatedPodIfExists(pod, false /* assumed */)
 		p.processNominationChangesUnlocked(logger)
+	}
+	livePod, err := p.getLivePod(logger, pod)
+	switch {
+	case errors.Is(err, ErrPodSuperseded):
+		clearNomination()
 		return ErrPodSuperseded
+	case apierrors.IsNotFound(err):
+		logger.V(2).Info("Pod no longer exists in podLister, skipping requeue", "pod", klog.KObj(pod), "uid", pod.UID)
+		clearNomination()
+		return nil
+	case err != nil:
+		// Fail open on unexpected lister errors so transient failures never drop a live Pod.
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to get pod from podLister, continuing requeue", "pod", klog.KObj(pod))
+	default:
+		// Skip requeueing pods already assigned to a node (e.g., extender timeout),
+		// except bound pods with a pending deferred resize still awaiting scheduler evaluation.
+		isLivePodDeferredResize := p.isInPlacePodVerticalScalingSchedulerPreemptionEnabled && resource.IsPodResizeDeferred(livePod) && !util.IsPodResizeSchedulerEvaluationCompleted(livePod)
+		if len(livePod.Spec.NodeName) != 0 && !isLivePodDeferredResize {
+			logger.V(2).Info("Pod is already assigned to a node in podLister, skipping requeue", "pod", klog.KObj(pod), "node", livePod.Spec.NodeName)
+			clearNomination()
+			return nil
+		}
 	}
 	if p.unschedulableEntities.get(pInfo) != nil {
 		return fmt.Errorf("Pod %v is already present in unschedulable queue", klog.KObj(pod))
@@ -1552,7 +1576,7 @@ func (p *PriorityQueue) Update(ctx context.Context, oldPod, newPod *v1.Pod) {
 
 func (p *PriorityQueue) updatePod(ctx context.Context, oldPod, newPod *v1.Pod) {
 	logger := klog.FromContext(ctx)
-	if p.podSuperseded(logger, newPod) {
+	if _, err := p.getLivePod(logger, newPod); errors.Is(err, ErrPodSuperseded) {
 		// Update() calls processNominationChangesUnlocked after updatePod returns.
 		p.nominator.deleteNominatedPodIfExists(oldPod, false /* assumed */)
 		return
@@ -1762,24 +1786,24 @@ func (p *PriorityQueue) deletePodGroupMember(logger klog.Logger, pod *v1.Pod) {
 // this scheduling attempt is no longer the Pod that owns its namespace/name.
 var ErrPodSuperseded = errors.New("pod was recreated during its scheduling attempt")
 
-// podSuperseded reports whether podLister holds a different Pod UID for pod's
-// namespace/name. Missing pods (NotFound or nil podLister) return false.
+// getLivePod looks up pod in podLister and checks whether pod still owns its
+// namespace/name. It returns ErrPodSuperseded if podLister holds a different UID,
+// or any error returned by podLister (such as NotFound).
 //
 // Callers must hold p.lock. Because the informer updates its indexer before
-// invoking queue Add/Delete handlers (which also acquire p.lock), once a
-// replacement Pod is in the indexer this check observes its UID under p.lock.
-func (p *PriorityQueue) podSuperseded(logger klog.Logger, pod *v1.Pod) bool {
-	if p.podLister == nil {
-		// Only unit tests build the queue without a lister.
-		return false
-	}
+// invoking queue Add/Delete handlers (which also acquire p.lock), once a Pod is
+// deleted or recreated in the indexer this lookup observes the updated state under p.lock.
+func (p *PriorityQueue) getLivePod(logger klog.Logger, pod *v1.Pod) (*v1.Pod, error) {
 	livePod, err := p.podLister.Pods(pod.Namespace).Get(pod.Name)
-	if err != nil || livePod.UID == pod.UID {
-		return false
+	if err != nil {
+		return nil, err
 	}
-	logger.V(2).Info("Pod was recreated with a different UID, ignoring stale queue operation for the previous instance",
-		"pod", klog.KObj(pod), "staleUID", pod.UID, "currentUID", livePod.UID)
-	return true
+	if livePod.UID != pod.UID {
+		logger.V(2).Info("Pod was recreated with a different UID, ignoring stale queue operation for the previous instance",
+			"pod", klog.KObj(pod), "staleUID", pod.UID, "currentUID", livePod.UID)
+		return nil, ErrPodSuperseded
+	}
+	return livePod, nil
 }
 
 // deletePod removes an individual pod from the queue.
