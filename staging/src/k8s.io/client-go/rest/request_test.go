@@ -844,6 +844,33 @@ func TestTransformResponseNegotiate(t *testing.T) {
 	}
 }
 
+func TestTransformResponseStreamError(t *testing.T) {
+	// The server sends the headers and part of the body, then resets the stream.
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"PodList"`))
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	client, err := RESTClientFor(&Config{
+		Host:            ts.URL,
+		TLSClientConfig: TLSClientConfig{Insecure: true},
+		ContentConfig:   ContentConfig{GroupVersion: &v1.SchemeGroupVersion, NegotiatedSerializer: scheme.Codecs.WithoutConversion()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ctx := ktesting.NewTestContext(t)
+	err = client.Get().AbsPath("/api/v1/pods").Do(ctx).Error()
+	if err == nil || !strings.Contains(err.Error(), "stream error when reading response body") {
+		t.Errorf("expected a stream error when reading the response body, got: %v", err)
+	}
+}
+
 func TestTransformUnstructuredError(t *testing.T) {
 	testCases := []struct {
 		Req *http.Request

@@ -1188,17 +1188,13 @@ func (r *Request) transformResponse(ctx context.Context, resp *http.Response, re
 	var body []byte
 	if resp.Body != nil {
 		data, err := io.ReadAll(resp.Body)
-		switch err.(type) {
-		case nil:
+		switch {
+		case err == nil:
 			body = data
-		case http2.StreamError:
+		// net/http has its own stream error type since Go 1.27, so a type switch does not match it.
+		case stderrors.As(err, new(http2.StreamError)):
 			// This is trying to catch the scenario that the server may close the connection when sending the
 			// response body. This can be caused by server timeout due to a slow network connection.
-			// TODO: Add test for this. Steps may be:
-			// 1. client-go (or kubectl) sends a GET request.
-			// 2. Apiserver sends back the headers and then part of the body
-			// 3. Apiserver closes connection.
-			// 4. client-go should catch this and return an error.
 			logger.V(2).Info("Stream error when reading response body, may be caused by closed connection", "err", err)
 			streamErr := fmt.Errorf("stream error when reading response body, may be caused by closed connection. Please retry. Original error: %w", err)
 			return Result{
