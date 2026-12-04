@@ -1531,6 +1531,40 @@ func TestPreBindWaitDoesNotHoldDeletedClaimDevices(t *testing.T) {
 	require.NoError(tCtx, err, "other pod still cannot use the device, last status: %v, in-flight claims: %v", lastStatus, testCtx.listInFlightClaims())
 }
 
+// TestIsPodReadyForBindingDeallocatedClaimFailsFast covers a claim which loses
+// its allocation while PreBind waits for binding conditions. The wait must
+// abort with ErrDeviceBindingFailed instead of running until the binding timeout.
+func TestIsPodReadyForBindingDeallocatedClaimFailsFast(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	feats := feature.Features{
+		EnableDRADeviceBindingConditions:   true,
+		EnableDRAResourceClaimDeviceStatus: true,
+		EnableDRASchedulerFilterTimeout:    true,
+	}
+	allocated := st.FromResourceClaim(pendingClaim).
+		Allocation(allocationResultWithBindingConditions).
+		Obj()
+	testCtx := setup(tCtx, nil, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{allocated}, []*resourceapi.DeviceClass{deviceClass}, nil, []apiruntime.Object{fabricSlice}, feats, false, nil)
+
+	stored, err := testCtx.draManager.ResourceClaims().Get(namespace, claimName)
+	require.NoError(tCtx, err)
+	state := &stateData{claims: newClaimStore([]*resourceapi.ResourceClaim{stored}, nil, nil)}
+
+	deallocated := stored.DeepCopy()
+	deallocated.Status.Allocation = nil
+	_, err = testCtx.client.ResourceV1().ResourceClaims(namespace).UpdateStatus(tCtx, deallocated, metav1.UpdateOptions{})
+	require.NoError(tCtx, err)
+	err = wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, time.Minute, true, func(ctx context.Context) (bool, error) {
+		current, err := testCtx.draManager.ResourceClaims().Get(namespace, claimName)
+		return err == nil && current.Status.Allocation == nil, nil
+	})
+	require.NoError(tCtx, err, "wait for the deallocated claim in the assume cache")
+
+	ready, err := testCtx.p.isPodReadyForBinding(state)
+	require.ErrorIs(tCtx, err, ErrDeviceBindingFailed)
+	require.False(tCtx, ready)
+}
+
 // TestResourceSliceUpdatePreservesSharedCounterAllocation verifies that slice
 // updates do not resize or revoke existing allocations. A saved charge of 7
 // and a new request for 4 initially fit a budget of 12. Reducing the budget to 6
@@ -5382,6 +5416,16 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 		tCtx.Run(name, func(tCtx ktesting.TContext) {
 			if tc.patchTestCase != nil {
 				tc.patchTestCase(&tc)
+			}
+
+			// Test cases share package-level pod variables, so give each run its own copy.
+			if tc.pod != nil {
+				tc.pod = tc.pod.DeepCopy()
+			}
+			for i := range tc.objs {
+				if pod, ok := tc.objs[i].(*v1.Pod); ok {
+					tc.objs[i] = pod.DeepCopy()
+				}
 			}
 
 			nodes := tc.nodes
