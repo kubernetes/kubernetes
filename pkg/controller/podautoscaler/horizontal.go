@@ -433,7 +433,16 @@ func (a *HorizontalController) computeReplicasForMetrics(ctx context.Context, hp
 // - all pods by current selector are controlled by only one HPA.
 // Returns an error if the check has failed or the parsed selector if succeeded.
 // In case of an error the ScalingActive is set to false with the corresponding reason.
-func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.HorizontalPodAutoscaler, selector string) (labels.Selector, error) {
+func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.HorizontalPodAutoscaler, selector string) (parsedSelector labels.Selector, err error) {
+	start := time.Now()
+	defer func() {
+		errorLabel := monitor.ErrorLabelNone
+		if err != nil {
+			errorLabel = monitor.ErrorLabelInternal
+		}
+		a.monitor.ObserveSelectorValidationResult(errorLabel, time.Since(start))
+	}()
+
 	if selector == "" {
 		errMsg := "selector is required"
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "SelectorRequired", errMsg)
@@ -441,7 +450,7 @@ func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.Horiz
 		return nil, errors.New(errMsg)
 	}
 
-	parsedSelector, err := labels.Parse(selector)
+	parsedSelector, err = labels.Parse(selector)
 	if err != nil {
 		errMsg := fmt.Sprintf("couldn't convert selector into a corresponding internal selector object: %v", err)
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "InvalidSelector", errMsg)

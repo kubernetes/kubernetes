@@ -60,6 +60,14 @@ var (
 			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15),
 			StabilityLevel: metrics.BETA,
 		}, []string{"action", "error", "metric_type"})
+	SelectorValidationDuration = metrics.NewHistogramVec(
+		&metrics.HistogramOpts{
+			Subsystem:      hpaControllerSubsystem,
+			Name:           "selector_validation_duration_seconds",
+			Help:           "Duration in seconds of HPA selector validation, including parsing, selector tracking, cached pod listing and overlapping HPA checks. The label 'error' is 'internal' for failed validation and 'none' for success.",
+			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15),
+			StabilityLevel: metrics.ALPHA,
+		}, []string{"error"})
 	NumHorizontalPodAutoscalers = metrics.NewGauge(
 		&metrics.GaugeOpts{
 			Subsystem:      hpaControllerSubsystem,
@@ -93,6 +101,7 @@ var (
 		ReconciliationsDuration,
 		MetricComputationTotal,
 		MetricComputationDuration,
+		SelectorValidationDuration,
 		NumHorizontalPodAutoscalers,
 		DesiredReplicasCount,
 		HPARequeueSkips,

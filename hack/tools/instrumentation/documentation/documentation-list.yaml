@@ -3174,6 +3174,34 @@
   componentEndpoints:
   - component: kube-controller-manager
     endpoint: /metrics
+- name: selector_validation_duration_seconds
+  subsystem: horizontal_pod_autoscaler_controller
+  help: Duration in seconds of HPA selector validation, including parsing, selector
+    tracking, cached pod listing and overlapping HPA checks. The label 'error' is
+    'internal' for failed validation and 'none' for success.
+  type: Histogram
+  stabilityLevel: ALPHA
+  labels:
+  - error
+  buckets:
+  - 0.001
+  - 0.002
+  - 0.004
+  - 0.008
+  - 0.016
+  - 0.032
+  - 0.064
+  - 0.128
+  - 0.256
+  - 0.512
+  - 1.024
+  - 2.048
+  - 4.096
+  - 8.192
+  - 16.384
+  componentEndpoints:
+  - component: kube-controller-manager
+    endpoint: /metrics
 - name: stale_sync_skips_total
   subsystem: horizontal_pod_autoscaler_controller
   help: Total number of HPA syncs skipped due to a stale watch cache.

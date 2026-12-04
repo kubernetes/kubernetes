@@ -41,6 +41,7 @@ const (
 type Monitor interface {
 	ObserveReconciliationResult(action ActionLabel, err ErrorLabel, duration time.Duration)
 	ObserveMetricComputationResult(action ActionLabel, err ErrorLabel, duration time.Duration, metricType v2.MetricSourceType)
+	ObserveSelectorValidationResult(err ErrorLabel, duration time.Duration)
 	ObserveHPAAddition()
 	ObserveHPADeletion()
 	ObserveDesiredReplicas(namespace, hpaName string, desiredReplicas int32)
@@ -63,6 +64,10 @@ func (r *monitor) ObserveReconciliationResult(action ActionLabel, err ErrorLabel
 func (r *monitor) ObserveMetricComputationResult(action ActionLabel, err ErrorLabel, duration time.Duration, metricType v2.MetricSourceType) {
 	MetricComputationTotal.WithLabelValues(string(action), string(err), string(metricType)).Inc()
 	MetricComputationDuration.WithLabelValues(string(action), string(err), string(metricType)).Observe(duration.Seconds())
+}
+
+func (r *monitor) ObserveSelectorValidationResult(err ErrorLabel, duration time.Duration) {
+	SelectorValidationDuration.WithLabelValues(string(err)).Observe(duration.Seconds())
 }
 
 // ObserveHPAAddition observes the addition of an HPA object.
