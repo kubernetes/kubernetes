@@ -19,6 +19,21 @@ seasoned OpenTelemetry developer, just starting your journey, or
 simply curious about the work we do, you're more than welcome to
 participate!
 
+## Before Opening an Issue or Pull Request
+
+Before opening an issue or pull request, double-check whether the report or
+proposed change could involve a security vulnerability. This applies to all
+contributors, including AI agents.
+
+Do not open public issues or public pull requests (including draft PRs) for
+known or suspected security vulnerabilities or their fixes. Follow the
+[OpenTelemetry security policy](https://github.com/open-telemetry/.github/blob/main/SECURITY.md)
+and report them privately using
+[Report a vulnerability](https://github.com/open-telemetry/opentelemetry-go/security/advisories/new).
+If you are unsure whether a problem is a security vulnerability, use the private
+reporting process first. Keep vulnerability details, reproductions, and fixes
+private, and follow the maintainers' instructions for coordinated disclosure.
+
 ## Development
 
 You can view and edit the source code by cloning this repository:
@@ -112,17 +127,14 @@ All pull requests are squashed to a single commit upon merge to `main`.
 
 A PR is considered **ready to merge** when:
 
-* It has received two qualified approvals[^1].
-
-  This is not enforced through automation, but needs to be validated by the
-  maintainer merging.
-  * At least one of the qualified approvals needs to be from an
-    [Approver]/[Maintainer] affiliated with a different company than the author
-    of the PR.
-  * PRs introducing changes that have already been discussed and consensus
-    reached only need one qualified approval. The discussion and resolution
-    needs to be linked to the PR.
-  * Trivial changes[^2] only need one qualified approval.
+* It has received two qualified approvals[^1] if it modifies `.go` files
+  (`**/*.go`), or one qualified approval if it only modifies non-`.go` files
+  (such as dependency updates and Markdown documentation). This is enforced by
+  repository rulesets.
+  * When two approvals are required, at least one of the qualified approvals
+    needs to be from an [Approver]/[Maintainer] affiliated with a different
+    company than the author of the PR. This is not enforced through automation,
+    and needs to be validated by the maintainer merging.
 
 * All feedback has been addressed.
   * All PR comments and suggestions are resolved.
@@ -148,8 +160,7 @@ A PR is considered **ready to merge** when:
 
 * It has been open for review for at least one working day. This gives people
   reasonable time to review.
-  * Trivial changes[^2] do not have to wait for one day and may be merged with
-    a single [Maintainer]'s approval.
+  * Trivial changes[^2] do not have to wait for one day.
 
 * All required GitHub workflows have succeeded.
 * Urgent fix can take exception as long as it has been actively communicated
@@ -158,7 +169,8 @@ A PR is considered **ready to merge** when:
 Any [Maintainer] can merge the PR once the above criteria have been met.
 
 [^1]: A qualified approval is a GitHub Pull Request review with "Approve"
-  status from an OpenTelemetry Go [Approver] or [Maintainer].
+  status from an OpenTelemetry Go [Approver] or [Maintainer]
+  (`@open-telemetry/go-approvers`).
 [^2]: Trivial changes include: typo corrections, cosmetic non-substantive
   changes, documentation corrections or updates, dependency updates, etc.
 
@@ -525,6 +537,14 @@ func NewDog(name string, o ...DogOption) Dog    {…}
 func NewBird(name string, o ...BirdOption) Bird {…}
 ```
 
+#### Diagnostics
+
+Treat environment variable and configuration option values as potentially
+sensitive. In errors and logs, report the setting name and a static reason.
+Do not include the raw value, a parsed form of it, or a parser error that may
+quote it. Test each failure branch with a sentinel value against the complete
+diagnostic.
+
 ### Interfaces
 
 To allow other developers to better comprehend the code, it is important
@@ -754,8 +774,8 @@ Encapsulate setup in constructor functions, ensuring clear ownership and scope:
 import (
 	"errors"
 
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
-	"go.opentelemetry.io/otel/semconv/v1.43.0/otelconv"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/semconv/v1.45.0/otelconv"
 )
 
 type SDKComponent struct {
@@ -1054,13 +1074,13 @@ func (e *Exporter) ExportSpans(ctx context.Context, spans []trace.ReadOnlySpan) 
 
 #### Semantic Conventions Compliance
 
-All observability metrics should follow the [OpenTelemetry Semantic Conventions for SDK metrics](https://github.com/open-telemetry/semantic-conventions/blob/1cf2476ae5e518225a766990a28a6d5602bd5a30/docs/otel/sdk-metrics.md).
+All observability metrics should follow the [OpenTelemetry Semantic Conventions for SDK metrics](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/otel/sdk-metrics.md).
 
-Use the metric semantic conventions convenience package [otelconv](./semconv/v1.43.0/otelconv/metric.go).
+Use the metric semantic conventions convenience package [otelconv](./semconv/v1.45.0/otelconv/metric.go).
 
 ##### Component Identification
 
-Component names and types should follow [semantic convention](https://github.com/open-telemetry/semantic-conventions/blob/1cf2476ae5e518225a766990a28a6d5602bd5a30/docs/registry/attributes/otel.md#otel-component-attributes).
+Component names and types should follow [semantic convention](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/registry/attributes/otel.md#otel-component-attributes).
 
 If a component is not a well-known type specified in the semantic conventions, use the package path scope type as a stable identifier.
 
@@ -1202,7 +1222,6 @@ For more information about the maintainer role, see the [community repository](h
 
 ### Approvers
 
-- [Flc](https://github.com/flc1125), Independent
 - [Puneet Singh](https://github.com/ps-mir), Independent
 
 For more information about the approver role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
@@ -1221,6 +1240,7 @@ For more information about the triager role, see the [community repository](http
 - [Cheng-Zhen Yang](https://github.com/scorpionknifes)
 - [Chester Cheung](https://github.com/hanyuancheung)
 - [Evan Torrie](https://github.com/evantorrie)
+- [Flc゛](https://github.com/flc1125)
 - [Gustavo Silva Paiva](https://github.com/paivagustavo)
 - [Josh MacDonald](https://github.com/jmacd)
 - [Liz Fong-Jones](https://github.com/lizthegrey)
