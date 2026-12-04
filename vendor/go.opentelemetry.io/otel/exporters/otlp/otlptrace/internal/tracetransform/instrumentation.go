@@ -16,8 +16,8 @@ func InstrumentationScope(il instrumentation.Scope) *commonpb.InstrumentationSco
 		return nil
 	}
 	return &commonpb.InstrumentationScope{
-		Name:       il.Name,
-		Version:    il.Version,
+		Name:       validUTF8(il.Name),
+		Version:    validUTF8(il.Version),
 		Attributes: Iterator(il.Attributes.Iter()),
 	}
 }
