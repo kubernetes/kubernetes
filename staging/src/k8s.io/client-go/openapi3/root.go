@@ -17,6 +17,7 @@ limitations under the License.
 package openapi3
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,7 +79,8 @@ func NewRoot(client openapi.Client) Root {
 }
 
 func (r *root) GroupVersions() ([]schema.GroupVersion, error) {
-	paths, err := r.client.Paths()
+	// TODO: RootWithContext
+	paths, err := openapi.ToClientWithContext(r.client).PathsWithContext(context.TODO())
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +102,8 @@ func (r *root) GroupVersions() ([]schema.GroupVersion, error) {
 }
 
 func (r *root) GVSpec(gv schema.GroupVersion) (*spec3.OpenAPI, error) {
-	openAPISchemaBytes, err := r.retrieveGVBytes(gv)
+	// TODO: RootWithContext
+	openAPISchemaBytes, err := r.retrieveGVBytes(context.TODO(), gv)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +114,8 @@ func (r *root) GVSpec(gv schema.GroupVersion) (*spec3.OpenAPI, error) {
 }
 
 func (r *root) GVSpecAsMap(gv schema.GroupVersion) (map[string]interface{}, error) {
-	gvOpenAPIBytes, err := r.retrieveGVBytes(gv)
+	// TODO: RootWithContext
+	gvOpenAPIBytes, err := r.retrieveGVBytes(context.TODO(), gv)
 	if err != nil {
 		return nil, err
 	}
@@ -124,8 +128,8 @@ func (r *root) GVSpecAsMap(gv schema.GroupVersion) (map[string]interface{}, erro
 // retrieveGVBytes returns the schema for a passed GroupVersion as an
 // unstructured slice of bytes or an error if there is a problem downloading
 // or if the passed GroupVersion is not supported.
-func (r *root) retrieveGVBytes(gv schema.GroupVersion) ([]byte, error) {
-	paths, err := r.client.Paths()
+func (r *root) retrieveGVBytes(ctx context.Context, gv schema.GroupVersion) ([]byte, error) {
+	paths, err := openapi.ToClientWithContext(r.client).PathsWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +138,7 @@ func (r *root) retrieveGVBytes(gv schema.GroupVersion) ([]byte, error) {
 	if !found {
 		return nil, &GroupVersionNotFoundError{gv: gv}
 	}
-	return fetchGVBytes(gv, gvOpenAPI)
+	return fetchGVBytes(ctx, gv, gvOpenAPI)
 }
 
 // fetchGVBytes downloads the OpenAPI V3 document for gv. A GroupVersion listed
@@ -143,8 +147,8 @@ func (r *root) retrieveGVBytes(gv schema.GroupVersion) ([]byte, error) {
 // the server's root listing refreshes), so a 404 or an empty body is reported
 // as *GroupVersionNotFoundError, the same as a GroupVersion missing from the
 // root document.
-func fetchGVBytes(gv schema.GroupVersion, gvOpenAPI openapi.GroupVersion) ([]byte, error) {
-	b, err := gvOpenAPI.Schema(runtime.ContentTypeJSON)
+func fetchGVBytes(ctx context.Context, gv schema.GroupVersion, gvOpenAPI openapi.GroupVersionWithContext) ([]byte, error) {
+	b, err := gvOpenAPI.SchemaWithContext(ctx, runtime.ContentTypeJSON)
 	if apierrors.IsNotFound(err) {
 		return nil, &GroupVersionNotFoundError{gv: gv, err: err}
 	}

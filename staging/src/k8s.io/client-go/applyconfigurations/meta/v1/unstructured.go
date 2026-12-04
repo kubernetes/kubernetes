@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -53,7 +54,7 @@ type gvkParserCache struct {
 	// mu protects the fields below
 	mu sync.Mutex
 	// paths is the OpenAPI v3 discovery listing, refreshed every openAPISchemaTTL
-	paths map[string]openapi.GroupVersion
+	paths map[string]openapi.GroupVersionWithContext
 	// lastChecked is the last time paths was refreshed
 	lastChecked time.Time
 	// parsers is keyed by the schema URL from the listing, which embeds a hash
@@ -72,13 +73,13 @@ func gvPathKey(gv schema.GroupVersion) string {
 }
 
 // objectTypeForGVK retrieves the typed.ParseableType for a given gvk from the cache
-func (c *gvkParserCache) objectTypeForGVK(gvk schema.GroupVersionKind) (*typed.ParseableType, error) {
+func (c *gvkParserCache) objectTypeForGVK(ctx context.Context, gvk schema.GroupVersionKind) (*typed.ParseableType, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// if the ttl on the discovery listing has expired, refresh it to observe
 	// schema changes, and drop the parsers of schemas that are gone
 	if time.Since(c.lastChecked) > openAPISchemaTTL {
-		paths, err := c.client.Paths()
+		paths, err := openapi.ToClientWithContext(c.client).PathsWithContext(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list openapi v3 group versions: %w", err)
 		}
@@ -101,7 +102,7 @@ func (c *gvkParserCache) objectTypeForGVK(gvk schema.GroupVersionKind) (*typed.P
 	url := gvPath.ServerRelativeURL()
 	parser, ok := c.parsers[url]
 	if !ok {
-		data, err := gvPath.Schema("application/json")
+		data, err := gvPath.SchemaWithContext(ctx, "application/json")
 		if err != nil {
 			return nil, fmt.Errorf("failed to download openapi v3 schema for %v: %w", gvk.GroupVersion(), err)
 		}
@@ -133,9 +134,13 @@ type extractor struct {
 // for a given manager from an unstructured object.
 func NewUnstructuredExtractor(dc discovery.DiscoveryInterface) (UnstructuredExtractor, error) {
 	client := dc.OpenAPIV3() //nolint:logcheck // Public API without context; cannot provide one here.
-	paths, err := client.Paths()
+	pathsWithoutContext, err := client.Paths()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list openapi v3 group versions: %w", err)
+	}
+	paths := make(map[string]openapi.GroupVersionWithContext, len(pathsWithoutContext))
+	for key, gv := range pathsWithoutContext {
+		paths[key] = openapi.ToGroupVersionWithContext(gv)
 	}
 	return &extractor{
 		cache: &gvkParserCache{
@@ -150,19 +155,21 @@ func NewUnstructuredExtractor(dc discovery.DiscoveryInterface) (UnstructuredExtr
 // Extract extracts the applied configuration owned by fieldManager from an unstructured object.
 // Note that the apply configuration itself is also an unstructured object.
 func (e *extractor) Extract(object *unstructured.Unstructured, fieldManager string) (*unstructured.Unstructured, error) {
-	return e.extractUnstructured(object, fieldManager, "")
+	// TODO: UnstructuredExtractorWithContext
+	return e.extractUnstructured(context.TODO(), object, fieldManager, "")
 }
 
 // ExtractStatus is the same as ExtractUnstructured except
 // that it extracts the status subresource applied configuration.
 // Experimental!
 func (e *extractor) ExtractStatus(object *unstructured.Unstructured, fieldManager string) (*unstructured.Unstructured, error) {
-	return e.extractUnstructured(object, fieldManager, "status")
+	// TODO: UnstructuredExtractorWithContext
+	return e.extractUnstructured(context.TODO(), object, fieldManager, "status")
 }
 
-func (e *extractor) extractUnstructured(object *unstructured.Unstructured, fieldManager string, subresource string) (*unstructured.Unstructured, error) {
+func (e *extractor) extractUnstructured(ctx context.Context, object *unstructured.Unstructured, fieldManager string, subresource string) (*unstructured.Unstructured, error) {
 	gvk := object.GetObjectKind().GroupVersionKind()
-	objectType, err := e.cache.objectTypeForGVK(gvk)
+	objectType, err := e.cache.objectTypeForGVK(ctx, gvk)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch the objectType: %w", err)
 	}

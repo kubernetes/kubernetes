@@ -17,6 +17,7 @@ limitations under the License.
 package openapi3
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,7 +152,8 @@ type gvCacheEntry struct {
 // discovery, or *GroupVersionKindNotFoundError if the GroupVersion defines no
 // component schema for gvk.
 func (r *root) SchemaForGVK(gvk schema.GroupVersionKind) (*spec.Schema, error) {
-	entry, err := r.getGVEntry(gvk.GroupVersion())
+	// TODO: ResourcesWithContext
+	entry, err := r.getGVEntry(context.TODO(), gvk.GroupVersion())
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +169,8 @@ func (r *root) SchemaForGVK(gvk schema.GroupVersionKind) (*spec.Schema, error) {
 // *GroupVersionNotFoundError if gv is absent from OpenAPI V3 discovery.
 // Callers must not mutate the returned map or schemas.
 func (r *root) SchemasForGV(gv schema.GroupVersion) (map[string]*spec.Schema, error) {
-	entry, err := r.getGVEntry(gv)
+	// TODO: ResourcesWithContext
+	entry, err := r.getGVEntry(context.TODO(), gv)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +186,8 @@ func (r *root) SchemasForGV(gv schema.GroupVersion) (map[string]*spec.Schema, er
 // *GroupVersionKindNotFoundError, or *OperationNotFoundError if the
 // GroupVersion, GVK, or operation is not present.
 func (r *root) GetConsumes(gvk schema.GroupVersionKind, operation string) ([]string, error) {
-	opInfo, err := r.lookupOperation(gvk, operation)
+	// TODO: ResourcesWithContext
+	opInfo, err := r.lookupOperation(context.TODO(), gvk, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +200,8 @@ func (r *root) GetConsumes(gvk schema.GroupVersionKind, operation string) ([]str
 // *GroupVersionKindNotFoundError, or *OperationNotFoundError if the
 // GroupVersion, GVK, or operation is not present.
 func (r *root) SupportsQueryParam(gvk schema.GroupVersionKind, operation, param string) (bool, error) {
-	opInfo, err := r.lookupOperation(gvk, operation)
+	// TODO: ResourcesWithContext
+	opInfo, err := r.lookupOperation(context.TODO(), gvk, operation)
 	if err != nil {
 		return false, err
 	}
@@ -204,8 +209,8 @@ func (r *root) SupportsQueryParam(gvk schema.GroupVersionKind, operation, param 
 	return supported, nil
 }
 
-func (r *root) lookupOperation(gvk schema.GroupVersionKind, operation string) (*operationInfo, error) {
-	entry, err := r.getGVEntry(gvk.GroupVersion())
+func (r *root) lookupOperation(ctx context.Context, gvk schema.GroupVersionKind, operation string) (*operationInfo, error) {
+	entry, err := r.getGVEntry(ctx, gvk.GroupVersion())
 	if err != nil {
 		return nil, err
 	}
@@ -226,11 +231,11 @@ func (r *root) lookupOperation(gvk schema.GroupVersionKind, operation string) (*
 // getGVEntry returns the cached GVK index for gv, fetching, unmarshaling, and
 // indexing the GroupVersion's OpenAPI V3 document only on cache miss or when
 // its ServerRelativeURL (?hash=...) changes.
-func (r *root) getGVEntry(gv schema.GroupVersion) (*gvCacheEntry, error) {
+func (r *root) getGVEntry(ctx context.Context, gv schema.GroupVersion) (*gvCacheEntry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	paths, err := r.client.Paths()
+	paths, err := openapi.ToClientWithContext(r.client).PathsWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +253,7 @@ func (r *root) getGVEntry(gv schema.GroupVersion) (*gvCacheEntry, error) {
 		}
 	}
 
-	openAPISchemaBytes, err := fetchGVBytes(gv, gvOpenAPI)
+	openAPISchemaBytes, err := fetchGVBytes(ctx, gv, gvOpenAPI)
 	if err != nil {
 		if _, ok := errors.AsType[*GroupVersionNotFoundError](err); ok {
 			delete(r.cache, gv)

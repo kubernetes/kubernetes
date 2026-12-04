@@ -17,6 +17,7 @@ limitations under the License.
 package openapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -27,12 +28,14 @@ import (
 
 func NewTypeConverter(client Client, preserveUnknownFields bool) (managedfields.TypeConverter, error) {
 	spec := map[string]*spec.Schema{}
-	paths, err := client.Paths()
+	// TODO: NewTypeConverterWithContext
+	ctx := context.TODO()
+	paths, err := ToClientWithContext(client).PathsWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list paths: %w", err)
 	}
 	for _, gv := range paths {
-		s, err := gv.Schema("application/json")
+		s, err := gv.SchemaWithContext(ctx, "application/json")
 		if err != nil {
 			return nil, fmt.Errorf("failed to download schema: %w", err)
 		}

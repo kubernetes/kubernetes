@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/client-go/openapi"
 	"k8s.io/client-go/openapi/openapitest"
+	"k8s.io/ktesting"
 )
 
 type fakeGroupVersion struct {
@@ -99,8 +100,11 @@ func coreV1(t *testing.T, hash string) *fakeGroupVersion {
 }
 
 func newTestExtractor(t *testing.T, client *fakeOpenAPIClient) *extractor {
+	tCtx := ktesting.Init(t)
 	t.Helper()
-	paths, err := client.Paths()
+	// fakeOpenAPIClient.Paths is fine without a context, but we want the
+	// returned paths to be of type GroupVersionWithContext, so wrap the client.
+	paths, err := openapi.ToClientWithContext(client).PathsWithContext(tCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
