@@ -48,7 +48,7 @@ func Spans(sdl []tracesdk.ReadOnlySpan) []*tracepb.ResourceSpans {
 			scopeSpan = &tracepb.ScopeSpans{
 				Scope:     InstrumentationScope(scope),
 				Spans:     []*tracepb.Span{},
-				SchemaUrl: scope.SchemaURL,
+				SchemaUrl: validUTF8(scope.SchemaURL),
 			}
 			ssm[k] = scopeSpan
 		}
@@ -61,7 +61,7 @@ func Spans(sdl []tracesdk.ReadOnlySpan) []*tracepb.ResourceSpans {
 			rs = &tracepb.ResourceSpans{
 				Resource:   Resource(sd.Resource()),
 				ScopeSpans: []*tracepb.ScopeSpans{scopeSpan},
-				SchemaUrl:  sd.Resource().SchemaURL(),
+				SchemaUrl:  validUTF8(sd.Resource().SchemaURL()),
 			}
 			rsm[rKey] = rs
 			continue
@@ -105,7 +105,7 @@ func span(sd tracesdk.ReadOnlySpan) *tracepb.Span {
 		EndTimeUnixNano:        uint64(max(0, sd.EndTime().UnixNano())),   // nolint:gosec // Overflow checked.
 		Links:                  links(sd.Links()),
 		Kind:                   spanKind(sd.SpanKind()),
-		Name:                   sd.Name(),
+		Name:                   validUTF8(sd.Name()),
 		Attributes:             KeyValues(sd.Attributes()),
 		Events:                 spanEvents(sd.Events()),
 		DroppedAttributesCount: clampUint32(sd.DroppedAttributes()),
@@ -145,7 +145,7 @@ func status(status codes.Code, message string) *tracepb.Status {
 	}
 	return &tracepb.Status{
 		Code:    c,
-		Message: message,
+		Message: validUTF8(message),
 	}
 }
 
@@ -168,6 +168,7 @@ func links(links []tracesdk.Link) []*tracepb.Span_Link {
 		sl = append(sl, &tracepb.Span_Link{
 			TraceId:                tid[:],
 			SpanId:                 sid[:],
+			TraceState:             otLink.SpanContext.TraceState().String(),
 			Attributes:             KeyValues(otLink.Attributes),
 			DroppedAttributesCount: clampUint32(otLink.DroppedAttributeCount),
 			Flags:                  flags,
@@ -197,7 +198,7 @@ func spanEvents(es []tracesdk.Event) []*tracepb.Span_Event {
 	// Transform message events
 	for i := range es {
 		events[i] = &tracepb.Span_Event{
-			Name:                   es[i].Name,
+			Name:                   validUTF8(es[i].Name),
 			TimeUnixNano:           uint64(max(0, es[i].Time.UnixNano())), // nolint:gosec // Overflow checked.
 			Attributes:             KeyValues(es[i].Attributes),
 			DroppedAttributesCount: clampUint32(es[i].DroppedAttributeCount),

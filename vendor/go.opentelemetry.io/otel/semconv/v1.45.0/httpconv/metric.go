@@ -84,6 +84,8 @@ var (
 // ClientActiveRequests is an instrument used to record metric values conforming
 // to the "http.client.active_requests" semantic conventions. It represents the
 // number of active HTTP requests.
+//
+// Stability: Development
 type ClientActiveRequests struct {
 	metric.Int64UpDownCounter
 }
@@ -94,6 +96,8 @@ var newClientActiveRequestsOpts = []metric.Int64UpDownCounterOption{
 }
 
 // NewClientActiveRequests returns a new ClientActiveRequests instrument.
+//
+// Stability: Development
 func NewClientActiveRequests(
 	m metric.Meter,
 	opt ...metric.Int64UpDownCounterOption,
@@ -106,7 +110,7 @@ func NewClientActiveRequests(
 	if len(opt) == 0 {
 		opt = newClientActiveRequestsOpts
 	} else {
-		opt = append(opt, newClientActiveRequestsOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientActiveRequestsOpts...)
 	}
 
 	i, err := m.Int64UpDownCounter(
@@ -142,7 +146,7 @@ func (ClientActiveRequests) Description() string {
 // Add adds incr to the existing count for attrs.
 //
 // The serverAddress is the server domain name if available without reverse DNS
-// lookup; otherwise, IP address or Unix domain socket name.
+// lookup; otherwise, IP address or UNIX domain socket name.
 //
 // The serverPort is the server port number.
 //
@@ -226,6 +230,8 @@ func (ClientActiveRequests) AttrURLScheme(val string) attribute.KeyValue {
 // ClientActiveRequestsObservable is an instrument used to record metric values
 // conforming to the "http.client.active_requests" semantic conventions. It
 // represents the number of active HTTP requests.
+//
+// Stability: Development
 type ClientActiveRequestsObservable struct {
 	metric.Int64ObservableUpDownCounter
 }
@@ -237,6 +243,8 @@ var newClientActiveRequestsObservableOpts = []metric.Int64ObservableUpDownCounte
 
 // NewClientActiveRequestsObservable returns a new ClientActiveRequestsObservable
 // instrument.
+//
+// Stability: Development
 func NewClientActiveRequestsObservable(
 	m metric.Meter,
 	opt ...metric.Int64ObservableUpDownCounterOption,
@@ -249,7 +257,7 @@ func NewClientActiveRequestsObservable(
 	if len(opt) == 0 {
 		opt = newClientActiveRequestsObservableOpts
 	} else {
-		opt = append(opt, newClientActiveRequestsObservableOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientActiveRequestsObservableOpts...)
 	}
 
 	i, err := m.Int64ObservableUpDownCounter(
@@ -284,7 +292,7 @@ func (ClientActiveRequestsObservable) Description() string {
 
 // AttrServerAddress returns a required attribute for the "server.address"
 // semantic convention. It represents the server domain name if available without
-// reverse DNS lookup; otherwise, IP address or Unix domain socket name.
+// reverse DNS lookup; otherwise, IP address or UNIX domain socket name.
 func (ClientActiveRequestsObservable) AttrServerAddress(val string) attribute.KeyValue {
 	return attribute.String("server.address", val)
 }
@@ -323,6 +331,8 @@ func (ClientActiveRequestsObservable) AttrURLScheme(val string) attribute.KeyVal
 // conforming to the "http.client.connection.duration" semantic conventions. It
 // represents the duration of the successfully established outbound HTTP
 // connections.
+//
+// Stability: Development
 type ClientConnectionDuration struct {
 	metric.Float64Histogram
 }
@@ -333,6 +343,8 @@ var newClientConnectionDurationOpts = []metric.Float64HistogramOption{
 }
 
 // NewClientConnectionDuration returns a new ClientConnectionDuration instrument.
+//
+// Stability: Development
 func NewClientConnectionDuration(
 	m metric.Meter,
 	opt ...metric.Float64HistogramOption,
@@ -345,7 +357,7 @@ func NewClientConnectionDuration(
 	if len(opt) == 0 {
 		opt = newClientConnectionDurationOpts
 	} else {
-		opt = append(opt, newClientConnectionDurationOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientConnectionDurationOpts...)
 	}
 
 	i, err := m.Float64Histogram(
@@ -381,7 +393,7 @@ func (ClientConnectionDuration) Description() string {
 // Record records val to the current distribution for attrs.
 //
 // The serverAddress is the server domain name if available without reverse DNS
-// lookup; otherwise, IP address or Unix domain socket name.
+// lookup; otherwise, IP address or UNIX domain socket name.
 //
 // The serverPort is the server port number.
 //
@@ -447,7 +459,7 @@ func (ClientConnectionDuration) AttrNetworkProtocolVersion(val string) attribute
 
 // AttrNetworkPeerAddress returns an optional attribute for the
 // "network.peer.address" semantic convention. It represents the peer address of
-// the network connection - IP address or Unix domain socket name.
+// the network connection - IP address or UNIX domain socket name.
 func (ClientConnectionDuration) AttrNetworkPeerAddress(val string) attribute.KeyValue {
 	return attribute.String("network.peer.address", val)
 }
@@ -465,6 +477,8 @@ func (ClientConnectionDuration) AttrURLScheme(val string) attribute.KeyValue {
 // to the "http.client.open_connections" semantic conventions. It represents the
 // number of outbound HTTP connections that are currently active or idle on the
 // client.
+//
+// Stability: Development
 type ClientOpenConnections struct {
 	metric.Int64UpDownCounter
 }
@@ -475,6 +489,8 @@ var newClientOpenConnectionsOpts = []metric.Int64UpDownCounterOption{
 }
 
 // NewClientOpenConnections returns a new ClientOpenConnections instrument.
+//
+// Stability: Development
 func NewClientOpenConnections(
 	m metric.Meter,
 	opt ...metric.Int64UpDownCounterOption,
@@ -487,7 +503,7 @@ func NewClientOpenConnections(
 	if len(opt) == 0 {
 		opt = newClientOpenConnectionsOpts
 	} else {
-		opt = append(opt, newClientOpenConnectionsOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientOpenConnectionsOpts...)
 	}
 
 	i, err := m.Int64UpDownCounter(
@@ -526,7 +542,7 @@ func (ClientOpenConnections) Description() string {
 // pool.
 //
 // The serverAddress is the server domain name if available without reverse DNS
-// lookup; otherwise, IP address or Unix domain socket name.
+// lookup; otherwise, IP address or UNIX domain socket name.
 //
 // The serverPort is the server port number.
 //
@@ -595,7 +611,7 @@ func (ClientOpenConnections) AttrNetworkProtocolVersion(val string) attribute.Ke
 
 // AttrNetworkPeerAddress returns an optional attribute for the
 // "network.peer.address" semantic convention. It represents the peer address of
-// the network connection - IP address or Unix domain socket name.
+// the network connection - IP address or UNIX domain socket name.
 func (ClientOpenConnections) AttrNetworkPeerAddress(val string) attribute.KeyValue {
 	return attribute.String("network.peer.address", val)
 }
@@ -613,6 +629,8 @@ func (ClientOpenConnections) AttrURLScheme(val string) attribute.KeyValue {
 // conforming to the "http.client.open_connections" semantic conventions. It
 // represents the number of outbound HTTP connections that are currently active
 // or idle on the client.
+//
+// Stability: Development
 type ClientOpenConnectionsObservable struct {
 	metric.Int64ObservableUpDownCounter
 }
@@ -624,6 +642,8 @@ var newClientOpenConnectionsObservableOpts = []metric.Int64ObservableUpDownCount
 
 // NewClientOpenConnectionsObservable returns a new
 // ClientOpenConnectionsObservable instrument.
+//
+// Stability: Development
 func NewClientOpenConnectionsObservable(
 	m metric.Meter,
 	opt ...metric.Int64ObservableUpDownCounterOption,
@@ -636,7 +656,7 @@ func NewClientOpenConnectionsObservable(
 	if len(opt) == 0 {
 		opt = newClientOpenConnectionsObservableOpts
 	} else {
-		opt = append(opt, newClientOpenConnectionsObservableOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientOpenConnectionsObservableOpts...)
 	}
 
 	i, err := m.Int64ObservableUpDownCounter(
@@ -678,7 +698,7 @@ func (ClientOpenConnectionsObservable) AttrConnectionState(val ConnectionStateAt
 
 // AttrServerAddress returns a required attribute for the "server.address"
 // semantic convention. It represents the server domain name if available without
-// reverse DNS lookup; otherwise, IP address or Unix domain socket name.
+// reverse DNS lookup; otherwise, IP address or UNIX domain socket name.
 func (ClientOpenConnectionsObservable) AttrServerAddress(val string) attribute.KeyValue {
 	return attribute.String("server.address", val)
 }
@@ -698,7 +718,7 @@ func (ClientOpenConnectionsObservable) AttrNetworkProtocolVersion(val string) at
 
 // AttrNetworkPeerAddress returns an optional attribute for the
 // "network.peer.address" semantic convention. It represents the peer address of
-// the network connection - IP address or Unix domain socket name.
+// the network connection - IP address or UNIX domain socket name.
 func (ClientOpenConnectionsObservable) AttrNetworkPeerAddress(val string) attribute.KeyValue {
 	return attribute.String("network.peer.address", val)
 }
@@ -715,6 +735,8 @@ func (ClientOpenConnectionsObservable) AttrURLScheme(val string) attribute.KeyVa
 // ClientRequestBodySize is an instrument used to record metric values conforming
 // to the "http.client.request.body.size" semantic conventions. It represents the
 // size of HTTP client request bodies.
+//
+// Stability: Development
 type ClientRequestBodySize struct {
 	metric.Int64Histogram
 }
@@ -725,6 +747,8 @@ var newClientRequestBodySizeOpts = []metric.Int64HistogramOption{
 }
 
 // NewClientRequestBodySize returns a new ClientRequestBodySize instrument.
+//
+// Stability: Development
 func NewClientRequestBodySize(
 	m metric.Meter,
 	opt ...metric.Int64HistogramOption,
@@ -737,7 +761,7 @@ func NewClientRequestBodySize(
 	if len(opt) == 0 {
 		opt = newClientRequestBodySizeOpts
 	} else {
-		opt = append(opt, newClientRequestBodySizeOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientRequestBodySizeOpts...)
 	}
 
 	i, err := m.Int64Histogram(
@@ -775,7 +799,7 @@ func (ClientRequestBodySize) Description() string {
 // The requestMethod is the HTTP request method.
 //
 // The serverAddress is the server domain name if available without reverse DNS
-// lookup; otherwise, IP address or Unix domain socket name.
+// lookup; otherwise, IP address or UNIX domain socket name.
 //
 // The serverPort is the server port number.
 //
@@ -902,17 +926,21 @@ func (ClientRequestBodySize) AttrURLScheme(val string) attribute.KeyValue {
 // ClientRequestDuration is an instrument used to record metric values conforming
 // to the "http.client.request.duration" semantic conventions. It represents the
 // duration of HTTP client requests.
+//
+// Stability: Stable
 type ClientRequestDuration struct {
 	metric.Float64Histogram
 }
 
 var newClientRequestDurationOpts = []metric.Float64HistogramOption{
+	metric.WithExplicitBucketBoundaries([]float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}...),
 	metric.WithDescription("Duration of HTTP client requests."),
 	metric.WithUnit("s"),
-	metric.WithExplicitBucketBoundaries([]float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}...),
 }
 
 // NewClientRequestDuration returns a new ClientRequestDuration instrument.
+//
+// Stability: Stable
 func NewClientRequestDuration(
 	m metric.Meter,
 	opt ...metric.Float64HistogramOption,
@@ -925,7 +953,11 @@ func NewClientRequestDuration(
 	if len(opt) == 0 {
 		opt = newClientRequestDurationOpts
 	} else {
-		opt = append(opt, newClientRequestDurationOpts...)
+		// Bucket advice precedes caller options; semantic metadata stays fixed.
+		opts := make([]metric.Float64HistogramOption, 0, len(opt)+len(newClientRequestDurationOpts))
+		opts = append(opts, newClientRequestDurationOpts[0])
+		opts = append(opts, opt...)
+		opt = append(opts, newClientRequestDurationOpts[1:]...)
 	}
 
 	i, err := m.Float64Histogram(
@@ -963,7 +995,7 @@ func (ClientRequestDuration) Description() string {
 // The requestMethod is the HTTP request method.
 //
 // The serverAddress is the server domain name if available without reverse DNS
-// lookup; otherwise, IP address or Unix domain socket name.
+// lookup; otherwise, IP address or UNIX domain socket name.
 //
 // The serverPort is the server port number.
 //
@@ -1076,6 +1108,8 @@ func (ClientRequestDuration) AttrURLTemplate(val string) attribute.KeyValue {
 // ClientResponseBodySize is an instrument used to record metric values
 // conforming to the "http.client.response.body.size" semantic conventions. It
 // represents the size of HTTP client response bodies.
+//
+// Stability: Development
 type ClientResponseBodySize struct {
 	metric.Int64Histogram
 }
@@ -1086,6 +1120,8 @@ var newClientResponseBodySizeOpts = []metric.Int64HistogramOption{
 }
 
 // NewClientResponseBodySize returns a new ClientResponseBodySize instrument.
+//
+// Stability: Development
 func NewClientResponseBodySize(
 	m metric.Meter,
 	opt ...metric.Int64HistogramOption,
@@ -1098,7 +1134,7 @@ func NewClientResponseBodySize(
 	if len(opt) == 0 {
 		opt = newClientResponseBodySizeOpts
 	} else {
-		opt = append(opt, newClientResponseBodySizeOpts...)
+		opt = append(opt[:len(opt):len(opt)], newClientResponseBodySizeOpts...)
 	}
 
 	i, err := m.Int64Histogram(
@@ -1136,7 +1172,7 @@ func (ClientResponseBodySize) Description() string {
 // The requestMethod is the HTTP request method.
 //
 // The serverAddress is the server domain name if available without reverse DNS
-// lookup; otherwise, IP address or Unix domain socket name.
+// lookup; otherwise, IP address or UNIX domain socket name.
 //
 // The serverPort is the server port number.
 //
@@ -1263,6 +1299,8 @@ func (ClientResponseBodySize) AttrURLScheme(val string) attribute.KeyValue {
 // ServerActiveRequests is an instrument used to record metric values conforming
 // to the "http.server.active_requests" semantic conventions. It represents the
 // number of active HTTP server requests.
+//
+// Stability: Development
 type ServerActiveRequests struct {
 	metric.Int64UpDownCounter
 }
@@ -1273,6 +1311,8 @@ var newServerActiveRequestsOpts = []metric.Int64UpDownCounterOption{
 }
 
 // NewServerActiveRequests returns a new ServerActiveRequests instrument.
+//
+// Stability: Development
 func NewServerActiveRequests(
 	m metric.Meter,
 	opt ...metric.Int64UpDownCounterOption,
@@ -1285,7 +1325,7 @@ func NewServerActiveRequests(
 	if len(opt) == 0 {
 		opt = newServerActiveRequestsOpts
 	} else {
-		opt = append(opt, newServerActiveRequestsOpts...)
+		opt = append(opt[:len(opt):len(opt)], newServerActiveRequestsOpts...)
 	}
 
 	i, err := m.Int64UpDownCounter(
@@ -1396,6 +1436,8 @@ func (ServerActiveRequests) AttrServerPort(val int) attribute.KeyValue {
 // ServerActiveRequestsObservable is an instrument used to record metric values
 // conforming to the "http.server.active_requests" semantic conventions. It
 // represents the number of active HTTP server requests.
+//
+// Stability: Development
 type ServerActiveRequestsObservable struct {
 	metric.Int64ObservableUpDownCounter
 }
@@ -1407,6 +1449,8 @@ var newServerActiveRequestsObservableOpts = []metric.Int64ObservableUpDownCounte
 
 // NewServerActiveRequestsObservable returns a new ServerActiveRequestsObservable
 // instrument.
+//
+// Stability: Development
 func NewServerActiveRequestsObservable(
 	m metric.Meter,
 	opt ...metric.Int64ObservableUpDownCounterOption,
@@ -1419,7 +1463,7 @@ func NewServerActiveRequestsObservable(
 	if len(opt) == 0 {
 		opt = newServerActiveRequestsObservableOpts
 	} else {
-		opt = append(opt, newServerActiveRequestsObservableOpts...)
+		opt = append(opt[:len(opt):len(opt)], newServerActiveRequestsObservableOpts...)
 	}
 
 	i, err := m.Int64ObservableUpDownCounter(
@@ -1484,6 +1528,8 @@ func (ServerActiveRequestsObservable) AttrServerPort(val int) attribute.KeyValue
 // ServerRequestBodySize is an instrument used to record metric values conforming
 // to the "http.server.request.body.size" semantic conventions. It represents the
 // size of HTTP server request bodies.
+//
+// Stability: Development
 type ServerRequestBodySize struct {
 	metric.Int64Histogram
 }
@@ -1494,6 +1540,8 @@ var newServerRequestBodySizeOpts = []metric.Int64HistogramOption{
 }
 
 // NewServerRequestBodySize returns a new ServerRequestBodySize instrument.
+//
+// Stability: Development
 func NewServerRequestBodySize(
 	m metric.Meter,
 	opt ...metric.Int64HistogramOption,
@@ -1506,7 +1554,7 @@ func NewServerRequestBodySize(
 	if len(opt) == 0 {
 		opt = newServerRequestBodySizeOpts
 	} else {
-		opt = append(opt, newServerRequestBodySizeOpts...)
+		opt = append(opt[:len(opt):len(opt)], newServerRequestBodySizeOpts...)
 	}
 
 	i, err := m.Int64Histogram(
@@ -1547,13 +1595,12 @@ func (ServerRequestBodySize) Description() string {
 //
 // All additional attrs passed are included in the recorded value.
 //
-// [URI scheme]: https://www.rfc-editor.org/rfc/rfc3986#section-3.1
-//
 // The size of the request payload body in bytes. This is the number of bytes
 // transferred excluding headers and is often, but not always, present as the
 // [Content-Length] header. For requests using transport encoding, this should be
 // the compressed size.
 //
+// [URI scheme]: https://www.rfc-editor.org/rfc/rfc3986#section-3.1
 // [Content-Length]: https://www.rfc-editor.org/rfc/rfc9110.html#field.content-length
 func (m ServerRequestBodySize) Record(
 	ctx context.Context,
@@ -1678,17 +1725,21 @@ func (ServerRequestBodySize) AttrUserAgentSyntheticType(val UserAgentSyntheticTy
 // ServerRequestDuration is an instrument used to record metric values conforming
 // to the "http.server.request.duration" semantic conventions. It represents the
 // duration of HTTP server requests.
+//
+// Stability: Stable
 type ServerRequestDuration struct {
 	metric.Float64Histogram
 }
 
 var newServerRequestDurationOpts = []metric.Float64HistogramOption{
+	metric.WithExplicitBucketBoundaries([]float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}...),
 	metric.WithDescription("Duration of HTTP server requests."),
 	metric.WithUnit("s"),
-	metric.WithExplicitBucketBoundaries([]float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}...),
 }
 
 // NewServerRequestDuration returns a new ServerRequestDuration instrument.
+//
+// Stability: Stable
 func NewServerRequestDuration(
 	m metric.Meter,
 	opt ...metric.Float64HistogramOption,
@@ -1701,7 +1752,11 @@ func NewServerRequestDuration(
 	if len(opt) == 0 {
 		opt = newServerRequestDurationOpts
 	} else {
-		opt = append(opt, newServerRequestDurationOpts...)
+		// Bucket advice precedes caller options; semantic metadata stays fixed.
+		opts := make([]metric.Float64HistogramOption, 0, len(opt)+len(newServerRequestDurationOpts))
+		opts = append(opts, newServerRequestDurationOpts[0])
+		opts = append(opts, opt...)
+		opt = append(opts, newServerRequestDurationOpts[1:]...)
 	}
 
 	i, err := m.Float64Histogram(
@@ -1859,6 +1914,8 @@ func (ServerRequestDuration) AttrUserAgentSyntheticType(val UserAgentSyntheticTy
 // ServerResponseBodySize is an instrument used to record metric values
 // conforming to the "http.server.response.body.size" semantic conventions. It
 // represents the size of HTTP server response bodies.
+//
+// Stability: Development
 type ServerResponseBodySize struct {
 	metric.Int64Histogram
 }
@@ -1869,6 +1926,8 @@ var newServerResponseBodySizeOpts = []metric.Int64HistogramOption{
 }
 
 // NewServerResponseBodySize returns a new ServerResponseBodySize instrument.
+//
+// Stability: Development
 func NewServerResponseBodySize(
 	m metric.Meter,
 	opt ...metric.Int64HistogramOption,
@@ -1881,7 +1940,7 @@ func NewServerResponseBodySize(
 	if len(opt) == 0 {
 		opt = newServerResponseBodySizeOpts
 	} else {
-		opt = append(opt, newServerResponseBodySizeOpts...)
+		opt = append(opt[:len(opt):len(opt)], newServerResponseBodySizeOpts...)
 	}
 
 	i, err := m.Int64Histogram(
@@ -1922,13 +1981,12 @@ func (ServerResponseBodySize) Description() string {
 //
 // All additional attrs passed are included in the recorded value.
 //
-// [URI scheme]: https://www.rfc-editor.org/rfc/rfc3986#section-3.1
-//
 // The size of the response payload body in bytes. This is the number of bytes
 // transferred excluding headers and is often, but not always, present as the
 // [Content-Length] header. For requests using transport encoding, this should be
 // the compressed size.
 //
+// [URI scheme]: https://www.rfc-editor.org/rfc/rfc3986#section-3.1
 // [Content-Length]: https://www.rfc-editor.org/rfc/rfc9110.html#field.content-length
 func (m ServerResponseBodySize) Record(
 	ctx context.Context,

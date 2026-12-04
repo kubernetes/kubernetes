@@ -120,8 +120,6 @@
         "go.etcd.io/etcd/pkg/v3",
         "go.etcd.io/etcd/server/v3",
         "go.etcd.io/raft/v3",
-        "go.opentelemetry.io/auto/sdk",
-        "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
         "go.uber.org/goleak",
         "go.uber.org/multierr",
         "go.uber.org/zap",
@@ -196,8 +194,6 @@
         "go.etcd.io/etcd/pkg/v3",
         "go.etcd.io/etcd/server/v3",
         "go.etcd.io/raft/v3",
-        "go.opentelemetry.io/auto/sdk",
-        "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
         "go.uber.org/goleak",
         "go.uber.org/multierr",
         "go.uber.org/zap"

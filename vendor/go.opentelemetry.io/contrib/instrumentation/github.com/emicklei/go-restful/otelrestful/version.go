@@ -4,4 +4,4 @@
 package otelrestful
 
 // Version is the current release version of the go-restful instrumentation.
-const Version = "0.72.0"
+const Version = "0.73.0"
