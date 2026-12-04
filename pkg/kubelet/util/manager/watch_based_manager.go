@@ -208,7 +208,7 @@ func NewObjectCache(
 		items:                                    make(map[objectKey]*objectCacheItem),
 	}
 
-	go wait.Until(store.startRecycleIdleWatch, time.Minute, stopCh)
+	go wait.UntilWithContext(klog.NewContext(wait.ContextForChannel(stopCh), store.logger), func(context.Context) { store.startRecycleIdleWatch() }, time.Minute)
 	go store.shutdownWhenStopped(stopCh)
 	return store
 }
