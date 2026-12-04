@@ -515,7 +515,7 @@ func StartTestServer(t ktesting.TB, instanceOptions *TestServerInstanceOptions, 
 		t.Logf("Waiting for /healthz to be ok...")
 
 		// wait until healthz endpoint returns ok
-		err = wait.Poll(100*time.Millisecond, time.Minute, func() (bool, error) {
+		err = wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, time.Minute, false, func(ctx context.Context) (bool, error) {
 			select {
 			case err := <-errCh:
 				return false, err
@@ -545,7 +545,7 @@ func StartTestServer(t ktesting.TB, instanceOptions *TestServerInstanceOptions, 
 	}
 
 	// wait until default namespace is created
-	err = wait.Poll(100*time.Millisecond, 30*time.Second, func() (bool, error) {
+	err = wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
 		select {
 		case err := <-errCh:
 			return false, err
