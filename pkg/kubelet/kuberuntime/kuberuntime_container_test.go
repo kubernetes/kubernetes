@@ -1485,7 +1485,7 @@ func TestMakeMountsBindMountOptions(t *testing.T) {
 	}
 	container := &v1.Container{Name: "test"}
 
-	result := m.makeMounts(opts, container)
+	result := m.makeMounts(ktesting.Init(t), opts, container)
 
 	assert.Len(t, result, 2)
 	assert.Equal(t, []string{"noexec", "nosuid"}, result[0].MountOptions)

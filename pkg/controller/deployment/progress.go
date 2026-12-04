@@ -202,12 +202,12 @@ func (dc *DeploymentController) requeueStuckDeployment(ctx context.Context, d *a
 	// transition either to a Complete or to a TimedOut condition.
 	if after < time.Second {
 		logger.V(4).Info("Queueing up deployment for a progress check now", "deployment", klog.KObj(d))
-		dc.enqueueRateLimited(d)
+		dc.enqueueRateLimited(logger, d)
 		return time.Duration(0)
 	}
 	logger.V(4).Info("Queueing up deployment for a progress check", "deployment", klog.KObj(d), "queueAfter", int(after.Seconds()))
 	// Add a second to avoid milliseconds skew in AddAfter.
 	// See https://github.com/kubernetes/kubernetes/issues/39785#issuecomment-279959133 for more info.
-	dc.enqueueAfter(d, after+time.Second)
+	dc.enqueueAfter(logger, d, after+time.Second)
 	return after
 }

@@ -1115,10 +1115,10 @@ func testUpdateReadiness(tCtx ktesting.TContext) {
 	defer cleanup(t, m)
 
 	// Start syncing readiness without leaking goroutine.
-	stopCh := make(chan struct{})
-	go wait.Until(func() { m.extractedReadinessHandling(logger) }, 0, stopCh)
+	proberTCtx := tCtx.WithCancel()
+	go wait.UntilWithContext(proberTCtx, func(context.Context) { m.extractedReadinessHandling(logger) }, 0)
 	defer func() {
-		close(stopCh)
+		proberTCtx.Cancel("test done")
 		// Send an update to exit extractedReadinessHandling()
 		m.readinessManager.Set(tCtx, kubecontainer.ContainerID{}, results.Success, &v1.Pod{})
 	}()

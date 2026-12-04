@@ -672,9 +672,9 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 
 	cachedClient := cacheddiscovery.NewMemCacheClientWithContext(discovery.ToDiscoveryInterfaceWithContext(discoveryClient))
 	restMapper := restmapper.NewDeferredDiscoveryRESTMapperWithContext(cachedClient)
-	go wait.Until(func() {
+	go wait.UntilWithContext(ctx, func(context.Context) {
 		restMapper.Reset()
-	}, 30*time.Second, ctx.Done())
+	}, 30*time.Second)
 
 	var kubeAPIServerCAData []byte
 	if s.Kubeconfig != nil {

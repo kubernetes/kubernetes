@@ -481,7 +481,7 @@ func (dc *DisruptionController) Run(ctx context.Context, workers int) {
 		})
 	}
 	wg.Go(func() {
-		wait.Until(dc.recheckWorker, time.Second, ctx.Done())
+		wait.UntilWithContext(ctx, dc.recheckWorker, time.Second)
 	})
 	wg.Go(func() {
 		wait.UntilWithContext(ctx, dc.stalePodDisruptionWorker, time.Second)
@@ -700,7 +700,7 @@ func (dc *DisruptionController) processNextWorkItem(ctx context.Context) bool {
 	return true
 }
 
-func (dc *DisruptionController) recheckWorker() {
+func (dc *DisruptionController) recheckWorker(context.Context) {
 	for dc.processNextRecheckWorkItem() {
 	}
 }
@@ -731,7 +731,7 @@ func (dc *DisruptionController) processNextStalePodDisruptionWorkItem(ctx contex
 		dc.stalePodDisruptionQueue.Forget(key)
 		return true
 	}
-	utilruntime.HandleError(fmt.Errorf("error syncing Pod %v to clear DisruptionTarget condition, requeueing: %w", key, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Error syncing Pod to clear DisruptionTarget condition, requeueing", "key", key)
 	dc.stalePodDisruptionQueue.AddRateLimited(key)
 	return true
 }

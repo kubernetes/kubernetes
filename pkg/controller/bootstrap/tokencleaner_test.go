@@ -104,6 +104,8 @@ func TestCleanerNotExpired(t *testing.T) {
 }
 
 func TestCleanerExpiredAt(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
 	cleaner, cl, secrets, err := newTokenCleaner(t)
 	if err != nil {
 		t.Fatalf("error creating TokenCleaner: %v", err)
@@ -112,7 +114,7 @@ func TestCleanerExpiredAt(t *testing.T) {
 	secret := newTokenSecret("tokenID", "tokenSecret")
 	addSecretExpiration(secret, timeString(2*time.Second))
 	secrets.Informer().GetIndexer().Add(secret)
-	cleaner.enqueueSecrets(secret)
+	cleaner.enqueueSecrets(logger, secret)
 	expected := []core.Action{}
 	verifyFunc := func() {
 		cleaner.processNextWorkItem(context.TODO())
