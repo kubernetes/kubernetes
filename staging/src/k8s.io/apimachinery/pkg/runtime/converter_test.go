@@ -962,6 +962,94 @@ func TestIntFloatConversion(t *testing.T) {
 	}
 }
 
+func TestNumericOutOfRangeConversion(t *testing.T) {
+	type Int32Struct struct {
+		A int32 `json:"a"`
+	}
+	type Uint32Struct struct {
+		A uint32 `json:"a"`
+	}
+	type Float32Struct struct {
+		A float32 `json:"a"`
+	}
+
+	testCases := []struct {
+		name    string
+		unstr   map[string]interface{}
+		obj     interface{}
+		wantErr bool
+	}{
+		// int64 -> int32: overflow (main reported bug)
+		{
+			name:    "int64 overflows int32",
+			unstr:   map[string]interface{}{"a": int64(4294967297)},
+			obj:     &Int32Struct{},
+			wantErr: true,
+		},
+		// int64 -> int32: in range
+		{
+			name:    "int64 fits in int32",
+			unstr:   map[string]interface{}{"a": int64(42)},
+			obj:     &Int32Struct{},
+			wantErr: false,
+		},
+		// int64 -> uint32: negative value
+		{
+			name:    "negative int64 into uint32",
+			unstr:   map[string]interface{}{"a": int64(-1)},
+			obj:     &Uint32Struct{},
+			wantErr: true,
+		},
+		// int64 -> uint32: overflow
+		{
+			name:    "int64 overflows uint32",
+			unstr:   map[string]interface{}{"a": int64(4294967296)},
+			obj:     &Uint32Struct{},
+			wantErr: true,
+		},
+		// int64 -> uint32: in range
+		{
+			name:    "int64 fits in uint32",
+			unstr:   map[string]interface{}{"a": int64(42)},
+			obj:     &Uint32Struct{},
+			wantErr: false,
+		},
+		// float64 -> int32: overflow
+		{
+			name:    "float64 overflows int32",
+			unstr:   map[string]interface{}{"a": float64(4294967297)},
+			obj:     &Int32Struct{},
+			wantErr: true,
+		},
+		// float64 -> float32: overflow to Inf
+		{
+			name:    "float64 overflows float32",
+			unstr:   map[string]interface{}{"a": float64(1e300)},
+			obj:     &Float32Struct{},
+			wantErr: true,
+		},
+		// float64 -> float32: in range
+		{
+			name:    "float64 fits in float32",
+			unstr:   map[string]interface{}{"a": float64(3.14)},
+			obj:     &Float32Struct{},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runtime.NewTestUnstructuredConverter(simpleEquality).FromUnstructured(tc.unstr, tc.obj)
+			if tc.wantErr && err == nil {
+				t.Errorf("expected error but got none (obj=%+v)", tc.obj)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 func TestCustomToUnstructured(t *testing.T) {
 	testcases := []struct {
 		Data     string

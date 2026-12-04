@@ -333,6 +333,32 @@ func fromUnstructured(sv, dv reflect.Value, ctx *fromUnstructuredContext) error 
 				switch dt.Kind() {
 				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+					switch st.Kind() {
+					case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+						sv64 := sv.Int()
+						switch dt.Kind() {
+						case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+							if dv.OverflowInt(sv64) {
+								return fmt.Errorf("value %d is out of range for type %s", sv64, dt.String())
+							}
+						case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+							if sv64 < 0 || dv.OverflowUint(uint64(sv64)) {
+								return fmt.Errorf("value %d is out of range for type %s", sv64, dt.String())
+							}
+						}
+					case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+						sv64 := sv.Uint()
+						switch dt.Kind() {
+						case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+							if sv64 > math.MaxInt64 || dv.OverflowInt(int64(sv64)) {
+								return fmt.Errorf("value %d is out of range for type %s", sv64, dt.String())
+							}
+						case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+							if dv.OverflowUint(sv64) {
+								return fmt.Errorf("value %d is out of range for type %s", sv64, dt.String())
+							}
+						}
+					}
 					dv.Set(sv.Convert(dt))
 					return nil
 				case reflect.Float32, reflect.Float64:
@@ -342,10 +368,35 @@ func fromUnstructured(sv, dv reflect.Value, ctx *fromUnstructuredContext) error 
 			case reflect.Float32, reflect.Float64:
 				switch dt.Kind() {
 				case reflect.Float32, reflect.Float64:
+					if dv.OverflowFloat(sv.Float()) {
+						return fmt.Errorf("value %v is out of range for type %s", sv.Float(), dt.String())
+					}
 					dv.Set(sv.Convert(dt))
 					return nil
 				}
 				if sv.Float() == math.Trunc(sv.Float()) {
+					fv := sv.Float()
+					switch dt.Kind() {
+					case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+						// math.MinInt64 = -2^63 is exactly representable in float64.
+						// The smallest float64 >= 2^63 is 2^63 itself (= -math.MinInt64),
+						// which exceeds math.MaxInt64 (= 2^63 - 1), so use strict < for upper bound.
+						if fv < math.MinInt64 || fv >= -math.MinInt64 {
+							return fmt.Errorf("value %v is out of range for type %s", fv, dt.String())
+						}
+						if dv.OverflowInt(int64(fv)) {
+							return fmt.Errorf("value %v is out of range for type %s", fv, dt.String())
+						}
+					case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+						// 2^64 is exactly representable in float64 and exceeds math.MaxUint64,
+						// so use strict < for upper bound.
+						if fv < 0 || fv >= -2*math.MinInt64 {
+							return fmt.Errorf("value %v is out of range for type %s", fv, dt.String())
+						}
+						if dv.OverflowUint(uint64(fv)) {
+							return fmt.Errorf("value %v is out of range for type %s", fv, dt.String())
+						}
+					}
 					dv.Set(sv.Convert(dt))
 					return nil
 				}
