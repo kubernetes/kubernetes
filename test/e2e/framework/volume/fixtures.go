@@ -200,7 +200,7 @@ if [ "$threads" = 0 ]; then
 	threads=$(cat /proc/fs/nfsd/threads)
 	echo "nfsd threads: $threads"
 fi
-[ "$threads" -gt 0 ]`
+[ "$threads" -gt 0 ] || { rpcinfo -p 127.0.0.1; exit 1; }`
 	gomega.Eventually(ctx, func(ctx context.Context) error {
 		stdout, stderr, err := e2epod.ExecShellInPodWithFullOutput(ctx, f, serverPod.Name, cmd)
 		if err != nil {
