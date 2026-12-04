@@ -2536,7 +2536,7 @@ func TestUpdateNode(t *testing.T) {
 				addPods(manager.podStore, c.oldNode.Name, simpleDaemonSetLabel, c.ds, 1)
 			}
 
-			manager.enqueueDaemonSet = func(ds *apps.DaemonSet) {
+			manager.enqueueDaemonSet = func(_ klog.Logger, ds *apps.DaemonSet) {
 				if ds.Name == "ds" {
 					enqueued = true
 				}

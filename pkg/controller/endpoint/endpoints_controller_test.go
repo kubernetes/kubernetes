@@ -178,7 +178,7 @@ func makeTestServer(t *testing.T, namespace string) (*httptest.Server, *utiltest
 // requests. "POST" and "PUT" requests will wait on a blockUpdate signal if provided, while "DELETE" requests will wait
 // on a blockDelete signal if provided. If controller is nil, an error will be sent in the response.
 func makeBlockingEndpointTestServer(t *testing.T, controller *endpointController, endpoint *v1.Endpoints, blockUpdate, blockDelete, blockNextAction chan struct{}, namespace string) *httptest.Server {
-
+	logger := ktesting.Init(t).Logger()
 	handlerFunc := func(res http.ResponseWriter, req *http.Request) {
 		if controller == nil {
 			res.WriteHeader(http.StatusInternalServerError)
@@ -205,11 +205,11 @@ func makeBlockingEndpointTestServer(t *testing.T, controller *endpointController
 					// Delay the deletion of endpoints to make endpoints cache out of sync
 					<-blockDelete
 					_ = controller.endpointsStore.Delete(endpoint)
-					controller.onEndpointsDelete(endpoint)
+					controller.onEndpointsDelete(logger, endpoint)
 				}()
 			} else {
 				_ = controller.endpointsStore.Delete(endpoint)
-				controller.onEndpointsDelete(endpoint)
+				controller.onEndpointsDelete(logger, endpoint)
 			}
 			blockNextAction <- struct{}{}
 		}
@@ -464,7 +464,7 @@ func TestCheckLeftoverEndpoints(t *testing.T) {
 			Ports:     []v1.EndpointPort{{Port: 1000}},
 		}},
 	})
-	endpoints.checkLeftoverEndpoints()
+	endpoints.checkLeftoverEndpoints(tCtx.Logger())
 	if e, a := 1, endpoints.queue.Len(); e != a {
 		t.Fatalf("Expected %v, got %v", e, a)
 	}
@@ -1261,7 +1261,7 @@ func TestWaitsForAllInformersToBeSynced2(t *testing.T) {
 				},
 			}
 			endpoints.serviceStore.Add(service)
-			endpoints.onServiceUpdate(service)
+			endpoints.onServiceUpdate(tCtx.Logger(), service)
 			endpoints.podsSynced = test.podsSynced
 			endpoints.servicesSynced = test.servicesSynced
 			endpoints.endpointsSynced = test.endpointsSynced
@@ -1992,7 +1992,7 @@ func TestPodUpdatesBatching(t *testing.T) {
 				resourceVersion++
 
 				endpoints.podStore.Update(newPod)
-				endpoints.onPodUpdate(oldPod, newPod)
+				endpoints.onPodUpdate(tCtx.Logger(), oldPod, newPod)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -2101,7 +2101,7 @@ func TestPodAddsBatching(t *testing.T) {
 
 				p := testPod(ns, i, 1, true, ipv4only)
 				endpoints.podStore.Add(p)
-				endpoints.onPodUpdate(nil, p)
+				endpoints.onPodUpdate(tCtx.Logger(), nil, p)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -2232,7 +2232,7 @@ func TestPodDeleteBatching(t *testing.T) {
 					t.Fatalf("Pod %q doesn't exist", update.podName)
 				}
 				endpoints.podStore.Delete(old)
-				endpoints.onPodUpdate(old, nil)
+				endpoints.onPodUpdate(tCtx.Logger(), old, nil)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -2565,18 +2565,18 @@ func TestMultipleServiceChanges(t *testing.T) {
 	}
 
 	controller.serviceStore.Add(svc)
-	controller.onServiceUpdate(svc)
+	controller.onServiceUpdate(tCtx.Logger(), svc)
 	// blockNextAction should eventually unblock once server gets endpoint request.
 	waitForChanReceive(t, 1*time.Second, blockNextAction, "Service Add should have caused a request to be sent to the test server")
 
 	controller.serviceStore.Delete(svc)
-	controller.onServiceDelete(svc)
+	controller.onServiceDelete(tCtx.Logger(), svc)
 	waitForChanReceive(t, 1*time.Second, blockNextAction, "Service Delete should have caused a request to be sent to the test server")
 
 	// If endpoints cache has not updated before service update is registered
 	// Services add will not trigger a Create endpoint request.
 	controller.serviceStore.Add(svc)
-	controller.onServiceUpdate(svc)
+	controller.onServiceUpdate(tCtx.Logger(), svc)
 
 	// Ensure the work queue has been processed by looping for up to a second to prevent flakes.
 	wait.PollImmediate(50*time.Millisecond, 1*time.Second, func() (bool, error) {
@@ -2644,7 +2644,7 @@ func TestMultiplePodChanges(t *testing.T) {
 	pod2.ResourceVersion = "2"
 	pod2.Status.Conditions[0].Status = v1.ConditionFalse
 	_ = controller.podStore.Update(pod2)
-	controller.onPodUpdate(pod, pod2)
+	controller.onPodUpdate(tCtx.Logger(), pod, pod2)
 	// blockNextAction should eventually unblock once server gets endpoints request.
 	waitForChanReceive(t, 1*time.Second, blockNextAction, "Pod Update should have caused a request to be sent to the test server")
 	// The endpoints update hasn't been applied to the cache yet.
@@ -2652,7 +2652,7 @@ func TestMultiplePodChanges(t *testing.T) {
 	pod3.ResourceVersion = "3"
 	pod3.Status.Conditions[0].Status = v1.ConditionTrue
 	_ = controller.podStore.Update(pod3)
-	controller.onPodUpdate(pod2, pod3)
+	controller.onPodUpdate(tCtx.Logger(), pod2, pod3)
 	// It shouldn't get endpoints request as the endpoints in the cache is out-of-date.
 	timer := time.NewTimer(100 * time.Millisecond)
 	select {
@@ -2919,7 +2919,7 @@ func TestEndpointsDeletionEvents(t *testing.T) {
 
 	// Test Unexpected and Expected Deletes
 	store.Delete(ep1)
-	controller.onEndpointsDelete(ep1)
+	controller.onEndpointsDelete(tCtx.Logger(), ep1)
 
 	if controller.queue.Len() != 1 {
 		t.Errorf("Expected one service to be in the queue, found %d", controller.queue.Len())

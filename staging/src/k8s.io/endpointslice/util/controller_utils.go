@@ -18,6 +18,7 @@ package util
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	v1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/dump"
 )
 
@@ -55,11 +57,11 @@ type PodProjectionKey struct {
 	PodChanged bool       // set to true if the pod's fields changed in a way that may affect its endpoints membership
 }
 
-func GetPodUpdateProjectionKey(oldObj, newObj interface{}) *PodProjectionKey {
-	newPod := getPodFromObject(newObj)
-	oldPod := getPodFromObject(oldObj)
+func GetPodUpdateProjectionKey(logger klog.Logger, oldObj, newObj interface{}) *PodProjectionKey {
+	newPod := getPodFromObject(logger, newObj)
+	oldPod := getPodFromObject(logger, oldObj)
 	if newPod == nil && oldPod == nil {
-		utilruntime.HandleError(fmt.Errorf("unexpected pod event with both old/new values as nil, ignoring"))
+		utilruntime.HandleErrorWithLogger(logger, errors.New("unexpected pod event with both old/new values as nil, ignoring"), "Invalid pod event")
 		return nil
 	}
 	// A pod that cannot be in endpoints before or after the event cannot affect any endpoints.
@@ -259,7 +261,7 @@ func podEndpointsChanged(oldPod, newPod *v1.Pod) (bool, bool) {
 	return false, labelsChanged
 }
 
-func getPodFromObject(obj interface{}) *v1.Pod {
+func getPodFromObject(logger klog.Logger, obj interface{}) *v1.Pod {
 	if obj == nil {
 		return nil
 	}
@@ -269,12 +271,12 @@ func getPodFromObject(obj interface{}) *v1.Pod {
 	// If we reached here it means the pod was deleted but its final state is unrecorded.
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, errors.New("couldn't get object from tombstone"), "Unexpected object type", "object", obj)
 		return nil
 	}
 	pod, ok := tombstone.Obj.(*v1.Pod)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Pod: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, errors.New("tombstone contained object that is not a Pod"), "Unexpected object type", "object", obj)
 		return nil
 	}
 	return pod

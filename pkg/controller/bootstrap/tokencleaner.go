@@ -96,13 +96,13 @@ func NewTokenCleaner(ctx context.Context, cl clientset.Interface, secrets corein
 				case *v1.Secret:
 					return t.Type == bootstrapapi.SecretTypeBootstrapToken && t.Namespace == e.tokenSecretNamespace
 				default:
-					utilruntime.HandleError(fmt.Errorf("object passed to %T that is not expected: %T", e, obj))
+					utilruntime.HandleErrorWithLogger(logger, nil, "Object passed to handler is not expected", "handler", fmt.Sprintf("%T", e), "object", fmt.Sprintf("%T", obj))
 					return false
 				}
 			},
 			Handler: cache.ResourceEventHandlerFuncs{
-				AddFunc:    e.enqueueSecrets,
-				UpdateFunc: func(oldSecret, newSecret interface{}) { e.enqueueSecrets(newSecret) },
+				AddFunc:    func(obj interface{}) { e.enqueueSecrets(logger, obj) },
+				UpdateFunc: func(oldSecret, newSecret interface{}) { e.enqueueSecrets(logger, newSecret) },
 			},
 		},
 		cache.HandlerOptions{
@@ -138,10 +138,10 @@ func (tc *TokenCleaner) Run(ctx context.Context) {
 	<-ctx.Done()
 }
 
-func (tc *TokenCleaner) enqueueSecrets(obj interface{}) {
+func (tc *TokenCleaner) enqueueSecrets(logger klog.Logger, obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to get key for secret")
 		return
 	}
 	tc.queue.Add(key)
@@ -163,7 +163,7 @@ func (tc *TokenCleaner) processNextWorkItem(ctx context.Context) bool {
 
 	if err := tc.syncFunc(ctx, key); err != nil {
 		tc.queue.AddRateLimited(key)
-		utilruntime.HandleError(fmt.Errorf("Sync %v failed with : %v", key, err))
+		utilruntime.HandleErrorWithContext(ctx, err, "Sync failed", "key", key)
 		return true
 	}
 
@@ -218,7 +218,7 @@ func (tc *TokenCleaner) evalSecret(ctx context.Context, o interface{}) {
 	} else if ttl > 0 {
 		key, err := controller.KeyFunc(o)
 		if err != nil {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithLogger(logger, err, "Failed to get key for secret")
 			return
 		}
 		tc.queue.AddAfter(key, ttl)
