@@ -214,6 +214,7 @@ func (o *CreateOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []s
 		editOptions.ApplyAnnotation = o.CreateAnnotation
 		editOptions.RecordFlags = o.RecordFlags
 		editOptions.FieldManager = "kubectl-create"
+		editOptions.WindowsLineEndings = cmdutil.GetFlagBool(cmd, "windows-line-endings")
 		if err := editOptions.Complete(f, []string{}, cmd); err != nil {
 			return err
 		}
