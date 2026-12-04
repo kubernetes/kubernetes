@@ -191,7 +191,8 @@ func NewPodCertificatesSigner(
 	c.queue = workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.DefaultTypedControllerRateLimiter[types.NamespacedName](),
 		workqueue.TypedRateLimitingQueueConfig[types.NamespacedName]{
-			Name: c.Name(),
+			Name:   c.Name(),
+			Logger: new(klog.LoggerWithName(klog.FromContext(ctx), c.Name())),
 		},
 	)
 	c.eventBroadcaster = record.NewBroadcaster(record.WithContext(ctx))
