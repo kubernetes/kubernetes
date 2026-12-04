@@ -40,6 +40,7 @@ import (
 	"k8s.io/apiserver/pkg/cel/environment"
 	"k8s.io/apiserver/pkg/util/webhook"
 	"k8s.io/client-go/util/jsonpath"
+	"k8s.io/klog/v2"
 
 	"k8s.io/kubernetes/pkg/apis/admissionregistration"
 	admissionregistrationv1 "k8s.io/kubernetes/pkg/apis/admissionregistration/v1"
@@ -1315,7 +1316,7 @@ func createCompiler(allowComposition bool) plugincel.Compiler {
 	compiler, err := plugincel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
 	if err != nil {
 		// should never happen, but cannot panic either.
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(klog.Background(), err, "Creating composited CEL compiler failed, falling back to stateless compiler")
 		return plugincel.NewCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
 	}
 	return compiler
