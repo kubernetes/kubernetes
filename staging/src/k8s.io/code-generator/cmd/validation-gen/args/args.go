@@ -34,8 +34,9 @@ const DefaultTagPrefix = "k8s:"
 var tagPrefixRE = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_.-]*:)*$`)
 
 type Args struct {
-	OutputFile   string
-	ReadOnlyPkgs []string // Always consider these as last-ditch possibilities for validations.
+	OutputFile           string
+	DropFieldsOutputFile string
+	ReadOnlyPkgs          []string // Always consider these as last-ditch possibilities for validations.
 	GoHeaderFile string
 	PrintDocs    bool
 	// TestOutputRoot, when non-empty, enables coverage test fixture
@@ -82,6 +83,8 @@ func New() *Args {
 func (args *Args) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&args.OutputFile, "output-file", "generated.validations.go",
 		"the name of the file to be generated")
+	fs.StringVar(&args.DropFieldsOutputFile, "dropfields-output-file", "",
+		"if non-empty, also emit +k8s:dropField support to this file")
 	fs.StringSliceVar(&args.ReadOnlyPkgs, "readonly-pkg", args.ReadOnlyPkgs,
 		"the import path of a package whose validation can be used by generated code, but is not being generated for")
 	fs.StringVar(&args.GoHeaderFile, "go-header-file", "",

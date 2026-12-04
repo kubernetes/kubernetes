@@ -71,6 +71,18 @@ func (itv ifTagValidator) GetValidations(context Context, tag codetags.Tag) (Val
 		return Validations{}, err
 	}
 
+	if len(validations.DropFieldRules) > 0 {
+		opt := DropOption{Option: optionArg.Value, Enabled: itv.enabled}
+		rules := make([]DropFieldRule, len(validations.DropFieldRules))
+		for i, r := range validations.DropFieldRules {
+			opts := make([]DropOption, 0, len(r.Options)+1)
+			opts = append(opts, opt)
+			opts = append(opts, r.Options...)
+			rules[i] = DropFieldRule{Options: opts}
+		}
+		validations.DropFieldRules = rules
+	}
+
 	return WrapFunctions(validations, func(fn FunctionGen, scope DeferredScope) FunctionGen {
 		objType := context.Type
 		if scope == ParentContext {

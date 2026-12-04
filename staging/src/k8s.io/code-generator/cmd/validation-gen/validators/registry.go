@@ -131,6 +131,12 @@ func (reg *registry) ExtractValidations(context Context, tags ...codetags.Tag) (
 		return Validations{}, err
 	}
 
+	for _, rule := range validations.DropFieldRules {
+		if len(rule.Options) == 0 {
+			return Validations{}, fmt.Errorf("+%s must be used with +%s or +%s", dropFieldTagName, ifDisabledTag, ifEnabledTag)
+		}
+	}
+
 	return validations, nil
 }
 

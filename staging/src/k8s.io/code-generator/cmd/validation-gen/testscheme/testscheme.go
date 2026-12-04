@@ -48,8 +48,14 @@ import (
 // to also be used as a scheme builder.
 // Must only be used with tests that perform all registration before calls to validate.
 type Scheme struct {
-	validationFuncs    map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
-	registrationErrors field.ErrorList
+	validationFuncs       map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
+	dropFieldInfoByType   map[reflect.Type]dropFieldInfo
+	registrationErrors    field.ErrorList
+}
+
+type dropFieldInfo struct {
+	gates []string
+	drop  func(op operation.Operation, object, oldObject interface{})
 }
 
 // New creates a new Scheme.
@@ -61,6 +67,21 @@ func New() *Scheme {
 // Last writer wins.
 func (s *Scheme) AddValidationFunc(srcType any, fn func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList) {
 	s.validationFuncs[reflect.TypeOf(srcType)] = fn
+}
+
+// AddDropFieldFuncs registers a type's field-dropping support.
+func (s *Scheme) AddDropFieldFuncs(srcType any, gates []string, drop func(op operation.Operation, object, oldObject interface{})) {
+	if s.dropFieldInfoByType == nil {
+		s.dropFieldInfoByType = map[reflect.Type]dropFieldInfo{}
+	}
+	s.dropFieldInfoByType[reflect.TypeOf(srcType)] = dropFieldInfo{gates: gates, drop: drop}
+}
+
+// DropDisabledFields runs the registered field-dropping function for object.
+func (s *Scheme) DropDisabledFields(op operation.Operation, object, oldObject any) {
+	if info, ok := s.dropFieldInfoByType[reflect.TypeOf(object)]; ok && info.drop != nil {
+		info.drop(op, object, oldObject)
+	}
 }
 
 // Validate validates an object using the registered validation function.

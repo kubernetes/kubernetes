@@ -18,6 +18,7 @@ package validators
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -95,6 +96,33 @@ func (lm *listMetadata) check() error {
 	}
 
 	return nil
+}
+
+// ListMapKeyMembers returns the list-map key members for a field if it has
+// map list semantics (e.g. +k8s:listType=map) and at least one key member.
+func ListMapKeyMembers(fieldPath string, fieldType *types.Type) []*types.Member {
+	lm := lookupListMeta(fieldPath, fieldType)
+	if lm != nil && lm.semantic == semanticMap && len(lm.keyMembers) > 0 {
+		return slices.Clone(lm.keyMembers)
+	}
+	return nil
+}
+
+// ListSemantic returns the list semantic ("atomic", "set", "map", or "")
+// recorded for a list field.
+func ListSemantic(fieldPath string, fieldType *types.Type) string {
+	if lm := lookupListMeta(fieldPath, fieldType); lm != nil {
+		return string(lm.semantic)
+	}
+	return ""
+}
+
+func lookupListMeta(fieldPath string, fieldType *types.Type) *listMetadata {
+	lm := globalListMeta[fieldPath]
+	if lm == nil && fieldType != nil {
+		lm = globalListMeta[fieldType.String()]
+	}
+	return lm
 }
 
 // makeListMapMatchFunc generates a function that compares two list-map
