@@ -843,6 +843,9 @@ func (q *Quantity) AsInt64() (int64, bool) {
 //
 // This function is unsafe to call concurrently with method calls from other
 // goroutines (even to read-only methods).
+//
+// Deprecated: ToDec is deprecated since it exposes the internal inf.Dec representation.
+// Remove all calls since Quantity promotes to inf.Dec automatically when needed.
 func (q *Quantity) ToDec() *Quantity {
 	if q.d.Dec == nil {
 		q.d.Dec = q.i.AsDec()
@@ -853,6 +856,9 @@ func (q *Quantity) ToDec() *Quantity {
 
 // AsDec returns the quantity as represented by a scaled inf.Dec. The returned
 // quantity is a copy to avoid accidentally modifying the original.
+//
+// Deprecated: AsDec is deprecated since it exposes the internal inf.Dec representation.
+// Use Quantity methods directly instead, such as Cmp, Add, Sub, etc.
 func (q *Quantity) AsDec() *inf.Dec {
 	if q.d.Dec != nil {
 		return new(inf.Dec).Set(q.d.Dec)
@@ -1190,6 +1196,10 @@ func (q *Quantity) UnmarshalCBOR(value []byte) error {
 
 // NewDecimalQuantity returns a new Quantity representing the given
 // value in the given format.
+//
+// Deprecated: NewDecimalQuantity is deprecated since it exposes the internal inf.Dec
+// representation. Use NewQuantity, NewMilliQuantity, NewScaledQuantity, or ParseQuantity
+// instead.
 func NewDecimalQuantity(b inf.Dec, format Format) *Quantity {
 	return &Quantity{
 		// b is a shallow copy and shares the big.Int.abs slice from the original, so we make a defensive copy.
