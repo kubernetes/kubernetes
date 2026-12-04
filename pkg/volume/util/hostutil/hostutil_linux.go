@@ -186,13 +186,15 @@ func findMountInfo(path, mountInfoPath string) (mount.MountInfo, error) {
 		return mount.MountInfo{}, err
 	}
 
-	// process /proc/xxx/mountinfo in backward order and find the first mount
-	// point that is prefix of 'path' - that's the mount where path resides
+	// Find the longest mount point that is a prefix of 'path' - that's the
+	// mount where path resides. Note that the entries are not necessarily
+	// sorted (e.g. "/" may come after "/dev"). If several mounts are stacked
+	// on the same mount point, the last one is the visible one.
 	var info *mount.MountInfo
-	for i := len(infos) - 1; i >= 0; i-- {
-		if mount.PathWithinBase(path, infos[i].MountPoint) {
+	for i := range infos {
+		if mount.PathWithinBase(path, infos[i].MountPoint) &&
+			(info == nil || len(infos[i].MountPoint) >= len(info.MountPoint)) {
 			info = &infos[i]
-			break
 		}
 	}
 	if info == nil {
