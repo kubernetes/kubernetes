@@ -35,11 +35,7 @@ func TestIsSharedSuccess(t *testing.T) {
 227 62 253:0 /var/lib/docker/devicemapper /var/lib/docker/devicemapper rw,relatime - ext4 /dev/mapper/ssd-root rw,seclabel,data=ordered
 224 62 253:0 /var/lib/docker/devicemapper/test/shared /var/lib/docker/devicemapper/test/shared rw,relatime master:1 shared:44 - ext4 /dev/mapper/ssd-root rw,seclabel,data=ordered
 `
-	tempDir, filename, err := writeFile(successMountInfo)
-	if err != nil {
-		t.Fatalf("cannot create temporary file: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	filename := writeFile(t, successMountInfo)
 
 	tests := []struct {
 		name           string
@@ -120,13 +116,9 @@ func TestIsSharedFailure(t *testing.T) {
 		},
 	}
 	for _, test := range errorTests {
-		tempDir, filename, err := writeFile(test.content)
-		if err != nil {
-			t.Fatalf("cannot create temporary file: %v", err)
-		}
-		defer os.RemoveAll(tempDir)
+		filename := writeFile(t, test.content)
 
-		_, err = isShared("/", filename)
+		_, err := isShared("/", filename)
 		if err == nil {
 			t.Errorf("test %q: expected error, got none", test.name)
 		}
@@ -141,11 +133,7 @@ func TestGetSELinuxSupport(t *testing.T) {
 227 62 253:0 /var/lib/docker/devicemapper /var/lib/docker/devicemapper rw,relatime - ext4 /dev/mapper/ssd-root rw,seclabel,data=ordered
 150 23 1:58 / /media/nfs_vol rw,relatime shared:89 - nfs4 172.18.4.223:/srv/nfs rw,vers=4.0,rsize=524288,wsize=524288,namlen=255,hard,proto=tcp,port=0,timeo=600,retrans=2,sec=sys,clientaddr=172.18.4.223,local_lock=none,addr=172.18.4.223
 `
-	tempDir, filename, err := writeFile(info)
-	if err != nil {
-		t.Fatalf("cannot create temporary file: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	filename := writeFile(t, info)
 
 	tests := []struct {
 		name           string
@@ -190,18 +178,13 @@ func TestGetSELinuxSupport(t *testing.T) {
 	}
 }
 
-func writeFile(content string) (string, string, error) {
-	tempDir, err := os.MkdirTemp("", "mounter_shared_test")
-	if err != nil {
-		return "", "", err
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	filename := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(filename, []byte(content), 0600); err != nil {
+		t.Fatalf("cannot create temporary file: %v", err)
 	}
-	filename := filepath.Join(tempDir, "mountinfo")
-	err = os.WriteFile(filename, []byte(content), 0600)
-	if err != nil {
-		os.RemoveAll(tempDir)
-		return "", "", err
-	}
-	return tempDir, filename, nil
+	return filename
 }
 
 func TestGetSELinuxMountContext(t *testing.T) {
@@ -211,11 +194,7 @@ func TestGetSELinuxMountContext(t *testing.T) {
 82 62 0:43 / /var/lib/foo rw,relatime shared:32 - tmpfs tmpfs rw
 83 63 0:44 / /var/lib/bar rw,relatime - tmpfs tmpfs rw
 `
-	tempDir, filename, err := writeFile(info)
-	if err != nil {
-		t.Fatalf("cannot create temporary file: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	filename := writeFile(t, info)
 
 	tests := []struct {
 		name            string
