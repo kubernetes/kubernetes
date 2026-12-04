@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/klog/v2"
 )
 
 // GenerateOptions encapsulates attributes for table generation.
@@ -125,7 +126,7 @@ func (h *HumanReadableGenerator) GenerateTable(obj runtime.Object, options Gener
 func (h *HumanReadableGenerator) TableHandler(columnDefinitions []metav1.TableColumnDefinition, printFunc interface{}) error {
 	printFuncValue := reflect.ValueOf(printFunc)
 	if err := ValidateRowPrintHandlerFunc(printFuncValue); err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to register print function: %v", err))
+		utilruntime.HandleErrorWithLogger(klog.Background(), err, "Unable to register print function")
 		return err
 	}
 	entry := &handlerEntry{
@@ -136,7 +137,7 @@ func (h *HumanReadableGenerator) TableHandler(columnDefinitions []metav1.TableCo
 	objType := printFuncValue.Type().In(0)
 	if _, ok := h.handlerMap[objType]; ok {
 		err := fmt.Errorf("registered duplicate printer for %v", objType)
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(klog.Background(), err, "Registering print function failed")
 		return err
 	}
 	h.handlerMap[objType] = entry
