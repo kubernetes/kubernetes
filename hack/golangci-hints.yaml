@@ -111,6 +111,12 @@ linters:
         text: should not depend on the testing package
         path: /([^/]*testing|[^/]*test|test[^/]*)/|test/declarative_validation/|_test.go$
 
+      # Prevent new usages of Quantity functions that expose the internal inf.Dec representation.
+      - linters:
+          - forbidigo
+        text: "exposes the internal inf.Dec representation"
+        path: ^staging/src/k8s\.io/apimachinery/pkg/api/resource/
+
       # The Kubernetes naming convention for conversion functions uses underscores
       # and intentionally deviates from normal Go conventions to make those function
       # names more readable. Same for SetDefaults_* and ValidateCustom_*.
@@ -581,6 +587,13 @@ linters:
               desc: "ktesting is allowed only in test files"
             - pkg: "k8s.io/client-go/ktesting"
               desc: "ktesting is allowed only in test files"
+        quantity-inf-dec:
+          files:
+            - $all
+            - "!**/staging/src/k8s.io/apimachinery/pkg/api/resource/**"
+          deny:
+            - pkg: "gopkg.in/inf.v0"
+              desc: "gopkg.in/inf.v0 is an internal implementation detail of resource.Quantity. Use Quantity methods instead."
             # Normal packages exempted above also must not be used in production code.
             # depguard wants a prefix here, so we would need to list packages explicitly
             # instead of using wildcards as above.
@@ -618,6 +631,9 @@ linters:
           msg: Production code should not depend on the testing package. Helper packages should be more flexible and support other implementations like ktesting.TContext. Replace with a locally-defined interface or some pre-defined one like test/utils.TB or ktesting.TB. Choose based on the context and which dependencies are acceptable.
           # Exceptions are listed above under rules.
           # testing.B is not checked because there are some (rare) valid usages and it's less common anyway, so we don't need to enforce anything.
+        - pattern: \.(AsDec|ToDec|NewDecimalQuantity)$
+          pkg: ^k8s\.io/apimachinery/pkg/api/resource$
+          msg: "exposes the internal inf.Dec representation and is unsafe or prone to scale overflow. Use Quantity methods instead."
         - pattern: ^gomega\.BeTrue$
           pkg: ^github.com/onsi/gomega$
           msg: "it does not produce a good failure message - use BeTrueBecause with an explicit printf-style failure message instead, or plain Go: if ... { ginkgo.Fail(...) }"
