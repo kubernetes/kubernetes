@@ -34,7 +34,7 @@ import (
 func TestUntil(t *testing.T) {
 	ch := make(chan struct{})
 	close(ch)
-	Until(func() {
+	Until(func() { // nolint:logcheck // Testing the non-contextual API.
 		t.Fatal("should not have been invoked")
 	}, 0, ch)
 
@@ -44,7 +44,7 @@ func TestUntil(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		Until(func() {
+		Until(func() { // nolint:logcheck // Testing the non-contextual API.
 			called <- struct{}{}
 		}, 0, ch)
 		close(called)
@@ -82,7 +82,7 @@ func TestUntilWithContext(t *testing.T) {
 func TestNonSlidingUntil(t *testing.T) {
 	ch := make(chan struct{})
 	close(ch)
-	NonSlidingUntil(func() {
+	NonSlidingUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 		t.Fatal("should not have been invoked")
 	}, 0, ch)
 
@@ -92,7 +92,7 @@ func TestNonSlidingUntil(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		NonSlidingUntil(func() {
+		NonSlidingUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 			called <- struct{}{}
 		}, 0, ch)
 		close(called)
@@ -131,7 +131,7 @@ func TestUntilReturnsImmediately(t *testing.T) {
 	now := time.Now()
 	ch := make(chan struct{})
 	var attempts int
-	Until(func() {
+	Until(func() { // nolint:logcheck // Testing the non-contextual API.
 		attempts++
 		if attempts > 1 {
 			t.Fatalf("invoked after close of channel")
@@ -148,7 +148,7 @@ func TestJitterUntil(t *testing.T) {
 	// if a channel is closed JitterUntil never calls function f
 	// and returns immediately
 	close(ch)
-	JitterUntil(func() {
+	JitterUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 		t.Fatal("should not have been invoked")
 	}, 0, 1.0, true, ch)
 
@@ -158,7 +158,7 @@ func TestJitterUntil(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		JitterUntil(func() {
+		JitterUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 			called <- struct{}{}
 		}, 0, 1.0, true, ch)
 		close(called)
@@ -196,7 +196,7 @@ func TestJitterUntilWithContext(t *testing.T) {
 func TestJitterUntilReturnsImmediately(t *testing.T) {
 	now := time.Now()
 	ch := make(chan struct{})
-	JitterUntil(func() {
+	JitterUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 		close(ch)
 	}, 30*time.Second, 1.0, true, ch)
 	if now.Add(25 * time.Second).Before(time.Now()) {
@@ -225,7 +225,7 @@ func TestJitterUntilRecoversPanic(t *testing.T) {
 	}
 
 	ch := make(chan struct{})
-	JitterUntil(func() {
+	JitterUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 		called++
 		if called > 2 {
 			close(ch)
@@ -248,7 +248,7 @@ func TestJitterUntilNegativeFactor(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		JitterUntil(func() {
+		JitterUntil(func() { // nolint:logcheck // Testing the non-contextual API.
 			called <- struct{}{}
 			<-received
 		}, time.Second, -30.0, true, ch)
@@ -482,6 +482,7 @@ func TestPollForever(t *testing.T) {
 			return false, nil
 		})
 
+		//nolint:logcheck // deliberately tests the deprecated API
 		if err := PollInfinite(time.Microsecond, f); err != nil {
 			errc <- fmt.Errorf("unexpected error %v", err)
 		}
@@ -669,7 +670,7 @@ func TestPollUntil(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		PollUntil(time.Microsecond, ConditionFunc(func() (bool, error) {
+		_ = PollUntil(time.Microsecond, ConditionFunc(func() (bool, error) { // nolint:logcheck // Testing the non-contextual API.
 			called <- true
 			return false, nil
 		}), stopCh)
