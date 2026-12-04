@@ -85,6 +85,10 @@ const (
 	// we switch into "large cluster mode" and optimize for iptables
 	// performance over iptables debuggability
 	largeClusterEndpointsThreshold = 1000
+
+	// nfacct-based packet counters
+	ctStateInvalidDroppedPacketsCounter      = "ct_state_invalid_dropped_pkts"
+	localhostNodePortsAcceptedPacketsCounter = "localhost_nps_accepted_pkts"
 )
 
 const sysctlNFConntrackTCPBeLiberal = "net/netfilter/nf_conntrack_tcp_be_liberal"
@@ -94,6 +98,7 @@ func newDualStackProxier(
 	ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipts map[v1.IPFamily]utiliptables.Interface,
+	nfacctRunner nfacct.Interface,
 	sysctl utilsysctl.Interface,
 	localDetectors map[v1.IPFamily]proxyutil.LocalTrafficDetector,
 	nodeName string,
@@ -102,14 +107,16 @@ func newDualStackProxier(
 	healthzServer *healthcheck.ProxyHealthServer,
 ) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := newProxier(ctx, config, v1.IPv4Protocol, ipts[v1.IPv4Protocol], sysctl,
+	ipv4Proxier, err := newProxier(ctx, config, v1.IPv4Protocol,
+		ipts[v1.IPv4Protocol], nfacctRunner, sysctl,
 		localDetectors[v1.IPv4Protocol], nodeName, nodeIPs[v1.IPv4Protocol],
 		recorder, healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv4 proxier: %v", err)
 	}
 
-	ipv6Proxier, err := newProxier(ctx, config, v1.IPv6Protocol, ipts[v1.IPv6Protocol], sysctl,
+	ipv6Proxier, err := newProxier(ctx, config, v1.IPv6Protocol,
+		ipts[v1.IPv6Protocol], nfacctRunner, sysctl,
 		localDetectors[v1.IPv6Protocol], nodeName, nodeIPs[v1.IPv6Protocol],
 		recorder, healthzServer)
 	if err != nil {
@@ -192,9 +199,6 @@ type Proxier struct {
 	networkInterfacer proxyutil.NetworkInterfacer
 
 	logger klog.Logger
-
-	// nfAcctCounters can be used to determine if a counter exist in the nfacct subsystem.
-	nfAcctCounters map[string]bool
 }
 
 // Proxier implements proxy.Proxier
@@ -205,6 +209,7 @@ func newProxier(ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipFamily v1.IPFamily,
 	ipt utiliptables.Interface,
+	nfacctRunner nfacct.Interface,
 	sysctl utilsysctl.Interface,
 	localDetector proxyutil.LocalTrafficDetector,
 	nodeName string,
@@ -235,10 +240,6 @@ func newProxier(ctx context.Context,
 	logger.V(2).Info("Using iptables mark for masquerade", "mark", masqueradeMark)
 
 	serviceHealthServer := healthcheck.NewServiceHealthServer(nodeName, recorder, nodePortAddresses, healthzServer, ipFamily)
-	nfacctRunner, err := nfacct.New()
-	if err != nil {
-		logger.Error(err, "Failed to create nfacct runner, nfacct based metrics won't be available")
-	}
 
 	syncPeriod := config.SyncPeriod.Duration
 	minSyncPeriod := config.MinSyncPeriod.Duration
@@ -273,10 +274,6 @@ func newProxier(ctx context.Context,
 		networkInterfacer:        proxyutil.RealNetwork{},
 		conntrackTCPLiberal:      conntrackTCPLiberal,
 		logger:                   logger,
-		nfAcctCounters: map[string]bool{
-			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: false,
-			metrics.LocalhostNodePortAcceptedNFAcctCounter:     false,
-		},
 	}
 
 	logger.V(2).Info("Iptables sync params", "minSyncPeriod", minSyncPeriod, "syncPeriod", syncPeriod, "maxSyncPeriod", proxyutil.FullSyncPeriod)
@@ -681,18 +678,6 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				return
 			}
 		}
-
-		// ensure the nfacct counters
-		if proxier.nfacct != nil {
-			for name := range proxier.nfAcctCounters {
-				if err := proxier.nfacct.Ensure(name); err != nil {
-					proxier.nfAcctCounters[name] = false
-					proxier.logger.Error(err, "Failed to create nfacct counter; the corresponding metric will not be updated", "counter", name)
-				} else {
-					proxier.nfAcctCounters[name] = true
-				}
-			}
-		}
 	}
 
 	//
@@ -997,14 +982,14 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Jump to the external destination chain.  For better or for
 				// worse, nodeports are not subect to loadBalancerSourceRanges,
 				// and we can't change that.
-				if proxier.localhostNodePorts && proxier.ipFamily == v1.IPv4Protocol && proxier.nfAcctCounters[metrics.LocalhostNodePortAcceptedNFAcctCounter] {
+				if proxier.localhostNodePorts && proxier.ipFamily == v1.IPv4Protocol && proxier.nfacct != nil {
 					natRules.Write(
 						"-A", string(kubeNodePortsChain),
 						"-m", "comment", "--comment", svcPortNameString,
 						"-m", protocol, "-p", protocol,
 						"-d", "127.0.0.0/8",
 						"--dport", strconv.Itoa(svcInfo.NodePort()),
-						"-m", "nfacct", "--nfacct-name", metrics.LocalhostNodePortAcceptedNFAcctCounter,
+						"-m", "nfacct", "--nfacct-name", localhostNodePortsAcceptedPacketsCounter,
 						"-j", string(externalTrafficChain))
 				}
 				natRules.Write(
@@ -1308,9 +1293,9 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			"-m", "conntrack",
 			"--ctstate", "INVALID",
 		}
-		if proxier.nfAcctCounters[metrics.IPTablesCTStateInvalidDroppedNFAcctCounter] {
+		if proxier.nfacct != nil {
 			rule = append(rule,
-				"-m", "nfacct", "--nfacct-name", metrics.IPTablesCTStateInvalidDroppedNFAcctCounter,
+				"-m", "nfacct", "--nfacct-name", ctStateInvalidDroppedPacketsCounter,
 			)
 		}
 		rule = append(rule,

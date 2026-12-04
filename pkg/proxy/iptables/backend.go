@@ -32,6 +32,7 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
+	"k8s.io/kubernetes/pkg/proxy/util/nfacct"
 	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
 )
 
@@ -42,7 +43,8 @@ type Backend struct {
 	config      *proxyconfigapi.KubeProxyConfiguration
 	nodeManager nodemanager.NodeManager
 
-	ipts map[v1.IPFamily]utiliptables.Interface
+	ipts   map[v1.IPFamily]utiliptables.Interface
+	nfacct nfacct.Interface
 }
 
 func init() {
@@ -60,6 +62,19 @@ func (backend *Backend) Init(ctx context.Context, config *proxyconfigapi.KubePro
 		return fmt.Errorf("iptables is not available on this host: %w", err)
 	}
 	backend.ipts = ipts
+
+	backend.nfacct, err = nfacct.New()
+	if err == nil {
+		for _, counter := range []string{ctStateInvalidDroppedPacketsCounter, localhostNodePortsAcceptedPacketsCounter} {
+			if err = backend.nfacct.Ensure(counter); err != nil {
+				backend.nfacct = nil
+				break
+			}
+		}
+	}
+	if err != nil {
+		klog.FromContext(ctx).Info("NFAcct subsystem is not available; some metrics will not be registered", "error", err)
+	}
 
 	return nil
 }
@@ -117,6 +132,7 @@ func (backend *Backend) NewProxier(
 			ctx,
 			backend.config,
 			backend.ipts,
+			backend.nfacct,
 			utilsysctl.New(),
 			localDetectors,
 			backend.nodeManager.Name(),
@@ -133,6 +149,7 @@ func (backend *Backend) NewProxier(
 			backend.config,
 			primaryIPFamily,
 			backend.ipts[primaryIPFamily],
+			backend.nfacct,
 			utilsysctl.New(),
 			localDetectors[primaryIPFamily],
 			backend.nodeManager.Name(),
