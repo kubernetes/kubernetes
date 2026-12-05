@@ -2066,6 +2066,44 @@ func TestToken(t *testing.T) {
 			},
 		},
 		{
+			name: "mldsa-44-remote-keys",
+			options: Options{
+				JWTAuthenticator: apiserver.JWTAuthenticator{
+					Issuer: apiserver.Issuer{
+						URL:          "https://auth.example.com",
+						DiscoveryURL: "{{.URL}}/.well-known/openid-configuration",
+						Audiences:    []string{"my-client"},
+					},
+					ClaimMappings: apiserver.ClaimMappings{
+						Username: apiserver.PrefixedClaimOrExpression{
+							Claim:  "username",
+							Prefix: new(""),
+						},
+					},
+				},
+				SupportedSigningAlgs: []string{"ML-DSA-44"},
+				now:                  func() time.Time { return now },
+			},
+			signingKey: loadMLDSAPrivKey(t, "testdata/mldsa_1.pem", jose.MLDSA44),
+			pubKeys: []*jose.JSONWebKey{
+				loadMLDSAKey(t, "testdata/mldsa_1.pem", jose.MLDSA44),
+			},
+			claims: fmt.Sprintf(`{
+				"iss": "https://auth.example.com",
+				"aud": "my-client",
+				"username": "jane",
+				"exp": %d
+			}`, valid.Unix()),
+			openIDConfig: `{
+					"issuer": "https://auth.example.com",
+					"jwks_uri": "{{.URL}}/.testing/keys"
+			}`,
+			fetchKeysFromRemote: true,
+			want: &user.DefaultInfo{
+				Name: "jane",
+			},
+		},
+		{
 			name: "not-https",
 			options: Options{
 				JWTAuthenticator: apiserver.JWTAuthenticator{
