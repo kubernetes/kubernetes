@@ -448,12 +448,19 @@ func mapFromUnstructured(sv, dv reflect.Value, ctx *fromUnstructuredContext) err
 		return nil
 	}
 	dv.Set(reflect.MakeMap(dt))
+
+	pathLen := len(ctx.parentPath)
+	defer func() {
+		ctx.parentPath = ctx.parentPath[:pathLen]
+	}()
 	for _, key := range sv.MapKeys() {
 		value := reflect.New(dt.Elem()).Elem()
 		if val := unwrapInterface(sv.MapIndex(key)); val.IsValid() {
+			ctx.pushKey(key.String())
 			if err := fromUnstructured(val, value, ctx); err != nil {
 				return err
 			}
+			ctx.parentPath = ctx.parentPath[:pathLen]
 		} else {
 			value.Set(reflect.Zero(dt.Elem()))
 		}
