@@ -1086,6 +1086,249 @@ func checkCacheElements(cache *testWatchCache) bool {
 	return true
 }
 
+// TestShrinkIfIdleLocked covers the burst-then-quiesce case from
+// https://github.com/kubernetes/kubernetes/issues/139250. resizeCacheLocked
+// runs only from updateCache, and only while the ring is full, so a ring
+// that grew during a burst and then stops receiving events never shrinks.
+func TestShrinkIfIdleLocked(t *testing.T) {
+	tests := []struct {
+		name               string
+		eventCount         int
+		cacheCapacity      int
+		startIndex         int
+		lowerBoundCapacity int
+		// interval is the time between adjacent loaded events.
+		interval time.Duration
+		// nowOffset is added to the timestamp of the last loaded event.
+		nowOffset           time.Duration
+		expectCapacity      int
+		expectStartIndex    int
+		expectEventsRemoved bool
+	}{
+		{
+			name:               "burst subsides, ring not full: idle shrink reclaims capacity the event path cannot",
+			eventCount:         2,
+			cacheCapacity:      8,
+			lowerBoundCapacity: 2,
+			interval:           time.Second,
+			nowOffset:          DefaultEventFreshDuration + time.Second,
+			expectCapacity:     4,
+			expectStartIndex:   0,
+		},
+		{
+			name:               "partially filled wrapped ring does not move startIndex backwards",
+			eventCount:         2,
+			cacheCapacity:      8,
+			startIndex:         5,
+			lowerBoundCapacity: 2,
+			interval:           time.Second,
+			nowOffset:          DefaultEventFreshDuration + time.Second,
+			expectCapacity:     4,
+			expectStartIndex:   5,
+		},
+		{
+			name:               "idle but still fresh: no shrink yet",
+			eventCount:         2,
+			cacheCapacity:      8,
+			lowerBoundCapacity: 2,
+			interval:           time.Second,
+			nowOffset:          DefaultEventFreshDuration / 2,
+			expectCapacity:     8,
+			expectStartIndex:   0,
+		},
+		{
+			name:               "empty ring shrinks toward the lower bound",
+			eventCount:         0,
+			cacheCapacity:      8,
+			startIndex:         5,
+			lowerBoundCapacity: 2,
+			expectCapacity:     4,
+			expectStartIndex:   5,
+		},
+		{
+			name:               "already at lower bound: no-op",
+			eventCount:         2,
+			cacheCapacity:      2,
+			lowerBoundCapacity: 2,
+			interval:           time.Second,
+			nowOffset:          DefaultEventFreshDuration * 10,
+			expectCapacity:     2,
+			expectStartIndex:   0,
+		},
+		{
+			name:                "full idle ring shrinks by evicting stale events",
+			eventCount:          8,
+			cacheCapacity:       8,
+			lowerBoundCapacity:  2,
+			interval:            time.Second,
+			nowOffset:           DefaultEventFreshDuration + time.Second,
+			expectCapacity:      4,
+			expectStartIndex:    4,
+			expectEventsRemoved: true,
+		},
+		{
+			name:                "wrapped full ring evicts the stale prefix without decreasing startIndex",
+			eventCount:          8,
+			cacheCapacity:       8,
+			startIndex:          3,
+			lowerBoundCapacity:  2,
+			interval:            time.Second,
+			nowOffset:           DefaultEventFreshDuration + time.Second,
+			expectCapacity:      4,
+			expectStartIndex:    7,
+			expectEventsRemoved: true,
+		},
+		{
+			name:                "partially stale ring halves but keeps every fresh event",
+			eventCount:          6,
+			cacheCapacity:       8,
+			lowerBoundCapacity:  2,
+			interval:            DefaultEventFreshDuration / 2,
+			expectCapacity:      4,
+			expectStartIndex:    2,
+			expectEventsRemoved: true,
+		},
+		{
+			name:                "halving would drop fresh events, so shrink only as far as the fresh suffix",
+			eventCount:          8,
+			cacheCapacity:       8,
+			lowerBoundCapacity:  2,
+			interval:            DefaultEventFreshDuration / 6,
+			expectCapacity:      7,
+			expectStartIndex:    1,
+			expectEventsRemoved: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := newTestWatchCache(test.cacheCapacity, DefaultEventFreshDuration, &cache.Indexers{})
+			defer store.Stop()
+			store.history.cache = make([]*watchCacheEvent, test.cacheCapacity)
+			store.history.startIndex = test.startIndex
+			store.history.lowerBoundCapacity = test.lowerBoundCapacity
+			loadEventWithDuration(store, test.eventCount, test.interval)
+
+			now := store.config.clock.Now().
+				Add(time.Duration(test.interval.Nanoseconds() * int64(max(test.eventCount-1, 0)))).
+				Add(test.nowOffset)
+
+			if test.eventCount > 0 && test.eventCount < test.cacheCapacity {
+				// The event-driven path refuses to resize a ring that is not full.
+				store.history.resizeCacheLocked(now)
+				if store.history.capacity != test.cacheCapacity {
+					t.Fatalf("resizeCacheLocked changed capacity to %d on a ring that is not full", store.history.capacity)
+				}
+			}
+
+			store.history.shrinkIfIdleLocked(now)
+
+			if store.history.capacity != test.expectCapacity || len(store.history.cache) != test.expectCapacity {
+				t.Errorf("expected capacity %d, got capacity %d and cache length %d", test.expectCapacity, store.history.capacity, len(store.history.cache))
+			}
+			if store.history.startIndex != test.expectStartIndex {
+				t.Errorf("expected startIndex %d, got %d", test.expectStartIndex, store.history.startIndex)
+			}
+			if store.history.endIndex != test.startIndex+test.eventCount {
+				t.Errorf("expected endIndex %d, got %d", test.startIndex+test.eventCount, store.history.endIndex)
+			}
+			if store.history.removedEventSinceRelist != test.expectEventsRemoved {
+				t.Errorf("expected removedEventSinceRelist %v, got %v", test.expectEventsRemoved, store.history.removedEventSinceRelist)
+			}
+			if store.history.startIndex < test.startIndex {
+				t.Errorf("startIndex decreased from %d to %d", test.startIndex, store.history.startIndex)
+			}
+			if !checkCacheElements(store) {
+				t.Errorf("some elements' locations in cache are wrong after shrink")
+			}
+		})
+	}
+}
+
+func TestShrinkIfIdleEvictsStaleHistory(t *testing.T) {
+	store := newTestWatchCache(8, DefaultEventFreshDuration, &cache.Indexers{})
+	defer store.Stop()
+	store.history.lowerBoundCapacity = 2
+	store.history.ResetLocked(10)
+	loadEventWithDuration(store, 8, time.Second)
+	for i := 0; i < 8; i++ {
+		store.history.cache[i].ResourceVersion = uint64(11 + i)
+	}
+	if store.history.removedEventSinceRelist {
+		t.Fatal("loading events into a non-evicting ring should not mark history removed")
+	}
+
+	now := store.config.clock.Now().Add(7 * time.Second).Add(DefaultEventFreshDuration + time.Second)
+	if !store.history.shrinkIfIdleLocked(now) {
+		t.Fatal("expected idle shrink to evict stale events from a full ring")
+	}
+
+	if store.history.capacity != 4 || store.history.startIndex != 4 {
+		t.Fatalf("expected capacity 4 and startIndex 4, got capacity %d startIndex %d", store.history.capacity, store.history.startIndex)
+	}
+	if !store.history.removedEventSinceRelist {
+		t.Fatal("evicting history must set removedEventSinceRelist, or a watch from the list RV silently skips events")
+	}
+	oldest, ok := store.history.oldestServableLocked()
+	if !ok || oldest != 15 {
+		t.Fatalf("expected oldest servable RV 15, got (%d, %v)", oldest, ok)
+	}
+	_, err := store.history.GetIntervalLocked(10, store.RLocker())
+	if err == nil || err.Error() != "too old resource version: 10 (14)" {
+		t.Fatalf("expected watch from the list RV to expire, got %v", err)
+	}
+	if err := store.history.checkResourceVersionLocked(14); err != nil {
+		t.Fatalf("RV 14 is the last expired revision and must still be watchable: %v", err)
+	}
+
+	var got []uint64
+	for event := range store.history.eventsAfterLocked(0) {
+		got = append(got, event.ResourceVersion)
+	}
+	expected := []uint64{15, 16, 17, 18}
+	if len(got) != len(expected) {
+		t.Fatalf("expected remaining RVs %v, got %v", expected, got)
+	}
+	for i := range expected {
+		if got[i] != expected[i] {
+			t.Fatalf("expected remaining RVs %v, got %v", expected, got)
+		}
+	}
+}
+
+func TestShrinkIfIdleStepsDownUntilEventsFit(t *testing.T) {
+	store := newTestWatchCache(16, DefaultEventFreshDuration, &cache.Indexers{})
+	defer store.Stop()
+	store.history.lowerBoundCapacity = 2
+	store.history.startIndex = 2
+	loadEventWithDuration(store, 3, time.Second)
+	now := store.config.clock.Now().Add(2 * time.Second).Add(DefaultEventFreshDuration + time.Second)
+
+	// 16 -> 8 -> 4, still room for 3 events, so startIndex stays put.
+	for _, want := range []int{8, 4} {
+		if store.history.shrinkIfIdleLocked(now) {
+			t.Fatalf("capacity step to %d evicted events that still fit", want)
+		}
+		if store.history.capacity != want || store.history.startIndex != 2 {
+			t.Fatalf("expected capacity %d and startIndex 2, got capacity %d startIndex %d", want, store.history.capacity, store.history.startIndex)
+		}
+	}
+	// 4 -> 2 does not fit 3 events, so the oldest one is dropped.
+	if !store.history.shrinkIfIdleLocked(now) {
+		t.Fatal("expected the step to the lower bound to evict the event that no longer fits")
+	}
+	if store.history.capacity != 2 || store.history.startIndex != 3 || !store.history.removedEventSinceRelist {
+		t.Fatalf("expected capacity 2, startIndex 3, events removed; got capacity %d startIndex %d removed %v", store.history.capacity, store.history.startIndex, store.history.removedEventSinceRelist)
+	}
+	if !checkCacheElements(store) {
+		t.Fatal("cache elements were not preserved across the step-down")
+	}
+	// Another tick has nowhere left to go.
+	if store.history.shrinkIfIdleLocked(now) || store.history.capacity != 2 || store.history.startIndex != 3 {
+		t.Fatalf("expected no further shrink, got capacity %d startIndex %d", store.history.capacity, store.history.startIndex)
+	}
+}
+
 func TestCacheIncreaseDoesNotBreakWatch(t *testing.T) {
 	store := newTestWatchCache(2, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()

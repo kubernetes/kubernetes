@@ -133,6 +133,8 @@ func (w *watchCacheHistory) updateCache(event *watchCacheEvent) {
 // resizeCacheLocked resizes the cache if necessary:
 // - increases capacity by 2x if cache is full and all cached events occurred within last eventFreshDuration.
 // - decreases capacity by 2x when recent quarter of events occurred outside of eventFreshDuration(protect watchCache from flapping).
+// Both branches require the ring to be full, and this runs only when a new
+// event arrives. shrinkIfIdleLocked covers the burst-then-idle case.
 func (w *watchCacheHistory) resizeCacheLocked(eventTime time.Time) {
 	if w.isCacheFullLocked() && eventTime.Sub(w.cache[w.startIndex%w.capacity].RecordTime) < w.eventFreshDuration {
 		capacity := min(w.capacity*2, w.upperBoundCapacity)
@@ -156,20 +158,73 @@ func (w *watchCacheHistory) isCacheFullLocked() bool {
 	return w.endIndex == w.startIndex+w.capacity
 }
 
-// doCacheResizeLocked resize watchCache's event array with different capacity.
+// doCacheResizeLocked resizes the event ring to capacity.
+//
+// A smaller capacity drops the oldest events when they do not fit. Callers
+// may do that only for events already outside eventFreshDuration. The drop
+// is based on the live event count, not the old capacity: those are equal
+// only while the ring is full. On a partially filled ring, setting
+// startIndex to endIndex-capacity can move it backwards and break the
+// "startIndex never decreases" invariant that Replace and isIndexValidLocked
+// rely on.
+//
 // Assumes that lock is already held for write.
 func (w *watchCacheHistory) doCacheResizeLocked(capacity int) {
-	newCache := make([]*watchCacheEvent, capacity)
-	if capacity < w.capacity {
-		// adjust startIndex if cache capacity shrink.
+	eventCount := w.endIndex - w.startIndex
+	if capacity < eventCount {
+		// New capacity cannot hold every event currently in the ring.
+		// Advance startIndex so the newest events that fit are kept.
+		// Dropping history invalidates watches anchored at the list RV.
 		w.startIndex = w.endIndex - capacity
+		w.removedEventSinceRelist = true
 	}
+	newCache := make([]*watchCacheEvent, capacity)
 	for i := w.startIndex; i < w.endIndex; i++ {
 		newCache[i%capacity] = w.cache[i%w.capacity]
 	}
 	w.cache = newCache
 	metrics.RecordsWatchCacheCapacityChange(w.config.groupResource, w.capacity, capacity)
 	w.capacity = capacity
+}
+
+// shrinkIfIdleLocked halves the ring, down to lowerBoundCapacity, once
+// cached events have aged out of eventFreshDuration.
+//
+// resizeCacheLocked only runs from updateCache, and only while the ring is
+// full. A resource whose ring grew for a burst and then stopped receiving
+// events never takes that path, so the backing array stays at the burst
+// capacity. This method is driven by a timer instead (see idleShrinker).
+// It drops only events already outside the retention window, and it steps
+// down by halves so one tick cannot collapse the ring if churn resumes.
+//
+// Returns true when events were evicted.
+// Assumes that lock is already held for write.
+func (w *watchCacheHistory) shrinkIfIdleLocked(now time.Time) bool {
+	if w.capacity <= w.lowerBoundCapacity {
+		return false
+	}
+	eventCount := w.endIndex - w.startIndex
+	// Events that are still inside the retention window must stay.
+	// Zero when the ring is empty or every buffered event is stale.
+	minEventCount := 0
+	if eventCount > 0 {
+		// The ring is ordered oldest to newest. The first fresh event is
+		// the eviction boundary; everything before it has aged out.
+		firstFresh := sort.Search(eventCount, func(i int) bool {
+			return now.Sub(w.cache[(w.startIndex+i)%w.capacity].RecordTime) <= w.eventFreshDuration
+		})
+		if firstFresh == 0 {
+			return false
+		}
+		minEventCount = eventCount - firstFresh
+	}
+	target := max(w.capacity/2, w.lowerBoundCapacity, minEventCount)
+	if target >= w.capacity {
+		return false
+	}
+	startIndex := w.startIndex
+	w.doCacheResizeLocked(target)
+	return w.startIndex > startIndex
 }
 
 // isIndexValidLocked checks if a given index is still valid.

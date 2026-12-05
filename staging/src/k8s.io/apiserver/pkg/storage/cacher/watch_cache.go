@@ -623,6 +623,22 @@ func (w *watchCache) Resync() error {
 	return nil
 }
 
+// shrinkHistoryIfIdle gives the event ring a chance to shrink after a burst
+// subsides. Event-driven resizing in processEvent does not run again once
+// the resource stops receiving events. When the shrink drops events, snapshots
+// older than the new history floor are compacted, matching processEvent.
+func (w *watchCache) shrinkHistoryIfIdle(now time.Time) {
+	w.Lock()
+	defer w.Unlock()
+	if !w.history.shrinkIfIdleLocked(now) {
+		return
+	}
+	if w.history.endIndex == w.history.startIndex {
+		return
+	}
+	w.storage.CompactSnapshotsLocked(w.history.OldestResourceVersionLocked())
+}
+
 func (w *watchCache) getListResourceVersion() uint64 {
 	w.RLock()
 	defer w.RUnlock()

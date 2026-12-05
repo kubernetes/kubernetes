@@ -33,7 +33,10 @@ import (
 // no error is returned, but applyConfiguration is left unpopulated. It is possible
 // that no managed fields were found for the fieldManager because other field managers
 // have taken ownership of all the fields previously owned by the fieldManager. It is
-// also possible the fieldManager never owned fields.
+// also possible the fieldManager never owned fields. The same result is returned when
+// a managed fields entry exists but every owned field is absent from object. That
+// happens for fields the API server accepts and does not persist, such as Secret
+// stringData.
 //
 // The provided object MUST bo a root resource object since subresource objects
 // do not contain their own managed fields. For example, an autoscaling.Scale
@@ -70,6 +73,13 @@ func ExtractInto(object runtime.Object, objectType typed.ParseableType, fieldMan
 	}
 
 	u := typedObj.ExtractItems(fieldset.Leaves()).AsValue().Unstructured()
+	// ExtractItems leaves the value unset when none of the owned fields are
+	// present on the object, so Unstructured is nil rather than an empty map.
+	// Leave applyConfiguration unpopulated, matching the case where the field
+	// manager has no managed fields entry at all.
+	if u == nil {
+		return nil
+	}
 	m, ok := u.(map[string]interface{})
 	if !ok {
 		return fmt.Errorf("unable to convert managed fields for %s to unstructured, expected map, got %T", fieldManager, u)

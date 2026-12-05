@@ -532,6 +532,13 @@ func NewCacherFromConfig(config Config) (*Cacher, error) {
 	}
 	go progressRequester.Run(stopCh)
 	go watchCache.freshness.Run(stopCh)
+	// Shrink the watch ring after a burst even when no further events arrive.
+	// resizeCacheLocked runs only from processEvent, and only while the ring is full.
+	cacher.stopWg.Add(1)
+	go func() {
+		defer cacher.stopWg.Done()
+		newIdleShrinker(watchCache, config.Clock, eventFreshDuration).Run(stopCh)
+	}()
 
 	cacher.stopWg.Add(1)
 	go func() {
