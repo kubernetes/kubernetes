@@ -185,7 +185,7 @@ var _ = ginkgo.ReportBeforeSuite(func(ctx ginkgo.SpecContext, report ginkgo.Repo
 })
 
 // SIG Testing runs this as a service for the SIGs which own the code.
-var _ = ginkgo.ReportAfterSuite("[sig-testing] Log Check", func(ctx ginkgo.SpecContext, report ginkgo.Report) {
+var _ = ginkgo.ReportAfterSuite("[sig-testing] [Invariant] Log Check", func(ctx ginkgo.SpecContext, report ginkgo.Report) {
 	if report.SuiteConfig.DryRun {
 		return
 	}
@@ -198,6 +198,7 @@ var _ = ginkgo.ReportAfterSuite("[sig-testing] Log Check", func(ctx ginkgo.SpecC
 // It sets up monitoring of system component log output, if requested.
 func initialize() {
 	if !enabledLogChecks.any() {
+		ginkgo.Skip("checking is disabled")
 		return
 	}
 
@@ -219,6 +220,7 @@ func initialize() {
 // finalize gets called once after tests have run, in the process where initialize was also called.
 func finalize() {
 	if lc == nil {
+		ginkgo.Skip("checking is disabled")
 		return
 	}
 
