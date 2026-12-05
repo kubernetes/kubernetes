@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: pod-image-locality-
+spec:
+  containers:
+  - image: registry.k8s.io/perf/workload-pool-a-{{ Mod .Index 10 }}:v1
+    name: app
+    resources:
+      limits:
+        cpu: 100m
+        memory: 500Mi
+      requests:
+        cpu: 100m
+        memory: 500Mi
+  - image: registry.k8s.io/perf/sidecar-envoy:v1.31.0
+    name: sidecar
+    resources:
+      limits:
+        cpu: 50m
+        memory: 128Mi
+      requests:
+        cpu: 50m
+        memory: 128Mi
