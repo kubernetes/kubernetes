@@ -995,6 +995,9 @@ func TestCSILimitsAfterCSINodeUpdatedQHint(t *testing.T) {
 	p := &CSILimits{}
 	testPod := st.MakePod().Name("test-pod").Namespace("ns1").
 		PVC("csi-ebs.csi.aws.com-0").Obj()
+	driverWithoutLimit := storagev1.CSINodeDriver{Name: "ebs.csi.aws.com", NodeID: "test-node"}
+	driverWithLimit := driverWithoutLimit
+	driverWithLimit.Allocatable = &storagev1.VolumeNodeResources{Count: new(int32(1))}
 
 	logger, _ := ktesting.NewTestContext(t)
 
@@ -1004,6 +1007,29 @@ func TestCSILimitsAfterCSINodeUpdatedQHint(t *testing.T) {
 		newDrivers []storagev1.CSINodeDriver
 		wantQHint  fwk.QueueingHint
 	}{
+		{
+			name:       "driver added without volume limit, queue",
+			newDrivers: []storagev1.CSINodeDriver{driverWithoutLimit},
+			wantQHint:  fwk.Queue,
+		},
+		{
+			name:       "driver unchanged without volume limit, skip queueing",
+			oldDrivers: []storagev1.CSINodeDriver{driverWithoutLimit},
+			newDrivers: []storagev1.CSINodeDriver{driverWithoutLimit},
+			wantQHint:  fwk.QueueSkip,
+		},
+		{
+			name:       "limit removed, queue",
+			oldDrivers: []storagev1.CSINodeDriver{driverWithLimit},
+			newDrivers: []storagev1.CSINodeDriver{driverWithoutLimit},
+			wantQHint:  fwk.Queue,
+		},
+		{
+			name:       "limit added to existing driver, skip queueing",
+			oldDrivers: []storagev1.CSINodeDriver{driverWithoutLimit},
+			newDrivers: []storagev1.CSINodeDriver{driverWithLimit},
+			wantQHint:  fwk.QueueSkip,
+		},
 		{
 			name: "limit raised, queue",
 			oldDrivers: []storagev1.CSINodeDriver{{
