@@ -61,11 +61,6 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		responsewriters.ErrorNegotiated(err, h.serializer, gv, rw, req)
 		return
 	}
-	gv := schema.GroupVersion{Group: "", Version: "v1"}
-	if requestInfo, ok := apirequest.RequestInfoFrom(req.Context()); ok {
-		gv.Group = requestInfo.APIGroup
-		gv.Version = requestInfo.APIVersion
-	}
 	notFoundErr := &apierrors.StatusError{
 		ErrStatus: metav1.Status{
 			Status:  metav1.StatusFailure,
@@ -74,5 +69,6 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			Message: "404 page not found",
 		},
 	}
-	responsewriters.ErrorNegotiated(notFoundErr, h.serializer, gv, rw, req)
+	// Status is unversioned: the encoder must not depend on the group and version of the request path.
+	responsewriters.ErrorNegotiated(notFoundErr, h.serializer, metav1.Unversioned, rw, req)
 }
