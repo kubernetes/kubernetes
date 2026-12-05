@@ -213,6 +213,7 @@ var _ = SIGDescribe("MirrorPod", func() {
 				framework.Logf("Cleaning up NFS server pod")
 				e2evolume.TestServerCleanup(ctx, f, nfsTestConfig)
 			})
+			e2evolume.EnsureNFSServerRunning(ctx, f, nfsServerPod)
 
 			podPath = kubeletCfg.StaticPodPath
 			staticPodName = "static-pod-nfs-test-pod" + string(uuid.NewUUID())
