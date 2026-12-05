@@ -3040,3 +3040,35 @@ func TestCompleteAndValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratePodCopySetImageInitContainers(t *testing.T) {
+	check := func(t *testing.T, images map[string]string, wantInit, wantApp string) {
+		pod := &corev1.Pod{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "init", Image: "init-old"}},
+			Containers:     []corev1.Container{{Name: "app", Image: "app-old"}},
+		}}
+		opts := &DebugOptions{CopyTo: "debug-copy", SetImages: images}
+		copied, _, err := opts.generatePodCopyWithDebugContainer(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := copied.Spec.InitContainers[0].Image; got != wantInit {
+			t.Errorf("init image = %q, want %q", got, wantInit)
+		}
+		if got := copied.Spec.Containers[0].Image; got != wantApp {
+			t.Errorf("app image = %q, want %q", got, wantApp)
+		}
+		if pod.Spec.InitContainers[0].Image != "init-old" || pod.Spec.Containers[0].Image != "app-old" {
+			t.Error("original pod was modified")
+		}
+	}
+	t.Run("named init container", func(t *testing.T) {
+		check(t, map[string]string{"init": "fixed"}, "fixed", "app-old")
+	})
+	t.Run("wildcard", func(t *testing.T) {
+		check(t, map[string]string{"*": "all"}, "all", "all")
+	})
+	t.Run("named override takes precedence", func(t *testing.T) {
+		check(t, map[string]string{"*": "all", "init": "fixed"}, "fixed", "all")
+	})
+}

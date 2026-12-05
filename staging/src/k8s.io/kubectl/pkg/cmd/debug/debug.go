@@ -794,13 +794,15 @@ func (o *DebugOptions) generatePodCopyWithDebugContainer(pod *corev1.Pod) (*core
 	}
 
 	// Apply image mutations
-	for i, c := range copied.Spec.Containers {
-		override := o.SetImages["*"]
-		if img, ok := o.SetImages[c.Name]; ok {
-			override = img
-		}
-		if len(override) > 0 {
-			copied.Spec.Containers[i].Image = override
+	for _, containers := range [][]corev1.Container{copied.Spec.InitContainers, copied.Spec.Containers} {
+		for i, c := range containers {
+			override := o.SetImages["*"]
+			if img, ok := o.SetImages[c.Name]; ok {
+				override = img
+			}
+			if len(override) > 0 {
+				containers[i].Image = override
+			}
 		}
 	}
 
