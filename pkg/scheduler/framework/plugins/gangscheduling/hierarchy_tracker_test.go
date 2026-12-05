@@ -97,6 +97,34 @@ func TestHierarchyTracker(t *testing.T) {
 	cpgCycleB := st.MakeCompositePodGroup().Namespace("ns1").Name("cpg-cycle-b").ParentCompositePodGroup("cpg-cycle-a").MinGroupCount(1).Obj()
 	pgCycle := st.MakePodGroup().Namespace("ns1").Name("pg-cycle").ParentCompositePodGroup("cpg-cycle-a").MinCount(1).Obj()
 	podCycle := st.MakePod().Namespace("ns1").Name("pod-cycle").UID("uid-cycle").PodGroupName("pg-cycle").Obj()
+	cpgCycleAKey := fwk.CompositePodGroupKey("ns1", "cpg-cycle-a")
+	cpgCycleBKey := fwk.CompositePodGroupKey("ns1", "cpg-cycle-b")
+	cpgCycleBRoot := st.MakeCompositePodGroup().Namespace("ns1").Name("cpg-cycle-b").MinGroupCount(1).Obj()
+
+	// ring-a -> ring-b -> ring-c -> ring-a
+	ringAKey := fwk.CompositePodGroupKey("ns1", "ring-a")
+	ringBKey := fwk.CompositePodGroupKey("ns1", "ring-b")
+	ringCKey := fwk.CompositePodGroupKey("ns1", "ring-c")
+	ringA := st.MakeCompositePodGroup().Namespace("ns1").Name("ring-a").ParentCompositePodGroup("ring-b").MinGroupCount(1).Obj()
+	ringB := st.MakeCompositePodGroup().Namespace("ns1").Name("ring-b").ParentCompositePodGroup("ring-c").MinGroupCount(1).Obj()
+	ringC := st.MakeCompositePodGroup().Namespace("ns1").Name("ring-c").ParentCompositePodGroup("ring-a").MinGroupCount(1).Obj()
+	ringARoot := st.MakeCompositePodGroup().Namespace("ns1").Name("ring-a").MinGroupCount(1).Obj()
+	ringAUnderRoot := st.MakeCompositePodGroup().Namespace("ns1").Name("ring-a").ParentCompositePodGroup("root-cpg").MinGroupCount(1).Obj()
+	pgRingA := st.MakePodGroup().Namespace("ns1").Name("pg-ring-a").ParentCompositePodGroup("ring-a").MinCount(1).Obj()
+	pgRingB := st.MakePodGroup().Namespace("ns1").Name("pg-ring-b").ParentCompositePodGroup("ring-b").MinCount(1).Obj()
+	podRingA := st.MakePod().Namespace("ns1").Name("pod-ring-a").UID("uid-ring-a").PodGroupName("pg-ring-a").Obj()
+	podRingB := st.MakePod().Namespace("ns1").Name("pod-ring-b").UID("uid-ring-b").PodGroupName("pg-ring-b").Obj()
+
+	// loop-a needs both of its PodGroups, so a -1 from them goes around the whole cycle.
+	loopAKey := fwk.CompositePodGroupKey("ns1", "loop-a")
+	loopBKey := fwk.CompositePodGroupKey("ns1", "loop-b")
+	loopA := st.MakeCompositePodGroup().Namespace("ns1").Name("loop-a").ParentCompositePodGroup("loop-b").MinGroupCount(2).Obj()
+	loopB := st.MakeCompositePodGroup().Namespace("ns1").Name("loop-b").ParentCompositePodGroup("loop-a").MinGroupCount(1).Obj()
+	loopBRoot := st.MakeCompositePodGroup().Namespace("ns1").Name("loop-b").MinGroupCount(1).Obj()
+	pgLoopP := st.MakePodGroup().Namespace("ns1").Name("pg-loop-p").ParentCompositePodGroup("loop-a").MinCount(1).Obj()
+	pgLoopQ := st.MakePodGroup().Namespace("ns1").Name("pg-loop-q").ParentCompositePodGroup("loop-a").MinCount(1).Obj()
+	podLoopP := st.MakePod().Namespace("ns1").Name("pod-loop-p").UID("uid-loop-p").PodGroupName("pg-loop-p").Obj()
+	podLoopQ := st.MakePod().Namespace("ns1").Name("pod-loop-q").UID("uid-loop-q").PodGroupName("pg-loop-q").Obj()
 
 	midCPGHigherMin := st.MakeCompositePodGroup().Namespace("ns1").Name("mid-cpg").ParentCompositePodGroup("root-cpg").MinGroupCount(3).Obj()
 	pg1HigherMin := st.MakePodGroup().Namespace("ns1").Name("pg1").ParentCompositePodGroup("mid-cpg").MinCount(3).Obj()
@@ -273,11 +301,92 @@ func TestHierarchyTracker(t *testing.T) {
 				{op: opAddCPG, obj: cpgCycleA},
 				{op: opAddCPG, obj: cpgCycleB},
 				{op: opAddPG, obj: pgCycle},
+				// cpg-cycle-a counts pg-cycle and cpg-cycle-b.
 				{op: opAddPod, obj: podCycle, wantReadyCounts: map[fwk.EntityKey]int{
 					fwk.PodGroupKey("ns1", "pg-cycle"):             1,
-					fwk.CompositePodGroupKey("ns1", "cpg-cycle-a"): 1,
+					fwk.CompositePodGroupKey("ns1", "cpg-cycle-a"): 2,
 					fwk.CompositePodGroupKey("ns1", "cpg-cycle-b"): 1,
 				}},
+			},
+		},
+		{
+			name: "Deleting a CPG in a cycle and re-creating it as root leaves the hierarchy ready",
+			steps: []trackerStep{
+				{op: opAddCPG, obj: cpgCycleA},
+				{op: opAddCPG, obj: cpgCycleB},
+				{op: opAddPG, obj: pgCycle},
+				{op: opAddPod, obj: podCycle, wantReadyCounts: map[fwk.EntityKey]int{cpgCycleAKey: 2, cpgCycleBKey: 1}},
+				{op: opDeleteCPG, obj: cpgCycleB, wantReadyCounts: map[fwk.EntityKey]int{cpgCycleAKey: 1, cpgCycleBKey: 1}},
+				{op: opAddCPG, obj: cpgCycleBRoot, wantReadyCounts: map[fwk.EntityKey]int{cpgCycleAKey: 1, cpgCycleBKey: 1}},
+			},
+		},
+		{
+			name: "Updating a CPG in a cycle to a root leaves the hierarchy ready",
+			steps: []trackerStep{
+				{op: opAddCPG, obj: cpgCycleA},
+				{op: opAddCPG, obj: cpgCycleB},
+				{op: opAddPG, obj: pgCycle},
+				{op: opAddPod, obj: podCycle, wantReadyCounts: map[fwk.EntityKey]int{cpgCycleAKey: 2, cpgCycleBKey: 1}},
+				{op: opUpdateCPG, obj: cpgCycleBRoot, wantReadyCounts: map[fwk.EntityKey]int{cpgCycleAKey: 1, cpgCycleBKey: 1}},
+			},
+		},
+		{
+			name: "Breaking a cycle keeps readiness backed by remaining pods",
+			steps: []trackerStep{
+				{op: opAddCPG, obj: ringA},
+				{op: opAddCPG, obj: ringB},
+				{op: opAddCPG, obj: ringC},
+				{op: opAddPG, obj: pgRingA},
+				{op: opAddPG, obj: pgRingB},
+				{op: opAddPod, obj: podRingA, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 2, ringBKey: 1, ringCKey: 1}},
+				{op: opAddPod, obj: podRingB, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 2, ringBKey: 2, ringCKey: 1}},
+				{op: opDeletePod, obj: podRingA, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 1, ringBKey: 2, ringCKey: 1}},
+				{op: opDeleteCPG, obj: ringA, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 1, ringBKey: 1, ringCKey: 1}},
+				{op: opAddCPG, obj: ringARoot, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 1, ringBKey: 1, ringCKey: 1}},
+			},
+		},
+		{
+			name: "Breaking a cycle retracts readiness that only the cycle kept",
+			steps: []trackerStep{
+				{op: opAddCPG, obj: ringA},
+				{op: opAddCPG, obj: ringB},
+				{op: opAddCPG, obj: ringC},
+				{op: opAddPG, obj: pgRingA},
+				{op: opAddPod, obj: podRingA, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 2, ringBKey: 1, ringCKey: 1}},
+				// No pod is left, but each group still has a ready child in the cycle.
+				{op: opDeletePod, obj: podRingA, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 1, ringBKey: 1, ringCKey: 1}},
+				{op: opDeleteCPG, obj: ringA, wantReadyCounts: map[fwk.EntityKey]int{ringBKey: 0, ringCKey: 0}},
+				{op: opAddCPG, obj: ringARoot, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 0, ringBKey: 0, ringCKey: 0}},
+			},
+		},
+		{
+			name: "Re-parenting a CPG out of a cycle retracts readiness that only the cycle kept",
+			steps: []trackerStep{
+				{op: opAddCPG, obj: ringA},
+				{op: opAddCPG, obj: ringB},
+				{op: opAddCPG, obj: ringC},
+				{op: opAddPG, obj: pgRingA},
+				{op: opAddPod, obj: podRingA},
+				{op: opDeletePod, obj: podRingA, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 1, ringBKey: 1, ringCKey: 1}},
+				// root-cpg does not exist yet, so the move must not leave an empty entry for it.
+				{op: opUpdateCPG, obj: ringAUnderRoot, wantReadyCounts: map[fwk.EntityKey]int{ringAKey: 0, ringBKey: 0, ringCKey: 0}},
+				{op: opAddCPG, obj: rootCPG, wantReadyCounts: map[fwk.EntityKey]int{rootCPGKey: 0}},
+			},
+		},
+		{
+			name: "Retracting readiness around a whole cycle leaves no stale count once it is broken",
+			steps: []trackerStep{
+				{op: opAddCPG, obj: loopA},
+				{op: opAddCPG, obj: loopB},
+				{op: opAddPG, obj: pgLoopP},
+				{op: opAddPG, obj: pgLoopQ},
+				{op: opAddPod, obj: podLoopP},
+				{op: opAddPod, obj: podLoopQ, wantReadyCounts: map[fwk.EntityKey]int{loopAKey: 3, loopBKey: 1}},
+				{op: opDeletePod, obj: podLoopP},
+				{op: opDeletePod, obj: podLoopQ, wantReadyCounts: map[fwk.EntityKey]int{loopAKey: 0, loopBKey: 0}},
+				{op: opDeleteCPG, obj: loopB},
+				{op: opAddCPG, obj: loopBRoot},
+				{op: opAddPod, obj: podLoopP, wantReadyCounts: map[fwk.EntityKey]int{loopAKey: 1, loopBKey: 0}},
 			},
 		},
 	}
@@ -309,6 +418,22 @@ func TestHierarchyTracker(t *testing.T) {
 					tracker.DeleteGenericPodGroup(logger, toGenericPodGroup(step.obj))
 				default:
 					t.Fatalf("unknown step op %v at step %d", step.op, stepIdx)
+				}
+
+				// readyChildren of each group must be the number of its ready children, also in a cycle.
+				readyChildren := map[fwk.EntityKey]int{}
+				for _, group := range tracker.groups {
+					if group.parentKey != nil && tracker.isGroupReady(group) {
+						readyChildren[*group.parentKey]++
+					}
+				}
+				for key, group := range tracker.groups {
+					if group.empty() {
+						t.Errorf("step %d (%s): %s is empty but still tracked", stepIdx, step.op, key.String())
+					}
+					if group.readyChildren != readyChildren[key] {
+						t.Errorf("step %d (%s): %s has readyChildren = %d, but %d ready children", stepIdx, step.op, key.String(), group.readyChildren, readyChildren[key])
+					}
 				}
 
 				for key, wantCount := range step.wantReadyCounts {
