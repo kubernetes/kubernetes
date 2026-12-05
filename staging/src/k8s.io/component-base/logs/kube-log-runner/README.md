@@ -98,6 +98,12 @@ The kube-log-runner then ensures that we run the
 stdout and stderr ONLY to the log file specified. It will always append to the
 log file.
 
+If writing to the log file fails, for example because the filesystem is full,
+kube-log-runner reports the failure once on its own stderr, drops the affected
+output and keeps the command running. Killing the command because its log file
+cannot be written would also stop it from doing the work that frees the
+filesystem.
+
 Possible invocations:
 ```bash
 # Merge stderr and stdout, write to stdout (same as 2>&1).
