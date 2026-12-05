@@ -6493,3 +6493,179 @@ func pluginNames[T fwk.Plugin](plugins []T) []string {
 	}
 	return names
 }
+
+func TestSkipMasksCrossProfile65PluginsAndScoreErrorMetrics(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	metrics.Register()
+	pod := st.MakePod().Name("p").UID("p").Obj()
+	nodes := []*v1.Node{st.MakeNode().Name("node-1").Obj()}
+
+	t.Run("ScoreErrorPreservesPluginEvaluationTotal", func(t *testing.T) {
+		reg := Registry{}
+		for _, spec := range []struct {
+			name string
+			inj  injectedResult
+		}{
+			{name: "score-err-p1", inj: injectedResult{ScoreRes: 10}},
+			{name: "score-err-p2", inj: injectedResult{ScoreStatus: int(fwk.Error)}},
+			{name: "score-err-p3", inj: injectedResult{ScoreRes: 20}},
+		} {
+			p := &TestPlugin{name: spec.name, inj: spec.inj}
+			if err := reg.Register(spec.name, func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return p, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const prof = "score-err-profile"
+		cfgPls := &config.Plugins{}
+		cfgPls.Score.Enabled = []config.Plugin{
+			{Name: "score-err-p1", Weight: 1},
+			{Name: "score-err-p2", Weight: 1},
+			{Name: "score-err-p3", Weight: 1},
+		}
+		f, err := newFrameworkWithQueueSortAndBind(ctx, reg, config.KubeSchedulerProfile{
+			SchedulerName: prof,
+			Plugins:       cfgPls,
+		}, WithSnapshotSharedLister(cache.NewEmptySnapshot()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		before := map[string]float64{}
+		for _, pName := range []string{"score-err-p1", "score-err-p2", "score-err-p3"} {
+			v, _ := testutil.GetCounterMetricValue(metrics.PluginEvaluationTotal.WithLabelValues(pName, metrics.Score, prof))
+			before[pName] = v
+		}
+		_, st := f.RunScorePlugins(ctx, framework.NewCycleState(), pod, BuildNodeInfos(nodes))
+		if st.IsSuccess() {
+			t.Fatalf("expected Score error status, got %v", st)
+		}
+		for _, tc := range []struct {
+			plugin string
+			want   float64
+		}{
+			{"score-err-p1", 1},
+			{"score-err-p2", 1},
+			{"score-err-p3", 0},
+		} {
+			after, err := testutil.GetCounterMetricValue(metrics.PluginEvaluationTotal.WithLabelValues(tc.plugin, metrics.Score, prof))
+			if err != nil {
+				t.Fatalf("GetCounterMetricValue(%s) failed: %v", tc.plugin, err)
+			}
+			if got := after - before[tc.plugin]; got != tc.want {
+				t.Errorf("PluginEvaluationTotal(%s) delta = %v, want %v", tc.plugin, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("CrossProfileCycleStateDoesNotCollideSkipMasks", func(t *testing.T) {
+		reg := Registry{}
+		plA := &TestPlugin{name: "cross-pl-a", inj: injectedResult{PreFilterStatus: int(fwk.Skip), PreScoreStatus: int(fwk.Skip), FilterStatus: int(fwk.Unschedulable), ScoreStatus: int(fwk.Error)}}
+		plB := &TestPlugin{name: "cross-pl-b", inj: injectedResult{ScoreRes: 42}}
+		if err := reg.Register("cross-pl-a", func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) { return plA, nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Register("cross-pl-b", func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) { return plB, nil }); err != nil {
+			t.Fatal(err)
+		}
+
+		mkProfile := func(name string, order ...string) framework.Framework {
+			pls := &config.Plugins{}
+			for _, n := range order {
+				pls.PreFilter.Enabled = append(pls.PreFilter.Enabled, config.Plugin{Name: n})
+				pls.Filter.Enabled = append(pls.Filter.Enabled, config.Plugin{Name: n})
+				pls.PreScore.Enabled = append(pls.PreScore.Enabled, config.Plugin{Name: n})
+				pls.Score.Enabled = append(pls.Score.Enabled, config.Plugin{Name: n, Weight: 1})
+			}
+			f, err := newFrameworkWithQueueSortAndBind(ctx, reg, config.KubeSchedulerProfile{SchedulerName: name, Plugins: pls}, WithSnapshotSharedLister(cache.NewEmptySnapshot()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f
+		}
+
+		f1 := mkProfile("prof-1", "cross-pl-a", "cross-pl-b")
+		defer func() { _ = f1.Close() }()
+		f2 := mkProfile("prof-2", "cross-pl-b", "cross-pl-a")
+		defer func() { _ = f2.Close() }()
+
+		state := framework.NewCycleState()
+		if _, st, _ := f1.RunPreFilterPlugins(ctx, state, pod); !st.IsSuccess() {
+			t.Fatalf("f1.RunPreFilterPlugins failed: %v", st)
+		}
+		if st := f1.RunPreScorePlugins(ctx, state, pod, BuildNodeInfos(nodes)); !st.IsSuccess() {
+			t.Fatalf("f1.RunPreScorePlugins failed: %v", st)
+		}
+
+		// Passing f1's CycleState to f2 (where cross-pl-a and cross-pl-b have swapped bit positions)
+		// must still skip cross-pl-a (not cross-pl-b) and run cross-pl-b.
+		nodeInfo := BuildNodeInfos(nodes)[0]
+		if st := f2.RunFilterPlugins(ctx, state, pod, nodeInfo); !st.IsSuccess() {
+			t.Fatalf("f2.RunFilterPlugins failed (skipped wrong plugin): %v", st)
+		}
+		scores, st := f2.RunScorePlugins(ctx, state, pod, BuildNodeInfos(nodes))
+		if !st.IsSuccess() {
+			t.Fatalf("f2.RunScorePlugins failed: %v", st)
+		}
+		if len(scores) != 1 || len(scores[0].RawScores) != 1 || scores[0].RawScores[0].Name != "cross-pl-b" {
+			t.Fatalf("unexpected f2 scores: %+v", scores)
+		}
+	})
+
+	t.Run("MoreThan64PluginsFallbackAndBit63Boundary", func(t *testing.T) {
+		for _, numPlugins := range []int{64, 65} {
+			reg := Registry{}
+			pls := &config.Plugins{}
+			for i := range numPlugins {
+				name := fmt.Sprintf("many-%d-%d", numPlugins, i)
+				inj := injectedResult{ScoreRes: 7}
+				if i == 0 || i == 63 || i == numPlugins-1 {
+					inj.PreFilterStatus = int(fwk.Skip)
+					inj.PreScoreStatus = int(fwk.Skip)
+					inj.FilterStatus = int(fwk.Unschedulable)
+					inj.ScoreStatus = int(fwk.Error)
+				}
+				tp := &TestPlugin{name: name, inj: inj}
+				if err := reg.Register(name, func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) { return tp, nil }); err != nil {
+					t.Fatal(err)
+				}
+				pls.PreFilter.Enabled = append(pls.PreFilter.Enabled, config.Plugin{Name: name})
+				pls.Filter.Enabled = append(pls.Filter.Enabled, config.Plugin{Name: name})
+				pls.PreScore.Enabled = append(pls.PreScore.Enabled, config.Plugin{Name: name})
+				pls.Score.Enabled = append(pls.Score.Enabled, config.Plugin{Name: name, Weight: 1})
+			}
+			f, err := newFrameworkWithQueueSortAndBind(ctx, reg, config.KubeSchedulerProfile{
+				SchedulerName: fmt.Sprintf("many-prof-%d", numPlugins),
+				Plugins:       pls,
+			}, WithSnapshotSharedLister(cache.NewEmptySnapshot()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+
+			state := framework.NewCycleState()
+			if _, st, _ := f.RunPreFilterPlugins(ctx, state, pod); !st.IsSuccess() {
+				t.Fatalf("n=%d RunPreFilterPlugins failed: %v", numPlugins, st)
+			}
+			if st := f.RunFilterPlugins(ctx, state, pod, BuildNodeInfos(nodes)[0]); !st.IsSuccess() {
+				t.Fatalf("n=%d RunFilterPlugins failed: %v", numPlugins, st)
+			}
+			if st := f.RunPreScorePlugins(ctx, state, pod, BuildNodeInfos(nodes)); !st.IsSuccess() {
+				t.Fatalf("n=%d RunPreScorePlugins failed: %v", numPlugins, st)
+			}
+			scores, st := f.RunScorePlugins(ctx, state, pod, BuildNodeInfos(nodes))
+			if !st.IsSuccess() {
+				t.Fatalf("n=%d RunScorePlugins failed: %v", numPlugins, st)
+			}
+			wantEvaluated := numPlugins - 2
+			if numPlugins == 65 {
+				wantEvaluated = numPlugins - 3
+			}
+			if len(scores) != 1 || len(scores[0].RawScores) != wantEvaluated {
+				t.Fatalf("n=%d expected %d evaluated Score plugins, got %d", numPlugins, wantEvaluated, len(scores[0].RawScores))
+			}
+		}
+	})
+}
