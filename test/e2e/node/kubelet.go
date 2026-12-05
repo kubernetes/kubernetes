@@ -389,6 +389,7 @@ var _ = SIGDescribe("kubelet", func() {
 				nfsServerPod *v1.Pod
 				nfsIP        string
 				pod          *v1.Pod // client pod
+				nfsStopped   bool
 			)
 
 			// fill in test slice for this context
@@ -404,23 +405,44 @@ var _ = SIGDescribe("kubelet", func() {
 			}
 
 			ginkgo.BeforeEach(func(ctx context.Context) {
+				nfsServerPod, nfsIP, pod, nfsStopped = nil, "", nil, false
+				e2eskipper.SkipUnlessSSHKeyPresent()
 				_, nfsServerPod, nfsIP = e2evolume.NewNFSServer(ctx, c, ns, []string{"-G", "777", "/exports"})
 			})
 
 			ginkgo.AfterEach(func(ctx context.Context) {
-				e2epod.DeletePodsWithWait(ctx, c, []*v1.Pod{pod, nfsServerPod})
+				defer func() {
+					var podsToDelete []*v1.Pod
+					if pod != nil {
+						podsToDelete = append(podsToDelete, pod)
+					}
+					if nfsServerPod != nil {
+						podsToDelete = append(podsToDelete, nfsServerPod)
+					}
+					if len(podsToDelete) > 0 {
+						e2epod.DeletePodsWithWait(ctx, c, podsToDelete)
+					}
+				}()
+				if nfsStopped && nfsServerPod != nil {
+					e2evolume.RestartNFSServer(ctx, f, nfsServerPod)
+				}
 			})
 
 			// execute It blocks from above table of tests
 			for _, t := range testTbl {
 				ginkgo.It(t.itDescr, func(ctx context.Context) {
 					pod = createPodUsingNfs(ctx, f, c, ns, nfsIP, t.podCmd)
+					// Verify worker node has an external IP for SSH before stopping the NFS server;
+					// otherwise skipping after StopNFSServer leaves the NFS mount wedged during AfterEach.
+					_, err := getHostExternalAddress(ctx, c, pod)
+					framework.ExpectNoError(err)
 
 					ginkgo.By("Stop the NFS server")
+					nfsStopped = true
 					e2evolume.StopNFSServer(ctx, f, nfsServerPod)
 
 					ginkgo.By("Delete the pod mounted to the NFS volume -- expect failure")
-					err := e2epod.DeletePodWithWait(ctx, c, pod)
+					err = e2epod.DeletePodWithWait(ctx, c, pod)
 					gomega.Expect(err).To(gomega.HaveOccurred())
 					// pod object is now stale, but is intentionally not nil
 
@@ -429,6 +451,7 @@ var _ = SIGDescribe("kubelet", func() {
 
 					ginkgo.By("Restart the nfs server")
 					e2evolume.RestartNFSServer(ctx, f, nfsServerPod)
+					nfsStopped = false
 
 					ginkgo.By("Verify that the deleted client pod is now cleaned up")
 					checkPodCleanup(ctx, c, pod, true)
