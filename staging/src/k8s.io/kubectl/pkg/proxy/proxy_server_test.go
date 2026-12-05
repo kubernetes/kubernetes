@@ -17,13 +17,16 @@ limitations under the License.
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -507,6 +510,54 @@ func TestPathHandling(t *testing.T) {
 				t.Errorf("%#v: Wanted %q, got %q", tt, e, a)
 			}
 		})
+	}
+}
+
+func TestHeaderValueCount(t *testing.T) {
+	const groups = 600 // Go 1.27 servers accept 500 header values by default
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, len(r.Header.Values("Impersonate-Group")))
+	}))
+	ts.Config.MaxHeaderValueCount = 16384 // as kube-apiserver does
+	ts.Start()
+	defer ts.Close()
+
+	p, err := NewServer("", "/", "/not/used/for/this/test", nil, &rest.Config{Host: ts.URL}, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(t.TempDir(), "sock")
+	l, err := p.ListenUnix(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	go func() { _ = p.ServeOnListener(l) }()
+
+	client := &http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}}
+	req, err := http.NewRequest(http.MethodGet, "http://localhost/api/v1/pods", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range groups {
+		req.Header.Add("Impersonate-Group", fmt.Sprintf("group-%d", i))
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK || string(body) != strconv.Itoa(groups) {
+		t.Errorf("got %d %q, want %d and %d Impersonate-Group values at the backend", res.StatusCode, body, http.StatusOK, groups)
 	}
 }
 
