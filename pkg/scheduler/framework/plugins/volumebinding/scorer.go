@@ -46,6 +46,11 @@ func buildScorerFunction(scoringFunctionShape helper.FunctionShape) volumeCapaci
 			return 0
 		}
 		for _, resource := range classResources {
+			if resource.CapacityUnknown {
+				// Counted in weightSum but adds nothing, so the class scores 0. f would
+				// treat Capacity 0 as 100% utilization, which a bin-packing shape favors.
+				continue
+			}
 			classScore := f(resource.Requested, resource.Capacity)
 			nodeScore += classScore
 		}

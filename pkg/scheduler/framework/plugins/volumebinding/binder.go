@@ -88,6 +88,9 @@ func (b *BindingInfo) StorageClassName() string {
 type StorageResource struct {
 	Requested int64
 	Capacity  int64
+	// CapacityUnknown is true when Filter checked the capacity of the class, but
+	// no matched CSIStorageCapacity reported it. Capacity is then not set.
+	CapacityUnknown bool
 }
 
 // StorageResource returns storage resource.
