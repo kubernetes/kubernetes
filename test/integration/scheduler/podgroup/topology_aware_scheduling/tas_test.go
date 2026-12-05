@@ -737,7 +737,6 @@ func TestTopologyAwareSchedulingWithGangPolicy(t *testing.T) {
 			},
 		},
 		{
-			// TODO: Add a test scenario where minCount < pod count and when entering the scheduling cycle, scheduler sees more than minCount pods in queue.
 			name: "gang with minCount < pod count schedules on a single rack, choosing smaller rack",
 			steps: []stepsframework.Step{
 				{
@@ -796,6 +795,51 @@ func TestTopologyAwareSchedulingWithGangPolicy(t *testing.T) {
 				{
 					Name:                     "Verify the last pod becomes unschedulable due to insufficient resources in the rack",
 					WaitForPodsUnschedulable: []string{"p5"},
+				},
+			},
+		},
+		{
+			name: "gang with minCount < pod count created after its pods schedules on the rack that fits all pods",
+			steps: []stepsframework.Step{
+				{
+					Name: "Create nodes in two racks: rack-1 fits 2 pods, rack-2 fits 4 pods",
+					CreateNodes: []*v1.Node{
+						makeNode("node1-rack1", "rack-1", "zone-1"),
+						makeNode("node2-rack2", "rack-2", "zone-1"),
+						makeNode("node3-rack2", "rack-2", "zone-1"),
+					},
+				},
+				{
+					Name: "Create all pods before the PodGroup object",
+					CreatePods: []*v1.Pod{
+						makePod("p1", "pg1"),
+						makePod("p2", "pg1"),
+						makePod("p3", "pg1"),
+					},
+				},
+				{
+					Name:                                "Wait for the scheduler to see all 3 pods before the PodGroup exists",
+					WaitForPodsInIncompletePodGroupPods: []string{"p1", "p2", "p3"},
+				},
+				{
+					Name:           "Create the PodGroup object (Gang with minCount=1) that should be scheduled on one rack",
+					CreatePodGroup: makeGangPodGroup("pg1", "rack", 1),
+				},
+				{
+					Name:                 "Verify all 3 pods are scheduled",
+					WaitForPodsScheduled: []string{"p1", "p2", "p3"},
+				},
+				// All 3 pods enter the first pod group scheduling cycle together, so PodGroupPodsCount
+				// scores rack-2 (fits 3/3 pods) above rack-1 (fits 2/3 pods).
+				// A cycle with only a part of the pods (1 or 2) would fit on both racks and score them equally
+				// on PodGroupPodsCount. NodeResourcesFit (MostAllocated) would then pick the smaller rack-1,
+				// which can't fit the remaining pods.
+				{
+					Name: "Verify all pods scheduled on rack-2, the only rack that fits the whole gang",
+					VerifyAssignments: &stepsframework.VerifyAssignments{
+						Pods:  []string{"p1", "p2", "p3"},
+						Nodes: sets.New("node2-rack2", "node3-rack2"),
+					},
 				},
 			},
 		},
@@ -1310,6 +1354,51 @@ func TestTopologyAwareSchedulingWithBasicPolicy(t *testing.T) {
 				{
 					Name:                     "Verify that third pod is not scheduled due to insufficient resources in rack2",
 					WaitForPodsUnschedulable: []string{"p3"},
+				},
+			},
+		},
+		{
+			name: "basic podgroup created after its pods schedules on the rack that fits all pods",
+			steps: []stepsframework.Step{
+				{
+					Name: "Create nodes in two racks: rack-1 fits 2 pods, rack-2 fits 4 pods",
+					CreateNodes: []*v1.Node{
+						makeNode("node1-rack1", "rack-1", "zone-1"),
+						makeNode("node2-rack2", "rack-2", "zone-1"),
+						makeNode("node3-rack2", "rack-2", "zone-1"),
+					},
+				},
+				{
+					Name: "Create all pods before the PodGroup object",
+					CreatePods: []*v1.Pod{
+						makePod("p1", "pg1"),
+						makePod("p2", "pg1"),
+						makePod("p3", "pg1"),
+					},
+				},
+				{
+					Name:                                "Wait for the scheduler to see all 3 pods before the PodGroup exists",
+					WaitForPodsInIncompletePodGroupPods: []string{"p1", "p2", "p3"},
+				},
+				{
+					Name:           "Create the PodGroup object that should be scheduled on one rack",
+					CreatePodGroup: makeBasicPodGroup("pg1", "rack"),
+				},
+				{
+					Name:                 "Verify all 3 pods are scheduled",
+					WaitForPodsScheduled: []string{"p1", "p2", "p3"},
+				},
+				// All 3 pods enter the first pod group scheduling cycle together, so PodGroupPodsCount
+				// scores rack-2 (fits 3/3 pods) above rack-1 (fits 2/3 pods).
+				// A cycle with only a part of the pods (1 or 2) would fit on both racks and score them equally
+				// on PodGroupPodsCount. NodeResourcesFit (MostAllocated) would then pick the smaller rack-1,
+				// which can't fit the remaining pods.
+				{
+					Name: "Verify all pods scheduled on rack-2, the only rack that fits the whole podgroup",
+					VerifyAssignments: &stepsframework.VerifyAssignments{
+						Pods:  []string{"p1", "p2", "p3"},
+						Nodes: sets.New("node2-rack2", "node3-rack2"),
+					},
 				},
 			},
 		},
