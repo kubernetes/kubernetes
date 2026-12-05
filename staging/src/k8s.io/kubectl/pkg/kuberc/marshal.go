@@ -177,5 +177,6 @@ func CreateDefaultPreference() *v1.Preference {
 				},
 			},
 		},
+		CredentialPluginPolicy: v1.PluginPolicyDenyAll,
 	}
 }
