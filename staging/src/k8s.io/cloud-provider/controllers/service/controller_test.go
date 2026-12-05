@@ -1179,6 +1179,82 @@ func TestProcessServiceDeletion(t *testing.T) {
 
 }
 
+func TestLastSyncedNodesRemovedOnServiceDeletion(t *testing.T) {
+	processCreateOrUpdate := func(ctx context.Context, c *Controller, svc *v1.Service, key string) error {
+		return c.processServiceCreateOrUpdate(ctx, svc, key)
+	}
+	processDeletion := func(ctx context.Context, c *Controller, _ *v1.Service, key string) error {
+		return c.processServiceDeletion(ctx, key)
+	}
+	deletingService := newService("lb-service", v1.ServiceTypeLoadBalancer,
+		tweakAddFinalizers(servicehelper.LoadBalancerCleanupFinalizer),
+		tweakAddDeletionTimestamp(time.Now()))
+
+	testCases := []struct {
+		desc        string
+		service     *v1.Service
+		lbExists    bool
+		cloudErr    error
+		process     func(context.Context, *Controller, *v1.Service, string) error
+		expectErr   bool
+		expectEntry bool
+	}{{
+		desc:     "finalizer cleanup deletes the load balancer",
+		service:  deletingService,
+		lbExists: true,
+		process:  processCreateOrUpdate,
+	}, {
+		desc:     "finalizer cleanup when the load balancer was never created",
+		service:  deletingService,
+		lbExists: false,
+		process:  processCreateOrUpdate,
+	}, {
+		desc:    "service deletion deletes the load balancer",
+		service: newService("lb-service", v1.ServiceTypeLoadBalancer),
+		process: processDeletion,
+	}, {
+		desc:        "service deletion fails to delete the load balancer",
+		service:     newService("lb-service", v1.ServiceTypeLoadBalancer),
+		cloudErr:    errors.New("delete failed"),
+		process:     processDeletion,
+		expectErr:   true,
+		expectEntry: true,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			svc := tc.service.DeepCopy()
+			key, _ := cache.MetaNamespaceKeyFunc(svc)
+			controller, cloud, client := newController(ctx)
+			if _, err := client.CoreV1().Services(svc.Namespace).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("Failed to prepare service %s for testing: %v", key, err)
+			}
+			cloud.Exists = tc.lbExists
+			cloud.Err = tc.cloudErr
+
+			controller.cache.getOrCreate(key).state = svc
+			controller.storeLastSyncedNodes(svc, []*v1.Node{makeNode(tweakName("node1"))})
+
+			err := tc.process(ctx, controller, svc, key)
+			if gotErr := err != nil; gotErr != tc.expectErr {
+				t.Fatalf("got error %v, expect error: %v", err, tc.expectErr)
+			}
+
+			_, gotEntry := controller.lastSyncedNodes[key]
+			if gotEntry != tc.expectEntry {
+				t.Errorf("lastSyncedNodes has entry for %s: %v, want %v", key, gotEntry, tc.expectEntry)
+			}
+			if _, inCache := controller.cache.get(key); gotEntry != inCache {
+				t.Errorf("lastSyncedNodes entry present: %v, but service in cache: %v", gotEntry, inCache)
+			}
+		})
+	}
+}
+
 // Test cases:
 // index    finalizer    timestamp    wantLB  |  clean-up
 //

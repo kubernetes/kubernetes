@@ -346,6 +346,7 @@ func (c *Controller) processServiceCreateOrUpdate(ctx context.Context, service *
 	if op == deleteLoadBalancer {
 		// Only delete the cache upon successful load balancer deletion.
 		c.cache.delete(key)
+		c.removeLastSyncedNodes(key)
 	}
 
 	return nil
@@ -470,6 +471,12 @@ func (c *Controller) getLastSyncedNodes(svc *v1.Service) []*v1.Node {
 	defer c.lastSyncedNodesLock.Unlock()
 	key, _ := cache.MetaNamespaceKeyFunc(svc)
 	return c.lastSyncedNodes[key]
+}
+
+func (c *Controller) removeLastSyncedNodes(key string) {
+	c.lastSyncedNodesLock.Lock()
+	defer c.lastSyncedNodesLock.Unlock()
+	delete(c.lastSyncedNodes, key)
 }
 
 // ListKeys implements the interface required by DeltaFIFO to list the keys we
@@ -915,6 +922,7 @@ func (c *Controller) processServiceDeletion(ctx context.Context, key string) err
 		return err
 	}
 	c.cache.delete(key)
+	c.removeLastSyncedNodes(key)
 	return nil
 }
 
