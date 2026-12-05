@@ -116,6 +116,70 @@ func TestCancel(t *testing.T) {
 	}
 }
 
+// TestRescheduleAfterCompletion is a regression test for the scenario where a node
+// is tainted (pod evicted), untainted (pod recreated), and then tainted again.
+// The second eviction must be scheduled even though the same key was used before.
+// Previously, getWrappedWorkerFunc set workers[key] = nil on success, which caused
+// AddWork to silently skip subsequent scheduling for the same key.
+func TestRescheduleAfterCompletion(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+
+	var execCount atomic.Int32
+	firstDone := make(chan struct{})
+	secondDone := make(chan struct{})
+
+	queue := CreateWorkerQueue(func(ctx context.Context, fireAt time.Time, args *WorkArgs) error {
+		switch execCount.Add(1) {
+		case 1:
+			close(firstDone)
+		case 2:
+			close(secondDone)
+		}
+		return nil
+	})
+
+	now := time.Now()
+	delay := 10 * time.Second
+	fakeClock := testingclock.NewFakeClock(now)
+	queue.clock = fakeClock
+
+	args := NewWorkArgs("pod", "ns")
+	key := args.KeyFromWorkArgs()
+
+	// First taint: toleration window expires, pod is evicted.
+	queue.AddWork(ctx, args, now, now.Add(delay))
+	fakeClock.Step(delay + time.Second)
+	<-firstDone
+
+	// Wait for the queue entry to be fully cleaned up (key removed from workers map).
+	// For delayed work, GetWorkerUnsafe returns non-nil while work is pending or
+	// in-flight, and nil once the goroutine has completed and removed the key.
+	timeout := time.After(5 * time.Second)
+	for queue.GetWorkerUnsafe(key) != nil {
+		select {
+		case <-timeout:
+			t.Fatal("timed out waiting for first work item to be cleaned up")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Re-taint: same key must be accepted for a new eviction (pod was recreated).
+	now2 := now.Add(20 * time.Second)
+	queue.AddWork(ctx, args, now2, now2.Add(delay))
+	fakeClock.Step(delay + time.Second)
+
+	select {
+	case <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second eviction was never executed; AddWork was incorrectly skipped after the first completion")
+	}
+
+	if got := execCount.Load(); got != 2 {
+		t.Errorf("expected work to be executed 2 times, got %d", got)
+	}
+}
+
 func TestCancelAndRead(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	testVal := int32(0)
