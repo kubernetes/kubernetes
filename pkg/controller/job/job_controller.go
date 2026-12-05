@@ -1139,12 +1139,18 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 		}
 	}
 	suspendCondChanged := false
+	failureTargetCondAdded := false
 	// Remove active pods if Job failed.
 	if jobCtx.finishedCondition != nil {
 		deletedReady, deleted, err := jm.deleteActivePods(ctx, &job, jobCtx.activePods)
 		if deleted != active || !satisfiedExpectations {
 			// Can't declare the Job as finished yet, as there might be remaining
 			// pod finalizers or pods that are not in the informer's cache yet.
+			// Still record FailureTarget: this sync removes the failed pods'
+			// finalizers, so later syncs can't match them again.
+			if c := jobCtx.finishedCondition; c.Type == batch.JobFailureTarget {
+				job.Status.Conditions, failureTargetCondAdded = ensureJobConditionStatus(job.Status.Conditions, c.Type, c.Status, c.Reason, c.Message, jm.clock.Now())
+			}
 			jobCtx.finishedCondition = nil
 		}
 		active -= deleted
@@ -1215,7 +1221,7 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 	}
 
 	countersChanged := setPodCounters(&job, active, jobCtx.ready, jobCtx.terminating)
-	needsStatusUpdate := suspendCondChanged || schedulingCondChanged || countersChanged
+	needsStatusUpdate := suspendCondChanged || schedulingCondChanged || countersChanged || failureTargetCondAdded
 	err = jm.trackJobStatusAndRemoveFinalizers(ctx, jobCtx, needsStatusUpdate)
 	if err != nil {
 		return fmt.Errorf("tracking status: %w", err)
@@ -1736,6 +1742,11 @@ func getFailJobMessage(job *batch.Job, pods []*v1.Pod) *string {
 		return nil
 	}
 	for _, p := range pods {
+		// Skip pods without the finalizer: they are already counted, or the Job
+		// controller deleted them (suspend, scale down), which is not a failure.
+		if !hasJobTrackingFinalizer(p) {
+			continue
+		}
 		if isPodFailed(p, job) {
 			jobFailureMessage, _, _ := matchPodFailurePolicy(job.Spec.PodFailurePolicy, p)
 			if jobFailureMessage != nil {

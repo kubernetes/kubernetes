@@ -820,7 +820,7 @@ func TestMatchPodFailurePolicy(t *testing.T) {
 func TestGetFailJobMessage(t *testing.T) {
 	failedPod := func(name string, exitCode int32) *v1.Pod {
 		return &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, Finalizers: []string{batch.JobTrackingFinalizer}},
 			Status: v1.PodStatus{
 				Phase: v1.PodFailed,
 				ContainerStatuses: []v1.ContainerStatus{{
@@ -829,6 +829,12 @@ func TestGetFailJobMessage(t *testing.T) {
 				}},
 			},
 		}
+	}
+	// Like a pod deleted by the Job controller on suspend.
+	failedPodWithoutFinalizer := func(name string, exitCode int32) *v1.Pod {
+		pod := failedPod(name, exitCode)
+		pod.Finalizers = nil
+		return pod
 	}
 	rule := func(name *string, action batch.PodFailurePolicyAction, exitCode int32) batch.PodFailurePolicyRule {
 		return batch.PodFailurePolicyRule{
@@ -878,10 +884,15 @@ func TestGetFailJobMessage(t *testing.T) {
 			enableFeature: true,
 			pods:          []*v1.Pod{failedPod("ignored", 1), failedPod("counted", 4)},
 		},
+		"feature enabled, pods without the tracking finalizer are skipped": {
+			enableFeature: true,
+			pods:          []*v1.Pod{failedPodWithoutFinalizer("deleted", 2), failedPod("p", 3)},
+			wantMessage:   new("Container main for pod default/p failed with exit code 3 matching FailJob rule at index 2"),
+		},
 		"feature enabled, named pod condition rule": {
 			enableFeature: true,
 			pods: []*v1.Pod{{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p"},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p", Finalizers: []string{batch.JobTrackingFinalizer}},
 				Status: v1.PodStatus{Phase: v1.PodFailed, Conditions: []v1.PodCondition{{
 					Type: v1.DisruptionTarget, Status: v1.ConditionTrue,
 				}}},
@@ -890,7 +901,7 @@ func TestGetFailJobMessage(t *testing.T) {
 		},
 		"feature disabled, named pod condition rule": {
 			pods: []*v1.Pod{{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p"},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p", Finalizers: []string{batch.JobTrackingFinalizer}},
 				Status: v1.PodStatus{Phase: v1.PodFailed, Conditions: []v1.PodCondition{{
 					Type: v1.DisruptionTarget, Status: v1.ConditionTrue,
 				}}},
