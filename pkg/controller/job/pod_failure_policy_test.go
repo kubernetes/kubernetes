@@ -886,3 +886,68 @@ func TestMatchPodFailurePolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestGetFailJobMessage(t *testing.T) {
+	failedPod := func(name string, exitCode int32) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, Finalizers: []string{batch.JobTrackingFinalizer}},
+			Status: v1.PodStatus{
+				Phase: v1.PodFailed,
+				ContainerStatuses: []v1.ContainerStatus{{
+					Name:  "main",
+					State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: exitCode}},
+				}},
+			},
+		}
+	}
+	withoutFinalizer := func(pod *v1.Pod) *v1.Pod {
+		pod.Finalizers = nil
+		return pod
+	}
+	terminating := func(pod *v1.Pod) *v1.Pod {
+		pod.DeletionTimestamp = new(metav1.Now())
+		return pod
+	}
+	rule := func(action batch.PodFailurePolicyAction, exitCode int32) batch.PodFailurePolicyRule {
+		return batch.PodFailurePolicyRule{
+			Action: action,
+			OnExitCodes: &batch.PodFailurePolicyOnExitCodesRequirement{
+				Operator: batch.PodFailurePolicyOnExitCodesOpIn,
+				Values:   []int32{exitCode},
+			},
+		}
+	}
+	rules := []batch.PodFailurePolicyRule{
+		rule(batch.PodFailurePolicyActionIgnore, 1),
+		rule(batch.PodFailurePolicyActionFailJob, 2),
+		rule(batch.PodFailurePolicyActionFailJob, 3),
+	}
+
+	cases := map[string]struct {
+		pods        []*v1.Pod
+		wantMessage *string
+	}{
+		// Like a pod deleted by the Job controller on suspend.
+		"terminating pods without the tracking finalizer are skipped": {
+			pods:        []*v1.Pod{terminating(withoutFinalizer(failedPod("deleted", 2))), failedPod("p", 3)},
+			wantMessage: new("Container main for pod default/p failed with exit code 3 matching FailJob rule at index 2"),
+		},
+		"pods without the tracking finalizer are matched when not terminating": {
+			pods:        []*v1.Pod{withoutFinalizer(failedPod("p", 2))},
+			wantMessage: new("Container main for pod default/p failed with exit code 2 matching FailJob rule at index 1"),
+		},
+		"terminating pods with the tracking finalizer are matched": {
+			pods:        []*v1.Pod{terminating(failedPod("p", 2))},
+			wantMessage: new("Container main for pod default/p failed with exit code 2 matching FailJob rule at index 1"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			job := &batch.Job{Spec: batch.JobSpec{PodFailurePolicy: &batch.PodFailurePolicy{Rules: rules}}}
+			gotMessage := getFailJobMessage(job, tc.pods)
+			if diff := cmp.Diff(tc.wantMessage, gotMessage); diff != "" {
+				t.Errorf("Unexpected message (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
