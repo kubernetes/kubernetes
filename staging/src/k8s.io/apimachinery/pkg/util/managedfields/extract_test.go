@@ -118,6 +118,84 @@ func TestExtractInto(t *testing.T) {
 			expectedOut:  map[string]interface{}{"status": map[string]interface{}{"replicas": int64(1)}},
 			subresource:  "status",
 		},
+		{
+			// Server-side apply of Secret stringData records ownership of
+			// stringData, but the API server persists the values under data.
+			name: "unstructured, owned fields absent from object",
+			obj: &unstructured.Unstructured{Object: map[string]interface{}{
+				"data": map[string]interface{}{"password": "aHVudGVyMg=="},
+			}},
+			objType: parser.Type("io.k8s.api.core.v1.Secret"),
+			managedFields: []metav1.ManagedFieldsEntry{
+				applyFieldsEntry("mgr1", `{"f:stringData":{"f:password":{}}}`, ""),
+			},
+			fieldManager: "mgr1",
+			expectedOut:  map[string]interface{}{},
+		},
+		{
+			name:    "structured, owned fields absent from object",
+			obj:     &fakeSecret{Data: map[string]string{"password": "aHVudGVyMg=="}},
+			objType: parser.Type("io.k8s.api.core.v1.Secret"),
+			managedFields: []metav1.ManagedFieldsEntry{
+				applyFieldsEntry("mgr1", `{"f:stringData":{"f:password":{}}}`, ""),
+			},
+			fieldManager: "mgr1",
+			expectedOut:  map[string]interface{}{},
+		},
+		{
+			// An owned map that was never persisted, such as an empty Secret data
+			// field, also has nothing to extract.
+			name: "unstructured, owned map absent from object",
+			obj: &unstructured.Unstructured{Object: map[string]interface{}{
+				"type": "Opaque",
+			}},
+			objType: parser.Type("io.k8s.api.core.v1.Secret"),
+			managedFields: []metav1.ManagedFieldsEntry{
+				applyFieldsEntry("mgr1", `{"f:data":{"f:password":{}}}`, ""),
+			},
+			fieldManager: "mgr1",
+			expectedOut:  map[string]interface{}{},
+		},
+		{
+			name: "unstructured, owns present field and absent field",
+			obj: &unstructured.Unstructured{Object: map[string]interface{}{
+				"data": map[string]interface{}{"password": "aHVudGVyMg=="},
+				"type": "Opaque",
+			}},
+			objType: parser.Type("io.k8s.api.core.v1.Secret"),
+			managedFields: []metav1.ManagedFieldsEntry{
+				applyFieldsEntry("mgr1", `{"f:stringData":{"f:password":{}},"f:type":{}}`, ""),
+			},
+			fieldManager: "mgr1",
+			expectedOut:  map[string]interface{}{"type": "Opaque"},
+		},
+		{
+			name: "unstructured, another manager still extracts present fields",
+			obj: &unstructured.Unstructured{Object: map[string]interface{}{
+				"data": map[string]interface{}{"password": "aHVudGVyMg=="},
+			}},
+			objType: parser.Type("io.k8s.api.core.v1.Secret"),
+			managedFields: []metav1.ManagedFieldsEntry{
+				applyFieldsEntry("mgr1", `{"f:stringData":{"f:password":{}}}`, ""),
+				applyFieldsEntry("mgr2", `{"f:data":{"f:password":{}}}`, ""),
+			},
+			fieldManager: "mgr2",
+			expectedOut:  map[string]interface{}{"data": map[string]interface{}{"password": "aHVudGVyMg=="}},
+		},
+		{
+			// A parent that exists on the object is kept when its owned leaf is
+			// missing. Only an extraction with no surviving fields returns nil.
+			name: "unstructured, missing leaf under present parent",
+			obj: &unstructured.Unstructured{Object: map[string]interface{}{
+				"spec": map[string]interface{}{"paused": true},
+			}},
+			objType: parser.Type("io.k8s.api.apps.v1.Deployment"),
+			managedFields: []metav1.ManagedFieldsEntry{
+				applyFieldsEntry("mgr1", `{"f:spec":{"f:replicas":{}}}`, ""),
+			},
+			fieldManager: "mgr1",
+			expectedOut:  map[string]interface{}{"spec": nil},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -174,6 +252,23 @@ func (o *fakeDeployment) DeepCopyObject() runtime.Object {
 	return o
 }
 
+type fakeSecret struct {
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Data              map[string]string `json:"data,omitempty"`
+	StringData        map[string]string `json:"stringData,omitempty"`
+	Type              string            `json:"type,omitempty"`
+}
+
+func (o *fakeSecret) GetObjectMeta() metav1.ObjectMeta {
+	return o.ObjectMeta
+}
+func (o *fakeSecret) GetObjectKind() runtimeschema.ObjectKind {
+	return runtimeschema.EmptyObjectKind
+}
+func (o *fakeSecret) DeepCopyObject() runtime.Object {
+	return o
+}
+
 // trimmed up schema for test purposes
 const schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.api.apps.v1.Deployment
@@ -209,6 +304,31 @@ const schemaYAML = typed.YAMLObject(`types:
     - name: replicas
       type:
         scalar: numeric
+- name: io.k8s.api.core.v1.Secret
+  map:
+    fields:
+    - name: apiVersion
+      type:
+        scalar: string
+    - name: kind
+      type:
+        scalar: string
+    - name: metadata
+      type:
+        namedType: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
+    - name: data
+      type:
+        map:
+          elementType:
+            scalar: string
+    - name: stringData
+      type:
+        map:
+          elementType:
+            scalar: string
+    - name: type
+      type:
+        scalar: string
 - name: io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta
   map:
     fields:
