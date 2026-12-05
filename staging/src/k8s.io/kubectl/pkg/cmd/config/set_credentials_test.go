@@ -20,7 +20,9 @@ import (
 	"bytes"
 	utiltesting "k8s.io/client-go/util/testing"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"k8s.io/client-go/tools/clientcmd"
@@ -417,7 +419,11 @@ func TestModifyExistingAuthInfo(t *testing.T) {
 				return
 			}
 
-			modifiedAuthInfo := opts.modifyAuthInfo(tt.existingAuthInfo)
+			modifiedAuthInfo, err := opts.modifyAuthInfo(tt.existingAuthInfo)
+			if err != nil {
+				t.Errorf("case %s: flags %q: modifyAuthInfo failed: %v", tt.name, tt.flags, err)
+				return
+			}
 
 			if !reflect.DeepEqual(modifiedAuthInfo, tt.wantAuthInfo) {
 				t.Errorf("case %s: flags %q: mis-matched auth info,\nwanted=%#v\ngot=   %#v", tt.name, tt.flags, tt.wantAuthInfo, modifiedAuthInfo)
@@ -489,5 +495,67 @@ func (test setCredentialsTest) run(t *testing.T) {
 		if expectAuthInfo.Username != actualAuthInfo.Username || expectAuthInfo.Password != actualAuthInfo.Password {
 			t.Errorf("Fail in %q:\n expected AuthInfo%v\n but found %v in kubeconfig\n", test.description, expectAuthInfo, actualAuthInfo)
 		}
+	}
+}
+
+func TestSetCredentialsEmbedCertsUnreadableFiles(t *testing.T) {
+	// A directory passes the os.Stat check in validate() but cannot be read.
+	dir := t.TempDir()
+	file := filepath.Join(t.TempDir(), "valid")
+	if err := os.WriteFile(file, []byte("data"), 0o600); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		cert string
+		key  string
+	}{
+		{name: "client certificate", cert: dir, key: file},
+		{name: "client key", cert: file, key: dir},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeconfig := filepath.Join(t.TempDir(), "config")
+			startingConfig := clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"my-user": {ClientCertificateData: []byte("existing-cert"), ClientKeyData: []byte("existing-key")},
+				},
+			}
+			if err := clientcmd.WriteToFile(startingConfig, kubeconfig); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			pathOptions := clientcmd.NewDefaultPathOptions()
+			pathOptions.GlobalFile = kubeconfig
+			pathOptions.EnvVar = ""
+			// run() is called directly: the command itself exits the process on error.
+			opts := &setCredentialsOptions{configAccess: pathOptions, name: "my-user"}
+			if err := opts.clientCertificate.Set(tt.cert); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := opts.clientKey.Set(tt.key); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := opts.embedCertData.Set("true"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			err := opts.run()
+			if err == nil {
+				t.Fatal("expected an error when the file to embed cannot be read")
+			}
+			if !strings.Contains(err.Error(), dir) {
+				t.Errorf("expected error to name %q, got: %v", dir, err)
+			}
+
+			config, err := clientcmd.LoadFromFile(kubeconfig)
+			if err != nil {
+				t.Fatalf("unexpected error loading kubeconfig file: %v", err)
+			}
+			got := config.AuthInfos["my-user"]
+			if string(got.ClientCertificateData) != "existing-cert" || string(got.ClientKeyData) != "existing-key" {
+				t.Errorf("kubeconfig must be left untouched on error, got %+v", got)
+			}
+		})
 	}
 }
