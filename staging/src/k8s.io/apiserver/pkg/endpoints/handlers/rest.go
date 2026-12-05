@@ -26,9 +26,6 @@ import (
 	"strings"
 	"time"
 
-	grpccodes "google.golang.org/grpc/codes"
-	grpcstatus "google.golang.org/grpc/status"
-
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -443,29 +440,4 @@ func addStrictDecodingWarnings(requestContext context.Context, errs []error) {
 			warning.AddWarning(requestContext, "", w)
 		}
 	}
-}
-
-type etcdError interface {
-	Code() grpccodes.Code
-	Error() string
-}
-
-type grpcError interface {
-	GRPCStatus() *grpcstatus.Status
-}
-
-func isTooLargeError(err error) bool {
-	if err != nil {
-		if etcdErr, ok := err.(etcdError); ok {
-			if etcdErr.Code() == grpccodes.InvalidArgument && etcdErr.Error() == "etcdserver: request is too large" {
-				return true
-			}
-		}
-		if grpcErr, ok := err.(grpcError); ok {
-			if grpcErr.GRPCStatus().Code() == grpccodes.ResourceExhausted && strings.Contains(grpcErr.GRPCStatus().Message(), "trying to send message larger than max") {
-				return true
-			}
-		}
-	}
-	return false
 }
