@@ -1049,3 +1049,54 @@ func TestPodDeletionsLatencyObservedInSeconds(t *testing.T) {
 		t.Errorf("observed latency = %v seconds, want between %v and %v", observed, elapsed.Seconds(), elapsed.Seconds()+1)
 	}
 }
+
+func TestTerminatingPods(t *testing.T) {
+	for _, reason := range []string{disruptionReason, "PreemptionByScheduler"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			controller, _, _ := setupNewController(ctx, fake.NewSimpleClientset())
+			defer controller.taintEvictionQueue.CancelAndWait()
+			pod := addToleration(testutil.NewPod("pod1", "node1"), 1, 3600)
+			pod.UID = "pod1-uid"
+			pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: reason}}
+
+			now := time.Now()
+			args := &WorkArgs{Object: podReference(pod)}
+			wantQueued := reason != disruptionReason
+			if !wantQueued {
+				controller.taintEvictionQueue.AddWork(ctx, args, now, now.Add(time.Hour))
+			}
+			controller.processPodOnNode(ctx, pod, []corev1.Taint{createNoExecuteTaint(1)}, now)
+			if got := controller.taintEvictionQueue.GetWorkerUnsafe(args.KeyFromWorkArgs()) != nil; got != wantQueued {
+				t.Errorf("eviction queued = %t, want %t", got, wantQueued)
+			}
+		})
+	}
+}
+
+func TestDeletePodHandlerPodNotFound(t *testing.T) {
+	fakeClientset := fake.NewSimpleClientset()
+	handler := deletePodHandler(fakeClientset, nil, "taint-eviction-controller")
+	if err := handler(context.Background(), time.Now(), NewWorkArgs("pod1", "default")); err != nil {
+		t.Errorf("expected no error for an already deleted pod, got %v", err)
+	}
+	if got := len(fakeClientset.Actions()); got != 1 {
+		t.Errorf("expected a single get without retries, got %d actions: %v", got, fakeClientset.Actions())
+	}
+}
+
+func TestDeletePodHandlerRecreatedPod(t *testing.T) {
+	pod := testutil.NewPod("pod1", "node1")
+	pod.UID = "new"
+	fakeClientset := fake.NewSimpleClientset(pod)
+	handler := deletePodHandler(fakeClientset, nil, "taint-eviction-controller")
+	args := &WorkArgs{Object: NamespacedObject{NamespacedName: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, UID: "old"}}
+	if err := handler(context.Background(), time.Now(), args); err != nil {
+		t.Errorf("expected no error for a recreated pod, got %v", err)
+	}
+	if got := len(fakeClientset.Actions()); got != 1 {
+		t.Errorf("expected a single get and no patch or delete, got %d actions: %v", got, fakeClientset.Actions())
+	}
+}

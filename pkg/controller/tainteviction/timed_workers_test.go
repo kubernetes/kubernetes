@@ -23,7 +23,10 @@ import (
 	"testing"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2/ktesting"
+	"k8s.io/kubernetes/pkg/controller/testutil"
 	testingclock "k8s.io/utils/clock/testing"
 )
 
@@ -148,5 +151,49 @@ func TestCancelAndRead(t *testing.T) {
 	lastVal := atomic.LoadInt32(&testVal)
 	if lastVal != 4 {
 		t.Errorf("Expected testVal = 4, got %v", lastVal)
+	}
+}
+
+func TestRunningEvictionIsNotReplaced(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var evictions sync.Map
+			queue := CreateWorkerQueue(func(ctx context.Context, fireAt time.Time, args *WorkArgs) error {
+				if _, duplicate := evictions.LoadOrStore(args.Object.UID, true); duplicate {
+					t.Errorf("duplicate eviction for pod %s", args.Object)
+				} else if args.Object.UID == "old" {
+					close(started)
+				}
+				<-release
+				return nil
+			})
+			now := time.Now()
+			fakeClock := testingclock.NewFakeClock(now)
+			queue.clock = fakeClock
+			controller := &Controller{taintEvictionQueue: queue}
+			pod := testutil.NewPod("pod", "node")
+			pod.UID = "old"
+			args := &WorkArgs{Object: podReference(pod)}
+			queue.AddWork(ctx, args, now, now.Add(delay))
+			fakeClock.Step(delay)
+			<-started
+
+			taints := []v1.Taint{createNoExecuteTaint(1)}
+			controller.processPodOnNode(ctx, pod, taints, now)
+			later := now.Add(time.Minute)
+			queue.UpdateWork(ctx, args, later, later)
+			replacement := pod.DeepCopy()
+			replacement.UID = "new"
+			controller.processPodOnNode(ctx, replacement, taints, now)
+			close(release)
+			queue.CancelAndWait()
+
+			if _, found := evictions.Load(types.UID("new")); !found {
+				t.Error("running eviction blocked eviction of replacement pod")
+			}
+		})
 	}
 }
