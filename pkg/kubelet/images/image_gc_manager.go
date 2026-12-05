@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
+	crierrors "k8s.io/cri-api/pkg/errors"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/container"
@@ -331,6 +332,12 @@ func (im *realImageGCManager) handleImageVolumes(ctx context.Context, imagesInUs
 
 	status, err := im.runtime.GetContainerStatus(ctx, pod.ID, container.ID)
 	if err != nil {
+		// The container can be removed after GetPods listed it. Its image volumes
+		// no longer need protecting, and failing here would abort the whole scan.
+		if crierrors.IsNotFound(err) {
+			logger.V(4).Info("Container not found, skipping its image volumes", "pod", klog.KRef(pod.Namespace, pod.Name), "containerName", container.Name, "containerID", container.ID.String())
+			return nil
+		}
 		return fmt.Errorf("get container status: %w", err)
 	}
 
