@@ -70,14 +70,27 @@ func NewDecoder(r io.ReadCloser, d runtime.Decoder) Decoder {
 
 var ErrObjectTooLarge = fmt.Errorf("object to decode was longer than maximum allowed size")
 
-// Decode reads the next object from the stream and decodes it.
-func (d *decoder) Decode(defaults *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {
+// ZeroCopyDecoder is implemented by runtime decoders that can decode a frame without copying
+// embedded raw bytes out of the provided buffer.
+type ZeroCopyDecoder interface {
+	DecodeZeroCopy(data []byte, defaults *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error)
+}
+
+// ZeroCopyStreamDecoder is implemented by stream decoders that can decode the next frame while
+// letting embedded raw bytes alias the internal frame buffer. Any aliased bytes are only valid
+// until the next call to Decode or DecodeZeroCopy.
+type ZeroCopyStreamDecoder interface {
+	DecodeZeroCopy(defaults *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error)
+}
+
+// readFrame reads the next complete frame into d.buf and returns its length.
+func (d *decoder) readFrame() (int, error) {
 	base := 0
 	for {
 		n, err := d.reader.Read(d.buf[base:])
 		if err == io.ErrShortBuffer {
 			if n == 0 {
-				return nil, nil, fmt.Errorf("got short buffer with n=0, base=%d, cap=%d", base, cap(d.buf))
+				return 0, fmt.Errorf("got short buffer with n=0, base=%d, cap=%d", base, cap(d.buf))
 			}
 			if d.resetRead {
 				continue
@@ -90,10 +103,10 @@ func (d *decoder) Decode(defaults *schema.GroupVersionKind, into runtime.Object)
 			}
 			// must read the rest of the frame (until we stop getting ErrShortBuffer)
 			d.resetRead = true
-			return nil, nil, ErrObjectTooLarge
+			return 0, ErrObjectTooLarge
 		}
 		if err != nil {
-			return nil, nil, err
+			return 0, err
 		}
 		if d.resetRead {
 			// now that we have drained the large read, continue
@@ -103,7 +116,30 @@ func (d *decoder) Decode(defaults *schema.GroupVersionKind, into runtime.Object)
 		base += n
 		break
 	}
-	return d.decoder.Decode(d.buf[:base], defaults, into)
+	return base, nil
+}
+
+// Decode reads the next object from the stream and decodes it.
+func (d *decoder) Decode(defaults *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {
+	n, err := d.readFrame()
+	if err != nil {
+		return nil, nil, err
+	}
+	return d.decoder.Decode(d.buf[:n], defaults, into)
+}
+
+// DecodeZeroCopy reads the next object from the stream and decodes it, allowing raw byte fields of
+// the result to alias the internal frame buffer when the embedded decoder supports it. Aliased
+// bytes are only valid until the next Decode or DecodeZeroCopy call.
+func (d *decoder) DecodeZeroCopy(defaults *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {
+	n, err := d.readFrame()
+	if err != nil {
+		return nil, nil, err
+	}
+	if zc, ok := d.decoder.(ZeroCopyDecoder); ok {
+		return zc.DecodeZeroCopy(d.buf[:n], defaults, into)
+	}
+	return d.decoder.Decode(d.buf[:n], defaults, into)
 }
 
 func (d *decoder) Close() error {
