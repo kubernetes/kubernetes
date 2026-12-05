@@ -76,6 +76,10 @@ const (
 	serviceIPsMap       = "service-ips"
 	serviceNodePortsMap = "service-nodeports"
 
+	// service affinity
+	serviceIPAffinityCheckMap       = "service-ip-affinity-check"
+	serviceNodePortAffinityCheckMap = "service-nodeport-affinity-check"
+
 	// set of IPs that accept NodePort traffic
 	nodePortIPsSet = "nodeport-ips"
 
@@ -299,14 +303,16 @@ func NewProxier(ctx context.Context,
 
 func newElementStorageMap() map[string]*nftElementStorage {
 	return map[string]*nftElementStorage{
-		clusterIPsSet:              newNFTElementStorage("set", clusterIPsSet),
-		serviceIPsMap:              newNFTElementStorage("map", serviceIPsMap),
-		firewallIPsMap:             newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServicesMap:      newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePortsMap:     newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePortsMap:        newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnectionsSet:      newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejectMap: newNFTElementStorage("map", localhostNodePortRejectMap),
+		clusterIPsSet:                   newNFTElementStorage("set", clusterIPsSet),
+		serviceIPsMap:                   newNFTElementStorage("map", serviceIPsMap),
+		serviceIPAffinityCheckMap:       newNFTElementStorage("map", serviceIPAffinityCheckMap),
+		firewallIPsMap:                  newNFTElementStorage("map", firewallIPsMap),
+		noEndpointServicesMap:           newNFTElementStorage("map", noEndpointServicesMap),
+		noEndpointNodePortsMap:          newNFTElementStorage("map", noEndpointNodePortsMap),
+		serviceNodePortsMap:             newNFTElementStorage("map", serviceNodePortsMap),
+		serviceNodePortAffinityCheckMap: newNFTElementStorage("map", serviceNodePortAffinityCheckMap),
+		hairpinConnectionsSet:           newNFTElementStorage("set", hairpinConnectionsSet),
+		localhostNodePortRejectMap:      newNFTElementStorage("map", localhostNodePortRejectMap),
 	}
 }
 
@@ -697,9 +703,19 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP traffic"),
 	})
 	tx.Add(&knftables.Map{
+		Name:    serviceIPAffinityCheckMap,
+		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
+		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP affinity checks"),
+	})
+	tx.Add(&knftables.Map{
 		Name:    serviceNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
 		Comment: ptr.To("NodePort traffic"),
+	})
+	tx.Add(&knftables.Map{
+		Name:    serviceNodePortAffinityCheckMap,
+		Type:    "inet_proto . inet_service : verdict",
+		Comment: ptr.To("NodePort affinity checks"),
 	})
 
 	if proxier.masqueradeAll {
@@ -732,7 +748,22 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Chain: servicesChain,
 		Rule: knftables.Concat(
 			ipX, "daddr", ".", "meta l4proto", ".", "th dport",
+			"vmap", "@", serviceIPAffinityCheckMap,
+		),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: servicesChain,
+		Rule: knftables.Concat(
+			ipX, "daddr", ".", "meta l4proto", ".", "th dport",
 			"vmap", "@", serviceIPsMap,
+		),
+	})
+	tx.Add(&knftables.Rule{
+		Chain: servicesChain,
+		Rule: knftables.Concat(
+			nodePortMatchExpression,
+			"meta l4proto . th dport",
+			"vmap", "@", serviceNodePortAffinityCheckMap,
 		),
 	})
 	tx.Add(&knftables.Rule{
@@ -1399,14 +1430,24 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			Set: clusterIPsSet,
 			Key: []string{svcInfo.ClusterIP().String()},
 		})
+		clusterIPKey := []string{
+			svcInfo.ClusterIP().String(),
+			protocol,
+			strconv.Itoa(svcInfo.Port()),
+		}
 		if hasInternalEndpoints {
+			if serviceUsesAffinity {
+				proxier.ensureElement(tx, &knftables.Element{
+					Map: serviceIPAffinityCheckMap,
+					Key: clusterIPKey,
+					Value: []string{
+						fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+					},
+				})
+			}
 			proxier.ensureElement(tx, &knftables.Element{
 				Map: serviceIPsMap,
-				Key: []string{
-					svcInfo.ClusterIP().String(),
-					protocol,
-					strconv.Itoa(svcInfo.Port()),
-				},
+				Key: clusterIPKey,
 				Value: []string{
 					fmt.Sprintf("goto %s", internalTrafficChain),
 				},
@@ -1415,11 +1456,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			// No endpoints.
 			proxier.ensureElement(tx, &knftables.Element{
 				Map: noEndpointServicesMap,
-				Key: []string{
-					svcInfo.ClusterIP().String(),
-					protocol,
-					strconv.Itoa(svcInfo.Port()),
-				},
+				Key: clusterIPKey,
 				Value: []string{
 					internalTrafficFilterVerdict,
 				},
@@ -1429,16 +1466,26 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 		// Capture externalIPs.
 		for _, externalIP := range svcInfo.ExternalIPs() {
+			externalIPKey := []string{
+				externalIP.String(),
+				protocol,
+				strconv.Itoa(svcInfo.Port()),
+			}
 			if hasEndpoints {
+				if serviceUsesAffinity {
+					proxier.ensureElement(tx, &knftables.Element{
+						Map: serviceIPAffinityCheckMap,
+						Key: externalIPKey,
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+				}
 				// Send traffic bound for external IPs to the "external
 				// destinations" chain.
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceIPsMap,
-					Key: []string{
-						externalIP.String(),
-						protocol,
-						strconv.Itoa(svcInfo.Port()),
-					},
+					Key: externalIPKey,
 					Value: []string{
 						fmt.Sprintf("goto %s", externalTrafficChain),
 					},
@@ -1450,11 +1497,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// short-circuited by the EXT chain.)
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointServicesMap,
-					Key: []string{
-						externalIP.String(),
-						protocol,
-						strconv.Itoa(svcInfo.Port()),
-					},
+					Key: externalIPKey,
 					Value: []string{
 						externalTrafficFilterVerdict,
 					},
@@ -1471,14 +1514,24 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 		// Capture load-balancer ingress.
 		for _, lbip := range svcInfo.LoadBalancerVIPs() {
+			lbipKey := []string{
+				lbip.String(),
+				protocol,
+				strconv.Itoa(svcInfo.Port()),
+			}
 			if hasEndpoints {
+				if serviceUsesAffinity {
+					proxier.ensureElement(tx, &knftables.Element{
+						Map: serviceIPAffinityCheckMap,
+						Key: lbipKey,
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+				}
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceIPsMap,
-					Key: []string{
-						lbip.String(),
-						protocol,
-						strconv.Itoa(svcInfo.Port()),
-					},
+					Key: lbipKey,
 					Value: []string{
 						fmt.Sprintf("goto %s", externalTrafficChain),
 					},
@@ -1488,11 +1541,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			if usesFWChain {
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: firewallIPsMap,
-					Key: []string{
-						lbip.String(),
-						protocol,
-						strconv.Itoa(svcInfo.Port()),
-					},
+					Key: lbipKey,
 					Value: []string{
 						fmt.Sprintf("goto %s", fwChain),
 					},
@@ -1521,6 +1570,10 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 		// Capture nodeports.
 		if svcInfo.NodePort() != 0 {
+			npKey := []string{
+				protocol,
+				strconv.Itoa(svcInfo.NodePort()),
+			}
 			if proxier.localhostNodePortProxy != nil && svcInfo.Protocol() == v1.ProtocolTCP {
 				eps := clusterEndpoints
 				if svcInfo.ExternalPolicyLocal() {
@@ -1543,25 +1596,28 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				rejectChain := localhostNodePortRejectChainName(svcInfo.Protocol())
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: localhostNodePortRejectMap,
-					Key: []string{
-						protocol,
-						strconv.Itoa(svcInfo.NodePort()),
-					},
+					Key: npKey,
 					Value: []string{
 						fmt.Sprintf("goto %s", rejectChain),
 					},
 				})
 			}
 			if hasEndpoints {
+				if serviceUsesAffinity {
+					proxier.ensureElement(tx, &knftables.Element{
+						Map: serviceNodePortAffinityCheckMap,
+						Key: npKey,
+						Value: []string{
+							fmt.Sprintf("jump %s", svcInfo.affinityCheckChainName),
+						},
+					})
+				}
 				// Jump to the external destination chain.  For better or for
 				// worse, nodeports are not subject to loadBalancerSourceRanges,
 				// and we can't change that.
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceNodePortsMap,
-					Key: []string{
-						protocol,
-						strconv.Itoa(svcInfo.NodePort()),
-					},
+					Key: npKey,
 					Value: []string{
 						fmt.Sprintf("goto %s", externalTrafficChain),
 					},
@@ -1573,10 +1629,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// short-circuited by the EXT chain.)
 				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointNodePortsMap,
-					Key: []string{
-						protocol,
-						strconv.Itoa(svcInfo.NodePort()),
-					},
+					Key: npKey,
 					Value: []string{
 						externalTrafficFilterVerdict,
 					},
@@ -1923,14 +1976,6 @@ func (proxier *Proxier) writeServiceToEndpointJumps(tx *knftables.Transaction, s
 	if proxier.ipFamily == v1.IPv6Protocol {
 		ipX = "ip6"
 	}
-
-	// Check for existing affinity
-	tx.Add(&knftables.Rule{
-		Chain: svcChain,
-		Rule: knftables.Concat(
-			"jump", svcInfo.affinityCheckChainName,
-		),
-	})
 
 	var elements []string
 	// Write the affinity rules, construct the vmap elements

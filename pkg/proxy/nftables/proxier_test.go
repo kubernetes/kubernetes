@@ -163,7 +163,9 @@ var baseRules = dedent.Dedent(`
 	add map ip kube-proxy localhost-nodeport-reject-ports { type inet_proto . inet_service : verdict ; comment "localhost NodePorts rejected by kube-proxy" ; }
 	add map ip kube-proxy no-endpoint-nodeports { type inet_proto . inet_service : verdict ; comment "vmap to drop or reject packets to service nodeports with no endpoints" ; }
 	add map ip kube-proxy no-endpoint-services { type ipv4_addr . inet_proto . inet_service : verdict ; comment "vmap to drop or reject packets to services with no endpoints" ; }
+	add map ip kube-proxy service-ip-affinity-check { type ipv4_addr . inet_proto . inet_service : verdict ; comment "ClusterIP, ExternalIP and LoadBalancer IP affinity checks" ; }
 	add map ip kube-proxy service-ips { type ipv4_addr . inet_proto . inet_service : verdict ; comment "ClusterIP, ExternalIP and LoadBalancer IP traffic" ; }
+	add map ip kube-proxy service-nodeport-affinity-check { type inet_proto . inet_service : verdict ; comment "NodePort affinity checks" ; }
 	add map ip kube-proxy service-nodeports { type inet_proto . inet_service : verdict ; comment "NodePort traffic" ; }
 
 	add counter ip kube-proxy localhost-nodeport-rejected-udp
@@ -209,7 +211,9 @@ var baseRules = dedent.Dedent(`
 	add rule ip kube-proxy nodeport-endpoints-check ip daddr 127.0.0.0/8 meta l4proto . th dport vmap @localhost-nodeport-reject-ports
 	add rule ip kube-proxy reject-chain reject
 	add rule ip kube-proxy services ip daddr @cluster-ips ip saddr != 10.0.0.0/8 mark set mark or 0x4000 comment "masquerade clusterIP traffic from outside cluster"
+	add rule ip kube-proxy services ip daddr . meta l4proto . th dport vmap @service-ip-affinity-check
 	add rule ip kube-proxy services ip daddr . meta l4proto . th dport vmap @service-ips
+	add rule ip kube-proxy services ip daddr @nodeport-ips meta l4proto . th dport vmap @service-nodeport-affinity-check
 	add rule ip kube-proxy services ip daddr @nodeport-ips meta l4proto . th dport vmap @service-nodeports
 	
 	add element ip kube-proxy nodeport-ips { 192.168.0.2 }
@@ -227,7 +231,9 @@ var baseRulesV6 = dedent.Dedent(`
 	add map ip6 kube-proxy localhost-nodeport-reject-ports { type inet_proto . inet_service : verdict ; comment "localhost NodePorts rejected by kube-proxy" ; }
 	add map ip6 kube-proxy no-endpoint-nodeports { type inet_proto . inet_service : verdict ; comment "vmap to drop or reject packets to service nodeports with no endpoints" ; }
 	add map ip6 kube-proxy no-endpoint-services { type ipv6_addr . inet_proto . inet_service : verdict ; comment "vmap to drop or reject packets to services with no endpoints" ; }
+	add map ip6 kube-proxy service-ip-affinity-check { type ipv6_addr . inet_proto . inet_service : verdict ; comment "ClusterIP, ExternalIP and LoadBalancer IP affinity checks" ; }
 	add map ip6 kube-proxy service-ips { type ipv6_addr . inet_proto . inet_service : verdict ; comment "ClusterIP, ExternalIP and LoadBalancer IP traffic" ; }
+	add map ip6 kube-proxy service-nodeport-affinity-check { type inet_proto . inet_service : verdict ; comment "NodePort affinity checks" ; }
 	add map ip6 kube-proxy service-nodeports { type inet_proto . inet_service : verdict ; comment "NodePort traffic" ; }
 
 	add counter ip6 kube-proxy localhost-nodeport-rejected-udp
@@ -273,7 +279,9 @@ var baseRulesV6 = dedent.Dedent(`
 	add rule ip6 kube-proxy nodeport-endpoints-check ip6 daddr ::1 meta l4proto . th dport vmap @localhost-nodeport-reject-ports
 	add rule ip6 kube-proxy reject-chain reject
 	add rule ip6 kube-proxy services ip6 daddr @cluster-ips ip6 saddr != fd00:10::/64 mark set mark or 0x4000 comment "masquerade clusterIP traffic from outside cluster"
+	add rule ip6 kube-proxy services ip6 daddr . meta l4proto . th dport vmap @service-ip-affinity-check
 	add rule ip6 kube-proxy services ip6 daddr . meta l4proto . th dport vmap @service-ips
+	add rule ip6 kube-proxy services ip6 daddr @nodeport-ips meta l4proto . th dport vmap @service-nodeport-affinity-check
 	add rule ip6 kube-proxy services ip6 daddr @nodeport-ips meta l4proto . th dport vmap @service-nodeports
 
 	add element ip6 kube-proxy nodeport-ips { 2001:db8::1 }
@@ -506,7 +514,6 @@ func TestOverallNFTablesRules(t *testing.T) {
 		add chain ip kube-proxy affinity-check-HVFWP5L3-ns5/svc5/tcp/p80
 		add chain ip kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80
 		add chain ip kube-proxy endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80
-		add rule ip kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80
 		add rule ip kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 numgen random mod 1 vmap { 0 : goto endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 }
 		add chain ip kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80
 		add rule ip kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80 mark set mark or 0x4000 comment "masquerade"
@@ -521,8 +528,11 @@ func TestOverallNFTablesRules(t *testing.T) {
 		add rule ip kube-proxy firewall-HVFWP5L3-ns5/svc5/tcp/p80 ip saddr != { 203.0.113.0/25 } drop
 
 		add element ip kube-proxy cluster-ips { 172.30.0.45 }
+		add element ip kube-proxy service-ip-affinity-check { 172.30.0.45 . tcp . 80 : jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 }
+		add element ip kube-proxy service-ip-affinity-check { 5.6.7.8 . tcp . 80 : jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip kube-proxy service-ips { 172.30.0.45 . tcp . 80 : goto service-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip kube-proxy service-ips { 5.6.7.8 . tcp . 80 : goto external-HVFWP5L3-ns5/svc5/tcp/p80 }
+		add element ip kube-proxy service-nodeport-affinity-check { tcp . 3002 : jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip kube-proxy service-nodeports { tcp . 3002 : goto external-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip kube-proxy firewall-ips { 5.6.7.8 . tcp . 80 : goto firewall-HVFWP5L3-ns5/svc5/tcp/p80 }
 		# 10.180.0.3:80 is already in hairpin-connections, so we don't want another "add element" line...
@@ -762,7 +772,6 @@ func TestOverallNFTablesRulesIPv6(t *testing.T) {
 		add chain ip6 kube-proxy affinity-check-HVFWP5L3-ns5/svc5/tcp/p80
 		add chain ip6 kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80
 		add chain ip6 kube-proxy endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80
-		add rule ip6 kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80
 		add rule ip6 kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 numgen random mod 1 vmap { 0 : goto endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 }
 		add chain ip6 kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80
 		add rule ip6 kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80 mark set mark or 0x4000 comment "masquerade"
@@ -777,8 +786,11 @@ func TestOverallNFTablesRulesIPv6(t *testing.T) {
 		add rule ip6 kube-proxy affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 ip6 saddr @affinity-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 goto endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80
 
 		add element ip6 kube-proxy cluster-ips { fd00:172:30::45 }
+		add element ip6 kube-proxy service-ip-affinity-check { fd00:172:30::45 . tcp . 80 : jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 }
+		add element ip6 kube-proxy service-ip-affinity-check { 5555::2 . tcp . 80 : jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip6 kube-proxy service-ips { fd00:172:30::45 . tcp . 80 : goto service-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip6 kube-proxy service-ips { 5555::2 . tcp . 80 : goto external-HVFWP5L3-ns5/svc5/tcp/p80 }
+		add element ip6 kube-proxy service-nodeport-affinity-check { tcp . 3002 : jump affinity-check-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip6 kube-proxy service-nodeports { tcp . 3002 : goto external-HVFWP5L3-ns5/svc5/tcp/p80 }
 		add element ip6 kube-proxy firewall-ips { 5555::2 . tcp . 80 : goto firewall-HVFWP5L3-ns5/svc5/tcp/p80 }
 		# [fd00:10:180::3]:80 is already in hairpin-connections, so we don't want another "add element" line...
