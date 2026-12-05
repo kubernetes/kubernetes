@@ -132,7 +132,7 @@ var (
 			// For executing: the denominator will be seats, so this metric will skew low.
 			// For waiting: total queue capacity is generally quite generous, so this metric will skew low.
 			Buckets:        []float64{0, 0.001, 0.003, 0.01, 0.03, 0.1, 0.25, 0.5, 0.75, 1},
-			StabilityLevel: compbasemetrics.ALPHA,
+			StabilityLevel: compbasemetrics.BETA,
 		},
 		LabelNamePhase, priorityLevel,
 	)
@@ -269,7 +269,7 @@ var (
 			Name:           "request_execution_seconds",
 			Help:           "Duration of initial stage (for a WATCH) or any (for a non-WATCH) stage of request execution in the API Priority and Fairness subsystem",
 			Buckets:        requestDurationSecondsBuckets,
-			StabilityLevel: compbasemetrics.ALPHA,
+			StabilityLevel: compbasemetrics.BETA,
 		},
 		[]string{priorityLevel, flowSchema, "type"},
 	)
@@ -303,7 +303,7 @@ var (
 			// the upper bound comes from the maximum number of seats a request
 			// can occupy which is currently set at 10.
 			Buckets:        []float64{1, 2, 4, 8, 16, 32, 64, 100},
-			StabilityLevel: compbasemetrics.ALPHA,
+			StabilityLevel: compbasemetrics.BETA,
 		},
 		[]string{priorityLevel, flowSchema},
 	)
