@@ -95,6 +95,8 @@ type cacheImpl struct {
 	// burdensome PVC ref count aggregations during scheduler cycles. PVCRefCountsDelta holds the incoming
 	// deltas from events handlers while within the scheduler cycle, we only apply and reset the delta to
 	// avoid global re-calculation.
+	// Snapshots only aggregate live nodes, so the delta must only track live nodes as well. Use
+	// setLiveNode, setGhostNode and mutateNodeAndTrackLivePVCRefCounts to keep it consistent.
 	pvcRefCountsDelta map[string]int
 }
 
@@ -532,11 +534,7 @@ func (cache *cacheImpl) addPod(logger klog.Logger, pod *v1.Pod, assumePod bool) 
 		cache.nodes[pod.Spec.NodeName] = n
 	}
 
-	// new_delta = old_delta + (PVCRefCounts_after − PVCRefCounts_before)
-	cache.refreshPVCRefCountsDelta(n.info, -1)
-	defer cache.refreshPVCRefCountsDelta(n.info, 1)
-
-	n.info.AddPod(pod)
+	cache.mutateNodeAndTrackLivePVCRefCounts(n.info, func() { n.info.AddPod(pod) })
 	cache.moveNodeInfoToHead(logger, pod.Spec.NodeName)
 	ps := &podState{
 		pod: pod,
@@ -579,12 +577,10 @@ func (cache *cacheImpl) removePod(logger klog.Logger, pod *v1.Pod, forgetPod boo
 	if !ok {
 		utilruntime.HandleErrorWithLogger(logger, nil, "Node not found when trying to remove pod", "node", klog.KRef("", pod.Spec.NodeName), "podKey", key, "pod", klog.KObj(pod))
 	} else {
-		// new_delta = old_delta + (PVCRefCounts_after − PVCRefCounts_before)
-		cache.refreshPVCRefCountsDelta(n.info, -1)
-		defer cache.refreshPVCRefCountsDelta(n.info, 1)
-
-		if err := n.info.RemovePod(logger, pod); err != nil {
-			return err
+		var removeErr error
+		cache.mutateNodeAndTrackLivePVCRefCounts(n.info, func() { removeErr = n.info.RemovePod(logger, pod) })
+		if removeErr != nil {
+			return removeErr
 		}
 		if len(n.info.Pods) == 0 && n.info.Node() == nil {
 			cache.removeNodeInfoFromList(logger, pod.Spec.NodeName)
@@ -738,7 +734,7 @@ func (cache *cacheImpl) AddNode(logger klog.Logger, node *v1.Node) {
 
 	cache.nodeTree.addNode(logger, node)
 	cache.addNodeImageStates(node, n.info)
-	n.info.SetNode(node)
+	cache.setLiveNode(n.info, node)
 }
 
 func (cache *cacheImpl) UpdateNode(logger klog.Logger, oldNode, newNode *v1.Node) {
@@ -751,12 +747,19 @@ func (cache *cacheImpl) UpdateNode(logger klog.Logger, oldNode, newNode *v1.Node
 		cache.nodeTree.addNode(logger, newNode)
 	} else {
 		cache.removeNodeImageStates(n.info.Node())
+		if n.info.Node() == nil {
+			// A ghost node was removed from the node tree while its pods were still
+			// tracked. A live node must be in the tree, otherwise the snapshot would
+			// not account for its PVC references.
+			cache.nodeTree.addNode(logger, newNode)
+		} else {
+			cache.nodeTree.updateNode(logger, oldNode, newNode)
+		}
 	}
 	cache.moveNodeInfoToHead(logger, newNode.Name)
 
-	cache.nodeTree.updateNode(logger, oldNode, newNode)
 	cache.addNodeImageStates(newNode, n.info)
-	n.info.SetNode(newNode)
+	cache.setLiveNode(n.info, newNode)
 }
 
 // RemoveNode removes a node from the cache's tree.
@@ -774,10 +777,7 @@ func (cache *cacheImpl) RemoveNode(logger klog.Logger, node *v1.Node) error {
 		return fmt.Errorf("node %v is not found", node.Name)
 	}
 
-	// only subtract the PVCRefCount into the delta map
-	cache.refreshPVCRefCountsDelta(n.info, -1)
-
-	n.info.RemoveNode()
+	cache.setGhostNode(n.info)
 	// We remove NodeInfo for this node only if there aren't any pods on this node.
 	// We can't do it unconditionally, because notifications about pods are delivered
 	// in a different watch, and thus can potentially be observed later, even though
@@ -1098,6 +1098,40 @@ func (cache *cacheImpl) BindPod(binding *v1.Binding) (<-chan error, error) {
 		return onFinish, err
 	}
 	return onFinish, nil
+}
+
+// setLiveNode makes nodeInfo live. A node that was a ghost node keeps the pods it
+// had when it was removed, so their PVC references have to be added back to
+// cache.pvcRefCountsDelta: setGhostNode dropped them, and snapshots only
+// aggregate live nodes.
+func (cache *cacheImpl) setLiveNode(nodeInfo *framework.NodeInfo, node *v1.Node) {
+	wasGhost := nodeInfo.Node() == nil
+	nodeInfo.SetNode(node)
+	if wasGhost {
+		cache.refreshPVCRefCountsDelta(nodeInfo, 1)
+	}
+}
+
+// setGhostNode makes nodeInfo a ghost node and drops its PVC references from
+// cache.pvcRefCountsDelta, because snapshots skip ghost nodes.
+func (cache *cacheImpl) setGhostNode(nodeInfo *framework.NodeInfo) {
+	if nodeInfo.Node() != nil {
+		cache.refreshPVCRefCountsDelta(nodeInfo, -1)
+	}
+	nodeInfo.RemoveNode()
+}
+
+// mutateNodeAndTrackLivePVCRefCounts runs mutate to change nodeInfo's PVC
+// references in place. Only live nodes contribute to cache.pvcRefCountsDelta
+// because snapshots exclude ghost nodes.
+func (cache *cacheImpl) mutateNodeAndTrackLivePVCRefCounts(nodeInfo *framework.NodeInfo, mutate func()) {
+	if nodeInfo.Node() == nil {
+		mutate()
+		return
+	}
+	cache.refreshPVCRefCountsDelta(nodeInfo, -1)
+	defer cache.refreshPVCRefCountsDelta(nodeInfo, 1)
+	mutate()
 }
 
 // refreshPVCRefCountsDelta accumulates the given node's PVC reference counts
