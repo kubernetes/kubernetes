@@ -613,6 +613,20 @@ func TestEnsureExistsWithPodLevelSwap(t *testing.T) {
 			},
 		},
 	}
+	containerOnlySwapLimitPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "pod-swap-ctr-only-limit"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi"), v1.ResourceSwap: resource.MustParse("512Mi")},
+					},
+				},
+			},
+		},
+	}
 	plrCPUOnlyPod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{UID: "pod-swap-plr-cpu"},
 		Spec: v1.PodSpec{
@@ -632,7 +646,9 @@ func TestEnsureExistsWithPodLevelSwap(t *testing.T) {
 		name                      string
 		pod                       *v1.Pod
 		swapBehavior              kubetypes.SwapBehavior
+		workloadControlledSwap    bool
 		isCgroup2                 bool
+		noSwapCapacity            bool
 		alreadyExists             bool
 		nilSwapControllerCallback bool
 		swapControllerAvailable   bool
@@ -679,10 +695,69 @@ func TestEnsureExistsWithPodLevelSwap(t *testing.T) {
 			expectedSwapMax:         nil,
 		},
 		{
-			name:                    "container-only pod under NoSwap omits pod cgroup memory.swap.max",
+			name:                    "container-only pod under NoSwap sets pod cgroup memory.swap.max to 0",
 			pod:                     containerOnlyBurstablePod,
 			swapBehavior:            kubetypes.NoSwap,
 			isCgroup2:               true,
+			swapControllerAvailable: true,
+			expectedSwapMax:         new("0"),
+		},
+		{
+			name:                    "container-only pod under empty swapBehavior sets pod cgroup memory.swap.max to 0",
+			pod:                     containerOnlyBurstablePod,
+			swapBehavior:            "",
+			isCgroup2:               true,
+			swapControllerAvailable: true,
+			expectedSwapMax:         new("0"),
+		},
+		{
+			name:                    "container-only pod under NoSwap on a node without swap capacity sets pod cgroup memory.swap.max to 0",
+			pod:                     containerOnlyBurstablePod,
+			swapBehavior:            kubetypes.NoSwap,
+			isCgroup2:               true,
+			noSwapCapacity:          true,
+			swapControllerAvailable: true,
+			expectedSwapMax:         new("0"),
+		},
+		{
+			name:                    "container-only pod with container limits.swap under NoSwap sets pod cgroup memory.swap.max to 0",
+			pod:                     containerOnlySwapLimitPod,
+			swapBehavior:            kubetypes.NoSwap,
+			workloadControlledSwap:  true,
+			isCgroup2:               true,
+			swapControllerAvailable: true,
+			expectedSwapMax:         new("0"),
+		},
+		{
+			name:                    "container-only pod under WorkloadControlledSwap omits pod cgroup memory.swap.max",
+			pod:                     containerOnlySwapLimitPod,
+			swapBehavior:            kubetypes.WorkloadControlledSwap,
+			workloadControlledSwap:  true,
+			isCgroup2:               true,
+			swapControllerAvailable: true,
+			expectedSwapMax:         nil,
+		},
+		{
+			name:                    "container-only pod under NoSwap without swap controller omits memory.swap.max",
+			pod:                     containerOnlyBurstablePod,
+			swapBehavior:            kubetypes.NoSwap,
+			isCgroup2:               true,
+			swapControllerAvailable: false,
+			expectedSwapMax:         nil,
+		},
+		{
+			name:                      "container-only pod under NoSwap with nil getSwapControllerAvailable callback omits memory.swap.max",
+			pod:                       containerOnlyBurstablePod,
+			swapBehavior:              kubetypes.NoSwap,
+			isCgroup2:                 true,
+			nilSwapControllerCallback: true,
+			expectedSwapMax:           nil,
+		},
+		{
+			name:                    "container-only pod under NoSwap on cgroup v1 omits memory.swap.max",
+			pod:                     containerOnlyBurstablePod,
+			swapBehavior:            kubetypes.NoSwap,
+			isCgroup2:               false,
 			swapControllerAvailable: true,
 			expectedSwapMax:         nil,
 		},
@@ -722,11 +797,16 @@ func TestEnsureExistsWithPodLevelSwap(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.WorkloadControlledSwap, tt.workloadControlledSwap)
 			isCgroup2UnifiedMode = func() bool { return tt.isCgroup2 }
 			fakeCM := &fakeCgroupManager{exists: tt.alreadyExists}
 			var swapAvailableFn func() bool
 			if !tt.nilSwapControllerCallback {
 				swapAvailableFn = func() bool { return tt.swapControllerAvailable }
+			}
+			swapCapacity := nodeSwap
+			if tt.noSwapCapacity {
+				swapCapacity = 0
 			}
 			pcm := &podContainerManagerImpl{
 				qosContainersInfo:          qosContainersInfo,
@@ -736,7 +816,7 @@ func TestEnsureExistsWithPodLevelSwap(t *testing.T) {
 				podContainerManager:        containerStub,
 				memorySwapBehavior:         tt.swapBehavior,
 				memoryCapacity:             nodeMem,
-				swapCapacity:               nodeSwap,
+				swapCapacity:               swapCapacity,
 				getSwapControllerAvailable: swapAvailableFn,
 			}
 			require.NoError(t, pcm.EnsureExists(logger, tt.pod))
