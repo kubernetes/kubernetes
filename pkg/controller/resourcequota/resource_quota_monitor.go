@@ -20,17 +20,21 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/klog/v2"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	quota "k8s.io/apiserver/pkg/quota/v1"
 	"k8s.io/apiserver/pkg/quota/v1/generic"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/controller-manager/pkg/informerfactory"
@@ -58,11 +62,12 @@ const (
 	deleteEvent
 )
 
-type event struct {
-	eventType eventType
-	obj       interface{}
-	oldObj    interface{}
-	gvr       schema.GroupVersionResource
+// replenishKey identifies a (GroupResource, namespace) pair awaiting quota replenishment.
+// Using a comparable value struct allows the workqueue to coalesce bursts of events for the same
+// resource and namespace without retaining object pointers on the heap.
+type replenishKey struct {
+	groupResource schema.GroupResource
+	namespace     string
 }
 
 // QuotaMonitor contains all necessary information to track quotas and trigger replenishments
@@ -85,7 +90,7 @@ type QuotaMonitor struct {
 	running bool
 
 	// monitors are the producer of the resourceChanges queue
-	resourceChanges workqueue.TypedRateLimitingInterface[*event]
+	resourceChanges workqueue.TypedRateLimitingInterface[replenishKey]
 
 	// interfaces with informers
 	informerFactory informerfactory.InformerFactory
@@ -113,8 +118,8 @@ func NewMonitor(ctx context.Context, informersStarted <-chan struct{}, informerF
 		informerFactory:  informerFactory,
 		ignoredResources: ignoredResources,
 		resourceChanges: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[*event](),
-			workqueue.TypedRateLimitingQueueConfig[*event]{
+			workqueue.DefaultTypedControllerRateLimiter[replenishKey](),
+			workqueue.TypedRateLimitingQueueConfig[replenishKey]{
 				Logger: &logger,
 				Name:   "resource_quota_controller_resource_changes",
 			},
@@ -146,19 +151,35 @@ type monitors map[schema.GroupVersionResource]*monitor
 // UpdateFilter is a function that returns true if the update event should be added to the resourceChanges queue.
 type UpdateFilter func(resource schema.GroupVersionResource, oldObj, newObj interface{}) bool
 
-func (qm *QuotaMonitor) controllerFor(ctx context.Context, resource schema.GroupVersionResource) (cache.Controller, error) {
+func (qm *QuotaMonitor) enqueueResourceChange(ctx context.Context, logger klog.Logger, resource schema.GroupVersionResource, eventType eventType, obj interface{}) {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		utilruntime.HandleErrorWithContext(ctx, err, "Cannot access object")
+		return
+	}
+	namespace := accessor.GetNamespace()
+	if loggerV := logger.V(4); loggerV.Enabled() {
+		loggerV.Info("QuotaMonitor enqueue object",
+			"resource", resource.String(),
+			"namespace", namespace,
+			"name", accessor.GetName(),
+			"uid", string(accessor.GetUID()),
+			"eventType", eventType,
+		)
+	}
+	qm.resourceChanges.Add(replenishKey{
+		groupResource: resource.GroupResource(),
+		namespace:     namespace,
+	})
+}
+
+func (qm *QuotaMonitor) controllerFor(ctx context.Context, resource schema.GroupVersionResource) (informers.GenericInformer, error) {
 	logger := klog.FromContext(ctx)
 
 	handlers := cache.ResourceEventHandlerFuncs{
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			if qm.updateFilter != nil && qm.updateFilter(resource, oldObj, newObj) {
-				event := &event{
-					eventType: updateEvent,
-					obj:       newObj,
-					oldObj:    oldObj,
-					gvr:       resource,
-				}
-				qm.resourceChanges.Add(event)
+				qm.enqueueResourceChange(ctx, logger, resource, updateEvent, newObj)
 			}
 		},
 		DeleteFunc: func(obj interface{}) {
@@ -166,12 +187,7 @@ func (qm *QuotaMonitor) controllerFor(ctx context.Context, resource schema.Group
 			if deletedFinalStateUnknown, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 				obj = deletedFinalStateUnknown.Obj
 			}
-			event := &event{
-				eventType: deleteEvent,
-				obj:       obj,
-				gvr:       resource,
-			}
-			qm.resourceChanges.Add(event)
+			qm.enqueueResourceChange(ctx, logger, resource, deleteEvent, obj)
 		},
 	}
 	shared, err := qm.informerFactory.ForResource(resource)
@@ -182,7 +198,7 @@ func (qm *QuotaMonitor) controllerFor(ctx context.Context, resource schema.Group
 			Logger:       &logger,
 			ResyncPeriod: &resyncPeriod,
 		})
-		return shared.Informer().GetController(), nil
+		return shared, nil
 	}
 	logger.V(4).Info("QuotaMonitor unable to use a shared informer", "resource", resource.String(), "err", err)
 
@@ -221,20 +237,29 @@ func (qm *QuotaMonitor) SyncMonitors(ctx context.Context, resources map[schema.G
 			kept++
 			continue
 		}
-		c, err := qm.controllerFor(ctx, resource)
+		shared, err := qm.controllerFor(ctx, resource)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("couldn't start monitor for resource %q: %v", resource, err))
 			continue
 		}
+		c := shared.Informer().GetController()
 
 		// check if we need to create an evaluator for this resource (if none previously registered)
 		evaluator := qm.registry.Get(resource.GroupResource())
 		if evaluator == nil {
 			listerFunc := generic.ListerFuncForResourceFunc(qm.informerFactory.ForResource)
 			listResourceFunc := generic.ListResourceUsingListerFunc(listerFunc, resource)
-			evaluator = generic.NewObjectCountEvaluator(resource.GroupResource(), listResourceFunc, "")
+			baseEval := generic.NewObjectCountEvaluator(resource.GroupResource(), listResourceFunc, "")
+			evaluator = newFastObjectCountEvaluator(baseEval, shared.Informer().GetIndexer(), shared.Informer().HasSynced, "")
 			qm.registry.Add(evaluator)
 			logger.Info("QuotaMonitor created object count evaluator", "resource", resource.GroupResource())
+		} else if alias, isLegacyCount := legacyObjectCountAliases[resource]; isLegacyCount {
+			if _, alreadyFast := evaluator.(*fastObjectCountEvaluator); !alreadyFast {
+				countName := generic.ObjectCountQuotaResourceNameFor(resource.GroupResource())
+				if len(evaluator.MatchingResources([]v1.ResourceName{countName, alias})) == 2 {
+					qm.registry.Add(newFastObjectCountEvaluator(evaluator, shared.Informer().GetIndexer(), shared.Informer().HasSynced, alias))
+				}
+			}
 		}
 
 		// track the monitor
@@ -275,8 +300,10 @@ func (qm *QuotaMonitor) StartMonitors(ctx context.Context) {
 	started := 0
 	for _, monitor := range monitors {
 		if monitor.stopCh == nil {
+			if started == 0 {
+				qm.informerFactory.Start(qm.stopCh)
+			}
 			monitor.stopCh = make(chan struct{})
-			qm.informerFactory.Start(qm.stopCh)
 			qm.monitorWG.Go(monitor.Run)
 			started++
 		}
@@ -364,27 +391,122 @@ func (qm *QuotaMonitor) runProcessResourceChanges(ctx context.Context) {
 	}
 }
 
-// Dequeueing an event from resourceChanges to process
+// Dequeueing a coalesced replenishment key from resourceChanges to process
 func (qm *QuotaMonitor) processResourceChanges(ctx context.Context) bool {
 	item, quit := qm.resourceChanges.Get()
 	if quit {
 		return false
 	}
 	defer qm.resourceChanges.Done(item)
-	event := item
-	obj := event.obj
-	accessor, err := meta.Accessor(obj)
-	if err != nil {
-		utilruntime.HandleErrorWithContext(ctx, err, "Cannot access object")
+	if loggerV := klog.FromContext(ctx).V(4); loggerV.Enabled() {
+		loggerV.Info("QuotaMonitor process replenishment",
+			"resource", item.groupResource.String(),
+			"namespace", item.namespace,
+		)
+	}
+	qm.replenishmentFunc(ctx, item.groupResource, item.namespace)
+	return true
+}
+
+var legacyObjectCountAliases = map[schema.GroupVersionResource]v1.ResourceName{
+	v1.SchemeGroupVersion.WithResource("configmaps"):             v1.ResourceConfigMaps,
+	v1.SchemeGroupVersion.WithResource("resourcequotas"):         v1.ResourceQuotas,
+	v1.SchemeGroupVersion.WithResource("replicationcontrollers"): v1.ResourceReplicationControllers,
+	v1.SchemeGroupVersion.WithResource("secrets"):                v1.ResourceSecrets,
+}
+
+type indexCounter interface {
+	ByIndexCount(indexName, indexedValue string) (int, error)
+}
+
+// fastObjectCountEvaluator accelerates generic object-count UsageStats by counting
+// namespace-indexed entries directly in the informer's indexer in O(1) without per-object
+// slice materialization, Usage map allocations, or repeated quota.Add merges.
+type fastObjectCountEvaluator struct {
+	quota.Evaluator
+	resourceName v1.ResourceName
+	alias        v1.ResourceName
+	indexer      cache.Indexer
+	hasSyncedFn  func() bool
+	synced       atomic.Bool
+}
+
+func newFastObjectCountEvaluator(base quota.Evaluator, indexer cache.Indexer, hasSynced func() bool, alias v1.ResourceName) quota.Evaluator {
+	if base == nil || indexer == nil {
+		return base
+	}
+	return &fastObjectCountEvaluator{
+		Evaluator:    base,
+		resourceName: generic.ObjectCountQuotaResourceNameFor(base.GroupResource()),
+		alias:        alias,
+		indexer:      indexer,
+		hasSyncedFn:  hasSynced,
+	}
+}
+
+func (f *fastObjectCountEvaluator) isSynced() bool {
+	if f.synced.Load() {
 		return true
 	}
-	klog.FromContext(ctx).V(4).Info("QuotaMonitor process object",
-		"resource", event.gvr.String(),
-		"namespace", accessor.GetNamespace(),
-		"name", accessor.GetName(),
-		"uid", string(accessor.GetUID()),
-		"eventType", event.eventType,
-	)
-	qm.replenishmentFunc(ctx, event.gvr.GroupResource(), accessor.GetNamespace())
-	return true
+	if f.hasSyncedFn == nil || f.hasSyncedFn() {
+		f.synced.Store(true)
+		return true
+	}
+	return false
+}
+
+func (f *fastObjectCountEvaluator) MatchingResources(input []v1.ResourceName) []v1.ResourceName {
+	var matched []v1.ResourceName
+	var seenCount, seenAlias bool
+	for _, r := range input {
+		if r == f.resourceName && !seenCount {
+			seenCount = true
+			matched = append(matched, r)
+		} else if f.alias != "" && r == f.alias && !seenAlias {
+			seenAlias = true
+			matched = append(matched, r)
+		}
+	}
+	return matched
+}
+
+func (f *fastObjectCountEvaluator) UsageStats(options quota.UsageStatsOptions) (quota.UsageStats, error) {
+	if len(options.Scopes) > 0 || options.ScopeSelector != nil || !f.isSynced() {
+		return f.Evaluator.UsageStats(options)
+	}
+	var count int
+	var err error
+	if counter, ok := f.indexer.(indexCounter); ok {
+		count, err = counter.ByIndexCount(cache.NamespaceIndex, options.Namespace)
+	} else {
+		var objs []interface{}
+		objs, err = f.indexer.ByIndex(cache.NamespaceIndex, options.Namespace)
+		count = len(objs)
+	}
+	if err != nil {
+		return f.Evaluator.UsageStats(options)
+	}
+
+	capHint := len(options.Resources)
+	if count > 0 {
+		extra := 1
+		if f.alias != "" {
+			extra = 2
+		}
+		if capHint < extra {
+			capHint = extra
+		}
+	}
+	used := make(v1.ResourceList, capHint)
+	for _, r := range options.Resources {
+		used[r] = resource.Quantity{Format: resource.DecimalSI}
+	}
+	if count > 0 {
+		q := *resource.NewQuantity(int64(count), resource.DecimalSI)
+		used[f.resourceName] = q
+		if f.alias != "" {
+			used[f.alias] = q
+		}
+	}
+	return quota.UsageStats{Used: used}, nil
 }
