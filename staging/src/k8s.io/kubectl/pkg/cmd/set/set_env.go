@@ -387,6 +387,15 @@ func (o *EnvOptions) RunEnv() error {
 			if err != nil {
 				return err
 			}
+			// valueFrom references resolve in the object's namespace, which a manifest can
+			// set to something other than the current one.
+			objNamespace, err := meta.NewAccessor().Namespace(obj)
+			if err != nil {
+				return err
+			}
+			if len(objNamespace) == 0 {
+				objNamespace = o.namespace
+			}
 
 			gvks, _, err := scheme.Scheme.ObjectKinds(obj)
 			if err != nil {
@@ -454,7 +463,7 @@ func (o *EnvOptions) RunEnv() error {
 							continue
 						}
 
-						value, err := envutil.GetEnvVarRefValue(o.clientset, o.namespace, store, env.ValueFrom, obj, c)
+						value, err := envutil.GetEnvVarRefValue(o.clientset, objNamespace, store, env.ValueFrom, obj, c)
 						// Print the resolved value
 						if err == nil {
 							fmt.Fprintf(o.Out, "%s=%s\n", env.Name, value)

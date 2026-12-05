@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -856,4 +858,77 @@ func TestSetEnvDoubleStdinUsage(t *testing.T) {
 	assert.NoError(t, err)
 	err = opts.RunEnv()
 	assert.ErrorIs(t, err, resource.StdinMultiUseError)
+}
+
+func TestSetEnvResolveUsesObjectNamespace(t *testing.T) {
+	tests := []struct {
+		name          string
+		fileNamespace string
+		wantNamespace string
+	}{
+		{name: "namespace from the object", fileNamespace: "prod", wantNamespace: "prod"},
+		{name: "current namespace when the object has none", wantNamespace: "default"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifest := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: %q
+spec:
+  containers:
+  - name: app
+    image: nginx
+    env:
+    - name: FROM_SECRET
+      valueFrom:
+        secretKeyRef:
+          name: db
+          key: password
+    - name: FROM_CONFIGMAP
+      valueFrom:
+        configMapKeyRef:
+          name: settings
+          key: mode
+`, tt.fileNamespace)
+			filename := filepath.Join(t.TempDir(), "pod.yaml")
+			if err := os.WriteFile(filename, []byte(manifest), 0o600); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			tf := cmdtesting.NewTestFactory()
+			defer tf.Cleanup()
+			tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+			var requested []string
+			tf.Client = &fake.RESTClient{
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					requested = append(requested, req.URL.Path)
+					body := `{"apiVersion":"v1","kind":"ConfigMap","data":{"mode":"fast"}}`
+					if strings.HasSuffix(req.URL.Path, "/secrets/db") {
+						body = `{"apiVersion":"v1","kind":"Secret","data":{"password":"aHVudGVyMg=="}}`
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(strings.NewReader(body))}, nil
+				}),
+			}
+
+			streams, _, buf, _ := genericiooptions.NewTestIOStreams()
+			opts := NewEnvOptions(streams)
+			opts.FilenameOptions = resource.FilenameOptions{Filenames: []string{filename}}
+			opts.Local = true
+			opts.List = true
+			opts.Resolve = true
+
+			assert.NoError(t, opts.Complete(tf, NewCmdEnv(tf, streams), []string{}))
+			assert.NoError(t, opts.Validate())
+			assert.NoError(t, opts.RunEnv())
+
+			assert.Equal(t, []string{
+				"/api/v1/namespaces/" + tt.wantNamespace + "/secrets/db",
+				"/api/v1/namespaces/" + tt.wantNamespace + "/configmaps/settings",
+			}, requested)
+			assert.Contains(t, buf.String(), "FROM_SECRET=hunter2")
+			assert.Contains(t, buf.String(), "FROM_CONFIGMAP=fast")
+		})
+	}
 }
