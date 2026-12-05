@@ -67,7 +67,7 @@ func ListAllByNamespace(indexer Indexer, namespace string, selector labels.Selec
 		return ListAll(indexer, selector, appendFn)
 	}
 
-	items, err := indexer.Index(NamespaceIndex, &metav1.ObjectMeta{Namespace: namespace})
+	items, err := indexer.ByIndex(NamespaceIndex, namespace)
 	if err != nil {
 		// Ignore error; do slow search without index.
 		//
@@ -76,12 +76,13 @@ func ListAllByNamespace(indexer Indexer, namespace string, selector labels.Selec
 		// to contextual logging, which would require changing all of
 		// those APIs.
 		klog.TODO().Info("Warning: can not retrieve list of objects using index", "err", err)
+		selectAll := selector.Empty()
 		for _, m := range indexer.List() {
 			metadata, err := meta.Accessor(m)
 			if err != nil {
 				return err
 			}
-			if metadata.GetNamespace() == namespace && selector.Matches(labels.Set(metadata.GetLabels())) {
+			if metadata.GetNamespace() == namespace && (selectAll || selector.Matches(labels.Set(metadata.GetLabels()))) {
 				appendFn(m)
 			}
 

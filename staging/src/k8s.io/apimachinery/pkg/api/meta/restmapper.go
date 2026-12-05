@@ -207,20 +207,17 @@ func (m *DefaultRESTMapper) ResourcesFor(input schema.GroupVersionResource) ([]s
 		return nil, fmt.Errorf("a resource must be present, got: %v", resource)
 	}
 
-	ret := []schema.GroupVersionResource{}
+	var ret []schema.GroupVersionResource
 	switch {
 	case hasGroup && hasVersion:
 		// fully qualified.  Find the exact match
-		for plural, singular := range m.pluralToSingular {
-			if singular == resource {
-				ret = append(ret, plural)
-				break
-			}
-			if plural == resource {
-				ret = append(ret, plural)
-				break
-			}
+		if _, ok := m.pluralToSingular[resource]; ok {
+			return []schema.GroupVersionResource{resource}, nil
 		}
+		if plural, ok := m.singularToPlural[resource]; ok {
+			return []schema.GroupVersionResource{plural}, nil
+		}
+		return nil, &NoResourceMatchError{PartialResource: resource}
 
 	case hasGroup:
 		// given a group, prefer an exact match.  If you don't find one, resort to a prefix match on group
@@ -279,7 +276,9 @@ func (m *DefaultRESTMapper) ResourcesFor(input schema.GroupVersionResource) ([]s
 		return nil, &NoResourceMatchError{PartialResource: resource}
 	}
 
-	sort.Sort(resourceByPreferredGroupVersion{ret, m.defaultGroupVersions})
+	if len(ret) > 1 {
+		sort.Sort(resourceByPreferredGroupVersion{ret, m.defaultGroupVersions})
+	}
 	return ret, nil
 }
 
@@ -314,14 +313,14 @@ func (m *DefaultRESTMapper) KindsFor(input schema.GroupVersionResource) ([]schem
 		return nil, fmt.Errorf("a resource must be present, got: %v", resource)
 	}
 
-	ret := []schema.GroupVersionKind{}
+	var ret []schema.GroupVersionKind
 	switch {
 	// fully qualified.  Find the exact match
 	case hasGroup && hasVersion:
-		kind, exists := m.resourceToKind[resource]
-		if exists {
-			ret = append(ret, kind)
+		if kind, exists := m.resourceToKind[resource]; exists {
+			return []schema.GroupVersionKind{kind}, nil
 		}
+		return nil, &NoResourceMatchError{PartialResource: input}
 
 	case hasGroup:
 		foundExactMatch := false
@@ -366,7 +365,9 @@ func (m *DefaultRESTMapper) KindsFor(input schema.GroupVersionResource) ([]schem
 		return nil, &NoResourceMatchError{PartialResource: input}
 	}
 
-	sort.Sort(kindByPreferredGroupVersion{ret, m.defaultGroupVersions})
+	if len(ret) > 1 {
+		sort.Sort(kindByPreferredGroupVersion{ret, m.defaultGroupVersions})
+	}
 	return ret, nil
 }
 
@@ -471,17 +472,56 @@ func (o resourceByPreferredGroupVersion) Less(i, j int) bool {
 // order is not provided, the search order provided to DefaultRESTMapper will be used to resolve which
 // version should be used to access the named group/kind.
 func (m *DefaultRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*RESTMapping, error) {
-	mappings, err := m.RESTMappings(gk, versions...)
-	if err != nil {
-		return nil, err
+	hadVersion := false
+	for _, version := range versions {
+		if len(version) == 0 || version == runtime.APIVersionInternal {
+			continue
+		}
+		hadVersion = true
+		currGVK := gk.WithVersion(version)
+		res, ok := m.kindToPluralResource[currGVK]
+		if !ok {
+			continue
+		}
+		scope, ok := m.kindToScope[currGVK]
+		if !ok {
+			return nil, fmt.Errorf("the provided version %q and kind %q cannot be mapped to a supported scope", currGVK.GroupVersion(), currGVK.Kind)
+		}
+		return &RESTMapping{
+			Resource:         res,
+			GroupVersionKind: currGVK,
+			Scope:            scope,
+		}, nil
 	}
-	if len(mappings) == 0 {
+	if hadVersion {
 		return nil, &NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
 	}
-	// since we rely on RESTMappings method
-	// take the first match and return to the caller
-	// as this was the existing behavior.
-	return mappings[0], nil
+
+	foundGroup := false
+	for _, gv := range m.defaultGroupVersions {
+		if gv.Group != gk.Group {
+			continue
+		}
+		foundGroup = true
+		currGVK := gk.WithVersion(gv.Version)
+		res, ok := m.kindToPluralResource[currGVK]
+		if !ok {
+			continue
+		}
+		scope, ok := m.kindToScope[currGVK]
+		if !ok {
+			return nil, fmt.Errorf("the provided version %q and kind %q cannot be mapped to a supported scope", currGVK.GroupVersion(), currGVK.Kind)
+		}
+		return &RESTMapping{
+			Resource:         res,
+			GroupVersionKind: currGVK,
+			Scope:            scope,
+		}, nil
+	}
+	if !foundGroup {
+		return nil, &NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+	}
+	return nil, &NoResourceMatchError{PartialResource: schema.GroupVersionResource{Group: gk.Group, Resource: gk.Kind}}
 }
 
 func (m *DefaultRESTMapper) RESTMappingWithContext(_ context.Context, gk schema.GroupKind, versions ...string) (*RESTMapping, error) {
@@ -491,8 +531,6 @@ func (m *DefaultRESTMapper) RESTMappingWithContext(_ context.Context, gk schema.
 // RESTMappings returns the RESTMappings for the provided group kind. If a version search order
 // is not provided, the search order provided to DefaultRESTMapper will be used.
 func (m *DefaultRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string) ([]*RESTMapping, error) {
-	mappings := make([]*RESTMapping, 0)
-	potentialGVK := make([]schema.GroupVersionKind, 0)
 	hadVersion := false
 
 	// Pick an appropriate version
@@ -500,40 +538,43 @@ func (m *DefaultRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string
 		if len(version) == 0 || version == runtime.APIVersionInternal {
 			continue
 		}
-		currGVK := gk.WithVersion(version)
 		hadVersion = true
-		if _, ok := m.kindToPluralResource[currGVK]; ok {
-			potentialGVK = append(potentialGVK, currGVK)
-			break
+		currGVK := gk.WithVersion(version)
+		res, ok := m.kindToPluralResource[currGVK]
+		if !ok {
+			continue
 		}
-	}
-	// Use the default preferred versions
-	if !hadVersion && len(potentialGVK) == 0 {
-		for _, gv := range m.defaultGroupVersions {
-			if gv.Group != gk.Group {
-				continue
-			}
-			potentialGVK = append(potentialGVK, gk.WithVersion(gv.Version))
+		scope, ok := m.kindToScope[currGVK]
+		if !ok {
+			return nil, fmt.Errorf("the provided version %q and kind %q cannot be mapped to a supported scope", currGVK.GroupVersion(), currGVK.Kind)
 		}
+		return []*RESTMapping{{
+			Resource:         res,
+			GroupVersionKind: currGVK,
+			Scope:            scope,
+		}}, nil
 	}
-
-	if len(potentialGVK) == 0 {
+	if hadVersion {
 		return nil, &NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
 	}
 
-	for _, gvk := range potentialGVK {
-		//Ensure we have a REST mapping
+	// Use the default preferred versions
+	var mappings []*RESTMapping
+	foundGroup := false
+	for _, gv := range m.defaultGroupVersions {
+		if gv.Group != gk.Group {
+			continue
+		}
+		foundGroup = true
+		gvk := gk.WithVersion(gv.Version)
 		res, ok := m.kindToPluralResource[gvk]
 		if !ok {
 			continue
 		}
-
-		// Ensure we have a REST scope
 		scope, ok := m.kindToScope[gvk]
 		if !ok {
 			return nil, fmt.Errorf("the provided version %q and kind %q cannot be mapped to a supported scope", gvk.GroupVersion(), gvk.Kind)
 		}
-
 		mappings = append(mappings, &RESTMapping{
 			Resource:         res,
 			GroupVersionKind: gvk,
@@ -541,6 +582,9 @@ func (m *DefaultRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string
 		})
 	}
 
+	if !foundGroup {
+		return nil, &NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+	}
 	if len(mappings) == 0 {
 		return nil, &NoResourceMatchError{PartialResource: schema.GroupVersionResource{Group: gk.Group, Resource: gk.Kind}}
 	}
