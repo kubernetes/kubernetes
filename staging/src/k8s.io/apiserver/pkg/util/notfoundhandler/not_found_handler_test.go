@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -103,7 +104,7 @@ func TestNotFoundHandlerEncoderIdentifier(t *testing.T) {
 
 	for i := range 100 {
 		rw := httptest.NewRecorder()
-		target.ServeHTTP(rw, httptest.NewRequest("GET", fmt.Sprintf("http://apiserver.com/apis/group%d.example.com/v%d/things", i, i), nil))
+		target.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://apiserver.com/apis/group%d.example.com/v%d/things", i, i), nil))
 		if rw.Code != 404 {
 			t.Fatalf("unexpected status code %d, expected 404", rw.Code)
 		}
