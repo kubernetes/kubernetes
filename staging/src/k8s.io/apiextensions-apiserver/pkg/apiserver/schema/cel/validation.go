@@ -23,6 +23,7 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,6 +68,9 @@ type Validator struct {
 	// isResourceRoot is true if this validator node is for the root of a resource. Either the root of the
 	// custom resource being validated, or the root of an XEmbeddedResource object.
 	isResourceRoot bool
+
+	// sortedPropertyKeys contains the sorted keys of Properties for deterministic validation order.
+	sortedPropertyKeys []string
 
 	// celActivationFactory produces a Activations, which resolve identifiers
 	// (e.g. self and oldSelf) to CEL values. One activation must be produced
@@ -167,6 +171,15 @@ func validator(validationSchema, nodeSchema *schema.Structural, isResourceRoot b
 			}
 		}
 
+		var sortedPropertyKeys []string
+		if len(propertiesValidators) > 0 {
+			sortedPropertyKeys = make([]string, 0, len(propertiesValidators))
+			for k := range propertiesValidators {
+				sortedPropertyKeys = append(sortedPropertyKeys, k)
+			}
+			slices.Sort(sortedPropertyKeys)
+		}
+
 		return &Validator{
 			compiledRules:        compiledRules,
 			uncompiledRules:      validationSchema.XValidations,
@@ -175,6 +188,7 @@ func validator(validationSchema, nodeSchema *schema.Structural, isResourceRoot b
 			Items:                itemsValidator,
 			AdditionalProperties: additionalPropertiesValidator,
 			Properties:           propertiesValidators,
+			sortedPropertyKeys:   sortedPropertyKeys,
 			AllOfValidators:      allOfValidators,
 			celActivationFactory: activationFactory,
 			Schema:               nodeSchema,
@@ -819,7 +833,14 @@ func (s *Validator) validateMap(ctx context.Context, fldPath *field.Path, obj, o
 	correlatable := MapIsCorrelatable(s.Schema.XMapType)
 
 	if s.AdditionalProperties != nil {
-		for k, v := range obj {
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		for _, k := range keys {
+			v := obj[k]
 			var oldV interface{}
 			if correlatable {
 				oldV = oldObj[k] // +k8s:verify-mutation:reason=clone
@@ -834,20 +855,22 @@ func (s *Validator) validateMap(ctx context.Context, fldPath *field.Path, obj, o
 		}
 	}
 	if s.Properties != nil {
-		for k, v := range obj {
-			sub, ok := s.Properties[k]
-			if ok {
-				var oldV interface{}
-				if correlatable {
-					oldV = oldObj[k] // +k8s:verify-mutation:reason=clone
-				}
+		for _, k := range s.sortedPropertyKeys {
+			v, ok := obj[k]
+			if !ok {
+				continue
+			}
+			sub := s.Properties[k]
+			var oldV interface{}
+			if correlatable {
+				oldV = oldObj[k] // +k8s:verify-mutation:reason=clone
+			}
 
-				var err field.ErrorList
-				err, remainingBudget = sub.validate(ctx, fldPath.Child(k), v, oldV, correlation.key(k), remainingBudget)
-				errs = append(errs, err...)
-				if remainingBudget < 0 {
-					return errs, remainingBudget
-				}
+			var err field.ErrorList
+			err, remainingBudget = sub.validate(ctx, fldPath.Child(k), v, oldV, correlation.key(k), remainingBudget)
+			errs = append(errs, err...)
+			if remainingBudget < 0 {
+				return errs, remainingBudget
 			}
 		}
 	}
