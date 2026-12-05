@@ -253,6 +253,79 @@ func TestConvertField(t *testing.T) {
 			},
 		},
 		{
+			name: "map literal inside list",
+			fields: map[string]ref.Val{
+				"list": types.NewRefValList(nil, []ref.Val{
+					types.NewRefValMap(nil, map[ref.Val]ref.Val{
+						types.String("name"): types.String("my-secret"),
+					}),
+				}),
+			},
+			expected: map[string]any{
+				"list": []any{
+					map[string]any{"name": "my-secret"},
+				},
+			},
+		},
+		{
+			name: "list inside list",
+			fields: map[string]ref.Val{
+				"list": types.NewRefValList(nil, []ref.Val{
+					types.NewRefValList(nil, []ref.Val{types.String("a")}),
+				}),
+			},
+			expected: map[string]any{
+				"list": []any{
+					[]any{"a"},
+				},
+			},
+		},
+		{
+			name: "list of map literals inside map",
+			fields: map[string]ref.Val{
+				"map": types.NewRefValMap(nil, map[ref.Val]ref.Val{
+					types.String("key"): types.NewRefValList(nil, []ref.Val{
+						types.NewRefValMap(nil, map[ref.Val]ref.Val{
+							types.String("a"): types.String("b"),
+						}),
+					}),
+				}),
+			},
+			expected: map[string]any{
+				"map": map[string]any{
+					"key": []any{
+						map[string]any{"a": "b"},
+					},
+				},
+			},
+		},
+		{
+			name: "map inside map",
+			fields: map[string]ref.Val{
+				"map": types.NewRefValMap(nil, map[ref.Val]ref.Val{
+					types.String("a"): types.NewRefValMap(nil, map[ref.Val]ref.Val{
+						types.String("b"): types.String("c"),
+					}),
+				}),
+			},
+			expected: map[string]any{
+				"map": map[string]any{
+					"a": map[string]any{"b": "c"},
+				},
+			},
+		},
+		{
+			name: "invalid map key type inside list",
+			fields: map[string]ref.Val{
+				"list": types.NewRefValList(nil, []ref.Val{
+					types.NewRefValMap(nil, map[ref.Val]ref.Val{
+						types.Int(100): types.String("value"),
+					}),
+				}),
+			},
+			expectError: "not string",
+		},
+		{
 			name: "invalid map key type",
 			fields: map[string]ref.Val{
 				"badMap": types.NewRefValMap(nil, map[ref.Val]ref.Val{
