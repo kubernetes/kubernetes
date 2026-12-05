@@ -332,6 +332,7 @@ type servicePortInfo struct {
 	localPolicyChainName   string
 	externalChainName      string
 	firewallChainName      string
+	affinityCheckChainName string
 }
 
 // returns a new proxy.ServicePort which abstracts a serviceInfo
@@ -348,6 +349,7 @@ func newServiceInfo(port *v1.ServicePort, service *v1.Service, bsvcPortInfo *pro
 	svcPort.localPolicyChainName = servicePortPolicyLocalChainNamePrefix + chainNameBase
 	svcPort.externalChainName = servicePortExternalChainNamePrefix + chainNameBase
 	svcPort.firewallChainName = servicePortFirewallChainNamePrefix + chainNameBase
+	svcPort.affinityCheckChainName = servicePortAffinityCheckChainNamePrefix + chainNameBase
 
 	return svcPort
 }
@@ -882,6 +884,7 @@ const (
 	servicePortPolicyLocalChainNamePrefix   = "local-"
 	servicePortExternalChainNamePrefix      = "external-"
 	servicePortFirewallChainNamePrefix      = "firewall-"
+	servicePortAffinityCheckChainNamePrefix = "affinity-check-"
 
 	servicePortEndpointChainNamePrefix    = "endpoint-"
 	servicePortEndpointAffinityNamePrefix = "affinity-"
@@ -1276,6 +1279,9 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 		// We only use separate endpoint chains when adding affinity rules
 		serviceUsesAffinity := svcInfo.SessionAffinityType() == v1.ServiceAffinityClientIP
+		if serviceUsesAffinity {
+			ensureChain(svcInfo.affinityCheckChainName, tx, activeChains, skipServiceUpdate)
+		}
 
 		// Note the endpoints that will be used
 		for _, ep := range allLocallyReachableEndpoints {
@@ -1686,7 +1692,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			})
 		}
 
-		if svcInfo.SessionAffinityType() == v1.ServiceAffinityClientIP {
+		if serviceUsesAffinity {
 			// Generate the per-endpoint affinity sets
 			for _, ep := range allLocallyReachableEndpoints {
 				epInfo, ok := ep.(*endpointInfo)
@@ -1918,6 +1924,14 @@ func (proxier *Proxier) writeServiceToEndpointJumps(tx *knftables.Transaction, s
 		ipX = "ip6"
 	}
 
+	// Check for existing affinity
+	tx.Add(&knftables.Rule{
+		Chain: svcChain,
+		Rule: knftables.Concat(
+			"jump", svcInfo.affinityCheckChainName,
+		),
+	})
+
 	var elements []string
 	// Write the affinity rules, construct the vmap elements
 	for i, ep := range endpoints {
@@ -1927,7 +1941,7 @@ func (proxier *Proxier) writeServiceToEndpointJumps(tx *knftables.Transaction, s
 		}
 
 		tx.Add(&knftables.Rule{
-			Chain: svcChain,
+			Chain: svcInfo.affinityCheckChainName,
 			Rule: knftables.Concat(
 				ipX, "saddr", "@", epInfo.affinitySetName,
 				"goto", epInfo.chainName,
