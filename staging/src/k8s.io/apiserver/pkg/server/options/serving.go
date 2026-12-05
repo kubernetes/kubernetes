@@ -18,6 +18,7 @@ package options
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"path"
@@ -75,6 +76,10 @@ type SecureServingOptions struct {
 	// MinTLSVersion is the minimum TLS version supported.
 	// Values are from tls package constants (https://golang.org/pkg/crypto/tls/#pkg-constants).
 	MinTLSVersion string
+	// SelfSignedKeyAlgorithm is the key algorithm for generated self-signed
+	// certificates: the serving certificate when no cert/key file is set, and
+	// the loopback certificate. Empty means RSA-2048.
+	SelfSignedKeyAlgorithm string
 
 	// HTTP2MaxStreamsPerConnection is the limit that the api server imposes on each client.
 	// A value of zero means to use the default provided by golang's HTTP/2 support.
@@ -152,6 +157,15 @@ func (s *SecureServingOptions) Validate() []error {
 		errors = append(errors, fmt.Errorf("cert/key file and in-memory certificate cannot both be set"))
 	}
 
+	if _, err := selfSignedKeyGenerator(s.SelfSignedKeyAlgorithm); err != nil {
+		errors = append(errors, fmt.Errorf("--tls-self-signed-key-algorithm: %w", err))
+	} else if isMLDSAKeyAlgorithm(s.SelfSignedKeyAlgorithm) {
+		// An unparsable --tls-min-version is reported by ApplyTo.
+		if minVersion, err := cliflag.TLSVersion(s.MinTLSVersion); err == nil && minVersion < tls.VersionTLS13 {
+			errors = append(errors, fmt.Errorf("--tls-self-signed-key-algorithm=%s requires --tls-min-version=VersionTLS13, ML-DSA is only defined for TLS 1.3", s.SelfSignedKeyAlgorithm))
+		}
+	}
+
 	return errors
 }
 
@@ -210,6 +224,14 @@ func (s *SecureServingOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&s.MinTLSVersion, "tls-min-version", s.MinTLSVersion,
 		"Minimum TLS version supported. "+
 			"Possible values: "+strings.Join(tlsPossibleVersions, ", "))
+
+	fs.StringVar(&s.SelfSignedKeyAlgorithm, "tls-self-signed-key-algorithm", s.SelfSignedKeyAlgorithm,
+		"Key algorithm for generated self-signed certificates: the serving certificate written to "+
+			"--cert-dir when --tls-cert-file and --tls-private-key-file are not provided, and the "+
+			"in-memory loopback certificate. A certificate that already exists in --cert-dir is "+
+			"not regenerated. ML-DSA variants require --tls-min-version=VersionTLS13. "+
+			"If omitted, RSA-2048 is used. "+
+			"Possible values: "+strings.Join(selfSignedKeyAlgorithms, ", "))
 
 	fs.Var(cliflag.NewNamedCertKeyArray(&s.SNICertKeys), "tls-sni-cert-key", ""+
 		"A pair of x509 certificate and private key file paths, optionally suffixed with a list of "+
@@ -393,7 +415,17 @@ func (s *SecureServingOptions) MaybeDefaultWithSelfSignedCerts(publicAddress str
 			alternateIPs = append(alternateIPs, s.BindAddress)
 		}
 
-		if cert, key, err := certutil.GenerateSelfSignedCertKeyWithFixtures(publicAddress, alternateIPs, alternateDNS, s.ServerCert.FixtureDirectory); err != nil {
+		generateKey, err := selfSignedKeyGenerator(s.SelfSignedKeyAlgorithm)
+		if err != nil {
+			return err
+		}
+		if cert, key, err := certutil.GenerateSelfSignedCertKeyWithOptions(certutil.SelfSignedCertKeyOptions{
+			Host:             publicAddress,
+			AlternateIPs:     alternateIPs,
+			AlternateDNS:     alternateDNS,
+			FixtureDirectory: s.ServerCert.FixtureDirectory,
+			GenerateKey:      generateKey,
+		}); err != nil {
 			return fmt.Errorf("unable to generate self signed cert: %v", err)
 		} else if len(keyCert.CertFile) > 0 && len(keyCert.KeyFile) > 0 {
 			if err := certutil.WriteCert(keyCert.CertFile, cert); err != nil {
