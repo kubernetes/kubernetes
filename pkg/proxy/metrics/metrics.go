@@ -347,7 +347,7 @@ var (
 	// rejected on localhost NodePorts.
 	localhostNodePortRejectedPacketsDescription = metrics.NewDesc(
 		"kubeproxy_nftables_localhost_nodeport_rejected_packets_total",
-		"Number of packets rejected on localhost NodePorts. UDP and SCTP are always rejected; TCP is rejected when the localhost NodePort proxy is not running",
+		"Number of packets rejected for unhandled UDP/SCTP localhost NodePorts when TCP localhost NodePort proxying is enabled",
 		[]string{"ip_family", "protocol"}, nil, metrics.ALPHA, "")
 
 	// ReconcileConntrackFlowsLatency is the latency of one round of kube-proxy conntrack flows reconciliation.
