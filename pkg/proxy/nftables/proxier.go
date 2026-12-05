@@ -346,7 +346,7 @@ func newServiceInfo(port *v1.ServicePort, service *v1.Service, bsvcPortInfo *pro
 	chainNameBase := servicePortChainNameBase(&svcPortName, strings.ToLower(string(svcPort.Protocol())))
 	svcPort.clusterPolicyChainName = servicePortPolicyClusterChainNamePrefix + chainNameBase
 	svcPort.localPolicyChainName = servicePortPolicyLocalChainNamePrefix + chainNameBase
-	svcPort.externalChainName = serviceExternalChainNamePrefix + chainNameBase
+	svcPort.externalChainName = servicePortExternalChainNamePrefix + chainNameBase
 	svcPort.firewallChainName = servicePortFirewallChainNamePrefix + chainNameBase
 
 	return svcPort
@@ -895,10 +895,11 @@ const (
 const (
 	servicePortPolicyClusterChainNamePrefix = "service-"
 	servicePortPolicyLocalChainNamePrefix   = "local-"
-	serviceExternalChainNamePrefix          = "external-"
-	servicePortEndpointChainNamePrefix      = "endpoint-"
-	servicePortEndpointAffinityNamePrefix   = "affinity-"
+	servicePortExternalChainNamePrefix      = "external-"
 	servicePortFirewallChainNamePrefix      = "firewall-"
+
+	servicePortEndpointChainNamePrefix    = "endpoint-"
+	servicePortEndpointAffinityNamePrefix = "affinity-"
 )
 
 // hashAndTruncate prefixes name with a hash of itself and then truncates to
