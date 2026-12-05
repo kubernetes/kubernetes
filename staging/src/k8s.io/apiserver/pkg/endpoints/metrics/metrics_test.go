@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -468,6 +469,44 @@ func TestRecordDroppedRequests(t *testing.T) {
 
 		})
 	}
+}
+
+func TestRecordLongRunning(t *testing.T) {
+	Register()
+	longRunningRequestsGauge.Reset()
+	t.Cleanup(longRunningRequestsGauge.Reset)
+
+	req := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Path: "/api/v1/namespaces/default/pods", RawQuery: "watch=true"},
+	}
+	requestInfo := &request.RequestInfo{
+		Verb:              "watch",
+		APIVersion:        "v1",
+		Namespace:         "default",
+		Resource:          "pods",
+		IsResourceRequest: true,
+	}
+	checkGauge := func(count int) {
+		t.Helper()
+		want := fmt.Sprintf(`
+# HELP apiserver_longrunning_requests [STABLE] Gauge of all active long-running apiserver requests broken out by verb, group, version, resource, scope and component. Not all requests are tracked this way.
+# TYPE apiserver_longrunning_requests gauge
+apiserver_longrunning_requests{component="apiserver",group="",resource="pods",scope="namespace",subresource="",verb="WATCH",version="v1"} %d
+`, count)
+		if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(want), "apiserver_longrunning_requests"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	RecordLongRunning(req, requestInfo, APIServerComponent, func() {
+		checkGauge(1)
+		RecordLongRunning(req, requestInfo, APIServerComponent, func() {
+			checkGauge(2)
+		})
+		checkGauge(1)
+	})
+	checkGauge(0)
 }
 
 func TestCleanListScope(t *testing.T) {
