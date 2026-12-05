@@ -6493,3 +6493,103 @@ func pluginNames[T fwk.Plugin](plugins []T) []string {
 	}
 	return names
 }
+
+// closableTestPlugin is a minimal QueueSort plugin implementing io.Closer so
+// tests can observe whether NewFramework closes already-initialized plugins on
+// initialization failure.
+type closableTestPlugin struct {
+	name   string
+	closed bool
+}
+
+func (p *closableTestPlugin) Name() string { return p.name }
+
+func (p *closableTestPlugin) Less(fwk.QueuedEntityInfo, fwk.QueuedEntityInfo) bool { return false }
+
+func (p *closableTestPlugin) Close() error {
+	p.closed = true
+	return nil
+}
+
+// TestNewFrameworkClosesPluginsOnFactoryError registers two plugins where the
+// first factory call succeeds with a closable plugin and the second fails, then
+// verifies NewFramework closes the already-initialized plugin before returning.
+func TestNewFrameworkClosesPluginsOnFactoryError(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Map iteration order over Registry is randomized; succeed on the first
+	// factory call and fail on the second so one closable plugin is always
+	// initialized before the error occurs.
+	errFactory := errors.New("factory boom")
+	var created []*closableTestPlugin
+	factory := func(name string) PluginFactory {
+		return func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			if len(created) == 0 {
+				pl := &closableTestPlugin{name: name}
+				created = append(created, pl)
+				return pl, nil
+			}
+			return nil, errFactory
+		}
+	}
+	r := Registry{
+		"PluginA": factory("PluginA"),
+		"PluginB": factory("PluginB"),
+	}
+	profile := &config.KubeSchedulerProfile{
+		SchedulerName: "test-profile",
+		Plugins: &config.Plugins{
+			QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "PluginA"}}},
+			Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "PluginB"}}},
+		},
+	}
+
+	f, err := NewFramework(ctx, r, profile)
+	if !errors.Is(err, errFactory) {
+		t.Fatalf("NewFramework() error = %v, want %v", err, errFactory)
+	}
+	if f != nil {
+		t.Errorf("NewFramework() returned non-nil framework on error")
+	}
+	if len(created) != 1 || !created[0].closed {
+		t.Errorf("expected initialized plugin to be closed on later factory failure (created=%d)", len(created))
+	}
+}
+
+// TestNewFrameworkClosesPluginsOnValidationError initializes a closable
+// QueueSort plugin in a profile that omits any Bind plugin. After all plugin
+// factories succeed, NewFramework rejects the profile because every profile
+// requires at least one Bind plugin, and must close the initialized plugin.
+func TestNewFrameworkClosesPluginsOnValidationError(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	closable := &closableTestPlugin{name: "ClosableQueueSort"}
+	r := Registry{
+		"ClosableQueueSort": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			return closable, nil
+		},
+	}
+	// Profile intentionally omits Bind plugins so all plugin factories succeed
+	// and NewFramework fails during post-factory extension-point validation.
+	profile := &config.KubeSchedulerProfile{
+		SchedulerName: "test-profile",
+		Plugins: &config.Plugins{
+			QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableQueueSort"}}},
+		},
+	}
+
+	f, err := NewFramework(ctx, r, profile)
+	if err == nil {
+		t.Fatalf("NewFramework() succeeded, want missing bind plugin error")
+	}
+	if f != nil {
+		t.Errorf("NewFramework() returned non-nil framework on error")
+	}
+	if !closable.closed {
+		t.Errorf("expected initialized plugin to be closed on validation failure")
+	}
+}

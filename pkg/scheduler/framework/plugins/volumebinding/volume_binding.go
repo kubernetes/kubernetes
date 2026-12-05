@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -86,6 +87,7 @@ var _ fwk.PreScorePlugin = &VolumeBinding{}
 var _ fwk.ScorePlugin = &VolumeBinding{}
 var _ fwk.EnqueueExtensions = &VolumeBinding{}
 var _ fwk.SignPlugin = &VolumeBinding{}
+var _ io.Closer = &VolumeBinding{}
 
 // Name is the name of the plugin used in Registry and configurations.
 const Name = names.VolumeBinding
@@ -605,6 +607,15 @@ func (pl *VolumeBinding) Unreserve(ctx context.Context, cs fwk.CycleState, pod *
 		return
 	}
 	pl.Binder.RevertAssumedPodVolumes(podVolumes)
+}
+
+// Close releases resources held by the plugin's volume binder, such as
+// PV and PVC informer event handlers.
+func (pl *VolumeBinding) Close() error {
+	if closer, ok := pl.Binder.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // New initializes a new plugin and returns it.
