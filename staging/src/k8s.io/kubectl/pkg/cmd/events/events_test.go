@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta/testrestmapper"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
@@ -215,5 +216,37 @@ foo         18m (x3 over 28m)   Warning   ScalingReplicaSet   Deployment/bar   S
 `
 	if e, a := expected, buf.String(); e != a {
 		t.Errorf("expected\n%v\ngot\n%v", e, a)
+	}
+}
+
+func TestDecodeResourceTypeName(t *testing.T) {
+	mapper := testrestmapper.TestOnlyStaticRESTMapper(scheme.Scheme)
+
+	tests := []struct {
+		input     string
+		wantName  string
+		wantFound bool
+		wantErr   bool
+	}{
+		{input: "pod/web", wantName: "web", wantFound: true},
+		{input: "web"},
+		{input: "pod/", wantErr: true},
+		{input: "/web", wantErr: true},
+		{input: "/", wantErr: true},
+		{input: "pod/web/extra", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			_, name, found, err := decodeResourceTypeName(mapper, tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("unexpected error: %v, wantErr: %v", err, tt.wantErr)
+			}
+			if name != tt.wantName && !tt.wantErr {
+				t.Errorf("expected name %q, got %q", tt.wantName, name)
+			}
+			if found != tt.wantFound {
+				t.Errorf("expected found %v, got %v", tt.wantFound, found)
+			}
+		})
 	}
 }

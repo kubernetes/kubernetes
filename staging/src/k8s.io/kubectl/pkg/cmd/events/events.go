@@ -387,6 +387,11 @@ func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupV
 		return
 	}
 	resource, name := seg[0], seg[1]
+	// An empty name would drop the filter and list events for every object.
+	if len(resource) == 0 || len(name) == 0 {
+		err = fmt.Errorf("arguments in resource/name form must have a single resource and name")
+		return
+	}
 
 	fullySpecifiedGVR, groupResource := schema.ParseResourceArg(strings.ToLower(resource))
 	gvr := schema.GroupVersionResource{}
