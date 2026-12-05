@@ -275,7 +275,6 @@ func (m *managerImpl) synchronize(ctx context.Context, diskInfoProvider DiskInfo
 			logger.Error(imageFsErr, "Eviction manager: failed to get HasDedicatedImageFs")
 			return nil, fmt.Errorf("eviction manager: failed to get HasDedicatedImageFs: %w", imageFsErr)
 		}
-		m.dedicatedImageFs = &hasImageFs
 		splitContainerImageFs, splitErr := diskInfoProvider.HasDedicatedContainerFs(ctx)
 		if splitErr != nil {
 			// A common error case is when there is no split filesystem
@@ -295,6 +294,7 @@ func (m *managerImpl) synchronize(ctx context.Context, diskInfoProvider DiskInfo
 		if err != nil {
 			logger.Error(err, "eviction manager: found conflicting containerfs eviction. Ignoring.")
 		}
+		m.dedicatedImageFs = &hasImageFs
 		m.splitContainerImageFs = &splitContainerImageFs
 		m.signalToRankFunc = buildSignalToRankFunc(hasImageFs, splitContainerImageFs)
 		m.signalToNodeReclaimFuncs = buildSignalToNodeReclaimFuncs(m.imageGC, m.containerGC, hasImageFs, splitContainerImageFs)
