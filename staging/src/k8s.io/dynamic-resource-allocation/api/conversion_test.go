@@ -19,6 +19,7 @@ package api
 import (
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -90,11 +91,15 @@ func v1FillFuncs(codecs serializer.CodecFactory) []interface{} {
 }
 
 func randomVersion() string {
-	switch rand.Int32N(3) {
+	switch rand.Int32N(5) {
 	case 0:
 		return "1.2.3"
 	case 1:
 		return "1.2.3-alpha.1"
+	case 2:
+		return "1.2.3+build.1"
+	case 3:
+		return "1.2.3-alpha.1+build.1"
 	default:
 		return fmt.Sprintf("%d.%d.%d", rand.Int32N(10), rand.Int32N(10), rand.Int32N(10))
 	}
@@ -103,6 +108,8 @@ func randomVersion() string {
 // TestConversionRoundTrip verifies that the conversion code for the internal
 // DRA API correctly round-trips between v1 and the internal api types.
 // For v1 -> api -> v1, the conversion should be lossless.
+// A DeepCopy of the api object must be equal to the original,
+// and changing it must not change the original.
 //
 // api -> v1 -> api is not lossless because of
 // additional fields in the internal representation.
@@ -135,7 +142,8 @@ func TestConversionRoundTrip(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			for i := range apitest.FuzzIterations {
+			// The ValueFuzz check needs versions with Pre or Build, which few filled objects have.
+			for i := range 100 * apitest.FuzzIterations {
 				// Create and fuzz v1 object.
 				v1Obj := tc.v1Type()
 				filler.Fill(v1Obj)
@@ -156,6 +164,26 @@ func TestConversionRoundTrip(t *testing.T) {
 				if !apiequality.Semantic.DeepEqual(v1Obj, roundTripped) {
 					t.Errorf("iteration %d: round-trip v1 -> api -> v1 failed\ndiff (-want +got):\n%s",
 						i, cmp.Diff(v1Obj, roundTripped))
+				}
+
+				// roundTripped shares memory with apiObj, so compare with a copy.
+				want := roundTripped.DeepCopyObject()
+
+				// Same check as the cache mutation detector: nil and empty slices differ.
+				copied := apiObj.(*ResourceSlice).DeepCopy()
+				if !reflect.DeepEqual(apiObj, copied) {
+					t.Errorf("iteration %d: DeepCopy is not equal to the original\ndiff (-want +got):\n%s",
+						i, cmp.Diff(apiObj, copied, cmp.Exporter(func(reflect.Type) bool { return true })))
+				}
+				// ValueFuzz panics on uniqueStringMap, so fuzz only Spec.
+				fuzzer.ValueFuzz(&copied.Spec)
+				got := tc.v1Type()
+				if err := scheme.Convert(apiObj, got, nil); err != nil {
+					t.Fatalf("iteration %d: api -> v1 after fuzzing a DeepCopy: %v", i, err)
+				}
+				if !apiequality.Semantic.DeepEqual(want, got) {
+					t.Errorf("iteration %d: fuzzing a DeepCopy changed the api object\ndiff (-want +got):\n%s",
+						i, cmp.Diff(want, got))
 				}
 			}
 		})
