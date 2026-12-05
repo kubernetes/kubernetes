@@ -1093,7 +1093,10 @@ func mapToResizableContainerInfo(containers []draContainerInfo) []podresize.Resi
 	return res
 }
 
-var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), "Node Allocatable Resources", feature.DynamicResourceAllocation, framework.WithFeatureGate(features.DRANodeAllocatableResources), func() {
+// A 1.38 control plane also needs a 1.38 kubelet for DRANodeAllocatableResources to work and
+// refuses to schedule pods using the feature onto nodes with older kubelet because of the node feature detection.
+// These tests cover the scenario that the feature is fully enabled, so they need kubelet >= 1.38.
+var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), "Node Allocatable Resources", feature.DynamicResourceAllocation, framework.WithFeatureGate(features.DRANodeAllocatableResources), framework.WithKubeletMinVersion("1.38"), func() {
 	f := framework.NewDefaultFramework("dra-node-allocatable-resources")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 
