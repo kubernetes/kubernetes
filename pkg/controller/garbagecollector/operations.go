@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -55,6 +54,10 @@ func (gc *GarbageCollector) deleteObject(item objectReference, resourceVersion s
 	if err != nil {
 		return err
 	}
+	return gc.deleteObjectWithResource(item, resource, namespaced, resourceVersion, ownersAtResourceVersion, policy)
+}
+
+func (gc *GarbageCollector) deleteObjectWithResource(item objectReference, resource schema.GroupVersionResource, namespaced bool, resourceVersion string, ownersAtResourceVersion []metav1.OwnerReference, policy *metav1.DeletionPropagation) error {
 	uid := item.UID
 	preconditions := metav1.Preconditions{UID: &uid}
 	if len(resourceVersion) > 0 {
@@ -62,7 +65,7 @@ func (gc *GarbageCollector) deleteObject(item objectReference, resourceVersion s
 	}
 	deleteOptions := metav1.DeleteOptions{Preconditions: &preconditions, PropagationPolicy: policy}
 	resourceClient := gc.metadataClient.Resource(resource).Namespace(resourceDefaultNamespace(namespaced, item.Namespace))
-	err = resourceClient.Delete(context.TODO(), item.Name, deleteOptions)
+	err := resourceClient.Delete(context.TODO(), item.Name, deleteOptions)
 	if errors.IsConflict(err) && len(resourceVersion) > 0 {
 		// check if the ownerReferences changed
 		liveObject, liveErr := resourceClient.Get(context.TODO(), item.Name, metav1.GetOptions{})
@@ -70,10 +73,10 @@ func (gc *GarbageCollector) deleteObject(item objectReference, resourceVersion s
 			// object we wanted to delete is gone, return NotFound so caller can handle it consistently
 			return liveErr
 		}
-		if liveErr == nil && liveObject.UID == item.UID && liveObject.ResourceVersion != resourceVersion && reflect.DeepEqual(liveObject.OwnerReferences, ownersAtResourceVersion) {
+		if liveErr == nil && liveObject.UID == item.UID && liveObject.ResourceVersion != resourceVersion && ownerReferencesEqual(liveObject.OwnerReferences, ownersAtResourceVersion) {
 			// object changed, causing a conflict error, but ownerReferences did not change.
 			// retry delete without resourceVersion precondition so rapid updates unrelated to ownerReferences don't starve GC
-			return gc.deleteObject(item, "", nil, policy)
+			return gc.deleteObjectWithResource(item, resource, namespaced, "", nil, policy)
 		}
 	}
 	return err
@@ -84,6 +87,10 @@ func (gc *GarbageCollector) getObject(item objectReference) (*metav1.PartialObje
 	if err != nil {
 		return nil, err
 	}
+	return gc.getObjectWithResource(item, resource, namespaced)
+}
+
+func (gc *GarbageCollector) getObjectWithResource(item objectReference, resource schema.GroupVersionResource, namespaced bool) (*metav1.PartialObjectMetadata, error) {
 	namespace := resourceDefaultNamespace(namespaced, item.Namespace)
 	if namespaced && len(namespace) == 0 {
 		// the type is namespaced, but we have no namespace coordinate.
@@ -98,12 +105,20 @@ func (gc *GarbageCollector) patchObject(item objectReference, patch []byte, pt t
 	if err != nil {
 		return nil, err
 	}
+	return gc.patchObjectWithResource(item, resource, namespaced, patch, pt)
+}
+
+func (gc *GarbageCollector) patchObjectWithResource(item objectReference, resource schema.GroupVersionResource, namespaced bool, patch []byte, pt types.PatchType) (*metav1.PartialObjectMetadata, error) {
 	return gc.metadataClient.Resource(resource).Namespace(resourceDefaultNamespace(namespaced, item.Namespace)).Patch(context.TODO(), item.Name, pt, patch, metav1.PatchOptions{})
 }
 
 func (gc *GarbageCollector) removeFinalizer(logger klog.Logger, owner *node, targetFinalizer string) error {
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		ownerObject, err := gc.getObject(owner.identity)
+	resource, namespaced, err := gc.apiResource(owner.identity.APIVersion, owner.identity.Kind)
+	if err != nil {
+		return fmt.Errorf("cannot finalize owner %s, because cannot get it: %v. The garbage collector will retry later", owner.identity, err)
+	}
+	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		ownerObject, err := gc.getObjectWithResource(owner.identity, resource, namespaced)
 		if errors.IsNotFound(err) {
 			return nil
 		}
@@ -139,7 +154,7 @@ func (gc *GarbageCollector) removeFinalizer(logger klog.Logger, owner *node, tar
 		if err != nil {
 			return fmt.Errorf("unable to finalize %s due to an error serializing patch: %v", owner.identity, err)
 		}
-		_, err = gc.patchObject(owner.identity, patch, types.MergePatchType)
+		_, err = gc.patchObjectWithResource(owner.identity, resource, namespaced, patch, types.MergePatchType)
 		return err
 	})
 	if errors.IsConflict(err) {
