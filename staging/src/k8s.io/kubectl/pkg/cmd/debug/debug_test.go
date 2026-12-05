@@ -1439,6 +1439,37 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 	}
 }
 
+func TestGeneratePodCopyWithDebugContainerUnknownSetImage(t *testing.T) {
+	opts := &DebugOptions{
+		CopyTo:    "myapp-copy",
+		SetImages: map[string]string{"nope": "busybox"},
+		Profile:   ProfileLegacy,
+	}
+	var err error
+	opts.Applier, err = NewProfileApplier(ProfileLegacy, KeepFlags{})
+	if err != nil {
+		t.Fatalf("failed to create profile applier: %v", err)
+	}
+	opts.IOStreams = genericiooptions.NewTestIOStreamsDiscard()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "myapp"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "app", Image: "appimage"},
+			},
+		},
+	}
+
+	_, _, err = opts.generatePodCopyWithDebugContainer(pod)
+	if err == nil {
+		t.Fatal("expected an error for an unknown container name, got nil")
+	}
+	if !strings.Contains(err.Error(), `unable to find container named "nope"`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestGenerateNodeDebugPod(t *testing.T) {
 	defer func(old func(int) string) { nameSuffixFunc = old }(nameSuffixFunc)
 	var suffixCounter int
