@@ -180,7 +180,7 @@ var baseRules = dedent.Dedent(`
 	add chain ip kube-proxy firewall-check
 	add chain ip kube-proxy localhost-nodeport-reject-udp
 	add chain ip kube-proxy localhost-nodeport-reject-sctp
-	add chain ip kube-proxy masquerading
+	add chain ip kube-proxy services-post
 	add chain ip kube-proxy nat-output { type nat hook output priority -100 ; }
 	add chain ip kube-proxy nat-postrouting { type nat hook postrouting priority 100 ; }
 	add chain ip kube-proxy nat-prerouting { type nat hook prerouting priority -100 ; }
@@ -202,10 +202,10 @@ var baseRules = dedent.Dedent(`
 	add rule ip kube-proxy firewall-check ip daddr . meta l4proto . th dport vmap @firewall-ips
 	add rule ip kube-proxy localhost-nodeport-reject-udp counter name "localhost-nodeport-rejected-udp" reject
 	add rule ip kube-proxy localhost-nodeport-reject-sctp counter name "localhost-nodeport-rejected-sctp" reject
-	add rule ip kube-proxy masquerading mark and 0x4000 != 0 mark set mark xor 0x4000 masquerade fully-random
-	add rule ip kube-proxy masquerading ct status dnat ip saddr . ip daddr . meta l4proto . th dport @hairpin-connections masquerade fully-random
+	add rule ip kube-proxy services-post mark and 0x4000 != 0 mark set mark xor 0x4000 masquerade fully-random
+	add rule ip kube-proxy services-post ct status dnat ip saddr . ip daddr . meta l4proto . th dport @hairpin-connections masquerade fully-random
 	add rule ip kube-proxy nat-output jump services
-	add rule ip kube-proxy nat-postrouting jump masquerading
+	add rule ip kube-proxy nat-postrouting jump services-post
 	add rule ip kube-proxy nat-prerouting jump services
 	add rule ip kube-proxy nodeport-endpoints-check ip daddr @nodeport-ips meta l4proto . th dport vmap @no-endpoint-nodeports
 	add rule ip kube-proxy nodeport-endpoints-check ip daddr 127.0.0.0/8 meta l4proto . th dport vmap @localhost-nodeport-reject-ports
@@ -248,7 +248,7 @@ var baseRulesV6 = dedent.Dedent(`
 	add chain ip6 kube-proxy firewall-check
 	add chain ip6 kube-proxy localhost-nodeport-reject-udp
 	add chain ip6 kube-proxy localhost-nodeport-reject-sctp
-	add chain ip6 kube-proxy masquerading
+	add chain ip6 kube-proxy services-post
 	add chain ip6 kube-proxy nat-output { type nat hook output priority -100 ; }
 	add chain ip6 kube-proxy nat-postrouting { type nat hook postrouting priority 100 ; }
 	add chain ip6 kube-proxy nat-prerouting { type nat hook prerouting priority -100 ; }
@@ -270,10 +270,10 @@ var baseRulesV6 = dedent.Dedent(`
 	add rule ip6 kube-proxy firewall-check ip6 daddr . meta l4proto . th dport vmap @firewall-ips
 	add rule ip6 kube-proxy localhost-nodeport-reject-udp counter name "localhost-nodeport-rejected-udp" reject
 	add rule ip6 kube-proxy localhost-nodeport-reject-sctp counter name "localhost-nodeport-rejected-sctp" reject
-	add rule ip6 kube-proxy masquerading mark and 0x4000 != 0 mark set mark xor 0x4000 masquerade fully-random
-	add rule ip6 kube-proxy masquerading ct status dnat ip6 saddr . ip6 daddr . meta l4proto . th dport @hairpin-connections masquerade fully-random
+	add rule ip6 kube-proxy services-post mark and 0x4000 != 0 mark set mark xor 0x4000 masquerade fully-random
+	add rule ip6 kube-proxy services-post ct status dnat ip6 saddr . ip6 daddr . meta l4proto . th dport @hairpin-connections masquerade fully-random
 	add rule ip6 kube-proxy nat-output jump services
-	add rule ip6 kube-proxy nat-postrouting jump masquerading
+	add rule ip6 kube-proxy nat-postrouting jump services-post
 	add rule ip6 kube-proxy nat-prerouting jump services
 	add rule ip6 kube-proxy nodeport-endpoints-check ip6 daddr @nodeport-ips meta l4proto . th dport vmap @no-endpoint-nodeports
 	add rule ip6 kube-proxy nodeport-endpoints-check ip6 daddr ::1 meta l4proto . th dport vmap @localhost-nodeport-reject-ports

@@ -100,8 +100,8 @@ const (
 	firewallIPsMap     = "firewall-ips"
 	firewallCheckChain = "firewall-check"
 
-	// masquerading
-	masqueradingChain     = "masquerading"
+	// service post-processing
+	servicesPostChain     = "services-post"
 	hairpinConnectionsSet = "hairpin-connections"
 
 	// reject handling for localhost NodePorts kube-proxy doesn't serve
@@ -433,7 +433,7 @@ var nftablesJumpChains = []nftablesJumpChain{
 
 	{servicesChain, natOutputChain, ""},
 	{servicesChain, natPreroutingChain, ""},
-	{masqueradingChain, natPostroutingChain, ""},
+	{servicesPostChain, natPostroutingChain, ""},
 
 	{clusterIPsCheckChain, filterForwardChain, "ct state new"},
 	{clusterIPsCheckChain, filterOutputChain, "ct state new"},
@@ -525,7 +525,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	}
 
 	// Ensure all of our other "top-level" chains exist
-	for _, chain := range []string{servicesChain, clusterIPsCheckChain, masqueradingChain} {
+	for _, chain := range []string{servicesChain, clusterIPsCheckChain, servicesPostChain} {
 		ensureChain(chain, tx, createdChains, false)
 	}
 
@@ -536,9 +536,9 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Comment: ptr.To("service hairpin connections"),
 	})
 
-	// Add the rules in the masquerading chain
+	// Add the masqerading rules to the service post-processing chain
 	tx.Add(&knftables.Rule{
-		Chain: masqueradingChain,
+		Chain: servicesPostChain,
 		Rule: knftables.Concat(
 			"mark", "and", proxier.masqueradeMark, "!=", "0",
 			"mark", "set", "mark", "xor", proxier.masqueradeMark,
@@ -546,7 +546,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		),
 	})
 	tx.Add(&knftables.Rule{
-		Chain: masqueradingChain,
+		Chain: servicesPostChain,
 		Rule: knftables.Concat(
 			"ct status dnat",
 			ipX, "saddr", ".", ipX, "daddr", ".", "meta l4proto", ".", "th dport", "@", hairpinConnectionsSet,
