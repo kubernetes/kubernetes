@@ -43,7 +43,18 @@ import (
 	"k8s.io/controller-manager/pkg/informerfactory"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/controller"
+	"k8s.io/utils/clock"
 )
+
+// defaultDecreaseConfirmationDelay delays downward usage corrections from periodic
+// full resyncs so in-flight objects admitted by the apiserver have time to commit and
+// propagate to the controller's informer caches before overwriting Status.Used.
+const defaultDecreaseConfirmationDelay = 2 * time.Second
+
+type decreaseConfirmation struct {
+	resourceVersion string
+	deadline        time.Time
+}
 
 // NamespacedResourcesFunc knows how to discover namespaced resources.
 type NamespacedResourcesFunc func() ([]*metav1.APIResourceList, error)
@@ -100,6 +111,13 @@ type Controller struct {
 	// this lock is acquired to control write access to the monitors and ensures that all
 	// monitors are synced before the controller can process quotas.
 	workerLock sync.RWMutex
+
+	clock                     clock.PassiveClock
+	decreaseConfirmationDelay time.Duration
+
+	resyncLock           sync.Mutex
+	immediateSyncKeys    sets.Set[string]
+	unconfirmedDecreases map[string]decreaseConfirmation
 }
 
 // NewController creates a quota controller with specified options
@@ -125,8 +143,12 @@ func NewController(ctx context.Context, options *ControllerOptions) (*Controller
 				Name:   "resourcequota_priority",
 			},
 		),
-		resyncPeriod: options.ResyncPeriod,
-		registry:     options.Registry,
+		resyncPeriod:              options.ResyncPeriod,
+		registry:                  options.Registry,
+		clock:                     clock.RealClock{},
+		decreaseConfirmationDelay: defaultDecreaseConfirmationDelay,
+		immediateSyncKeys:         sets.New[string](),
+		unconfirmedDecreases:      make(map[string]decreaseConfirmation),
 	}
 	// set the synchronization handler
 	rq.syncHandler = rq.syncResourceQuotaFromKey
@@ -227,7 +249,61 @@ func (rq *Controller) enqueueResourceQuota(logger klog.Logger, obj interface{}) 
 		logger.Error(err, "Couldn't get key", "object", obj)
 		return
 	}
+	rq.enqueueImmediate(key)
+}
+
+func (rq *Controller) enqueueImmediate(key string) {
+	rq.markImmediateOnly(key)
 	rq.queue.Add(key)
+}
+
+func (rq *Controller) markImmediateOnly(key string) {
+	rq.resyncLock.Lock()
+	rq.immediateSyncKeys.Insert(key)
+	delete(rq.unconfirmedDecreases, key)
+	rq.resyncLock.Unlock()
+}
+
+func (rq *Controller) consumeImmediate(key string) bool {
+	rq.resyncLock.Lock()
+	defer rq.resyncLock.Unlock()
+	if rq.immediateSyncKeys.Has(key) {
+		rq.immediateSyncKeys.Delete(key)
+		delete(rq.unconfirmedDecreases, key)
+		return true
+	}
+	return false
+}
+
+func (rq *Controller) clearDecreaseConfirmation(key string) {
+	rq.resyncLock.Lock()
+	delete(rq.unconfirmedDecreases, key)
+	rq.resyncLock.Unlock()
+}
+
+func (rq *Controller) deferDecreaseIfUnconfirmed(key, resourceVersion string) bool {
+	if rq.decreaseConfirmationDelay <= 0 || key == "" {
+		return false
+	}
+	now := rq.clock.Now()
+	rq.resyncLock.Lock()
+	defer rq.resyncLock.Unlock()
+
+	entry, ok := rq.unconfirmedDecreases[key]
+	if !ok || entry.resourceVersion != resourceVersion {
+		rq.unconfirmedDecreases[key] = decreaseConfirmation{
+			resourceVersion: resourceVersion,
+			deadline:        now.Add(rq.decreaseConfirmationDelay),
+		}
+		rq.queue.AddAfter(key, rq.decreaseConfirmationDelay)
+		return true
+	}
+	if now.Before(entry.deadline) {
+		rq.queue.AddAfter(key, entry.deadline.Sub(now))
+		return true
+	}
+	delete(rq.unconfirmedDecreases, key)
+	return false
 }
 
 func (rq *Controller) addQuota(logger klog.Logger, obj interface{}) {
@@ -241,6 +317,7 @@ func (rq *Controller) addQuota(logger klog.Logger, obj interface{}) {
 
 	// if we declared an intent that is not yet captured in status (prioritize it)
 	if !apiequality.Semantic.DeepEqual(resourceQuota.Spec.Hard, resourceQuota.Status.Hard) {
+		rq.markImmediateOnly(key)
 		rq.missingUsageQueue.Add(key)
 		return
 	}
@@ -251,6 +328,7 @@ func (rq *Controller) addQuota(logger klog.Logger, obj interface{}) {
 			matchedResources := []v1.ResourceName{constraint}
 			for _, evaluator := range rq.registry.List() {
 				if intersection := evaluator.MatchingResources(matchedResources); len(intersection) > 0 {
+					rq.markImmediateOnly(key)
 					rq.missingUsageQueue.Add(key)
 					return
 				}
@@ -259,7 +337,7 @@ func (rq *Controller) addQuota(logger klog.Logger, obj interface{}) {
 	}
 
 	// no special priority, go in normal recalc queue
-	rq.queue.Add(key)
+	rq.enqueueImmediate(key)
 }
 
 // worker runs a worker thread that just dequeues items, processes them, and marks them done.
@@ -358,6 +436,8 @@ func (rq *Controller) syncResourceQuotaFromKey(ctx context.Context, key string) 
 		logger.V(4).Info("Finished syncing resource quota", "key", key, "duration", time.Since(startTime))
 	}()
 
+	isImmediate := rq.consumeImmediate(key)
+
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		return err
@@ -365,17 +445,22 @@ func (rq *Controller) syncResourceQuotaFromKey(ctx context.Context, key string) 
 	resourceQuota, err := rq.rqLister.ResourceQuotas(namespace).Get(name)
 	if errors.IsNotFound(err) {
 		logger.Info("Resource quota has been deleted", "key", key)
+		rq.clearDecreaseConfirmation(key)
 		return nil
 	}
 	if err != nil {
 		logger.Error(err, "Unable to retrieve resource quota from store", "key", key)
 		return err
 	}
-	return rq.syncResourceQuota(ctx, resourceQuota)
+	return rq.syncResourceQuotaWithOptions(ctx, resourceQuota, key, isImmediate)
 }
 
 // syncResourceQuota runs a complete sync of resource quota status across all known kinds
 func (rq *Controller) syncResourceQuota(ctx context.Context, resourceQuota *v1.ResourceQuota) (err error) {
+	return rq.syncResourceQuotaWithOptions(ctx, resourceQuota, "", true)
+}
+
+func (rq *Controller) syncResourceQuotaWithOptions(ctx context.Context, resourceQuota *v1.ResourceQuota, key string, allowImmediateDecrease bool) (err error) {
 	// quota is dirty if any part of spec hard limits differs from the status hard limits
 	statusLimitsDirty := !apiequality.Semantic.DeepEqual(resourceQuota.Spec.Hard, resourceQuota.Status.Hard)
 
@@ -415,6 +500,14 @@ func (rq *Controller) syncResourceQuota(ctx context.Context, resourceQuota *v1.R
 
 	dirty = dirty || !quota.Equals(usage.Status.Used, resourceQuota.Status.Used)
 
+	if !allowImmediateDecrease && !statusLimitsDirty && resourceQuota.Status.Hard != nil && resourceQuota.Status.Used != nil && anyUsageDecreased(resourceQuota.Status.Used, used) {
+		if rq.deferDecreaseIfUnconfirmed(key, resourceQuota.ResourceVersion) {
+			return nil
+		}
+	} else if key != "" {
+		rq.clearDecreaseConfirmation(key)
+	}
+
 	// there was a change observed by this controller that requires we update quota
 	if dirty {
 		_, err = rq.rqClient.ResourceQuotas(usage.Namespace).UpdateStatus(ctx, usage, metav1.UpdateOptions{})
@@ -423,6 +516,16 @@ func (rq *Controller) syncResourceQuota(ctx context.Context, resourceQuota *v1.R
 		}
 	}
 	return utilerrors.NewAggregate(errs)
+}
+
+func anyUsageDecreased(oldUsed, newUsed v1.ResourceList) bool {
+	for resourceName, oldVal := range oldUsed {
+		newVal, ok := newUsed[resourceName]
+		if !ok || newVal.Cmp(oldVal) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // replenishQuota is a replenishment function invoked by a controller to notify that a quota should be recalculated
