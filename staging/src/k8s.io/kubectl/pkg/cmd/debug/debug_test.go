@@ -18,6 +18,7 @@ package debug
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -1431,9 +1432,75 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 			if tc.havePod == nil {
 				tc.havePod = &corev1.Pod{}
 			}
+			setImages := maps.Clone(tc.opts.SetImages)
 			gotPod, _, _ := tc.opts.generatePodCopyWithDebugContainer(tc.havePod)
 			if diff := cmp.Diff(tc.wantPod, gotPod); diff != "" {
 				t.Error("TestGeneratePodCopyWithDebugContainer: diff in generated object: (-want +got):\n", diff)
+			}
+			if diff := cmp.Diff(setImages, tc.opts.SetImages); diff != "" {
+				t.Errorf("SetImages changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGeneratePodCopyWithDebugContainerUnknownSetImage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setImages map[string]string
+		wantErr   string
+	}{
+		{
+			name:      "unknown container",
+			setImages: map[string]string{"nope": "busybox"},
+			wantErr:   `unable to find container named "nope"`,
+		},
+		{
+			name:      "known and unknown containers",
+			setImages: map[string]string{"app": "app-debugger", "nope": "busybox"},
+			wantErr:   `unable to find container named "nope"`,
+		},
+		{
+			name:      "multiple unknown containers with wildcard",
+			setImages: map[string]string{"*": "busybox", "app": "app-debugger", "zzz": "busybox", "aaa": "busybox"},
+			wantErr:   `[unable to find container named "aaa", unable to find container named "zzz"]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &DebugOptions{
+				CopyTo:    "myapp-copy",
+				SetImages: maps.Clone(tc.setImages),
+				Profile:   ProfileLegacy,
+			}
+			var err error
+			opts.Applier, err = NewProfileApplier(ProfileLegacy, KeepFlags{})
+			if err != nil {
+				t.Fatalf("failed to create profile applier: %v", err)
+			}
+			opts.IOStreams = genericiooptions.NewTestIOStreamsDiscard()
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "myapp"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "app", Image: "appimage"},
+					},
+				},
+			}
+			original := pod.DeepCopy()
+
+			gotPod, name, err := opts.generatePodCopyWithDebugContainer(pod)
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("expected error %q, got %v", tc.wantErr, err)
+			}
+			if gotPod != nil || name != "" {
+				t.Errorf("expected no pod or container name on error, got %v, %q", gotPod, name)
+			}
+			if diff := cmp.Diff(original, pod); diff != "" {
+				t.Errorf("original pod changed (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.setImages, opts.SetImages); diff != "" {
+				t.Errorf("SetImages changed (-want +got):\n%s", diff)
 			}
 		})
 	}

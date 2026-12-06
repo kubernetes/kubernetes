@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/distribution/reference"
@@ -33,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/watch"
@@ -793,6 +796,8 @@ func (o *DebugOptions) generatePodCopyWithDebugContainer(pod *corev1.Pod) (*core
 		copied.Spec.NodeName = ""
 	}
 
+	unmatchedImages := maps.Clone(o.SetImages)
+	delete(unmatchedImages, "*")
 	// Apply image mutations
 	for i, c := range copied.Spec.Containers {
 		override := o.SetImages["*"]
@@ -802,6 +807,14 @@ func (o *DebugOptions) generatePodCopyWithDebugContainer(pod *corev1.Pod) (*core
 		if len(override) > 0 {
 			copied.Spec.Containers[i].Image = override
 		}
+		delete(unmatchedImages, c.Name)
+	}
+	if len(unmatchedImages) > 0 {
+		errs := make([]error, 0, len(unmatchedImages))
+		for _, name := range slices.Sorted(maps.Keys(unmatchedImages)) {
+			errs = append(errs, fmt.Errorf("unable to find container named %q", name))
+		}
+		return nil, "", utilerrors.NewAggregate(errs)
 	}
 
 	name, containerByName := o.Container, containerNameToRef(copied)
