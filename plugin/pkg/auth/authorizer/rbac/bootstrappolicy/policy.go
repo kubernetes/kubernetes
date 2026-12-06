@@ -672,6 +672,7 @@ func ClusterRoles() []rbacv1.ClusterRole {
 	if utilfeature.DefaultFeatureGate.Enabled(features.DRAResourceClaimGranularStatusAuthorization) {
 		kubeSchedulerRules = append(kubeSchedulerRules,
 			rbacv1helpers.NewRule("update", "patch").Groups(resourceGroup).Resources("resourceclaims/binding").RuleOrDie(),
+			rbacv1helpers.NewRule("arbitrary-node:update", "arbitrary-node:patch").Groups(resourceGroup).Resources("resourceclaims/driver").RuleOrDie(),
 		)
 	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
