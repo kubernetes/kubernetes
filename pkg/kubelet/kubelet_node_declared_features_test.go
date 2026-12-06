@@ -33,6 +33,7 @@ import (
 
 func TestRegisteredFeatureDiscovery(t *testing.T) {
 	gateSpecs := utilfeature.DefaultFeatureGate.DeepCopy().GetAll()
+	dependencies := utilfeature.DefaultFeatureGate.Dependencies()
 
 	discover := func(t *testing.T, gates featuregatetesting.FeatureOverrides, runtimeFeatures *ndf.RuntimeFeatures) []string {
 		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, gates)
@@ -63,9 +64,19 @@ func TestRegisteredFeatureDiscovery(t *testing.T) {
 				}
 			}
 			allGatesOn := featuregatetesting.FeatureOverrides{}
+			var enableWithDependencies func(featuregate.Feature)
+			enableWithDependencies = func(gate featuregate.Feature) {
+				if allGatesOn[gate] {
+					return
+				}
+				require.Contains(t, gateSpecs, gate, "unknown feature gate")
+				allGatesOn[gate] = true
+				for _, dep := range dependencies[gate] {
+					enableWithDependencies(dep)
+				}
+			}
 			for _, gate := range reqs.EnabledFeatureGates {
-				require.Contains(t, gateSpecs, featuregate.Feature(gate), "unknown feature gate")
-				allGatesOn[featuregate.Feature(gate)] = true
+				enableWithDependencies(featuregate.Feature(gate))
 			}
 
 			t.Run("requirements met", func(t *testing.T) {
