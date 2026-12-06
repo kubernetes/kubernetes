@@ -695,7 +695,7 @@ func CopyConfig(config *Config) *Config {
 		},
 		AuthProvider:        config.AuthProvider,
 		AuthConfigPersister: config.AuthConfigPersister,
-		ExecProvider:        config.ExecProvider,
+		ExecProvider:        config.ExecProvider.DeepCopy(),
 		TLSClientConfig: TLSClientConfig{
 			Insecure:   config.TLSClientConfig.Insecure,
 			ServerName: config.TLSClientConfig.ServerName,
@@ -720,9 +720,6 @@ func CopyConfig(config *Config) *Config {
 		Timeout:                   config.Timeout,
 		Dial:                      config.Dial,
 		Proxy:                     config.Proxy,
-	}
-	if config.ExecProvider != nil && config.ExecProvider.Config != nil {
-		c.ExecProvider.Config = config.ExecProvider.Config.DeepCopyObject()
 	}
 	return c
 }
