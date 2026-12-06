@@ -178,20 +178,26 @@ func newQueueWithConfig[T comparable](config TypedQueueConfig[T], updatePeriod t
 }
 
 func newQueue[T comparable](c clock.WithTicker, queue Queue[T], metrics queueMetrics[T], updatePeriod time.Duration) *Typed[T] {
+	_, isRealClock := c.(clock.RealClock)
+	_, isDefaultMetrics := metrics.(*defaultQueueMetrics[T])
+	lazyUnfinishedLoop := isRealClock && isDefaultMetrics
+
 	t := &Typed[T]{
 		clock:                      c,
 		queue:                      queue,
-		dirty:                      sets.Set[T]{},
-		processing:                 sets.Set[T]{},
 		cond:                       sync.NewCond(&sync.Mutex{}),
 		metrics:                    metrics,
 		unfinishedWorkUpdatePeriod: updatePeriod,
+		lazyUnfinishedLoop:         lazyUnfinishedLoop,
 		stopCh:                     make(chan struct{}),
 	}
 
 	// Don't start the goroutine for a type of noMetrics so we don't consume
-	// resources unnecessarily
-	if _, ok := metrics.(noMetrics[T]); !ok {
+	// resources unnecessarily. For defaultQueueMetrics on clock.RealClock, run
+	// updateUnfinishedWorkLoop on demand only while items are being processed
+	// so idle queues hold zero goroutines and zero timers.
+	if _, ok := metrics.(noMetrics[T]); !ok && !lazyUnfinishedLoop {
+		t.unfinishedWorkLoopRunning = true
 		t.wg.Go(t.updateUnfinishedWorkLoop)
 	}
 
@@ -230,6 +236,8 @@ type Typed[t comparable] struct {
 
 	unfinishedWorkUpdatePeriod time.Duration
 	clock                      clock.WithTicker
+	lazyUnfinishedLoop         bool
+	unfinishedWorkLoopRunning  bool
 
 	// wg manages goroutines started by the queue to allow graceful shutdown
 	// ShutDown() will wait for goroutines to exit before returning.
@@ -260,6 +268,9 @@ func (q *Typed[T]) Add(item T) {
 
 	q.metrics.add(item)
 
+	if q.dirty == nil {
+		q.dirty = sets.Set[T]{}
+	}
 	q.dirty.Insert(item)
 	if q.processing.Has(item) {
 		return
@@ -297,8 +308,16 @@ func (q *Typed[T]) Get() (item T, shutdown bool) {
 
 	q.metrics.get(item)
 
+	if q.processing == nil {
+		q.processing = sets.Set[T]{}
+	}
 	q.processing.Insert(item)
 	q.dirty.Delete(item)
+
+	if q.lazyUnfinishedLoop && !q.unfinishedWorkLoopRunning && !q.shuttingDown {
+		q.unfinishedWorkLoopRunning = true
+		q.wg.Go(q.updateUnfinishedWorkLoop)
+	}
 
 	return item, false
 }
@@ -393,12 +412,17 @@ func (q *Typed[T]) ShuttingDown() bool {
 	return q.shuttingDown
 }
 
-func (q *Typed[T]) updateUnfinishedWork() {
+func (q *Typed[T]) updateUnfinishedWork() (stop bool) {
 	q.cond.L.Lock()
 	defer q.cond.L.Unlock()
 	if !q.shuttingDown {
 		q.metrics.updateUnfinishedWork()
 	}
+	if q.lazyUnfinishedLoop && q.processing.Len() == 0 {
+		q.unfinishedWorkLoopRunning = false
+		return true
+	}
+	return false
 }
 
 func (q *Typed[T]) updateUnfinishedWorkLoop() {
@@ -407,7 +431,9 @@ func (q *Typed[T]) updateUnfinishedWorkLoop() {
 	for {
 		select {
 		case <-t.C():
-			q.updateUnfinishedWork()
+			if q.updateUnfinishedWork() {
+				return
+			}
 		case <-q.stopCh:
 			return
 		}
