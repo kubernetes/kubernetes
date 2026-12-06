@@ -40,6 +40,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/apiserver/pkg/server"
 	"k8s.io/client-go/discovery"
@@ -68,6 +69,55 @@ type TestCertSpec struct {
 type NamedTestCertSpec struct {
 	TestCertSpec
 	explicitNames []string // as --tls-sni-cert-key explicit names
+}
+
+func TestSecureServingOptionsValidate(t *testing.T) {
+	testCases := []struct {
+		name        string
+		testOptions *SecureServingOptions
+		expectErr   string
+	}{
+		{
+			name:        "required, port 0",
+			testOptions: &SecureServingOptions{Required: true, BindPort: 0},
+			expectErr:   "--secure-port 0 must be between 1 and 65535, inclusive. It cannot be turned off with 0",
+		},
+		{
+			name:        "required, port above 65535",
+			testOptions: &SecureServingOptions{Required: true, BindPort: 65536},
+			expectErr:   "--secure-port 65536 must be between 1 and 65535, inclusive. It cannot be turned off with 0",
+		},
+		{
+			name:        "required, valid port",
+			testOptions: &SecureServingOptions{Required: true, BindPort: 6443},
+		},
+		{
+			name:        "not required, port 0",
+			testOptions: &SecureServingOptions{Required: false, BindPort: 0},
+		},
+		{
+			name:        "not required, negative port",
+			testOptions: &SecureServingOptions{Required: false, BindPort: -1},
+			expectErr:   "--secure-port -1 must be between 0 and 65535, inclusive. 0 for turning off secure port",
+		},
+		{
+			name:        "not required, port above 65535",
+			testOptions: &SecureServingOptions{Required: false, BindPort: 65536},
+			expectErr:   "--secure-port 65536 must be between 0 and 65535, inclusive. 0 for turning off secure port",
+		},
+	}
+
+	for _, testcase := range testCases {
+		t.Run(testcase.name, func(t *testing.T) {
+			errs := testcase.testOptions.Validate()
+			if len(testcase.expectErr) != 0 && !strings.Contains(utilerrors.NewAggregate(errs).Error(), testcase.expectErr) {
+				t.Errorf("got err: %v, expected err: %s", errs, testcase.expectErr)
+			}
+			if len(testcase.expectErr) == 0 && len(errs) != 0 {
+				t.Errorf("got err: %s, expected err nil", errs)
+			}
+		})
+	}
 }
 
 func TestServerRunWithSNI(t *testing.T) {
