@@ -35,6 +35,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/helper"
 	"k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
 	"k8s.io/utils/ptr"
@@ -957,6 +958,51 @@ func TestVolumeBinding(t *testing.T) {
 			},
 		},
 		{
+			// Regression test for https://github.com/kubernetes/kubernetes/issues/143948.
+			// A CSIStorageCapacity may set only maximumVolumeSize. Filter accepts node-b
+			// because the request fits, but there is no free capacity to score, so
+			// before the fix Score dereferenced the nil capacity and panicked.
+			name: "storage capacity score with only maximum volume size",
+			pod:  makePod("pod-a").withPVCVolume("pvc-dynamic", "").Pod,
+			nodes: []*v1.Node{
+				makeNode("node-a").withLabel(nodeLabelKey, "node-a").Node,
+				makeNode("node-b").withLabel(nodeLabelKey, "node-b").Node,
+				makeNode("node-c").withLabel(nodeLabelKey, "node-c").Node,
+			},
+			pvcs: []*v1.PersistentVolumeClaim{
+				makePVC("pvc-dynamic", waitSCWithStorageCapacity.Name).withRequestStorage(resource.MustParse("10Gi")).PersistentVolumeClaim,
+			},
+			capacities: []*storagev1.CSIStorageCapacity{
+				makeCapacity("node-a", waitSCWithStorageCapacity.Name, makeNode("node-a").withLabel(nodeLabelKey, "node-a").Node, "100Gi", ""),
+				makeCapacity("node-b", waitSCWithStorageCapacity.Name, makeNode("node-b").withLabel(nodeLabelKey, "node-b").Node, "", "100Gi"),
+				makeCapacity("node-c", waitSCWithStorageCapacity.Name, makeNode("node-c").withLabel(nodeLabelKey, "node-c").Node, "50Gi", ""),
+			},
+			fts: feature.Features{
+				EnableStorageCapacityScoring: true,
+			},
+			wantPreFilterStatus: nil,
+			wantStateAfterPreFilter: &stateData{
+				podVolumeClaims: &PodVolumeClaims{
+					boundClaims: []*v1.PersistentVolumeClaim{},
+					unboundClaimsDelayBinding: []*v1.PersistentVolumeClaim{
+						makePVC("pvc-dynamic", waitSCWithStorageCapacity.Name).withRequestStorage(resource.MustParse("10Gi")).PersistentVolumeClaim,
+					},
+					unboundVolumesDelayBinding: map[string][]*v1.PersistentVolume{waitSCWithStorageCapacity.Name: {}},
+				},
+				podVolumesByNode: map[string]*PodVolumes{},
+			},
+			wantFilterStatus: []*fwk.Status{
+				nil,
+				nil,
+				nil,
+			},
+			wantScores: []int64{
+				90,
+				0,
+				80,
+			},
+		},
+		{
 			name: "storage capacity score with static binds",
 			pod:  makePod("pod-a").withPVCVolume("pvc-dynamic", "").withPVCVolume("pvc-static", "").Pod,
 			nodes: []*v1.Node{
@@ -1311,6 +1357,129 @@ func TestVolumeBinding(t *testing.T) {
 				if score != item.wantScores[i] {
 					t.Errorf("Score expects score %d for node %q, got: %d", item.wantScores[i], nodeName, score)
 				}
+			}
+		})
+	}
+}
+
+func TestScoreDynamicProvisions(t *testing.T) {
+	binPackingShapePoint := []config.UtilizationShapePoint{
+		{
+			Utilization: 0,
+			Score:       0,
+		},
+		{
+			Utilization: 100,
+			Score:       int32(config.MaxCustomPriorityScore),
+		},
+	}
+	provision := func(pvcName, storageClassName, request string, capacity *storagev1.CSIStorageCapacity) *DynamicProvision {
+		return &DynamicProvision{
+			PVC:          makePVC(pvcName, storageClassName).withRequestStorage(resource.MustParse(request)).PersistentVolumeClaim,
+			NodeCapacity: capacity,
+		}
+	}
+
+	table := []struct {
+		name       string
+		shape      []config.UtilizationShapePoint
+		provisions []*DynamicProvision
+		wantScore  int64
+	}{
+		{
+			name:  "every class reports capacity",
+			shape: defaultShapePoint,
+			provisions: []*DynamicProvision{
+				provision("pvc-hdd", classHDD, "10Gi", makeCapacity("hdd", classHDD, nil, "100Gi", "")),
+				provision("pvc-ssd", classSSD, "10Gi", makeCapacity("ssd", classSSD, nil, "100Gi", "")),
+			},
+			wantScore: 90,
+		},
+		{
+			// Leaving the class out of the average would give 90, the same as a node
+			// where the capacity of every class is known.
+			name:  "class whose matched object reports no capacity scores 0",
+			shape: defaultShapePoint,
+			provisions: []*DynamicProvision{
+				provision("pvc-hdd", classHDD, "10Gi", makeCapacity("hdd", classHDD, nil, "100Gi", "")),
+				provision("pvc-ssd", classSSD, "10Gi", makeCapacity("ssd", classSSD, nil, "", "100Gi")),
+			},
+			wantScore: 45,
+		},
+		{
+			// Filter skips the capacity check for the class on every node.
+			name:  "class whose capacity is not checked stays out of the average",
+			shape: defaultShapePoint,
+			provisions: []*DynamicProvision{
+				provision("pvc-hdd", classHDD, "10Gi", makeCapacity("hdd", classHDD, nil, "100Gi", "")),
+				provision("pvc-ssd", classSSD, "10Gi", nil),
+			},
+			wantScore: 90,
+		},
+		{
+			// Filter can match a different object for each claim of a class. The
+			// 50Gi claim still uses the free capacity of the class.
+			name:  "requested counts claims matched by an object without capacity",
+			shape: defaultShapePoint,
+			provisions: []*DynamicProvision{
+				provision("pvc-hdd-0", classHDD, "10Gi", makeCapacity("hdd-0", classHDD, nil, "100Gi", "")),
+				provision("pvc-hdd-1", classHDD, "50Gi", makeCapacity("hdd-1", classHDD, nil, "", "100Gi")),
+			},
+			wantScore: 40,
+		},
+		{
+			name:  "requested counts claims matched by an object without capacity, in reverse order",
+			shape: defaultShapePoint,
+			provisions: []*DynamicProvision{
+				provision("pvc-hdd-1", classHDD, "50Gi", makeCapacity("hdd-1", classHDD, nil, "", "100Gi")),
+				provision("pvc-hdd-0", classHDD, "10Gi", makeCapacity("hdd-0", classHDD, nil, "100Gi", "")),
+			},
+			wantScore: 40,
+		},
+		{
+			// A capacity of 0 would mean 100% utilization, which this shape scores highest.
+			name:  "class whose matched object reports no capacity is not favored by a bin-packing shape",
+			shape: binPackingShapePoint,
+			provisions: []*DynamicProvision{
+				provision("pvc-hdd", classHDD, "10Gi", makeCapacity("hdd", classHDD, nil, "100Gi", "")),
+				provision("pvc-ssd", classSSD, "10Gi", makeCapacity("ssd", classSSD, nil, "", "100Gi")),
+			},
+			wantScore: 5,
+		},
+	}
+
+	for _, item := range table {
+		t.Run(item.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			shape := make(helper.FunctionShape, 0, len(item.shape))
+			for _, point := range item.shape {
+				shape = append(shape, helper.FunctionShapePoint{
+					Utilization: int64(point.Utilization),
+					Score:       int64(point.Score) * (fwk.MaxScore / config.MaxCustomPriorityScore),
+				})
+			}
+			pl := &VolumeBinding{
+				scorer: buildScorerFunction(shape),
+				fts: feature.Features{
+					EnableStorageCapacityScoring: true,
+				},
+			}
+			node := makeNode("node-a").Node
+			state := framework.NewCycleState()
+			state.Write(stateKey, &stateData{
+				podVolumesByNode: map[string]*PodVolumes{
+					node.Name: {
+						DynamicProvisions: item.provisions,
+					},
+				},
+			})
+
+			score, status := pl.Score(ctx, state, &v1.Pod{}, tf.BuildNodeInfos([]*v1.Node{node})[0])
+			if !status.IsSuccess() {
+				t.Fatalf("Score expects success status, got: %v", status)
+			}
+			if score != item.wantScore {
+				t.Errorf("Score expects score %d, got: %d", item.wantScore, score)
 			}
 		})
 	}

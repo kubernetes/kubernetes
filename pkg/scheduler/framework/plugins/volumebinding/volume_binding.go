@@ -494,21 +494,26 @@ func (pl *VolumeBinding) Score(ctx context.Context, cs fwk.CycleState, pod *v1.P
 		// group dynamic binding volumes by storage class
 		for _, provision := range podVolumes.DynamicProvisions {
 			if provision.NodeCapacity == nil {
+				// Filter skips the capacity check for this claim on every node, so it cannot change the ranking.
 				continue
 			}
 			class := *provision.PVC.Spec.StorageClassName
 			if _, ok := classResources[class]; !ok {
 				classResources[class] = &StorageResource{
-					Requested: 0,
-					Capacity:  0,
+					Requested:       0,
+					Capacity:        0,
+					CapacityUnknown: true,
 				}
 			}
-			// The following line cannot be +=. For example, if a Pod requests two 50GB volumes from
-			// a StorageClass with 100GB of capacity on a node, this part of the code will be executed twice.
-			// In that case, using += would incorrectly set classResources[class].Capacity to 200GB.
-			classResources[class].Capacity = provision.NodeCapacity.Capacity.Value()
 			requestedQty := provision.PVC.Spec.Resources.Requests[v1.ResourceName(v1.ResourceStorage)]
 			classResources[class].Requested += requestedQty.Value()
+			if capacity, ok := provision.AvailableCapacity(); ok {
+				// The following line cannot be +=. For example, if a Pod requests two 50GB volumes from
+				// a StorageClass with 100GB of capacity on a node, this part of the code will be executed twice.
+				// In that case, using += would incorrectly set classResources[class].Capacity to 200GB.
+				classResources[class].Capacity = capacity
+				classResources[class].CapacityUnknown = false
+			}
 		}
 	}
 

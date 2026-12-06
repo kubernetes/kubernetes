@@ -88,6 +88,9 @@ func (b *BindingInfo) StorageClassName() string {
 type StorageResource struct {
 	Requested int64
 	Capacity  int64
+	// CapacityUnknown is true when Filter checked the capacity of the class, but
+	// no matched CSIStorageCapacity reported it. Capacity is then not set.
+	CapacityUnknown bool
 }
 
 // StorageResource returns storage resource.
@@ -105,6 +108,16 @@ func (b *BindingInfo) StorageResource() *StorageResource {
 type DynamicProvision struct {
 	PVC          *v1.PersistentVolumeClaim
 	NodeCapacity *storagev1.CSIStorageCapacity
+}
+
+// AvailableCapacity returns the free capacity reported by the CSIStorageCapacity
+// that Filter matched. ok is false when Filter did not check the capacity, or when
+// the matched object sets only MaximumVolumeSize, which is not the free capacity.
+func (p *DynamicProvision) AvailableCapacity() (capacity int64, ok bool) {
+	if p.NodeCapacity == nil || p.NodeCapacity.Capacity == nil {
+		return 0, false
+	}
+	return p.NodeCapacity.Capacity.Value(), true
 }
 
 // PodVolumes holds pod's volumes information used in volume scheduling.
