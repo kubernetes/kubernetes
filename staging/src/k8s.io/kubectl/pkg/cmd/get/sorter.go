@@ -124,6 +124,7 @@ func SortObjects(decoder runtime.Decoder, objs []runtime.Object, fieldInput stri
 	// valid field; otherwise error out.
 	// Note that this requires empty fields to be considered later, when sorting.
 	var fieldFoundOnce bool
+	var firstField *reflect.Value
 	for _, obj := range objs {
 		values, err := findJSONPathResults(parser, obj)
 		if err != nil {
@@ -131,7 +132,10 @@ func SortObjects(decoder runtime.Decoder, objs []runtime.Object, fieldInput stri
 		}
 		if len(values) > 0 && len(values[0]) > 0 {
 			fieldFoundOnce = true
-			break
+			firstField, err = validateSortableValue(field, firstField, values[0][0])
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if !fieldFoundOnce {
@@ -404,6 +408,7 @@ func NewTableSorter(table *metav1.Table, field string) (*TableSorter, error) {
 	}
 
 	fieldFoundOnce := false
+	var firstField *reflect.Value
 	for i := range table.Rows {
 		parsedRow, err := findJSONPathResults(parser, table.Rows[i].Object.Object)
 		if err != nil {
@@ -412,6 +417,10 @@ func NewTableSorter(table *metav1.Table, field string) (*TableSorter, error) {
 		parsedRows = append(parsedRows, parsedRow)
 		if len(parsedRow) > 0 && len(parsedRow[0]) > 0 {
 			fieldFoundOnce = true
+			firstField, err = validateSortableValue(field, firstField, parsedRow[0][0])
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -424,6 +433,22 @@ func NewTableSorter(table *metav1.Table, field string) (*TableSorter, error) {
 		field:      field,
 		parsedRows: parsedRows,
 	}, nil
+}
+
+func validateSortableValue(field string, firstField *reflect.Value, val reflect.Value) (*reflect.Value, error) {
+	if val.Kind() == reflect.Interface && val.IsNil() {
+		return firstField, nil
+	}
+	if _, err := isLess(val, val); err != nil {
+		return firstField, fmt.Errorf("field %s is an unsortable type: %v", field, err)
+	}
+	if firstField == nil {
+		return &val, nil
+	}
+	if _, err := isLess(*firstField, val); err != nil {
+		return firstField, fmt.Errorf("field %s is an unsortable type: %v", field, err)
+	}
+	return firstField, nil
 }
 func findJSONPathResults(parser *jsonpath.JSONPath, from runtime.Object) ([][]reflect.Value, error) {
 	if unstructuredObj, ok := from.(*unstructured.Unstructured); ok {
