@@ -638,7 +638,9 @@ type rateLimitedRoundTripper struct {
 
 func (t *rateLimitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	tokenReservation := t.limiter.Reserve()
-	if !tokenReservation.OK() {
+	if !tokenReservation.OK() || tokenReservation.Delay() > 0 {
+		// a delayed reservation means that no token is available now
+		tokenReservation.Cancel()
 		return nil, errors.New("client has issued too many requests")
 	}
 

@@ -35,10 +35,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"text/template"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"golang.org/x/time/rate"
 
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -5143,6 +5145,36 @@ func checkJWKSMetrics(t *testing.T, jwtIssuerHash string, expectedJWKSHash strin
 	if ts == 0 {
 		t.Fatalf("failed to get the timestamp")
 	}
+}
+
+type okTransport struct{ requests int }
+
+func (o *okTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	o.requests++
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func TestRateLimitedRoundTripper(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := &okTransport{}
+		rt := &rateLimitedRoundTripper{base: base, limiter: rate.NewLimiter(rate.Limit(0.1), 3)}
+
+		for range 10 {
+			_, _ = rt.RoundTrip(&http.Request{})
+		}
+		if base.requests != 3 {
+			t.Errorf("got %d requests, want the burst of 3", base.requests)
+		}
+
+		// a refused request must not use up a later token
+		time.Sleep(10 * time.Second)
+		for range 10 {
+			_, _ = rt.RoundTrip(&http.Request{})
+		}
+		if base.requests != 4 {
+			t.Errorf("got %d requests after 10s, want 4", base.requests)
+		}
+	})
 }
 
 type errTransport string
