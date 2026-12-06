@@ -1179,3 +1179,62 @@ func TestToOpenAPIDefinitionName(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemeDropFields(t *testing.T) {
+	gvk := schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Simple")
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(gvk, &runtimetesting.ExternalSimple{})
+
+	if scheme.HasDropFields(gvk) {
+		t.Fatal("HasDropFields should be false before registration")
+	}
+
+	scheme.AddDropFieldFuncs((*runtimetesting.ExternalSimple)(nil),
+		[]string{"Gate"},
+		func(op operation.Operation, object, oldObject interface{}) {
+			obj := object.(*runtimetesting.ExternalSimple)
+			oldObj, _ := oldObject.(*runtimetesting.ExternalSimple)
+			if on, defined := op.HasOption("Gate"); defined && !on && (oldObj == nil || oldObj.TestString == "") {
+				obj.TestString = ""
+			}
+		})
+
+	if !scheme.HasDropFields(gvk) {
+		t.Fatal("HasDropFields should be true after registration")
+	}
+	if gates := scheme.DropFieldOptions(gvk); !slices.Equal(gates, []string{"Gate"}) {
+		t.Fatalf("DropFieldOptions = %v, want [Gate]", gates)
+	}
+	if gates := scheme.DropFieldOptions(schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Unknown")); gates != nil {
+		t.Fatalf("DropFieldOptions for unregistered kind = %v, want nil", gates)
+	}
+
+	// DropFields clears the field on create when the option is false.
+	obj := &runtimetesting.ExternalSimple{TestString: "set"}
+	if ran := scheme.DropFields(operation.Operation{Type: operation.Create, Options: map[string]bool{"Gate": false}}, obj, nil); !ran {
+		t.Fatal("DropFields should report it ran for a registered type")
+	}
+	if obj.TestString != "" {
+		t.Fatalf("DropFields should clear TestString when the option is false, got %q", obj.TestString)
+	}
+
+	// DropFields keeps the field when oldObj already had it set (in use).
+	inUseObj := &runtimetesting.ExternalSimple{TestString: "new"}
+	oldInUse := &runtimetesting.ExternalSimple{TestString: "old"}
+	scheme.DropFields(operation.Operation{Type: operation.Update, Options: map[string]bool{"Gate": false}}, inUseObj, oldInUse)
+	if inUseObj.TestString != "new" {
+		t.Fatalf("DropFields should keep TestString when set in oldObj, got %q", inUseObj.TestString)
+	}
+
+	// DropFields keeps the field when the option is true.
+	kept := &runtimetesting.ExternalSimple{TestString: "set"}
+	scheme.DropFields(operation.Operation{Type: operation.Create, Options: map[string]bool{"Gate": true}}, kept, nil)
+	if kept.TestString != "set" {
+		t.Fatalf("DropFields should keep TestString when the option is true, got %q", kept.TestString)
+	}
+
+	// A type with no registered function is a no-op and reports it did not run.
+	if ran := scheme.DropFields(operation.Operation{Type: operation.Create}, &runtimetesting.ExternalComplex{}, nil); ran {
+		t.Fatal("DropFields should report it did not run for an unregistered type")
+	}
+}
