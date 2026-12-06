@@ -256,6 +256,24 @@ func TestGetSkewedKubernetesVersionImpl(t *testing.T) {
 			n:              1,
 			expectedResult: version.MustParseSemantic("v1.24.0"),
 		},
+		{
+			name:           "alpha.0 with skew of 0; previous minor is returned",
+			versionInfo:    &apimachineryversion.Info{Major: "1", GitVersion: "v1.23.0-alpha.0.5+abcdef"},
+			n:              0,
+			expectedResult: version.MustParseSemantic("v1.22.0"),
+		},
+		{
+			name:           "alpha.0 with skew of -1; two minors back is returned",
+			versionInfo:    &apimachineryversion.Info{Major: "1", GitVersion: "v1.23.0-alpha.0"},
+			n:              -1,
+			expectedResult: version.MustParseSemantic("v1.21.0"),
+		},
+		{
+			name:           "alpha.1 is not adjusted",
+			versionInfo:    &apimachineryversion.Info{Major: "1", GitVersion: "v1.23.0-alpha.1"},
+			n:              0,
+			expectedResult: version.MustParseSemantic("v1.23.0"),
+		},
 	}
 
 	for _, tc := range tests {
