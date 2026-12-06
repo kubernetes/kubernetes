@@ -198,38 +198,33 @@ func (pl *CSILimits) isSchedulableAfterCSINodeUpdated(logger klog.Logger, pod *v
 		return fwk.Queue, fmt.Errorf("unexpected objects in isSchedulableAfterCSINodeUpdated: %w", err)
 	}
 
-	oldLimits := make(map[string]int32)
-	for _, d := range oldCSINode.Spec.Drivers {
-		var count int32
-		if d.Allocatable != nil && d.Allocatable.Count != nil {
-			count = *d.Allocatable.Count
-		}
-		oldLimits[d.Name] = count
+	oldLimits := make(map[string]*int32, len(oldCSINode.Spec.Drivers))
+	for _, driver := range oldCSINode.Spec.Drivers {
+		oldLimits[driver.Name] = driverVolumeLimit(driver)
 	}
 
-	// Compare new driver limits vs. old. If limit increased, queue pod.
-	for _, d := range newCSINode.Spec.Drivers {
-		var oldLimit int32
-		if val, exists := oldLimits[d.Name]; exists {
-			oldLimit = val
-		}
-		newLimit := int32(0)
-		if d.Allocatable != nil && d.Allocatable.Count != nil {
-			newLimit = *d.Allocatable.Count
+	for _, driver := range newCSINode.Spec.Drivers {
+		oldLimit, exists := oldLimits[driver.Name]
+		if !exists {
+			logger.V(5).Info("CSI driver was added to CSINode, might make this pod schedulable",
+				"pod", klog.KObj(pod),
+				"driver", driver.Name,
+			)
+			return fwk.Queue, nil
 		}
 
-		if newLimit > oldLimit {
-			logger.V(5).Info("CSINode driver limit increased, might make this pod schedulable",
+		newLimit := driverVolumeLimit(driver)
+		if oldLimit != nil && (newLimit == nil || *newLimit > *oldLimit) {
+			logger.V(5).Info("CSINode driver limit increased or was removed, might make this pod schedulable",
 				"pod", klog.KObj(pod),
-				"driver", d.Name,
-				"oldLimit", oldLimit,
+				"driver", driver.Name,
+				"oldLimit", *oldLimit,
 				"newLimit", newLimit,
 			)
 			return fwk.Queue, nil
 		}
 	}
 
-	// If no driver limit was increased, skip queueing.
 	return fwk.QueueSkip, nil
 }
 
@@ -636,12 +631,19 @@ func getVolumeLimits(csiNode *storagev1.CSINode) map[string]int64 {
 	if csiNode == nil {
 		return nodeVolumeLimits
 	}
-	for _, d := range csiNode.Spec.Drivers {
-		if d.Allocatable != nil && d.Allocatable.Count != nil {
-			nodeVolumeLimits[d.Name] = int64(*d.Allocatable.Count)
+	for _, driver := range csiNode.Spec.Drivers {
+		if limit := driverVolumeLimit(driver); limit != nil {
+			nodeVolumeLimits[driver.Name] = int64(*limit)
 		}
 	}
 	return nodeVolumeLimits
+}
+
+func driverVolumeLimit(driver storagev1.CSINodeDriver) *int32 {
+	if driver.Allocatable == nil {
+		return nil
+	}
+	return driver.Allocatable.Count
 }
 
 const vaIndexKey = "va.spec.nodename"
