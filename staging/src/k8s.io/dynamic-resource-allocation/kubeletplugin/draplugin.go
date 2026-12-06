@@ -1377,7 +1377,8 @@ func (d *nodePluginImplementation) NodePrepareResources(ctx context.Context, req
 			}
 			ids, err := d.metadataWriter.processPreparedClaim(claim, claimResult.Devices)
 			if err != nil {
-				klog.FromContext(ctx).Error(err, "Failed to write device metadata", "claim", klog.KObj(claim))
+				// Without its metadata the claim is not prepared.
+				result[uid] = PrepareResult{Err: fmt.Errorf("write device metadata: %w", err)}
 				continue
 			}
 			metadataCDIIDs[uid] = ids
