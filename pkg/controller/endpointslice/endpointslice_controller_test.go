@@ -42,6 +42,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/endpointslice/topologycache"
 	endpointsliceutil "k8s.io/endpointslice/util"
+	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	endpointslicepkg "k8s.io/kubernetes/pkg/controller/util/endpointslice"
@@ -1410,7 +1411,7 @@ func TestPodAddsBatching(t *testing.T) {
 
 				p := newPod(i, ns, true, 0, false)
 				esController.podStore.Add(p)
-				esController.onPodUpdate(nil, p)
+				esController.onPodUpdate(klog.FromContext(ctx), nil, p)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -1559,7 +1560,7 @@ func TestPodUpdatesBatching(t *testing.T) {
 				resourceVersion++
 
 				esController.podStore.Update(newPod)
-				esController.onPodUpdate(oldPod, newPod)
+				esController.onPodUpdate(klog.FromContext(ctx), oldPod, newPod)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -1687,7 +1688,7 @@ func TestPodDeleteBatching(t *testing.T) {
 				require.NoError(t, err, "error while retrieving old value of %q: %v", update.podName, err)
 				assert.True(t, exists, "pod should exist")
 				esController.podStore.Delete(old)
-				esController.onPodUpdate(old, nil)
+				esController.onPodUpdate(klog.FromContext(ctx), old, nil)
 			}
 
 			time.Sleep(tc.finalDelay)

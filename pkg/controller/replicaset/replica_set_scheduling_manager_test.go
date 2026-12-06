@@ -41,6 +41,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	workloadbuilder "k8s.io/component-helpers/scheduling/schedulingv1/workloadbuilder"
+	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
 	apischeduling "k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/controller"
@@ -597,7 +598,7 @@ func TestEnqueueReplicaSetForPodGroup(t *testing.T) {
 				t.Fatalf("adding ReplicaSet to informer: %v", err)
 			}
 
-			rsc.enqueueReplicaSetForPodGroup(tc.obj)
+			rsc.enqueueReplicaSetForPodGroup(klog.Background(), tc.obj)
 
 			if got := rsc.queue.Len(); got != tc.wantLen {
 				t.Fatalf("queue length = %d, want %d", got, tc.wantLen)
@@ -700,7 +701,7 @@ func TestEnqueueWorkloadReplicaSets(t *testing.T) {
 			}
 			workload := newWorkload("inference-workload", metav1.NamespaceDefault, 1, tc.workloadOwners...)
 
-			rsc.enqueueWorkloadReplicaSets(workload)
+			rsc.enqueueWorkloadReplicaSets(klog.Background(), workload)
 
 			var gotKeys []string
 			for rsc.queue.Len() > 0 {

@@ -41,33 +41,33 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 )
 
-func (dc *DeploymentController) addSchedulingInformers(workloadInformer schedulinginformers.WorkloadInformer) error {
+func (dc *DeploymentController) addSchedulingInformers(logger klog.Logger, workloadInformer schedulinginformers.WorkloadInformer) error {
 	if workloadInformer == nil {
 		return fmt.Errorf("workload informer is required when the feature gate %q is enabled", features.WorkloadWithDeployment)
 	}
 	dc.workloadLister = workloadInformer.Lister()
 	dc.workloadListerSynced = workloadInformer.Informer().HasSynced
-	_, err := workloadInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj interface{}) { dc.enqueueDeploymentForWorkload(obj) },
-		UpdateFunc: func(_, newObj interface{}) { dc.enqueueDeploymentForWorkload(newObj) },
-		DeleteFunc: func(obj interface{}) { dc.enqueueDeploymentForWorkload(obj) },
-	})
+	_, err := workloadInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj interface{}) { dc.enqueueDeploymentForWorkload(logger, obj) },
+		UpdateFunc: func(_, newObj interface{}) { dc.enqueueDeploymentForWorkload(logger, newObj) },
+		DeleteFunc: func(obj interface{}) { dc.enqueueDeploymentForWorkload(logger, obj) },
+	}, cache.HandlerOptions{Logger: &logger})
 	return err
 }
 
 // enqueueDeploymentForWorkload enqueues the Deployment that owns the Workload so it
 // reconciles its scheduling objects when the Workload changes or is deleted.
-func (dc *DeploymentController) enqueueDeploymentForWorkload(obj interface{}) {
+func (dc *DeploymentController) enqueueDeploymentForWorkload(logger klog.Logger, obj interface{}) {
 	workload, ok := obj.(*schedulingv1beta1.Workload)
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		workload, ok = tombstone.Obj.(*schedulingv1beta1.Workload)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Workload %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a Workload", "object", obj)
 			return
 		}
 	}
@@ -79,7 +79,7 @@ func (dc *DeploymentController) enqueueDeploymentForWorkload(obj interface{}) {
 	if d == nil {
 		return
 	}
-	dc.enqueueDeployment(d)
+	dc.enqueueDeployment(logger, d)
 }
 
 // resolveMinCount returns the effective gang minCount for the Workload

@@ -128,9 +128,11 @@ func NewController(
 	logger.Info("Setting up event handlers")
 	// Set up an event handler for when Foo resources change
 	_, _ = fooInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: controller.enqueueFoo,
+		AddFunc: func(obj interface{}) {
+			controller.enqueueFoo(logger, obj)
+		},
 		UpdateFunc: func(old, new interface{}) {
-			controller.enqueueFoo(new)
+			controller.enqueueFoo(logger, new)
 		},
 	}, cache.HandlerOptions{Logger: &logger})
 	// Set up an event handler for when Deployment resources change. This
@@ -330,9 +332,9 @@ func (c *Controller) updateFooStatus(ctx context.Context, foo *samplev1alpha1.Fo
 // enqueueFoo takes a Foo resource and converts it into a namespace/name
 // string which is then put onto the work queue. This method should *not* be
 // passed resources of any type other than Foo.
-func (c *Controller) enqueueFoo(obj interface{}) {
+func (c *Controller) enqueueFoo(logger klog.Logger, obj interface{}) {
 	if objectRef, err := cache.ObjectToName(obj); err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to enqueue Foo")
 		return
 	} else {
 		c.workqueue.Add(objectRef)
@@ -379,7 +381,7 @@ func (c *Controller) handleObject(obj interface{}) {
 			return
 		}
 
-		c.enqueueFoo(foo)
+		c.enqueueFoo(logger, foo)
 		return
 	}
 }

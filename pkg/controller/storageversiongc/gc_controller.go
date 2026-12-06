@@ -18,7 +18,6 @@ package storageversiongc
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -115,7 +114,7 @@ func (c *Controller) Run(ctx context.Context) {
 	}()
 
 	if !cache.WaitForCacheSync(ctx.Done(), c.leasesSynced, c.storageVersionSynced) {
-		utilruntime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
+		utilruntime.HandleErrorWithContext(ctx, nil, "Timed out waiting for caches to sync")
 		return
 	}
 
@@ -151,7 +150,7 @@ func (c *Controller) processNextLease(ctx context.Context) bool {
 		return true
 	}
 
-	utilruntime.HandleError(fmt.Errorf("lease %v failed with: %v", key, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Lease processing failed", "lease", key)
 	c.leaseQueue.AddRateLimited(key)
 	return true
 }
@@ -174,7 +173,7 @@ func (c *Controller) processNextStorageVersion(ctx context.Context) bool {
 		return true
 	}
 
-	utilruntime.HandleError(fmt.Errorf("storage version %v failed with: %v", key, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "Storage version processing failed", "storageVersion", key)
 	c.storageVersionQueue.AddRateLimited(key)
 	return true
 }
@@ -275,12 +274,12 @@ func (c *Controller) onDeleteLease(logger klog.Logger, obj interface{}) {
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		castObj, ok = tombstone.Obj.(*coordinationv1.Lease)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Lease %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a Lease", "object", obj)
 			return
 		}
 	}

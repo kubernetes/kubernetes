@@ -18,6 +18,7 @@ package transport
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"reflect"
 	"sync"
@@ -144,7 +145,8 @@ func (c *dynamicClientCert) run(stopCh <-chan struct{}) {
 	c.logger.V(3).Info("Starting client certificate rotation controller")
 	defer c.logger.V(3).Info("Shutting down client certificate rotation controller")
 
-	go wait.Until(c.runWorker, time.Second, stopCh)
+	ctx := klog.NewContext(wait.ContextForChannel(stopCh), c.logger)
+	go wait.UntilWithContext(ctx, func(context.Context) { c.runWorker() }, time.Second)
 
 	go wait.PollImmediateUntil(CertCallbackRefreshDuration, func() (bool, error) {
 		c.queue.Add(workItemKey)
