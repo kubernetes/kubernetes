@@ -38,6 +38,8 @@ type resetData interface {
 	CertificatesDir() string
 	CRISocketPath() string
 	CleanupTmpDir() bool
+	EtcdDataDir() string
+	SetEtcdDataDir(dir string)
 }
 
 // a package local type for testing purposes.
@@ -56,3 +58,5 @@ func (t *testData) CertificatesDir() string                  { return "" }
 func (t *testData) CRISocketPath() string                    { return "" }
 func (t *testData) CleanupTmpDir() bool                      { return false }
 func (t *testData) ResetCfg() *kubeadmapi.ResetConfiguration { return nil }
+func (t *testData) EtcdDataDir() string                      { return "" }
+func (t *testData) SetEtcdDataDir(_ string)                  {}
