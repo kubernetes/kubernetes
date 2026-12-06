@@ -35,7 +35,9 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/metadata"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/transport"
@@ -48,6 +50,44 @@ import (
 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 )
+
+type metadataErrorClientBuilder struct {
+	clientbuilder.TypedClientBuilder
+	err error
+}
+
+func (b metadataErrorClientBuilder) WithDropManagedFields() clientbuilder.TypedClientBuilder {
+	b.TypedClientBuilder = b.TypedClientBuilder.WithDropManagedFields()
+	return b
+}
+
+func (b metadataErrorClientBuilder) MetadataClient(string) (metadata.Interface, error) {
+	return nil, b.err
+}
+
+func TestCreateControllerContextCanRetryAfterMetadataClientError(t *testing.T) {
+	t.Cleanup(cache.ResetInformerNamesForTesting)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	cfg := (&config.Config{}).Complete()
+	builder := clientbuilder.SimpleControllerClientBuilder{ClientConfig: &restclient.Config{Host: server.URL}}
+	metadataErr := errors.New("metadata client unavailable")
+	failingBuilder := metadataErrorClientBuilder{TypedClientBuilder: builder, err: metadataErr}
+	if _, err := CreateControllerContext(t.Context(), cfg, failingBuilder, builder); !errors.Is(err, metadataErr) {
+		t.Fatalf("first CreateControllerContext error = %v, want %v", err, metadataErr)
+	}
+
+	controllerCtx, err := CreateControllerContext(t.Context(), cfg, builder, builder)
+	if err != nil {
+		t.Fatalf("CreateControllerContext after failed setup: %v", err)
+	}
+	t.Cleanup(controllerCtx.InformerFactory.Shutdown)
+}
 
 func TestControllerNamesConsistency(t *testing.T) {
 	controllerNameRegexp := regexp.MustCompile("^[a-z]([-a-z]*[a-z])?$")
