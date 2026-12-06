@@ -231,12 +231,16 @@ func convertField(value ref.Val) (any, error) {
 		return objVal.ConvertToNative(reflect.TypeFor[map[string]any]())
 	}
 	rawVal := value.Value()
-	// special handling for lists, where the elements are converted with Value() instead of ConvertToNative
+	// special handling for lists, where the elements are converted with convertField instead of ConvertToNative
 	// to allow them to become native value of any type.
 	if listOfVal, ok := rawVal.([]ref.Val); ok {
 		var result []any
 		for _, v := range listOfVal {
-			result = append(result, v.Value())
+			conv, err := convertField(v)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, conv)
 		}
 		return result, nil
 	}
@@ -249,7 +253,11 @@ func convertField(value ref.Val) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("map key %q is of type %T, not string", k, k)
 			}
-			result[stringKey] = v.Value()
+			conv, err := convertField(v)
+			if err != nil {
+				return nil, err
+			}
+			result[stringKey] = conv
 		}
 		return result, nil
 	}
