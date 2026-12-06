@@ -165,6 +165,14 @@ KQ2Y0Tt2efkxywfkmJ74IgUDl2TnUrk9UJfECF3UGaKbkF668UEDF56F9dQeErxp
 cFa8Fuu2QKF/sViTmjvLbRrG2K8SSRjE/WrjST/GUvfDFqMXPzZf8UCHZApAYHV8
 O1AXlDlT
 -----END PUBLIC KEY-----`
+
+	// ecdsaPrivateKeyPKCS8 is an ECDSA Private Key in unencrypted PKCS#8 format
+	// openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256
+	ecdsaPrivateKeyPKCS8 = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwT13QkeA46l7QPdI
+Iuvo5ZTj+0h3XAu2bfKFMdnXhd+hRANCAATDE2ubMIhLuXhUaXJSa+6fKDnkIOvx
+RN7UYjUYaNfwAggNPxwE1SFtdfK1rSWKx6nNpOaoXR0E9OWg64BCZQG5
+-----END PRIVATE KEY-----`
 )
 
 func TestReadPrivateKey(t *testing.T) {
@@ -232,6 +240,15 @@ func TestReadPublicKeys(t *testing.T) {
 	}
 	if keys, err := PublicKeysFromFile(f.Name()); err != nil {
 		t.Fatalf("error reading ECDSA public key: %v", err)
+	} else if len(keys) != 1 {
+		t.Fatalf("expected 1 key, got %d", len(keys))
+	}
+
+	if err := os.WriteFile(f.Name(), []byte(ecdsaPrivateKeyPKCS8), os.FileMode(0600)); err != nil {
+		t.Fatalf("error writing PKCS#8 ECDSA private key to tmpfile: %v", err)
+	}
+	if keys, err := PublicKeysFromFile(f.Name()); err != nil {
+		t.Fatalf("error reading public key from PKCS#8 ECDSA private key: %v", err)
 	} else if len(keys) != 1 {
 		t.Fatalf("expected 1 key, got %d", len(keys))
 	}
