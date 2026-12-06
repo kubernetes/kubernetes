@@ -17,6 +17,7 @@ limitations under the License.
 package create
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -182,6 +183,26 @@ func TestEditOptionsInitializedByComplete(t *testing.T) {
 			t.Error("expected editOptions to be initialized when EditBeforeCreate is true")
 		}
 	})
+
+	for _, windowsLineEndings := range []bool{true, false} {
+		t.Run(fmt.Sprintf("editOptions honors windows-line-endings=%v", windowsLineEndings), func(t *testing.T) {
+			o := NewCreateOptions(ioStreams)
+			o.EditBeforeCreate = true
+			o.FilenameOptions.Filenames = []string{"../../../testdata/redis-master-controller.yaml"}
+			if err := cmd.Flags().Set("windows-line-endings", fmt.Sprintf("%v", windowsLineEndings)); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := o.Complete(tf, cmd, []string{}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if o.editOptions == nil {
+				t.Fatal("expected editOptions to be initialized when EditBeforeCreate is true")
+			}
+			if o.editOptions.WindowsLineEndings != windowsLineEndings {
+				t.Fatalf("WindowsLineEndings = %v, want %v", o.editOptions.WindowsLineEndings, windowsLineEndings)
+			}
+		})
+	}
 
 	t.Run("RunCreate returns error when EditBeforeCreate is true but Complete was not called", func(t *testing.T) {
 		o := NewCreateOptions(ioStreams)
