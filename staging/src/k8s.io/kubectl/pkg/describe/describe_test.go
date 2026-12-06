@@ -6966,12 +6966,32 @@ func TestDescribeNodeResource(t *testing.T) {
 		return pod
 	}
 
+	mixed := newPod(getResourceList("250m", "256Mi"), nil, nil)
+	mixed.Spec.Containers = append(mixed.Spec.Containers, corev1.Container{
+		Name:      "limited",
+		Resources: corev1.ResourceRequirements{Limits: getResourceList("500m", "512Mi")},
+	})
+	podLevel := mixed.DeepCopy()
+	podLevel.Spec.Resources = &corev1.ResourceRequirements{Limits: getResourceList("", "768Mi")}
+
 	tests := []struct {
 		name     string
 		node     *corev1.Node
 		pods     []corev1.Pod
 		expected []string
 	}{
+		{
+			name:     "partially limited containers",
+			node:     &corev1.Node{Status: corev1.NodeStatus{Allocatable: getResourceList("1", "1Gi")}},
+			pods:     []corev1.Pod{mixed},
+			expected: []string{"foo\tpod-1\t\t250m (25%)\t-\t256Mi (25%)\t-\t"},
+		},
+		{
+			name:     "pod-level memory limit with partially limited containers",
+			node:     &corev1.Node{Status: corev1.NodeStatus{Allocatable: getResourceList("1", "1Gi")}},
+			pods:     []corev1.Pod{*podLevel},
+			expected: []string{"foo\tpod-1\t\t250m (25%)\t-\t256Mi (25%)\t768Mi (75%)\t"},
+		},
 		{
 			name: "node with allocatable resources",
 			node: &corev1.Node{
@@ -7012,7 +7032,7 @@ func TestDescribeNodeResource(t *testing.T) {
 				Limits:   getResourceList("500m", ""),
 			})},
 			expected: []string{
-				"foo\tpod-1\t\t500m (50%)\t500m (50%)\t0 (0%)\t0 (0%)\t",
+				"foo\tpod-1\t\t500m (50%)\t500m (50%)\t0 (0%)\t-\t",
 				"cpu\t500m (50%)\t500m (50%)\n",
 			},
 		},
