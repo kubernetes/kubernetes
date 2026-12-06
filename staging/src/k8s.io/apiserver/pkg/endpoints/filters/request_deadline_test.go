@@ -29,8 +29,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/util/sets"
 	auditinternal "k8s.io/apiserver/pkg/apis/audit"
 	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/audit/policy"
@@ -280,6 +282,62 @@ func TestWithRequestDeadlineWithInvalidTimeoutIsAudited(t *testing.T) {
 	// verify that the audit event from the request context is written to the audit sink.
 	if len(fakeSink.events) != 1 {
 		t.Fatalf("expected audit sink to have 1 event, but got: %d", len(fakeSink.events))
+	}
+}
+
+// identifierRecorder records the identifier of every encoder it hands out.
+type identifierRecorder struct {
+	runtime.NegotiatedSerializer
+	identifiers sets.Set[runtime.Identifier]
+}
+
+func (r identifierRecorder) EncoderForVersion(encoder runtime.Encoder, gv runtime.GroupVersioner) runtime.Encoder {
+	e := r.NegotiatedSerializer.EncoderForVersion(encoder, gv)
+	r.identifiers.Insert(e.Identifier())
+	return e
+}
+
+func TestFailedRequestEncoderIdentifier(t *testing.T) {
+	scheme := runtime.NewScheme()
+	metav1.AddToGroupVersion(scheme, metav1.SchemeGroupVersion)
+	requestInfoFactory := &request.RequestInfoFactory{APIPrefixes: sets.NewString("apis", "api"), GrouplessAPIPrefixes: sets.NewString("api")}
+	notLongRunning := func(_ *http.Request, _ *request.RequestInfo) bool { return false }
+
+	for _, tc := range []struct {
+		name    string
+		handler func(runtime.NegotiatedSerializer) http.Handler
+		query   string
+		code    int
+	}{
+		{
+			name:    "unauthorized",
+			handler: Unauthorized,
+			code:    http.StatusUnauthorized,
+		},
+		{
+			name: "invalid timeout",
+			handler: func(s runtime.NegotiatedSerializer) http.Handler {
+				return WithRequestDeadline(nil, &fakeAuditSink{}, policy.NewFakePolicyRuleEvaluator(auditinternal.LevelNone, nil), notLongRunning, s, time.Minute)
+			},
+			query: "?timeout=foo",
+			code:  http.StatusBadRequest,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// With conversion, as in kube-apiserver: the versioning codec keeps every distinct identifier in a package-level map.
+			codecs := identifierRecorder{serializer.NewCodecFactory(scheme), sets.New[runtime.Identifier]()}
+			handler := WithRequestInfo(tc.handler(codecs), requestInfoFactory)
+			for i := range 100 {
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, newRequest(t, fmt.Sprintf("/apis/group%d.example.com/v%d/things%s", i, i, tc.query)))
+				if w.Code != tc.code {
+					t.Fatalf("unexpected status code %d, expected %d", w.Code, tc.code)
+				}
+			}
+			if codecs.identifiers.Len() != 1 {
+				t.Fatalf("expected one encoder identifier for 100 distinct paths, got %d", codecs.identifiers.Len())
+			}
+		})
 	}
 }
 
