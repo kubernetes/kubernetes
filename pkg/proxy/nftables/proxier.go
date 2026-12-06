@@ -453,6 +453,7 @@ func ensureChain(chain string, tx *knftables.Transaction, createdChains sets.Set
 }
 
 func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
+	// IP-family-specific nftables expressions
 	ipX := "ip"
 	ipvX_addr := "ipv4_addr" //nolint:staticcheck // var name intentionally resembles value
 	matchLocalhost := "ip daddr 127.0.0.0/8"
@@ -462,6 +463,14 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		ipvX_addr = "ipv6_addr"
 		matchLocalhost = "ip6 daddr ::1"
 		matchNotLocalhost = "ip6 daddr != ::1"
+	}
+
+	// NodePort connection matching
+	var nodePortMatchExpression []string
+	if proxier.nodePortAddresses.MatchAll() {
+		nodePortMatchExpression = []string{"fib daddr type local", matchNotLocalhost}
+	} else {
+		nodePortMatchExpression = []string{ipX, "daddr", "@", nodePortIPsSet}
 	}
 
 	tx.Add(&knftables.Table{
@@ -629,26 +638,14 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 			"vmap", "@", noEndpointServicesMap,
 		),
 	})
-
-	if proxier.nodePortAddresses.MatchAll() {
-		tx.Add(&knftables.Rule{
-			Chain: nodePortEndpointsCheckChain,
-			Rule: knftables.Concat(
-				matchNotLocalhost,
-				"meta l4proto . th dport",
-				"vmap", "@", noEndpointNodePortsMap,
-			),
-		})
-	} else {
-		tx.Add(&knftables.Rule{
-			Chain: nodePortEndpointsCheckChain,
-			Rule: knftables.Concat(
-				ipX, "daddr", "@", nodePortIPsSet,
-				"meta l4proto . th dport",
-				"vmap", "@", noEndpointNodePortsMap,
-			),
-		})
-	}
+	tx.Add(&knftables.Rule{
+		Chain: nodePortEndpointsCheckChain,
+		Rule: knftables.Concat(
+			nodePortMatchExpression,
+			"meta l4proto . th dport",
+			"vmap", "@", noEndpointNodePortsMap,
+		),
+	})
 
 	// Set up localhost nodeport reject handling
 	tx.Add(&knftables.Map{
@@ -736,26 +733,14 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 			"vmap", "@", serviceIPsMap,
 		),
 	})
-	if proxier.nodePortAddresses.MatchAll() {
-		tx.Add(&knftables.Rule{
-			Chain: servicesChain,
-			Rule: knftables.Concat(
-				"fib daddr type local",
-				matchNotLocalhost,
-				"meta l4proto . th dport",
-				"vmap", "@", serviceNodePortsMap,
-			),
-		})
-	} else {
-		tx.Add(&knftables.Rule{
-			Chain: servicesChain,
-			Rule: knftables.Concat(
-				ipX, "daddr @nodeport-ips",
-				"meta l4proto . th dport",
-				"vmap", "@", serviceNodePortsMap,
-			),
-		})
-	}
+	tx.Add(&knftables.Rule{
+		Chain: servicesChain,
+		Rule: knftables.Concat(
+			nodePortMatchExpression,
+			"meta l4proto . th dport",
+			"vmap", "@", serviceNodePortsMap,
+		),
+	})
 
 	// read or flush sets/maps
 	for _, storage := range proxier.cachedElements {
