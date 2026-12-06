@@ -1134,8 +1134,8 @@ func DefaultBuildHandlerChain(apiHandler http.Handler, c *Config) http.Handler {
 
 	handler = genericfilters.WithCORS(handler, c.CorsAllowedOriginList, nil, nil, nil, "true")
 
-	// WithWarningRecorder must be wrapped by the timeout handler
-	// to make the addition of warning headers threadsafe
+	// WithWarningRecorder must be wrapped by the timeout handler, so that it adds the
+	// recorded warnings to the handler's response, never to the timeout handler's own.
 	handler = genericapifilters.WithWarningRecorder(handler)
 
 	// WithTimeoutForNonLongRunningRequests will call the rest of the request handling in a go-routine with the
