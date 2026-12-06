@@ -533,6 +533,20 @@ func TestUpdateRequestMetadata(t *testing.T) {
 			updateDevices:  devicesWithMetadata,
 			expectError:    "not found",
 		},
+		"other-uid": {
+			prepareDevices: devicesWithoutMetadata,
+			claimUID:       "old-claim-uid",
+			requestName:    testRequest,
+			updateDevices:  devicesWithMetadata,
+			expectError:    `is for UID "` + string(testClaimUID) + `", not "old-claim-uid"`,
+		},
+		"empty-uid": {
+			prepareDevices: devicesWithoutMetadata,
+			claimUID:       "",
+			requestName:    testRequest,
+			updateDevices:  devicesWithMetadata,
+			expectError:    `is for UID "` + string(testClaimUID) + `", not ""`,
+		},
 		"increments-generation-multiple-times": {
 			prepareDevices:     devicesWithoutMetadata,
 			preUpdates:         2,
@@ -577,6 +591,14 @@ func TestUpdateRequestMetadata(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), tc.expectError) {
 					t.Fatalf("expected error containing %q, got: %v", tc.expectError, err)
+				}
+				// A failed update must not change the metadata.
+				if tc.prepareDevices != nil {
+					request := tc.prepareDevices[0].Requests[0]
+					dm := readMetadataFile(t, w.metadataFilePath(testClaimNS, testClaimName, resourceclaim.BaseRequestRef(request)))
+					if diff := cmp.Diff(expectedRequestMetadata(request, tc.prepareDevices), dm); diff != "" {
+						t.Errorf("metadata changed (-want +got):\n%s", diff)
+					}
 				}
 				return
 			}
