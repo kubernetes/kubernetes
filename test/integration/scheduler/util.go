@@ -323,7 +323,7 @@ func CleanupPodGroups(ctx context.Context, cs clientset.Interface, t utiltesting
 		}
 	}
 	for _, pg := range podGroups {
-		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
 			_, err := cs.SchedulingV1beta1().PodGroups(pg.Namespace).Get(ctx, pg.Name, metav1.GetOptions{})
 			return apierrors.IsNotFound(err), nil
 		}); err != nil {
@@ -344,12 +344,74 @@ func CleanupCompositePodGroups(ctx context.Context, cs clientset.Interface, t ut
 		}
 	}
 	for _, cpg := range compositePodGroups {
-		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
 			_, err := cs.SchedulingV1beta1().CompositePodGroups(cpg.Namespace).Get(ctx, cpg.Name, metav1.GetOptions{})
 			return apierrors.IsNotFound(err), nil
 		}); err != nil {
 			t.Errorf("error while waiting for compositepodgroup %v/%v to get deleted: %v", cpg.Namespace, cpg.Name, err)
 		}
+	}
+}
+
+// CleanupPodGroupTestResources deletes the pods, pod groups, composite pod groups and workloads in the
+// given namespace and all nodes, and waits for them to be gone.
+func CleanupPodGroupTestResources(ctx context.Context, cs clientset.Interface, t utiltesting.TB, ns string) {
+	t.Helper()
+
+	if err := cs.CoreV1().Pods(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
+		t.Errorf("error while deleting pods in namespace %s: %v", ns, err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, PodsCleanedUp(cs, ns)); err != nil {
+		t.Errorf("error while waiting for pods in namespace %s to get deleted: %v", ns, err)
+	}
+
+	pgs, err := cs.SchedulingV1beta1().PodGroups(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Errorf("error while listing podgroups in namespace %s: %v", ns, err)
+	} else {
+		podGroups := make([]*schedulingv1beta1.PodGroup, 0, len(pgs.Items))
+		for i := range pgs.Items {
+			podGroups = append(podGroups, &pgs.Items[i])
+		}
+		CleanupPodGroups(ctx, cs, t, podGroups)
+	}
+
+	// The CompositePodGroup API is only served when its feature gate is enabled.
+	if utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		cpgs, err := cs.SchedulingV1beta1().CompositePodGroups(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Errorf("error while listing compositepodgroups in namespace %s: %v", ns, err)
+		} else {
+			compositePodGroups := make([]*schedulingv1beta1.CompositePodGroup, 0, len(cpgs.Items))
+			for i := range cpgs.Items {
+				compositePodGroups = append(compositePodGroups, &cpgs.Items[i])
+			}
+			CleanupCompositePodGroups(ctx, cs, t, compositePodGroups)
+		}
+	}
+
+	if err := cs.SchedulingV1beta1().Workloads(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
+		t.Errorf("error while deleting workloads in namespace %s: %v", ns, err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		workloads, err := cs.SchedulingV1beta1().Workloads(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		return len(workloads.Items) == 0, nil
+	}); err != nil {
+		t.Errorf("error while waiting for workloads in namespace %s to get deleted: %v", ns, err)
+	}
+
+	testutils.CleanupNodes(cs, t)
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		return len(nodes.Items) == 0, nil
+	}); err != nil {
+		t.Errorf("error while waiting for nodes to get deleted: %v", err)
 	}
 }
 
