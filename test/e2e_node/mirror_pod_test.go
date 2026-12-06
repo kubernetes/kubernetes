@@ -314,7 +314,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -337,7 +337,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -356,11 +356,11 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			uid := pod.UID
 
 			ginkgo.By("updating initContainer image")
-			framework.ExpectNoError(createStaticPodWithInitContainer(podPath, staticPodName, ns, imageutils.GetPauseImageName(), imageutils.GetPauseImageName(), v1.RestartPolicyAlways))
+			framework.ExpectNoError(createStaticPodWithInitContainer(podPath, staticPodName, ns, imageutils.GetPauseImageName(), imageutils.GetE2EImage(imageutils.BusyBox), v1.RestartPolicyAlways))
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -380,7 +380,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 	})
 })
@@ -626,8 +626,9 @@ func createStaticPodWithActiveDeadlineSeconds(dir, name, namespace, image string
 func createStaticPodWithInitContainer(dir, name, namespace, image, initImage string, restart v1.RestartPolicy) error {
 	podSpec := v1.PodSpec{
 		InitContainers: []v1.Container{{
-			Name:  "init-test",
-			Image: initImage,
+			Name:    "init-test",
+			Image:   initImage,
+			Command: []string{"sh", "-c", "true"},
 		}},
 		Containers: []v1.Container{{
 			Name:  "test",
@@ -758,17 +759,6 @@ func validateMirrorPod(ctx context.Context, cl clientset.Interface, mirrorPod *v
 		return fmt.Errorf("unexpected mirror pod %q owner ref: %v", mirrorPod.Name, cmp.Diff(expectedOwnerRef, ref))
 	}
 
-	return nil
-}
-
-func checkMirrorPodRecreated(ctx context.Context, cl clientset.Interface, name, namespace string, oUID types.UID) error {
-	pod, err := cl.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("expected the mirror pod %q to appear: %w", name, err)
-	}
-	if pod.UID == oUID {
-		return fmt.Errorf("expected the uid of mirror pod %q to be changed, got %q", name, pod.UID)
-	}
 	return nil
 }
 
