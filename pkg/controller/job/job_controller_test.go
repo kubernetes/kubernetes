@@ -816,9 +816,17 @@ func TestControllerSyncJob(t *testing.T) {
 			failedPods:                1,
 			fakeExpectationAtCreation: 1,
 			expectedFailed:            1,
-			expectedPodPatches:        1,
-			expectedReady:             ptr.To[int32](0),
-			expectedTerminating:       ptr.To[int32](0),
+			expectedConditions: []batch.JobCondition{
+				{
+					Type:    batch.JobFailureTarget,
+					Status:  v1.ConditionTrue,
+					Reason:  batch.JobReasonBackoffLimitExceeded,
+					Message: "Job has reached the specified backoff limit",
+				},
+			},
+			expectedPodPatches:  1,
+			expectedReady:       ptr.To[int32](0),
+			expectedTerminating: ptr.To[int32](0),
 		},
 		"indexed job start": {
 			parallelism:            2,
@@ -964,14 +972,22 @@ func TestControllerSyncJob(t *testing.T) {
 			expectedTerminating: ptr.To[int32](2),
 		},
 		"count ready pods when job fails, with delete error": {
-			parallelism:         2,
-			completions:         3,
-			backoffLimit:        0,
-			podDeleteError:      fmt.Errorf("fake delete error"),
-			activePods:          2,
-			readyPods:           2,
-			failedPods:          1,
-			expectedFailed:      1,
+			parallelism:    2,
+			completions:    3,
+			backoffLimit:   0,
+			podDeleteError: fmt.Errorf("fake delete error"),
+			activePods:     2,
+			readyPods:      2,
+			failedPods:     1,
+			expectedFailed: 1,
+			expectedConditions: []batch.JobCondition{
+				{
+					Type:    batch.JobFailureTarget,
+					Status:  v1.ConditionTrue,
+					Reason:  batch.JobReasonBackoffLimitExceeded,
+					Message: "Job has reached the specified backoff limit",
+				},
+			},
 			expectedPodPatches:  1,
 			expectedReady:       ptr.To[int32](2),
 			expectedDeletions:   2,
@@ -3123,13 +3139,15 @@ func TestSyncJobWithJobPodFailurePolicy(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		job                   batch.Job
-		pods                  []v1.Pod
-		wantConditions        []batch.JobCondition
-		wantStatusFailed      int32
-		wantStatusActive      int32
-		wantStatusSucceeded   int32
-		wantStatusTerminating *int32
+		job                          batch.Job
+		pods                         []v1.Pod
+		podsWithoutTrackingFinalizer bool
+		podDeleteError               error
+		wantConditions               []batch.JobCondition
+		wantStatusFailed             int32
+		wantStatusActive             int32
+		wantStatusSucceeded          int32
+		wantStatusTerminating        *int32
 	}{
 		"default handling for pod failure if the container matching the exit codes does not match the containerName restriction": {
 			job: batch.Job{
@@ -4157,6 +4175,112 @@ func TestSyncJobWithJobPodFailurePolicy(t *testing.T) {
 			wantStatusFailed:    1,
 			wantStatusSucceeded: 0,
 		},
+		"pod deleted on suspend does not fail the job based on OnExitCodes": {
+			job: batch.Job{
+				TypeMeta:   metav1.TypeMeta{Kind: "Job"},
+				ObjectMeta: validObjectMeta,
+				Spec: batch.JobSpec{
+					Selector:     validSelector,
+					Template:     validTemplate,
+					Parallelism:  ptr.To[int32](1),
+					Completions:  ptr.To[int32](1),
+					BackoffLimit: ptr.To[int32](6),
+					Suspend:      ptr.To(true),
+					PodFailurePolicy: &batch.PodFailurePolicy{
+						Rules: onExitCodeRules,
+					},
+				},
+			},
+			pods: []v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						DeletionTimestamp: &now,
+					},
+					Status: v1.PodStatus{
+						Phase: v1.PodFailed,
+						ContainerStatuses: []v1.ContainerStatus{
+							{
+								Name: "main-container",
+								State: v1.ContainerState{
+									Terminated: &v1.ContainerStateTerminated{
+										ExitCode: 5,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			podsWithoutTrackingFinalizer: true,
+			wantConditions: []batch.JobCondition{
+				{
+					Type:    batch.JobSuspended,
+					Status:  v1.ConditionTrue,
+					Reason:  "JobSuspended",
+					Message: "Job suspended",
+				},
+			},
+			wantStatusActive:    0,
+			wantStatusFailed:    0,
+			wantStatusSucceeded: 0,
+		},
+		"fail job based on OnExitCodes when deleting the remaining pod fails": {
+			job: batch.Job{
+				TypeMeta:   metav1.TypeMeta{Kind: "Job"},
+				ObjectMeta: validObjectMeta,
+				Spec: batch.JobSpec{
+					Selector:     validSelector,
+					Template:     validTemplate,
+					Parallelism:  ptr.To[int32](2),
+					Completions:  ptr.To[int32](2),
+					BackoffLimit: ptr.To[int32](6),
+					PodFailurePolicy: &batch.PodFailurePolicy{
+						Rules: onExitCodeRules,
+					},
+				},
+			},
+			pods: []v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						UID: "a",
+					},
+					Status: v1.PodStatus{
+						Phase: v1.PodRunning,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						UID: "b",
+					},
+					Status: v1.PodStatus{
+						Phase: v1.PodFailed,
+						ContainerStatuses: []v1.ContainerStatus{
+							{
+								Name: "main-container",
+								State: v1.ContainerState{
+									Terminated: &v1.ContainerStateTerminated{
+										ExitCode: 5,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			podDeleteError: fmt.Errorf("fake delete error"),
+			// Recorded in this sync, because the next one skips the failed pod.
+			wantConditions: []batch.JobCondition{
+				{
+					Type:    batch.JobFailureTarget,
+					Status:  v1.ConditionTrue,
+					Reason:  batch.JobReasonPodFailurePolicy,
+					Message: "Container main-container for pod default/mypod-1 failed with exit code 5 matching FailJob rule at index 1",
+				},
+			},
+			wantStatusActive:    1,
+			wantStatusFailed:    1,
+			wantStatusSucceeded: 0,
+		},
 		"terminating Pod not considered failed when JobPodFailurePolicy is used": {
 			job: batch.Job{
 				TypeMeta:   metav1.TypeMeta{Kind: "Job"},
@@ -4198,7 +4322,7 @@ func TestSyncJobWithJobPodFailurePolicy(t *testing.T) {
 			}
 			clientset := clientset.NewForConfigOrDie(&restclient.Config{Host: "", ContentConfig: restclient.ContentConfig{GroupVersion: &schema.GroupVersion{Group: "", Version: "v1"}}})
 			manager, sharedInformerFactory := newControllerFromClient(ctx, t, clientset, controller.NoResyncPeriodFunc)
-			fakePodControl := controller.FakePodControl{}
+			fakePodControl := controller.FakePodControl{DeleteErr: tc.podDeleteError}
 			manager.podControl = &fakePodControl
 			manager.podStoreSynced = alwaysReady
 			manager.jobStoreSynced = alwaysReady
@@ -4215,11 +4339,18 @@ func TestSyncJobWithJobPodFailurePolicy(t *testing.T) {
 				if job.Spec.CompletionMode != nil && *job.Spec.CompletionMode == batch.IndexedCompletion {
 					pb.index(fmt.Sprintf("%v", i))
 				}
-				pb = pb.trackingFinalizer()
+				if !tc.podsWithoutTrackingFinalizer {
+					pb = pb.trackingFinalizer()
+				}
 				sharedInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pb.Pod)
 			}
 
-			if err := manager.syncJob(ctx, testutil.GetKey(job, t)); err != nil {
+			err := manager.syncJob(ctx, testutil.GetKey(job, t))
+			if tc.podDeleteError != nil {
+				if err == nil {
+					t.Fatalf("expected error while reconciling the job %v", testutil.GetKey(job, t))
+				}
+			} else if err != nil {
 				t.Fatalf("error %v while reconciling the job %v", err, testutil.GetKey(job, t))
 			}
 
