@@ -54,7 +54,7 @@ func TestNFTCounterMetricCollector(t *testing.T) {
 
 	const metricName = "kubeproxy_nftables_localhost_nodeport_rejected_packets_total"
 	want := `
-		# HELP kubeproxy_nftables_localhost_nodeport_rejected_packets_total [ALPHA] Number of packets rejected on localhost NodePorts. UDP and SCTP are always rejected; TCP is rejected when the localhost NodePort proxy is not running
+		# HELP kubeproxy_nftables_localhost_nodeport_rejected_packets_total [ALPHA] Number of packets rejected for unhandled UDP/SCTP localhost NodePorts when TCP localhost NodePort proxying is enabled
 		# TYPE kubeproxy_nftables_localhost_nodeport_rejected_packets_total counter
 		kubeproxy_nftables_localhost_nodeport_rejected_packets_total{ip_family="IPv4",protocol="SCTP"} 3
 		kubeproxy_nftables_localhost_nodeport_rejected_packets_total{ip_family="IPv4",protocol="UDP"} 7
