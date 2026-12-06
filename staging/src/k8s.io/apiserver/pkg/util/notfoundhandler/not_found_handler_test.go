@@ -18,13 +18,19 @@ package notfoundhandler
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/util/sets"
+	genericapifilters "k8s.io/apiserver/pkg/endpoints/filters"
+	apirequest "k8s.io/apiserver/pkg/endpoints/request"
 )
 
 func TestNotFoundHandler(t *testing.T) {
@@ -73,5 +79,37 @@ func TestNotFoundHandler(t *testing.T) {
 	expectedMsg = `{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"the request has been made before all known HTTP paths have been installed, please try again","reason":"ServiceUnavailable","details":{"retryAfterSeconds":5},"code":503}`
 	if bodyStr != expectedMsg {
 		t.Fatalf("unexpected response: %v, expected: %v", bodyStr, expectedMsg)
+	}
+}
+
+// identifierRecorder records the identifier of every encoder it hands out.
+type identifierRecorder struct {
+	runtime.NegotiatedSerializer
+	identifiers sets.Set[runtime.Identifier]
+}
+
+func (r identifierRecorder) EncoderForVersion(encoder runtime.Encoder, gv runtime.GroupVersioner) runtime.Encoder {
+	e := r.NegotiatedSerializer.EncoderForVersion(encoder, gv)
+	r.identifiers.Insert(e.Identifier())
+	return e
+}
+
+func TestNotFoundHandlerEncoderIdentifier(t *testing.T) {
+	scheme := runtime.NewScheme()
+	metav1.AddToGroupVersion(scheme, metav1.SchemeGroupVersion)
+	// With conversion, as in kube-apiserver: the versioning codec keeps every distinct identifier in a package-level map.
+	codecs := identifierRecorder{serializer.NewCodecFactory(scheme), sets.New[runtime.Identifier]()}
+	requestInfoFactory := &apirequest.RequestInfoFactory{APIPrefixes: sets.NewString("apis", "api"), GrouplessAPIPrefixes: sets.NewString("api")}
+	target := genericapifilters.WithRequestInfo(New(codecs, func(context.Context) bool { return true }), requestInfoFactory)
+
+	for i := range 100 {
+		rw := httptest.NewRecorder()
+		target.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://apiserver.com/apis/group%d.example.com/v%d/things", i, i), nil))
+		if rw.Code != 404 {
+			t.Fatalf("unexpected status code %d, expected 404", rw.Code)
+		}
+	}
+	if codecs.identifiers.Len() != 1 {
+		t.Fatalf("expected one encoder identifier for 100 distinct paths, got %d", codecs.identifiers.Len())
 	}
 }
