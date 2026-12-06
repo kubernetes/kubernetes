@@ -1,0 +1,606 @@
+--- a/src/runtime/gc_test.go
++++ b/src/runtime/gc_test.go
+@@ -770,6 +770,45 @@
+ 	countpwg(n, ready, teardown)
+ }
+ 
++func TestSweepDoneAcrossGOMAXPROCS(t *testing.T) {
++	// Sweep termination is tracked per P. Change the set of Ps while
++	// goroutines allocate and sweep, to check that Ps that come and
++	// go neither lose the end of the sweep phase nor let a sweeper
++	// in after it. runtime.GC waits for the sweep phase to end, and
++	// the next cycle throws if a sweeper is still registered.
++	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(-1))
++
++	var done atomic.Bool
++	var wg sync.WaitGroup
++	for range 4 {
++		wg.Go(func() {
++			var keep [64][]byte
++			for i := 0; !done.Load(); i++ {
++				keep[i%len(keep)] = make([]byte, 1<<10+i%(64<<10))
++				// Don't rely on being preempted to let the
++				// goroutine below run: there may be only
++				// one P and, on wasm, no preemption.
++				runtime.Gosched()
++			}
++			runtime.KeepAlive(keep)
++		})
++	}
++	dur := 2 * time.Second
++	if testing.Short() {
++		dur = 200 * time.Millisecond
++	}
++	start := time.Now()
++	for i := 0; time.Since(start) < dur; i++ {
++		// Cycle through a range of sizes that itself keeps
++		// growing, so that some of these calls create Ps that
++		// have never existed before.
++		runtime.GOMAXPROCS(1 + i%8 + min(i/4, 120))
++		runtime.GC()
++	}
++	done.Store(true)
++	wg.Wait()
++}
++
+ func TestMemoryLimit(t *testing.T) {
+ 	if testing.Short() {
+ 		t.Skip("stress test that takes time to run")
+--- a/src/runtime/mgc.go
++++ b/src/runtime/mgc.go
+@@ -181,7 +181,7 @@
+ 		throw("size of Workbuf is suboptimal")
+ 	}
+ 	// No sweep on the first cycle.
+-	sweep.active.state.Store(sweepDrainedMask)
++	sweep.active.init()
+ 
+ 	// Initialize GC pacer state.
+ 	// Use the environment variable GOGC for the initial gcPercent value.
+--- a/src/runtime/mgcsweep.go
++++ b/src/runtime/mgcsweep.go
+@@ -121,20 +121,53 @@
+ // activeSweep is a type that captures whether sweeping
+ // is done, and whether there are any outstanding sweepers.
+ //
+-// Every potential sweeper must call begin() before they look
+-// for work, and end() after they've finished sweeping.
++// Every time a call to sweep a span is made, it must be bracketed
++// by a call to begin and end.
++//
++// The count of outstanding sweepers is sharded across Ps
++// (p.sweepState), so that sweepers on different Ps don't contend on a
++// single word.
+ type activeSweep struct {
+-	// state is divided into two parts.
+-	//
+-	// The top bit (masked by sweepDrainedMask) is a boolean
+-	// value indicating whether all the sweep work has been
+-	// drained from the queue.
+-	//
+-	// The rest of the bits are a counter, indicating the
+-	// number of outstanding concurrent sweepers.
+-	state atomic.Uint32
++	// phase is where the sweep phase has got to: one of the
++	// sweepPhase constants, which it only moves forward through
++	// until reset.
++	phase atomic.Uint32
++
++	// unfinished is the number of Ps that aren't yet both marked
++	// drained and free of sweepers. markDrained sets it before it
++	// marks any P, and each P is counted out exactly once, by
++	// whoever takes its sweepState to drained with no sweepers.
++	// Whoever counts out the last P is the last sweeper.
++	unfinished atomic.Int32
+ }
+ 
++const (
++	// sweepPhaseActive means there may be sweep work in the queue.
++	sweepPhaseActive = iota
++
++	// sweepPhaseDrained means all the sweep work has been drained
++	// from the queue, but there may be outstanding sweepers.
++	// Whoever moves the phase here, in markDrained, is responsible
++	// for marking every P's sweepState drained.
++	sweepPhaseDrained
++
++	// sweepPhaseDone means the sweep phase is completely done: all
++	// the sweep work has been drained and there are no outstanding
++	// sweepers. Whoever moves the phase here is the last sweeper.
++	sweepPhaseDone
++)
++
++// A P's sweepState is divided into two parts.
++//
++// The top bit (masked by sweepDrainedMask) is a boolean value
++// indicating that all the sweep work has been drained from the queue,
++// so no sweeper may register on this P anymore. Once set, it stays
++// set until the next sweep cycle, so the rest of the state can only
++// count down.
++//
++// The rest of the bits are a counter, indicating the number of
++// outstanding sweepers that registered on this P.
++
+ // begin registers a new sweeper. Returns a sweepLocker
+ // for acquiring spans for sweeping. Any outstanding sweeper blocks
+ // sweep termination.
+@@ -146,13 +179,24 @@
+ //
+ // Even if the sweepLocker is invalid, its sweepGen is always valid.
+ func (a *activeSweep) begin() sweepLocker {
++	pp := getg().m.p.ptr()
++	if pp == nil {
++		// Sweepers always have a P. The exception is the allocator
++		// while bootstrapping, before there are any Ps (see
++		// getMCache), when there is nothing to sweep.
++		if mcache0 == nil {
++			throw("activeSweep.begin called without a P or outside bootstrapping")
++		}
++		return sweepLocker{mheap_.sweepgen, false, nil}
++	}
++	state := &pp.sweepState
+ 	for {
+-		state := a.state.Load()
+-		if state&sweepDrainedMask != 0 {
+-			return sweepLocker{mheap_.sweepgen, false}
++		s := state.Load()
++		if s&sweepDrainedMask != 0 {
++			return sweepLocker{mheap_.sweepgen, false, nil}
+ 		}
+-		if a.state.CompareAndSwap(state, state+1) {
+-			return sweepLocker{mheap_.sweepgen, true}
++		if state.CompareAndSwap(s, s+1) {
++			return sweepLocker{mheap_.sweepgen, true, state}
+ 		}
+ 	}
+ }
+@@ -164,54 +208,143 @@
+ 		throw("sweeper left outstanding across sweep generations")
+ 	}
+ 	for {
+-		state := a.state.Load()
+-		if (state&^sweepDrainedMask)-1 >= sweepDrainedMask {
++		s := sl.state.Load()
++		if (s&^sweepDrainedMask)-1 >= sweepDrainedMask {
+ 			throw("mismatched begin/end of activeSweep")
+ 		}
+-		if a.state.CompareAndSwap(state, state-1) {
+-			if state-1 != sweepDrainedMask {
+-				return
+-			}
+-			// We're the last sweeper, and there's nothing left to sweep.
+-			if debug.gcpacertrace > 0 {
+-				live := gcController.heapLive.Load()
+-				print("pacer: sweep done at heap size ", live>>20, "MB; allocated ", (live-mheap_.sweepHeapLiveBasis)>>20, "MB during sweep; swept ", mheap_.pagesSwept.Load(), " pages at ", mheap_.sweepPagesPerByte, " pages/byte\n")
++		if sl.state.CompareAndSwap(s, s-1) {
++			if s-1 == sweepDrainedMask {
++				// We were the last sweeper registered on a P
++				// that's marked drained.
++				a.finishP()
+ 			}
+-			// Now that sweeping is completely done, flush remaining cleanups.
+-			gcCleanups.flush()
+ 			return
+ 		}
+ 	}
+ }
+ 
++// finishP counts one P out of the sweep phase. It must be called
++// exactly once per P per sweep cycle, by whoever takes the P's
++// sweepState to drained with no sweepers.
++func (a *activeSweep) finishP() {
++	n := a.unfinished.Add(-1)
++	if n < 0 {
++		throw("activeSweep: finished more Ps than markDrained counted")
++	}
++	if n != 0 {
++		return
++	}
++	// That was the last P, so we're the last sweeper, and there's
++	// nothing left to sweep. Check that markDrained didn't count too
++	// few Ps. We're not preemptible, so allp can't change under us.
++	for _, pp := range allp {
++		if pp != nil && pp.sweepState.Load() != sweepDrainedMask {
++			throw("activeSweep: sweep done with a P not drained or still sweeping")
++		}
++	}
++	if !a.phase.CompareAndSwap(sweepPhaseDrained, sweepPhaseDone) {
++		throw("activeSweep: sweep done without being drained")
++	}
++	if debug.gcpacertrace > 0 {
++		live := gcController.heapLive.Load()
++		print("pacer: sweep done at heap size ", live>>20, "MB; allocated ", (live-mheap_.sweepHeapLiveBasis)>>20, "MB during sweep; swept ", mheap_.pagesSwept.Load(), " pages at ", mheap_.sweepPagesPerByte, " pages/byte\n")
++	}
++	// Now that sweeping is completely done, flush remaining cleanups.
++	gcCleanups.flush()
++}
++
+ // markDrained marks the active sweep cycle as having drained
+ // all remaining work. This is safe to be called concurrently
+ // with all other methods of activeSweep, though may race.
+ //
+ // Returns true if this call was the one that actually performed
+ // the mark.
++//
++// The caller must be a registered sweeper.
+ func (a *activeSweep) markDrained() bool {
+-	for {
+-		state := a.state.Load()
+-		if state&sweepDrainedMask != 0 {
+-			return false
++	if !a.phase.CompareAndSwap(sweepPhaseActive, sweepPhaseDrained) {
++		return false
++	}
++	// From here until the last P is counted out in finishP, some
++	// sweeper is registered, and so not preemptible, the whole time.
++	// That means the world can't stop, so allp can't change before
++	// phase is sweepPhaseDone, and unfinished counts neither too few
++	// Ps nor too many.
++	//
++	// This holds because either:
++	//   - The caller is the last sweeper. Its own P still has it
++	//     registered, so unfinished can't reach zero until it calls
++	//     end, and it isn't preemptible until then.
++	//   - The caller isn't the last sweeper. Then the loop below saw
++	//     the last sweeper registered on its P, while the caller was
++	//     not preemptible, and that sweeper stays not preemptible
++	//     until its own call to end, which counts its P out.
++	//
++	// A sweeper may still register on a P that the loop below hasn't
++	// reached. It won't find anything to sweep, and its P is counted
++	// out below if it's gone by the time the P is marked, or in end
++	// if it isn't.
++	//
++	// The one caller that may change allp is procresize, allocating
++	// with the world stopped. It sets up the sweepState of each P at
++	// the point the P becomes visible in allp (see initSweepState),
++	// so every P seen here is either one that can still take
++	// sweepers, which is counted, or isn't there yet, in which case
++	// it starts out drained now that phase has moved on. allp may
++	// have nil entries for the Ps it hasn't created yet.
++	var n int32
++	for _, pp := range allp {
++		if pp != nil {
++			n++
++		}
++	}
++	a.unfinished.Store(n)
++	for _, pp := range allp {
++		if pp == nil {
++			continue
+ 		}
+-		if a.state.CompareAndSwap(state, state|sweepDrainedMask) {
+-			return true
++		for {
++			s := pp.sweepState.Load()
++			if s&sweepDrainedMask != 0 {
++				// Nothing else marks a P drained while phase
++				// is sweepPhaseActive. If this P were counted
++				// it would never be counted out, and the
++				// sweep phase would never end.
++				throw("activeSweep.markDrained: P is already marked drained")
++			}
++			if pp.sweepState.CompareAndSwap(s, s|sweepDrainedMask) {
++				if s == 0 {
++					a.finishP()
++				}
++				break
++			}
+ 		}
+ 	}
++	return true
+ }
+ 
+ // sweepers returns the current number of active sweepers.
++//
++// The world must be stopped.
+ func (a *activeSweep) sweepers() uint32 {
+-	return a.state.Load() &^ sweepDrainedMask
++	assertWorldStopped()
++	var n uint32
++	for _, pp := range allp {
++		if pp == nil {
++			// procresize has grown allp but not yet created
++			// this P.
++			continue
++		}
++		n += pp.sweepState.Load() &^ sweepDrainedMask
++	}
++	return n
+ }
+ 
+ // isDone returns true if all sweep work has been drained and no more
+ // outstanding sweepers exist. That is, when the sweep phase is
+ // completely done.
+ func (a *activeSweep) isDone() bool {
+-	return a.state.Load() == sweepDrainedMask
++	return a.phase.Load() == sweepPhaseDone
+ }
+ 
+ // reset sets up the activeSweep for the next sweep cycle.
+@@ -219,7 +352,42 @@
+ // The world must be stopped.
+ func (a *activeSweep) reset() {
+ 	assertWorldStopped()
+-	a.state.Store(0)
++	for _, pp := range allp {
++		if pp == nil {
++			// procresize has grown allp but not yet created
++			// this P.
++			continue
++		}
++		pp.sweepState.Store(0)
++	}
++	a.unfinished.Store(0)
++	a.phase.Store(sweepPhaseActive)
++}
++
++// init sets up the activeSweep as if a sweep cycle had already
++// completed, for before the first GC cycle. Ps don't exist yet.
++func (a *activeSweep) init() {
++	a.phase.Store(sweepPhaseDone)
++}
++
++// initSweepState sets up the sweepState of a P that is about to become
++// visible in allp, or that just has: one that is new, or one left over
++// from before allp last shrank, whose sweepState is stale.
++//
++// The world must be stopped, so the only possible sweeper is the caller,
++// procresize, when it allocates. The caller must not allocate between
++// this call and the point where the P is visible in allp. If it did, and
++// that allocation drained the sweep work, markDrained would either miss a
++// P that can take sweepers or count one that is never counted out.
++//
++// If the sweep work is already drained, the P must not admit sweepers.
++func (a *activeSweep) initSweepState(pp *p) {
++	assertWorldStopped()
++	if a.phase.Load() == sweepPhaseActive {
++		pp.sweepState.Store(0)
++	} else {
++		pp.sweepState.Store(sweepDrainedMask)
++	}
+ }
+ 
+ // finishsweep_m ensures that all spans are swept.
+@@ -330,6 +498,9 @@
+ 	// sweepGen is the sweep generation of the heap.
+ 	sweepGen uint32
+ 	valid    bool
++	// state is the sweepState this sweeper is registered with,
++	// if valid. See activeSweep.
++	state *atomic.Uint32
+ }
+ 
+ // sweepLocked represents sweep ownership of a span.
+@@ -363,21 +534,36 @@
+ 	// in the middle of sweep thus leaving the span in an inconsistent state for next GC
+ 	gp.m.locks++
+ 
+-	// TODO(austin): sweepone is almost always called in a loop;
+-	// lift the sweepLocker into its callers.
+ 	sl := sweep.active.begin()
+ 	if !sl.valid {
+ 		gp.m.locks--
+ 		return ^uintptr(0)
+ 	}
++	npages, drained := sl.sweepone()
++	sweep.active.end(sl)
++	if drained {
++		sweepDrained()
++	}
++	gp.m.locks--
++	return npages
++}
++
++// sweepone sweeps some unswept heap span and returns the number of pages
++// returned to the heap, or ^uintptr(0) if there was nothing to sweep.
++//
++// If drained is true, this call took the last of the sweep work, and the
++// caller must call sweepDrained once it has called sweep.active.end.
++//
++// The caller must be non-preemptible.
++func (l *sweepLocker) sweepone() (npages uintptr, drained bool) {
++	sl := *l
+ 
+ 	// Find a span to sweep.
+-	npages := ^uintptr(0)
+-	var noMoreWork bool
++	npages = ^uintptr(0)
+ 	for {
+ 		s := mheap_.nextSpanForSweep()
+ 		if s == nil {
+-			noMoreWork = sweep.active.markDrained()
++			drained = sweep.active.markDrained()
+ 			break
+ 		}
+ 		if state := s.state.get(); state != mSpanInUse {
+@@ -407,46 +593,45 @@
+ 			break
+ 		}
+ 	}
+-	sweep.active.end(sl)
++	return npages, drained
++}
+ 
+-	if noMoreWork {
+-		// The sweep list is empty. There may still be
+-		// concurrent sweeps running, but we're at least very
+-		// close to done sweeping.
++// sweepDrained must be called by the sweeper that took the last of the
++// sweep work, after it has deregistered with sweep.active.end.
++func sweepDrained() {
++	// The sweep list is empty. There may still be
++	// concurrent sweeps running, but we're at least very
++	// close to done sweeping.
+ 
+-		// Move the scavenge gen forward (signaling
+-		// that there's new work to do) and wake the scavenger.
+-		//
+-		// The scavenger is signaled by the last sweeper because once
+-		// sweeping is done, we will definitely have useful work for
+-		// the scavenger to do, since the scavenger only runs over the
+-		// heap once per GC cycle. This update is not done during sweep
+-		// termination because in some cases there may be a long delay
+-		// between sweep done and sweep termination (e.g. not enough
+-		// allocations to trigger a GC) which would be nice to fill in
+-		// with scavenging work.
+-		if debug.scavtrace > 0 {
+-			systemstack(func() {
+-				lock(&mheap_.lock)
+-
+-				// Get released stats.
+-				releasedBg := mheap_.pages.scav.releasedBg.Load()
+-				releasedEager := mheap_.pages.scav.releasedEager.Load()
+-
+-				// Print the line.
+-				printScavTrace(releasedBg, releasedEager, false)
+-
+-				// Update the stats.
+-				mheap_.pages.scav.releasedBg.Add(-releasedBg)
+-				mheap_.pages.scav.releasedEager.Add(-releasedEager)
+-				unlock(&mheap_.lock)
+-			})
+-		}
+-		scavenger.ready()
+-	}
++	// Move the scavenge gen forward (signaling
++	// that there's new work to do) and wake the scavenger.
++	//
++	// The scavenger is signaled by the last sweeper because once
++	// sweeping is done, we will definitely have useful work for
++	// the scavenger to do, since the scavenger only runs over the
++	// heap once per GC cycle. This update is not done during sweep
++	// termination because in some cases there may be a long delay
++	// between sweep done and sweep termination (e.g. not enough
++	// allocations to trigger a GC) which would be nice to fill in
++	// with scavenging work.
++	if debug.scavtrace > 0 {
++		systemstack(func() {
++			lock(&mheap_.lock)
+ 
+-	gp.m.locks--
+-	return npages
++			// Get released stats.
++			releasedBg := mheap_.pages.scav.releasedBg.Load()
++			releasedEager := mheap_.pages.scav.releasedEager.Load()
++
++			// Print the line.
++			printScavTrace(releasedBg, releasedEager, false)
++
++			// Update the stats.
++			mheap_.pages.scav.releasedBg.Add(-releasedBg)
++			mheap_.pages.scav.releasedEager.Add(-releasedEager)
++			unlock(&mheap_.lock)
++		})
++	}
++	scavenger.ready()
+ }
+ 
+ // isSweepDone reports whether all spans are swept.
+@@ -893,6 +1078,42 @@
+ 	throw("found pointer to free object")
+ }
+ 
++// sweepDebt sweeps spans until pagesTarget pages have been swept since
++// sweptBasis, or until there is nothing left to sweep. It reports whether
++// sweep pacing changed in the meantime, in which case the caller must
++// recompute its debt.
++func sweepDebt(pagesTarget int64, sweptBasis uint64) (repace bool) {
++	// Sweepers must not be preempted. See sweepone.
++	mp := acquirem()
++
++	// Register as a sweeper once for the whole debt, not once per span.
++	sl := sweep.active.begin()
++	if !sl.valid {
++		mheap_.sweepPagesPerByte = 0
++		releasem(mp)
++		return false
++	}
++	var drained bool
++	for pagesTarget > int64(mheap_.pagesSwept.Load()-sweptBasis) {
++		var npages uintptr
++		npages, drained = sl.sweepone()
++		if npages == ^uintptr(0) {
++			mheap_.sweepPagesPerByte = 0
++			break
++		}
++		if mheap_.pagesSweptBasis.Load() != sweptBasis {
++			repace = true
++			break
++		}
++	}
++	sweep.active.end(sl)
++	if drained {
++		sweepDrained()
++	}
++	releasem(mp)
++	return repace
++}
++
+ // deductSweepCredit deducts sweep credit for allocating a span of
+ // size spanBytes. This must be performed *before* the span is
+ // allocated to ensure the system has enough credit. If necessary, it
+@@ -947,12 +1168,8 @@
+ 		newHeapLive += uintptr(live - liveBasis)
+ 	}
+ 	pagesTarget := int64(mheap_.sweepPagesPerByte*float64(newHeapLive)) - int64(callerSweepPages)
+-	for pagesTarget > int64(mheap_.pagesSwept.Load()-sweptBasis) {
+-		if sweepone() == ^uintptr(0) {
+-			mheap_.sweepPagesPerByte = 0
+-			break
+-		}
+-		if mheap_.pagesSweptBasis.Load() != sweptBasis {
++	if pagesTarget > int64(mheap_.pagesSwept.Load()-sweptBasis) {
++		if repace := sweepDebt(pagesTarget, sweptBasis); repace {
+ 			// Sweep pacing changed. Recompute debt.
+ 			goto retry
+ 		}
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -6114,6 +6114,17 @@
+ 			allp = nallp
+ 		}
+ 
++		// Growing allp may have made Ps from before an earlier
++		// shrink visible in it again. Their sweepState is stale.
++		//
++		// WARNING: nothing may allocate between allp changing
++		// above and this loop. See activeSweep.initSweepState.
++		for _, pp := range allp[old:] {
++			if pp != nil {
++				sweep.active.initSweepState(pp)
++			}
++		}
++
+ 		idlepMask = idlepMask.resize(nprocs)
+ 		timerpMask = timerpMask.resize(nprocs)
+ 		work.spanqMask = work.spanqMask.resize(nprocs)
+@@ -6127,6 +6138,14 @@
+ 			pp = new(p)
+ 		}
+ 		pp.init(i)
++
++		// WARNING: nothing may allocate between this call and the
++		// store into allp below. See activeSweep.initSweepState.
++		// Keep them together.
++		//
++		// For a P that was already in allp this repeats what the
++		// loop above did when allp grew, to the same effect.
++		sweep.active.initSweepState(pp)
+ 		atomicstorep(unsafe.Pointer(&allp[i]), unsafe.Pointer(pp))
+ 	}
+ 
+--- a/src/runtime/runtime2.go
++++ b/src/runtime/runtime2.go
+@@ -851,6 +851,11 @@
+ 	// limiterEvent tracks events for the GC CPU limiter.
+ 	limiterEvent limiterEvent
+ 
++	// sweepState is this P's part of sweep.active: whether the
++	// sweep work is drained, and the number of outstanding sweepers
++	// that registered while running on this P. See activeSweep.
++	sweepState atomic.Uint32
++
+ 	// gcMarkWorkerMode is the mode for the next mark worker to run in.
+ 	// That is, this is used to communicate with the worker goroutine
+ 	// selected for immediate execution by
