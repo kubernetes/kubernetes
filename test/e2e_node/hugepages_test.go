@@ -568,12 +568,18 @@ var _ = SIGDescribe("Pod Level HugePages Resources", framework.WithSerial(), fea
 			mounts                 []v1.VolumeMount
 			volumes                []v1.Volume
 			hugepages              map[string]int
+			setupStarted           bool
 		)
 
-		// setup
+		ginkgo.BeforeEach(func() {
+			testpod = nil
+			setupStarted = false
+		})
+
 		ginkgo.JustBeforeEach(func(ctx context.Context) {
 			e2eskipper.SkipUnlessFeatureGateEnabled(features.PodLevelResources)
 
+			setupStarted = true
 			setHugepages(ctx, hugepages)
 
 			ginkgo.By("restarting kubelet to pick up pre-allocated hugepages")
@@ -626,8 +632,13 @@ var _ = SIGDescribe("Pod Level HugePages Resources", framework.WithSerial(), fea
 
 		// we should use JustAfterEach because framework will teardown the client under the AfterEach method
 		ginkgo.JustAfterEach(func(ctx context.Context) {
-			ginkgo.By(fmt.Sprintf("deleting test pod %s", testpod.Name))
-			e2epod.NewPodClient(f).DeleteSync(ctx, testpod.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
+			if !setupStarted {
+				return
+			}
+			if testpod != nil {
+				ginkgo.By(fmt.Sprintf("deleting test pod %s", testpod.Name))
+				e2epod.NewPodClient(f).DeleteSync(ctx, testpod.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
+			}
 
 			releaseHugepages(ctx, hugepages)
 
