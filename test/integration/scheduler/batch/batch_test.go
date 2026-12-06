@@ -410,6 +410,9 @@ func TestBatchScenarios(t *testing.T) {
 					t.Fatal("Failed adding node", "node", n, err)
 				}
 			}
+			if err := schedulerutils.WaitForNodesInCache(testCtx, testCtx.Scheduler, len(tt.nodes)); err != nil {
+				t.Fatal(err)
+			}
 
 			finalPods := []*v1.Pod{}
 			batched := []bool{}
