@@ -28,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 
+	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -427,4 +428,88 @@ func TestNewMetricsAsyncRecorder(t *testing.T) {
 
 		check("buffered metrics are not flushed after stopping")
 	})
+}
+
+func TestAsyncRecorderLabelOrderAndCounter(t *testing.T) {
+	Register()
+	stop := make(chan struct{})
+	r := NewMetricsAsyncRecorder(100, time.Hour, stop)
+	defer func() {
+		close(stop)
+		<-r.IsStoppedCh
+	}()
+
+	const (
+		extPoint = "Filter"
+		plugin   = "TestDurLabelOrderPlugin"
+		status   = "Unschedulable"
+	)
+
+	beforeDur, err := testutil.GetHistogramMetricCount(PluginExecutionDuration.WithLabelValues(plugin, extPoint, status))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ObservePluginDurationAsync(extPoint, plugin, status, 0.001)
+	r.FlushMetrics()
+	afterDur, err := testutil.GetHistogramMetricCount(PluginExecutionDuration.WithLabelValues(plugin, extPoint, status))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterDur != beforeDur+1 {
+		t.Fatalf("expected PluginExecutionDuration(%s,%s,%s) count %d, got %d", plugin, extPoint, status, beforeDur+1, afterDur)
+	}
+
+	// <= 3 labels buffered via inline [3]string fast path.
+	c3 := metrics.NewCounterVec(&metrics.CounterOpts{
+		Subsystem:      SchedulerSubsystem,
+		Name:           "test_async_counter_3",
+		Help:           "test 3-label async counter",
+		StabilityLevel: metrics.ALPHA,
+	}, []string{"l1", "l2", "l3"})
+	_ = legacyregistry.Register(c3)
+	r.ObserveCounterAsync(c3, 3, "a", "b", "c")
+	r.FlushMetrics()
+	got3, err := testutil.GetCounterMetricValue(c3.WithLabelValues("a", "b", "c"))
+	if err != nil || got3 != 3 {
+		t.Fatalf("expected 3-label counter = 3, got %v (err=%v)", got3, err)
+	}
+
+	// > 3 labels synchronous fallback.
+	c4 := metrics.NewCounterVec(&metrics.CounterOpts{
+		Subsystem:      SchedulerSubsystem,
+		Name:           "test_async_counter_4",
+		Help:           "test 4-label async counter",
+		StabilityLevel: metrics.ALPHA,
+	}, []string{"l1", "l2", "l3", "l4"})
+	_ = legacyregistry.Register(c4)
+	r.ObserveCounterAsync(c4, 5, "a", "b", "c", "d")
+	got4, err := testutil.GetCounterMetricValue(c4.WithLabelValues("a", "b", "c", "d"))
+	if err != nil || got4 != 5 {
+		t.Fatalf("expected 4-label counter = 5, got %v (err=%v)", got4, err)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		r.ObservePluginDurationAsync(extPoint, plugin, status, 0.0001)
+		r.ObserveCounterAsync(c3, 1, "a", "b", "c")
+		r.FlushMetrics()
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs on async recorder fast paths, got %v", allocs)
+	}
+}
+
+func BenchmarkObservePluginDurationAsync(b *testing.B) {
+	Register()
+	stop := make(chan struct{})
+	r := NewMetricsAsyncRecorder(1000, time.Hour, stop)
+	defer func() {
+		close(stop)
+		<-r.IsStoppedCh
+	}()
+	b.ReportAllocs()
+	for b.Loop() {
+		r.ObservePluginDurationAsync(Filter, "NodeResourcesFit", "Success", 0.0001)
+		if len(r.bufferCh) == 1000 {
+			r.FlushMetrics()
+		}
+	}
 }

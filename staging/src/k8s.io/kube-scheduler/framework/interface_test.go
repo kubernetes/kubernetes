@@ -260,3 +260,31 @@ func TestIsStatusEqual(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusCloneAndAppendReason(t *testing.T) {
+	orig := NewStatus(Unschedulable, "reason-1")
+	cloned := orig.Clone()
+	cloned.AppendReason("reason-2")
+	if diff := cmp.Diff([]string{"reason-1"}, orig.Reasons()); diff != "" {
+		t.Fatalf("AppendReason on Clone mutated original reasons (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"reason-1", "reason-2"}, cloned.Reasons()); diff != "" {
+		t.Fatalf("unexpected cloned reasons (-want,+got):\n%s", diff)
+	}
+
+	callerSlice := []string{"a", "b"}
+	multi := NewStatus(Unschedulable, callerSlice...)
+	callerSlice[0] = "mutated"
+	if diff := cmp.Diff([]string{"a", "b"}, multi.Reasons()); diff != "" {
+		t.Fatalf("mutating caller slice affected Status reasons (-want,+got):\n%s", diff)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		s := NewStatus(Unschedulable, "single-reason")
+		if s.Code() != Unschedulable {
+			t.Fatal("unexpected code")
+		}
+	}); allocs != 1 {
+		t.Fatalf("expected 1 allocation for single-reason NewStatus, got %v", allocs)
+	}
+}
