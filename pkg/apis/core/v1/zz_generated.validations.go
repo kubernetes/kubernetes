@@ -1078,7 +1078,28 @@ func Validate_PersistentVolume(
 		errs = append(errs, fn(fldPath.Child("metadata"), &obj.ObjectMeta, oldVal, oldObj != nil)...)
 	}
 
-	// field corev1.PersistentVolume.Spec has no validation
+	{ // field corev1.PersistentVolume.Spec
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PersistentVolumeSpec,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PersistentVolumeSpec(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PersistentVolume) *corev1.PersistentVolumeSpec {
+				return &oldObj.Spec
+			})
+		errs = append(errs, fn(fldPath.Child("spec"), &obj.Spec, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PersistentVolume.Status has no validation
 	return errs
 }
@@ -1185,6 +1206,57 @@ func Validate_PersistentVolumeClaimStatus(
 		errs = append(errs, fn(fldPath.Child("healthStatus"), obj.HealthStatus, oldVal, oldObj != nil)...)
 	}
 
+	return errs
+}
+
+// Validate_PersistentVolumeSpec validates an instance of PersistentVolumeSpec according
+// to declarative validation rules in the API schema.
+func Validate_PersistentVolumeSpec(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PersistentVolumeSpec) (errs field.ErrorList) {
+
+	// field corev1.PersistentVolumeSpec.Capacity has no validation
+	// field corev1.PersistentVolumeSpec.PersistentVolumeSource has no validation
+	// field corev1.PersistentVolumeSpec.AccessModes has no validation
+	// field corev1.PersistentVolumeSpec.ClaimRef has no validation
+	// field corev1.PersistentVolumeSpec.PersistentVolumeReclaimPolicy has no validation
+	// field corev1.PersistentVolumeSpec.StorageClassName has no validation
+	// field corev1.PersistentVolumeSpec.MountOptions has no validation
+
+	{ // field corev1.PersistentVolumeSpec.VolumeMode
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PersistentVolumeMode,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.Immutable(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PersistentVolumeSpec) *corev1.PersistentVolumeMode {
+				return oldObj.VolumeMode
+			})
+		errs = append(errs, fn(fldPath.Child("volumeMode"), obj.VolumeMode, oldVal, oldObj != nil)...)
+	}
+
+	// field corev1.PersistentVolumeSpec.NodeAffinity has no validation
+	// field corev1.PersistentVolumeSpec.VolumeAttributesClassName has no validation
 	return errs
 }
 
