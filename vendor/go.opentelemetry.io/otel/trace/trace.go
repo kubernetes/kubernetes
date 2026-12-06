@@ -129,6 +129,9 @@ func (s SpanID) hexBytes() [16]byte {
 // TraceIDFromHex returns a TraceID from a hex string if it is compliant with
 // the W3C trace-context specification.  See more at
 // https://www.w3.org/TR/trace-context/#trace-id
+//
+// The string must contain exactly 32 lowercase hexadecimal characters and
+// must not be all zeros. An error is returned otherwise.
 // nolint:revive // revive complains about stutter of `trace.TraceIDFromHex`.
 func TraceIDFromHex(h string) (TraceID, error) {
 	if len(h) != 32 {
@@ -192,6 +195,9 @@ func TraceIDFromHex(h string) (TraceID, error) {
 // SpanIDFromHex returns a SpanID from a hex string if it is compliant
 // with the w3c trace-context specification.
 // See more at https://www.w3.org/TR/trace-context/#parent-id
+//
+// The string must contain exactly 16 lowercase hexadecimal characters and
+// must not be all zeros. An error is returned otherwise.
 func SpanIDFromHex(h string) (SpanID, error) {
 	if len(h) != 16 {
 		return [8]byte{}, errInvalidSpanIDLength
@@ -286,15 +292,24 @@ func (tf TraceFlags) hexBytes() [2]byte {
 // SpanContextConfig contains mutable fields usable for constructing
 // an immutable SpanContext.
 type SpanContextConfig struct {
-	TraceID    TraceID
-	SpanID     SpanID
+	// TraceID identifies the trace the span belongs to.
+	TraceID TraceID
+	// SpanID identifies the span within the trace.
+	SpanID SpanID
+	// TraceFlags carries trace flags such as the sampling and random bits.
 	TraceFlags TraceFlags
+	// TraceState holds vendor-specific trace identification data.
 	TraceState TraceState
-	Remote     bool
+	// Remote marks a span context that was received from another process.
+	Remote bool
 }
 
 // NewSpanContext constructs a SpanContext using values from the provided
 // SpanContextConfig.
+//
+// The configuration values are copied as supplied. The caller provides the
+// IDs: this function does not generate or validate them. Use
+// [SpanContext.IsValid] to check the result.
 func NewSpanContext(config SpanContextConfig) SpanContext {
 	return SpanContext{
 		traceID:    config.TraceID,

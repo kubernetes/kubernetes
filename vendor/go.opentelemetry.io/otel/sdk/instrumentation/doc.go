@@ -5,9 +5,8 @@
 // provide OpenTelemetry instrumentation. These types are used in the
 // OpenTelemetry signal pipelines to identify the source of telemetry.
 //
-// See
-// https://github.com/open-telemetry/oteps/blob/d226b677d73a785523fe9b9701be13225ebc528d/text/0083-component.md
-// and
-// https://github.com/open-telemetry/oteps/blob/d226b677d73a785523fe9b9701be13225ebc528d/text/0201-scope-attributes.md
-// for more information.
+// See [OTEP 0083-component] and [OTEP 0201-scope-attributes] for more information.
+//
+// [OTEP 0083-component]: https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0083-component.md
+// [OTEP 0201-scope-attributes]: https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0201-scope-attributes.md
 package instrumentation
