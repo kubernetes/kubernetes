@@ -67,10 +67,14 @@ const (
 type cachedService struct {
 	// The cached state of the service
 	state *v1.Service
+	// lastSyncedNodes is the last synced set of nodes for this service, used
+	// when reconciling node state. It is accessed from the service and node
+	// workers, hence it is guarded by serviceCache.mu.
+	lastSyncedNodes []*v1.Node
 }
 
 type serviceCache struct {
-	mu         sync.RWMutex // protects serviceMap
+	mu         sync.RWMutex // protects serviceMap and the lastSyncedNodes of its entries
 	serviceMap map[string]*cachedService
 }
 
@@ -92,11 +96,6 @@ type Controller struct {
 	// services and nodes that need to be synced
 	serviceQueue workqueue.TypedRateLimitingInterface[string]
 	nodeQueue    workqueue.TypedRateLimitingInterface[string]
-	// lastSyncedNodes is used when reconciling node state and keeps track of
-	// the last synced set of nodes per service key. This is accessed from the
-	// service and node controllers, hence it is protected by a lock.
-	lastSyncedNodes     map[string][]*v1.Node
-	lastSyncedNodesLock sync.Mutex
 }
 
 // New returns a new service controller to keep cloud provider service resources
@@ -126,7 +125,6 @@ func New(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](minRetryDelay, maxRetryDelay),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "node"},
 		),
-		lastSyncedNodes: make(map[string][]*v1.Node),
 	}
 
 	if err := s.init(); err != nil {
@@ -458,18 +456,18 @@ func (c *Controller) ensureLoadBalancer(ctx context.Context, service *v1.Service
 	return status, nil
 }
 
+// storeLastSyncedNodes records nodes for svc.
+// It does nothing if svc is no longer cached.
 func (c *Controller) storeLastSyncedNodes(svc *v1.Service, nodes []*v1.Node) {
-	c.lastSyncedNodesLock.Lock()
-	defer c.lastSyncedNodesLock.Unlock()
 	key, _ := cache.MetaNamespaceKeyFunc(svc)
-	c.lastSyncedNodes[key] = nodes
+	c.cache.setLastSyncedNodes(key, nodes)
 }
 
-func (c *Controller) getLastSyncedNodes(svc *v1.Service) []*v1.Node {
-	c.lastSyncedNodesLock.Lock()
-	defer c.lastSyncedNodesLock.Unlock()
+// getLastSyncedNodes returns the nodes last synced for svc,
+// and false if svc is no longer cached.
+func (c *Controller) getLastSyncedNodes(svc *v1.Service) ([]*v1.Node, bool) {
 	key, _ := cache.MetaNamespaceKeyFunc(svc)
-	return c.lastSyncedNodes[key]
+	return c.cache.getLastSyncedNodes(key)
 }
 
 // ListKeys implements the interface required by DeltaFIFO to list the keys we
@@ -534,6 +532,26 @@ func (s *serviceCache) delete(serviceName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.serviceMap, serviceName)
+}
+
+// setLastSyncedNodes records nodes for the service cached under serviceName,
+// if there is one.
+func (s *serviceCache) setLastSyncedNodes(serviceName string, nodes []*v1.Node) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if service, ok := s.serviceMap[serviceName]; ok {
+		service.lastSyncedNodes = nodes
+	}
+}
+
+func (s *serviceCache) getLastSyncedNodes(serviceName string) ([]*v1.Node, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	service, ok := s.serviceMap[serviceName]
+	if !ok {
+		return nil, false
+	}
+	return service.lastSyncedNodes, true
 }
 
 // needsCleanup checks if load balancer needs to be cleaned up as indicated by finalizer.
@@ -741,6 +759,12 @@ func (c *Controller) nodeSyncService(svc *v1.Service) bool {
 	if svc == nil || !wantsLoadBalancer(svc) {
 		return retSuccess
 	}
+	lastSyncedNodes, ok := c.getLastSyncedNodes(svc)
+	if !ok {
+		// Removed from the cache since this round's snapshot,
+		// which happens only after its load balancer has been cleaned up.
+		return retSuccess
+	}
 	newNodes, err := listWithPredicates(c.nodeLister)
 	if err != nil {
 		runtime.HandleError(fmt.Errorf("failed to retrieve node list: %v", err))
@@ -748,7 +772,7 @@ func (c *Controller) nodeSyncService(svc *v1.Service) bool {
 		return retNeedRetry
 	}
 	newNodes = filterWithPredicates(newNodes, stableNodeSetPredicates...)
-	oldNodes := filterWithPredicates(c.getLastSyncedNodes(svc), stableNodeSetPredicates...)
+	oldNodes := filterWithPredicates(lastSyncedNodes, stableNodeSetPredicates...)
 	// Store last synced nodes without actually determining if we successfully
 	// synced them or not. Failed node syncs are passed off to retries in the
 	// service queue, so no need to wait. If we don't store it now, we risk
