@@ -29,13 +29,50 @@ import (
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	appsclient "k8s.io/client-go/kubernetes/typed/apps/v1"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
 )
+
+func ownerReferenceEqual(a, b *metav1.OwnerReference) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.APIVersion == b.APIVersion &&
+		a.Kind == b.Kind &&
+		a.Name == b.Name &&
+		a.UID == b.UID &&
+		ptr.Equal(a.Controller, b.Controller) &&
+		ptr.Equal(a.BlockOwnerDeletion, b.BlockOwnerDeletion)
+}
+
+func replicaSetConditionsEqual(a, b []apps.ReplicaSetCondition) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return (a == nil) == (b == nil)
+	}
+	if &a[0] == &b[0] {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func labelsMatchTemplate(templateLabels, podLabels map[string]string) bool {
+	if len(podLabels) < len(templateLabels) {
+		return false
+	}
+	for k, v := range templateLabels {
+		pv, ok := podLabels[k]
+		if !ok || pv != v {
+			return false
+		}
+	}
+	return true
+}
 
 // updateReplicaSetStatus attempts to update the Status.Replicas of the given ReplicaSet, with a single GET/PUT retry.
 func updateReplicaSetStatus(logger klog.Logger, c appsclient.ReplicaSetInterface, rs *apps.ReplicaSet, newStatus apps.ReplicaSetStatus, controllerFeatures ReplicaSetControllerFeatures) (*apps.ReplicaSet, error) {
@@ -48,7 +85,7 @@ func updateReplicaSetStatus(logger klog.Logger, c appsclient.ReplicaSetInterface
 		rs.Status.AvailableReplicas == newStatus.AvailableReplicas &&
 		ptr.Equal(rs.Status.TerminatingReplicas, newStatus.TerminatingReplicas) &&
 		rs.Generation == rs.Status.ObservedGeneration &&
-		reflect.DeepEqual(rs.Status.Conditions, newStatus.Conditions) {
+		replicaSetConditionsEqual(rs.Status.Conditions, newStatus.Conditions) {
 		return rs, nil
 	}
 
@@ -60,18 +97,20 @@ func updateReplicaSetStatus(logger klog.Logger, c appsclient.ReplicaSetInterface
 
 	var getErr, updateErr error
 	var updatedRS *apps.ReplicaSet
-	for i, rs := 0, rs; ; i++ {
-		terminatingReplicasUpdateInfo := ""
-		if utilfeature.DefaultFeatureGate.Enabled(features.DeploymentReplicaSetTerminatingReplicas) && controllerFeatures.EnableStatusTerminatingReplicas {
-			terminatingReplicasUpdateInfo = fmt.Sprintf("terminatingReplicas %s->%s, ", derefInt32ToStr(rs.Status.TerminatingReplicas), derefInt32ToStr(newStatus.TerminatingReplicas))
+	for i, rs := 0, rs.DeepCopy(); ; i++ {
+		if klogV := logger.V(4); klogV.Enabled() {
+			terminatingReplicasUpdateInfo := ""
+			if utilfeature.DefaultFeatureGate.Enabled(features.DeploymentReplicaSetTerminatingReplicas) && controllerFeatures.EnableStatusTerminatingReplicas {
+				terminatingReplicasUpdateInfo = fmt.Sprintf("terminatingReplicas %s->%s, ", derefInt32ToStr(rs.Status.TerminatingReplicas), derefInt32ToStr(newStatus.TerminatingReplicas))
+			}
+			klogV.Info(fmt.Sprintf("Updating status for %v: %s/%s, ", rs.Kind, rs.Namespace, rs.Name) +
+				fmt.Sprintf("replicas %d->%d (need %d), ", rs.Status.Replicas, newStatus.Replicas, *(rs.Spec.Replicas)) +
+				fmt.Sprintf("fullyLabeledReplicas %d->%d, ", rs.Status.FullyLabeledReplicas, newStatus.FullyLabeledReplicas) +
+				fmt.Sprintf("readyReplicas %d->%d, ", rs.Status.ReadyReplicas, newStatus.ReadyReplicas) +
+				fmt.Sprintf("availableReplicas %d->%d, ", rs.Status.AvailableReplicas, newStatus.AvailableReplicas) +
+				terminatingReplicasUpdateInfo +
+				fmt.Sprintf("sequence No: %v->%v", rs.Status.ObservedGeneration, newStatus.ObservedGeneration))
 		}
-		logger.V(4).Info(fmt.Sprintf("Updating status for %v: %s/%s, ", rs.Kind, rs.Namespace, rs.Name) +
-			fmt.Sprintf("replicas %d->%d (need %d), ", rs.Status.Replicas, newStatus.Replicas, *(rs.Spec.Replicas)) +
-			fmt.Sprintf("fullyLabeledReplicas %d->%d, ", rs.Status.FullyLabeledReplicas, newStatus.FullyLabeledReplicas) +
-			fmt.Sprintf("readyReplicas %d->%d, ", rs.Status.ReadyReplicas, newStatus.ReadyReplicas) +
-			fmt.Sprintf("availableReplicas %d->%d, ", rs.Status.AvailableReplicas, newStatus.AvailableReplicas) +
-			terminatingReplicasUpdateInfo +
-			fmt.Sprintf("sequence No: %v->%v", rs.Status.ObservedGeneration, newStatus.ObservedGeneration))
 
 		rs.Status = newStatus
 		updatedRS, updateErr = c.UpdateStatus(context.TODO(), rs, metav1.UpdateOptions{})
@@ -103,9 +142,9 @@ func calculateStatus(rs *apps.ReplicaSet, activePods []*v1.Pod, terminatingPods 
 	fullyLabeledReplicasCount := 0
 	readyReplicasCount := 0
 	availableReplicasCount := 0
-	templateLabel := labels.Set(rs.Spec.Template.Labels).AsSelectorPreValidated()
+	templateLabels := rs.Spec.Template.Labels
 	for _, pod := range activePods {
-		if templateLabel.Matches(labels.Set(pod.Labels)) {
+		if labelsMatchTemplate(templateLabels, pod.Labels) {
 			fullyLabeledReplicasCount++
 		}
 		if podutil.IsPodReady(pod) {
