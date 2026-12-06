@@ -178,13 +178,39 @@ func NewNFSServerWithNodeName(ctx context.Context, cs clientset.Interface, names
 	return config, pod, host
 }
 
-// Restart the passed-in nfs-server by issuing a `rpc.nfsd 1` command in the
-// pod's (only) container. This command changes the number of nfs server threads from
-// (presumably) zero back to 1, and therefore allows nfs to open connections again.
+// Restart the passed-in nfs-server, stopped by StopNFSServer, so that it accepts
+// connections again.
 func RestartNFSServer(ctx context.Context, f *framework.Framework, serverPod *v1.Pod) {
-	const startcmd = "rpc.nfsd 1"
-	_, _, err := e2epod.ExecShellInPodWithFullOutput(ctx, f, serverPod.Name, startcmd)
-	framework.ExpectNoError(err)
+	EnsureNFSServerRunning(ctx, f, serverPod)
+}
+
+// EnsureNFSServerRunning makes sure the kernel NFS server in the passed-in
+// nfs-server pod has at least one thread, running `rpc.nfsd 1` if it has none.
+//
+// The server can print "NFS started" with no nfsd threads, and `rpc.nfsd 1`
+// sometimes exits 1. rpc.nfsd reports thread startup errors only to syslog,
+// which the server container doesn't have, so check /proc/fs/nfsd/threads,
+// retry, and log what each attempt saw.
+func EnsureNFSServerRunning(ctx context.Context, f *framework.Framework, serverPod *v1.Pod) {
+	const cmd = `threads=$(cat /proc/fs/nfsd/threads)
+echo "nfsd threads: $threads"
+if [ "$threads" = 0 ]; then
+	rpc.nfsd 1
+	echo "rpc.nfsd 1 exit code: $?"
+	threads=$(cat /proc/fs/nfsd/threads)
+	echo "nfsd threads: $threads"
+fi
+[ "$threads" -gt 0 ] || { rpcinfo -p 127.0.0.1; exit 1; }`
+	gomega.Eventually(ctx, func(ctx context.Context) error {
+		stdout, stderr, err := e2epod.ExecShellInPodWithFullOutput(ctx, f, serverPod.Name, cmd)
+		if err != nil {
+			err = fmt.Errorf("starting nfsd in pod %s: %w, stdout: %q, stderr: %q", serverPod.Name, err, stdout, stderr)
+			framework.Logf("%v", err)
+			return err
+		}
+		framework.Logf("nfsd in pod %s is running: %q", serverPod.Name, stdout)
+		return nil
+	}).WithTimeout(time.Minute).WithPolling(5 * time.Second).Should(gomega.Succeed())
 }
 
 // Stop the passed-in nfs-server by issuing a `rpc.nfsd 0` command in the
