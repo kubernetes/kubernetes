@@ -241,7 +241,7 @@ type CustomResourceColumnDefinition struct {
 	// numbers are considered higher priority. Columns that may be omitted in limited space scenarios
 	// should be given a priority greater than 0.
 	// +optional
-	Priority int32 `json:"priority,omitempty" protobuf:"bytes,5,opt,name=priority"`
+	Priority int32 `json:"priority,omitempty" protobuf:"varint,5,opt,name=priority"`
 	// jsonPath is a simple JSON path (i.e. with array notation) which is evaluated against
 	// each custom resource to produce the value for this column.
 	JSONPath string `json:"jsonPath" protobuf:"bytes,6,opt,name=jsonPath"`
