@@ -2504,7 +2504,8 @@ func countResourceQuota(ctx context.Context, c clientset.Interface, namespace st
 // Other resources are ignored.
 func waitForResourceQuota(ctx context.Context, c clientset.Interface, ns, quotaName string, used v1.ResourceList) error {
 	var lastResourceQuota *v1.ResourceQuota
-	err := framework.Gomega().Eventually(ctx, framework.GetObject(c.CoreV1().ResourceQuotas(ns).Get, quotaName, metav1.GetOptions{})).Should(haveUsedResources(used, &lastResourceQuota))
+	// Wait past the next full resync of the quota controller, see https://issues.k8s.io/132248
+	err := framework.Gomega().Eventually(ctx, framework.GetObject(c.CoreV1().ResourceQuotas(ns).Get, quotaName, metav1.GetOptions{})).WithTimeout(6 * time.Minute).Should(haveUsedResources(used, &lastResourceQuota))
 	if lastResourceQuota != nil && err == nil {
 		framework.Logf("Got expected ResourceQuota:\n%s", format.Object(lastResourceQuota, 1))
 	}
