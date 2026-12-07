@@ -446,6 +446,11 @@ func mutations(policy *v1.MutatingAdmissionPolicy, mutations ...v1.Mutation) *v1
 	return policy
 }
 
+func reinvocationPolicy(policy *v1.MutatingAdmissionPolicy, reinvocationPolicy v1.ReinvocationPolicyType) *v1.MutatingAdmissionPolicy {
+	policy.Spec.ReinvocationPolicy = reinvocationPolicy
+	return policy
+}
+
 func matchConstraints(policy *v1.MutatingAdmissionPolicy, matchConstraints *v1.MatchResources) *v1.MutatingAdmissionPolicy {
 	policy.Spec.MatchConstraints = matchConstraints
 	return policy

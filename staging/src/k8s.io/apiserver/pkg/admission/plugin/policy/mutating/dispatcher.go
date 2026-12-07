@@ -178,6 +178,10 @@ func (d *dispatcher) dispatchInvocations(
 		}
 
 		objectBeforeMutations := versionedAttr.VersionedObject.Object()
+		if u, ok := objectBeforeMutations.(*unstructured.Unstructured); ok {
+			// Unstructured objects skip conversion before defaulting, so a no-op patch can be defaulted in place.
+			objectBeforeMutations = u.DeepCopy()
+		}
 		// Mutations for a single invocation of a MutatingAdmissionPolicy are evaluated
 		// in order.
 		for mutationIndex := range invocation.Policy.Spec.Mutations {
@@ -215,9 +219,8 @@ func (d *dispatcher) dispatchInvocations(
 		}
 	}
 
+	// Reinvoking because the object is dirty would rerun the last policies for their own changes.
 	if lastVersionedAttr != nil && lastVersionedAttr.VersionedObject.Object() != nil && lastVersionedAttr.Dirty {
-		policyReinvokeCtx.RequireReinvokingPreviouslyInvokedPlugins()
-		reinvokeCtx.SetShouldReinvoke()
 		if err := o.GetObjectConvertor().Convert(lastVersionedAttr.VersionedObject.Object(), lastVersionedAttr.Attributes.GetObject(), nil); err != nil {
 			return nil, k8serrors.NewInternalError(fmt.Errorf("failed to convert object: %w", err))
 		}

@@ -18,6 +18,7 @@ package mutating
 
 import (
 	"context"
+	"fmt"
 	"github.com/google/go-cmp/cmp"
 	"testing"
 	"time"
@@ -28,10 +29,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/admission/plugin/policy/generic"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/matching"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/mutating/patch"
 	"k8s.io/client-go/informers"
@@ -50,7 +54,10 @@ func TestDispatcher(t *testing.T) {
 		gvr               schema.GroupVersionResource
 		params            []runtime.Object // All params are expected to be ConfigMap for this test.
 		policyHooks       []PolicyHook
-		expect            runtime.Object
+		// reinvoke runs a second dispatch, as the admission chain does,
+		// if the first one asked for reinvocation.
+		reinvoke bool
+		expect   runtime.Object
 	}{
 		{
 			name: "simple patch",
@@ -319,6 +326,84 @@ func TestDispatcher(t *testing.T) {
 					Labels: map[string]string{
 						"policy1": "2",
 						"policy2": "2",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{Name: "x"}},
+						},
+					},
+					Strategy: appsv1.DeploymentStrategy{
+						Type: appsv1.RollingUpdateDeploymentStrategyType,
+					},
+				}},
+		},
+		{
+			name:     "IfNeeded policy is not reinvoked by its own mutation",
+			gvk:      deploymentGVK,
+			gvr:      deploymentGVR,
+			reinvoke: true,
+			object: &appsv1.Deployment{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Deployment",
+					APIVersion: "apps/v1",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "d1",
+					Namespace: "default",
+				},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{Name: "x"}},
+						},
+					},
+					Strategy: appsv1.DeploymentStrategy{
+						Type: appsv1.RollingUpdateDeploymentStrategyType,
+					},
+				}},
+			policyHooks: []PolicyHook{
+				{
+					Policy: reinvocationPolicy(mutations(matchConstraints(policy("policy1"), &admissionregistrationv1.MatchResources{
+						MatchPolicy:       ptr.To(admissionregistrationv1.Equivalent),
+						NamespaceSelector: &metav1.LabelSelector{},
+						ObjectSelector:    &metav1.LabelSelector{},
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+							{
+								RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+									Rule: admissionregistrationv1.Rule{
+										APIGroups:   []string{"apps"},
+										APIVersions: []string{"v1"},
+										Resources:   []string{"deployments"},
+									},
+									Operations: []admissionregistrationv1.OperationType{"*"},
+								},
+							},
+						},
+					}), admissionregistrationv1.Mutation{
+						PatchType: admissionregistrationv1.PatchTypeApplyConfiguration,
+						ApplyConfiguration: &admissionregistrationv1.ApplyConfiguration{
+							Expression: `Object{
+									metadata: Object.metadata{
+										labels: {"count": string(int(object.?metadata.labels["count"].orValue("0")) + 1)}
+									}
+								}`,
+						}}), admissionregistrationv1.IfNeededReinvocationPolicy),
+					Bindings: []*admissionregistrationv1.MutatingAdmissionPolicyBinding{{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+							PolicyName: "policy1",
+						},
+					}},
+				},
+			},
+			expect: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "d1",
+					Namespace: "default",
+					Labels: map[string]string{
+						"count": "1",
 					},
 				},
 				Spec: appsv1.DeploymentSpec{
@@ -687,6 +772,13 @@ func TestDispatcher(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error dispatching policy hooks: %v", err)
 			}
+			if reinvocationCtx := attrs.GetReinvocationContext(); tc.reinvoke && reinvocationCtx.ShouldReinvoke() {
+				reinvocationCtx.SetIsReinvoke()
+				err = dispatcher.Dispatch(ctx, vAttrs, objectInterfaces, tc.policyHooks)
+				if err != nil {
+					t.Fatalf("error reinvoking policy hooks: %v", err)
+				}
+			}
 
 			obj := vAttrs.VersionedObject.Object()
 			if !equality.Semantic.DeepEqual(obj, tc.expect) {
@@ -711,3 +803,120 @@ func fakeSetDefaultForDeployment(obj *appsv1.Deployment) {
 		strategy.Type = appsv1.RollingUpdateDeploymentStrategyType
 	}
 }
+
+// TestDispatcherReinvocationOnUnstructured covers custom resources, which are
+// unstructured and so are defaulted in place when a patch returns its input.
+func TestDispatcherReinvocationOnUnstructured(t *testing.T) {
+	v1GVK := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
+	v2GVK := schema.GroupVersionKind{Group: "example.com", Version: "v2", Kind: "Widget"}
+	v1GVR := schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "widgets"}
+	v2GVR := schema.GroupVersionResource{Group: "example.com", Version: "v2", Resource: "widgets"}
+
+	// policy-a runs on v1 and labels the object once spec.mode is set.
+	policyA := reinvocationPolicy(jsonPatches(policy("policy-a"), admissionregistrationv1.JSONPatch{
+		Expression: `has(object.spec.mode) ? [JSONPatch{op: "add", path: "/metadata/labels", value: {"observed": "true"}}] : []`,
+	}), admissionregistrationv1.IfNeededReinvocationPolicy)
+	// policy-b runs on v2 and its patch is a no-op because the test operation fails.
+	policyB := reinvocationPolicy(jsonPatches(policy("policy-b"), admissionregistrationv1.JSONPatch{
+		Expression: `[JSONPatch{op: "test", path: "/metadata/name", value: "other"}]`,
+	}), admissionregistrationv1.NeverReinvocationPolicy)
+	invocation := func(p *Policy, gvk schema.GroupVersionKind, gvr schema.GroupVersionResource) generic.PolicyInvocation[*Policy, *PolicyBinding, PolicyEvaluator] {
+		return generic.PolicyInvocation[*Policy, *PolicyBinding, PolicyEvaluator]{
+			Policy:    p,
+			Binding:   &admissionregistrationv1.MutatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: p.Name}, Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{PolicyName: p.Name}},
+			Kind:      gvk,
+			Resource:  gvr,
+			Evaluator: compilePolicy(p),
+		}
+	}
+	widget := func(gvk schema.GroupVersionKind, spec map[string]interface{}) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{Object: map[string]interface{}{
+			"metadata": map[string]interface{}{"name": "w1"},
+			"spec":     runtime.DeepCopyJSON(spec),
+		}}
+		u.SetGroupVersionKind(gvk)
+		return u
+	}
+
+	testCases := []struct {
+		name           string
+		spec           map[string]interface{}
+		expectReinvoke bool
+	}{
+		{
+			name:           "v2 defaulting after policy-b's no-op patch reinvokes policy-a",
+			spec:           map[string]interface{}{},
+			expectReinvoke: true,
+		},
+		{
+			name:           "policy-a is not reinvoked when only it changed the object",
+			spec:           map[string]interface{}{"mode": "disabled"},
+			expectReinvoke: false,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			request := widget(v1GVK, tc.spec)
+			attrs := admission.NewAttributesRecord(request, nil, v1GVK, "", "w1", v1GVR, "", admission.Create, &metav1.CreateOptions{}, false, nil)
+			versionedAttrs := fakeVersionedAttributeAccessor{
+				v1GVK: {Attributes: attrs, VersionedKind: v1GVK, VersionedObject: admission.NewLazyObject(request)},
+				v2GVK: {Attributes: attrs, VersionedKind: v2GVK, VersionedObject: admission.NewLazyObject(widget(v2GVK, tc.spec))},
+			}
+			scheme := runtime.NewScheme()
+			o := &admission.RuntimeObjectInterfaces{
+				ObjectCreater:            scheme,
+				ObjectTyper:              scheme,
+				ObjectDefaulter:          v2ModeDefaulter{},
+				ObjectConvertor:          scheme,
+				EquivalentResourceMapper: runtime.NewEquivalentResourceRegistry(),
+			}
+			invocationA := invocation(policyA, v1GVK, v1GVR)
+			invocations := []generic.PolicyInvocation[*Policy, *PolicyBinding, PolicyEvaluator]{invocationA, invocation(policyB, v2GVK, v2GVR)}
+
+			d := &dispatcher{typeConverterManager: deducedTypeConverterManager{}}
+			policyErrors, statusErr := d.dispatchInvocations(context.Background(), attrs, o, versionedAttrs, invocations)
+			if statusErr != nil || len(policyErrors) > 0 {
+				t.Fatalf("unexpected errors: %v %v", statusErr, policyErrors)
+			}
+
+			keyA, err := keyFor(invocationA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policyReinvokeCtx := attrs.GetReinvocationContext().Value(PluginName).(*policyReinvokeContext)
+			if got := policyReinvokeCtx.ShouldReinvoke(keyA); got != tc.expectReinvoke {
+				t.Errorf("expected policy-a reinvocation %v, got %v", tc.expectReinvoke, got)
+			}
+		})
+	}
+}
+
+type fakeVersionedAttributeAccessor map[schema.GroupVersionKind]*admission.VersionedAttributes
+
+func (f fakeVersionedAttributeAccessor) VersionedAttribute(gvk schema.GroupVersionKind) (*admission.VersionedAttributes, error) {
+	if attr, ok := f[gvk]; ok {
+		return attr, nil
+	}
+	return nil, fmt.Errorf("no versioned attributes for %v", gvk)
+}
+
+// v2ModeDefaulter mimics a custom resource whose v2 schema defaults spec.mode and whose v1 schema does not.
+type v2ModeDefaulter struct{}
+
+func (v2ModeDefaulter) Default(obj runtime.Object) {
+	u := obj.(*unstructured.Unstructured)
+	if u.GroupVersionKind().Version != "v2" {
+		return
+	}
+	if _, found, _ := unstructured.NestedString(u.Object, "spec", "mode"); !found {
+		_ = unstructured.SetNestedField(u.Object, "enabled", "spec", "mode")
+	}
+}
+
+type deducedTypeConverterManager struct{}
+
+func (deducedTypeConverterManager) GetTypeConverter(schema.GroupVersionKind) managedfields.TypeConverter {
+	return managedfields.NewDeducedTypeConverter()
+}
+
+func (deducedTypeConverterManager) Run(context.Context) {}
