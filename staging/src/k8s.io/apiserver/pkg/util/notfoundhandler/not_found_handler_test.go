@@ -97,19 +97,39 @@ func (r identifierRecorder) EncoderForVersion(encoder runtime.Encoder, gv runtim
 func TestNotFoundHandlerEncoderIdentifier(t *testing.T) {
 	scheme := runtime.NewScheme()
 	metav1.AddToGroupVersion(scheme, metav1.SchemeGroupVersion)
-	// With conversion, as in kube-apiserver: the versioning codec keeps every distinct identifier in a package-level map.
-	codecs := identifierRecorder{serializer.NewCodecFactory(scheme), sets.New[runtime.Identifier]()}
 	requestInfoFactory := &apirequest.RequestInfoFactory{APIPrefixes: sets.NewString("apis", "api"), GrouplessAPIPrefixes: sets.NewString("api")}
-	target := genericapifilters.WithRequestInfo(New(codecs, func(context.Context) bool { return true }), requestInfoFactory)
 
-	for i := range 100 {
-		rw := httptest.NewRecorder()
-		target.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://apiserver.com/apis/group%d.example.com/v%d/things", i, i), nil))
-		if rw.Code != 404 {
-			t.Fatalf("unexpected status code %d, expected 404", rw.Code)
-		}
-	}
-	if codecs.identifiers.Len() != 1 {
-		t.Fatalf("expected one encoder identifier for 100 distinct paths, got %d", codecs.identifiers.Len())
+	for _, tc := range []struct {
+		name                      string
+		isMuxAndDiscoveryComplete bool
+		code                      int
+	}{
+		{
+			name:                      "not found",
+			isMuxAndDiscoveryComplete: true,
+			code:                      http.StatusNotFound,
+		},
+		{
+			name:                      "mux and discovery not complete",
+			isMuxAndDiscoveryComplete: false,
+			code:                      http.StatusServiceUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// With conversion, as in kube-apiserver: the versioning codec keeps every distinct identifier in a package-level map.
+			codecs := identifierRecorder{serializer.NewCodecFactory(scheme), sets.New[runtime.Identifier]()}
+			target := genericapifilters.WithRequestInfo(New(codecs, func(context.Context) bool { return tc.isMuxAndDiscoveryComplete }), requestInfoFactory)
+
+			for i := range 100 {
+				rw := httptest.NewRecorder()
+				target.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://apiserver.com/apis/group%d.example.com/v%d/things", i, i), nil))
+				if rw.Code != tc.code {
+					t.Fatalf("unexpected status code %d, expected %d", rw.Code, tc.code)
+				}
+			}
+			if codecs.identifiers.Len() != 1 {
+				t.Fatalf("expected one encoder identifier for 100 distinct paths, got %d", codecs.identifiers.Len())
+			}
+		})
 	}
 }
