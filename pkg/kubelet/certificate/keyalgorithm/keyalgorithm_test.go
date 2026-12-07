@@ -17,6 +17,7 @@ limitations under the License.
 package keyalgorithm
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -36,13 +37,13 @@ func TestKeyGeneratorFunc(t *testing.T) {
 		wantErr   bool
 	}{
 		{
-			name:      "nil defaults to ECDSA P-256",
+			name:      "nil defaults to ECDSA P-384",
 			algorithm: nil,
 			wantType:  "*ecdsa.PrivateKey",
 			validate: func(t *testing.T, key interface{}) {
 				k := key.(*ecdsa.PrivateKey)
-				if k.Curve != elliptic.P256() {
-					t.Errorf("expected P-256 curve, got %s", k.Curve.Params().Name)
+				if k.Curve != elliptic.P384() {
+					t.Errorf("expected P-384 curve, got %s", k.Curve.Params().Name)
 				}
 			},
 		},
@@ -162,5 +163,32 @@ func TestKeyGeneratorFunc(t *testing.T) {
 			}
 			tc.validate(t, key)
 		})
+	}
+}
+
+func TestMatches(t *testing.T) {
+	algorithms := kubeletconfig.ValidCertificateKeyAlgorithms
+	keys := make(map[kubeletconfig.CertificateKeyAlgorithmType]crypto.PublicKey, len(algorithms))
+	for _, algo := range algorithms {
+		key, err := KeyGeneratorFunc(new(algo))()
+		if err != nil {
+			t.Fatalf("generating %s key: %v", algo, err)
+		}
+		keys[algo] = key.Public()
+	}
+
+	for _, want := range algorithms {
+		for keyAlgo, pub := range keys {
+			if got := Matches(new(want), pub); got != (keyAlgo == want) {
+				t.Errorf("Matches(%s, %s key) = %v, want %v", want, keyAlgo, got, keyAlgo == want)
+			}
+		}
+	}
+
+	if !Matches(nil, keys[kubeletconfig.CertificateKeyAlgorithmECDSAP384]) {
+		t.Error("Matches(nil, P-384 key) = false, want true")
+	}
+	if Matches(nil, keys[kubeletconfig.CertificateKeyAlgorithmECDSAP256]) {
+		t.Error("Matches(nil, P-256 key) = true, want false")
 	}
 }

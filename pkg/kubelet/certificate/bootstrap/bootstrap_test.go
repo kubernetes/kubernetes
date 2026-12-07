@@ -17,6 +17,7 @@ limitations under the License.
 package bootstrap
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -39,6 +40,9 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/certificate"
 	"k8s.io/client-go/util/keyutil"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/certificate/keyalgorithm"
+	"k8s.io/utils/ptr"
 )
 
 func copyFile(src, dst string) (err error) {
@@ -478,4 +482,80 @@ func (c fakeClient) generateCSR() runtime.Object {
 		},
 	}
 	return &csr
+}
+
+func TestLoadOrGenerateKeyFile(t *testing.T) {
+	p256 := ptr.To(kubeletconfig.CertificateKeyAlgorithmECDSAP256)
+	p384 := ptr.To(kubeletconfig.CertificateKeyAlgorithmECDSAP384)
+	tests := []struct {
+		name         string
+		existing     *kubeletconfig.CertificateKeyAlgorithmType
+		keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType
+		wantReused   bool
+	}{
+		{name: "no key, default algorithm", keyAlgorithm: nil},
+		{name: "no key, P-256", keyAlgorithm: p256},
+		{name: "matching key is reused", existing: p256, keyAlgorithm: p256, wantReused: true},
+		{name: "default algorithm reuses P-384 key", existing: p384, keyAlgorithm: nil, wantReused: true},
+		{name: "P-384 key replaced when P-256 is configured", existing: p384, keyAlgorithm: p256},
+		{name: "P-256 key replaced under default algorithm", existing: p256, keyAlgorithm: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			keyPath := filepath.Join(t.TempDir(), tmpPrivateKeyFile)
+			var existingData []byte
+			if tc.existing != nil {
+				key, err := keyalgorithm.KeyGeneratorFunc(tc.existing)()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if existingData, err = keyutil.MarshalPrivateKeyToPEM(key); err != nil {
+					t.Fatal(err)
+				}
+				if err := keyutil.WriteKey(keyPath, existingData); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			data, err := loadOrGenerateKeyFile(keyPath, tc.keyAlgorithm)
+			if err != nil {
+				t.Fatalf("loadOrGenerateKeyFile: %v", err)
+			}
+			if reused := bytes.Equal(data, existingData); reused != tc.wantReused {
+				t.Errorf("key reused = %v, want %v", reused, tc.wantReused)
+			}
+			key, err := keyutil.ParsePrivateKeyPEM(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !keyMatches(tc.keyAlgorithm, key) {
+				t.Errorf("returned key does not match algorithm %v", ptr.Deref(tc.keyAlgorithm, "default"))
+			}
+			onDisk, err := os.ReadFile(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(onDisk, data) {
+				t.Error("key on disk differs from returned key")
+			}
+		})
+	}
+}
+
+// Kubelets older than 1.38 can't parse ML-DSA keys and fail to start if one is in
+// tmpPrivateKeyFile, so only keys they can read may be cached there.
+func TestTmpKeyPathKeepsMLDSAOutOfLegacyFile(t *testing.T) {
+	dir := t.TempDir()
+	if got, want := tmpKeyPath(dir, nil), filepath.Join(dir, tmpPrivateKeyFile); got != want {
+		t.Errorf("default algorithm: got %s, want %s", got, want)
+	}
+	for _, algo := range kubeletconfig.ValidCertificateKeyAlgorithms {
+		want := filepath.Join(dir, tmpPrivateKeyFile)
+		if keyalgorithm.IsMLDSA(&algo) {
+			want = filepath.Join(dir, tmpMLDSAPrivateKeyFile)
+		}
+		if got := tmpKeyPath(dir, &algo); got != want {
+			t.Errorf("%s: got %s, want %s", algo, got, want)
+		}
+	}
 }

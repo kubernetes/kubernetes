@@ -438,32 +438,32 @@ func TestKeyAlgorithmCSRAndPersistence(t *testing.T) {
 	tests := []struct {
 		name      string
 		algorithm *kubeletconfig.CertificateKeyAlgorithmType
-		wantType  string
+		want      kubeletconfig.CertificateKeyAlgorithmType
 	}{
 		{
-			name:      "nil defaults to ECDSA P-256",
+			name:      "nil defaults to ECDSA P-384",
 			algorithm: nil,
-			wantType:  "*ecdsa.PrivateKey",
+			want:      kubeletconfig.CertificateKeyAlgorithmECDSAP384,
 		},
 		{
 			name:      "ECDSA-P256",
 			algorithm: ptr.To(kubeletconfig.CertificateKeyAlgorithmECDSAP256),
-			wantType:  "*ecdsa.PrivateKey",
+			want:      kubeletconfig.CertificateKeyAlgorithmECDSAP256,
 		},
 		{
 			name:      "ECDSA-P384",
 			algorithm: ptr.To(kubeletconfig.CertificateKeyAlgorithmECDSAP384),
-			wantType:  "*ecdsa.PrivateKey",
+			want:      kubeletconfig.CertificateKeyAlgorithmECDSAP384,
 		},
 		{
 			name:      "RSA-2048",
 			algorithm: ptr.To(kubeletconfig.CertificateKeyAlgorithmRSA2048),
-			wantType:  "*rsa.PrivateKey",
+			want:      kubeletconfig.CertificateKeyAlgorithmRSA2048,
 		},
 		{
 			name:      "ML-DSA-65",
 			algorithm: ptr.To(kubeletconfig.CertificateKeyAlgorithmMLDSA65),
-			wantType:  "*mldsa.PrivateKey",
+			want:      kubeletconfig.CertificateKeyAlgorithmMLDSA65,
 		},
 	}
 
@@ -493,7 +493,7 @@ func TestKeyAlgorithmCSRAndPersistence(t *testing.T) {
 				t.Fatal("expected non-empty CSR PEM")
 			}
 
-			// Parse the CSR and verify the public key type matches.
+			// Parse the CSR and verify the public key matches the algorithm.
 			block, _ := pem.Decode(csrPEM)
 			if block == nil {
 				t.Fatal("failed to decode CSR PEM")
@@ -502,19 +502,8 @@ func TestKeyAlgorithmCSRAndPersistence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to parse CSR: %v", err)
 			}
-			switch tc.wantType {
-			case "*ecdsa.PrivateKey":
-				if _, ok := cr.PublicKey.(*ecdsa.PublicKey); !ok {
-					t.Errorf("expected ECDSA public key in CSR, got %T", cr.PublicKey)
-				}
-			case "*rsa.PrivateKey":
-				if _, ok := cr.PublicKey.(*rsa.PublicKey); !ok {
-					t.Errorf("expected RSA public key in CSR, got %T", cr.PublicKey)
-				}
-			case "*mldsa.PrivateKey":
-				if _, ok := cr.PublicKey.(*mldsa.PublicKey); !ok {
-					t.Errorf("expected ML-DSA public key in CSR, got %T", cr.PublicKey)
-				}
+			if !keyalgorithm.Matches(&tc.want, cr.PublicKey) {
+				t.Errorf("CSR public key %T does not match %s", cr.PublicKey, tc.want)
 			}
 
 			// Marshal the key to PEM and parse it back (persistence round-trip).
@@ -570,6 +559,49 @@ func TestClientCertificateManagerMLDSA(t *testing.T) {
 
 	csrPEM := capturedCSR()
 	verifyCSRPublicKeyType[*mldsa.PublicKey](t, csrPEM, "ML-DSA")
+	verifyCertReloaded(t, m, certDir, csrPEM)
+}
+
+func TestClientCertificateManagerDefaultKeyAlgorithm(t *testing.T) {
+	certDir := t.TempDir()
+	_, _, s, capturedCSR := setupTestCSRServer(t)
+	defer s.Close()
+
+	m, err := NewKubeletClientCertificateManager(
+		ktesting.Init(t).Logger(),
+		certDir,
+		types.NodeName("test-node"),
+		nil, nil, "", "",
+		func(current *tls.Certificate) (clientset.Interface, error) {
+			return clientset.NewForConfig(&restclient.Config{
+				Host:          s.URL,
+				ContentConfig: restclient.ContentConfig{ContentType: runtime.ContentTypeJSON},
+			})
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := m.(rotater).RotateCerts()
+	if !ok || err != nil {
+		t.Fatalf("RotateCerts failed: ok=%v, err=%v", ok, err)
+	}
+
+	csrPEM := capturedCSR()
+	verifyCSRPublicKeyType[*ecdsa.PublicKey](t, csrPEM, "ECDSA")
+	block, _ := pem.Decode(csrPEM)
+	cr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if curve := cr.PublicKey.(*ecdsa.PublicKey).Curve; curve != elliptic.P384() {
+		t.Errorf("CSR key curve = %s, want P-384", curve.Params().Name)
+	}
+	if cr.SignatureAlgorithm != x509.ECDSAWithSHA384 {
+		t.Errorf("CSR signature algorithm = %s, want %s", cr.SignatureAlgorithm, x509.ECDSAWithSHA384)
+	}
 	verifyCertReloaded(t, m, certDir, csrPEM)
 }
 
