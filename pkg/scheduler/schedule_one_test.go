@@ -675,8 +675,8 @@ func TestSchedulerGuaranteeNonNilNodeInSchedulingCycle(t *testing.T) {
 	// 1) One is responsible for deleting several nodes in each round;
 	// 2) Another is creating several pods in each round to trigger scheduling;
 	// Those two goroutines will stop until ctx.Done() is called, which means all waiting pods are scheduled at least once.
-	go wait.Until(deleteNodesOneRound, 10*time.Millisecond, ctx.Done())
-	go wait.Until(createPodsOneRound, 9*time.Millisecond, ctx.Done())
+	go wait.UntilWithContext(ctx, func(context.Context) { deleteNodesOneRound() }, 10*time.Millisecond)
+	go wait.UntilWithContext(ctx, func(context.Context) { createPodsOneRound() }, 9*time.Millisecond)
 
 	// Capture the events to wait all pods to be scheduled at least once.
 	allWaitSchedulingPods := sets.New[string]()
@@ -1587,8 +1587,8 @@ func TestHandleSchedulingFailureForResolvedDeferredResize(t *testing.T) {
 				inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
 			}
 
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			queue.Add(ctx, pod)
 			popped, err := queue.Pop(logger)
@@ -1674,8 +1674,8 @@ func TestBindingCycleForDeferredResizeStaleGeneration(t *testing.T) {
 	sched.FailureHandler = sched.handleSchedulingFailure
 	initTestAlgorithm(t, sched)
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
 	queue.Add(ctx, pod)
 	popped, err := queue.Pop(logger)
@@ -1784,8 +1784,8 @@ func TestBindingCycleForDeferredResizeConcurrentUpdate(t *testing.T) {
 		return false, nil, nil
 	})
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
 	queue.Add(ctx, pod)
 	popped, err := queue.Pop(logger)
@@ -1885,8 +1885,8 @@ func TestBindingCycleForDeferredResizeSkipsNominatedNodeName(t *testing.T) {
 	sched.FailureHandler = sched.handleSchedulingFailure
 	initTestAlgorithm(t, sched)
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
 	queue.Add(ctx, pod)
 	popped, err := queue.Pop(logger)
@@ -6621,8 +6621,8 @@ func TestSchedulingCycle_RefreshesDeferredResizePodFromSnapshot(t *testing.T) {
 			}
 			initTestAlgorithm(t, sched)
 
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			state := framework.NewCycleState()
 			podInfo := queuedPodInfoForPod(tc.queuedPod)
@@ -6738,8 +6738,8 @@ func TestSchedulingCycle_DeferredResizeFitsAlongsideOtherDeferredPod(t *testing.
 	}
 	initTestAlgorithm(t, sched)
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
 	state := framework.NewCycleState()
 	podInfo := queuedPodInfoForPod(resizingPod)
@@ -6842,8 +6842,8 @@ func TestSchedulingCycle_AlgorithmLatencyMetrics(t *testing.T) {
 			}
 			initTestAlgorithm(t, sched)
 
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			getHistogramSampleCount := func(name string) uint64 {
 				mfs, err := testRegistry.Gather()
