@@ -326,3 +326,13 @@ func makeTmpPolicy(t *testing.T) string {
 	require.NoError(t, f.Close())
 	return f.Name()
 }
+
+// The log backend batches only when its max batch size is raised above 1. Its
+// max wait must then already be positive, or the buffered backend's max-wait
+// timer fires immediately on every loop and it flushes one event at a time.
+func TestAuditLogBatchMaxWaitDefault(t *testing.T) {
+	o := NewAuditOptions()
+	if got := o.LogOptions.BatchOptions.BatchConfig.MaxBatchWait; got != o.WebhookOptions.BatchOptions.BatchConfig.MaxBatchWait {
+		t.Errorf("default log batch max wait is %v, want %v as for the webhook backend", got, o.WebhookOptions.BatchOptions.BatchConfig.MaxBatchWait)
+	}
+}
