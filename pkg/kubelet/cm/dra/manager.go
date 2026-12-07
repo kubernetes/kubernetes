@@ -251,6 +251,7 @@ func (m *Manager) PrepareResources(ctx context.Context, pod *v1.Pod) error {
 func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 	var err error
 	logger := klog.FromContext(ctx).WithName("dra-manager")
+	defer m.cache.startPreparing(pod.UID)()
 	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod))
 	batches := make(map[*draplugin.DRAPlugin][]*drapb.Claim)
 	resourceClaims := make(map[types.UID]*resourceapi.ResourceClaim)
@@ -662,6 +663,14 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 	for _, claimName := range claimNames {
 		// Atomically perform some operations on the claimInfo cache.
 		err := m.cache.withLock(logger, func() error {
+			// NodePrepareResources runs without the cache lock. If the driver
+			// received NodeUnprepareResources first, it would keep the
+			// prepared state and nothing would unprepare it later. This
+			// gets called again by reconcileLoop.
+			if m.cache.isPreparing(podUID) {
+				return errors.New("resources are still being prepared")
+			}
+
 			// Get the claim info from the cache
 			claimInfo, exists := m.cache.get(claimName, namespace)
 
