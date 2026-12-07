@@ -3451,11 +3451,15 @@ func TestRetryPendingAllocationsInfeasibleMetric(t *testing.T) {
 			require.True(t, allocationManager.(*manager).statusManager.IsPodResizeInfeasible(pod.UID), "infeasible")
 			expectedMetrics := ""
 			if tc.expectedSeries != "" {
+				expectedSeries := tc.expectedSeries
+				if goruntime.GOOS == "windows" {
+					expectedSeries = strings.ReplaceAll(expectedSeries, `reason_detail="TestInfeasible"`, `reason_detail="windows"`)
+				}
 				expectedMetrics = fmt.Sprintf(`
 				# HELP kubelet_pod_infeasible_resizes_total [ALPHA] Number of infeasible resizes for pods. Labels 'container_resources' and 'pod_resources' report whether the resize changes container-level and pod-level spec resources, respectively.
 				# TYPE kubelet_pod_infeasible_resizes_total counter
 				%s
-				`, tc.expectedSeries)
+				`, expectedSeries)
 			}
 			assert.NoError(t, testutil.GatherAndCompare(
 				legacyregistry.DefaultGatherer, strings.NewReader(expectedMetrics), "kubelet_pod_infeasible_resizes_total",
