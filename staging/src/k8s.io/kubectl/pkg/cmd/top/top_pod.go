@@ -328,10 +328,21 @@ func verifyEmptyMetrics(o TopPodOptions, labelSelector labels.Selector, fieldSel
 			return err
 		}
 	} else {
-		pods, err := o.PodClient.Pods(o.Namespace).List(context.TODO(), metav1.ListOptions{
+		ns := o.Namespace
+		if o.AllNamespaces {
+			ns = metav1.NamespaceAll
+		}
+		listOptions := metav1.ListOptions{
 			LabelSelector: labelSelector.String(),
 			FieldSelector: fieldSelector.String(),
-		})
+		}
+		pods, err := o.PodClient.Pods(ns).List(context.TODO(), listOptions)
+		if err != nil && o.AllNamespaces {
+			// This lookup only explains an empty result. If pods cannot be listed in
+			// all namespaces (forbidden for this user, or a server error), check the
+			// namespace of the context as before instead of failing the command.
+			pods, err = o.PodClient.Pods(o.Namespace).List(context.TODO(), listOptions)
+		}
 		if err != nil {
 			return err
 		}

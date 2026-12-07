@@ -18,6 +18,7 @@ package top
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -310,6 +311,137 @@ func TestTopPod(t *testing.T) {
 	}
 }
 
+// With --all-namespaces, the check for why no metrics were returned must look
+// at pods in every namespace, not only in the namespace of the current context.
+func TestTopPodAllNamespacesNoMetrics(t *testing.T) {
+	const otherNS = "otherns"
+	oldPod := v1.PodList{
+		ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+		Items: []v1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "pod1",
+				Namespace:         otherNS,
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour)),
+			},
+			Spec: v1.PodSpec{NodeName: "node-a"},
+		}},
+	}
+	otherNSMetrics := testPodMetricsData()[1:2]
+	otherNSMetrics[0].Namespace = otherNS
+
+	testCases := []struct {
+		name    string
+		flags   *TopPodFlags
+		metrics []metricsapi.PodMetrics
+		// status code for listing pods in all namespaces: 403 as for a user who
+		// may list pod metrics everywhere but pods only in their own namespace,
+		// or a server error
+		allPodsStatus int
+		// the namespaced pod list has an old pod without metrics
+		namespacedOldPod bool
+		expectedErr      string
+	}{
+		{
+			name:        "no metrics returned",
+			flags:       &TopPodFlags{AllNamespaces: true},
+			expectedErr: "Metrics not available for pod " + otherNS + "/pod1",
+		},
+		{
+			name:        "field selector filters out all metrics",
+			flags:       &TopPodFlags{AllNamespaces: true, FieldSelector: "spec.nodeName=node-a"},
+			metrics:     otherNSMetrics,
+			expectedErr: "Metrics not available for pod " + otherNS + "/pod1",
+		},
+		{
+			name:          "no metrics returned, pods in all namespaces forbidden",
+			flags:         &TopPodFlags{AllNamespaces: true},
+			allPodsStatus: http.StatusForbidden,
+		},
+		{
+			name:          "no metrics returned, listing pods in all namespaces fails",
+			flags:         &TopPodFlags{AllNamespaces: true},
+			allPodsStatus: http.StatusGatewayTimeout,
+		},
+		{
+			name:             "no metrics returned, pods in all namespaces forbidden, old pod in the context namespace",
+			flags:            &TopPodFlags{AllNamespaces: true},
+			allPodsStatus:    http.StatusForbidden,
+			namespacedOldPod: true,
+			expectedErr:      "Metrics not available for pod " + testNS + "/pod1",
+		},
+	}
+	cmdtesting.InitTestErrorHandler(t)
+
+	for _, version := range metricsAPIVersions {
+		for _, tc := range testCases {
+			t.Run(version.name+"/"+tc.name, func(t *testing.T) {
+				metricsList, _ := versionedPodMetricsList(t, version.name, &metricsapi.PodMetricsList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+					Items:    tc.metrics,
+				})
+				fakeMetrics := &metricsfake.Clientset{}
+				fakeMetrics.AddReactor("list", "pods", func(action core.Action) (bool, runtime.Object, error) {
+					return true, metricsList, nil
+				})
+
+				tf := cmdtesting.NewTestFactory().WithNamespace(testNS)
+				defer tf.Cleanup()
+				tf.Client = &fake.RESTClient{
+					NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+					Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+						var body io.ReadCloser
+						switch req.URL.Path {
+						case "/api":
+							body = io.NopCloser(strings.NewReader(apibody))
+						case "/apis":
+							body = io.NopCloser(strings.NewReader(version.apisBody))
+						case "/api/v1/pods":
+							if tc.allPodsStatus != 0 {
+								return &http.Response{StatusCode: tc.allPodsStatus, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":%d}`, tc.allPodsStatus)))}, nil
+							}
+							body, _ = marshallBody(oldPod)
+						case "/api/v1/namespaces/" + testNS + "/pods":
+							if tc.namespacedOldPod {
+								namespacedPod := oldPod.DeepCopy()
+								namespacedPod.Items[0].Namespace = testNS
+								body, _ = marshallBody(namespacedPod)
+							} else {
+								body, _ = marshallBody(v1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "2"}})
+							}
+						default:
+							t.Fatalf("unexpected request: %s", req.URL)
+						}
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: body}, nil
+					}),
+				}
+				tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+				streams, _, _, errOut := genericiooptions.NewTestIOStreams()
+				tc.flags.IOStreams = streams
+
+				o, err := tc.flags.ToOptions(tf, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.MetricsClient = fakeMetrics
+				if err := o.Validate(); err != nil {
+					t.Fatal(err)
+				}
+				err = o.RunTopPod()
+				if tc.expectedErr == "" {
+					if err != nil {
+						t.Errorf("unexpected error: %v", err)
+					}
+					if !strings.Contains(errOut.String(), "No resources found") {
+						t.Errorf("expected %q on stderr, got %q", "No resources found", errOut.String())
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.expectedErr) {
+					t.Errorf("expected error containing %q, got %v (stderr %q)", tc.expectedErr, err, errOut.String())
+				}
+			})
+		}
+	}
+}
+
 type topPodAssertion struct {
 	result                   string
 	expectedPodNames         []string // names that should appear; parallel to expectedPodNamespaces
@@ -423,6 +555,10 @@ func runTopPodTest(t *testing.T, opts runTopPodOpts) (stdout string, stderr stri
 	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
 	ns := scheme.Codecs.WithoutConversion()
 
+	podsPath := "/api/v1/namespaces/" + testNS + "/pods"
+	if opts.options != nil && opts.options.AllNamespaces {
+		podsPath = "/api/v1/pods"
+	}
 	tf.Client = &fake.RESTClient{
 		NegotiatedSerializer: ns,
 		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
@@ -431,7 +567,7 @@ func runTopPodTest(t *testing.T, opts runTopPodOpts) (stdout string, stderr stri
 				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(apibody)))}, nil
 			case "/apis":
 				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(opts.apisBody)))}, nil
-			case "/api/v1/namespaces/" + testNS + "/pods":
+			case podsPath:
 				if opts.extraPaths != nil {
 					return opts.extraPaths(req)
 				}
