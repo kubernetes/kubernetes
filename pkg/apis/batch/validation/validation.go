@@ -475,18 +475,21 @@ func validateSuccessPolicyRule(spec *batch.JobSpec, rule *batch.SuccessPolicyRul
 		if len(*rule.SucceededIndexes) > maxJobSuccessPolicySucceededIndexesLimit {
 			allErrs = append(allErrs, field.TooLong(succeededIndexes, "" /*unused*/, maxJobSuccessPolicySucceededIndexesLimit))
 		}
-		var err error
-		if totalIndexes, err = validateIndexesFormat(*rule.SucceededIndexes, *spec.Completions); err != nil {
-			allErrs = append(allErrs, field.Invalid(succeededIndexes, *rule.SucceededIndexes, fmt.Sprintf("error parsing succeededIndexes: %s", err.Error())))
+		// A missing completions is reported by validateJobSpec.
+		if spec.Completions != nil {
+			var err error
+			if totalIndexes, err = validateIndexesFormat(*rule.SucceededIndexes, *spec.Completions); err != nil {
+				allErrs = append(allErrs, field.Invalid(succeededIndexes, *rule.SucceededIndexes, fmt.Sprintf("error parsing succeededIndexes: %s", err.Error())))
+			}
 		}
 	}
 	if rule.SucceededCount != nil {
 		succeededCountPath := rulePath.Child("succeededCount")
 		allErrs = append(allErrs, apivalidation.ValidateNonnegativeField(int64(*rule.SucceededCount), succeededCountPath)...)
-		if *rule.SucceededCount > *spec.Completions {
+		if spec.Completions != nil && *rule.SucceededCount > *spec.Completions {
 			allErrs = append(allErrs, field.Invalid(succeededCountPath, *rule.SucceededCount, fmt.Sprintf("must be less than or equal to %d (the number of specified completions)", *spec.Completions)))
 		}
-		if rule.SucceededIndexes != nil && *rule.SucceededCount > totalIndexes {
+		if spec.Completions != nil && rule.SucceededIndexes != nil && *rule.SucceededCount > totalIndexes {
 			allErrs = append(allErrs, field.Invalid(succeededCountPath, *rule.SucceededCount, fmt.Sprintf("must be less than or equal to %d (the number of indexes in the specified succeededIndexes field)", totalIndexes)))
 		}
 	}
