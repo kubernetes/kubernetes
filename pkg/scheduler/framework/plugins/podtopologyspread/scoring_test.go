@@ -18,6 +18,7 @@ package podtopologyspread
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2/ktesting"
@@ -1492,6 +1494,190 @@ func BenchmarkTestPodTopologySpreadScore(b *testing.B) {
 				status = p.NormalizeScore(ctx, state, tt.pod, gotList)
 				if !status.IsSuccess() {
 					b.Fatal(status)
+				}
+			}
+		})
+	}
+}
+
+func makeNodesAndPodsForPreScoreBench(nodesNum, zonesNum, podsPerNode, matchEvery int, otherNamespace string) ([]*v1.Pod, []*v1.Node, map[string]int64) {
+	allNodes := make([]*v1.Node, 0, nodesNum)
+	existingPods := make([]*v1.Pod, 0, nodesNum*podsPerNode)
+	wantZoneCounts := make(map[string]int64, zonesNum)
+	for z := range zonesNum {
+		wantZoneCounts[fmt.Sprintf("zone-%d", z)] = 0
+	}
+	for i := range nodesNum {
+		nodeName := fmt.Sprintf("node-%05d", i)
+		zoneName := fmt.Sprintf("zone-%d", i%zonesNum)
+		allNodes = append(allNodes, st.MakeNode().Name(nodeName).
+			Label(v1.LabelTopologyZone, zoneName).
+			Label(v1.LabelHostname, nodeName).Obj())
+		// Select matching nodes per zone round so match rates stay evenly
+		// distributed across all zones regardless of gcd(zonesNum, matchEvery).
+		matchNode := matchEvery > 0 && (i/zonesNum)%matchEvery == 0
+		for j := range podsPerNode {
+			ns := otherNamespace
+			appVal := "other"
+			if matchNode && j == 0 {
+				ns = "default"
+				appVal = "web"
+				wantZoneCounts[zoneName]++
+			}
+			existingPods = append(existingPods, st.MakePod().
+				Name(fmt.Sprintf("pod-%05d-%d", i, j)).
+				Namespace(ns).
+				Node(nodeName).
+				Label("app", appVal).Obj())
+		}
+	}
+	return existingPods, allNodes, wantZoneCounts
+}
+
+func BenchmarkTestPodTopologySpreadPreScore(b *testing.B) {
+	const (
+		zonesNum         = 4
+		filteredNodesNum = 500
+	)
+	webSelector := st.MakeLabelSelector().Label("app", "web").Obj()
+	// Mirror systemDefaultConstraints (zone + hostname): PreScore aggregates
+	// pod counts across zones while still traversing the skipped hostname
+	// constraint loop for every node.
+	pod := st.MakePod().Name("p").Namespace("default").Label("app", "web").
+		SpreadConstraint(1, v1.LabelTopologyZone, v1.ScheduleAnyway, webSelector, nil, nil, nil, nil).
+		SpreadConstraint(1, v1.LabelHostname, v1.ScheduleAnyway, webSelector, nil, nil, nil, nil).
+		Obj()
+
+	tests := []struct {
+		name           string
+		nodesNum       int
+		podsPerNode    int
+		matchEvery     int
+		otherNamespace string
+		parallelism    int
+	}{
+		{
+			name:           "1000nodes/2pods/0pct-match-other-ns/p16",
+			nodesNum:       1000,
+			podsPerNode:    2,
+			matchEvery:     0,
+			otherNamespace: "other",
+			parallelism:    16,
+		},
+		{
+			name:           "1000nodes/2pods/100pct-nodes-match/p16",
+			nodesNum:       1000,
+			podsPerNode:    2,
+			matchEvery:     1,
+			otherNamespace: "other",
+			parallelism:    16,
+		},
+		{
+			name:           "5000nodes/2pods/0pct-match-other-ns/p16",
+			nodesNum:       5000,
+			podsPerNode:    2,
+			matchEvery:     0,
+			otherNamespace: "other",
+			parallelism:    16,
+		},
+		{
+			name:           "5000nodes/2pods/0pct-match-same-ns/p16",
+			nodesNum:       5000,
+			podsPerNode:    2,
+			matchEvery:     0,
+			otherNamespace: "default",
+			parallelism:    16,
+		},
+		{
+			name:           "5000nodes/2pods/10pct-nodes-match/p16",
+			nodesNum:       5000,
+			podsPerNode:    2,
+			matchEvery:     10,
+			otherNamespace: "other",
+			parallelism:    16,
+		},
+		{
+			name:           "5000nodes/2pods/100pct-nodes-match/p16",
+			nodesNum:       5000,
+			podsPerNode:    2,
+			matchEvery:     1,
+			otherNamespace: "other",
+			parallelism:    16,
+		},
+		{
+			name:           "5000nodes/10pods/10pct-nodes-match/p16",
+			nodesNum:       5000,
+			podsPerNode:    10,
+			matchEvery:     10,
+			otherNamespace: "default",
+			parallelism:    16,
+		},
+		{
+			name:           "5000nodes/2pods/100pct-nodes-match/p32",
+			nodesNum:       5000,
+			podsPerNode:    2,
+			matchEvery:     1,
+			otherNamespace: "other",
+			parallelism:    32,
+		},
+	}
+
+	fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+	for _, tt := range tests {
+		b.Run(tt.name, func(b *testing.B) {
+			_, ctx := ktesting.NewTestContext(b)
+			existingPods, allNodes, wantZoneCounts := makeNodesAndPodsForPreScoreBench(tt.nodesNum, zonesNum, tt.podsPerNode, tt.matchEvery, tt.otherNamespace)
+			snapshot := cache.NewSnapshot(existingPods, allNodes)
+			f, err := frameworkruntime.NewFramework(ctx, nil, nil,
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithParallelism(tt.parallelism),
+			)
+			if err != nil {
+				b.Fatalf("failed creating framework runtime: %v", err)
+			}
+			pl, err := New(ctx, &config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting}, f, fts)
+			if err != nil {
+				b.Fatalf("failed creating plugin: %v", err)
+			}
+			p := pl.(*PodTopologySpread)
+			allNodeInfos, err := snapshot.NodeInfos().List()
+			if err != nil {
+				b.Fatalf("failed listing nodes: %v", err)
+			}
+			filteredNodes := allNodeInfos[:filteredNodesNum]
+
+			// Warm up metrics and worker goroutine stacks before b.Loop(), and
+			// verify expected per-zone counts once per subbenchmark.
+			warmupState := framework.NewCycleState()
+			if status := p.PreScore(ctx, warmupState, pod, filteredNodes); !status.IsSuccess() {
+				b.Fatalf("PreScore failed: %v", status)
+			}
+			gotState, err := getPreScoreState(warmupState)
+			if err != nil {
+				b.Fatalf("failed reading preScoreState: %v", err)
+			}
+			if len(gotState.TopologyValueToPodCounts) != 2 {
+				b.Fatalf("got %d constraint maps, want 2", len(gotState.TopologyValueToPodCounts))
+			}
+			zoneCounts := gotState.TopologyValueToPodCounts[0]
+			if len(zoneCounts) != zonesNum {
+				b.Fatalf("got %d zone counters, want %d", len(zoneCounts), zonesNum)
+			}
+			for zone, want := range wantZoneCounts {
+				gotPtr := zoneCounts[zone]
+				if gotPtr == nil {
+					b.Fatalf("missing counter for zone %q", zone)
+				}
+				if *gotPtr != want {
+					b.Fatalf("zone %q count = %d, want %d", zone, *gotPtr, want)
+				}
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				state := framework.NewCycleState()
+				if status := p.PreScore(ctx, state, pod, filteredNodes); !status.IsSuccess() {
+					b.Fatalf("PreScore failed: %v", status)
 				}
 			}
 		})
