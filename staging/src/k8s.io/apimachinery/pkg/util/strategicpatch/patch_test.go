@@ -384,6 +384,47 @@ testCases:
       $patch: replace
     modified:
       other: a
+  - description: replace map that is not in the original
+    original:
+      name: 1
+    twoWay:
+      simpleMap:
+        $patch: replace
+        key1: 1
+    modified:
+      name: 1
+      simpleMap:
+        key1: 1
+  - description: replace nested struct that is not in the original
+    original:
+      name: 1
+    twoWay:
+      mergeItemPtr:
+        $patch: replace
+        name: 2
+    modified:
+      name: 1
+      mergeItemPtr:
+        name: 2
+  - description: replace merging list that is not in the original
+    original:
+      name: 1
+    twoWay:
+      mergingList:
+        - $patch: replace
+        - name: 2
+    modified:
+      name: 1
+      mergingList:
+        - name: 2
+  - description: delete map that is not in the original
+    original:
+      name: 1
+    twoWay:
+      simpleMap:
+        $patch: delete
+    modified:
+      name: 1
   - description: delete all duplicate entries in a merging list
     original:
       mergingList:
@@ -7055,6 +7096,56 @@ func TestUnknownField(t *testing.T) {
 						return
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestMergePatchesWithReplaceOfAbsentMap verifies that merging patches, where
+// the first replaces a map with "$patch: replace" and the second retains keys
+// of it, gives a patch that applies like the two patches applied in order.
+func TestMergePatchesWithReplaceOfAbsentMap(t *testing.T) {
+	mergeItemOpenapiSchema := PatchMetaFromOpenAPI{
+		Schema: sptest.GetSchemaOrDie(&fakeMergeItemSchema, "mergeItem"),
+	}
+	mergeItemOpenapiV3Schema := PatchMetaFromOpenAPIV3{
+		SchemaList: fakeMergeItemV3Schema.SchemaOrDie().Components.Schemas,
+		Schema:     fakeMergeItemV3Schema.SchemaOrDie().Components.Schemas["mergeItem"],
+	}
+	original := `{"retainKeysMap":{"name":"a","value":"0"}}`
+	patches := []string{
+		`{"retainKeysMap":{"$patch":"replace","name":"a","value":"1"}}`,
+		`{"retainKeysMap":{"$retainKeys":["name"],"name":"b"}}`,
+	}
+	for _, schema := range []LookupPatchMeta{mergeItemStructSchema, mergeItemOpenapiSchema, mergeItemOpenapiV3Schema} {
+		t.Run(schema.Name(), func(t *testing.T) {
+			var maps []JSONMap
+			sequential := []byte(original)
+			for _, p := range patches {
+				var m JSONMap
+				if err := json.Unmarshal([]byte(p), &m); err != nil {
+					t.Fatal(err)
+				}
+				maps = append(maps, m)
+				var err error
+				if sequential, err = StrategicMergePatchUsingLookupPatchMeta(sequential, []byte(p), schema); err != nil {
+					t.Fatalf("applying %s: %v", p, err)
+				}
+			}
+			merged, err := MergeStrategicMergeMapPatchUsingLookupPatchMeta(schema, maps...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mergedPatch, err := json.Marshal(merged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := StrategicMergePatchUsingLookupPatchMeta([]byte(original), mergedPatch, schema)
+			if err != nil {
+				t.Fatalf("applying merged patch %s: %v", mergedPatch, err)
+			}
+			if !reflect.DeepEqual(jsonToYAMLOrError(result), jsonToYAMLOrError(sequential)) {
+				t.Errorf("merged patch %s gives %s, applying the patches in order gives %s", mergedPatch, result, sequential)
 			}
 		})
 	}
