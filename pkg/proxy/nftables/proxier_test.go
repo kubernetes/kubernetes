@@ -4325,6 +4325,95 @@ func TestInternalExternalMasquerade(t *testing.T) {
 	}
 }
 
+// TestAffinity tests services using session affinity
+func TestAffinity(t *testing.T) {
+	nft, fp := NewFakeProxier(v1.IPv4Protocol)
+
+	makeServiceMap(fp,
+		makeTestService("ns5", "svc5", func(svc *v1.Service) {
+			svc.Spec.Type = "ClusterIP"
+			svc.Spec.ClusterIP = "172.30.0.45"
+			svc.Spec.Ports = []v1.ServicePort{{
+				Name:     "p80",
+				Port:     80,
+				Protocol: v1.ProtocolTCP,
+			}}
+
+			svc.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+			svc.Spec.SessionAffinityConfig = &v1.SessionAffinityConfig{
+				ClientIP: &v1.ClientIPConfig{
+					TimeoutSeconds: ptr.To[int32](10800),
+				},
+			}
+		}),
+	)
+	populateEndpointSlices(fp,
+		makeTestEndpointSlice("ns5", "svc5", 1, func(eps *discovery.EndpointSlice) {
+			eps.AddressType = discovery.AddressTypeIPv4
+			eps.Endpoints = []discovery.Endpoint{{
+				Addresses: []string{"10.180.0.3"},
+				NodeName:  ptr.To(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.4"},
+				NodeName:  ptr.To(testNodeName),
+			}}
+			eps.Ports = []discovery.EndpointPort{{
+				Name:     ptr.To("p80"),
+				Port:     ptr.To[int32](80),
+				Protocol: ptr.To(v1.ProtocolTCP),
+			}}
+		}),
+	)
+
+	fp.syncProxyRules()
+
+	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
+		{
+			name:     "no affinity",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+
+			// With no affinity established, we'll run the normal tracer rule
+			// that selects all endpoints simultaneously. (However, it will only
+			// record affinity for the first endpoint.)
+			output: "10.180.0.3:80, 10.180.0.4:80",
+		},
+		{
+			name:     "affinity for first endpoint",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+
+			// This time it should use the affinity established before.
+			output: "10.180.0.3:80",
+		},
+	})
+
+	// Replace affinity for the first endpoint with affinity for the other endpoint
+	nft.Lock()
+	nft.Table.Sets["affinity-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80"].Elements = nil
+	newAffinitySet := nft.Table.Sets["affinity-PCTS6QRA-ns5/svc5/tcp/p80__10.180.0.4/80"]
+	newAffinitySet.Elements = append(newAffinitySet.Elements,
+		&knftables.Element{
+			Set: "affinity-PCTS6QRA-ns5/svc5/tcp/p80__10.180.0.4/80",
+			Key: []string{"10.0.0.2"},
+		},
+	)
+	nft.Unlock()
+
+	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
+		{
+			name:     "affinity for second endpoint",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			output:   "10.180.0.4:80",
+		},
+	})
+
+}
+
 // assertNumOperations asserts that the last transaction on nft had a number of operations
 // equal to the sum of the values in ops[]. (ops is multiple values just for ease of
 // explaining the math; see the callers below.)
