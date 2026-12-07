@@ -21,6 +21,7 @@ import (
 	"io"
 	"reflect"
 	"sync"
+	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -91,7 +92,38 @@ type codec struct {
 
 var _ runtime.EncoderWithAllocator = &codec{}
 
-var identifiersMap sync.Map
+// maxCachedIdentifiers bounds identifiers because encode versions can come from request paths.
+// Legitimate keys (served group versions times encoders) stay well below it.
+const maxCachedIdentifiers = 10000
+
+var identifiers = &identifierCache{limit: maxCachedIdentifiers}
+
+// identifierCache memoizes codec identifiers. An identifier is a pure function of its key,
+// so declining to cache one past the limit costs a marshal, not correctness.
+type identifierCache struct {
+	m     sync.Map
+	count atomic.Int64
+	limit int64
+}
+
+func (c *identifierCache) get(key codecIdentifier) runtime.Identifier {
+	if id, ok := c.m.Load(key); ok {
+		return id.(runtime.Identifier)
+	}
+	identifier, err := json.Marshal(key)
+	if err != nil {
+		//nolint:logcheck // Should not be reached.
+		klog.Fatalf("Failed marshaling identifier for codec: %v", err)
+	}
+	id := runtime.Identifier(identifier)
+	// Racing inserts may overshoot the limit by the number of concurrent callers.
+	if c.count.Load() < c.limit {
+		if _, loaded := c.m.LoadOrStore(key, id); !loaded {
+			c.count.Add(1)
+		}
+	}
+	return id
+}
 
 type codecIdentifier struct {
 	EncodeGV string `json:"encodeGV,omitempty"`
@@ -111,16 +143,7 @@ func identifier(encodeGV runtime.GroupVersioner, encoder runtime.Encoder) runtim
 	if encoder != nil {
 		result.Encoder = string(encoder.Identifier())
 	}
-	if id, ok := identifiersMap.Load(result); ok {
-		return id.(runtime.Identifier)
-	}
-	identifier, err := json.Marshal(result)
-	if err != nil {
-		//nolint:logcheck // Should not be reached.
-		klog.Fatalf("Failed marshaling identifier for codec: %v", err)
-	}
-	identifiersMap.Store(result, runtime.Identifier(identifier))
-	return runtime.Identifier(identifier)
+	return identifiers.get(result)
 }
 
 // Decode attempts a decode of the object, then tries to convert it to the internal version. If into is provided and the decoding is
