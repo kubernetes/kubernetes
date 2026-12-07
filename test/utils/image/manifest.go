@@ -218,8 +218,8 @@ func initImageConfigs(list RegistryList) (map[ImageID]Config, map[ImageID]Config
 	configs[InvalidRegistryImage] = Config{list.InvalidRegistry, "alpine", "3.1"}
 	configs[IpcUtils] = Config{list.PromoterE2eRegistry, "ipc-utils", "1.4"}
 	configs[GlibcDnsTesting] = Config{list.PromoterE2eRegistry, "glibc-dns-testing", "2.1.1"}
-	configs[Kitten] = Config{list.PromoterE2eRegistry, "kitten", "1.9"}
-	configs[Nautilus] = Config{list.PromoterE2eRegistry, "nautilus", "1.9.0"}
+	configs[Kitten] = Config{list.PromoterE2eRegistry, "kitten", "1.10"}
+	configs[Nautilus] = Config{list.PromoterE2eRegistry, "nautilus", "1.10.0"}
 	configs[NFSProvisioner] = Config{list.SigStorageRegistry, "nfs-provisioner", "v4.0.8"}
 	configs[Nginx] = Config{list.PromoterE2eRegistry, "nginx", "1.27.0-2"}
 	configs[NginxNew] = Config{list.PromoterE2eRegistry, "nginx", "1.28.0-2"}
