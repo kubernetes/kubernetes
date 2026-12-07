@@ -114,10 +114,27 @@ func allocationHasNodeAllocatableMapping(alloc *resourceapi.AllocationResult, no
 	return false
 }
 
-// nodeAllocatableSlicesByPool returns the slices that have devices with node allocatable resources, by pool name.
+// nodeAllocatableSlicesByPool returns the slices from each pool's latest
+// generation that have devices with node allocatable resources, by pool name.
 func nodeAllocatableSlicesByPool(slices []*draapi.ResourceSlice) map[string][]*draapi.ResourceSlice {
+	if len(slices) == 0 {
+		return nil
+	}
+	// The allocator only uses each pool's latest generation, so ignore
+	// older slices.
+	latest := make(map[poolID]int64)
+	for _, slice := range slices {
+		id := poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}
+		if gen, ok := latest[id]; !ok || slice.Spec.Pool.Generation > gen {
+			latest[id] = slice.Spec.Pool.Generation
+		}
+	}
+
 	pools := make(map[string][]*draapi.ResourceSlice)
 	for _, slice := range slices {
+		if slice.Spec.Pool.Generation < latest[poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}] {
+			continue
+		}
 		for i := range slice.Spec.Devices {
 			if len(slice.Spec.Devices[i].NodeAllocatableResources) > 0 {
 				pool := slice.Spec.Pool.Name.String()
