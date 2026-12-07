@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -155,8 +156,8 @@ compressionResources:
 				nil,
 			)
 			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), path) {
-					t.Fatalf("got %v, want an error naming %s and containing %q", err, path, tc.wantErr)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), strconv.Quote(path)) {
+					t.Fatalf("got %v, want an error naming %q and containing %q", err, path, tc.wantErr)
 				}
 				return
 			}
