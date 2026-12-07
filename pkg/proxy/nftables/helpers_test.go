@@ -149,6 +149,7 @@ func diffNFTablesChain(nft *knftables.Fake, chain, expected string) string {
 type nftablesTracer struct {
 	nft     *knftables.Fake
 	nodeIPs sets.Set[string]
+	random  int
 	t       *testing.T
 
 	// matches accumulates the list of rules that were matched, for debugging purposes.
@@ -168,10 +169,11 @@ type nftablesTracer struct {
 // newNFTablesTracer creates an nftablesTracer. nodeIPs are the IP to treat as local node
 // IPs (for determining whether rules with "fib saddr type local" or "fib daddr type
 // local" match).
-func newNFTablesTracer(t *testing.T, nft *knftables.Fake, nodeIPs []string) *nftablesTracer {
+func newNFTablesTracer(t *testing.T, nft *knftables.Fake, nodeIPs []string, random int) *nftablesTracer {
 	return &nftablesTracer{
 		nft:     nft,
 		nodeIPs: sets.New(nodeIPs...),
+		random:  random,
 		t:       t,
 	}
 }
@@ -186,13 +188,13 @@ func (tracer *nftablesTracer) addressMatches(ipStr string, wantMatch bool, ruleA
 	if strings.Contains(ruleAddress, "/") {
 		_, cidr, err := netutils.ParseCIDRSloppy(ruleAddress)
 		if err != nil {
-			tracer.t.Errorf("Bad CIDR in kube-proxy output: %v", err)
+			tracer.t.Fatalf("Bad CIDR in kube-proxy output: %v", err)
 		}
 		match = cidr.Contains(ip)
 	} else {
 		ip2 := netutils.ParseIPSloppy(ruleAddress)
 		if ip2 == nil {
-			tracer.t.Errorf("Bad IP/CIDR in kube-proxy output: %s", ruleAddress)
+			tracer.t.Fatalf("Bad IP/CIDR in kube-proxy output: %s", ruleAddress)
 		}
 		match = ip.Equal(ip2)
 	}
@@ -213,11 +215,11 @@ func (tracer *nftablesTracer) addressMatchesSet(ipStr string, wantMatch bool, ru
 	return true
 }
 
-// matchDestIPOnly checks an "ip daddr" against a set/map, and returns the matching
+// matchIPInSet checks an "ip [sd]addr" against a set/map, and returns the matching
 // Element, if found.
-func (tracer *nftablesTracer) matchDestIPOnly(elements []*knftables.Element, destIP string) *knftables.Element {
+func (tracer *nftablesTracer) matchIPInSet(elements []*knftables.Element, ip string) *knftables.Element {
 	for _, element := range elements {
-		if element.Key[0] == destIP {
+		if element.Key[0] == ip {
 			return element
 		}
 	}
@@ -261,7 +263,6 @@ var destAddrRegexp = regexp.MustCompile(`^ip6* daddr (!= )?(\S+)`)
 var destAddrLookupRegexp = regexp.MustCompile(`^ip6* daddr (!= )?\{([^}]*)\}`)
 var destAddrLocalRegexp = regexp.MustCompile(`^fib daddr type local`)
 var destPortRegexp = regexp.MustCompile(`^(tcp|udp|sctp) dport (\d+)`)
-var destIPOnlyLookupRegexp = regexp.MustCompile(`^ip6* daddr @(\S+)`)
 
 var destDispatchRegexp = regexp.MustCompile(`^ip6* daddr \. meta l4proto \. th dport vmap @(\S+)$`)
 var destPortDispatchRegexp = regexp.MustCompile(`^meta l4proto \. th dport vmap @(\S+)$`)
@@ -269,6 +270,8 @@ var destPortDispatchRegexp = regexp.MustCompile(`^meta l4proto \. th dport vmap 
 var sourceAddrRegexp = regexp.MustCompile(`^ip6* saddr (!= )?(\S+)`)
 var sourceAddrLookupRegexp = regexp.MustCompile(`^ip6* saddr (!= )?\{([^}]*)\}`)
 var sourceAddrLocalRegexp = regexp.MustCompile(`^fib saddr type local`)
+
+var ipSetLookupRegexp = regexp.MustCompile(`^ip6* (saddr|daddr) @(\S+)`)
 
 var endpointVMapRegexp = regexp.MustCompile(`^numgen random mod \d+ vmap \{(.*)\}$`)
 var endpointVMapEntryRegexp = regexp.MustCompile(`\d+ : goto (\S+)`)
@@ -286,6 +289,7 @@ var returnRegexp = regexp.MustCompile(`^return$`)
 var verdictRegexp = regexp.MustCompile(`^(drop|reject)$`)
 var l4protoRegexp = regexp.MustCompile(`^meta l4proto (tcp|udp|sctp)`)
 var dnatRegexp = regexp.MustCompile(`^dnat to (\S+)$`)
+var updateAffinityRegexp = regexp.MustCompile(`^update @(affinity-\S+) \{ ip saddr \}$`)
 
 var ignoredRegexp = regexp.MustCompile(strings.Join(
 	[]string{
@@ -339,13 +343,17 @@ func (tracer *nftablesTracer) runChain(chname, sourceIP, protocol, destIP, destP
 				// HACK: we don't actually bother doing the full lookup; we
 				// assume that if src and dst matched, it's hairpin.
 
-			case destIPOnlyLookupRegexp.MatchString(rule):
-				// `^ip6* daddr @(\S+)`
-				// Tests whether destIP is a member of the indicated set.
-				match := destIPOnlyLookupRegexp.FindStringSubmatch(rule)
+			case ipSetLookupRegexp.MatchString(rule):
+				// `^ip6* (saddr|daddr) @(\S+)`
+				// Tests whether sourceIP/destIP is a member of the indicated set.
+				match := ipSetLookupRegexp.FindStringSubmatch(rule)
 				rule = strings.TrimPrefix(rule, match[0])
-				set := match[1]
-				if tracer.matchDestIPOnly(tracer.nft.Table.Sets[set].Elements, destIP) == nil {
+				ip := sourceIP
+				if match[1] == "daddr" {
+					ip = destIP
+				}
+				set := match[2]
+				if tracer.matchIPInSet(tracer.nft.Table.Sets[set].Elements, ip) == nil {
 					rule = ""
 					break
 				}
@@ -539,22 +547,18 @@ func (tracer *nftablesTracer) runChain(chname, sourceIP, protocol, destIP, destP
 
 			case endpointVMapRegexp.MatchString(rule):
 				// `^numgen random mod \d+ vmap \{(.*)\}$`
-				// Selects a random endpoint and jumps to it. For tracePacket's
-				// purposes, we jump to *all* of the endpoints.
+				// Selects a "random" endpoint and jumps to it. This case is
+				// only used for services with affinity, and only if we
+				// haven't matched a pre-existing affinity.
 				match := endpointVMapRegexp.FindStringSubmatch(rule)
 				elements := match[1]
+				endpointMatches := endpointVMapEntryRegexp.FindAllStringSubmatch(elements, -1)
+				match = endpointMatches[tracer.random%len(endpointMatches)]
+				// `\d+ : goto (\S+)`
+				destChain := match[1]
 
-				for _, match = range endpointVMapEntryRegexp.FindAllStringSubmatch(elements, -1) {
-					// `\d+ : goto (\S+)`
-					destChain := match[1]
-
-					tracer.matches = append(tracer.matches, ruleObj.Rule)
-					// Ignore return value; we know each endpoint has a
-					// terminating dnat verdict, but we want to gather all
-					// of the endpoints into tracer.output.
-					_ = tracer.runChain(destChain, sourceIP, protocol, destIP, destPort)
-				}
-				return true
+				tracer.matches = append(tracer.matches, ruleObj.Rule)
+				return tracer.runChain(destChain, sourceIP, protocol, destIP, destPort)
 
 			case endpointDNATRegexp.MatchString(rule):
 				// `^dnat ip6* addr \. port to numgen random mod \d+ map \{(.*)\}$`
@@ -582,6 +586,27 @@ func (tracer *nftablesTracer) runChain(chname, sourceIP, protocol, destIP, destP
 				tracer.outputs = append(tracer.outputs, net.JoinHostPort(endpointIP, endpointPort))
 				return true
 
+			case updateAffinityRegexp.MatchString(rule):
+				// `^update @(affinity-\S+) \{ ip saddr \}$`
+				// Updates an affinity set
+				match := updateAffinityRegexp.FindStringSubmatch(rule)
+				rule = strings.TrimPrefix(rule, match[0])
+				setName := match[1]
+
+				tracer.matches = append(tracer.matches, ruleObj.Rule)
+				affinitySet := tracer.nft.Table.Sets[setName]
+				if affinitySet == nil {
+					tracer.t.Fatalf("no such affinity set %q", setName)
+				}
+				if affinitySet.FindElement(sourceIP) == nil {
+					affinitySet.Elements = append(affinitySet.Elements,
+						&knftables.Element{
+							Set: setName,
+							Key: []string{sourceIP},
+						},
+					)
+				}
+
 			default:
 				tracer.t.Errorf("unmatched rule: %s", ruleObj.Rule)
 				rule = ""
@@ -600,9 +625,9 @@ func (tracer *nftablesTracer) runChain(chname, sourceIP, protocol, destIP, destP
 // The return values are: an array of matched rules (for debugging), the final packet
 // destinations (a comma-separated list of IPs, or one of the special targets "ACCEPT",
 // "DROP", or "REJECT"), and whether the packet would be masqueraded.
-func tracePacket(t *testing.T, nft *knftables.Fake, sourceIP, protocol, destIP, destPort string, nodeIPs []string) ([]string, string, bool) {
+func tracePacket(t *testing.T, nft *knftables.Fake, sourceIP, protocol, destIP, destPort string, nodeIPs []string, random int) ([]string, string, bool) {
 	var err error
-	tracer := newNFTablesTracer(t, nft, nodeIPs)
+	tracer := newNFTablesTracer(t, nft, nodeIPs, random)
 
 	// filter-prerouting-pre-dnat goes first, then nat-prerouting if not terminated.
 	if tracer.runChain("filter-prerouting-pre-dnat", sourceIP, protocol, destIP, destPort) {
@@ -641,6 +666,7 @@ type packetFlowTest struct {
 	protocol v1.Protocol
 	destIP   string
 	destPort int
+	random   int
 	output   string
 	masq     bool
 }
@@ -652,7 +678,7 @@ func runPacketFlowTests(t *testing.T, line string, nft *knftables.Fake, nodeIPs 
 			if protocol == "" {
 				protocol = "tcp"
 			}
-			matches, output, masq := tracePacket(t, nft, tc.sourceIP, protocol, tc.destIP, fmt.Sprintf("%d", tc.destPort), nodeIPs)
+			matches, output, masq := tracePacket(t, nft, tc.sourceIP, protocol, tc.destIP, fmt.Sprintf("%d", tc.destPort), nodeIPs, tc.random)
 			var errors []string
 			if output != tc.output {
 				errors = append(errors, fmt.Sprintf("wrong output: expected %q got %q", tc.output, output))

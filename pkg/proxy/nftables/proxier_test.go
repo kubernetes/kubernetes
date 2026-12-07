@@ -4313,6 +4313,185 @@ func TestInternalExternalMasquerade(t *testing.T) {
 	}
 }
 
+// TestAffinity tests services using session affinity
+func TestAffinity(t *testing.T) {
+	nft, fp := NewFakeProxier(v1.IPv4Protocol)
+
+	makeServiceMap(fp,
+		makeTestService("ns5", "svc5", func(svc *v1.Service) {
+			svc.Spec.Type = "LoadBalancer"
+			svc.Spec.ClusterIP = "172.30.0.45"
+			svc.Spec.Ports = []v1.ServicePort{{
+				Name:     "p80",
+				Port:     80,
+				Protocol: v1.ProtocolTCP,
+				NodePort: 3002,
+			}}
+			svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{
+				IP: "5.6.7.8",
+			}}
+
+			svc.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+			svc.Spec.SessionAffinityConfig = &v1.SessionAffinityConfig{
+				ClientIP: &v1.ClientIPConfig{
+					TimeoutSeconds: new(int32(10800)),
+				},
+			}
+		}),
+	)
+	populateEndpointSlices(fp,
+		makeTestEndpointSlice("ns5", "svc5", 1, func(eps *discovery.EndpointSlice) {
+			eps.AddressType = discovery.AddressTypeIPv4
+			eps.Endpoints = []discovery.Endpoint{{
+				Addresses: []string{"10.180.0.3"},
+				NodeName:  new(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.4"},
+				NodeName:  new(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.5"},
+				NodeName:  new(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.6"},
+				NodeName:  new(testNodeName),
+			}}
+			eps.Ports = []discovery.EndpointPort{{
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
+			}}
+		}),
+	)
+
+	fp.syncProxyRules()
+
+	// For non-affinity services, when you connect, the tracer reports all endpoints
+	// in `output`. For affinity services, if no affinity has yet been established,
+	// then it "randomly" picks one endpoint, records affinity for it, and returns
+	// just that. Further connections will use the established affinity (affinity
+	// expiry is not implemented).
+	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
+		{
+			name:     "clusterIP connection with no affinity picks a random endpoint",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			random:   1,
+			output:   "10.180.0.4:80",
+		},
+		{
+			name:     "clusterIP connection reuses established affinity",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			output:   "10.180.0.4:80",
+		},
+		{
+			name:     "affinity established via clusterIP also applies to LB IP",
+			sourceIP: "10.0.0.2",
+			destIP:   "5.6.7.8",
+			destPort: 80,
+			output:   "10.180.0.4:80",
+			masq:     true,
+		},
+		{
+			name:     "affinity established via clusterIP also applies to NodePort",
+			sourceIP: "10.0.0.2",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			output:   "10.180.0.4:80",
+			masq:     true,
+		},
+		{
+			name:     "LB IP connection by new client with no affinity picks a random endpoint",
+			sourceIP: "10.0.0.3",
+			destIP:   "5.6.7.8",
+			destPort: 80,
+			random:   2,
+			output:   "10.180.0.5:80",
+			masq:     true,
+		},
+		{
+			name:     "LB IP connection reuses established affinity",
+			sourceIP: "10.0.0.3",
+			destIP:   "5.6.7.8",
+			destPort: 80,
+			output:   "10.180.0.5:80",
+			masq:     true,
+		},
+		{
+			name:     "NodePort connection by new client with no affinity picks a random endpoint",
+			sourceIP: "10.0.0.4",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			random:   3,
+			output:   "10.180.0.6:80",
+			masq:     true,
+		},
+		{
+			name:     "NodePort connection reuses established affinity",
+			sourceIP: "10.0.0.4",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			output:   "10.180.0.6:80",
+			masq:     true,
+		},
+	})
+
+	nft.Lock()
+	ep1Affinity := nft.Table.Sets["affinity-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80"]
+	ep2Affinity := nft.Table.Sets["affinity-PCTS6QRA-ns5/svc5/tcp/p80__10.180.0.4/80"]
+	ep3Affinity := nft.Table.Sets["affinity-QR2OSYWX-ns5/svc5/tcp/p80__10.180.0.5/80"]
+	ep4Affinity := nft.Table.Sets["affinity-WLGLN4N3-ns5/svc5/tcp/p80__10.180.0.6/80"]
+
+	// "Expire" all existing affinity
+	ep1Affinity.Elements = nil
+	ep2Affinity.Elements = nil
+	ep3Affinity.Elements = nil
+	ep4Affinity.Elements = nil
+
+	// Manually establish alternate affinity
+	ep3Affinity.Elements = []*knftables.Element{
+		{
+			Set: ep3Affinity.Name,
+			Key: []string{"10.0.0.2"},
+		},
+	}
+	ep4Affinity.Elements = []*knftables.Element{
+		{
+			Set: ep4Affinity.Name,
+			Key: []string{"10.0.0.4"},
+		},
+	}
+	nft.Unlock()
+
+	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
+		{
+			name:     "first client now has affinity for endpoint 3",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			output:   "10.180.0.5:80",
+		},
+		{
+			name:     "second client now has no established affinity",
+			sourceIP: "10.0.0.3",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			random:   0,
+			output:   "10.180.0.3:80",
+		},
+		{
+			name:     "third client now has affinity for endpoint 4",
+			sourceIP: "10.0.0.4",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			output:   "10.180.0.6:80",
+			masq:     true,
+		},
+	})
+}
+
 // assertNumOperations asserts that the last transaction on nft had a number of operations
 // equal to the sum of the values in ops[]. (ops is multiple values just for ease of
 // explaining the math; see the callers below.)
