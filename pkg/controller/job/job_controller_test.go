@@ -5781,7 +5781,7 @@ func TestJobPodLookup(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		sharedInformerFactory.Batch().V1().Jobs().Informer().GetIndexer().Add(tc.job)
-		if jobs := manager.getPodJobs(tc.pod); len(jobs) > 0 {
+		if jobs := manager.getPodJobs(klog.FromContext(ctx), tc.pod); len(jobs) > 0 {
 			if got, want := len(jobs), 1; got != want {
 				t.Errorf("len(jobs) = %v, want %v", got, want)
 			}

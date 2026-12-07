@@ -117,11 +117,11 @@ func NewComposedGarbageCollector(
 
 // resyncMonitors starts or stops resource monitors as needed to ensure that all
 // (and only) those resources present in the map are monitored.
-func (gc *GarbageCollector) resyncMonitors(logger klog.Logger, deletableResources map[schema.GroupVersionResource]struct{}) error {
-	if err := gc.dependencyGraphBuilder.syncMonitors(logger, deletableResources); err != nil {
+func (gc *GarbageCollector) resyncMonitors(ctx context.Context, deletableResources map[schema.GroupVersionResource]struct{}) error {
+	if err := gc.dependencyGraphBuilder.syncMonitors(ctx, deletableResources); err != nil {
 		return err
 	}
-	gc.dependencyGraphBuilder.startMonitors(logger)
+	gc.dependencyGraphBuilder.startMonitors(klog.FromContext(ctx))
 	return nil
 }
 
@@ -171,7 +171,7 @@ func (gc *GarbageCollector) Run(ctx context.Context, workers int, initialSyncTim
 			wait.UntilWithContext(ctx, gc.runAttemptToDeleteWorker, 1*time.Second)
 		})
 		wg.Go(func() {
-			wait.Until(func() { gc.runAttemptToOrphanWorker(logger) }, 1*time.Second, ctx.Done())
+			wait.UntilWithContext(ctx, func(context.Context) { gc.runAttemptToOrphanWorker(ctx) }, 1*time.Second)
 		})
 	}
 	<-ctx.Done()
@@ -220,7 +220,7 @@ func (gc *GarbageCollector) Sync(ctx context.Context, discoveryClient discovery.
 		// Resetting the REST mapper will also invalidate the underlying discovery
 		// client. This is a leaky abstraction and assumes behavior about the REST
 		// mapper, but we'll deal with it for now.
-		gc.restMapper.Reset()
+		meta.ToResettableRESTMapperWithContext(gc.restMapper).ResetWithContext(ctx)
 		logger.V(4).Info("reset restmapper")
 
 		// Perform the monitor resync and wait for controllers to report cache sync.
@@ -232,8 +232,8 @@ func (gc *GarbageCollector) Sync(ctx context.Context, discoveryClient discovery.
 		// discovery call if the resources appeared in-between the calls. In that
 		// case, the restMapper will fail to map some of newResources until the next
 		// attempt.
-		if err := gc.resyncMonitors(logger, newResources); err != nil {
-			utilruntime.HandleError(fmt.Errorf("failed to sync resource monitors: %w", err))
+		if err := gc.resyncMonitors(ctx, newResources); err != nil {
+			utilruntime.HandleErrorWithContext(ctx, err, "Failed to sync resource monitors")
 			metrics.GarbageCollectorResourcesSyncError.Inc()
 			return
 		}
@@ -249,7 +249,7 @@ func (gc *GarbageCollector) Sync(ctx context.Context, discoveryClient discovery.
 		if cacheSynced {
 			logger.V(2).Info("synced garbage collector")
 		} else {
-			utilruntime.HandleError(fmt.Errorf("timed out waiting for dependency graph builder sync during GC sync"))
+			utilruntime.HandleErrorWithContext(ctx, nil, "Timed out waiting for dependency graph builder sync during GC sync")
 			metrics.GarbageCollectorResourcesSyncError.Inc()
 		}
 
@@ -319,7 +319,7 @@ const (
 func (gc *GarbageCollector) attemptToDeleteWorker(ctx context.Context, item interface{}) workQueueItemAction {
 	n, ok := item.(*node)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("expect *node, got %#v", item))
+		utilruntime.HandleErrorWithContext(ctx, nil, "Expected *node", "item", item)
 		return forgetItem
 	}
 
@@ -359,7 +359,7 @@ func (gc *GarbageCollector) attemptToDeleteWorker(ctx context.Context, item inte
 			// For now, log the error and retry.
 			logger.V(5).Info("error syncing item", "item", n.identity, "err", err)
 		} else {
-			utilruntime.HandleError(fmt.Errorf("error syncing item %s: %v", n, err))
+			utilruntime.HandleErrorWithContext(ctx, err, "Error syncing item", "item", n.identity)
 		}
 		// retry if garbage collection of an object failed.
 		return requeueItem
@@ -407,7 +407,7 @@ func (gc *GarbageCollector) isDangling(ctx context.Context, reference metav1.Own
 	// ii) should update the object to remove such references. This is to
 	// prevent objects having references to an old resource from being
 	// deleted during a cluster upgrade.
-	resource, namespaced, err := gc.apiResource(reference.APIVersion, reference.Kind)
+	resource, namespaced, err := gc.apiResource(ctx, reference.APIVersion, reference.Kind)
 	if err != nil {
 		return false, nil, err
 	}
@@ -515,7 +515,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 	// TODO: It's only necessary to talk to the API server if this is a
 	// "virtual" node. The local graph could lag behind the real status, but in
 	// practice, the difference is small.
-	latest, err := gc.getObject(item.identity)
+	latest, err := gc.getObject(ctx, item.identity)
 	switch {
 	case errors.IsNotFound(err):
 		// the GraphBuilder can add "virtual" node for an owner that doesn't
@@ -541,7 +541,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 	// TODO: attemptToOrphanWorker() routine is similar. Consider merging
 	// attemptToOrphanWorker() into attemptToDeleteItem() as well.
 	if item.isDeletingDependents() {
-		return gc.processDeletingDependentsItem(logger, item)
+		return gc.processDeletingDependentsItem(ctx, item)
 	}
 
 	// compute if we should delete the item
@@ -586,8 +586,8 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 		if err != nil {
 			return err
 		}
-		_, err = gc.patch(item, p, func(n *node) ([]byte, error) {
-			return gc.deleteOwnerRefJSONMergePatch(n, ownerUIDs...)
+		_, err = gc.patch(ctx, item, p, func(ctx context.Context, n *node) ([]byte, error) {
+			return gc.deleteOwnerRefJSONMergePatch(ctx, n, ownerUIDs...)
 		})
 		return err
 	case len(waitingForDependentsDeletion) != 0 && item.dependentsLength() != 0:
@@ -607,7 +607,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 				if err != nil {
 					return err
 				}
-				if _, err := gc.patch(item, patch, gc.unblockOwnerReferencesJSONMergePatch); err != nil {
+				if _, err := gc.patch(ctx, item, patch, gc.unblockOwnerReferencesJSONMergePatch); err != nil {
 					return err
 				}
 				break
@@ -622,7 +622,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 		// FinalizerDeletingDependents from the item, resulting in the final
 		// deletion of the item.
 		policy := metav1.DeletePropagationForeground
-		err := gc.deleteObject(item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
+		err := gc.deleteObject(ctx, item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
 		if errors.IsNotFound(err) {
 			gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
 			return enqueuedVirtualDeleteEventErr
@@ -648,7 +648,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 			"item", item.identity,
 			"propagationPolicy", policy,
 		)
-		err := gc.deleteObject(item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
+		err := gc.deleteObject(ctx, item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
 		if errors.IsNotFound(err) {
 			gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
 			return enqueuedVirtualDeleteEventErr
@@ -658,11 +658,12 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 }
 
 // process item that's waiting for its dependents to be deleted
-func (gc *GarbageCollector) processDeletingDependentsItem(logger klog.Logger, item *node) error {
+func (gc *GarbageCollector) processDeletingDependentsItem(ctx context.Context, item *node) error {
+	logger := klog.FromContext(ctx)
 	blockingDependents := item.blockingDependents()
 	if len(blockingDependents) == 0 {
 		logger.V(2).Info("remove DeleteDependents finalizer for item", "item", item.identity)
-		return gc.removeFinalizer(logger, item, metav1.FinalizerDeleteDependents)
+		return gc.removeFinalizer(ctx, item, metav1.FinalizerDeleteDependents)
 	}
 	for _, dep := range blockingDependents {
 		if !dep.isDeletingDependents() {
@@ -677,7 +678,8 @@ func (gc *GarbageCollector) processDeletingDependentsItem(logger klog.Logger, it
 }
 
 // dependents are copies of pointers to the owner's dependents, they don't need to be locked.
-func (gc *GarbageCollector) orphanDependents(logger klog.Logger, owner objectReference, dependents []*node) error {
+func (gc *GarbageCollector) orphanDependents(ctx context.Context, owner objectReference, dependents []*node) error {
+	logger := klog.FromContext(ctx)
 	errCh := make(chan error, len(dependents))
 	wg := sync.WaitGroup{}
 	wg.Add(len(dependents))
@@ -690,8 +692,8 @@ func (gc *GarbageCollector) orphanDependents(logger klog.Logger, owner objectRef
 				errCh <- fmt.Errorf("orphaning %s failed, %v", dependent.identity, err)
 				return
 			}
-			_, err = gc.patch(dependent, p, func(n *node) ([]byte, error) {
-				return gc.deleteOwnerRefJSONMergePatch(n, owner.UID)
+			_, err = gc.patch(ctx, dependent, p, func(ctx context.Context, n *node) ([]byte, error) {
+				return gc.deleteOwnerRefJSONMergePatch(ctx, n, owner.UID)
 			})
 			// note that if the target ownerReference doesn't exist in the
 			// dependent, strategic merge patch will NOT return an error.
@@ -715,8 +717,8 @@ func (gc *GarbageCollector) orphanDependents(logger klog.Logger, owner objectRef
 	return nil
 }
 
-func (gc *GarbageCollector) runAttemptToOrphanWorker(logger klog.Logger) {
-	for gc.processAttemptToOrphanWorker(logger) {
+func (gc *GarbageCollector) runAttemptToOrphanWorker(ctx context.Context) {
+	for gc.processAttemptToOrphanWorker(ctx) {
 	}
 }
 
@@ -725,14 +727,14 @@ func (gc *GarbageCollector) runAttemptToOrphanWorker(logger klog.Logger) {
 // OwnerReferences of its dependents, and finally updates the owner to remove
 // the "Orphan" finalizer. The node is added back into the attemptToOrphan if any of
 // these steps fail.
-func (gc *GarbageCollector) processAttemptToOrphanWorker(logger klog.Logger) bool {
+func (gc *GarbageCollector) processAttemptToOrphanWorker(ctx context.Context) bool {
 	item, quit := gc.attemptToOrphan.Get()
 	if quit {
 		return false
 	}
 	defer gc.attemptToOrphan.Done(item)
 
-	action := gc.attemptToOrphanWorker(logger, item)
+	action := gc.attemptToOrphanWorker(ctx, item)
 	switch action {
 	case forgetItem:
 		gc.attemptToOrphan.Forget(item)
@@ -743,10 +745,11 @@ func (gc *GarbageCollector) processAttemptToOrphanWorker(logger klog.Logger) boo
 	return true
 }
 
-func (gc *GarbageCollector) attemptToOrphanWorker(logger klog.Logger, item interface{}) workQueueItemAction {
+func (gc *GarbageCollector) attemptToOrphanWorker(ctx context.Context, item interface{}) workQueueItemAction {
+	logger := klog.FromContext(ctx)
 	owner, ok := item.(*node)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("expect *node, got %#v", item))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Expected *node", "item", item)
 		return forgetItem
 	}
 	// we don't need to lock each element, because they never get updated
@@ -757,15 +760,15 @@ func (gc *GarbageCollector) attemptToOrphanWorker(logger klog.Logger, item inter
 	}
 	owner.dependentsLock.RUnlock()
 
-	err := gc.orphanDependents(logger, owner.identity, dependents)
+	err := gc.orphanDependents(ctx, owner.identity, dependents)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("orphanDependents for %s failed with %v", owner.identity, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "orphanDependents failed", "owner", owner.identity)
 		return requeueItem
 	}
 	// update the owner, remove "orphaningFinalizer" from its finalizers list
-	err = gc.removeFinalizer(logger, owner, metav1.FinalizerOrphanDependents)
+	err = gc.removeFinalizer(ctx, owner, metav1.FinalizerOrphanDependents)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("removeOrphanFinalizer for %s failed with %v", owner.identity, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "removeOrphanFinalizer failed", "owner", owner.identity)
 		return requeueItem
 	}
 	return forgetItem

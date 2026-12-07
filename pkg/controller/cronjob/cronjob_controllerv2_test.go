@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/utils/ptr"
 
@@ -1767,7 +1768,7 @@ func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 				return tt.now
 			}
 
-			jm.enqueueController(tt.cronJob)
+			jm.enqueueController(klog.FromContext(ctx), tt.cronJob)
 			jm.processNextWorkItem(ctx)
 
 			if len(tt.expectedDeletedJobs) != len(jobControl.DeleteJobName) {
@@ -1819,7 +1820,7 @@ func TestControllerV2JobAlreadyExistsButNotInActiveStatus(t *testing.T) {
 	jm.cronJobControl = cronJobControl
 	jm.now = justBeforeTheHour
 
-	jm.enqueueController(cjCopy)
+	jm.enqueueController(klog.FromContext(ctx), cjCopy)
 	jm.processNextWorkItem(ctx)
 
 	if len(cronJobControl.Updates) != 1 {
@@ -1883,7 +1884,7 @@ func TestControllerV2JobAlreadyExistsButDifferentOwner(t *testing.T) {
 	jm.cronJobControl = cronJobControl
 	jm.now = justBeforeTheHour
 
-	jm.enqueueController(cjCopy)
+	jm.enqueueController(klog.FromContext(ctx), cjCopy)
 	jm.processNextWorkItem(ctx)
 
 	if len(cronJobControl.Updates) != 0 {
