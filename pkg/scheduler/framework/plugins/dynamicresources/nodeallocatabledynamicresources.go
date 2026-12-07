@@ -17,6 +17,7 @@ limitations under the License.
 package dynamicresources
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -114,17 +115,51 @@ func allocationHasNodeAllocatableMapping(alloc *resourceapi.AllocationResult, no
 	return false
 }
 
-// nodeAllocatableSlicesByPool returns the slices that have devices with node allocatable resources, by pool name.
-func nodeAllocatableSlicesByPool(slices []*draapi.ResourceSlice) map[string][]*draapi.ResourceSlice {
+func hasNodeAllocatableResources(slice *draapi.ResourceSlice) bool {
+	return slices.ContainsFunc(slice.Spec.Devices, func(d draapi.Device) bool {
+		return len(d.NodeAllocatableResources) > 0
+	})
+}
+
+// nodeAllocatableSlicesByPool returns the slices that have devices with node
+// allocatable resources, by pool name. Older generations of a pool are ignored
+// once a newer generation is complete.
+func nodeAllocatableSlicesByPool(resourceSlices []*draapi.ResourceSlice) map[string][]*draapi.ResourceSlice {
+	if !slices.ContainsFunc(resourceSlices, hasNodeAllocatableResources) {
+		return nil
+	}
+
+	byPool := make(map[poolID][]*draapi.ResourceSlice)
+	for _, slice := range resourceSlices {
+		id := poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}
+		byPool[id] = append(byPool[id], slice)
+	}
+
 	pools := make(map[string][]*draapi.ResourceSlice)
-	for _, slice := range slices {
-		for i := range slice.Spec.Devices {
-			if len(slice.Spec.Devices[i].NodeAllocatableResources) > 0 {
-				pool := slice.Spec.Pool.Name.String()
-				pools[pool] = append(pools[pool], slice)
-				break
+	for id, poolSlices := range byPool {
+		slices.SortStableFunc(poolSlices, func(a, b *draapi.ResourceSlice) int {
+			return cmp.Compare(b.Spec.Pool.Generation, a.Spec.Pool.Generation)
+		})
+
+		// Drop slices older than the newest complete generation (slice count >= ResourceSliceCount).
+		// While a newer multi-slice generation is still incomplete, older slices are kept so
+		// pre-allocated devices missing from the partial generation are still accounted for,
+		// with newest-first order giving precedence to devices already published in the new generation.
+		start := 0
+		for i, slice := range poolSlices {
+			if slice.Spec.Pool.Generation != poolSlices[start].Spec.Pool.Generation {
+				if int64(i-start) >= poolSlices[start].Spec.Pool.ResourceSliceCount {
+					poolSlices = poolSlices[:i]
+					break
+				}
+				start = i
 			}
 		}
+
+		if !slices.ContainsFunc(poolSlices, hasNodeAllocatableResources) {
+			continue
+		}
+		pools[id.pool.String()] = append(pools[id.pool.String()], poolSlices...)
 	}
 	return pools
 }
@@ -137,8 +172,13 @@ func nodeAllocatableDevice(nodeAllocatableSlices map[string][]*draapi.ResourceSl
 		}
 		for i := range slice.Spec.Devices {
 			device := &slice.Spec.Devices[i]
-			if device.Name.String() == result.Device && len(device.NodeAllocatableResources) > 0 {
-				return device
+			if device.Name.String() == result.Device {
+				// Slices are ordered newest generation first; stop at the first match
+				// so a newer slice removing NodeAllocatableResources does not fall back to an older slice.
+				if len(device.NodeAllocatableResources) > 0 {
+					return device
+				}
+				return nil
 			}
 		}
 	}
