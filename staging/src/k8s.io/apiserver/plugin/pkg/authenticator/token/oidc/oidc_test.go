@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -5187,4 +5188,181 @@ func testContext(t *testing.T) context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	return ctx
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("read failure")
+}
+
+func TestReadLimitedBody(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		limit     int64
+		want      string
+		wantError bool
+	}{
+		{
+			name:  "empty body",
+			input: "",
+			limit: 10,
+			want:  "",
+		},
+		{
+			name:  "under limit",
+			input: "hello",
+			limit: 10,
+			want:  "hello",
+		},
+		{
+			name:  "exact limit",
+			input: "0123456789",
+			limit: 10,
+			want:  "0123456789",
+		},
+		{
+			name:      "exceeds limit",
+			input:     "0123456789a",
+			limit:     10,
+			wantError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readLimitedBody(strings.NewReader(tc.input), tc.limit)
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error, got nil (data=%q)", string(got))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %q, want %q", string(got), tc.want)
+			}
+		})
+	}
+}
+
+func TestMetricsRoundTripperBodyLimitAndError(t *testing.T) {
+	const jwksURL = "https://issuer.example.com/jwks"
+
+	t.Run("oversized response returns nil response and closes body", func(t *testing.T) {
+		body := &trackingReadCloser{
+			Reader: bytes.NewReader(bytes.Repeat([]byte("a"), int(maxOIDCResponseBytes)+1)),
+		}
+		rt := &metricsRoundTripper{
+			jwksURL:          jwksURL,
+			jwtIssuer:        "https://issuer.example.com",
+			shouldRecordFunc: func() bool { return true },
+			base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       body,
+				}, nil
+			}),
+		}
+
+		req, err := http.NewRequestWithContext(testContext(t), http.MethodGet, jwksURL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			t.Fatalf("expected error for oversized JWKS response, got nil")
+		}
+		if resp != nil {
+			t.Fatalf("expected nil response on error, got %+v", resp)
+		}
+		if !body.closed.Load() {
+			t.Fatalf("expected response body to be closed")
+		}
+	})
+
+	t.Run("read error returns nil response and closes body", func(t *testing.T) {
+		body := &trackingReadCloser{Reader: errReader{}}
+		rt := &metricsRoundTripper{
+			jwksURL:          jwksURL,
+			jwtIssuer:        "https://issuer.example.com",
+			shouldRecordFunc: func() bool { return true },
+			base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       body,
+				}, nil
+			}),
+		}
+
+		req, err := http.NewRequestWithContext(testContext(t), http.MethodGet, jwksURL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			t.Fatalf("expected error on body read failure, got nil")
+		}
+		if resp != nil {
+			t.Fatalf("expected nil response on error, got %+v", resp)
+		}
+		if !body.closed.Load() {
+			t.Fatalf("expected response body to be closed")
+		}
+	})
+}
+
+func TestGetClaimJWTResponseSizeLimit(t *testing.T) {
+	t.Run("within limit", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+				t.Errorf("got Authorization header %q, want %q", got, "Bearer test-token")
+			}
+			_, _ = w.Write([]byte("header.payload.sig"))
+		}))
+		defer srv.Close()
+
+		got, err := getClaimJWT(testContext(t), srv.Client(), srv.URL, "test-token")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "header.payload.sig" {
+			t.Fatalf("got %q, want %q", got, "header.payload.sig")
+		}
+	})
+
+	t.Run("exceeds limit", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), int(maxOIDCResponseBytes)+1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(oversized)
+		}))
+		defer srv.Close()
+
+		_, err := getClaimJWT(testContext(t), srv.Client(), srv.URL, "")
+		if err == nil {
+			t.Fatalf("expected error for oversized distributed claim response, got nil")
+		}
+		if !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
