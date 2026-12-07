@@ -88,20 +88,40 @@ func (c *dispatcher) Dispatch(ctx context.Context, a admission.Attributes, o adm
 			// TODO: add metrics for ignored error here
 			return
 		case admissionregistrationv1.Fail:
-			var message string
 			if binding == nil {
-				message = fmt.Errorf("failed to configure policy: %w", err).Error()
-			} else {
-				message = fmt.Errorf("failed to configure binding: %w", err).Error()
+				deniedDecisions = append(deniedDecisions, policyDecisionWithMetadata{
+					PolicyDecision: PolicyDecision{
+						Action:  ActionDeny,
+						Message: fmt.Errorf("failed to configure policy: %w", err).Error(),
+					},
+					Definition: definition,
+				})
+				return
 			}
-			deniedDecisions = append(deniedDecisions, policyDecisionWithMetadata{
-				PolicyDecision: PolicyDecision{
-					Action:  ActionDeny,
-					Message: message,
-				},
-				Definition: definition,
-				Binding:    binding,
-			})
+			// Misconfigurations of a binding are enforced according to its validationActions.
+			message := fmt.Errorf("failed to configure binding: %w", err).Error()
+			for _, action := range binding.Spec.ValidationActions {
+				switch action {
+				case admissionregistrationv1.Deny:
+					deniedDecisions = append(deniedDecisions, policyDecisionWithMetadata{
+						PolicyDecision: PolicyDecision{
+							Action:  ActionDeny,
+							Message: message,
+						},
+						Definition: definition,
+						Binding:    binding,
+					})
+				case admissionregistrationv1.Audit:
+					validationFailures = append(validationFailures, ValidationFailureValue{
+						Message:           message,
+						ValidationActions: binding.Spec.ValidationActions,
+						Binding:           binding.Name,
+						Policy:            binding.Spec.PolicyName,
+					})
+				case admissionregistrationv1.Warn:
+					warning.AddWarning(ctx, "", fmt.Sprintf("Validation failed for ValidatingAdmissionPolicy '%s' with binding '%s': %s", definition.Name, binding.Name, message))
+				}
+			}
 		default:
 			deniedDecisions = append(deniedDecisions, policyDecisionWithMetadata{
 				PolicyDecision: PolicyDecision{

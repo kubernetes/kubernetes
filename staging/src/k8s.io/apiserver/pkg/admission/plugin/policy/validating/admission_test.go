@@ -1345,6 +1345,55 @@ func TestAllValidationActions(t *testing.T) {
 	require.ErrorContains(t, err, "I'm sorry Dave")
 }
 
+// A binding misconfiguration, here params that cannot be found, is a failure
+// under the policy's Fail failurePolicy and must be enforced according to
+// the binding's validationActions like any other validation failure.
+func TestValidationActionsForMissingParams(t *testing.T) {
+	compiler := &fakeCompiler{}
+	matcher := &fakeMatcher{
+		DefaultMatch: true,
+	}
+	testContext := setupFakeTest(t, compiler, matcher)
+
+	compiler.RegisterDefinition(denyPolicy, func(ctx context.Context, matchedResource schema.GroupVersionResource, versionedAttr *admission.VersionedAttributes, versionedParams runtime.Object, namespace *v1.Namespace, runtimeCELCostBudget int64, authz authorizer.UnconditionalAuthorizer) validating.ValidateResult {
+		return validating.ValidateResult{}
+	})
+
+	warnAndAuditBinding := denyBinding.DeepCopy()
+	warnAndAuditBinding.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn, admissionregistrationv1.Audit}
+
+	// fakeParams is intentionally not created.
+	require.NoError(t, testContext.UpdateAndWait(denyPolicy, warnAndAuditBinding))
+
+	attr := attributeRecord(nil, fakeParams, admission.Create)
+	warningRecorder := newWarningRecorder()
+	warnCtx := warning.WithWarningRecorder(testContext, warningRecorder)
+	err := testContext.Plugin.Dispatch(
+		warnCtx,
+		attr,
+		&admission.RuntimeObjectInterfaces{},
+	)
+	require.NoError(t, err)
+
+	expectedMessage := "failed to configure binding: no params found for policy binding with `Deny` parameterNotFoundAction"
+	require.Equal(t, 1, warningRecorder.len())
+	require.True(t, warningRecorder.hasWarning("Validation failed for ValidatingAdmissionPolicy 'denypolicy.example.com' with binding 'denybinding.example.com': "+expectedMessage))
+
+	annotations := attr.GetAnnotations(auditinternal.LevelMetadata)
+	require.Len(t, annotations, 1)
+	valueJson, ok := annotations["validation.policy.admission.k8s.io/validation_failure"]
+	require.True(t, ok)
+	var value []validating.ValidationFailureValue
+	require.NoError(t, utiljson.Unmarshal([]byte(valueJson), &value))
+	require.Equal(t, []validating.ValidationFailureValue{{
+		ExpressionIndex:   0,
+		Message:           expectedMessage,
+		ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn, admissionregistrationv1.Audit},
+		Binding:           "denybinding.example.com",
+		Policy:            denyPolicy.Name,
+	}}, value)
+}
+
 func TestNamespaceParamRefName(t *testing.T) {
 	compiler := &fakeCompiler{}
 	matcher := &fakeMatcher{
