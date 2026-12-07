@@ -1099,7 +1099,7 @@ func buildKubeletClientConfig(ctx context.Context, s *options.KubeletServer, tp 
 	}
 
 	if len(s.BootstrapKubeconfig) > 0 {
-		if err := bootstrap.LoadClientCert(ctx, s.KubeConfig, s.BootstrapKubeconfig, s.CertDirectory, nodeName); err != nil {
+		if err := bootstrap.LoadClientCert(ctx, s.KubeConfig, s.BootstrapKubeconfig, s.CertDirectory, nodeName, s.ClientCertificateKeyAlgorithm); err != nil {
 			return nil, nil, err
 		}
 	}

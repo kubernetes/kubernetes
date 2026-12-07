@@ -17,10 +17,13 @@ limitations under the License.
 package keyalgorithm
 
 import (
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rsa"
+	"math/big"
 	"testing"
 
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
@@ -36,13 +39,13 @@ func TestKeyGeneratorFunc(t *testing.T) {
 		wantErr   bool
 	}{
 		{
-			name:      "nil defaults to ECDSA P-256",
+			name:      "nil defaults to ECDSA P-384",
 			algorithm: nil,
 			wantType:  "*ecdsa.PrivateKey",
 			validate: func(t *testing.T, key interface{}) {
 				k := key.(*ecdsa.PrivateKey)
-				if k.Curve != elliptic.P256() {
-					t.Errorf("expected P-256 curve, got %s", k.Curve.Params().Name)
+				if k.Curve != elliptic.P384() {
+					t.Errorf("expected P-384 curve, got %s", k.Curve.Params().Name)
 				}
 			},
 		},
@@ -161,6 +164,22 @@ func TestKeyGeneratorFunc(t *testing.T) {
 				t.Fatal("expected non-nil public key")
 			}
 			tc.validate(t, key)
+			want := ptr.Deref(tc.algorithm, kubeletconfig.CertificateKeyAlgorithmDefault)
+			if got, ok := CertificateKeyAlgorithmType(key.Public()); !ok || got != want {
+				t.Errorf("CertificateKeyAlgorithmType() = %q, %t, want %q, true", got, ok, want)
+			}
 		})
+	}
+}
+
+func TestCertificateKeyAlgorithmTypeUnsupported(t *testing.T) {
+	for _, pub := range []crypto.PublicKey{
+		&ecdsa.PublicKey{Curve: elliptic.P521()},
+		&rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), 1023)},
+		ed25519.PublicKey{},
+	} {
+		if got, ok := CertificateKeyAlgorithmType(pub); ok {
+			t.Errorf("CertificateKeyAlgorithmType(%T) = %q, want unsupported", pub, got)
+		}
 	}
 }

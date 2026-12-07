@@ -17,6 +17,7 @@ limitations under the License.
 package bootstrap
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -37,8 +38,11 @@ import (
 	certificatesclient "k8s.io/client-go/kubernetes/typed/certificates/v1beta1"
 	restclient "k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
+	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/certificate"
 	"k8s.io/client-go/util/keyutil"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/certificate/keyalgorithm"
 )
 
 func copyFile(src, dst string) (err error) {
@@ -478,4 +482,160 @@ func (c fakeClient) generateCSR() runtime.Object {
 		},
 	}
 	return &csr
+}
+
+func TestLoadOrGenerateKey(t *testing.T) {
+	const (
+		p256 = kubeletconfig.CertificateKeyAlgorithmECDSAP256
+		p384 = kubeletconfig.CertificateKeyAlgorithmECDSAP384
+	)
+	newKey := func(algorithm kubeletconfig.CertificateKeyAlgorithmType) []byte {
+		t.Helper()
+		key, err := keyalgorithm.KeyGeneratorFunc(&algorithm)()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := keyutil.MarshalPrivateKeyToPEM(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	legacy, cached, defaultKey := newKey(p256), newKey(p256), newKey(p384)
+	tests := []struct {
+		name      string
+		algorithm *kubeletconfig.CertificateKeyAlgorithmType
+		legacy    []byte
+		cached    []byte
+		wantReuse []byte
+	}{
+		{name: "no key, P-256", algorithm: new(p256)},
+		{name: "no key, ML-DSA-65", algorithm: new(kubeletconfig.CertificateKeyAlgorithmMLDSA65)},
+		{name: "default reuses cached P-384 key", cached: defaultKey, wantReuse: defaultKey},
+		{name: "reuse matching legacy key", algorithm: new(p256), legacy: legacy, wantReuse: legacy},
+		{name: "default ignores legacy P-256 key", legacy: legacy},
+		{name: "prefer algorithm-specific key", algorithm: new(p256), legacy: legacy, cached: cached, wantReuse: cached},
+		{name: "replace mismatched cache", algorithm: new(p256), cached: newKey(p384)},
+		{name: "replace corrupt cache", algorithm: new(p256), cached: []byte("not a key")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := certificate.NewFileStoreWithLogger(ktesting.Init(t).Logger(), "kubelet-client", dir, dir, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := p384
+			if tc.algorithm != nil {
+				want = *tc.algorithm
+			}
+			legacyPath := filepath.Join(dir, "kubelet-client.key.tmp")
+			keyPath := filepath.Join(dir, "kubelet-client.key."+string(want)+".tmp")
+			if tc.legacy != nil {
+				if err := keyutil.WriteKey(legacyPath, tc.legacy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cached != nil {
+				if err := keyutil.WriteKey(keyPath, tc.cached); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			data, err := loadOrGenerateKey(store, dir, tc.algorithm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantReuse != nil && !bytes.Equal(data, tc.wantReuse) {
+				t.Error("did not reuse the expected key")
+			}
+			key, err := keyutil.ParsePrivateKeyPEM(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !keyMatches(want, key) {
+				t.Errorf("returned key does not match algorithm %s", want)
+			}
+			old, err := os.ReadFile(legacyPath)
+			if tc.legacy == nil {
+				if !os.IsNotExist(err) {
+					t.Error("unexpected legacy cache file")
+				}
+			} else if err != nil || !bytes.Equal(old, tc.legacy) {
+				t.Errorf("legacy cache changed before issuance: %v", err)
+			}
+			if tc.cached != nil || tc.wantReuse == nil {
+				if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, data) {
+					t.Errorf("algorithm-specific cache does not match returned key: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadOrGenerateKeyFromStore(t *testing.T) {
+	dir := t.TempDir()
+	store, err := certificate.NewFileStoreWithLogger(ktesting.Init(t).Logger(), "kubelet-client", dir, dir, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256 := kubeletconfig.CertificateKeyAlgorithmECDSAP256
+	cert, key, err := certutil.GenerateSelfSignedCertKeyWithOptions(certutil.SelfSignedCertKeyOptions{
+		Host:        "test-node",
+		GenerateKey: keyalgorithm.KeyGeneratorFunc(&p256),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(cert, key); err != nil {
+		t.Fatal(err)
+	}
+
+	matching, err := loadOrGenerateKey(store, dir, &p256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(matching, key) {
+		t.Error("expected the stored P-256 key to be reused")
+	}
+	data, err := loadOrGenerateKey(store, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := keyutil.ParsePrivateKeyPEM(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !keyMatches(kubeletconfig.CertificateKeyAlgorithmECDSAP384, generated) {
+		t.Error("expected a new P-384 key instead of the stored P-256 key")
+	}
+}
+
+func TestRemoveTmpKeyFiles(t *testing.T) {
+	dir := t.TempDir()
+	remove := []string{"kubelet-client.key.tmp", "kubelet-client.key.ECDSA-P256.tmp", "kubelet-client.key.ML-DSA-87.tmp"}
+	keep := []string{"kubelet-client.key", "kubelet-client.key.tmp.bak", "kubelet-client.key.backup.tmp", "kubelet-server.key.tmp"}
+	for _, name := range append(remove, keep...) {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	directory := "kubelet-client.key.RSA-2048.tmp"
+	if err := os.Mkdir(filepath.Join(dir, directory), 0700); err != nil {
+		t.Fatal(err)
+	}
+	keep = append(keep, directory)
+
+	removeTmpKeyFiles(ktesting.Init(t).Logger(), dir)
+	for _, name := range remove {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be removed, stat error: %v", name, err)
+		}
+	}
+	for _, name := range keep {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("expected %s to be preserved: %v", name, err)
+		}
+	}
 }
