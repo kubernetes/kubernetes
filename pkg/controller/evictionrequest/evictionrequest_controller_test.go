@@ -608,8 +608,8 @@ func conditionApplyConf(
 		WithLastTransitionTime(metav1.Time{Time: now})
 }
 
-// TestEvictionCreationPreservesExistingOwners keeps the eviction informer stale while two
-// requests sync, then advances it to verify that metadata reconciliation attaches both owners.
+// Concurrent requests for the same Pod could overwrite the first request's owner reference
+// and label. Deleting the second request could then garbage-collect an Eviction still needed by the first.
 func TestEvictionCreationPreservesExistingOwners(t *testing.T) {
 	ctx := t.Context()
 	client := fake.NewClientset()
@@ -632,11 +632,8 @@ func TestEvictionCreationPreservesExistingOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"a", "b"} {
-		request := mkValidEvictionRequest(pod.Name, string(pod.UID), setERRequester(name+".example.com/requester"))
-		request.Name = name
-		request.Namespace = pod.Namespace
-		request.UID = types.UID(name)
-		request.Generation = 1
+		request := mkValidEvictionRequest(pod.Name, string(pod.UID),
+			setERMeta(name, pod.Namespace), setERRequester(name+".example.com/requester"))
 		if err := requests.Informer().GetStore().Add(request); err != nil {
 			t.Fatal(err)
 		}

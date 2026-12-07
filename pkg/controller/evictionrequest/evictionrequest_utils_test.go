@@ -1152,6 +1152,15 @@ func mkValidEvictionRequest(podName, podUID string, tweaks ...func(obj *lifecycl
 	return obj
 }
 
+func setERMeta(name, namespace string) func(obj *lifecyclev1alpha1.EvictionRequest) {
+	return func(obj *lifecyclev1alpha1.EvictionRequest) {
+		obj.Name = name
+		obj.Namespace = namespace
+		obj.UID = apimachinerytypes.UID(name)
+		obj.Generation = 1
+	}
+}
+
 func setERIntent(intent lifecyclev1alpha1.EvictionRequestIntent) func(obj *lifecyclev1alpha1.EvictionRequest) {
 	return func(obj *lifecyclev1alpha1.EvictionRequest) {
 		obj.Spec.Intent = intent
