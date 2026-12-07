@@ -56,6 +56,8 @@ type claimInfoCache struct {
 	sync.RWMutex
 	checkpointer state.Checkpointer
 	claimInfo    map[string]*ClaimInfo
+	// preparing counts the running prepareResources calls per pod.
+	preparing map[types.UID]int
 }
 
 // newClaimInfoFromClaim creates a new claim info from a resource claim.
@@ -293,6 +295,31 @@ func (cache *claimInfoCache) withRLock(f func() error) error {
 	cache.RLock()
 	defer cache.RUnlock()
 	return f()
+}
+
+// startPreparing records that prepareResources is running for the pod until
+// the returned function is called. prepareResources calls the driver without
+// holding the cache lock, so isPreparing is how unprepareResources finds out.
+func (cache *claimInfoCache) startPreparing(podUID types.UID) (done func()) {
+	cache.Lock()
+	defer cache.Unlock()
+	if cache.preparing == nil {
+		cache.preparing = make(map[types.UID]int)
+	}
+	cache.preparing[podUID]++
+	return func() {
+		cache.Lock()
+		defer cache.Unlock()
+		if cache.preparing[podUID]--; cache.preparing[podUID] == 0 {
+			delete(cache.preparing, podUID)
+		}
+	}
+}
+
+// isPreparing reports whether prepareResources is running for the pod.
+// The caller must hold the cache lock.
+func (cache *claimInfoCache) isPreparing(podUID types.UID) bool {
+	return cache.preparing[podUID] > 0
 }
 
 // add adds a new claim info object into the claim info cache.
