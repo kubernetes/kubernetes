@@ -26,7 +26,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	auditinternal "k8s.io/apiserver/pkg/apis/audit"
 	"k8s.io/apiserver/pkg/audit"
@@ -137,14 +136,13 @@ func withFailedRequestAudit(failedHandler http.Handler, statusErr *apierrors.Sta
 func failedErrorHandler(s runtime.NegotiatedSerializer, statusError *apierrors.StatusError) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		ctx := req.Context()
-		requestInfo, found := request.RequestInfoFrom(ctx)
-		if !found {
+		if _, found := request.RequestInfoFrom(ctx); !found {
 			responsewriters.InternalError(w, req, errors.New("no RequestInfo found in the context"))
 			return
 		}
 
-		gv := schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}
-		responsewriters.ErrorNegotiated(statusError, s, gv, w, req)
+		// Status is unversioned: the encoder must not depend on the group and version of the request path.
+		responsewriters.ErrorNegotiated(statusError, s, metav1.Unversioned, w, req)
 	})
 }
 
