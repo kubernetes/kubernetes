@@ -1,0 +1,7 @@
+{
+  "GHSA-49pp-h3pg-v763": "fixed in go.opentelemetry.io/otel v1.48.0, https://github.com/kubernetes/kubernetes/pull/144662",
+  "GHSA-5x36-4ggc-m9g9": "net/url rejects the affected hosts at godebug default=go1.27; fixed in github.com/go-openapi/jsonreference v1.0.3",
+  "GHSA-fjhj-hvgg-j937": "fixed in go.opentelemetry.io/otel v1.48.0, https://github.com/kubernetes/kubernetes/pull/144662",
+  "GHSA-g3pw-h497-xqr9": "fixed in go.opentelemetry.io/otel v1.48.0, https://github.com/kubernetes/kubernetes/pull/144662",
+  "GHSA-v76q-fhj2-wh42": "used by integration tests only; fixed in github.com/anishathalye/porcupine v1.3.1"
+}
