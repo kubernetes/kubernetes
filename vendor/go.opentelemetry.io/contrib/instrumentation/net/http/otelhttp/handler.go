@@ -4,6 +4,7 @@
 package otelhttp
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/internal/request"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/internal/semconv"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp/internal/x"
 )
 
 // middleware is an http middleware which wraps the next handler in a span.
@@ -27,6 +29,7 @@ type middleware struct {
 	spanStartOptions   []trace.SpanStartOption
 	readEvent          bool
 	writeEvent         bool
+	routeTracking      bool
 	filters            []Filter
 	spanNameFormatter  func(string, *http.Request) string
 	publicEndpointFn   func(*http.Request) bool
@@ -75,11 +78,15 @@ func (h *middleware) configure(c *config) {
 	h.spanStartOptions = c.SpanStartOptions
 	h.readEvent = c.ReadEvent
 	h.writeEvent = c.WriteEvent
+	h.routeTracking = c.RouteTracking
 	h.filters = c.Filters
 	h.spanNameFormatter = c.SpanNameFormatter
 	h.publicEndpointFn = c.PublicEndpointFn
 	h.server = c.ServerName
-	h.semconv = semconv.NewHTTPServer(c.Meter)
+	h.semconv = semconv.NewHTTPServer(c.Meter, semconv.HTTPServerOptions{
+		RecordRequestBodySize:  x.OptInMetrics.Enabled("http.server.request.body.size"),
+		RecordResponseBodySize: x.OptInMetrics.Enabled("http.server.response.body.size"),
+	})
 	h.metricAttributesFn = c.MetricAttributesFn
 }
 
@@ -96,10 +103,10 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 	}
 
 	ctx := h.propagators.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-	opts := []trace.SpanStartOption{
-		trace.WithAttributes(h.semconv.RequestTraceAttrs(h.server, r, semconv.RequestTraceAttrsOpts{})...),
-	}
-
+	// Pre-allocate with enough capacity to prevent slices.Grow allocations
+	// 1 (Attributes) + len(spanStartOptions) + 3 (possible NewRoot, Links, Timestamp)
+	opts := make([]trace.SpanStartOption, 0, len(h.spanStartOptions)+4)
+	opts = append(opts, trace.WithAttributes(h.semconv.RequestTraceAttrs(h.server, r, semconv.RequestTraceAttrsOpts{})...))
 	opts = append(opts, h.spanStartOptions...)
 	if h.publicEndpointFn != nil && h.publicEndpointFn(r.WithContext(ctx)) {
 		opts = append(opts, trace.WithNewRoot())
@@ -127,18 +134,24 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 	ctx, span := tracer.Start(ctx, h.spanNameFormatter(h.operation, r), opts...)
 	defer span.End()
 
-	readRecordFunc := func(int64) {}
-	if h.readEvent {
-		readRecordFunc = func(int64) {
-			span.AddEvent("read")
-		}
-	}
-
+	// Track request body reads for the http.request.body.size span attribute
+	// and optional read events. This is independent of request body size
+	// metric opt-in.
 	// if request body is nil or NoBody, we don't want to mutate the body as it
 	// will affect the identity of it in an unforeseeable way because we assert
 	// ReadCloser fulfills a certain interface and it is indeed nil or NoBody.
-	bw := request.NewBodyWrapper(r.Body, readRecordFunc)
+	var bw *request.BodyWrapper
+
 	if r.Body != nil && r.Body != http.NoBody {
+		readRecordFunc := func(int64) {}
+		if h.readEvent {
+			readRecordFunc = func(int64) {
+				span.AddEvent("read")
+			}
+		}
+
+		bw = request.NewBodyWrapper(r.Body, readRecordFunc)
+
 		origReq := r
 		prevBody := r.Body
 		r.Body = bw
@@ -168,11 +181,19 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		Write: func(httpsnoop.WriteFunc) httpsnoop.WriteFunc {
 			return rww.Write
 		},
+		ReadFrom: func(httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
+			return rww.ReadFrom
+		},
 		WriteHeader: func(httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
 			return rww.WriteHeader
 		},
 		Flush: func(httpsnoop.FlushFunc) httpsnoop.FlushFunc {
 			return rww.Flush
+		},
+		FlushError: func(flush httpsnoop.FlushErrorFunc) httpsnoop.FlushErrorFunc {
+			return func() error {
+				return rww.FlushWithError(flush)
+			}
 		},
 	})
 
@@ -180,6 +201,17 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 	if !found {
 		ctx = ContextWithLabeler(ctx, labeler)
 	}
+
+	var route *routeContext
+	if h.routeTracking {
+		route = &routeContext{middleware: h, span: span}
+		ctx = context.WithValue(ctx, routeContextKey{}, route)
+	} else if inherited, _ := ctx.Value(routeContextKey{}).(*routeContext); inherited != nil {
+		// A nested instrumented handler controls its own route tracking, rather
+		// than letting a helper update an enclosing handler's server span.
+		ctx = context.WithValue(ctx, routeContextKey{}, disabledRoute)
+	}
+
 	rCtx := r.WithContext(ctx)
 	defer func() {
 		// Copy MultipartForm back to the original request so net/http can
@@ -193,18 +225,31 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 	}()
 	next.ServeHTTP(w, rCtx)
 
-	if rCtx.Pattern != "" {
+	var capturedRoute string
+	if route != nil {
+		route.RLock()
+		capturedRoute = route.route
+		route.RUnlock()
+	}
+	if capturedRoute == "" && rCtx.Pattern != "" {
 		span.SetName(h.spanNameFormatter(h.operation, rCtx))
 	}
 
 	statusCode := rww.StatusCode()
 	bytesWritten := rww.BytesWritten()
 	span.SetStatus(h.semconv.Status(statusCode))
-	bytesRead := bw.BytesRead()
+	var bytesRead int64
+	var readError error
+
+	if bw != nil {
+		bytesRead = bw.BytesRead()
+		readError = bw.Error()
+	}
+
 	span.SetAttributes(h.semconv.ResponseTraceAttrs(semconv.ResponseTelemetry{
 		StatusCode: statusCode,
 		ReadBytes:  bytesRead,
-		ReadError:  bw.Error(),
+		ReadError:  readError,
 		WriteBytes: bytesWritten,
 		WriteError: rww.Error(),
 	})...)
@@ -215,6 +260,7 @@ func (h *middleware) serveHTTP(w http.ResponseWriter, r *http.Request, next http
 		MetricAttributes: semconv.MetricAttributes{
 			Req:                  rCtx,
 			StatusCode:           statusCode,
+			Route:                capturedRoute,
 			AdditionalAttributes: append(labeler.Get(), h.metricAttributesFromRequest(rCtx)...),
 		},
 		MetricData: semconv.MetricData{
