@@ -6891,6 +6891,220 @@ func TestSchedulingCycle_AlgorithmLatencyMetrics(t *testing.T) {
 	}
 }
 
+// histogramSampleCountAndSum returns the total sample count and sum of the
+// histogram called name in the registry, across all series whose labels contain
+// every entry of labels. It returns zeros if no series matches.
+func histogramSampleCountAndSum(t *testing.T, registry componentmetrics.KubeRegistry, name string, labels map[string]string) (uint64, float64) {
+	t.Helper()
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather() failed: %v", err)
+	}
+	var count uint64
+	var sum float64
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			got := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				got[lp.GetName()] = lp.GetValue()
+			}
+			matches := true
+			for k, v := range labels {
+				if got[k] != v {
+					matches = false
+					break
+				}
+			}
+			if !matches {
+				continue
+			}
+			count += m.GetHistogram().GetSampleCount()
+			sum += m.GetHistogram().GetSampleSum()
+		}
+	}
+	return count, sum
+}
+
+// TestBindingCycleRecordsPodSchedulingMetrics verifies the behavior of
+// scheduler_pod_scheduling_attempts and scheduler_pod_scheduling_sli_duration_seconds:
+// a successful binding cycle observes the number of attempts and the e2e latency
+// (labeled with the attempts, capped at "15+"), while a failed binding observes neither.
+func TestBindingCycleRecordsPodSchedulingMetrics(t *testing.T) {
+	metrics.Register()
+
+	tests := []struct {
+		name string
+		// attempts is the number of scheduling attempts of the pod when it gets bound.
+		attempts int
+		// withoutInitialAttemptTimestamp unsets the initial attempt timestamp of the pod.
+		withoutInitialAttemptTimestamp bool
+		bindFails                      bool
+		wantAttemptsLabel              string
+		wantAttemptsCount              uint64
+		wantAttemptsSum                float64
+		wantSLICount                   uint64
+	}{
+		{
+			name:              "scheduled on the first attempt",
+			attempts:          1,
+			wantAttemptsLabel: "1",
+			wantAttemptsCount: 1,
+			wantAttemptsSum:   1,
+			wantSLICount:      1,
+		},
+		{
+			name:              "scheduled after several attempts",
+			attempts:          3,
+			wantAttemptsLabel: "3",
+			wantAttemptsCount: 1,
+			wantAttemptsSum:   3,
+			wantSLICount:      1,
+		},
+		{
+			name:              "attempts just below the label cap",
+			attempts:          14,
+			wantAttemptsLabel: "14",
+			wantAttemptsCount: 1,
+			wantAttemptsSum:   14,
+			wantSLICount:      1,
+		},
+		{
+			name:              "attempts at the label cap are reported as 15+",
+			attempts:          15,
+			wantAttemptsLabel: "15+",
+			wantAttemptsCount: 1,
+			wantAttemptsSum:   15,
+			wantSLICount:      1,
+		},
+		{
+			name:              "attempts above the label cap are reported as 15+",
+			attempts:          42,
+			wantAttemptsLabel: "15+",
+			wantAttemptsCount: 1,
+			wantAttemptsSum:   42,
+			wantSLICount:      1,
+		},
+		{
+			name:                           "missing initial attempt timestamp skips only the SLI duration",
+			attempts:                       2,
+			withoutInitialAttemptTimestamp: true,
+			wantAttemptsLabel:              "2",
+			wantAttemptsCount:              1,
+			wantAttemptsSum:                2,
+			wantSLICount:                   0,
+		},
+		{
+			name:              "failed binding observes neither metric",
+			attempts:          2,
+			bindFails:         true,
+			wantAttemptsLabel: "2",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			// The metrics are global and shared with other tests, so only the delta
+			// between the values before and after the binding cycle is verified.
+			testRegistry := componentmetrics.NewKubeRegistry()
+			testRegistry.MustRegister(metrics.PodSchedulingAttempts, metrics.PodSchedulingSLIDuration)
+			sliLabels := map[string]string{"attempts": tc.wantAttemptsLabel}
+			attemptsCountBefore, attemptsSumBefore := histogramSampleCountAndSum(t, testRegistry, "scheduler_pod_scheduling_attempts", nil)
+			sliCountBefore, sliSumBefore := histogramSampleCountAndSum(t, testRegistry, "scheduler_pod_scheduling_sli_duration_seconds", sliLabels)
+			allSLICountBefore, _ := histogramSampleCountAndSum(t, testRegistry, "scheduler_pod_scheduling_sli_duration_seconds", nil)
+
+			pod := st.MakePod().Name("p").Namespace(v1.NamespaceDefault).UID("p-uid").SchedulerName(testSchedulerName).Obj()
+			node := st.MakeNode().Name("node1").Obj()
+			client := clientsetfake.NewClientset(pod, node)
+			if tc.bindFails {
+				client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() != "binding" {
+						return false, nil, nil
+					}
+					return true, nil, errors.New("binding failed")
+				})
+			}
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+
+			schedFramework, err := tf.NewFramework(ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				},
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithEventRecorder(events.NewFakeRecorder(10)),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+				frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+			)
+			if err != nil {
+				t.Fatalf("NewFramework failed: %v", err)
+			}
+
+			ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+			queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+			sched := &Scheduler{
+				logger:           logger,
+				client:           client,
+				Cache:            internalcache.New(ctx, nil, false, false),
+				nodeInfoSnapshot: internalcache.NewEmptySnapshot(),
+				SchedulingQueue:  queue,
+				Profiles:         profile.Map{testSchedulerName: schedFramework},
+			}
+
+			// Pop the pod from the queue so that it is in flight, as it is in a real binding cycle.
+			queue.Add(ctx, pod)
+			popped, err := queue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop: %v", err)
+			}
+			podInfo := popped.(*framework.QueuedPodInfo)
+			podInfo.Attempts = tc.attempts
+			if tc.withoutInitialAttemptTimestamp {
+				podInfo.InitialAttemptTimestamp = nil
+			} else {
+				podInfo.InitialAttemptTimestamp = ptr.To(time.Now().Add(-2 * time.Second))
+			}
+
+			status := sched.bindingCycle(ctx, framework.NewCycleState(), schedFramework, ScheduleResult{SuggestedHost: "node1"}, podInfo, time.Now(), framework.NewPodsToActivate())
+			if tc.bindFails == status.IsSuccess() {
+				t.Fatalf("bindingCycle returned status %v, bindFails=%v", status, tc.bindFails)
+			}
+
+			attemptsCountAfter, attemptsSumAfter := histogramSampleCountAndSum(t, testRegistry, "scheduler_pod_scheduling_attempts", nil)
+			if got := attemptsCountAfter - attemptsCountBefore; got != tc.wantAttemptsCount {
+				t.Errorf("scheduler_pod_scheduling_attempts sample count delta = %d, want %d", got, tc.wantAttemptsCount)
+			}
+			if got := attemptsSumAfter - attemptsSumBefore; got != tc.wantAttemptsSum {
+				t.Errorf("scheduler_pod_scheduling_attempts sample sum delta = %v, want %v", got, tc.wantAttemptsSum)
+			}
+
+			sliCountAfter, sliSumAfter := histogramSampleCountAndSum(t, testRegistry, "scheduler_pod_scheduling_sli_duration_seconds", sliLabels)
+			allSLICountAfter, _ := histogramSampleCountAndSum(t, testRegistry, "scheduler_pod_scheduling_sli_duration_seconds", nil)
+			if got := sliCountAfter - sliCountBefore; got != tc.wantSLICount {
+				t.Errorf("scheduler_pod_scheduling_sli_duration_seconds{attempts=%q} sample count delta = %d, want %d", tc.wantAttemptsLabel, got, tc.wantSLICount)
+			}
+			// No other attempts label may be touched.
+			if got := allSLICountAfter - allSLICountBefore; got != tc.wantSLICount {
+				t.Errorf("scheduler_pod_scheduling_sli_duration_seconds sample count delta across all labels = %d, want %d", got, tc.wantSLICount)
+			}
+			// The pod entered the queue two seconds ago, so the observed latency must cover that.
+			if tc.wantSLICount > 0 {
+				if got := sliSumAfter - sliSumBefore; got < 1.9 {
+					t.Errorf("scheduler_pod_scheduling_sli_duration_seconds{attempts=%q} sample sum delta = %v, want at least 1.9", tc.wantAttemptsLabel, got)
+				}
+			}
+		})
+	}
+}
+
 // TestRunFailureHandlerPreparesNominations checks that the nomination which
 // the FailureHandler applies reaches AddNomination with what PrepareNomination
 // returned for it, and that nothing is kept after the call, also when the pod
