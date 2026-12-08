@@ -26,6 +26,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/version"
@@ -375,6 +376,97 @@ func TestNewFrameworkMapPostStartMultiSnapshot(t *testing.T) {
 	}
 	if got := draAfter.ResourceClaims().GetPendingAllocation(claimUID); got != nil {
 		t.Errorf("draAfter GetPendingAllocation() = %v, want nil", got)
+	}
+}
+
+// closableFilterPlugin is a minimal Filter plugin implementing io.Closer so
+// TestNewFrameworkMapClose can verify that closing one profile.Map closes its
+// own plugin instances without affecting other maps built from the same
+// FrameworkComponents.
+type closableFilterPlugin struct {
+	closed bool
+}
+
+func (p *closableFilterPlugin) Name() string { return "ClosableFilter" }
+
+func (p *closableFilterPlugin) Filter(context.Context, fwk.CycleState, *v1.Pod, fwk.NodeInfo) *fwk.Status {
+	return nil
+}
+
+func (p *closableFilterPlugin) Close() error {
+	p.closed = true
+	return nil
+}
+
+// TestNewFrameworkMapClose creates two independent profile maps from the same
+// FrameworkComponents (each with a closable plugin), closes the first map and
+// verifies only its plugin instance is closed, then closes the second map and
+// verifies its plugin instance is closed as well.
+func TestNewFrameworkMapClose(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var created []*closableFilterPlugin
+	outOfTreeRegistry := frameworkruntime.Registry{
+		"ClosableFilter": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			p := &closableFilterPlugin{}
+			created = append(created, p)
+			return p, nil
+		},
+	}
+
+	client := fake.NewClientset()
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	comps, err := NewFrameworkComponents(
+		ctx,
+		client,
+		informerFactory,
+		WithFrameworkOutOfTreeRegistry(outOfTreeRegistry),
+		WithProfiles(schedulerapi.KubeSchedulerProfile{
+			SchedulerName: v1.DefaultSchedulerName,
+			Plugins: &schedulerapi.Plugins{
+				QueueSort: schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: "PrioritySort"}}},
+				Filter:    schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: "ClosableFilter"}}},
+				Bind:      schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: "DefaultBinder"}}},
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewFrameworkComponents() error = %v", err)
+	}
+
+	recorderFactory := func(string) events.EventRecorderLogger {
+		return events.NewFakeRecorder(10)
+	}
+
+	profilesA, err := NewFrameworkMap(ctx, comps, recorderFactory, internalcache.NewEmptySnapshot())
+	if err != nil {
+		t.Fatalf("NewFrameworkMap() A error = %v", err)
+	}
+	profilesB, err := NewFrameworkMap(ctx, comps, recorderFactory, internalcache.NewEmptySnapshot())
+	if err != nil {
+		t.Fatalf("NewFrameworkMap() B error = %v", err)
+	}
+	if len(created) != 2 {
+		t.Fatalf("expected 2 closable plugin instances created, got %d", len(created))
+	}
+
+	if err := profilesA.Close(); err != nil {
+		t.Fatalf("profilesA.Close() error = %v", err)
+	}
+	if !created[0].closed {
+		t.Errorf("expected map A plugin to be closed after profilesA.Close()")
+	}
+	if created[1].closed {
+		t.Errorf("expected map B plugin to remain open after profilesA.Close()")
+	}
+
+	if err := profilesB.Close(); err != nil {
+		t.Fatalf("profilesB.Close() error = %v", err)
+	}
+	if !created[1].closed {
+		t.Errorf("expected map B plugin to be closed after profilesB.Close()")
 	}
 }
 

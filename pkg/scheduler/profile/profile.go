@@ -55,10 +55,12 @@ func NewMap(ctx context.Context, cfgs []config.KubeSchedulerProfile, r framework
 	for _, cfg := range cfgs {
 		p, err := newProfile(ctx, cfg, r, recorderFact, opts...)
 		if err != nil {
-			return nil, fmt.Errorf("creating profile for scheduler name %s: %v", cfg.SchedulerName, err)
+			// Close all previously initialized profiles in m; newProfile already closed any partial plugins in p.
+			return nil, errors.Join(fmt.Errorf("creating profile for scheduler name %s: %w", cfg.SchedulerName, err), m.Close())
 		}
 		if err := v.validate(cfg, p); err != nil {
-			return nil, err
+			// Close both the current profile p (not yet in m) and all previously initialized profiles in m.
+			return nil, errors.Join(err, p.Close(), m.Close())
 		}
 		m[cfg.SchedulerName] = p
 	}
