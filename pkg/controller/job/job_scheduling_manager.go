@@ -640,6 +640,23 @@ func getPodGroupTemplateByName(workload *schedulingv1beta1.Workload, name string
 			return &workload.Spec.PodGroupTemplates[i]
 		}
 	}
+	if !feature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		return nil
+	}
+	return findPodGroupTemplateInComposites(workload.Spec.CompositePodGroupTemplates, name)
+}
+
+func findPodGroupTemplateInComposites(composites []schedulingv1beta1.CompositePodGroupTemplate, name string) *schedulingv1beta1.PodGroupTemplate {
+	for i := range composites {
+		for j := range composites[i].PodGroupTemplates {
+			if composites[i].PodGroupTemplates[j].Name == name {
+				return &composites[i].PodGroupTemplates[j]
+			}
+		}
+		if tpl := findPodGroupTemplateInComposites(composites[i].CompositePodGroupTemplates, name); tpl != nil {
+			return tpl
+		}
+	}
 	return nil
 }
 
