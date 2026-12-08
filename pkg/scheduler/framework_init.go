@@ -70,7 +70,7 @@ type FrameworkComponents struct {
 	// DRA components required for registering event handlers.
 	resourceClaimCache   *assumecache.AssumeCache
 	resourceSliceTracker *resourceslicetracker.Tracker
-	draManager           fwk.SharedDRAManager
+	draManager           *dynamicresources.DefaultDRAManager
 
 	// registeredHandlers holds the informer event handler registrations created
 	// by FrameworkComponents so callers can wait for their initial sync.
@@ -234,8 +234,10 @@ func (c *FrameworkComponents) WaitForHandlersSync(ctx context.Context) error {
 // NewFrameworkMap builds the map of scheduling framework profiles from the
 // resolved configurations and shared components.
 //
-// It must run before the informer factory is started because it instantiates
-// informers (such as CSINodes) that Start() would otherwise never run.
+// It must run at least once before the informer factory is started because
+// plugin initialization instantiates informers (such as CSINodes) and registers
+// informer indexers (such as DynamicResources's podResourceClaimIndex) that
+// cannot be added after Start().
 //
 // snapshot is injected into every framework profile as its SharedLister;
 // Scheduler passes the scheduler's internal cache snapshot, while library
@@ -262,7 +264,7 @@ func NewFrameworkMap(
 		frameworkruntime.WithClientSet(c.client),
 		frameworkruntime.WithKubeConfig(c.options.kubeConfig),
 		frameworkruntime.WithInformerFactory(c.informerFactory),
-		frameworkruntime.WithSharedDRAManager(c.draManager),
+		frameworkruntime.WithSharedDRAManager(c.draManager.WithIsolatedInFlightAllocations()),
 		frameworkruntime.WithSharedPodGroupHierarchyTracker(c.podGroupHierarchyTracker),
 		frameworkruntime.WithSnapshotSharedLister(snapshot),
 		frameworkruntime.WithMutableSnapshotLister(snapshot),

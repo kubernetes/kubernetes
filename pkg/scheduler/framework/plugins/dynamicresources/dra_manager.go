@@ -95,6 +95,27 @@ func (s *DefaultDRAManager) ClaimHandlerRegistration() cache.ResourceEventHandle
 	return s.claimHandlerReg
 }
 
+// WithIsolatedInFlightAllocations returns a shallow clone of DefaultDRAManager
+// with an independent in-flight allocations map while sharing all other
+// underlying caches and trackers. It does not register any additional event
+// handlers, making it safe to call repeatedly for isolated snapshots.
+//
+// Only in-flight allocations (Reserve/Unreserve) are isolated.
+// Mutations to shared state (such as AssumeClaimAfterAPICall and
+// AssumedClaimRestore during PreBind, or cross-cycle preemption tracking)
+// affect all clones; callers simulating those mutations in isolation must
+// supply a custom SharedDRAManager.
+func (s *DefaultDRAManager) WithIsolatedInFlightAllocations() *DefaultDRAManager {
+	clone := *s
+	clone.resourceClaimTracker = &claimTracker{
+		cache:               s.resourceClaimTracker.cache,
+		inFlightAllocations: make(map[types.UID]inFlightAllocation),
+		allocatedDevices:    s.resourceClaimTracker.allocatedDevices,
+		logger:              s.resourceClaimTracker.logger,
+	}
+	return &clone
+}
+
 func (s *DefaultDRAManager) ResourceClaims() fwk.ResourceClaimTracker {
 	return s.resourceClaimTracker
 }
