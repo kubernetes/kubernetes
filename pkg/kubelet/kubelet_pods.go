@@ -62,6 +62,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/envvars"
 	"k8s.io/kubernetes/pkg/kubelet/images"
 	"k8s.io/kubernetes/pkg/kubelet/kuberuntime"
+	runtimeutil "k8s.io/kubernetes/pkg/kubelet/kuberuntime/util"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
 	"k8s.io/kubernetes/pkg/kubelet/status"
@@ -1982,6 +1983,25 @@ func (kl *Kubelet) generateAPIPodStatus(ctx context.Context, pod *v1.Pod, podSta
 	allStatus := append(append([]v1.ContainerStatus{}, s.ContainerStatuses...), s.InitContainerStatuses...)
 	s.Phase = getPhase(logger, pod, allStatus, podIsTerminal, kubecontainer.HasAnyActiveRegularContainerStarted(&pod.Spec, podStatus), oldPodStatus.Phase)
 	logger.V(4).Info("Got phase for pod", "pod", klog.KObj(pod), "oldPhase", oldPodStatus.Phase, "phase", s.Phase)
+
+	// Match kuberuntime's computePodActions: for RestartPolicy=Never pods whose
+	// sandbox died after at least one container was already created (e.g. an
+	// init container succeeded before the runtime/sandbox crashed), kubelet
+	// refuses to recreate the sandbox. Transition such a Pending pod to Failed
+	// once no containers remain running so it does not stay stuck in
+	// PodInitializing forever.
+	if s.Phase == v1.PodPending && pod.Spec.RestartPolicy == v1.RestartPolicyNever &&
+		podStatus != nil && len(podStatus.ContainerStatuses) != 0 && len(podStatus.GetRunningContainerStatuses()) == 0 {
+		if sandboxChanged, attempt, _, reason := runtimeutil.PodSandboxChanged(logger, pod, podStatus); sandboxChanged && attempt != 0 {
+			s.Phase = v1.PodFailed
+			if s.Reason == "" {
+				s.Reason = "PodSandboxFailed"
+			}
+			if s.Message == "" {
+				s.Message = fmt.Sprintf("Pod sandbox cannot be recreated because restartPolicy is Never: %s", reason)
+			}
+		}
+	}
 
 	// Perform a three-way merge between the statuses from the status manager,
 	// runtime, and generated status to ensure terminal status is correctly set.
