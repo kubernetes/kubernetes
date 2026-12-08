@@ -37,11 +37,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/informers"
+	certinformersv1 "k8s.io/client-go/informers/certificates/v1"
+	coreinformersv1 "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	certlistersv1 "k8s.io/client-go/listers/certificates/v1"
 	corelistersv1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
@@ -955,4 +958,105 @@ func TestDynamicVolumeProjectionAddReplaceAndRemove(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("Expected credStore to be empty after volume removal, got %d entries", remaining)
 	}
+}
+
+type handlerCapturingInformer struct {
+	cache.SharedIndexInformer
+	handler cache.ResourceEventHandler
+}
+
+func (h *handlerCapturingInformer) AddEventHandlerWithOptions(handler cache.ResourceEventHandler, options cache.HandlerOptions) (cache.ResourceEventHandlerRegistration, error) {
+	h.handler = handler
+	return nil, nil
+}
+
+type fakePCRInformer struct {
+	certinformersv1.PodCertificateRequestInformer
+	informer *handlerCapturingInformer
+	lister   certlistersv1.PodCertificateRequestLister
+}
+
+func (f *fakePCRInformer) Informer() cache.SharedIndexInformer               { return f.informer }
+func (f *fakePCRInformer) Lister() certlistersv1.PodCertificateRequestLister { return f.lister }
+
+type fakeNodeInformer struct {
+	coreinformersv1.NodeInformer
+	lister corelistersv1.NodeLister
+}
+
+func (f *fakeNodeInformer) Informer() cache.SharedIndexInformer { return nil }
+func (f *fakeNodeInformer) Lister() corelistersv1.NodeLister    { return f.lister }
+
+func TestPCRDeleteTombstone(t *testing.T) {
+	capturing := &handlerCapturingInformer{}
+	pcrInformer := &fakePCRInformer{
+		informer: capturing,
+		lister:   certlistersv1.NewPodCertificateRequestLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
+	}
+	nodeInformer := &fakeNodeInformer{
+		lister: corelistersv1.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ns1",
+			Name:      "pod1",
+			UID:       types.UID("pod1-uid"),
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "cert-vol",
+				VolumeSource: corev1.VolumeSource{
+					Projected: &corev1.ProjectedVolumeSource{
+						Sources: []corev1.VolumeProjection{{
+							PodCertificate: &corev1.PodCertificateProjection{
+								SignerName:           "foo.com/signer",
+								KeyType:              "ED25519",
+								CredentialBundlePath: "creds.pem",
+							},
+						}},
+					},
+				},
+			}},
+		},
+	}
+
+	mgr := NewIssuingManager(
+		klog.Background(),
+		fake.NewSimpleClientset(),
+		&FakeSynchronousPodManager{pods: []*corev1.Pod{pod}},
+		record.NewFakeRecorder(10),
+		pcrInformer,
+		nodeInformer,
+		types.NodeName("node1"),
+		testclock.NewFakeClock(time.Now()),
+	)
+	defer mgr.projectionQueue.ShutDown()
+
+	if capturing.handler == nil {
+		t.Fatal("NewIssuingManager did not register an event handler")
+	}
+
+	tombstone := cache.DeletedFinalStateUnknown{
+		Key: "ns1/pcr1",
+		Obj: &certsv1.PodCertificateRequest{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "ns1",
+				Name:      "pcr1",
+			},
+			Spec: certsv1.PodCertificateRequestSpec{
+				PodUID: pod.UID,
+			},
+		},
+	}
+	capturing.handler.OnDelete(tombstone)
+	if got := mgr.projectionQueue.Len(); got != 1 {
+		t.Fatalf("Expected DeletedFinalStateUnknown tombstone to enqueue 1 projection, got %d", got)
+	}
+
+	// Non-PCR payloads and non-PCR tombstones must be ignored without panicking.
+	capturing.handler.OnAdd("unexpected-object", false)
+	capturing.handler.OnUpdate("unexpected-old", "unexpected-new")
+	capturing.handler.OnDelete("unexpected-delete")
+	capturing.handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "ns1/bad", Obj: "not-a-pcr"})
 }
