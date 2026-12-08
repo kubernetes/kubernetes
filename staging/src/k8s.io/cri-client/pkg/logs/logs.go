@@ -60,6 +60,12 @@ const (
 
 	// logForceCheckPeriod is the period to check for a new read
 	logForceCheckPeriod = 1 * time.Second
+
+	// maxPartialLineSize caps the bytes buffered per stream to join a
+	// line split across records; beyond it the line is emitted in chunks
+	// and is no longer isolated from the other stream.
+	// shortcut: 256KB, raise if legitimate log lines this long appear.
+	maxPartialLineSize = 256 * 1024
 )
 
 var (
@@ -254,7 +260,8 @@ func (w *logWriter) streamFor(streamType runtimeapi.LogStreamType) (io.Writer, e
 // write writes a log message into stdout or stderr.
 // A record whose content does not end with a newline is a fragment of a
 // line split across records (CRI P tag, or a runtime log buffer boundary);
-// fragments are buffered per stream until the terminating record arrives.
+// fragments are buffered per stream until the terminating record arrives,
+// or until maxPartialLineSize bytes are buffered.
 func (w *logWriter) write(msg *logMessage) error {
 	if msg.timestamp.Before(w.opts.Since) {
 		// Skip the line because it's older than since
@@ -273,7 +280,7 @@ func (w *logWriter) write(msg *logMessage) error {
 	if pending := w.partials[msg.stream]; pending != nil {
 		pending.log = append(pending.log, msg.log...)
 		msg = pending
-		if !complete {
+		if !complete && len(msg.log) < maxPartialLineSize {
 			return nil
 		}
 		delete(w.partials, msg.stream)

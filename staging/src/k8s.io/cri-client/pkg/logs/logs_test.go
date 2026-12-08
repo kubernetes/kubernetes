@@ -527,6 +527,28 @@ func TestWriteLogs(t *testing.T) {
 	}
 }
 
+func TestWriteLogsOversizedPartialLine(t *testing.T) {
+	timestamp := time.Unix(1234, 43210)
+	// Two fragments summing past maxPartialLineSize, then the
+	// terminating record: nothing may be dropped or reordered.
+	chunk := bytes.Repeat([]byte("a"), 150*1024)
+	stdoutBuf := bytes.NewBuffer(nil)
+	w := newLogWriter(stdoutBuf, nil, &LogOptions{})
+	msg := &logMessage{
+		timestamp: timestamp,
+		stream:    runtimeapi.Stdout,
+		log:       chunk,
+	}
+	require.NoError(t, w.write(msg))
+	require.NoError(t, w.write(msg))
+	// Past the cap the joined content is emitted without waiting for
+	// the terminating record.
+	assert.Equal(t, string(chunk)+string(chunk), stdoutBuf.String())
+	msg.log = []byte("end\n")
+	require.NoError(t, w.write(msg))
+	assert.Equal(t, string(chunk)+string(chunk)+"end\n", stdoutBuf.String())
+}
+
 func TestWriteLogsWithBytesLimit(t *testing.T) {
 	timestamp := time.Unix(1234, 4321)
 	timestampStr := timestamp.Format(timeFormatOut)
