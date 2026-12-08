@@ -4,7 +4,9 @@
 package template
 
 import (
+	"cmp"
 	"errors"
+	"math"
 	"reflect"
 )
 
@@ -45,6 +47,65 @@ func basicKind(v reflect.Value) (kind, error) {
 	return invalidKind, errBadComparisonType
 }
 
+// isIntegerAndFloat reports whether one kind is an integer and the other a float.
+func isIntegerAndFloat(k1, k2 kind) bool {
+	isInteger := func(k kind) bool { return k == intKind || k == uintKind }
+	return (isInteger(k1) && k2 == floatKind) || (k1 == floatKind && isInteger(k2))
+}
+
+// compareIntegerAndFloat compares an integer with a float, in either order,
+// and returns -1, 0 or +1 as v1 is less than, equal to or greater than v2.
+// Numbers decoded from JSON can be int64 or float64 depending on the decoder,
+// so JSONPath filters need to compare them by value. The integer is not
+// converted to float64, which would round values above 2^53. ok is false when
+// the float is NaN, which is neither less than nor equal to any number.
+func compareIntegerAndFloat(v1, v2 reflect.Value, k1, k2 kind) (c int, ok bool) {
+	switch {
+	case k1 == intKind:
+		return compareIntFloat(v1.Int(), v2.Float())
+	case k1 == uintKind:
+		return compareUintFloat(v1.Uint(), v2.Float())
+	case k2 == intKind:
+		c, ok = compareIntFloat(v2.Int(), v1.Float())
+	default:
+		c, ok = compareUintFloat(v2.Uint(), v1.Float())
+	}
+	return -c, ok
+}
+
+func compareIntFloat(i int64, f float64) (int, bool) {
+	switch {
+	case math.IsNaN(f):
+		return 0, false
+	case f < -0x1p63:
+		return 1, true
+	case f >= 0x1p63:
+		return -1, true
+	}
+	whole := math.Trunc(f)
+	if c := cmp.Compare(i, int64(whole)); c != 0 {
+		return c, true
+	}
+	// i equals the integer part of f, so the fractional part decides.
+	return cmp.Compare(whole, f), true
+}
+
+func compareUintFloat(u uint64, f float64) (int, bool) {
+	switch {
+	case math.IsNaN(f):
+		return 0, false
+	case f < 0:
+		return 1, true
+	case f >= 0x1p64:
+		return -1, true
+	}
+	whole := math.Trunc(f)
+	if c := cmp.Compare(u, uint64(whole)); c != 0 {
+		return c, true
+	}
+	return cmp.Compare(whole, f), true
+}
+
 // Equal evaluates the comparison a == b || a == c || ...
 func Equal(arg1 interface{}, arg2 ...interface{}) (bool, error) {
 	v1 := reflect.ValueOf(arg1)
@@ -69,6 +130,9 @@ func Equal(arg1 interface{}, arg2 ...interface{}) (bool, error) {
 				truth = v1.Int() >= 0 && uint64(v1.Int()) == v2.Uint()
 			case k1 == uintKind && k2 == intKind:
 				truth = v2.Int() >= 0 && v1.Uint() == uint64(v2.Int())
+			case isIntegerAndFloat(k1, k2):
+				c, ok := compareIntegerAndFloat(v1, v2, k1, k2)
+				truth = ok && c == 0
 			default:
 				return false, errBadComparison
 			}
@@ -124,6 +188,9 @@ func Less(arg1, arg2 interface{}) (bool, error) {
 			truth = v1.Int() < 0 || uint64(v1.Int()) < v2.Uint()
 		case k1 == uintKind && k2 == intKind:
 			truth = v2.Int() >= 0 && v1.Uint() < uint64(v2.Int())
+		case isIntegerAndFloat(k1, k2):
+			c, ok := compareIntegerAndFloat(v1, v2, k1, k2)
+			truth = ok && c < 0
 		default:
 			return false, errBadComparison
 		}

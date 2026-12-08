@@ -18,13 +18,13 @@ package printers
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/client-go/util/jsonpath"
 )
 
@@ -132,6 +132,8 @@ func (j *JSONPathPrinter) PrintObj(obj runtime.Object, w io.Writer) error {
 			return err
 		}
 		queryObj = map[string]interface{}{}
+		// util/json keeps integers as int64, so they print as they do in -o json
+		// instead of in float notation such as 1e+06.
 		if err := json.Unmarshal(data, &queryObj); err != nil {
 			return err
 		}
