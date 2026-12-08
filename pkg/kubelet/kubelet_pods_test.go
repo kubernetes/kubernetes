@@ -10991,6 +10991,9 @@ func TestConvertStatusToAPIStatusRemovedContainers(t *testing.T) {
 }
 
 func TestGenerateAPIPodStatusSwapEnforcement(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("InPlacePodVerticalScaling cgroup resource reporting is only supported on Linux")
+	}
 	swap1Gi := resource.MustParse("1Gi")
 	swap2Gi := resource.MustParse("2Gi")
 	swap512Mi := resource.MustParse("512Mi")
