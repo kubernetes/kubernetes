@@ -549,6 +549,25 @@ func TestWriteLogsOversizedPartialLine(t *testing.T) {
 	assert.Equal(t, string(chunk)+string(chunk)+"end\n", stdoutBuf.String())
 }
 
+func TestWriteLogsFlushesStalePartialLine(t *testing.T) {
+	stdoutBuf := bytes.NewBuffer(nil)
+	w := newLogWriter(stdoutBuf, nil, &LogOptions{})
+	msg := &logMessage{
+		timestamp: time.Unix(1234, 43210),
+		stream:    runtimeapi.Stdout,
+		log:       []byte("partial line"),
+	}
+	require.NoError(t, w.write(msg))
+	// Not stale yet: nothing is emitted.
+	require.NoError(t, w.flushStale())
+	assert.Empty(t, stdoutBuf.String())
+	// Past the deadline the fragment is emitted without waiting for
+	// the terminating record.
+	w.partials[runtimeapi.Stdout].expiresAt = time.Now().Add(-time.Second)
+	require.NoError(t, w.flushStale())
+	assert.Equal(t, "partial line", stdoutBuf.String())
+}
+
 func TestWriteLogsWithBytesLimit(t *testing.T) {
 	timestamp := time.Unix(1234, 4321)
 	timestampStr := timestamp.Format(timeFormatOut)

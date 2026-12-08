@@ -66,6 +66,11 @@ const (
 	// and is no longer isolated from the other stream.
 	// shortcut: 256KB, raise if legitimate log lines this long appear.
 	maxPartialLineSize = 256 * 1024
+
+	// maxPartialLineAge is how long a fragment of an unfinished line may
+	// stay buffered while following before it is emitted, so a line the
+	// container never finishes does not withhold output.
+	maxPartialLineAge = 4 * time.Second
 )
 
 var (
@@ -213,6 +218,14 @@ func getParseFunc(log []byte) (parseFunc, error) {
 	return nil, fmt.Errorf("unsupported log format: %q", log)
 }
 
+// partialLine is a fragment of a line split across several log records,
+// buffered per stream until the line completes, hits the size cap, or
+// expires.
+type partialLine struct {
+	msg       logMessage
+	expiresAt time.Time
+}
+
 // logWriter controls the writing into the stream based on the log options.
 type logWriter struct {
 	stdout io.Writer
@@ -222,7 +235,7 @@ type logWriter struct {
 	// partials buffers the fragments of lines split across several log
 	// records, per stream, so that a record from the other stream is not
 	// written into the middle of such a line.
-	partials map[runtimeapi.LogStreamType]*logMessage
+	partials map[runtimeapi.LogStreamType]*partialLine
 }
 
 // errMaximumWrite is returned when all bytes have been written.
@@ -237,7 +250,7 @@ func newLogWriter(stdout io.Writer, stderr io.Writer, opts *LogOptions) *logWrit
 		stderr:   stderr,
 		opts:     opts,
 		remain:   math.MaxInt64, // initialize it as infinity
-		partials: map[runtimeapi.LogStreamType]*logMessage{},
+		partials: map[runtimeapi.LogStreamType]*partialLine{},
 	}
 	if opts.LimitBytes != nil {
 		w.remain = *opts.LimitBytes
@@ -261,7 +274,8 @@ func (w *logWriter) streamFor(streamType runtimeapi.LogStreamType) (io.Writer, e
 // A record whose content does not end with a newline is a fragment of a
 // line split across records (CRI P tag, or a runtime log buffer boundary);
 // fragments are buffered per stream until the terminating record arrives,
-// or until maxPartialLineSize bytes are buffered.
+// or until maxPartialLineSize bytes are buffered. The read loop flushes
+// fragments held longer than maxPartialLineAge.
 func (w *logWriter) write(msg *logMessage) error {
 	if msg.timestamp.Before(w.opts.Since) {
 		// Skip the line because it's older than since
@@ -278,8 +292,8 @@ func (w *logWriter) write(msg *logMessage) error {
 	}
 	complete := len(msg.log) > 0 && msg.log[len(msg.log)-1] == eol[0]
 	if pending := w.partials[msg.stream]; pending != nil {
-		pending.log = append(pending.log, msg.log...)
-		msg = pending
+		pending.msg.log = append(pending.msg.log, msg.log...)
+		msg = &pending.msg
 		if !complete && len(msg.log) < maxPartialLineSize {
 			return nil
 		}
@@ -287,10 +301,13 @@ func (w *logWriter) write(msg *logMessage) error {
 	} else if !complete {
 		// Copy the fragment: msg.log may alias the log reader's buffer,
 		// which is reused for the next record.
-		w.partials[msg.stream] = &logMessage{
-			timestamp: msg.timestamp,
-			stream:    msg.stream,
-			log:       bytes.Clone(msg.log),
+		w.partials[msg.stream] = &partialLine{
+			msg: logMessage{
+				timestamp: msg.timestamp,
+				stream:    msg.stream,
+				log:       bytes.Clone(msg.log),
+			},
+			expiresAt: time.Now().Add(maxPartialLineAge),
 		}
 		return nil
 	}
@@ -325,22 +342,51 @@ func (w *logWriter) emit(msg *logMessage, stream io.Writer) error {
 }
 
 // flush writes buffered line fragments that never saw a terminating
-// record, so they are not lost when reading ends. Hitting the byte limit
-// is not an error here.
+// record, so they are not lost when reading ends.
 func (w *logWriter) flush() error {
 	for _, streamType := range []runtimeapi.LogStreamType{runtimeapi.Stdout, runtimeapi.Stderr} {
-		msg := w.partials[streamType]
-		if msg == nil {
+		pending := w.partials[streamType]
+		if pending == nil {
 			continue
 		}
-		delete(w.partials, streamType)
-		stream, err := w.streamFor(streamType)
-		if err != nil {
+		if err := w.emitPartial(streamType, pending); err != nil {
 			return err
 		}
-		if err := w.emit(msg, stream); err != nil && !errors.Is(err, errMaximumWrite) {
+	}
+	return nil
+}
+
+// flushStale emits buffered line fragments held past their deadline, so
+// a line the container never finishes does not withhold output while
+// following.
+func (w *logWriter) flushStale() error {
+	if len(w.partials) == 0 {
+		return nil
+	}
+	now := time.Now()
+	for _, streamType := range []runtimeapi.LogStreamType{runtimeapi.Stdout, runtimeapi.Stderr} {
+		pending := w.partials[streamType]
+		if pending == nil || now.Before(pending.expiresAt) {
+			continue
+		}
+		if err := w.emitPartial(streamType, pending); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// emitPartial emits one buffered fragment and stops buffering it. The
+// remainder of its line, if any, is buffered anew. Hitting the byte
+// limit is not an error.
+func (w *logWriter) emitPartial(streamType runtimeapi.LogStreamType, pending *partialLine) error {
+	delete(w.partials, streamType)
+	stream, err := w.streamFor(streamType)
+	if err != nil {
+		return err
+	}
+	if err := w.emit(&pending.msg, stream); err != nil && !errors.Is(err, errMaximumWrite) {
+		return err
 	}
 	return nil
 }
@@ -401,6 +447,13 @@ func ReadLogs(ctx context.Context, path, containerID string, opts *LogOptions, r
 		if stop || (limitedMode && limitedNum == 0) {
 			logger.V(2).Info("Finished parsing log file", "path", path)
 			return writer.flush()
+		}
+		if opts.Follow {
+			// Flush fragments held past their deadline so a line the
+			// container never finishes does not withhold output.
+			if err := writer.flushStale(); err != nil {
+				return err
+			}
 		}
 		l, err := r.ReadBytes(eol[0])
 		if err != nil {
