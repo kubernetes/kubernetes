@@ -245,6 +245,10 @@ func (c *FrameworkComponents) WaitForHandlersSync(ctx context.Context) error {
 //
 // opts allows callers to pass additional framework options (such as custom
 // PreemptionManager or other runtime options) to customize the framework.
+//
+// Callers that invoke NewFrameworkMap multiple times against the same
+// FrameworkComponents must call Close on discarded profile maps to release
+// per-profile plugin resources.
 func NewFrameworkMap(
 	ctx context.Context,
 	c *FrameworkComponents,

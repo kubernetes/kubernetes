@@ -18,6 +18,7 @@ package profile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -385,4 +386,107 @@ func checkErr(err error, wantErr string) error {
 		return fmt.Errorf("got error %q, want %q", err, wantErr)
 	}
 	return nil
+}
+
+// closableFakePlugin extends fakePlugin with io.Closer so tests can verify that
+// NewMap closes already-initialized profiles when a later profile fails.
+type closableFakePlugin struct {
+	fakePlugin
+	closed bool
+}
+
+func (p *closableFakePlugin) Close() error {
+	p.closed = true
+	return nil
+}
+
+// TestNewMapClosesProfilesOnInitError runs NewMap with multi-profile configs
+// that fail partway through (during plugin init or profile validation) and
+// verifies every closable plugin initialized before the error is closed.
+func TestNewMapClosesProfilesOnInitError(t *testing.T) {
+	errInit := errors.New("plugin init failed")
+
+	tests := []struct {
+		name        string
+		cfgs        []config.KubeSchedulerProfile
+		wantCreated int
+	}{
+		{
+			name: "later profile fails during plugin init",
+			cfgs: []config.KubeSchedulerProfile{
+				{
+					SchedulerName: "profile-1",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableBind"}}},
+					},
+				},
+				{
+					SchedulerName: "profile-2",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "FailingBind"}}},
+					},
+				},
+			},
+			wantCreated: 1,
+		},
+		{
+			name: "duplicate profile name fails during validation",
+			cfgs: []config.KubeSchedulerProfile{
+				{
+					SchedulerName: "dup-profile",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableBind"}}},
+					},
+				},
+				{
+					SchedulerName: "dup-profile",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableBind"}}},
+					},
+				},
+			},
+			wantCreated: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			var created []*closableFakePlugin
+			reg := frameworkruntime.Registry{
+				"QueueSort": newFakePlugin("QueueSort"),
+				"ClosableBind": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					p := &closableFakePlugin{fakePlugin: fakePlugin{name: "ClosableBind"}}
+					created = append(created, p)
+					return p, nil
+				},
+				"FailingBind": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					return nil, errInit
+				},
+			}
+
+			m, err := NewMap(ctx, tc.cfgs, reg, nilRecorderFactory)
+			if err == nil {
+				t.Fatalf("NewMap() succeeded, want error")
+			}
+			if m != nil {
+				t.Errorf("NewMap() returned non-nil map on error")
+			}
+			if len(created) != tc.wantCreated {
+				t.Fatalf("expected %d closable plugins created, got %d", tc.wantCreated, len(created))
+			}
+			for i, p := range created {
+				if !p.closed {
+					t.Errorf("expected plugin %d to be closed on NewMap error", i)
+				}
+			}
+		})
+	}
 }
