@@ -143,16 +143,8 @@ func NewFakeProxier(ipFamily v1.IPFamily) (*knftables.Fake, *Proxier) {
 		endpointsMap: make(proxy.EndpointsMap),
 		serviceCIDRs: serviceCIDRs,
 
-		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:       newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts:      newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
-
-		staleChains: make(map[string]time.Time),
+		cachedElements: newElementStorageMap(),
+		staleChains:    make(map[string]time.Time),
 	}
 	p.initialized.Store(true)
 	p.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", p.syncProxyRules, 0, 30*time.Second, time.Minute)
