@@ -87,6 +87,7 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 	featuremetrics "k8s.io/component-base/metrics/prometheus/feature"
 	"k8s.io/component-base/tracing"
+	"k8s.io/component-base/tracing/provider"
 	"k8s.io/component-base/version"
 	"k8s.io/component-base/version/verflag"
 	zpagesfeatures "k8s.io/component-base/zpages/features"
@@ -1480,7 +1481,7 @@ func newTracerProvider(s *options.KubeletServer) (oteltrace.TracerProvider, erro
 			semconv.HostNameKey.String(hostname),
 		),
 	}
-	tp, err := tracing.NewProvider(context.Background(), s.KubeletConfiguration.Tracing, []otlptracegrpc.Option{}, resourceOpts)
+	tp, err := provider.NewProvider(context.Background(), s.KubeletConfiguration.Tracing, []otlptracegrpc.Option{}, resourceOpts)
 	if err != nil {
 		return nil, fmt.Errorf("could not configure tracer provider: %w", err)
 	}

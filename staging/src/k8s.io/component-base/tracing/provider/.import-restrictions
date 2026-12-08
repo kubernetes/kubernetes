@@ -1,0 +1,8 @@
+# import-boss applies the rules of the parent directory to this package too.
+# This is the one package that is meant to link the OTLP exporter and gRPC,
+# so it overrides the parent rule.
+rules:
+  - selectorRegexp: ^(go[.]opentelemetry[.]io/otel/exporters|google[.]golang[.]org/grpc)(/.*)?$
+    allowedPrefixes:
+      - ''
+    transitive: true
