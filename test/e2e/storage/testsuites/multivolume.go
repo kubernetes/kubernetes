@@ -454,8 +454,17 @@ func (t *multiVolumeTestSuite) DefineTests(driver storageframework.TestDriver, p
 
 		numPods := 2
 
-		if !l.driver.GetDriverInfo().Capabilities[storageframework.CapRWX] {
-			e2eskipper.Skipf("Driver %s doesn't support %v -- skipping", l.driver.GetDriverInfo().Name, storageframework.CapRWX)
+		volMode := pattern.VolMode
+		if volMode == "" {
+			volMode = v1.PersistentVolumeFilesystem
+		}
+		if !storageframework.SupportsReadWriteMany(dInfo, volMode) {
+			modeCap := storageframework.CapRWXFilesystem
+			if volMode == v1.PersistentVolumeBlock {
+				modeCap = storageframework.CapRWXBlock
+			}
+			e2eskipper.Skipf("Driver %s doesn't support %s with %s volume mode (needs capability %q or %q) -- skipping",
+				dInfo.Name, v1.ReadWriteMany, volMode, storageframework.CapRWX, modeCap)
 		}
 
 		// Check different-node test requirement

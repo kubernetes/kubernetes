@@ -185,7 +185,17 @@ const (
 	// - NodeStageVolume in the spec
 	CapMultiPODs Capability = "multipods"
 
-	CapRWX                 Capability = "RWX"                 // support ReadWriteMany access modes
+	// Many drivers can attach a block device to multiple nodes, while a
+	// single ext4 or xfs filesystem must not be mounted read-write on
+	// multiple nodes. Others support ReadWriteMany only for filesystem
+	// volumes. CapRWXBlock and CapRWXFilesystem therefore enable
+	// ReadWriteMany tests only for one volume mode; volumes of the other
+	// mode, if supported, are tested only with ReadWriteOnce. CapRWX must
+	// not be combined with them. Use SupportsReadWriteMany to evaluate these
+	// capabilities.
+	CapRWX                 Capability = "RWX"                 // support ReadWriteMany access mode for all supported volume modes
+	CapRWXBlock            Capability = "RWXBlock"            // support ReadWriteMany access mode only for raw block volumes, requires CapBlock
+	CapRWXFilesystem       Capability = "RWXFilesystem"       // support ReadWriteMany access mode only for filesystem volumes
 	CapControllerExpansion Capability = "controllerExpansion" // support volume expansion for controller
 	CapNodeExpansion       Capability = "nodeExpansion"       // support volume expansion for node
 
@@ -281,6 +291,21 @@ type DriverInfo struct {
 	VolumeGroupSnapshotStressTestOptions *VolumeGroupSnapshotStressTestOptions
 	// [Optional] Scale parameters for volume cloning stress tests.
 	VolumeCloneStressTestOptions *VolumeCloneStressTestOptions
+}
+
+// SupportsReadWriteMany returns true if the driver supports the ReadWriteMany
+// access mode for volumes with the given volume mode. An empty volume mode
+// means filesystem, the PersistentVolumeClaim default. CapBlock is not
+// checked here; callers are expected to skip block volume tests for drivers
+// without CapBlock, typically in SkipUnsupportedTests of the test suite.
+func SupportsReadWriteMany(dInfo *DriverInfo, volMode v1.PersistentVolumeMode) bool {
+	if dInfo.Capabilities[CapRWX] {
+		return true
+	}
+	if volMode == v1.PersistentVolumeBlock {
+		return dInfo.Capabilities[CapRWXBlock]
+	}
+	return dInfo.Capabilities[CapRWXFilesystem]
 }
 
 // VolumeCloneStressTestOptions contains parameters used for volume clone stress tests.
