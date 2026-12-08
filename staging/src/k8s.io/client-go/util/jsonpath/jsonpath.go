@@ -28,26 +28,24 @@ import (
 )
 
 type JSONPath struct {
-	name       string
-	parser     *Parser
-	beginRange int
-	inRange    int
-	endRange   int
-
-	lastEndNode *Node
-
+	name             string
+	parser           *Parser
 	allowMissingKeys bool
 	outputJSON       bool
 }
 
+type rangeEvaluator struct {
+	*JSONPath
+
+	beginRange  int
+	inRange     int
+	endRange    int
+	lastEndNode *Node
+}
+
 // New creates a new JSONPath with the given name.
 func New(name string) *JSONPath {
-	return &JSONPath{
-		name:       name,
-		beginRange: 0,
-		inRange:    0,
-		endRange:   0,
-	}
+	return &JSONPath{name: name}
 }
 
 // AllowMissingKeys allows a caller to specify whether they want an error if a field or map key
@@ -83,8 +81,12 @@ func (j *JSONPath) FindResults(data interface{}) ([][]reflect.Value, error) {
 		return nil, fmt.Errorf("%s is an incomplete jsonpath template", j.name)
 	}
 
+	evaluator := rangeEvaluator{JSONPath: j}
+	return evaluator.findResults(data, j.parser.Root.Nodes)
+}
+
+func (j *rangeEvaluator) findResults(data interface{}, nodes []Node) ([][]reflect.Value, error) {
 	cur := []reflect.Value{reflect.ValueOf(data)}
-	nodes := j.parser.Root.Nodes
 	fullResult := [][]reflect.Value{}
 	for i := 0; i < len(nodes); i++ {
 		node := nodes[i]
@@ -105,8 +107,7 @@ func (j *JSONPath) FindResults(data interface{}) ([][]reflect.Value, error) {
 			j.inRange++
 			if len(results) > 0 {
 				for _, value := range results {
-					j.parser.Root.Nodes = nodes[i+1:]
-					nextResults, err := j.FindResults(value.Interface())
+					nextResults, err := j.findResults(value.Interface(), nodes[i+1:])
 					if err != nil {
 						return nil, err
 					}
@@ -115,8 +116,7 @@ func (j *JSONPath) FindResults(data interface{}) ([][]reflect.Value, error) {
 			} else {
 				// If the range has no results, we still need to process the nodes within the range
 				// so the position will advance to the end node
-				j.parser.Root.Nodes = nodes[i+1:]
-				_, err := j.FindResults(nil)
+				_, err := j.findResults(nil, nodes[i+1:])
 				if err != nil {
 					return nil, err
 				}
@@ -196,7 +196,7 @@ func (j *JSONPath) PrintResults(wr io.Writer, results []reflect.Value) error {
 }
 
 // walk visits tree rooted at the given node in DFS order
-func (j *JSONPath) walk(value []reflect.Value, node Node) ([]reflect.Value, error) {
+func (j *rangeEvaluator) walk(value []reflect.Value, node Node) ([]reflect.Value, error) {
 	switch node := node.(type) {
 	case *ListNode:
 		return j.evalList(value, node)
@@ -255,7 +255,7 @@ func (j *JSONPath) evalBool(input []reflect.Value, node *BoolNode) ([]reflect.Va
 }
 
 // evalList evaluates ListNode
-func (j *JSONPath) evalList(value []reflect.Value, node *ListNode) ([]reflect.Value, error) {
+func (j *rangeEvaluator) evalList(value []reflect.Value, node *ListNode) ([]reflect.Value, error) {
 	var err error
 	curValue := value
 	for _, node := range node.Nodes {
@@ -268,7 +268,7 @@ func (j *JSONPath) evalList(value []reflect.Value, node *ListNode) ([]reflect.Va
 }
 
 // evalIdentifier evaluates IdentifierNode
-func (j *JSONPath) evalIdentifier(input []reflect.Value, node *IdentifierNode) ([]reflect.Value, error) {
+func (j *rangeEvaluator) evalIdentifier(input []reflect.Value, node *IdentifierNode) ([]reflect.Value, error) {
 	results := []reflect.Value{}
 	switch node.Name {
 	case "range":
@@ -344,7 +344,7 @@ func (j *JSONPath) evalArray(input []reflect.Value, node *ArrayNode) ([]reflect.
 }
 
 // evalUnion evaluates UnionNode
-func (j *JSONPath) evalUnion(input []reflect.Value, node *UnionNode) ([]reflect.Value, error) {
+func (j *rangeEvaluator) evalUnion(input []reflect.Value, node *UnionNode) ([]reflect.Value, error) {
 	result := []reflect.Value{}
 	for _, listNode := range node.Nodes {
 		temp, err := j.evalList(input, listNode)
@@ -494,7 +494,7 @@ func (j *JSONPath) evalRecursive(input []reflect.Value, node *RecursiveNode) ([]
 }
 
 // evalFilter filters array according to FilterNode
-func (j *JSONPath) evalFilter(input []reflect.Value, node *FilterNode) ([]reflect.Value, error) {
+func (j *rangeEvaluator) evalFilter(input []reflect.Value, node *FilterNode) ([]reflect.Value, error) {
 	results := []reflect.Value{}
 	for _, value := range input {
 		value, _ = template.Indirect(value)
