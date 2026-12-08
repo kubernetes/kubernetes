@@ -203,16 +203,9 @@ type Proxier struct {
 	topologyLabels map[string]string
 	serviceCIDRs   string
 
-	// The nftElementStorages keep track of set/map elements between syncs, so we can
+	// cachedElemetns keeps track of set/map elements between syncs, so we can
 	// optimize partial syncs.
-	clusterIPs               *nftElementStorage
-	serviceIPs               *nftElementStorage
-	firewallIPs              *nftElementStorage
-	noEndpointServices       *nftElementStorage
-	noEndpointNodePorts      *nftElementStorage
-	serviceNodePorts         *nftElementStorage
-	hairpinConnections       *nftElementStorage
-	localhostNodePortRejects *nftElementStorage
+	cachedElements map[string]*nftElementStorage
 
 	// staleChains contains information about chains to be deleted later
 	staleChains map[string]time.Time
@@ -301,14 +294,16 @@ func (proxier *Proxier) init() {
 	proxier.endpointsChanges = proxy.NewEndpointsChangeTracker(proxier.ipFamily, proxier.nodeName, newEndpointInfo, nil)
 	proxier.endpointsMap = make(proxy.EndpointsMap)
 
-	proxier.clusterIPs = newNFTElementStorage("set", clusterIPsSet)
-	proxier.serviceIPs = newNFTElementStorage("map", serviceIPsMap)
-	proxier.firewallIPs = newNFTElementStorage("map", firewallIPsMap)
-	proxier.noEndpointServices = newNFTElementStorage("map", noEndpointServicesMap)
-	proxier.noEndpointNodePorts = newNFTElementStorage("map", noEndpointNodePortsMap)
-	proxier.serviceNodePorts = newNFTElementStorage("map", serviceNodePortsMap)
-	proxier.hairpinConnections = newNFTElementStorage("set", hairpinConnectionsSet)
-	proxier.localhostNodePortRejects = newNFTElementStorage("map", localhostNodePortRejectMap)
+	proxier.cachedElements = map[string]*nftElementStorage{
+		clusterIPsSet:              newNFTElementStorage("set", clusterIPsSet),
+		serviceIPsMap:              newNFTElementStorage("map", serviceIPsMap),
+		firewallIPsMap:             newNFTElementStorage("map", firewallIPsMap),
+		noEndpointServicesMap:      newNFTElementStorage("map", noEndpointServicesMap),
+		noEndpointNodePortsMap:     newNFTElementStorage("map", noEndpointNodePortsMap),
+		serviceNodePortsMap:        newNFTElementStorage("map", serviceNodePortsMap),
+		hairpinConnectionsSet:      newNFTElementStorage("set", hairpinConnectionsSet),
+		localhostNodePortRejectMap: newNFTElementStorage("map", localhostNodePortRejectMap),
+	}
 
 	proxier.staleChains = make(map[string]time.Time)
 }
@@ -760,15 +755,10 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		})
 	}
 
-	// read or flush containers
-	proxier.clusterIPs.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.serviceIPs.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.firewallIPs.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.noEndpointServices.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.noEndpointNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.serviceNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.hairpinConnections.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.localhostNodePortRejects.readOrReset(tx, proxier.nftables, proxier.logger)
+	// read or flush sets/maps
+	for _, storage := range proxier.cachedElements {
+		storage.readOrReset(tx, proxier.nftables, proxier.logger)
+	}
 }
 
 // Sync is called to synchronize the proxier state to nftables as soon as possible.
@@ -1086,9 +1076,9 @@ func (s *nftElementStorage) resetLeftoverKeys() {
 	}
 }
 
-// ensureElem adds elem to the transaction if elem is not present in the container, and updates internal
-// leftoverKeys set to track unused elements.
-func (s *nftElementStorage) ensureElem(tx *knftables.Transaction, elem *knftables.Element) {
+// ensureElement adds elem to the transaction if elem is not present in the container, and
+// updates internal leftoverKeys set to track unused elements.
+func (s *nftElementStorage) ensureElement(tx *knftables.Transaction, elem *knftables.Element) {
 	newKey := joinNFTSlice(elem.Key)
 	newValue := joinNFTSlice(elem.Value)
 	existingValue, exists := s.elements[newKey]
@@ -1120,6 +1110,15 @@ func (s *nftElementStorage) cleanupLeftoverKeys(tx *knftables.Transaction) {
 		delete(s.elements, key)
 	}
 	s.resetLeftoverKeys()
+}
+
+// ensureElement is the proxier-level wrapper around nftElementStorage.ensureElement()
+func (proxier *Proxier) ensureElement(tx *knftables.Transaction, elem *knftables.Element) {
+	name := elem.Set
+	if name == "" {
+		name = elem.Map
+	}
+	proxier.cachedElements[name].ensureElement(tx, elem)
 }
 
 // logFailure logs the transaction and the full table with a rate limit.
@@ -1314,7 +1313,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 			// Add local endpoints to the hairpin set.
 			if epInfo.IsLocal() {
-				proxier.hairpinConnections.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Set: hairpinConnectionsSet,
 					Key: []string{
 						epInfo.IP(),
@@ -1410,12 +1409,12 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		}
 
 		// Capture the clusterIP.
-		proxier.clusterIPs.ensureElem(tx, &knftables.Element{
+		proxier.ensureElement(tx, &knftables.Element{
 			Set: clusterIPsSet,
 			Key: []string{svcInfo.ClusterIP().String()},
 		})
 		if hasInternalEndpoints {
-			proxier.serviceIPs.ensureElem(tx, &knftables.Element{
+			proxier.ensureElement(tx, &knftables.Element{
 				Map: serviceIPsMap,
 				Key: []string{
 					svcInfo.ClusterIP().String(),
@@ -1428,7 +1427,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			})
 		} else {
 			// No endpoints.
-			proxier.noEndpointServices.ensureElem(tx, &knftables.Element{
+			proxier.ensureElement(tx, &knftables.Element{
 				Map: noEndpointServicesMap,
 				Key: []string{
 					svcInfo.ClusterIP().String(),
@@ -1447,7 +1446,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			if hasEndpoints {
 				// Send traffic bound for external IPs to the "external
 				// destinations" chain.
-				proxier.serviceIPs.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceIPsMap,
 					Key: []string{
 						externalIP.String(),
@@ -1463,7 +1462,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Either no endpoints at all (REJECT) or no endpoints for
 				// external traffic (DROP anything that didn't get
 				// short-circuited by the EXT chain.)
-				proxier.noEndpointServices.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointServicesMap,
 					Key: []string{
 						externalIP.String(),
@@ -1487,7 +1486,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		// Capture load-balancer ingress.
 		for _, lbip := range svcInfo.LoadBalancerVIPs() {
 			if hasEndpoints {
-				proxier.serviceIPs.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceIPsMap,
 					Key: []string{
 						lbip.String(),
@@ -1501,7 +1500,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 
 			if usesFWChain {
-				proxier.firewallIPs.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: firewallIPsMap,
 					Key: []string{
 						lbip.String(),
@@ -1519,7 +1518,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			// external traffic (DROP anything that didn't get short-circuited
 			// by the EXT chain.)
 			for _, lbip := range svcInfo.LoadBalancerVIPs() {
-				proxier.noEndpointServices.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointServicesMap,
 					Key: []string{
 						lbip.String(),
@@ -1556,7 +1555,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 			if proxier.rejectsLocalhostNodePort(svcInfo.Protocol()) {
 				rejectChain := localhostNodePortRejectChainName(svcInfo.Protocol())
-				proxier.localhostNodePortRejects.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: localhostNodePortRejectMap,
 					Key: []string{
 						protocol,
@@ -1571,7 +1570,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Jump to the external destination chain.  For better or for
 				// worse, nodeports are not subject to loadBalancerSourceRanges,
 				// and we can't change that.
-				proxier.serviceNodePorts.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceNodePortsMap,
 					Key: []string{
 						protocol,
@@ -1586,7 +1585,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Either no endpoints at all (REJECT) or no endpoints for
 				// external traffic (DROP anything that didn't get
 				// short-circuited by the EXT chain.)
-				proxier.noEndpointNodePorts.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointNodePortsMap,
 					Key: []string{
 						protocol,
@@ -1817,14 +1816,9 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		}
 	}
 
-	proxier.clusterIPs.cleanupLeftoverKeys(tx)
-	proxier.serviceIPs.cleanupLeftoverKeys(tx)
-	proxier.firewallIPs.cleanupLeftoverKeys(tx)
-	proxier.noEndpointServices.cleanupLeftoverKeys(tx)
-	proxier.noEndpointNodePorts.cleanupLeftoverKeys(tx)
-	proxier.serviceNodePorts.cleanupLeftoverKeys(tx)
-	proxier.hairpinConnections.cleanupLeftoverKeys(tx)
-	proxier.localhostNodePortRejects.cleanupLeftoverKeys(tx)
+	for _, storage := range proxier.cachedElements {
+		storage.cleanupLeftoverKeys(tx)
+	}
 
 	// Sync rules.
 	proxier.logger.V(2).Info("Reloading service nftables data",
