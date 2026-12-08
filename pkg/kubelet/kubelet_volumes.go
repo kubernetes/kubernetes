@@ -17,10 +17,13 @@ limitations under the License.
 package kubelet
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -95,6 +98,90 @@ func (kl *Kubelet) podVolumesExist(logger klog.Logger, podUID types.UID) bool {
 	return false
 }
 
+const (
+	// procMountsPath is the kernel mount table read by mounter.List().
+	procMountsPath = "/proc/mounts"
+
+	// maxMountPoints bounds the number of lines parsed from the mount table.
+	// The kernel's default fs.mount-max is 100000, so any table within this
+	// limit comes from a default configuration. A larger table is skipped for
+	// this housekeeping round: parsing it in the sync loop could take seconds.
+	maxMountPoints = 128 * 1024
+
+	// slowMountTableRead is the threshold above which reading the mount table
+	// is logged at the default verbosity.
+	slowMountTableRead = 100 * time.Millisecond
+)
+
+// countMountPoints returns the number of lines in the mount table, up to
+// limit+1. It does not parse the lines, so it is much cheaper than
+// mounter.List() on a large table.
+func countMountPoints(path string, limit int) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	n := 0
+	for scanner.Scan() {
+		n++
+		if n > limit {
+			break
+		}
+	}
+	return n, scanner.Err()
+}
+
+// podsWithMounts returns the UIDs of the pods that have a mount point at or
+// under <podsDir>/<uid>, according to the kernel mount table. A pod directory
+// that contains a mount point cannot be removed, and its volumes are not
+// cleaned up yet.
+//
+// Unlike stat() on a mount point, reading the mount table does not call into
+// the mounted filesystem to get file attributes, so an unresponsive volume
+// (e.g. a network filesystem whose server is down) does not block the caller.
+// The kernel still calls the filesystem's show_options/show_devname callbacks
+// to format the table; those are expected to only format in-memory state. A
+// filesystem that blocks there also blocks findmnt, df and mounter.List().
+//
+// If the mount table cannot be read, it returns an empty set and callers fall
+// back to checking the disk.
+func (kl *Kubelet) podsWithMounts(logger klog.Logger) sets.Set[types.UID] {
+	pods := sets.New[types.UID]()
+	start := time.Now()
+	mountPoints, err := kl.mounter.List()
+	elapsed := time.Since(start)
+	if err != nil {
+		logger.V(4).Info("Failed to list mount points", "err", err, "duration", elapsed)
+		return pods
+	}
+	logger.V(4).Info("Listed mount points", "mounts", len(mountPoints), "duration", elapsed)
+	if elapsed > slowMountTableRead {
+		logger.Info("Reading the mount table is slow", "mounts", len(mountPoints), "duration", elapsed)
+	}
+	podsDir := kl.getPodsDir()
+	prefixes := []string{podsDir + string(filepath.Separator)}
+	if resolved, err := filepath.EvalSymlinks(podsDir); err == nil && resolved != podsDir {
+		prefixes = append(prefixes, resolved+string(filepath.Separator))
+	}
+	for _, mp := range mountPoints {
+		for _, prefix := range prefixes {
+			rel, ok := strings.CutPrefix(mp.Path, prefix)
+			if !ok {
+				continue
+			}
+			// rel is "<uid>" or "<uid>/...".
+			if uid, _, _ := strings.Cut(rel, "/"); uid != "" {
+				pods.Insert(types.UID(uid))
+			}
+			break
+		}
+	}
+	return pods
+}
+
 // newVolumeMounterFromPlugins attempts to find a plugin by volume spec, pod
 // and volume options and then creates a Mounter.
 // Returns a valid mounter or an error.
@@ -166,7 +253,7 @@ func (kl *Kubelet) removeOrphanedPodVolumeDirs(logger klog.Logger, uid types.UID
 
 // cleanupOrphanedPodDirs removes the volumes of pods that should not be
 // running and that have no containers running.  Note that we roll up logs here since it runs in the main loop.
-func (kl *Kubelet) cleanupOrphanedPodDirs(logger klog.Logger, pods []*v1.Pod, runningPods []*kubecontainer.Pod) error {
+func (kl *Kubelet) cleanupOrphanedPodDirs(logger klog.Logger, pods []*v1.Pod, runningPods []*kubecontainer.Pod, mountedPods func() (sets.Set[types.UID], bool)) error {
 	allPods := sets.New[string]()
 	for _, pod := range pods {
 		allPods.Insert(string(pod.UID))
@@ -193,9 +280,14 @@ func (kl *Kubelet) cleanupOrphanedPodDirs(logger klog.Logger, pods []*v1.Pod, ru
 
 		// If volumes have not been unmounted/detached, do not delete directory.
 		// Doing so may result in corruption of data.
+		// Check the mount table before podVolumesExist: podVolumesExist
+		// stat()s the volume mount points, which blocks the sync loop if a
+		// volume is unresponsive. If the mount table is unknown for this
+		// round (it was too large to parse), keep the directory and check
+		// again in the next housekeeping.
 		// TODO: getMountedVolumePathListFromDisk() call may be redundant with
 		// kl.getPodVolumePathListFromDisk(). Can this be cleaned up?
-		if podVolumesExist := kl.podVolumesExist(logger, uid); podVolumesExist {
+		if mounted, known := mountedPods(); !known || mounted.Has(uid) || kl.podVolumesExist(logger, uid) {
 			errorPods++
 			logger.V(3).Info("Orphaned pod found, but volumes are not cleaned up", "podUID", uid)
 			continue
