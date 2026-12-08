@@ -194,16 +194,16 @@ func FitsRequest(podRequest *framework.Resource, nodeInfo fwk.NodeInfo, ignoredE
 			continue
 		}
 
-		if v1helper.IsExtendedResourceName(rName) {
-			// If this resource is one of the extended resources that should be ignored, we will skip checking it.
-			// rName is guaranteed to have a slash due to API validation.
-			var rNamePrefix string
-			if ignoredResourceGroups.Len() > 0 {
-				rNamePrefix = strings.Split(string(rName), "/")[0]
+		// If this resource is one of the extended resources that should be ignored, skip checking it.
+		// Check ignore sets before IsExtendedResourceName to avoid expensive regexp validation on the hot path.
+		isIgnored := ignoredExtendedResources.Has(string(rName))
+		if !isIgnored && ignoredResourceGroups.Len() > 0 {
+			if prefix, _, ok := strings.Cut(string(rName), "/"); ok {
+				isIgnored = ignoredResourceGroups.Has(prefix)
 			}
-			if ignoredExtendedResources.Has(string(rName)) || ignoredResourceGroups.Has(rNamePrefix) {
-				continue
-			}
+		}
+		if isIgnored && v1helper.IsExtendedResourceName(rName) {
+			continue
 		}
 
 		if ShouldDelegateResourceToDRA(rName, nodeInfo, draManager, opts) {
