@@ -51,3 +51,34 @@ supports them, for example snapshotting:
            e2e.test \
            -- \
            -storage.testdriver=/tmp/hostpath-testdriver.yaml
+
+ReadWriteMany tests are enabled by these capabilities:
+
+- `RWX`: ReadWriteMany is tested with all volume modes supported by
+  the driver, i.e. with filesystem volumes and, when `block` is also
+  set, with raw block volumes.
+- `RWXBlock`: ReadWriteMany is tested only with raw block volumes,
+  filesystem volumes are tested only with ReadWriteOnce. Requires
+  `block`. This is meant for drivers that can attach a block device
+  to multiple nodes, while a single ext4 or xfs filesystem must not
+  be mounted read-write on multiple nodes.
+- `RWXFilesystem`: ReadWriteMany is tested only with filesystem
+  volumes, raw block volumes (when `block` is set) are tested only
+  with ReadWriteOnce.
+
+Setting both `RWXBlock` and `RWXFilesystem` is the same as `RWX`.
+`RWX` cannot be combined with `RWXBlock` or `RWXFilesystem`. For
+example, a driver that supports ReadWriteMany only for raw block
+volumes uses:
+
+    DriverInfo:
+      Name: block.csi.example.com
+      Capabilities:
+        persistence: true
+        block: true
+        RWXBlock: true
+
+Versions of the test suite that predate `RWXBlock` and `RWXFilesystem`
+silently ignore them and therefore skip the ReadWriteMany tests. With
+those versions, `RWX` is the only way to enable ReadWriteMany tests
+and it enables them for all volume modes.

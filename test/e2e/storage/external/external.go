@@ -251,6 +251,9 @@ func loadDriverDefinition(filename string) (*driverDefinition, error) {
 	if err := runtime.DecodeInto(scheme.Codecs.UniversalDecoder(), data, driver); err != nil {
 		return nil, fmt.Errorf("%s: %w", filename, err)
 	}
+	if err := validateRWXCapabilities(driver.DriverInfo.Capabilities); err != nil {
+		return nil, fmt.Errorf("%s: %w", filename, err)
+	}
 
 	// To ensure backward compatibility: if controller expansion is enabled,
 	// then set both online and offline expansion to true
@@ -267,6 +270,20 @@ func loadDriverDefinition(filename string) (*driverDefinition, error) {
 		driver.DriverInfo.Capabilities = caps
 	}
 	return driver, nil
+}
+
+// validateRWXCapabilities rejects ReadWriteMany capability combinations which
+// would otherwise run different tests than the driver author intended.
+func validateRWXCapabilities(caps map[storageframework.Capability]bool) error {
+	if caps[storageframework.CapRWX] && (caps[storageframework.CapRWXBlock] || caps[storageframework.CapRWXFilesystem]) {
+		return fmt.Errorf("capability %[1]q cannot be combined with %[2]q or %[3]q: use %[1]q alone to test ReadWriteMany with all supported volume modes, or only %[2]q and/or %[3]q",
+			storageframework.CapRWX, storageframework.CapRWXBlock, storageframework.CapRWXFilesystem)
+	}
+	if caps[storageframework.CapRWXBlock] && !caps[storageframework.CapBlock] {
+		return fmt.Errorf("capability %[1]q requires capability %[2]q: set \"%[2]s: true\" if the driver supports raw block volumes, otherwise remove %[1]q",
+			storageframework.CapRWXBlock, storageframework.CapBlock)
+	}
+	return nil
 }
 
 var _ storageframework.TestDriver = &driverDefinition{}

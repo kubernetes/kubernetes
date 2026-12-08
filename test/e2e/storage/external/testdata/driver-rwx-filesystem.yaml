@@ -1,0 +1,6 @@
+DriverInfo:
+  Name: foo.example.com
+  SupportedSizeRange:
+    Min: 10Gi
+  Capabilities:
+    RWXFilesystem: true

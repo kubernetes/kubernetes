@@ -39,6 +39,11 @@ func TestDriverParameter(t *testing.T) {
 			},
 		},
 	}
+	withCapabilities := func(caps map[storageframework.Capability]bool) *driverDefinition {
+		d := *expected
+		d.DriverInfo.Capabilities = caps
+		return &d
+	}
 	testcases := []struct {
 		name     string
 		filename string
@@ -63,6 +68,46 @@ func TestDriverParameter(t *testing.T) {
 			name:     "json",
 			filename: "testdata/driver.json",
 			expected: expected,
+		},
+		{
+			name:     "RWXBlock",
+			filename: "testdata/driver-rwx-block.yaml",
+			expected: withCapabilities(map[storageframework.Capability]bool{
+				storageframework.CapBlock:    true,
+				storageframework.CapRWXBlock: true,
+			}),
+		},
+		{
+			name:     "RWXFilesystem",
+			filename: "testdata/driver-rwx-filesystem.yaml",
+			expected: withCapabilities(map[storageframework.Capability]bool{
+				storageframework.CapRWXFilesystem: true,
+			}),
+		},
+		{
+			name:     "RWXBlock and RWXFilesystem",
+			filename: "testdata/driver-rwx-block-filesystem.yaml",
+			expected: withCapabilities(map[storageframework.Capability]bool{
+				storageframework.CapBlock:         true,
+				storageframework.CapRWX:           false,
+				storageframework.CapRWXBlock:      true,
+				storageframework.CapRWXFilesystem: true,
+			}),
+		},
+		{
+			name:     "RWX with RWXBlock",
+			filename: "testdata/driver-rwx-conflict.yaml",
+			err:      `testdata/driver-rwx-conflict.yaml: capability "RWX" cannot be combined with "RWXBlock" or "RWXFilesystem": use "RWX" alone to test ReadWriteMany with all supported volume modes, or only "RWXBlock" and/or "RWXFilesystem"`,
+		},
+		{
+			name:     "RWX with RWXFilesystem",
+			filename: "testdata/driver-rwx-filesystem-conflict.yaml",
+			err:      `testdata/driver-rwx-filesystem-conflict.yaml: capability "RWX" cannot be combined with "RWXBlock" or "RWXFilesystem": use "RWX" alone to test ReadWriteMany with all supported volume modes, or only "RWXBlock" and/or "RWXFilesystem"`,
+		},
+		{
+			name:     "RWXBlock without block",
+			filename: "testdata/driver-rwx-block-without-block.yaml",
+			err:      `testdata/driver-rwx-block-without-block.yaml: capability "RWXBlock" requires capability "block": set "block: true" if the driver supports raw block volumes, otherwise remove "RWXBlock"`,
 		},
 	}
 
