@@ -94,22 +94,40 @@ func newCompositePodGroup(workload *schedulingv1beta1.Workload, tmpl *scheduling
 	}
 }
 
-// indexPodGroupTemplates maps every leaf PodGroupTemplate by name for O(1)
-// lookup. The Builder builds it once and reuses it across materializations
-// rather than rescanning the slice on every NewPodGroup call.
+// walkPodGroupTemplates invokes visit for every leaf PodGroupTemplate in the
+// workload: top-level templates first, then leaves nested anywhere under
+// CompositePodGroupTemplates in pre-order.
+func walkPodGroupTemplates(workload *schedulingv1beta1.Workload, visit func(*schedulingv1beta1.PodGroupTemplate)) {
+	for i := range workload.Spec.PodGroupTemplates {
+		visit(&workload.Spec.PodGroupTemplates[i])
+	}
+	walkCompositePodGroupTemplates(workload.Spec.CompositePodGroupTemplates,
+		func(cpg *schedulingv1beta1.CompositePodGroupTemplate) {
+			for i := range cpg.PodGroupTemplates {
+				visit(&cpg.PodGroupTemplates[i])
+			}
+		})
+}
+
+// indexPodGroupTemplates maps every leaf PodGroupTemplate in the workload by
+// name. Template names are unique across the whole Workload, so the flat map is
+// unambiguous. The Builder builds it once and reuses it across materializations
+// rather than re-walking the template tree on every NewPodGroup call.
 func indexPodGroupTemplates(workload *schedulingv1beta1.Workload) map[string]*schedulingv1beta1.PodGroupTemplate {
 	index := make(map[string]*schedulingv1beta1.PodGroupTemplate, len(workload.Spec.PodGroupTemplates))
-	for i := range workload.Spec.PodGroupTemplates {
-		index[workload.Spec.PodGroupTemplates[i].Name] = &workload.Spec.PodGroupTemplates[i]
-	}
+	walkPodGroupTemplates(workload, func(tmpl *schedulingv1beta1.PodGroupTemplate) {
+		index[tmpl.Name] = tmpl
+	})
 	return index
 }
 
+// podGroupTemplateNames lists every leaf PodGroupTemplate name in the workload,
+// for error messages.
 func podGroupTemplateNames(workload *schedulingv1beta1.Workload) []string {
-	names := make([]string, len(workload.Spec.PodGroupTemplates))
-	for i := range workload.Spec.PodGroupTemplates {
-		names[i] = workload.Spec.PodGroupTemplates[i].Name
-	}
+	var names []string
+	walkPodGroupTemplates(workload, func(tmpl *schedulingv1beta1.PodGroupTemplate) {
+		names = append(names, tmpl.Name)
+	})
 	return names
 }
 
