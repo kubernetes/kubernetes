@@ -1781,6 +1781,63 @@ func TestIsKMSv2ProviderHealthyError(t *testing.T) {
 	}
 }
 
+// TestKMSv2UnhealthyStatusDoesNotExtendDEKExpiration is the regression test
+// for kubernetes/kubernetes#138950: while the KMS plugin reports
+// Healthz != "ok" with a still-valid KeyID, the write DEK expiration must
+// NOT be extended on every 10s retry — otherwise writes keep succeeding
+// indefinitely under a disabled key instead of failing after the 3-minute
+// kmsv2PluginWriteDEKSourceMaxTTL.
+func TestKMSv2UnhealthyStatusDoesNotExtendDEKExpiration(t *testing.T) {
+	kmsName := "test-kmsv2-unhealthy-dek"
+	defer SetKDFForTests(kmsName, false)()
+
+	// Frozen clock we can advance to simulate the 10s probe retries.
+	currentTime := time.Now().Truncate(time.Second)
+	resetNowFunc := envelopekmsv2.SetNowFuncForTests(kmsName, func() time.Time { return currentTime })
+	t.Cleanup(resetNowFunc)
+
+	probe := &kmsv2PluginProbe{
+		name:    kmsName,
+		l:       &sync.Mutex{},
+		service: &testKMSv2EnvelopeService{keyID: "1"},
+	}
+	// Seed a valid state whose DEK expires 3 minutes after the frozen start.
+	seededExpiration := currentTime.Add(3 * time.Minute)
+	state := validState(t, "1", seededExpiration, false)
+	state.KMSProviderName = kmsName
+	probe.state.Store(&state)
+
+	unhealthy := &kmsservice.StatusResponse{Healthz: "unhealthy", Version: "v2", KeyID: "1"}
+	healthy := &kmsservice.StatusResponse{Healthz: "ok", Version: "v2", KeyID: "1"}
+
+	// Advance 1 minute, then simulate two unhealthy probe retries (10s apart
+	// in production). The expiration must stay at the seeded value.
+	for _, advance := range []time.Duration{time.Minute, 10 * time.Second} {
+		currentTime = currentTime.Add(advance)
+		err := probe.isKMSv2ProviderHealthyAndMaybeRotateDEK(testContext(t), unhealthy)
+		if err == nil {
+			t.Fatalf("expected an error for unhealthy KMS plugin, got nil")
+		}
+		if got := probe.state.Load().ExpirationTimestamp; !got.Equal(seededExpiration) {
+			t.Fatalf("unhealthy status extended DEK expiration: got %s, want %s (bug #138950)", got.Format(time.RFC3339), seededExpiration.Format(time.RFC3339))
+		}
+	}
+
+	// Past the original expiration, writes must start failing...
+	currentTime = seededExpiration.Add(time.Minute)
+	if err := probe.state.Load().ValidateEncryptCapability(); err == nil {
+		t.Fatalf("expected ValidateEncryptCapability to fail after the original DEK expiration, got nil")
+	}
+
+	// ...and recovery must still work once the plugin is healthy again.
+	if err := probe.isKMSv2ProviderHealthyAndMaybeRotateDEK(testContext(t), healthy); err != nil {
+		t.Fatalf("expected no error for healthy KMS plugin, got %v", err)
+	}
+	if got, want := probe.state.Load().ExpirationTimestamp, currentTime.Add(3*time.Minute); !got.Equal(want) {
+		t.Fatalf("healthy status did not extend DEK expiration: got %s, want %s", got.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}
+
 // test to ensure KMSv2 API version is not changed after the first status response
 func TestKMSv2SameVersionFromStatus(t *testing.T) {
 	probe := &kmsv2PluginProbe{name: "testplugin"}
