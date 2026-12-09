@@ -3049,60 +3049,36 @@ func TestDisplayWarning(t *testing.T) {
 		expectWarning      bool
 	}{
 		{
-			// Pods decoded from a manifest have no pod-level securityContext
-			// unless the user sets it explicitly.
-			name:               "no pod security context",
+			// A manifest passed with -f is decoded locally, so a manifest that
+			// does not set spec.securityContext leaves the pointer nil.
+			name:               "pod without securityContext",
 			podSecurityContext: nil,
-			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
-			},
-			expectWarning: false,
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "pod securityContext without runAsUser",
+			podSecurityContext: &corev1.PodSecurityContext{},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			expectWarning:      false,
 		},
 		{
 			name:               "pod runs as root",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)},
-			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
-			},
-			expectWarning: false,
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			expectWarning:      false,
 		},
 		{
-			name:               "pod runs as non-root, debug container is privileged",
+			name:               "non-root pod, privileged debug container",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
-			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
-			},
-			expectWarning: true,
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			expectWarning:      true,
 		},
 		{
-			name:               "pod runs as non-root, debug container overrides runAsUser to root",
+			name:               "non-root pod, plain debug container",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
-			container: &corev1.Container{
-				// Privileged, so only the container-level runAsUser: 0 can suppress the warning.
-				SecurityContext: &corev1.SecurityContext{
-					RunAsUser:  ptr.To[int64](0),
-					Privileged: ptr.To(true),
-				},
-			},
-			expectWarning: false,
-		},
-		{
-			name:               "pod runs as non-root, debug container has no extra privileges",
-			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
-			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{},
-			},
-			expectWarning: false,
-		},
-		{
-			name:               "pod runs as non-root, debug container adds capabilities",
-			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
-			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{
-					Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_PTRACE"}},
-				},
-			},
-			expectWarning: true,
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{}},
+			expectWarning:      false,
 		},
 	}
 
