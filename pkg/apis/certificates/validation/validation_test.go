@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"math/big"
 	mathrand "math/rand"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -440,6 +441,29 @@ func TestValidateCertificateSigningRequestCreate(t *testing.T) {
 				t.Errorf("returned and expected errors did not match - expected\n%v\nbut got\n%v", test.errs.ToAggregate(), el.ToAggregate())
 			}
 		})
+	}
+}
+
+// Go 1.27 can verify an ML-DSA request, Go 1.26 cannot. Both must reject it.
+func TestValidateCertificateSigningRequestCreateMLDSA(t *testing.T) {
+	request, err := os.ReadFile("testdata/csr-mldsa44.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	el := ValidateCertificateSigningRequestCreate(&capi.CertificateSigningRequest{
+		ObjectMeta: validObjectMeta,
+		Spec: capi.CertificateSigningRequestSpec{
+			Usages:     validUsages,
+			Request:    request,
+			SignerName: validSignerName,
+		},
+	})
+	if len(el) != 1 {
+		t.Fatalf("expected one error for spec.request, got %v", el)
+	}
+	const wantDetail = "unsupported public key type; supported types are RSA, ECDSA, and Ed25519"
+	if el[0].Field != "spec.request" || el[0].Detail != wantDetail {
+		t.Errorf("expected %q for spec.request, got %v", wantDetail, el[0])
 	}
 }
 
