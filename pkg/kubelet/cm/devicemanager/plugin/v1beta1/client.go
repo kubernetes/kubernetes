@@ -75,7 +75,19 @@ func (c *client) Connect(ctx context.Context) error {
 	c.grpc = conn
 	c.client = client
 	c.mutex.Unlock()
-	return c.handler.PluginConnected(ctx, c.resource, c)
+	if err := c.handler.PluginConnected(ctx, c.resource, c); err != nil {
+		c.mutex.Lock()
+		if c.grpc != nil {
+			if closeErr := c.grpc.Close(); closeErr != nil {
+				logger.V(2).Info("Failed to close grpc connection", "resource", c.Resource(), "err", closeErr)
+			}
+			c.grpc = nil
+		}
+		c.client = nil
+		c.mutex.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Run is for running the device plugin gRPC client.
