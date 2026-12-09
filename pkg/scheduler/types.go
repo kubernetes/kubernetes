@@ -80,6 +80,8 @@ type PodScheduledResult struct {
 	schedulingDuration time.Duration
 	// status is a scheduling algorithm status.
 	status *fwk.Status
+	// failedAncestor is the key of the nearest failed ancestor group; see FailedAncestor().
+	failedAncestor *fwk.EntityKey
 }
 
 var _ fwk.ProposedAssignment = (*PodScheduledResult)(nil)
@@ -105,6 +107,19 @@ func (ar *PodScheduledResult) GetCycleState() fwk.CycleState {
 
 func (ar *PodScheduledResult) Status() *fwk.Status {
 	return ar.status
+}
+
+// FailedAncestor returns the key of the nearest failed ancestor group that caused this pod
+// not to be scheduled, along with a boolean indicating whether one is set. It is populated
+// only when an ancestor failed and the pod succeeded or was skipped, or when an ancestor
+// Error overrides the pod's non-Error failure; otherwise it returns false. The returned key
+// always resolves directly to the culprit ancestor group. Evaluated pods retain their
+// original Status() even when FailedAncestor is set.
+func (ar *PodScheduledResult) FailedAncestor() (fwk.EntityKey, bool) {
+	if ar.failedAncestor == nil {
+		return fwk.EntityKey{}, false
+	}
+	return *ar.failedAncestor, true
 }
 
 // PodGroupScheduledResult stores the pod scheduling results for a pod group
@@ -135,6 +150,8 @@ type PodGroupScheduledResult struct {
 	placementCycleState fwk.PlacementCycleState
 	// anyScheduled indicates if at least one pod was scheduled in this pod group during this cycle.
 	anyScheduled bool
+	// failedAncestor is the key of the nearest failed ancestor group; see FailedAncestor().
+	failedAncestor *fwk.EntityKey
 }
 
 func (r *PodGroupScheduledResult) PodGroupInfo() *framework.PodGroupInfo {
@@ -155,6 +172,18 @@ func (r *PodGroupScheduledResult) PlacementCycleState() fwk.PlacementCycleState 
 
 func (r *PodGroupScheduledResult) AnyScheduled() bool {
 	return r.anyScheduled
+}
+
+// FailedAncestor returns the key of the nearest failed ancestor group that caused this group
+// to fail, along with a boolean indicating whether one is set. It is populated only when an
+// ancestor failed and the group succeeded or was skipped, or when an ancestor Error overrides
+// the group's non-Error failure; otherwise it returns false. The returned key always
+// resolves directly to the culprit ancestor group.
+func (r *PodGroupScheduledResult) FailedAncestor() (fwk.EntityKey, bool) {
+	if r.failedAncestor == nil {
+		return fwk.EntityKey{}, false
+	}
+	return *r.failedAncestor, true
 }
 
 // podGroupFitError describes a fit error for a PodGroup or CompositePodGroup
