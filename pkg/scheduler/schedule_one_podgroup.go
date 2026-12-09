@@ -365,6 +365,18 @@ func (sched *Scheduler) podGroupCycle(ctx context.Context, schedFwk framework.Fr
 
 // completePodGroupAlgorithmResult ensures that the PodGroupScheduledResult contains the same number of podResults as there are queued pods in the pod group.
 func completePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*framework.QueuedPodInfo, podGroupState *framework.CycleState, podGroupResult *PodGroupScheduledResult) *PodGroupScheduledResult {
+	failedAncestor := podGroupResult.FailedAncestor()
+	if !podGroupResult.status.IsSuccess() {
+		if failedAncestor == nil {
+			failedAncestor = new(podGroupResult.podGroupInfo.GetKey())
+		}
+		for i := range podGroupResult.podResults {
+			if podGroupResult.podResults[i].status.IsSuccess() ||
+				(podGroupResult.status.IsError() && !podGroupResult.podResults[i].status.IsError()) {
+				podGroupResult.podResults[i].failedAncestor = failedAncestor
+			}
+		}
+	}
 	numInResult := len(podGroupResult.podResults)
 	numInQueue := len(queuedPodInfos)
 	if numInResult == numInQueue {
@@ -381,9 +393,10 @@ func completePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*fram
 		placementCycleState := framework.NewCycleState()
 		placementCycleState.SetPodGroupCycleState(podGroupState)
 		newResults[i] = PodScheduledResult{
-			podInfo: pInfo,
-			podCtx:  initPodSchedulingContext(ctx, pInfo.Pod, placementCycleState),
-			status:  skippedPodStatus.Clone(),
+			podInfo:        pInfo,
+			podCtx:         initPodSchedulingContext(ctx, pInfo.Pod, placementCycleState),
+			status:         skippedPodStatus.Clone(),
+			failedAncestor: failedAncestor,
 		}
 	}
 	podGroupResult.podResults = newResults
@@ -403,14 +416,29 @@ func completeCompositePodGroupAlgorithmResult(ctx context.Context, rootPodGroupI
 	return pgResults
 }
 
-// completeCompositePodGroupAlgorithmResultMap propagates failures of composite pod groups to their
+// completeCompositePodGroupAlgorithmResultMap propagates failed ancestors across the composite pod
+// group hierarchy and derives ancestor failure statuses from each group's FailedAncestor.
+func completeCompositePodGroupAlgorithmResultMap(
+	podGroupInfo *framework.PodGroupInfo,
+	pgResults map[fwk.EntityKey]*PodGroupScheduledResult,
+	failedAncestor *PodGroupScheduledResult,
+) {
+	propagateCompositePodGroupFailedAncestors(podGroupInfo, pgResults, failedAncestor)
+	for _, result := range pgResults {
+		if ancestorKey := result.FailedAncestor(); ancestorKey != nil {
+			result.status = buildAncestorFailureStatus(pgResults[*ancestorKey])
+		}
+	}
+}
+
+// propagateCompositePodGroupFailedAncestors propagates failures of composite pod groups to their
 // descendants, so that no group is bound while one of its ancestors failed:
-//   - A group that succeeded or was not evaluated gets a status derived from its nearest failed
-//     ancestor (see buildAncestorFailureStatus).
+//   - A group that succeeded or was not evaluated records its nearest failed ancestor, from which
+//     its status is derived (see buildAncestorFailureStatus).
 //   - A group that failed on its own keeps its status, unless the ancestor failed with an Error
 //     and the group did not, in which case the ancestor's Error takes precedence.
 //   - A group that keeps its own failure becomes the nearest failed ancestor of its subtree.
-func completeCompositePodGroupAlgorithmResultMap(
+func propagateCompositePodGroupFailedAncestors(
 	podGroupInfo *framework.PodGroupInfo,
 	pgResults map[fwk.EntityKey]*PodGroupScheduledResult,
 	failedAncestor *PodGroupScheduledResult,
@@ -425,10 +453,10 @@ func completeCompositePodGroupAlgorithmResultMap(
 	if failedAncestor != nil {
 		if !evaluated || result.status.IsSuccess() {
 			// The group can't be bound while its ancestor failed.
-			result.status = buildAncestorFailureStatus(failedAncestor)
+			result.failedAncestor = new(failedAncestor.podGroupInfo.GetKey())
 		} else if failedAncestor.status.IsError() && !result.status.IsError() {
 			// An error takes precedence over the group's own non-error failure.
-			result.status = buildAncestorFailureStatus(failedAncestor)
+			result.failedAncestor = new(failedAncestor.podGroupInfo.GetKey())
 		} else {
 			// The group's own failure is the more specific reason, so its subtree inherits it.
 			failedAncestor = result
@@ -439,7 +467,7 @@ func completeCompositePodGroupAlgorithmResultMap(
 	}
 
 	for _, child := range podGroupInfo.Children() {
-		completeCompositePodGroupAlgorithmResultMap(child, pgResults, failedAncestor)
+		propagateCompositePodGroupFailedAncestors(child, pgResults, failedAncestor)
 	}
 }
 
