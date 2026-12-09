@@ -29,7 +29,7 @@ type registrationServer struct {
 	driverName        string
 	draEndpointPath   string
 	supportedVersions []string
-	status            *registerapi.RegistrationStatus
+	status            atomic.Pointer[registerapi.RegistrationStatus]
 
 	getInfoError                  atomic.Pointer[error]
 	notifyRegistrationStatusError atomic.Pointer[error]
@@ -57,7 +57,7 @@ func (e *registrationServer) NotifyRegistrationStatus(ctx context.Context, statu
 	if err := e.getNotifyRegistrationStatusError(); err != nil {
 		return nil, err
 	}
-	e.status = status
+	e.status.Store(status)
 	if !status.PluginRegistered {
 		return nil, fmt.Errorf("failed registration process: %+v", status.Error)
 	}
