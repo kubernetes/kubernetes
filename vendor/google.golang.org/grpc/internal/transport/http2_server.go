@@ -538,6 +538,16 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 		s.ctx, s.cancel = context.WithCancel(ctx)
 	}
 
+	// Until the stream is registered in activeStreams (after which
+	// closeStream and finishStream own its cleanup), every return must cancel
+	// s.ctx so the deadline timer and context are released.
+	streamRegistered := false
+	defer func() {
+		if !streamRegistered {
+			s.cancel()
+		}
+	}()
+
 	// Attach the received metadata to the context.
 	if len(mdata) > 0 {
 		s.ctx = metadata.NewIncomingContext(s.ctx, mdata)
@@ -545,7 +555,6 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 	t.mu.Lock()
 	if t.state != reachable {
 		t.mu.Unlock()
-		s.cancel()
 		return nil
 	}
 	if uint32(len(t.activeStreams)) >= t.maxStreams {
@@ -556,7 +565,6 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 			rstCode:  http2.ErrCodeRefusedStream,
 			onWrite:  func() {},
 		})
-		s.cancel()
 		return nil
 	}
 	if httpMethod != http.MethodPost {
@@ -566,7 +574,6 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 			t.logger.Infof("Aborting the stream early: %v", errMsg)
 		}
 		t.writeEarlyAbort(streamID, s.contentSubtype, status.New(codes.Internal, errMsg), http.StatusMethodNotAllowed, !frame.StreamEnded())
-		s.cancel()
 		return nil
 	}
 	if t.inTapHandle != nil {
@@ -594,6 +601,7 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 	}
 
 	t.activeStreams[streamID] = s
+	streamRegistered = true
 	if len(t.activeStreams) == 1 {
 		t.idle = time.Time{}
 	}
