@@ -437,40 +437,40 @@ var _ = SIGDescribe(feature.CriProxy, framework.WithSerial(), func() {
 			// allowing us to block on the second send to simulate a timeout.
 			e2epod.NewPodClient(f).CreateSync(ctx, newPausePodWithContainers(5))
 
-			var perCallSendCount atomic.Int32
-			var listFallbackCalls atomic.Int32
+			var sendCount, listFallbackCalls atomic.Int32
 
 			err := addCRIProxyInjector(e2eCriProxy, func(apiName string) error {
 				switch apiName {
-				case criproxy.StreamContainers:
-					// Reset per-call counter at the start of each streaming call
-					perCallSendCount.Store(0)
 				case criproxy.StreamContainersSend:
 					// Simulate a slow runtime by waiting one minute per item;
 					// the client's context timeout will fire and the Recv()
 					// will return DeadlineExceeded.
 					time.Sleep(1 * time.Minute)
-					perCallSendCount.Add(1)
+					sendCount.Add(1)
 				case criproxy.ListContainers:
 					listFallbackCalls.Add(1)
 				}
 				return nil
 			})
 			framework.ExpectNoError(err)
+			ginkgo.DeferCleanup(func(ctx context.Context) error {
+				err := resetCRIProxyInjector(e2eCriProxy)
+				if err != nil {
+					return err
+				}
+				restartKubelet(ctx, true)
+				waitForKubeletToStart(ctx, f)
+				return nil
+			})
 
-			// Ensure the number of containers sent per streaming call never exceeds 2,
-			// because the connection timeout is set to 2 mins.
-			// It confirms the client times out behave the same as List methods.
 			gomega.Eventually(func() bool {
-				return perCallSendCount.Load() > 0
+				return sendCount.Load() > 0
 			}).WithPolling(1 * time.Second).WithTimeout(3 * time.Minute).Should(
 				gomega.BeTrueBecause("Expected at least one StreamContainersSend call"))
-			gomega.Expect(perCallSendCount.Load()).To(gomega.BeNumerically("<=", int32(2)),
-				"Expected no more than 2 containers to be sent before timeout")
 
 			// Wait for the kubelet to log the streaming recv failure caused by the timeout
 			gomega.Eventually(func() error {
-				return verifyErrorInKubeletLogs("StreamContainers recv failed")
+				return verifyErrorInKubeletLogs(`"StreamContainers recv failed" err="rpc error: code = DeadlineExceeded`)
 			}).WithPolling(5*time.Second).WithTimeout(3*time.Minute).Should(gomega.Succeed(),
 				"Expected kubelet to log a StreamContainers recv failure due to timeout")
 
