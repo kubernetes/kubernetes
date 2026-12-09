@@ -17,18 +17,31 @@ limitations under the License.
 package autoscale
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/printers"
+	"k8s.io/cli-runtime/pkg/resource"
+	kubernetesfake "k8s.io/client-go/kubernetes/fake"
+	restfake "k8s.io/client-go/rest/fake"
+	clienttesting "k8s.io/client-go/testing"
+	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
+	"k8s.io/kubectl/pkg/scheme"
 	"k8s.io/utils/ptr"
 )
 
@@ -1147,6 +1160,113 @@ func TestCanCreateHPAV1(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.expected, tc.options.canCreateHPAV1())
+		})
+	}
+}
+
+type testScaleKindResolver struct{}
+
+func (testScaleKindResolver) ScaleForResource(schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	return schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}, nil
+}
+
+func newRunTestOptions(t *testing.T, v2Error error) (*AutoscaleOptions, *kubernetesfake.Clientset) {
+	t.Helper()
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	t.Cleanup(tf.Cleanup)
+	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
+	tf.UnstructuredClient = &restfake.RESTClient{
+		NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+		Client: restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			require.Equal(t, http.MethodGet, req.Method)
+			require.Equal(t, "/namespaces/test/deployments/example", req.URL.Path)
+			deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "test"}}
+			return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, deployment)}, nil
+		}),
+	}
+
+	client := kubernetesfake.NewClientset()
+	client.PrependReactor("create", "horizontalpodautoscalers", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Version == "v2" {
+			return true, nil, v2Error
+		}
+		return false, nil, nil
+	})
+	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+	options := NewAutoscaleOptions(streams)
+	options.builder = tf.NewBuilder()
+	options.args = []string{"deployment", "example"}
+	options.namespace = "test"
+	options.scaleKindResolver = testScaleKindResolver{}
+	options.HPAClientV1 = client.AutoscalingV1()
+	options.HPAClientV2 = client.AutoscalingV2()
+	options.Max = 5
+	options.CPUPercent = -1
+	options.ToPrinter = func(operation string) (printers.ResourcePrinter, error) {
+		options.PrintFlags.NamePrintFlags.Operation = operation
+		return options.PrintFlags.ToPrinter()
+	}
+	return options, client
+}
+
+func TestRunIncompatibleV1Fallback(t *testing.T) {
+	tests := []struct {
+		name   string
+		cpu    string
+		memory string
+	}{
+		{name: "cpu quantity", cpu: "500m"},
+		{name: "memory target", memory: "200Mi"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v2Error := errors.New("v2 creation failed")
+			options, client := newRunTestOptions(t, v2Error)
+			options.CPU = tc.cpu
+			options.Memory = tc.memory
+
+			err := options.Run()
+			require.ErrorIs(t, err, v2Error)
+			require.ErrorContains(t, err, "cannot fall back to autoscaling/v1 with the requested configuration")
+			require.ErrorContains(t, err, v2Error.Error())
+			actions := client.Actions()
+			require.Len(t, actions, 1)
+			assert.Equal(t, "v2", actions[0].GetResource().Version)
+		})
+	}
+}
+
+func TestRunV1Fallback(t *testing.T) {
+	tests := []struct {
+		name       string
+		cpu        string
+		cpuPercent int32
+		wantTarget *int32
+	}{
+		{name: "default target", cpuPercent: -1},
+		{name: "cpu-percent target", cpuPercent: 80, wantTarget: ptr.To(int32(80))},
+		{name: "cpu utilization target", cpu: "70%", cpuPercent: -1, wantTarget: ptr.To(int32(70))},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			options, client := newRunTestOptions(t, errors.New("v2 creation failed"))
+			options.CPU = tc.cpu
+			options.CPUPercent = tc.cpuPercent
+
+			require.NoError(t, options.Run())
+			actions := client.Actions()
+			require.Len(t, actions, 2)
+			assert.Equal(t, "v2", actions[0].GetResource().Version)
+			assert.Equal(t, "v1", actions[1].GetResource().Version)
+			create, ok := actions[1].(clienttesting.CreateAction)
+			require.True(t, ok)
+			hpa, ok := create.GetObject().(*autoscalingv1.HorizontalPodAutoscaler)
+			require.True(t, ok)
+			assert.Equal(t, "example", hpa.Spec.ScaleTargetRef.Name)
+			assert.Equal(t, int32(5), hpa.Spec.MaxReplicas)
+			assert.Equal(t, tc.wantTarget, hpa.Spec.TargetCPUUtilizationPercentage)
 		})
 	}
 }
