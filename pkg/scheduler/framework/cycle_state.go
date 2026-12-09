@@ -37,8 +37,6 @@ type CycleState struct {
 	skipScorePlugins sets.Set[string]
 	// skipPreBindPlugins are plugins that will be skipped in the PreBind extension point.
 	skipPreBindPlugins sets.Set[string]
-	// skipAllPostFilterPlugins indicates whether to skip all plugins in the PostFilter extension point.
-	skipAllPostFilterPlugins bool
 	// GetParallelPreBindPlugins returns plugins that can be run in parallel with other plugins
 	// in the PreBind extension point.
 	parallelPreBindPlugins sets.Set[string]
@@ -241,14 +239,6 @@ func (c *CycleState) MergePlacementStatesInto(dst *fwk.Placement, srcs ...*fwk.P
 	return nil
 }
 
-func (c *CycleState) SetSkipAllPostFilterPlugins(flag bool) {
-	c.skipAllPostFilterPlugins = flag
-}
-
-func (c *CycleState) ShouldSkipAllPostFilterPlugins() bool {
-	return c.skipAllPostFilterPlugins
-}
-
 // Clone creates a copy of CycleState and returns its pointer. Clone returns
 // nil if the context being cloned is nil.
 func (c *CycleState) Clone() fwk.CycleState {
@@ -269,7 +259,6 @@ func (c *CycleState) Clone() fwk.CycleState {
 	copy.parallelPreBindPlugins = c.parallelPreBindPlugins
 	copy.podGroupCycleState = c.podGroupCycleState
 	copy.placementCycleState = c.placementCycleState
-	copy.skipAllPostFilterPlugins = c.skipAllPostFilterPlugins
 
 	// Deep copy the per-placement states so the clone does not share mutable StateData.
 	c.placementStatesLock.Lock()
