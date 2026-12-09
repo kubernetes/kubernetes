@@ -77,6 +77,9 @@ type Scheme struct {
 	// validation such as transition rules and immutability checks.
 	validationFuncs map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
 
+	// dropFieldFuncs holds generated field-dropping functions, keyed by object type.
+	dropFieldFuncs map[reflect.Type]dropFieldFunc
+
 	// converter stores all registered conversion functions. It also has
 	// default converting behavior.
 	converter *conversion.Converter
@@ -106,6 +109,7 @@ func NewScheme() *Scheme {
 		fieldLabelConversionFuncs: map[schema.GroupVersionKind]FieldLabelConversionFunc{},
 		defaulterFuncs:            map[reflect.Type]func(interface{}){},
 		validationFuncs:           map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList{},
+		dropFieldFuncs:            map[reflect.Type]dropFieldFunc{},
 		versionPriority:           map[string][]string{},
 		schemeName:                naming.GetNameFromCallsite(internalPackages...),
 	}
@@ -391,6 +395,56 @@ func (s *Scheme) ValidateUpdate(ctx context.Context, options map[string]bool, ob
 // "function ran and found no errors", which both yield a nil error list.
 func (s *Scheme) HasValidationFunc(obj Object) bool {
 	_, ok := s.validationFuncs[reflect.TypeOf(obj)]
+	return ok
+}
+
+type dropFieldFunc struct {
+	// options is the list of option names referenced by field-dropping rules on this type.
+	// A field is dropped when its gating condition holds (for example, an option is not set
+	// because its feature is disabled) and the field is not already set in oldObject.
+	options []string
+	// dropFields is the function that performs the actual field dropping.
+	dropFields func(op operation.Operation, object, oldObject interface{})
+}
+
+// AddDropFieldFuncs registers the field-dropping function and the option(s) that determine
+// whether fields should be dropped.
+func (s *Scheme) AddDropFieldFuncs(srcType Object, gates []string, dropFields func(op operation.Operation, object, oldObject interface{})) {
+	s.dropFieldFuncs[reflect.TypeOf(srcType)] = dropFieldFunc{options: gates, dropFields: dropFields}
+}
+
+// DropFieldOptions returns the option(s) referenced by field-dropping rules on
+// the type behind gvk. Callers should include each option in op.Options when
+// the corresponding feature is enabled; dropFields preserves fields already in
+// use in oldObject even when their feature is disabled.
+func (s *Scheme) DropFieldOptions(gvk schema.GroupVersionKind) []string {
+	t, ok := s.gvkToType[gvk]
+	if !ok {
+		return nil
+	}
+	return s.dropFieldFuncs[reflect.PointerTo(t)].options
+}
+
+// DropFields clears droppable fields of object, respecting the options that determine
+// whether the fields should be dropped or preserved.
+func (s *Scheme) DropFields(op operation.Operation, object, oldObject Object) bool {
+	info, ok := s.dropFieldFuncs[reflect.TypeOf(object)]
+	if !ok || info.dropFields == nil {
+		return false
+	}
+	info.dropFields(op, object, oldObject)
+	return true
+}
+
+// HasDropFields reports whether field-dropping support is registered for the
+// type behind gvk, letting callers skip the convert round-trip for versions with
+// no droppable fields.
+func (s *Scheme) HasDropFields(gvk schema.GroupVersionKind) bool {
+	t, ok := s.gvkToType[gvk]
+	if !ok {
+		return false
+	}
+	_, ok = s.dropFieldFuncs[reflect.PointerTo(t)]
 	return ok
 }
 
