@@ -68,6 +68,9 @@ func TestNodeExpander(t *testing.T) {
 		// whether resize operation was assumed as finished
 		assumeResizeOpAsFinished bool
 		expectError              bool
+
+		// size returned to MarkVolumeAsResized / ASOW; defaults to desiredSize
+		expectedReturnedSize *resource.Quantity
 	}{
 		{
 			name: "pv.spec.cap > pvc.status.cap, resizeStatus=node_expansion_failed",
@@ -141,6 +144,49 @@ func TestNodeExpander(t *testing.T) {
 			expectFinalErrors:        false,
 			expectedStatusSize:       resource.MustParse("2G"),
 		},
+		{
+			// Recovery path replaces NewSize with allocatedResources. For RWX that still
+			// calls NodeExpandVolume; returning allocatedResources leaves ASOW behind the
+			// PV and the kubelet loops. Return PV capacity instead.
+			name: "RWX volumes, pv.spec.cap > allocatedResources, resizeStatus='', recovery NewSize uses allocatedResources",
+			pvc:  addAccessMode(getTestPVC("test-vol0", "247390116249", "247390116249", "247390116249", nil), v1.ReadWriteMany),
+			pv:   getTestPV("test-vol0", "247390116352"),
+			desiredSize: func() *resource.Quantity {
+				q := resource.MustParse("247390116249")
+				return &q
+			}(),
+
+			expectedResizeStatus:     "",
+			expectResizeCall:         true,
+			assumeResizeOpAsFinished: true,
+			expectedReturnValue:      true,
+			expectFinalErrors:        false,
+			expectedStatusSize:       resource.MustParse("247390116249"),
+			expectedReturnedSize: func() *resource.Quantity {
+				q := resource.MustParse("247390116352")
+				return &q
+			}(),
+		},
+		{
+			name: "RWX volumes, pv.spec.cap > allocatedResources, resizeStatus='', node-expansion-not-required",
+			pvc:  addAnnotation(addAccessMode(getTestPVC("test-vol0", "247390116249", "247390116249", "247390116249", nil), v1.ReadWriteMany), volumetypes.NodeExpansionNotRequired, "true"),
+			pv:   getTestPV("test-vol0", "247390116352"),
+			desiredSize: func() *resource.Quantity {
+				q := resource.MustParse("247390116249")
+				return &q
+			}(),
+
+			expectedResizeStatus:     "",
+			expectResizeCall:         false,
+			assumeResizeOpAsFinished: true,
+			expectedReturnValue:      true,
+			expectFinalErrors:        false,
+			expectedStatusSize:       resource.MustParse("247390116249"),
+			expectedReturnedSize: func() *resource.Quantity {
+				q := resource.MustParse("247390116352")
+				return &q
+			}(),
+		},
 	}
 
 	for i := range tests {
@@ -182,7 +228,7 @@ func TestNodeExpander(t *testing.T) {
 			ogInstance, _ := og.(*operationGenerator)
 			nodeExpander := newNodeExpander(resizeOp, ogInstance.kubeClient, ogInstance.recorder)
 
-			returnValue, _, err := nodeExpander.expandOnPlugin()
+			returnValue, returnedSize, err := nodeExpander.expandOnPlugin()
 			expansionResponse := nodeExpander.testStatus
 
 			pvc = nodeExpander.pvc
@@ -197,6 +243,10 @@ func TestNodeExpander(t *testing.T) {
 
 			if test.expectedReturnValue != returnValue {
 				t.Errorf("For test %s, expected return value %t, got %t", test.name, test.expectedReturnValue, returnValue)
+			}
+
+			if test.expectedReturnedSize != nil && returnedSize.Cmp(*test.expectedReturnedSize) != 0 {
+				t.Errorf("For test %s, expected returned size %s, got %s", test.name, test.expectedReturnedSize.String(), returnedSize.String())
 			}
 
 			if test.expectResizeCall != expansionResponse.resizeCalledOnPlugin {

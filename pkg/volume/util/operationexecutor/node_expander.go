@@ -129,6 +129,23 @@ func (ne *NodeExpander) runPreCheck() bool {
 	return false
 }
 
+// recordedSizeForASOW returns the size kubelet should store in ActualStateOfWorld after
+// node expansion is considered finished. On the recovery path NewSize is overwritten with
+// pvc.Status.AllocatedResources, which can be slightly smaller than PV.spec.capacity
+// (for example after provisioner rounding). Returning that smaller value makes the
+// reconciler call NodeExpandVolume again forever for ReadWriteMany volumes, because the
+// pvcAlreadyUpdated path skips MarkNodeExpansionFinishedWithRecovery.
+// Prefer the in-memory PV capacity when it is larger so ASOW catches up to the PV.
+func (ne *NodeExpander) recordedSizeForASOW() resource.Quantity {
+	recorded := ne.pluginResizeOpts.NewSize
+	if ne.pv != nil {
+		if pvCap, ok := ne.pv.Spec.Capacity[v1.ResourceStorage]; ok && pvCap.Cmp(recorded) > 0 {
+			return pvCap
+		}
+	}
+	return recorded
+}
+
 func (ne *NodeExpander) expandOnPlugin() (bool, resource.Quantity, error) {
 	allowExpansion := ne.runPreCheck()
 	if !allowExpansion {
@@ -137,7 +154,7 @@ func (ne *NodeExpander) expandOnPlugin() (bool, resource.Quantity, error) {
 			// expansion and hence no node expansion is needed.
 			// This will stop reconciler from retrying expansion on the node.
 			ne.testStatus = testResponseData{assumeResizeFinished: true, resizeCalledOnPlugin: false}
-			return true, ne.pluginResizeOpts.NewSize, nil
+			return true, ne.recordedSizeForASOW(), nil
 		}
 
 		klog.V(3).Infof("NodeExpandVolume is not allowed to proceed for volume %s with resizeStatus %s", ne.vmt.VolumeName, ne.resizeStatus)
@@ -177,7 +194,7 @@ func (ne *NodeExpander) expandOnPlugin() (bool, resource.Quantity, error) {
 		if volumetypes.IsOperationNotSupportedError(resizeErr) && ne.pvcAlreadyUpdated {
 			klog.V(4).InfoS(ne.vmt.GenerateMsgDetailed("MountVolume.NodeExpandVolume failed", "NodeExpandVolume not supported"), "pod", klog.KObj(ne.vmt.Pod))
 			ne.testStatus = testResponseData{assumeResizeFinished: true, resizeCalledOnPlugin: false}
-			return true, ne.pluginResizeOpts.NewSize, nil
+			return true, ne.recordedSizeForASOW(), nil
 		}
 
 		if volumetypes.IsOperationFinishedError(resizeErr) {
@@ -216,7 +233,7 @@ func (ne *NodeExpander) expandOnPlugin() (bool, resource.Quantity, error) {
 	ne.testStatus = testResponseData{true /*resizeCalledOnPlugin */, true /* assumeResizeFinished */}
 	// no need to update PVC object if we already updated it
 	if ne.pvcAlreadyUpdated {
-		return true, ne.pluginResizeOpts.NewSize, nil
+		return true, ne.recordedSizeForASOW(), nil
 	}
 
 	// File system resize succeeded, now update the PVC's Capacity to match the PV's
