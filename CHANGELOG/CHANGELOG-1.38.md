@@ -1,12 +1,24 @@
 <!-- BEGIN MUNGE: GENERATED_TOC -->
 
-- [v1.38.0-rc.0](#v1380-rc0)
-  - [Downloads for v1.38.0-rc.0](#downloads-for-v1380-rc0)
+- [v1.38.0-rc.1](#v1380-rc1)
+  - [Downloads for v1.38.0-rc.1](#downloads-for-v1380-rc1)
     - [Source Code](#source-code)
     - [Client Binaries](#client-binaries)
     - [Server Binaries](#server-binaries)
     - [Node Binaries](#node-binaries)
     - [Container Images](#container-images)
+  - [Changelog since v1.38.0-rc.0](#changelog-since-v1380-rc0)
+  - [Dependencies](#dependencies)
+    - [Added](#added)
+    - [Changed](#changed)
+    - [Removed](#removed)
+- [v1.38.0-rc.0](#v1380-rc0)
+  - [Downloads for v1.38.0-rc.0](#downloads-for-v1380-rc0)
+    - [Source Code](#source-code-1)
+    - [Client Binaries](#client-binaries-1)
+    - [Server Binaries](#server-binaries-1)
+    - [Node Binaries](#node-binaries-1)
+    - [Container Images](#container-images-1)
   - [Changelog since v1.38.0-beta.0](#changelog-since-v1380-beta0)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade)
@@ -17,34 +29,34 @@
     - [Failing Test](#failing-test)
     - [Bug or Regression](#bug-or-regression)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake)
-  - [Dependencies](#dependencies)
-    - [Added](#added)
-    - [Changed](#changed)
-    - [Removed](#removed)
+  - [Dependencies](#dependencies-1)
+    - [Added](#added-1)
+    - [Changed](#changed-1)
+    - [Removed](#removed-1)
 - [v1.38.0-beta.0](#v1380-beta0)
   - [Downloads for v1.38.0-beta.0](#downloads-for-v1380-beta0)
-    - [Source Code](#source-code-1)
-    - [Client Binaries](#client-binaries-1)
-    - [Server Binaries](#server-binaries-1)
-    - [Node Binaries](#node-binaries-1)
-    - [Container Images](#container-images-1)
+    - [Source Code](#source-code-2)
+    - [Client Binaries](#client-binaries-2)
+    - [Server Binaries](#server-binaries-2)
+    - [Node Binaries](#node-binaries-2)
+    - [Container Images](#container-images-2)
   - [Changelog since v1.38.0-alpha.3](#changelog-since-v1380-alpha3)
   - [Changes by Kind](#changes-by-kind-1)
     - [API Change](#api-change-1)
     - [Feature](#feature-1)
     - [Bug or Regression](#bug-or-regression-1)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake-1)
-  - [Dependencies](#dependencies-1)
-    - [Added](#added-1)
-    - [Changed](#changed-1)
-    - [Removed](#removed-1)
+  - [Dependencies](#dependencies-2)
+    - [Added](#added-2)
+    - [Changed](#changed-2)
+    - [Removed](#removed-2)
 - [v1.38.0-alpha.3](#v1380-alpha3)
   - [Downloads for v1.38.0-alpha.3](#downloads-for-v1380-alpha3)
-    - [Source Code](#source-code-2)
-    - [Client Binaries](#client-binaries-2)
-    - [Server Binaries](#server-binaries-2)
-    - [Node Binaries](#node-binaries-2)
-    - [Container Images](#container-images-2)
+    - [Source Code](#source-code-3)
+    - [Client Binaries](#client-binaries-3)
+    - [Server Binaries](#server-binaries-3)
+    - [Node Binaries](#node-binaries-3)
+    - [Container Images](#container-images-3)
   - [Changelog since v1.38.0-alpha.2](#changelog-since-v1380-alpha2)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes-1)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-1)
@@ -54,17 +66,17 @@
     - [Feature](#feature-2)
     - [Bug or Regression](#bug-or-regression-2)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake-2)
-  - [Dependencies](#dependencies-2)
-    - [Added](#added-2)
-    - [Changed](#changed-2)
-    - [Removed](#removed-2)
+  - [Dependencies](#dependencies-3)
+    - [Added](#added-3)
+    - [Changed](#changed-3)
+    - [Removed](#removed-3)
 - [v1.38.0-alpha.2](#v1380-alpha2)
   - [Downloads for v1.38.0-alpha.2](#downloads-for-v1380-alpha2)
-    - [Source Code](#source-code-3)
-    - [Client Binaries](#client-binaries-3)
-    - [Server Binaries](#server-binaries-3)
-    - [Node Binaries](#node-binaries-3)
-    - [Container Images](#container-images-3)
+    - [Source Code](#source-code-4)
+    - [Client Binaries](#client-binaries-4)
+    - [Server Binaries](#server-binaries-4)
+    - [Node Binaries](#node-binaries-4)
+    - [Container Images](#container-images-4)
   - [Changelog since v1.38.0-alpha.1](#changelog-since-v1380-alpha1)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes-2)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-2)
@@ -73,17 +85,17 @@
     - [Feature](#feature-3)
     - [Bug or Regression](#bug-or-regression-3)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake-3)
-  - [Dependencies](#dependencies-3)
-    - [Added](#added-3)
-    - [Changed](#changed-3)
-    - [Removed](#removed-3)
+  - [Dependencies](#dependencies-4)
+    - [Added](#added-4)
+    - [Changed](#changed-4)
+    - [Removed](#removed-4)
 - [v1.38.0-alpha.1](#v1380-alpha1)
   - [Downloads for v1.38.0-alpha.1](#downloads-for-v1380-alpha1)
-    - [Source Code](#source-code-4)
-    - [Client Binaries](#client-binaries-4)
-    - [Server Binaries](#server-binaries-4)
-    - [Node Binaries](#node-binaries-4)
-    - [Container Images](#container-images-4)
+    - [Source Code](#source-code-5)
+    - [Client Binaries](#client-binaries-5)
+    - [Server Binaries](#server-binaries-5)
+    - [Node Binaries](#node-binaries-5)
+    - [Container Images](#container-images-5)
   - [Changelog since v1.37.0](#changelog-since-v1370)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes-3)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-3)
@@ -94,12 +106,125 @@
     - [Documentation](#documentation)
     - [Bug or Regression](#bug-or-regression-4)
     - [Other (Cleanup or Flake)](#other-cleanup-or-flake-4)
-  - [Dependencies](#dependencies-4)
-    - [Added](#added-4)
-    - [Changed](#changed-4)
-    - [Removed](#removed-4)
+  - [Dependencies](#dependencies-5)
+    - [Added](#added-5)
+    - [Changed](#changed-5)
+    - [Removed](#removed-5)
 
 <!-- END MUNGE: GENERATED_TOC -->
+
+# v1.38.0-rc.1
+
+
+## Downloads for v1.38.0-rc.1
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes.tar.gz) | 00068c96fa02ec81fa708509d36623cf98fc0508dd2db8184355ca2856224b9cff95ace1e14ed3dd2273425e77d6b51424ac9a1d4e97a81231700ed2f3121e30
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-src.tar.gz) | 824a76159100c813b29d166ebedc4f1542d34c2b1b14b327e78fa12b3a8f7b9b7ee7ef4a1c08d18630bfc0af8d307ff59b7a39ec7bd2cf20ebdf4a67777a77a2
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-darwin-amd64.tar.gz) | 107ab8348b33c2c84d0139e921b6f74649ade1035e10a8ed068e882116b2da46bde8d5a0dfd0a1c6be139134e256b29e310150c7e5491ddd794c3e974d57af7a
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-darwin-arm64.tar.gz) | f6cb1e627307b661b32f96ab15af691cc535d393c01b11a894f88a3b48607dfa7ee44301c872780d65f91fa8634663041d920375a3543b3c16b1931dfeec2975
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-linux-386.tar.gz) | 91ef657fcf6af595ccddf27978b703f8c167d7c36bf48846361f80af523bb56215424f8c1c2aa92fb105674597e66c0f9b50fd87592442724f6a69d3fd46d3b3
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-linux-amd64.tar.gz) | cf344048d3d28e93dd65a5471ad10223d598411a01ac30c263bde88bdde65fb5adb6fc2b86ec4a804ff49c7e53da9fff3202c98df6535be0de6868d5fc4d3504
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-linux-arm.tar.gz) | 9b8c00d812df4e2ff87bec75f8d531c509c24efee2e10dac4923cb21cbc30aeb0f1e31fc911c80fc0a0a8bdac64dfef1b3be21e94a66dc3e5e89186824157fd1
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-linux-arm64.tar.gz) | 7794720093cc85386a386a7ba51c5584a2760a3c397971500ee0c9c6e0b42b0fc45c87015a1cc4c9cb96ef4e56549b0c12f9c7c62e8b06b0cb7ef7098b678df6
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-linux-ppc64le.tar.gz) | c967513435d38111c73ed3e27557c84f3463135339a5651f1c2a4a1b3d211b43534a08ab84d01a4f8be85ff111fd047258458532e7db097b94b92b136c306fb7
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-linux-s390x.tar.gz) | d4a105aa6910fc5618e1e6e3a2ea8b9fbbc27608ab589d48937956de82fdffc5a87124c802559cc6840ba82d8aa56f9a6d30d3fa92ced45ac8d8da993c0af342
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-windows-386.tar.gz) | 48a2a10a7ef991a894a5cf5a2c35249de132a8cfa5f424c609c530856a5678674e37cb3075d0c5a34a3f291296a9525bedcd1157bd08bd5c07191da91882ebd1
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-windows-amd64.tar.gz) | 1389e92018f9c21410a9a9cd96ceaeb3f0b1183d0c6f403edf17c687c32b2f0c3dc6ec8fe819b36efc63373e73a4a6076d1a69b96ad7dbba18b981e983a4c457
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-client-windows-arm64.tar.gz) | 59962221432775a64521ce013a434a9163967876900f21428b594e568309667dcf79aaa097eba160769945d13c30cc17c69415b8322d7de498baecaa3a6cb6c9
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-server-linux-amd64.tar.gz) | 407d1a2d5f5d73ff47706e3c97ed0d16c654a1d967e5bdecada915c524790859ee7c6738ad9a9a3847f170a7366104ff8886039dae882be4a8b53b6b3d68c808
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-server-linux-arm64.tar.gz) | 56a4c5b2eaa91caaaecae0ec4ae8b5148a2d22494b72d899ef69c10dea8d88c5c8f6310872e57159c951c5092503c92f41c105e8bdf86bd4e89fe5816d88f7aa
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-server-linux-ppc64le.tar.gz) | 7b4d913516f685889272697ea0141bf56eddc9d5795987249b05a98d2a68ea00cb3932739a699f88013b506589c01684d52c73a16ee84c77d3152b8cc05c3012
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-server-linux-s390x.tar.gz) | 5faece137130adc0e463d95b6efb354032cc2c335f4787efdfb81dd681fec8593ce39c8477d77db9207db21fb0b13350eee3bc604ea9124495dcce314ee386c4
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-node-linux-amd64.tar.gz) | d24c0e11f953502fa6ca38486f67a70773881cfe9334b53cb2ea7d74c07f3a16e339b33117bc6017a91c071a602e6923276853d7a42673018005b8642b0a01d0
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-node-linux-arm64.tar.gz) | be62a5cdaa9d3203337dcfe949bdf0597221a6b5f426c57fc71358db0f5845aa55224735d2782e8be511820a6d32f8dbda7fa2d13c6e6e87fcb764a5c65e72c5
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-node-linux-ppc64le.tar.gz) | 918bef64ec2de903ff297441c50e64697f0290bdcb8270aeee82e05f03be411c0cf778c2e766526dc44cb5779d2d8246a8ccb5dfe36e4ff437e4223d9c49a64b
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-node-linux-s390x.tar.gz) | c7d8ac1672a27e7daaacd513b52b2d9d48bd049b7095b078d86e6f4769782b9bf50f0348b5504a3d8c16024f4515cfaeac066f585398eb00bdfa72c4a9eb9a23
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.38.0-rc.1/kubernetes-node-windows-amd64.tar.gz) | 0d94ccaad19b9e2085c023739a757c16caf10190783e87a6d0c388a7701417e4a6ea0ee9adffbe5537d692e26787e70c8f5edde8a18905d01cdb8970bff74c04
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.38.0-rc.1](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.38.0-rc.1](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.38.0-rc.1](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.38.0-rc.1](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.38.0-rc.1](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.38.0-rc.1](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.38.0-rc.0
+
+## Dependencies
+
+### Added
+- github.com/BurntSushi/toml: [a339e1f](https://github.com/BurntSushi/toml/tree/a339e1f)
+- github.com/cenkalti/backoff/v7: [v7.0.3](https://github.com/cenkalti/backoff/commit/0232ff2163f875891e8375e912f8096b643dba63)
+- go.opentelemetry.io/otel/log/global: [v1.48.0](https://github.com/open-telemetry/opentelemetry-go/commit/5c813623d675a4e05a21b0c3497b595681dc2de1)
+- go.yaml.in/yaml/v4: [v4.0.0](https://github.com/yaml/go-yaml/commit/f2f9563503f11b7a60da0c532175dcc693ce8d5a)
+- golang.org/x/exp/typeparams: [2478ac8](https://go.googlesource.com/exp/+/2478ac86f6784cc492495a49c25cd184d471d9de)
+- honnef.co/go/tools: [v0.8.2](https://github.com/dominikh/go-tools/commit/54455593555daf6bfcf3c480faaada7de3145357)
+
+### Changed
+- github.com/coreos/go-oidc/v3: [v3.21.0 → v3.22.0](https://github.com/coreos/go-oidc/compare/v3.21.0...v3.22.0)
+- github.com/grpc-ecosystem/grpc-gateway/v2: [v2.29.0 → v2.34.0](https://github.com/grpc-ecosystem/grpc-gateway/compare/v2.29.0...v2.34.0)
+- go.opentelemetry.io/auto/sdk: [v1.2.1 → v1.2.2](https://github.com/open-telemetry/opentelemetry-go-instrumentation/compare/sdk/v1.2.1...sdk/v1.2.2)
+- go.opentelemetry.io/contrib/instrumentation/github.com/emicklei/go-restful/otelrestful: [v0.72.0 → v0.73.0](https://github.com/open-telemetry/opentelemetry-go-contrib/compare/instrumentation/github.com/emicklei/go-restful/otelrestful/v0.72.0...instrumentation/github.com/emicklei/go-restful/otelrestful/v0.73.0)
+- go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc: [v0.72.0 → v0.73.0](https://github.com/open-telemetry/opentelemetry-go-contrib/compare/instrumentation/google.golang.org/grpc/otelgrpc/v0.72.0...instrumentation/google.golang.org/grpc/otelgrpc/v0.73.0)
+- go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp: [v0.72.0 → v0.73.0](https://github.com/open-telemetry/opentelemetry-go-contrib/compare/instrumentation/net/http/otelhttp/v0.72.0...instrumentation/net/http/otelhttp/v0.73.0)
+- go.opentelemetry.io/contrib/propagators/b3: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go-contrib/compare/propagators/b3/v1.47.0...propagators/b3/v1.48.0)
+- go.opentelemetry.io/otel: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/v1.47.0...5c813623d675a4e05a21b0c3497b595681dc2de1)
+- go.opentelemetry.io/otel/exporters/otlp/otlptrace: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/exporters/otlp/otlptrace/v1.47.0...exporters/otlp/otlptrace/v1.48.0)
+- go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc: [v1.45.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/exporters/otlp/otlptrace/otlptracegrpc/v1.45.0...exporters/otlp/otlptrace/otlptracegrpc/v1.48.0)
+- go.opentelemetry.io/otel/exporters/stdout/stdouttrace: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/exporters/stdout/stdouttrace/v1.47.0...exporters/stdout/stdouttrace/v1.48.0)
+- go.opentelemetry.io/otel/log: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/log/v1.47.0...main)
+- go.opentelemetry.io/otel/metric: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/metric/v1.47.0...5c813623d675a4e05a21b0c3497b595681dc2de1)
+- go.opentelemetry.io/otel/sdk: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/sdk/v1.47.0...main)
+- go.opentelemetry.io/otel/sdk/metric: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/sdk/metric/v1.47.0...sdk/metric/v1.48.0)
+- go.opentelemetry.io/otel/trace: [v1.47.0 → v1.48.0](https://github.com/open-telemetry/opentelemetry-go/compare/trace/v1.47.0...5c813623d675a4e05a21b0c3497b595681dc2de1)
+- go.yaml.in/yaml/v3: [v3.0.5 → v3.0.6](https://github.com/yaml/go-yaml/compare/v3.0.5...v3.0.6)
+- golang.org/x/crypto: [v0.58.0 → v0.59.0](https://go.googlesource.com/crypto/+/8fdf07b3114278fb3b78c1cf1814e08bd851eb4c^1..6c966a7517bfc4fa0f268afb1fe663013ed932a5/)
+- golang.org/x/exp: [85c1c22 → e397061](https://go.googlesource.com/exp/+/85c1c2202aba13ab812be55279024d8594344c1f^1..e3970619a1a4b3f898cbf8651d2ea7ae7541f583/)
+- golang.org/x/mod: [v0.41.0 → v0.43.0](https://go.googlesource.com/mod/+/d0a27b2d4a48460806692bf5c87fc157c3c65292^1..d4f320b9266480df5ed3d791e0c68e64c58c5dde/)
+- golang.org/x/net: [v0.62.0 → v0.63.0](https://go.googlesource.com/net/+/3de643db506517b3e652a13cc0b56034cea6b8e6^1..e573c118f8a9bddf68306f814cd38dbe11bf7b10/)
+- golang.org/x/sync: [v0.24.0 → v0.25.0](https://go.googlesource.com/sync/+/36f2d70ecde9857dc4e363242a1369c7645d6770^1..1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105/)
+- golang.org/x/sys: [v0.49.0 → v0.50.0](https://go.googlesource.com/sys/+/b6b8557e8e2974925aec7a136ba0e323eedc5f43^1..00227f1d192842e243cba7763c1f9a1fcb1c4344/)
+- golang.org/x/telemetry: [ed294f9 → e77a431](https://go.googlesource.com/telemetry/+/ed294f9431572147af3f0aaa3fe932a93b698664^1..e77a43154acb43940f8b0526a1ed64122397faa2/)
+- golang.org/x/term: [v0.47.0 → v0.48.0](https://go.googlesource.com/term/+/0851034afad912733699827b3bb94436f059797f^1..91b12352ff53e31b89c322da2261ab29e7af83f1/)
+- golang.org/x/text: [v0.43.0 → v0.44.0](https://go.googlesource.com/text/+/ac40b0f06c159afb5bfca4d1860f8b4b60dbc160^1..6070ac32abcdd1670599eeb3ee4d513c8184a513/)
+- golang.org/x/tools: [v0.51.0 → v0.53.0](https://go.googlesource.com/tools/+/ea2f152dc35325e4b9b639583972375972350a84^1..611c7a41af35fc968bbb59e3b70933d90a04624c/)
+- google.golang.org/genproto/googleapis/api: [ac3dfec → 22e8acf](https://github.com/googleapis/go-genproto/compare/ac3dfec99bb1e804a90b47ec8a14c5309b5c7375...22e8acf14972b1e77276d9d96f73e5d7924eda28)
+- google.golang.org/genproto/googleapis/rpc: [8a89bd6 → 22e8acf](https://github.com/googleapis/go-genproto/compare/8a89bd6388cc9f960fc7076f7e2a43f96ad592e9...22e8acf14972b1e77276d9d96f73e5d7924eda28)
+
+### Removed
+- github.com/antihax/optional: [v1.0.0](https://github.com/antihax/optional/tree/v1.0.0)
+- github.com/rogpeppe/fastuuid: [v1.2.0](https://github.com/rogpeppe/fastuuid/tree/v1.2.0)
+
+
 
 # v1.38.0-rc.0
 
