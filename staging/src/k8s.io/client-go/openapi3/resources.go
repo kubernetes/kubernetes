@@ -37,6 +37,8 @@ const groupVersionKindExtensionKey = "x-kubernetes-group-version-kind"
 // specifications. GroupVersion documents are fetched and indexed lazily on
 // demand, cached per GroupVersion keyed by ServerRelativeURL (?hash=...), and
 // safe for concurrent use by multiple goroutines.
+//
+// ResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
 type Resources interface {
 	// SchemaForGVK returns the OpenAPI V3 component schema for gvk.
 	// Callers must not mutate the returned schema.
@@ -45,6 +47,8 @@ type Resources interface {
 	//   - *GroupVersionNotFoundError if gvk's GroupVersion is absent from OpenAPI V3 discovery.
 	//   - *GroupVersionKindNotFoundError if the GroupVersion exists in OpenAPI V3 but defines no component schema for gvk.
 	//   - another error if retrieving or parsing the OpenAPI V3 discovery or GroupVersion document fails.
+	//
+	//logcheck:context // SchemaForGVKWithContext should be used instead of SchemaForGVK in code which supports contextual logging.
 	SchemaForGVK(gvk schema.GroupVersionKind) (*spec.Schema, error)
 
 	// SchemasForGV returns the GroupVersion's OpenAPI V3 Components.Schemas map,
@@ -56,6 +60,8 @@ type Resources interface {
 	// Error cases:
 	//   - *GroupVersionNotFoundError if gv is absent from OpenAPI V3 discovery.
 	//   - another error if retrieving or parsing the OpenAPI V3 discovery or GroupVersion document fails.
+	//
+	//logcheck:context // SchemasForGVWithContext should be used instead of SchemasForGV in code which supports contextual logging.
 	SchemasForGV(gv schema.GroupVersion) (map[string]*spec.Schema, error)
 
 	// GetConsumes returns the sorted list of request body media types accepted
@@ -68,6 +74,8 @@ type Resources interface {
 	//   - *GroupVersionKindNotFoundError if the GroupVersion exists in OpenAPI V3 but does not contain gvk.
 	//   - *OperationNotFoundError if gvk exists in the GroupVersion document but does not support operation.
 	//   - another error if retrieving or parsing the OpenAPI V3 discovery or GroupVersion document fails.
+	//
+	//logcheck:context // GetConsumesWithContext should be used instead of GetConsumes in code which supports contextual logging.
 	GetConsumes(gvk schema.GroupVersionKind, operation string) ([]string, error)
 
 	// SupportsQueryParam reports whether operation (case-insensitive HTTP method,
@@ -80,14 +88,50 @@ type Resources interface {
 	//   - *GroupVersionKindNotFoundError if the GroupVersion exists in OpenAPI V3 but does not contain gvk.
 	//   - *OperationNotFoundError if gvk exists in the GroupVersion document but does not support operation.
 	//   - another error if retrieving or parsing the OpenAPI V3 discovery or GroupVersion document fails.
+	//
+	//logcheck:context // SupportsQueryParamWithContext should be used instead of SupportsQueryParam in code which supports contextual logging.
 	SupportsQueryParam(gvk schema.GroupVersionKind, operation, param string) (bool, error)
+}
+
+// ResourcesWithContext is the same as Resources, but its methods take a
+// context which supports contextual logging and cancellation. The error
+// cases and caching behavior are the same as for Resources.
+type ResourcesWithContext interface {
+	// SchemaForGVKWithContext returns the OpenAPI V3 component schema for gvk.
+	// Callers must not mutate the returned schema.
+	SchemaForGVKWithContext(ctx context.Context, gvk schema.GroupVersionKind) (*spec.Schema, error)
+
+	// SchemasForGVWithContext returns the GroupVersion's OpenAPI V3 Components.Schemas map,
+	// keyed by component schema name. Returns an empty non-nil map if the GroupVersion
+	// defines no component schemas. Callers must not mutate the returned map or schemas.
+	SchemasForGVWithContext(ctx context.Context, gv schema.GroupVersion) (map[string]*spec.Schema, error)
+
+	// GetConsumesWithContext returns the sorted list of request body media types accepted
+	// by operation (case-insensitive HTTP method) for gvk. If gvk supports operation
+	// without a requestBody, it returns (nil, nil).
+	GetConsumesWithContext(ctx context.Context, gvk schema.GroupVersionKind, operation string) ([]string, error)
+
+	// SupportsQueryParamWithContext reports whether operation (case-insensitive HTTP method)
+	// for gvk accepts the named query parameter. Returns (false, nil) when gvk supports
+	// operation without accepting param.
+	SupportsQueryParamWithContext(ctx context.Context, gvk schema.GroupVersionKind, operation, param string) (bool, error)
 }
 
 // RootAndResources combines the Root and Resources interfaces over OpenAPI V3
 // GroupVersion documents, sharing a single underlying client and cache.
+//
+// RootAndResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
 type RootAndResources interface {
 	Root
 	Resources
+}
+
+// RootAndResourcesWithContext combines the RootWithContext and ResourcesWithContext
+// interfaces over OpenAPI V3 GroupVersion documents, sharing a single underlying
+// client and cache.
+type RootAndResourcesWithContext interface {
+	RootWithContext
+	ResourcesWithContext
 }
 
 // GroupVersionKindNotFoundError indicates that the GroupVersion OpenAPI V3
@@ -113,13 +157,80 @@ func (e *OperationNotFoundError) Error() string {
 	return fmt.Sprintf("operation %q not supported for GroupVersionKind (%v) in OpenAPI V3 document", e.Operation, e.GVK)
 }
 
-// Validate root implements the RootAndResources interface.
-var _ RootAndResources = &root{}
+// ToResourcesWithContext returns a ResourcesWithContext for r.
+// If r already implements ResourcesWithContext, it is returned as is.
+func ToResourcesWithContext(r Resources) ResourcesWithContext {
+	if r == nil {
+		return nil
+	}
+	if r, ok := r.(ResourcesWithContext); ok {
+		return r
+	}
+	return &resourcesWrapper{delegate: r}
+}
+
+type resourcesWrapper struct {
+	delegate Resources
+}
+
+func (w *resourcesWrapper) SchemaForGVKWithContext(ctx context.Context, gvk schema.GroupVersionKind) (*spec.Schema, error) {
+	//nolint:logcheck // Wrapper around a Resources without context support.
+	return w.delegate.SchemaForGVK(gvk)
+}
+
+func (w *resourcesWrapper) SchemasForGVWithContext(ctx context.Context, gv schema.GroupVersion) (map[string]*spec.Schema, error) {
+	//nolint:logcheck // Wrapper around a Resources without context support.
+	return w.delegate.SchemasForGV(gv)
+}
+
+func (w *resourcesWrapper) GetConsumesWithContext(ctx context.Context, gvk schema.GroupVersionKind, operation string) ([]string, error) {
+	//nolint:logcheck // Wrapper around a Resources without context support.
+	return w.delegate.GetConsumes(gvk, operation)
+}
+
+func (w *resourcesWrapper) SupportsQueryParamWithContext(ctx context.Context, gvk schema.GroupVersionKind, operation, param string) (bool, error) {
+	//nolint:logcheck // Wrapper around a Resources without context support.
+	return w.delegate.SupportsQueryParam(gvk, operation, param)
+}
+
+// ToRootAndResourcesWithContext returns a RootAndResourcesWithContext for r.
+// If r already implements RootAndResourcesWithContext, it is returned as is.
+func ToRootAndResourcesWithContext(r RootAndResources) RootAndResourcesWithContext {
+	if r == nil {
+		return nil
+	}
+	if r, ok := r.(RootAndResourcesWithContext); ok {
+		return r
+	}
+	return &rootAndResourcesWrapper{ToRootWithContext(r), ToResourcesWithContext(r)}
+}
+
+type rootAndResourcesWrapper struct {
+	RootWithContext
+	ResourcesWithContext
+}
+
+// Validate root implements the RootAndResources and RootAndResourcesWithContext interfaces.
+var (
+	_ RootAndResources            = &root{}
+	_ RootAndResourcesWithContext = &root{}
+)
 
 // NewRootAndResources returns a RootAndResources implementation backed by the
 // provided OpenAPI V3 client, caching GVK-indexed GroupVersion metadata keyed
 // by ServerRelativeURL.
+//
+// NewRootAndResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+//logcheck:context // Use NewRootAndResourcesWithContext instead of NewRootAndResources in code which supports contextual logging.
 func NewRootAndResources(client openapi.Client) RootAndResources {
+	return &root{client: openapi.ToClientWithContext(client)}
+}
+
+// NewRootAndResourcesWithContext returns a RootAndResourcesWithContext implementation backed by the
+// provided OpenAPI V3 client, caching GVK-indexed GroupVersion metadata keyed
+// by ServerRelativeURL.
+func NewRootAndResourcesWithContext(client openapi.ClientWithContext) RootAndResourcesWithContext {
 	return &root{client: client}
 }
 
@@ -152,8 +263,12 @@ type gvCacheEntry struct {
 // discovery, or *GroupVersionKindNotFoundError if the GroupVersion defines no
 // component schema for gvk.
 func (r *root) SchemaForGVK(gvk schema.GroupVersionKind) (*spec.Schema, error) {
-	// TODO: ResourcesWithContext
-	entry, err := r.getGVEntry(context.TODO(), gvk.GroupVersion())
+	return r.SchemaForGVKWithContext(context.Background(), gvk)
+}
+
+// SchemaForGVKWithContext is like SchemaForGVK, with a context.
+func (r *root) SchemaForGVKWithContext(ctx context.Context, gvk schema.GroupVersionKind) (*spec.Schema, error) {
+	entry, err := r.getGVEntry(ctx, gvk.GroupVersion())
 	if err != nil {
 		return nil, err
 	}
@@ -169,8 +284,12 @@ func (r *root) SchemaForGVK(gvk schema.GroupVersionKind) (*spec.Schema, error) {
 // *GroupVersionNotFoundError if gv is absent from OpenAPI V3 discovery.
 // Callers must not mutate the returned map or schemas.
 func (r *root) SchemasForGV(gv schema.GroupVersion) (map[string]*spec.Schema, error) {
-	// TODO: ResourcesWithContext
-	entry, err := r.getGVEntry(context.TODO(), gv)
+	return r.SchemasForGVWithContext(context.Background(), gv)
+}
+
+// SchemasForGVWithContext is like SchemasForGV, with a context.
+func (r *root) SchemasForGVWithContext(ctx context.Context, gv schema.GroupVersion) (map[string]*spec.Schema, error) {
+	entry, err := r.getGVEntry(ctx, gv)
 	if err != nil {
 		return nil, err
 	}
@@ -186,8 +305,12 @@ func (r *root) SchemasForGV(gv schema.GroupVersion) (map[string]*spec.Schema, er
 // *GroupVersionKindNotFoundError, or *OperationNotFoundError if the
 // GroupVersion, GVK, or operation is not present.
 func (r *root) GetConsumes(gvk schema.GroupVersionKind, operation string) ([]string, error) {
-	// TODO: ResourcesWithContext
-	opInfo, err := r.lookupOperation(context.TODO(), gvk, operation)
+	return r.GetConsumesWithContext(context.Background(), gvk, operation)
+}
+
+// GetConsumesWithContext is like GetConsumes, with a context.
+func (r *root) GetConsumesWithContext(ctx context.Context, gvk schema.GroupVersionKind, operation string) ([]string, error) {
+	opInfo, err := r.lookupOperation(ctx, gvk, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -200,8 +323,12 @@ func (r *root) GetConsumes(gvk schema.GroupVersionKind, operation string) ([]str
 // *GroupVersionKindNotFoundError, or *OperationNotFoundError if the
 // GroupVersion, GVK, or operation is not present.
 func (r *root) SupportsQueryParam(gvk schema.GroupVersionKind, operation, param string) (bool, error) {
-	// TODO: ResourcesWithContext
-	opInfo, err := r.lookupOperation(context.TODO(), gvk, operation)
+	return r.SupportsQueryParamWithContext(context.Background(), gvk, operation, param)
+}
+
+// SupportsQueryParamWithContext is like SupportsQueryParam, with a context.
+func (r *root) SupportsQueryParamWithContext(ctx context.Context, gvk schema.GroupVersionKind, operation, param string) (bool, error) {
+	opInfo, err := r.lookupOperation(ctx, gvk, operation)
 	if err != nil {
 		return false, err
 	}
@@ -235,7 +362,7 @@ func (r *root) getGVEntry(ctx context.Context, gv schema.GroupVersion) (*gvCache
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	paths, err := openapi.ToClientWithContext(r.client).PathsWithContext(ctx)
+	paths, err := r.client.PathsWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -111,7 +111,7 @@ func newTestExtractor(t *testing.T, client *fakeOpenAPIClient) *extractor {
 		t.Fatal(err)
 	}
 	return &extractor{cache: &gvkParserCache{
-		client:      client,
+		client:      openapi.ToClientWithContext(client),
 		paths:       paths,
 		lastChecked: time.Now(),
 		parsers:     map[string]*managedfields.GvkParser{},

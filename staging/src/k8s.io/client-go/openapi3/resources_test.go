@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/openapi"
 	"k8s.io/client-go/openapi/openapitest"
+	"k8s.io/ktesting"
 	"k8s.io/kube-openapi/pkg/spec3"
 )
 
@@ -90,7 +91,8 @@ func (d *dynamicFakeClient) Paths() (map[string]openapi.GroupVersion, error) {
 }
 
 func TestResources_SchemaForGVKAndSchemasForGV(t *testing.T) {
-	res := NewRootAndResources(openapitest.NewEmbeddedFileClient())
+	tCtx := ktesting.Init(t)
+	res := NewRootAndResourcesWithContext(openapi.ToClientWithContext(openapitest.NewEmbeddedFileClient()))
 
 	t.Run("existing built-in GVKs return schema and component schemas map", func(t *testing.T) {
 		gvks := []schema.GroupVersionKind{
@@ -102,23 +104,23 @@ func TestResources_SchemaForGVKAndSchemasForGV(t *testing.T) {
 			{Group: "", Version: "v1", Kind: "Service"},
 		}
 		for _, gvk := range gvks {
-			s, err := res.SchemaForGVK(gvk)
+			s, err := res.SchemaForGVKWithContext(tCtx, gvk)
 			require.NoError(t, err, "unexpected error for %v", gvk)
 			require.NotNil(t, s, "expected non-nil schema for %v", gvk)
 
-			schemas, err := res.SchemasForGV(gvk.GroupVersion())
+			schemas, err := res.SchemasForGVWithContext(tCtx, gvk.GroupVersion())
 			require.NoError(t, err, "unexpected SchemasForGV error for %v", gvk.GroupVersion())
 			require.NotEmpty(t, schemas, "expected non-empty schemas map for %v", gvk.GroupVersion())
 		}
 
-		appsSchemas, err := res.SchemasForGV(schema.GroupVersion{Group: "apps", Version: "v1"})
+		appsSchemas, err := res.SchemasForGVWithContext(tCtx, schema.GroupVersion{Group: "apps", Version: "v1"})
 		require.NoError(t, err)
 		assert.Contains(t, appsSchemas, "io.k8s.api.apps.v1.Deployment")
 	})
 
 	t.Run("unknown Kind in existing GroupVersion returns GroupVersionKindNotFoundError", func(t *testing.T) {
 		unknownGVK := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "DoesNotExist"}
-		s, err := res.SchemaForGVK(unknownGVK)
+		s, err := res.SchemaForGVKWithContext(tCtx, unknownGVK)
 		assert.Nil(t, s)
 		var gvkErr *GroupVersionKindNotFoundError
 		require.ErrorAs(t, err, &gvkErr)
@@ -127,12 +129,12 @@ func TestResources_SchemaForGVKAndSchemasForGV(t *testing.T) {
 
 	t.Run("unknown GroupVersion returns GroupVersionNotFoundError", func(t *testing.T) {
 		gv := schema.GroupVersion{Group: "not", Version: "found"}
-		_, err := res.SchemaForGVK(gv.WithKind("Foo"))
+		_, err := res.SchemaForGVKWithContext(tCtx, gv.WithKind("Foo"))
 		var notFoundErr *GroupVersionNotFoundError
 		require.ErrorAs(t, err, &notFoundErr)
 		assert.Equal(t, gv, notFoundErr.gv)
 
-		_, err = res.SchemasForGV(gv)
+		_, err = res.SchemasForGVWithContext(tCtx, gv)
 		require.ErrorAs(t, err, &notFoundErr)
 		assert.Equal(t, gv, notFoundErr.gv)
 	})
@@ -143,14 +145,14 @@ func TestResources_SchemaForGVKAndSchemasForGV(t *testing.T) {
 			spec:        []byte(`{"openapi":"3.0.0","paths":{}}`),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=1",
 		}
-		r := NewRootAndResources(fakeClient)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
 		gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
-		_, err := r.SchemaForGVK(gvk)
+		_, err := r.SchemaForGVKWithContext(tCtx, gvk)
 		var gvkErr *GroupVersionKindNotFoundError
 		require.ErrorAs(t, err, &gvkErr)
 		assert.Equal(t, gvk, gvkErr.GVK)
 
-		schemas, err := r.SchemasForGV(gvk.GroupVersion())
+		schemas, err := r.SchemasForGVWithContext(tCtx, gvk.GroupVersion())
 		require.NoError(t, err)
 		require.NotNil(t, schemas)
 		assert.Empty(t, schemas)
@@ -158,7 +160,8 @@ func TestResources_SchemaForGVKAndSchemasForGV(t *testing.T) {
 }
 
 func TestResources_GetConsumes(t *testing.T) {
-	res := NewRootAndResources(openapitest.NewEmbeddedFileClient())
+	tCtx := ktesting.Init(t)
+	res := NewRootAndResourcesWithContext(openapi.ToClientWithContext(openapitest.NewEmbeddedFileClient()))
 
 	t.Run("built-in resources return sorted PATCH media types and defensive copy", func(t *testing.T) {
 		for _, gvk := range []schema.GroupVersionKind{
@@ -166,25 +169,25 @@ func TestResources_GetConsumes(t *testing.T) {
 			{Group: "", Version: "v1", Kind: "Pod"},
 			{Group: "", Version: "v1", Kind: "ConfigMap"},
 		} {
-			consumes, err := res.GetConsumes(gvk, "PATCH")
+			consumes, err := res.GetConsumesWithContext(tCtx, gvk, "PATCH")
 			require.NoError(t, err)
 			assert.True(t, slices.Contains(consumes, "application/strategic-merge-patch+json"), "expected %v to support strategic-merge-patch", gvk)
 			assert.True(t, slices.Contains(consumes, "application/merge-patch+json"), "expected %v to support merge-patch", gvk)
 			assert.True(t, slices.IsSorted(consumes), "expected sorted media types")
 
 			// Lowercase method works identically.
-			consumesLower, err := res.GetConsumes(gvk, "patch")
+			consumesLower, err := res.GetConsumesWithContext(tCtx, gvk, "patch")
 			require.NoError(t, err)
 			assert.Equal(t, consumes, consumesLower)
 
 			// Mutating returned slice does not mutate cached slice.
 			consumes[0] = "mutated"
-			consumesAgain, err := res.GetConsumes(gvk, "PATCH")
+			consumesAgain, err := res.GetConsumesWithContext(tCtx, gvk, "PATCH")
 			require.NoError(t, err)
 			assert.NotEqual(t, "mutated", consumesAgain[0])
 
 			// Bodyless GET operation returns nil, nil.
-			consumesGet, err := res.GetConsumes(gvk, "GET")
+			consumesGet, err := res.GetConsumesWithContext(tCtx, gvk, "GET")
 			require.NoError(t, err)
 			assert.Nil(t, consumesGet)
 		}
@@ -213,10 +216,10 @@ func TestResources_GetConsumes(t *testing.T) {
 			spec:        []byte(crdSpec),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=crd1",
 		}
-		r := NewRootAndResources(fakeClient)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
 		gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
 
-		consumes, err := r.GetConsumes(gvk, "PATCH")
+		consumes, err := r.GetConsumesWithContext(tCtx, gvk, "PATCH")
 		require.NoError(t, err)
 		assert.Equal(t, []string{
 			"application/apply-patch+yaml",
@@ -225,7 +228,7 @@ func TestResources_GetConsumes(t *testing.T) {
 		}, consumes)
 
 		// Unsupported HTTP method on existing GVK returns OperationNotFoundError.
-		_, err = r.GetConsumes(gvk, "PUT")
+		_, err = r.GetConsumesWithContext(tCtx, gvk, "PUT")
 		var opErr *OperationNotFoundError
 		require.ErrorAs(t, err, &opErr)
 		assert.Equal(t, gvk, opErr.GVK)
@@ -233,7 +236,7 @@ func TestResources_GetConsumes(t *testing.T) {
 
 		// Unknown GVK in existing GroupVersion returns GroupVersionKindNotFoundError.
 		unknownGVK := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Unknown"}
-		_, err = r.GetConsumes(unknownGVK, "PATCH")
+		_, err = r.GetConsumesWithContext(tCtx, unknownGVK, "PATCH")
 		var gvkErr *GroupVersionKindNotFoundError
 		require.ErrorAs(t, err, &gvkErr)
 		assert.Equal(t, unknownGVK, gvkErr.GVK)
@@ -241,7 +244,7 @@ func TestResources_GetConsumes(t *testing.T) {
 
 	t.Run("schema-only List kind returns OperationNotFoundError for PATCH", func(t *testing.T) {
 		listGVK := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "ReplicationControllerList"}
-		_, err := res.GetConsumes(listGVK, "PATCH")
+		_, err := res.GetConsumesWithContext(tCtx, listGVK, "PATCH")
 		var opErr *OperationNotFoundError
 		require.ErrorAs(t, err, &opErr)
 		assert.Equal(t, listGVK, opErr.GVK)
@@ -253,14 +256,15 @@ func TestResources_GetConsumes(t *testing.T) {
 			spec:        []byte(`{"openapi":"3.0.0"}`),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=empty",
 		}
-		r := NewRootAndResources(fakeClient)
-		_, err := r.GetConsumes(schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}, "PATCH")
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
+		_, err := r.GetConsumesWithContext(tCtx, schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}, "PATCH")
 		require.ErrorContains(t, err, "invalid OpenAPI v3 document")
 	})
 }
 
 func TestResources_SupportsQueryParam(t *testing.T) {
-	res := NewRootAndResources(openapitest.NewEmbeddedFileClient())
+	tCtx := ktesting.Init(t)
+	res := NewRootAndResourcesWithContext(openapi.ToClientWithContext(openapitest.NewEmbeddedFileClient()))
 
 	t.Run("built-in kinds support fieldValidation on PATCH, POST, and PUT", func(t *testing.T) {
 		for _, gvk := range []schema.GroupVersionKind{
@@ -270,16 +274,16 @@ func TestResources_SupportsQueryParam(t *testing.T) {
 			{Group: "", Version: "v1", Kind: "Pod"},
 		} {
 			for _, op := range []string{"PATCH", "POST", "PUT"} {
-				ok, err := res.SupportsQueryParam(gvk, op, "fieldValidation")
+				ok, err := res.SupportsQueryParamWithContext(tCtx, gvk, op, "fieldValidation")
 				require.NoError(t, err)
 				assert.True(t, ok, "expected %v %s to support fieldValidation", gvk, op)
 			}
 
-			ok, err := res.SupportsQueryParam(gvk, "PATCH", "UnknownQueryParam")
+			ok, err := res.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "UnknownQueryParam")
 			require.NoError(t, err)
 			assert.False(t, ok)
 
-			_, err = res.SupportsQueryParam(gvk, "HEAD", "fieldValidation")
+			_, err = res.SupportsQueryParamWithContext(tCtx, gvk, "HEAD", "fieldValidation")
 			var opErr *OperationNotFoundError
 			require.ErrorAs(t, err, &opErr)
 		}
@@ -320,18 +324,18 @@ func TestResources_SupportsQueryParam(t *testing.T) {
 			spec:        []byte(docWithGlobalAndPathParams),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=refparam",
 		}
-		r := NewRootAndResources(fakeClient)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
 		gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
 
-		ok, err := r.SupportsQueryParam(gvk, "PATCH", "fieldValidation")
+		ok, err := r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation")
 		require.NoError(t, err)
 		assert.True(t, ok)
 
-		ok, err = r.SupportsQueryParam(gvk, "PATCH", "dryRun")
+		ok, err = r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "dryRun")
 		require.NoError(t, err)
 		assert.True(t, ok)
 
-		ok, err = r.SupportsQueryParam(gvk, "PATCH", "pathLevelQuery")
+		ok, err = r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "pathLevelQuery")
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
@@ -342,22 +346,23 @@ func TestResources_SupportsQueryParam(t *testing.T) {
 			spec:        []byte(`{"openapi":"3.0.0"}`),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=nilpaths",
 		}
-		r := NewRootAndResources(fakeClient)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
 		gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
-		_, err := r.SupportsQueryParam(gvk, "PATCH", "fieldValidation")
+		_, err := r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation")
 		require.ErrorContains(t, err, "invalid OpenAPI v3 document")
 
 		fakeClient.PathsMap["apis/example.com/v1"] = fakeGroupVersion{
 			spec:        []byte(`{"openapi":"3.0.0","paths":{}}`),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=emptypaths",
 		}
-		_, err = r.SupportsQueryParam(gvk, "PATCH", "fieldValidation")
+		_, err = r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation")
 		var gvkErr *GroupVersionKindNotFoundError
 		require.ErrorAs(t, err, &gvkErr)
 	})
 }
 
 func TestResources_CachingAndHashInvalidation(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	embedded := openapitest.NewEmbeddedFileClient()
 	//nolint:logcheck // Test of the non-context API.
 	embeddedPaths, err := embedded.Paths()
@@ -433,7 +438,7 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 		},
 	}
 
-	res := NewRootAndResources(client)
+	res := NewRootAndResourcesWithContext(openapi.ToClientWithContext(client))
 
 	// 1. Perform 80 lookups across 7 distinct core/v1 Kinds (simulating a 20-resource apply):
 	// Schema("application/json") must be called only ONCE for core/v1.
@@ -442,19 +447,19 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 		kind := coreKinds[i%len(coreKinds)]
 		gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: kind}
 
-		ok, err := res.SupportsQueryParam(gvk, "PATCH", "fieldValidation")
+		ok, err := res.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation")
 		require.NoError(t, err)
 		assert.True(t, ok)
 
-		consumes, err := res.GetConsumes(gvk, "PATCH")
+		consumes, err := res.GetConsumesWithContext(tCtx, gvk, "PATCH")
 		require.NoError(t, err)
 		assert.True(t, slices.Contains(consumes, "application/strategic-merge-patch+json"))
 
-		s, err := res.SchemaForGVK(gvk)
+		s, err := res.SchemaForGVKWithContext(tCtx, gvk)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 
-		schemas, err := res.SchemasForGV(gvk.GroupVersion())
+		schemas, err := res.SchemasForGVWithContext(tCtx, gvk.GroupVersion())
 		require.NoError(t, err)
 		require.NotEmpty(t, schemas)
 	}
@@ -465,11 +470,11 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 	widgetGVK := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
 	gadgetGVK := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Gadget"}
 
-	s, err := res.SchemaForGVK(widgetGVK)
+	s, err := res.SchemaForGVKWithContext(tCtx, widgetGVK)
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
-	s, err = res.SchemaForGVK(gadgetGVK)
+	s, err = res.SchemaForGVKWithContext(tCtx, gadgetGVK)
 	var gvkErr *GroupVersionKindNotFoundError
 	require.ErrorAs(t, err, &gvkErr)
 	assert.Nil(t, s)
@@ -484,7 +489,7 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 	}
 	client.mu.Unlock()
 
-	s, err = res.SchemaForGVK(gadgetGVK)
+	s, err = res.SchemaForGVKWithContext(tCtx, gadgetGVK)
 	require.NoError(t, err)
 	require.NotNil(t, s, "Gadget should be found after ServerRelativeURL hash change")
 	assert.Equal(t, int32(2), crdCalls.Load(), "CRD GroupVersion should be re-fetched once after hash change")
@@ -499,9 +504,9 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 		schemaCalls: &emptyURLCalls,
 	}
 	client.mu.Unlock()
-	_, err = res.SchemaForGVK(widgetGVK)
+	_, err = res.SchemaForGVKWithContext(tCtx, widgetGVK)
 	require.NoError(t, err)
-	_, err = res.SchemaForGVK(widgetGVK)
+	_, err = res.SchemaForGVKWithContext(tCtx, widgetGVK)
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), emptyURLCalls.Load(), "empty ServerRelativeURL must not be cached")
 
@@ -510,12 +515,13 @@ func TestResources_CachingAndHashInvalidation(t *testing.T) {
 	delete(client.pathsMap, "apis/example.com/v1")
 	client.mu.Unlock()
 
-	_, err = res.SchemaForGVK(widgetGVK)
+	_, err = res.SchemaForGVKWithContext(tCtx, widgetGVK)
 	var notFoundErr *GroupVersionNotFoundError
 	require.ErrorAs(t, err, &notFoundErr)
 }
 
 func TestResources_ConcurrentAccess(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	embedded := openapitest.NewEmbeddedFileClient()
 	//nolint:logcheck // Test of the non-context API.
 	embeddedPaths, err := embedded.Paths()
@@ -539,7 +545,7 @@ func TestResources_ConcurrentAccess(t *testing.T) {
 		},
 	}
 
-	res := NewRootAndResources(client)
+	res := NewRootAndResourcesWithContext(openapi.ToClientWithContext(client))
 
 	const goroutines = 40
 	var wg sync.WaitGroup
@@ -558,20 +564,20 @@ func TestResources_ConcurrentAccess(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			gvk := gvks[idx%len(gvks)]
-			if ok, err := res.SupportsQueryParam(gvk, "PATCH", "fieldValidation"); err != nil || !ok {
+			if ok, err := res.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation"); err != nil || !ok {
 				errs <- fmt.Errorf("SupportsQueryParam(%v): ok=%v, err=%w", gvk, ok, err)
 				return
 			}
-			consumes, err := res.GetConsumes(gvk, "PATCH")
+			consumes, err := res.GetConsumesWithContext(tCtx, gvk, "PATCH")
 			if err != nil || !slices.Contains(consumes, "application/strategic-merge-patch+json") {
 				errs <- fmt.Errorf("GetConsumes(%v): consumes=%v, err=%w", gvk, consumes, err)
 				return
 			}
-			if s, err := res.SchemaForGVK(gvk); err != nil || s == nil {
+			if s, err := res.SchemaForGVKWithContext(tCtx, gvk); err != nil || s == nil {
 				errs <- fmt.Errorf("SchemaForGVK(%v): s=%v, err=%w", gvk, s, err)
 				return
 			}
-			if schemas, err := res.SchemasForGV(gvk.GroupVersion()); err != nil || len(schemas) == 0 {
+			if schemas, err := res.SchemasForGVWithContext(tCtx, gvk.GroupVersion()); err != nil || len(schemas) == 0 {
 				errs <- fmt.Errorf("SchemasForGV(%v): len=%d, err=%w", gvk.GroupVersion(), len(schemas), err)
 				return
 			}
@@ -588,22 +594,23 @@ func TestResources_ConcurrentAccess(t *testing.T) {
 }
 
 func TestResources_ErrorAndEdgeCases(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	gvk := schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
 
 	t.Run("client Paths() error propagates to all methods", func(t *testing.T) {
 		fakeClient := openapitest.FakeClient{ForcedErr: fmt.Errorf("paths failure")}
-		r := NewRootAndResources(fakeClient)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
 
-		_, err := r.SchemaForGVK(gvk)
+		_, err := r.SchemaForGVKWithContext(tCtx, gvk)
 		require.ErrorContains(t, err, "paths failure")
 
-		_, err = r.SchemasForGV(gvk.GroupVersion())
+		_, err = r.SchemasForGVWithContext(tCtx, gvk.GroupVersion())
 		require.ErrorContains(t, err, "paths failure")
 
-		_, err = r.GetConsumes(gvk, "PATCH")
+		_, err = r.GetConsumesWithContext(tCtx, gvk, "PATCH")
 		require.ErrorContains(t, err, "paths failure")
 
-		_, err = r.SupportsQueryParam(gvk, "PATCH", "fieldValidation")
+		_, err = r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation")
 		require.ErrorContains(t, err, "paths failure")
 	})
 
@@ -613,33 +620,33 @@ func TestResources_ErrorAndEdgeCases(t *testing.T) {
 			err:         fmt.Errorf("schema download error"),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=err",
 		}
-		r := NewRootAndResources(fakeClient)
-		_, err := r.SchemaForGVK(gvk)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
+		_, err := r.SchemaForGVKWithContext(tCtx, gvk)
 		require.ErrorContains(t, err, "schema download error")
 
 		fakeClient.PathsMap["apis/example.com/v1"] = fakeGroupVersion{
 			spec:        []byte(`{invalid json`),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=badjson",
 		}
-		_, err = r.SchemaForGVK(gvk)
+		_, err = r.SchemaForGVKWithContext(tCtx, gvk)
 		require.Error(t, err)
 	})
 
 	t.Run("NewRoot and NewRootAndResources share the underlying root struct implementing both interfaces", func(t *testing.T) {
 		client := openapitest.NewEmbeddedFileClient()
 
-		rt := NewRoot(client)
-		resFromRoot, ok := rt.(RootAndResources)
-		require.True(t, ok, "expected NewRoot to implement RootAndResources")
-		s, err := resFromRoot.SchemaForGVK(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"})
+		rt := NewRootWithContext(openapi.ToClientWithContext(client))
+		resFromRoot, ok := rt.(RootAndResourcesWithContext)
+		require.True(t, ok, "expected NewRootWithContext to implement RootAndResourcesWithContext")
+		s, err := resFromRoot.SchemaForGVKWithContext(tCtx, schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"})
 		require.NoError(t, err)
 		require.NotNil(t, s)
 
-		combined := NewRootAndResources(client)
-		gvs, err := combined.GroupVersions()
+		combined := NewRootAndResourcesWithContext(openapi.ToClientWithContext(client))
+		gvs, err := combined.GroupVersionsWithContext(tCtx)
 		require.NoError(t, err)
 		require.NotEmpty(t, gvs)
-		s2, err := combined.SchemaForGVK(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"})
+		s2, err := combined.SchemaForGVKWithContext(tCtx, schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"})
 		require.NoError(t, err)
 		require.NotNil(t, s2)
 	})
@@ -733,13 +740,13 @@ func TestResources_ErrorAndEdgeCases(t *testing.T) {
 			spec:        []byte(docWithNulls),
 			relativeURL: "/openapi/v3/apis/example.com/v1?hash=nulls",
 		}
-		r := NewRootAndResources(fakeClient)
+		r := NewRootAndResourcesWithContext(openapi.ToClientWithContext(fakeClient))
 
-		s, err := r.SchemaForGVK(gvk)
+		s, err := r.SchemaForGVKWithContext(tCtx, gvk)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 
-		ok, err := r.SupportsQueryParam(gvk, "PATCH", "fieldValidation")
+		ok, err := r.SupportsQueryParamWithContext(tCtx, gvk, "PATCH", "fieldValidation")
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
@@ -751,21 +758,22 @@ func TestResources_ErrorAndEdgeCases(t *testing.T) {
 // listing refreshes. Every lookup must report *GroupVersionNotFoundError so
 // callers take their GroupVersion-not-found fallback; other errors pass through.
 func TestUnservedGroupVersionIsNotFound(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	gv := schema.GroupVersion{Group: "example.com", Version: "v1"}
 	gvk := gv.WithKind("Widget")
 	notFound := apierrors.NewNotFound(schema.GroupResource{}, "")
 	internal := apierrors.NewInternalError(errors.New("boom"))
 
 	lookups := map[string]func(r *root) error{
-		"SchemaForGVK": func(r *root) error { _, err := r.SchemaForGVK(gvk); return err },
-		"SchemasForGV": func(r *root) error { _, err := r.SchemasForGV(gv); return err },
-		"GetConsumes":  func(r *root) error { _, err := r.GetConsumes(gvk, http.MethodPatch); return err },
+		"SchemaForGVK": func(r *root) error { _, err := r.SchemaForGVKWithContext(tCtx, gvk); return err },
+		"SchemasForGV": func(r *root) error { _, err := r.SchemasForGVWithContext(tCtx, gv); return err },
+		"GetConsumes":  func(r *root) error { _, err := r.GetConsumesWithContext(tCtx, gvk, http.MethodPatch); return err },
 		"SupportsQueryParam": func(r *root) error {
-			_, err := r.SupportsQueryParam(gvk, http.MethodPatch, "fieldValidation")
+			_, err := r.SupportsQueryParamWithContext(tCtx, gvk, http.MethodPatch, "fieldValidation")
 			return err
 		},
-		"GVSpec":      func(r *root) error { _, err := r.GVSpec(gv); return err },
-		"GVSpecAsMap": func(r *root) error { _, err := r.GVSpecAsMap(gv); return err },
+		"GVSpec":      func(r *root) error { _, err := r.GVSpecWithContext(tCtx, gv); return err },
+		"GVSpecAsMap": func(r *root) error { _, err := r.GVSpecAsMapWithContext(tCtx, gv); return err },
 	}
 	served := map[string]struct {
 		gv           fakeGroupVersion
@@ -781,7 +789,7 @@ func TestUnservedGroupVersionIsNotFound(t *testing.T) {
 			t.Run(servedName+"/"+lookupName, func(t *testing.T) {
 				client := openapitest.NewFakeClient()
 				client.PathsMap["apis/example.com/v1"] = s.gv
-				err := lookup(&root{client: client})
+				err := lookup(&root{client: openapi.ToClientWithContext(client)})
 				require.Error(t, err)
 				_, isNotFound := errors.AsType[*GroupVersionNotFoundError](err)
 				assert.Equal(t, s.wantNotFound, isNotFound, "error: %v", err)
@@ -797,15 +805,15 @@ func TestUnservedGroupVersionIsNotFound(t *testing.T) {
 		client := &dynamicFakeClient{pathsMap: map[string]openapi.GroupVersion{
 			"apis/example.com/v1": fakeGroupVersion{spec: []byte(spec), relativeURL: "/openapi/v3/apis/example.com/v1?hash=A"},
 		}}
-		r := &root{client: client}
-		_, err := r.SchemasForGV(gv)
+		r := &root{client: openapi.ToClientWithContext(client)}
+		_, err := r.SchemasForGVWithContext(tCtx, gv)
 		require.NoError(t, err)
 		require.Contains(t, r.cache, gv)
 
 		client.mu.Lock()
 		client.pathsMap["apis/example.com/v1"] = fakeGroupVersion{err: notFound, relativeURL: "/openapi/v3/apis/example.com/v1?hash=B"}
 		client.mu.Unlock()
-		_, err = r.SchemasForGV(gv)
+		_, err = r.SchemasForGVWithContext(tCtx, gv)
 		_, isNotFound := errors.AsType[*GroupVersionNotFoundError](err)
 		require.True(t, isNotFound, "error: %v", err)
 		assert.NotContains(t, r.cache, gv)

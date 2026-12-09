@@ -26,11 +26,16 @@ import (
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
+// NewTypeConverterWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+//logcheck:context // Use NewTypeConverterWithContext instead of NewTypeConverter in code which supports contextual logging.
 func NewTypeConverter(client Client, preserveUnknownFields bool) (managedfields.TypeConverter, error) {
+	return NewTypeConverterWithContext(context.Background(), ToClientWithContext(client), preserveUnknownFields)
+}
+
+func NewTypeConverterWithContext(ctx context.Context, client ClientWithContext, preserveUnknownFields bool) (managedfields.TypeConverter, error) {
 	spec := map[string]*spec.Schema{}
-	// TODO: NewTypeConverterWithContext
-	ctx := context.TODO()
-	paths, err := ToClientWithContext(client).PathsWithContext(ctx)
+	paths, err := client.PathsWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list paths: %w", err)
 	}
