@@ -69,7 +69,8 @@ func createPods(count int, namespace string) []corev1.Pod {
 
 func setupSharedIndexInformer(watcher watch.Interface, pods []corev1.Pod) (SharedIndexInformer, func()) {
 	podInformer := NewSharedIndexInformerWithOptions(
-		&ListWatch{
+		// The fake watcher does not stream initial events.
+		ToListWatcherWithWatchListSemantics(&ListWatch{
 			ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
 				return &corev1.PodList{
 					Items: pods,
@@ -78,7 +79,7 @@ func setupSharedIndexInformer(watcher watch.Interface, pods []corev1.Pod) (Share
 			WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 				return watcher, nil
 			},
-		},
+		}, listOnlyClient{}),
 		&corev1.Pod{},
 		SharedIndexInformerOptions{
 			ResyncPeriod: time.Second * 60,
@@ -160,4 +161,10 @@ func benchmarkSharedIndexInformer(b *testing.B, readers int, watcher *watch.Fake
 	b.ReportMetric(float64(writes.Load())/b.Elapsed().Seconds(), "writes/s")
 	close(stop)
 	wg.Wait()
+}
+
+type listOnlyClient struct{}
+
+func (listOnlyClient) IsWatchListSemanticsUnSupported() bool {
+	return true
 }
