@@ -19,6 +19,7 @@ limitations under the License.
 package mount
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -26,8 +27,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1007,5 +1010,45 @@ func TestIsLikelyNotMountPoint(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestDoMountContextCancelsHangingMount(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "mount.pid")
+	fakeMount := filepath.Join(tmpDir, "fake-mount.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > %q\nexec sleep 60\n", pidFile)
+	if err := os.WriteFile(fakeMount, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake mount script: %v", err)
+	}
+
+	m := &Mounter{}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := m.doMountContext(ctx, "", fakeMount, "src", filepath.Join(tmpDir, "target"), "fuse", nil, nil, nil, false)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected error when context times out, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected error wrapping context.DeadlineExceeded, got: %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("doMountContext took too long after timeout: %v", elapsed)
+	}
+
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected fake mount script to start and record PID: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatalf("invalid PID %q: %v", string(pidBytes), err)
+	}
+	if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		t.Errorf("expected hanging mount process (pid %d) to be terminated, kill(0) returned: %v", pid, killErr)
 	}
 }
