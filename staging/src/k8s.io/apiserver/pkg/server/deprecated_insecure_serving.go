@@ -50,7 +50,7 @@ func (s *DeprecatedInsecureServingInfo) Serve(handler http.Handler, shutdownTime
 		ReadHeaderTimeout: 32 * time.Second, // just shy of requestTimeoutUpperBound
 	}
 
-	setMaxHeaderValueCount(insecureServer)
+	insecureServer.MaxHeaderValueCount = maxHeaderValueCount
 
 	if len(s.Name) > 0 {
 		klog.Infof("Serving %s insecurely on %s", s.Name, s.Listener.Addr())
