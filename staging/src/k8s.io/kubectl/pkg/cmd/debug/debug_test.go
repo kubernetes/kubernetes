@@ -3054,7 +3054,7 @@ func TestDisplayWarning(t *testing.T) {
 			name:               "no pod security context",
 			podSecurityContext: nil,
 			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
 			},
 			expectWarning: false,
 		},
@@ -3062,7 +3062,7 @@ func TestDisplayWarning(t *testing.T) {
 			name:               "pod runs as root",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)},
 			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
 			},
 			expectWarning: false,
 		},
@@ -3070,7 +3070,7 @@ func TestDisplayWarning(t *testing.T) {
 			name:               "pod runs as non-root, debug container is privileged",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
 			container: &corev1.Container{
-				SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
 			},
 			expectWarning: true,
 		},
@@ -3081,7 +3081,7 @@ func TestDisplayWarning(t *testing.T) {
 				// Privileged, so only the container-level runAsUser: 0 can suppress the warning.
 				SecurityContext: &corev1.SecurityContext{
 					RunAsUser:  ptr.To[int64](0),
-					Privileged: new(true),
+					Privileged: ptr.To(true),
 				},
 			},
 			expectWarning: false,
