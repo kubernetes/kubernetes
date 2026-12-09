@@ -24,12 +24,17 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/authentication/user"
 	apifilters "k8s.io/apiserver/pkg/endpoints/filters"
+	"k8s.io/apiserver/pkg/endpoints/metrics"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
 	fcmetrics "k8s.io/apiserver/pkg/util/flowcontrol/metrics"
+	"k8s.io/component-base/metrics/legacyregistry"
+	"k8s.io/component-base/metrics/testutil"
 )
 
 func createMaxInflightServer(t *testing.T, callsWg, blockWg *sync.WaitGroup, disableCallsWg *bool, disableCallsWgMutex *sync.Mutex, nonMutating, mutating int) *httptest.Server {
@@ -321,4 +326,54 @@ func TestMaxInFlightSkipsMasters(t *testing.T) {
 	block.Done()
 
 	responses.Wait()
+}
+
+func TestInflightRequestWatermarks(t *testing.T) {
+	metrics.Register()
+	t.Cleanup(func() { metrics.UpdateInflightRequestMetrics(metrics.ExecutingPhase, 0, 0) })
+	synctest.Test(t, func(t *testing.T) {
+		w := &requestWatermark{
+			phase:            metrics.ExecutingPhase,
+			readOnlyObserver: fcmetrics.NewTimingRatioHistogram(&fcmetrics.TimingRatioHistogramOpts{InitialDenominator: 1}),
+			mutatingObserver: fcmetrics.NewTimingRatioHistogram(&fcmetrics.TimingRatioHistogramOpts{InitialDenominator: 1}),
+		}
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		startWatermarkMaintenance(w, stopCh)
+		synctest.Wait() // Let the initial publication finish before recording the burst.
+
+		check := func(readOnly, mutating int) {
+			t.Helper()
+			const name = "apiserver_current_inflight_requests"
+			want := fmt.Sprintf(`# HELP apiserver_current_inflight_requests [STABLE] Maximal number of currently used inflight request limit of this apiserver per request kind in last second.
+# TYPE apiserver_current_inflight_requests gauge
+apiserver_current_inflight_requests{request_kind="readOnly"} %d
+apiserver_current_inflight_requests{request_kind="mutating"} %d
+`, readOnly, mutating)
+			if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(want), name); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Overlapping requests can report counts in either order.
+		go w.recordReadOnly(4)
+		go w.recordReadOnly(2)
+		go w.recordMutating(2)
+		go w.recordMutating(1)
+		synctest.Wait()
+		w.recordReadOnly(1)
+		w.recordMutating(0)
+
+		synctest.Sleep(time.Second)
+		check(4, 2)
+
+		// The next interval has lower peaks for both kinds.
+		w.recordReadOnly(2)
+		w.recordMutating(1)
+		synctest.Sleep(time.Second - time.Nanosecond)
+		check(4, 2)
+
+		synctest.Sleep(time.Nanosecond)
+		check(2, 1)
+	})
 }
