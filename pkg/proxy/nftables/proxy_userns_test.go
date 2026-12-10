@@ -28,7 +28,6 @@ import (
 	"golang.org/x/time/rate"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/kubernetes/pkg/proxy"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/runner"
@@ -64,11 +63,6 @@ func TestProxyRulesInUserNS(t *testing.T) {
 
 	fp := &Proxier{
 		ipFamily:            v1.IPv4Protocol,
-		svcPortMap:          make(proxy.ServicePortMap),
-		serviceChanges:      proxy.NewServiceChangeTracker(v1.IPv4Protocol, newServiceInfo, nil),
-		endpointsMap:        make(proxy.EndpointsMap),
-		endpointsChanges:    proxy.NewEndpointsChangeTracker(v1.IPv4Protocol, testNodeName, newEndpointInfo, nil),
-		needFullSync:        true,
 		nftables:            nft,
 		masqueradeMark:      "0x4000",
 		masqueradeRule:      "mark set mark or 0x4000",
@@ -79,17 +73,10 @@ func TestProxyRulesInUserNS(t *testing.T) {
 		nodeIP:              netutils.ParseIPSloppy(testNodeIP),
 		nodePortAddresses:   proxyutil.NewNodePortAddresses(v1.IPv4Protocol, nodePortAddresses),
 		networkInterfacer:   networkInterfacer,
-		staleChains:         make(map[string]time.Time),
 		serviceCIDRs:        serviceCIDRs,
 		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
-		clusterIPs:          newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:          newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:         newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:  newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts: newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:    newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:  newNFTElementStorage("set", hairpinConnectionsSet),
 	}
+	fp.init()
 	fp.setInitialized(true)
 	fp.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", fp.syncProxyRules, 0, 30*time.Second, time.Minute)
 
