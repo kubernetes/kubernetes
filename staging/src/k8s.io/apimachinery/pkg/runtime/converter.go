@@ -333,6 +333,9 @@ func fromUnstructured(sv, dv reflect.Value, ctx *fromUnstructuredContext) error 
 				switch dt.Kind() {
 				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+					if integerOverflows(sv, dv) {
+						return fmt.Errorf("cannot convert %v to %s: value out of range", sv, dt.String())
+					}
 					dv.Set(sv.Convert(dt))
 					return nil
 				case reflect.Float32, reflect.Float64:
@@ -342,10 +345,16 @@ func fromUnstructured(sv, dv reflect.Value, ctx *fromUnstructuredContext) error 
 			case reflect.Float32, reflect.Float64:
 				switch dt.Kind() {
 				case reflect.Float32, reflect.Float64:
+					if dv.OverflowFloat(sv.Float()) {
+						return fmt.Errorf("cannot convert %v to %s: value out of range", sv, dt.String())
+					}
 					dv.Set(sv.Convert(dt))
 					return nil
 				}
-				if sv.Float() == math.Trunc(sv.Float()) {
+				if f := sv.Float(); f == math.Trunc(f) {
+					if floatOverflowsInteger(f, dv) {
+						return fmt.Errorf("cannot convert %v to %s: value out of range", sv, dt.String())
+					}
 					dv.Set(sv.Convert(dt))
 					return nil
 				}
@@ -424,6 +433,31 @@ func fieldInfoFromField(structType reflect.Type, field int) *fieldInfo {
 	newFieldCacheMap[structField{structType, field}] = info
 	fieldCache.value.Store(newFieldCacheMap)
 	return info
+}
+
+// integerOverflows returns true if the integer held by sv cannot be represented by the integer type of dv.
+func integerOverflows(sv, dv reflect.Value) bool {
+	if sv.CanInt() {
+		i := sv.Int()
+		if dv.CanInt() {
+			return dv.OverflowInt(i)
+		}
+		return i < 0 || dv.OverflowUint(uint64(i))
+	}
+	u := sv.Uint()
+	if dv.CanUint() {
+		return dv.OverflowUint(u)
+	}
+	return u > math.MaxInt64 || dv.OverflowInt(int64(u))
+}
+
+// floatOverflowsInteger returns true if the integral float f cannot be represented by the integer type of dv.
+func floatOverflowsInteger(f float64, dv reflect.Value) bool {
+	// 2^63 and 2^64 are exactly representable as float64, so these bounds are exact.
+	if dv.CanInt() {
+		return f < -(1<<63) || f >= 1<<63 || dv.OverflowInt(int64(f))
+	}
+	return f < 0 || f >= 1<<64 || dv.OverflowUint(uint64(f))
 }
 
 func unwrapInterface(v reflect.Value) reflect.Value {

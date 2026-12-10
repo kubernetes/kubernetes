@@ -23,6 +23,7 @@ package runtime_test
 import (
 	encodingjson "encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -959,6 +960,68 @@ func TestIntFloatConversion(t *testing.T) {
 
 	if !reflect.DeepEqual(obj, unmarshalled) {
 		t.Errorf("Incorrect conversion, diff: %v", cmp.Diff(obj, unmarshalled))
+	}
+}
+
+func TestFromUnstructuredNumberOutOfRange(t *testing.T) {
+	type numbers struct {
+		I8  int8    `json:"i8"`
+		I32 int32   `json:"i32"`
+		I64 int64   `json:"i64"`
+		U8  uint8   `json:"u8"`
+		U32 uint32  `json:"u32"`
+		U64 uint64  `json:"u64"`
+		F32 float32 `json:"f32"`
+		F64 float64 `json:"f64"`
+		L32 []int32 `json:"l32"`
+	}
+
+	testCases := []struct {
+		name        string
+		unstr       map[string]interface{}
+		expected    numbers
+		expectError bool
+	}{
+		{name: "int8 max", unstr: map[string]interface{}{"i8": int64(math.MaxInt8)}, expected: numbers{I8: math.MaxInt8}},
+		{name: "int8 min", unstr: map[string]interface{}{"i8": int64(math.MinInt8)}, expected: numbers{I8: math.MinInt8}},
+		{name: "int8 over", unstr: map[string]interface{}{"i8": int64(math.MaxInt8 + 1)}, expectError: true},
+		{name: "int32 max", unstr: map[string]interface{}{"i32": int64(math.MaxInt32)}, expected: numbers{I32: math.MaxInt32}},
+		{name: "int32 over", unstr: map[string]interface{}{"i32": int64(math.MaxInt32 + 1)}, expectError: true},
+		{name: "int32 wraps to 1", unstr: map[string]interface{}{"i32": int64(1<<32 + 1)}, expectError: true},
+		{name: "int32 under", unstr: map[string]interface{}{"i32": int64(math.MinInt32 - 1)}, expectError: true},
+		{name: "int32 from float", unstr: map[string]interface{}{"i32": float64(math.MaxInt32)}, expected: numbers{I32: math.MaxInt32}},
+		{name: "int32 from float over", unstr: map[string]interface{}{"i32": float64(1<<32 + 1)}, expectError: true},
+		{name: "int64 from float over", unstr: map[string]interface{}{"i64": float64(1 << 63)}, expectError: true},
+		{name: "int64 from uint64 over", unstr: map[string]interface{}{"i64": uint64(1 << 63)}, expectError: true},
+		{name: "uint8 max", unstr: map[string]interface{}{"u8": int64(math.MaxUint8)}, expected: numbers{U8: math.MaxUint8}},
+		{name: "uint8 over", unstr: map[string]interface{}{"u8": int64(math.MaxUint8 + 1)}, expectError: true},
+		{name: "uint32 negative", unstr: map[string]interface{}{"u32": int64(-1)}, expectError: true},
+		{name: "uint32 negative float", unstr: map[string]interface{}{"u32": float64(-1)}, expectError: true},
+		{name: "uint64 from float", unstr: map[string]interface{}{"u64": float64(1 << 63)}, expected: numbers{U64: 1 << 63}},
+		{name: "uint64 from float over", unstr: map[string]interface{}{"u64": float64(1 << 63 * 2)}, expectError: true},
+		{name: "float32 max", unstr: map[string]interface{}{"f32": float64(math.MaxFloat32)}, expected: numbers{F32: math.MaxFloat32}},
+		{name: "float32 over", unstr: map[string]interface{}{"f32": float64(1e300)}, expectError: true},
+		{name: "float64 from int", unstr: map[string]interface{}{"f64": int64(math.MaxInt64)}, expected: numbers{F64: math.MaxInt64}},
+		{name: "list item over", unstr: map[string]interface{}{"l32": []interface{}{int64(1), int64(1<<32 + 80)}}, expectError: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var obj numbers
+			err := runtime.DefaultUnstructuredConverter.FromUnstructured(tc.unstr, &obj)
+			if tc.expectError {
+				if err == nil {
+					t.Fatalf("expected an out of range error, got %+v", obj)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(obj, tc.expected) {
+				t.Errorf("unexpected result, diff: %v", cmp.Diff(tc.expected, obj))
+			}
+		})
 	}
 }
 
