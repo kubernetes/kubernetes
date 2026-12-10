@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	endpointconfig "k8s.io/kubernetes/pkg/controller/endpoint/config"
@@ -56,5 +57,8 @@ func (o *EndpointControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentEndpointSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-endpoint-syncs must be greater than 0, but got %d", o.ConcurrentEndpointSyncs))
+	}
 	return errs
 }

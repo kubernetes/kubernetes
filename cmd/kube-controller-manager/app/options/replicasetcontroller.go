@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	replicasetconfig "k8s.io/kubernetes/pkg/controller/replicaset/config"
@@ -54,5 +55,8 @@ func (o *ReplicaSetControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentRSSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-replicaset-syncs must be greater than 0, but got %d", o.ConcurrentRSSyncs))
+	}
 	return errs
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	deploymentconfig "k8s.io/kubernetes/pkg/controller/deployment/config"
@@ -54,5 +55,8 @@ func (o *DeploymentControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentDeploymentSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-deployment-syncs must be greater than 0, but got %d", o.ConcurrentDeploymentSyncs))
+	}
 	return errs
 }
