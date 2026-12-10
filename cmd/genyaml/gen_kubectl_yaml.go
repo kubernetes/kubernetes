@@ -156,14 +156,7 @@ func genYaml(command *cobra.Command, parent, docsDir string) {
 		filename = docsDir + parent + "_" + doc.Name + ".yaml"
 	}
 
-	outFile, err := os.Create(filename)
-	if err != nil {
-		fmt.Println(err)
-		os.Exit(1)
-	}
-	defer outFile.Close()
-	_, err = outFile.Write(final)
-	if err != nil {
+	if err := os.WriteFile(filename, final, 0o666); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
