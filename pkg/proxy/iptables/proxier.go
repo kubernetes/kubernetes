@@ -263,40 +263,29 @@ func NewProxier(ctx context.Context,
 	minSyncPeriod := config.MinSyncPeriod.Duration
 
 	proxier := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		syncPeriod:               syncPeriod,
-		iptables:                 ipt,
-		masqueradeAll:            config.Linux.MasqueradeAll,
-		masqueradeMark:           masqueradeMark,
-		conntrack:                conntrack.New(),
-		nfacct:                   nfacctRunner,
-		localDetector:            localDetector,
-		nodeName:                 nodeName,
-		nodeIP:                   nodeIP,
-		serviceHealthServer:      serviceHealthServer,
-		healthzServer:            healthzServer,
-		precomputedProbabilities: make([]string, 0, 1001),
-		iptablesData:             bytes.NewBuffer(nil),
-		existingFilterChainsData: bytes.NewBuffer(nil),
-		filterChains:             proxyutil.NewLineBuffer(),
-		filterRules:              proxyutil.NewLineBuffer(),
-		natChains:                proxyutil.NewLineBuffer(),
-		natRules:                 proxyutil.NewLineBuffer(),
-		localhostNodePorts:       localhostNodePorts,
-		nodePortAddresses:        nodePortAddresses,
-		networkInterfacer:        proxyutil.RealNetwork{},
-		conntrackTCPLiberal:      conntrackTCPLiberal,
-		logger:                   logger,
+		ipFamily:            ipFamily,
+		syncPeriod:          syncPeriod,
+		iptables:            ipt,
+		masqueradeAll:       config.Linux.MasqueradeAll,
+		masqueradeMark:      masqueradeMark,
+		conntrack:           conntrack.New(),
+		nfacct:              nfacctRunner,
+		localDetector:       localDetector,
+		nodeName:            nodeName,
+		nodeIP:              nodeIP,
+		serviceHealthServer: serviceHealthServer,
+		healthzServer:       healthzServer,
+		localhostNodePorts:  localhostNodePorts,
+		nodePortAddresses:   nodePortAddresses,
+		networkInterfacer:   proxyutil.RealNetwork{},
+		conntrackTCPLiberal: conntrackTCPLiberal,
+		logger:              logger,
 		nfAcctCounters: map[string]bool{
 			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: false,
 			metrics.LocalhostNodePortAcceptedNFAcctCounter:     false,
 		},
 	}
+	proxier.init()
 
 	logger.V(2).Info("Iptables sync params", "minSyncPeriod", minSyncPeriod, "syncPeriod", syncPeriod, "maxSyncPeriod", proxyutil.FullSyncPeriod)
 	// We pass syncPeriod to ipt.Monitor, which will call us only if it needs to.
@@ -308,6 +297,24 @@ func NewProxier(ctx context.Context,
 		proxier.forceSyncProxyRules, syncPeriod)
 
 	return proxier, nil
+}
+
+func (proxier *Proxier) init() {
+	proxier.needFullSync = true
+
+	proxier.serviceChanges = proxy.NewServiceChangeTracker(proxier.ipFamily, newServiceInfo, nil)
+	proxier.svcPortMap = make(proxy.ServicePortMap)
+	proxier.endpointsChanges = proxy.NewEndpointsChangeTracker(proxier.ipFamily, proxier.nodeName, newEndpointInfo, nil)
+	proxier.endpointsMap = make(proxy.EndpointsMap)
+
+	proxier.iptablesData = bytes.NewBuffer(nil)
+	proxier.existingFilterChainsData = bytes.NewBuffer(nil)
+	proxier.filterChains = proxyutil.NewLineBuffer()
+	proxier.filterRules = proxyutil.NewLineBuffer()
+	proxier.natChains = proxyutil.NewLineBuffer()
+	proxier.natRules = proxyutil.NewLineBuffer()
+
+	proxier.precomputedProbabilities = make([]string, 0, 1001)
 }
 
 // internal struct for string service information

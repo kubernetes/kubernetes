@@ -253,37 +253,24 @@ func NewProxier(ctx context.Context,
 	minSyncPeriod := config.MinSyncPeriod.Duration
 
 	proxier := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		syncPeriod:               syncPeriod,
-		nftables:                 nft,
-		masqueradeAll:            config.Linux.MasqueradeAll,
-		masqueradeMark:           masqueradeMark,
-		masqueradeRule:           fmt.Sprintf("mark set mark or %s", masqueradeMark),
-		conntrack:                conntrack.New(),
-		localDetector:            localDetector,
-		nodeName:                 nodeName,
-		nodeIP:                   nodeIP,
-		serviceHealthServer:      serviceHealthServer,
-		healthzServer:            healthzServer,
-		nodePortAddresses:        nodePortAddresses,
-		networkInterfacer:        proxyutil.RealNetwork{},
-		staleChains:              make(map[string]time.Time),
-		logger:                   logger,
-		logRateLimiter:           rate.NewLimiter(rate.Every(24*time.Hour), 1),
-		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:       newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts:      newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
+		ipFamily:            ipFamily,
+		syncPeriod:          syncPeriod,
+		nftables:            nft,
+		masqueradeAll:       config.Linux.MasqueradeAll,
+		masqueradeMark:      masqueradeMark,
+		masqueradeRule:      fmt.Sprintf("mark set mark or %s", masqueradeMark),
+		conntrack:           conntrack.New(),
+		localDetector:       localDetector,
+		nodeName:            nodeName,
+		nodeIP:              nodeIP,
+		serviceHealthServer: serviceHealthServer,
+		healthzServer:       healthzServer,
+		nodePortAddresses:   nodePortAddresses,
+		networkInterfacer:   proxyutil.RealNetwork{},
+		logger:              logger,
+		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
 	}
+	proxier.init()
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
 		if useLocalhostNodePortProxy(nodePortAddresses) {
@@ -296,6 +283,26 @@ func NewProxier(ctx context.Context,
 	proxier.syncRunner = runner.NewBoundedFrequencyRunner("sync-runner", proxier.syncProxyRules, minSyncPeriod, syncPeriod, proxyutil.FullSyncPeriod)
 
 	return proxier, nil
+}
+
+func (proxier *Proxier) init() {
+	proxier.needFullSync = true
+
+	proxier.serviceChanges = proxy.NewServiceChangeTracker(proxier.ipFamily, newServiceInfo, nil)
+	proxier.svcPortMap = make(proxy.ServicePortMap)
+	proxier.endpointsChanges = proxy.NewEndpointsChangeTracker(proxier.ipFamily, proxier.nodeName, newEndpointInfo, nil)
+	proxier.endpointsMap = make(proxy.EndpointsMap)
+
+	proxier.clusterIPs = newNFTElementStorage("set", clusterIPsSet)
+	proxier.serviceIPs = newNFTElementStorage("map", serviceIPsMap)
+	proxier.firewallIPs = newNFTElementStorage("map", firewallIPsMap)
+	proxier.noEndpointServices = newNFTElementStorage("map", noEndpointServicesMap)
+	proxier.noEndpointNodePorts = newNFTElementStorage("map", noEndpointNodePortsMap)
+	proxier.serviceNodePorts = newNFTElementStorage("map", serviceNodePortsMap)
+	proxier.hairpinConnections = newNFTElementStorage("set", hairpinConnectionsSet)
+	proxier.localhostNodePortRejects = newNFTElementStorage("map", localhostNodePortRejectMap)
+
+	proxier.staleChains = make(map[string]time.Time)
 }
 
 func useLocalhostNodePortProxy(nodePortAddresses *proxyutil.NodePortAddresses) bool {

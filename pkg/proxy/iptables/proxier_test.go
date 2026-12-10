@@ -19,7 +19,6 @@ limitations under the License.
 package iptables
 
 import (
-	"bytes"
 	"fmt"
 	"net"
 	"reflect"
@@ -110,34 +109,23 @@ func NewFakeProxier(ipt utiliptables.Interface) *Proxier {
 	networkInterfacer.AddInterfaceAddr(&itf1, addrs1)
 
 	p := &Proxier{
-		ipFamily:                 ipfamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipfamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipfamily, testNodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		iptables:                 ipt,
-		masqueradeMark:           "0x4000",
-		conntrack:                conntrack.NewFake(),
-		localDetector:            detectLocal,
-		nodeName:                 testNodeName,
-		serviceHealthServer:      healthcheck.NewFakeServiceHealthServer(),
-		precomputedProbabilities: make([]string, 0, 1001),
-		iptablesData:             bytes.NewBuffer(nil),
-		existingFilterChainsData: bytes.NewBuffer(nil),
-		filterChains:             proxyutil.NewLineBuffer(),
-		filterRules:              proxyutil.NewLineBuffer(),
-		natChains:                proxyutil.NewLineBuffer(),
-		natRules:                 proxyutil.NewLineBuffer(),
-		nodeIP:                   netutils.ParseIPSloppy(testNodeIP),
-		localhostNodePorts:       true,
-		nodePortAddresses:        proxyutil.NewNodePortAddresses(ipfamily, nil),
-		networkInterfacer:        networkInterfacer,
+		ipFamily:            ipfamily,
+		iptables:            ipt,
+		masqueradeMark:      "0x4000",
+		conntrack:           conntrack.NewFake(),
+		localDetector:       detectLocal,
+		nodeName:            testNodeName,
+		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
+		nodeIP:              netutils.ParseIPSloppy(testNodeIP),
+		localhostNodePorts:  true,
+		nodePortAddresses:   proxyutil.NewNodePortAddresses(ipfamily, nil),
+		networkInterfacer:   networkInterfacer,
 		nfAcctCounters: map[string]bool{
 			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: true,
 			metrics.LocalhostNodePortAcceptedNFAcctCounter:     true,
 		},
 	}
+	p.init()
 	p.initialized.Store(true)
 	p.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", p.syncProxyRules, 0, 30*time.Second, time.Minute)
 	return p
