@@ -190,6 +190,15 @@ func (t targetInfo) evictionResponders(includeDefault bool) []v1.EvictionRespond
 	return nil
 }
 
+func (t targetInfo) toEvictionTarget() lifecyclev1alpha1.EvictionTarget {
+	if t.target.Pod != nil {
+		return lifecyclev1alpha1.EvictionTarget{
+			Pod: &lifecyclev1alpha1.EvictionPodReference{Name: t.target.Pod.Name, UID: t.target.Pod.UID},
+		}
+	}
+	return lifecyclev1alpha1.EvictionTarget{}
+}
+
 func (t targetInfo) toEvictionTargetApply() *lifecycleapply.EvictionTargetApplyConfiguration {
 	if t.target.Pod != nil {
 		return lifecycleapply.EvictionTarget().WithPod(

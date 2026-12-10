@@ -901,16 +901,23 @@ func (c *EvictionRequestController) syncEvictionRequest(ctx context.Context, key
 		if err != nil {
 			return err
 		}
-		newEvictionApplyConfig := lifecycleapply.Eviction(newEvictionName(target, allEvictions), evictionRequest.Namespace).
-			WithOwnerReferences(evictionRequestAsOwnerReference(evictionRequest)).
-			WithLabels(map[string]string{
-				// labels are reconciled by the refreshEviction loop from now on according to the roles
-				evictionRequest.Spec.Requester: string(lifecyclev1alpha1.EvictionParticipantRoleRequester),
-			}).
-			WithSpec(lifecycleapply.EvictionSpec().
-				WithTarget(target.toEvictionTargetApply()),
-			)
-		if err := c.applyEviction(ctx, newEvictionApplyConfig); err != nil {
+		newEviction := &lifecyclev1alpha1.Eviction{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            newEvictionName(target, allEvictions),
+				Namespace:       evictionRequest.Namespace,
+				OwnerReferences: []metav1.OwnerReference{evictionRequestAsOwnerReference(evictionRequest)},
+				Labels: map[string]string{
+					// Labels are reconciled by the refreshEviction loop from now on according to the roles.
+					evictionRequest.Spec.Requester: string(lifecyclev1alpha1.EvictionParticipantRoleRequester),
+				},
+			},
+			Spec: lifecyclev1alpha1.EvictionSpec{
+				Target: target.toEvictionTarget(),
+			},
+		}
+		// The informer may not have observed another worker's creation yet, so AlreadyExists is expected.
+		_, err = c.kubeClient.LifecycleV1alpha1().Evictions(namespace).Create(ctx, newEviction, metav1.CreateOptions{FieldManager: c.controllerName})
+		if err != nil && !errors.IsAlreadyExists(err) {
 			return err
 		}
 	}
@@ -1020,7 +1027,7 @@ func (c *EvictionRequestController) syncEvictionMetaRefresh(ctx context.Context,
 			desiredOwnerRefs[requestOwnerRefKey{
 				name: targetEvictionRequest.Name,
 				uid:  targetEvictionRequest.UID,
-			}] = evictionRequestAsOwnerReference(targetEvictionRequest)
+			}] = evictionRequestAsOwnerReferenceApply(targetEvictionRequest)
 		}
 	}
 

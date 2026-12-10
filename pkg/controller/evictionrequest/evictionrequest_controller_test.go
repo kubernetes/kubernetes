@@ -17,6 +17,7 @@ limitations under the License.
 package evictionrequest
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -25,8 +26,11 @@ import (
 	v1 "k8s.io/api/core/v1"
 	lifecyclev1alpha1 "k8s.io/api/lifecycle/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	lifecycleapply "k8s.io/client-go/applyconfigurations/lifecycle/v1alpha1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 	testingclock "k8s.io/utils/clock/testing"
 )
 
@@ -602,4 +606,77 @@ func conditionApplyConf(
 		WithReason(string(reason)).
 		WithMessage(message).
 		WithLastTransitionTime(metav1.Time{Time: now})
+}
+
+// Concurrent requests for the same Pod could overwrite the first request's owner reference
+// and label. Deleting the second request could then garbage-collect an Eviction still needed by the first.
+func TestEvictionCreationPreservesExistingOwners(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewClientset()
+	factory := informers.NewSharedInformerFactory(client, 0)
+	evictions := factory.Lifecycle().V1alpha1().Evictions()
+	requests := factory.Lifecycle().V1alpha1().EvictionRequests()
+	pods := factory.Core().V1().Pods()
+	c, err := NewController(ctx, "evictionrequest-controller", evictions, requests, pods, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c.evictionQueue.ShutDown()
+		c.evictionRequestQueue.ShutDown()
+		c.evictionMetaRefreshQueue.ShutDown()
+	})
+	pod := mkValidPod("target", "pod-uid")
+	pod.Namespace = "ns"
+	if err := pods.Informer().GetStore().Add(pod); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		request := mkValidEvictionRequest(pod.Name, string(pod.UID),
+			setERMeta(name, pod.Namespace), setERRequester(name+".example.com/requester"))
+		if err := requests.Informer().GetStore().Add(request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.syncEvictionRequest(ctx, "ns/a"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := client.LifecycleV1alpha1().Evictions("ns").Get(ctx, "pod-1-target", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.OwnerReferences) != 1 || before.OwnerReferences[0].Name != "a" {
+		t.Fatalf("invalid initial owners: %v", before.OwnerReferences)
+	}
+	if err := c.syncEvictionRequest(ctx, "ns/b"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := client.LifecycleV1alpha1().Evictions("ns").Get(ctx, before.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(before, after); diff != "" {
+		t.Errorf("creation collision changed the existing eviction (-before,+after):\n%s", diff)
+	}
+	if err := evictions.Informer().GetStore().Add(after); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.syncEvictionMetaRefresh(ctx, "ns/"+after.Name); err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := client.LifecycleV1alpha1().Evictions("ns").Get(ctx, after.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ownerUIDs []types.UID
+	for _, owner := range reconciled.OwnerReferences {
+		ownerUIDs = append(ownerUIDs, owner.UID)
+	}
+	slices.Sort(ownerUIDs)
+	if diff := cmp.Diff([]types.UID{"a", "b"}, ownerUIDs); diff != "" {
+		t.Errorf("unexpected reconciled owner UIDs (-want +got):\n%s", diff)
+	}
+	if reconciled.Labels["a.example.com/requester"] != "requester" || reconciled.Labels["b.example.com/requester"] != "requester" {
+		t.Fatalf("metadata reconciliation did not attach both requesters: %#v", reconciled)
+	}
 }
