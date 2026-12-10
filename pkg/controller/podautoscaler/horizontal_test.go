@@ -401,6 +401,7 @@ func newHorizontalSetup(t *testing.T, s *horizontalScenario, testClient *fake.Cl
 		defaultTestingCPUInitializationPeriod,
 		defaultTestingDelayOfInitialReadinessStatus,
 	)
+	t.Cleanup(hpaController.queue.ShutDown)
 	hpaController.hpaListerSynced = alwaysReady
 
 	monitor.Register()
@@ -7024,7 +7025,7 @@ type fakeRVGetter struct {
 
 func (f *fakeRVGetter) LastStoreSyncResourceVersion() string { return f.rv }
 
-func newConsistencyTestController(hpaLister autoscalinglisters.HorizontalPodAutoscalerLister, consistencyStore consistencyutil.ConsistencyStore) *HorizontalController {
+func newConsistencyTestController(t *testing.T, hpaLister autoscalinglisters.HorizontalPodAutoscalerLister, consistencyStore consistencyutil.ConsistencyStore) *HorizontalController {
 	monitor.Register()
 	ctrl := &HorizontalController{
 		hpaLister:        hpaLister,
@@ -7036,6 +7037,7 @@ func newConsistencyTestController(hpaLister autoscalinglisters.HorizontalPodAuto
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "test"},
 		),
 	}
+	t.Cleanup(ctrl.queue.ShutDown)
 	if utilfeature.DefaultFeatureGate.Enabled(features.HPAOptimizedSelectorStore) {
 		ctrl.selectorTracker = newHPASelectorStore()
 	} else {
@@ -7068,7 +7070,7 @@ func TestUpdateStatusPopulatesConsistencyStore(t *testing.T) {
 		horizontalGroupResource: rvGetter,
 	})
 
-	ctrl := newConsistencyTestController(nil, consistencyStore)
+	ctrl := newConsistencyTestController(t, nil, consistencyStore)
 	ctrl.hpaNamespacer = fakeClient.AutoscalingV2()
 	ctrl.eventRecorder = &record.FakeRecorder{}
 
@@ -7103,7 +7105,7 @@ func TestReconcileKeyEnsureReadyStaleCache(t *testing.T) {
 	owner := types.NamespacedName{Namespace: "test-ns", Name: "test-hpa"}
 	consistencyStore.WroteAt(owner, "hpa-uid", horizontalGroupResource, "5")
 
-	ctrl := newConsistencyTestController(hpaLister, consistencyStore)
+	ctrl := newConsistencyTestController(t, hpaLister, consistencyStore)
 
 	before, mErr := metricstestutil.GetCounterMetricValue(monitor.HPARequeueSkips.WithLabelValues(horizontalGroupResource.Group, horizontalGroupResource.Resource))
 	if mErr != nil {
@@ -7172,7 +7174,7 @@ func TestDeleteHPAClearsConsistencyStore(t *testing.T) {
 				t.Fatal("expected consistency store to be stale before deleteHPA, got nil")
 			}
 
-			ctrl := newConsistencyTestController(nil, consistencyStore)
+			ctrl := newConsistencyTestController(t, nil, consistencyStore)
 			ctrl.deleteHPA(tt.obj)
 
 			if err := consistencyStore.EnsureReady(owner); err != nil {
