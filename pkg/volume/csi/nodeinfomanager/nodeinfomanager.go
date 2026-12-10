@@ -484,6 +484,11 @@ func (nim *NodeInfoManager) tryUpdateCSINode(
 		return err
 	}
 
+	if !registering && !installed(nodeInfo, driverName) {
+		// Update landed after the driver is uninstalled, don't add it back.
+		return nil
+	}
+
 	registrations, hasRegistration := withoutDriverRegistration(nodeInfo.Spec.DriverRegistrations, driverName)
 	if hasRegistration {
 		if !registering {
@@ -873,6 +878,11 @@ func (nim *NodeInfoManager) UpdateCSINodeStorageHealth(ctx context.Context, driv
 	return nil
 }
 
+func installed(nodeInfo *storagev1.CSINode, driverName string) bool {
+	return slices.ContainsFunc(nodeInfo.Spec.Drivers, func(d storagev1.CSINodeDriver) bool { return d.Name == driverName }) ||
+		slices.ContainsFunc(nodeInfo.Spec.DriverRegistrations, func(r storagev1.CSINodeDriverRegistration) bool { return r.Name == driverName })
+}
+
 func (nim *NodeInfoManager) tryUpdateCSINodeStorageHealth(
 	ctx context.Context,
 	csiKubeClient clientset.Interface,
@@ -893,9 +903,7 @@ func (nim *NodeInfoManager) tryUpdateCSINodeStorageHealth(
 
 	// A probe that started before the driver was uninstalled must not re-add
 	// its health entry. Uninstall holds nim.lock too, so this check is not racy.
-	installed := slices.ContainsFunc(nodeInfo.Spec.Drivers, func(d storagev1.CSINodeDriver) bool { return d.Name == driverName }) ||
-		slices.ContainsFunc(nodeInfo.Spec.DriverRegistrations, func(r storagev1.CSINodeDriverRegistration) bool { return r.Name == driverName })
-	if !installed {
+	if !installed(nodeInfo, driverName) {
 		klog.V(4).InfoS("Skipping storage health update for driver not installed in CSINode", "driver", driverName)
 		return nil
 	}

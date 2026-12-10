@@ -2280,6 +2280,17 @@ func TestUpdateCSIDriver(t *testing.T) {
 			wantSpecUpdates: 0,
 		},
 		{
+			// The update of a periodic NodeGetInfo landed after the driver was uninstalled.
+			name: "driver not installed",
+			stored: storage.CSINodeSpec{
+				DriverRegistrations: []storage.CSINodeDriverRegistration{otherRegistration},
+			},
+			want: storage.CSINodeSpec{
+				DriverRegistrations: []storage.CSINodeDriverRegistration{otherRegistration},
+			},
+			wantSpecUpdates: 0,
+		},
+		{
 			// external-attacher updates the drivers entry.
 			name: "completed driver registration",
 			stored: storage.CSINodeSpec{
