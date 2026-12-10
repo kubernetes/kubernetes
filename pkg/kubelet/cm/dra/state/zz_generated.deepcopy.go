@@ -37,6 +37,10 @@ func (in *ClaimInfoState) DeepCopyInto(out *ClaimInfoState) {
 			(*out)[key] = val
 		}
 	}
+	if in.AllocationTimestamp != nil {
+		in, out := &in.AllocationTimestamp, &out.AllocationTimestamp
+		*out = (*in).DeepCopy()
+	}
 	if in.DriverState != nil {
 		in, out := &in.DriverState, &out.DriverState
 		*out = make(map[string]DriverState, len(*in))
