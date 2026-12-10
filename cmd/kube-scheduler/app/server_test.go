@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,16 +36,42 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/version"
+	apiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/informers"
+	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/events"
 	basecompatibility "k8s.io/component-base/compatibility"
 	componentbaseconfig "k8s.io/component-base/config"
+	"k8s.io/component-base/configz"
 	"k8s.io/component-base/featuregate"
 	configv1 "k8s.io/kube-scheduler/config/v1"
 	fwk "k8s.io/kube-scheduler/framework"
+	schedulerserverconfig "k8s.io/kubernetes/cmd/kube-scheduler/app/config"
 	"k8s.io/kubernetes/cmd/kube-scheduler/app/options"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/testing/defaults"
 )
+
+func TestRunUnregistersConfigzOnServingError(t *testing.T) {
+	const configzName = "componentconfig"
+	t.Cleanup(func() { configz.Delete(configzName) })
+
+	ctx := t.Context()
+	client := fakeclientset.NewClientset()
+	cc := (&schedulerserverconfig.Config{
+		InformerFactory: informers.NewSharedInformerFactory(client, 0),
+		EventBroadcaster: events.NewEventBroadcasterAdapterWithContext(ctx, client),
+		SecureServing:    &apiserver.SecureServingInfo{}, // No listener, so Serve returns an error.
+	}).Complete()
+	if err := Run(ctx, &cc, nil); err == nil || !strings.Contains(err.Error(), "failed to start secure server") {
+		t.Fatalf("Run() error = %v, want a secure server startup error", err)
+	}
+
+	if _, err := configz.New(configzName); err != nil {
+		t.Fatalf("configz registration was not released: %v", err)
+	}
+}
 
 func TestSetup(t *testing.T) {
 	// temp dir
