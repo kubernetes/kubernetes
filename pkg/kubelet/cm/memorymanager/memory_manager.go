@@ -463,7 +463,7 @@ func validateReservedMemory(machineInfo *cadvisorapi.MachineInfo, nodeAllocatabl
 			reservedMemory.Add(memValue)
 		}
 
-		if !(*nodeAllocatableMemory).Equal(*reservedMemory) {
+		if !nodeAllocatableMemory.Equal(*reservedMemory) {
 			return fmt.Errorf("the total amount %q of type %q is not equal to the value %q determined by Node Allocatable feature", reservedMemory.String(), resourceType, nodeAllocatableMemory.String())
 		}
 	}
