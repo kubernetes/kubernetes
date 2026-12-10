@@ -423,6 +423,27 @@ func peakIncrease(pod *v1.Pod, specRes, contianerExtraRes map[string]v1.Resource
 	return increase
 }
 
+// filterNodeAllocatableClaimSharing checks that none of the pod's allocated or
+// pending claims with node-allocatable mapped devices are shared across pods.
+func (pl *DynamicResources) filterNodeAllocatableClaimSharing(logger klog.Logger, cs fwk.CycleState, state *stateData, pod *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
+	if len(state.nodeAllocatableSlices) == 0 || len(state.claimHasNodeAllocatableMappedDevice) == 0 {
+		return nil
+	}
+	podGroupState, err := getPodGroupStateData(cs)
+	if err != nil {
+		return statusError(logger, err)
+	}
+	for index, claim := range state.claims.all() {
+		if claim.Status.Allocation == nil && state.informationsForClaim[index].allocation == nil {
+			continue
+		}
+		if status := pl.validateNodeAllocatableDRAClaimSharing(pod, claim, state, podGroupState, nodeInfo); status != nil {
+			return status
+		}
+	}
+	return nil
+}
+
 // validateNodeAllocatableDRAClaimSharing ensures that a node-allocatable DRA claim is not already in use by another pod on this node.
 func (pl *DynamicResources) validateNodeAllocatableDRAClaimSharing(pod *v1.Pod, claim *resourceapi.ResourceClaim, state *stateData, podGroupState *podGroupStateData, nodeInfo fwk.NodeInfo) *fwk.Status {
 	if claim == nil {

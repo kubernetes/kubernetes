@@ -2621,6 +2621,46 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				},
 			},
 		},
+		"wrong-topology-with-unallocated-claim": {
+			// claimName is allocated on workerNode2, where workerNode2's only device
+			// is already taken so claimName2 cannot be allocated. On workerNode,
+			// claimName is unavailable and claimName2 also cannot be allocated.
+			// PostFilter still deallocates claimName.
+			nodes: []*v1.Node{workerNode, workerNode2},
+			pod:   podWithTwoClaimNames,
+			claims: []*resourceapi.ResourceClaim{
+				func() *resourceapi.ResourceClaim {
+					alloc := allocationResult.DeepCopy()
+					alloc.Devices.Results[0].Pool = node2Name
+					alloc.NodeSelector = st.MakeNodeSelector().In("metadata.name", []string{node2Name}, st.NodeSelectorTypeMatchFields).Obj()
+					return st.FromResourceClaim(pendingClaim).Allocation(alloc).Obj()
+				}(),
+				pendingClaim2,
+			},
+			classes: []*resourceapi.DeviceClass{deviceClass},
+			objs:    []apiruntime.Object{workerNode2Slice},
+			want: want{
+				filter: perNodeResult{
+					workerNode.Name: {
+						status: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, `resourceclaim not available on the node`),
+					},
+					workerNode2.Name: {
+						status: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, `cannot allocate all claims`),
+					},
+				},
+				postfilter: result{
+					changes: change{
+						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
+							if in.Name == claimName {
+								return st.FromResourceClaim(in).Allocation(nil).Obj()
+							}
+							return in
+						},
+					},
+					status: fwk.NewStatus(fwk.Unschedulable, `deallocation of ResourceClaim completed`),
+				},
+			},
+		},
 		"good-topology": {
 			pod:    podWithClaimName,
 			claims: []*resourceapi.ResourceClaim{allocatedClaimWithGoodTopology},
@@ -4951,6 +4991,41 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				},
 				postfilter: result{
 					status: fwk.NewStatus(fwk.Unschedulable),
+				},
+			},
+		},
+		"node-allocatable-mapped-sharing-with-wrong-topology": {
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: true},
+			nodes:            []*v1.Node{workerNode},
+			pod:              podWithTwoClaimNames,
+			claims: func() []*resourceapi.ResourceClaim {
+				mappedClaim := allocatedClaim.DeepCopy()
+				mappedClaim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: "other-pod-uid"}}
+				wrongTopologyClaim2 := st.FromResourceClaim(pendingClaim2).Allocation(allocatedClaimWithWrongTopology.Status.Allocation).Obj()
+				return []*resourceapi.ResourceClaim{mappedClaim, wrongTopologyClaim2}
+			}(),
+			classes: []*resourceapi.DeviceClass{deviceClass},
+			objs: func() []apiruntime.Object {
+				slice := st.MakeResourceSlice(nodeName, driver).Device("instance-1").Obj()
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {Mapping: &resourceapi.NodeAllocatableMapping{DeviceMultiplier: new(apiresource.MustParse("1"))}},
+				}
+				return []apiruntime.Object{slice}
+			}(),
+			want: want{
+				filter: perNodeResult{
+					workerNode.Name: {status: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, `resourceclaim not available on the node`)},
+				},
+				postfilter: result{
+					changes: change{
+						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
+							if in.Name == claimName2 {
+								return st.FromResourceClaim(in).Allocation(nil).Obj()
+							}
+							return in
+						},
+					},
+					status: fwk.NewStatus(fwk.Unschedulable, `deallocation of ResourceClaim completed`),
 				},
 			},
 		},
