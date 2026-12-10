@@ -115,6 +115,10 @@ func deletePodHandler(c clientset.Interface, emitEventFunc func(types.Namespaced
 		var err error
 		for i := 0; i < retries; i++ {
 			err = addConditionAndDeletePod(ctx, c, name, ns)
+			if apierrors.IsNotFound(err) {
+				klog.FromContext(ctx).V(4).Info("Pod already deleted", "controller", controllerName, "pod", args.Object)
+				return nil
+			}
 			if err == nil {
 				metrics.PodDeletionsTotal.Inc()
 				metrics.PodDeletionsLatency.Observe(time.Since(fireAt).Seconds())
@@ -221,6 +225,7 @@ func New(ctx context.Context, c clientset.Interface, podInformer corev1informers
 		podUpdateQueue:  workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[podUpdateItem]{Name: "noexec_taint_pod"}),
 	}
 	tm.taintEvictionQueue = CreateWorkerQueue(deletePodHandler(c, tm.emitPodDeletionEvent, tm.name))
+	tm.taintEvictionQueue.keepRunningOnCancel = true
 
 	_, err := podInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -527,6 +532,11 @@ func (tc *Controller) handlePodUpdate(ctx context.Context, podUpdate podUpdateIt
 	if !ok {
 		return
 	}
+	if pod.DeletionTimestamp != nil {
+		logger.V(4).Info("Noticed pod deletion", "pod", podNamespacedName)
+		tc.cancelWorkWithEvent(logger, podNamespacedName)
+		return
+	}
 	tc.processPodOnNode(ctx, podNamespacedName, nodeName, pod.Spec.Tolerations, taints, time.Now())
 }
 
@@ -583,6 +593,11 @@ func (tc *Controller) handleNodeUpdate(ctx context.Context, nodeUpdate nodeUpdat
 	now := time.Now()
 	for _, pod := range pods {
 		podNamespacedName := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
+		if pod.DeletionTimestamp != nil {
+			logger.V(4).Info("Noticed pod deletion", "pod", podNamespacedName)
+			tc.cancelWorkWithEvent(logger, podNamespacedName)
+			continue
+		}
 		tc.processPodOnNode(ctx, podNamespacedName, node.Name, pod.Spec.Tolerations, taints, now)
 	}
 }
