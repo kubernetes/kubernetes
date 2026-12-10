@@ -24,7 +24,7 @@ WHAT=${2}
 KUBE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 source "${KUBE_ROOT}/hack/lib/logging.sh"
 source "${KUBE_ROOT}/hack/lib/util.sh"
-declare -a DEFAULT_IMAGE_PLATFORMS=("linux/amd64" "linux/arm64" "linux/ppc64le" "linux/s390x")
+declare -a DEFAULT_IMAGE_PLATFORMS=("linux/amd64" "linux/arm64" "linux/ppc64le" "linux/s390x" "linux/riscv64")
 
 # defaults for invoking a single image's Makefile directly
 : "${GOLANG_VERSION:=$(<"${KUBE_ROOT}/.go-version")}"
