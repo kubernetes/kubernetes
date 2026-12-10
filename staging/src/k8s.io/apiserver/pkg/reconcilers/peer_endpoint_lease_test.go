@@ -19,6 +19,8 @@ package reconcilers
 import (
 	"reflect"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage"
 	etcd3testing "k8s.io/apiserver/pkg/storage/etcd3/testing"
@@ -283,5 +286,129 @@ func TestPeerLeaseRemoveEndpoints(t *testing.T) {
 				t.Errorf("expected %v got: %v", test.expectLeases, leases)
 			}
 		})
+	}
+}
+
+type blockingPeerEndpointLeaseReconciler struct {
+	updating            chan struct{}
+	release             chan struct{}
+	removed             chan struct{}
+	updateInFlight      atomic.Bool
+	removedDuringUpdate atomic.Bool
+	destroyed           atomic.Bool
+}
+
+func (r *blockingPeerEndpointLeaseReconciler) GetEndpoint(serverId string) (string, error) {
+	return "", nil
+}
+
+func (r *blockingPeerEndpointLeaseReconciler) UpdateLease(serverId string, ip string, endpointPorts []corev1.EndpointPort) error {
+	r.updateInFlight.Store(true)
+	defer r.updateInFlight.Store(false)
+	close(r.updating)
+	<-r.release
+	return nil
+}
+
+func (r *blockingPeerEndpointLeaseReconciler) RemoveLease(serverId string) error {
+	r.removedDuringUpdate.Store(r.updateInFlight.Load())
+	close(r.removed)
+	<-r.release
+	return nil
+}
+
+func (r *blockingPeerEndpointLeaseReconciler) Destroy() {
+	r.destroyed.Store(true)
+}
+
+func (r *blockingPeerEndpointLeaseReconciler) StopReconciling() {}
+
+func TestPeerEndpointLeaseControllerStopDoesNotBlockOnUpdateInFlight(t *testing.T) {
+	reconciler := &blockingPeerEndpointLeaseReconciler{
+		updating: make(chan struct{}),
+		release:  make(chan struct{}),
+		removed:  make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(reconciler.release) })
+	t.Cleanup(release)
+
+	c := New("server-1", "1.2.3.4:6443", reconciler, 10*time.Millisecond, nil)
+	updated := make(chan error, 1)
+	go func() { updated <- c.UpdatePeerEndpointLeases() }()
+
+	select {
+	case <-reconciler.updating:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for the lease update to start")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		c.Stop()
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("Stop() did not return while a lease update was in flight")
+	}
+
+	release()
+	select {
+	case err := <-updated:
+		if err != nil {
+			t.Fatalf("unexpected error updating the lease: %v", err)
+		}
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for the lease update to return")
+	}
+
+	select {
+	case <-reconciler.removed:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("RemoveLease() did not run after the lease update returned")
+	}
+	if reconciler.removedDuringUpdate.Load() {
+		t.Error("RemoveLease() ran while a lease update was in flight")
+	}
+
+	c.Stop()
+}
+
+func TestPeerEndpointLeaseControllerStopWaitsForRemoveLease(t *testing.T) {
+	reconciler := &blockingPeerEndpointLeaseReconciler{
+		release: make(chan struct{}),
+		removed: make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(reconciler.release) })
+	t.Cleanup(release)
+
+	c := New("server-1", "1.2.3.4:6443", reconciler, wait.ForeverTestTimeout, nil)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		c.Stop()
+	}()
+
+	select {
+	case <-reconciler.removed:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for Stop() to remove the lease")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop() returned before RemoveLease() did")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case <-stopped:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("Stop() did not return after RemoveLease() did")
+	}
+	if !reconciler.destroyed.Load() {
+		t.Error("Stop() returned before Destroy() ran")
 	}
 }

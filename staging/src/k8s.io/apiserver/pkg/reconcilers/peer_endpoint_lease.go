@@ -110,8 +110,9 @@ type PeerEndpointLeaseController struct {
 
 	client kubernetes.Interface
 
-	lock   sync.Mutex
-	stopCh chan struct{} // closed by Stop()
+	lock     sync.Mutex
+	stopCh   chan struct{} // closed by Stop()
+	stopOnce sync.Once
 }
 
 func New(serverId string, peeraddress string,
@@ -160,14 +161,13 @@ func (c *PeerEndpointLeaseController) Run(stopCh <-chan struct{}) {
 
 // Stop cleans up this apiserver's peer endpoint leases.
 func (c *PeerEndpointLeaseController) Stop() {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	select {
-	case <-c.stopCh:
-		return // only close once
-	default:
+	stopping := false
+	c.stopOnce.Do(func() {
 		close(c.stopCh)
+		stopping = true
+	})
+	if !stopping {
+		return // only close once
 	}
 	finishedReconciling := make(chan struct{})
 	go func() {
@@ -177,6 +177,10 @@ func (c *PeerEndpointLeaseController) Stop() {
 		c.reconciler.StopReconciling()
 
 		// Ensure that there will be no race condition with the ReconcileEndpointLeases.
+		// The lock is taken under the timeout below, since an update in flight
+		// holds it for as long as etcd does not answer.
+		c.lock.Lock()
+		defer c.lock.Unlock()
 		if err := c.reconciler.RemoveLease(c.serverId); err != nil {
 			klog.Errorf("Unable to remove peer endpoint leases: %v", err)
 		}
