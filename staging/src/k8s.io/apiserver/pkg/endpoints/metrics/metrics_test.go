@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -466,6 +467,73 @@ func TestRecordDroppedRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 
+		})
+	}
+}
+
+func TestRecordLongRunning(t *testing.T) {
+	Register()
+	tests := []struct {
+		name        string
+		requestURL  url.URL
+		requestInfo *request.RequestInfo
+		wantLabels  string
+	}{
+		{
+			name:       "resource request",
+			requestURL: url.URL{Path: "/api/v1/namespaces/default/pods", RawQuery: "watch=true"},
+			requestInfo: &request.RequestInfo{
+				Verb:              "watch",
+				APIVersion:        "v1",
+				Namespace:         "default",
+				Resource:          "pods",
+				IsResourceRequest: true,
+			},
+			wantLabels: `component="apiserver",group="",resource="pods",scope="namespace",subresource="",verb="WATCH",version="v1"`,
+		},
+		{
+			name:       "non-resource request",
+			requestURL: url.URL{Path: "/debug/pprof/profile"},
+			requestInfo: &request.RequestInfo{
+				Verb:              "get",
+				Path:              "/debug/pprof/profile",
+				IsResourceRequest: false,
+			},
+			wantLabels: `component="apiserver",group="",resource="",scope="",subresource="/debug/pprof/profile",verb="GET",version=""`,
+		},
+		{
+			name:       "missing request info",
+			requestURL: url.URL{Path: "/debug/pprof/trace"},
+			wantLabels: `component="apiserver",group="",resource="",scope="",subresource="/debug/pprof/trace",verb="GET",version=""`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			longRunningRequestsGauge.Reset()
+			t.Cleanup(longRunningRequestsGauge.Reset)
+
+			req := &http.Request{Method: http.MethodGet, URL: &test.requestURL}
+			checkGauge := func(count int) {
+				t.Helper()
+				want := fmt.Sprintf(`
+# HELP apiserver_longrunning_requests [STABLE] Gauge of all active long-running apiserver requests broken out by verb, group, version, resource, scope and component. Not all requests are tracked this way.
+# TYPE apiserver_longrunning_requests gauge
+apiserver_longrunning_requests{%s} %d
+`, test.wantLabels, count)
+				if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(want), "apiserver_longrunning_requests"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			RecordLongRunning(req, test.requestInfo, APIServerComponent, func() {
+				checkGauge(1)
+				RecordLongRunning(req, test.requestInfo, APIServerComponent, func() {
+					checkGauge(2)
+				})
+				checkGauge(1)
+			})
+			checkGauge(0)
 		})
 	}
 }
