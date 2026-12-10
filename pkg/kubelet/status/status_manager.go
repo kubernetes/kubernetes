@@ -20,6 +20,7 @@ package status
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -64,6 +65,11 @@ type versionedPodStatus struct {
 	podIsFinished bool
 
 	status v1.PodStatus
+
+	// Last observed pod labels and annotations when notifiers are registered,
+	// used to emit metadata-only updates without triggering API server status patches.
+	labels      map[string]string
+	annotations map[string]string
 }
 
 // Updates pod statuses in apiserver. Writes only when new status has changed.
@@ -133,9 +139,9 @@ type PodStartupLatencyStateHelper interface {
 	DeletePodStartupState(podUID types.UID)
 }
 
-// PodUpdateNotifier is an interface for receiving pod status updates.
+// PodUpdateNotifier is an interface for receiving pod updates.
 type PodUpdateNotifier interface {
-	// OnPodUpdated is called when a pod's status is updated.
+	// OnPodUpdated is called when a pod's status, labels, or annotations are updated.
 	OnPodUpdated(logger klog.Logger, pod *v1.Pod, status v1.PodStatus, isAdded bool)
 	// OnPodRemoved is called when a pod is terminated.
 	OnPodRemoved(logger klog.Logger, pod *v1.Pod)
@@ -1211,6 +1217,27 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 	// The intent here is to prevent concurrent updates to a pod's status from
 	// clobbering each other so the phase of a pod progresses monotonically.
 	if isCached && isPodStatusByKubeletEqual(&cachedStatus.status, &status) && !forceUpdate {
+		if len(m.notifiers) > 0 && !podIsFinished && !cachedStatus.podIsFinished &&
+			(!maps.Equal(cachedStatus.labels, pod.Labels) || !maps.Equal(cachedStatus.annotations, pod.Annotations)) {
+			cachedStatus.labels = maps.Clone(pod.Labels)
+			cachedStatus.annotations = maps.Clone(pod.Annotations)
+			m.podStatuses[pod.UID] = cachedStatus
+
+			cachedStatusCopy := *cachedStatus.status.DeepCopy()
+			podCopy := *pod
+			podCopy.Labels = maps.Clone(pod.Labels)
+			podCopy.Annotations = maps.Clone(pod.Annotations)
+			podCopy.Status = cachedStatusCopy
+
+			notification := &podStatusNotification{
+				pod:           &podCopy,
+				status:        cachedStatusCopy,
+				isAdded:       false,
+				podIsFinished: false,
+			}
+			logger.V(3).Info("Notifying pod metadata update with unchanged status", "pod", klog.KObj(pod))
+			return false, notification
+		}
 		logger.V(3).Info("Ignoring same status for pod", "pod", klog.KObj(pod), "status", status)
 		return false, nil
 	}
@@ -1221,6 +1248,10 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 		podName:       pod.Name,
 		podNamespace:  pod.Namespace,
 		podIsFinished: podIsFinished,
+	}
+	if len(m.notifiers) > 0 {
+		newStatus.labels = maps.Clone(pod.Labels)
+		newStatus.annotations = maps.Clone(pod.Annotations)
 	}
 
 	// Multiple status updates can be generated before we update the API server,
@@ -1240,14 +1271,19 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 		// there's already a status update pending
 	}
 
-	podCopy := *pod
-	podCopy.Status = status
+	var notification *podStatusNotification
+	if len(m.notifiers) > 0 {
+		podCopy := *pod
+		podCopy.Labels = maps.Clone(pod.Labels)
+		podCopy.Annotations = maps.Clone(pod.Annotations)
+		podCopy.Status = status
 
-	notification := &podStatusNotification{
-		pod:           &podCopy,
-		status:        status,
-		isAdded:       !isCached && pod.DeletionTimestamp == nil,
-		podIsFinished: podIsFinished,
+		notification = &podStatusNotification{
+			pod:           &podCopy,
+			status:        status,
+			isAdded:       !isCached && pod.DeletionTimestamp == nil,
+			podIsFinished: podIsFinished,
+		}
 	}
 
 	return true, notification
