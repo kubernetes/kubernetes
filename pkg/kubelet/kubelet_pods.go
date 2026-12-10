@@ -420,11 +420,7 @@ func makeMounts(logger klog.Logger, pod *v1.Pod, podDir string, container *v1.Co
 			}
 		}
 
-		containerPath := mount.MountPath
-		// IsAbs returns false for UNC path/SMB shares/named pipes in Windows. So check for those specifically and skip MakeAbsolutePath
-		if !volumeutil.IsWindowsUNCPath(runtime.GOOS, containerPath) && !utilfs.IsAbs(containerPath) {
-			containerPath = volumeutil.MakeAbsolutePath(runtime.GOOS, containerPath)
-		}
+		containerPath := normalizeContainerPath(mount.MountPath)
 
 		propagation, err := translateMountPropagation(mount.MountPropagation)
 		if err != nil {
@@ -465,6 +461,15 @@ func makeMounts(logger klog.Logger, pod *v1.Pod, podDir string, container *v1.Co
 		mounts = append(mounts, *hostsMount)
 	}
 	return mounts, cleanupAction, nil
+}
+
+// normalizeContainerPath returns the absolute form of a container mount path.
+// IsAbs returns false for UNC path/SMB shares/named pipes in Windows. So check for those specifically and skip MakeAbsolutePath
+func normalizeContainerPath(containerPath string) string {
+	if !volumeutil.IsWindowsUNCPath(runtime.GOOS, containerPath) && !utilfs.IsAbs(containerPath) {
+		return volumeutil.MakeAbsolutePath(runtime.GOOS, containerPath)
+	}
+	return containerPath
 }
 
 // CleanContainerSubPaths unmounts and removes any host subPath bind mounts for a container.
@@ -1407,6 +1412,9 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	metrics.ActivePodCount.WithLabelValues("").Set(float64(len(activeRegularPods)))
 	metrics.ActivePodCount.WithLabelValues("true").Set(float64(len(activeStaticPods)))
 	metrics.MirrorPodCount.Set(float64(len(mirrorPods)))
+	if utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) {
+		kl.updateImageVolumeDigestMissingMetric(activePods)
+	}
 
 	// At this point, the pod worker is aware of which pods are not desired (SyncKnownPods).
 	// We now look through the set of active pods for those that the pod worker is not aware of
@@ -2173,25 +2181,7 @@ func (kl *Kubelet) convertStatusToAPIStatus(ctx context.Context, pod *v1.Pod, po
 		podRestarting = kubecontainer.ShouldAllContainersRestart(pod, podStatus, &oldPodStatus)
 	}
 
-	var imageVolumeNames sets.Set[string]
-	if utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) {
-		imageVolumeNames = sets.New[string]()
-		for _, podVolume := range pod.Spec.Volumes {
-			if podVolume.Image == nil {
-				continue
-			}
-			imageVolumeNames.Insert(podVolume.Name)
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) && kl.actuatedState != nil {
-			if actuatedVols, ok := kl.actuatedState.GetPodVolumes(pod.UID); ok {
-				for _, podVolume := range actuatedVols {
-					if podVolume.Image != nil {
-						imageVolumeNames.Insert(podVolume.Name)
-					}
-				}
-			}
-		}
-	}
+	imageVolumeNames := kl.digestedImageVolumeNames(pod)
 
 	apiPodStatus.ContainerStatuses = kl.convertToAPIContainerStatuses(
 		ctx,
@@ -2496,6 +2486,70 @@ func logPodCgroupReadError(logger klog.Logger, err error, msg string, pod *v1.Po
 	return false
 }
 
+// digestedImageVolumeNames returns the names of the pod's image volumes whose digests are reported in the
+// container statuses, which is none while the ImageVolumeWithDigest feature is disabled.
+func (kl *Kubelet) digestedImageVolumeNames(pod *v1.Pod) sets.Set[string] {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) {
+		return nil
+	}
+	imageVolumeNames := sets.New[string]()
+	for _, podVolume := range pod.Spec.Volumes {
+		if podVolume.Image == nil {
+			continue
+		}
+		imageVolumeNames.Insert(podVolume.Name)
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) && kl.actuatedState != nil {
+		if actuatedVols, ok := kl.actuatedState.GetPodVolumes(pod.UID); ok {
+			for _, podVolume := range actuatedVols {
+				if podVolume.Image != nil {
+					imageVolumeNames.Insert(podVolume.Name)
+				}
+			}
+		}
+	}
+	return imageVolumeNames
+}
+
+// updateImageVolumeDigestMissingMetric sets the number of image volume mounts of running containers whose
+// current status has no digest, across the given pods.
+func (kl *Kubelet) updateImageVolumeDigestMissingMetric(pods []*v1.Pod) {
+	missing := 0
+	for _, pod := range pods {
+		imageVolumeNames := kl.digestedImageVolumeNames(pod)
+		if imageVolumeNames.Len() == 0 {
+			continue
+		}
+		if status, ok := kl.statusManager.GetPodStatus(pod.UID); ok {
+			missing += countMissingImageVolumeDigests(&status, imageVolumeNames)
+		}
+	}
+	metrics.ImageVolumeDigestMissing.Set(float64(missing))
+}
+
+// countMissingImageVolumeDigests returns the number of mounts of the given image volumes in the running
+// containers of the pod status that have no digest.
+func countMissingImageVolumeDigests(status *v1.PodStatus, imageVolumeNames sets.Set[string]) int {
+	missing := 0
+	for _, containerStatus := range slices.Concat(status.ContainerStatuses, status.InitContainerStatuses, status.EphemeralContainerStatuses) {
+		if containerStatus.State.Running == nil {
+			continue
+		}
+		for _, mount := range containerStatus.VolumeMounts {
+			if imageVolumeNames.Has(mount.Name) &&
+				(mount.VolumeStatus == nil || mount.VolumeStatus.Image == nil || mount.VolumeStatus.Image.ImageRef == "") {
+				missing++
+			}
+		}
+	}
+	return missing
+}
+
+// maxImageVolumeImageRefLength is the maximum length of an image volume ImageRef accepted by the
+// API validation (see validateImageVolumeStatus in pkg/apis/core/validation). Reporting a longer
+// value would make every status update of the pod fail.
+const maxImageVolumeImageRefLength = 256
+
 // convertToAPIContainerStatuses converts the given internal container
 // statuses into API container statuses.
 func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, previousStatus []v1.ContainerStatus, containers []v1.Container, imageVolumeNames sets.Set[string], hasInitContainers bool, containerType podutil.ContainerType, podRestarting bool) []v1.ContainerStatus {
@@ -2504,6 +2558,16 @@ func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Po
 	specContainers := make(map[string]*v1.Container, len(containers))
 	for i := range containers {
 		specContainers[containers[i].Name] = &containers[i]
+	}
+
+	clearImageVolumeStatus := func(mount *v1.VolumeMountStatus) {
+		if mount.VolumeStatus == nil {
+			return
+		}
+		mount.VolumeStatus.Image = nil
+		if *mount.VolumeStatus == (v1.VolumeStatus{}) {
+			mount.VolumeStatus = nil
+		}
 	}
 
 	convertContainerStatus := func(cs *kubecontainer.Status, oldStatus *v1.ContainerStatus, removed bool) *v1.ContainerStatus {
@@ -2553,7 +2617,6 @@ func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Po
 		if utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) && imageVolumeNames.Len() > 0 {
 			preserveOldVolumeStatus := func(mount *v1.VolumeMountStatus) {
 				if mount.VolumeStatus != nil ||
-					!utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) ||
 					oldStatus == nil ||
 					(status.ContainerID != oldStatus.ContainerID && cs.State != kubecontainer.ContainerStateUnknown) {
 					return
@@ -2567,34 +2630,37 @@ func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Po
 					}
 				}
 			}
+			// The mount statuses may alias the previous status, which must not be modified.
+			status.VolumeMounts = cloneVolumeMountStatuses(status.VolumeMounts)
 			for i := range status.VolumeMounts {
 				volumeName := status.VolumeMounts[i].Name
 				if !imageVolumeNames.Has(volumeName) {
 					continue
 				}
 
-				var imageSpec kubecontainer.ImageSpec
+				var imageRef string
+				containerPath := normalizeContainerPath(status.VolumeMounts[i].MountPath)
 				for _, curVolumeMount := range cs.Mounts {
-					if curVolumeMount.Image == nil || curVolumeMount.Name != volumeName {
+					if curVolumeMount.Image == nil || curVolumeMount.ContainerPath != containerPath {
 						continue
 					}
-					imageSpec = kuberuntime.ToKubeContainerImageSpec(&runtimeapi.Image{
-						Id:   curVolumeMount.Image.Image,
-						Spec: curVolumeMount.Image,
-					})
+					imageRef = curVolumeMount.Image.ImageRef
 					break
 				}
 
-				if imageSpec.Image == "" {
-					preserveOldVolumeStatus(&status.VolumeMounts[i])
-					logger.Error(fmt.Errorf("image was not found"), "", "pod", pod.Name, "container", cs.Name, "volume", volumeName)
-					continue
+				var missingReason string
+				switch {
+				case imageRef == "":
+					missingReason = "not_reported"
+				case len(imageRef) > maxImageVolumeImageRefLength:
+					missingReason = "too_long"
 				}
-
-				imageRef, err := kl.containerRuntime.GetImageRef(ctx, imageSpec)
-				if err != nil {
+				if missingReason != "" {
+					logger.V(4).Info("Image volume digest unavailable", "pod", klog.KObj(pod), "container", cs.Name, "volume", volumeName, "reason", missingReason)
+					// Drop a digest carried over from the previous status, keeping it only for the
+					// same container instance, whose mounted image cannot change.
+					clearImageVolumeStatus(&status.VolumeMounts[i])
 					preserveOldVolumeStatus(&status.VolumeMounts[i])
-					logger.Error(err, "error getting image volume digest", "volume", volumeName)
 					continue
 				}
 				if status.VolumeMounts[i].VolumeStatus == nil {
@@ -3034,6 +3100,20 @@ func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Po
 			},
 		}
 		statuses[container.Name] = status
+	}
+
+	// Drop image volume digests carried over from the previous status while the feature is disabled.
+	// The mount statuses may alias the previous status, so clone the ones that carry a volume status.
+	if !utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) {
+		for _, status := range statuses {
+			if !slices.ContainsFunc(status.VolumeMounts, func(mount v1.VolumeMountStatus) bool { return mount.VolumeStatus != nil }) {
+				continue
+			}
+			status.VolumeMounts = cloneVolumeMountStatuses(status.VolumeMounts)
+			for i := range status.VolumeMounts {
+				clearImageVolumeStatus(&status.VolumeMounts[i])
+			}
+		}
 	}
 
 	// Sort the container statuses since clients of this interface expect the list
