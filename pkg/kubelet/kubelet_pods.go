@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 
@@ -1375,7 +1376,19 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	// in the future (volumes, mount dirs, logs, and containers could all be
 	// better separated)
 	logger.V(3).Info("Clean up orphaned pod directories")
-	err = kl.cleanupOrphanedPodDirs(logger, allPods, runningRuntimePods)
+	// Read the mount table at most once per housekeeping, and only if there
+	// is an orphaned pod to check. If the table is too large to parse
+	// cheaply, report it as unknown so that orphaned pods are kept for this
+	// round instead of blocking the sync loop.
+	mountedPods := sync.OnceValues(func() (sets.Set[types.UID], bool) {
+		if n, err := countMountPoints(procMountsPath, maxMountPoints); err == nil && n > maxMountPoints {
+			logger.Info("Mount table is too large, skipping orphaned pod cleanup for this round",
+				"mounts", n, "limit", maxMountPoints)
+			return nil, false
+		}
+		return kl.podsWithMounts(logger), true
+	})
+	err = kl.cleanupOrphanedPodDirs(logger, allPods, runningRuntimePods, mountedPods)
 	if err != nil {
 		// We want all cleanup tasks to be run even if one of them failed. So
 		// we just log an error here and continue other cleanup tasks.
@@ -1528,7 +1541,7 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	if kl.cgroupsPerQOS {
 		pcm := kl.containerManager.NewPodContainerManager()
 		logger.V(3).Info("Clean up orphaned pod cgroups")
-		kl.cleanupOrphanedPodCgroups(logger, pcm, cgroupPods, possiblyRunningPods)
+		kl.cleanupOrphanedPodCgroups(logger, pcm, cgroupPods, possiblyRunningPods, mountedPods)
 	}
 
 	// Cleanup any backoff entries.
@@ -3161,7 +3174,7 @@ func (kl *Kubelet) GetPortForward(ctx context.Context, podName, podNamespace str
 
 // cleanupOrphanedPodCgroups removes cgroups that should no longer exist.
 // it reconciles the cached state of cgroupPods with the specified list of runningPods
-func (kl *Kubelet) cleanupOrphanedPodCgroups(logger klog.Logger, pcm cm.PodContainerManager, cgroupPods map[types.UID]cm.CgroupName, possiblyRunningPods map[types.UID]sets.Empty) {
+func (kl *Kubelet) cleanupOrphanedPodCgroups(logger klog.Logger, pcm cm.PodContainerManager, cgroupPods map[types.UID]cm.CgroupName, possiblyRunningPods map[types.UID]sets.Empty, mountedPods func() (sets.Set[types.UID], bool)) {
 	// Iterate over all the found pods to verify if they should be running
 	for uid, val := range cgroupPods {
 		// if the pod is in the running set, its not a candidate for cleanup
@@ -3173,7 +3186,8 @@ func (kl *Kubelet) cleanupOrphanedPodCgroups(logger klog.Logger, pcm cm.PodConta
 		// so any memory backed volumes don't have their charges propagated to the
 		// parent croup.  If the volumes still exist, reduce the cpu shares for any
 		// process in the cgroup to the minimum value while we wait.
-		if podVolumesExist := kl.podVolumesExist(logger, uid); podVolumesExist {
+		// Check the mount table before podVolumesExist, see cleanupOrphanedPodDirs.
+		if mounted, known := mountedPods(); !known || mounted.Has(uid) || kl.podVolumesExist(logger, uid) {
 			logger.V(3).Info("Orphaned pod found, but volumes not yet removed.  Reducing cpu to minimum", "podUID", uid)
 			if err := pcm.ReduceCPULimits(logger, val); err != nil {
 				logger.Info("Failed to reduce cpu time for pod pending volume cleanup", "podUID", uid, "err", err)
