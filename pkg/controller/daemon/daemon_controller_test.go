@@ -2413,6 +2413,10 @@ func TestUpdateNode(t *testing.T) {
 		// Indicates whether a DaemonSet pod was already present on the node before the node transitioned to Ready and schedulable state.
 		// (In other words, was the DaemonSet pod scheduled before the node lost its readiness / was tainted?)
 		preExistingPod bool
+		// Changes the pre-existing pod before it is added.
+		mutatePod func(pod *v1.Pod)
+		// Changes the DaemonSet after its initial sync.
+		mutateDaemonSet func(ds *apps.DaemonSet)
 	}{
 		{
 			test:    "Nothing changed, should not enqueue",
@@ -2497,6 +2501,83 @@ func TestUpdateNode(t *testing.T) {
 			expectedCreates: func() int { return 0 },
 			preExistingPod:  true,
 		},
+		{
+			test:    "Untolerated NoSchedule taint added to node running a daemon pod",
+			oldNode: newNode("node1", nil),
+			newNode: func() *v1.Node {
+				node := newNode("node1", nil)
+				setNodeTaint(node, noScheduleTaints)
+				return node
+			}(),
+			ds:              newDaemonSet("ds"),
+			shouldEnqueue:   true,
+			expectedCreates: func() int { return 1 },
+			preExistingPod:  true,
+		},
+		{
+			test:    "Untolerated NoSchedule taint added to node without a daemon pod",
+			oldNode: newNode("node1", nil),
+			newNode: func() *v1.Node {
+				node := newNode("node1", nil)
+				setNodeTaint(node, noScheduleTaints)
+				return node
+			}(),
+			ds:              newDaemonSet("ds"),
+			shouldEnqueue:   false,
+			expectedCreates: func() int { return 1 },
+			preExistingPod:  false,
+		},
+		{
+			test:    "Untolerated NoSchedule taint added to node running a pod of a previous DaemonSet with the same name",
+			oldNode: newNode("node1", nil),
+			newNode: func() *v1.Node {
+				node := newNode("node1", nil)
+				setNodeTaint(node, noScheduleTaints)
+				return node
+			}(),
+			ds:              newDaemonSet("ds"),
+			shouldEnqueue:   false,
+			expectedCreates: func() int { return 1 },
+			preExistingPod:  true,
+			mutatePod: func(pod *v1.Pod) {
+				pod.OwnerReferences[0].UID = "previous-daemonset"
+			},
+		},
+		{
+			test:    "Untolerated NoSchedule taint added to node with a failed daemon pod being deleted",
+			oldNode: newNode("node1", nil),
+			newNode: func() *v1.Node {
+				node := newNode("node1", nil)
+				setNodeTaint(node, noScheduleTaints)
+				return node
+			}(),
+			ds:              newDaemonSet("ds"),
+			shouldEnqueue:   false,
+			expectedCreates: func() int { return 1 },
+			preExistingPod:  true,
+			mutatePod: func(pod *v1.Pod) {
+				pod.Status.Phase = v1.PodFailed
+				pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				pod.Finalizers = []string{"example.com/test"}
+			},
+		},
+		{
+			test:    "Untolerated NoSchedule taint added to node running a pod of a DaemonSet being deleted",
+			oldNode: newNode("node1", nil),
+			newNode: func() *v1.Node {
+				node := newNode("node1", nil)
+				setNodeTaint(node, noScheduleTaints)
+				return node
+			}(),
+			ds:              newDaemonSet("ds"),
+			shouldEnqueue:   false,
+			expectedCreates: func() int { return 1 },
+			preExistingPod:  true,
+			mutateDaemonSet: func(ds *apps.DaemonSet) {
+				ds.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				ds.Finalizers = []string{"example.com/test"}
+			},
+		},
 	}
 	for _, c := range cases {
 		for _, strategy := range updateStrategies() {
@@ -2533,7 +2614,20 @@ func TestUpdateNode(t *testing.T) {
 			expectSyncDaemonSets(t, manager, c.ds, podControl, expectedCreates, 0, expectedEvents)
 
 			if c.preExistingPod {
-				addPods(manager.podStore, c.oldNode.Name, simpleDaemonSetLabel, c.ds, 1)
+				pod := newPod(fmt.Sprintf("%s-", c.oldNode.Name), c.oldNode.Name, simpleDaemonSetLabel, c.ds)
+				if c.mutatePod != nil {
+					c.mutatePod(pod)
+				}
+				if err := manager.podStore.Add(pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.mutateDaemonSet != nil {
+				ds := c.ds.DeepCopy()
+				c.mutateDaemonSet(ds)
+				if err := manager.dsStore.Update(ds); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			manager.enqueueDaemonSet = func(ds *apps.DaemonSet) {
