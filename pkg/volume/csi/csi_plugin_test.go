@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/codes"
 	api "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -43,8 +44,10 @@ import (
 	"k8s.io/client-go/informers"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	clitesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	utiltesting "k8s.io/client-go/util/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/volume"
 	fakecsi "k8s.io/kubernetes/pkg/volume/csi/fake"
@@ -168,7 +171,7 @@ func registerFakePlugin(pluginName, endpoint string, versions []string, t *testi
 }
 
 // useFakeNodeClient makes the CSI clients created by newCsiDriverClient call nodeClient until the test ends.
-func useFakeNodeClient(t *testing.T, nodeClient *fakecsi.NodeClient) {
+func useFakeNodeClient(t ktesting.TB, nodeClient csipbv1.NodeClient) {
 	originalCreator := defaultNodeV1ClientCreator
 	t.Cleanup(func() {
 		defaultNodeV1ClientCreator = originalCreator
@@ -1529,11 +1532,10 @@ func TestRegisterPlugin(t *testing.T) {
 			expectCSINodeSpec:   storage.CSINodeSpec{Drivers: []storage.CSINodeDriver{nodeDriver}},
 		},
 		{
-			name:                 "NODE_INFO_FROM_CONTROLLER not advertised: NodeGetInfo flow without CSIDriver lookup",
-			gateEnabled:          true,
-			csiDriverLookupFails: true,
-			nodeGetInfoResp:      nodeInfo,
-			expectCSINodeSpec:    storage.CSINodeSpec{Drivers: []storage.CSINodeDriver{nodeDriver}},
+			name:              "NODE_INFO_FROM_CONTROLLER not advertised: NodeGetInfo flow",
+			gateEnabled:       true,
+			nodeGetInfoResp:   nodeInfo,
+			expectCSINodeSpec: storage.CSINodeSpec{Drivers: []storage.CSINodeDriver{nodeDriver}},
 		},
 		{
 			name:                         "attach required: controller flow records only the node ID",
@@ -1690,8 +1692,9 @@ func TestRegisterPlugin(t *testing.T) {
 			checkErr(t, tc.expectErr, err)
 
 			// kubelet checks NODE_INFO_FROM_CONTROLLER only with the feature gate enabled.
+			// A failed CSIDriver lookup is fatal before that.
 			calledGetCapabilities := nodeClient.GetCapabilitiesCallCount > 0
-			if calledGetCapabilities != tc.gateEnabled {
+			if !tc.csiDriverLookupFails && calledGetCapabilities != tc.gateEnabled {
 				t.Errorf("expected NodeGetCapabilities call %v, got %v", tc.gateEnabled, calledGetCapabilities)
 			}
 			controllerGetNodeInfo := nodeClient.FakeNodeGetInfoRequest.GetControllerGetNodeInfo()
@@ -1899,7 +1902,7 @@ func TestUpdateCSIDriver(t *testing.T) {
 			client.ClearActions()
 
 			// Act
-			err = updateCSIDriver(testDriver)
+			err = updateCSIDriver(t.Context(), nim, testDriver)
 
 			// Assert
 			if err != nil {
@@ -2003,7 +2006,7 @@ type tickingNodeClient struct {
 }
 
 func (c *tickingNodeClient) NodeGetCapabilities(ctx context.Context, in *csipbv1.NodeGetCapabilitiesRequest, opts ...grpc.CallOption) (*csipbv1.NodeGetCapabilitiesResponse, error) {
-	_ = updateCSIDriver(c.driverName)
+	_ = updateCSIDriver(ctx, nim, c.driverName)
 	return c.NodeClient.NodeGetCapabilities(ctx, in, opts...)
 }
 
@@ -2131,9 +2134,15 @@ func TestSyncNodeInfoFromController(t *testing.T) {
 			createCSIDriver(t, client, plug, tc.created)
 			client.ClearActions()
 
-			PluginHandler.syncNodeInfoFromController(testDriver)
+			driver, ok := csiDrivers.Get(testDriver)
+			if !ok {
+				t.Fatalf("driver %s is not registered", testDriver)
+			}
+			if err := syncNodeInfoFromController(t.Context(), nim, testDriver, driver, lookupCSIDriver(t, plug)); err != nil {
+				t.Fatalf("syncNodeInfoFromController failed: %v", err)
+			}
 
-			driver, _ := csiDrivers.Get(testDriver)
+			driver, _ = csiDrivers.Get(testDriver)
 			if driver.nodeInfoFromController != tc.expectNodeInfoFromController {
 				t.Errorf("expected driver nodeInfoFromController %v, got %v", tc.expectNodeInfoFromController, driver.nodeInfoFromController)
 			}
@@ -2152,84 +2161,73 @@ func TestSyncNodeInfoFromController(t *testing.T) {
 	}
 }
 
-func TestSyncNodeInfoFromControllerOnCSIDriverEvents(t *testing.T) {
-	events := map[string]func(u *csiNodeUpdater, oldCSIDriver, newCSIDriver *storage.CSIDriver){
-		"add": func(u *csiNodeUpdater, _, newCSIDriver *storage.CSIDriver) {
-			u.onDriverAdd(newCSIDriver)
-		},
-		// A relist reports a CSIDriver object that was recreated while the watch was down as an update.
-		"update after a relist": func(u *csiNodeUpdater, oldCSIDriver, newCSIDriver *storage.CSIDriver) {
-			u.onDriverUpdate(oldCSIDriver, newCSIDriver)
-		},
+// lookupCSIDriver returns the CSIDriver as the lister of the plugin sees it, or nil if it does
+// not exist.
+func lookupCSIDriver(t *testing.T, plug *csiPlugin) *storage.CSIDriver {
+	t.Helper()
+	csiDriver, err := plug.getCSIDriver(testDriver)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("failed to get CSIDriver: %v", err)
+	}
+	return csiDriver
+}
+
+// startCSINodeUpdater creates the CSINode updater of the plugin from the informer factory of the
+// kubelet volume host, which the fake volume host does not start by itself.
+func startCSINodeUpdater(t *testing.T, plug *csiPlugin) {
+	t.Helper()
+	factory := plug.host.(volume.KubeletVolumeHost).GetInformerFactory()
+	if factory == nil {
+		t.Fatal("the kubelet volume host has no informer factory")
+	}
+	informer := factory.Storage().V1().CSIDrivers().TypedInformer()
+	// The updater logs through the context, so give it the logger of the test.
+	ctx := ktesting.Init(t)
+	factory.Start(ctx.Done())
+	if !cache.WaitFor(ctx, "plugin informer", informer.HasSyncedChecker()) {
+		t.Fatal("the CSIDriver informer did not sync")
 	}
 
-	for name, event := range events {
-		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIControllerGetNodeInfo, true)
-			csiDrivers.Clear()
-			t.Cleanup(csiDrivers.Clear)
-			nodeClient := fakecsi.NewNodeClientWithNodeInfoFromController(true)
-			nodeClient.SetNodeGetInfoResp(&csipbv1.NodeGetInfoResponse{NodeId: "test-node-id"})
-			useFakeNodeClient(t, nodeClient)
-			oldCSIDriver := getTestCSIDriver(testDriver, nil, new(true), nil)
-			oldCSIDriver.UID = "old"
-			client := fakeclient.NewSimpleClientset(oldCSIDriver)
-			plug, tmpDir := newTestPlugin(t, client)
-			t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	updater, err := NewCSINodeUpdater(ctx, nim, informer)
+	if err != nil {
+		t.Fatalf("NewCSINodeUpdater failed: %v", err)
+	}
+	updater.Run()
 
-			err := PluginHandler.RegisterPlugin(t.Context(), testDriver, "endpoint", []string{"1.0.0"}, nil)
-			if err != nil {
-				t.Fatalf("RegisterPlugin failed: %v", err)
-			}
-			err = client.StorageV1().CSIDrivers().Delete(t.Context(), testDriver, meta.DeleteOptions{})
-			if err != nil {
-				t.Fatalf("failed to delete CSIDriver: %v", err)
-			}
-			newCSIDriver := getTestCSIDriver(testDriver, nil, new(false), nil)
-			newCSIDriver.UID = "new"
-			createCSIDriver(t, client, plug, newCSIDriver)
-
-			event(&csiNodeUpdater{}, oldCSIDriver, newCSIDriver)
-
-			err = wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
-				driver, _ := csiDrivers.Get(testDriver)
-				return !driver.nodeInfoFromController, nil
-			})
-			if err != nil {
-				t.Fatalf("the driver did not switch to the NodeGetInfo flow: %v", err)
-			}
-			// Wait for the flow check to release the driver.
-			lockDriver(testDriver)()
+	original := csiNodeUpdaterVar
+	csiNodeUpdaterVar = updater
+	t.Cleanup(func() {
+		// The context is canceled before the cleanup functions run,
+		// so the goroutines only need to be waited for.
+		updater.driverUpdaters.Range(func(_, value any) bool {
+			value.(*updateWorker).wg.Wait()
+			return true
 		})
-	}
+		csiNodeUpdaterVar = original
+	})
 }
 
 // csiDriverCreatingNodeClient creates a CSIDriver when kubelet calls NodeGetInfo during the
-// registration, and checks the flow of the driver again like kubelet does for a new CSIDriver.
+// registration.
 type csiDriverCreatingNodeClient struct {
 	*fakecsi.NodeClient
-	t      *testing.T
 	create func()
-	synced chan struct{}
 }
 
 func (c *csiDriverCreatingNodeClient) NodeGetInfo(ctx context.Context, in *csipbv1.NodeGetInfoRequest, opts ...grpc.CallOption) (*csipbv1.NodeGetInfoResponse, error) {
-	if c.synced == nil {
-		c.synced = make(chan struct{})
+	if c.create != nil {
 		c.create()
-		go func() {
-			PluginHandler.syncNodeInfoFromController(testDriver)
-			close(c.synced)
-		}()
-		select {
-		case <-c.synced:
-			c.t.Error("the flow of the driver was checked again during its registration")
-		case <-time.After(100 * time.Millisecond):
-		}
+		c.create = nil
 	}
 	return c.NodeClient.NodeGetInfo(ctx, in, opts...)
 }
 
+// TestSyncNodeInfoFromControllerDuringRegistration checks that a CSIDriver created while the
+// driver registers does not change the flow of the in-flight registration, and that the driver
+// switches to the NodeGetInfo flow right after it.
 func TestSyncNodeInfoFromControllerDuringRegistration(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIControllerGetNodeInfo, true)
 	csiDrivers.Clear()
@@ -2239,9 +2237,11 @@ func TestSyncNodeInfoFromControllerDuringRegistration(t *testing.T) {
 	client := fakeclient.NewSimpleClientset()
 	plug, tmpDir := newTestPlugin(t, client)
 	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	startCSINodeUpdater(t, plug)
+
+	// The driver has no CSIDriver yet, so kubelet chooses the controller flow.
 	nodeClient := &csiDriverCreatingNodeClient{
 		NodeClient: fakeNodeClient,
-		t:          t,
 		create: func() {
 			createCSIDriver(t, client, plug, getTestCSIDriver(testDriver, nil, new(false), nil))
 		},
@@ -2254,18 +2254,20 @@ func TestSyncNodeInfoFromControllerDuringRegistration(t *testing.T) {
 		return nodeClient, fakecsi.NewCloser(t), nil
 	}
 
-	err := PluginHandler.RegisterPlugin(t.Context(), testDriver, "endpoint", []string{"1.0.0"}, nil)
-	if err != nil {
+	if err := PluginHandler.RegisterPlugin(t.Context(), testDriver, "endpoint", []string{"1.0.0"}, nil); err != nil {
 		t.Fatalf("RegisterPlugin failed: %v", err)
 	}
-	<-nodeClient.synced
 
-	// kubelet chose the controller flow before the CSIDriver without attach was created, and
-	// switched the driver to the NodeGetInfo flow after the registration.
-	driver, _ := csiDrivers.Get(testDriver)
-	if driver.nodeInfoFromController {
-		t.Error("expected the driver in the NodeGetInfo flow")
+	// The registration is not interrupted by the CSIDriver event, and the updater of the
+	// driver moves it to the NodeGetInfo flow once the registration is done.
+	err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+		driver, ok := csiDrivers.Get(testDriver)
+		return ok && !driver.nodeInfoFromController, nil
+	})
+	if err != nil {
+		t.Fatalf("the driver did not switch to the NodeGetInfo flow: %v", err)
 	}
+
 	csiNode, err := client.StorageV1().CSINodes().Get(t.Context(), "fakeNode", meta.GetOptions{})
 	if err != nil {
 		t.Fatalf("failed to get CSINode: %v", err)
