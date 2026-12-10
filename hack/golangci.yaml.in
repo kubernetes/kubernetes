@@ -318,7 +318,6 @@ linters:
         - elseif
         # The following have few (single-digit) occurrences left in k/k and wouldn't be too onerous to enable
         - exitAfterDefer
-        - regexpMust
         - sloppyLen
         - typeSwitchVar
         - underef

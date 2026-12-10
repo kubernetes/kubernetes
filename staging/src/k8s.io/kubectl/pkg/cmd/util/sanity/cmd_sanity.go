@@ -136,11 +136,7 @@ func CheckFlags(cmd *cobra.Command) []error {
 	errors := []error{}
 
 	// check flags long names
-	regex, err := regexp.Compile(`^[a-z]+[a-z\-]*$`)
-	if err != nil {
-		errors = append(errors, fmt.Errorf("command %q: unable to compile regex to check flags", cmd.CommandPath()))
-		return errors
-	}
+	regex := regexp.MustCompile(`^[a-z]+[a-z\-]*$`)
 	for _, flag := range allFlagsSlice {
 		name := flag.Name
 		if !regex.MatchString(name) {
