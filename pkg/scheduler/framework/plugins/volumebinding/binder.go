@@ -152,8 +152,8 @@ type InTreeToCSITranslator interface {
 //  2. Once all the assume operations are done in e), the scheduler processes the next Pod in the scheduler queue
 //     while the actual binding operation occurs in the background.
 type SchedulerVolumeBinder interface {
-	// GetPodVolumeClaims separates bound, unbound immediate, and unbound delayed
-	// claims and returns candidate PVs for the delayed claims.
+	// GetPodVolumeClaims returns a pod's PVCs separated into bound, unbound with delayed binding (including provisioning),
+	// and unbound with immediate binding (including prebound). It also returns candidate PVs for the delayed-binding PVCs.
 	GetPodVolumeClaims(logger klog.Logger, pod *v1.Pod) (podVolumeClaims *PodVolumeClaims, err error)
 
 	// FindPodVolumes checks if all of a Pod's PVCs can be satisfied by the
@@ -203,7 +203,7 @@ type PodVolumeClaims struct {
 	unboundClaimsDelayBinding []*v1.PersistentVolumeClaim
 	// unboundClaimsImmediate are the pod's unbound with immediate binding PVCs (i.e., supposed to be bound already) .
 	unboundClaimsImmediate []*v1.PersistentVolumeClaim
-	// unboundVolumesDelayBinding holds candidate PVs by storage class for the pod's delayed-binding claims.
+	// unboundVolumesDelayBinding holds candidate PVs by storage class for the pod's unbound PVCs with delayed binding.
 	unboundVolumesDelayBinding map[string][]*v1.PersistentVolume
 }
 
@@ -786,8 +786,8 @@ func (b *volumeBinder) arePodVolumesBound(logger klog.Logger, pod *v1.Pod) bool 
 	return true
 }
 
-// GetPodVolumeClaims separates bound, unbound immediate, and unbound delayed
-// claims and returns candidate PVs for the delayed claims.
+// GetPodVolumeClaims returns a pod's PVCs separated into bound, unbound with delayed binding (including provisioning),
+// and unbound with immediate binding (including prebound). It also returns candidate PVs for the delayed-binding PVCs.
 func (b *volumeBinder) GetPodVolumeClaims(logger klog.Logger, pod *v1.Pod) (podVolumeClaims *PodVolumeClaims, err error) {
 	podVolumeClaims = &PodVolumeClaims{
 		boundClaims:               []*v1.PersistentVolumeClaim{},
@@ -813,6 +813,7 @@ func (b *volumeBinder) GetPodVolumeClaims(logger klog.Logger, pod *v1.Pod) (podV
 			}
 			// Prebound PVCs are treated as unbound immediate binding
 			if delayBindingMode && pvc.Spec.VolumeName == "" {
+				// Scheduler path
 				podVolumeClaims.unboundClaimsDelayBinding = append(podVolumeClaims.unboundClaimsDelayBinding, pvc)
 				delayedClaimsByName[pvc.Name] = pvc
 			} else {
@@ -827,6 +828,7 @@ func (b *volumeBinder) GetPodVolumeClaims(logger klog.Logger, pod *v1.Pod) (podV
 	// FindMatchingVolume doesn't have to skip them on every node.
 	pvsByClass := make(map[string][]*v1.PersistentVolume)
 	for _, pvc := range podVolumeClaims.unboundClaimsDelayBinding {
+		// Get storage class name from each PVC
 		class := volume.GetPersistentVolumeClaimClass(pvc)
 		if _, found := pvsByClass[class]; found {
 			continue
