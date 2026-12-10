@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -71,5 +72,58 @@ func TestPrinters(t *testing.T) {
 			}
 			t.Errorf("JSONPathPrinter jsonOutput error object '%v'; error: '%v'", oName, err)
 		}
+	}
+}
+
+// Typed objects, such as those built by kubectl create --dry-run=client, are
+// round-tripped through JSON before the template runs. Their integers must
+// print the way -o json prints them and still match filters written with
+// either integer or decimal literals.
+func TestJSONPathPrinterTypedObjectNumbers(t *testing.T) {
+	priorityClass := &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "high"},
+		Value:      1000000,
+	}
+	activeDeadlineSeconds := int64(1<<53 + 1)
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo"},
+		Spec: v1.PodSpec{
+			ActiveDeadlineSeconds: &activeDeadlineSeconds,
+			Containers: []v1.Container{{
+				Name: "demo",
+				Ports: []v1.ContainerPort{
+					{Name: "http", ContainerPort: 80},
+					{Name: "metrics", ContainerPort: 9090},
+				},
+			}},
+		},
+	}
+
+	tests := []struct {
+		name     string
+		template string
+		obj      runtime.Object
+		want     string
+	}{
+		{"integer of a million", "{.value}", priorityClass, "1000000"},
+		{"integer above 2^53", "{.spec.activeDeadlineSeconds}", pod, "9007199254740993"},
+		{"filter with integer literal", "{.spec.containers[0].ports[?(@.containerPort==80)].name}", pod, "http"},
+		{"filter with decimal literal", "{.spec.containers[0].ports[?(@.containerPort==80.0)].name}", pod, "http"},
+		{"ordering filter with decimal literal", "{.spec.containers[0].ports[?(@.containerPort>80.5)].name}", pod, "metrics"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := NewJSONPathPrinter(tt.template)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			if err := p.PrintObj(tt.obj, &buf); err != nil {
+				t.Fatal(err)
+			}
+			if got := buf.String(); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

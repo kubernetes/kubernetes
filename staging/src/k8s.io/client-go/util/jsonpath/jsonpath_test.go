@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -948,4 +949,33 @@ func TestStep(t *testing.T) {
 		false,
 		t,
 	)
+}
+
+// JSON numbers reach filters as int64 or float64 depending on the decoder
+// (k8s.io/apimachinery/pkg/util/json or encoding/json), and filter literals
+// are int or float64, so filters compare integers and floats by value.
+func TestFilterComparesIntegersAndFloats(t *testing.T) {
+	ports := []interface{}{
+		map[string]interface{}{"name": "http", "port": int64(80)},
+		map[string]interface{}{"name": "half", "port": 80.5},
+		map[string]interface{}{"name": "https", "port": float64(443)},
+		map[string]interface{}{"name": "metrics", "port": uint64(9090)},
+	}
+	// Converted to float64, the first would equal 2^53 and the second 2^64.
+	big := []interface{}{
+		map[string]interface{}{"name": "int64", "n": int64(1<<53 + 1)},
+		map[string]interface{}{"name": "uint64", "n": uint64(math.MaxUint64)},
+	}
+	testJSONPath([]jsonpathTest{
+		{"int64 equals decimal literal", "{[?(@.port==80.0)].name}", ports, "http", false},
+		{"float64 equals integer literal", "{[?(@.port==443)].name}", ports, "https", false},
+		{"not equal", "{[?(@.port!=80)].name}", ports, "half https metrics", false},
+		{"less than", "{[?(@.port<80.5)].name}", ports, "http", false},
+		{"greater than", "{[?(@.port>80)].name}", ports, "half https metrics", false},
+		{"greater than or equal", "{[?(@.port>=443.0)].name}", ports, "https metrics", false},
+		{"less than or equal", "{[?(@.port<=9090.0)].name}", ports, "http half https metrics", false},
+		{"int64 above 2^53 not equal", "{[?(@.n!=9007199254740992.0)].name}", big, "int64 uint64", false},
+		{"int64 above 2^53 greater", "{[?(@.n>9007199254740992.0)].name}", big, "int64 uint64", false},
+		{"uint64 max less than 2^64", "{[?(@.n<18446744073709551616.0)].name}", big, "int64 uint64", false},
+	}, false, t)
 }
