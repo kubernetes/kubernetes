@@ -147,7 +147,7 @@ type testEnv struct {
 	internalCSIStorageCapacityInformer storageinformers.CSIStorageCapacityInformer
 }
 
-func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
+func newTestBinder(t testing.TB, ctx context.Context) *testEnv {
 	client := &fake.Clientset{}
 	logger := klog.FromContext(ctx)
 	reactor := pvtesting.NewVolumeReactor(ctx, client, nil, nil, nil)
@@ -325,7 +325,7 @@ func (env *testEnv) addCSIStorageCapacities(capacities []*storagev1.CSIStorageCa
 	}
 }
 
-func (env *testEnv) initClaims(t *testing.T, cachedPVCs []*v1.PersistentVolumeClaim, apiPVCs []*v1.PersistentVolumeClaim) {
+func (env *testEnv) initClaims(t testing.TB, cachedPVCs []*v1.PersistentVolumeClaim, apiPVCs []*v1.PersistentVolumeClaim) {
 	for _, pvc := range cachedPVCs {
 		if err := env.internalPVCInformer.Informer().GetIndexer().Add(pvc); err != nil {
 			t.Fatalf("error adding PVC %s/%s to cache: %v", pvc.Namespace, pvc.Name, err)
@@ -339,7 +339,7 @@ func (env *testEnv) initClaims(t *testing.T, cachedPVCs []*v1.PersistentVolumeCl
 	}
 }
 
-func (env *testEnv) initVolumes(t *testing.T, cachedPVs []*v1.PersistentVolume, apiPVs []*v1.PersistentVolume) {
+func (env *testEnv) initVolumes(t testing.TB, cachedPVs []*v1.PersistentVolume, apiPVs []*v1.PersistentVolume) {
 	for _, pv := range cachedPVs {
 		if err := env.internalPVInformer.Informer().GetIndexer().Add(pv); err != nil {
 			t.Fatalf("error adding PV %s to cache: %v", pv.Name, err)
@@ -857,6 +857,81 @@ func findPodVolumes(logger klog.Logger, binder SchedulerVolumeBinder, pod *v1.Po
 		return nil, nil, fmt.Errorf("pod has unbound immediate PersistentVolumeClaims")
 	}
 	return binder.FindPodVolumes(logger, pod, podVolumeClaims, node)
+}
+
+func TestGetPodVolumeClaimsFiltersPVs(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	env := newTestBinder(t, ctx)
+
+	claims := []*v1.PersistentVolumeClaim{unboundPVC, unboundPVC2}
+	pod := makePod("pod").withNamespace(unboundPVC.Namespace).withPVCSVolume(claims).Pod
+
+	// The PV informer can observe the binding before the PVC informer does.
+	bound := pvNode1aBound.DeepCopy()
+	bound.Status.Phase = v1.VolumeBound
+	prebound := pvRemoveClaimUID(pvNode1bBound)
+	stale := makeTestPV("stale", "node1", "5G", "1", unboundPVC, waitClass)
+	stale.Spec.ClaimRef.UID = "old-uid"
+	env.initClaims(t, claims, nil)
+	env.initVolumes(t, []*v1.PersistentVolume{bound, prebound, pvNode2, pvBound, stale}, nil)
+
+	got, err := env.binder.GetPodVolumeClaims(logger, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, pv := range got.unboundVolumesDelayBinding[waitClass] {
+		names = append(names, pv.Name)
+	}
+	sort.Strings(names)
+	want := []string{bound.Name, prebound.Name, pvNode2.Name}
+	if diff := cmp.Diff(want, names); diff != "" {
+		t.Errorf("candidate PVs differ (-want +got):\n%s", diff)
+	}
+}
+
+// BenchmarkFindPodVolumes measures one PreFilter lookup and 100 sequential
+// volume checks for a pod with one or two claims in the same storage class.
+func BenchmarkFindPodVolumes(b *testing.B) {
+	claims := []*v1.PersistentVolumeClaim{provisionedPVC, provisionedPVC2}
+	for _, tc := range []struct {
+		boundPVs int
+		claims   []*v1.PersistentVolumeClaim
+	}{
+		{0, claims},
+		{10000, claims[:1]},
+		{10000, claims},
+	} {
+		b.Run(fmt.Sprintf("boundPVs=%d/PVCs=%d", tc.boundPVs, len(tc.claims)), func(b *testing.B) {
+			logger := klog.Background()
+			env := newTestBinder(b, b.Context())
+			pod := makePod("pod").withNamespace(provisionedPVC.Namespace).withPVCSVolume(tc.claims).Pod
+			env.initClaims(b, tc.claims, nil)
+			pvs := make([]*v1.PersistentVolume, tc.boundPVs)
+			for i := range pvs {
+				name := fmt.Sprintf("pv-%d", i)
+				pv := makePV(name, waitClassWithProvisioner).withPhase(v1.VolumeBound).PersistentVolume
+				pv.Spec.ClaimRef = &v1.ObjectReference{Namespace: pod.Namespace, Name: name, UID: types.UID(name)}
+				pvs[i] = pv
+			}
+			env.initVolumes(b, pvs, nil)
+
+			for b.Loop() {
+				podClaims, err := env.binder.GetPodVolumeClaims(logger, pod)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for range 100 {
+					_, reasons, err := env.binder.FindPodVolumes(logger, pod, podClaims, node1)
+					if err != nil || len(reasons) != 0 {
+						b.Fatalf("FindPodVolumes failed: %v, reasons: %v", err, reasons)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestFindPodVolumesWithoutProvisioning(t *testing.T) {
