@@ -1330,6 +1330,106 @@ func TestValidateControllersOptions(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:                   "NamespaceControllerOptions ConcurrentNamespaceSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-namespace-syncs must be greater than 0",
+			options: &NamespaceControllerOptions{
+				&namespaceconfig.NamespaceControllerConfiguration{
+					ConcurrentNamespaceSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "DeploymentControllerOptions ConcurrentDeploymentSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-deployment-syncs must be greater than 0",
+			options: &DeploymentControllerOptions{
+				&deploymentconfig.DeploymentControllerConfiguration{
+					ConcurrentDeploymentSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "DisruptionControllerOptions ConcurrentDisruptionSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-disruption-syncs must be greater than 0",
+			options: &DisruptionControllerOptions{
+				&disruptionconfig.DisruptionControllerConfiguration{
+					ConcurrentDisruptionSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "EndpointControllerOptions ConcurrentEndpointSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-endpoint-syncs must be greater than 0",
+			options: &EndpointControllerOptions{
+				&endpointconfig.EndpointControllerConfiguration{
+					ConcurrentEndpointSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "GarbageCollectorControllerOptions ConcurrentGCSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-gc-syncs must be greater than 0",
+			options: &GarbageCollectorControllerOptions{
+				&garbagecollectorconfig.GarbageCollectorControllerConfiguration{
+					ConcurrentGCSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "ReplicaSetControllerOptions ConcurrentRSSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-replicaset-syncs must be greater than 0",
+			options: &ReplicaSetControllerOptions{
+				&replicasetconfig.ReplicaSetControllerConfiguration{
+					ConcurrentRSSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "ReplicationControllerOptions ConcurrentRCSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent_rc_syncs must be greater than 0",
+			options: &ReplicationControllerOptions{
+				&replicationconfig.ReplicationControllerConfiguration{
+					ConcurrentRCSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "ResourceQuotaControllerOptions ConcurrentResourceQuotaSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-resource-quota-syncs must be greater than 0",
+			options: &ResourceQuotaControllerOptions{
+				&resourcequotaconfig.ResourceQuotaControllerConfiguration{
+					ConcurrentResourceQuotaSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "SAControllerOptions ConcurrentSATokenSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-serviceaccount-token-syncs must be greater than 0",
+			options: &SAControllerOptions{
+				&serviceaccountconfig.SAControllerConfiguration{
+					ConcurrentSATokenSyncs: 0,
+				},
+			},
+		},
+		{
+			name:                   "TTLAfterFinishedControllerOptions ConcurrentTTLSyncs equal 0",
+			expectErrors:           true,
+			expectedErrorSubString: "concurrent-ttl-after-finished-syncs must be greater than 0",
+			options: &TTLAfterFinishedControllerOptions{
+				&ttlafterfinishedconfig.TTLAfterFinishedControllerConfiguration{
+					ConcurrentTTLSyncs: 0,
+				},
+			},
+		},
 		/* empty errs */
 		{
 			name:         "CronJobControllerOptions",

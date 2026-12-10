@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	disruptionconfig "k8s.io/kubernetes/pkg/controller/disruption/config"
@@ -54,5 +55,8 @@ func (o *DisruptionControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentDisruptionSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-disruption-syncs must be greater than 0, but got %d", o.ConcurrentDisruptionSyncs))
+	}
 	return errs
 }
