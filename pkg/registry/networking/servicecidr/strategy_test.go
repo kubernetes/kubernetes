@@ -21,9 +21,15 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apiserver/pkg/registry/rest"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
 	"k8s.io/kubernetes/pkg/apis/networking"
+	"k8s.io/kubernetes/pkg/features"
 )
 
 func newServiceCIDR() *networking.ServiceCIDR {
@@ -85,5 +91,52 @@ func TestServiceCIDRStatusStrategy(t *testing.T) {
 	errors := StatusStrategy.ValidateUpdate(context.TODO(), newObj, oldObj)
 	if len(errors) != 1 {
 		t.Errorf("Expected 1 validation errors for invalid update, got %d", len(errors))
+	}
+}
+
+func TestServiceCIDRConditionWarnings(t *testing.T) {
+	invalid := []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Example"}}
+	warnings := []string{"status.conditions[0].lastTransitionTime: Required value"}
+	for _, test := range []struct {
+		name          string
+		create        bool
+		strategy      rest.RESTUpdateStrategy
+		wipeStatus    bool
+		oldConditions []metav1.Condition
+		warnings      []string
+	}{
+		{name: "create", create: true, warnings: warnings},
+		{name: "create with status wiping", create: true, wipeStatus: true},
+		{name: "update", strategy: Strategy, warnings: warnings},
+		{name: "update with status wiping", strategy: Strategy, wipeStatus: true},
+		{name: "unchanged update", strategy: Strategy, oldConditions: invalid},
+		{name: "status update", strategy: StatusStrategy, wipeStatus: true, warnings: warnings},
+		{name: "unchanged status update", strategy: StatusStrategy, wipeStatus: true, oldConditions: invalid},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ServiceCIDRStatusFieldWiping, test.wipeStatus)
+			ctx := context.Background()
+			oldObj := newServiceCIDR()
+			oldObj.Status.Conditions = test.oldConditions
+			obj := newServiceCIDR()
+			obj.Status.Conditions = invalid
+			var errs field.ErrorList
+			var got []string
+			if test.create {
+				Strategy.PrepareForCreate(ctx, obj)
+				errs = Strategy.Validate(ctx, obj)
+				got = Strategy.WarningsOnCreate(ctx, obj)
+			} else {
+				test.strategy.PrepareForUpdate(ctx, obj, oldObj)
+				errs = test.strategy.ValidateUpdate(ctx, obj, oldObj)
+				got = test.strategy.WarningsOnUpdate(ctx, obj, oldObj)
+			}
+			if len(errs) != 0 {
+				t.Fatalf("Condition warnings must not reject the write: %v", errs)
+			}
+			if diff := cmp.Diff(test.warnings, got); diff != "" {
+				t.Errorf("Unexpected warnings (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

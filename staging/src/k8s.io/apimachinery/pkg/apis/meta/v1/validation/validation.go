@@ -331,6 +331,40 @@ func ValidateConditions(conditions []metav1.Condition, fldPath *field.Path) fiel
 	return allErrs
 }
 
+// GetWarningsForConditions returns validation warnings for new or changed conditions.
+// Unchanged invalid conditions and existing duplicate types do not produce warnings.
+func GetWarningsForConditions(conditions, oldConditions []metav1.Condition, fldPath *field.Path) []string {
+	oldCounts := map[metav1.Condition]int{}
+	oldTypeCounts := map[string]int{}
+	for _, condition := range oldConditions {
+		// Match timestamps by instant, as in API semantic equality.
+		condition.LastTransitionTime.Time = condition.LastTransitionTime.UTC()
+		oldCounts[condition]++
+		oldTypeCounts[condition.Type]++
+	}
+
+	var warnings []string
+	counts := map[string]int{}
+	for i, condition := range conditions {
+		conditionPath := fldPath.Index(i)
+		counts[condition.Type]++
+		if counts[condition.Type] > 1 && counts[condition.Type] > oldTypeCounts[condition.Type] {
+			warnings = append(warnings, field.Duplicate(conditionPath, condition.Type).Error())
+		}
+
+		// Consume each match so adding an identical condition still gets validated.
+		condition.LastTransitionTime.Time = condition.LastTransitionTime.UTC()
+		if oldCounts[condition] > 0 {
+			oldCounts[condition]--
+			continue
+		}
+		for _, err := range ValidateCondition(condition, conditionPath) {
+			warnings = append(warnings, err.Error())
+		}
+	}
+	return warnings
+}
+
 // validConditionStatuses is used internally to check validity and provide a good message
 var validConditionStatuses = sets.NewString(string(metav1.ConditionTrue), string(metav1.ConditionFalse), string(metav1.ConditionUnknown))
 
