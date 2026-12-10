@@ -57,47 +57,42 @@ var _ logr.Marshaler = objectReference{}
 
 // The single-threaded GraphBuilder.processGraphChanges() is the sole writer of the
 // nodes. The multi-threaded GarbageCollector.attemptToDeleteItem() reads the nodes.
-// WARNING: node has different locks on different fields. setters and getters
-// use the respective locks, so the return values of the getters can be
-// inconsistent.
 type node struct {
 	identity objectReference
-	// dependents will be read by the orphan() routine, we need to protect it with a lock.
-	dependentsLock sync.RWMutex
+	// mu protects dependents, owners, and the boolean state flags below.
+	mu sync.RWMutex
 	// dependents are the nodes that have node.identity as a
-	// metadata.ownerReference.
+	// metadata.ownerReference. Allocated lazily on first addDependent.
 	dependents map[*node]struct{}
-	// this is set by processGraphChanges() if the object has non-nil DeletionTimestamp
-	// and has the FinalizerDeleteDependents.
-	deletingDependents     bool
-	deletingDependentsLock sync.RWMutex
-	// this records if the object's deletionTimestamp is non-nil.
-	beingDeleted     bool
-	beingDeletedLock sync.RWMutex
-	// this records if the object was constructed virtually and never observed via informer event
-	virtual     bool
-	virtualLock sync.RWMutex
 	// when processing an Update event, we need to compare the updated
 	// ownerReferences with the owners recorded in the graph.
-	owners     []metav1.OwnerReference
-	ownersLock sync.RWMutex
+	owners []metav1.OwnerReference
+	// this is set by processGraphChanges() if the object has non-nil DeletionTimestamp
+	// and has the FinalizerDeleteDependents.
+	deletingDependents bool
+	// this records if the object's deletionTimestamp is non-nil.
+	beingDeleted bool
+	// this records if the object was constructed virtually and never observed via informer event
+	virtual bool
 }
 
 // clone() must only be called from the single-threaded GraphBuilder.processGraphChanges()
 func (n *node) clone() *node {
 	c := &node{
 		identity:           n.identity,
-		dependents:         make(map[*node]struct{}, len(n.dependents)),
 		deletingDependents: n.deletingDependents,
 		beingDeleted:       n.beingDeleted,
 		virtual:            n.virtual,
-		owners:             make([]metav1.OwnerReference, 0, len(n.owners)),
 	}
-	for dep := range n.dependents {
-		c.dependents[dep] = struct{}{}
+	if len(n.dependents) > 0 {
+		c.dependents = make(map[*node]struct{}, len(n.dependents))
+		for dep := range n.dependents {
+			c.dependents[dep] = struct{}{}
+		}
 	}
-	for _, owner := range n.owners {
-		c.owners = append(c.owners, owner)
+	if len(n.owners) > 0 {
+		c.owners = make([]metav1.OwnerReference, len(n.owners))
+		copy(c.owners, n.owners)
 	}
 	return c
 }
@@ -105,67 +100,71 @@ func (n *node) clone() *node {
 // An object is on a one way trip to its final deletion if it starts being
 // deleted, so we only provide a function to set beingDeleted to true.
 func (n *node) markBeingDeleted() {
-	n.beingDeletedLock.Lock()
-	defer n.beingDeletedLock.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.beingDeleted = true
 }
 
 func (n *node) isBeingDeleted() bool {
-	n.beingDeletedLock.RLock()
-	defer n.beingDeletedLock.RUnlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.beingDeleted
 }
 
 func (n *node) markObserved() {
-	n.virtualLock.Lock()
-	defer n.virtualLock.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.virtual = false
 }
+
 func (n *node) isObserved() bool {
-	n.virtualLock.RLock()
-	defer n.virtualLock.RUnlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return !n.virtual
 }
 
 func (n *node) markDeletingDependents() {
-	n.deletingDependentsLock.Lock()
-	defer n.deletingDependentsLock.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.deletingDependents = true
 }
 
 func (n *node) isDeletingDependents() bool {
-	n.deletingDependentsLock.RLock()
-	defer n.deletingDependentsLock.RUnlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.deletingDependents
 }
 
 func (n *node) setOwners(owners []metav1.OwnerReference) {
-	n.ownersLock.Lock()
-	defer n.ownersLock.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.owners = owners
 }
 
 func (n *node) getOwners() []metav1.OwnerReference {
-	n.ownersLock.RLock()
-	defer n.ownersLock.RUnlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.owners
 }
 
 func (n *node) addDependent(dependent *node) {
-	n.dependentsLock.Lock()
-	defer n.dependentsLock.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.dependents == nil {
+		n.dependents = make(map[*node]struct{})
+	}
 	n.dependents[dependent] = struct{}{}
 }
 
 func (n *node) deleteDependent(dependent *node) {
-	n.dependentsLock.Lock()
-	defer n.dependentsLock.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	delete(n.dependents, dependent)
 }
 
 func (n *node) dependentsLength() int {
-	n.dependentsLock.RLock()
-	defer n.dependentsLock.RUnlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return len(n.dependents)
 }
 
@@ -173,9 +172,12 @@ func (n *node) dependentsLength() int {
 // items could be added to or removed from ownerNode.dependents the moment this
 // function returns.
 func (n *node) getDependents() []*node {
-	n.dependentsLock.RLock()
-	defer n.dependentsLock.RUnlock()
-	var ret []*node
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if len(n.dependents) == 0 {
+		return nil
+	}
+	ret := make([]*node, 0, len(n.dependents))
 	for dep := range n.dependents {
 		ret = append(ret, dep)
 	}
@@ -221,17 +223,8 @@ func ownerReferenceMatchesCoordinates(a, b metav1.OwnerReference) bool {
 // String renders node as a string using fmt. Acquires a read lock to ensure the
 // reflective dump of fields doesn't race with any concurrent writes.
 func (n *node) String() string {
-	n.beingDeletedLock.RLock()
-	defer n.beingDeletedLock.RUnlock()
-
-	n.virtualLock.RLock()
-	defer n.virtualLock.RUnlock()
-
-	n.dependentsLock.RLock()
-	defer n.dependentsLock.RUnlock()
-
-	n.ownersLock.RLock()
-	defer n.ownersLock.RUnlock()
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 
 	return fmt.Sprintf("%#v", n)
 }
