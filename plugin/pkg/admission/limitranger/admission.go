@@ -27,7 +27,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	inf "gopkg.in/inf.v0"
+	inf "gopkg.in/inf.v0" //nolint:depguard // Legacy usage
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -343,7 +343,7 @@ func mergePodResourceRequirements(pod *api.Pod, defaultRequirements *api.Resourc
 // Quantity has no multiply and inf.Dec.Mul adds the two scales as an int32, so
 // the product is formed here with the scale kept in int64 and handed to Cmp.
 func exceedsAllowed(limit, request, ratio resource.Quantity) bool {
-	requestDec, ratioDec := request.AsDec(), ratio.AsDec()
+	requestDec, ratioDec := request.AsDec(), ratio.AsDec() //nolint:forbidigo,staticcheck // Legacy usage
 	scale := int64(requestDec.Scale()) + int64(ratioDec.Scale())
 	// Quantity keeps at most nano precision, so the summed scale can only fall
 	// below inf.Scale, and only for operands whose product already exceeds
@@ -354,7 +354,7 @@ func exceedsAllowed(limit, request, ratio resource.Quantity) bool {
 	product := new(inf.Dec)
 	product.SetUnscaledBig(new(big.Int).Mul(requestDec.UnscaledBig(), ratioDec.UnscaledBig()))
 	product.SetScale(inf.Scale(scale))
-	allowed := resource.NewDecimalQuantity(*product, resource.DecimalSI)
+	allowed := resource.NewDecimalQuantity(*product, resource.DecimalSI) //nolint:forbidigo,staticcheck // Legacy usage
 	return limit.Cmp(*allowed) > 0
 }
 

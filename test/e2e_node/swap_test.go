@@ -1242,7 +1242,7 @@ func cloneQuantity(resource *resource.Quantity) *resource.Quantity {
 
 func divideQuantity(quantity *resource.Quantity, divideBy int64) *resource.Quantity {
 	dividedBigInt := new(big.Int).Div(
-		quantity.AsDec().UnscaledBig(),
+		quantity.AsDec().UnscaledBig(), //nolint:forbidigo,staticcheck // Legacy usage
 		big.NewInt(divideBy),
 	)
 
@@ -1251,7 +1251,7 @@ func divideQuantity(quantity *resource.Quantity, divideBy int64) *resource.Quant
 
 func multiplyQuantity(quantity *resource.Quantity, multiplier int64) *resource.Quantity {
 	product := new(big.Int).Mul(
-		quantity.AsDec().UnscaledBig(),
+		quantity.AsDec().UnscaledBig(), //nolint:forbidigo,staticcheck // Legacy usage
 		big.NewInt(multiplier),
 	)
 
