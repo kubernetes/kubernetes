@@ -18,17 +18,22 @@ package podnodeselector
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/admission"
 	genericadmissioninitializer "k8s.io/apiserver/pkg/admission/initializer"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
 )
 
@@ -177,6 +182,69 @@ func TestPodAdmission(t *testing.T) {
 		} else if !test.admit && err == nil {
 			t.Errorf("Test: %s, expected an error", test.testName)
 		}
+	}
+}
+
+// TestNamespaceLookupErrors verifies that a namespace missing from both the
+// informer cache and the API server is reported as NotFound, and that any
+// other API error keeps its cause.
+func TestNamespaceLookupErrors(t *testing.T) {
+	tests := []struct {
+		name         string
+		objects      []runtime.Object
+		getErr       error
+		wantErr      string
+		wantNotFound bool
+		wantInternal bool
+	}{
+		{
+			name:         "namespace does not exist",
+			wantErr:      `namespaces "missing" not found`,
+			wantNotFound: true,
+		},
+		{
+			name:         "API server error",
+			getErr:       errors.New("connection refused"),
+			wantErr:      "connection refused",
+			wantInternal: true,
+		},
+		{
+			name:    "namespace not in the cache but found by the API server",
+			objects: []runtime.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "missing"}}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewClientset(tt.objects...)
+			if tt.getErr != nil {
+				client.PrependReactor("get", "namespaces", func(_ clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.getErr
+				})
+			}
+			// The informer is never started, so every lookup misses the cache
+			// and falls back to a GET against the API server.
+			handler, _, err := newHandlerForTest(client)
+			if err != nil {
+				t.Fatalf("unexpected error initializing handler: %v", err)
+			}
+
+			_, err = handler.getNamespaceNodeSelectorMap("missing")
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("got error %v, want one containing %q", err, tt.wantErr)
+			}
+			if got := apierrors.IsNotFound(err); got != tt.wantNotFound {
+				t.Errorf("apierrors.IsNotFound(%v) = %v, want %v", err, got, tt.wantNotFound)
+			}
+			if got := apierrors.IsInternalError(err); got != tt.wantInternal {
+				t.Errorf("apierrors.IsInternalError(%v) = %v, want %v", err, got, tt.wantInternal)
+			}
+		})
 	}
 }
 
