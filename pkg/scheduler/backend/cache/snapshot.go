@@ -794,6 +794,41 @@ func (s *Snapshot) AddPod(podInfo fwk.PodInfo, nodeName string) error {
 	if s.snapshotBackup == nil {
 		return fmt.Errorf("AddPod() called outside of mutation session")
 	}
+	return s.addPod(podInfo, nodeName)
+}
+
+// AddPodOutsideMutations adds a pod to the snapshot outside of a mutation session.
+// It updates the same state as AddPod, but keeps the Generation number of the NodeInfo, like AssumePod does.
+// It returns an error if a mutation session is in progress, if the pod has no UID or if the node is not in the snapshot.
+// The change is not reverted by EndMutations, and Cache.UpdateSnapshot is not guaranteed to revert it,
+// so the caller has to revert it via RemovePodOutsideMutations.
+// If it is called between AssumePod and ForgetPod of a pod,
+// ForgetPod may fail to remove the node of that pod from the snapshot-wide affinity lists.
+// NOTE: this function is meant to be used by tests and simulation library ONLY.
+// This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
+func (s *Snapshot) AddPodOutsideMutations(podInfo fwk.PodInfo, nodeName string) error {
+	if s.snapshotBackup != nil {
+		return fmt.Errorf("AddPodOutsideMutations() called inside of mutation session")
+	}
+	// A pod without a UID could be added, but not removed afterwards.
+	if _, err := framework.GetPodKey(podInfo.GetPod()); err != nil {
+		return err
+	}
+	nodeInfo, ok := s.nodeInfoMap[nodeName]
+	if !ok || nodeInfo.Node() == nil {
+		return fmt.Errorf("node %q not found in the snapshot", nodeName)
+	}
+	// Adding the pod increases the Generation number of the nodeInfo.
+	// Since this operation only affects the snapshot,
+	// we should keep the old number to remain consistent with the cached value.
+	oldGeneration := nodeInfo.Generation
+	err := s.addPod(podInfo, nodeName)
+	nodeInfo.Generation = oldGeneration
+	return err
+}
+
+// addPod adds a pod to the given node and updates the snapshot-wide indexes and the pod group state to match.
+func (s *Snapshot) addPod(podInfo fwk.PodInfo, nodeName string) error {
 	nodeInfo, ok := s.nodeInfoMap[nodeName]
 	if !ok {
 		nodeInfo = framework.NewNodeInfo()
@@ -842,6 +877,39 @@ func (s *Snapshot) RemovePod(logger klog.Logger, pod *v1.Pod, nodeName string) e
 	if s.snapshotBackup == nil {
 		return fmt.Errorf("RemovePod() called outside of mutation session")
 	}
+	return s.removePod(logger, pod, nodeName)
+}
+
+// RemovePodOutsideMutations removes a pod from the snapshot outside of a mutation session.
+// It updates the same state as RemovePod, but keeps the Generation number of the NodeInfo, like ForgetPod does.
+// It returns an error if a mutation session is in progress or if the node is not in the snapshot.
+// The change is not reverted by EndMutations, and Cache.UpdateSnapshot is not guaranteed to revert it,
+// so the caller has to revert it via AddPodOutsideMutations.
+// If it is called between AssumePod and ForgetPod of a pod,
+// ForgetPod may fail to remove the node of that pod from the snapshot-wide affinity lists.
+// NOTE: this function is meant to be used by tests and simulation library ONLY.
+// This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
+func (s *Snapshot) RemovePodOutsideMutations(logger klog.Logger, pod *v1.Pod, nodeName string) error {
+	if s.snapshotBackup != nil {
+		return fmt.Errorf("RemovePodOutsideMutations() called inside of mutation session")
+	}
+	nodeInfo, ok := s.nodeInfoMap[nodeName]
+	if !ok || nodeInfo.Node() == nil {
+		return fmt.Errorf("node %q not found in the snapshot", nodeName)
+	}
+	// Removing the pod increases the Generation number of the nodeInfo.
+	// Since this operation only affects the snapshot,
+	// we should keep the old number to remain consistent with the cached value.
+	oldGeneration := nodeInfo.Generation
+	if err := s.removePod(logger, pod, nodeName); err != nil {
+		return err
+	}
+	nodeInfo.Generation = oldGeneration
+	return nil
+}
+
+// removePod removes a pod from the given node and updates the snapshot-wide indexes and the pod group state to match.
+func (s *Snapshot) removePod(logger klog.Logger, pod *v1.Pod, nodeName string) error {
 	nodeInfo, ok := s.nodeInfoMap[nodeName]
 	if !ok {
 		return fmt.Errorf("node %q not found in the snapshot", nodeName)
