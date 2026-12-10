@@ -17,6 +17,7 @@ limitations under the License.
 package logrotation
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -108,10 +109,21 @@ func (w *rotationFile) rotate() error {
 	// Remove the extension from the filename
 	pathWithoutExt := strings.TrimSuffix(w.filePath, ext)
 
-	rotateFilePath := pathWithoutExt + "-" + time.Now().Format(timeLayout) + ext
+	timestamp := time.Now().Format(timeLayout)
+	rotateFilePath := pathWithoutExt + "-" + timestamp + ext
 
 	if w.filePath == rotateFilePath {
 		return nil
+	}
+
+	// Rotating more than once per second would otherwise rename over, and
+	// silently discard, the previous backup. clean() still matches the ".N"
+	// suffix because time.Parse accepts it as fractional seconds.
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(rotateFilePath); err != nil {
+			break
+		}
+		rotateFilePath = fmt.Sprintf("%s-%s.%d%s", pathWithoutExt, timestamp, i, ext)
 	}
 
 	err := w.file.Close()
