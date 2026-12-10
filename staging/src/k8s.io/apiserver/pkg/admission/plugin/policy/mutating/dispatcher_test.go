@@ -598,6 +598,230 @@ func TestDispatcher(t *testing.T) {
 					},
 				}},
 		},
+		{
+			name: "JSONPatch value read from object after match condition",
+			gvk:  deploymentGVK,
+			gvr:  deploymentGVR,
+			object: &appsv1.Deployment{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Deployment",
+					APIVersion: "apps/v1",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "d1",
+					Namespace: "default",
+				},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{Name: "x"}},
+						},
+					},
+					Strategy: appsv1.DeploymentStrategy{
+						Type: appsv1.RollingUpdateDeploymentStrategyType,
+					},
+				}},
+			policyHooks: []PolicyHook{
+				{
+					Policy: &admissionregistrationv1.MutatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "policy1",
+						},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicySpec{
+							MatchConstraints: &admissionregistrationv1.MatchResources{
+								MatchPolicy:       ptr.To(admissionregistrationv1.Equivalent),
+								NamespaceSelector: &metav1.LabelSelector{},
+								ObjectSelector:    &metav1.LabelSelector{},
+								ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+									{
+										RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+											Rule: admissionregistrationv1.Rule{
+												APIGroups:   []string{"apps"},
+												APIVersions: []string{"v1"},
+												Resources:   []string{"deployments"},
+											},
+											Operations: []admissionregistrationv1.OperationType{"*"},
+										},
+									},
+								},
+							},
+							MatchConditions: []admissionregistrationv1.MatchCondition{
+								{
+									Name:       "always",
+									Expression: `true`,
+								},
+							},
+							Mutations: []admissionregistrationv1.Mutation{{
+								PatchType: admissionregistrationv1.PatchTypeJSONPatch,
+								JSONPatch: &admissionregistrationv1.JSONPatch{
+									Expression: `[
+										JSONPatch{
+											op: "replace",
+											path: "/spec/template/spec/volumes",
+											value: object.spec.template.spec.volumes + [{"name": "y"}]
+										}
+									]`}},
+							},
+						},
+					},
+					Bindings: []*admissionregistrationv1.MutatingAdmissionPolicyBinding{{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+							PolicyName: "policy1",
+						},
+					}},
+				},
+			},
+			expect: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "d1",
+					Namespace: "default",
+				},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{Name: "x"}, {Name: "y"}},
+						},
+					},
+					Strategy: appsv1.DeploymentStrategy{
+						Type: appsv1.RollingUpdateDeploymentStrategyType,
+					},
+				}},
+		},
+		{
+			name: "JSONPatch value read from object after match condition of previous policy",
+			gvk:  deploymentGVK,
+			gvr:  deploymentGVR,
+			object: &appsv1.Deployment{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Deployment",
+					APIVersion: "apps/v1",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "d1",
+					Namespace: "default",
+				},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{Name: "x"}},
+						},
+					},
+					Strategy: appsv1.DeploymentStrategy{
+						Type: appsv1.RollingUpdateDeploymentStrategyType,
+					},
+				}},
+			policyHooks: []PolicyHook{
+				{
+					Policy: &admissionregistrationv1.MutatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "policy1",
+						},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicySpec{
+							MatchConstraints: &admissionregistrationv1.MatchResources{
+								MatchPolicy:       ptr.To(admissionregistrationv1.Equivalent),
+								NamespaceSelector: &metav1.LabelSelector{},
+								ObjectSelector:    &metav1.LabelSelector{},
+								ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+									{
+										RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+											Rule: admissionregistrationv1.Rule{
+												APIGroups:   []string{"apps"},
+												APIVersions: []string{"v1"},
+												Resources:   []string{"deployments"},
+											},
+											Operations: []admissionregistrationv1.OperationType{"*"},
+										},
+									},
+								},
+							},
+							MatchConditions: []admissionregistrationv1.MatchCondition{
+								{
+									Name:       "always",
+									Expression: `true`,
+								},
+							},
+							Mutations: []admissionregistrationv1.Mutation{{
+								PatchType: admissionregistrationv1.PatchTypeApplyConfiguration,
+								ApplyConfiguration: &admissionregistrationv1.ApplyConfiguration{
+									Expression: `Object{
+									metadata: Object.metadata{
+										labels: {"policy1invoked": "true"}
+									}
+								}`}},
+							},
+						},
+					},
+					Bindings: []*admissionregistrationv1.MutatingAdmissionPolicyBinding{{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+							PolicyName: "policy1",
+						},
+					}},
+				},
+				{
+					Policy: &admissionregistrationv1.MutatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "policy2",
+						},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicySpec{
+							MatchConstraints: &admissionregistrationv1.MatchResources{
+								MatchPolicy:       ptr.To(admissionregistrationv1.Equivalent),
+								NamespaceSelector: &metav1.LabelSelector{},
+								ObjectSelector:    &metav1.LabelSelector{},
+								ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+									{
+										RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+											Rule: admissionregistrationv1.Rule{
+												APIGroups:   []string{"apps"},
+												APIVersions: []string{"v1"},
+												Resources:   []string{"deployments"},
+											},
+											Operations: []admissionregistrationv1.OperationType{"*"},
+										},
+									},
+								},
+							},
+							Mutations: []admissionregistrationv1.Mutation{{
+								PatchType: admissionregistrationv1.PatchTypeJSONPatch,
+								JSONPatch: &admissionregistrationv1.JSONPatch{
+									Expression: `[
+										JSONPatch{
+											op: "replace",
+											path: "/spec/template/spec/volumes",
+											value: object.spec.template.spec.volumes + [{"name": "y"}]
+										}
+									]`}},
+							},
+						},
+					},
+					Bindings: []*admissionregistrationv1.MutatingAdmissionPolicyBinding{{
+						ObjectMeta: metav1.ObjectMeta{Name: "binding"},
+						Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+							PolicyName: "policy2",
+						},
+					}},
+				},
+			},
+			expect: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "d1",
+					Namespace: "default",
+					Labels: map[string]string{
+						"policy1invoked": "true",
+					},
+				},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{Name: "x"}, {Name: "y"}},
+						},
+					},
+					Strategy: appsv1.DeploymentStrategy{
+						Type: appsv1.RollingUpdateDeploymentStrategyType,
+					},
+				}},
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
