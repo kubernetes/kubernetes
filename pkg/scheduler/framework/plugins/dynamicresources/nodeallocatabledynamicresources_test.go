@@ -35,13 +35,17 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dranodeallocatableresources"
 	draapi "k8s.io/dynamic-resource-allocation/api"
+	"k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/utils/ptr"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	fwk "k8s.io/kube-scheduler/framework"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 )
@@ -56,6 +60,7 @@ type mockDRAManager struct {
 	fwk.SharedDRAManager
 	claims         []*resourceapi.ResourceClaim
 	resourceSlices []*draapi.ResourceSlice
+	deviceClasses  []*resourceapi.DeviceClass
 }
 
 func apiSlices(in ...*resourceapi.ResourceSlice) []*draapi.ResourceSlice {
@@ -110,7 +115,28 @@ func (m *mockDRAManager) GatherAllocatedState() (*structured.AllocatedState, err
 }
 
 func (m *mockDRAManager) ListAllAllocatedDevices() (sets.Set[structured.DeviceID], error) {
-	return nil, nil
+	return sets.New[structured.DeviceID](), nil
+}
+
+func (m *mockDRAManager) DeviceClasses() fwk.DeviceClassLister {
+	return mockDeviceClassLister{classes: m.deviceClasses}
+}
+
+type mockDeviceClassLister struct {
+	classes []*resourceapi.DeviceClass
+}
+
+func (l mockDeviceClassLister) Get(className string) (*resourceapi.DeviceClass, error) {
+	for _, class := range l.classes {
+		if class.Name == className {
+			return class, nil
+		}
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Group: resourceapi.GroupName, Resource: "deviceclasses"}, className)
+}
+
+func (l mockDeviceClassLister) List() ([]*resourceapi.DeviceClass, error) {
+	return l.classes, nil
 }
 
 func (m *mockDRAManager) ResourceSlices() fwk.ResourceSliceLister {
@@ -2736,4 +2762,248 @@ func TestValidatePodLevelResourcesCoverDRA(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodeAllocatableResourcesIgnoresObsoletePoolGeneration(t *testing.T) {
+	const (
+		ns       = "test-ns"
+		driverA  = "driver-a.example.com"
+		driverB  = "driver-b.example.com"
+		poolName = "worker-1"
+		devName  = "dev-0"
+	)
+
+	makeSlice := func(name, driver, pool string, generation, sliceCount int64, devices ...resourceapi.Device) *resourceapi.ResourceSlice {
+		return &resourceapi.ResourceSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: resourceapi.ResourceSliceSpec{
+				Driver:   driver,
+				NodeName: ptr.To(pool),
+				Pool: resourceapi.ResourcePool{
+					Name:               pool,
+					Generation:         generation,
+					ResourceSliceCount: sliceCount,
+				},
+				Devices: devices,
+			},
+		}
+	}
+
+	mappedMemDevice := func(name, mem string) resourceapi.Device {
+		return resourceapi.Device{
+			Name: name,
+			NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+				v1.ResourceMemory: {
+					Mapping: &resourceapi.NodeAllocatableMapping{
+						DeviceMultiplier: ptr.To(resource.MustParse(mem)),
+					},
+				},
+			},
+		}
+	}
+
+	plainDevice := func(name string) resourceapi.Device {
+		return resourceapi.Device{Name: name}
+	}
+
+	t.Run("nodeAllocatableSlicesByPool keeps only latest generation per driver and pool", func(t *testing.T) {
+		oldGenMapped := makeSlice("a-gen1", driverA, poolName, 1, 1, mappedMemDevice(devName, "1Gi"))
+		newGenUpdated := makeSlice("a-gen2", driverA, poolName, 2, 1, mappedMemDevice(devName, "4Gi"))
+		newGenRemoved := makeSlice("a-gen2-plain", driverA, poolName, 2, 1, plainDevice(devName))
+		newGenMultiA := makeSlice("a-gen2-0", driverA, poolName, 2, 2, mappedMemDevice("dev-0", "2Gi"))
+		newGenMultiB := makeSlice("a-gen2-1", driverA, poolName, 2, 2, mappedMemDevice("dev-1", "3Gi"))
+		driverAHighPlain := makeSlice("a-gen5-plain", driverA, poolName, 5, 1, plainDevice(devName))
+		driverBLowMapped := makeSlice("b-gen1-mapped", driverB, poolName, 1, 1, mappedMemDevice(devName, "2Gi"))
+
+		t.Run("updated mapping in newer generation ignores older slice regardless of order", func(t *testing.T) {
+			for _, order := range []struct {
+				name   string
+				slices []*resourceapi.ResourceSlice
+			}{
+				{name: "old-then-new", slices: []*resourceapi.ResourceSlice{oldGenMapped, newGenUpdated}},
+				{name: "new-then-old", slices: []*resourceapi.ResourceSlice{newGenUpdated, oldGenMapped}},
+			} {
+				t.Run(order.name, func(t *testing.T) {
+					byPool := nodeAllocatableSlicesByPool(apiSlices(order.slices...))
+					dev := nodeAllocatableDevice(byPool, &resourceapi.DeviceRequestAllocationResult{
+						Driver: driverA,
+						Pool:   poolName,
+						Device: devName,
+					})
+					if dev == nil {
+						t.Fatalf("expected device %s from generation 2, got nil", devName)
+					}
+					gotMem := dev.NodeAllocatableResources[v1.ResourceMemory].Mapping.DeviceMultiplier
+					wantMem := resource.MustParse("4Gi")
+					if gotMem == nil || !gotMem.Equal(wantMem) {
+						t.Fatalf("got memory multiplier %v, want %v (stale generation 1 slice was used)", gotMem, wantMem.String())
+					}
+				})
+			}
+		})
+
+		t.Run("removed NodeAllocatableResources in newer generation drops older slice regardless of order", func(t *testing.T) {
+			alloc := &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{Driver: driverA, Pool: poolName, Device: devName},
+					},
+				},
+			}
+			for _, order := range []struct {
+				name   string
+				slices []*resourceapi.ResourceSlice
+			}{
+				{name: "old-then-new", slices: []*resourceapi.ResourceSlice{oldGenMapped, newGenRemoved}},
+				{name: "new-then-old", slices: []*resourceapi.ResourceSlice{newGenRemoved, oldGenMapped}},
+			} {
+				t.Run(order.name, func(t *testing.T) {
+					byPool := nodeAllocatableSlicesByPool(apiSlices(order.slices...))
+					if dev := nodeAllocatableDevice(byPool, &alloc.Devices.Results[0]); dev != nil {
+						t.Fatalf("expected nil device after generation 2 removed NodeAllocatableResources, got %+v", dev)
+					}
+					if allocationHasNodeAllocatableMapping(alloc, byPool) {
+						t.Fatalf("expected allocationHasNodeAllocatableMapping=false after generation 2 removed NodeAllocatableResources")
+					}
+				})
+			}
+		})
+
+		t.Run("multi-slice pool retains all slices of latest generation and drops obsolete generation", func(t *testing.T) {
+			byPool := nodeAllocatableSlicesByPool(apiSlices(oldGenMapped, newGenMultiA, newGenMultiB))
+			dev0 := nodeAllocatableDevice(byPool, &resourceapi.DeviceRequestAllocationResult{Driver: driverA, Pool: poolName, Device: "dev-0"})
+			dev1 := nodeAllocatableDevice(byPool, &resourceapi.DeviceRequestAllocationResult{Driver: driverA, Pool: poolName, Device: "dev-1"})
+			if dev0 == nil || !dev0.NodeAllocatableResources[v1.ResourceMemory].Mapping.DeviceMultiplier.Equal(resource.MustParse("2Gi")) {
+				t.Fatalf("expected dev-0 from gen2 with 2Gi, got %+v", dev0)
+			}
+			if dev1 == nil || !dev1.NodeAllocatableResources[v1.ResourceMemory].Mapping.DeviceMultiplier.Equal(resource.MustParse("3Gi")) {
+				t.Fatalf("expected dev-1 from gen2 with 3Gi, got %+v", dev1)
+			}
+		})
+
+		t.Run("higher generation of another driver sharing the same pool name does not drop lower generation driver", func(t *testing.T) {
+			byPool := nodeAllocatableSlicesByPool(apiSlices(driverAHighPlain, driverBLowMapped))
+			devB := nodeAllocatableDevice(byPool, &resourceapi.DeviceRequestAllocationResult{Driver: driverB, Pool: poolName, Device: devName})
+			if devB == nil || !devB.NodeAllocatableResources[v1.ResourceMemory].Mapping.DeviceMultiplier.Equal(resource.MustParse("2Gi")) {
+				t.Fatalf("expected driverB device at gen1 with 2Gi to be retained, got %+v", devB)
+			}
+		})
+	})
+
+	t.Run("PreFilter and Filter enforce latest generation NodeAllocatableResources", func(t *testing.T) {
+		class := &resourceapi.DeviceClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-class"},
+		}
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-claim", Namespace: ns, UID: "claim-uid-1"},
+			Spec: resourceapi.ResourceClaimSpec{
+				Devices: resourceapi.DeviceClaim{
+					Requests: []resourceapi.DeviceRequest{
+						{
+							Name: "req-0",
+							Exactly: &resourceapi.ExactDeviceRequest{
+								DeviceClassName: class.Name,
+								AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+								Count:           1,
+							},
+						},
+					},
+				},
+			},
+		}
+		pod := st.MakePod().Name("test-pod").Namespace(ns).UID("pod-uid-1").
+			PodResourceClaims(v1.PodResourceClaim{Name: "claim-ref", ResourceClaimName: ptr.To(claim.Name)}).
+			Containers([]v1.Container{{
+				Name: "c1",
+				Resources: v1.ResourceRequirements{
+					Claims: []v1.ResourceClaim{{Name: "claim-ref"}},
+				},
+			}}).Obj()
+
+		runPreFilterAndFilter := func(t *testing.T, slices []*resourceapi.ResourceSlice, node *v1.Node) (*fwk.Status, []v1.ExtraNodeAllocatableResource) {
+			t.Helper()
+			pl := &DynamicResources{
+				fts: feature.Features{
+					EnableDRANodeAllocatableResources: true,
+				},
+				celCache: cel.NewCache(10, cel.Features{}),
+				draManager: &mockDRAManager{
+					claims:         []*resourceapi.ResourceClaim{claim},
+					resourceSlices: apiSlices(slices...),
+					deviceClasses:  []*resourceapi.DeviceClass{class},
+				},
+			}
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(node)
+			cs := framework.NewCycleState()
+			_, preStatus := pl.PreFilter(context.Background(), cs, pod, []fwk.NodeInfo{nodeInfo})
+			if !preStatus.IsSuccess() {
+				t.Fatalf("PreFilter unexpectedly failed: %v", preStatus)
+			}
+			filterStatus := pl.Filter(context.Background(), cs, pod, nodeInfo)
+			extraState := framework.GetOrCreateExtraNodeAllocatableResourcesState(cs)
+			return filterStatus, extraState.Get(node.Name)
+		}
+
+		t.Run("rejects pod that exceeds node memory in newer generation instead of overcommitting via older generation", func(t *testing.T) {
+			oldSlice := makeSlice("slice-gen1", driverA, poolName, 1, 1, mappedMemDevice(devName, "1Gi"))
+			newSlice := makeSlice("slice-gen2", driverA, poolName, 2, 1, mappedMemDevice(devName, "4Gi"))
+			smallNode := st.MakeNode().Name(poolName).
+				Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "4", v1.ResourceMemory: "2Gi"}).
+				DeclaredFeatures([]string{dranodeallocatableresources.DRANodeAllocatableResourcesFeature}).Obj()
+
+			status, _ := runPreFilterAndFilter(t, []*resourceapi.ResourceSlice{oldSlice, newSlice}, smallNode)
+			if status.Code() != fwk.UnschedulableAndUnresolvable || !strings.Contains(status.Message(), "Insufficient memory") {
+				t.Fatalf("expected UnschedulableAndUnresolvable (Insufficient memory) from gen2 4Gi > 2Gi, got code=%v msg=%q", status.Code(), status.Message())
+			}
+
+			largeNode := st.MakeNode().Name(poolName).
+				Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "4", v1.ResourceMemory: "8Gi"}).
+				DeclaredFeatures([]string{dranodeallocatableresources.DRANodeAllocatableResourcesFeature}).Obj()
+
+			status, extra := runPreFilterAndFilter(t, []*resourceapi.ResourceSlice{oldSlice, newSlice}, largeNode)
+			if !status.IsSuccess() {
+				t.Fatalf("expected Filter success on 8Gi node, got %v", status)
+			}
+			wantExtra := []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+				},
+			}
+			if diff := cmp.Diff(wantExtra, extra); diff != "" {
+				t.Fatalf("ExtraNodeAllocatableResources diff (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("admits pod without DRANodeAllocatableResources feature once newer generation removes NodeAllocatableResources", func(t *testing.T) {
+			oldSlice := makeSlice("slice-gen1", driverA, poolName, 1, 1, mappedMemDevice(devName, "4Gi"))
+			newSlice := makeSlice("slice-gen2", driverA, poolName, 2, 1, plainDevice(devName))
+			nodeWithoutFeature := st.MakeNode().Name(poolName).
+				Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "4", v1.ResourceMemory: "2Gi"}).Obj()
+
+			for _, order := range []struct {
+				name   string
+				slices []*resourceapi.ResourceSlice
+			}{
+				{name: "old-then-new", slices: []*resourceapi.ResourceSlice{oldSlice, newSlice}},
+				{name: "new-then-old", slices: []*resourceapi.ResourceSlice{newSlice, oldSlice}},
+			} {
+				t.Run(order.name, func(t *testing.T) {
+					status, extra := runPreFilterAndFilter(t, order.slices, nodeWithoutFeature)
+					if !status.IsSuccess() {
+						t.Fatalf("expected Filter success after gen2 removed NodeAllocatableResources, got code=%v msg=%q", status.Code(), status.Message())
+					}
+					if len(extra) != 0 {
+						t.Fatalf("expected no ExtraNodeAllocatableResources, got %+v", extra)
+					}
+				})
+			}
+		})
+	})
 }
