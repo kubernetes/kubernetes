@@ -34,6 +34,7 @@ func resetMetricsGlobalState(t *testing.T) {
 	resetter := func() {
 		hiddenMetricsTotal.Reset()
 		disabledMetricsTotal.Reset()
+		registeredMetricsTotal.Reset()
 
 		showHidden.Store(false)
 		showHiddenOnce = sync.Once{}
@@ -360,6 +361,52 @@ func TestRegister(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRegisteredMetricsTotal(t *testing.T) {
+	resetMetricsGlobalState(t)
+
+	registry := newKubeRegistry(apimachineryversion.Info{
+		Major:      "1",
+		Minor:      "17",
+		GitVersion: "v1.17.0-alpha-1.12345",
+	})
+	registry.RegisterMetaMetrics()
+	registeredMetricsTotal.Reset()
+
+	newCounter := func(name string, sl StabilityLevel, deprecatedVersion string) *Counter {
+		return NewCounter(&CounterOpts{
+			Name:              name,
+			Help:              "counter help",
+			StabilityLevel:    sl,
+			DeprecatedVersion: deprecatedVersion,
+		})
+	}
+	registry.MustRegister(
+		newCounter("alpha_counter", ALPHA, ""),
+		newCounter("alpha_counter_2", ALPHA, ""),
+		newCounter("beta_counter", BETA, ""),
+		newCounter("stable_counter", STABLE, ""),
+		newCounter("beta_deprecated_counter", BETA, "1.17.0"),
+		// Hidden metrics are not created, so they must not be counted.
+		newCounter("alpha_hidden_counter", ALPHA, "1.16.0"),
+	)
+	if err := registry.Register(newCounter("stable_deprecated_counter", STABLE, "1.16.0")); err != nil {
+		t.Fatal(err)
+	}
+
+	expected := `
+        # HELP registered_metrics_total [BETA] The count of registered metrics broken by stability level and deprecation version.
+        # TYPE registered_metrics_total counter
+        registered_metrics_total{deprecated_version="",stability_level="ALPHA"} 2
+        registered_metrics_total{deprecated_version="",stability_level="BETA"} 1
+        registered_metrics_total{deprecated_version="",stability_level="STABLE"} 1
+        registered_metrics_total{deprecated_version="1.16.0",stability_level="STABLE"} 1
+        registered_metrics_total{deprecated_version="1.17.0",stability_level="BETA"} 1
+`
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(expected), "registered_metrics_total"); err != nil {
+		t.Fatal(err)
 	}
 }
 
