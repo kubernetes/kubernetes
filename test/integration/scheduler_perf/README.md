@@ -224,17 +224,46 @@ It is possible to use other metric by configuring `thresholdMetricSelector` per 
 
 If the actual metric value is below the threshold, the test will fail.
 
-### How to calculate the threshold
-
-The current values for scheduling throughput thresholds were calculated through an analysis of historical data, taking the minimum average value from the most recent 250 test runs.
-
+A threshold can also be an expected value with a tolerance, written as a string
+such as `threshold: "417 +/- 2%"`. Then the value is treated as the expected
+median and the test fails if the actual value is outside of that range, in
+either direction. This also detects thresholds which have become too low because
+performance improved, which would otherwise hide future regressions. It works
+the same way in per-topic maps. `thresholdMetricSelector.expectLower` has no
+effect for such thresholds.
 It's important to note that any test failure will result in a workflow failure,
 and consecutive workflow failures will raise an alert.
-Our goal is to set the thresholds somewhat pessimistically to minimize flakiness.
+The thresholds in the `performance-config.yaml` files are ranges (see above):
+the expected median plus a tolerance, chosen such that the median of 10
+consecutive periodic runs stays within the range. Besides regressions, this
+also detects improvements, so that the expected value gets updated and does not
+hide future regressions.
 
-Thresholds should be adjusted based on the flakiness level and minima observed in the future. 
+Thresholds should be adjusted based on the flakiness level and the range observed in the future. 
 Remember to set the value for newly added test cases as well, 
 but after collecting some data on workload characteristics.
+
+### Checking against the median of previous runs
+
+A single slow periodic run can fail a threshold. With
+`-threshold-history-url=https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`
+the test downloads the results of the most recent finished runs of that job
+(`-threshold-history-runs`, default 10) and compares the median of the
+corresponding measurement plus the current measurement against the threshold
+instead of just the current one. 
+The [updating thresholds](#updating-thresholds) instructions take this approach into account.
+
+### Safety margin without history
+
+If no median is available (no `-threshold-history-url`, loading the history
+failed, or there are no matching previous runs), only the current measurement
+is checked. A single measurement is noisy, so the threshold gets relaxed by
+`-threshold-safety-margin` percent (default 40): a minimum throughput of 100
+then becomes 60 and a maximum of 100 becomes 166.7 (100 / (1 - 0.4)).
+For a threshold with tolerance, the lower end of the range is reduced and the
+upper end increased in the same way.
+`-threshold-safety-margin=0` checks against the exact threshold and
+`-threshold-safety-margin=100` effectively disables the check.
 
 ### How to determine the failed workload
 
@@ -259,18 +288,16 @@ DRA tests under `dra` as the example. This should be applicable to other
 directories because the "Average" "SchedulingThroughput" data point is
 typically what the threshold gets defined for.
 
-In this example, 20 runs were analyzed because the implementation changed
-recently. When it has been stable for longer, more runs could be considered -
-needs to be checked before starting.
-
-How much lower the thresholds need to be to avoid flakes depends on the
-directory and workloads. 20% respectively 40% for noisy workloads worked out
-okay for DRA.
+The last 20 runs are analyzed. The range is chosen as narrow as possible
+while the check against the median (see above) would not have failed for any
+sliding window of 10 consecutive runs within those 20 runs.
 
 1. **Collect the last 20 runs.** The job history is at
    `https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`.
    The page embeds a JSON array (`allBuilds = [...]`, newest first) with the run
-   `ID`s. For each run, list the artifacts with
+   `ID`s. It only lists around 20 finished runs: load the page again with
+   `?buildId=<oldest ID seen so far>` to get more. Ignore runs which are not
+   `SUCCESS` or `FAILURE`. For each run, list the artifacts with
    `https://storage.googleapis.com/storage/v1/b/kubernetes-ci-logs/o?prefix=logs/ci-benchmark-scheduler-perf-master/<ID>/artifacts/BenchmarkPerfScheduling_benchmark_dra`
    and download the `BenchmarkPerfScheduling_benchmark_<topic>_<datetime>.json`
    files from `https://storage.googleapis.com/kubernetes-ci-logs/<object name>`.
@@ -278,54 +305,72 @@ okay for DRA.
    `RunBenchmarkPerfScheduling` in the `*_test.go` file
    (for example `dra`, `dra_experimental`, `dra_partitionabledevices`).
    Only the main `dra` directory has two topics (`dra` and `dra_experimental`).
-   Use the file whose topic matches the directory.
+   Use the file whose topic matches the directory. Topic names can be prefixes
+   of each other (`dra` and `dra_experimental`), so match the file name
+   including the datetime suffix.
 
-2. **Extract the data points.** For each workload with the `performance` label
+2. **Extract the data points.** For each workload with a `threshold`
    in `<dir>/performance-config.yaml`, look in `dataItems` of the matching file
-   for the item with `labels.Metric == "SchedulingThroughput"` and
-   `labels.Name == "BenchmarkPerfScheduling/<test case>/<workload>/test"`
+   for the item(s) with `labels.Metric == "SchedulingThroughput"` and
+   `labels.Name` starting with `BenchmarkPerfScheduling/<test case>/<workload>/`
    (`BenchmarkPerfSchedulingExperimental/...` for `dra_experimental`).
    The value is `data.Average`. Workloads without such an item (for example
-   `PublishResourceSlices`) get no threshold. The same workload name can occur
+   `PublishResourceSlices`) keep their threshold, if any. If there are several
+   items, all of them must pass. The same workload name can occur
    in several test cases, so always match on test case *and* workload.
 
-3. **Classify workloads as stable or flaky.** Compute the median per workload
-   over all runs. Do not exclude slow runs (for example caused by a slow CI
-   node): they happen in the real job, too, and the thresholds must not flake
-   because of them. Compare the minimum against `0.8 * median`. Workloads that
-   fall below that (in the DRA tests: `empty_500nodes` in `dra`,
-   `SharedPodGroupResourceClaim`, and some of the `extendedresource` workloads)
-   are flaky and get 40% below the median instead of 20%. If a stable workload
-   is still violated by a recent run, look at the job log
+3. **Calculate the thresholds.** For each item, calculate the median of every
+   window of 10 consecutive runs. With fewer values, use all of them. The lowest and
+   highest of these medians define the range. The expected value is the
+   middle of the range, rounded to an integer (one decimal below 100). The
+   tolerance is the smallest percentage with one decimal such that
+   `value * (1 - tolerance)` and `value * (1 + tolerance)` cover the whole range,
+   but at least 1%. Then add a safety margin of 2 percentage points
+   (minimum tolerance therefore 3%): the check uses the median of 11 values
+   (10 previous runs plus the current one) and the periodic history only has
+   a limited sample of the noise. For workloads with several items, the range must cover
+   the medians of all of them. Do not exclude slow runs (for example caused by a
+   slow CI node): they happen in the real job, too.
+
+   Slow runs can be clustered (for example a day of slow nodes), in which case
+   most of a window is slow and the median is slow, too. If a workload has such
+   a "slow mode" (a sizeable share of runs, in streaks, at a similar lower
+   level), the range must also cover the individual runs of that mode, not
+   just the medians. Isolated outliers do not need to be covered. Describe
+   the modes in the comment instead of "covers all 10-run medians". If a run is still
+   far below the others, look at the job log
    (`<run>/build-log.txt`, the "pods/s in last interval" lines): a short stall
    is noise, a sustained drop is a regression and must be investigated before
    lowering the threshold. Mention such cases when reporting the result.
 
    The `pull-kubernetes-scheduler-perf` presubmit enforces the same thresholds
    and is configured like the periodic job (same cluster, 6 CPU / 24Gi, same
-   `make test-integration` invocation), but it only gets a handful of runs per
-   PR, so it samples the tail of the noise more often than the periodic history
-   suggests. A run that misses many unrelated thresholds by a wide margin hit a
-   slow node: retrigger instead of lowering all thresholds further. A single
-   stable-looking workload that keeps failing is a reason to use the 40% margin.
+   `make test-integration` invocation), but it compares only its own result
+   and only gets a handful of runs per PR, so it samples the tail of the noise
+   more often than the periodic history suggests. A run that misses many
+   unrelated thresholds by a wide margin hit a slow node: retrigger instead of
+   lowering all thresholds.
 
-4. **Set the thresholds.** Round down to an integer. In the workload, use the
-   map form so that the key matches the topic name:
+4. **Set the thresholds.** Keep the existing structure: single values stay
+   single values, maps stay maps. Each value is a string with the expected
+   value and tolerance. In DRA, the map form is used so that the key matches
+   the topic name:
 
    ```yaml
    - name: empty_500nodes
      labels: [performance]
      threshold:
        # <perf-dash URL>
-       dra_partitionabledevices: 157 # 20% below median of last 20 runs
+       dra_partitionabledevices: "157 +/- 3.2%" # covers all 10-run medians (155-159) of the last 20 runs, plus 2% margin
    ```
 
-   Replace plain numbers (`threshold: 120`) with this form. In `dra/performance-config.yaml`
-   also set `dra_experimental` with the same value and the comment `same as dra above`.
-   Use 40% instead of 20% for flaky workloads.
+   The comment has the lowest and highest median, the number of runs and
+   the margin (`..., plus 2% margin`).
+   Calculate every topic separately, also `dra` and `dra_experimental` in
+   `dra/performance-config.yaml`.
 
-5. **Add the perf-dash URL** above each entry, with the test case and workload
-   substituted into this template (`BenchmarkPerfSchedulingExperimental` for
+5. **Add the perf-dash URL** above each map entry for DRA, elsewhere only if requested,
+   with the test case and workload substituted into this template (`BenchmarkPerfSchedulingExperimental` for
    `dra_experimental`):
 
    ```
@@ -333,12 +378,12 @@ okay for DRA.
    ```
 
 6. **Validate.** Parse all `performance-config.yaml` files, check that every
-   `performance` workload with a `SchedulingThroughput` metric has a threshold
-   with the right topic key(s), that the URL contains the right
+   workload with a threshold still has the same form and the right topic
+   key(s), that any URL contains the right
    `<test case>/<workload>`, and run `go test ./test/integration/scheduler_perf/...`
-   (at least build) to make sure the configs still load. Count how many
-   data points would fail the new thresholds and report that together with the
-   table of medians and thresholds.
+   (at least build) to make sure the configs still load. Check that the
+   median of every window of 10 runs is within the new ranges and
+   report that together with the table of old and new thresholds.
 
 Do not edit generated files and do not commit the downloaded JSON files.
 
