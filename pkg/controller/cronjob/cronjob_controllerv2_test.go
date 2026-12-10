@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
@@ -1945,4 +1946,95 @@ func TestControllerV2ProcessNextItemClearFailureRate(t *testing.T) {
 				"(rate limiter failure count was not reset — queue.Forget was not called)", requeues)
 		}
 	})
+}
+
+// TestControllerV2ProcessNextItemConflict validates that a conflict from the
+// CronJob status update is requeued without being reported as an unhandled
+// error, while other errors are still reported. A conflict is expected when a
+// sync reads a CronJob from the informer cache before the cache has seen this
+// controller's own previous status update.
+func TestControllerV2ProcessNextItemConflict(t *testing.T) {
+	tests := []struct {
+		name           string
+		updateErr      error
+		expectReported bool
+	}{
+		{
+			name:           "conflict is requeued without reporting an error",
+			updateErr:      errors.NewConflict(schema.GroupResource{Group: "batch", Resource: "cronjobs"}, "mycronjob", fmt.Errorf("the object has been modified")),
+			expectReported: false,
+		},
+		{
+			name:           "other errors are requeued and reported",
+			updateErr:      errors.NewInternalError(fmt.Errorf("etcd unavailable")),
+			expectReported: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+
+			var reported []error
+			oldErrorHandlers := utilruntime.ErrorHandlers
+			t.Cleanup(func() { utilruntime.ErrorHandlers = oldErrorHandlers })
+			utilruntime.ErrorHandlers = []utilruntime.ErrorHandler{
+				func(_ context.Context, err error, _ string, _ ...any) {
+					if err != nil && strings.Contains(err.Error(), "CronJobController") {
+						reported = append(reported, err)
+					}
+				},
+			}
+
+			// A suspended CronJob whose cached status still lists a Job that has
+			// already completed, as happens when the controller has already
+			// removed it from the active list but the informer cache hasn't
+			// caught up. The sync removes it again and calls UpdateStatus.
+			cj := cronJob()
+			cj.Spec.Suspend = ptr.To(true)
+			job, err := getJobFromTemplate2(&cj, justAfterThePriorHour())
+			if err != nil {
+				t.Fatalf("Unexpected error creating a job from template: %v", err)
+			}
+			job.UID = "1234"
+			job.Namespace = cj.Namespace
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: v1.ConditionTrue}}
+			jobRef, err := getRef(job)
+			if err != nil {
+				t.Fatalf("Error getting job ref: %v", err)
+			}
+			cj.Status.Active = []v1.ObjectReference{*jobRef}
+
+			client := fake.NewSimpleClientset()
+			informerFactory := informers.NewSharedInformerFactory(client, controller.NoResyncPeriodFunc())
+			_ = informerFactory.Batch().V1().CronJobs().Informer().GetIndexer().Add(&cj)
+
+			jm, err := NewControllerV2(ctx, informerFactory.Batch().V1().Jobs(), informerFactory.Batch().V1().CronJobs(), client)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			_ = informerFactory.Batch().V1().Jobs().Informer().GetIndexer().Add(job)
+			jm.jobControl = &fakeJobControl{}
+			cronJobControl := &fakeCJControl{CronJob: &cj, UpdateErr: tt.updateErr}
+			jm.cronJobControl = cronJobControl
+			jm.now = justBeforeTheHour
+
+			key, err := controller.KeyFunc(&cj)
+			if err != nil {
+				t.Fatalf("unexpected error getting key: %v", err)
+			}
+			jm.queue.Add(key)
+			jm.processNextWorkItem(ctx)
+
+			if len(cronJobControl.Updates) != 1 {
+				t.Fatalf("expected 1 status update, got %d", len(cronJobControl.Updates))
+			}
+			if requeues := jm.queue.NumRequeues(key); requeues != 1 {
+				t.Errorf("expected the key to be requeued once with rate limiting, got NumRequeues %d", requeues)
+			}
+			if got := len(reported) > 0; got != tt.expectReported {
+				t.Errorf("expected error reported: %v, got: %v (%v)", tt.expectReported, got, reported)
+			}
+		})
+	}
 }

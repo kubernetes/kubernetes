@@ -199,6 +199,15 @@ func (jm *ControllerV2) processNextWorkItem(ctx context.Context) bool {
 
 	requeueAfter, err := jm.sync(ctx, key)
 	switch {
+	case errors.IsConflict(err):
+		// A conflict usually means the CronJob in the informer cache is older
+		// than a status update this controller just wrote: for example, a sync
+		// triggered by the deletion of a Job this controller removed for the
+		// history limit can start before the cache has seen that update. The
+		// retry reads the newer copy, so this is expected and not worth
+		// reporting as an error.
+		klog.FromContext(ctx).V(4).Info("Conflict syncing CronJob, requeuing", "key", key, "err", err)
+		jm.queue.AddRateLimited(key)
 	case err != nil:
 		utilruntime.HandleError(fmt.Errorf("error syncing CronJobController %v, requeuing: %w", key, err))
 		jm.queue.AddRateLimited(key)
