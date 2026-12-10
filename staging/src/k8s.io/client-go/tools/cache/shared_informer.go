@@ -35,7 +35,6 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache/synctrack"
-	"k8s.io/utils/buffer"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	utiltrace "k8s.io/utils/trace"
@@ -502,8 +501,22 @@ const (
 	// syncedPollPeriod controls how often you look at the status of your sync funcs
 	syncedPollPeriod = 100 * time.Millisecond
 
-	// initialBufferSize is the initial number of event notifications that can be buffered.
-	initialBufferSize = 1024
+	// initialBufferSize is the initial number of event notifications preallocated
+	// per listener. Zero enables lazy allocation on first spill so idle or
+	// keeping-up listeners retain no backing slice.
+	initialBufferSize = 0
+
+	// initialNotificationRingCapacity is the starting capacity allocated on the
+	// first buffered notification when a listener has no preallocated buffer.
+	initialNotificationRingCapacity = 16
+
+	// maxRetainedNotificationRingCapacity is the maximum backing slice capacity
+	// retained across empty drains when no larger preallocation was requested.
+	maxRetainedNotificationRingCapacity = 16
+
+	// pendingNotificationsTraceThreshold is the backlog size above which
+	// processorListener.run enables slow-handler time tracing.
+	pendingNotificationsTraceThreshold = 1024
 )
 
 // WaitForNamedCacheSync is a wrapper around WaitForCacheSync that generates log messages
@@ -1426,7 +1439,7 @@ type processorListener struct {
 	// added until we OOM.
 	// TODO: This is no worse than before, since reflectors were backed by unbounded DeltaFIFOs, but
 	// we should try to do something better.
-	pendingNotifications buffer.RingGrowing
+	pendingNotifications notificationRing
 	// pendingNotificationsLength tracks pendingNotifications size and is only mutated by pop().
 	// run() reads this to decide when to enable expensive time tracing.
 	pendingNotificationsLength atomic.Int64
@@ -1470,6 +1483,68 @@ func (p *processorListener) ShutdownChan() <-chan struct{} {
 	return p.runFinished
 }
 
+// notificationRing is a single-goroutine, lazily allocated, dynamically
+// growing and shrinking FIFO ring buffer owned exclusively by
+// processorListener.pop().
+type notificationRing struct {
+	data           []any
+	head           int
+	count          int
+	minRetainedCap int
+}
+
+func newNotificationRing(initialSize int) notificationRing {
+	if initialSize <= 0 {
+		return notificationRing{}
+	}
+	return notificationRing{
+		data:           make([]any, initialSize),
+		minRetainedCap: initialSize,
+	}
+}
+
+func (r *notificationRing) WriteOne(data any) {
+	if len(r.data) == 0 {
+		r.data = make([]any, initialNotificationRingCapacity)
+		r.head = 0
+		r.count = 0
+	} else if r.count == len(r.data) {
+		newData := make([]any, len(r.data)*2)
+		n := copy(newData, r.data[r.head:])
+		if n < r.count {
+			copy(newData[n:], r.data[:r.count-n])
+		}
+		r.data = newData
+		r.head = 0
+	}
+	tail := r.head + r.count
+	if tail >= len(r.data) {
+		tail -= len(r.data)
+	}
+	r.data[tail] = data
+	r.count++
+}
+
+func (r *notificationRing) ReadOne() (any, bool) {
+	if r.count == 0 {
+		return nil, false
+	}
+	item := r.data[r.head]
+	r.data[r.head] = nil
+	r.head++
+	if r.head == len(r.data) {
+		r.head = 0
+	}
+	r.count--
+	if r.count == 0 {
+		r.head = 0
+		if r.minRetainedCap == 0 && len(r.data) > maxRetainedNotificationRingCapacity {
+			r.data = nil
+		}
+	}
+	return item, true
+}
+
 func newProcessListener(logger klog.Logger, handler ResourceEventHandler, requestedResyncPeriod, resyncPeriod time.Duration, now time.Time, bufferSize int, hasSynced DoneChecker) *processorListener {
 	handlerName := nameForHandler(handler)
 	ret := &processorListener{
@@ -1482,7 +1557,7 @@ func newProcessListener(logger klog.Logger, handler ResourceEventHandler, reques
 		handler:               handler,
 		handlerName:           handlerName,
 		syncTracker:           synctrack.NewSingleFileTracker(fmt.Sprintf("%s + event handler %s", hasSynced.Name(), handlerName)),
-		pendingNotifications:  *buffer.NewRingGrowing(bufferSize),
+		pendingNotifications:  newNotificationRing(bufferSize),
 		requestedResyncPeriod: requestedResyncPeriod,
 		resyncPeriod:          resyncPeriod,
 	}
@@ -1552,7 +1627,7 @@ func (p *processorListener) run() {
 			sleepAfterCrash = true
 			defer utilruntime.HandleCrashWithLogger(p.logger)
 			pendingNotifications := p.pendingNotificationsLength.Load()
-			if pendingNotifications > initialBufferSize {
+			if pendingNotifications > pendingNotificationsTraceThreshold {
 				trace := utiltrace.New("processorListener handler",
 					utiltrace.Field{Key: "handler", Value: p.handlerName},
 					utiltrace.Field{Key: "pendingNotifications", Value: pendingNotifications},
