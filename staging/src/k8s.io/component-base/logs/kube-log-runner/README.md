@@ -75,6 +75,32 @@ Why do we need this?
   This ensures that only recent backup logs are kept, preventing accumulation of old logs 
   and reducing storage usage.
 
+- -also-stdout
+  The `-also-stdout` flag is an optional boolean flag that copies the output to
+  standard output as well as to the log file. It only has an effect together with
+  `-log-file`.
+
+  Type: Boolean
+
+  Default: false (write only to the log file)
+
+  Usage: Set it when the output has to stay visible on the terminal, or to a
+  supervisor that collects standard output, while still being kept in the log file.
+
+- -redirect-stderr
+  The `-redirect-stderr` flag is an optional boolean flag that decides whether the
+  standard error of the command is treated like its standard output, which means it
+  goes to the log file when one is set.
+
+  Type: Boolean
+
+  Default: true (stderr is treated the same as stdout)
+
+  Usage: Leave it at the default to capture everything the command writes. Set it
+  to false to keep the command's standard error on kube-log-runner's own standard
+  error, and note that kube-log-runner reports its own failures there too, so the
+  two interleave.
+
 For example instead of running kube-apiserver like this:
 ```bash
 "/bin/sh",
@@ -102,7 +128,22 @@ If writing to the log file fails, for example because the filesystem is full,
 kube-log-runner reports the failure once on its own stderr, drops the affected
 output and keeps the command running. Killing the command because its log file
 cannot be written would also stop it from doing the work that frees the
-filesystem.
+filesystem. Only the first failure in a run of them is reported, because that
+stderr often ends up on the filesystem that just failed.
+
+The report comes from the Go standard `log` package, so it carries that package's
+default date and time prefix:
+```
+2026/12/10 14:31:59 Failed to write to log file "/var/log/kube-apiserver.log", dropping log output until it recovers: write /var/log/kube-apiserver.log: no space left on device
+```
+Syncing, rotating and closing the file report the same way, as `Failed to sync log
+file ...`, `Failed to rotate log file ...` and `Failed to close log file ... before
+rotation`.
+
+These reports go to kube-log-runner's own stderr, never to the log file. Under the
+default `-redirect-stderr` the command's stderr goes to the log file, so the two
+stay apart. With `-redirect-stderr=false` the command inherits the same stderr as
+kube-log-runner and their output interleaves.
 
 Possible invocations:
 ```bash
