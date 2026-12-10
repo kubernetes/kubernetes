@@ -3053,25 +3053,25 @@ func TestDisplayWarning(t *testing.T) {
 			// does not set spec.securityContext leaves the pointer nil.
 			name:               "pod without securityContext",
 			podSecurityContext: nil,
-			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
 			expectWarning:      false,
 		},
 		{
 			name:               "pod securityContext without runAsUser",
 			podSecurityContext: &corev1.PodSecurityContext{},
-			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
 			expectWarning:      false,
 		},
 		{
 			name:               "pod runs as root",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)},
-			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
 			expectWarning:      false,
 		},
 		{
 			name:               "non-root pod, privileged debug container",
 			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
-			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
 			expectWarning:      true,
 		},
 		{
