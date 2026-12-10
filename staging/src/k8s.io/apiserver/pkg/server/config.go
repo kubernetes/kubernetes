@@ -117,6 +117,9 @@ type Config struct {
 	// SecureServing is required to serve https
 	SecureServing *SecureServingInfo
 
+	// destroyFns are passed on to the GenericAPIServer by New and called by its Destroy.
+	destroyFns []func()
+
 	// Authentication is the configuration for authentication
 	Authentication AuthenticationInfo
 
@@ -624,6 +627,12 @@ func (c *Config) AddReadyzChecks(healthChecks ...healthz.HealthChecker) {
 	c.ReadyzChecks = append(c.ReadyzChecks, healthChecks...)
 }
 
+// AddDestroyFunc registers a function that will be called during Destroy of the
+// server created by New. The function must be idempotent.
+func (c *Config) AddDestroyFunc(destroyFn func()) {
+	c.destroyFns = append(c.destroyFns, destroyFn)
+}
+
 // AddPostStartHook allows you to add a PostStartHook that will later be added to the server itself in a New call.
 // Name conflicts will cause an error.
 func (c *Config) AddPostStartHook(name string, hook PostStartHookFunc) error {
@@ -927,6 +936,8 @@ func (c completedConfig) New(name string, delegationTarget DelegationTarget) (*G
 			break
 		}
 	}
+
+	s.destroyFns = append(s.destroyFns, c.destroyFns...)
 
 	// first add poststarthooks from delegated targets
 	for k, v := range delegationTarget.PostStartHooks() {
