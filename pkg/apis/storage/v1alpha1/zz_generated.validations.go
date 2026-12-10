@@ -25,6 +25,7 @@ import (
 	context "context"
 	fmt "fmt"
 
+	apicorev1 "k8s.io/api/core/v1"
 	storagev1alpha1 "k8s.io/api/storage/v1alpha1"
 	operation "k8s.io/apimachinery/pkg/api/operation"
 	safe "k8s.io/apimachinery/pkg/api/safe"
@@ -33,6 +34,7 @@ import (
 	validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	field "k8s.io/apimachinery/pkg/util/validation/field"
+	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
 )
 
 func init() { localSchemeBuilder.Register(RegisterValidations) }
@@ -223,6 +225,47 @@ func Validate_VolumeAttachment(
 	return errs
 }
 
+// Validate_VolumeAttachmentSource validates an instance of VolumeAttachmentSource according
+// to declarative validation rules in the API schema.
+func Validate_VolumeAttachmentSource(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *storagev1alpha1.VolumeAttachmentSource) (errs field.ErrorList) {
+
+	// field storagev1alpha1.VolumeAttachmentSource.PersistentVolumeName has no validation
+
+	{ // field storagev1alpha1.VolumeAttachmentSource.InlineVolumeSpec
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *apicorev1.PersistentVolumeSpec,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, corev1.Validate_PersistentVolumeSpec(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *storagev1alpha1.VolumeAttachmentSource) *apicorev1.PersistentVolumeSpec {
+				return oldObj.InlineVolumeSpec
+			})
+		errs = append(errs, fn(fldPath.Child("inlineVolumeSpec"), obj.InlineVolumeSpec, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_VolumeAttachmentSpec validates an instance of VolumeAttachmentSpec according
 // to declarative validation rules in the API schema.
 func Validate_VolumeAttachmentSpec(
@@ -264,7 +307,28 @@ func Validate_VolumeAttachmentSpec(
 		errs = append(errs, fn(fldPath.Child("attacher"), &obj.Attacher, oldVal, oldObj != nil)...)
 	}
 
-	// field storagev1alpha1.VolumeAttachmentSpec.Source has no validation
+	{ // field storagev1alpha1.VolumeAttachmentSpec.Source
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *storagev1alpha1.VolumeAttachmentSource,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_VolumeAttachmentSource(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *storagev1alpha1.VolumeAttachmentSpec) *storagev1alpha1.VolumeAttachmentSource {
+				return &oldObj.Source
+			})
+		errs = append(errs, fn(fldPath.Child("source"), &obj.Source, oldVal, oldObj != nil)...)
+	}
+
 	// field storagev1alpha1.VolumeAttachmentSpec.NodeName has no validation
 	return errs
 }
