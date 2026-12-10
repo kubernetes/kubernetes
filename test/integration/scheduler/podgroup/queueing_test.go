@@ -17,17 +17,24 @@ limitations under the License.
 package podgroup
 
 import (
+	"context"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler"
+	schedmetrics "k8s.io/kubernetes/pkg/scheduler/metrics"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	schedulerutils "k8s.io/kubernetes/test/integration/scheduler"
 	stepsframework "k8s.io/kubernetes/test/integration/scheduler/podgroup/stepsframework"
-	testutils "k8s.io/kubernetes/test/integration/util"
 )
 
 func TestCPGQueueing(t *testing.T) {
@@ -789,19 +796,192 @@ func TestCPGQueueing(t *testing.T) {
 				features.CompositePodGroup:               true,
 			})
 
-			testCtx := schedulerutils.InitTestSchedulerWithOptions(
-				t,
-				testutils.InitTestAPIServer(t, "podgroup-queueing", nil),
-				0,
+			testCtx := schedulerutils.InitTestSchedulerWithNS(t, "podgroup-queueing",
 				scheduler.WithPodInitialBackoffSeconds(0),
 				scheduler.WithPodMaxBackoffSeconds(0),
 			)
-			schedulerutils.SyncSchedulerInformerFactory(testCtx)
-			go testCtx.Scheduler.Run(testCtx.SchedulerCtx)
 			ns := testCtx.Namespace()
 
 			if err := stepsframework.RunSteps(testCtx, t, ns, tt.steps); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// podGroupScheduleAttempts returns the current values of the pod group schedule attempts metric,
+// keyed by "<entity>/<result>".
+func podGroupScheduleAttempts(t *testing.T) map[string]int {
+	t.Helper()
+	attempts := map[string]int{}
+	for _, entity := range []string{schedmetrics.PodGroup, schedmetrics.CompositePodGroup} {
+		for _, result := range []string{schedmetrics.ScheduledResult, schedmetrics.UnschedulableResult, schedmetrics.WaitingOnPreemptionResult, schedmetrics.ErrorResult} {
+			value, err := testutil.GetCounterMetricValue(schedmetrics.PodGroupScheduleAttempts.WithLabelValues(result, v1.DefaultSchedulerName, entity))
+			if err != nil {
+				t.Fatalf("Failed to read pod group schedule attempts for entity %q and result %q: %v", entity, result, err)
+			}
+			attempts[entity+"/"+result] = int(value)
+		}
+	}
+	return attempts
+}
+
+// TestGroupAddedAfterPodsIsScheduledInOneCycle verifies that when the scheduler observes a PodGroup
+// or a CompositePodGroup after the pods that wait for it, the first pod group scheduling cycle
+// already has all those pods.
+func TestGroupAddedAfterPodsIsScheduledInOneCycle(t *testing.T) {
+	// Many pods make the window between queueing the first and the last waiting pod
+	// wide enough for the scheduler to pop the group in between, if they're not queued together.
+	const podsPerGroup = 8
+	podCPUs := slices.Repeat([]string{"1"}, podsPerGroup)
+	node := st.MakeNode().Name("node").Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "32"}).Obj()
+
+	pgPods := makeTestPods("pg", podCPUs...)
+	cpgPods := concatPods(makeTestPods("pg-a", podCPUs...), makeTestPods("pg-b", podCPUs...))
+
+	cpgRoot := st.MakeCompositePodGroup().Name("cpg-root").Priority(100).WorkloadRef("w", "cpg-root-t").MinGroupCount(2).Obj()
+	cpgMid := st.MakeCompositePodGroup().Name("cpg-mid").Priority(100).WorkloadRef("w", "cpg-mid-t").MinGroupCount(2).ParentCompositePodGroup("cpg-root").Obj()
+
+	tests := []struct {
+		name string
+		// setupSteps create everything but the group that is observed last.
+		setupSteps []stepsframework.Step
+		pods       []*v1.Pod
+		// addGroupStep creates the group that all the pods are waiting for.
+		addGroupStep stepsframework.Step
+		// rootEntity is the metric label of the root group type.
+		rootEntity string
+	}{
+		{
+			name: "gang PodGroup with minCount equal to the number of pods",
+			pods: pgPods,
+			addGroupStep: stepsframework.Step{
+				Name:           "Create the gang PodGroup",
+				CreatePodGroup: st.MakePodGroup().Name("pg").Priority(100).MinCount(podsPerGroup).Obj(),
+			},
+			rootEntity: schedmetrics.PodGroup,
+		},
+		{
+			name: "gang PodGroup with minCount lower than the number of pods",
+			pods: pgPods,
+			addGroupStep: stepsframework.Step{
+				Name:           "Create the gang PodGroup",
+				CreatePodGroup: st.MakePodGroup().Name("pg").Priority(100).MinCount(2).Obj(),
+			},
+			rootEntity: schedmetrics.PodGroup,
+		},
+		{
+			name: "basic policy PodGroup",
+			pods: pgPods,
+			addGroupStep: stepsframework.Step{
+				Name:           "Create the basic policy PodGroup",
+				CreatePodGroup: st.MakePodGroup().Name("pg").Priority(100).BasicPolicy().Obj(),
+			},
+			rootEntity: schedmetrics.PodGroup,
+		},
+		{
+			name: "root CompositePodGroup with pods waiting in two child PodGroups",
+			setupSteps: []stepsframework.Step{
+				{
+					Name:           "Create the first child PodGroup",
+					CreatePodGroup: st.MakePodGroup().Name("pg-a").Priority(100).WorkloadRef("w", "pg-a-t").MinCount(podsPerGroup).ParentCompositePodGroup("cpg-root").Obj(),
+				},
+				{
+					Name:           "Create the second child PodGroup",
+					CreatePodGroup: st.MakePodGroup().Name("pg-b").Priority(100).WorkloadRef("w", "pg-b-t").MinCount(podsPerGroup).ParentCompositePodGroup("cpg-root").Obj(),
+				},
+			},
+			pods: cpgPods,
+			addGroupStep: stepsframework.Step{
+				Name:                    "Create the root CompositePodGroup",
+				CreateCompositePodGroup: cpgRoot,
+			},
+			rootEntity: schedmetrics.CompositePodGroup,
+		},
+		{
+			name: "intermediate CompositePodGroup with pods waiting in two child PodGroups",
+			setupSteps: []stepsframework.Step{
+				{
+					Name:                    "Create the root CompositePodGroup",
+					CreateCompositePodGroup: st.MakeCompositePodGroup().Name("cpg-root").Priority(100).WorkloadRef("w", "cpg-root-t").MinGroupCount(1).Obj(),
+				},
+				{
+					Name:           "Create the first child PodGroup",
+					CreatePodGroup: st.MakePodGroup().Name("pg-a").Priority(100).WorkloadRef("w", "pg-a-t").MinCount(podsPerGroup).ParentCompositePodGroup("cpg-mid").Obj(),
+				},
+				{
+					Name:           "Create the second child PodGroup",
+					CreatePodGroup: st.MakePodGroup().Name("pg-b").Priority(100).WorkloadRef("w", "pg-b-t").MinCount(podsPerGroup).ParentCompositePodGroup("cpg-mid").Obj(),
+				},
+			},
+			pods: cpgPods,
+			addGroupStep: stepsframework.Step{
+				Name:                    "Create the intermediate CompositePodGroup",
+				CreateCompositePodGroup: cpgMid,
+			},
+			rootEntity: schedmetrics.CompositePodGroup,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 true,
+				features.TopologyAwareWorkloadScheduling: true,
+				features.CompositePodGroup:               true,
+			})
+
+			testCtx := schedulerutils.InitTestSchedulerWithNS(t, "podgroup-after-pods",
+				scheduler.WithPodInitialBackoffSeconds(0),
+				scheduler.WithPodMaxBackoffSeconds(0),
+			)
+			ns := testCtx.Namespace()
+
+			before := podGroupScheduleAttempts(t)
+			names := podNames(tt.pods)
+			steps := slices.Concat(
+				[]stepsframework.Step{{
+					Name:        "Create a node that fits all the pods",
+					CreateNodes: []*v1.Node{node},
+				}},
+				tt.setupSteps,
+				[]stepsframework.Step{
+					{
+						Name:       "Create the pods before the group they wait for",
+						CreatePods: tt.pods,
+					},
+					{
+						Name:                                "Verify all the pods are waiting in incompletePodGroupPods",
+						WaitForPodsInIncompletePodGroupPods: names,
+					},
+					tt.addGroupStep,
+					{
+						Name:                 "Verify all the pods are scheduled",
+						WaitForPodsScheduled: names,
+					},
+				},
+			)
+			if err := stepsframework.RunSteps(testCtx, t, ns, steps); err != nil {
+				t.Fatal(err)
+			}
+
+			// The metric is updated right after the pods are sent to binding, so wait for it.
+			scheduledKey := tt.rootEntity + "/" + schedmetrics.ScheduledResult
+			want := map[string]int{scheduledKey: 1}
+			var got map[string]int
+			err := wait.PollUntilContextTimeout(testCtx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+				got = map[string]int{}
+				for key, value := range podGroupScheduleAttempts(t) {
+					if delta := value - before[key]; delta != 0 {
+						got[key] = delta
+					}
+				}
+				return got[scheduledKey] >= 1, nil
+			})
+			if err != nil {
+				t.Fatalf("Failed to wait for a successful pod group schedule attempt: %v", err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("Expected the group to be scheduled in a single attempt with all its pods, got unexpected pod group schedule attempts (-want,+got):\n%s", diff)
 			}
 		})
 	}
