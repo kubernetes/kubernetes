@@ -45,18 +45,19 @@ import (
 // calculateAndCheckNodeAllocatableResources calculates the total node-allocatable resources (e.g., CPU, memory)
 // requested by a pod, considering both its standard container requests and any additional resources
 // derived from its DRA claims. It then checks if this aggregated demand fits within the node's remaining allocatable capacity.
-func (pl *DynamicResources) calculateAndCheckNodeAllocatableResources(ctx context.Context, state *stateData, pod *v1.Pod, nodeInfo fwk.NodeInfo, allocations map[types.UID]*resourceapi.AllocationResult, extendedResourceRequestMappings []v1.ContainerExtendedResourceRequest) ([]v1.ExtraNodeAllocatableResource, *fwk.Status) {
+func (pl *DynamicResources) calculateAndCheckNodeAllocatableResources(ctx context.Context, state *stateData, pod *v1.Pod, nodeInfo fwk.NodeInfo, allocations []resourceapi.AllocationResult, extendedResourceRequestMappings []v1.ContainerExtendedResourceRequest) ([]v1.ExtraNodeAllocatableResource, *fwk.Status) {
 	if len(state.nodeAllocatableSlices) == 0 {
 		return nil, nil
 	}
 	logger := klog.FromContext(ctx)
 
 	nodeAllocatableClaims := []*resourceapi.ResourceClaim{}
-
+	allocIndex := 0
 	for _, claim := range state.claims.all() {
 		alloc := claim.Status.Allocation
-		if a, ok := allocations[claim.UID]; ok {
-			alloc = a
+		if alloc == nil && allocIndex < len(allocations) {
+			alloc = &allocations[allocIndex]
+			allocIndex++
 		}
 		if alloc != nil && len(alloc.Devices.Results) > 0 {
 			for _, result := range alloc.Devices.Results {
@@ -80,8 +81,18 @@ func (pl *DynamicResources) calculateAndCheckNodeAllocatableResources(ctx contex
 		return nil, statusUnschedulableAndUnresolvable(logger, fmt.Sprintf("node does not declare the %s feature (requires a kubelet with the %s feature gate enabled)", dranodeallocatableresources.DRANodeAllocatableResourcesFeature, dranodeallocatableresources.DRANodeAllocatableResourcesFeatureGate), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(nodeAllocatableClaims))
 	}
 
+	var allocationsMap map[types.UID]*resourceapi.AllocationResult
+	if len(allocations) > 0 {
+		allocationsMap = make(map[types.UID]*resourceapi.AllocationResult, len(allocations))
+		allocIndex = 0
+		for _, claim := range state.claims.toAllocate() {
+			allocationsMap[claim.UID] = &allocations[allocIndex]
+			allocIndex++
+		}
+	}
+
 	otherEntries := state.extraNodeAllocatableResources.GetExcludingPlugin(nodeInfo.Node().Name, Name)
-	totalPodDemand, extraNodeAllocatableResources, status := pl.getPodNodeAllocatableResourceFootprint(logger, pod, allocations, nodeAllocatableClaims, extendedResourceRequestMappings, otherEntries, state.nodeAllocatableSlices)
+	totalPodDemand, extraNodeAllocatableResources, status := pl.getPodNodeAllocatableResourceFootprint(logger, pod, allocationsMap, nodeAllocatableClaims, extendedResourceRequestMappings, otherEntries, state.nodeAllocatableSlices)
 	if status != nil {
 		logger.V(5).Info("calculateAndCheckNodeAllocatableResources: getPodNodeAllocatableResourceFootprint failed", "status", status)
 		return nil, status
