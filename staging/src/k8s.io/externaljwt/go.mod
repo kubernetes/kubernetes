@@ -7,7 +7,7 @@ go 1.26.0
 godebug default=go1.26
 
 require (
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 )
 
