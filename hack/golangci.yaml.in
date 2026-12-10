@@ -167,10 +167,6 @@ linters:
         text: "wrong error assertion. Consider using `gomega.(Eventually|Consistently)|wrong comparison assertion|wrong length assertion"
 
       - linters:
-          - ginkgolinter
-        text: "Success matcher only support a single error value, or function with Gomega as its first parameter"
-
-      - linters:
           - gocritic
         text: "wrapperFunc: use strings.ReplaceAll|should rewrite switch statement to if statement"
 
