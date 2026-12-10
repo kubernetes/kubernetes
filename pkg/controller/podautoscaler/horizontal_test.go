@@ -44,6 +44,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	autoscalinglisters "k8s.io/client-go/listers/autoscaling/v2"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	scalefake "k8s.io/client-go/scale/fake"
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -3976,6 +3977,89 @@ func TestEventCreation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSelectorValidationMetrics(t *testing.T) {
+	monitor.Register()
+	for _, tc := range []struct {
+		name      string
+		selector  string
+		deleted   bool
+		overlap   bool
+		listError bool
+		wantError string
+		wantLabel string
+	}{
+		{name: "success", selector: "app=test", wantLabel: "success"},
+		{name: "empty selector", wantError: "selector is required", wantLabel: "error"},
+		{name: "invalid selector", selector: "invalid selector", wantError: "couldn't convert selector", wantLabel: "error"},
+		{name: "deleted HPA", selector: "app=test", deleted: true, wantError: "was deleted", wantLabel: "error"},
+		{name: "pod list error", selector: "app=test", listError: true, wantError: "pod cache unavailable", wantLabel: "error"},
+		{name: "overlapping HPAs", selector: "app=test", overlap: true, wantError: "controlled by more than one HPA", wantLabel: "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, indexer.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default", Labels: map[string]string{"app": "test"}}}))
+			c := &HorizontalController{
+				podLister:       corelisters.NewPodLister(indexer),
+				selectorTracker: newHPASelectorStore(),
+				eventRecorder:   record.NewFakeRecorder(10),
+				monitor:         monitor.New(),
+			}
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "hpa", Namespace: "default"}}
+			if !tc.deleted {
+				c.selectorTracker.PutIfAbsent("default", selectors.Key{Name: "hpa", Namespace: "default"}, labels.Nothing())
+			}
+			if tc.overlap {
+				c.selectorTracker.PutIfAbsent("default", selectors.Key{Name: "other-hpa", Namespace: "default"}, labels.SelectorFromSet(labels.Set{"app": "test"}))
+			}
+			if tc.listError {
+				c.podLister = failingSelectorPodLister{PodLister: c.podLister}
+			}
+
+			before := make(map[string]uint64)
+			for _, label := range []string{"success", "error"} {
+				count, err := metricstestutil.GetHistogramMetricCount(
+					monitor.SelectorValidationDuration.WithLabelValues(label))
+				require.NoError(t, err)
+				before[label] = count
+			}
+
+			parsed, err := c.validateAndParseSelector(hpa, tc.selector)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				require.Equal(t, "app=test", parsed.String())
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			for _, label := range []string{"success", "error"} {
+				after, err := metricstestutil.GetHistogramMetricCount(
+					monitor.SelectorValidationDuration.WithLabelValues(label))
+				require.NoError(t, err)
+				want := uint64(0)
+				if label == tc.wantLabel {
+					want = 1
+				}
+				require.Equal(t, want, after-before[label], "observations with result=%s", label)
+			}
+		})
+	}
+}
+
+type failingSelectorPodLister struct {
+	corelisters.PodLister
+}
+
+func (l failingSelectorPodLister) Pods(namespace string) corelisters.PodNamespaceLister {
+	return failingSelectorPodNamespaceLister{PodNamespaceLister: l.PodLister.Pods(namespace)}
+}
+
+type failingSelectorPodNamespaceLister struct {
+	corelisters.PodNamespaceLister
+}
+
+func (failingSelectorPodNamespaceLister) List(labels.Selector) ([]*v1.Pod, error) {
+	return nil, errors.New("pod cache unavailable")
 }
 
 func TestConditionSelectorValidation(t *testing.T) {
