@@ -292,6 +292,11 @@ func (cm *containerManagerImpl) getNodeAllocatableInternalAbsolute() v1.Resource
 func (cm *containerManagerImpl) GetNodeAllocatableReservation() v1.ResourceList {
 	cm.RLock()
 	defer cm.RUnlock()
+	return cm.getNodeAllocatableReservationLocked()
+}
+
+// getNodeAllocatableReservationLocked computes the node allocatable reservation; caller must hold cm.RLock.
+func (cm *containerManagerImpl) getNodeAllocatableReservationLocked() v1.ResourceList {
 	evictionReservation := hardEvictionReservation(cm.HardEvictionThresholds, cm.capacity)
 	result := make(v1.ResourceList)
 	for k := range cm.capacity {
@@ -318,7 +323,7 @@ func (cm *containerManagerImpl) validateNodeAllocatable() error {
 	cm.RLock()
 	defer cm.RUnlock()
 	var errors []string
-	nar := cm.GetNodeAllocatableReservation()
+	nar := cm.getNodeAllocatableReservationLocked()
 	for k, v := range nar {
 		value := cm.capacity[k].DeepCopy()
 		value.Sub(v)
