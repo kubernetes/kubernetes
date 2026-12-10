@@ -7462,3 +7462,161 @@ func TestLimitOnlyResources(t *testing.T) {
 		t.Errorf("PodLimits() mismatch (-want +got):\n%s", diff.Diff(wantLimits, gotLimits))
 	}
 }
+
+func TestPodRequestsAllocationsAndNonMissingEdgeCases(t *testing.T) {
+	sidecarPolicy := v1.ContainerRestartPolicyAlways
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			InitContainers: []v1.Container{
+				{Name: "init-0"},
+				{Name: "sidecar-1", RestartPolicy: &sidecarPolicy},
+				{Name: "init-2"},
+			},
+			Containers: []v1.Container{
+				{Name: "app-1"},
+				{Name: "app-2"},
+				{Name: "app-3", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("0")}}},
+			},
+		},
+		Status: v1.PodStatus{
+			ContainerStatuses: []v1.ContainerStatus{
+				{Name: "app-1", AllocatedResources: v1.ResourceList{}},
+			},
+		},
+	}
+	opts := PodResourcesOptions{
+		UseStatusResources: true,
+		NonMissingContainerRequests: v1.ResourceList{
+			v1.ResourceCPU:    resource.MustParse("100m"),
+			v1.ResourceMemory: resource.MustParse("128Mi"),
+		},
+	}
+	for limitOnly := range limitOnlyResources {
+		opts.NonMissingContainerRequests[limitOnly] = resource.MustParse("1")
+	}
+
+	got := PodRequests(pod, opts)
+	want := v1.ResourceList{
+		v1.ResourceCPU:    resource.MustParse("300m"),
+		v1.ResourceMemory: resource.MustParse("512Mi"),
+	}
+	if !equality.Semantic.DeepEqual(got, want) {
+		t.Errorf("PodRequests() mismatch (-want +got):\n%s", diff.Diff(want, got))
+	}
+
+	// Verify SkipContainerLevelResources honors opts.Reuse with 0 allocations.
+	reuseSkip := v1.ResourceList{v1.ResourceCPU: resource.MustParse("999m")}
+	gotSkip := PodRequests(pod, PodResourcesOptions{
+		SkipContainerLevelResources: true,
+		Reuse:                       reuseSkip,
+	})
+	if len(gotSkip) != 0 {
+		t.Errorf("expected empty ResourceList with SkipContainerLevelResources, got %v", gotSkip)
+	}
+	gotSkip[v1.ResourceCPU] = resource.MustParse("1m")
+	if _, ok := reuseSkip[v1.ResourceCPU]; !ok {
+		t.Errorf("expected PodRequests with SkipContainerLevelResources to return opts.Reuse map")
+	}
+
+	simplePod := &v1.Pod{
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{Name: "c1", Resources: v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m"), v1.ResourceMemory: resource.MustParse("256Mi")}}},
+				{Name: "c2", Resources: v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m"), v1.ResourceMemory: resource.MustParse("256Mi")}}},
+			},
+		},
+		Status: v1.PodStatus{
+			ContainerStatuses: []v1.ContainerStatus{{Name: "c1"}},
+		},
+	}
+	reuse := make(v1.ResourceList, 4)
+	allocs := testing.AllocsPerRun(100, func() {
+		o := opts
+		o.Reuse = reuse
+		_ = PodRequests(simplePod, o)
+		_ = PodLimits(simplePod, PodResourcesOptions{UseStatusResources: true, Reuse: reuse})
+		_ = PodRequests(simplePod, PodResourcesOptions{SkipContainerLevelResources: true, Reuse: reuse})
+	})
+	if allocs != 0 {
+		t.Errorf("expected 0 allocations with Reuse, got %v", allocs)
+	}
+}
+
+func BenchmarkPodRequests(b *testing.B) {
+	sidecarPolicy := v1.ContainerRestartPolicyAlways
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			InitContainers: []v1.Container{
+				{
+					Name: "init-1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("100m"),
+							v1.ResourceMemory: resource.MustParse("128Mi"),
+						},
+					},
+				},
+				{
+					Name:          "sidecar-1",
+					RestartPolicy: &sidecarPolicy,
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("50m"),
+							v1.ResourceMemory: resource.MustParse("64Mi"),
+						},
+					},
+				},
+			},
+			Containers: []v1.Container{
+				{
+					Name: "app-1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("500m"),
+							v1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+				},
+				{
+					Name: "app-2",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("250m"),
+							v1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+					},
+				},
+			},
+			Overhead: v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("50m"),
+				v1.ResourceMemory: resource.MustParse("64Mi"),
+			},
+		},
+	}
+
+	b.Run("Default", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			reqs := PodRequests(pod, PodResourcesOptions{})
+			if len(reqs) == 0 {
+				b.Fatal("empty requests")
+			}
+		}
+	})
+	b.Run("WithNonMissingAndStatus", func(b *testing.B) {
+		opts := PodResourcesOptions{
+			UseStatusResources: true,
+			NonMissingContainerRequests: v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("100m"),
+				v1.ResourceMemory: resource.MustParse("128Mi"),
+			},
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			reqs := PodRequests(pod, opts)
+			if len(reqs) == 0 {
+				b.Fatal("empty requests")
+			}
+		}
+	})
+}
