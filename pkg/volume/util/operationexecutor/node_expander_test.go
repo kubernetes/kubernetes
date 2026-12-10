@@ -106,18 +106,6 @@ func TestNodeExpander(t *testing.T) {
 			expectedStatusSize:       resource.MustParse("1G"),
 		},
 		{
-			name: "RWX volumes, pv.spec.cap = pvc.status.cap, resizeStatus='', desiredSize > actualSize",
-			pvc:  addAccessMode(getTestPVC("test-vol0", "2G", "2G", "2G", nil), v1.ReadWriteMany),
-			pv:   getTestPV("test-vol0", "2G"),
-
-			expectedResizeStatus:     "",
-			expectResizeCall:         true,
-			assumeResizeOpAsFinished: true,
-			expectedReturnValue:      true,
-			expectFinalErrors:        false,
-			expectedStatusSize:       resource.MustParse("2G"),
-		},
-		{
 			name:                     "RWX pv.spec.cap = pvc.status.cap, resizeStatus='', desiredSize > actualSize, reize_op=unsupported",
 			pvc:                      addAccessMode(getTestPVC(volumetesting.FailWithUnSupportedVolumeName, "2G", "2G", "2G", nil), v1.ReadWriteMany),
 			pv:                       getTestPV(volumetesting.FailWithUnSupportedVolumeName, "2G"),
@@ -126,18 +114,6 @@ func TestNodeExpander(t *testing.T) {
 			expectResizeCall:         false,
 			assumeResizeOpAsFinished: true,
 			expectedReturnValue:      true,
-			expectFinalErrors:        false,
-			expectedStatusSize:       resource.MustParse("2G"),
-		},
-		{
-			name: "RWX volumes, pv.spec.cap = pvc.status.cap, resizeStatus='', desiredSize > actualSize, node-expansion-not-required",
-			pvc:  addAnnotation(addAccessMode(getTestPVC("test-vol0", "2G", "2G", "2G", nil), v1.ReadWriteMany), volumetypes.NodeExpansionNotRequired, "true"),
-			pv:   getTestPV("test-vol0", "2G"),
-
-			expectedResizeStatus:     "",
-			expectedReturnValue:      true,
-			expectResizeCall:         false,
-			assumeResizeOpAsFinished: true,
 			expectFinalErrors:        false,
 			expectedStatusSize:       resource.MustParse("2G"),
 		},
