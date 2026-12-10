@@ -828,11 +828,16 @@ func TestAddPod_MoveUnschedulablePodsWithGenericWorkload(t *testing.T) {
 				},
 			}
 
+			unschedulableObjs := make([]runtime.Object, 0, len(unschedulablePodInfos))
+			for _, pInfo := range unschedulablePodInfos {
+				unschedulableObjs = append(unschedulableObjs, pInfo.Pod)
+			}
 			sched := &Scheduler{
 				Cache: internalcache.New(ctx, nil, tt.genericWorkloadEnabled, false),
-				SchedulingQueue: internalqueue.NewTestQueue(
+				SchedulingQueue: internalqueue.NewTestQueueWithObjects(
 					ctx,
 					newDefaultQueueSort(),
+					unschedulableObjs,
 					internalqueue.WithQueueingHintMapPerProfile(queueingHintMap),
 					internalqueue.WithPodInitialBackoffDuration(0),
 					internalqueue.WithPodMaxBackoffDuration(0),
@@ -1481,11 +1486,11 @@ func newTestQueueWithQHintTracker(ctx context.Context, t *testing.T, event fwk.C
 		},
 	}
 
-	queue := internalqueue.NewTestQueue(ctx, nil,
+	pod := st.MakePod().Name("p").Namespace("ns1").UID("pns").SchedulerName(testSchedulerName).Obj()
+	queue := internalqueue.NewTestQueueWithObjects(ctx, nil, []runtime.Object{pod},
 		internalqueue.WithQueueingHintMapPerProfile(queueingHintMap),
 	)
 
-	pod := st.MakePod().Name("p").Namespace("ns1").UID("pns").SchedulerName(testSchedulerName).Obj()
 	queue.Add(ctx, pod)
 	poppedEntity, err := queue.Pop(logger)
 	if err != nil {
@@ -2199,7 +2204,7 @@ func TestRecreatedPodGroupQueueingHints(t *testing.T) {
 			apiDispatcher.Run(logger)
 			defer apiDispatcher.Close()
 
-			queue := internalqueue.NewTestQueue(ctx, nil,
+			queue := internalqueue.NewTestQueueWithObjects(ctx, nil, []runtime.Object{pod},
 				internalqueue.WithQueueingHintMapPerProfile(queueingHintMap),
 				internalqueue.WithAPIDispatcher(apiDispatcher),
 			)
@@ -2340,7 +2345,8 @@ func TestEventHandlers_DeferredResizePodGroupMember(t *testing.T) {
 			}
 			sched := &Scheduler{
 				Cache: internalcache.New(ctx, nil, true /* GenericWorkload */, false /* CompositePodGroup */),
-				SchedulingQueue: internalqueue.NewTestQueue(ctx, newDefaultQueueSort(),
+				SchedulingQueue: internalqueue.NewTestQueueWithObjects(ctx, newDefaultQueueSort(),
+					[]runtime.Object{sentinel.Pod},
 					internalqueue.WithQueueingHintMapPerProfile(queueingHintMap),
 					internalqueue.WithPodInitialBackoffDuration(0),
 					internalqueue.WithPodMaxBackoffDuration(0),
