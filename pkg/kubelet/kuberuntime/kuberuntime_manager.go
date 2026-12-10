@@ -2793,9 +2793,17 @@ func incrementImageVolumeMetrics(err error, msg string, container *v1.Container,
 
 	for _, m := range container.VolumeMounts {
 		if _, exists := imageVolumes[m.Name]; exists {
-			if errors.Is(err, ErrCreateContainer) && strings.HasPrefix(msg, crierror.ErrImageVolumeMountFailed.Error()) {
+			if errors.Is(err, ErrCreateContainer) && strings.Contains(msg, crierror.ErrImageVolumeMountFailed.Error()) {
 				metrics.ImageVolumeMountedErrorsTotal.Inc()
-			} else {
+			} else if err == nil ||
+				errors.Is(err, ErrCreateContainer) ||
+				errors.Is(err, ErrPreStartHook) ||
+				errors.Is(err, kubecontainer.ErrRunContainer) ||
+				errors.Is(err, ErrPostStartHook) {
+				// Count success only once CreateContainer was called, so not for image pull
+				// failures, ErrCreateContainerConfig or ErrPreCreateHook. This is best effort:
+				// ErrCreateContainer may also be returned before the runtime mounts the image
+				// volume.
 				metrics.ImageVolumeMountedSucceedTotal.Inc()
 			}
 		}
