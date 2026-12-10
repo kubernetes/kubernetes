@@ -893,16 +893,23 @@ func TestGetPodVolumeClaimsFiltersPVs(t *testing.T) {
 }
 
 // BenchmarkFindPodVolumes measures one PreFilter lookup and 100 sequential
-// volume checks for a pod with two claims in the same storage class.
+// volume checks for a pod with one or two claims in the same storage class.
 func BenchmarkFindPodVolumes(b *testing.B) {
-	for _, bound := range []int{0, 10000} {
-		b.Run(fmt.Sprintf("boundPVs=%d", bound), func(b *testing.B) {
+	claims := []*v1.PersistentVolumeClaim{provisionedPVC, provisionedPVC2}
+	for _, tc := range []struct {
+		boundPVs int
+		claims   []*v1.PersistentVolumeClaim
+	}{
+		{0, claims},
+		{10000, claims[:1]},
+		{10000, claims},
+	} {
+		b.Run(fmt.Sprintf("boundPVs=%d/PVCs=%d", tc.boundPVs, len(tc.claims)), func(b *testing.B) {
 			logger := klog.Background()
 			env := newTestBinder(b, b.Context())
-			claims := []*v1.PersistentVolumeClaim{provisionedPVC, provisionedPVC2}
-			pod := makePod("pod").withNamespace(provisionedPVC.Namespace).withPVCSVolume(claims).Pod
-			env.initClaims(b, claims, nil)
-			pvs := make([]*v1.PersistentVolume, bound)
+			pod := makePod("pod").withNamespace(provisionedPVC.Namespace).withPVCSVolume(tc.claims).Pod
+			env.initClaims(b, tc.claims, nil)
+			pvs := make([]*v1.PersistentVolume, tc.boundPVs)
 			for i := range pvs {
 				name := fmt.Sprintf("pv-%d", i)
 				pv := makePV(name, waitClassWithProvisioner).withPhase(v1.VolumeBound).PersistentVolume
