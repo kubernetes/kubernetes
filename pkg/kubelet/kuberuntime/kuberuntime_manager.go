@@ -1244,6 +1244,14 @@ func (m *kubeGenericRuntimeManager) doPodResizeAction(ctx context.Context, pod *
 		return nil
 	}
 
+	// Nil maps mean the original quantities are unknown. After a CPU resize
+	// step, its new quantity is known even if an older checkpoint lacked it.
+	currentSandboxCPUResources := &v1.ResourceRequirements{}
+	if found {
+		currentSandboxCPUResources.Requests = v1.ResourceList{v1.ResourceCPU: actuatedPodResources.Requests.Cpu().DeepCopy()}
+		currentSandboxCPUResources.Limits = v1.ResourceList{v1.ResourceCPU: actuatedPodResources.Limits.Cpu().DeepCopy()}
+	}
+
 	setPodCgroupConfig := func(logger klog.Logger, rName v1.ResourceName, setLimitValue bool) error {
 		var err error
 		resizedResources := &cm.ResourceConfig{}
@@ -1271,9 +1279,19 @@ func (m *kubeGenericRuntimeManager) doPodResizeAction(ctx context.Context, pod *
 			cm.SetSwapLimit(resizedResources, &desiredPodSwapLimit)
 		}
 
+		// Carry the quantities for this resize step. Using the final pod spec here
+		// would apply later CPU changes early and prevent rollback to the old values.
+		sandboxCPUResources := currentSandboxCPUResources.DeepCopy()
+		if rName == v1.ResourceCPU {
+			if setLimitValue {
+				sandboxCPUResources.Limits = v1.ResourceList{v1.ResourceCPU: effectivePodResources.Limits.Cpu().DeepCopy()}
+			} else {
+				sandboxCPUResources.Requests = v1.ResourceList{v1.ResourceCPU: effectivePodResources.Requests.Cpu().DeepCopy()}
+			}
+		}
 		// Notify the runtime first. If this fails, the runtime has rejected the resize.
 		mergedPodResources := mergeResourceConfig(currentPodResources, resizedResources)
-		if err = m.updatePodSandboxResources(ctx, podContainerChanges.SandboxID, pod, mergedPodResources); err != nil {
+		if err = m.updatePodSandboxResources(ctx, podContainerChanges.SandboxID, pod, mergedPodResources, sandboxCPUResources); err != nil {
 			return fmt.Errorf("failed to notify runtime for UpdatePodSandboxResources (resource=%s); resize rejected: %w", rName, err)
 		}
 
@@ -1282,7 +1300,7 @@ func (m *kubeGenericRuntimeManager) doPodResizeAction(ctx context.Context, pod *
 		if err != nil {
 			logger.Error(err, "Failed to set cgroup config", "resource", rName, "pod", klog.KObj(pod))
 			// If cgroup adjustment fails, notify the runtime to revert to the previous resources.
-			if rollbackErr := m.updatePodSandboxResources(ctx, podContainerChanges.SandboxID, pod, currentPodResources); rollbackErr != nil {
+			if rollbackErr := m.updatePodSandboxResources(ctx, podContainerChanges.SandboxID, pod, currentPodResources, currentSandboxCPUResources); rollbackErr != nil {
 				logger.Error(rollbackErr, "Failed to notify runtime to rollback UpdatePodSandboxResources", "resource", rName, "pod", klog.KObj(pod))
 			}
 			return err
@@ -1290,6 +1308,7 @@ func (m *kubeGenericRuntimeManager) doPodResizeAction(ctx context.Context, pod *
 
 		// Update our tracking of the current state.
 		currentPodResources = mergedPodResources
+		currentSandboxCPUResources = sandboxCPUResources
 		return updateActuatedPodLevelResources(rName, !setLimitValue, setLimitValue)
 	}
 
