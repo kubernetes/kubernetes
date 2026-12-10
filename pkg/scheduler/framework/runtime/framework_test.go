@@ -6012,10 +6012,11 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 	placements := []*fwk.Placement{{}, {}, {}}
 
 	tests := []struct {
-		name           string
-		plugins        []testPlacementScorePlugin
-		wantScore      []fwk.PlacementPluginScores
-		wantStatusCode fwk.Code
+		name            string
+		plugins         []testPlacementScorePlugin
+		canceledContext bool
+		wantScore       []fwk.PlacementPluginScores
+		wantStatusCode  fwk.Code
 	}{
 		{
 			name: "all success",
@@ -6212,6 +6213,28 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 			},
 			wantStatusCode: fwk.Error,
 		},
+		{
+			name:            "canceled context, no plugins",
+			plugins:         []testPlacementScorePlugin{},
+			canceledContext: true,
+			wantStatusCode:  fwk.Error,
+		},
+		{
+			name: "canceled context",
+			plugins: []testPlacementScorePlugin{
+				{
+					name:   "plugin1",
+					weight: 1,
+					results: map[*fwk.Placement]placementScoreResult{
+						placements[0]: {score: 0, status: nil},
+						placements[1]: {score: 50, status: nil},
+						placements[2]: {score: 100, status: nil},
+					},
+				},
+			},
+			canceledContext: true,
+			wantStatusCode:  fwk.Error,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -6237,6 +6260,11 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 			for i := range placements {
 				assumedPlacements[i] = &fwk.PodGroupAssignments{Placement: placements[i]}
 				placementStates[i] = framework.NewCycleState()
+			}
+			if tt.canceledContext {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
 			}
 
 			result, status := fw.RunPlacementScorePlugins(ctx, framework.NewCycleState(), nil, assumedPlacements, placementStates)
