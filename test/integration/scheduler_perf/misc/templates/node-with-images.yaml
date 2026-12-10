@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: Node
+metadata:
+  generateName: scheduler-perf-images-
+spec: {}
+status:
+  capacity:
+    pods: "110"
+    cpu: "4"
+    memory: 32Gi
+  conditions:
+    - status: "True"
+      type: Ready
+  phase: Running
+  images:
+    - names:
+        - registry.k8s.io/pause:3.10.2
+        - registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+      sizeBytes: 736056
+    - names:
+        - registry.k8s.io/kube-proxy:v1.35.0
+        - registry.k8s.io/kube-proxy@sha256:1111111111111111111111111111111111111111111111111111111111111101
+      sizeBytes: 96468992
+    - names:
+        - registry.k8s.io/coredns/coredns:v1.13.1
+        - registry.k8s.io/coredns/coredns@sha256:1111111111111111111111111111111111111111111111111111111111111102
+      sizeBytes: 67108864
+    - names:
+        - registry.k8s.io/networking/cni-node:v1.6.0
+        - registry.k8s.io/networking/cni-node@sha256:1111111111111111111111111111111111111111111111111111111111111103
+      sizeBytes: 134217728
+    - names:
+        - registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.12.0
+        - registry.k8s.io/sig-storage/csi-node-driver-registrar@sha256:1111111111111111111111111111111111111111111111111111111111111104
+      sizeBytes: 41943040
+    - names:
+        - registry.k8s.io/observability/fluentbit-agent:v3.1.0
+        - registry.k8s.io/observability/fluentbit-agent@sha256:1111111111111111111111111111111111111111111111111111111111111105
+      sizeBytes: 115343360
+    - names:
+        - registry.k8s.io/observability/node-exporter:v1.8.2
+        - registry.k8s.io/observability/node-exporter@sha256:1111111111111111111111111111111111111111111111111111111111111106
+      sizeBytes: 33554432
+    - names:
+        - registry.k8s.io/observability/otel-collector:v0.112.0
+        - registry.k8s.io/observability/otel-collector@sha256:1111111111111111111111111111111111111111111111111111111111111107
+      sizeBytes: 157286400
+    - names:
+        - registry.k8s.io/security/policy-agent:v1.4.0
+        - registry.k8s.io/security/policy-agent@sha256:1111111111111111111111111111111111111111111111111111111111111108
+      sizeBytes: 83886080
+    - names:
+        - registry.k8s.io/perf/sidecar-envoy:v1.31.0
+        - registry.k8s.io/perf/sidecar-envoy@sha256:1111111111111111111111111111111111111111111111111111111111111109
+      sizeBytes: 167772160
+    - names:
+        - registry.k8s.io/perf/base-python:3.12
+        - registry.k8s.io/perf/base-python@sha256:1111111111111111111111111111111111111111111111111111111111111110
+      sizeBytes: 367001600
+    - names:
+        - registry.k8s.io/perf/base-java:21
+        - registry.k8s.io/perf/base-java@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      sizeBytes: 314572800
+    - names:
+        - registry.k8s.io/perf/base-nodejs:22
+        - registry.k8s.io/perf/base-nodejs@sha256:1111111111111111111111111111111111111111111111111111111111111112
+      sizeBytes: 262144000
+    - names:
+        - registry.k8s.io/perf/workload-pool-a-{{ Mod .Index 10 }}:v1
+        - registry.k8s.io/perf/workload-pool-a-{{ Mod .Index 10 }}@sha256:222222222222222222222222222222222222222222222222222222222222220{{ Mod .Index 10 }}
+      sizeBytes: 419430400
+    - names:
+        - registry.k8s.io/perf/workload-pool-b-{{ Mod .Index 10 }}:v1
+        - registry.k8s.io/perf/workload-pool-b-{{ Mod .Index 10 }}@sha256:222222222222222222222222222222222222222222222222222222222222221{{ Mod .Index 10 }}
+      sizeBytes: 335544320
+    - names:
+        - registry.k8s.io/perf/workload-pool-c-{{ Mod .Index 10 }}:v1
+        - registry.k8s.io/perf/workload-pool-c-{{ Mod .Index 10 }}@sha256:222222222222222222222222222222222222222222222222222222222222222{{ Mod .Index 10 }}
+      sizeBytes: 293601280
+    - names:
+        - registry.k8s.io/perf/workload-tier-a-{{ Mod .Index 20 }}:v1
+        - registry.k8s.io/perf/workload-tier-a-{{ Mod .Index 20 }}@sha256:333333333333333333333333333333333333333333333333333333333333{{ printf "%04d" (Mod .Index 20) }}
+      sizeBytes: 471859200
+    - names:
+        - registry.k8s.io/perf/workload-tier-b-{{ Mod .Index 20 }}:v1
+        - registry.k8s.io/perf/workload-tier-b-{{ Mod .Index 20 }}@sha256:444444444444444444444444444444444444444444444444444444444444{{ printf "%04d" (Mod .Index 20) }}
+      sizeBytes: 398458880
+    - names:
+        - registry.k8s.io/perf/workload-tier-c-{{ Mod .Index 20 }}:v1
+        - registry.k8s.io/perf/workload-tier-c-{{ Mod .Index 20 }}@sha256:555555555555555555555555555555555555555555555555555555555555{{ printf "%04d" (Mod .Index 20) }}
+      sizeBytes: 251658240
+    - names:
+        - registry.k8s.io/perf/workload-tier-d-{{ Mod .Index 20 }}:v1
+        - registry.k8s.io/perf/workload-tier-d-{{ Mod .Index 20 }}@sha256:666666666666666666666666666666666666666666666666666666666666{{ printf "%04d" (Mod .Index 20) }}
+      sizeBytes: 209715200
