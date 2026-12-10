@@ -8162,3 +8162,144 @@ func TestSyncLoopIteration_VolumePodSync(t *testing.T) {
 	require.True(t, ok)
 	testKubelet.fakeRuntime.AssertStartedPods([]string{string(pod.UID)})
 }
+
+func TestPodHasReadySandboxOrRunningContainer(t *testing.T) {
+	tests := []struct {
+		name      string
+		podStatus *kubecontainer.PodStatus
+		want      bool
+	}{
+		{name: "nil status", podStatus: nil, want: false},
+		{name: "no sandbox and no containers", podStatus: &kubecontainer.PodStatus{}, want: false},
+		{
+			name: "sandbox not ready",
+			podStatus: &kubecontainer.PodStatus{SandboxStatuses: []*runtimeapi.PodSandboxStatus{
+				{State: runtimeapi.PodSandboxState_SANDBOX_NOTREADY},
+			}},
+			want: false,
+		},
+		{
+			name: "sandbox ready",
+			podStatus: &kubecontainer.PodStatus{SandboxStatuses: []*runtimeapi.PodSandboxStatus{
+				{State: runtimeapi.PodSandboxState_SANDBOX_NOTREADY},
+				{State: runtimeapi.PodSandboxState_SANDBOX_READY},
+			}},
+			want: true,
+		},
+		{
+			name: "only exited or created containers",
+			podStatus: &kubecontainer.PodStatus{ContainerStatuses: []*kubecontainer.Status{
+				{State: kubecontainer.ContainerStateExited},
+				{State: kubecontainer.ContainerStateCreated},
+			}},
+			want: false,
+		},
+		{
+			name: "running container",
+			podStatus: &kubecontainer.PodStatus{ContainerStatuses: []*kubecontainer.Status{
+				{State: kubecontainer.ContainerStateRunning},
+			}},
+			want: true,
+		},
+		{
+			name: "container in unknown state",
+			podStatus: &kubecontainer.PodStatus{ContainerStatuses: []*kubecontainer.Status{
+				{State: kubecontainer.ContainerStateUnknown},
+			}},
+			want: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, podHasReadySandboxOrRunningContainer(tc.podStatus))
+		})
+	}
+}
+
+// TestSyncPodReappliesPodCgroupUntilStarted verifies when SyncPod creates or
+// reapplies the pod cgroup and records the actuated pod-level resources.
+func TestSyncPodReappliesPodCgroupUntilStarted(t *testing.T) {
+	readySandbox := &kubecontainer.PodStatus{SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+		Id:       "sandbox-id",
+		Metadata: &runtimeapi.PodSandboxMetadata{Name: "foo", Namespace: "new", Uid: "12345678"},
+		State:    runtimeapi.PodSandboxState_SANDBOX_READY,
+		Network:  &runtimeapi.PodSandboxNetworkStatus{Ip: "10.0.0.1"},
+	}}}
+	tests := []struct {
+		name             string
+		goos             string
+		cgroupsPerQOS    bool
+		podCgroupMissing bool
+		podStatus        *kubecontainer.PodStatus
+		wantReconcile    bool
+	}{
+		{
+			name:          "existing cgroup and ready sandbox: untouched",
+			goos:          "linux",
+			cgroupsPerQOS: true,
+			podStatus:     readySandbox,
+		},
+		{
+			name:          "existing cgroup and no sandbox: reapplied",
+			goos:          "linux",
+			cgroupsPerQOS: true,
+			podStatus:     &kubecontainer.PodStatus{},
+			wantReconcile: true,
+		},
+		{
+			name:             "missing cgroup: created",
+			goos:             "linux",
+			cgroupsPerQOS:    true,
+			podCgroupMissing: true,
+			podStatus:        readySandbox,
+			wantReconcile:    true,
+		},
+		{
+			name:      "cgroupsPerQOS disabled: no pod cgroup to reapply",
+			goos:      "linux",
+			podStatus: &kubecontainer.PodStatus{},
+		},
+		{
+			name:          "windows: no pod cgroup to reapply",
+			goos:          "windows",
+			cgroupsPerQOS: true,
+			podStatus:     &kubecontainer.PodStatus{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origGOOS := goos
+			goos = tc.goos
+			t.Cleanup(func() { goos = origGOOS })
+
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kubelet := testKubelet.kubelet
+			kubelet.cgroupsPerQOS = tc.cgroupsPerQOS
+			pcm := kubelet.containerManager.(*cm.FakeContainerManager).PodContainerManager
+			pcm.PodCgroupMissing = tc.podCgroupMissing
+
+			pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
+				Containers: []v1.Container{{Name: "bar"}},
+			})
+			_, _, err := kubelet.SyncPod(tCtx, kubetypes.SyncPodSync, pod, nil, tc.podStatus, 0)
+			require.NoError(t, err)
+
+			pcm.Lock()
+			ensured := slices.Contains(pcm.CalledFunctions, "EnsureExists")
+			pcm.Unlock()
+			fakeRuntime := testKubelet.fakeRuntime
+			fakeRuntime.Lock()
+			actuated := fakeRuntime.UpdateActuatedPodLevelResourcesCalls
+			fakeRuntime.Unlock()
+
+			assert.Equal(t, tc.wantReconcile, ensured, "EnsureExists called")
+			if tc.wantReconcile {
+				assert.Equal(t, 1, actuated, "UpdateActuatedPodLevelResources calls")
+			} else {
+				assert.Zero(t, actuated, "UpdateActuatedPodLevelResources calls")
+			}
+		})
+	}
+}
