@@ -227,7 +227,24 @@ func BenchmarkStoreWriteThroughput(b *testing.B) {
 			b.Cleanup(func() {
 				cacher.cacher.watchCache.config.eventHandler = originalHandler
 			})
-			storagetesting.RunBenchmarkWriteThroughput(ctx, b, cacher, data, true, tracker)
+			var extraLoads []storagetesting.BackgroundLoad
+			if cacher.checker != nil {
+				extraLoads = append(extraLoads, storagetesting.BackgroundLoad{
+					Name:       "ConsistencyCheck",
+					MetricName: "consistency-checks/s",
+					Run: func(ctx context.Context) error {
+						digests, err := cacher.checker.CalculateDigests(ctx)
+						if err != nil {
+							return err
+						}
+						if digests.CacheDigest != digests.EtcdDigest {
+							return fmt.Errorf("cache digest %s != etcd digest %s", digests.CacheDigest, digests.EtcdDigest)
+						}
+						return nil
+					},
+				})
+			}
+			storagetesting.RunBenchmarkWriteThroughput(ctx, b, cacher, data, true, tracker, extraLoads...)
 		})
 	}
 }
@@ -276,4 +293,30 @@ func BenchmarkStoreStats(b *testing.B) {
 	ctx, cacher := benchmarkSetup(b)
 	require.NoError(b, storagetesting.PrecreateBenchmarkPods(ctx, cacher, data))
 	storagetesting.RunBenchmarkStoreStats(ctx, b, cacher)
+}
+
+func BenchmarkStoreConsistencyCheck(b *testing.B) {
+	klog.SetLogger(logr.Discard())
+	data := storagetesting.PrepareBenchmarkData(50, 3_000, 5_000)
+	ctx, cacher := benchmarkSetup(b)
+	require.NoError(b, storagetesting.PrecreateBenchmarkPods(ctx, cacher, data))
+	require.NotNil(b, cacher.checker)
+
+	for _, rangeStream := range []bool{false, true} {
+		b.Run(fmt.Sprintf("RangeStream=%v", rangeStream), func(b *testing.B) {
+			featuregatetesting.SetFeatureGateDuringTest(b, utilfeature.DefaultFeatureGate, features.EtcdRangeStream, rangeStream)
+
+			b.ResetTimer()
+			b.ReportAllocs()
+			for b.Loop() {
+				digests, err := cacher.checker.CalculateDigests(ctx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if digests.CacheDigest != digests.EtcdDigest {
+					b.Fatalf("cache digest %s != etcd digest %s", digests.CacheDigest, digests.EtcdDigest)
+				}
+			}
+		})
+	}
 }

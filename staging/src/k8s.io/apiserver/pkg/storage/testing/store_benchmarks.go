@@ -20,6 +20,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"sync"
@@ -127,7 +128,16 @@ func getCorev1PodAttrs(obj runtime.Object) (labels.Set, fields.Set, error) {
 	return labels.Set(pod.Labels), fs, nil
 }
 
-func RunBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storage.Interface, data BenchmarkData, hasIndex bool, tracker *WatchLatencyTracker) {
+// BackgroundLoad defines an optional store-specific background workload (such
+// as cache consistency checking or periodic maintenance) to run concurrently
+// with write traffic in RunBenchmarkWriteThroughput.
+type BackgroundLoad struct {
+	Name       string
+	MetricName string
+	Run        func(ctx context.Context) error
+}
+
+func RunBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storage.Interface, data BenchmarkData, hasIndex bool, tracker *WatchLatencyTracker, extraLoads ...BackgroundLoad) {
 	require.NoError(b, PrecreateBenchmarkPods(ctx, store, data))
 	require.NoError(b, waitForConsistent(ctx, store))
 
@@ -146,9 +156,18 @@ func RunBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storag
 								if tracker != nil {
 									tracker.Reset()
 								}
-								runBenchmarkWriteThroughput(ctx, b, store, data, trafficType, loadType, readIndexed, tracker)
+								runBenchmarkWriteThroughput(ctx, b, store, data, trafficType, loadType, readIndexed, tracker, nil)
 							})
 						}
+					}
+					for _, extra := range extraLoads {
+						b.Run(fmt.Sprintf("Background=%s", extra.Name), func(b *testing.B) {
+							b.SetParallelism(parallelism)
+							if tracker != nil {
+								tracker.Reset()
+							}
+							runBenchmarkWriteThroughput(ctx, b, store, data, trafficType, extra.Name, false, tracker, &extra)
+						})
 					}
 				})
 			}
@@ -156,12 +175,62 @@ func RunBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storag
 	}
 }
 
-func runBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storage.Interface, data BenchmarkData, trafficType string, loadType string, readIndexed bool, tracker *WatchLatencyTracker) {
+type runtimeMetricsSnapshot struct {
+	allocBytes uint64
+	gcCPU      float64
+	mutexWait  float64
+}
+
+func readRuntimeMetrics() runtimeMetricsSnapshot {
+	samples := []metrics.Sample{
+		{Name: "/gc/heap/allocs:bytes"},
+		{Name: "/cpu/classes/gc/total:cpu-seconds"},
+		{Name: "/sync/mutex/wait/total:seconds"},
+	}
+	metrics.Read(samples)
+
+	var snap runtimeMetricsSnapshot
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		snap.allocBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindFloat64 {
+		snap.gcCPU = samples[1].Value.Float64()
+	}
+	if samples[2].Value.Kind() == metrics.KindFloat64 {
+		snap.mutexWait = samples[2].Value.Float64()
+	}
+	return snap
+}
+
+func startBackgroundCustomLoad(ctx context.Context, load *BackgroundLoad, wg *sync.WaitGroup, opCounter *atomic.Uint64, errCh chan<- error) {
+	wg.Go(func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := load.Run(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case errCh <- err:
+				default:
+				}
+				return
+			}
+			opCounter.Add(1)
+		}
+	})
+}
+
+func runBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storage.Interface, data BenchmarkData, trafficType string, loadType string, readIndexed bool, tracker *WatchLatencyTracker, customLoad *BackgroundLoad) {
+	bgCtx, cancelBg := context.WithCancel(ctx)
 	stopBackgroundLoadCh := make(chan struct{})
 	var workersWg sync.WaitGroup
 	var stopOnce sync.Once
 	stopBackgroundLoad := func() {
 		stopOnce.Do(func() {
+			cancelBg()
 			close(stopBackgroundLoadCh)
 			workersWg.Wait()
 		})
@@ -172,30 +241,38 @@ func runBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storag
 	var watchEvents atomic.Uint64
 	var listCalls atomic.Uint64
 	var listObjects atomic.Uint64
+	var customOps atomic.Uint64
 	var index atomic.Uint64
 	var latestRV atomic.Pointer[string]
 	initialRV := "0"
 	latestRV.Store(&initialRV)
+	bgErrCh := make(chan error, 1)
 
-	switch loadType {
-	case loadNone:
-	case loadWatcher:
-		startBackgroundWatchers(ctx, store, data, 10, readIndexed, &workersWg, stopBackgroundLoadCh, &watchEvents)
-	case loadLister:
-		startBackgroundListers(ctx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects, "", &latestRV)
-	case loadListerExactRV:
-		startBackgroundListers(ctx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects, metav1.ResourceVersionMatchExact, &latestRV)
-	case loadListerNotOlderThan:
-		startBackgroundListers(ctx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects, metav1.ResourceVersionMatchNotOlderThan, &latestRV)
-	case loadWatchList:
-		startBackgroundWatchListers(ctx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects)
-	default:
-		panic(fmt.Sprintf("Unknown load type: %s", loadType))
+	if customLoad != nil {
+		startBackgroundCustomLoad(bgCtx, customLoad, &workersWg, &customOps, bgErrCh)
+	} else {
+		switch loadType {
+		case loadNone:
+		case loadWatcher:
+			startBackgroundWatchers(bgCtx, store, data, 10, readIndexed, &workersWg, stopBackgroundLoadCh, &watchEvents)
+		case loadLister:
+			startBackgroundListers(bgCtx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects, "", &latestRV)
+		case loadListerExactRV:
+			startBackgroundListers(bgCtx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects, metav1.ResourceVersionMatchExact, &latestRV)
+		case loadListerNotOlderThan:
+			startBackgroundListers(bgCtx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects, metav1.ResourceVersionMatchNotOlderThan, &latestRV)
+		case loadWatchList:
+			startBackgroundWatchListers(bgCtx, store, data, 1, readIndexed, &workersWg, stopBackgroundLoadCh, &listCalls, &listObjects)
+		default:
+			panic(fmt.Sprintf("Unknown load type: %s", loadType))
+		}
 	}
 	writes.Store(0)
 	watchEvents.Store(0)
 	listCalls.Store(0)
 	listObjects.Store(0)
+	customOps.Store(0)
+	startMetrics := readRuntimeMetrics()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
@@ -204,17 +281,40 @@ func runBenchmarkWriteThroughput(ctx context.Context, b *testing.B, store storag
 		}
 	})
 	elapsedSeconds := b.Elapsed().Seconds()
+	endMetrics := readRuntimeMetrics()
 	require.NoError(b, waitForConsistent(ctx, store))
 	b.ReportMetric(float64(writes.Load())/elapsedSeconds, "writes/s")
+	if elapsedSeconds > 0 {
+		if endMetrics.allocBytes >= startMetrics.allocBytes {
+			b.ReportMetric(float64(endMetrics.allocBytes-startMetrics.allocBytes)/1e6/elapsedSeconds, "alloc-MB/s")
+		}
+		if endMetrics.gcCPU >= startMetrics.gcCPU {
+			b.ReportMetric((endMetrics.gcCPU-startMetrics.gcCPU)/elapsedSeconds, "gc-cpu-s/s")
+		}
+		if endMetrics.mutexWait >= startMetrics.mutexWait {
+			b.ReportMetric((endMetrics.mutexWait-startMetrics.mutexWait)/elapsedSeconds, "mutex-wait-s/s")
+		}
+	}
 
 	stopBackgroundLoad()
+	select {
+	case err := <-bgErrCh:
+		b.Fatalf("background load %q failed: %v", loadType, err)
+	default:
+	}
 
-	switch loadType {
-	case loadWatcher:
-		b.ReportMetric(float64(watchEvents.Load())/elapsedSeconds, "watch-events/s")
-	case loadLister, loadListerExactRV, loadListerNotOlderThan, loadWatchList:
-		b.ReportMetric(float64(listCalls.Load())/elapsedSeconds, "list-calls/s")
-		b.ReportMetric(float64(listObjects.Load())/elapsedSeconds, "list-objs/s")
+	if customLoad != nil {
+		if customLoad.MetricName != "" {
+			b.ReportMetric(float64(customOps.Load())/elapsedSeconds, customLoad.MetricName)
+		}
+	} else {
+		switch loadType {
+		case loadWatcher:
+			b.ReportMetric(float64(watchEvents.Load())/elapsedSeconds, "watch-events/s")
+		case loadLister, loadListerExactRV, loadListerNotOlderThan, loadWatchList:
+			b.ReportMetric(float64(listCalls.Load())/elapsedSeconds, "list-calls/s")
+			b.ReportMetric(float64(listObjects.Load())/elapsedSeconds, "list-objs/s")
+		}
 	}
 
 	if tracker != nil {
