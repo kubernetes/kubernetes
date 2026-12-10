@@ -20,6 +20,7 @@ limitations under the License.
 package mount
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -98,6 +99,24 @@ type MounterForceUnmounter interface {
 	// after given timeout.
 	UnmountWithForce(target string, umountTimeout time.Duration) error
 }
+
+// ContextMounter extends Interface with context-aware mount methods so callers
+// can cancel or time out a hanging mount command.
+type ContextMounter interface {
+	Interface
+	// MountContext is like Mount but honors ctx cancellation/deadline.
+	MountContext(ctx context.Context, source string, target string, fstype string, options []string) error
+	// MountSensitiveContext is like MountSensitive but honors ctx cancellation/deadline.
+	MountSensitiveContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error
+	// MountSensitiveWithoutSystemdContext is like MountSensitiveWithoutSystemd but honors ctx cancellation/deadline.
+	MountSensitiveWithoutSystemdContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error
+	// MountSensitiveWithoutSystemdWithMountFlagsContext is like MountSensitiveWithoutSystemdWithMountFlags
+	// but honors ctx cancellation/deadline.
+	MountSensitiveWithoutSystemdWithMountFlagsContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error
+}
+
+// Compile-time check to ensure Mounter satisfies ContextMounter.
+var _ ContextMounter = &Mounter{}
 
 // MountPoint represents a single line in /proc/mounts or /etc/fstab.
 type MountPoint struct {
