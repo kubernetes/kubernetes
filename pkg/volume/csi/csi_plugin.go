@@ -23,11 +23,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	api "k8s.io/api/core/v1"
@@ -67,7 +67,7 @@ const (
 type csiPlugin struct {
 	host                      volume.VolumeHost
 	csiDriverLister           storagelisters.CSIDriverLister
-	csiDriverInformer         cache.SharedIndexInformer
+	csiDriverInformer         cache.TypedSharedIndexInformer[*storage.CSIDriver]
 	serviceAccountTokenGetter func(namespace, name string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error)
 	volumeAttachmentLister    storagelisters.VolumeAttachmentLister
 }
@@ -101,16 +101,6 @@ var csiNodeUpdaterVar *csiNodeUpdater
 // pluginwatcher module in kubelet
 var PluginHandler = &RegistrationHandler{}
 
-// driverLocks serializes the registration, unregistration and node info flow changes of each CSI driver.
-var driverLocks sync.Map
-
-func lockDriver(driverName string) (unlock func()) {
-	l, _ := driverLocks.LoadOrStore(driverName, &sync.Mutex{})
-	mu := l.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
-}
-
 // ValidatePlugin is called by kubelet's plugin watcher upon detection
 // of a new registration socket opened by CSI Driver registrar side car.
 func (h *RegistrationHandler) ValidatePlugin(ctx context.Context, pluginName string, endpoint string, versions []string) error {
@@ -134,43 +124,28 @@ func (h *RegistrationHandler) RegisterPlugin(ctx context.Context, pluginName str
 		return err
 	}
 
-	var timeout time.Duration
-	if pluginClientTimeout == nil {
-		timeout = csiTimeout
-	} else {
-		timeout = *pluginClientTimeout
-	}
-
-	newCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	if pluginName == "" {
 		return errors.New("driver name is empty")
 	}
-	unlock := lockDriver(pluginName)
-	defer unlock()
-	csi := newCsiDriverClientForEndpoint(csiDriverName(pluginName), endpoint)
 
-	// Choose the flow before storing the driver, so that node info updates see the right flow.
-	nodeInfoFromController, err := h.nodeInfoFromController(newCtx, csi, pluginName)
-	if err != nil {
+	csiDriver, err := h.csiPlugin.getCSIDriver(pluginName)
+	switch {
+	case err == nil:
+	case apierrors.IsNotFound(err):
+		csiDriver = nil
+	default:
 		if unregErr := unregisterDriver(ctx, pluginName); unregErr != nil {
 			klog.Error(log("registrationHandler.RegisterPlugin failed to unregister plugin due to previous error: %v", unregErr))
 		}
 		return err
 	}
 
-	// Storing endpoint of newly registered CSI driver into the map, where CSI driver name will be the key
-	// all other CSI components will be able to get the actual socket of CSI drivers by its name.
 	driver := Driver{
 		endpoint:                endpoint,
+		timeout:                 ptr.Deref(pluginClientTimeout, csiTimeout),
 		highestSupportedVersion: highestSupportedVersion,
-		nodeInfoFromController:  nodeInfoFromController,
 	}
-	csiDrivers.Set(pluginName, driver)
-
-	err = h.installDriver(newCtx, csi, pluginName, nodeInfoFromController)
-	if err != nil {
+	if err := syncNodeInfoFromController(ctx, nim, pluginName, driver, csiDriver); err != nil {
 		if unregErr := unregisterDriver(ctx, pluginName); unregErr != nil {
 			klog.Error(log("registrationHandler.RegisterPlugin failed to unregister plugin due to previous error: %v", unregErr))
 		}
@@ -178,7 +153,7 @@ func (h *RegistrationHandler) RegisterPlugin(ctx context.Context, pluginName str
 	}
 
 	if csiNodeUpdaterVar != nil {
-		csiNodeUpdaterVar.syncDriverUpdater(pluginName)
+		csiNodeUpdaterVar.start(pluginName)
 	}
 
 	return nil
@@ -186,7 +161,7 @@ func (h *RegistrationHandler) RegisterPlugin(ctx context.Context, pluginName str
 
 // installDriver gets the node information of a newly registered CSI driver and records it in
 // the cluster.
-func (h *RegistrationHandler) installDriver(ctx context.Context, csi *csiDriverClient, pluginName string, nodeInfoFromController bool) error {
+func installDriver(ctx context.Context, nim *nodeinfomanager.NodeInfoManager, csi *csiDriverClient, pluginName string, nodeInfoFromController bool) error {
 	driverNodeID, maxVolumePerNode, accessibleTopology, err := csi.NodeGetInfo(ctx, nodeInfoFromController)
 	if err != nil {
 		return fmt.Errorf("NodeGetInfo failed: %w", err)
@@ -202,76 +177,55 @@ func (h *RegistrationHandler) installDriver(ctx context.Context, csi *csiDriverC
 
 // nodeInfoFromController returns true if the topology and volume attachment limit of the CSI
 // driver are reported by its controller through ControllerGetNodeInfo instead of NodeGetInfo.
-func (h *RegistrationHandler) nodeInfoFromController(ctx context.Context, csi *csiDriverClient, pluginName string) (bool, error) {
-	if !utilfeature.DefaultFeatureGate.Enabled(features.CSIControllerGetNodeInfo) {
-		return false, nil
-	}
-
-	supported, err := csi.NodeSupportsNodeInfoFromController(ctx)
-	if err != nil {
-		return false, fmt.Errorf("failed to check for NODE_INFO_FROM_CONTROLLER capability: %w", err)
-	}
-	if !supported {
-		return false, nil
+func nodeInfoFromController(nodeSupports bool, csidriver *storage.CSIDriver) bool {
+	if !nodeSupports {
+		return false
 	}
 
 	// ControllerGetNodeInfo is called by external-attacher, which handles only drivers that
 	// require attach. A missing CSIDriver object means that attach is required.
-	skipAttach, err := h.csiPlugin.skipAttach(pluginName)
-	if err != nil {
-		return false, err
-	}
-	return !skipAttach, nil
+	return csidriver == nil || ptr.Deref(csidriver.Spec.AttachRequired, true)
 }
 
-// syncNodeInfoFromController chooses the flow of a registered CSI driver again when its CSIDriver
-// object is created. CSIDriver.attachRequired is immutable, so only a new object can change the flow.
-func (h *RegistrationHandler) syncNodeInfoFromController(pluginName string) {
-	unlock := lockDriver(pluginName)
-	defer unlock()
-
-	driver, ok := csiDrivers.Get(pluginName)
-	if !ok {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), csiTimeout)
+// syncNodeInfoFromController chooses the flow of the node info of a registered CSI driver and
+// installs the driver into CSINode. It is called on registration, and again when the updater
+// detects that the flow changed: CSIDriver.attachRequired is immutable, so the flow of an
+// installed driver only changes when its CSIDriver object is created or deleted.
+func syncNodeInfoFromController(ctx context.Context, nim *nodeinfomanager.NodeInfoManager, pluginName string, driver Driver, csiDriver *storage.CSIDriver) error {
+	ctx, cancel := context.WithTimeout(ctx, driver.timeout)
 	defer cancel()
 	csi := newCsiDriverClientForEndpoint(csiDriverName(pluginName), driver.endpoint)
-	nodeInfoFromController, err := h.nodeInfoFromController(ctx, csi, pluginName)
-	if err != nil {
-		klog.Error(log("failed to choose the node info flow of CSI driver %s: %v", pluginName, err))
-		return
-	}
-	if nodeInfoFromController == driver.nodeInfoFromController {
-		return
+
+	if utilfeature.DefaultFeatureGate.Enabled(features.CSIControllerGetNodeInfo) {
+		supports, err := csi.NodeSupportsNodeInfoFromController(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to check for NODE_INFO_FROM_CONTROLLER capability: %w", err)
+		}
+		driver.nodeSupportsNodeInfoFromController = supports
+		driver.nodeInfoFromController = nodeInfoFromController(supports, csiDriver)
 	}
 
-	if err := h.installDriver(ctx, csi, pluginName, nodeInfoFromController); err != nil {
-		klog.Error(log("failed to switch the node info flow of CSI driver %s: %v", pluginName, err))
-		return
+	if err := installDriver(ctx, nim, csi, pluginName, driver.nodeInfoFromController); err != nil {
+		return fmt.Errorf("failed to install to CSINode: %w", err)
 	}
-	driver.nodeInfoFromController = nodeInfoFromController
+	// Choose the flow before storing the driver, so that node info updates see the right flow.
 	csiDrivers.Set(pluginName, driver)
-	if csiNodeUpdaterVar != nil {
-		csiNodeUpdaterVar.syncDriverUpdater(pluginName)
-	}
+	return nil
 }
 
-func updateCSIDriver(pluginName string) error {
+func updateCSIDriver(ctx context.Context, nim *nodeinfomanager.NodeInfoManager, pluginName string) error {
 	driver, ok := csiDrivers.Get(pluginName)
-	if ok && driver.nodeInfoFromController {
+	if !ok {
+		return fmt.Errorf("driver name %s not found in the list of registered CSI drivers", pluginName)
+	}
+	if driver.nodeInfoFromController {
 		// external-attacher updates the volume attachment limit of this driver.
 		klog.V(4).Info(log("skipping NodeGetInfo for CSI driver %s, it reports its node info through ControllerGetNodeInfo", pluginName))
 		return nil
 	}
 
-	csi, err := newCsiDriverClient(csiDriverName(pluginName))
-	if err != nil {
-		return fmt.Errorf("failed to create CSI client for driver %q: %w", pluginName, err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), csiTimeout)
+	csi := newCsiDriverClientForEndpoint(csiDriverName(pluginName), driver.endpoint)
+	ctx, cancel := context.WithTimeout(ctx, driver.timeout)
 	defer cancel()
 
 	driverNodeID, maxVolumePerNode, accessibleTopology, err := csi.NodeGetInfo(ctx, false /* controllerGetNodeInfo */)
@@ -319,7 +273,7 @@ func (p *csiPlugin) VerifyExhaustedResource(spec *volume.Spec) bool {
 
 	if isResourceExhaustError(attachment) {
 		klog.V(4).InfoS("Detected ResourceExhausted error for volume", "pluginName", pluginName, "volumeHandle", volumeHandle)
-		if err := updateCSIDriver(pluginName); err != nil {
+		if err := updateCSIDriver(context.TODO(), nim, pluginName); err != nil {
 			klog.ErrorS(err, "Failed to update CSIDriver", "pluginName", pluginName)
 		}
 		return true
@@ -365,14 +319,11 @@ func (h *RegistrationHandler) validateVersions(callerName, pluginName string, en
 // it is no longer available
 func (h *RegistrationHandler) DeRegisterPlugin(ctx context.Context, pluginName, endpoint string) {
 	klog.Info(log("registrationHandler.DeRegisterPlugin request for plugin %s, endpoint %s", pluginName, endpoint))
-	unlock := lockDriver(pluginName)
-	defer unlock()
+	if csiNodeUpdaterVar != nil {
+		csiNodeUpdaterVar.join(pluginName)
+	}
 	if err := unregisterDriver(ctx, pluginName); err != nil {
 		klog.Error(log("registrationHandler.DeRegisterPlugin failed: %v", err))
-	}
-
-	if csiNodeUpdaterVar != nil {
-		csiNodeUpdaterVar.syncDriverUpdater(pluginName)
 	}
 }
 
@@ -415,7 +366,7 @@ func (p *csiPlugin) Init(host volume.VolumeHost) error {
 			if informerFactory == nil {
 				klog.Error(log("InformerFactory not found on KubeletVolumeHost"))
 			} else {
-				p.csiDriverInformer = informerFactory.Storage().V1().CSIDrivers().Informer()
+				p.csiDriverInformer = informerFactory.Storage().V1().CSIDrivers().TypedInformer()
 			}
 		}
 	}
@@ -456,7 +407,7 @@ func (p *csiPlugin) Init(host volume.VolumeHost) error {
 	return nil
 }
 
-func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedIndexInformer) error {
+func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.TypedSharedIndexInformer[*storage.CSIDriver]) error {
 	kvh, ok := host.(volume.KubeletVolumeHost)
 	if !ok {
 		klog.V(4).Info("Cast from VolumeHost to KubeletVolumeHost failed. Skipping CSINode initialization, not running on kubelet")
@@ -512,10 +463,11 @@ func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedInd
 		}
 	}()
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) && csiNodeUpdaterVar == nil {
+	if (utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) ||
+		utilfeature.DefaultFeatureGate.Enabled(features.CSIControllerGetNodeInfo)) && csiNodeUpdaterVar == nil {
 		if csiDriverInformer != nil {
 			var err error
-			csiNodeUpdaterVar, err = NewCSINodeUpdater(csiDriverInformer)
+			csiNodeUpdaterVar, err = NewCSINodeUpdater(context.Background(), nim, csiDriverInformer)
 			if err != nil {
 				klog.ErrorS(err, "Failed to create CSINodeUpdater")
 			} else {
