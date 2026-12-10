@@ -127,6 +127,14 @@ func BeforeCreate(strategy RESTCreateStrategy, ctx context.Context, obj runtime.
 
 	strategy.PrepareForCreate(ctx, obj)
 
+	if dm, ok := strategy.(DeclarativeDropFieldsStrategy); ok {
+		var dvConfig DeclarativeValidationConfig
+		if dv, ok := strategy.(DeclarativeValidationStrategy); ok {
+			dvConfig = dv.DeclarativeValidationConfig(ctx, obj, nil)
+		}
+		dm.DropFieldsDeclaratively(ctx, obj, nil, operation.Create, dvConfig)
+	}
+
 	errs := ValidateCreate(ctx, obj, strategy)
 	if len(errs) != 0 {
 		return errors.NewInvalid(kind.GroupKind(), objectMeta.GetName(), errs)

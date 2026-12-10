@@ -135,6 +135,14 @@ func BeforeUpdate(strategy RESTUpdateStrategy, ctx context.Context, obj, old run
 
 	strategy.PrepareForUpdate(ctx, obj, old)
 
+	if dm, ok := strategy.(DeclarativeDropFieldsStrategy); ok {
+		var dvConfig DeclarativeValidationConfig
+		if dv, ok := strategy.(DeclarativeValidationStrategy); ok {
+			dvConfig = dv.DeclarativeValidationConfig(ctx, obj, old)
+		}
+		dm.DropFieldsDeclaratively(ctx, obj, old, operation.Update, dvConfig)
+	}
+
 	// Use the existing UID if none is provided
 	if len(objectMeta.GetUID()) == 0 {
 		objectMeta.SetUID(oldMeta.GetUID())
