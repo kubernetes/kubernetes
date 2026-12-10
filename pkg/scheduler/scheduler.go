@@ -190,6 +190,9 @@ type ScheduleResult struct {
 	FeasibleNodes int
 	// The nominating info for scheduling cycle.
 	nominatingInfo *fwk.NominatingInfo
+	// skipPermitPlugins indicates that Permit plugins and WaitOnPermit should be
+	// skipped when preparing for and running the binding cycle (used for PodGroup pods).
+	skipPermitPlugins bool
 }
 
 // WithComponentConfigVersion sets the component config version to the

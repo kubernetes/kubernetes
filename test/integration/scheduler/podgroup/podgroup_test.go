@@ -1631,3 +1631,128 @@ func TestPodGroupPostFilterIteration(t *testing.T) {
 		})
 	}
 }
+
+type mockPermitPlugin struct {
+	lock       sync.Mutex
+	calledPods sets.Set[string]
+}
+
+var _ framework.PermitPlugin = &mockPermitPlugin{}
+
+func (m *mockPermitPlugin) Name() string {
+	return "MockPermit"
+}
+
+func (m *mockPermitPlugin) Permit(_ context.Context, _ framework.CycleState, pod *v1.Pod, _ string) (*framework.Status, time.Duration) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	if m.calledPods == nil {
+		m.calledPods = sets.New[string]()
+	}
+	m.calledPods.Insert(pod.Name)
+	return framework.NewStatus(framework.Unschedulable, "rejected by mock permit"), 0
+}
+
+func (m *mockPermitPlugin) getCalledPods() sets.Set[string] {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	return m.calledPods.Clone()
+}
+
+// TestPermitNotCalled verifies that Permit plugins are not invoked for pods scheduled as part
+// of a PodGroup (Gang or Basic) or CompositePodGroup, while standalone pods scheduled by the
+// same profile still run Permit plugins.
+func TestPermitNotCalled(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.GenericWorkload:                 true,
+		features.TopologyAwareWorkloadScheduling: true,
+		features.CompositePodGroup:               true,
+	})
+
+	mockPlugin := &mockPermitPlugin{}
+	registry := frameworkruntime.Registry{
+		mockPlugin.Name(): func(_ context.Context, _ runtime.Object, _ framework.Handle) (framework.Plugin, error) {
+			return mockPlugin, nil
+		},
+	}
+
+	cfg := configtesting.V1ToInternalWithDefaults(t, configv1.KubeSchedulerConfiguration{
+		Profiles: []configv1.KubeSchedulerProfile{{
+			SchedulerName: ptr.To(v1.DefaultSchedulerName),
+			Plugins: &configv1.Plugins{
+				Permit: configv1.PluginSet{
+					Enabled: []configv1.Plugin{
+						{Name: mockPlugin.Name()},
+					},
+				},
+			},
+		}},
+	})
+
+	testCtx := schedulerutils.InitTestSchedulerWithNS(t, "permit-not-called",
+		scheduler.WithFrameworkOutOfTreeRegistry(registry),
+		scheduler.WithProfiles(cfg.Profiles...),
+	)
+	cs, ns := testCtx.Client(), testCtx.Namespace()
+
+	node := st.MakeNode().Name("node").Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "10"}).Obj()
+	if _, err := cs.CoreV1().Nodes().Create(testCtx, node, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create node: %v", err)
+	}
+
+	// Create a gang PodGroup, a basic PodGroup, and a CompositePodGroup hierarchy.
+	gangPG := st.MakePodGroup().Namespace(ns).Name("gang-pg").MinCount(2).Obj()
+	basicPG := st.MakePodGroup().Namespace(ns).Name("basic-pg").BasicPolicy().Obj()
+	cpg := st.MakeCompositePodGroup().Namespace(ns).Name("root-cpg").WorkloadRef("wl", "root-t").MinGroupCount(1).Obj()
+	childPG := st.MakePodGroup().Namespace(ns).Name("child-pg").WorkloadRef("wl", "child-t").ParentCompositePodGroup("root-cpg").MinCount(2).Obj()
+
+	if _, err := cs.SchedulingV1beta1().PodGroups(ns).Create(testCtx, gangPG, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create gang PodGroup: %v", err)
+	}
+	if _, err := cs.SchedulingV1beta1().PodGroups(ns).Create(testCtx, basicPG, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create basic PodGroup: %v", err)
+	}
+	if _, err := cs.SchedulingV1beta1().CompositePodGroups(ns).Create(testCtx, cpg, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create CompositePodGroup: %v", err)
+	}
+	if _, err := cs.SchedulingV1beta1().PodGroups(ns).Create(testCtx, childPG, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create child PodGroup: %v", err)
+	}
+
+	groupPods := []*v1.Pod{
+		st.MakePod().Namespace(ns).Name("gang-pod-1").Container("image").PodGroupName("gang-pg").Obj(),
+		st.MakePod().Namespace(ns).Name("gang-pod-2").Container("image").PodGroupName("gang-pg").Obj(),
+		st.MakePod().Namespace(ns).Name("basic-pod-1").Container("image").PodGroupName("basic-pg").Obj(),
+		st.MakePod().Namespace(ns).Name("cpg-pod-1").Container("image").PodGroupName("child-pg").Obj(),
+		st.MakePod().Namespace(ns).Name("cpg-pod-2").Container("image").PodGroupName("child-pg").Obj(),
+	}
+	for _, p := range groupPods {
+		if _, err := cs.CoreV1().Pods(ns).Create(testCtx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("Failed to create pod %s: %v", p.Name, err)
+		}
+	}
+
+	for _, p := range groupPods {
+		if err := wait.PollUntilContextTimeout(testCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false,
+			schedulerutils.PodScheduled(cs, ns, p.Name)); err != nil {
+			t.Fatalf("Failed waiting for PodGroup pod %s to be scheduled: %v", p.Name, err)
+		}
+	}
+
+	if called := mockPlugin.getCalledPods(); called.Len() != 0 {
+		t.Fatalf("MockPermit was called for PodGroup pods %v, expected none", sets.List(called))
+	}
+
+	// Verify standalone pods on the same scheduler profile still invoke Permit plugins.
+	standalonePod := st.MakePod().Namespace(ns).Name("standalone-pod").Container("image").Obj()
+	if _, err := cs.CoreV1().Pods(ns).Create(testCtx, standalonePod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create standalone pod: %v", err)
+	}
+	if err := wait.PollUntilContextTimeout(testCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false,
+		schedulerutils.PodUnschedulable(cs, ns, standalonePod.Name)); err != nil {
+		t.Fatalf("Expected standalone pod to be rejected by Permit plugin: %v", err)
+	}
+	if called := mockPlugin.getCalledPods(); !called.Equal(sets.New(standalonePod.Name)) {
+		t.Fatalf("Unexpected MockPermit invocations: got %v, want [%s]", sets.List(called), standalonePod.Name)
+	}
+}
