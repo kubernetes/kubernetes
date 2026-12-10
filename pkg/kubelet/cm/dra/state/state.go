@@ -21,6 +21,7 @@ import (
 	"time"
 
 	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -40,6 +41,20 @@ type ClaimInfoState struct {
 
 	// PodUIDs is a set of pod UIDs that reference a resource
 	PodUIDs sets.Set[string]
+
+	// AllocationTimestamp is the AllocationResult.AllocationTimestamp of the
+	// claim when this entry was created. It is nil in checkpoints written by
+	// older kubelets and for claims allocated without a timestamp. In those
+	// cases the entry is matched by UID only and the timestamp gets replaced.
+	//
+	// The intent is to detect the following situation:
+	// - Claim gets prepared.
+	// - Pod is force-deleted and the same claim gets allocated again for a second pod.
+	// - Second pod skips NodePrepareResources because the claim is still considered prepared.
+	//
+	// This does not provide a 100% fool-proof protection because the timestamp
+	// has only second resolution and is not always set.
+	AllocationTimestamp *metav1.Time `json:",omitempty"`
 
 	// DriverState contains information about all drivers which have allocation
 	// results in the claim, even if they don't provide devices for their results.
