@@ -31,12 +31,16 @@ import (
 	"k8s.io/utils/clock"
 )
 
+type eventActionBroadcaster interface {
+	ActionOrDrop(action watch.EventType, obj runtime.Object) (bool, error)
+}
+
 type recorderImpl struct {
 	scheme              *runtime.Scheme
 	reportingController string
 	reportingInstance   string
-	*watch.Broadcaster
-	clock clock.Clock
+	Broadcaster         eventActionBroadcaster
+	clock               clock.Clock
 }
 
 var _ EventRecorder = &recorderImpl{}
@@ -95,7 +99,7 @@ func (recorder *recorderImpl) eventf(logger klog.Logger, regarding runtime.Objec
 	// when we go to shut down this broadcaster.  Just drop events if we get overloaded,
 	// and log an error if that happens (we've configured the broadcaster to drop
 	// outgoing events anyway).
-	sent, err := recorder.ActionOrDrop(watch.Added, event)
+	sent, err := recorder.Broadcaster.ActionOrDrop(watch.Added, event)
 	if err != nil {
 		logger.Error(err, "Unable to record event (will not retry!)")
 		return
