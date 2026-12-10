@@ -27,14 +27,11 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	clientset "k8s.io/client-go/kubernetes"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/ktesting"
 	configv1 "k8s.io/kube-scheduler/config/v1"
@@ -1179,7 +1176,7 @@ func TestPodGroupScheduling(t *testing.T) {
 						if testCtx.DynInformerFactory != nil {
 							testCtx.DynInformerFactory.Shutdown()
 						}
-						cleanupPodGroupTestResources(t, cleanupCtx, testCtx.Client(), ns)
+						schedulerutils.CleanupPodGroupTestResources(cleanupCtx, testCtx.Client(), t, ns)
 					})
 
 					nodes := []*v1.Node{node}
@@ -1203,68 +1200,6 @@ func TestPodGroupScheduling(t *testing.T) {
 				})
 			}
 		})
-	}
-}
-
-// cleanupPodGroupTestResources deletes pods, podgroups, and workloads (which outlive their deleted namespace without a namespace controller) and cluster-scoped nodes.
-func cleanupPodGroupTestResources(t *testing.T, ctx context.Context, cs clientset.Interface, ns string) {
-	t.Helper()
-
-	if err := cs.CoreV1().Pods(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
-		t.Fatalf("Failed to delete pods in namespace %s: %v", ns, err)
-	}
-	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true,
-		schedulerutils.PodsCleanedUp(cs, ns)); err != nil {
-		t.Fatalf("Failed to wait for pods in namespace %s to be deleted: %v", ns, err)
-	}
-
-	// PodGroupProtection admission adds a finalizer and no controller removes it here.
-	pgs, err := cs.SchedulingV1beta1().PodGroups(ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		t.Fatalf("Failed to list podgroups in namespace %s: %v", ns, err)
-	}
-	for i := range pgs.Items {
-		if _, err := cs.SchedulingV1beta1().PodGroups(ns).Patch(ctx, pgs.Items[i].Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			t.Fatalf("Failed to remove finalizers from podgroup %s/%s: %v", ns, pgs.Items[i].Name, err)
-		}
-	}
-	if err := cs.SchedulingV1beta1().PodGroups(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
-		t.Fatalf("Failed to delete podgroups in namespace %s: %v", ns, err)
-	}
-	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
-		pgs, err := cs.SchedulingV1beta1().PodGroups(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return false, err
-		}
-		return len(pgs.Items) == 0, nil
-	}); err != nil {
-		t.Fatalf("Failed to wait for podgroups in namespace %s to be deleted: %v", ns, err)
-	}
-
-	if err := cs.SchedulingV1beta1().Workloads(ns).DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
-		t.Fatalf("Failed to delete workloads in namespace %s: %v", ns, err)
-	}
-	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
-		workloads, err := cs.SchedulingV1beta1().Workloads(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return false, err
-		}
-		return len(workloads.Items) == 0, nil
-	}); err != nil {
-		t.Fatalf("Failed to wait for workloads in namespace %s to be deleted: %v", ns, err)
-	}
-
-	if err := cs.CoreV1().Nodes().DeleteCollection(ctx, *metav1.NewDeleteOptions(0), metav1.ListOptions{}); err != nil {
-		t.Fatalf("Failed to delete nodes: %v", err)
-	}
-	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
-		nodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return false, err
-		}
-		return len(nodes.Items) == 0, nil
-	}); err != nil {
-		t.Fatalf("Failed to wait for nodes to be deleted: %v", err)
 	}
 }
 
