@@ -650,7 +650,6 @@ linters:
         - elseif
         # The following have few (single-digit) occurrences left in k/k and wouldn't be too onerous to enable
         - exitAfterDefer
-        - sloppyLen
     modernize:
       # List of analyzers to disable.
       # By default, all analyzers are enabled but in
