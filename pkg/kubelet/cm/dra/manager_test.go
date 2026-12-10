@@ -86,6 +86,8 @@ type fakeDRADriverGRPCServer struct {
 	unprepareResourcesResponse *drapb.NodeUnprepareResourcesResponse
 	watchResourcesResponses    chan *drahealthv1.NodeWatchResourcesResponse
 	watchResourcesError        error
+	// prepareHook, if set, is called at the start of NodePrepareResources.
+	prepareHook func(req *drapb.NodePrepareResourcesRequest)
 }
 
 var gatherWithoutDurations = metricstestutil.GathererFunc(func() ([]*metricstestutil.MetricFamily, error) {
@@ -105,6 +107,10 @@ var gatherWithoutDurations = metricstestutil.GathererFunc(func() ([]*metricstest
 
 func (s *fakeDRADriverGRPCServer) NodePrepareResources(ctx context.Context, req *drapb.NodePrepareResourcesRequest) (*drapb.NodePrepareResourcesResponse, error) {
 	s.prepareResourceCalls.Add(1)
+
+	if s.prepareHook != nil {
+		s.prepareHook(req)
+	}
 
 	if s.timeout != nil {
 		time.Sleep(*s.timeout)
@@ -1537,6 +1543,78 @@ func TestPrepareResourcesWithUnpreparingClaim(t *testing.T) {
 		"other pod's reference must survive")
 	assert.True(t, cached.isUnpreparing(),
 		"unpreparing flag must still be set")
+}
+
+// TestUnprepareResourcesWhilePreparing is a regression test for
+// reconcileLoop unpreparing a force-deleted pod while its prepareResources is
+// still waiting for NodePrepareResources. The unprepare must wait, otherwise
+// the driver may handle it before the prepare, and the cache entry could be
+// deleted and replaced by a claim with the same name while the prepare is
+// still writing into it.
+func TestUnprepareResourcesWhilePreparing(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+
+	manager, err := NewManager(logger, fakeKubeClient, t.TempDir())
+	require.NoError(t, err)
+	defer manager.Stop()
+	manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+
+	podA := genTestPodWithClaims(claimName)
+	podB := genTestPodWithClaims(claimName)
+	claimA := genTestClaim(claimName, driverName, deviceName, string(podA.UID))
+	claimB := genTestClaim(claimName, driverName, deviceName, string(podB.UID))
+	claimB.UID = "replacement-uid"
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claimA, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, nil, nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	// Registered after teardownFn, so it runs first: stopping the server
+	// waits for the blocked handler.
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	draServerInfo.server.prepareHook = func(*drapb.NodePrepareResourcesRequest) {
+		close(entered)
+		<-release
+	}
+
+	plg := manager.GetWatcherHandler()
+	require.NoError(t, plg.RegisterPlugin(tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+
+	errPrepare := make(chan error, 1)
+	go func() { errPrepare <- manager.PrepareResources(tCtx, podA) }()
+	<-entered
+
+	// What reconcileLoop does once pod A is no longer active.
+	err = manager.unprepareResources(tCtx, podA.UID, namespace, []string{claimName})
+	require.ErrorContains(t, err, "still being prepared")
+	assert.Equal(t, uint32(0), draServerInfo.server.unprepareResourceCalls.Load(), "driver must not be called")
+
+	// A claim with the same name cannot take over the entry of pod A.
+	require.NoError(t, fakeKubeClient.ResourceV1().ResourceClaims(namespace).Delete(tCtx, claimName, metav1.DeleteOptions{}))
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claimB, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.ErrorContains(t, manager.PrepareResources(tCtx, podB), "still exists")
+
+	releaseOnce()
+	require.NoError(t, <-errPrepare)
+	claimInfo, exists := manager.cache.get(claimName, namespace)
+	require.True(t, exists)
+	assert.Equal(t, claimA.UID, claimInfo.ClaimUID)
+	assert.True(t, claimInfo.isPrepared())
+	assert.Equal(t,
+		[]kubecontainer.CDIDevice{{Name: driverName + "/" + driverClassName + "=claim-" + string(claimA.UID)}},
+		claimInfo.cdiDevicesAsList(""))
+
+	// Once the prepare is done, the retry succeeds.
+	require.NoError(t, manager.unprepareResources(tCtx, podA.UID, namespace, []string{claimName}))
+	assert.Equal(t, uint32(1), draServerInfo.server.unprepareResourceCalls.Load())
+	assert.False(t, manager.cache.contains(claimName, namespace))
 }
 
 func TestUnprepareResources(t *testing.T) {
