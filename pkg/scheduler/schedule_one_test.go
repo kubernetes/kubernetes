@@ -812,6 +812,8 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			expectPodInBackoffQ: testPod,
 			expectError:         fmt.Errorf(`running Permit plugin "FakePermit": %w`, permitErr),
 			eventReason:         "FailedScheduling",
+			// Permit plugins are not invoked for PodGroup pods.
+			scheduleAsPodGroup: new(false),
 		},
 		{
 			name:    "permit failed with status code rejected",
@@ -826,6 +828,8 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			expectPodInUnschedulable: testPod,
 			expectError:              makePredicateError("1 rejected on permit"),
 			eventReason:              "FailedScheduling",
+			// Permit plugins are not invoked for PodGroup pods.
+			scheduleAsPodGroup: new(false),
 		},
 		{
 			name:    "nominated node name is not set, permit plugin is working, but the feature gate NominatedNodeNameForExpectation is disabled",
@@ -836,7 +840,7 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			podToAdmit:                             &podToAdmit{pluginName: "FakePermit", pod: testPod.UID},
 			mockScheduleResult:                     scheduleResultOk,
 			nominatedNodeNameForExpectationEnabled: ptr.To(false),
-			// PodGroup scheduling cycle treats Wait status from Permit as unschedulable.
+			// Permit plugins are not invoked for PodGroup pods.
 			scheduleAsPodGroup: ptr.To(false),
 			expectAssumedPod:   assignedTestPod,
 			expectBind:         fakeBinding,
@@ -855,7 +859,7 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			// So, it's safe to run this test with asyncAPICallsEnabled = false only.
 			asyncAPICallsEnabled:                   ptr.To(false),
 			nominatedNodeNameForExpectationEnabled: ptr.To(true),
-			// PodGroup scheduling cycle treats Wait status from Permit as unschedulable.
+			// Permit plugins are not invoked for PodGroup pods.
 			scheduleAsPodGroup: ptr.To(false),
 			expectAssumedPod:   assignedTestPod,
 			expectBind:         fakeBinding,
@@ -2753,6 +2757,7 @@ func TestScheduleOneMarksPodAsProcessedBeforePreBind(t *testing.T) {
 type FakeFramework struct {
 	framework.Framework
 	queue               internalqueue.SchedulingQueue
+	willWaitOnPermitFn  func(context.Context, *v1.Pod) bool
 	waitOnPermitFn      func(context.Context, *v1.Pod) *fwk.Status
 	runPreBindPluginsFn func(context.Context, fwk.CycleState, *v1.Pod, string) *fwk.Status
 }
@@ -2769,12 +2774,25 @@ func NewFakeFramework(ctx context.Context, schedQueue internalqueue.SchedulingQu
 		err
 }
 
+func (ff *FakeFramework) WillWaitOnPermit(ctx context.Context, pod *v1.Pod) bool {
+	if ff.willWaitOnPermitFn != nil {
+		return ff.willWaitOnPermitFn(ctx, pod)
+	}
+	return ff.Framework.WillWaitOnPermit(ctx, pod)
+}
+
 func (ff *FakeFramework) WaitOnPermit(ctx context.Context, pod *v1.Pod) *fwk.Status {
-	return ff.waitOnPermitFn(ctx, pod)
+	if ff.waitOnPermitFn != nil {
+		return ff.waitOnPermitFn(ctx, pod)
+	}
+	return ff.Framework.WaitOnPermit(ctx, pod)
 }
 
 func (ff *FakeFramework) RunPreBindPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
-	return ff.runPreBindPluginsFn(ctx, state, pod, nodeName)
+	if ff.runPreBindPluginsFn != nil {
+		return ff.runPreBindPluginsFn(ctx, state, pod, nodeName)
+	}
+	return ff.Framework.RunPreBindPlugins(ctx, state, pod, nodeName)
 }
 
 func podListContainsPod(list []*v1.Pod, pod *v1.Pod) bool {
@@ -6976,4 +6994,246 @@ func TestRunFailureHandlerPreparesNominations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSkipPermitPluginsInBinding(t *testing.T) {
+	t.Run("prepareForBindingCycle", func(t *testing.T) {
+		tests := []struct {
+			name              string
+			skipPermitPlugins bool
+			permitStatus      *fwk.Status
+			permitTimeout     time.Duration
+			wantSuccess       bool
+			wantPermitCalled  bool
+			wantWaitingPod    bool
+		}{
+			{
+				name:              "skipPermitPlugins skips rejecting Permit plugin",
+				skipPermitPlugins: true,
+				permitStatus:      fwk.NewStatus(fwk.Unschedulable, "rejected"),
+				wantSuccess:       true,
+				wantPermitCalled:  false,
+				wantWaitingPod:    false,
+			},
+			{
+				name:              "skipPermitPlugins skips waiting Permit plugin",
+				skipPermitPlugins: true,
+				permitStatus:      fwk.NewStatus(fwk.Wait, "waiting"),
+				permitTimeout:     time.Minute,
+				wantSuccess:       true,
+				wantPermitCalled:  false,
+				wantWaitingPod:    false,
+			},
+			{
+				name:              "skipPermitPlugins skips erroring Permit plugin",
+				skipPermitPlugins: true,
+				permitStatus:      fwk.NewStatus(fwk.Error, "error"),
+				wantSuccess:       true,
+				wantPermitCalled:  false,
+				wantWaitingPod:    false,
+			},
+			{
+				name:              "standalone pod runs rejecting Permit plugin",
+				skipPermitPlugins: false,
+				permitStatus:      fwk.NewStatus(fwk.Unschedulable, "rejected"),
+				wantSuccess:       false,
+				wantPermitCalled:  true,
+				wantWaitingPod:    false,
+			},
+			{
+				name:              "standalone pod runs waiting Permit plugin",
+				skipPermitPlugins: false,
+				permitStatus:      fwk.NewStatus(fwk.Wait, "waiting"),
+				permitTimeout:     time.Minute,
+				wantSuccess:       true,
+				wantPermitCalled:  true,
+				wantWaitingPod:    true,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				logger, ctx := ktesting.NewTestContext(t)
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				testNode := st.MakeNode().Name("node1").Obj()
+				pod := st.MakePod().Name("pod1").Namespace("default").UID("pod1").SchedulerName(testSchedulerName).Obj()
+				client := clientsetfake.NewClientset(testNode, pod)
+				informerFactory := informers.NewSharedInformerFactory(client, 0)
+				informerFactory.StartWithContext(ctx)
+				informerFactory.WaitForCacheSyncWithContext(ctx)
+
+				permitPlugin := &recordingPermitPlugin{
+					status:  tt.permitStatus,
+					timeout: tt.permitTimeout,
+				}
+				cache := internalcache.New(ctx, nil, false, false)
+				cache.AddNode(logger, testNode)
+				queue := internalqueue.NewTestQueue(ctx, nil)
+				snapshot := internalcache.NewEmptySnapshot()
+				waitingPods := frameworkruntime.NewWaitingPodsMap()
+
+				schedFwk, err := tf.NewFramework(ctx,
+					[]tf.RegisterPluginFunc{
+						tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+						tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+						tf.RegisterPermitPlugin(permitPlugin.Name(), func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+							return permitPlugin, nil
+						}),
+					},
+					testSchedulerName,
+					frameworkruntime.WithClientSet(client),
+					frameworkruntime.WithInformerFactory(informerFactory),
+					frameworkruntime.WithEventRecorder(events.NewFakeRecorder(100)),
+					frameworkruntime.WithSnapshotSharedLister(snapshot),
+					frameworkruntime.WithPodNominator(queue),
+					frameworkruntime.WithWaitingPods(waitingPods),
+				)
+				if err != nil {
+					t.Fatalf("Failed to create framework: %v", err)
+				}
+
+				sched := &Scheduler{
+					Cache:            cache,
+					SchedulingQueue:  queue,
+					nodeInfoSnapshot: snapshot,
+					Profiles:         profile.Map{testSchedulerName: schedFwk},
+					client:           client,
+				}
+				if err := sched.initAlgorithm(); err != nil {
+					t.Fatalf("Failed to initialize algorithm: %v", err)
+				}
+
+				podInfo, err := framework.NewPodInfo(pod)
+				if err != nil {
+					t.Fatalf("Failed to create PodInfo: %v", err)
+				}
+				qPodInfo := &framework.QueuedPodInfo{PodInfo: podInfo}
+				result := ScheduleResult{
+					SuggestedHost:     testNode.Name,
+					skipPermitPlugins: tt.skipPermitPlugins,
+				}
+
+				_, status := sched.prepareForBindingCycle(ctx, framework.NewCycleState(), schedFwk, qPodInfo, framework.NewPodsToActivate(), result)
+				if tt.wantWaitingPod {
+					defer schedFwk.RejectWaitingPod(pod.UID)
+				}
+				if status.IsSuccess() != tt.wantSuccess {
+					t.Errorf("prepareForBindingCycle status.IsSuccess() = %v (status=%v), want %v", status.IsSuccess(), status, tt.wantSuccess)
+				}
+				if gotCalled := len(permitPlugin.calledPods()) > 0; gotCalled != tt.wantPermitCalled {
+					t.Errorf("Permit plugin called = %v, want %v", gotCalled, tt.wantPermitCalled)
+				}
+				if gotWaiting := schedFwk.GetWaitingPod(pod.UID) != nil; gotWaiting != tt.wantWaitingPod {
+					t.Errorf("GetWaitingPod != nil: got %v, want %v", gotWaiting, tt.wantWaitingPod)
+				}
+			})
+		}
+	})
+
+	t.Run("bindingCycle", func(t *testing.T) {
+		tests := []struct {
+			name                 string
+			skipPermitPlugins    bool
+			wantWillWaitCalled   bool
+			wantWaitOnPermitCall bool
+			wantStatusCode       fwk.Code
+			wantStatusPatch      bool
+		}{
+			{
+				name:                 "skipPermitPlugins skips WillWaitOnPermit and WaitOnPermit",
+				skipPermitPlugins:    true,
+				wantWillWaitCalled:   false,
+				wantWaitOnPermitCall: false,
+				wantStatusCode:       fwk.Success,
+				wantStatusPatch:      false,
+			},
+			{
+				name:                 "standalone pod checks WillWaitOnPermit and runs WaitOnPermit",
+				skipPermitPlugins:    false,
+				wantWillWaitCalled:   true,
+				wantWaitOnPermitCall: true,
+				wantStatusCode:       fwk.Unschedulable,
+				wantStatusPatch:      true,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				_, ctx := ktesting.NewTestContext(t)
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				pod := st.MakePod().Name("pod1").Namespace("default").UID("pod1").SchedulerName(testSchedulerName).Obj()
+				client := clientsetfake.NewClientset(pod)
+				var patchedStatus bool
+				client.PrependReactor("patch", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() == "status" {
+						patchedStatus = true
+					}
+					return false, nil, nil
+				})
+				informerFactory := informers.NewSharedInformerFactory(client, 0)
+				informerFactory.StartWithContext(ctx)
+				informerFactory.WaitForCacheSyncWithContext(ctx)
+
+				queue := internalqueue.NewTestQueue(ctx, nil)
+				fakeFwk, err := NewFakeFramework(ctx, queue,
+					[]tf.RegisterPluginFunc{
+						tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+						tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+					},
+					testSchedulerName,
+					frameworkruntime.WithClientSet(client),
+					frameworkruntime.WithInformerFactory(informerFactory),
+					frameworkruntime.WithEventRecorder(events.NewFakeRecorder(100)),
+					frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+					frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+				)
+				if err != nil {
+					t.Fatalf("Failed to create FakeFramework: %v", err)
+				}
+
+				var willWaitCalled, waitOnPermitCalled bool
+				fakeFwk.willWaitOnPermitFn = func(_ context.Context, _ *v1.Pod) bool {
+					willWaitCalled = true
+					return true
+				}
+				fakeFwk.waitOnPermitFn = func(_ context.Context, _ *v1.Pod) *fwk.Status {
+					waitOnPermitCalled = true
+					return fwk.NewStatus(fwk.Unschedulable, "rejected while waiting").WithPlugin("FakePermit")
+				}
+
+				sched := &Scheduler{
+					client:                                 client,
+					SchedulingQueue:                        queue,
+					nominatedNodeNameForExpectationEnabled: true,
+				}
+				podInfo, err := framework.NewPodInfo(pod)
+				if err != nil {
+					t.Fatalf("Failed to create PodInfo: %v", err)
+				}
+				assumedPodInfo := &framework.QueuedPodInfo{PodInfo: podInfo}
+				result := ScheduleResult{
+					SuggestedHost:     "node1",
+					skipPermitPlugins: tt.skipPermitPlugins,
+				}
+
+				status := sched.bindingCycle(ctx, framework.NewCycleState(), fakeFwk, result, assumedPodInfo, time.Now(), framework.NewPodsToActivate())
+				if status.Code() != tt.wantStatusCode {
+					t.Errorf("bindingCycle status code = %v (status=%v), want %v", status.Code(), status, tt.wantStatusCode)
+				}
+				if willWaitCalled != tt.wantWillWaitCalled {
+					t.Errorf("WillWaitOnPermit called = %v, want %v", willWaitCalled, tt.wantWillWaitCalled)
+				}
+				if waitOnPermitCalled != tt.wantWaitOnPermitCall {
+					t.Errorf("WaitOnPermit called = %v, want %v", waitOnPermitCalled, tt.wantWaitOnPermitCall)
+				}
+				if patchedStatus != tt.wantStatusPatch {
+					t.Errorf("Pod status patched for NominatedNodeName = %v, want %v", patchedStatus, tt.wantStatusPatch)
+				}
+			})
+		}
+	})
 }

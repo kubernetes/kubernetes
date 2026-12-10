@@ -240,33 +240,35 @@ func (sched *Scheduler) prepareForBindingCycle(
 	assumedPod := assumedPodInfo.Pod
 
 	// Run "permit" plugins.
-	pluginsWaitTime, runPermitStatus := schedFramework.RunPermitPlugins(ctx, state, assumedPod, scheduleResult.SuggestedHost)
-	if runPermitStatus.IsWait() {
-		schedFramework.AddWaitingPod(assumedPod, pluginsWaitTime)
-	} else if !runPermitStatus.IsSuccess() {
-		// trigger un-reserve plugins to clean up state associated with the reserved Pod
-		err := sched.algorithm.UnreserveAndForgetFromCache(ctx, state, schedFramework, assumedPodInfo, scheduleResult.SuggestedHost)
-		if err != nil {
-			utilruntime.HandleErrorWithContext(ctx, err, "ForgetPod failed")
-		}
-
-		if runPermitStatus.IsRejected() {
-			fitErr := &framework.FitError{
-				NumAllNodes: 1,
-				Pod:         podInfo.Pod,
-				Diagnosis: framework.Diagnosis{
-					NodeToStatus: framework.NewDefaultNodeToStatus(),
-				},
+	if !scheduleResult.skipPermitPlugins {
+		pluginsWaitTime, runPermitStatus := schedFramework.RunPermitPlugins(ctx, state, assumedPod, scheduleResult.SuggestedHost)
+		if runPermitStatus.IsWait() {
+			schedFramework.AddWaitingPod(assumedPod, pluginsWaitTime)
+		} else if !runPermitStatus.IsSuccess() {
+			// trigger un-reserve plugins to clean up state associated with the reserved Pod
+			err := sched.algorithm.UnreserveAndForgetFromCache(ctx, state, schedFramework, assumedPodInfo, scheduleResult.SuggestedHost)
+			if err != nil {
+				utilruntime.HandleErrorWithContext(ctx, err, "ForgetPod failed")
 			}
-			fitErr.Diagnosis.NodeToStatus.Set(scheduleResult.SuggestedHost, runPermitStatus)
-			fitErr.Diagnosis.AddPluginStatus(runPermitStatus)
-			return assumedPodInfo, fwk.NewStatus(runPermitStatus.Code()).WithError(fitErr)
-		}
 
-		return assumedPodInfo, runPermitStatus
+			if runPermitStatus.IsRejected() {
+				fitErr := &framework.FitError{
+					NumAllNodes: 1,
+					Pod:         podInfo.Pod,
+					Diagnosis: framework.Diagnosis{
+						NodeToStatus: framework.NewDefaultNodeToStatus(),
+					},
+				}
+				fitErr.Diagnosis.NodeToStatus.Set(scheduleResult.SuggestedHost, runPermitStatus)
+				fitErr.Diagnosis.AddPluginStatus(runPermitStatus)
+				return assumedPodInfo, fwk.NewStatus(runPermitStatus.Code()).WithError(fitErr)
+			}
+
+			return assumedPodInfo, runPermitStatus
+		}
 	}
 	if schedFramework.TracksNominationInMemory(assumedPod) && sched.SchedulingQueue != nil {
-		// Reserve and Permit succeeded, which ends the nomination that
+		// Reserve (and Permit, if run) succeeded, which ends the nomination that
 		// AssumeAndReserveInCache kept.
 		sched.SchedulingQueue.ClearNominationForAssumedPod(klog.FromContext(ctx), assumedPod)
 	}
@@ -370,7 +372,7 @@ func (sched *Scheduler) bindingCycle(
 			preFlightStatus.IsRejected() {
 			return preFlightStatus
 		}
-		if preFlightStatus.IsSuccess() || schedFramework.WillWaitOnPermit(ctx, assumedPod) {
+		if preFlightStatus.IsSuccess() || (!scheduleResult.skipPermitPlugins && schedFramework.WillWaitOnPermit(ctx, assumedPod)) {
 			// Add NominatedNodeName to tell the external components (e.g., the cluster autoscaler) that the pod is about to be bound to the node.
 			// We only do this when any of WaitOnPermit or PreBind will work because otherwise the pod will be soon bound anyway.
 			if err := updatePod(ctx, sched.client, schedFramework.APICacher(), assumedPod, nil, &fwk.NominatingInfo{
@@ -384,20 +386,22 @@ func (sched *Scheduler) bindingCycle(
 	}
 
 	// Run "permit" plugins.
-	if status := schedFramework.WaitOnPermit(ctx, assumedPod); !status.IsSuccess() {
-		if status.IsRejected() {
-			fitErr := &framework.FitError{
-				NumAllNodes: 1,
-				Pod:         assumedPodInfo.Pod,
-				Diagnosis: framework.Diagnosis{
-					NodeToStatus:         framework.NewDefaultNodeToStatus(),
-					UnschedulablePlugins: sets.New(status.Plugin()),
-				},
+	if !scheduleResult.skipPermitPlugins {
+		if status := schedFramework.WaitOnPermit(ctx, assumedPod); !status.IsSuccess() {
+			if status.IsRejected() {
+				fitErr := &framework.FitError{
+					NumAllNodes: 1,
+					Pod:         assumedPodInfo.Pod,
+					Diagnosis: framework.Diagnosis{
+						NodeToStatus:         framework.NewDefaultNodeToStatus(),
+						UnschedulablePlugins: sets.New(status.Plugin()),
+					},
+				}
+				fitErr.Diagnosis.NodeToStatus.Set(scheduleResult.SuggestedHost, status)
+				return fwk.NewStatus(status.Code()).WithError(fitErr)
 			}
-			fitErr.Diagnosis.NodeToStatus.Set(scheduleResult.SuggestedHost, status)
-			return fwk.NewStatus(status.Code()).WithError(fitErr)
+			return status
 		}
-		return status
 	}
 
 	// Any failures after this point cannot lead to the Pod being considered unschedulable.

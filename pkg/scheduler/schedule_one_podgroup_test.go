@@ -3856,7 +3856,7 @@ type podGroupStateTrackerPlugin struct {
 	mu                  sync.Mutex
 	syncReserveCount    int
 	asyncReserveCount   int
-	asyncPermitCount    int
+	permitCount         int
 	syncUnreserveCount  int
 	asyncUnreserveCount int
 	unreserveError      error
@@ -3894,12 +3894,7 @@ func (u *podGroupStateTrackerPlugin) Permit(ctx context.Context, state fwk.Cycle
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if p.Name == u.podToTrack {
-		if state.GetPodGroupCycleState() == nil {
-			if state.GetPlacementCycleState() != nil {
-				return fwk.AsStatus(fmt.Errorf("PlacementCycleState should not be set in Permit")), 0
-			}
-			u.asyncPermitCount++
-		}
+		u.permitCount++
 	}
 	return nil, 0
 }
@@ -3930,7 +3925,8 @@ func (u *podGroupStateTrackerPlugin) Bind(ctx context.Context, state fwk.CycleSt
 }
 
 // Verify that PodGroupCycleState is accessible to Reserve plugins during synchronous Reserve and Unreserve
-// (e.g. gang scheduling rollback), but is stripped prior to Permit, preparation for binding, and asynchronous binding.
+// (e.g. gang scheduling rollback), but is stripped prior to preparation for binding and asynchronous binding.
+// Also verify that Permit plugins are never invoked for PodGroup pods.
 // IMPORTANT: The dynamicresources (DRA / devicemanagement) plugin relies on this contract in Unreserve
 // to distinguish synchronous gang rollbacks from asynchronous binding failures when releasing pending allocations.
 func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
@@ -3943,7 +3939,6 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 		failBind             bool
 		expectSyncReserve    int
 		expectAsyncReserve   int
-		expectPermit         int
 		expectSyncUnreserve  int
 		expectAsyncUnreserve int
 	}{
@@ -3954,7 +3949,6 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			failBind:             false,
 			expectSyncReserve:    1,
 			expectAsyncReserve:   0,
-			expectPermit:         0,
 			expectSyncUnreserve:  1,
 			expectAsyncUnreserve: 0,
 		},
@@ -3965,7 +3959,6 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			failBind:             true,
 			expectSyncReserve:    1,
 			expectAsyncReserve:   1,
-			expectPermit:         1,
 			expectSyncUnreserve:  1,
 			expectAsyncUnreserve: 1,
 		},
@@ -4081,7 +4074,7 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			trackerPlugin.mu.Lock()
 			syncReserveCount := trackerPlugin.syncReserveCount
 			asyncReserveCount := trackerPlugin.asyncReserveCount
-			permitCount := trackerPlugin.asyncPermitCount
+			permitCount := trackerPlugin.permitCount
 			syncUnreserveCount := trackerPlugin.syncUnreserveCount
 			asyncUnreserveCount := trackerPlugin.asyncUnreserveCount
 			unreserveError := trackerPlugin.unreserveError
@@ -4093,8 +4086,8 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			if asyncReserveCount != tt.expectAsyncReserve {
 				t.Errorf("Expected async Reserve count to be %d, got %d", tt.expectAsyncReserve, asyncReserveCount)
 			}
-			if permitCount != tt.expectPermit {
-				t.Errorf("Expected Permit count to be %d, got %d", tt.expectPermit, permitCount)
+			if permitCount != 0 {
+				t.Errorf("Expected Permit count to be 0 for PodGroup pods, got %d", permitCount)
 			}
 			if syncUnreserveCount != tt.expectSyncUnreserve {
 				t.Errorf("Expected sync Unreserve count to be %d, got %d", tt.expectSyncUnreserve, syncUnreserveCount)
@@ -7313,5 +7306,235 @@ func TestScheduleOnePodGroup_AttemptAndLatencyMetrics(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+type recordingPermitPlugin struct {
+	mu      sync.Mutex
+	status  *fwk.Status
+	timeout time.Duration
+	called  []string
+}
+
+var _ fwk.PermitPlugin = &recordingPermitPlugin{}
+
+func (p *recordingPermitPlugin) Name() string { return "RecordingPermitPlugin" }
+
+func (p *recordingPermitPlugin) Permit(_ context.Context, _ fwk.CycleState, pod *v1.Pod, _ string) (*fwk.Status, time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.called = append(p.called, pod.Name)
+	return p.status.Clone(), p.timeout
+}
+
+func (p *recordingPermitPlugin) calledPods() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.called...)
+}
+
+// TestScheduleOnePodGroup_SkipPermit verifies that Permit plugins are not invoked
+// for PodGroup or CompositePodGroup pods, while standalone pods scheduled by the
+// same scheduler profile still run Permit plugins.
+func TestScheduleOnePodGroup_SkipPermit(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.GenericWorkload:                 true,
+		features.TopologyAwareWorkloadScheduling: true,
+		features.CompositePodGroup:               true,
+	})
+
+	permitStatuses := []struct {
+		name    string
+		status  *fwk.Status
+		timeout time.Duration
+	}{
+		{
+			name:   "Unschedulable",
+			status: fwk.NewStatus(fwk.Unschedulable, "rejected by permit"),
+		},
+		{
+			name:    "Wait",
+			status:  fwk.NewStatus(fwk.Wait, "waiting on permit"),
+			timeout: time.Minute,
+		},
+		{
+			name:   "Error",
+			status: fwk.NewStatus(fwk.Error, "permit internal error"),
+		},
+	}
+
+	groupKinds := []struct {
+		name      string
+		buildTree func(cache internalcache.Cache, client *clientsetfake.Clientset) (*framework.QueuedPodGroupInfo, []string)
+	}{
+		{
+			name: "GangPodGroup",
+			buildTree: func(cache internalcache.Cache, client *clientsetfake.Clientset) (*framework.QueuedPodGroupInfo, []string) {
+				pg := st.MakePodGroup().Name("pg").Namespace("default").UID("pg").MinCount(2).Obj()
+				p1 := st.MakePod().Name("p1").Namespace("default").UID("p1").PodGroupName("pg").SchedulerName("test-scheduler").Obj()
+				p2 := st.MakePod().Name("p2").Namespace("default").UID("p2").PodGroupName("pg").SchedulerName("test-scheduler").Obj()
+				cache.AddGenericPodGroup(fwk.NewGenericPodGroup(pg))
+				qInfo1 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p1}}
+				qInfo2 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p2}}
+				pgi := &framework.PodGroupInfo{GenericPodGroup: fwk.NewGenericPodGroup(pg)}
+				return newQueuedPodGroupInfo(pgi, qInfo1, qInfo2), []string{"p1", "p2"}
+			},
+		},
+		{
+			name: "BasicPodGroup",
+			buildTree: func(cache internalcache.Cache, client *clientsetfake.Clientset) (*framework.QueuedPodGroupInfo, []string) {
+				pg := st.MakePodGroup().Name("pg").Namespace("default").UID("pg").BasicPolicy().Obj()
+				p1 := st.MakePod().Name("p1").Namespace("default").UID("p1").PodGroupName("pg").SchedulerName("test-scheduler").Obj()
+				cache.AddGenericPodGroup(fwk.NewGenericPodGroup(pg))
+				qInfo1 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p1}}
+				pgi := &framework.PodGroupInfo{GenericPodGroup: fwk.NewGenericPodGroup(pg)}
+				return newQueuedPodGroupInfo(pgi, qInfo1), []string{"p1"}
+			},
+		},
+		{
+			name: "CompositePodGroup",
+			buildTree: func(cache internalcache.Cache, client *clientsetfake.Clientset) (*framework.QueuedPodGroupInfo, []string) {
+				cpg := st.MakeCompositePodGroup().Name("cpg").Namespace("default").UID("cpg").WorkloadRef("wl", "t1").MinGroupCount(1).Obj()
+				childPG := st.MakePodGroup().Name("child-pg").Namespace("default").UID("child-pg").WorkloadRef("wl", "t1").ParentCompositePodGroup("cpg").MinCount(2).Obj()
+				p1 := st.MakePod().Name("p1").Namespace("default").UID("p1").PodGroupName("child-pg").SchedulerName("test-scheduler").Obj()
+				p2 := st.MakePod().Name("p2").Namespace("default").UID("p2").PodGroupName("child-pg").SchedulerName("test-scheduler").Obj()
+				cache.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(cpg))
+				cache.AddGenericPodGroup(fwk.NewGenericPodGroup(childPG))
+				qInfo1 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p1}}
+				qInfo2 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p2}}
+				childInfo := &framework.PodGroupInfo{GenericPodGroup: fwk.NewGenericPodGroup(childPG)}
+				rootInfo := framework.NewPodGroupInfo(fwk.NewGenericCompositePodGroup(cpg), childInfo)
+				return newQueuedPodGroupInfo(rootInfo, qInfo1, qInfo2), []string{"p1", "p2"}
+			},
+		},
+	}
+
+	for _, kind := range groupKinds {
+		for _, ps := range permitStatuses {
+			t.Run(fmt.Sprintf("%s/%s", kind.name, ps.name), func(t *testing.T) {
+				logger, ctx := ktesting.NewTestContext(t)
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				testNode := st.MakeNode().Name("node1").Obj()
+				client := clientsetfake.NewClientset(testNode)
+				bindChan := setupBindChan(client, 4)
+
+				informerFactory := informers.NewSharedInformerFactory(client, 0)
+				informerFactory.StartWithContext(ctx)
+				informerFactory.WaitForCacheSyncWithContext(ctx)
+
+				cache := internalcache.New(ctx, nil, true, true /* CompositePodGroup */)
+				cache.AddNode(logger, testNode)
+				queue := internalqueue.NewTestQueue(ctx, nil)
+				snapshot := internalcache.NewEmptySnapshot()
+				waitingPods := frameworkruntime.NewWaitingPodsMap()
+
+				permitPlugin := &recordingPermitPlugin{
+					status:  ps.status,
+					timeout: ps.timeout,
+				}
+				registry := frameworkruntime.Registry{
+					queuesort.Name:      queuesort.New,
+					defaultbinder.Name:  defaultbinder.New,
+					gangscheduling.Name: frameworkruntime.FactoryAdapter(feature.Features{EnableGenericWorkload: true}, gangscheduling.New),
+					permitPlugin.Name(): func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+						return permitPlugin, nil
+					},
+				}
+				profileCfg := config.KubeSchedulerProfile{
+					SchedulerName: "test-scheduler",
+					Plugins: &config.Plugins{
+						QueueSort:         config.PluginSet{Enabled: []config.Plugin{{Name: queuesort.Name}}},
+						Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: permitPlugin.Name()}}},
+						PlacementFeasible: config.PluginSet{Enabled: []config.Plugin{{Name: gangscheduling.Name}}},
+						Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: defaultbinder.Name}}},
+					},
+				}
+				schedFwk, err := frameworkruntime.NewFramework(ctx, registry, &profileCfg,
+					frameworkruntime.WithClientSet(client),
+					frameworkruntime.WithInformerFactory(informerFactory),
+					frameworkruntime.WithEventRecorder(events.NewFakeRecorder(100)),
+					frameworkruntime.WithSnapshotSharedLister(snapshot),
+					frameworkruntime.WithPodGroupManager(cache),
+					frameworkruntime.WithPodActivator(queue),
+					frameworkruntime.WithPodNominator(queue),
+					frameworkruntime.WithWaitingPods(waitingPods),
+					frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+				)
+				if err != nil {
+					t.Fatalf("Failed to create framework: %v", err)
+				}
+
+				var (
+					failedMu   sync.Mutex
+					failedPods []string
+				)
+				sched := &Scheduler{
+					Profiles:         profile.Map{"test-scheduler": schedFwk},
+					SchedulingQueue:  queue,
+					Cache:            cache,
+					nodeInfoSnapshot: snapshot,
+					client:           client,
+					FailureHandler: func(_ context.Context, _ framework.Framework, p *framework.QueuedPodInfo, _ *fwk.Status, _ *fwk.NominatingInfo, _ time.Time) {
+						failedMu.Lock()
+						failedPods = append(failedPods, p.Pod.Name)
+						failedMu.Unlock()
+					},
+				}
+				if err := sched.initAlgorithm(); err != nil {
+					t.Fatalf("Failed to initialize algorithm: %v", err)
+				}
+				sched.SchedulePod = func(_ context.Context, _ framework.Framework, _ fwk.CycleState, _ *framework.QueuedPodInfo) (ScheduleResult, error) {
+					return ScheduleResult{SuggestedHost: testNode.Name}, nil
+				}
+
+				podGroupInfo, wantBoundNames := kind.buildTree(cache, client)
+				sched.scheduleOnePodGroup(ctx, podGroupInfo)
+
+				bound := waitForExpectedBindings(t, bindChan, len(wantBoundNames))
+				if want := sets.New(wantBoundNames...); !bound.Equal(want) {
+					t.Fatalf("Unexpected bound pods: got %v, want %v", sets.List(bound), sets.List(want))
+				}
+				if called := permitPlugin.calledPods(); len(called) != 0 {
+					t.Fatalf("Expected Permit plugin not to be called for PodGroup pods, got calls for: %v", called)
+				}
+				for pInfo := range podGroupInfo.ForEachPodInfo() {
+					if schedFwk.GetWaitingPod(pInfo.Pod.UID) != nil {
+						t.Errorf("PodGroup pod %q should not be in waitingPods", pInfo.Pod.Name)
+					}
+				}
+
+				// Verify standalone pods on the same scheduler/profile still invoke Permit.
+				standalonePod := st.MakePod().Name("standalone").Namespace("default").UID("standalone").SchedulerName("test-scheduler").Obj()
+				standaloneInfo := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: standalonePod}}
+				sched.scheduleOnePod(ctx, standaloneInfo)
+
+				if diff := cmp.Diff([]string{"standalone"}, permitPlugin.calledPods()); diff != "" {
+					t.Errorf("Unexpected Permit plugin calls after standalone pod (-want,+got):\n%s", diff)
+				}
+				if ps.status.IsWait() {
+					wp := schedFwk.GetWaitingPod(standalonePod.UID)
+					if wp == nil {
+						t.Fatalf("Expected standalone pod to be in waitingPods when Permit returns Wait")
+					}
+					// Unblock and drain the async binding goroutine before test teardown.
+					wp.Reject(permitPlugin.Name(), "cleanup")
+					if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+						failedMu.Lock()
+						defer failedMu.Unlock()
+						return len(failedPods) > 0, nil
+					}); err != nil {
+						t.Fatalf("Timed out waiting for rejected standalone pod failure handler: %v", err)
+					}
+				}
+				failedMu.Lock()
+				gotFailed := append([]string(nil), failedPods...)
+				failedMu.Unlock()
+				if diff := cmp.Diff([]string{"standalone"}, gotFailed); diff != "" {
+					t.Errorf("Expected standalone pod to fail Permit (-want,+got):\n%s", diff)
+				}
+			})
+		}
 	}
 }

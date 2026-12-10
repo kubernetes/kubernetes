@@ -626,6 +626,8 @@ func (sched *Scheduler) submitPodGroupResult(ctx context.Context, schedFwk frame
 				// Disable pod group scheduling in cycle state before binding.
 				podCtx.state.SetPodGroupCycleState(nil)
 				podCtx.state.SetPlacementCycleState(nil)
+				// Permit plugins are not run for PodGroup pods.
+				podResult.scheduleResult.skipPermitPlugins = true
 				// Schedule result is applied for pod and its binding cycle executes.
 				assumedPodInfo, status := sched.prepareForBindingCycle(ctx, podCtx.state, schedFwk, pInfo, podCtx.podsToActivate, podResult.scheduleResult)
 				if !status.IsSuccess() {
