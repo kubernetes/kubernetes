@@ -133,11 +133,12 @@ func (c *CRDFinalizer) sync(ctx context.Context, key string) error {
 		Message: "CustomResource deletion is in progress",
 	})
 	crd, err = c.crdClient.CustomResourceDefinitions().UpdateStatus(ctx, crd, metav1.UpdateOptions{})
-	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-		// deleted or changed in the meantime, we'll get called again
+	if apierrors.IsNotFound(err) {
+		// deleted in the meantime, nothing to do
 		return nil
 	}
 	if err != nil {
+		// Conflicts must be requeued. updateCustomResourceDefinition ignores Terminating-only changes, so no guarantee we'll get called again.
 		return err
 	}
 
@@ -171,10 +172,11 @@ func (c *CRDFinalizer) sync(ctx context.Context, key string) error {
 
 	apiextensionshelpers.CRDRemoveFinalizer(crd, apiextensionsv1.CustomResourceCleanupFinalizer)
 	_, err = c.crdClient.CustomResourceDefinitions().UpdateStatus(ctx, crd, metav1.UpdateOptions{})
-	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-		// deleted or changed in the meantime, we'll get called again
+	if apierrors.IsNotFound(err) {
+		// deleted in the meantime, nothing to do
 		return nil
 	}
+	// Conflicts must be requeued. updateCustomResourceDefinition ignores Terminating-only changes, so no guarantee we'll get called again.
 	return err
 }
 
