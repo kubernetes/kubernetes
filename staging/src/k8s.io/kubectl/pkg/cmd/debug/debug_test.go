@@ -3040,3 +3040,63 @@ func TestCompleteAndValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestDisplayWarning(t *testing.T) {
+	tests := []struct {
+		name               string
+		podSecurityContext *corev1.PodSecurityContext
+		container          *corev1.Container
+		expectWarning      bool
+	}{
+		{
+			// A manifest passed with -f is decoded locally, so a manifest that
+			// does not set spec.securityContext leaves the pointer nil.
+			name:               "pod without securityContext",
+			podSecurityContext: nil,
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "pod securityContext without runAsUser",
+			podSecurityContext: &corev1.PodSecurityContext{},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "pod runs as root",
+			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "non-root pod, privileged debug container",
+			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      true,
+		},
+		{
+			name:               "non-root pod, plain debug container",
+			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{}},
+			expectWarning:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ioStreams, _, _, errOut := genericiooptions.NewTestIOStreams()
+			o := &DebugOptions{IOStreams: ioStreams}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+				Spec:       corev1.PodSpec{SecurityContext: tc.podSecurityContext},
+			}
+
+			o.displayWarning(tc.container, pod)
+
+			gotWarning := strings.Contains(errOut.String(), "capabilities granted by debug profile may not work")
+			if gotWarning != tc.expectWarning {
+				t.Errorf("displayWarning() warning = %v, want %v, stderr: %q", gotWarning, tc.expectWarning, errOut.String())
+			}
+		})
+	}
+}
