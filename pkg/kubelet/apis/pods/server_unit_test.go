@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	compmetrics "k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/testutil"
@@ -54,8 +55,11 @@ import (
 	apisgrpc "k8s.io/kubernetes/pkg/kubelet/apis/grpc"
 	podsapi "k8s.io/kubernetes/pkg/kubelet/apis/pods"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
 	kubepodtest "k8s.io/kubernetes/pkg/kubelet/pod/testing"
+	podstatus "k8s.io/kubernetes/pkg/kubelet/status"
 	statustest "k8s.io/kubernetes/pkg/kubelet/status/testing"
+	kubeletutil "k8s.io/kubernetes/pkg/kubelet/util"
 )
 
 func TestStartEventLoop(t *testing.T) {
@@ -666,4 +670,122 @@ func assertErrorWithCode(t *testing.T, err error, expectedCode codes.Code, expec
 	require.True(t, ok)
 	assert.Equal(t, expectedCode, st.Code())
 	assert.Contains(t, st.Message(), expectedMsg)
+}
+
+func TestWatchPodsMetadataUpdates(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodsAPI, true)
+	logger, tCtx := ktesting.NewTestContext(t)
+
+	podManager := kubepod.NewBasicPodManager()
+	statusManager := podstatus.NewManager(
+		&fake.Clientset{},
+		podManager,
+		&statustest.FakePodDeletionSafetyProvider{},
+		kubeletutil.NewPodStartupLatencyTracker(),
+	)
+	broadcaster := podsapi.NewBroadcaster(tCtx)
+	server := podsapi.NewPodsServerForTest(broadcaster, podManager, statusManager)
+	statusManager.AddPodUpdateNotifier(server)
+
+	streamCtx, cancel := context.WithCancel(tCtx)
+	mockStream := &MockWatchPodsServer{
+		Ctx:     streamCtx,
+		EventCh: make(chan *podsv1alpha1.WatchPodsEvent, 20),
+	}
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = server.WatchPods(&podsv1alpha1.WatchPodsRequest{}, mockStream)
+	}()
+	defer func() {
+		cancel()
+		<-watchDone
+	}()
+
+	// Wait for INITIAL_SYNC_COMPLETE (no pods exist yet).
+	select {
+	case event := <-mockStream.EventCh:
+		assert.Equal(t, podsv1alpha1.EventType_INITIAL_SYNC_COMPLETE, event.Type)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for INITIAL_SYNC_COMPLETE")
+	}
+
+	recvPodEvent := func(expectedType podsv1alpha1.EventType) *v1.Pod {
+		t.Helper()
+		select {
+		case event := <-mockStream.EventCh:
+			require.Equal(t, expectedType, event.Type)
+			podOut := &v1.Pod{}
+			require.NoError(t, podOut.Unmarshal(event.Pod))
+			return podOut
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %v event", expectedType)
+			return nil
+		}
+	}
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:         "pod-meta-uid",
+			Name:        "pod-meta",
+			Namespace:   "default",
+			Labels:      map[string]string{"app": "v1"},
+			Annotations: map[string]string{"note": "a1"},
+		},
+	}
+	runningStatus := v1.PodStatus{Phase: v1.PodRunning}
+	podManager.AddPod(pod)
+	statusManager.SetPodStatus(logger, pod, runningStatus)
+
+	addedPod := recvPodEvent(podsv1alpha1.EventType_ADDED)
+	assert.Equal(t, map[string]string{"app": "v1"}, addedPod.Labels)
+	assert.Equal(t, map[string]string{"note": "a1"}, addedPod.Annotations)
+	assert.Equal(t, v1.PodRunning, addedPod.Status.Phase)
+
+	// Label update with unchanged PodStatus must emit MODIFIED.
+	podLabelUpdated := pod.DeepCopy()
+	podLabelUpdated.Labels = map[string]string{"app": "v2", "tier": "backend"}
+	podManager.UpdatePod(podLabelUpdated)
+	statusManager.SetPodStatus(logger, podLabelUpdated, runningStatus)
+
+	modifiedPod := recvPodEvent(podsv1alpha1.EventType_MODIFIED)
+	assert.Equal(t, map[string]string{"app": "v2", "tier": "backend"}, modifiedPod.Labels)
+	assert.Equal(t, map[string]string{"note": "a1"}, modifiedPod.Annotations)
+	assert.Equal(t, v1.PodRunning, modifiedPod.Status.Phase)
+
+	// Annotation update and label removal with unchanged PodStatus must emit MODIFIED.
+	podAnnUpdated := podLabelUpdated.DeepCopy()
+	delete(podAnnUpdated.Labels, "tier")
+	podAnnUpdated.Annotations = map[string]string{"note": "a2"}
+	podManager.UpdatePod(podAnnUpdated)
+	statusManager.SetPodStatus(logger, podAnnUpdated, runningStatus)
+
+	modifiedPod = recvPodEvent(podsv1alpha1.EventType_MODIFIED)
+	assert.Equal(t, map[string]string{"app": "v2"}, modifiedPod.Labels)
+	assert.Equal(t, map[string]string{"note": "a2"}, modifiedPod.Annotations)
+	assert.Equal(t, v1.PodRunning, modifiedPod.Status.Phase)
+
+	// Identical status and metadata must not emit a duplicate event.
+	statusManager.SetPodStatus(logger, podAnnUpdated, runningStatus)
+	select {
+	case event := <-mockStream.EventCh:
+		t.Fatalf("unexpected watch event on unchanged pod: %v", event.Type)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// TerminatePod emits DELETED; subsequent label update must not emit stray events.
+	statusManager.TerminatePod(logger, podAnnUpdated)
+	deletedPod := recvPodEvent(podsv1alpha1.EventType_DELETED)
+	assert.Equal(t, pod.UID, deletedPod.UID)
+
+	terminatedStatus, ok := statusManager.GetPodStatus(pod.UID)
+	require.True(t, ok)
+	podAfterTerm := podAnnUpdated.DeepCopy()
+	podAfterTerm.Labels = map[string]string{"app": "v3"}
+	statusManager.SetPodStatus(logger, podAfterTerm, terminatedStatus)
+	select {
+	case event := <-mockStream.EventCh:
+		t.Fatalf("unexpected watch event after DELETED: %v", event.Type)
+	case <-time.After(100 * time.Millisecond):
+	}
 }

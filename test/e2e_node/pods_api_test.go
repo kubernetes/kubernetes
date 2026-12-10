@@ -634,6 +634,126 @@ var _ = SIGDescribe("Kubelet Pods API", framework.WithSerial(), func() {
 			gomega.Expect(currentStateIdx).To(gomega.Equal(len(expectedStates)-1), "did not observe all expected state transitions (last state seen: %s)", expectedStates[currentStateIdx])
 		})
 
+		ginkgo.It("should emit MODIFIED events on label and annotation updates for a running pod", func(ctx context.Context) {
+			ginkgo.By("watching for pod events")
+			watchCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+			watchClient, err := client.WatchPods(watchCtx, &podsv1alpha1.WatchPodsRequest{})
+			framework.ExpectNoError(err, "failed to watch pods")
+
+			type podEvent struct {
+				eventType podsv1alpha1.EventType
+				pod       *v1.Pod
+			}
+
+			podEventsCh := make(chan podEvent, 1000)
+			initialSyncReceived := make(chan struct{}, 1)
+
+			go func() {
+				defer ginkgo.GinkgoRecover()
+				defer close(podEventsCh)
+				defer close(initialSyncReceived)
+
+				for {
+					event, err := watchClient.Recv()
+					if err != nil {
+						if !errors.Is(err, context.Canceled) && status.Code(err) != codes.Canceled {
+							framework.Logf("Watch client Recv error: %v", err)
+						}
+						return
+					}
+					if event.Type == podsv1alpha1.EventType_INITIAL_SYNC_COMPLETE {
+						select {
+						case initialSyncReceived <- struct{}{}:
+						default:
+						}
+						continue
+					}
+					if event.Pod == nil {
+						continue
+					}
+					var p v1.Pod
+					if err := p.Unmarshal(event.Pod); err != nil {
+						framework.Logf("Failed to unmarshal pod: %v", err)
+						continue
+					}
+					podEventsCh <- podEvent{eventType: event.Type, pod: &p}
+				}
+			}()
+
+			ginkgo.By("waiting for INITIAL_SYNC_COMPLETE event")
+			gomega.Eventually(initialSyncReceived, "30s").Should(gomega.Receive(), "did not receive INITIAL_SYNC_COMPLETE event")
+
+			ginkgo.By("creating a running pod with initial labels and annotations")
+			podName := "metadata-update-pod-" + string(uuid.NewUUID())
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        podName,
+					Namespace:   f.Namespace.Name,
+					Labels:      map[string]string{"state": "initial"},
+					Annotations: map[string]string{"example.com/note": "initial"},
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name:    "test-container",
+							Image:   imageutils.GetE2EImage(imageutils.BusyBox),
+							Command: []string{"sleep", "3600"},
+						},
+					},
+				},
+			}
+			testPod := e2epod.NewPodClient(f).CreateSync(ctx, pod)
+			verifyPodReadyInAPI(ctx, client, testPod.UID)
+
+			waitForModifiedPod := func(desc string, match func(*v1.Pod) bool) {
+				gomega.Eventually(ctx, func() bool {
+					for {
+						select {
+						case e, ok := <-podEventsCh:
+							if !ok {
+								return false
+							}
+							if e.pod.UID != testPod.UID {
+								continue
+							}
+							if e.eventType == podsv1alpha1.EventType_MODIFIED && match(e.pod) {
+								return true
+							}
+						default:
+							return false
+						}
+					}
+				}, "1m", "100ms").Should(gomega.BeTrueBecause("%s", desc))
+			}
+
+			ginkgo.By("updating labels on the running pod")
+			labelPatch := []byte(`{"metadata":{"labels":{"state":"updated","added":"true"}}}`)
+			_, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).Patch(ctx, testPod.Name, types.StrategicMergePatchType, labelPatch, metav1.PatchOptions{})
+			framework.ExpectNoError(err, "failed to patch pod labels")
+			waitForModifiedPod("MODIFIED event should reflect updated labels", func(p *v1.Pod) bool {
+				return p.Labels["state"] == "updated" && p.Labels["added"] == "true"
+			})
+
+			ginkgo.By("updating annotations on the running pod")
+			annPatch := []byte(`{"metadata":{"annotations":{"example.com/note":"updated","example.com/extra":"yes"}}}`)
+			_, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).Patch(ctx, testPod.Name, types.StrategicMergePatchType, annPatch, metav1.PatchOptions{})
+			framework.ExpectNoError(err, "failed to patch pod annotations")
+			waitForModifiedPod("MODIFIED event should reflect updated annotations", func(p *v1.Pod) bool {
+				return p.Annotations["example.com/note"] == "updated" && p.Annotations["example.com/extra"] == "yes"
+			})
+
+			ginkgo.By("removing a label and annotation on the running pod")
+			removePatch := []byte(`{"metadata":{"labels":{"added":null},"annotations":{"example.com/extra":null}}}`)
+			_, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).Patch(ctx, testPod.Name, types.StrategicMergePatchType, removePatch, metav1.PatchOptions{})
+			framework.ExpectNoError(err, "failed to remove pod label and annotation")
+			waitForModifiedPod("MODIFIED event should reflect removed label and annotation", func(p *v1.Pod) bool {
+				_, hasLabel := p.Labels["added"]
+				_, hasAnn := p.Annotations["example.com/extra"]
+				return !hasLabel && !hasAnn && p.Labels["state"] == "updated" && p.Annotations["example.com/note"] == "updated"
+			})
+		})
+
 		ginkgo.It("should return correct state post-restart without transient oscillations", func(ctx context.Context) {
 			// 1. Create a test pod and wait for it to be Ready
 			podName := "restart-test-pod-" + string(uuid.NewUUID())
