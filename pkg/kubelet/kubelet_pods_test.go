@@ -7423,6 +7423,132 @@ func TestGenerateAPIPodStatusPodIPs(t *testing.T) {
 	}
 }
 
+func TestGenerateAPIPodStatusDeadSandboxRestartPolicyNever(t *testing.T) {
+	tCtx := ktesting.Init(t)
+
+	testcases := []struct {
+		name          string
+		restartPolicy v1.RestartPolicy
+		podStatus     *kubecontainer.PodStatus
+		wantPhase     v1.PodPhase
+	}{
+		{
+			name:          "RestartPolicy=Never with succeeded init container and dead sandbox fails instead of staying Pending forever",
+			restartPolicy: v1.RestartPolicyNever,
+			podStatus: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+					Id:       "dead-sandbox",
+					Metadata: &runtimeapi.PodSandboxMetadata{Attempt: 0},
+					State:    runtimeapi.PodSandboxState_SANDBOX_NOTREADY,
+				}},
+				ContainerStatuses: []*kubecontainer.Status{{
+					ID:       kubecontainer.ContainerID{Type: "containerd", ID: "init-id"},
+					Name:     "init",
+					State:    kubecontainer.ContainerStateExited,
+					ExitCode: 0,
+				}},
+			},
+			wantPhase: v1.PodFailed,
+		},
+		{
+			name:          "RestartPolicy=Always with succeeded init container and dead sandbox stays Pending (sandbox will be recreated)",
+			restartPolicy: v1.RestartPolicyAlways,
+			podStatus: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+					Id:       "dead-sandbox",
+					Metadata: &runtimeapi.PodSandboxMetadata{Attempt: 0},
+					State:    runtimeapi.PodSandboxState_SANDBOX_NOTREADY,
+				}},
+				ContainerStatuses: []*kubecontainer.Status{{
+					ID:       kubecontainer.ContainerID{Type: "containerd", ID: "init-id"},
+					Name:     "init",
+					State:    kubecontainer.ContainerStateExited,
+					ExitCode: 0,
+				}},
+			},
+			wantPhase: v1.PodPending,
+		},
+		{
+			name:          "RestartPolicy=OnFailure with succeeded init container and dead sandbox stays Pending (sandbox will be recreated)",
+			restartPolicy: v1.RestartPolicyOnFailure,
+			podStatus: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+					Id:       "dead-sandbox",
+					Metadata: &runtimeapi.PodSandboxMetadata{Attempt: 0},
+					State:    runtimeapi.PodSandboxState_SANDBOX_NOTREADY,
+				}},
+				ContainerStatuses: []*kubecontainer.Status{{
+					ID:       kubecontainer.ContainerID{Type: "containerd", ID: "init-id"},
+					Name:     "init",
+					State:    kubecontainer.ContainerStateExited,
+					ExitCode: 0,
+				}},
+			},
+			wantPhase: v1.PodPending,
+		},
+		{
+			name:          "RestartPolicy=Never with no containers ever created and dead sandbox stays Pending (sandbox will be recreated)",
+			restartPolicy: v1.RestartPolicyNever,
+			podStatus: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+					Id:       "dead-sandbox",
+					Metadata: &runtimeapi.PodSandboxMetadata{Attempt: 0},
+					State:    runtimeapi.PodSandboxState_SANDBOX_NOTREADY,
+				}},
+			},
+			wantPhase: v1.PodPending,
+		},
+		{
+			name:          "RestartPolicy=Never with all containers succeeded and dead sandbox stays Succeeded",
+			restartPolicy: v1.RestartPolicyNever,
+			podStatus: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+					Id:       "dead-sandbox",
+					Metadata: &runtimeapi.PodSandboxMetadata{Attempt: 0},
+					State:    runtimeapi.PodSandboxState_SANDBOX_NOTREADY,
+				}},
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:       kubecontainer.ContainerID{Type: "containerd", ID: "init-id"},
+						Name:     "init",
+						State:    kubecontainer.ContainerStateExited,
+						ExitCode: 0,
+					},
+					{
+						ID:       kubecontainer.ContainerID{Type: "containerd", ID: "main-id"},
+						Name:     "main",
+						State:    kubecontainer.ContainerStateExited,
+						ExitCode: 0,
+					},
+				},
+			},
+			wantPhase: v1.PodSucceeded,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			pod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
+			pod.Spec.RestartPolicy = tc.restartPolicy
+			pod.Spec.InitContainers = []v1.Container{{Name: "init", Image: "busybox"}}
+			pod.Spec.Containers = []v1.Container{{Name: "main", Image: "busybox"}}
+
+			tc.podStatus.ID = pod.UID
+			tc.podStatus.Name = pod.Name
+			tc.podStatus.Namespace = pod.Namespace
+
+			status := kl.generateAPIPodStatus(tCtx, pod, tc.podStatus, SyncPod)
+			if status.Phase != tc.wantPhase {
+				t.Fatalf("got phase %q (containerStatuses=%+v), want %q", status.Phase, status.ContainerStatuses, tc.wantPhase)
+			}
+		})
+	}
+}
+
 func TestConvertToAPIContainerStatusesDataRace(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	pod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
