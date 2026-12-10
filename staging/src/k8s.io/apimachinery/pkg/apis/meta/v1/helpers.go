@@ -79,13 +79,12 @@ func LabelSelectorAsSelector(ps *LabelSelector) (labels.Selector, error) {
 // invalid selector matches nothing.
 //
 // matchLabels are compared before ps is converted, so a selector that doesn't
-// match is rejected without allocating. Use it when matching many selectors
-// against one label set.
+// match is rejected without allocating. matchLabels are not validated by that
+// prefilter; invalid selectors are still rejected by the conversion step.
 func LabelSelectorMatches(ps *LabelSelector, ls labels.Labels) bool {
 	if ps == nil {
 		return false
 	}
-	// Prefilter only: matchLabels aren't validated yet, LabelSelectorAsSelector does that below.
 	if !labels.ValidatedSetSelector(ps.MatchLabels).Matches(ls) {
 		return false
 	}
