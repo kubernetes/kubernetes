@@ -5198,6 +5198,58 @@ func TestRecordingMetrics(t *testing.T) {
 	}
 }
 
+type signPluginWithStatus struct {
+	code fwk.Code
+}
+
+func (pl *signPluginWithStatus) Name() string { return "signPluginWithStatus" }
+
+func (pl *signPluginWithStatus) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	if pl.code == fwk.Success {
+		return nil, nil
+	}
+	return nil, fwk.NewStatus(pl.code, "cannot sign")
+}
+
+func TestSignPodExtensionPointMetricStatus(t *testing.T) {
+	codes := []fwk.Code{fwk.Success, fwk.Unschedulable, fwk.Error}
+	for _, wantStatus := range codes {
+		t.Run(wantStatus.String(), func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			metrics.FrameworkExtensionPointDuration.Reset()
+			recorder := metrics.NewMetricsAsyncRecorder(100, time.Nanosecond, ctx.Done())
+			f := &frameworkImpl{
+				enableSignatures: true,
+				batchablePlugins: []fwk.SignPlugin{&signPluginWithStatus{code: wantStatus}},
+				metricsRecorder:  recorder,
+				profileName:      testProfileName,
+			}
+			f.SignPod(ctx, st.MakePod().Name("p").Obj())
+
+			cancel()
+			<-recorder.IsStoppedCh
+			recorder.FlushMetrics()
+
+			for _, code := range codes {
+				count, err := testutil.GetHistogramMetricCount(metrics.FrameworkExtensionPointDuration.WithLabelValues(metrics.Sign, code.String(), testProfileName))
+				if err != nil {
+					t.Fatalf("Failed to get %s sample count: %v", metrics.FrameworkExtensionPointDuration.Name, err)
+				}
+				var want uint64
+				if code == wantStatus {
+					want = 1
+				}
+				if count != want {
+					t.Errorf("Unexpected %s sample count for status %s: want %d, got %d", metrics.FrameworkExtensionPointDuration.Name, code, want, count)
+				}
+			}
+		})
+	}
+}
+
 func TestRunBindPlugins(t *testing.T) {
 	tests := []struct {
 		name       string

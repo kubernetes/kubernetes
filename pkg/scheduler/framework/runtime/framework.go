@@ -1039,7 +1039,8 @@ func (f *frameworkImpl) SignPod(ctx context.Context, pod *v1.Pod) fwk.PodSignatu
 
 	for _, plugin := range f.batchablePlugins {
 		startTime := time.Now()
-		fragments, status := plugin.SignPod(ctx, pod)
+		var fragments []fwk.SignFragment
+		fragments, status = plugin.SignPod(ctx, pod)
 		f.metricsRecorder.ObservePluginDurationAsync(metrics.Sign, plugin.Name(), status.Code().String(), metrics.SinceInSeconds(startTime))
 
 		if !status.IsSuccess() {
