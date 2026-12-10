@@ -264,6 +264,24 @@ var (
 	// TODO: document the feature (when to use this feature for a test)
 	MemoryManager = framework.WithFeature(framework.ValidFeatures.Add("MemoryManager"))
 
+	// Owner: sig-instrumentation
+	//
+	// Metrics<component> indicates that metrics grabbing via test/e2e/framework/metrics
+	// must work. It relies on running these components in pods with certain names,
+	// using default ports, and port forwarding to access those ports - see source for
+	// details.
+	//
+	// Tests declared as depending on these features must fail when metrics grabbing fails.
+	// Tests without the dependency may try to grab metrics and might be able to get them,
+	// but must not fail when they can't. Such tests can then run in environments where
+	// these features are not formally declared as supported.
+	//
+	// Note that grabbing metrics for kube-apiserver is assumed to work in all setups,
+	// so it has no such feature.
+	MetricsKubeControllerManager = framework.WithFeature(framework.ValidFeatures.Add("MetricsKubeControllerManager"))
+	MetricsKubeScheduler         = framework.WithFeature(framework.ValidFeatures.Add("MetricsKubeScheduler"))
+	MetricsKubelet               = framework.WithFeature(framework.ValidFeatures.Add("MetricsKubelet"))
+
 	// NetworkIsolatedPodsSupport is in test-infra nodes whose container
 	// runtime reports the pod_network_isolated CRI capability, i.e. it can
 	// create sandboxes with spec.podNetwork "Isolated" (https://kep.k8s.io/6313).
