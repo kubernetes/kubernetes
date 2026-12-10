@@ -203,7 +203,7 @@ type Config struct {
 	// certificate renewal failures.
 	CertificateRenewFailure Counter
 	// GenerateKey is an optional function to generate the private key for a new
-	// certificate signing request. If not set, an ECDSA P-256 key is generated.
+	// certificate signing request. If not set, an ECDSA P-384 key is generated.
 	// Currently *ecdsa.PrivateKey, *rsa.PrivateKey and *mldsa.PrivateKey are supported.
 	// The custom key must be strong enough or an error will be returned
 	// when attempting to generate a CSR. For RSA the minimum bits must be 2048,
@@ -775,7 +775,7 @@ func (m *manager) updateServerError(err error) error {
 var generateKeyFunc = generateKeyFuncImpl
 
 func generateKeyFuncImpl() (crypto.Signer, error) {
-	return ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	return ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
 }
 
 func (m *manager) generateCSR() (template *x509.CertificateRequest, csrPEM []byte, keyPEM []byte, key interface{}, err error) {

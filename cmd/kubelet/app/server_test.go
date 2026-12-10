@@ -760,8 +760,8 @@ func TestInitializeTLSSelfSignedKeyAlgorithm(t *testing.T) {
 		kubeletconfiginternal.CertificateKeyAlgorithmMLDSA87:   "ML-DSA-87",
 	}
 
-	t.Run("unset uses the documented ECDSA-P256 default", func(t *testing.T) {
-		verifySelfSignedKey(t, nil, "ECDSA P-256")
+	t.Run("unset uses the documented ECDSA-P384 default", func(t *testing.T) {
+		verifySelfSignedKey(t, nil, "ECDSA P-384")
 	})
 
 	for _, algorithm := range kubeletconfiginternal.ValidCertificateKeyAlgorithms {

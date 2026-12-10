@@ -17,6 +17,8 @@ limitations under the License.
 package keyutil
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"os"
 	"testing"
 )
@@ -263,4 +265,24 @@ func TestReadPublicKeys(t *testing.T) {
 		t.Fatalf("expected 1 keys, got %d", len(keys))
 	}
 
+}
+
+// LoadOrGenerateKeyFile uses this key for callers that do not choose a key
+// type. It must not be a 256-bit curve.
+func TestMakeEllipticPrivateKeyPEMIsP384(t *testing.T) {
+	data, err := MakeEllipticPrivateKeyPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ParsePrivateKeyPEM(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey, ok := key.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("key is %T, want *ecdsa.PrivateKey", key)
+	}
+	if ecKey.Curve != elliptic.P384() {
+		t.Errorf("key curve = %s, want P-384", ecKey.Curve.Params().Name)
+	}
 }

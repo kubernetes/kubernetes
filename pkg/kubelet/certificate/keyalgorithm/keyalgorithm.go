@@ -29,7 +29,7 @@ import (
 )
 
 // KeyGeneratorFunc returns a GenerateKey function for the specified algorithm.
-// If algorithm is nil, defaults to ECDSA P-256.
+// If algorithm is nil, defaults to ECDSA P-384.
 func KeyGeneratorFunc(algorithm *kubeletconfig.CertificateKeyAlgorithmType) func() (crypto.Signer, error) {
 	return func() (crypto.Signer, error) {
 		var algo kubeletconfig.CertificateKeyAlgorithmType
@@ -37,9 +37,9 @@ func KeyGeneratorFunc(algorithm *kubeletconfig.CertificateKeyAlgorithmType) func
 			algo = *algorithm
 		}
 		switch algo {
-		case "", kubeletconfig.CertificateKeyAlgorithmECDSAP256:
+		case kubeletconfig.CertificateKeyAlgorithmECDSAP256:
 			return ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
-		case kubeletconfig.CertificateKeyAlgorithmECDSAP384:
+		case "", kubeletconfig.CertificateKeyAlgorithmECDSAP384:
 			return ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
 		case kubeletconfig.CertificateKeyAlgorithmRSA2048:
 			return rsa.GenerateKey(cryptorand.Reader, 2048)
@@ -56,6 +56,43 @@ func KeyGeneratorFunc(algorithm *kubeletconfig.CertificateKeyAlgorithmType) func
 		default:
 			return nil, fmt.Errorf("unsupported key algorithm: %s", algo)
 		}
+	}
+}
+
+// Matches reports whether pub is a key of the specified algorithm.
+// If algorithm is nil, it matches ECDSA P-384, like KeyGeneratorFunc.
+func Matches(algorithm *kubeletconfig.CertificateKeyAlgorithmType, pub crypto.PublicKey) bool {
+	var algo kubeletconfig.CertificateKeyAlgorithmType
+	if algorithm != nil {
+		algo = *algorithm
+	}
+	switch algo {
+	case kubeletconfig.CertificateKeyAlgorithmECDSAP256:
+		k, ok := pub.(*ecdsa.PublicKey)
+		return ok && k.Curve == elliptic.P256()
+	case "", kubeletconfig.CertificateKeyAlgorithmECDSAP384:
+		k, ok := pub.(*ecdsa.PublicKey)
+		return ok && k.Curve == elliptic.P384()
+	case kubeletconfig.CertificateKeyAlgorithmRSA2048:
+		k, ok := pub.(*rsa.PublicKey)
+		return ok && k.N.BitLen() == 2048
+	case kubeletconfig.CertificateKeyAlgorithmRSA3072:
+		k, ok := pub.(*rsa.PublicKey)
+		return ok && k.N.BitLen() == 3072
+	case kubeletconfig.CertificateKeyAlgorithmRSA4096:
+		k, ok := pub.(*rsa.PublicKey)
+		return ok && k.N.BitLen() == 4096
+	case kubeletconfig.CertificateKeyAlgorithmMLDSA44:
+		k, ok := pub.(*mldsa.PublicKey)
+		return ok && k.Parameters() == mldsa.MLDSA44()
+	case kubeletconfig.CertificateKeyAlgorithmMLDSA65:
+		k, ok := pub.(*mldsa.PublicKey)
+		return ok && k.Parameters() == mldsa.MLDSA65()
+	case kubeletconfig.CertificateKeyAlgorithmMLDSA87:
+		k, ok := pub.(*mldsa.PublicKey)
+		return ok && k.Parameters() == mldsa.MLDSA87()
+	default:
+		return false
 	}
 }
 

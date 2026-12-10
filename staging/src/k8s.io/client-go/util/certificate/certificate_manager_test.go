@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -1623,4 +1625,21 @@ func certificateString(c *tls.Certificate) string {
 		return "certificate.Leaf == nil"
 	}
 	return c.Leaf.Subject.CommonName
+}
+
+// Callers that leave Config.GenerateKey unset get this key: library consumers
+// outside the kubelet, and the kubelet itself on release branches that predate
+// clientCertificateKeyAlgorithm. It must not be a 256-bit curve.
+func TestDefaultGenerateKeyIsP384(t *testing.T) {
+	key, err := generateKeyFuncImpl()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey, ok := key.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("default key is %T, want *ecdsa.PrivateKey", key)
+	}
+	if ecKey.Curve != elliptic.P384() {
+		t.Errorf("default key curve = %s, want P-384", ecKey.Curve.Params().Name)
+	}
 }
