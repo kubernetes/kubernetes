@@ -17,6 +17,9 @@ limitations under the License.
 package expose
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -28,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/client-go/rest/fake"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
@@ -677,6 +681,93 @@ func TestRunExposeService(t *testing.T) {
 				t.Errorf("%s: Unexpected output! Expected\n%s\ngot\n%s", test.name, test.expected, out)
 			}
 		})
+	}
+}
+
+func TestRunExposeServiceMultipleObjects(t *testing.T) {
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+
+	codec := runtime.NewCodec(scheme.DefaultJSONEncoder(), scheme.Codecs.UniversalDecoder(scheme.Scheme.PrioritizedVersionsAllGroups()...))
+	ns := scheme.Codecs.WithoutConversion()
+
+	baz := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "baz", Namespace: "test", Labels: map[string]string{"app": "go"}},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "go"},
+			Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}},
+		},
+	}
+	qux := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "qux", Namespace: "test", Labels: map[string]string{"app": "rust"}},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "rust"},
+			Ports:    []corev1.ServicePort{{Port: 81, TargetPort: intstr.FromInt32(81)}},
+		},
+	}
+
+	tf.Client = &fake.RESTClient{
+		GroupVersion:         schema.GroupVersion{Version: "v1"},
+		NegotiatedSerializer: ns,
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			var obj runtime.Object
+			switch req.URL.Path {
+			case "/namespaces/test/services/baz":
+				obj = baz
+			case "/namespaces/test/services/qux":
+				obj = qux
+			default:
+				t.Fatalf("unexpected request: %#v", req.URL)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, obj)}, nil
+		}),
+	}
+
+	ioStreams, _, buf, _ := genericiooptions.NewTestIOStreams()
+	cmd := NewCmdExposeService(tf, ioStreams)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+	if err := cmd.Flags().Set("dry-run", "client"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Flags().Set("output", "yaml"); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Run(cmd, []string{"service", "baz", "qux"})
+
+	services := map[string]*corev1.Service{}
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(buf.Bytes()), 4096)
+	for {
+		var svc corev1.Service
+		err := decoder.Decode(&svc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("failed to decode output: %v\n%s", err, buf.String())
+		}
+		if len(svc.Name) == 0 {
+			continue
+		}
+		services[svc.Name] = &svc
+	}
+
+	if len(services) != 2 {
+		t.Fatalf("expected 2 services in output, got %d:\n%s", len(services), buf.String())
+	}
+	for name, want := range map[string]struct {
+		selector map[string]string
+		labels   map[string]string
+		port     int32
+	}{
+		"baz": {selector: map[string]string{"app": "go"}, labels: map[string]string{"app": "go"}, port: 80},
+		"qux": {selector: map[string]string{"app": "rust"}, labels: map[string]string{"app": "rust"}, port: 81},
+	} {
+		got := services[name]
+		require.Equal(t, want.selector, got.Spec.Selector, "service %q selector", name)
+		require.Equal(t, want.labels, got.Labels, "service %q labels", name)
+		require.Len(t, got.Spec.Ports, 1, "service %q ports", name)
+		require.Equal(t, want.port, got.Spec.Ports[0].Port, "service %q port", name)
 	}
 }
 
