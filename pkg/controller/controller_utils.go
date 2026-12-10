@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -1177,7 +1178,7 @@ func AddPodControllerIndexer(podInformer cache.SharedIndexInformer) error {
 			}
 			// Get the ControllerRef of the Pod to check if it's managed by a controller.
 			// Index with a non-nil controller (indicating an owned pod) or a nil controller (indicating an orphan pod).
-			return []string{PodControllerIndexKey(pod.Namespace, metav1.GetControllerOf(pod))}, nil
+			return []string{PodControllerIndexKey(pod.Namespace, metav1.GetControllerOfNoCopy(pod))}, nil
 		},
 	})
 }
@@ -1302,7 +1303,9 @@ func AddOrUpdateTaintOnNode(ctx context.Context, c clientset.Interface, nodeName
 		}
 
 		var newNode *v1.Node
-		oldNodeCopy := oldNode
+		// The taint helpers deep copy the node they are given, so only pass
+		// the taints instead of copying the entire Node for every taint.
+		oldNodeCopy := taintsOnlyNode(oldNode)
 		updated := false
 		for _, taint := range taints {
 			curNewNode, ok, err := taintutils.AddOrUpdateTaint(oldNodeCopy, taint)
@@ -1359,7 +1362,9 @@ func RemoveTaintOffNode(ctx context.Context, c clientset.Interface, nodeName str
 		}
 
 		var newNode *v1.Node
-		oldNodeCopy := oldNode
+		// The taint helpers deep copy the node they are given, so only pass
+		// the taints instead of copying the entire Node for every taint.
+		oldNodeCopy := taintsOnlyNode(oldNode)
 		updated := false
 		for _, taint := range taints {
 			curNewNode, ok, err := taintutils.RemoveTaint(oldNodeCopy, taint)
@@ -1377,27 +1382,84 @@ func RemoveTaintOffNode(ctx context.Context, c clientset.Interface, nodeName str
 	})
 }
 
+// taintsOnlyNode returns a Node that only carries the taints of node. It is
+// used as input for the taint helpers, which only look at Spec.Taints but deep
+// copy the whole object they are given.
+func taintsOnlyNode(node *v1.Node) *v1.Node {
+	return &v1.Node{Spec: v1.NodeSpec{Taints: node.Spec.Taints}}
+}
+
+// nodeTaintsPatchMetadata is the metadata part of a node taints patch.
+type nodeTaintsPatchMetadata struct {
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+}
+
+// nodeTaintsPatchSpec is the spec part of a node taints patch. Taints is
+// intentionally not omitempty, so that removing all taints is encoded as
+// "taints":null.
+type nodeTaintsPatchSpec struct {
+	Taints []v1.Taint `json:"taints"`
+}
+
+// nodeTaintsPatch is a strategic merge patch which updates only
+// metadata.resourceVersion and spec.taints of a Node.
+type nodeTaintsPatch struct {
+	Metadata *nodeTaintsPatchMetadata `json:"metadata,omitempty"`
+	Spec     *nodeTaintsPatchSpec     `json:"spec,omitempty"`
+}
+
+// taintsJSONEqual reports whether the two taint lists have the same JSON
+// representation, which is what a two-way merge patch compares. Empty and nil
+// lists are equal because spec.taints is omitted when empty.
+func taintsJSONEqual(a, b []v1.Taint) (bool, error) {
+	if len(a) != len(b) {
+		return false, nil
+	}
+	if len(a) == 0 {
+		return true, nil
+	}
+	aData, err := json.Marshal(a)
+	if err != nil {
+		return false, err
+	}
+	bData, err := json.Marshal(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(aData, bData), nil
+}
+
+// nodeTaintsPatchBytes returns a strategic merge patch which sets the taints of
+// oldNode to the taints of newNode. If oldNode has a resource version, it is
+// included in the patch so that the update fails on conflicts. This is
+// semantically equivalent to a two-way merge patch between oldNode without
+// resource version and oldNode with the taints of newNode, but avoids copying
+// and serializing the entire Node.
+func nodeTaintsPatchBytes(oldNode *v1.Node, newNode *v1.Node) ([]byte, error) {
+	var patch nodeTaintsPatch
+	if oldNode.ResourceVersion != "" {
+		patch.Metadata = &nodeTaintsPatchMetadata{ResourceVersion: oldNode.ResourceVersion}
+	}
+	equal, err := taintsJSONEqual(oldNode.Spec.Taints, newNode.Spec.Taints)
+	if err != nil {
+		return nil, err
+	}
+	if !equal {
+		spec := &nodeTaintsPatchSpec{}
+		if len(newNode.Spec.Taints) > 0 {
+			spec.Taints = newNode.Spec.Taints
+		}
+		patch.Spec = spec
+	}
+	return json.Marshal(&patch)
+}
+
 // PatchNodeTaints patches node's taints.
 func PatchNodeTaints(ctx context.Context, c clientset.Interface, nodeName string, oldNode *v1.Node, newNode *v1.Node) error {
-	// Strip base diff node from RV to ensure that our Patch request will set RV to check for conflicts over .spec.taints.
+	// The patch includes the resource version of oldNode to ensure that our Patch request checks for conflicts over .spec.taints.
 	// This is needed because .spec.taints does not specify patchMergeKey and patchStrategy and adding them is no longer an option for compatibility reasons.
 	// Using other Patch strategy works for adding new taints, however will not resolve problem with taint removal.
-	oldNodeNoRV := oldNode.DeepCopy()
-	oldNodeNoRV.ResourceVersion = ""
-	oldDataNoRV, err := json.Marshal(&oldNodeNoRV)
-	if err != nil {
-		return fmt.Errorf("failed to marshal old node %#v for node %q: %v", oldNodeNoRV, nodeName, err)
-	}
-
-	newTaints := newNode.Spec.Taints
-	newNodeClone := oldNode.DeepCopy()
-	newNodeClone.Spec.Taints = newTaints
-	newData, err := json.Marshal(newNodeClone)
-	if err != nil {
-		return fmt.Errorf("failed to marshal new node %#v for node %q: %v", newNodeClone, nodeName, err)
-	}
-
-	patchBytes, err := strategicpatch.CreateTwoWayMergePatch(oldDataNoRV, newData, v1.Node{})
+	patchBytes, err := nodeTaintsPatchBytes(oldNode, newNode)
 	if err != nil {
 		return fmt.Errorf("failed to create patch for node %q: %v", nodeName, err)
 	}
