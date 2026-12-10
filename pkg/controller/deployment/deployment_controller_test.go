@@ -19,12 +19,15 @@ package deployment
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1038,5 +1041,133 @@ func generatePodFromRS(rs *apps.ReplicaSet) *v1.Pod {
 			},
 		},
 		Spec: rs.Spec.Template.Spec,
+	}
+}
+
+func TestSyncDeploymentPropagatesResourceVersionToSyncRolloutStatus(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	f := newFixture(t)
+
+	d := newDeployment("rv-test", 2, nil, nil, nil, map[string]string{"app": "rv-test"})
+	d.ResourceVersion = "1"
+	d.Generation = 1
+	d.Spec.ProgressDeadlineSeconds = ptr.To[int32](600)
+	f.dLister = append(f.dLister, d)
+	f.objects = append(f.objects, d)
+
+	c, _, err := f.newController(ctx)
+	if err != nil {
+		t.Fatalf("error creating Deployment controller: %v", err)
+	}
+
+	// Enforce optimistic concurrency on deployments/status like real kube-apiserver.
+	currentRV := "1"
+	var seenRVs []string
+	f.client.PrependReactor("update", "deployments", func(action core.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		updateAction := action.(core.UpdateAction)
+		dep := updateAction.GetObject().(*apps.Deployment).DeepCopy()
+		seenRVs = append(seenRVs, dep.ResourceVersion)
+		if dep.ResourceVersion != currentRV {
+			return true, nil, apierrors.NewConflict(apps.Resource("deployments"), dep.Name, fmt.Errorf("stale RV %q != %q", dep.ResourceVersion, currentRV))
+		}
+		rvInt, _ := strconv.Atoi(currentRV)
+		currentRV = strconv.Itoa(rvInt + 1)
+		dep.ResourceVersion = currentRV
+		return true, dep, nil
+	})
+
+	if err := c.syncDeployment(ctx, testutil.GetKey(d, t)); err != nil {
+		t.Fatalf("syncDeployment hit unexpected error (409 conflict?): %v", err)
+	}
+	if len(seenRVs) != 2 || seenRVs[0] != "1" || seenRVs[1] != "2" {
+		t.Fatalf("expected two status updates with propagated RVs [1, 2], got %v", seenRVs)
+	}
+}
+
+func TestSyncDeploymentDoesNotMutateCachedObjects(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	f := newFixture(t)
+
+	d := newDeployment("immut-test", 3, nil, nil, nil, map[string]string{"app": "immut"})
+	d.ResourceVersion = "10"
+	d.Generation = 2
+	d.Spec.ProgressDeadlineSeconds = ptr.To[int32](600)
+	d.Annotations["user-note"] = "v1"
+
+	rsObj := newReplicaSet(d, "immut-rs", 1)
+	rsObj.ResourceVersion = "20"
+	rsObj.Annotations = map[string]string{
+		util.RevisionAnnotation:        "1",
+		util.DesiredReplicasAnnotation: "1",
+		util.MaxReplicasAnnotation:     "1",
+	}
+
+	dSnapshot := d.DeepCopy()
+	rsSnapshot := rsObj.DeepCopy()
+
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, rsObj)
+	f.objects = append(f.objects, d, rsObj)
+
+	c, _, err := f.newController(ctx)
+	if err != nil {
+		t.Fatalf("error creating Deployment controller: %v", err)
+	}
+	if err := c.syncDeployment(ctx, testutil.GetKey(d, t)); err != nil {
+		t.Fatalf("syncDeployment failed: %v", err)
+	}
+	if !reflect.DeepEqual(d, dSnapshot) {
+		t.Errorf("cached Deployment was mutated in place:\ngot:  %#v\nwant: %#v", d, dSnapshot)
+	}
+	if !reflect.DeepEqual(rsObj, rsSnapshot) {
+		t.Errorf("cached ReplicaSet was mutated in place:\ngot:  %#v\nwant: %#v", rsObj, rsSnapshot)
+	}
+}
+
+func TestSelectorCacheCorrectnessAndEviction(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	dc := &DeploymentController{
+		enqueueDeployment: func(*apps.Deployment) {},
+	}
+	d := newDeployment("sel-cache", 1, nil, nil, nil, map[string]string{"app": "v1"})
+
+	sel1, err := dc.getSelectorForDeployment(d)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	sel2, err := dc.getSelectorForDeployment(d)
+	if err != nil {
+		t.Fatalf("unexpected error on cached hit: %v", err)
+	}
+	if !sel1.Matches(labels.Set{"app": "v1"}) || !sel2.Matches(labels.Set{"app": "v1"}) {
+		t.Fatalf("selector did not match expected labels")
+	}
+
+	// Mutating d.Spec.Selector.MatchLabels in place must not serve stale cached selector.
+	d.Spec.Selector.MatchLabels["app"] = "v2"
+	sel3, err := dc.getSelectorForDeployment(d)
+	if err != nil {
+		t.Fatalf("unexpected error after label change: %v", err)
+	}
+	if sel3.Matches(labels.Set{"app": "v1"}) || !sel3.Matches(labels.Set{"app": "v2"}) {
+		t.Fatalf("stale cached selector returned after MatchLabels mutation")
+	}
+
+	// Invalid selector must error and not poison cache.
+	dInvalid := newDeployment("sel-invalid", 1, nil, nil, nil, map[string]string{"bad key!": "v1"})
+	if _, err := dc.getSelectorForDeployment(dInvalid); err == nil {
+		t.Fatalf("expected error for invalid selector")
+	}
+
+	// Deleting deployment evicts cache entry.
+	dc.deleteDeployment(logger, d)
+	dc.selectorCacheMu.RLock()
+	_, exists := dc.selectorCache[d.UID]
+	dc.selectorCacheMu.RUnlock()
+	if exists {
+		t.Fatalf("expected selector cache entry for UID %s to be evicted on delete", d.UID)
 	}
 }
