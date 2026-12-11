@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 
 	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -80,7 +81,26 @@ func newClaimInfoFromClaim(claim *resourceapi.ResourceClaim) (*ClaimInfo, error)
 		},
 		prepared: false,
 	}
+	info.AllocationTimestamp = claim.Status.Allocation.AllocationTimestamp.DeepCopy()
 	return info, nil
+}
+
+// matchesAllocation reports whether the entry may be reused for a claim with
+// the given allocation timestamp, and whether the stored timestamp should be
+// replaced by it.
+//
+// The timestamp has second resolution and may be nil (claim allocated before
+// an upgrade, or by something other than the scheduler). If either side has
+// none, the entry is matched by UID only, as before. It does not modify the
+// entry: the caller adopts the timestamp under the cache lock.
+func (info *ClaimInfo) matchesAllocation(timestamp *metav1.Time) (match, rewrite bool) {
+	if timestamp == nil {
+		return true, false
+	}
+	if info.AllocationTimestamp == nil {
+		return true, true
+	}
+	return info.AllocationTimestamp.Equal(timestamp), false
 }
 
 func computeDriverStates(claim *resourceapi.ResourceClaim) (map[string]state.DriverState, error) {

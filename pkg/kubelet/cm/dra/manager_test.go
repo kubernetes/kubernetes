@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	metricstestutil "k8s.io/component-base/metrics/testutil"
@@ -1484,6 +1485,173 @@ func TestPrepareResourcesAfterRestartIsIdempotent(t *testing.T) {
 	require.Len(t, persisted, 1, "checkpoint must hold one device after restart + re-prepare, not two")
 	assert.Equal(t, []string{restartedCDIID}, persisted[0].CDIDeviceIDs,
 		"checkpoint must hold the device from the re-prepare response")
+}
+
+// startTestManager creates a Manager on stateDir and registers the fake DRA
+// driver with it.
+func startTestManager(t *testing.T, tCtx context.Context, client kubernetes.Interface, stateDir string, server fakeDRAServerInfo) *Manager {
+	t.Helper()
+	m, err := NewManager(klog.FromContext(tCtx), client, stateDir)
+	require.NoError(t, err)
+	m.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+	require.NoError(t, m.GetWatcherHandler().RegisterPlugin(
+		tCtx, driverName, server.socketName, []string{drapb.DRAPluginService}, nil))
+	return m
+}
+
+// allocatedAt returns the claim with the given AllocationTimestamp.
+func allocatedAt(claim *resourceapi.ResourceClaim, sec int64) *resourceapi.ResourceClaim {
+	claim = claim.DeepCopy()
+	claim.Status.Allocation.AllocationTimestamp = &metav1.Time{Time: time.Unix(sec, 0)}
+	return claim
+}
+
+// TestPrepareResourcesWithReallocatedClaim covers a claim that keeps its UID
+// but gets a new allocation while kubelet still has it prepared, which
+// happens when the pod using it is force-deleted. The new pod must not be
+// handed the devices of the old allocation.
+func TestPrepareResourcesWithReallocatedClaim(t *testing.T) {
+	_, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+	stateDir := t.TempDir()
+
+	firstPod := genTestPodWithClaims(claimName)
+	secondPod := genTestPodWithClaims(claimName)
+	claim := allocatedAt(genTestClaim(claimName, driverName, deviceName, string(firstPod.UID)), 1000)
+	claim.Status.ReservedFor = append(claim.Status.ReservedFor,
+		resourceapi.ResourceClaimConsumerReference{UID: secondPod.UID})
+	_, err := fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, genPrepareResourcesResponse(claim.UID), nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	manager := startTestManager(t, tCtx, fakeKubeClient, stateDir, draServerInfo)
+	defer func() { manager.Stop() }()
+
+	require.NoError(t, manager.PrepareResources(tCtx, firstPod))
+	require.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+
+	t.Run("same allocation is reused", func(t *testing.T) {
+		require.NoError(t, manager.PrepareResources(tCtx, secondPod))
+		assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load(),
+			"claim with unchanged allocation must not be prepared again")
+		// firstPod still references the claim, so this only drops secondPod's reference.
+		require.NoError(t, manager.UnprepareResources(tCtx, secondPod))
+		assert.Equal(t, uint32(0), draServerInfo.server.unprepareResourceCalls.Load(),
+			"claim is still referenced by firstPod and must not be unprepared")
+		info, ok := manager.cache.get(claimName, namespace)
+		require.True(t, ok)
+		assert.False(t, info.hasPodReference(secondPod.UID))
+		assert.True(t, info.hasPodReference(firstPod.UID))
+	})
+
+	// Same UID, allocated again later.
+	reallocated := allocatedAt(claim, 2000)
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Update(tCtx, reallocated, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	t.Run("reallocated claim is rejected", func(t *testing.T) {
+		err := manager.PrepareResources(tCtx, secondPod)
+		require.ErrorContains(t, err, "allocated again")
+		assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+		info, ok := manager.cache.get(claimName, namespace)
+		require.True(t, ok)
+		assert.False(t, info.hasPodReference(secondPod.UID), "rejected pod must not be attached to the old entry")
+	})
+
+	t.Run("new allocation is prepared once the old one is unprepared", func(t *testing.T) {
+		require.NoError(t, manager.UnprepareResources(tCtx, firstPod))
+		require.NoError(t, manager.PrepareResources(tCtx, secondPod))
+		assert.Equal(t, uint32(2), draServerInfo.server.prepareResourceCalls.Load())
+		info, ok := manager.cache.get(claimName, namespace)
+		require.True(t, ok)
+		assert.True(t, reallocated.Status.Allocation.AllocationTimestamp.Equal(info.AllocationTimestamp))
+	})
+}
+
+// TestPrepareResourcesWithReallocatedClaimAfterRestart checks that the
+// allocation timestamp survives a checkpoint round trip, so a reallocated
+// claim is still rejected after kubelet restarts.
+func TestPrepareResourcesWithReallocatedClaimAfterRestart(t *testing.T) {
+	_, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+	stateDir := t.TempDir()
+
+	firstPod := genTestPodWithClaims(claimName)
+	secondPod := genTestPodWithClaims(claimName)
+	claim := allocatedAt(genTestClaim(claimName, driverName, deviceName, string(firstPod.UID)), 1000)
+	claim.Status.ReservedFor = append(claim.Status.ReservedFor,
+		resourceapi.ResourceClaimConsumerReference{UID: secondPod.UID})
+	_, err := fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, genPrepareResourcesResponse(claim.UID), nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	first := startTestManager(t, tCtx, fakeKubeClient, stateDir, draServerInfo)
+	require.NoError(t, first.PrepareResources(tCtx, firstPod))
+	info, ok := first.cache.get(claimName, namespace)
+	require.True(t, ok)
+	require.True(t, claim.Status.Allocation.AllocationTimestamp.Equal(info.AllocationTimestamp))
+	first.Stop()
+
+	_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Update(tCtx, allocatedAt(claim, 2000), metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	restarted := startTestManager(t, tCtx, fakeKubeClient, stateDir, draServerInfo)
+	defer restarted.Stop()
+	restored, ok := restarted.cache.get(claimName, namespace)
+	require.True(t, ok, "claim info should be restored from checkpoint")
+	require.True(t, claim.Status.Allocation.AllocationTimestamp.Equal(restored.AllocationTimestamp), "timestamp must survive the checkpoint")
+
+	err = restarted.PrepareResources(tCtx, secondPod)
+	require.ErrorContains(t, err, "allocated again")
+	assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+}
+
+// TestPrepareResourcesWithCheckpointWithoutAllocationTimestamp checks that an entry
+// restored from a checkpoint written before AllocationTimestamp existed is still
+// matched by UID only, as before.
+func TestPrepareResourcesWithCheckpointWithoutAllocationTimestamp(t *testing.T) {
+	_, tCtx := ktesting.NewTestContext(t)
+	fakeKubeClient := fake.NewClientset()
+	stateDir := t.TempDir()
+
+	pod := genTestPodWithClaims(claimName)
+	claim := allocatedAt(genTestClaim(claimName, driverName, "other-device", string(pod.UID)), 1000)
+	_, err := fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Write the checkpoint through the cache, without the timestamp.
+	old, err := newClaimInfoCache(stateDir, draManagerStateFileName)
+	require.NoError(t, err)
+	info := genTestClaimInfo(claim.UID, []string{"old-pod-uid"}, true, nil)
+	require.Nil(t, info.AllocationTimestamp)
+	old.add(info)
+	require.NoError(t, old.syncToCheckpoint())
+
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, genPrepareResourcesResponse(claim.UID), nil, nil)
+	require.NoError(t, err)
+	defer draServerInfo.teardownFn()
+
+	manager := startTestManager(t, tCtx, fakeKubeClient, stateDir, draServerInfo)
+	defer manager.Stop()
+
+	restored, ok := manager.cache.get(claimName, namespace)
+	require.True(t, ok)
+	require.Nil(t, restored.AllocationTimestamp)
+	require.NoError(t, manager.PrepareResources(tCtx, pod))
+	assert.True(t, claim.Status.Allocation.AllocationTimestamp.Equal(restored.AllocationTimestamp), "timestamp should be filled in")
+
+	// The new timestamp must be on disk, not just in memory.
+	reloaded, err := newClaimInfoCache(stateDir, draManagerStateFileName)
+	require.NoError(t, err)
+	onDisk, ok := reloaded.get(claimName, namespace)
+	require.True(t, ok)
+	assert.True(t, claim.Status.Allocation.AllocationTimestamp.Equal(onDisk.AllocationTimestamp))
 }
 
 // TestPrepareResourcesWithUnpreparingClaim is a regression test for the race
