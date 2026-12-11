@@ -54,7 +54,6 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/cri-streaming/pkg/streaming/portforward"
 	"k8s.io/cri-streaming/pkg/streaming/remotecommand"
-	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
@@ -4990,7 +4989,8 @@ func TestConvertToAPIPodLevelResourcesStatusWithOverhead(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := kl.convertToAPIPodLevelResourcesStatus(klog.Background(), tc.pod, tc.oldStatus, tc.pod.Status.Phase)
+			tCtx := ktesting.Init(t)
+			got := kl.convertToAPIPodLevelResourcesStatus(tCtx.Logger(), tc.pod, tc.oldStatus, tc.pod.Status.Phase)
 			if !apiequality.Semantic.DeepEqual(tc.expectedRes, got) {
 				t.Errorf("Unexpected resources (-want,+got):\n%s", cmp.Diff(tc.expectedRes, got))
 			}

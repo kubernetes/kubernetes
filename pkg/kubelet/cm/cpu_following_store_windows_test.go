@@ -24,6 +24,7 @@ import (
 	cadvisorapi "github.com/google/cadvisor/lib/model"
 
 	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	"k8s.io/utils/cpuset"
 
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager"
@@ -126,10 +127,11 @@ func TestCPUFollowingStoreGetAffinity(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			cpuMgr := &cpuFollowingFakeCPUManager{exclusive: map[string]cpuset.CPUSet{"pod/ctr": tc.exclusiveCPUs}}
 			store := newCPUFollowingStore(&cpuFollowingFakeStore{base: baseHint}, cpuMgr, cpuFollowingTestMachineInfo())
 
-			got := store.GetAffinity(klog.Background(), "pod", "ctr")
+			got := store.GetAffinity(tCtx.Logger(), "pod", "ctr")
 
 			if !tc.expectFollow {
 				if !got.NUMANodeAffinity.IsEqual(baseHint.NUMANodeAffinity) {
