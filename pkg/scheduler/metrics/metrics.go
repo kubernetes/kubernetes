@@ -254,7 +254,7 @@ var registerMetrics sync.Once
 func Register() {
 	// Register the metrics.
 	registerMetrics.Do(func() {
-		InitMetrics()
+		initMetrics()
 		RegisterMetrics(metricsList...)
 		volumebindingmetrics.RegisterVolumeSchedulingMetrics()
 
@@ -311,10 +311,9 @@ func Register() {
 	})
 }
 
-// InitMetrics replaces the package-level metric globals with fresh instances.
-// It is called once by Register(); tests should call Register() instead, since
-// re-initializing the globals orphans the metrics already registered by Register().
-func InitMetrics() {
+// initMetrics replaces the package-level metric globals with fresh instances.
+// It must only be called once by Register().
+func initMetrics() {
 	scheduleAttempts = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      SchedulerSubsystem,
