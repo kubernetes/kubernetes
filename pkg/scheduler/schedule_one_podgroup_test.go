@@ -6787,10 +6787,11 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 	}
 
 	tests := []struct {
-		name             string
-		rootInfo         *framework.PodGroupInfo
-		initialStatuses  map[*framework.PodGroupInfo]*fwk.Status
-		expectedStatuses map[*framework.PodGroupInfo]*fwk.Status
+		name                    string
+		rootInfo                *framework.PodGroupInfo
+		initialStatuses         map[*framework.PodGroupInfo]*fwk.Status
+		expectedStatuses        map[*framework.PodGroupInfo]*fwk.Status
+		expectedFailedAncestors map[*framework.PodGroupInfo]*fwk.EntityKey
 	}{
 		{
 			name:     "Hierarchical failure context propagation preserves granular errors",
@@ -6834,6 +6835,13 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				subInfo3: fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "cpg-root" is unschedulable`),
 				pgInfo5:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "cpg-root" is unschedulable`),
 			},
+			expectedFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				subInfo1: new(rootInfo.GetKey()),
+				pgInfo1:  new(rootInfo.GetKey()),
+				pgInfo3:  new(subInfo2.GetKey()),
+				subInfo3: new(rootInfo.GetKey()),
+				pgInfo5:  new(rootInfo.GetKey()),
+			},
 		},
 		{
 			name:     "Skipped leaf under unschedulable intermediate CPG inherits nearest ancestor failure and plugins",
@@ -6861,6 +6869,9 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				singleSubtreePGInfo1:  fwk.NewStatus(fwk.Unschedulable, "pg1 unschedulable"),
 				singleSubtreePGInfo2:  newStatusWithFitError(fwk.Unschedulable, `ancestor composite pod group "cpg-single-sub" is unschedulable`, "SubUnschedPlugin", "SubPendingPlugin"),
 			},
+			expectedFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				singleSubtreePGInfo2: new(singleSubtreeCPGInfo.GetKey()),
+			},
 		},
 		{
 			name:     "Skipped descendants inherit the plugin of an ancestor rejected with a raw plugin status",
@@ -6886,6 +6897,11 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				singleSubtreeCPGInfo:  newStatusWithFitError(fwk.UnschedulableAndUnresolvable, `ancestor composite pod group "cpg-single-root" is unschedulable`, "TopologyPlacementGenerator", ""),
 				singleSubtreePGInfo1:  newStatusWithFitError(fwk.UnschedulableAndUnresolvable, `ancestor composite pod group "cpg-single-root" is unschedulable`, "TopologyPlacementGenerator", ""),
 				singleSubtreePGInfo2:  newStatusWithFitError(fwk.UnschedulableAndUnresolvable, `ancestor composite pod group "cpg-single-root" is unschedulable`, "TopologyPlacementGenerator", ""),
+			},
+			expectedFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				singleSubtreeCPGInfo: new(singleSubtreeRootInfo.GetKey()),
+				singleSubtreePGInfo1: new(singleSubtreeRootInfo.GetKey()),
+				singleSubtreePGInfo2: new(singleSubtreeRootInfo.GetKey()),
 			},
 		},
 		{
@@ -6924,6 +6940,14 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				pgInfo4:  fwk.NewStatus(fwk.Error, "filter internal error"),
 				subInfo3: fwk.NewStatus(fwk.Error, `ancestor composite pod group "cpg-root" encountered an error`),
 				pgInfo5:  fwk.NewStatus(fwk.Error, `ancestor composite pod group "cpg-root" encountered an error`),
+			},
+			expectedFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				subInfo1: new(rootInfo.GetKey()),
+				pgInfo1:  new(rootInfo.GetKey()),
+				pgInfo2:  new(rootInfo.GetKey()),
+				pgInfo3:  new(subInfo2.GetKey()),
+				subInfo3: new(rootInfo.GetKey()),
+				pgInfo5:  new(rootInfo.GetKey()),
 			},
 		},
 		{
@@ -6966,6 +6990,10 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 				pgInfo4:  fwk.NewStatus(fwk.Unschedulable, "scheduling policy's minimum threshold (3) cannot be satisfied: 0 scheduled, 1 unschedulable, 2 not-evaluated"),
 				subInfo3: fwk.NewStatus(fwk.Unschedulable, "scheduling policy's minimum threshold (1) cannot be satisfied: 0 scheduled, 1 unschedulable, 0 not-evaluated"),
 				pgInfo5:  fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "cpg-sub3" is unschedulable`),
+			},
+			expectedFailedAncestors: map[*framework.PodGroupInfo]*fwk.EntityKey{
+				pgInfo3: new(subInfo2.GetKey()),
+				pgInfo5: new(subInfo3.GetKey()),
 			},
 		},
 		{
@@ -7036,9 +7064,144 @@ func TestCompleteCompositePodGroupAlgorithmResultMap(t *testing.T) {
 						t.Errorf("Key %v fitError mismatch (-want +got):\n%s", key, diff)
 					}
 				}
+				if diff := cmp.Diff(tt.expectedFailedAncestors[pgi], gotResult.FailedAncestor()); diff != "" {
+					t.Errorf("Key %v FailedAncestor mismatch (-want +got):\n%s", key, diff)
+				}
 			}
 			if len(pgResults) != len(tt.expectedStatuses) {
 				t.Errorf("Result count mismatch: expected %d keys, got %d results", len(tt.expectedStatuses), len(pgResults))
+			}
+		})
+	}
+}
+
+func TestCompletePodGroupAlgorithmResult_FailedAncestor(t *testing.T) {
+	pgInfo := newPGInfo(st.MakePodGroup().Name("pg1").Namespace("default").ParentCompositePodGroup("cpg-root").Obj())
+	pgKey := pgInfo.GetKey()
+	cpgKey := fwk.CompositePodGroupKey("default", "cpg-root")
+
+	p1 := st.MakePod().Name("p1").Namespace("default").Obj()
+	p2 := st.MakePod().Name("p2").Namespace("default").Obj()
+	p3 := st.MakePod().Name("p3").Namespace("default").Obj()
+	queuedPods := []*framework.QueuedPodInfo{
+		{PodInfo: &framework.PodInfo{Pod: p1}},
+		{PodInfo: &framework.PodInfo{Pod: p2}},
+		{PodInfo: &framework.PodInfo{Pod: p3}},
+	}
+
+	tests := []struct {
+		name                string
+		pgStatus            *fwk.Status
+		pgFailedAncestor    *fwk.EntityKey
+		initialPodStatuses  []*fwk.Status
+		wantFailedAncestors []*fwk.EntityKey
+		wantPodStatuses     []*fwk.Status
+	}{
+		{
+			name:     "leaf pod group own unschedulable failure links succeeded and skipped pods to PG",
+			pgStatus: fwk.NewStatus(fwk.Unschedulable, "minCount not satisfied"),
+			initialPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+			},
+			wantFailedAncestors: []*fwk.EntityKey{&pgKey, nil, &pgKey},
+			wantPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Unschedulable, "minCount not satisfied"),
+			},
+		},
+		{
+			name:             "ancestor CPG unschedulable failure links succeeded and skipped pods to CPG while keeping own pod failure",
+			pgStatus:         fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "cpg-root" is unschedulable`),
+			pgFailedAncestor: &cpgKey,
+			initialPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+			},
+			wantFailedAncestors: []*fwk.EntityKey{&cpgKey, nil, &cpgKey},
+			wantPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Unschedulable, `ancestor composite pod group "cpg-root" is unschedulable`),
+			},
+		},
+		{
+			name:     "leaf pod group error supersedes non-error pod failures while keeping pod own error",
+			pgStatus: fwk.NewStatus(fwk.Error, "filter boom"),
+			initialPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Error, "filter boom"),
+			},
+			wantFailedAncestors: []*fwk.EntityKey{&pgKey, nil, &pgKey},
+			wantPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Error, "filter boom"),
+				fwk.NewStatus(fwk.Error, `parent pod group "pg1" encountered an error`),
+			},
+		},
+		{
+			name:             "ancestor CPG error supersedes non-error pod failures on all evaluated pods",
+			pgStatus:         fwk.NewStatus(fwk.Error, `ancestor composite pod group "cpg-root" encountered an error`),
+			pgFailedAncestor: &cpgKey,
+			initialPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Error, "filter boom"),
+			},
+			wantFailedAncestors: []*fwk.EntityKey{&cpgKey, &cpgKey, nil},
+			wantPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Error, "filter boom"),
+			},
+		},
+		{
+			name:     "successful pod group leaves failedAncestor nil",
+			pgStatus: fwk.NewStatus(fwk.Success),
+			initialPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Success),
+			},
+			wantFailedAncestors: []*fwk.EntityKey{nil, nil, nil},
+			wantPodStatuses: []*fwk.Status{
+				fwk.NewStatus(fwk.Success),
+				fwk.NewStatus(fwk.Unschedulable, "Insufficient cpu"),
+				fwk.NewStatus(fwk.Success),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			podResults := make([]PodScheduledResult, len(tt.initialPodStatuses))
+			for i, status := range tt.initialPodStatuses {
+				podResults[i] = PodScheduledResult{
+					podInfo: queuedPods[i],
+					status:  status.Clone(),
+				}
+			}
+			result := &PodGroupScheduledResult{
+				podGroupInfo:   pgInfo,
+				podResults:     podResults,
+				status:         tt.pgStatus.Clone(),
+				failedAncestor: tt.pgFailedAncestor,
+			}
+
+			got := completePodGroupAlgorithmResult(t.Context(), queuedPods, framework.NewCycleState(), result)
+			gotFailedAncestors := make([]*fwk.EntityKey, len(got.podResults))
+			for i := range got.podResults {
+				gotFailedAncestors[i] = got.podResults[i].FailedAncestor()
+			}
+			if diff := cmp.Diff(tt.wantFailedAncestors, gotFailedAncestors); diff != "" {
+				t.Errorf("FailedAncestor mismatch (-want +got):\n%s", diff)
+			}
+			for i, wantStatus := range tt.wantPodStatuses {
+				gotStatus := got.podResults[i].Status()
+				if gotStatus.Code() != wantStatus.Code() || gotStatus.Message() != wantStatus.Message() {
+					t.Errorf("pod[%d] status = (%v, %q), want (%v, %q)", i, gotStatus.Code(), gotStatus.Message(), wantStatus.Code(), wantStatus.Message())
+				}
 			}
 		})
 	}
