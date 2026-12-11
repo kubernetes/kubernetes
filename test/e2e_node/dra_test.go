@@ -366,7 +366,7 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), feature.Dynami
 			claim, err = claims.UpdateStatus(ctx, claim, metav1.UpdateOptions{})
 			framework.ExpectNoError(err)
 			allocation.Devices.Results[0].Device = "other-device"
-			allocation.AllocationTimestamp = ptr.To(metav1.NewTime(allocation.AllocationTimestamp.Add(time.Minute)))
+			allocation.AllocationTimestamp = new(metav1.NewTime(allocation.AllocationTimestamp.Add(time.Minute)))
 			claim.Status.Allocation = allocation
 			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", Name: secondPod.Name, UID: secondPod.UID}}
 			_, err = claims.UpdateStatus(ctx, claim, metav1.UpdateOptions{})
@@ -1703,7 +1703,7 @@ func createTestObjects(ctx context.Context, clientSet kubernetes.Interface, node
 				Config:  config,
 			},
 			// The scheduler sets this, too.
-			AllocationTimestamp: ptr.To(metav1.Now()),
+			AllocationTimestamp: new(metav1.Now()),
 		},
 	}
 	_, err = clientSet.ResourceV1().ResourceClaims(namespace).UpdateStatus(ctx, createdClaim, metav1.UpdateOptions{})
