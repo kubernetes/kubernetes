@@ -741,14 +741,7 @@ func testPreemptionStatusCode(tCtx ktesting.TContext) {
 			preemptor:  preemptorWithOtherNodeClaim,
 			podsOnNode: []*v1.Pod{victim},
 			claims:     []*resourceapi.ResourceClaim{preemptionClaim("preemptor-claim").Obj(), otherNodeClaim, victimClaim},
-			want:       fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "cannot allocate all claims"),
-		},
-		"invalid-pool-claim-unavailable-on-node": {
-			preemptor:  preemptorWithOtherNodeClaim,
-			podsOnNode: []*v1.Pod{victim},
-			claims:     []*resourceapi.ResourceClaim{preemptionClaim("preemptor-claim").Obj(), otherNodeClaim, victimClaim},
-			slices:     append([]*resourceapi.ResourceSlice{slice}, brokenSlices...),
-			want:       fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "invalid resource pools were encountered"),
+			want:       fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "resourceclaim not available on the node"),
 		},
 	} {
 		tCtx.Run(name, func(tCtx ktesting.TContext) {

@@ -7831,3 +7831,110 @@ func TestNew_PodResourceClaimIndex(t *testing.T) {
 		})
 	}
 }
+
+// TestFilterRecordsUnavailableClaims verifies that Filter records unavailable
+// claims in state.unavailableClaims so PostFilter can deallocate them, even
+// when another claim would fail allocation, mapped-claim sharing, or pending
+// DRAOptionalNodeOperations checks.
+func TestFilterRecordsUnavailableClaims(t *testing.T) {
+	tCtx := ktesting.Init(t)
+
+	otherNodeAlloc := allocationResult.DeepCopy()
+	otherNodeAlloc.NodeSelector = st.MakeNodeSelector().In("metadata.name", []string{node2Name}, st.NodeSelectorTypeMatchFields).Obj()
+	unavailableClaim := func(name string) *resourceapi.ResourceClaim {
+		return st.MakeResourceClaim().Name(name).Namespace(namespace).
+			Request(className).
+			Allocation(otherNodeAlloc.DeepCopy()).
+			Obj()
+	}
+	podWithClaims := func(claimNames ...string) *v1.Pod {
+		p := st.MakePod().Name(podName).Namespace(namespace).UID(podUID)
+		for i, name := range claimNames {
+			p = p.PodResourceClaims(v1.PodResourceClaim{
+				Name:              fmt.Sprintf("res-%d", i),
+				ResourceClaimName: new(name),
+			})
+		}
+		return p.Obj()
+	}
+	assertDeallocatesClaim := func(tCtx ktesting.TContext, testCtx *testContext, pod *v1.Pod, deallocatedClaimName string) {
+		tCtx.Helper()
+		_, status := testCtx.p.PreFilter(tCtx, testCtx.state, pod, testCtx.nodeInfos)
+		require.True(tCtx, status.IsSuccess(), "PreFilter: %v", status)
+		status = testCtx.p.Filter(tCtx, testCtx.state, pod, testCtx.nodeInfos[0])
+		require.Equal(tCtx, fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "resourceclaim not available on the node"), status, "Filter")
+
+		_, status = testCtx.p.PostFilter(tCtx, testCtx.state, pod, nil)
+		require.Equal(tCtx, fwk.NewStatus(fwk.Unschedulable, "deallocation of ResourceClaim completed"), status, "PostFilter")
+		got, err := testCtx.client.ResourceV1().ResourceClaims(namespace).Get(tCtx, deallocatedClaimName, metav1.GetOptions{})
+		tCtx.ExpectNoError(err)
+		require.Nil(tCtx, got.Status.Allocation, "unavailable claim %s should be deallocated", deallocatedClaimName)
+	}
+
+	tCtx.Run("unallocated-claim-fails-allocation", func(tCtx ktesting.TContext) {
+		claimUnallocated := st.MakeResourceClaim().Name(claimName2).Namespace(namespace).Request(className).Obj()
+		pod := podWithClaims(claimName, claimName2)
+		// workerNode has no ResourceSlices, so allocating claimUnallocated would fail.
+		testCtx := setup(tCtx, &config.DynamicResourcesArgs{}, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{unavailableClaim(claimName), claimUnallocated}, []*resourceapi.DeviceClass{deviceClass}, nil, nil, feature.Features{}, false, nil)
+		assertDeallocatesClaim(tCtx, testCtx, pod, claimName)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		claimNames []string
+	}{
+		{name: "unavailable-before-mapped", claimNames: []string{claimName, claimName2}},
+		{name: "mapped-before-unavailable", claimNames: []string{claimName2, claimName}},
+	} {
+		tCtx.Run("node-allocatable-sharing/"+tc.name, func(tCtx ktesting.TContext) {
+			featuregatetesting.SetFeatureGatesDuringTest(tCtx, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.DRANodeAllocatableResources: true,
+			})
+			mappedSlice := st.MakeResourceSlice(nodeName, driver).Device("instance-1").Obj()
+			mappedSlice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+				v1.ResourceCPU: {Mapping: &resourceapi.NodeAllocatableMapping{DeviceMultiplier: new(apiresource.MustParse("1"))}},
+			}
+			mappedClaim := st.MakeResourceClaim().Name(claimName2).Namespace(namespace).
+				Request(className).
+				Allocation(allocationResult.DeepCopy()).
+				Obj()
+			mappedClaim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{UID: "other-pod-uid"}}
+
+			pod := podWithClaims(tc.claimNames...)
+			testCtx := setup(tCtx, &config.DynamicResourcesArgs{}, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{unavailableClaim(claimName), mappedClaim}, []*resourceapi.DeviceClass{deviceClass}, nil, []apiruntime.Object{mappedSlice}, feature.Features{EnableDRANodeAllocatableResources: true}, false, nil)
+			assertDeallocatesClaim(tCtx, testCtx, pod, claimName)
+		})
+	}
+
+	tCtx.Run("pending-claim-lacks-optional-node-operations", func(tCtx ktesting.TContext) {
+		featuregatetesting.SetFeatureGatesDuringTest(tCtx, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+			features.DRAWorkloadResourceClaims: true,
+			features.GenericWorkload:           true,
+		})
+		pod := st.MakePod().Name(podName).Namespace(namespace).UID(podUID).
+			PodGroupName(podGroupName).
+			PodResourceClaims(v1.PodResourceClaim{Name: resourceName, ResourceClaimName: new(claimName)}).
+			PodResourceClaims(v1.PodResourceClaim{Name: resourceName2, ResourceClaimName: new(claimName2)}).
+			Obj()
+		testCtx := setup(tCtx, &config.DynamicResourcesArgs{}, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{pendingPodGroupClaim, unavailableClaim(claimName2)}, []*resourceapi.DeviceClass{deviceClass}, []*schedulingapi.PodGroup{podGroupWithClaimName}, []apiruntime.Object{workerNodeSlice}, feature.Features{EnableDRAWorkloadResourceClaims: true}, false, nil)
+
+		pendingClaim, err := testCtx.draManager.ResourceClaims().Get(namespace, claimName)
+		tCtx.ExpectNoError(err)
+		pendingWithAlloc := pendingClaim.DeepCopy()
+		pendingWithAlloc.Status.Allocation = allocationResultWithSkipNodeOperations.DeepCopy()
+		pendingWithAlloc.Status.Allocation.NodeSelector = nil
+		tCtx.ExpectNoError(testCtx.draManager.ResourceClaims().SignalClaimPendingAllocation(pendingWithAlloc.UID, pendingWithAlloc))
+
+		podGroupCycleState := framework.NewCycleState()
+		podGroupCycleState.Write(stateKey, &podGroupStateData{
+			pendingAllocations: map[types.UID]sets.Set[types.UID]{
+				pendingWithAlloc.UID: sets.New(types.UID("previous-pod")),
+			},
+		})
+		cycleState := framework.NewCycleState()
+		cycleState.SetPodGroupCycleState(podGroupCycleState)
+		testCtx.state = cycleState
+
+		assertDeallocatesClaim(tCtx, testCtx, pod, claimName2)
+	})
+}
