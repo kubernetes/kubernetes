@@ -19,6 +19,7 @@ package rest
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -4080,15 +4081,21 @@ func TestRetryableConditions(t *testing.T) {
 				"Stream": false,
 			},
 		},
-		// Timeout error gets retries by watch only
+		// Retry timed-out GET requests, except streams.
 		{
-			name:          "server returns net.Timeout() == true error",
-			verbs:         []string{"GET"},
+			name:             "server returns network timeout",
+			verbs:            []string{"GET"},
+			serverReturns:    responseErr{response: nil, err: &net.DNSError{IsTimeout: true}},
+			retryExpectation: alwaysRetryExceptStream,
+		},
+		{
+			name:          "write returns network timeout",
+			verbs:         []string{"POST", "PUT", "DELETE", "PATCH"},
 			serverReturns: responseErr{response: nil, err: &net.DNSError{IsTimeout: true}},
 			retryExpectation: map[string]bool{
 				"Do":     false,
 				"DoRaw":  false,
-				"Watch":  true,
+				"Watch":  true, // Watch always uses GET.
 				"Stream": false,
 			},
 		},
@@ -4150,6 +4157,95 @@ func TestRetryableConditions(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestRequestRetriesTLSHandshakeTimeout(t *testing.T) {
+	var handshakes atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.TLS = &tls.Config{
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			if handshakes.Add(1) == 1 {
+				<-release
+			}
+			return nil, nil
+		},
+	}
+	server.StartTLS()
+	defer server.Close()
+	defer close(release)
+
+	client := server.Client()
+	transport := client.Transport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 100 * time.Millisecond
+	defer transport.CloseIdleConnections()
+	client.Transport = transport
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	req := NewRequestWithClient(u, "", defaultContentConfig(), client).Verb("GET").MaxRetries(1)
+	req.backoff = &noSleepBackOff{}
+
+	body, err := req.DoRaw(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(body))
+	require.EqualValues(t, 2, handshakes.Load())
+}
+
+func TestRequestTimeoutRetryLimits(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		maxRetries int
+		cancel     bool
+		attempts   int
+	}{
+		{name: "disabled", maxRetries: 0, attempts: 1},
+		{name: "exhausted", maxRetries: 2, attempts: 3},
+		{name: "canceled", maxRetries: 2, cancel: true, attempts: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			attempts := 0
+			timeout := &net.DNSError{IsTimeout: true}
+			client := clientForFunc(func(*http.Request) (*http.Response, error) {
+				attempts++
+				if tt.cancel {
+					cancel()
+				}
+				return nil, timeout
+			})
+			req := NewRequestWithClient(&url.URL{Scheme: "https", Host: "example.test"}, "", defaultContentConfig(), client).
+				Verb("GET").MaxRetries(tt.maxRetries)
+			req.backoff = &noSleepBackOff{}
+			_, err := req.DoRaw(ctx)
+			if tt.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, timeout)
+			}
+			require.Equal(t, tt.attempts, attempts)
+		})
+	}
+}
+
+func TestRequestTimeoutRetryDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	attempts := 0
+	client := clientForFunc(func(req *http.Request) (*http.Response, error) {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		attempts++
+		return nil, &net.DNSError{IsTimeout: true}
+	})
+	req := NewRequestWithClient(&url.URL{Scheme: "https", Host: "example.test"}, "", defaultContentConfig(), client).
+		Verb("GET").MaxRetries(2)
+	_, err := req.DoRaw(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, attempts)
 }
 
 func TestRequestConcurrencyWithRetry(t *testing.T) {
