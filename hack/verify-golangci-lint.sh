@@ -30,6 +30,7 @@ Usage: $0 [-r <revision>|-a] [-c none|<config>] [-- <golangci-lint run flags>] [
    -g <github action file>: also write results with --out-format=github-actions
        to a separate file
    -c <config|"none">: use the specified configuration or none instead of the default hack/golangci.yaml
+   -f: fix issues automatically if possible
    [packages]: check specific packages or directories instead of everything
 EOF
   exit 1
@@ -54,7 +55,7 @@ golangci_config="${KUBE_ROOT}/hack/golangci.yaml"
 base=
 hints=
 githubactions=
-while getopts "ar:ng:c:" o; do
+while getopts "ar:ng:c:f" o; do
   case "${o}" in
     a)
       base="$(git merge-base origin/master HEAD)"
@@ -80,6 +81,9 @@ while getopts "ar:ng:c:" o; do
       else
         golangci_config="${OPTARG}"
       fi
+      ;;
+    f)
+      golangci+=(--fix)
       ;;
    *)
      usage

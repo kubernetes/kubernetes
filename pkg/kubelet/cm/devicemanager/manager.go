@@ -635,7 +635,7 @@ func (m *ManagerImpl) UpdateAllocatedDevices(logger klog.Logger) {
 	for _, pod := range activePods {
 		podsToBeRemoved.Delete(string(pod.UID))
 	}
-	if len(podsToBeRemoved) <= 0 {
+	if len(podsToBeRemoved) == 0 {
 		return
 	}
 	logger.V(3).Info("Pods to be removed", "podUIDs", sets.List(podsToBeRemoved))
@@ -988,7 +988,7 @@ func (m *ManagerImpl) allocateContainerResources(ctx context.Context, pod *v1.Po
 		if err != nil {
 			return err
 		}
-		if allocDevices == nil || len(allocDevices) <= 0 {
+		if len(allocDevices) == 0 {
 			continue
 		}
 

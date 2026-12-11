@@ -119,7 +119,7 @@ func GetModifiedConfiguration(obj runtime.Object, annotate bool, codec runtime.E
 // updateApplyAnnotation calls CreateApplyAnnotation if the last applied
 // configuration annotation is already present. Otherwise, it does nothing.
 func updateApplyAnnotation(obj runtime.Object, codec runtime.Encoder) error {
-	if original, err := GetOriginalConfiguration(obj); err != nil || len(original) <= 0 {
+	if original, err := GetOriginalConfiguration(obj); err != nil || len(original) == 0 {
 		return err
 	}
 	return CreateApplyAnnotation(obj, codec)

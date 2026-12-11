@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"os"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -103,12 +102,7 @@ func LogOrWriteConfig(logger klog.Logger, fileName string, cfg *config.KubeSched
 		if err != nil {
 			return err
 		}
-		configFile, err := os.Create(fileName)
-		if err != nil {
-			return err
-		}
-		defer configFile.Close()
-		if _, err := io.Copy(configFile, buf); err != nil {
+		if err := os.WriteFile(fileName, buf.Bytes(), 0o666); err != nil {
 			return err
 		}
 		logger.Info("Wrote configuration", "file", fileName)
