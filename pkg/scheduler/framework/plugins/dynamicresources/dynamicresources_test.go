@@ -81,7 +81,7 @@ import (
 )
 
 func init() {
-	metrics.InitMetrics()
+	metrics.Register()
 }
 
 func TestPostFilterNoOpStatusHasNoUserVisibleReason(t *testing.T) {
@@ -5365,9 +5365,8 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			}
 
 			initialObjects := testCtx.listAll(tCtx)
-			var registry compbasemetrics.KubeRegistry
 			if tc.metrics != nil {
-				registry = setupMetrics(feats)
+				resetMetrics()
 			}
 
 			status := testCtx.p.PreEnqueue(tCtx, tc.pod)
@@ -5559,29 +5558,16 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				}
 			}
 			if tc.metrics != nil {
-				tc.metrics(tCtx, registry)
+				tc.metrics(tCtx, metrics.GetGather())
 			}
 		})
 	}
 }
 
-func setupMetrics(features feature.Features) compbasemetrics.KubeRegistry {
-	// Since feature gate is not set globally, we can't use metrics.Register().
-	// We use a new registry instead of using global registry.
-	testRegistry := compbasemetrics.NewKubeRegistry()
-	if features.EnableDRAExtendedResource {
-		testRegistry.MustRegister(metrics.ResourceClaimCreatesTotal)
-		metrics.ResourceClaimCreatesTotal.Reset()
-	}
-	// DRA DeviceBindingConditions metrics.
-	if features.EnableDRADeviceBindingConditions {
-		testRegistry.MustRegister(metrics.DRABindingConditionsAllocationsTotal)
-		testRegistry.MustRegister(metrics.DRABindingConditionsPreBindDuration)
-
-		metrics.DRABindingConditionsAllocationsTotal.Reset()
-		metrics.DRABindingConditionsPreBindDuration.Reset()
-	}
-	return testRegistry
+func resetMetrics() {
+	metrics.ResourceClaimCreatesTotal.Reset()
+	metrics.DRABindingConditionsAllocationsTotal.Reset()
+	metrics.DRABindingConditionsPreBindDuration.Reset()
 }
 
 type testContext struct {
