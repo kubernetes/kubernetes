@@ -196,6 +196,12 @@ __EOF__
     kube::test::if_has_string "${output_message}" "Readiness probe failed: first line..."
     kube::test::if_has_not_string "${output_message}" "second line"
 
+    # Post-Condition: events returns events when --chunk-size is set
+    output_message=$(kubectl events -n test-events --chunk-size=1 "${kube_flags[@]:?}" 2>&1)
+    kube::test::if_has_string "${output_message}" "InvalidSchedule"
+    kube::test::if_has_string "${output_message}" "CronJob/pi"
+    kube::test::if_has_string "${output_message}" "Readiness probe failed: first line..."
+
     #Clean up
     kubectl delete event multiline.test --namespace=test-events
     kubectl delete cronjob pi --namespace=test-events
