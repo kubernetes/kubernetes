@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/distribution/reference"
@@ -801,6 +802,14 @@ func (o *DebugOptions) generatePodCopyWithDebugContainer(pod *corev1.Pod) (*core
 		}
 		if len(override) > 0 {
 			copied.Spec.Containers[i].Image = override
+		}
+	}
+	for n := range o.SetImages {
+		if n == "*" {
+			continue
+		}
+		if !slices.ContainsFunc(copied.Spec.Containers, func(c corev1.Container) bool { return c.Name == n }) {
+			return nil, "", fmt.Errorf("unable to find container named %q", n)
 		}
 	}
 
