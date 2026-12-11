@@ -642,3 +642,107 @@ func TestMakeWinContainerStatsCommittedMemory(t *testing.T) {
 		})
 	}
 }
+
+func TestAddCRIPodNetworkStatsWindows(t *testing.T) {
+	ts := time.Unix(1234, 0).UnixNano()
+	eth0CRI := &runtimeapi.WindowsNetworkInterfaceUsage{
+		Name:    "eth0",
+		RxBytes: &runtimeapi.UInt64Value{Value: 100},
+		TxBytes: &runtimeapi.UInt64Value{Value: 200},
+	}
+	eth0Summary := statsapi.InterfaceStats{
+		Name:    "eth0",
+		RxBytes: new(uint64(100)),
+		TxBytes: new(uint64(200)),
+	}
+	net1CRI := &runtimeapi.WindowsNetworkInterfaceUsage{
+		Name:    "net1",
+		RxBytes: &runtimeapi.UInt64Value{Value: 300},
+		TxBytes: &runtimeapi.UInt64Value{Value: 400},
+	}
+	net1Summary := statsapi.InterfaceStats{
+		Name:    "net1",
+		RxBytes: new(uint64(300)),
+		TxBytes: new(uint64(400)),
+	}
+
+	assert.Equal(t, statsapi.InterfaceStats{}, criInterfaceToWinSummary(nil))
+
+	tests := []struct {
+		name  string
+		stats *runtimeapi.PodSandboxStats
+		want  *statsapi.NetworkStats
+	}{
+		{
+			name:  "nil pod sandbox stats",
+			stats: nil,
+			want:  nil,
+		},
+		{
+			name:  "nil windows stats",
+			stats: &runtimeapi.PodSandboxStats{},
+			want:  nil,
+		},
+		{
+			name: "nil network stats",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{},
+			},
+			want: nil,
+		},
+		{
+			name: "nil default interface and empty interfaces",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{
+					Network: &runtimeapi.WindowsNetworkUsage{
+						Timestamp: ts,
+					},
+				},
+			},
+			want: &statsapi.NetworkStats{
+				Time:       v1.NewTime(time.Unix(0, ts)),
+				Interfaces: []statsapi.InterfaceStats{},
+			},
+		},
+		{
+			name: "nil default interface with nil and populated interfaces",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{
+					Network: &runtimeapi.WindowsNetworkUsage{
+						Timestamp:  ts,
+						Interfaces: []*runtimeapi.WindowsNetworkInterfaceUsage{nil, net1CRI},
+					},
+				},
+			},
+			want: &statsapi.NetworkStats{
+				Time:       v1.NewTime(time.Unix(0, ts)),
+				Interfaces: []statsapi.InterfaceStats{net1Summary},
+			},
+		},
+		{
+			name: "populated default interface with nil and populated interfaces",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{
+					Network: &runtimeapi.WindowsNetworkUsage{
+						Timestamp:        ts,
+						DefaultInterface: eth0CRI,
+						Interfaces:       []*runtimeapi.WindowsNetworkInterfaceUsage{eth0CRI, nil, net1CRI},
+					},
+				},
+			},
+			want: &statsapi.NetworkStats{
+				Time:           v1.NewTime(time.Unix(0, ts)),
+				InterfaceStats: eth0Summary,
+				Interfaces:     []statsapi.InterfaceStats{eth0Summary, net1Summary},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := &statsapi.PodStats{}
+			addCRIPodNetworkStats(ps, tc.stats)
+			assert.Equal(t, tc.want, ps.Network)
+		})
+	}
+}
