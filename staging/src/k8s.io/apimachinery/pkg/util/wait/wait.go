@@ -76,8 +76,10 @@ func (g *Group) Start(f func()) {
 // Forever calls f every period for ever.
 //
 // Forever is syntactic sugar on top of Until.
+//
+//logcheck:context // Use UntilWithContext instead. As context, use context.WithoutCancel(ctx) to propagate a logger without the cancellation or klog.NewContext(context.Background(), logger) when the caller only has a logger.
 func Forever(f func(), period time.Duration) {
-	Until(f, period, NeverStop)
+	Until(f, period, NeverStop) // nolint:logcheck // Forever is the non-contextual API.
 }
 
 // jitterRand is a dedicated random source for jitter calculations.

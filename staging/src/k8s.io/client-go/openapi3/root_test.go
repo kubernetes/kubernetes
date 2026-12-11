@@ -26,9 +26,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/openapi"
 	"k8s.io/client-go/openapi/openapitest"
+	"k8s.io/ktesting"
 )
 
 func TestOpenAPIV3Root_GroupVersions(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tests := []struct {
 		name        string
 		paths       map[string]openapi.GroupVersion
@@ -93,8 +95,8 @@ func TestOpenAPIV3Root_GroupVersions(t *testing.T) {
 				PathsMap:  test.paths,
 				ForcedErr: test.forcedErr,
 			}
-			root := NewRoot(fakeClient)
-			actualGVs, err := root.GroupVersions()
+			root := NewRootWithContext(openapi.ToClientWithContext(fakeClient))
+			actualGVs, err := root.GroupVersionsWithContext(tCtx)
 			if test.forcedErr != nil {
 				require.Error(t, err)
 			} else {
@@ -109,6 +111,7 @@ func TestOpenAPIV3Root_GroupVersions(t *testing.T) {
 }
 
 func TestOpenAPIV3Root_GVSpec(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tests := []struct {
 		name          string
 		gv            schema.GroupVersion
@@ -151,8 +154,8 @@ func TestOpenAPIV3Root_GVSpec(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			client := openapitest.NewEmbeddedFileClient()
-			root := NewRoot(client)
-			gvSpec, err := root.GVSpec(test.gv)
+			root := NewRootWithContext(openapi.ToClientWithContext(client))
+			gvSpec, err := root.GVSpecWithContext(tCtx, test.gv)
 			if test.err != nil {
 				assert.True(t, reflect.DeepEqual(test.err, err))
 				return
@@ -168,6 +171,7 @@ func TestOpenAPIV3Root_GVSpec(t *testing.T) {
 }
 
 func TestOpenAPIV3Root_GVSpecAsMap(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tests := []struct {
 		name          string
 		gv            schema.GroupVersion
@@ -209,8 +213,8 @@ func TestOpenAPIV3Root_GVSpecAsMap(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			root := NewRoot(openapitest.NewEmbeddedFileClient())
-			gvSpecAsMap, err := root.GVSpecAsMap(test.gv)
+			root := NewRootWithContext(openapi.ToClientWithContext(openapitest.NewEmbeddedFileClient()))
+			gvSpecAsMap, err := root.GVSpecAsMapWithContext(tCtx, test.gv)
 			if test.err != nil {
 				assert.True(t, reflect.DeepEqual(test.err, err))
 				return

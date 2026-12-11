@@ -52,6 +52,7 @@ import (
 // can't reliably simulate periodic sync of volumes/claims - it would be
 // either very timing-sensitive or slow to wait for real periodic sync.
 func TestControllerSync(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
 	tests := []controllerTest{
 		// [Unit test set 5] - controller tests.
 		// We test the controller as if
@@ -151,7 +152,7 @@ func TestControllerSync(t *testing.T) {
 				test.initialVolumes[0].Annotations[volume.AnnDynamicallyProvisioned] = "gcr.io/vendor-csi"
 				claim := ctrl.claims.List()[0]
 				reactor.DeleteClaimEvent(claim)
-				err := wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					return len(ctrl.claims.List()) == 0, nil
 				})
 				if err != nil {
@@ -181,14 +182,14 @@ func TestControllerSync(t *testing.T) {
 				claim := ctrl.claims.List()[0]
 				reactor.DeleteClaimEvent(claim)
 				// wait until claim is cleared from cache, i.e., deleteClaim is called
-				err := wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					return len(ctrl.claims.List()) == 0, nil
 				})
 				if err != nil {
 					return err
 				}
 				// wait for volume delete operation to appear once volumeWorker() runs
-				return wait.PollImmediate(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				return wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
 					// make sure the operation timestamp cache is NOT empty
 					if ctrl.operationTimestamps.Has("volume5-6") {
 						return true, nil
@@ -214,7 +215,7 @@ func TestControllerSync(t *testing.T) {
 			test: func(ctrl *PersistentVolumeController, reactor *pvtesting.VolumeReactor, test controllerTest) error {
 				volume := ctrl.volumes.List()[0]
 				reactor.DeleteVolumeEvent(volume)
-				err := wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					return len(ctrl.volumes.List()) == 0, nil
 				})
 				if err != nil {
@@ -223,7 +224,7 @@ func TestControllerSync(t *testing.T) {
 
 				// Wait for the PVC to get fully processed. This avoids races between PV controller and DeleteClaimEvent
 				// below.
-				err = wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err = wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					claim := ctrl.claims.List()[0]
 					return claim.Status.Phase == v1.ClaimLost, nil
 				})
@@ -235,7 +236,7 @@ func TestControllerSync(t *testing.T) {
 				claim := ctrl.claims.List()[0]
 				reactor.DeleteClaimEvent(claim)
 				// wait until claim is cleared from cache, i.e., deleteClaim is called
-				err = wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err = wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					return len(ctrl.claims.List()) == 0, nil
 				})
 				if err != nil {
@@ -262,7 +263,7 @@ func TestControllerSync(t *testing.T) {
 			// "deleteClaim" to remove the claim from controller's cache and mark bound volume to be released
 			test: func(ctrl *PersistentVolumeController, reactor *pvtesting.VolumeReactor, test controllerTest) error {
 				// wait until the provision timestamp has been inserted
-				err := wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					return ctrl.operationTimestamps.Has("default/claim5-8"), nil
 				})
 				if err != nil {
@@ -272,7 +273,7 @@ func TestControllerSync(t *testing.T) {
 				claim := ctrl.claims.List()[0]
 				reactor.DeleteClaimEvent(claim)
 				// wait until claim is cleared from cache, i.e., deleteClaim is called
-				err = wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+				err = wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 					return len(ctrl.claims.List()) == 0, nil
 				})
 				if err != nil {
@@ -304,7 +305,6 @@ func TestControllerSync(t *testing.T) {
 			},
 		},
 	}
-	logger, ctx := ktesting.NewTestContext(t)
 	doit := func(test controllerTest) {
 		// Initialize the controller
 		client := &fake.Clientset{}
@@ -365,7 +365,7 @@ func TestControllerSync(t *testing.T) {
 		})
 
 		// Wait for the controller to pass initial sync and fill its caches.
-		err = wait.Poll(10*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+		err = wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 			return len(ctrl.claims.List()) >= len(test.initialClaims) &&
 				len(ctrl.volumes.List()) >= len(test.initialVolumes), nil
 		})

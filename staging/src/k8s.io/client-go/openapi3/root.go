@@ -17,6 +17,7 @@ limitations under the License.
 package openapi3
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,45 +41,121 @@ import (
 //	"apis/apps/v1": {
 //	    "ServerRelativeURL": "/openapi/v3/apis/apps/v1?hash=<HASH>"
 //	}
+//
+// RootWithContext is a better alternative because it supports contextual logging and cancellation.
 type Root interface {
 	// GroupVersions returns every GroupVersion for which there is an
 	// OpenAPI V3 GroupVersion document. Returns an error for problems
 	// retrieving or parsing the OpenAPI V3 root document.
+	//
+	//logcheck:context // GroupVersionsWithContext should be used instead of GroupVersions in code which supports contextual logging.
 	GroupVersions() ([]schema.GroupVersion, error)
 	// GVSpec returns the specification for all the resources in a
 	// GroupVersion as a pointer to a spec3.OpenAPI struct.
 	// Returns an error for problems retrieving or parsing the root
 	// document or GroupVersion OpenAPI V3 document.
+	//
+	//logcheck:context // GVSpecWithContext should be used instead of GVSpec in code which supports contextual logging.
 	GVSpec(gv schema.GroupVersion) (*spec3.OpenAPI, error)
 	// GVSpecAsMap returns the specification for all the resources in a
 	// GroupVersion as unstructured bytes. Returns an error for
 	// problems retrieving or parsing the root or GroupVersion
 	// OpenAPI V3 document.
+	//
+	//logcheck:context // GVSpecAsMapWithContext should be used instead of GVSpecAsMap in code which supports contextual logging.
 	GVSpecAsMap(gv schema.GroupVersion) (map[string]interface{}, error)
+}
+
+// RootWithContext is the same as Root, but its methods take a context
+// which supports contextual logging and cancellation.
+type RootWithContext interface {
+	// GroupVersionsWithContext returns every GroupVersion for which there is an
+	// OpenAPI V3 GroupVersion document. Returns an error for problems
+	// retrieving or parsing the OpenAPI V3 root document.
+	GroupVersionsWithContext(ctx context.Context) ([]schema.GroupVersion, error)
+	// GVSpecWithContext returns the specification for all the resources in a
+	// GroupVersion as a pointer to a spec3.OpenAPI struct.
+	// Returns an error for problems retrieving or parsing the root
+	// document or GroupVersion OpenAPI V3 document.
+	GVSpecWithContext(ctx context.Context, gv schema.GroupVersion) (*spec3.OpenAPI, error)
+	// GVSpecAsMapWithContext returns the specification for all the resources in a
+	// GroupVersion as unstructured bytes. Returns an error for
+	// problems retrieving or parsing the root or GroupVersion
+	// OpenAPI V3 document.
+	GVSpecAsMapWithContext(ctx context.Context, gv schema.GroupVersion) (map[string]interface{}, error)
+}
+
+// ToRootWithContext returns a RootWithContext for r.
+// If r already implements RootWithContext, it is returned as is.
+func ToRootWithContext(r Root) RootWithContext {
+	if r == nil {
+		return nil
+	}
+	if r, ok := r.(RootWithContext); ok {
+		return r
+	}
+	return &rootWrapper{delegate: r}
+}
+
+type rootWrapper struct {
+	delegate Root
+}
+
+func (w *rootWrapper) GroupVersionsWithContext(ctx context.Context) ([]schema.GroupVersion, error) {
+	//nolint:logcheck // Wrapper around a Root without context support.
+	return w.delegate.GroupVersions()
+}
+
+func (w *rootWrapper) GVSpecWithContext(ctx context.Context, gv schema.GroupVersion) (*spec3.OpenAPI, error) {
+	//nolint:logcheck // Wrapper around a Root without context support.
+	return w.delegate.GVSpec(gv)
+}
+
+func (w *rootWrapper) GVSpecAsMapWithContext(ctx context.Context, gv schema.GroupVersion) (map[string]interface{}, error) {
+	//nolint:logcheck // Wrapper around a Root without context support.
+	return w.delegate.GVSpecAsMap(gv)
 }
 
 // root implements the Root and Resources interfaces, and encapsulates the
 // fields to retrieve, store the parsed OpenAPI V3 root document.
 type root struct {
 	// OpenAPI client to retrieve the OpenAPI V3 documents.
-	client openapi.Client
+	client openapi.ClientWithContext
 
 	mu    sync.Mutex
 	cache map[schema.GroupVersion]*gvCacheEntry
 }
 
-// Validate root implements the Root interface.
-var _ Root = &root{}
+// Validate root implements the Root and RootWithContext interfaces.
+var (
+	_ Root            = &root{}
+	_ RootWithContext = &root{}
+)
 
 // NewRoot returns a structure implementing the Root interface,
 // created with the passed rest client.
 // Prefer NewRootAndResources when GVK-indexed Resources lookups are also needed.
+//
+// NewRootWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+//logcheck:context // Use NewRootWithContext instead of NewRoot in code which supports contextual logging.
 func NewRoot(client openapi.Client) Root {
+	return &root{client: openapi.ToClientWithContext(client)}
+}
+
+// NewRootWithContext returns a structure implementing the RootWithContext interface,
+// created with the passed rest client.
+// Prefer NewRootAndResourcesWithContext when GVK-indexed Resources lookups are also needed.
+func NewRootWithContext(client openapi.ClientWithContext) RootWithContext {
 	return &root{client: client}
 }
 
 func (r *root) GroupVersions() ([]schema.GroupVersion, error) {
-	paths, err := r.client.Paths()
+	return r.GroupVersionsWithContext(context.Background())
+}
+
+func (r *root) GroupVersionsWithContext(ctx context.Context) ([]schema.GroupVersion, error) {
+	paths, err := r.client.PathsWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +177,11 @@ func (r *root) GroupVersions() ([]schema.GroupVersion, error) {
 }
 
 func (r *root) GVSpec(gv schema.GroupVersion) (*spec3.OpenAPI, error) {
-	openAPISchemaBytes, err := r.retrieveGVBytes(gv)
+	return r.GVSpecWithContext(context.Background(), gv)
+}
+
+func (r *root) GVSpecWithContext(ctx context.Context, gv schema.GroupVersion) (*spec3.OpenAPI, error) {
+	openAPISchemaBytes, err := r.retrieveGVBytes(ctx, gv)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +192,11 @@ func (r *root) GVSpec(gv schema.GroupVersion) (*spec3.OpenAPI, error) {
 }
 
 func (r *root) GVSpecAsMap(gv schema.GroupVersion) (map[string]interface{}, error) {
-	gvOpenAPIBytes, err := r.retrieveGVBytes(gv)
+	return r.GVSpecAsMapWithContext(context.Background(), gv)
+}
+
+func (r *root) GVSpecAsMapWithContext(ctx context.Context, gv schema.GroupVersion) (map[string]interface{}, error) {
+	gvOpenAPIBytes, err := r.retrieveGVBytes(ctx, gv)
 	if err != nil {
 		return nil, err
 	}
@@ -124,8 +209,8 @@ func (r *root) GVSpecAsMap(gv schema.GroupVersion) (map[string]interface{}, erro
 // retrieveGVBytes returns the schema for a passed GroupVersion as an
 // unstructured slice of bytes or an error if there is a problem downloading
 // or if the passed GroupVersion is not supported.
-func (r *root) retrieveGVBytes(gv schema.GroupVersion) ([]byte, error) {
-	paths, err := r.client.Paths()
+func (r *root) retrieveGVBytes(ctx context.Context, gv schema.GroupVersion) ([]byte, error) {
+	paths, err := r.client.PathsWithContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +219,7 @@ func (r *root) retrieveGVBytes(gv schema.GroupVersion) ([]byte, error) {
 	if !found {
 		return nil, &GroupVersionNotFoundError{gv: gv}
 	}
-	return fetchGVBytes(gv, gvOpenAPI)
+	return fetchGVBytes(ctx, gv, gvOpenAPI)
 }
 
 // fetchGVBytes downloads the OpenAPI V3 document for gv. A GroupVersion listed
@@ -143,8 +228,8 @@ func (r *root) retrieveGVBytes(gv schema.GroupVersion) ([]byte, error) {
 // the server's root listing refreshes), so a 404 or an empty body is reported
 // as *GroupVersionNotFoundError, the same as a GroupVersion missing from the
 // root document.
-func fetchGVBytes(gv schema.GroupVersion, gvOpenAPI openapi.GroupVersion) ([]byte, error) {
-	b, err := gvOpenAPI.Schema(runtime.ContentTypeJSON)
+func fetchGVBytes(ctx context.Context, gv schema.GroupVersion, gvOpenAPI openapi.GroupVersionWithContext) ([]byte, error) {
+	b, err := gvOpenAPI.SchemaWithContext(ctx, runtime.ContentTypeJSON)
 	if apierrors.IsNotFound(err) {
 		return nil, &GroupVersionNotFoundError{gv: gv, err: err}
 	}

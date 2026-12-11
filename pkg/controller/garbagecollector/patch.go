@@ -32,8 +32,8 @@ import (
 
 // getMetadata tries getting object metadata from local cache, and sends GET request to apiserver when
 // local cache is not available or not latest.
-func (gc *GarbageCollector) getMetadata(apiVersion, kind, namespace, name string) (metav1.Object, error) {
-	apiResource, _, err := gc.apiResource(apiVersion, kind)
+func (gc *GarbageCollector) getMetadata(ctx context.Context, apiVersion, kind, namespace, name string) (metav1.Object, error) {
+	apiResource, _, err := gc.apiResource(ctx, apiVersion, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (gc *GarbageCollector) getMetadata(apiVersion, kind, namespace, name string
 	m, ok := gc.dependencyGraphBuilder.monitors[apiResource]
 	if !ok || m == nil {
 		// If local cache doesn't exist for mapping.Resource, send a GET request to API server
-		return gc.metadataClient.Resource(apiResource).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+		return gc.metadataClient.Resource(apiResource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	}
 	key := name
 	if len(namespace) != 0 {
@@ -54,7 +54,7 @@ func (gc *GarbageCollector) getMetadata(apiVersion, kind, namespace, name string
 	}
 	if !exist {
 		// If local cache doesn't contain the object, send a GET request to API server
-		return gc.metadataClient.Resource(apiResource).Namespace(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+		return gc.metadataClient.Resource(apiResource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	}
 	obj, ok := raw.(runtime.Object)
 	if !ok {
@@ -85,12 +85,12 @@ type ObjectMetaForPatch struct {
 
 // jsonMergePatchFunc defines the interface for functions that construct json merge patches that manipulate
 // owner reference array.
-type jsonMergePatchFunc func(*node) ([]byte, error)
+type jsonMergePatchFunc func(context.Context, *node) ([]byte, error)
 
 // patch tries strategic merge patch on item first, and if SMP is not supported, it fallbacks to JSON merge
 // patch.
-func (gc *GarbageCollector) patch(item *node, smp []byte, jmp jsonMergePatchFunc) (*metav1.PartialObjectMetadata, error) {
-	smpResult, err := gc.patchObject(item.identity, smp, types.StrategicMergePatchType)
+func (gc *GarbageCollector) patch(ctx context.Context, item *node, smp []byte, jmp jsonMergePatchFunc) (*metav1.PartialObjectMetadata, error) {
+	smpResult, err := gc.patchObject(ctx, item.identity, smp, types.StrategicMergePatchType)
 	if err == nil {
 		return smpResult, nil
 	}
@@ -98,16 +98,16 @@ func (gc *GarbageCollector) patch(item *node, smp []byte, jmp jsonMergePatchFunc
 		return nil, err
 	}
 	// StrategicMergePatch is not supported, use JSON merge patch instead
-	patch, err := jmp(item)
+	patch, err := jmp(ctx, item)
 	if err != nil {
 		return nil, err
 	}
-	return gc.patchObject(item.identity, patch, types.MergePatchType)
+	return gc.patchObject(ctx, item.identity, patch, types.MergePatchType)
 }
 
 // Returns JSON merge patch that removes the ownerReferences matching ownerUIDs.
-func (gc *GarbageCollector) deleteOwnerRefJSONMergePatch(item *node, ownerUIDs ...types.UID) ([]byte, error) {
-	accessor, err := gc.getMetadata(item.identity.APIVersion, item.identity.Kind, item.identity.Namespace, item.identity.Name)
+func (gc *GarbageCollector) deleteOwnerRefJSONMergePatch(ctx context.Context, item *node, ownerUIDs ...types.UID) ([]byte, error) {
+	accessor, err := gc.getMetadata(ctx, item.identity.APIVersion, item.identity.Kind, item.identity.Namespace, item.identity.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -142,8 +142,8 @@ func (n *node) unblockOwnerReferencesStrategicMergePatch() ([]byte, error) {
 
 // Generate a JSON merge patch that unsets the BlockOwnerDeletion field of all
 // ownerReferences of node.
-func (gc *GarbageCollector) unblockOwnerReferencesJSONMergePatch(n *node) ([]byte, error) {
-	accessor, err := gc.getMetadata(n.identity.APIVersion, n.identity.Kind, n.identity.Namespace, n.identity.Name)
+func (gc *GarbageCollector) unblockOwnerReferencesJSONMergePatch(ctx context.Context, n *node) ([]byte, error) {
+	accessor, err := gc.getMetadata(ctx, n.identity.APIVersion, n.identity.Kind, n.identity.Namespace, n.identity.Name)
 	if err != nil {
 		return nil, err
 	}

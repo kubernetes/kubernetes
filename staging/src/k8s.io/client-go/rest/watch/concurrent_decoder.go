@@ -17,6 +17,7 @@ limitations under the License.
 package watch
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer/streaming"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/klog/v2"
 )
 
 type rawWatchEventResult struct {
@@ -53,38 +55,48 @@ type ConcurrentWatchEventDecoder struct {
 	decodedResultsCh chan *decodedWatchEventResult
 	doneCh           chan struct{}
 	closeOnce        sync.Once
+	logger           klog.Logger
 	waitGroup        sync.WaitGroup
 }
 
+// NewConcurrentWatchEventDecoder uses klog.Background() for logging.
+//
+//logcheck:context // NewConcurrentWatchEventDecoderWithLogger should be used instead of NewConcurrentWatchEventDecoder in code which supports contextual logging.
 func NewConcurrentWatchEventDecoder(streamDecoder streaming.Decoder, objectDecoder runtime.Decoder) *ConcurrentWatchEventDecoder {
-	return newConcurrentWatchEventDecoder(streamDecoder, objectDecoder, defaultRawResultQueueSize, defaultDecodedResultQueueSize, defaultDecodingConcurrency)
+	return NewConcurrentWatchEventDecoderWithLogger(klog.Background(), streamDecoder, objectDecoder)
 }
 
-func newConcurrentWatchEventDecoder(streamDecoder streaming.Decoder, objectDecoder runtime.Decoder, rawResultQueueSize, decodedResultQueueSize, decodingConcurrency int) *ConcurrentWatchEventDecoder {
+func NewConcurrentWatchEventDecoderWithLogger(logger klog.Logger, streamDecoder streaming.Decoder, objectDecoder runtime.Decoder) *ConcurrentWatchEventDecoder {
+	return newConcurrentWatchEventDecoder(logger, streamDecoder, objectDecoder, defaultRawResultQueueSize, defaultDecodedResultQueueSize, defaultDecodingConcurrency)
+}
+
+func newConcurrentWatchEventDecoder(logger klog.Logger, streamDecoder streaming.Decoder, objectDecoder runtime.Decoder, rawResultQueueSize, decodedResultQueueSize, decodingConcurrency int) *ConcurrentWatchEventDecoder {
 	d := &ConcurrentWatchEventDecoder{
 		eventDecoder: &bufferedWatchEventDecoder{
 			streamDecoder: streamDecoder,
 			rawResultsCh:  make(chan rawWatchEventResult, rawResultQueueSize),
 			doneCh:        make(chan struct{}),
+			logger:        logger,
 		},
 		objectDecoder:    objectDecoder,
 		decodedResultsCh: make(chan *decodedWatchEventResult, decodedResultQueueSize),
 		pendingResultsCh: make(chan chan *decodedWatchEventResult, decodingConcurrency-1),
 		doneCh:           make(chan struct{}),
+		logger:           logger,
 	}
 	d.waitGroup.Add(3)
 	go func() {
-		defer utilruntime.HandleCrash()
+		defer utilruntime.HandleCrashWithLogger(d.logger)
 		defer d.waitGroup.Done()
 		d.eventDecoder.read()
 	}()
 	go func() {
-		defer utilruntime.HandleCrash()
+		defer utilruntime.HandleCrashWithLogger(d.logger)
 		defer d.waitGroup.Done()
 		d.scheduleDecoding()
 	}()
 	go func() {
-		defer utilruntime.HandleCrash()
+		defer utilruntime.HandleCrashWithLogger(d.logger)
 		defer d.waitGroup.Done()
 		d.collectResults()
 	}()
@@ -160,7 +172,7 @@ func (d *ConcurrentWatchEventDecoder) scheduleDecoding() {
 		d.waitGroup.Add(1)
 		go func(eventResult rawWatchEventResult) {
 			defer d.waitGroup.Done()
-			defer utilruntime.HandleCrash(func(r interface{}) {
+			defer utilruntime.HandleCrashWithLogger(d.logger, func(_ context.Context, r interface{}) {
 				resultCh <- &decodedWatchEventResult{
 					err: fmt.Errorf("panic decoding watch event object: %v", r),
 				}
@@ -187,12 +199,13 @@ type bufferedWatchEventDecoder struct {
 	streamDecoder streaming.Decoder
 	rawResultsCh  chan rawWatchEventResult
 	doneCh        chan struct{}
+	logger        klog.Logger
 }
 
 func (d *bufferedWatchEventDecoder) close() {
 	close(d.doneCh)
 	if err := d.streamDecoder.Close(); err != nil {
-		utilruntime.HandleError(fmt.Errorf("close watch event decoder: %w", err))
+		utilruntime.HandleErrorWithLogger(d.logger, err, "Failed to close watch event decoder")
 	}
 }
 

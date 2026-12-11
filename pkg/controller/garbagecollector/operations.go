@@ -41,17 +41,17 @@ func resourceDefaultNamespace(namespaced bool, defaultNamespace string) string {
 
 // apiResource consults the REST mapper to translate an <apiVersion, kind,
 // namespace> tuple to a unversioned.APIResource struct.
-func (gc *GarbageCollector) apiResource(apiVersion, kind string) (schema.GroupVersionResource, bool, error) {
+func (gc *GarbageCollector) apiResource(ctx context.Context, apiVersion, kind string) (schema.GroupVersionResource, bool, error) {
 	fqKind := schema.FromAPIVersionAndKind(apiVersion, kind)
-	mapping, err := gc.restMapper.RESTMapping(fqKind.GroupKind(), fqKind.Version)
+	mapping, err := meta.ToRESTMapperWithContext(gc.restMapper).RESTMappingWithContext(ctx, fqKind.GroupKind(), fqKind.Version)
 	if err != nil {
 		return schema.GroupVersionResource{}, false, newRESTMappingError(kind, apiVersion)
 	}
 	return mapping.Resource, mapping.Scope == meta.RESTScopeNamespace, nil
 }
 
-func (gc *GarbageCollector) deleteObject(item objectReference, resourceVersion string, ownersAtResourceVersion []metav1.OwnerReference, policy *metav1.DeletionPropagation) error {
-	resource, namespaced, err := gc.apiResource(item.APIVersion, item.Kind)
+func (gc *GarbageCollector) deleteObject(ctx context.Context, item objectReference, resourceVersion string, ownersAtResourceVersion []metav1.OwnerReference, policy *metav1.DeletionPropagation) error {
+	resource, namespaced, err := gc.apiResource(ctx, item.APIVersion, item.Kind)
 	if err != nil {
 		return err
 	}
@@ -62,10 +62,10 @@ func (gc *GarbageCollector) deleteObject(item objectReference, resourceVersion s
 	}
 	deleteOptions := metav1.DeleteOptions{Preconditions: &preconditions, PropagationPolicy: policy}
 	resourceClient := gc.metadataClient.Resource(resource).Namespace(resourceDefaultNamespace(namespaced, item.Namespace))
-	err = resourceClient.Delete(context.TODO(), item.Name, deleteOptions)
+	err = resourceClient.Delete(ctx, item.Name, deleteOptions)
 	if errors.IsConflict(err) && len(resourceVersion) > 0 {
 		// check if the ownerReferences changed
-		liveObject, liveErr := resourceClient.Get(context.TODO(), item.Name, metav1.GetOptions{})
+		liveObject, liveErr := resourceClient.Get(ctx, item.Name, metav1.GetOptions{})
 		if errors.IsNotFound(liveErr) {
 			// object we wanted to delete is gone, return NotFound so caller can handle it consistently
 			return liveErr
@@ -73,14 +73,14 @@ func (gc *GarbageCollector) deleteObject(item objectReference, resourceVersion s
 		if liveErr == nil && liveObject.UID == item.UID && liveObject.ResourceVersion != resourceVersion && reflect.DeepEqual(liveObject.OwnerReferences, ownersAtResourceVersion) {
 			// object changed, causing a conflict error, but ownerReferences did not change.
 			// retry delete without resourceVersion precondition so rapid updates unrelated to ownerReferences don't starve GC
-			return gc.deleteObject(item, "", nil, policy)
+			return gc.deleteObject(ctx, item, "", nil, policy)
 		}
 	}
 	return err
 }
 
-func (gc *GarbageCollector) getObject(item objectReference) (*metav1.PartialObjectMetadata, error) {
-	resource, namespaced, err := gc.apiResource(item.APIVersion, item.Kind)
+func (gc *GarbageCollector) getObject(ctx context.Context, item objectReference) (*metav1.PartialObjectMetadata, error) {
+	resource, namespaced, err := gc.apiResource(ctx, item.APIVersion, item.Kind)
 	if err != nil {
 		return nil, err
 	}
@@ -90,20 +90,21 @@ func (gc *GarbageCollector) getObject(item objectReference) (*metav1.PartialObje
 		// the only way this can happen is if a cluster-scoped object referenced this type as an owner.
 		return nil, namespacedOwnerOfClusterScopedObjectErr
 	}
-	return gc.metadataClient.Resource(resource).Namespace(namespace).Get(context.TODO(), item.Name, metav1.GetOptions{})
+	return gc.metadataClient.Resource(resource).Namespace(namespace).Get(ctx, item.Name, metav1.GetOptions{})
 }
 
-func (gc *GarbageCollector) patchObject(item objectReference, patch []byte, pt types.PatchType) (*metav1.PartialObjectMetadata, error) {
-	resource, namespaced, err := gc.apiResource(item.APIVersion, item.Kind)
+func (gc *GarbageCollector) patchObject(ctx context.Context, item objectReference, patch []byte, pt types.PatchType) (*metav1.PartialObjectMetadata, error) {
+	resource, namespaced, err := gc.apiResource(ctx, item.APIVersion, item.Kind)
 	if err != nil {
 		return nil, err
 	}
-	return gc.metadataClient.Resource(resource).Namespace(resourceDefaultNamespace(namespaced, item.Namespace)).Patch(context.TODO(), item.Name, pt, patch, metav1.PatchOptions{})
+	return gc.metadataClient.Resource(resource).Namespace(resourceDefaultNamespace(namespaced, item.Namespace)).Patch(ctx, item.Name, pt, patch, metav1.PatchOptions{})
 }
 
-func (gc *GarbageCollector) removeFinalizer(logger klog.Logger, owner *node, targetFinalizer string) error {
+func (gc *GarbageCollector) removeFinalizer(ctx context.Context, owner *node, targetFinalizer string) error {
+	logger := klog.FromContext(ctx)
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		ownerObject, err := gc.getObject(owner.identity)
+		ownerObject, err := gc.getObject(ctx, owner.identity)
 		if errors.IsNotFound(err) {
 			return nil
 		}
@@ -139,7 +140,7 @@ func (gc *GarbageCollector) removeFinalizer(logger klog.Logger, owner *node, tar
 		if err != nil {
 			return fmt.Errorf("unable to finalize %s due to an error serializing patch: %v", owner.identity, err)
 		}
-		_, err = gc.patchObject(owner.identity, patch, types.MergePatchType)
+		_, err = gc.patchObject(ctx, owner.identity, patch, types.MergePatchType)
 		return err
 	})
 	if errors.IsConflict(err) {

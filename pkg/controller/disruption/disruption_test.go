@@ -1293,10 +1293,10 @@ func TestUpdatePDBStatusRetries(t *testing.T) {
 	// not guarantee that informer event handlers have completed. Fortunately,
 	// DisruptionController does most of its logic by reading from informer
 	// listers, so this guarantee is sufficient.
-	if err := waitForCacheCount(dc.pdbStore, 1); err != nil {
+	if err := waitForCacheCount(ctx, dc.pdbStore, 1); err != nil {
 		t.Fatalf("Failed to verify PDB in informer cache: %v", err)
 	}
-	if err := waitForCacheCount(dc.podStore, len(podNames)); err != nil {
+	if err := waitForCacheCount(ctx, dc.podStore, len(podNames)); err != nil {
 		t.Fatalf("Failed to verify pods in informer cache: %v", err)
 	}
 
@@ -1357,7 +1357,7 @@ func TestUpdatePDBStatusRetries(t *testing.T) {
 	if err := dc.coreClient.CoreV1().Pods("default").Delete(ctx, podNames[0], metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForCacheCount(dc.podStore, len(podNames)-1); err != nil {
+	if err := waitForCacheCount(ctx, dc.podStore, len(podNames)-1); err != nil {
 		t.Fatalf("Failed to verify pods in informer cache: %v", err)
 	}
 
@@ -1549,7 +1549,7 @@ func TestStalePodDisruption(t *testing.T) {
 				t.Fatalf("Failed adding pod to indexer: %v", err)
 			}
 			diff := ""
-			if err := wait.Poll(100*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
+			if err := wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
 				pod, err := dc.kubeClient.CoreV1().Pods(tc.pod.Namespace).Get(tCtx, tc.pod.Name, metav1.GetOptions{})
 				if err != nil {
 					t.Fatalf("Failed getting updated pod: %v", err)
@@ -1730,8 +1730,8 @@ func TestUpdatePodDoesNotWarnForOldPodMultiplePDBs(t *testing.T) {
 // waitForCacheCount blocks until the given cache store has the desired number
 // of items in it. This will return an error if the condition is not met after a
 // 10 second timeout.
-func waitForCacheCount(store cache.Store, n int) error {
-	return wait.Poll(10*time.Millisecond, 10*time.Second, func() (bool, error) {
+func waitForCacheCount(ctx context.Context, store cache.Store, n int) error {
+	return wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 10*time.Second, false, func(context.Context) (bool, error) {
 		return len(store.List()) == n, nil
 	})
 }

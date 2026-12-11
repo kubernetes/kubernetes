@@ -71,7 +71,7 @@ func LoadClientConfig(logger klog.Logger, kubeconfigPath, bootstrapPath, certDir
 		return nil, nil, fmt.Errorf("unable to build bootstrap cert store")
 	}
 
-	ok, err := isClientConfigStillValid(kubeconfigPath)
+	ok, err := isClientConfigStillValid(logger, kubeconfigPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -109,7 +109,7 @@ func LoadClientConfig(logger klog.Logger, kubeconfigPath, bootstrapPath, certDir
 func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir string, nodeName types.NodeName) error {
 	logger := klog.FromContext(ctx)
 	// Short-circuit if the kubeconfig file exists and is valid.
-	ok, err := isClientConfigStillValid(kubeconfigPath)
+	ok, err := isClientConfigStillValid(logger, kubeconfigPath)
 	if err != nil {
 		return err
 	}
@@ -229,7 +229,7 @@ func loadRESTClientConfig(kubeconfig string) (*restclient.Config, error) {
 // isClientConfigStillValid checks the provided kubeconfig to see if it has a valid
 // client certificate. It returns true if the kubeconfig is valid, or an error if bootstrapping
 // should stop immediately.
-func isClientConfigStillValid(kubeconfigPath string) (bool, error) {
+func isClientConfigStillValid(logger klog.Logger, kubeconfigPath string) (bool, error) {
 	_, err := os.Stat(kubeconfigPath)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -239,32 +239,32 @@ func isClientConfigStillValid(kubeconfigPath string) (bool, error) {
 	}
 	bootstrapClientConfig, err := loadRESTClientConfig(kubeconfigPath)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to read existing bootstrap client config from %s: %v", kubeconfigPath, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Unable to read existing bootstrap client config from file", "path", kubeconfigPath)
 		return false, nil
 	}
 	transportConfig, err := bootstrapClientConfig.TransportConfig()
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to load transport configuration from existing bootstrap client config read from %s: %v", kubeconfigPath, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Unable to load transport configuration from existing bootstrap client config read from file", "path", kubeconfigPath)
 		return false, nil
 	}
 	// has side effect of populating transport config data fields
 	if _, err := transport.TLSConfigFor(transportConfig); err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to load TLS configuration from existing bootstrap client config read from %s: %v", kubeconfigPath, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Unable to load TLS configuration from existing bootstrap client config read from file", "path", kubeconfigPath)
 		return false, nil
 	}
 	certs, err := certutil.ParseCertsPEM(transportConfig.TLS.CertData)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to load TLS certificates from existing bootstrap client config read from %s: %v", kubeconfigPath, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Unable to load TLS certificates from existing bootstrap client config read from file", "path", kubeconfigPath)
 		return false, nil
 	}
 	if len(certs) == 0 {
-		utilruntime.HandleError(fmt.Errorf("unable to read TLS certificates from existing bootstrap client config read from %s: %v", kubeconfigPath, err))
+		utilruntime.HandleErrorWithLogger(logger, nil, "No TLS certificates found in existing bootstrap client config", "path", kubeconfigPath)
 		return false, nil
 	}
 	now := time.Now()
 	for _, cert := range certs {
 		if now.After(cert.NotAfter) {
-			utilruntime.HandleError(fmt.Errorf("part of the existing bootstrap client certificate in %s is expired: %v", kubeconfigPath, cert.NotAfter))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Part of the existing bootstrap client certificate is expired", "path", kubeconfigPath, "notAfter", cert.NotAfter)
 			return false, nil
 		}
 	}
@@ -292,14 +292,14 @@ func waitForServer(ctx context.Context, cfg restclient.Config, deadline time.Dur
 	defer cancel()
 
 	var connected bool
-	wait.JitterUntil(func() {
+	wait.JitterUntilWithContext(ctx, func(ctx context.Context) {
 		if _, err := cli.Get().AbsPath("/healthz").Do(ctx).Raw(); err != nil {
 			klog.FromContext(ctx).Info("Failed to connect to apiserver", "err", err)
 			return
 		}
 		cancel()
 		connected = true
-	}, 2*time.Second, 0.2, true, ctx.Done())
+	}, 2*time.Second, 0.2, true)
 
 	if !connected {
 		return errors.New("timed out waiting to connect to apiserver")

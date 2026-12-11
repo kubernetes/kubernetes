@@ -541,9 +541,10 @@ func (p *PriorityQueue) Run(logger klog.Logger) {
 	go p.backoffQ.waitUntilAlignedWithOrderingWindow(func() {
 		p.flushBackoffQCompleted(logger)
 	}, p.stop)
-	go wait.Until(func() {
-		p.flushUnschedulableEntitiesLeftover(logger)
-	}, 30*time.Second, p.stop)
+	ctx := klog.NewContext(wait.ContextForChannel(p.stop), logger)
+	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+		p.flushUnschedulableEntitiesLeftover(klog.FromContext(ctx))
+	}, 30*time.Second)
 }
 
 // queueingStrategy indicates how the scheduling queue should enqueue the Pod from unschedulable pod pool.

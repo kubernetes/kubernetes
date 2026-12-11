@@ -158,7 +158,7 @@ func (b Backoff) DelayWithReset(c clock.Clock, resetInterval time.Duration) Dela
 // with sliding = true (which means the timer for period starts after the f
 // completes).
 //
-// Contextual logging: UntilWithContext should be used instead of Until in code which supports contextual logging.
+//logcheck:context // UntilWithContext should be used instead of Until in code which supports contextual logging.
 func Until(f func(), period time.Duration, stopCh <-chan struct{}) {
 	JitterUntil(f, period, 0.0, true, stopCh)
 }
@@ -179,7 +179,7 @@ func UntilWithContext(ctx context.Context, f func(context.Context), period time.
 // factor, with sliding = false (meaning the timer for period starts at the same
 // time as the function starts).
 //
-// Contextual logging: NonSlidingUntilWithContext should be used instead of NonSlidingUntil in code which supports contextual logging.
+//logcheck:context // NonSlidingUntilWithContext should be used instead of NonSlidingUntil in code which supports contextual logging.
 func NonSlidingUntil(f func(), period time.Duration, stopCh <-chan struct{}) {
 	JitterUntil(f, period, 0.0, false, stopCh)
 }
@@ -205,7 +205,7 @@ func NonSlidingUntilWithContext(ctx context.Context, f func(context.Context), pe
 // Close stopCh to stop. f may not be invoked if stop channel is already
 // closed. Pass NeverStop to if you don't want it stop.
 //
-// Contextual logging: JitterUntilWithContext should be used instead of JitterUntil in code which supports contextual logging.
+//logcheck:context // JitterUntilWithContext should be used instead of JitterUntil in code which supports contextual logging.
 func JitterUntil(f func(), period time.Duration, jitterFactor float64, sliding bool, stopCh <-chan struct{}) {
 	BackoffUntil(f, NewJitteredBackoffManager(period, jitterFactor, &clock.RealClock{}), sliding, stopCh)
 }
@@ -228,7 +228,7 @@ func JitterUntilWithContext(ctx context.Context, f func(context.Context), period
 // If sliding is true, the period is computed after f runs. If it is false then
 // period includes the runtime for f.
 //
-// Contextual logging: BackoffUntilWithContext should be used instead of BackoffUntil in code which supports contextual logging.
+//logcheck:context // BackoffUntilWithContext should be used instead of BackoffUntil in code which supports contextual logging.
 func BackoffUntil(f func(), backoff BackoffManager, sliding bool, stopCh <-chan struct{}) {
 	BackoffUntilWithContext(ContextForChannel(stopCh), func(context.Context) { f() }, backoff, sliding)
 }

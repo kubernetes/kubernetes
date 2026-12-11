@@ -17,6 +17,7 @@ limitations under the License.
 package openapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -25,14 +26,21 @@ import (
 	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
+// NewTypeConverterWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+//logcheck:context // Use NewTypeConverterWithContext instead of NewTypeConverter in code which supports contextual logging.
 func NewTypeConverter(client Client, preserveUnknownFields bool) (managedfields.TypeConverter, error) {
+	return NewTypeConverterWithContext(context.Background(), ToClientWithContext(client), preserveUnknownFields)
+}
+
+func NewTypeConverterWithContext(ctx context.Context, client ClientWithContext, preserveUnknownFields bool) (managedfields.TypeConverter, error) {
 	spec := map[string]*spec.Schema{}
-	paths, err := client.Paths()
+	paths, err := client.PathsWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list paths: %w", err)
 	}
 	for _, gv := range paths {
-		s, err := gv.Schema("application/json")
+		s, err := gv.SchemaWithContext(ctx, "application/json")
 		if err != nil {
 			return nil, fmt.Errorf("failed to download schema: %w", err)
 		}

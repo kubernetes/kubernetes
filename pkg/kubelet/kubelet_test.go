@@ -453,7 +453,7 @@ func newTestKubeletWithImageList(
 
 	var prober volume.DynamicPluginProber // TODO (#51147) inject mock
 	kubelet.volumePluginMgr, err =
-		NewInitializedVolumePluginMgr(logger, kubelet, kubelet.secretManager, kubelet.configMapManager, token.NewManager(kubelet.kubeClient), &clustertrustbundle.NoopManager{}, allPlugins, prober)
+		NewInitializedVolumePluginMgr(logger, kubelet, kubelet.secretManager, kubelet.configMapManager, token.NewManager(logger, kubelet.kubeClient), &clustertrustbundle.NoopManager{}, allPlugins, prober)
 	require.NoError(t, err, "Failed to initialize VolumePluginMgr")
 
 	kubelet.volumeManager = kubeletvolume.NewVolumeManager(
@@ -572,7 +572,7 @@ func createGenericRuntimeManager(ctx context.Context, kubelet *Kubelet, kubeCfg 
 		kubeCfg.MemoryReservationPolicy,
 		kubelet.podStartupLatencyTracker,
 		tracerProvider,
-		token.NewManager(kubelet.kubeClient),
+		token.NewManager(klog.FromContext(ctx), kubelet.kubeClient),
 		func(string, string) (*v1.ServiceAccount, error) { return nil, nil },
 		kubelet.podStartupLatencyTracker,
 		kubelet.actuatedState,
@@ -664,7 +664,7 @@ func TestHandlePodCleanupsPerQOS(t *testing.T) {
 	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
 
 	destroyCount := 0
-	err := wait.Poll(100*time.Millisecond, 10*time.Second, func() (bool, error) {
+	err := wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, 10*time.Second, false, func(context.Context) (bool, error) {
 		fakeContainerManager.PodContainerManager.Lock()
 		defer fakeContainerManager.PodContainerManager.Unlock()
 		destroyCount = 0

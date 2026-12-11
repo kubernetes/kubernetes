@@ -4215,11 +4215,11 @@ func TestNewNodeLifecycleControllerValidation(t *testing.T) {
 		},
 		{
 			name: "stopped pod informer without nodeName indexer",
-			mutate: func(_ *testing.T, _ context.Context, opts *ControllerOptions, factory informers.SharedInformerFactory) {
+			mutate: func(t *testing.T, ctx context.Context, opts *ControllerOptions, factory informers.SharedInformerFactory) {
 				_ = opts.PodInformer.Informer()
-				stopCh := make(chan struct{})
-				factory.Start(stopCh)
-				close(stopCh)
+				startCtx, cancel := context.WithCancel(ctx)
+				factory.StartWithContext(startCtx)
+				cancel()
 				factory.Shutdown()
 			},
 			wantErr: true,

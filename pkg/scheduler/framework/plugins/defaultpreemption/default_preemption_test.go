@@ -6046,8 +6046,8 @@ func TestSelectVictimsOnNode_DeferredResizeAtMaxPods(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
 	nodeInfo, err := snapshot.NodeInfos().Get("node1")
 	if err != nil {
@@ -6132,8 +6132,8 @@ func TestPostFilter_ResolvedDeferredResize(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 
 	cycleState := framework.NewCycleState()
 	if _, status, _ := schedFwk.RunPreFilterPlugins(ctx, cycleState, cyclePod); !status.IsSuccess() {

@@ -131,7 +131,7 @@ func TestRateLimitedSafeWaitGroup(t *testing.T) {
 
 	// make sure there is no flake in the test due to this race condition
 	var waitingGot bool
-	wait.PollImmediate(500*time.Millisecond, wait.ForeverTestTimeout, func() (done bool, err error) {
+	_ = wait.PollUntilContextTimeout(t.Context(), 500*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (done bool, err error) {
 		if waiting := target.Waiting(); waiting {
 			waitingGot = true
 			return true, nil

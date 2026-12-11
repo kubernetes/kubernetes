@@ -167,17 +167,17 @@ func TestOpenAPIDiskCache(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	openapiClient := client.OpenAPIV3()
+	openapiClient := client.OpenAPIV3WithContext(tCtx)
 
 	// Ensure initial Paths call hits server
-	_, err = openapiClient.Paths()
+	_, err = openapiClient.PathsWithContext(tCtx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, fakeServer.RequestCounters["/openapi/v3"])
 
 	// Ensure Paths call does hits server again
 	// This is expected since openapiClient is the same instance, so Paths()
 	// should be cached in memory.
-	paths, err := openapiClient.Paths()
+	paths, err := openapiClient.PathsWithContext(tCtx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, fakeServer.RequestCounters["/openapi/v3"])
 	require.NotEmpty(t, paths)
@@ -197,14 +197,14 @@ func TestOpenAPIDiskCache(t *testing.T) {
 			for k, v := range paths {
 				i++
 
-				_, err = v.Schema(contentType)
+				_, err = v.SchemaWithContext(tCtx, contentType)
 				assert.NoError(t, err)
 
 				path := "/openapi/v3/" + strings.TrimPrefix(k, "/")
 				assert.Equal(t, 1, fakeServer.RequestCounters[path])
 
 				// Ensure schema call is served from memory
-				_, err = v.Schema(contentType)
+				_, err = v.SchemaWithContext(tCtx, contentType)
 				assert.NoError(t, err)
 				assert.Equal(t, 1, fakeServer.RequestCounters[path])
 
@@ -212,13 +212,13 @@ func TestOpenAPIDiskCache(t *testing.T) {
 
 				// Refetch the schema from a new openapi client to try to force a new
 				// http request
-				newPaths, err := client.OpenAPIV3().Paths()
+				newPaths, err := client.OpenAPIV3WithContext(tCtx).PathsWithContext(tCtx)
 				if !assert.NoError(t, err) {
 					continue
 				}
 
 				// Ensure schema call is still served from disk
-				_, err = newPaths[k].Schema(contentType)
+				_, err = newPaths[k].SchemaWithContext(tCtx, contentType)
 				assert.NoError(t, err)
 				assert.Equal(t, 1, fakeServer.RequestCounters[path])
 			}

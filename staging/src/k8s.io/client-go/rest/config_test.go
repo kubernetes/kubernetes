@@ -645,7 +645,7 @@ func TestConfigSprint(t *testing.T) {
 		QPS:                       1,
 		Burst:                     2,
 		RateLimiter:               &fakeLimiter{},
-		WarningHandler:            fakeWarningHandler{},
+		WarningHandler:            fakeWarningHandler{}, //nolint:logcheck // Intentionally testing old field.
 		WarningHandlerWithContext: fakeWarningHandlerWithContext{},
 		Timeout:                   3 * time.Second,
 		Dial:                      fakeDialFunc,
@@ -679,7 +679,7 @@ func TestConfigWarningHandler(t *testing.T) {
 	t.Run("no-context", func(t *testing.T) {
 		config := CopyConfig(config)
 		handler := &fakeWarningHandlerWithLogging{}
-		config.WarningHandler = handler
+		config.WarningHandler = handler //nolint:logcheck // Intentionally testing old field.
 		client, err := RESTClientForConfigAndClient(config, nil)
 		require.NoError(t, err)
 		client.warningHandler.HandleWarningHeaderWithContext(context.Background(), 0, "", "message")
@@ -697,7 +697,7 @@ func TestConfigWarningHandler(t *testing.T) {
 
 	t.Run("both", func(t *testing.T) {
 		config := CopyConfig(config)
-		config.WarningHandler = handlerNoContext
+		config.WarningHandler = handlerNoContext //nolint:logcheck // Intentionally testing old field.
 		config.WarningHandlerWithContext = handlerWithContext
 		client, err := RESTClientForConfigAndClient(config, nil)
 		require.NoError(t, err)
