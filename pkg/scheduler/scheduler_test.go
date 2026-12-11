@@ -89,14 +89,15 @@ func TestSchedulerCreation(t *testing.T) {
 		"Foo": defaultbinder.New,
 	}
 	cases := []struct {
-		name                            string
-		isSchedulerAsyncAPICallsEnabled bool
-		opts                            []Option
-		wantErr                         string
-		wantProfiles                    []string
-		wantExtenders                   []string
-		wantNodeInfoSnapshot            *internalcache.Snapshot
-		wantAPIDispatcher               bool
+		name                             string
+		isSchedulerAsyncAPICallsEnabled  bool
+		opts                             []Option
+		wantErr                          string
+		wantProfiles                     []string
+		wantExtenders                    []string
+		wantNodeInfoSnapshot             *internalcache.Snapshot
+		wantAPIDispatcher                bool
+		wantUnhandledDefaultSchedulerLog bool
 	}{
 		{
 			name: "valid out-of-tree registry",
@@ -148,7 +149,8 @@ func TestSchedulerCreation(t *testing.T) {
 						},
 					},
 				)},
-			wantProfiles: []string{"bar", "foo"},
+			wantProfiles:                     []string{"bar", "foo"},
+			wantUnhandledDefaultSchedulerLog: true,
 		},
 		{
 			name: "Repeated profiles",
@@ -226,8 +228,8 @@ func TestSchedulerCreation(t *testing.T) {
 
 			eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
 
-			_, ctx := ktesting.NewTestContext(t)
-			ctx, cancel := context.WithCancel(ctx)
+			logger := ktesting.NewLogger(t, ktesting.NewConfig(ktesting.BufferLogs(true)))
+			ctx, cancel := context.WithCancel(klog.NewContext(context.Background(), logger))
 			defer cancel()
 			s, err := New(
 				ctx,
@@ -247,6 +249,11 @@ func TestSchedulerCreation(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("Failed to create scheduler: %v", err)
+			}
+
+			logs := logger.GetSink().(ktesting.Underlier).GetBuffer().String()
+			if got := strings.Contains(logs, "No profile handles the default scheduler name"); got != tc.wantUnhandledDefaultSchedulerLog {
+				t.Errorf("Unexpected unhandled default scheduler log: got %v, want %v", got, tc.wantUnhandledDefaultSchedulerLog)
 			}
 
 			if gotAPIDispatcher := s.APIDispatcher != nil; tc.wantAPIDispatcher != gotAPIDispatcher {
