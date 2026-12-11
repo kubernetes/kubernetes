@@ -2827,3 +2827,125 @@ func TestPodWorkerErrorsMetric(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdatePodUntrackedTerminatedWithRealCache(t *testing.T) {
+	testCases := []struct {
+		name                             string
+		pod                              func() *v1.Pod
+		cacheSynced                      bool
+		expectTerminatedImmediately      bool
+		expectTerminationRequestedBefore bool
+		expectContentRemovable           bool
+		expectProcessed                  []syncPodRecord
+		replacementStaticPod             *v1.Pod
+	}{
+		{
+			name: "non-static terminal pod with synced empty cache runs SyncTerminatedPod directly",
+			pod: func() *v1.Pod {
+				return newPodWithPhase("term-1", "done-pod", v1.PodSucceeded)
+			},
+			cacheSynced:                      true,
+			expectTerminatedImmediately:      true,
+			expectTerminationRequestedBefore: true,
+			expectContentRemovable:           false,
+			expectProcessed: []syncPodRecord{
+				{name: "done-pod", terminated: true},
+			},
+		},
+		{
+			name: "static terminal pod with synced empty cache runs SyncTerminatedPod and does not block replacement",
+			pod: func() *v1.Pod {
+				pod := newNamedPod("static-term-1", "ns", "static-pod", true)
+				pod.Status.Phase = v1.PodSucceeded
+				return pod
+			},
+			cacheSynced:                      true,
+			expectTerminatedImmediately:      true,
+			expectTerminationRequestedBefore: true,
+			expectContentRemovable:           false,
+			expectProcessed: []syncPodRecord{
+				{name: "static-pod", terminated: true},
+			},
+			replacementStaticPod: newNamedPod("static-active-2", "ns", "static-pod", true),
+		},
+		{
+			name: "cold unsynced cache falls back to SyncTerminatingPod before SyncTerminatedPod",
+			pod: func() *v1.Pod {
+				return newPodWithPhase("cold-term-1", "cold-pod", v1.PodSucceeded)
+			},
+			cacheSynced:                      false,
+			expectTerminatedImmediately:      false,
+			expectTerminationRequestedBefore: true,
+			expectContentRemovable:           false,
+			expectProcessed: []syncPodRecord{
+				{name: "cold-pod", updateType: kubetypes.SyncPodKill, gracePeriod: new(int64(30))},
+				{name: "cold-pod", terminated: true},
+			},
+		},
+		{
+			name: "deleted terminal pod still runs SyncTerminatedPod and marks content removable",
+			pod: func() *v1.Pod {
+				now := metav1.Now()
+				pod := newPodWithPhase("deleted-term-1", "deleted-pod", v1.PodFailed)
+				pod.DeletionTimestamp = &now
+				return pod
+			},
+			cacheSynced:                      true,
+			expectTerminatedImmediately:      true,
+			expectTerminationRequestedBefore: true,
+			expectContentRemovable:           true,
+			expectProcessed: []syncPodRecord{
+				{name: "deleted-pod", terminated: true},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+			podWorkers, _, processed := createPodWorkers(logger)
+			realCache := kubecontainer.NewCache()
+			if tc.cacheSynced {
+				realCache.UpdateTime(podWorkers.clock.Now().Add(time.Minute))
+			}
+			podWorkers.podCache = realCache
+
+			pod := tc.pod()
+			podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+				Pod:        pod,
+				UpdateType: kubetypes.SyncPodCreate,
+			})
+
+			require.Equal(t, tc.expectTerminatedImmediately, podWorkers.IsPodKnownTerminated(pod.UID), "unexpected IsPodKnownTerminated before worker runs")
+			require.Equal(t, tc.expectTerminationRequestedBefore, podWorkers.IsPodTerminationRequested(pod.UID), "unexpected IsPodTerminationRequested before worker runs")
+			require.Equal(t, tc.expectContentRemovable, podWorkers.ShouldPodContentBeRemoved(pod.UID), "unexpected ShouldPodContentBeRemoved before worker runs")
+
+			if !tc.cacheSynced {
+				// Simulate PLEG completing its first Relist().
+				realCache.UpdateTime(podWorkers.clock.Now().Add(time.Minute))
+			}
+			drainAllWorkers(podWorkers)
+
+			require.True(t, podWorkers.IsPodKnownTerminated(pod.UID), "pod should be known terminated after worker completes")
+			require.True(t, podWorkers.ShouldPodBeFinished(pod.UID), "pod should be finished after SyncTerminatedPod")
+			require.Equal(t, tc.expectProcessed, processed[pod.UID], "unexpected pod worker sync sequence")
+
+			if kubetypes.IsStaticPod(pod) {
+				podWorkers.podLock.Lock()
+				require.Empty(t, podWorkers.startedStaticPodsByFullname, "terminated static pod must not occupy startedStaticPodsByFullname")
+				require.Empty(t, podWorkers.waitingToStartStaticPodsByFullname, "terminated static pod must not remain in waitingToStartStaticPodsByFullname")
+				podWorkers.podLock.Unlock()
+			}
+
+			if tc.replacementStaticPod != nil {
+				replacement := tc.replacementStaticPod.DeepCopy()
+				podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+					Pod:        replacement,
+					UpdateType: kubetypes.SyncPodCreate,
+				})
+				drainAllWorkers(podWorkers)
+				require.Equal(t, []syncPodRecord{{name: replacement.Name, updateType: kubetypes.SyncPodCreate}}, processed[replacement.UID], "replacement static pod with same fullname should start cleanly")
+			}
+		})
+	}
+}

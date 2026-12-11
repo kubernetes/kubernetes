@@ -40,6 +40,18 @@ func TestCacheNotInitialized(t *testing.T) {
 	assert.Nil(t, d, "should return nil since cache is not initialized")
 }
 
+func TestCacheHasSynced(t *testing.T) {
+	cache := NewCache()
+	assert.False(t, cache.HasSynced(), "new cache should not be synced before UpdateTime")
+
+	podID, status := getTestPodIDAndStatus(1)
+	cache.Set(podID, status, nil, time.Now())
+	assert.False(t, cache.HasSynced(), "cache should not be synced after Set without UpdateTime")
+
+	cache.UpdateTime(time.Now())
+	assert.True(t, cache.HasSynced(), "cache should be synced after UpdateTime")
+}
+
 func getTestPodIDAndStatus(numContainers int) (types.UID, *PodStatus) {
 	id := types.UID(strconv.FormatInt(time.Now().UnixNano(), 10))
 	name := fmt.Sprintf("cache-foo-%s", string(id))

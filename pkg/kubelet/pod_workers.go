@@ -830,21 +830,26 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 			// Check to see if the pod is not running and the pod is terminal; if this succeeds then record in the podWorker that it is terminated.
 			// This is needed because after a kubelet restart, we need to ensure terminal pods will NOT be considered active in Pod Admission. See http://issues.k8s.io/105523
 			// However, `filterOutInactivePods`, considers pods that are actively terminating as active. As a result, `IsPodKnownTerminated()` needs to return true and thus `terminatedAt` needs to be set.
-			if statusCache, err := p.podCache.Get(ctx, uid); err == nil {
-				if isPodStatusCacheTerminal(statusCache) {
-					// At this point we know:
-					// (1) The pod is terminal based on the config source.
-					// (2) The pod is terminal based on the runtime cache.
-					// This implies that this pod had already completed `SyncTerminatingPod` sometime in the past. The pod is likely being synced for the first time due to a kubelet restart.
-					// These pods need to complete SyncTerminatedPod to ensure that all resources are cleaned and that the status manager makes the final status updates for the pod.
-					// As a result, set finished: false, to ensure a Terminated event will be sent and `SyncTerminatedPod` will run.
-					status = &podSyncStatus{
-						terminatedAt:       now,
-						terminatingAt:      now,
-						syncedAt:           now,
-						startedTerminating: true,
-						finished:           false,
-						fullname:           kubecontainer.BuildPodFullName(name, ns),
+			// Require the pod cache to have synced at least once (i.e., PLEG has completed its initial relist); before that, a cache miss returns an empty PodStatus even if containers are still running in the runtime.
+			if p.podCache.HasSynced() {
+				if statusCache, err := p.podCache.Get(ctx, uid); err == nil {
+					if isPodStatusCacheTerminal(statusCache) {
+						// At this point we know:
+						// (1) The pod is terminal based on the config source.
+						// (2) The pod is terminal based on the runtime cache.
+						// This implies that this pod had already completed `SyncTerminatingPod` sometime in the past. The pod is likely being synced for the first time due to a kubelet restart.
+						// These pods need to complete SyncTerminatedPod to ensure that all resources are cleaned and that the status manager makes the final status updates for the pod.
+						// As a result, set finished: false, to ensure a Terminated event will be sent and `SyncTerminatedPod` will run.
+						status = &podSyncStatus{
+							terminatedAt:       now,
+							terminatingAt:      now,
+							syncedAt:           now,
+							startedTerminating: true,
+							deleted:            options.Pod.DeletionTimestamp != nil,
+							evicted:            options.UpdateType == kubetypes.SyncPodKill && options.KillPodOptions != nil && options.KillPodOptions.Evict,
+							finished:           false,
+							fullname:           kubecontainer.BuildPodFullName(name, ns),
+						}
 					}
 				}
 			}
@@ -982,7 +987,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		p.podUpdates[uid] = podUpdates
 
 		// ensure that static pods start in the order they are received by UpdatePod
-		if kubetypes.IsStaticPod(pod) {
+		if kubetypes.IsStaticPod(pod) && !status.IsTerminated() {
 			p.waitingToStartStaticPodsByFullname[status.fullname] =
 				append(p.waitingToStartStaticPodsByFullname[status.fullname], uid)
 		}
@@ -1212,6 +1217,16 @@ func (p *podWorkers) startPodSync(parentCtx context.Context, podUID types.UID) (
 		status.mergeLastUpdate(update.Options)
 		logger.V(4).Info("Running pod cannot start ever, programmer error", "pod", klog.KObj(update.Options.Pod), "podUID", podUID, "updateType", update.WorkType)
 		return ctx, update, false, false, true
+	}
+
+	// If the pod is already terminated (e.g., an untracked terminal pod observed
+	// after a kubelet restart with no running containers), allow the worker to
+	// run SyncTerminatedPod directly without contending for static pod start
+	// exclusivity.
+	if update.WorkType == TerminatedPod {
+		status.startedAt = p.clock.Now()
+		status.mergeLastUpdate(update.Options)
+		return ctx, update, true, true, true
 	}
 
 	// verify we can start
