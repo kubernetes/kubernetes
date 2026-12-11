@@ -820,7 +820,7 @@ func TestMatchPodFailurePolicy(t *testing.T) {
 func TestGetFailJobMessage(t *testing.T) {
 	failedPod := func(name string, exitCode int32) *v1.Pod {
 		return &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, Finalizers: []string{batch.JobTrackingFinalizer}},
 			Status: v1.PodStatus{
 				Phase: v1.PodFailed,
 				ContainerStatuses: []v1.ContainerStatus{{
@@ -829,6 +829,14 @@ func TestGetFailJobMessage(t *testing.T) {
 				}},
 			},
 		}
+	}
+	withoutFinalizer := func(pod *v1.Pod) *v1.Pod {
+		pod.Finalizers = nil
+		return pod
+	}
+	terminating := func(pod *v1.Pod) *v1.Pod {
+		pod.DeletionTimestamp = new(metav1.Now())
+		return pod
 	}
 	rule := func(name *string, action batch.PodFailurePolicyAction, exitCode int32) batch.PodFailurePolicyRule {
 		return batch.PodFailurePolicyRule{
@@ -877,6 +885,22 @@ func TestGetFailJobMessage(t *testing.T) {
 		"feature enabled, no FailJob match": {
 			enableFeature: true,
 			pods:          []*v1.Pod{failedPod("ignored", 1), failedPod("counted", 4)},
+		},
+		// Like a pod deleted by the Job controller on suspend.
+		"feature enabled, terminating pods without the tracking finalizer are skipped": {
+			enableFeature: true,
+			pods:          []*v1.Pod{terminating(withoutFinalizer(failedPod("deleted", 2))), failedPod("p", 3)},
+			wantMessage:   new("Container main for pod default/p failed with exit code 3 matching FailJob rule at index 2"),
+		},
+		"feature enabled, pods without the tracking finalizer are matched when not terminating": {
+			enableFeature: true,
+			pods:          []*v1.Pod{withoutFinalizer(failedPod("p", 2))},
+			wantMessage:   new("Container main for pod default/p failed with exit code 2 matching FailJob rule at index 1 (out-of-quota)"),
+		},
+		"feature enabled, terminating pods with the tracking finalizer are matched": {
+			enableFeature: true,
+			pods:          []*v1.Pod{terminating(failedPod("p", 2))},
+			wantMessage:   new("Container main for pod default/p failed with exit code 2 matching FailJob rule at index 1 (out-of-quota)"),
 		},
 		"feature enabled, named pod condition rule": {
 			enableFeature: true,
