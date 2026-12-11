@@ -188,8 +188,8 @@ func makePod(name string, nodeName string, phase v1.PodPhase) *v1.Pod {
 	}
 }
 
-func waitForAdded(q workqueue.TypedDelayingInterface[string], depth int) error {
-	return wait.Poll(1*time.Millisecond, 10*time.Second, func() (done bool, err error) {
+func waitForAdded(ctx context.Context, q workqueue.TypedDelayingInterface[string], depth int) error {
+	return wait.PollUntilContextTimeout(ctx, 1*time.Millisecond, 10*time.Second, false, func(context.Context) (done bool, err error) {
 		if q.Len() == depth {
 			return true, nil
 		}
@@ -369,7 +369,7 @@ func TestGCOrphaned(t *testing.T) {
 			fakeClock.Step(test.delay)
 			// Wait for queue goroutine to process items
 			if test.itemsInQueue > 0 {
-				err := waitForAdded(gcc.nodeQueue, test.itemsInQueue)
+				err := waitForAdded(ctx, gcc.nodeQueue, test.itemsInQueue)
 				if err != nil {
 					t.Errorf("wrong number of items in the node queue.\n\texpected: %v\n\tactual: %v",
 						test.itemsInQueue, gcc.nodeQueue.Len())

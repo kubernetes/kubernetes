@@ -57,6 +57,7 @@ func FakeNodeInformer(fakeNodeHandler *testutil.FakeNodeHandler) coreinformers.N
 }
 
 func WaitForUpdatedNodeWithTimeout(nodeHandler *testutil.FakeNodeHandler, number int, timeout time.Duration) error {
+	//nolint:logcheck // Test helper without context.
 	return wait.Poll(NodePollInterval, timeout, func() (bool, error) {
 		if len(nodeHandler.GetUpdatedNodesCopy()) >= number {
 			return true, nil

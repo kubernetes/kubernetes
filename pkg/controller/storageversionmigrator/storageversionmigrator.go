@@ -118,20 +118,20 @@ func (svmc *SVMController) Name() string {
 func (svmc *SVMController) addSVM(logger klog.Logger, obj interface{}) {
 	svm := obj.(*svmv1.StorageVersionMigration)
 	logger.V(4).Info("Adding", "svm", klog.KObj(svm))
-	svmc.enqueue(svm)
+	svmc.enqueue(logger, svm)
 }
 
 func (svmc *SVMController) updateSVM(logger klog.Logger, oldObj, newObj interface{}) {
 	oldSVM := oldObj.(*svmv1.StorageVersionMigration)
 	newSVM := newObj.(*svmv1.StorageVersionMigration)
 	logger.V(4).Info("Updating", "svm", klog.KObj(oldSVM))
-	svmc.enqueue(newSVM)
+	svmc.enqueue(logger, newSVM)
 }
 
-func (svmc *SVMController) enqueue(svm *svmv1.StorageVersionMigration) {
+func (svmc *SVMController) enqueue(logger klog.Logger, svm *svmv1.StorageVersionMigration) {
 	key, err := controller.KeyFunc(svm)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %w", svm, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "svm", klog.KObj(svm))
 		return
 	}
 
@@ -222,7 +222,7 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 		logger.V(4).Info("The latest resource version is empty. We will attempt to migrate once the resource version is available.")
 		return nil
 	}
-	gvr, exists, err := resourceFor(svmc.restMapper, toBeProcessedSVM.Spec.Resource)
+	gvr, exists, err := resourceFor(ctx, svmc.restMapper, toBeProcessedSVM.Spec.Resource)
 	if err != nil {
 		return err
 	}
@@ -278,7 +278,7 @@ func (svmc *SVMController) sync(ctx context.Context, key string) error {
 }
 
 func (svmc *SVMController) runMigration(ctx context.Context, gvr schema.GroupVersionResource, resourceMonitor *garbagecollector.Monitor, toBeProcessedSVM *svmv1.StorageVersionMigration, listResourceVersion string) (err error, failed bool) {
-	gvk, err := svmc.restMapper.KindFor(gvr)
+	gvk, err := meta.ToRESTMapperWithContext(svmc.restMapper).KindForWithContext(ctx, gvr)
 	if err != nil {
 		return svmc.failMigration(ctx, toBeProcessedSVM, err), true
 	}

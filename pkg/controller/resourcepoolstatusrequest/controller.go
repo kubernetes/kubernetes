@@ -285,7 +285,7 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 
 	logger.Error(err, "Dropping request out of the queue after max retries", "request", key, "retries", maxRetries)
 	c.workqueue.Forget(key)
-	utilruntime.HandleError(err)
+	utilruntime.HandleErrorWithContext(ctx, err, "Request dropped after max retries", "request", key)
 
 	return true
 }

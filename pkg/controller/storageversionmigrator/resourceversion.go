@@ -109,20 +109,20 @@ func NewResourceVersionController(
 func (rv *ResourceVersionController) addSVM(logger klog.Logger, obj interface{}) {
 	svm := obj.(*svmv1.StorageVersionMigration)
 	logger.V(4).Info("Adding", "svm", klog.KObj(svm))
-	rv.enqueue(svm)
+	rv.enqueue(logger, svm)
 }
 
 func (rv *ResourceVersionController) updateSVM(logger klog.Logger, oldObj, newObj interface{}) {
 	oldSVM := oldObj.(*svmv1.StorageVersionMigration)
 	newSVM := newObj.(*svmv1.StorageVersionMigration)
 	logger.V(4).Info("Updating", "svm", klog.KObj(oldSVM))
-	rv.enqueue(newSVM)
+	rv.enqueue(logger, newSVM)
 }
 
-func (rv *ResourceVersionController) enqueue(svm *svmv1.StorageVersionMigration) {
+func (rv *ResourceVersionController) enqueue(logger klog.Logger, svm *svmv1.StorageVersionMigration) {
 	key, err := controller.KeyFunc(svm)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %w", svm, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "svm", klog.KObj(svm))
 		return
 	}
 
@@ -214,7 +214,7 @@ func (rv *ResourceVersionController) sync(ctx context.Context, key string) error
 		return nil
 	}
 
-	gvr, exists, err := resourceFor(rv.mapper, gr)
+	gvr, exists, err := resourceFor(ctx, rv.mapper, gr)
 	if err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func (rv *ResourceVersionController) sync(ctx context.Context, key string) error
 		// our GC cache could be missing a recently created custom resource, so give it some time to catch up
 		// we resync discovery every 30 seconds so twice that should be sufficient
 		if toBeProcessedSVM.CreationTimestamp.Add(time.Minute).After(time.Now()) {
-			rv.resetMapperIfStale()
+			rv.resetMapperIfStale(ctx)
 			return fmt.Errorf("resource does not exist in our rest mapper, requeuing to attempt again")
 		}
 		return rv.failMigration(ctx, toBeProcessedSVM, "resource does not exist in discovery")
@@ -291,12 +291,12 @@ func (rv *ResourceVersionController) getLatestResourceVersion(gvr schema.GroupVe
 	return randomList.GetResourceVersion(), err
 }
 
-func resourceFor(mapper meta.RESTMapper, gr metav1.GroupResource) (*schema.GroupVersionResource, bool, error) {
+func resourceFor(ctx context.Context, mapper meta.RESTMapper, gr metav1.GroupResource) (*schema.GroupVersionResource, bool, error) {
 	partial := schema.GroupVersionResource{
 		Group:    gr.Group,
 		Resource: gr.Resource,
 	}
-	mapperGVRs, err := mapper.ResourcesFor(partial)
+	mapperGVRs, err := meta.ToRESTMapperWithContext(mapper).ResourcesForWithContext(ctx, partial)
 	if meta.IsNoMatchError(err) {
 		return nil, false, nil
 	}
@@ -371,11 +371,11 @@ func (rv *ResourceVersionController) failMigration(ctx context.Context, svm *svm
 	return nil
 }
 
-func (rv *ResourceVersionController) resetMapperIfStale() {
+func (rv *ResourceVersionController) resetMapperIfStale(ctx context.Context) {
 	rv.lastResetLock.Lock()
 	defer rv.lastResetLock.Unlock()
 	if time.Since(rv.lastReset) > 10*time.Second {
-		rv.mapper.Reset()
+		meta.ToResettableRESTMapperWithContext(rv.mapper).ResetWithContext(ctx)
 		rv.lastReset = time.Now()
 	}
 }
