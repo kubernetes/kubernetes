@@ -11258,8 +11258,8 @@ func TestConvertStatusToAPIStatusFirstStartFailurePreservesVolumeMounts(t *testi
 	require.Len(t, initialStatus.ContainerStatuses[0].VolumeMounts, 1)
 	assert.Equal(t, "/mnt/immutable", initialStatus.ContainerStatuses[0].VolumeMounts[0].MountPath)
 
-	// Step 2: Resource-only actuatedState entry (Image == "", e.g. V1 checkpoint upgrade before
-	// InitializeActuatedPod runs) populates VolumeMounts from pod.Spec even when ContainerID changed
+	// Step 2: Resource-only actuatedState entry (Image == "", e.g. before SetContainer runs)
+	// populates VolumeMounts from pod.Spec even when ContainerID changed
 	// or oldStatus was Waiting with empty VolumeMounts.
 	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainerResources(tCtx.Logger(), pod.UID, "c-immutable", podutil.Containers, v1.ResourceRequirements{}))
 	oldDiffCID := v1.PodStatus{

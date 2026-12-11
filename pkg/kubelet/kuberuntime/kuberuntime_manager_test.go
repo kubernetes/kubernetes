@@ -2167,7 +2167,7 @@ func TestComputePodActionsForRestartAllContainers(t *testing.T) {
 			status := test.podStatusFunc()
 
 			// Initialize the actuated resources.
-			m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+			m.InitializeActuatedPod(tCtx.Logger(), pod)
 
 			actions := m.computePodActions(tCtx, pod, status, test.restartAllContainers)
 
@@ -2596,7 +2596,7 @@ func TestComputePodActionsWithInitContainers(t *testing.T) {
 			pod, status := makeBasePodAndStatusWithInitContainers()
 
 			// Sync the actuated state with the base values before any resize
-			m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+			m.InitializeActuatedPod(tCtx.Logger(), pod)
 
 			if test.actions.ContainersToUpdate != nil {
 				for res := range test.actions.ContainersToUpdate {
@@ -4411,7 +4411,7 @@ func TestComputePodActionsForPodResize(t *testing.T) {
 				c := &pod.Spec.Containers[1]
 				c.Resources = v1.ResourceRequirements{}
 				c.ResizePolicy = []v1.ContainerResizePolicy{cpuPolicyRestartRequired, memPolicyRestartRequired}
-				m.InitializeActuatedPod(logger, pod, nil)
+				m.InitializeActuatedPod(logger, pod)
 			},
 			podLevelResizeEnabled: true,
 			getExpectedPodActionsFn: func(pod *v1.Pod, podStatus *kubecontainer.PodStatus) *podActions {
@@ -4430,7 +4430,7 @@ func TestComputePodActionsForPodResize(t *testing.T) {
 				}
 				c := &pod.Spec.Containers[1]
 				c.Resources = v1.ResourceRequirements{}
-				m.InitializeActuatedPod(logger, pod, nil)
+				m.InitializeActuatedPod(logger, pod)
 			},
 			getExpectedPodActionsFn: func(pod *v1.Pod, podStatus *kubecontainer.PodStatus) *podActions {
 				return &podActions{
@@ -4590,7 +4590,7 @@ func TestComputePodResizeActionForOOMKilledContainer(t *testing.T) {
 		{ResourceName: v1.ResourceMemory, RestartPolicy: v1.NotRequired},
 	}
 	// record the pre-resize resource limits as what was last actuated.
-	m.InitializeActuatedPod(logger, pod, nil)
+	m.InitializeActuatedPod(logger, pod)
 
 	// Pod Resized
 	resize := pod.Spec.Containers[0].Resources.DeepCopy()
@@ -4654,7 +4654,7 @@ func TestComputePodResizeActionForOOMKilledInitContainer(t *testing.T) {
 	pod.Status.ContainerStatuses = nil
 
 	// record pre-resize resource limits as what was last actuated.
-	m.InitializeActuatedPod(logger, pod, nil)
+	m.InitializeActuatedPod(logger, pod)
 
 	// Pod Resized
 	resize := pod.Spec.InitContainers[0].Resources.DeepCopy()
@@ -4726,7 +4726,7 @@ func TestComputePodResizeActionForOOMKilledSidecarContainer(t *testing.T) {
 	})
 
 	// record pre-resize resource limits as what was last actuated.
-	m.InitializeActuatedPod(logger, pod, nil)
+	m.InitializeActuatedPod(logger, pod)
 
 	// Pod Resized
 	resize := pod.Spec.InitContainers[0].Resources.DeepCopy()
@@ -6054,7 +6054,7 @@ func TestComputePodActions_VolumeResizeWithRestartContainerPolicy(t *testing.T) 
 	}
 	status.ContainerStatuses[0].Hash = kubecontainer.HashContainer(&pod.Spec.Containers[0])
 	require.NoError(t, m.actuatedState.SetPodVolume(logger, pod.UID, pod.Spec.Volumes[0]))
-	m.InitializeActuatedPod(logger, pod, nil)
+	m.InitializeActuatedPod(logger, pod)
 
 	// Resize only the memory-backed emptyDir volume sizeLimit.
 	pod.Spec.Volumes[0].EmptyDir.SizeLimit = &vol200M
@@ -8000,7 +8000,7 @@ func TestInitializeActuatedPod_PreservesActuatedVolumes(t *testing.T) {
 	require.NoError(t, m.actuatedState.SetPodVolume(tCtx.Logger(), pod.UID, cmVol))
 	require.NoError(t, m.actuatedState.SetPodVolume(tCtx.Logger(), pod.UID, memVol))
 
-	m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), pod)
 
 	actuatedPod, ok := m.actuatedState.GetPod(pod.UID)
 	require.True(t, ok)
@@ -8210,13 +8210,6 @@ func TestInitializeActuatedPodLevelResources(t *testing.T) {
 		expected:     cm.EffectivePodResources(resizedPod),
 		expectResize: true,
 	}, {
-		name: "V1 checkpoint with a pending container resize",
-		setup: func(m *kubeGenericRuntimeManager) error {
-			return m.actuatedState.SetContainerResources(logger, pod.UID, "c", podutil.Containers, resizedPod.Spec.Containers[0].Resources)
-		},
-		expected:     cm.EffectivePodResources(resizedPod),
-		expectResize: true,
-	}, {
 		name: "V1 checkpoint with explicit pod-level hugepages",
 		setup: func(m *kubeGenericRuntimeManager) error {
 			podLevelResources := cm.EffectivePodResources(pod)
@@ -8238,7 +8231,7 @@ func TestInitializeActuatedPodLevelResources(t *testing.T) {
 				require.NoError(t, tc.setup(m))
 			}
 
-			m.InitializeActuatedPod(logger, pod, nil)
+			m.InitializeActuatedPod(logger, pod)
 			got, ok := m.actuatedState.GetPodLevelResources(pod.UID)
 			require.True(t, ok)
 			assert.True(t, apiequality.Semantic.DeepEqual(tc.expected, got), "want %v, got %v", tc.expected, got)
@@ -8248,27 +8241,6 @@ func TestInitializeActuatedPodLevelResources(t *testing.T) {
 			assert.Equal(t, expectResize, m.isPodLevelResourcesResizeInProgress(pod, podStatus), "pod cgroup resize in progress")
 		})
 	}
-
-	// A memory-backed emptyDir limit recorded in a V1 checkpoint stays actuated until the pending
-	// pod-level memory resize shrinks it.
-	t.Run("V1 checkpoint with a pending pod-level memory resize and a memory-backed emptyDir", func(t *testing.T) {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
-		_, _, m, err := createTestRuntimeManager(tCtx)
-		require.NoError(t, err)
-		m.runtimeHelper = &containertest.FakeRuntimeHelper{EffectiveEphemeralVolumeLimitFunc: fakeEffectiveEphemeralVolumeLimit}
-		vol := v1.Volume{Name: "vol", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{Medium: v1.StorageMediumMemory}}}
-		podWithVolume := pod.DeepCopy()
-		podWithVolume.Spec.Volumes = []v1.Volume{vol}
-		podWithVolume.Spec.Resources = &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("200Mi")}}
-		actuatedLimit := resource.MustParse("500Mi")
-		require.NoError(t, m.actuatedState.SetPodLevelResources(logger, pod.UID, &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: actuatedLimit}}))
-		require.NoError(t, m.actuatedState.SetEmptyDirVolumeLimit(logger, pod.UID, vol.Name, &v1.EmptyDirVolumeSource{Medium: v1.StorageMediumMemory, SizeLimit: &actuatedLimit}))
-
-		m.InitializeActuatedPod(logger, podWithVolume, nil)
-		got, ok := m.actuatedState.GetEmptyDirVolumeLimit(pod.UID, vol.Name)
-		require.True(t, ok)
-		assert.True(t, actuatedLimit.Equal(*got), "want %v, got %v", actuatedLimit, got)
-	})
 }
 
 // TestDoPodResizeAction_PodCgroupReconciliation checks that the actuated pod-level resources track
@@ -8352,7 +8324,7 @@ func TestDoPodResizeAction_PodCgroupReconciliation(t *testing.T) {
 			pod.Spec.Containers[0].Resources = tc.actuated
 			_, fakeContainers := makeAndSetFakePod(tCtx, m, fakeRuntime, pod)
 			kps.ContainerStatuses[0].ID = kubecontainer.ContainerID{Type: "testRuntime", ID: fakeContainers[0].Id}
-			m.InitializeActuatedPod(logger, pod, nil)
+			m.InitializeActuatedPod(logger, pod)
 			syncResize := func(resources v1.ResourceRequirements) error {
 				pod.Spec.Containers[0].Resources = resources
 				kps.ContainerStatuses[0].Hash = kubecontainer.HashContainer(&pod.Spec.Containers[0])
@@ -8369,7 +8341,7 @@ func TestDoPodResizeAction_PodCgroupReconciliation(t *testing.T) {
 
 			if tc.restart {
 				loadState()
-				m.InitializeActuatedPod(logger, pod, nil)
+				m.InitializeActuatedPod(logger, pod)
 			}
 			final := tc.resized
 			if tc.revert {
@@ -8511,7 +8483,7 @@ func TestDoPodResizeAction_PodCgroupLimits(t *testing.T) {
 			_, fakeContainers := makeAndSetFakePod(tCtx, m, fakeRuntime, pod)
 			beforePod := pod.DeepCopy()
 			beforePod.Spec.Containers = beforePod.Spec.Containers[:len(tc.before.containers)]
-			m.InitializeActuatedPod(logger, beforePod, nil)
+			m.InitializeActuatedPod(logger, beforePod)
 
 			pod.Spec.Resources = tc.after.pod
 			resized := -1
@@ -8648,7 +8620,7 @@ func TestComputePodActions_DynamicVolumeContainerStartReadiness(t *testing.T) {
 			},
 		},
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), pod)
 
 	// 1. Sandbox creation path: c1-done (PVC) and c3-img (Image) are ready to start immediately,
 	// while c2-dyn (unmounted ConfigMap) is deferred.

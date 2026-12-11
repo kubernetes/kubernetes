@@ -32,23 +32,13 @@ const (
 
 // CheckpointData is the V2 payload, stored as JSON in Checkpoint.Data.
 type CheckpointData struct {
-	// PodListProto is the protobuf encoding of the v1.PodList holding the state's pods. It is what
-	// this kubelet reads back. encoding/json stores []byte as base64.
+	// PodListProto is the protobuf encoding of the v1.PodList holding the state's pods.
+	// encoding/json stores []byte as base64.
 	PodListProto []byte `json:"podList,omitempty"`
-
-	// Entries is the legacy V1 representation of the pods in PodListProto. It is written only so that
-	// a kubelet that predates V2 can still read this checkpoint after a rollback; this kubelet never
-	// reads it.
-	//
-	// Deprecated: Use PodListProto. To be removed in v1.39 when the V1 checkpoint format is no longer supported.
-	Entries PodResourceInfoMap `json:"entries,omitempty"`
 }
 
-// NewCheckpointV2 creates a V2 checkpoint holding the given pods, along with their legacy V1
-// representation for rollbacks, which leaves out the pod-level resources if omitV1PodLevelResources
-// is set.
-// TODO: Remove omitV1PodLevelResources in v1.39 when the V1 checkpoint format is no longer supported.
-func NewCheckpointV2(podList *v1.PodList, omitV1PodLevelResources bool) (*Checkpoint, error) {
+// NewCheckpointV2 creates a V2 checkpoint holding the given pods.
+func NewCheckpointV2(podList *v1.PodList) (*Checkpoint, error) {
 	if podList == nil {
 		podList = &v1.PodList{}
 	}
@@ -72,7 +62,6 @@ func NewCheckpointV2(podList *v1.PodList, omitV1PodLevelResources bool) (*Checkp
 
 	data, err := json.Marshal(CheckpointData{
 		PodListProto: protoBytes,
-		Entries:      podListToV1Entries(sorted, omitV1PodLevelResources),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize checkpoint data: %w", err)
@@ -103,7 +92,7 @@ func (cp *Checkpoint) GetPodList() (*v1.PodList, bool, error) {
 
 	case "":
 		// V1 checkpoints carry no version.
-		// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+		// TODO: Remove in v1.41 when the oldest supported kubelet version (v1.38) understands V2.
 		podList, err := migrateV1ToV2(cp.Data)
 		if err != nil {
 			return nil, false, fmt.Errorf("failed to migrate legacy V1 checkpoint: %w", err)

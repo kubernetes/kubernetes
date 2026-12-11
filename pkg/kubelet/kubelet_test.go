@@ -3256,135 +3256,69 @@ func TestPodResourceAllocationReset(t *testing.T) {
 		name                       string
 		pod                        *v1.Pod
 		existingPodAllocation      *v1.Pod
-		expectedPodResourceInfoMap state.PodResourceInfoMap
+		expectedContainerResources v1.ResourceRequirements
 	}{
 		{
-			name: "Having both memory and cpu, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("1", "pod1", "foo", *cpu500mMem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"1": {
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mMem500MPodSpec.Containers[0].Name: cpu500mMem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Having both memory and cpu, resource allocation not exists",
+			pod:                        podWithUIDNameNsSpec("1", "pod1", "foo", *cpu500mMem500MPodSpec),
+			expectedContainerResources: cpu500mMem500MPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "Having both memory and cpu, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("2", "pod2", "foo", *cpu500mMem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("2", "pod2", "foo", *cpu500mMem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"2": {
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mMem500MPodSpec.Containers[0].Name: cpu500mMem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Having both memory and cpu, resource allocation exists",
+			pod:                        podWithUIDNameNsSpec("2", "pod2", "foo", *cpu500mMem500MPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("2", "pod2", "foo", *cpu500mMem500MPodSpec),
+			expectedContainerResources: cpu500mMem500MPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "Having both memory and cpu, resource allocation exists (with different value)",
-			pod:                   podWithUIDNameNsSpec("3", "pod3", "foo", *cpu500mMem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("3", "pod3", "foo", *cpu800mMem800MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"3": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu800mMem800MPodSpec.Containers[0].Name: cpu800mMem800MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Having both memory and cpu, resource allocation exists (with different value)",
+			pod:                        podWithUIDNameNsSpec("3", "pod3", "foo", *cpu500mMem500MPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("3", "pod3", "foo", *cpu800mMem800MPodSpec),
+			expectedContainerResources: cpu800mMem800MPodSpec.Containers[0].Resources,
 		},
 		{
-			name: "Only has cpu, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("4", "pod5", "foo", *cpu500mPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"4": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mPodSpec.Containers[0].Name: cpu500mPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Only has cpu, resource allocation not exists",
+			pod:                        podWithUIDNameNsSpec("4", "pod5", "foo", *cpu500mPodSpec),
+			expectedContainerResources: cpu500mPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "Only has cpu, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("5", "pod5", "foo", *cpu500mPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("5", "pod5", "foo", *cpu500mPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"5": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mPodSpec.Containers[0].Name: cpu500mPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Only has cpu, resource allocation exists",
+			pod:                        podWithUIDNameNsSpec("5", "pod5", "foo", *cpu500mPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("5", "pod5", "foo", *cpu500mPodSpec),
+			expectedContainerResources: cpu500mPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "Only has cpu, resource allocation exists (with different value)",
-			pod:                   podWithUIDNameNsSpec("6", "pod6", "foo", *cpu500mPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("6", "pod6", "foo", *cpu800mPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"6": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu800mPodSpec.Containers[0].Name: cpu800mPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Only has cpu, resource allocation exists (with different value)",
+			pod:                        podWithUIDNameNsSpec("6", "pod6", "foo", *cpu500mPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("6", "pod6", "foo", *cpu800mPodSpec),
+			expectedContainerResources: cpu800mPodSpec.Containers[0].Resources,
 		},
 		{
-			name: "Only has memory, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("7", "pod7", "foo", *mem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"7": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						mem500MPodSpec.Containers[0].Name: mem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Only has memory, resource allocation not exists",
+			pod:                        podWithUIDNameNsSpec("7", "pod7", "foo", *mem500MPodSpec),
+			expectedContainerResources: mem500MPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "Only has memory, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("8", "pod8", "foo", *mem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("8", "pod8", "foo", *mem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"8": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						mem500MPodSpec.Containers[0].Name: mem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Only has memory, resource allocation exists",
+			pod:                        podWithUIDNameNsSpec("8", "pod8", "foo", *mem500MPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("8", "pod8", "foo", *mem500MPodSpec),
+			expectedContainerResources: mem500MPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "Only has memory, resource allocation exists (with different value)",
-			pod:                   podWithUIDNameNsSpec("9", "pod9", "foo", *mem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("9", "pod9", "foo", *mem800MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"9": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						mem800MPodSpec.Containers[0].Name: mem800MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "Only has memory, resource allocation exists (with different value)",
+			pod:                        podWithUIDNameNsSpec("9", "pod9", "foo", *mem500MPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("9", "pod9", "foo", *mem800MPodSpec),
+			expectedContainerResources: mem800MPodSpec.Containers[0].Resources,
 		},
 		{
-			name: "No CPU and memory, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("10", "pod10", "foo", *emptyPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"10": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						emptyPodSpec.Containers[0].Name: emptyPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "No CPU and memory, resource allocation not exists",
+			pod:                        podWithUIDNameNsSpec("10", "pod10", "foo", *emptyPodSpec),
+			expectedContainerResources: emptyPodSpec.Containers[0].Resources,
 		},
 		{
-			name:                  "No CPU and memory, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("11", "pod11", "foo", *emptyPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("11", "pod11", "foo", *emptyPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"11": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						emptyPodSpec.Containers[0].Name: emptyPodSpec.Containers[0].Resources,
-					},
-				},
-			},
+			name:                       "No CPU and memory, resource allocation exists",
+			pod:                        podWithUIDNameNsSpec("11", "pod11", "foo", *emptyPodSpec),
+			existingPodAllocation:      podWithUIDNameNsSpec("11", "pod11", "foo", *emptyPodSpec),
+			expectedContainerResources: emptyPodSpec.Containers[0].Resources,
 		},
 	}
 	for _, tc := range tests {
@@ -3402,7 +3336,7 @@ func TestPodResourceAllocationReset(t *testing.T) {
 			if !found {
 				t.Fatalf("resource allocation should exist: (pod: %#v, container: %s)", tc.pod, tc.pod.Spec.Containers[0].Name)
 			}
-			assert.Equal(t, tc.expectedPodResourceInfoMap[tc.pod.UID].ContainerResources[tc.pod.Spec.Containers[0].Name], allocatedResources, tc.name)
+			assert.Equal(t, tc.expectedContainerResources, allocatedResources, tc.name)
 		})
 	}
 }
@@ -8116,7 +8050,7 @@ func TestGenerateAPIPodStatus_ClearedActuatedVolumeMountsNotRestoredFromOldStatu
 		},
 	}
 
-	// Case 1: Resource-only checkpoint entry (Image == "", e.g. V1 migration before InitializeActuatedPod)
+	// Case 1: Resource-only checkpoint entry (Image == "", seeded by SetPod before SetContainer)
 	// builds c1's VolumeMounts from pod.Spec while immediately dropping c-removed's VolumeMounts on exit.
 	require.NoError(t, kl.actuatedState.SetPod(logger, pod.DeepCopy()))
 	preSetContainerStatus := kl.generateAPIPodStatus(tCtx, pod, exitedZeroStatus, SyncPod)

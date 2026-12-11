@@ -162,7 +162,7 @@ type Runtime interface {
 	UpdateActuatedPodLevelResources(logger klog.Logger, actuatedPod *v1.Pod) error
 	// InitializeActuatedPod initializes actuated container resources and emptyDir volume size limits for the given pod,
 	// if they are not already set.
-	InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod, podStatus *PodStatus)
+	InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod)
 }
 
 var (

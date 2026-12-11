@@ -192,27 +192,23 @@ func TestStateMemory_SetContainerResources_ContainerTypes(t *testing.T) {
 	require.Len(t, pod.Spec.EphemeralContainers, 1)
 	assert.Equal(t, "debug", pod.Spec.EphemeralContainers[0].Name)
 
-	// A container found in another list is moved to the list for containerType instead of duplicated.
-	// That matters for a pod migrated from a V1 checkpoint, which initially has all of its containers in Spec.Containers.
+	// Updating an existing container updates it in place without duplicating it.
 	for _, tc := range []struct {
-		containerType  podutil.ContainerType
-		wantInit       int
-		wantContainers int
-		wantEphemeral  int
+		name          string
+		containerType podutil.ContainerType
+		cpu           string
 	}{
-		{podutil.InitContainers, 3, 0, 0},
-		{podutil.Containers, 0, 3, 0},
+		{"init", podutil.InitContainers, "4"},
+		{"main", podutil.Containers, "5"},
 	} {
-		for _, name := range []string{"init", "main", "debug"} {
-			require.NoError(t, state.SetContainerResources(logger, podUID, name, tc.containerType, resources("4")))
-			expected := resource.MustParse("4")
-			assert.True(t, expected.Equal(cpuOf(name)), "%s as %d", name, tc.containerType)
-		}
-		pod, _ = state.GetPod(podUID)
-		assert.Len(t, pod.Spec.InitContainers, tc.wantInit)
-		assert.Len(t, pod.Spec.Containers, tc.wantContainers)
-		assert.Len(t, pod.Spec.EphemeralContainers, tc.wantEphemeral)
+		require.NoError(t, state.SetContainerResources(logger, podUID, tc.name, tc.containerType, resources(tc.cpu)))
+		expected := resource.MustParse(tc.cpu)
+		assert.True(t, expected.Equal(cpuOf(tc.name)), "%s as %d", tc.name, tc.containerType)
 	}
+	pod, _ = state.GetPod(podUID)
+	assert.Len(t, pod.Spec.InitContainers, 1)
+	assert.Len(t, pod.Spec.Containers, 1)
+	assert.Len(t, pod.Spec.EphemeralContainers, 1)
 
 	// A container that is not stored cannot be added with a type that does not say where it belongs.
 	err := state.SetContainerResources(logger, "pod-2", "main", podutil.Containers|podutil.InitContainers, resources("1"))

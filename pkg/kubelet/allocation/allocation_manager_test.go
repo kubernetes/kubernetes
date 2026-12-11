@@ -509,7 +509,7 @@ func testUpdatePodFromAllocationFieldClassification(t *testing.T, dynamicContain
 // TestUpdatePodFromAllocationMigratedFromV1 follows a pod that is only known from a V1 checkpoint,
 // which only has resources, until it is added again and stored as a whole.
 //
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove in v1.41 when the oldest supported kubelet version (v1.38) understands V2.
 func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
@@ -616,7 +616,7 @@ func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 // conditions. That does not depend on the feature gates either: the admit handlers reject a resize
 // that is not allowed.
 //
-// TODO: Remove the checks of the overlay in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove the checks of the overlay in v1.41 when the oldest supported kubelet version (v1.38) understands V2.
 func TestUpdatePodFromAllocationPending(t *testing.T) {
 	cpu := func(quantity string) v1.ResourceRequirements {
 		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(quantity)}}
@@ -3918,8 +3918,8 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 			ipprPLRFeatureGate: true,
 		},
 		{
-			name:                           "PLR IPPR Disabled - request different from current allocation. Admission fails. Allocated resources not updated.",
-			initialAllocatedResourcesState: map[types.UID]resourceState{pod1UID: {containerResources: cpu1Mem1G}},
+			name:                           "PLR IPPR Disabled - request different from current allocation. Pod still admitted based on existing allocation, and allocated resources remain unchanged.",
+			initialAllocatedResourcesState: map[types.UID]resourceState{pod1UID: {containerResources: cpu1Mem1G, podResources: cpu1Mem1G}},
 			currentActivePods:              []*v1.Pod{pod1SmallWithPLR},
 			podToAdd:                       pod1LargeWithPLR,
 			admitFunc: func(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
@@ -3934,12 +3934,10 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 				return lifecycle.PodAdmitResult{Admit: true}
 			},
 			// pod is still admitted as allocated resources are considered during admission.
-			expectAdmit:             false,
-			admissionFailureReason:  "OutOfcpu",
-			admissionFailureMessage: "not enough CPUs available for pod ns1/pod1, requested: 2, available:1",
+			expectAdmit: true,
 			// allocated Resources state must not be updated.
 			expectedAllocatedResourcesState: map[types.UID]resourceState{
-				pod1UID: {containerResources: cpu1Mem1G},
+				pod1UID: {containerResources: cpu1Mem1G, podResources: cpu1Mem1G},
 			},
 			ipprPLRFeatureGate: false,
 		},
@@ -3956,7 +3954,7 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 
 			podForAllocation := func(uid types.UID, resources resourceState) *v1.Pod {
 				pod := &v1.Pod{
-					ObjectMeta: metav1.ObjectMeta{UID: uid},
+					ObjectMeta: metav1.ObjectMeta{UID: uid, Name: string(uid)},
 					Spec: v1.PodSpec{
 						Containers: []v1.Container{{
 							Name:      containerName,
