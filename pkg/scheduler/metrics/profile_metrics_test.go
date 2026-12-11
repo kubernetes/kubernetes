@@ -103,6 +103,63 @@ func TestObservePlacementEvaluation(t *testing.T) {
 	}
 }
 
+func TestObservePodScheduleAttemptAndLatency(t *testing.T) {
+	Register()
+	scheduleAttempts.Reset()
+	schedulingLatency.Reset()
+
+	// Observations are chosen to be exactly representable as float64 so that the
+	// histogram sums can be compared without a tolerance.
+	PodScheduled("test-profile", 0.5)
+	PodScheduled("test-profile", 0.25)
+	PodUnschedulable("test-profile", 2)
+	PodScheduleError("test-profile", 4)
+	PodScheduled("test-profile-2", 8)
+
+	for _, tc := range []struct {
+		profile   string
+		result    string
+		wantCount uint64
+		wantSum   float64
+	}{
+		{"test-profile", ScheduledResult, 2, 0.75},
+		{"test-profile", UnschedulableResult, 1, 2},
+		{"test-profile", ErrorResult, 1, 4},
+		{"test-profile-2", ScheduledResult, 1, 8},
+		// Combinations that were never recorded must stay empty.
+		{"test-profile-2", UnschedulableResult, 0, 0},
+		{"test-profile-2", ErrorResult, 0, 0},
+		{"unknown-profile", ScheduledResult, 0, 0},
+	} {
+		t.Run(tc.profile+"_"+tc.result, func(t *testing.T) {
+			gotCount, err := testutil.GetHistogramMetricCount(schedulingLatency.WithLabelValues(tc.result, tc.profile))
+			if err != nil {
+				t.Fatalf("Failed to get sample count for scheduling_attempt_duration_seconds{profile=%q,result=%q}: %v", tc.profile, tc.result, err)
+			}
+			if gotCount != tc.wantCount {
+				t.Errorf("scheduling_attempt_duration_seconds{profile=%q,result=%q}: got %d samples, want %d", tc.profile, tc.result, gotCount, tc.wantCount)
+			}
+			gotSum, err := testutil.GetHistogramMetricValue(schedulingLatency.WithLabelValues(tc.result, tc.profile))
+			if err != nil {
+				t.Fatalf("Failed to get sample sum for scheduling_attempt_duration_seconds{profile=%q,result=%q}: %v", tc.profile, tc.result, err)
+			}
+			if gotSum != tc.wantSum {
+				t.Errorf("scheduling_attempt_duration_seconds{profile=%q,result=%q}: got sum %v, want %v", tc.profile, tc.result, gotSum, tc.wantSum)
+			}
+
+			// Every observed latency must be accompanied by exactly one increment
+			// of schedule_attempts_total with the same labels.
+			gotAttempts, err := testutil.GetCounterMetricValue(scheduleAttempts.WithLabelValues(tc.result, tc.profile))
+			if err != nil {
+				t.Fatalf("Failed to get value for schedule_attempts_total{profile=%q,result=%q}: %v", tc.profile, tc.result, err)
+			}
+			if gotAttempts != float64(tc.wantCount) {
+				t.Errorf("schedule_attempts_total{profile=%q,result=%q}: got %v, want %d", tc.profile, tc.result, gotAttempts, tc.wantCount)
+			}
+		})
+	}
+}
+
 func TestObservePodGroupScheduleAttemptAndLatency(t *testing.T) {
 	Register()
 	registry := metrics.NewKubeRegistry()
