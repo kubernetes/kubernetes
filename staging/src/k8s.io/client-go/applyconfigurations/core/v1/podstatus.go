@@ -31,7 +31,6 @@ import (
 // plane.
 type PodStatusApplyConfiguration struct {
 	// If set, this represents the .metadata.generation that the pod status was set based upon.
-	// The PodObservedGenerationTracking feature gate must be enabled to use this field.
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
 	// The phase of a Pod is a simple, high-level summary of where the Pod is in its lifecycle.
 	// The conditions array, the reason and message fields, and the individual container status

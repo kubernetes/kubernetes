@@ -200,7 +200,7 @@ func (pl *DeferredPodScheduling) Bind(ctx context.Context, state fwk.CycleState,
 		Type:               v1.SchedulerEvaluationCompleted,
 		Status:             v1.ConditionTrue,
 		Reason:             v1.PodReasonDeferredPodResize,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(&p.Status, p.Generation, v1.SchedulerEvaluationCompleted),
+		ObservedGeneration: p.Generation,
 	}
 
 	if pl.handle.APICacher() != nil {

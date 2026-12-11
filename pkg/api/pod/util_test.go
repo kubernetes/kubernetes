@@ -22,14 +22,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/component-base/featuregate"
 
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -1225,90 +1223,6 @@ func makeHostIPs(ips ...string) []api.HostIP {
 		ret = append(ret, api.HostIP{IP: ip})
 	}
 	return ret
-}
-
-func TestDropDisabledPodStatusFields_ObservedGeneration(t *testing.T) {
-	now := metav1.NewTime(time.Now())
-
-	podWithObservedGen := func() *api.PodStatus {
-		return &api.PodStatus{
-			ObservedGeneration: 1,
-			Conditions: []api.PodCondition{{
-				LastProbeTime:      now,
-				LastTransitionTime: now,
-			}},
-		}
-	}
-	podWithObservedGenInConditions := func() *api.PodStatus {
-		return &api.PodStatus{
-			Conditions: []api.PodCondition{{
-				LastProbeTime:      now,
-				LastTransitionTime: now,
-				ObservedGeneration: 1,
-			}},
-		}
-	}
-
-	podWithoutObservedGen := func() *api.PodStatus {
-		return &api.PodStatus{
-			Conditions: []api.PodCondition{{
-				LastProbeTime:      now,
-				LastTransitionTime: now,
-			}},
-		}
-	}
-
-	tests := []struct {
-		name          string
-		podStatus     *api.PodStatus
-		oldPodStatus  *api.PodStatus
-		wantPodStatus *api.PodStatus
-	}{
-		{
-			name:          "old=without, new=without / feature gate on",
-			oldPodStatus:  podWithoutObservedGen(),
-			podStatus:     podWithoutObservedGen(),
-			wantPodStatus: podWithoutObservedGen(),
-		},
-		{
-			name:          "old=with, new=without / feature gate on",
-			oldPodStatus:  podWithObservedGen(),
-			podStatus:     podWithoutObservedGen(),
-			wantPodStatus: podWithoutObservedGen(),
-		},
-		{
-			name:          "old=with, new=with / feature gate on",
-			oldPodStatus:  podWithObservedGen(),
-			podStatus:     podWithObservedGen(),
-			wantPodStatus: podWithObservedGen(),
-		},
-		{
-			name:          "old=without, new=withInConditions / feature gate on",
-			oldPodStatus:  podWithoutObservedGen(),
-			podStatus:     podWithObservedGenInConditions(),
-			wantPodStatus: podWithObservedGenInConditions(),
-		},
-		{
-			name:          "old=withInConditions, new=without / feature gate on",
-			oldPodStatus:  podWithObservedGenInConditions(),
-			podStatus:     podWithoutObservedGen(),
-			wantPodStatus: podWithoutObservedGen(),
-		},
-		{
-			name:          "old=withInConditions, new=withInCondtions / feature gate on",
-			oldPodStatus:  podWithObservedGenInConditions(),
-			podStatus:     podWithObservedGenInConditions(),
-			wantPodStatus: podWithObservedGenInConditions(),
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dropDisabledPodStatusFields(tt.podStatus, tt.oldPodStatus, &api.PodSpec{}, &api.PodSpec{})
-			if !reflect.DeepEqual(tt.podStatus, tt.wantPodStatus) {
-				t.Errorf("dropDisabledStatusFields() = %v, want %v", tt.podStatus, tt.wantPodStatus)
-			}
-		})
-	}
 }
 
 func TestDropNodeInclusionPolicyFields(t *testing.T) {

@@ -3969,7 +3969,7 @@ func (kl *Kubelet) OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error {
 		readySandboxCondition := v1.PodCondition{
 			Type:               v1.PodReadyToStartContainers,
 			Status:             v1.ConditionTrue,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(cachedStatus, pod.Generation, v1.PodReadyToStartContainers),
+			ObservedGeneration: pod.Generation,
 		}
 
 		cachedStatus.Conditions = utilpod.ReplaceOrAppendPodCondition(cachedStatus.Conditions, &readySandboxCondition)
