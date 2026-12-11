@@ -43,69 +43,43 @@ type stateCheckpoint struct {
 	checkpointManager checkpointmanager.CheckpointManager
 	checkpointName    string
 	lastChecksum      checksum.Checksum
-	// omitV1PodLevelResources leaves the pod-level resources out of the legacy V1 representation.
-	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
-	omitV1PodLevelResources bool
 }
 
 // NewStateCheckpoint creates new State for keeping track of pod resource information with checkpoint backend
 func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, false)
-}
-
-// NewActuatedStateCheckpoint is NewStateCheckpoint for the actuated state, whose pod-level
-// resources are the effective resources of the pod cgroup. A kubelet that only reads the legacy V1
-// representation would take them for explicit pod-level resources, so they are left out of it.
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
-func NewActuatedStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true)
-}
-
-func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources bool) (State, error) {
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager for pod resource information tracking: %w", err)
 	}
 
-	pods, checksum, migrated, err := restoreState(logger, checkpointManager, checkpointName)
+	pods, checksum, err := restoreState(logger, checkpointManager, checkpointName)
 	if err != nil {
 		//lint:ignore ST1005 user-facing error message
 		return nil, fmt.Errorf("could not restore state from checkpoint: %w, please drain this node and delete pod resource information checkpoint file %q before restarting Kubelet",
 			err, path.Join(stateDir, checkpointName))
 	}
 
-	stateCheckpoint := &stateCheckpoint{
-		cache:                   newStateMemory(logger, pods, maskFn),
-		checkpointManager:       checkpointManager,
-		checkpointName:          checkpointName,
-		lastChecksum:            checksum,
-		omitV1PodLevelResources: omitV1PodLevelResources,
-	}
-
-	if migrated {
-		// Write the migrated state right away, so that the legacy checkpoint is converted only once.
-		// A failure is not fatal, since the state is written again on its next update.
-		if err := stateCheckpoint.storeState(logger); err != nil {
-			logger.Error(err, "Failed to save migrated pod resource information checkpoint")
-		}
-	}
-	return stateCheckpoint, nil
+	return &stateCheckpoint{
+		cache:             newStateMemory(logger, pods, maskFn),
+		checkpointManager: checkpointManager,
+		checkpointName:    checkpointName,
+		lastChecksum:      checksum,
+	}, nil
 }
 
 // restores state from a checkpoint and creates it if it doesn't exist
-// migrated is true if the checkpoint was written in a legacy format, so it has to be written again.
-func restoreState(logger klog.Logger, checkpointManager checkpointmanager.CheckpointManager, checkpointName string) (PodMap, checksum.Checksum, bool, error) {
+func restoreState(logger klog.Logger, checkpointManager checkpointmanager.CheckpointManager, checkpointName string) (PodMap, checksum.Checksum, error) {
 	checkpoint := &Checkpoint{}
 	if err := checkpointManager.GetCheckpoint(checkpointName, checkpoint); err != nil {
 		if err == errors.ErrCheckpointNotFound {
-			return nil, 0, false, nil
+			return nil, 0, nil
 		}
-		return nil, 0, false, err
+		return nil, 0, err
 	}
 
-	podList, migrated, err := checkpoint.GetPodList()
+	podList, err := checkpoint.GetPodList()
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("failed to get pod resource information: %w", err)
+		return nil, 0, fmt.Errorf("failed to get pod resource information: %w", err)
 	}
 
 	// Nothing else refers to the decoded pods, so they are not deep copied. Each one is moved to
@@ -117,7 +91,7 @@ func restoreState(logger klog.Logger, checkpointManager checkpointmanager.Checkp
 	}
 
 	logger.V(2).Info("State checkpoint: restored pod resource state from checkpoint")
-	return pods, checkpoint.Checksum, migrated, nil
+	return pods, checkpoint.Checksum, nil
 }
 
 // saves state to a checkpoint. Calls are serialized, and the state is read once it is the call's
@@ -129,7 +103,7 @@ func (sc *stateCheckpoint) storeState(logger klog.Logger) error {
 	// The cache is not locked while the pods are encoded, since it never modifies a stored pod.
 	podList := sc.cache.toPodList()
 
-	checkpoint, err := NewCheckpointV2(podList, sc.omitV1PodLevelResources)
+	checkpoint, err := NewCheckpointV2(podList)
 	if err != nil {
 		return fmt.Errorf("failed to create checkpoint: %w", err)
 	}

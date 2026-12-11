@@ -832,7 +832,7 @@ func NewMainKubelet(ctx context.Context,
 		}
 	}
 
-	actuatedState, err := state.NewActuatedStateCheckpoint(logger, rootDirectory, actuatedPodsStateFile, kuberuntime.KeepOnlyResourceValues)
+	actuatedState, err := state.NewStateCheckpoint(logger, rootDirectory, actuatedPodsStateFile, kuberuntime.KeepOnlyResourceValues)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize actuated state checkpoint: %w", err)
 	}
@@ -2428,7 +2428,7 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 		return false, nil, err
 	}
 	// Volumes are finished mounting. Make sure actuated state (container resources and volume limits) is initialized.
-	kl.containerRuntime.InitializeActuatedPod(logger, pod, podStatus)
+	kl.containerRuntime.InitializeActuatedPod(logger, pod)
 
 	// Fetch the pull secrets for the pod
 	pullSecrets, missingPullSecretNames := kl.getPullSecretsForPod(logger, pod)

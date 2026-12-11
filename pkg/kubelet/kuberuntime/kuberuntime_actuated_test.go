@@ -60,7 +60,7 @@ func TestInitializeActuatedPodSeedsResources(t *testing.T) {
 	_, _, m, err := createTestRuntimeManager(tCtx)
 	require.NoError(t, err)
 
-	m.InitializeActuatedPod(klog.Background(), pod, nil)
+	m.InitializeActuatedPod(klog.Background(), pod)
 	seeded, ok := m.actuatedState.GetContainer(pod.UID, "main", podutil.Containers)
 	require.True(t, ok)
 	assert.True(t, apiequality.Semantic.DeepEqual(&v1.Container{Name: "main", Resources: resources}, seeded), "%+v", seeded)
@@ -129,7 +129,7 @@ func TestRemovedContainerActuatedRecordLifecycle(t *testing.T) {
 		result := m.SyncPod(tCtx, pod, status, []v1.Secret{}, backOff, false)
 		require.NoError(t, result.Error())
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), pod)
 	syncPod(pod, &kubecontainer.PodStatus{})
 
 	// An added container isn't actuated until it is started.
@@ -192,7 +192,7 @@ func TestRemovedContainerNeverStarted(t *testing.T) {
 			{Name: "never-started", Image: "busybox", Resources: resources},
 		}},
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), pod)
 	updated := pod.DeepCopy()
 	updated.Spec.Containers = updated.Spec.Containers[:1]
 	backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
@@ -290,7 +290,7 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 	}
 
 	require.NoError(t, m.actuatedState.SetPodVolume(tCtx.Logger(), pod.UID, pod.Spec.Volumes[0]))
-	m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), pod)
 	syncPod(pod, &kubecontainer.PodStatus{})
 
 	mounts, found := m.actuatedState.GetContainerVolumeMounts(pod.UID, "removed")
@@ -340,7 +340,7 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 			}},
 		},
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), createdPod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), createdPod)
 	require.NoError(t, m.actuatedState.SetContainer(tCtx.Logger(), createdPod.UID, podutil.Containers, createdPod.Spec.Containers[0]))
 	require.NoError(t, m.actuatedState.SetContainer(tCtx.Logger(), createdPod.UID, podutil.Containers, v1.Container{
 		Name:         "removed-created",
@@ -385,7 +385,7 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 			Containers: []v1.Container{{Name: "kept", Image: "busybox", VolumeMounts: []v1.VolumeMount{{Name: "vol-empty", MountPath: "/mnt", SubPath: "sub"}}}},
 		},
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), gcPod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), gcPod)
 	require.NoError(t, m.actuatedState.SetContainer(tCtx.Logger(), gcPod.UID, podutil.Containers, gcPod.Spec.Containers[0]))
 	require.NoError(t, m.actuatedState.SetContainer(tCtx.Logger(), gcPod.UID, podutil.Containers, v1.Container{
 		Name:         "gc-removed",
@@ -401,108 +401,6 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 	assert.Empty(t, gcRemovedMounts, "absent removed container (cs == nil, createPodSandbox=true) must clear actuated mounts")
 	assert.Equal(t, []string{"gc-removed"}, fakeHelper.CleanedSubPathContainers)
 
-	// Containers migrated from a V1 checkpoint (stored with Name == "" and resources only) must
-	// backfill active specs and mounted OCI Image volumes in InitializeActuatedPod across Running,
-	// Exited/Created, and already-GC'd completed init containers (once regular containers started).
-	v1Pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{UID: "v1-pod-uid", Name: "v1", Namespace: "new"},
-		Spec: v1.PodSpec{
-			RestartPolicy: v1.RestartPolicyOnFailure,
-			Volumes: []v1.Volume{
-				{Name: "vol-empty", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
-				{Name: "vol-img", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "busybox"}}},
-				{Name: "vol-init-img", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "busybox:init"}}},
-			},
-			InitContainers: []v1.Container{{
-				Name:         "gc-init-v1",
-				Image:        "busybox",
-				Resources:    resources,
-				VolumeMounts: []v1.VolumeMount{{Name: "vol-init-img", MountPath: "/init-img"}},
-			}},
-			Containers: []v1.Container{
-				{
-					Name:      "running-v1",
-					Image:     "busybox",
-					Resources: resources,
-					VolumeMounts: []v1.VolumeMount{
-						{Name: "vol-empty", MountPath: "/empty"},
-						{Name: "vol-img", MountPath: "/img"},
-					},
-				},
-				{
-					Name:         "exited-v1",
-					Image:        "busybox",
-					Resources:    resources,
-					VolumeMounts: []v1.VolumeMount{{Name: "vol-empty", MountPath: "/done", SubPath: "sub"}},
-				},
-				{
-					Name:         "created-v1",
-					Image:        "busybox",
-					Resources:    resources,
-					VolumeMounts: []v1.VolumeMount{{Name: "vol-empty", MountPath: "/created"}},
-				},
-			},
-		},
-	}
-	// Before any regular container has been created, an absent init container is not backfilled.
-	preInitPod := v1Pod.DeepCopy()
-	preInitPod.UID = "v1-pre-init-uid"
-	m.InitializeActuatedPod(tCtx.Logger(), preInitPod, &kubecontainer.PodStatus{ID: preInitPod.UID, Name: preInitPod.Name, Namespace: preInitPod.Namespace})
-	preInitMounts, found := m.actuatedState.GetContainerVolumeMounts(preInitPod.UID, "gc-init-v1")
-	require.True(t, found)
-	assert.Empty(t, preInitMounts, "absent init container must not be backfilled before any regular container is created")
-
-	require.NoError(t, m.actuatedState.SetContainerResources(tCtx.Logger(), v1Pod.UID, "running-v1", podutil.Containers, resources))
-	v1RunningStatus := &kubecontainer.PodStatus{
-		ID:              v1Pod.UID,
-		Name:            v1Pod.Name,
-		Namespace:       v1Pod.Namespace,
-		SandboxStatuses: curStatus.SandboxStatuses,
-		ContainerStatuses: []*kubecontainer.Status{
-			{
-				ID:    kubecontainer.ContainerID{Type: "fake", ID: "v1-running-id"},
-				Name:  "running-v1",
-				State: kubecontainer.ContainerStateRunning,
-			},
-			{
-				ID:       kubecontainer.ContainerID{Type: "fake", ID: "v1-exited-id"},
-				Name:     "exited-v1",
-				State:    kubecontainer.ContainerStateExited,
-				ExitCode: 0,
-			},
-			{
-				ID:    kubecontainer.ContainerID{Type: "fake", ID: "v1-created-id"},
-				Name:  "created-v1",
-				State: kubecontainer.ContainerStateCreated,
-			},
-		},
-	}
-	m.InitializeActuatedPod(tCtx.Logger(), v1Pod, v1RunningStatus)
-	v1Mounts, found := m.actuatedState.GetContainerVolumeMounts(v1Pod.UID, "running-v1")
-	require.True(t, found)
-	assert.Equal(t, v1Pod.Spec.Containers[0].VolumeMounts, v1Mounts, "running container migrated from V1 checkpoint must backfill VolumeMounts")
-	v1ExitedMounts, found := m.actuatedState.GetContainerVolumeMounts(v1Pod.UID, "exited-v1")
-	require.True(t, found)
-	assert.Equal(t, v1Pod.Spec.Containers[1].VolumeMounts, v1ExitedMounts, "completed container migrated from V1 checkpoint must backfill VolumeMounts")
-	v1CreatedMounts, found := m.actuatedState.GetContainerVolumeMounts(v1Pod.UID, "created-v1")
-	require.True(t, found)
-	assert.Equal(t, v1Pod.Spec.Containers[2].VolumeMounts, v1CreatedMounts, "created container migrated from V1 checkpoint must backfill VolumeMounts")
-	v1InitMounts, found := m.actuatedState.GetContainerVolumeMounts(v1Pod.UID, "gc-init-v1")
-	require.True(t, found)
-	assert.Equal(t, v1Pod.Spec.InitContainers[0].VolumeMounts, v1InitMounts, "GC'd completed init container migrated from V1 checkpoint must backfill VolumeMounts")
-	v1Vols, found := m.actuatedState.GetPodVolumes(v1Pod.UID)
-	require.True(t, found)
-	assert.ElementsMatch(t, []v1.Volume{v1Pod.Spec.Volumes[1], v1Pod.Spec.Volumes[2]}, v1Vols, "containers migrated from V1 checkpoint must backfill mounted OCI Image volumes")
-
-	// A named V2 checkpoint record (!state.IsMigratedFromV1) is left untouched by InitializeActuatedPod.
-	namedV2Pod := v1Pod.DeepCopy()
-	namedV2Pod.UID = "named-v2-uid"
-	m.InitializeActuatedPod(tCtx.Logger(), namedV2Pod, nil)
-	m.InitializeActuatedPod(tCtx.Logger(), namedV2Pod, v1RunningStatus)
-	namedV2Mounts, found := m.actuatedState.GetContainerVolumeMounts(namedV2Pod.UID, "running-v1")
-	require.True(t, found)
-	assert.Empty(t, namedV2Mounts, "existing named V2 checkpoint must be left untouched by InitializeActuatedPod")
-
 	// A removed container with a newer Exited status alongside an older Unknown/Running instance must
 	// retain its actuated VolumeMounts and subPaths until all instances have stopped.
 	fakeHelper.CleanedSubPathContainers = nil
@@ -512,7 +410,7 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 			Containers: []v1.Container{{Name: "main", Image: "busybox"}},
 		},
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), multiInstPod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), multiInstPod)
 	require.NoError(t, m.actuatedState.SetContainer(tCtx.Logger(), multiInstPod.UID, podutil.Containers, removed))
 	multiRunningStatus := &kubecontainer.PodStatus{
 		ID:              multiInstPod.UID,
@@ -563,7 +461,7 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 			}},
 		},
 	}
-	m.InitializeActuatedPod(tCtx.Logger(), unstartedPod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), unstartedPod)
 	unstartedMounts, found := m.actuatedState.GetContainerVolumeMounts(unstartedPod.UID, "never-created")
 	require.True(t, found)
 	assert.Empty(t, unstartedMounts, "InitializeActuatedPod must not seed VolumeMounts before container starts")
@@ -610,20 +508,8 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 		},
 	}
 	require.NoError(t, m.actuatedState.SetPodVolume(tCtx.Logger(), badConfigPod.UID, badConfigPod.Spec.Volumes[0]))
-	m.InitializeActuatedPod(tCtx.Logger(), badConfigPod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), badConfigPod)
 	badSyncRes := m.SyncPod(tCtx, badConfigPod, &kubecontainer.PodStatus{}, []v1.Secret{}, backOff, false)
 	require.ErrorIs(t, badSyncRes.Error(), ErrCreateContainerConfig)
 	assert.Equal(t, []string{"bad-subpath-ctr"}, fakeHelper.CleanedSubPathContainers, "failed generateContainerConfig must clean container subPaths")
-
-	// With both DynamicNodeLocalEphemeralVolumes and DynamicContainers disabled, InitializeActuatedPod
-	// skips V1 container-spec backfill (matching master gate-off behavior).
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, false)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, false)
-	gateOffV1Pod := v1Pod.DeepCopy()
-	gateOffV1Pod.UID = "gate-off-v1-uid"
-	require.NoError(t, m.actuatedState.SetContainerResources(tCtx.Logger(), gateOffV1Pod.UID, "running-v1", podutil.Containers, resources))
-	m.InitializeActuatedPod(tCtx.Logger(), gateOffV1Pod, v1RunningStatus)
-	gateOffMounts, found := m.actuatedState.GetContainerVolumeMounts(gateOffV1Pod.UID, "running-v1")
-	require.True(t, found)
-	assert.Empty(t, gateOffMounts, "gate-off InitializeActuatedPod must leave V1 container records resource-only")
 }

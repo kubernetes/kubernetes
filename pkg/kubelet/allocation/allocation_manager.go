@@ -465,9 +465,6 @@ func (m *manager) GetPodLevelResourceAllocation(podUID types.UID) (*v1.ResourceR
 // change is pending when it differs from the pod. A new PodSpec or Container field has to be
 // classified in TestUpdatePodFromAllocationFieldClassification, which makes it explicit which of the
 // two it is.
-//
-// Pods migrated from a V1 checkpoint only have their resources until they are added again, so for
-// them those resources are overlaid onto the pod instead, and only a change to them can be pending.
 func (m *manager) UpdatePodFromAllocation(pod *v1.Pod) (*v1.Pod, bool) {
 	allocatedPod, _ := m.getAllocatedPod(pod)
 	if allocatedPod == pod {
@@ -496,12 +493,6 @@ func (m *manager) getAllocatedPod(pod *v1.Pod) (*v1.Pod, int64) {
 	allocated, ok := m.allocated.GetPodReadOnly(pod.UID)
 	if !ok {
 		return pod, 0
-	}
-
-	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported (see migrateV1ToV2).
-	if state.IsMigratedFromV1(allocated) {
-		updated, _ := state.UpdatePodFromV1(pod, allocated)
-		return updated, allocated.Generation
 	}
 
 	result := *pod
