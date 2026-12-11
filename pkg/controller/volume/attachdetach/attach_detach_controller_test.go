@@ -32,7 +32,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	storagev1listers "k8s.io/client-go/listers/storage/v1"
 	kcache "k8s.io/client-go/tools/cache"
+	klogtesting "k8s.io/klog/v2/ktesting"
 	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/volume/attachdetach/cache"
@@ -218,6 +221,79 @@ func BenchmarkPopulateActualStateOfWorld(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Run failed with error. Expected: <no error> Actual: <%v>", err)
 		}
+	}
+}
+
+func TestLogsUnmanagedAttachNode(t *testing.T) {
+	const skipped = "Attach/detach controller skips volume processing for this node"
+	const removed = "Controller-managed attach/detach annotation was removed from node"
+	for _, tc := range []struct {
+		name  string
+		event string
+		want  string
+	}{
+		{name: "startup snapshot", event: "startup", want: skipped},
+		{name: "initial add uses startup logging", event: "initial"},
+		{name: "later add", event: "add", want: skipped},
+		{name: "later annotated add", event: "managed"},
+		{name: "ordinary update", event: "update"},
+		{name: "annotation removed from already managed node", event: "remove", want: removed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := klogtesting.NewLogger(t, klogtesting.NewConfig(klogtesting.BufferLogs(true), klogtesting.Verbosity(2)))
+			node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+			indexer := kcache.NewIndexer(kcache.MetaNamespaceKeyFunc, kcache.Indexers{})
+			if err := indexer.Add(node); err != nil {
+				t.Fatal(err)
+			}
+			adc := &attachDetachController{
+				desiredStateOfWorld:    cache.NewDesiredStateOfWorld(nil),
+				actualStateOfWorld:     cache.NewActualStateOfWorld(nil),
+				nodeLister:             corelisters.NewNodeLister(indexer),
+				volumeAttachmentLister: storagev1listers.NewVolumeAttachmentLister(kcache.NewIndexer(kcache.MetaNamespaceKeyFunc, kcache.Indexers{})),
+			}
+			switch tc.event {
+			case "startup":
+				adc.nodeAdd(logger, node, true) // The initial callback must not also log.
+				if err := adc.populateActualStateOfWorld(logger); err != nil {
+					t.Fatal(err)
+				}
+			case "initial":
+				adc.nodeAdd(logger, node, true)
+			case "add":
+				adc.nodeAdd(logger, node, false)
+			case "managed":
+				node.Annotations = map[string]string{util.ControllerManagedAttachAnnotation: "true"}
+				adc.nodeAdd(logger, node, false)
+			case "update":
+				adc.nodeUpdate(logger, node.DeepCopy(), node)
+			case "remove":
+				old := node.DeepCopy()
+				old.Annotations = map[string]string{util.ControllerManagedAttachAnnotation: "true"}
+				adc.desiredStateOfWorld.AddNode(types.NodeName(node.Name))
+				adc.nodeUpdate(logger, old, node)
+				adc.nodeUpdate(logger, node.DeepCopy(), node) // Normal updates do not repeat the notice.
+				if !adc.desiredStateOfWorld.NodeExists(types.NodeName(node.Name)) {
+					t.Fatal("logging must not change attachment ownership")
+				}
+			}
+			var logs []string
+			for _, entry := range logger.GetSink().(ktesting.Underlier).GetBuffer().Data() {
+				if entry.Message == skipped || entry.Message == removed {
+					logs = append(logs, entry.Message)
+					if entry.Verbosity != 2 {
+						t.Errorf("log verbosity: got %d, want 2", entry.Verbosity)
+					}
+				}
+			}
+			var want []string
+			if tc.want != "" {
+				want = append(want, tc.want)
+			}
+			if !slices.Equal(logs, want) {
+				t.Fatalf("got %v, want %v", logs, want)
+			}
+		})
 	}
 }
 
