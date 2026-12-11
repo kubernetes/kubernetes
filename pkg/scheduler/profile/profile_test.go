@@ -18,16 +18,22 @@ package profile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+
 	v1 "k8s.io/api/core/v1"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 )
 
@@ -351,6 +357,147 @@ func TestFrameworkForPod(t *testing.T) {
 	}
 }
 
+func TestFrameworkForPodGroup(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	cfgs := []config.KubeSchedulerProfile{
+		{
+			SchedulerName: v1.DefaultSchedulerName,
+			Plugins: &config.Plugins{
+				QueueSort: config.PluginSet{
+					Enabled: []config.Plugin{{Name: "QueueSort"}},
+				},
+				Bind: config.PluginSet{
+					Enabled: []config.Plugin{{Name: "Bind1"}},
+				},
+			},
+		},
+		{
+			SchedulerName: "custom-scheduler",
+			Plugins: &config.Plugins{
+				QueueSort: config.PluginSet{
+					Enabled: []config.Plugin{{Name: "QueueSort"}},
+				},
+				Bind: config.PluginSet{
+					Enabled: []config.Plugin{{Name: "Bind2"}},
+				},
+			},
+		},
+	}
+
+	m, err := NewMap(ctx, cfgs, fakeRegistry, nilRecorderFactory)
+	if err != nil {
+		t.Fatalf("NewMap() error = %v", err)
+	}
+
+	successTests := []struct {
+		name            string
+		podGroupInfo    fwk.PodGroupInfo
+		wantProfileName string
+	}{
+		{
+			name: "explicit scheduler name matching profile",
+			podGroupInfo: &framework.PodGroupInfo{
+				GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+				UnscheduledPods: []*v1.Pod{
+					{Spec: v1.PodSpec{SchedulerName: "custom-scheduler"}},
+				},
+			},
+			wantProfileName: "custom-scheduler",
+		},
+		{
+			name: "empty scheduler name defaults to default-scheduler",
+			podGroupInfo: &framework.PodGroupInfo{
+				GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+				UnscheduledPods: []*v1.Pod{
+					{Spec: v1.PodSpec{SchedulerName: ""}},
+				},
+			},
+			wantProfileName: v1.DefaultSchedulerName,
+		},
+		{
+			name: "composite pod group resolves profile from child leaf pod group",
+			podGroupInfo: framework.NewPodGroupInfo(
+				fwk.NewGenericCompositePodGroup(&schedulingv1beta1.CompositePodGroup{}),
+				&framework.PodGroupInfo{
+					GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+					UnscheduledPods: []*v1.Pod{
+						{Spec: v1.PodSpec{SchedulerName: "custom-scheduler"}},
+					},
+				},
+			),
+			wantProfileName: "custom-scheduler",
+		},
+		{
+			name: "composite pod group skips empty first leaf child and resolves from sibling",
+			podGroupInfo: framework.NewPodGroupInfo(
+				fwk.NewGenericCompositePodGroup(&schedulingv1beta1.CompositePodGroup{}),
+				&framework.PodGroupInfo{
+					GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+				},
+				&framework.PodGroupInfo{
+					GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+					UnscheduledPods: []*v1.Pod{
+						{Spec: v1.PodSpec{SchedulerName: "custom-scheduler"}},
+					},
+				},
+			),
+			wantProfileName: "custom-scheduler",
+		},
+	}
+
+	for _, tt := range successTests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := m.FrameworkForPodGroup(tt.podGroupInfo)
+			if err != nil {
+				t.Fatalf("FrameworkForPodGroup() unexpected error = %v", err)
+			}
+			if got == nil {
+				t.Fatal("FrameworkForPodGroup() returned nil framework")
+			}
+			if got.ProfileName() != tt.wantProfileName {
+				t.Errorf("FrameworkForPodGroup().ProfileName() = %q, want %q", got.ProfileName(), tt.wantProfileName)
+			}
+		})
+	}
+
+	errorTests := []struct {
+		name         string
+		podGroupInfo fwk.PodGroupInfo
+	}{
+		{
+			name:         "nil pod group returns error",
+			podGroupInfo: nil,
+		},
+		{
+			name: "empty pod group returns error",
+			podGroupInfo: &framework.PodGroupInfo{
+				GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+			},
+		},
+		{
+			name: "unknown scheduler name returns error",
+			podGroupInfo: &framework.PodGroupInfo{
+				GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
+				UnscheduledPods: []*v1.Pod{
+					{Spec: v1.PodSpec{SchedulerName: "non-existent"}},
+				},
+			},
+		},
+	}
+
+	for _, tt := range errorTests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := m.FrameworkForPodGroup(tt.podGroupInfo)
+			if err == nil {
+				t.Fatalf("FrameworkForPodGroup() = %v, want error", got)
+			}
+			if got != nil {
+				t.Errorf("FrameworkForPodGroup() returned non-nil framework %v on error", got)
+			}
+		})
+	}
+}
+
 type fakePlugin struct {
 	name string
 }
@@ -385,4 +532,110 @@ func checkErr(err error, wantErr string) error {
 		return fmt.Errorf("got error %q, want %q", err, wantErr)
 	}
 	return nil
+}
+
+// closableFakePlugin extends fakePlugin with io.Closer so tests can verify that
+// NewMap closes already-initialized profiles when a later profile fails.
+type closableFakePlugin struct {
+	fakePlugin
+	closed bool
+}
+
+func (p *closableFakePlugin) Close() error {
+	p.closed = true
+	return nil
+}
+
+// TestNewMapClosesProfilesOnInitError runs NewMap with multi-profile configs
+// that fail partway through (during plugin init or profile validation) and
+// verifies every closable plugin initialized before the error is closed.
+func TestNewMapClosesProfilesOnInitError(t *testing.T) {
+	errInit := errors.New("plugin init failed")
+
+	tests := []struct {
+		name        string
+		cfgs        []config.KubeSchedulerProfile
+		wantCreated int
+		wantErr     error
+	}{
+		{
+			name: "later profile fails during plugin init",
+			cfgs: []config.KubeSchedulerProfile{
+				{
+					SchedulerName: "profile-1",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableBind"}}},
+					},
+				},
+				{
+					SchedulerName: "profile-2",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "FailingBind"}}},
+					},
+				},
+			},
+			wantCreated: 1,
+			wantErr:     errInit,
+		},
+		{
+			name: "duplicate profile name fails during validation",
+			cfgs: []config.KubeSchedulerProfile{
+				{
+					SchedulerName: "dup-profile",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableBind"}}},
+					},
+				},
+				{
+					SchedulerName: "dup-profile",
+					Plugins: &config.Plugins{
+						QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: "QueueSort"}}},
+						Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: "ClosableBind"}}},
+					},
+				},
+			},
+			wantCreated: 2,
+			wantErr:     cmpopts.AnyError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			var created []*closableFakePlugin
+			reg := frameworkruntime.Registry{
+				"QueueSort": newFakePlugin("QueueSort"),
+				"ClosableBind": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					p := &closableFakePlugin{fakePlugin: fakePlugin{name: "ClosableBind"}}
+					created = append(created, p)
+					return p, nil
+				},
+				"FailingBind": func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					return nil, errInit
+				},
+			}
+
+			m, err := NewMap(ctx, tc.cfgs, reg, nilRecorderFactory)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("NewMap() error mismatch (-want +got):\n%s", diff)
+			}
+			if m != nil {
+				t.Errorf("NewMap() returned non-nil map on error")
+			}
+			if len(created) != tc.wantCreated {
+				t.Fatalf("expected %d closable plugins created, got %d", tc.wantCreated, len(created))
+			}
+			for i, p := range created {
+				if !p.closed {
+					t.Errorf("expected plugin %d to be closed on NewMap error", i)
+				}
+			}
+		})
+	}
 }

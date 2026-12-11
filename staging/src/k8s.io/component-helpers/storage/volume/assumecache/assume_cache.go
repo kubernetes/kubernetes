@@ -61,8 +61,10 @@ type AssumeCache[T v1.Object] struct {
 	rwMutex sync.RWMutex
 
 	// Objects from informer
-	store   cache.Indexer
-	assumed map[string]assumedObject[T]
+	informer     Informer
+	registration cache.ResourceEventHandlerRegistration
+	store        cache.Indexer
+	assumed      map[string]assumedObject[T]
 }
 
 // assumedObject is an object assumed into the cache together with how it should
@@ -92,22 +94,60 @@ func (a assumedObject[T]) preferOver(storeRV string) bool {
 }
 
 // NewAssumeCache creates an assume cache for objects of type T.
+// Callers that create short-lived caches against a shared informer should call
+// [AssumeCache.Close] when discarding the cache to unregister its event handler.
 func NewAssumeCache[T v1.Object](logger klog.Logger, informer Informer, gr schema.GroupResource) (*AssumeCache[T], error) {
 	c := &AssumeCache[T]{
-		logger:  logger,
-		gr:      gr,
-		store:   informer.GetIndexer(),
-		assumed: make(map[string]assumedObject[T]),
+		logger:   logger,
+		gr:       gr,
+		informer: informer,
+		store:    informer.GetIndexer(),
+		assumed:  make(map[string]assumedObject[T]),
 	}
 
-	_, err := informer.AddEventHandler(
+	reg, err := informer.AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc:    c.add,
 			UpdateFunc: c.update,
 			DeleteFunc: c.delete,
 		},
 	)
-	return c, err
+	if err != nil {
+		return nil, err
+	}
+	c.registration = reg
+	return c, nil
+}
+
+// eventHandlerRemover is optionally implemented by Informer instances (such as
+// cache.SharedInformer) that support removing event handlers. It is kept
+// separate from Informer so adding Close remains backwards-compatible for
+// existing Informer implementations.
+type eventHandlerRemover interface {
+	RemoveEventHandler(handle cache.ResourceEventHandlerRegistration) error
+}
+
+// Close unregisters the event handler added by NewAssumeCache if the
+// underlying informer supports RemoveEventHandler (such as
+// cache.SharedInformer). Otherwise it's a no-op and returns nil. It is safe to
+// call multiple times or on a nil receiver.
+func (c *AssumeCache[T]) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.rwMutex.Lock()
+	reg := c.registration
+	c.registration = nil
+	informer := c.informer
+	c.rwMutex.Unlock()
+
+	if reg == nil || informer == nil {
+		return nil
+	}
+	if remover, ok := informer.(eventHandlerRemover); ok {
+		return remover.RemoveEventHandler(reg)
+	}
+	return nil
 }
 
 // Receives events from informer. May expire the assumed object once the

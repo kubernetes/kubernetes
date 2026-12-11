@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -228,6 +229,7 @@ type volumeBinder struct {
 }
 
 var _ SchedulerVolumeBinder = &volumeBinder{}
+var _ io.Closer = &volumeBinder{}
 
 // CapacityCheck contains additional parameters for NewVolumeBinder that
 // are only needed when checking volume sizes against available storage
@@ -256,7 +258,7 @@ func NewVolumeBinder(
 	pvcCache, err1 := NewPVCAssumeCache(logger, pvcInformer.Informer())
 	pvCache, err2 := NewPVAssumeCache(logger, pvInformer.Informer())
 	if err := errors.Join(err1, err2); err != nil {
-		return nil, err
+		return nil, errors.Join(err, pvcCache.Close(), pvCache.Close())
 	}
 	b := &volumeBinder{
 		kubeClient:                  kubeClient,
@@ -275,6 +277,11 @@ func NewVolumeBinder(
 	b.csiStorageCapacityLister = capacityCheck.CSIStorageCapacityInformer.Lister()
 
 	return b, nil
+}
+
+// Close unregisters the PV and PVC informer event handlers owned by this binder.
+func (b *volumeBinder) Close() error {
+	return errors.Join(b.pvcCache.Close(), b.pvCache.Close())
 }
 
 // FindPodVolumes finds the matching PVs for PVCs and nodes to provision PVs
