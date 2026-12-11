@@ -1485,16 +1485,18 @@ func TestStaticPodExclusion(t *testing.T) {
 	})
 	drainAllWorkers(podWorkers)
 
-	// 2-static and 3-static should both be listed as terminated
+	// 2-static and 3-static have finished, so they should be excluded from the returned
+	// working set while still retaining their podSyncStatuses entries.
 	if e, a := map[types.UID]PodWorkerSync{
 		"1-normal": {State: SyncPod, HasConfig: true},
-		"2-static": {State: TerminatedPod, HasConfig: true, Static: true},
-		"3-static": {State: TerminatedPod},
 		"4-static": {State: SyncPod, HasConfig: true, Static: true},
 	}, state; !reflect.DeepEqual(e, a) {
 		t.Fatalf("unexpected actual state: %s", cmp.Diff(e, a))
 	}
-	// 3-static is still in the config, it should still be in our status
+	// 2-static and 3-static are still in the config, so they should still be in our status
+	if status, ok := podWorkers.podSyncStatuses["2-static"]; !ok || status.terminatedAt.IsZero() || !status.finished || status.working {
+		t.Fatalf("unexpected post termination status for 2-static: %#v", status)
+	}
 	if status, ok := podWorkers.podSyncStatuses["3-static"]; !ok || status.terminatedAt.IsZero() || !status.finished || status.working {
 		t.Fatalf("unexpected post termination status: %#v", status)
 	}
@@ -1507,13 +1509,15 @@ func TestStaticPodExclusion(t *testing.T) {
 	})
 	drainAllWorkers(podWorkers)
 
-	// expect sync to put 3-static into final state and remove the status
+	// expect sync to remove 3-static from podSyncStatuses while keeping 2-static tracked
 	if e, a := map[types.UID]PodWorkerSync{
 		"1-normal": {State: SyncPod, HasConfig: true},
-		"2-static": {State: TerminatedPod, HasConfig: true, Static: true},
 		"4-static": {State: SyncPod, HasConfig: true, Static: true},
 	}, state; !reflect.DeepEqual(e, a) {
 		t.Fatalf("unexpected actual state: %s", cmp.Diff(e, a))
+	}
+	if status, ok := podWorkers.podSyncStatuses["2-static"]; !ok || !status.finished {
+		t.Fatalf("unexpected post termination status for 2-static: %#v", status)
 	}
 	if status, ok := podWorkers.podSyncStatuses["3-static"]; ok {
 		t.Fatalf("unexpected post termination status: %#v", status)
@@ -1903,6 +1907,157 @@ func TestSyncKnownPods(t *testing.T) {
 	}
 	if len(podWorkers.podSyncStatuses) != 0 {
 		t.Errorf("Incorrect number of tracked statuses: %#v", podWorkers.podSyncStatuses)
+	}
+}
+
+func TestSyncKnownPodsExcludesFinishedPodsAndKillsLingeringRuntimePod(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
+	originalSyncer := podWorkers.podSyncer
+
+	// Block SyncTerminatedPod so we can inspect behavior while the pod is still mid-SyncTerminatedPod.
+	terminatedEntered := make(chan struct{})
+	releaseTerminated := make(chan struct{})
+	var runtimeKillErr error
+	runtimeKillEntered := make(chan struct{})
+	releaseRuntimeKill := make(chan struct{})
+	blockRuntimeKill := false
+
+	syncFuncs := newPodSyncerFuncs(originalSyncer)
+	syncFuncs.syncTerminatedPod = func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) error {
+		close(terminatedEntered)
+		<-releaseTerminated
+		return originalSyncer.SyncTerminatedPod(ctx, pod, podStatus)
+	}
+	syncFuncs.syncTerminatingRuntimePod = func(ctx context.Context, runningPod *kubecontainer.Pod) error {
+		if blockRuntimeKill {
+			close(runtimeKillEntered)
+			<-releaseRuntimeKill
+		}
+		if err := originalSyncer.SyncTerminatingRuntimePod(ctx, runningPod); err != nil {
+			return err
+		}
+		return runtimeKillErr
+	}
+	podWorkers.podSyncer = &syncFuncs
+
+	pod := newNamedPod("1", "ns", "pod1", false)
+	runningPod := &kubecontainer.Pod{ID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+
+	// Start the pod and then kill it (non-deleted, e.g., completed pod).
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		Pod:        pod,
+		UpdateType: kubetypes.SyncPodCreate,
+	})
+	drainAllWorkers(podWorkers)
+
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		Pod:        pod,
+		UpdateType: kubetypes.SyncPodKill,
+	})
+	<-terminatedEntered
+
+	// While SyncTerminatedPod is still running, SyncKnownPods must include the pod with State: TerminatedPod
+	// and must not mark it deleted or orphan.
+	workers := podWorkers.SyncKnownPods(logger, []*v1.Pod{pod})
+	if e, a := map[types.UID]PodWorkerSync{
+		pod.UID: {State: TerminatedPod, HasConfig: true},
+	}, workers; !reflect.DeepEqual(e, a) {
+		t.Fatalf("unexpected workers while mid-SyncTerminatedPod: %s", cmp.Diff(e, a))
+	}
+	if podWorkers.ShouldPodContentBeRemoved(pod.UID) {
+		t.Fatalf("ShouldPodContentBeRemoved should be false while mid-SyncTerminatedPod")
+	}
+
+	// A runtime-only kill arriving while SyncTerminatedPod is still running must be ignored.
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		UpdateType: kubetypes.SyncPodKill,
+		RunningPod: runningPod,
+	})
+
+	// Let SyncTerminatedPod finish.
+	close(releaseTerminated)
+	drainAllWorkers(podWorkers)
+
+	// Now the pod is finished: SyncKnownPods must omit it from the returned workers map while
+	// preserving podSyncStatuses so ShouldPodContentBeRemoved stays false and IsPodKnownTerminated stays true.
+	workers = podWorkers.SyncKnownPods(logger, []*v1.Pod{pod})
+	if len(workers) != 0 {
+		t.Fatalf("expected finished pod to be excluded from SyncKnownPods workers, got: %#v", workers)
+	}
+	if !podWorkers.IsPodKnownTerminated(pod.UID) {
+		t.Fatalf("expected IsPodKnownTerminated to remain true for finished pod in desiredPods")
+	}
+	if podWorkers.ShouldPodContentBeRemoved(pod.UID) {
+		t.Fatalf("expected ShouldPodContentBeRemoved to remain false for non-deleted finished pod")
+	}
+
+	// A runtime-only kill that fails transiently on a finished pod must invoke SyncTerminatingRuntimePod,
+	// exit the temporary worker without leaking podUpdates, and keep podSyncStatuses intact.
+	runtimeKillErr = errors.New("transient CRI error")
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		UpdateType: kubetypes.SyncPodKill,
+		RunningPod: runningPod,
+	})
+	drainAllWorkers(podWorkers)
+	if len(podWorkers.podUpdates) != 0 {
+		t.Fatalf("expected no leaked podUpdates channel after failed runtime kill on finished pod, got: %v", len(podWorkers.podUpdates))
+	}
+	if _, ok := podWorkers.podSyncStatuses[pod.UID]; !ok {
+		t.Fatalf("expected podSyncStatuses entry to remain after failed runtime kill")
+	}
+
+	// Now simulate an in-flight runtime kill on the finished pod, and verify SyncKnownPods reports
+	// State: TerminatingPod and waits before removing podSyncStatuses even if the pod is orphaned.
+	runtimeKillErr = nil
+	blockRuntimeKill = true
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		UpdateType: kubetypes.SyncPodKill,
+		RunningPod: runningPod,
+	})
+	<-runtimeKillEntered
+
+	workers = podWorkers.SyncKnownPods(logger, nil)
+	if e, a := map[types.UID]PodWorkerSync{
+		pod.UID: {State: TerminatingPod, Orphan: true, HasConfig: true},
+	}, workers; !reflect.DeepEqual(e, a) {
+		t.Fatalf("unexpected workers while runtime kill in flight on finished pod: %s", cmp.Diff(e, a))
+	}
+	if _, ok := podWorkers.podSyncStatuses[pod.UID]; !ok {
+		t.Fatalf("expected podSyncStatuses to be retained while runtime kill is still in flight")
+	}
+
+	close(releaseRuntimeKill)
+	drainAllWorkers(podWorkers)
+
+	// After the runtime kill succeeds, podSyncStatuses is still preserved until SyncKnownPods purges the orphan,
+	// and ShouldPodContentBeRemoved was never flipped to true for the non-deleted pod.
+	if status, ok := podWorkers.podSyncStatuses[pod.UID]; !ok || !status.IsFinished() || status.IsWorking() || status.IsDeleted() {
+		t.Fatalf("unexpected podSyncStatus after runtime kill completed: %#v", status)
+	}
+	if len(podWorkers.podUpdates) != 0 {
+		t.Fatalf("expected podUpdates to be empty after runtime kill completed, got %d", len(podWorkers.podUpdates))
+	}
+
+	// Verify exact sync history: Create -> SyncTerminatingPod -> SyncTerminatedPod -> 2x SyncTerminatingRuntimePod.
+	thirty := int64(30)
+	if e, a := []syncPodRecord{
+		{name: "pod1", updateType: kubetypes.SyncPodCreate},
+		{name: "pod1", updateType: kubetypes.SyncPodKill, gracePeriod: &thirty},
+		{name: "pod1", terminated: true},
+		{name: "pod1", updateType: kubetypes.SyncPodKill, runningPod: runningPod},
+		{name: "pod1", updateType: kubetypes.SyncPodKill, runningPod: runningPod},
+	}, processed[pod.UID]; !reflect.DeepEqual(e, a) {
+		t.Fatalf("unexpected sync records: %s", cmp.Diff(e, a, cmp.AllowUnexported(syncPodRecord{})))
+	}
+
+	// Once removed from desiredPods, the next SyncKnownPods purges the finished pod cleanly.
+	workers = podWorkers.SyncKnownPods(logger, nil)
+	if len(workers) != 0 {
+		t.Fatalf("expected empty workers after orphan purge, got: %#v", workers)
+	}
+	if len(podWorkers.podSyncStatuses) != 0 {
+		t.Fatalf("expected podSyncStatuses to be empty after orphan purge, got: %#v", podWorkers.podSyncStatuses)
 	}
 }
 

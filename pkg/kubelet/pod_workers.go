@@ -861,6 +861,11 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	if isRuntimePod {
 		status.observedRuntime = true
 		switch {
+		case status.IsFinished():
+			// The pod worker has already finished; keep this as a runtime-only kill
+			// so we only tear down lingering CRI containers without re-running
+			// SyncTerminatingPod / SyncTerminatedPod or mutating pod status.
+			pod = options.RunningPod.ToAPIPod()
 		case status.pendingUpdate != nil && status.pendingUpdate.Pod != nil:
 			pod = status.pendingUpdate.Pod
 			options.Pod = pod
@@ -889,8 +894,9 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		}
 	}
 
-	// once a pod is terminated by UID, it cannot reenter the pod worker (until the UID is purged by housekeeping)
-	if status.IsFinished() {
+	// once a pod is terminated by UID, it cannot reenter the pod worker (until the UID is purged by housekeeping),
+	// except for a runtime-only kill to clean up lingering containers observed in CRI.
+	if status.IsFinished() && !isRuntimePod {
 		updateLogger.V(4).Info("Pod is finished processing, no further updates")
 		return
 	}
@@ -932,7 +938,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		// A terminated pod may still be waiting for cleanup - if we receive a runtime pod kill request
 		// due to housekeeping seeing an older cached version of the runtime pod simply ignore it until
 		// after the pod worker completes.
-		if isRuntimePod {
+		if isRuntimePod && !status.IsFinished() {
 			updateLogger.V(3).Info("Pod is waiting for termination, ignoring runtime-only kill until after pod worker is fully terminated")
 			return
 		}
@@ -942,7 +948,9 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 				close(ch)
 			}
 		}
-		options.KillPodOptions = nil
+		if !isRuntimePod {
+			options.KillPodOptions = nil
+		}
 
 	case status.IsTerminationRequested():
 		if options.KillPodOptions == nil {
@@ -982,7 +990,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		p.podUpdates[uid] = podUpdates
 
 		// ensure that static pods start in the order they are received by UpdatePod
-		if kubetypes.IsStaticPod(pod) {
+		if !isRuntimePod && kubetypes.IsStaticPod(pod) {
 			p.waitingToStartStaticPodsByFullname[status.fullname] =
 				append(p.waitingToStartStaticPodsByFullname[status.fullname], uid)
 		}
@@ -1180,6 +1188,11 @@ func (p *podWorkers) startPodSync(parentCtx context.Context, podUID types.UID) (
 	update.WorkType = status.WorkType()
 	update.Options = *status.pendingUpdate
 	status.pendingUpdate = nil
+	if update.Options.RunningPod != nil {
+		// A runtime-only update is always a termination (SyncTerminatingRuntimePod),
+		// even when the pod's podSyncStatus is already in the finished/terminated state.
+		update.WorkType = TerminatingPod
+	}
 	select {
 	case <-p.podUpdates[podUID]:
 		// ensure the pod update channel is empty (it is only ever written to under lock)
@@ -1380,6 +1393,13 @@ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, 
 			if !kubecontainer.IsBackoffError(err) {
 				metrics.PodWorkerErrorsTotal.WithLabelValues(update.operationType()).Inc()
 			}
+			if update.Options.RunningPod != nil && p.completeFailedFinishedRuntimePod(logger, podUID) {
+				if start := update.Options.StartTime; !start.IsZero() {
+					metrics.PodWorkerDuration.WithLabelValues(update.operationType()).Observe(metrics.SinceInSeconds(start))
+				}
+				logger.V(4).Info("Processing pod event done", "pod", podRef, "podUID", podUID, "updateType", update.WorkType)
+				return
+			}
 
 		case update.WorkType == TerminatedPod:
 			// we can shut down the worker
@@ -1519,6 +1539,16 @@ func (p *podWorkers) completeTerminatingRuntimePod(logger klog.Logger, podUID ty
 	if !ok {
 		return
 	}
+	if status.IsFinished() {
+		// The pod was already finished and is still tracked in podSyncStatuses (e.g. still
+		// present in the desired set); preserve its status so invariants like
+		// ShouldPodContentBeRemoved and IsPodKnownTerminated remain intact.
+		status.working = false
+		if status.activeUpdate != nil {
+			status.activeUpdate.RunningPod = nil
+		}
+		return
+	}
 	if status.terminatingAt.IsZero() {
 		logger.V(4).Info("Pod worker was terminated but did not have terminatingAt set, likely programmer error", "podUID", podUID)
 	}
@@ -1533,6 +1563,36 @@ func (p *podWorkers) completeTerminatingRuntimePod(logger klog.Logger, podUID ty
 	// A runtime pod is transient and not part of the desired state - once it has reached
 	// terminated we can abandon tracking it.
 	delete(p.podSyncStatuses, podUID)
+}
+
+// completeFailedFinishedRuntimePod cleans up the temporary worker goroutine when
+// SyncTerminatingRuntimePod fails for a pod whose podSyncStatus is already finished.
+// If another update was queued while the kill was running, it keeps the worker alive
+// and returns false; otherwise it closes the worker channel so no goroutine leaks if
+// the lingering container disappears before the next housekeeping cycle, and returns true.
+func (p *podWorkers) completeFailedFinishedRuntimePod(logger klog.Logger, podUID types.UID) bool {
+	p.podLock.Lock()
+	defer p.podLock.Unlock()
+
+	status, ok := p.podSyncStatuses[podUID]
+	if !ok || !status.IsFinished() {
+		return false
+	}
+	if status.pendingUpdate != nil {
+		select {
+		case p.podUpdates[podUID] <- struct{}{}:
+			logger.V(4).Info("Requeuing finished pod runtime kill due to pending update", "podUID", podUID)
+		default:
+			logger.V(4).Info("Pending runtime kill update already queued", "podUID", podUID)
+		}
+		return false
+	}
+	p.cleanupPodUpdates(podUID)
+	status.working = false
+	if status.activeUpdate != nil {
+		status.activeUpdate.RunningPod = nil
+	}
+	return true
 }
 
 // completeTerminated is invoked after syncTerminatedPod completes successfully and means we
@@ -1652,8 +1712,22 @@ func (p *podWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) ma
 			}
 		}
 
+		if status.IsFinished() && !status.IsWorking() {
+			// The pod worker has finished and exited, though we retain its
+			// podSyncStatuses entry while the pod remains in desiredPods.
+			// Omit it from the returned working set so housekeeping can still
+			// clean up any lingering runtime pods for this UID.
+			continue
+		}
+
+		state := status.WorkType()
+		if status.IsFinished() && status.IsWorking() {
+			// A runtime-only kill for a lingering container is in progress on this
+			// already-finished pod.
+			state = TerminatingPod
+		}
 		sync := PodWorkerSync{
-			State:  status.WorkType(),
+			State:  state,
 			Orphan: orphan,
 		}
 		switch {
@@ -1668,6 +1742,9 @@ func (p *podWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) ma
 				sync.Static = kubetypes.IsStaticPod(status.pendingUpdate.Pod)
 			}
 		}
+		if status.IsFinished() && status.IsWorking() && !sync.HasConfig {
+			sync.Orphan = true
+		}
 		workers[uid] = sync
 	}
 	return workers
@@ -1681,6 +1758,12 @@ func (p *podWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) ma
 // proportional to the number of pods described in the pod config. The method
 // returns true if the worker was completely removed.
 func (p *podWorkers) removeTerminatedWorker(logger klog.Logger, uid types.UID, status *podSyncStatus, orphaned bool) bool {
+	if status.finished && status.working {
+		// A runtime-only kill is still in progress for this finished pod; wait for it to complete
+		// before removing its podSyncStatuses entry.
+		logger.V(4).Info("Pod is finished but still terminating a lingering runtime pod", "podUID", uid)
+		return false
+	}
 	if !status.finished {
 		// If the pod worker has not reached terminal state and the pod is still known, we wait.
 		if !orphaned {

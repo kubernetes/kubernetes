@@ -1557,8 +1557,8 @@ func (kl *Kubelet) filterTerminalPodsToDelete(allPods []*v1.Pod, runningRuntimeP
 			// skip the non-terminal pods
 			continue
 		}
-		if _, knownPod := workingPods[pod.UID]; knownPod {
-			// skip pods known to pod workers
+		if _, knownPod := workingPods[pod.UID]; knownPod || kl.podWorkers.IsPodKnownTerminated(pod.UID) {
+			// skip pods known to pod workers or already terminated
 			continue
 		}
 		terminalPodsToDelete[pod.UID] = pod
