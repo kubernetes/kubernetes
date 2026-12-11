@@ -17,6 +17,8 @@ limitations under the License.
 package workloadbuilder
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
@@ -294,6 +296,124 @@ func TestNewCompositePodGroup(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cpg := newCompositePodGroup(tt.workload, tt.pickTemplate(tt.workload), tt.cpgName, tt.owners)
 			tt.verify(t, tt.workload, cpg)
+		})
+	}
+}
+
+func TestIndexAndNamesPodGroupTemplates(t *testing.T) {
+	tests := []struct {
+		name      string
+		workload  *schedulingv1beta1.Workload
+		wantNames []string
+		notInIdx  []string
+	}{
+		{
+			name:     "empty workload",
+			workload: &schedulingv1beta1.Workload{},
+		},
+		{
+			name:      "top-level leaf templates only",
+			workload:  gangWorkload(),
+			wantNames: []string{"workers"},
+		},
+		{
+			name: "composite workload with sibling and deeply nested leaf templates",
+			workload: &schedulingv1beta1.Workload{
+				Spec: schedulingv1beta1.WorkloadSpec{
+					CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+						{
+							Name: "cpg-root",
+							PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+								{Name: "leaf-direct-a"},
+								{Name: "leaf-direct-b"},
+							},
+							CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+								{
+									Name: "cpg-mid-a",
+									PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+										{Name: "leaf-mid-a"},
+									},
+									CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+										{
+											Name: "cpg-deep",
+											PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+												{Name: "leaf-deep"},
+											},
+										},
+									},
+								},
+								{
+									Name: "cpg-mid-b",
+									PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+										{Name: "leaf-mid-b"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			wantNames: []string{"leaf-direct-a", "leaf-direct-b", "leaf-mid-a", "leaf-deep", "leaf-mid-b"},
+			notInIdx:  []string{"cpg-root", "cpg-mid-a", "cpg-deep", "cpg-mid-b"},
+		},
+		{
+			name: "multiple top-level composite templates",
+			workload: &schedulingv1beta1.Workload{
+				Spec: schedulingv1beta1.WorkloadSpec{
+					CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+						{
+							Name: "cpg-a",
+							PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+								{Name: "leaf-a"},
+							},
+							CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+								{
+									Name: "cpg-a-nested",
+									PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+										{Name: "leaf-a-nested"},
+									},
+								},
+							},
+						},
+						{
+							Name: "cpg-b",
+							PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+								{Name: "leaf-b"},
+							},
+						},
+					},
+				},
+			},
+			wantNames: []string{"leaf-a", "leaf-a-nested", "leaf-b"},
+			notInIdx:  []string{"cpg-a", "cpg-a-nested", "cpg-b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			index := indexPodGroupTemplates(tt.workload)
+			if index == nil {
+				t.Fatal("expected non-nil index map")
+			}
+			if len(index) != len(tt.wantNames) {
+				t.Fatalf("expected %d indexed templates, got %d (%v)", len(tt.wantNames), len(index), slices.Sorted(maps.Keys(index)))
+			}
+			for _, name := range tt.wantNames {
+				tmpl, ok := index[name]
+				if !ok || tmpl == nil || tmpl.Name != name {
+					t.Errorf("expected leaf template %q in index, got %+v", name, tmpl)
+				}
+			}
+			for _, excluded := range tt.notInIdx {
+				if _, ok := index[excluded]; ok {
+					t.Errorf("composite template %q must not appear in podGroupTemplate index", excluded)
+				}
+			}
+
+			gotNames := podGroupTemplateNames(tt.workload)
+			if !slices.Equal(gotNames, tt.wantNames) {
+				t.Errorf("podGroupTemplateNames() = %v, want %v", gotNames, tt.wantNames)
+			}
 		})
 	}
 }

@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
@@ -97,7 +96,6 @@ func newWorkloadJobControllerRef(jobName string) *schedulingv1beta1.TypedLocalOb
 // informers wired up, suitable for testing scheduling manager functionality.
 func newControllerWithSchedulingInformers(ctx context.Context, t *testing.T, kubeClient *fake.Clientset) (*Controller, informers.SharedInformerFactory) {
 	t.Helper()
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, utilversion.MustParse("1.36"))
 	featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.GenericWorkload: true,
 		features.WorkloadWithJob: true,
@@ -276,7 +274,6 @@ func TestShouldManageWorkloadForJob(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, utilversion.MustParse("1.36"))
 			featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 				features.GenericWorkload: tc.workloadWithJob,
 				features.WorkloadWithJob: tc.workloadWithJob,
@@ -582,6 +579,38 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 			},
 		}
 	}
+	makeCompositeParentWorkload := func(minCount int32) *schedulingv1beta1.Workload {
+		return &schedulingv1beta1.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "parent-workload",
+				Namespace: metav1.NamespaceDefault,
+				UID:       types.UID("parent-wl-uid"),
+			},
+			Spec: schedulingv1beta1.WorkloadSpec{
+				ControllerRef: &schedulingv1beta1.TypedLocalObjectReference{
+					APIGroup: "jobset.x-k8s.io",
+					Kind:     "JobSet",
+					Name:     "parent-js",
+				},
+				CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+					{
+						Name: "root",
+						CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+							{
+								Name: "sub-group",
+								PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+									Name: "workers",
+									SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+										Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: minCount},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
 	delegatedPodGroupName := workloadbuilder.GeneratePodGroupName("parent-workload", "workers", delegatedJob.UID)
 	makeDelegatedPodGroup := func(minCount int32) *schedulingv1beta1.PodGroup {
 		return &schedulingv1beta1.PodGroup{
@@ -624,6 +653,7 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 		pods              []*v1.Pod
 		existingWorkloads []*schedulingv1beta1.Workload
 		existingPodGroups []*schedulingv1beta1.PodGroup
+		compositePodGroup bool
 
 		simulateCreateError        bool
 		simulatePGCreateError      bool
@@ -1200,6 +1230,60 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 			wantPodGroup:     true,
 			wantPodGroupName: workloadbuilder.GeneratePodGroupName("training-template", "workers", baseJob.UID),
 		},
+		"delegated Job with composite Workload blocks when CompositePodGroup is disabled": {
+			job:               delegatedJob,
+			existingWorkloads: []*schedulingv1beta1.Workload{makeCompositeParentWorkload(4)},
+			existingPodGroups: []*schedulingv1beta1.PodGroup{makeDelegatedPodGroup(4)},
+			wantErr:           true,
+			wantBlockReason:   ReasonSchedulingDependencyNotFound,
+		},
+		"delegated Job creates the PodGroup from a nested template in composite Workload": {
+			job: func() *batch.Job {
+				j := delegatedJob.DeepCopy()
+				j.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = "parent-cpg"
+				return j
+			}(),
+			existingWorkloads:           []*schedulingv1beta1.Workload{makeCompositeParentWorkload(4)},
+			compositePodGroup:           true,
+			wantPodGroup:                true,
+			wantPodGroupName:            delegatedPodGroupName,
+			wantPodGroupGangMinCount:    new(int32(4)),
+			wantParentCompositePodGroup: "parent-cpg",
+			wantSchedulingObjectSyncs: map[objectSync]int{
+				{metrics.PodGroup, metrics.Create, metrics.Success}: 1,
+			},
+		},
+		"delegated PodGroup follows minCount change from nested template in composite Workload": {
+			job:                      delegatedJob,
+			existingWorkloads:        []*schedulingv1beta1.Workload{makeCompositeParentWorkload(7)},
+			existingPodGroups:        []*schedulingv1beta1.PodGroup{makeDelegatedPodGroup(4)},
+			compositePodGroup:        true,
+			wantPodGroup:             true,
+			wantPodGroupName:         delegatedPodGroupName,
+			wantPodGroupGangMinCount: new(int32(7)),
+			wantSchedulingObjectSyncs: map[objectSync]int{
+				{metrics.PodGroup, metrics.Update, metrics.Success}: 1,
+			},
+		},
+		"delegated Job targeting a CompositePodGroupTemplate name blocks": {
+			job: func() *batch.Job {
+				j := delegatedJob.DeepCopy()
+				j.Annotations[apischeduling.GroupTemplateNameAnnotation] = "sub-group"
+				return j
+			}(),
+			existingWorkloads: []*schedulingv1beta1.Workload{makeCompositeParentWorkload(4)},
+			compositePodGroup: true,
+			wantErr:           true,
+			wantBlockReason:   ReasonSchedulingDependencyNotFound,
+		},
+		"suspend deletes controlled delegated PodGroup for composite Workload": {
+			job:                suspendedDelegatedJob,
+			existingWorkloads:  []*schedulingv1beta1.Workload{makeCompositeParentWorkload(4)},
+			existingPodGroups:  []*schedulingv1beta1.PodGroup{makeDelegatedPodGroup(4)},
+			compositePodGroup:  true,
+			wantWorkloadsInAPI: []string{"parent-workload"},
+			wantPodGroupsInAPI: []string{},
+		},
 	}
 
 	for name, tc := range testCases {
@@ -1213,6 +1297,16 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 			}
 			clientSet := fake.NewClientset(objs...)
 			jm, sharedInformers := newControllerWithSchedulingInformers(ctx, t, clientSet)
+			if tc.compositePodGroup {
+				featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.TopologyAwareWorkloadScheduling: true,
+					features.CompositePodGroup:               true,
+				})
+			} else {
+				featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.CompositePodGroup: false,
+				})
+			}
 			metrics.JobSchedulingObjectSyncsTotal.Reset()
 
 			if tc.simulateCreateError {
@@ -1606,6 +1700,201 @@ func TestSyncGangMinCount(t *testing.T) {
 			}
 			if got := gotPG.Spec.SchedulingPolicy.Gang.MinCount; got != tc.wantPodGroupMinCount {
 				t.Errorf("podGroup minCount = %d, want %d", got, tc.wantPodGroupMinCount)
+			}
+		})
+	}
+}
+
+func TestGetPodGroupTemplateByName(t *testing.T) {
+	topLevelWorkload := &schedulingv1beta1.Workload{
+		Spec: schedulingv1beta1.WorkloadSpec{
+			PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+				{
+					Name: "leader",
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
+					},
+				},
+				{
+					Name: "workers",
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 4},
+					},
+				},
+			},
+		},
+	}
+
+	singleLevelCompositeWorkload := &schedulingv1beta1.Workload{
+		Spec: schedulingv1beta1.WorkloadSpec{
+			CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+				{
+					Name: "root-composite",
+					PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+						{
+							Name: "workers",
+							SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+								Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 8},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	deepCompositeWorkload := &schedulingv1beta1.Workload{
+		Spec: schedulingv1beta1.WorkloadSpec{
+			CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+				{
+					Name: "branch-a",
+					CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+						{
+							Name: "mid-a",
+							PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+								{
+									Name: "leaf-a",
+									SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+										Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					Name: "branch-b",
+					CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+						{
+							Name: "mid-b",
+							CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+								{
+									Name: "inner-b",
+									PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{
+										{
+											Name: "deep-workers",
+											SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+												Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 16},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	testCases := map[string]struct {
+		workload          *schedulingv1beta1.Workload
+		templateName      string
+		compositePodGroup bool
+		wantFound         bool
+		wantMinCount      int32
+	}{
+		"top-level template found with CompositePodGroup enabled": {
+			workload:          topLevelWorkload,
+			templateName:      "workers",
+			compositePodGroup: true,
+			wantFound:         true,
+			wantMinCount:      4,
+		},
+		"top-level template found with CompositePodGroup disabled": {
+			workload:          topLevelWorkload,
+			templateName:      "workers",
+			compositePodGroup: false,
+			wantFound:         true,
+			wantMinCount:      4,
+		},
+		"leaf template in CompositePodGroupTemplate found with gate enabled": {
+			workload:          singleLevelCompositeWorkload,
+			templateName:      "workers",
+			compositePodGroup: true,
+			wantFound:         true,
+			wantMinCount:      8,
+		},
+		"leaf template in CompositePodGroupTemplate not found with gate disabled": {
+			workload:          singleLevelCompositeWorkload,
+			templateName:      "workers",
+			compositePodGroup: false,
+			wantFound:         false,
+		},
+		"deeply nested leaf template found with gate enabled": {
+			workload:          deepCompositeWorkload,
+			templateName:      "deep-workers",
+			compositePodGroup: true,
+			wantFound:         true,
+			wantMinCount:      16,
+		},
+		"deeply nested leaf template not found with gate disabled": {
+			workload:          deepCompositeWorkload,
+			templateName:      "deep-workers",
+			compositePodGroup: false,
+			wantFound:         false,
+		},
+		"top-level CompositePodGroupTemplate name is not matched": {
+			workload:          deepCompositeWorkload,
+			templateName:      "branch-b",
+			compositePodGroup: true,
+			wantFound:         false,
+		},
+		"nested CompositePodGroupTemplate name is not matched": {
+			workload:          deepCompositeWorkload,
+			templateName:      "inner-b",
+			compositePodGroup: true,
+			wantFound:         false,
+		},
+		"missing template name in top-level workload": {
+			workload:          topLevelWorkload,
+			templateName:      "missing",
+			compositePodGroup: true,
+			wantFound:         false,
+		},
+		"missing template name in composite workload": {
+			workload:          deepCompositeWorkload,
+			templateName:      "missing",
+			compositePodGroup: true,
+			wantFound:         false,
+		},
+		"empty workload returns nil": {
+			workload:          &schedulingv1beta1.Workload{},
+			templateName:      "workers",
+			compositePodGroup: true,
+			wantFound:         false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if tc.compositePodGroup {
+				featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.GenericWorkload:                 true,
+					features.TopologyAwareWorkloadScheduling: true,
+					features.CompositePodGroup:               true,
+				})
+			} else {
+				featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.CompositePodGroup: false,
+				})
+			}
+
+			got := getPodGroupTemplateByName(tc.workload, tc.templateName)
+			if !tc.wantFound {
+				if got != nil {
+					t.Fatalf("getPodGroupTemplateByName(%q) = %+v, want nil", tc.templateName, got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("getPodGroupTemplateByName(%q) = nil, want non-nil", tc.templateName)
+			}
+			if got.Name != tc.templateName {
+				t.Errorf("template name = %q, want %q", got.Name, tc.templateName)
+			}
+			if got.SchedulingPolicy.Gang == nil || got.SchedulingPolicy.Gang.MinCount != tc.wantMinCount {
+				t.Errorf("template gang minCount = %+v, want %d", got.SchedulingPolicy.Gang, tc.wantMinCount)
 			}
 		})
 	}
