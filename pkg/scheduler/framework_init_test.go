@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"go.uber.org/goleak"
 
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -500,11 +501,24 @@ func TestNewFrameworkComponentsDeviceClassHandlerError(t *testing.T) {
 	informerFactory.StartWithContext(stoppedCtx)
 	informerFactory.Shutdown()
 
+	ignoreCurrent := goleak.IgnoreCurrent()
+
 	comps, err := NewFrameworkComponents(ctx, client, informerFactory)
 	if err == nil {
 		t.Fatalf("NewFrameworkComponents() succeeded, want DeviceClasses handler error")
 	}
 	if comps != nil {
 		t.Errorf("NewFrameworkComponents() returned non-nil components on error")
+	}
+
+	// Verify resourceSliceTracker goroutines were stopped before ctx is canceled;
+	// ignore only the goroutines that are intentionally tied to ctx
+	// (MetricAsyncRecorder and scheduler cache metrics loop).
+	if err := goleak.Find(
+		ignoreCurrent,
+		goleak.IgnoreAnyFunction("k8s.io/kubernetes/pkg/scheduler/metrics.(*MetricAsyncRecorder).run"),
+		goleak.IgnoreAnyFunction("k8s.io/apimachinery/pkg/util/wait.JitterUntil"),
+	); err != nil {
+		t.Errorf("unexpected goroutine leak after NewFrameworkComponents error (resourceSliceTracker not stopped?): %v", err)
 	}
 }

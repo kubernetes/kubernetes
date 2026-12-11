@@ -127,10 +127,10 @@ type eventHandlerRemover interface {
 	RemoveEventHandler(handle cache.ResourceEventHandlerRegistration) error
 }
 
-// Close unregisters the event handler added by [NewAssumeCache] if the
+// Close unregisters the event handler added by NewAssumeCache if the
 // underlying informer supports RemoveEventHandler (such as
-// [cache.SharedInformer]). It is safe to call multiple times or on a nil
-// receiver.
+// cache.SharedInformer). Otherwise it's a no-op and returns nil. It is safe to
+// call multiple times or on a nil receiver.
 func (c *AssumeCache[T]) Close() error {
 	if c == nil {
 		return nil

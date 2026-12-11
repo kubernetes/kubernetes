@@ -544,6 +544,7 @@ type fakeRegistration struct {
 type removableTestInformer struct {
 	testInformer
 	addErr      error
+	removeErr   error
 	activeReg   cache.ResourceEventHandlerRegistration
 	removeCalls int
 }
@@ -559,6 +560,9 @@ func (i *removableTestInformer) AddEventHandler(handler cache.ResourceEventHandl
 
 func (i *removableTestInformer) RemoveEventHandler(reg cache.ResourceEventHandlerRegistration) error {
 	i.removeCalls++
+	if i.removeErr != nil {
+		return i.removeErr
+	}
 	if reg == i.activeReg {
 		i.activeReg = nil
 		i.handler = nil
@@ -636,5 +640,28 @@ func TestNewAssumeCacheAddEventHandlerError(t *testing.T) {
 	}
 	if ac != nil {
 		t.Errorf("NewAssumeCache() returned non-nil cache on error")
+	}
+}
+
+// TestAssumeCacheCloseError verifies Close propagates errors returned by the
+// underlying informer's RemoveEventHandler.
+func TestAssumeCacheCloseError(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	wantErr := errors.New("remove handler failed")
+	informer := &removableTestInformer{
+		testInformer: testInformer{
+			indexer: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}),
+			t:       t,
+		},
+		removeErr: wantErr,
+	}
+
+	ac, err := NewAssumeCache[*testObj](logger, informer, schema.GroupResource{Resource: "tests"})
+	if err != nil {
+		t.Fatalf("NewAssumeCache() error = %v", err)
+	}
+
+	if err := ac.Close(); !errors.Is(err, wantErr) {
+		t.Errorf("Close() error = %v, want %v", err, wantErr)
 	}
 }

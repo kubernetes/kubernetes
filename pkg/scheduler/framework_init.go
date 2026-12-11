@@ -92,19 +92,12 @@ var defaultComponentsOptions = schedulerOptions{
 }
 
 // NewFrameworkComponents initializes the shared dependencies required across
-// scheduler framework profiles for standalone consumers.
-//
-// Note that scheduler.New does not call NewFrameworkComponents; it calls the
-// unexported newFrameworkComponents directly and wires event handlers itself
-// via addAllEventHandlers.
+// scheduler framework profiles for standalone consumers, including registering
+// required informer event handlers (such as ExtendedResourceCache on the
+// DeviceClasses informer when DRAExtendedResource is enabled).
 //
 // Callers must invoke NewFrameworkComponents before starting the shared
 // informer factory so that any required informers are registered prior to Start().
-//
-// NewFrameworkComponents calls metrics.Register(), which registers all
-// scheduler metrics in the global legacyregistry. Callers must not invoke
-// metrics.InitMetrics() because reassigning the package-level metric variables
-// causes a data race.
 func NewFrameworkComponents(ctx context.Context, client clientset.Interface, informerFactory informers.SharedInformerFactory, opts ...Option) (*FrameworkComponents, error) {
 	options := defaultComponentsOptions
 	for _, opt := range opts {
@@ -118,10 +111,7 @@ func NewFrameworkComponents(ctx context.Context, client clientset.Interface, inf
 		return nil, err
 	}
 
-	// Standalone callers do not invoke scheduler.New / addAllEventHandlers, so
-	// register extendedResourceCache on the DeviceClasses informer here.
-	// scheduler.New instead chains its queue event handler onto
-	// extendedResourceCache before registering it on the informer.
+	// Register extendedResourceCache on the DeviceClasses informer.
 	if feature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) {
 		logger := klog.FromContext(ctx)
 		erCache := comps.draManager.DeviceClassResolver().(*extendedresourcecache.ExtendedResourceCache)
@@ -139,6 +129,12 @@ func NewFrameworkComponents(ctx context.Context, client clientset.Interface, inf
 	return comps, nil
 }
 
+// newFrameworkComponents initializes the shared dependencies required across
+// scheduler framework profiles. Unlike NewFrameworkComponents, it does not
+// register ExtendedResourceCache on the DeviceClasses informer, because
+// scheduler.New chains its own event handler onto the cache first.
+//
+// Callers outside package scheduler must use the exported NewFrameworkComponents.
 func newFrameworkComponents(ctx context.Context,
 	client clientset.Interface,
 	informerFactory informers.SharedInformerFactory,

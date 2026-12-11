@@ -23,6 +23,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+
 	v1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -553,6 +556,7 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 		name        string
 		cfgs        []config.KubeSchedulerProfile
 		wantCreated int
+		wantErr     error
 	}{
 		{
 			name: "later profile fails during plugin init",
@@ -573,6 +577,7 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 				},
 			},
 			wantCreated: 1,
+			wantErr:     errInit,
 		},
 		{
 			name: "duplicate profile name fails during validation",
@@ -593,6 +598,7 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 				},
 			},
 			wantCreated: 2,
+			wantErr:     cmpopts.AnyError,
 		},
 	}
 
@@ -616,8 +622,8 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 			}
 
 			m, err := NewMap(ctx, tc.cfgs, reg, nilRecorderFactory)
-			if err == nil {
-				t.Fatalf("NewMap() succeeded, want error")
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("NewMap() error mismatch (-want +got):\n%s", diff)
 			}
 			if m != nil {
 				t.Errorf("NewMap() returned non-nil map on error")
