@@ -18,6 +18,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -42,7 +43,8 @@ type sourceURL struct {
 }
 
 // NewSourceURL specifies the URL where to read the Pod configuration from, then watches it for changes.
-func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+// The watch runs until the process exits and ignores ctx cancellation.
+func NewSourceURL(ctx context.Context, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
 	config := &sourceURL{
 		url:      url,
 		header:   header,
@@ -53,12 +55,15 @@ func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName t
 		// read the manifest URL passed to kubelet.
 		client: &http.Client{Timeout: 10 * time.Second},
 	}
+	logger := klog.FromContext(ctx)
 	logger.V(1).Info("Watching URL", "URL", url)
-	go wait.Until(func() { config.run(logger) }, period, wait.NeverStop)
+	ctx = context.WithoutCancel(ctx)
+	go wait.Until(func() { config.run(ctx) }, period, wait.NeverStop)
 }
 
-func (s *sourceURL) run(logger klog.Logger) {
-	if err := s.extractFromURL(logger); err != nil {
+func (s *sourceURL) run(ctx context.Context) {
+	logger := klog.FromContext(ctx)
+	if err := s.extractFromURL(ctx); err != nil {
 		// Don't log this multiple times per minute. The first few entries should be
 		// enough to get the point across.
 		if s.failureLogs < 3 {
@@ -81,7 +86,7 @@ func (s *sourceURL) applyDefaults(logger klog.Logger, pod *api.Pod) error {
 	return applyDefaults(logger, pod, s.url, false, s.nodeName)
 }
 
-func (s *sourceURL) extractFromURL(logger klog.Logger) error {
+func (s *sourceURL) extractFromURL(ctx context.Context) error {
 	req, err := http.NewRequest("GET", s.url, nil)
 	if err != nil {
 		return err
@@ -111,7 +116,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 	s.data = data
 
 	// First try as it is a single pod.
-	parsed, pod, singlePodErr := tryDecodeSinglePod(logger, data, s.applyDefaults)
+	parsed, pod, singlePodErr := tryDecodeSinglePod(ctx, data, s.applyDefaults)
 	if parsed {
 		if singlePodErr != nil {
 			// It parsed but could not be used.
@@ -122,7 +127,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 	}
 
 	// That didn't work, so try a list of pods.
-	parsed, podList, multiPodErr := tryDecodePodList(logger, data, s.applyDefaults)
+	parsed, podList, multiPodErr := tryDecodePodList(ctx, data, s.applyDefaults)
 	if parsed {
 		if multiPodErr != nil {
 			// It parsed but could not be used.
