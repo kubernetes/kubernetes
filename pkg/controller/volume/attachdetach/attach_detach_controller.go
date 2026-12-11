@@ -217,9 +217,9 @@ func NewAttachDetachController(
 		return nil, fmt.Errorf("could not initialize attach detach controller: %w", err)
 	}
 
-	_, err = nodeInformer.Informer().AddEventHandlerWithOptions(kcache.ResourceEventHandlerDetailedFuncs{
-		AddFunc: func(obj interface{}, isInInitialList bool) {
-			adc.nodeAdd(logger, obj, isInInitialList)
+	_, err = nodeInformer.Informer().AddEventHandlerWithOptions(kcache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			adc.nodeAdd(logger, obj)
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			adc.nodeUpdate(logger, oldObj, newObj)
@@ -414,8 +414,7 @@ func (adc *attachDetachController) populateActualStateOfWorld(logger klog.Logger
 			}
 		}
 		adc.actualStateOfWorld.SetVolumesMountedByNode(logger, node.Status.VolumesInUse, nodeName)
-		adc.addNodeToDswp(node, nodeName)
-		adc.logUnmanagedNode(logger, node, nodeName)
+		adc.addNodeToDswp(node, types.NodeName(node.Name))
 	}
 	err = adc.processVolumeAttachments(logger)
 	if err != nil {
@@ -563,7 +562,7 @@ func (adc *attachDetachController) podDelete(logger klog.Logger, obj interface{}
 		adc.desiredStateOfWorld, &adc.volumePluginMgr, adc.pvcLister, adc.pvLister, adc.csiMigratedPluginManager, adc.intreeToCSITranslator)
 }
 
-func (adc *attachDetachController) nodeAdd(logger klog.Logger, obj interface{}, isInInitialList bool) {
+func (adc *attachDetachController) nodeAdd(logger klog.Logger, obj interface{}) {
 	node, ok := obj.(*v1.Node)
 	// TODO: investigate if nodeName is empty then if we can return
 	// kubernetes/kubernetes/issues/37777
@@ -572,8 +571,10 @@ func (adc *attachDetachController) nodeAdd(logger klog.Logger, obj interface{}, 
 	}
 	nodeName := types.NodeName(node.Name)
 	adc.nodeUpdate(logger, nil, obj)
-	if !isInInitialList {
-		adc.logUnmanagedNode(logger, node, nodeName)
+	// Log from the add handler only: startup's node lister can include new nodes.
+	if logger.V(2).Enabled() && !adc.desiredStateOfWorld.NodeExists(nodeName) {
+		logger.V(2).Info("Attach/detach controller does not manage volume attachment for this node",
+			"node", klog.KObj(node), "missingAnnotation", volumeutil.ControllerManagedAttachAnnotation)
 	}
 	// kubernetes/kubernetes/issues/37586
 	// This is to workaround the case when a node add causes to wipe out
@@ -604,15 +605,6 @@ func (adc *attachDetachController) nodeUpdate(logger klog.Logger, oldObj, newObj
 		}
 	}
 	adc.processVolumesInUse(logger, nodeName, node.Status.VolumesInUse)
-}
-
-// Report the state only during initial population or a subsequent node add;
-// ordinary status updates and reconciliation must not repeat this message.
-func (adc *attachDetachController) logUnmanagedNode(logger klog.Logger, node *v1.Node, nodeName types.NodeName) {
-	if logger.V(2).Enabled() && !adc.desiredStateOfWorld.NodeExists(nodeName) {
-		logger.V(2).Info("Attach/detach controller skips volume processing for this node",
-			"node", klog.KObj(node), "missingAnnotation", volumeutil.ControllerManagedAttachAnnotation)
-	}
 }
 
 func (adc *attachDetachController) nodeDelete(logger klog.Logger, obj interface{}) {
