@@ -44,13 +44,33 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// handlerStreamWindowSize is the maximum number of bytes of request data
+	// that the request body reading goroutine buffers ahead of the
+	// application.
+	//
+	// TODO: Consider making this configurable, based on either the
+	// InitialWindowSize server option or the per-stream receive buffer size
+	// set on the std lib's HTTP/2 server. Note that the latter would result in
+	// double the quota being used, since the std lib's server buffers up to
+	// that many bytes on its own before the request body is read.
+	handlerStreamWindowSize = 32 * 1024
+	// handlerStreamWindowRefill is the minimum amount of quota that must be
+	// available for the request body reading goroutine to read. Reading pauses
+	// once less than this is available, and resumes once the application has
+	// consumed enough of the buffered data. This avoids many tiny reads from
+	// the request body.
+	handlerStreamWindowRefill = handlerStreamWindowSize / 4
 )
 
 // NewServerHandlerTransport returns a ServerTransport handling gRPC from
 // inside an http.Handler, or writes an HTTP error to w and returns an error.
 // It requires that the http Server supports HTTP/2.
-func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats stats.Handler, bufferPool mem.BufferPool) (ServerTransport, error) {
+func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats stats.Handler, bufferPool mem.BufferPool, inTapHandle tap.ServerInHandle) (ServerTransport, error) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		msg := fmt.Sprintf("invalid gRPC request method %q", r.Method)
@@ -99,7 +119,9 @@ func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats sta
 		contentSubtype: contentSubtype,
 		stats:          stats,
 		bufferPool:     bufferPool,
+		inTapHandle:    inTapHandle,
 	}
+	st.readQuota.init(handlerStreamWindowSize)
 	st.logger = prefixLoggerForServerHandlerTransport(st)
 
 	if v := r.Header.Get("grpc-timeout"); v != "" {
@@ -173,7 +195,83 @@ type serverHandlerTransport struct {
 	stats  stats.Handler
 	logger *grpclog.PrefixLogger
 
-	bufferPool mem.BufferPool
+	bufferPool  mem.BufferPool
+	inTapHandle tap.ServerInHandle
+
+	// readQuota limits how many bytes the request body reading goroutine may
+	// buffer ahead of the application's reads. Since net/http's HTTP/2 server
+	// only replenishes the peer's stream flow control window when the request
+	// body is read, this provides stream level flow control.
+	readQuota readQuota
+}
+
+// readQuota tracks the number of bytes the request body reading goroutine is
+// allowed to read before the application consumes the buffered data.
+type readQuota struct {
+	mu        sync.Mutex
+	available int
+	// quotaReturned is signalled when quota is returned, to wake up the
+	// reading goroutine.
+	quotaReturned chan struct{}
+}
+
+// init initializes the quota with size bytes. It must be called before any
+// other method.
+func (q *readQuota) init(size int) {
+	q.available = size
+	q.quotaReturned = make(chan struct{}, 1)
+}
+
+// acquire reserves and returns up to maxSize bytes of quota. It blocks until
+// at least minSize bytes of quota are available, to avoid many tiny reads. It
+// returns false if ctx is done before the quota is available.
+func (q *readQuota) acquire(ctx context.Context, minSize, maxSize int) (int, bool) {
+	for {
+		q.mu.Lock()
+		if q.available >= minSize {
+			n := min(q.available, maxSize)
+			q.available -= n
+			q.mu.Unlock()
+			return n, true
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.quotaReturned:
+		case <-ctx.Done():
+			return 0, false
+		}
+	}
+}
+
+// release returns n bytes of quota and wakes up the reading goroutine.
+func (q *readQuota) release(n int) {
+	if n <= 0 {
+		return
+	}
+	q.mu.Lock()
+	q.available += n
+	q.mu.Unlock()
+	select {
+	case q.quotaReturned <- struct{}{}:
+	default:
+	}
+}
+
+// dataBuffer returns a mem.Buffer holding the first n bytes of buf, which must
+// have been obtained from ht.bufferPool. It takes ownership of buf.
+//
+// The read quota only accounts for the bytes read, and not for the capacity of
+// the buffers holding them. To keep the memory held by the buffered data
+// proportional to the quota, the bytes are copied to a right-sized buffer if
+// they occupy less than half of buf's capacity.
+func (ht *serverHandlerTransport) dataBuffer(buf *[]byte, n int) mem.Buffer {
+	if 2*n < cap(*buf) {
+		b := mem.Copy((*buf)[:n], ht.bufferPool)
+		ht.bufferPool.Put(buf)
+		return b
+	}
+	*buf = (*buf)[:n]
+	return mem.NewBuffer(buf, ht.bufferPool)
 }
 
 func (ht *serverHandlerTransport) Close(err error) {
@@ -235,31 +333,16 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 			ht.writePendingHeaders(s)
 		}
 
-		// And flush, in case no header or body has been sent yet.
-		// This forces a separation of headers and trailers if this is the
-		// first call (for example, in end2end tests's TestNoService).
-		ht.rw.(http.Flusher).Flush()
-
-		h := ht.rw.Header()
-		h.Set("Grpc-Status", fmt.Sprintf("%d", st.Code()))
-		if m := st.Message(); m != "" {
-			h.Set("Grpc-Message", encodeGrpcMessage(m))
-		}
+		ht.writeStatusTrailers(st)
 
 		s.hdrMu.Lock()
 		defer s.hdrMu.Unlock()
 		if p := st.Proto(); p != nil && len(p.Details) > 0 {
 			delete(s.trailer, grpcStatusDetailsBinHeader)
-			stBytes, err := proto.Marshal(p)
-			if err != nil {
-				// TODO: return error instead, when callers are able to handle it.
-				panic(err)
-			}
-
-			h.Set(grpcStatusDetailsBinHeader, encodeBinHeader(stBytes))
 		}
 
 		if len(s.trailer) > 0 {
+			h := ht.rw.Header()
 			for k, vv := range s.trailer {
 				// Clients don't tolerate reading restricted headers after some non restricted ones were sent.
 				if isReservedHeader(k) {
@@ -287,16 +370,37 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 	return err
 }
 
+// writeStatusTrailers flushes headers (if not already flushed) and writes gRPC
+// status trailers to ht.rw.
+func (ht *serverHandlerTransport) writeStatusTrailers(st *status.Status) {
+	// Flush in case no header or body has been sent yet, forcing a separation
+	// of headers and trailers (e.g., end2end tests's TestNoService).
+	ht.rw.(http.Flusher).Flush()
+	h := ht.rw.Header()
+	h.Set("Grpc-Status", fmt.Sprintf("%d", st.Code()))
+	if m := st.Message(); m != "" {
+		h.Set("Grpc-Message", encodeGrpcMessage(m))
+	}
+	if p := st.Proto(); p != nil && len(p.Details) > 0 {
+		stBytes, err := proto.Marshal(p)
+		if err != nil {
+			ht.logger.Errorf("Failed to marshal status details: %v", err)
+		} else {
+			h.Set(grpcStatusDetailsBinHeader, encodeBinHeader(stBytes))
+		}
+	}
+}
+
 // writePendingHeaders sets common and custom headers on the first
 // write call (Write, WriteHeader, or WriteStatus)
 func (ht *serverHandlerTransport) writePendingHeaders(s *ServerStream) {
-	ht.writeCommonHeaders(s)
+	ht.writeCommonHeaders(s.sendCompress)
 	ht.writeCustomHeaders(s)
 }
 
 // writeCommonHeaders sets common headers on the first write
 // call (Write, WriteHeader, or WriteStatus).
-func (ht *serverHandlerTransport) writeCommonHeaders(s *ServerStream) {
+func (ht *serverHandlerTransport) writeCommonHeaders(sendCompress string) {
 	h := ht.rw.Header()
 	h["Date"] = nil // suppress Date to make tests happy; TODO: restore
 	h.Set("Content-Type", ht.contentType)
@@ -310,8 +414,8 @@ func (ht *serverHandlerTransport) writeCommonHeaders(s *ServerStream) {
 	h.Add("Trailer", "Grpc-Message")
 	h.Add("Trailer", "Grpc-Status-Details-Bin")
 
-	if s.sendCompress != "" {
-		h.Set("Grpc-Encoding", s.sendCompress)
+	if sendCompress != "" {
+		h.Set("Grpc-Encoding", sendCompress)
 	}
 }
 
@@ -386,7 +490,18 @@ func (ht *serverHandlerTransport) writeHeader(s *ServerStream, md metadata.MD) e
 func (ht *serverHandlerTransport) adjustWindow(*ServerStream, uint32) {
 }
 
-func (ht *serverHandlerTransport) updateWindow(*ServerStream, uint32) {
+// updateWindow is called when the application consumes n bytes of buffered
+// request data. It returns the quota to the request body reading goroutine.
+func (ht *serverHandlerTransport) updateWindow(_ *ServerStream, n uint32) {
+	ht.readQuota.release(int(n))
+}
+
+// writeEarlyAbortStatus writes a gRPC error status directly to ht.rw before
+// runStream is started.
+func (ht *serverHandlerTransport) writeEarlyAbortStatus(st *status.Status) {
+	ht.writeCommonHeaders("")
+	ht.writeStatusTrailers(st)
+	ht.Close(errors.New("finished writing early abort status"))
 }
 
 func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream func(*ServerStream)) {
@@ -396,6 +511,31 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 		ctx, cancel = context.WithTimeout(ctx, ht.timeout)
 	} else {
 		ctx, cancel = context.WithCancel(ctx)
+	}
+
+	ctx = metadata.NewIncomingContext(ctx, ht.headerMD)
+	req := ht.req
+	// Use EscapedPath to match http2Server's raw :path handling and avoid
+	// percent-decoding skew against upstream proxies/middleware.
+	method := req.URL.EscapedPath()
+
+	// Invoke the tap handle before creating the stream, mirroring
+	// http2Server.operateHeaders. At this point ctx already carries peer info
+	// and incoming metadata. Close the stream if the tap handle returns an error.
+	if ht.inTapHandle != nil {
+		var err error
+		if ctx, err = ht.inTapHandle(ctx, &tap.Info{FullMethodName: method, Header: ht.headerMD}); err != nil {
+			if ht.logger.V(logLevel) {
+				ht.logger.Infof("Aborting the stream early due to InTapHandle failure: %v", err)
+			}
+			stat, ok := status.FromError(err)
+			if !ok {
+				stat = status.New(codes.PermissionDenied, err.Error())
+			}
+			ht.writeEarlyAbortStatus(stat)
+			cancel()
+			return
+		}
 	}
 
 	// requestOver is closed when the status has been written via WriteStatus.
@@ -410,13 +550,11 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 		ht.Close(errors.New("request is done processing"))
 	}()
 
-	ctx = metadata.NewIncomingContext(ctx, ht.headerMD)
-	req := ht.req
 	s := &ServerStream{
 		Stream: Stream{
 			id:             0, // irrelevant
 			ctx:            ctx,
-			method:         req.URL.Path,
+			method:         method,
 			recvCompress:   req.Header.Get("grpc-encoding"),
 			contentSubtype: ht.contentSubtype,
 		},
@@ -437,11 +575,21 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 		defer close(readerDone)
 
 		for {
-			buf := ht.bufferPool.Get(http2MaxFrameLen)
+			// Wait until the application has consumed enough of the
+			// buffered data. Not reading from the request body stops
+			// net/http from sending window updates to the client.
+			size, ok := ht.readQuota.acquire(ctx, handlerStreamWindowRefill, http2MaxFrameLen)
+			if !ok {
+				// The stream is done. The recvBufferReader observes ctx
+				// being done, so there's no need to push an error.
+				return
+			}
+			buf := ht.bufferPool.Get(size)
 			n, err := req.Body.Read(*buf)
+			// Return the quota for the bytes that were not read.
+			ht.readQuota.release(size - n)
 			if n > 0 {
-				*buf = (*buf)[:n]
-				s.buf.put(recvMsg{buffer: mem.NewBuffer(buf, ht.bufferPool)})
+				s.buf.put(recvMsg{buffer: ht.dataBuffer(buf, n)})
 			} else {
 				ht.bufferPool.Put(buf)
 			}
