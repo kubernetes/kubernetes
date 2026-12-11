@@ -29,8 +29,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/cache"
 	watchtools "k8s.io/client-go/tools/watch"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -183,6 +185,76 @@ var _ = SIGDescribe("Restart", framework.WithSerial(), framework.WithSlow(), fra
 		})
 	})
 	ginkgo.Context("Kubelet", func() {
+		framework.It("should update node declared features when the feature gate is toggled",
+			framework.WithFeatureGate(features.NodeDeclaredFeatures),
+			func(ctx context.Context) {
+				// The test flips the gate in the kubelet configuration, which the kubelet rejects for a
+				// locked gate. Toggling only makes sense while the feature is alpha or beta.
+				gateSpecs := utilfeature.DefaultMutableFeatureGate.GetAll()
+				spec, known := gateSpecs[features.NodeDeclaredFeatures]
+				if !known {
+					framework.Failf("feature gate %q is not registered", features.NodeDeclaredFeatures)
+				}
+				if spec.LockToDefault {
+					e2eskipper.Skipf("feature gate %q is locked to its default and cannot be toggled", features.NodeDeclaredFeatures)
+				}
+
+				nodeDeclaredFeatures := func(ctx context.Context) ([]string, error) {
+					node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, framework.TestContext.NodeName, metav1.GetOptions{})
+					if err != nil {
+						return nil, err
+					}
+					return node.Status.DeclaredFeatures, nil
+				}
+
+				originalCfg, err := getCurrentKubeletConfig(ctx)
+				framework.ExpectNoError(err)
+				ginkgo.DeferCleanup(func(ctx context.Context) {
+					updateKubeletConfig(ctx, f, originalCfg, false)
+				})
+
+				var declaredWhenEnabled []string
+				for _, enabled := range []bool{true, false, true} {
+					cfg := originalCfg.DeepCopy()
+					if cfg.FeatureGates == nil {
+						cfg.FeatureGates = map[string]bool{}
+					}
+					if !enabled {
+						// Disable dependents too, so kubelet feature-gate validation accepts the config.
+						for gate, dependencies := range utilfeature.DefaultFeatureGate.Dependencies() {
+							if _, known := gateSpecs[gate]; !known {
+								continue
+							}
+							for _, dependency := range dependencies {
+								if dependency == features.NodeDeclaredFeatures {
+									cfg.FeatureGates[string(gate)] = false
+									break
+								}
+							}
+						}
+					}
+					cfg.FeatureGates[string(features.NodeDeclaredFeatures)] = enabled
+
+					ginkgo.By(fmt.Sprintf("restarting the kubelet with %s=%t", features.NodeDeclaredFeatures, enabled))
+					updateKubeletConfig(ctx, f, cfg, false)
+
+					if enabled {
+						ginkgo.By("verifying the node declares features")
+						gomega.Eventually(ctx, nodeDeclaredFeatures, 2*time.Minute, 2*time.Second).ShouldNot(gomega.BeEmpty(), "node should declare features when %s is enabled", features.NodeDeclaredFeatures)
+						current, err := nodeDeclaredFeatures(ctx)
+						framework.ExpectNoError(err)
+						if declaredWhenEnabled == nil {
+							declaredWhenEnabled = current
+						} else {
+							gomega.Expect(current).To(gomega.Equal(declaredWhenEnabled), "node should declare the same features after re-enabling %s", features.NodeDeclaredFeatures)
+						}
+					} else {
+						ginkgo.By("verifying the node stops declaring features")
+						gomega.Eventually(ctx, nodeDeclaredFeatures, 2*time.Minute, 2*time.Second).Should(gomega.BeEmpty(), "node should not keep declared features when %s is disabled", features.NodeDeclaredFeatures)
+					}
+				}
+			})
+
 		ginkgo.It("should correctly account for terminated pods after restart", func(ctx context.Context) {
 			node := getLocalNode(ctx, f)
 			cpus := node.Status.Allocatable[v1.ResourceCPU]
