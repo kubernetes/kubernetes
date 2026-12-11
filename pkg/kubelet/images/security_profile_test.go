@@ -58,7 +58,7 @@ func newSecurityProfileTestManagerWithQPS(t *testing.T, serialized bool, qps flo
 	backOff.Clock = fakeClock
 	fakeRuntime := &ctest.FakeRuntime{T: t}
 	fakeRecorder := testutil.NewFakeRecorder()
-	manager := NewImageManager(fakeRecorder, &credentialprovider.BasicDockerKeyring{}, fakeRuntime, &mockImagePullManager{config: &mockImagePullManagerConfig{allowAll: true}}, backOff, serialized, nil, qps, burst, &mockPodPullingTimeRecorder{
+	manager := NewImageManager(ktesting.Init(t), fakeRecorder, &credentialprovider.BasicDockerKeyring{}, fakeRuntime, &mockImagePullManager{config: &mockImagePullManagerConfig{allowAll: true}}, backOff, serialized, nil, qps, burst, &mockPodPullingTimeRecorder{
 		startedPullingRecorded:  make(map[types.UID]bool),
 		finishedPullingRecorded: make(map[types.UID]bool),
 	})
@@ -142,7 +142,7 @@ func TestEnsureSecurityProfileDisabled(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SecurityProfileOCI, false)
 	tCtx := ktesting.Init(t)
 	fakeRuntime := &ctest.FakeRuntime{T: t}
-	manager := NewImageManager(testutil.NewFakeRecorder(), &credentialprovider.BasicDockerKeyring{}, fakeRuntime, &mockImagePullManager{config: &mockImagePullManagerConfig{allowAll: true}}, flowcontrol.NewBackOff(time.Second, time.Minute), true, nil, 0, 0, &mockPodPullingTimeRecorder{
+	manager := NewImageManager(tCtx, testutil.NewFakeRecorder(), &credentialprovider.BasicDockerKeyring{}, fakeRuntime, &mockImagePullManager{config: &mockImagePullManagerConfig{allowAll: true}}, flowcontrol.NewBackOff(time.Second, time.Minute), true, nil, 0, 0, &mockPodPullingTimeRecorder{
 		startedPullingRecorded:  make(map[types.UID]bool),
 		finishedPullingRecorded: make(map[types.UID]bool),
 	})

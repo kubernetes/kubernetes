@@ -79,6 +79,7 @@ var _ ImageManager = &imageManager{}
 
 // NewImageManager instantiates a new ImageManager object.
 func NewImageManager(
+	ctx context.Context,
 	recorder record.EventRecorder,
 	nodeKeyring credentialprovider.DockerKeyring,
 	imageService kubecontainer.ImageService,
@@ -93,7 +94,7 @@ func NewImageManager(
 
 	newPuller := func(imageService kubecontainer.ImageService) imagePuller {
 		if serialized {
-			return newSerialImagePuller(imageService)
+			return newSerialImagePuller(ctx, imageService)
 		}
 		return newParallelImagePuller(imageService, maxParallelImagePulls)
 	}

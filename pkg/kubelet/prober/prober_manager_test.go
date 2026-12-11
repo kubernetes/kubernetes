@@ -1115,10 +1115,10 @@ func testUpdateReadiness(tCtx ktesting.TContext) {
 	defer cleanup(t, m)
 
 	// Start syncing readiness without leaking goroutine.
-	stopCh := make(chan struct{})
-	go wait.Until(func() { m.extractedReadinessHandling(logger) }, 0, stopCh)
+	proberTCtx := tCtx.WithCancel()
+	go wait.UntilWithContext(proberTCtx, func(context.Context) { m.extractedReadinessHandling(logger) }, 0)
 	defer func() {
-		close(stopCh)
+		proberTCtx.Cancel("test done")
 		// Send an update to exit extractedReadinessHandling()
 		m.readinessManager.Set(tCtx, kubecontainer.ContainerID{}, results.Success, &v1.Pod{})
 	}()
@@ -1188,6 +1188,7 @@ func waitForWorkerExit(t ktesting.TB, m *manager, workerPaths []probeKey) error 
 			continue // Already exited, no need to poll.
 		}
 		t.Logf("Polling %v", w)
+		//nolint:logcheck // helper only has a TB, no context
 		if err := wait.Poll(interval, wait.ForeverTestTimeout, condition); err != nil {
 			return err
 		}
@@ -1213,6 +1214,7 @@ func waitForReadyStatus(t ktesting.TB, m *manager, ready bool) error {
 		return status.ContainerStatuses[0].Ready == ready, nil
 	}
 	t.Logf("Polling for ready state %v", ready)
+	//nolint:logcheck // helper only has a TB, no context
 	if err := wait.Poll(interval, wait.ForeverTestTimeout, condition); err != nil {
 		return err
 	}
@@ -1242,6 +1244,7 @@ func cleanup(t ktesting.TB, m *manager) {
 	if exited, _ := condition(); exited {
 		return // Already exited, no need to poll.
 	}
+	//nolint:logcheck // helper only has a TB, no context
 	if err := wait.Poll(interval, wait.ForeverTestTimeout, condition); err != nil {
 		t.Fatalf("Error during cleanup: %v", err)
 	}
