@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	"k8s.io/apimachinery/pkg/fields"
@@ -523,6 +524,169 @@ func TestCleanListScope(t *testing.T) {
 			actualScope := CleanListScope(scenario.ctx, scenario.opts)
 			if actualScope != scenario.expectedScope {
 				t.Errorf("unexpected scope = %s, expected = %s", actualScope, scenario.expectedScope)
+			}
+		})
+	}
+}
+
+func TestMonitorRequestDeprecatedAPIs(t *testing.T) {
+	const metricName = "apiserver_requested_deprecated_apis"
+	const metricHeader = `
+# HELP apiserver_requested_deprecated_apis [STABLE] Gauge of deprecated APIs that have been requested, broken out by API group, version, resource, subresource, and removed_release.
+# TYPE apiserver_requested_deprecated_apis gauge
+`
+
+	type apiRequest struct {
+		group          string
+		version        string
+		resource       string
+		subresource    string
+		deprecated     bool
+		removedRelease string
+	}
+
+	deprecatedAPI := apiRequest{
+		group:          "example.io",
+		version:        "v1beta1",
+		resource:       "widgets",
+		deprecated:     true,
+		removedRelease: "1.40",
+	}
+
+	testCases := []struct {
+		name     string
+		requests []apiRequest
+		want     string
+	}{
+		{
+			name:     "deprecated API",
+			requests: []apiRequest{deprecatedAPI},
+			want: metricHeader + `
+apiserver_requested_deprecated_apis{group="example.io",removed_release="1.40",resource="widgets",subresource="",version="v1beta1"} 1
+`,
+		},
+		{
+			name: "non-deprecated API",
+			requests: []apiRequest{
+				{
+					group:    "example.io",
+					version:  "v1",
+					resource: "widgets",
+				},
+			},
+			want: "",
+		},
+		{
+			name: "repeated deprecated API requests",
+			requests: []apiRequest{
+				deprecatedAPI,
+				deprecatedAPI,
+				deprecatedAPI,
+			},
+			want: metricHeader + `
+apiserver_requested_deprecated_apis{group="example.io",removed_release="1.40",resource="widgets",subresource="",version="v1beta1"} 1
+`,
+		},
+		{
+			name: "deprecated API subresource",
+			requests: []apiRequest{
+				{
+					group:          "example.io",
+					version:        "v1beta1",
+					resource:       "widgets",
+					subresource:    "status",
+					deprecated:     true,
+					removedRelease: "1.40",
+				},
+			},
+			want: metricHeader + `
+apiserver_requested_deprecated_apis{group="example.io",removed_release="1.40",resource="widgets",subresource="status",version="v1beta1"} 1
+`,
+		},
+		{
+			name: "distinct deprecated API versions",
+			requests: []apiRequest{
+				deprecatedAPI,
+				{
+					group:          "example.io",
+					version:        "v1beta2",
+					resource:       "widgets",
+					deprecated:     true,
+					removedRelease: "1.41",
+				},
+			},
+			want: metricHeader + `
+apiserver_requested_deprecated_apis{group="example.io",removed_release="1.40",resource="widgets",subresource="",version="v1beta1"} 1
+apiserver_requested_deprecated_apis{group="example.io",removed_release="1.41",resource="widgets",subresource="",version="v1beta2"} 1
+`,
+		},
+		{
+			name: "deprecated API without a removal release",
+			requests: []apiRequest{
+				{
+					group:      "example.io",
+					version:    "v1beta1",
+					resource:   "widgets",
+					deprecated: true,
+				},
+			},
+			want: metricHeader + `
+apiserver_requested_deprecated_apis{group="example.io",removed_release="",resource="widgets",subresource="",version="v1beta1"} 1
+`,
+		},
+		{
+			name: "deprecated and non-deprecated APIs",
+			requests: []apiRequest{
+				deprecatedAPI,
+				{
+					group:    "example.io",
+					version:  "v1",
+					resource: "widgets",
+				},
+			},
+			want: metricHeader + `
+apiserver_requested_deprecated_apis{group="example.io",removed_release="1.40",resource="widgets",subresource="",version="v1beta1"} 1
+`,
+		},
+	}
+
+	Register()
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// MonitorRequest updates multiple globally registered collectors.
+			Reset()
+			t.Cleanup(Reset)
+
+			for _, api := range tc.requests {
+				req := &http.Request{
+					Method: http.MethodGet,
+					URL:    &url.URL{},
+				}
+
+				MonitorRequest(
+					req,
+					MethodGet,
+					api.group,
+					api.version,
+					api.resource,
+					api.subresource,
+					"resource",
+					APIServerComponent,
+					api.deprecated,
+					api.removedRelease,
+					http.StatusOK,
+					0,
+					time.Millisecond,
+				)
+			}
+
+			if err := testutil.GatherAndCompare(
+				legacyregistry.DefaultGatherer,
+				strings.NewReader(tc.want),
+				metricName,
+			); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
