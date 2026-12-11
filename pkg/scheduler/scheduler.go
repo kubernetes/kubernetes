@@ -354,6 +354,10 @@ func New(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if !profiles.HandlesSchedulerName(v1.DefaultSchedulerName) {
+		logger.Info("No profile handles the default scheduler name; Pods without spec.schedulerName will not be scheduled by this instance (expected for a secondary scheduler)",
+			"defaultSchedulerName", v1.DefaultSchedulerName, "profiles", slices.Sorted(maps.Keys(profiles)))
+	}
 
 	preEnqueuePluginMap := make(map[string]map[string]fwk.PreEnqueuePlugin)
 	resizePreEnqueuePluginMap := make(map[string]map[string]fwk.PreEnqueuePlugin)
