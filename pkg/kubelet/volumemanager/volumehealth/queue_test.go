@@ -192,7 +192,7 @@ func (t *testStatusUpdater) callsWithUIDPrefix(prefix string) int {
 
 func waitForStatusUpdates(t *testing.T, status *testStatusUpdater, uidPrefix string, want int) {
 	t.Helper()
-	err := wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
 		return status.callsWithUIDPrefix(uidPrefix) >= want, nil
 	})
 	if err != nil {

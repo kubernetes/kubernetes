@@ -1096,8 +1096,9 @@ func TestSecurityProfileOCIAdmitHandler(t *testing.T) {
 		{name: "runtime features unknown", pod: ociPod},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			handler := NewSecurityProfileOCIAdmitHandler(func() *kubecontainer.RuntimeFeatures { return tc.features })
-			result := handler.Admit(context.Background(), &PodAdmitAttributes{Pod: tc.pod})
+			result := handler.Admit(tCtx, &PodAdmitAttributes{Pod: tc.pod})
 			if result.Admit != tc.admit {
 				t.Fatalf("Admit() = %v, want %v", result.Admit, tc.admit)
 			}

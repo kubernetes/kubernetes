@@ -28,7 +28,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 )
@@ -71,7 +70,7 @@ func testTerminationOrderingSidecarStopAfterMain(t *testing.T) {
 
 	go func() {
 		close(syncChannel) // notifies other goroutine that this goroutine scheduled.
-		sidecarWaitDelay = int64(to.waitForTurn(context.Background(), "init", 30))
+		sidecarWaitDelay = int64(to.waitForTurn(t.Context(), "init", 30))
 		to.containerTerminated("init")
 		wg.Done()
 	}()
@@ -79,7 +78,7 @@ func testTerminationOrderingSidecarStopAfterMain(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		<-syncChannel // make sure the other goroutine is scheduled.
-		mainWaitDelay = int64(to.waitForTurn(context.Background(), "main", 0))
+		mainWaitDelay = int64(to.waitForTurn(t.Context(), "main", 0))
 		time.Sleep(1 * time.Second)
 		to.containerTerminated("main")
 		wg.Done()
@@ -140,7 +139,7 @@ func testTerminationOrderingSidecarsInReverseOrder(t *testing.T) {
 	var delays sync.Map
 
 	waitAndExit := func(name string) {
-		delay := int64(to.waitForTurn(context.Background(), name, 30))
+		delay := int64(to.waitForTurn(t.Context(), name, 30))
 		delays.Store(name, delay)
 		time.Sleep(1250 * time.Millisecond)
 		to.containerTerminated(name)
@@ -246,7 +245,7 @@ func testTerminationOrderingObeysGrace(t *testing.T) {
 
 	waitAndExit := func(name string) {
 		// just a two second grace period which is not long enough for all of the waits to finish
-		delay := int64(to.waitForTurn(context.Background(), name, 2))
+		delay := int64(to.waitForTurn(t.Context(), name, 2))
 		delays.Store(name, delay)
 		time.Sleep(1 * time.Second)
 		to.containerTerminated(name)
@@ -315,21 +314,21 @@ func TestTerminationOrderingPod(t *testing.T) {
 	for name, tc := range map[string]struct {
 		disabled bool
 		// record sets up the actuated state.
-		record  func(t *testing.T, m *kubeGenericRuntimeManager)
+		record  func(tCtx ktesting.TContext, m *kubeGenericRuntimeManager)
 		running []string
 		// wantRemoved is whether the removed container is added to the pod.
 		wantRemoved bool
 	}{
 		"running removed container": {
-			record: func(t *testing.T, m *kubeGenericRuntimeManager) {
-				require.NoError(t, m.actuatedState.SetContainer(klog.Background(), pod.UID, podutil.Containers, removed))
+			record: func(tCtx ktesting.TContext, m *kubeGenericRuntimeManager) {
+				require.NoError(tCtx, m.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, removed))
 			},
 			running:     running,
 			wantRemoved: true,
 		},
 		"removed container not running": {
-			record: func(t *testing.T, m *kubeGenericRuntimeManager) {
-				require.NoError(t, m.actuatedState.SetContainer(klog.Background(), pod.UID, podutil.Containers, removed))
+			record: func(tCtx ktesting.TContext, m *kubeGenericRuntimeManager) {
+				require.NoError(tCtx, m.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, removed))
 			},
 			running: []string{"sidecar", "main"},
 		},
@@ -338,15 +337,15 @@ func TestTerminationOrderingPod(t *testing.T) {
 		},
 		"resources-only record": {
 			// e.g. written by an older kubelet.
-			record: func(t *testing.T, m *kubeGenericRuntimeManager) {
-				require.NoError(t, m.actuatedState.SetContainerResources(klog.Background(), pod.UID, "removed", podutil.Containers, v1.ResourceRequirements{}))
+			record: func(tCtx ktesting.TContext, m *kubeGenericRuntimeManager) {
+				require.NoError(tCtx, m.actuatedState.SetContainerResources(tCtx.Logger(), pod.UID, "removed", podutil.Containers, v1.ResourceRequirements{}))
 			},
 			running: running,
 		},
 		"gate disabled": {
 			disabled: true,
-			record: func(t *testing.T, m *kubeGenericRuntimeManager) {
-				require.NoError(t, m.actuatedState.SetContainer(klog.Background(), pod.UID, podutil.Containers, removed))
+			record: func(tCtx ktesting.TContext, m *kubeGenericRuntimeManager) {
+				require.NoError(tCtx, m.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, removed))
 			},
 			running:     running,
 			wantRemoved: true,
@@ -354,10 +353,11 @@ func TestTerminationOrderingPod(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			setDynamicContainersGate(t, !tc.disabled)
-			_, _, m, err := createTestRuntimeManager(ktesting.Init(t))
+			tCtx := ktesting.Init(t)
+			_, _, m, err := createTestRuntimeManager(tCtx)
 			require.NoError(t, err)
 			if tc.record != nil {
-				tc.record(t, m)
+				tc.record(tCtx, m)
 			}
 
 			got := m.terminationOrderingPod(pod, tc.running)
@@ -395,7 +395,7 @@ func TestTerminationOrderingCancellation(t *testing.T) {
 				if tc.mainStopped {
 					ordering.containerTerminated("main")
 				}
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				if tc.cancelBefore {
 					cancel()
@@ -431,7 +431,7 @@ func TestTerminationOrderingContextDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pod := newSidecarTerminationTestPod()
 		ordering := newTerminationOrdering(pod, getContainerNames(pod))
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		waitTime := ordering.waitForTurn(ctx, "sidecar-1", 100)
 		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)

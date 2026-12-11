@@ -20,11 +20,12 @@ import (
 	"math/rand"
 	"testing"
 
-	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
 )
 
 func TestHintMergerMergePreferredFound(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -42,7 +43,7 @@ func TestHintMergerMergePreferredFound(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	best, ok := merger.mergePreferred(klog.Background())
+	best, ok := merger.mergePreferred(tCtx.Logger())
 	if !ok {
 		t.Fatalf("expected a preferred hint, got nil")
 	}
@@ -55,6 +56,7 @@ func TestHintMergerMergePreferredFound(t *testing.T) {
 }
 
 func TestHintMergerMergePreferredNotFound(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -70,13 +72,14 @@ func TestHintMergerMergePreferredNotFound(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	_, ok := merger.mergePreferred(klog.Background())
+	_, ok := merger.mergePreferred(tCtx.Logger())
 	if ok {
 		t.Fatalf("expected false, got ok=true")
 	}
 }
 
 func TestHintMergerMergePreferredNoPreferredDimension(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -92,13 +95,14 @@ func TestHintMergerMergePreferredNoPreferredDimension(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	_, ok := merger.mergePreferred(klog.Background())
+	_, ok := merger.mergePreferred(tCtx.Logger())
 	if ok {
 		t.Fatalf("expected false, got ok=true")
 	}
 }
 
 func TestHintMergerMergePreferredEmptyMergedAffinity(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -114,13 +118,14 @@ func TestHintMergerMergePreferredEmptyMergedAffinity(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	_, ok := merger.mergePreferred(klog.Background())
+	_, ok := merger.mergePreferred(tCtx.Logger())
 	if ok {
 		t.Fatalf("expected false, got ok=true")
 	}
 }
 
 func TestHintMergerMergePreferredAllNilPreferred(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -136,7 +141,7 @@ func TestHintMergerMergePreferredAllNilPreferred(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	best, ok := merger.mergePreferred(klog.Background())
+	best, ok := merger.mergePreferred(tCtx.Logger())
 	if !ok {
 		t.Fatalf("expected preferred hint, got zero")
 	}
@@ -146,6 +151,7 @@ func TestHintMergerMergePreferredAllNilPreferred(t *testing.T) {
 }
 
 func TestHintMergerMergePreferredMixedNilAndMask(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -166,7 +172,7 @@ func TestHintMergerMergePreferredMixedNilAndMask(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	best, ok := merger.mergePreferred(klog.Background())
+	best, ok := merger.mergePreferred(tCtx.Logger())
 	if !ok {
 		t.Fatalf("expected preferred hint, got zero")
 	}
@@ -176,6 +182,7 @@ func TestHintMergerMergePreferredMixedNilAndMask(t *testing.T) {
 }
 
 func TestHintMergerMergePreferredComplexPreferredHints(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -197,7 +204,7 @@ func TestHintMergerMergePreferredComplexPreferredHints(t *testing.T) {
 	}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, PolicyOptions{})
-	best, ok := merger.mergePreferred(klog.Background())
+	best, ok := merger.mergePreferred(tCtx.Logger())
 	if !ok {
 		t.Fatalf("expected preferred hint, got zero")
 	}
@@ -207,6 +214,7 @@ func TestHintMergerMergePreferredComplexPreferredHints(t *testing.T) {
 }
 
 func TestHintMergerMergePreferredAggregatesScore(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{
 		{
@@ -231,7 +239,7 @@ func TestHintMergerMergePreferredAggregatesScore(t *testing.T) {
 
 	opts := PolicyOptions{NUMAScoreWeights: map[string]int{"cpu": 1, "memory": 1}}
 	merger := NewHintMerger(numaInfo, hints, PolicyRestricted, opts)
-	best, ok := merger.mergePreferred(klog.Background())
+	best, ok := merger.mergePreferred(tCtx.Logger())
 	if !ok {
 		t.Fatalf("expected a preferred hint, got nil")
 	}
@@ -276,6 +284,7 @@ func TestHintMergerMergePreferredEquivalentToMerge(t *testing.T) {
 	for _, optionSet := range optionSets {
 		for _, policyName := range []string{PolicyBestEffort, PolicyRestricted} {
 			t.Run(policyName+"/"+optionSet.name, func(t *testing.T) {
+				tCtx := ktesting.Init(t)
 				// Reset the generator so every policy and option set sees identical inputs.
 				r := rand.New(rand.NewSource(randomSeed))
 
@@ -306,8 +315,8 @@ func TestHintMergerMergePreferredEquivalentToMerge(t *testing.T) {
 					}
 
 					merger := NewHintMerger(numaInfo, hints, policyName, optionSet.opts)
-					preferred, ok := merger.mergePreferred(klog.Background())
-					best := merger.Merge(klog.Background())
+					preferred, ok := merger.mergePreferred(tCtx.Logger())
+					best := merger.Merge(tCtx.Logger())
 					if ok != best.Preferred {
 						t.Fatalf("expected mergePreferred ok=%v to match Merge Preferred=%v; full=%v hints=%v", ok, best.Preferred, best, hints)
 					}
@@ -324,15 +333,16 @@ func TestHintMergerMergePreferredEquivalentToMerge(t *testing.T) {
 }
 
 func TestHintMergerMergePreferredEmptyHints(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	numaInfo := commonNUMAInfoTwoNodes()
 	hints := []resourceHints{}
 
 	merger := NewHintMerger(numaInfo, hints, PolicyBestEffort, PolicyOptions{})
-	preferred, ok := merger.mergePreferred(klog.Background())
+	preferred, ok := merger.mergePreferred(tCtx.Logger())
 	if !ok {
 		t.Fatalf("expected preferred hint, got zero")
 	}
-	best := merger.Merge(klog.Background())
+	best := merger.Merge(tCtx.Logger())
 	if !preferred.IsEqual(best) || preferred.Score != best.Score {
 		t.Fatalf("expected mergePreferred() == Merge(); got preferred=%v full=%v", preferred, best)
 	}
