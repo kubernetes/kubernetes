@@ -791,65 +791,229 @@ func TestBuilderBuildWorkload(t *testing.T) {
 }
 
 func TestBuilderNewPodGroup(t *testing.T) {
-	t.Run("requires a workload first", func(t *testing.T) {
-		b := NewBuilder(createGangWorkloadItem(), BuildOptions{Name: "wl", Namespace: "ns", Owner: jobOwner()})
-		_, err := b.NewPodGroup("pg", "pgt-0")
-		if err == nil {
-			t.Fatal("expected error when neither BuildWorkload nor NewBuilderFromExistingWorkload has run")
+	deepCompositeRoot := func() *WorkloadItem {
+		return &WorkloadItem{
+			Name: "cpgt-0",
+			DefaultConfig: &SchedulingConfig{
+				Policy:            &SchedulingPolicy{Gang: &GangSchedulingPolicy{MinCount: ptr.To[int32](2)}},
+				PriorityClassName: "high",
+			},
+			Children: []*WorkloadItem{
+				{
+					Name: "pgt-direct",
+					DefaultConfig: &SchedulingConfig{
+						Policy:            &SchedulingPolicy{Gang: &GangSchedulingPolicy{MinCount: ptr.To[int32](2)}},
+						Constraints:       &SchedulingConstraints{Topology: []schedulingv1.WorkloadTopologyConstraint{{Key: "topology.kubernetes.io/zone"}}},
+						ResourceClaims:    []ResourceClaim{{Name: "gpu", ResourceClaimName: new("direct-gpu")}},
+						PriorityClassName: "high",
+					},
+				},
+				{
+					Name: "cpgt-1",
+					DefaultConfig: &SchedulingConfig{
+						Policy:            &SchedulingPolicy{Gang: &GangSchedulingPolicy{MinCount: ptr.To[int32](1)}},
+						PriorityClassName: "high",
+					},
+					Children: []*WorkloadItem{
+						{
+							Name: "cpgt-2",
+							DefaultConfig: &SchedulingConfig{
+								Policy:            &SchedulingPolicy{Gang: &GangSchedulingPolicy{MinCount: ptr.To[int32](1)}},
+								PriorityClassName: "high",
+							},
+							Children: []*WorkloadItem{
+								{
+									Name: "pgt-deep",
+									DefaultConfig: &SchedulingConfig{
+										Policy:            &SchedulingPolicy{Gang: &GangSchedulingPolicy{MinCount: ptr.To[int32](5)}},
+										DisruptionMode:    &DisruptionMode{All: &AllDisruptionMode{}},
+										PriorityClassName: "high",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
 		}
-		if !strings.Contains(err.Error(), "call BuildWorkload or use NewBuilderFromExistingWorkload") {
-			t.Errorf("unexpected error: %v", err)
-		}
-	})
+	}
 
-	t.Run("materializes from the compiled template owned by the configured owner", func(t *testing.T) {
-		b := NewBuilder(createGangWorkloadItem(), BuildOptions{Name: "wl", Namespace: "ns", Owner: jobOwner()})
-		if _, err := b.BuildWorkload(); err != nil {
-			t.Fatalf("unexpected build error: %v", err)
-		}
-		pg, err := b.NewPodGroup("pg", "pgt-0")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if pg.Name != "pg" || pg.Namespace != "ns" {
-			t.Errorf("unexpected identity: %s/%s", pg.Namespace, pg.Name)
-		}
-		if len(pg.OwnerReferences) != 1 || pg.OwnerReferences[0].Name != "job" {
-			t.Errorf("expected single job ownerReference from opts.Owner, got %+v", pg.OwnerReferences)
-		}
-		if pg.Spec.WorkloadRef == nil ||
-			pg.Spec.WorkloadRef.WorkloadName != "wl" ||
-			pg.Spec.WorkloadRef.TemplateName != "pgt-0" {
-			t.Errorf("unexpected workloadRef: %+v", pg.Spec.WorkloadRef)
-		}
-	})
+	tests := []struct {
+		name          string
+		root          *WorkloadItem
+		skipBuild     bool
+		clearOwner    bool
+		podGroupName  string
+		templateName  string
+		want          *schedulingv1beta1.PodGroup
+		wantErrSubstr string
+	}{
+		{
+			name:          "requires a workload first",
+			root:          createGangWorkloadItem(),
+			skipBuild:     true,
+			podGroupName:  "pg",
+			templateName:  "pgt-0",
+			wantErrSubstr: "call BuildWorkload or use NewBuilderFromExistingWorkload",
+		},
+		{
+			name:         "materializes from the compiled template owned by the configured owner",
+			root:         createGangWorkloadItem(),
+			podGroupName: "pg",
+			templateName: "pgt-0",
+			want: &schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "pg",
+					Namespace:       "ns",
+					OwnerReferences: []metav1.OwnerReference{*jobOwner()},
+				},
+				Spec: schedulingv1beta1.PodGroupSpec{
+					WorkloadRef: &schedulingv1beta1.WorkloadReference{
+						WorkloadName: "wl",
+						TemplateName: "pgt-0",
+					},
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 3},
+					},
+				},
+			},
+		},
+		{
+			name:         "omits ownerReferences when no owner is configured",
+			root:         createGangWorkloadItem(),
+			clearOwner:   true,
+			podGroupName: "pg",
+			templateName: "pgt-0",
+			want: &schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pg",
+					Namespace: "ns",
+				},
+				Spec: schedulingv1beta1.PodGroupSpec{
+					WorkloadRef: &schedulingv1beta1.WorkloadReference{
+						WorkloadName: "wl",
+						TemplateName: "pgt-0",
+					},
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 3},
+					},
+				},
+			},
+		},
+		{
+			name:          "errors on unknown template",
+			root:          createGangWorkloadItem(),
+			podGroupName:  "pg",
+			templateName:  "missing",
+			wantErrSubstr: `podGroupTemplate "missing" not found in workload "wl" (have [pgt-0])`,
+		},
+		{
+			name:         "resolves direct child leaf template in a compiled composite workload",
+			root:         deepCompositeRoot(),
+			podGroupName: "pg-direct",
+			templateName: "pgt-direct",
+			want: &schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "pg-direct",
+					Namespace:       "ns",
+					OwnerReferences: []metav1.OwnerReference{*jobOwner()},
+				},
+				Spec: schedulingv1beta1.PodGroupSpec{
+					WorkloadRef: &schedulingv1beta1.WorkloadReference{
+						WorkloadName: "wl",
+						TemplateName: "pgt-direct",
+					},
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+					},
+					SchedulingConstraints: &schedulingv1beta1.PodGroupSchedulingConstraints{
+						Topology: []schedulingv1beta1.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+					},
+					ResourceClaims: []schedulingv1beta1.PodGroupResourceClaim{
+						{Name: "gpu", ResourceClaimName: new("direct-gpu")},
+					},
+					PriorityClassName: "high",
+				},
+			},
+		},
+		{
+			name:         "resolves deeply nested leaf template in a compiled composite workload",
+			root:         deepCompositeRoot(),
+			podGroupName: "pg-deep",
+			templateName: "pgt-deep",
+			want: &schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "pg-deep",
+					Namespace:       "ns",
+					OwnerReferences: []metav1.OwnerReference{*jobOwner()},
+				},
+				Spec: schedulingv1beta1.PodGroupSpec{
+					WorkloadRef: &schedulingv1beta1.WorkloadReference{
+						WorkloadName: "wl",
+						TemplateName: "pgt-deep",
+					},
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 5},
+					},
+					DisruptionMode:    &schedulingv1beta1.DisruptionMode{All: &schedulingv1beta1.AllDisruptionMode{}},
+					PriorityClassName: "high",
+				},
+			},
+		},
+		{
+			name:          "does not match top-level composite template name and lists nested leaf names",
+			root:          createCompositeWorkloadItem(),
+			podGroupName:  "pg",
+			templateName:  "cpgt-0",
+			wantErrSubstr: "(have [pgt-0 pgt-1])",
+		},
+		{
+			name:          "does not match nested composite template name and lists nested leaf names",
+			root:          createCompositeWorkloadItem(),
+			podGroupName:  "pg",
+			templateName:  "cpgt-1",
+			wantErrSubstr: "(have [pgt-0 pgt-1])",
+		},
+		{
+			name:          "errors on unknown template in a composite workload with nested leaf names",
+			root:          createCompositeWorkloadItem(),
+			podGroupName:  "pg",
+			templateName:  "missing",
+			wantErrSubstr: "(have [pgt-0 pgt-1])",
+		},
+	}
 
-	t.Run("omits ownerReferences when no owner is configured", func(t *testing.T) {
-		// build() requires an owner, so compile with one, then clear it to
-		// exercise the ownerless NewPodGroup path against the cached workload.
-		b := NewBuilder(createGangWorkloadItem(), BuildOptions{Name: "wl", Namespace: "ns", Owner: jobOwner()})
-		if _, err := b.BuildWorkload(); err != nil {
-			t.Fatalf("unexpected build error: %v", err)
-		}
-		b.opts.Owner = nil
-		pg, err := b.NewPodGroup("pg", "pgt-0")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(pg.OwnerReferences) != 0 {
-			t.Errorf("expected no ownerReferences, got %+v", pg.OwnerReferences)
-		}
-	})
-
-	t.Run("errors on unknown template", func(t *testing.T) {
-		b := NewBuilder(createGangWorkloadItem(), BuildOptions{Name: "wl", Namespace: "ns", Owner: jobOwner()})
-		if _, err := b.BuildWorkload(); err != nil {
-			t.Fatalf("unexpected build error: %v", err)
-		}
-		if _, err := b.NewPodGroup("pg", "missing"); err == nil {
-			t.Error("expected error for unknown template name")
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := NewBuilder(tt.root, BuildOptions{Name: "wl", Namespace: "ns", Owner: jobOwner()})
+			if !tt.skipBuild {
+				if _, err := b.BuildWorkload(); err != nil {
+					t.Fatalf("unexpected build error: %v", err)
+				}
+			}
+			if tt.clearOwner {
+				// build() requires an owner, so compile with one, then clear it to
+				// exercise the ownerless NewPodGroup path against the cached workload.
+				b.opts.Owner = nil
+			}
+			pg, err := b.NewPodGroup(tt.podGroupName, tt.templateName)
+			if tt.wantErrSubstr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tt.wantErrSubstr)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrSubstr) {
+					t.Errorf("expected error containing %q, got: %v", tt.wantErrSubstr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(pg, tt.want) {
+				t.Errorf("NewPodGroup() mismatch:\n got:  %+v\n want: %+v", pg, tt.want)
+			}
+		})
+	}
 
 	t.Run("builds the template index once and reuses it across calls", func(t *testing.T) {
 		b := NewBuilder(createGangWorkloadItem(), BuildOptions{Name: "wl", Namespace: "ns", Owner: jobOwner()})
@@ -1017,6 +1181,48 @@ func TestNewBuilderFromExistingWorkload(t *testing.T) {
 			t.Error("expected error for unknown template name")
 		}
 	})
+
+	t.Run("materializes a nested leaf template from an existing composite workload", func(t *testing.T) {
+		b := NewBuilderFromExistingWorkload(existingCompositeWorkload(), BuildOptions{Owner: jobOwner()})
+		pg, err := b.NewPodGroup("pg-nested", "pgt-1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if pg.Name != "pg-nested" || pg.Namespace != "ns" {
+			t.Errorf("unexpected identity: %s/%s", pg.Namespace, pg.Name)
+		}
+		if len(pg.OwnerReferences) != 1 || pg.OwnerReferences[0].Name != "job" {
+			t.Errorf("expected single job ownerReference, got %+v", pg.OwnerReferences)
+		}
+		if pg.Spec.WorkloadRef == nil || pg.Spec.WorkloadRef.WorkloadName != "parent-composite-wl" || pg.Spec.WorkloadRef.TemplateName != "pgt-1" {
+			t.Errorf("unexpected workloadRef: %+v", pg.Spec.WorkloadRef)
+		}
+		if pg.Spec.SchedulingPolicy.Gang == nil || pg.Spec.SchedulingPolicy.Gang.MinCount != 6 {
+			t.Errorf("expected gang MinCount=6 copied, got %+v", pg.Spec.SchedulingPolicy)
+		}
+		if pg.Spec.SchedulingConstraints == nil || len(pg.Spec.SchedulingConstraints.Topology) != 1 ||
+			pg.Spec.SchedulingConstraints.Topology[0].Key != "topology.kubernetes.io/zone" {
+			t.Errorf("expected topology constraint copied, got %+v", pg.Spec.SchedulingConstraints)
+		}
+		if pg.Spec.DisruptionMode == nil || pg.Spec.DisruptionMode.All == nil {
+			t.Errorf("expected All disruption mode copied, got %+v", pg.Spec.DisruptionMode)
+		}
+		if len(pg.Spec.ResourceClaims) != 1 || pg.Spec.ResourceClaims[0].Name != "gpu" {
+			t.Errorf("expected resource claim copied, got %+v", pg.Spec.ResourceClaims)
+		}
+		if pg.Spec.PriorityClassName != "high-priority" {
+			t.Errorf("expected priorityClassName copied, got %q", pg.Spec.PriorityClassName)
+		}
+		if pg.Spec.Priority == nil || *pg.Spec.Priority != 1000 {
+			t.Errorf("expected priority copied, got %v", pg.Spec.Priority)
+		}
+		if pg.Spec.PreemptionPolicy == nil || *pg.Spec.PreemptionPolicy != schedulingv1beta1.PreemptNever {
+			t.Errorf("expected preemptionPolicy copied, got %v", pg.Spec.PreemptionPolicy)
+		}
+		if _, err := b.NewPodGroup("pg-cpg", "cpgt-0"); err == nil || !strings.Contains(err.Error(), "(have [pgt-0 pgt-1])") {
+			t.Errorf("expected composite template name to fail listing nested leaf names, got: %v", err)
+		}
+	})
 }
 
 func jobOwner() *metav1.OwnerReference {
@@ -1059,6 +1265,38 @@ func existingWorkload() *schedulingv1beta1.Workload {
 				PriorityClassName: "high-priority",
 				Priority:          ptr.To[int32](1000),
 				PreemptionPolicy:  new(schedulingv1beta1.PreemptNever),
+			}},
+		},
+	}
+}
+
+func existingCompositeWorkload() *schedulingv1beta1.Workload {
+	return &schedulingv1beta1.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "parent-composite-wl", Namespace: "ns", UID: "wl-uid"},
+		Spec: schedulingv1beta1.WorkloadSpec{
+			CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{{
+				Name:             "cpgt-0",
+				SchedulingPolicy: schedulingv1beta1.CompositePodGroupSchedulingPolicy{Gang: &schedulingv1beta1.CompositeGangSchedulingPolicy{MinGroupCount: 2}},
+				PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+					Name:             "pgt-0",
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2}},
+				}},
+				CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{{
+					Name:             "cpgt-1",
+					SchedulingPolicy: schedulingv1beta1.CompositePodGroupSchedulingPolicy{Gang: &schedulingv1beta1.CompositeGangSchedulingPolicy{MinGroupCount: 1}},
+					PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+						Name:             "pgt-1",
+						SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 6}},
+						SchedulingConstraints: &schedulingv1beta1.PodGroupSchedulingConstraints{
+							Topology: []schedulingv1beta1.TopologyConstraint{{Key: "topology.kubernetes.io/zone"}},
+						},
+						DisruptionMode:    &schedulingv1beta1.DisruptionMode{All: &schedulingv1beta1.AllDisruptionMode{}},
+						ResourceClaims:    []schedulingv1beta1.PodGroupResourceClaim{{Name: "gpu", ResourceClaimName: new("shared-gpu")}},
+						PriorityClassName: "high-priority",
+						Priority:          ptr.To[int32](1000),
+						PreemptionPolicy:  new(schedulingv1beta1.PreemptNever),
+					}},
+				}},
 			}},
 		},
 	}
