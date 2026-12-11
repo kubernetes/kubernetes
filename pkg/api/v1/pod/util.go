@@ -593,39 +593,6 @@ func AllContainersCouldRestart(pod *v1.PodSpec) bool {
 	return false
 }
 
-// CalculatePodStatusObservedGeneration calculates the observedGeneration for the pod status.
-// This is used to track the generation of the pod that was observed by the kubelet.
-// The observedGeneration is set to the pod's generation when the feature gate
-// PodObservedGenerationTracking is enabled OR if status.observedGeneration is already set.
-// This protects against an infinite loop of kubelet trying to clear the value after the FG is turned off, and
-// the API server preserving existing values when an incoming update tries to clear it.
-func CalculatePodStatusObservedGeneration(pod *v1.Pod) int64 {
-	if pod.Status.ObservedGeneration != 0 || utilfeature.DefaultFeatureGate.Enabled(features.PodObservedGenerationTracking) {
-		return pod.Generation
-	}
-	return 0
-}
-
-// CalculatePodConditionObservedGeneration calculates the observedGeneration for a particular pod condition.
-// The observedGeneration is set to the pod's generation when the feature gate
-// PodObservedGenerationTracking is enabled OR if condition[].observedGeneration is already set.
-// This protects against an infinite loop of kubelet trying to clear the value after the FG is turned off, and
-// the API server preserving existing values when an incoming update tries to clear it.
-func CalculatePodConditionObservedGeneration(podStatus *v1.PodStatus, generation int64, conditionType v1.PodConditionType) int64 {
-	if podStatus == nil {
-		return 0
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodObservedGenerationTracking) {
-		return generation
-	}
-	for _, condition := range podStatus.Conditions {
-		if condition.Type == conditionType && condition.ObservedGeneration != 0 {
-			return generation
-		}
-	}
-	return 0
-}
-
 // IsSupportedDynamicVolumeSource reports whether vs is a node-local ephemeral volume source
 // supported by DynamicNodeLocalEphemeralVolumes (ConfigMap, Secret, Projected, EmptyDir, or Image).
 // Note: keep this in sync with k8s.io/kubernetes/pkg/api/pod.IsSupportedDynamicVolumeSource.

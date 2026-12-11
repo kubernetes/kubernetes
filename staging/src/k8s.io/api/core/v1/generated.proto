@@ -5169,7 +5169,6 @@ message PodSpec {
 // plane.
 message PodStatus {
   // If set, this represents the .metadata.generation that the pod status was set based upon.
-  // The PodObservedGenerationTracking feature gate must be enabled to use this field.
   // +optional
   optional int64 observedGeneration = 17;
 

@@ -969,12 +969,6 @@ const (
 	// Enables only stdout or stderr of the container to be retrievd.
 	PodLogsQuerySplitStreams featuregate.Feature = "PodLogsQuerySplitStreams"
 
-	// owner: @natasha41575
-	// kep: http://kep.k8s.io/5067
-	//
-	// Enables the pod to report status.ObservedGeneration to reflect the generation of the last observed podspec.
-	PodObservedGenerationTracking featuregate.Feature = "PodObservedGenerationTracking"
-
 	// owner: @ddebroy, @kannon92, @Priyankasaggu11929
 	// kep: https://kep.k8s.io/3085, https://kep.k8s.io/4138
 	//
@@ -2019,12 +2013,6 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.32"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
-	PodObservedGenerationTracking: {
-		{Version: version.MustParse("1.33"), Default: false, PreRelease: featuregate.Alpha},
-		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // GA in 1.35, remove in 1.38
-	},
-
 	PodReadyToStartContainersCondition: {
 		{Version: version.MustParse("1.28"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.29"), Default: true, PreRelease: featuregate.Beta},
@@ -2807,8 +2795,6 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	PodLevelResourcesFixKubeletQOSClass: {PodLevelResources},
 
 	PodLogsQuerySplitStreams: {},
-
-	PodObservedGenerationTracking: {},
 
 	PodReadyToStartContainersCondition: {},
 
