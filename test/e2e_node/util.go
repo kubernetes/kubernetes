@@ -483,6 +483,13 @@ func withFeatureGate(feature featuregate.Feature, desired bool) func() {
 	}
 }
 
+// featureGateLockedToDefault reports whether the feature gate is locked to its
+// default value and therefore cannot be toggled at runtime. Like withFeatureGate,
+// this lives in a non-"_test" file to pass make verify WHAT=test-featuregates.
+func featureGateLockedToDefault(feature featuregate.Feature) bool {
+	return utilfeature.DefaultMutableFeatureGate.GetAll()[feature].LockToDefault
+}
+
 // waitForAllContainerRemoval waits until all the containers on a given pod are really gone.
 // This is needed by the e2e tests which involve exclusive resource allocation (cpu, topology manager; podresources; etc.)
 // In these cases, we need to make sure the tests clean up after themselves to make sure each test runs in
