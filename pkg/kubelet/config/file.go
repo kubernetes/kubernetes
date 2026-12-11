@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,13 +60,15 @@ type sourceFile struct {
 }
 
 // NewSourceFile watches a config file for changes.
-func NewSourceFile(logger klog.Logger, path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+// The watch runs until the process exits and ignores ctx cancellation.
+func NewSourceFile(ctx context.Context, path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
 	// "github.com/sigma/go-inotify" requires a path without trailing "/"
 	path = strings.TrimRight(path, string(os.PathSeparator))
 
+	logger := klog.FromContext(ctx)
 	config := newSourceFile(path, nodeName, period, updates)
 	logger.V(1).Info("Watching path", "path", path)
-	config.run(logger)
+	config.run(context.WithoutCancel(ctx))
 }
 
 func newSourceFile(path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) *sourceFile {
@@ -88,22 +91,23 @@ func newSourceFile(path string, nodeName types.NodeName, period time.Duration, u
 	}
 }
 
-func (s *sourceFile) run(logger klog.Logger) {
+func (s *sourceFile) run(ctx context.Context) {
+	logger := klog.FromContext(ctx)
 	listTicker := time.NewTicker(s.period)
 
 	go func() {
 		// Read path immediately to speed up startup.
-		if err := s.listConfig(logger); err != nil {
+		if err := s.listConfig(ctx); err != nil {
 			logger.Error(err, "Unable to read config path", "path", s.path)
 		}
 		for {
 			select {
 			case <-listTicker.C:
-				if err := s.listConfig(logger); err != nil {
+				if err := s.listConfig(ctx); err != nil {
 					logger.Error(err, "Unable to read config path", "path", s.path)
 				}
 			case e := <-s.watchEvents:
-				if err := s.consumeWatchEvent(logger, e); err != nil {
+				if err := s.consumeWatchEvent(ctx, e); err != nil {
 					logger.Error(err, "Unable to process watch event")
 				}
 			}
@@ -117,7 +121,7 @@ func (s *sourceFile) applyDefaults(logger klog.Logger, pod *api.Pod, source stri
 	return applyDefaults(logger, pod, source, true, s.nodeName)
 }
 
-func (s *sourceFile) listConfig(logger klog.Logger) error {
+func (s *sourceFile) listConfig(ctx context.Context) error {
 	path := s.path
 	statInfo, err := os.Stat(path)
 	if err != nil {
@@ -131,7 +135,7 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 
 	switch {
 	case statInfo.Mode().IsDir():
-		pods, err := s.extractFromDir(logger, path)
+		pods, err := s.extractFromDir(ctx, path)
 		if err != nil {
 			return err
 		}
@@ -143,7 +147,7 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 		return s.replaceStore(pods...)
 
 	case statInfo.Mode().IsRegular():
-		pod, err := s.extractFromFile(logger, path)
+		pod, err := s.extractFromFile(ctx, path)
 		if err != nil {
 			return err
 		}
@@ -157,7 +161,8 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 // Get as many pod manifests as we can from a directory. Return an error if and only if something
 // prevented us from reading anything at all. Do not return an error if only some files
 // were problematic.
-func (s *sourceFile) extractFromDir(logger klog.Logger, name string) ([]*v1.Pod, error) {
+func (s *sourceFile) extractFromDir(ctx context.Context, name string) ([]*v1.Pod, error) {
+	logger := klog.FromContext(ctx)
 	dirents, err := filepath.Glob(filepath.Join(name, "[^.]*"))
 	if err != nil {
 		return nil, fmt.Errorf("glob failed: %v", err)
@@ -180,7 +185,7 @@ func (s *sourceFile) extractFromDir(logger klog.Logger, name string) ([]*v1.Pod,
 		case statInfo.Mode().IsDir():
 			logger.Error(nil, "Provided manifest path is a directory, not recursing into manifest path", "path", path)
 		case statInfo.Mode().IsRegular():
-			pod, err := s.extractFromFile(logger, path)
+			pod, err := s.extractFromFile(ctx, path)
 			if err != nil {
 				if !os.IsNotExist(err) {
 					logger.Error(err, "Could not process manifest file", "path", path)
@@ -196,7 +201,8 @@ func (s *sourceFile) extractFromDir(logger klog.Logger, name string) ([]*v1.Pod,
 }
 
 // extractFromFile parses a file for Pod configuration information.
-func (s *sourceFile) extractFromFile(logger klog.Logger, filename string) (pod *v1.Pod, err error) {
+func (s *sourceFile) extractFromFile(ctx context.Context, filename string) (pod *v1.Pod, err error) {
+	logger := klog.FromContext(ctx)
 	logger.V(3).Info("Reading config file", "path", filename)
 	defer func() {
 		if err == nil && pod != nil {
@@ -224,7 +230,7 @@ func (s *sourceFile) extractFromFile(logger klog.Logger, filename string) (pod *
 		return s.applyDefaults(logger, pod, filename)
 	}
 
-	parsed, pod, podErr := tryDecodeSinglePod(logger, data, defaultFn)
+	parsed, pod, podErr := tryDecodeSinglePod(ctx, data, defaultFn)
 	if parsed {
 		if podErr != nil {
 			return pod, podErr

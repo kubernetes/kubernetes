@@ -81,9 +81,10 @@ func (c *client) Connect(ctx context.Context) error {
 // Run is for running the device plugin gRPC client.
 func (c *client) Run(ctx context.Context) {
 	logger := klog.FromContext(ctx)
-	// FIXME: passing real context to ListAndWatch results in
-	// failing TestDevicePluginReRegistration with "context cancelled" error
-	stream, err := c.client.ListAndWatch(context.TODO(), &api.Empty{})
+	// The stream must outlive ctx: it ends when the plugin goes away or the
+	// connection is closed in Disconnect, not when the caller's ctx is
+	// cancelled. Cancelling it with ctx breaks TestDevicePluginReRegistration.
+	stream, err := c.client.ListAndWatch(context.WithoutCancel(ctx), &api.Empty{})
 	if err != nil {
 		logger.Error(err, "ListAndWatch ended unexpectedly for device plugin", "resource", c.resource)
 		return

@@ -34,7 +34,7 @@ import (
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	"k8s.io/kubernetes/pkg/apis/core"
@@ -49,7 +49,7 @@ import (
 func noDefault(klog.Logger, *core.Pod) error { return nil }
 
 func TestDecodeSinglePod(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	grace := int64(30)
 	enableServiceLinks := v1.DefaultEnableServiceLinks
 	pod := &v1.Pod{
@@ -90,7 +90,7 @@ func TestDecodeSinglePod(t *testing.T) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	parsed, podOut, err := tryDecodeSinglePod(logger, json, noDefault)
+	parsed, podOut, err := tryDecodeSinglePod(tCtx, json, noDefault)
 	if !parsed {
 		t.Errorf("expected to have parsed file: (%s)", string(json))
 	}
@@ -108,7 +108,7 @@ func TestDecodeSinglePod(t *testing.T) {
 		if err != nil {
 			t.Errorf("unexpected error: %v", err)
 		}
-		parsed, podOut, err = tryDecodeSinglePod(logger, yaml, noDefault)
+		parsed, podOut, err = tryDecodeSinglePod(tCtx, yaml, noDefault)
 		if !parsed {
 			t.Errorf("expected to have parsed file: (%s)", string(yaml))
 		}
@@ -122,7 +122,7 @@ func TestDecodeSinglePod(t *testing.T) {
 }
 
 func TestDecodeSinglePodRejectsClusterTrustBundleVolumes(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	grace := int64(30)
 	enableServiceLinks := v1.DefaultEnableServiceLinks
 	pod := &v1.Pod{
@@ -186,14 +186,14 @@ func TestDecodeSinglePodRejectsClusterTrustBundleVolumes(t *testing.T) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	_, _, err = tryDecodeSinglePod(logger, json, noDefault)
+	_, _, err = tryDecodeSinglePod(tCtx, json, noDefault)
 	if !strings.Contains(err.Error(), "may not reference clustertrustbundles") {
 		t.Errorf("Got error %q, want %q", err, fmt.Errorf("static pods may not reference clustertrustbundles API objects"))
 	}
 }
 
 func TestDecodeSinglePodRejectsResourceClaims(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	grace := int64(30)
 	enableServiceLinks := v1.DefaultEnableServiceLinks
 	pod := &v1.Pod{
@@ -243,7 +243,7 @@ func TestDecodeSinglePodRejectsResourceClaims(t *testing.T) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	_, _, err = tryDecodeSinglePod(logger, json, noDefault)
+	_, _, err = tryDecodeSinglePod(tCtx, json, noDefault)
 	if !strings.Contains(err.Error(), "may not reference resourceclaims") {
 		t.Errorf("Got error %q, want %q", err, fmt.Errorf("static pods may not reference resourceclaims API objects"))
 	}
@@ -251,7 +251,7 @@ func TestDecodeSinglePodRejectsResourceClaims(t *testing.T) {
 
 func TestDecodeSinglePodWithOptions(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ContainerRestartRules, true)
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	restartPolicyAlways := v1.ContainerRestartPolicyAlways
 	pod := &v1.Pod{
 		TypeMeta: metav1.TypeMeta{
@@ -279,7 +279,7 @@ func TestDecodeSinglePodWithOptions(t *testing.T) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	parsed, _, err := tryDecodeSinglePod(logger, json, noDefault)
+	parsed, _, err := tryDecodeSinglePod(tCtx, json, noDefault)
 	if err != nil {
 		t.Errorf("unexpected error: %v (%s)", err, string(json))
 	}
@@ -289,7 +289,7 @@ func TestDecodeSinglePodWithOptions(t *testing.T) {
 }
 
 func TestDecodePodList(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	grace := int64(30)
 	enableServiceLinks := v1.DefaultEnableServiceLinks
 	pod := &v1.Pod{
@@ -334,7 +334,7 @@ func TestDecodePodList(t *testing.T) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	parsed, podListOut, err := tryDecodePodList(logger, json, noDefault)
+	parsed, podListOut, err := tryDecodePodList(tCtx, json, noDefault)
 	if !parsed {
 		t.Errorf("expected to have parsed file: (%s)", string(json))
 	}
@@ -353,7 +353,7 @@ func TestDecodePodList(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 
-		parsed, podListOut, err = tryDecodePodList(logger, yaml, noDefault)
+		parsed, podListOut, err = tryDecodePodList(tCtx, yaml, noDefault)
 		if !parsed {
 			t.Errorf("expected to have parsed file: (%s): %v", string(yaml), err)
 			continue
@@ -427,7 +427,7 @@ func TestStaticPodNameGenerate(t *testing.T) {
 // TestDecodeSinglePodTerminationGracePeriodSeconds ensures
 // a negative TerminationGracePeriodSeconds is clamped.
 func TestDecodeSinglePodTerminationGracePeriodSeconds(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	grace := int64(-1)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", UID: "12345", Namespace: "mynamespace"},
@@ -448,7 +448,7 @@ func TestDecodeSinglePodTerminationGracePeriodSeconds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	parsed, podOut, err := tryDecodeSinglePod(logger, json, noDefault)
+	parsed, podOut, err := tryDecodeSinglePod(tCtx, json, noDefault)
 	if !parsed || err != nil {
 		t.Fatalf("parsed=%v, unexpected error: %v", parsed, err)
 	}
@@ -536,7 +536,7 @@ func TestGetStaticPodPriorityWarning(t *testing.T) {
 
 func TestValidateStaticPodPIDLimit(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, true)
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	fldPath := field.NewPath("spec", "resources", "limits").Key("pids")
 	matcher := field.ErrorMatcher{}.ByType().ByField().ByDetailSubstring()
 	for _, tc := range []struct {
@@ -559,14 +559,14 @@ func TestValidateStaticPodPIDLimit(t *testing.T) {
 			if tc.wantErr != "" {
 				wantErrs = field.ErrorList{field.Invalid(fldPath, tc.limit, tc.wantErr)}
 			}
-			matcher.Test(t, wantErrs, validateStaticPod(logger, pod))
+			matcher.Test(t, wantErrs, validateStaticPod(tCtx, pod))
 		})
 	}
 }
 
 func TestDecodeStaticPodRunsDeclarativeValidation(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EvictionRequestAPI, true)
-	logger, _ := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "mynamespace"},
 		Spec: v1.PodSpec{
@@ -581,7 +581,7 @@ func TestDecodeStaticPodRunsDeclarativeValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, _, err := tryDecodeSinglePod(logger, single, noDefault); err == nil || !strings.Contains(err.Error(), wantErr) {
+	if _, _, err := tryDecodeSinglePod(tCtx, single, noDefault); err == nil || !strings.Contains(err.Error(), wantErr) {
 		t.Errorf("tryDecodeSinglePod: got error %v, want one containing %q", err, wantErr)
 	}
 
@@ -589,7 +589,7 @@ func TestDecodeStaticPodRunsDeclarativeValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, _, err := tryDecodePodList(logger, list, noDefault); err == nil || !strings.Contains(err.Error(), wantErr) {
+	if _, _, err := tryDecodePodList(tCtx, list, noDefault); err == nil || !strings.Contains(err.Error(), wantErr) {
 		t.Errorf("tryDecodePodList: got error %v, want one containing %q", err, wantErr)
 	}
 }
