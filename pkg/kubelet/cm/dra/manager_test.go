@@ -1616,7 +1616,7 @@ func TestPrepareResourcesWithReallocatedClaimAfterRestart(t *testing.T) {
 // restored from a checkpoint written before AllocationTimestamp existed is still
 // matched by UID only, as before.
 func TestPrepareResourcesWithCheckpointWithoutAllocationTimestamp(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
+	_, tCtx := ktesting.NewTestContext(t)
 	fakeKubeClient := fake.NewClientset()
 	stateDir := t.TempDir()
 
@@ -1637,12 +1637,8 @@ func TestPrepareResourcesWithCheckpointWithoutAllocationTimestamp(t *testing.T) 
 	require.NoError(t, err)
 	defer draServerInfo.teardownFn()
 
-	manager, err := NewManager(logger, fakeKubeClient, stateDir)
-	require.NoError(t, err)
+	manager := startTestManager(t, tCtx, fakeKubeClient, stateDir, draServerInfo)
 	defer manager.Stop()
-	manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
-	require.NoError(t, manager.GetWatcherHandler().RegisterPlugin(
-		tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
 
 	restored, ok := manager.cache.get(claimName, namespace)
 	require.True(t, ok)
