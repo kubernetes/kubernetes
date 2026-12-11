@@ -7070,7 +7070,7 @@ func TestBindingCycleRecordsPodSchedulingMetrics(t *testing.T) {
 			if tc.withoutInitialAttemptTimestamp {
 				podInfo.InitialAttemptTimestamp = nil
 			} else {
-				podInfo.InitialAttemptTimestamp = ptr.To(time.Now().Add(-2 * time.Second))
+				podInfo.InitialAttemptTimestamp = new(time.Now().Add(-2 * time.Second))
 			}
 
 			status := sched.bindingCycle(ctx, framework.NewCycleState(), schedFramework, ScheduleResult{SuggestedHost: "node1"}, podInfo, time.Now(), framework.NewPodsToActivate())
