@@ -339,12 +339,17 @@ func (dc *DeploymentController) scale(ctx context.Context, deployment *apps.Depl
 		return nil
 	}
 
-	// A Recreate deployment has more than one active replica set only when its strategy
-	// was switched in the middle of a rolling update. Proportional scaling does not apply,
-	// the Recreate rollout scales the old replica sets down and the new one up to the
-	// desired size. Still record the new size on the active replica sets, otherwise every
-	// sync keeps seeing a scaling event and the rollout never runs.
+	// A Recreate deployment can have more than one active replica set, for example when
+	// its strategy was switched in the middle of a rolling update. Proportional scaling
+	// does not apply, the Recreate rollout scales the old replica sets down and the new
+	// one up to the desired size. Still record the new size on the active replica sets,
+	// otherwise every sync keeps seeing a scaling event and the rollout never runs.
+	// While paused, leave them alone: once the annotations match, a saturated new replica
+	// set would let the next sync scale the old ones down. The size is recorded on resume.
 	if !deploymentutil.IsRollingUpdate(deployment) {
+		if deployment.Spec.Paused {
+			return nil
+		}
 		for _, rs := range controller.FilterActiveReplicaSets(append(oldRSs, newRS)) {
 			if _, _, err := dc.scaleReplicaSet(ctx, rs, *(rs.Spec.Replicas), deployment, true); err != nil {
 				return err

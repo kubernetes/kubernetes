@@ -1101,6 +1101,49 @@ func TestSyncDeploymentRecreateScaledWithMultipleActiveReplicaSets(t *testing.T)
 	}
 }
 
+// TestSyncDeploymentRecreatePausedWithMultipleActiveReplicaSets checks that a
+// paused Recreate Deployment with several active ReplicaSets is not touched when
+// it is scaled: with the new size recorded, a saturated new ReplicaSet would let
+// the next sync scale the old ReplicaSets down while the Deployment is paused.
+func TestSyncDeploymentRecreatePausedWithMultipleActiveReplicaSets(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+
+	f := newFixture(t)
+
+	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
+	d.Spec.Strategy = apps.DeploymentStrategy{Type: apps.RecreateDeploymentStrategyType}
+	d.Spec.Paused = true
+	d.Annotations[util.RevisionAnnotation] = "2"
+
+	oldRS := newReplicaSet(d, "foo-old", 3)
+	oldRS.Spec.Template = *d.Spec.Template.DeepCopy()
+	oldRS.Spec.Template.Spec.Containers[0].Image = "foo/old"
+	oldRS.Annotations = map[string]string{util.RevisionAnnotation: "1"}
+	util.SetReplicasAnnotations(oldRS, 3, 4)
+
+	newRS := newReplicaSet(d, "foo-new", 1)
+	newRS.Annotations = map[string]string{util.RevisionAnnotation: "2"}
+	newRS.Status.AvailableReplicas = 1
+	util.SetReplicasAnnotations(newRS, 3, 4)
+
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, oldRS, newRS)
+	f.objects = append(f.objects, d, oldRS, newRS)
+
+	c, _, err := f.newController(ctx)
+	if err != nil {
+		t.Fatalf("error creating Deployment controller: %v", err)
+	}
+	if err := c.syncDeployment(ctx, testutil.GetKey(d, t)); err != nil {
+		t.Fatalf("error syncing deployment: %v", err)
+	}
+	for _, action := range f.client.Actions() {
+		if action.GetVerb() == "update" && action.GetResource().Resource == "replicasets" {
+			t.Errorf("expected no ReplicaSet update while the deployment is paused, got %v", action)
+		}
+	}
+}
+
 func bumpResourceVersion(obj metav1.Object) {
 	ver, _ := strconv.ParseInt(obj.GetResourceVersion(), 10, 32)
 	obj.SetResourceVersion(strconv.FormatInt(ver+1, 10))
