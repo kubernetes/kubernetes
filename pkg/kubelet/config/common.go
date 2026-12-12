@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -27,12 +28,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/apiserver/pkg/registry/rest"
 	podutil "k8s.io/kubernetes/pkg/api/pod"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/core/helper"
-	"k8s.io/kubernetes/pkg/features"
+	schedulingapi "k8s.io/kubernetes/pkg/apis/scheduling"
 
 	// TODO: remove this import if
 	// api.Registry.GroupOrDie(v1.GroupName).GroupVersion.String() is changed
@@ -49,7 +51,14 @@ import (
 )
 
 const (
-	maxConfigLength = 10 * 1 << 20 // 10MB
+	maxConfigLength             = 10 * 1 << 20 // 10MB
+	nodeCriticalPriority        = schedulingapi.SystemCriticalPriority + 1000
+	maxStaticPodWarningMessages = 1000
+)
+
+var (
+	// staticPodWarningCache is used to deduplicate static pod priority warning messages
+	staticPodWarningCache = newWarningCache(maxStaticPodWarningMessages)
 )
 
 // Generate a pod name that is unique among nodes by appending the nodeName.
@@ -112,6 +121,18 @@ var ErrStaticPodTriedToUseClusterTrustBundle = errors.New("static pods may not u
 // A static pod tried to use a resource claim.
 var ErrStaticPodTriedToUseResourceClaims = errors.New("static pods may not use ResourceClaims")
 
+// validateStaticPod applies the API server's create validation, handwritten and declarative,
+// because a rejected mirror pod does not stop the static pod from running. Unlike the API server,
+// it validates fields of disabled features instead of dropping them, since static pods must match
+// the kubelet's feature gates.
+func validateStaticPod(logger klog.Logger, pod *api.Pod) field.ErrorList {
+	opts := validation.GetValidationOptionsFromPodSpecAndMeta(&pod.Spec, nil, &pod.ObjectMeta, nil)
+	errs := validation.ValidatePodCreate(pod, opts)
+	ctx := klog.NewContext(context.Background(), logger)
+	// The pod strategy uses the default config; if it gains options, pass the same ones here.
+	return rest.ValidateDeclarativelyForManifest(ctx, legacyscheme.Scheme, v1.SchemeGroupVersion, pod, errs, rest.DeclarativeValidationConfig{})
+}
+
 // tryDecodeSinglePod takes data and tries to extract valid Pod config information from it.
 func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) (parsed bool, pod *v1.Pod, err error) {
 	// JSON is valid YAML, so this should work for everything.
@@ -138,8 +159,7 @@ func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) 
 	if err = defaultFn(logger, newPod); err != nil {
 		return true, pod, err
 	}
-	opts := podutil.GetValidationOptionsFromPodSpecAndMeta(&newPod.Spec, nil, &newPod.ObjectMeta, nil)
-	if errs := validation.ValidatePodCreate(newPod, opts); len(errs) > 0 {
+	if errs := validateStaticPod(logger, newPod); len(errs) > 0 {
 		return true, pod, fmt.Errorf("invalid pod: %v", errs)
 	}
 	v1Pod := &v1.Pod{}
@@ -148,31 +168,18 @@ func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) 
 		return true, nil, err
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.PreventStaticPodAPIReferences) {
-		// Check if pod has references to API objects
-		_, resource, err := podutil.HasAPIObjectReference(newPod)
-		if err != nil {
-			return true, nil, err
-		}
-		if resource != "" {
-			return true, nil, fmt.Errorf("static pods may not reference %s", resource)
-		}
-	} else {
-		// TODO: Remove this else block once the PreventStaticPodAPIReferences gate is GA
-		for _, v := range v1Pod.Spec.Volumes {
-			if v.Projected == nil {
-				continue
-			}
+	// Check if pod has references to API objects
+	_, resource, err := podutil.HasAPIObjectReference(newPod)
+	if err != nil {
+		return true, nil, err
+	}
+	if resource != "" {
+		return true, nil, fmt.Errorf("static pods may not reference %s", resource)
+	}
 
-			for _, s := range v.Projected.Sources {
-				if s.ClusterTrustBundle != nil {
-					return true, nil, ErrStaticPodTriedToUseClusterTrustBundle
-				}
-			}
-		}
-		if len(v1Pod.Spec.ResourceClaims) > 0 {
-			return true, nil, ErrStaticPodTriedToUseResourceClaims
-		}
+	warning := getStaticPodPriorityWarning(newPod)
+	if warning != "" && staticPodWarningCache.addIfAbsent(warning) {
+		logger.Info(warning, "pod", klog.KObj(newPod))
 	}
 
 	return true, v1Pod, nil
@@ -200,20 +207,17 @@ func tryDecodePodList(logger klog.Logger, data []byte, defaultFn defaultFunc) (p
 		if err = defaultFn(logger, newPod); err != nil {
 			return true, pods, err
 		}
-		opts := podutil.GetValidationOptionsFromPodSpecAndMeta(&newPod.Spec, nil, &newPod.ObjectMeta, nil)
-		if errs := validation.ValidatePodCreate(newPod, opts); len(errs) > 0 {
+		if errs := validateStaticPod(logger, newPod); len(errs) > 0 {
 			err = fmt.Errorf("invalid pod: %v", errs)
 			return true, pods, err
 		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.PreventStaticPodAPIReferences) {
-			// Check if pod has references to API objects
-			_, resource, err := podutil.HasAPIObjectReference(newPod)
-			if err != nil {
-				return true, pods, err
-			}
-			if resource != "" {
-				return true, pods, fmt.Errorf("static pods may not reference %s", resource)
-			}
+		// Check if pod has references to API objects
+		_, resource, err := podutil.HasAPIObjectReference(newPod)
+		if err != nil {
+			return true, pods, err
+		}
+		if resource != "" {
+			return true, pods, fmt.Errorf("static pods may not reference %s", resource)
 		}
 	}
 	v1Pods := &v1.PodList{}
@@ -221,4 +225,21 @@ func tryDecodePodList(logger klog.Logger, data []byte, defaultFn defaultFunc) (p
 		return true, pods, err
 	}
 	return true, *v1Pods, err
+}
+
+func getStaticPodPriorityWarning(pod *api.Pod) string {
+	podSpec := pod.Spec
+
+	switch {
+	case podSpec.Priority == nil && len(podSpec.PriorityClassName) > 0:
+		return "Static pod has priorityClassName and nil priority. Kubelet will not use priorityClassName, and mirror pod creation may fail."
+
+	case podSpec.Priority != nil && len(podSpec.PriorityClassName) == 0:
+		return "Static pod has priority without priorityClassName. Mirror pod creation may fail if the default priority class doesn't match the given priority."
+
+	case podSpec.Priority != nil && (*podSpec.Priority != nodeCriticalPriority || podSpec.PriorityClassName != schedulingapi.SystemNodeCritical):
+		return fmt.Sprintf("Static pod has a priority other than %d or a priorityClassName other than %s. Mirror pod may be attempted to be evicted from the node ineffectively.", nodeCriticalPriority, schedulingapi.SystemNodeCritical)
+	}
+
+	return ""
 }

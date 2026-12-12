@@ -18,281 +18,612 @@ package job
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"hash/fnv"
+	"slices"
+	"strings"
 
 	batch "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/rand"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apiserver/pkg/util/feature"
-	schedulinginformers "k8s.io/client-go/informers/scheduling/v1alpha3"
-	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/retry"
+	schedulinginformers "k8s.io/client-go/informers/scheduling/v1beta1"
+	workloadbuilder "k8s.io/component-helpers/scheduling/schedulingv1/workloadbuilder"
 	"k8s.io/klog/v2"
-	jobutil "k8s.io/kubernetes/pkg/controller/job/util"
+	jobutil "k8s.io/kubernetes/pkg/api/job"
+	apischeduling "k8s.io/kubernetes/pkg/apis/scheduling"
+	"k8s.io/kubernetes/pkg/controller"
+	"k8s.io/kubernetes/pkg/controller/job/metrics"
 	"k8s.io/kubernetes/pkg/features"
-	hashutil "k8s.io/kubernetes/pkg/util/hash"
 )
 
 const (
-	// Workload.spec.controllerRef and PodGroup.spec.podGroupTemplateRef
-	// carry only names (no UIDs), so these indexes use namespace/name as
-	// the key. Callers must still verify ownership via ownerRef UID checks
-	// before acting on results.
-	workloadByJobNameIndexKey      = "workloadByJobName"
-	podGroupByWorkloadNameIndexKey = "podGroupByWorkloadName"
+	// ReasonSchedulingDependencyNotFound means an external Workload or its
+	// PodGroupTemplate selected by the Job is not available yet.
+	ReasonSchedulingDependencyNotFound = "SchedulingDependencyNotFound"
+	// ReasonInvalidSchedulingObjects means the Job's delegation annotations or
+	// an existing Workload or PodGroup are invalid for the Job.
+	ReasonInvalidSchedulingObjects = "InvalidSchedulingObjects"
+	// ReasonSchedulingObjectsValid means SchedulingBlocked was cleared.
+	ReasonSchedulingObjectsValid = "SchedulingObjectsValid"
+
+	// the controller manages no scheduling objects, either the feature
+	// is off, the user brought their own PodGroup, or a parent controller
+	// owns both objects without delegating.
+	manageNone managementMode = iota
+
+	// the controller owns both Workload and PodGroup.
+	manageBoth
+
+	// the Job selects a template in an external Workload (ancestor-owned or
+	// user pre-created) and the controller owns only the runtime PodGroup.
+	managePodGroupOnly
 )
 
-// shouldManageWorkloadForJob returns true if the Job should have Workload and PodGroup
-// created. It checks:
-//   - parallelism > 1
-//   - completionMode == Indexed
-//   - completions == parallelism
-//   - schedulingGroup is not already set on the pod template
-//   - WorkloadWithJob feature gate is enabled
-func shouldManageWorkloadForJob(job *batch.Job) bool {
+// managementMode describes which scheduling objects the Job controller
+// manages for a given Job.
+type managementMode int
+
+// schedulingBlockedError is returned when the Job's scheduling objects block pod
+// creation until the user fixes them.
+type schedulingBlockedError struct {
+	reason  string
+	message string
+}
+
+func (e *schedulingBlockedError) Error() string {
+	return fmt.Sprintf("scheduling blocked (%s): %s", e.reason, e.message)
+}
+
+// getManagementMode computes which scheduling objects the Job controller
+// manages for the Job.
+func getManagementMode(job *batch.Job) managementMode {
 	if !feature.DefaultFeatureGate.Enabled(features.WorkloadWithJob) {
-		return false
+		return manageNone
 	}
-	return jobutil.IsGangSchedulingCandidate(
-		job.Spec.Parallelism,
-		job.Spec.Completions,
-		isIndexedJob(job),
-		job.Spec.Template.Spec.SchedulingGroup != nil,
-	)
+	if job.Spec.Template.Spec.SchedulingGroup != nil {
+		return manageNone
+	}
+	// The delegation annotations select an external Workload (parent-delegated
+	// or user pre-created). Checked before ownership so a standalone BYO Job
+	// does not compile its Workload.
+	if hasDelegatedPodGroup(job) {
+		return managePodGroupOnly
+	}
+	// spec.scheduling is explicit intent, honored regardless of the owner.
+	if job.Spec.Scheduling != nil {
+		return manageBoth
+	}
+	// An owned Job that asked for nothing is left to its owner.
+	if metav1.GetControllerOf(job) != nil {
+		return manageNone
+	}
+	return manageBoth
 }
 
-// ensureWorkloadAndPodGroup discovers or creates Workload and PodGroup for the given Job.
-// Returns both objects when workload integration is active, or (nil, nil, nil)
-// when the Job should fall back to default scheduling.
-//
-// The flow is:
-//  1. Get or create a Workload owned by this controller.
-//  2. Get or create a PodGroup owned by this controller.
-func (jm *Controller) ensureWorkloadAndPodGroup(ctx context.Context, job *batch.Job, pods []*v1.Pod) (*schedulingv1alpha3.Workload, *schedulingv1alpha3.PodGroup, error) {
-	wl, err := jm.getOrCreateWorkload(ctx, job, pods)
+// shouldManageWorkloadForJob reports whether the Job controller should
+// materialize scheduling objects (Workload and PodGroup) for the Job.
+func shouldManageWorkloadForJob(job *batch.Job) bool {
+	return getManagementMode(job) != manageNone
+}
+
+// hasDelegatedPodGroup reports whether the Job selects a template in an
+// external Workload via the workload-name or group-template-name annotation.
+func hasDelegatedPodGroup(job *batch.Job) bool {
+	_, hasWorkload := job.Annotations[apischeduling.WorkloadNameAnnotation]
+	_, hasTemplate := job.Annotations[apischeduling.GroupTemplateNameAnnotation]
+	return hasWorkload || hasTemplate
+}
+
+// ensureWorkloadAndPodGroup discovers or creates the scheduling objects the
+// controller manages for the Job and returns the runtime PodGroup its pods
+// should reference. It returns nil when the controller manages nothing for the
+// Job, when the Job is suspended, or when no PodGroup exists and the Job
+// already has active pods.
+func (jm *Controller) ensureWorkloadAndPodGroup(ctx context.Context, job *batch.Job, pods []*v1.Pod) (*schedulingv1beta1.PodGroup, error) {
+	mode := getManagementMode(job)
+	if mode == manageNone {
+		return nil, nil
+	}
+
+	// Case 1 - manage the PodGroup only.
+	if mode == managePodGroupOnly {
+		return jm.ensureDelegatedPodGroup(ctx, job, canCreatePodGroup(job, pods))
+	}
+
+	// Case 2 - manage both Workload and PodGroup (root Job).
+	// Runs before the Workload lookup so a suspended Job's PodGroup is
+	// deleted even when its Workload is gone.
+	if jobSuspended(job) {
+		if err := jm.deleteSuspendedRootPodGroup(ctx, job); err != nil {
+			return nil, err
+		}
+	}
+	wl, err := jm.getOrCreateWorkload(ctx, job, canCreateWorkload(job, pods))
 	if err != nil || wl == nil {
-		return nil, nil, err
+		return nil, err
 	}
-	pg, err := jm.getOrCreatePodGroup(ctx, job, wl)
-	return wl, pg, err
+
+	// Propagate a changed gang minCount (elastic scaling) to the Workload
+	// before the PodGroup is looked up, so a PodGroup recreated on resume is
+	// built from the current size instead of being created stale and patched.
+	// Runs regardless of pod state so a running gang Job can be resized, and
+	// while suspended so the retained Workload stays current.
+	wl, err = jm.syncWorkloadGangMinCount(ctx, job, wl)
+	if err != nil {
+		return nil, err
+	}
+	if jobSuspended(job) {
+		return nil, nil
+	}
+	template := wl.Spec.PodGroupTemplates[0]
+	pg, err := jm.getOrCreatePodGroup(ctx, job, wl, template.Name, canCreatePodGroup(job, pods), true)
+	if err != nil {
+		return nil, err
+	}
+	if template.SchedulingPolicy.Gang != nil {
+		if err := jm.syncPodGroupMinCount(ctx, job, pg, template.SchedulingPolicy.Gang.MinCount); err != nil {
+			return nil, err
+		}
+	}
+	return pg, nil
 }
 
-// isNewJob returns true if the Job has never started. This prevents creating
-// scheduling objects for Jobs that predate the feature gate being enabled.
+// syncWorkloadGangMinCount propagates an updated gang size to the
+// controller-owned Workload. It recompiles the desired Workload from the
+// current Job spec and, when the resolved policy is Gang, patches only the
+// minCount on the live Workload if it differs.
 //
-// This heuristic is intentionally conservative for alpha and will be replaced
-// by a more robust mechanism before beta.
-//
-// We check pods, StartTime, terminal counters, and the Suspended condition
-// because each alone has gaps, pods may be GC'd, StartTime is reset on
-// suspend, but Succeeded/Failed persist. A Job that was suspended early
-// would pass the other checks, so the Suspended condition catches that case.
-func isNewJob(job *batch.Job, pods []*v1.Pod) bool {
-	if len(pods) != 0 ||
-		job.Status.StartTime != nil ||
-		job.Status.Succeeded != 0 ||
-		job.Status.Failed != 0 {
-		return false
+// Basic policies are a no-op. Only minCount is changed; every other
+// Workload field is immutable at the API.
+func (jm *Controller) syncWorkloadGangMinCount(ctx context.Context, job *batch.Job,
+	workload *schedulingv1beta1.Workload) (*schedulingv1beta1.Workload, error) {
+	if job.Spec.Scheduling == nil ||
+		job.Spec.Scheduling.SchedulingPolicy == nil ||
+		job.Spec.Scheduling.SchedulingPolicy.Gang == nil {
+		return workload, nil
 	}
-	return findConditionByType(job.Status.Conditions, batch.JobSuspended) == nil
+
+	desiredWorkload, err := generateWorkload(job)
+	if err != nil || len(desiredWorkload.Spec.PodGroupTemplates) == 0 {
+		return workload, err
+	}
+	gang := desiredWorkload.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang
+	if gang == nil {
+		return workload, nil
+	}
+	desiredMinCount := gang.MinCount
+
+	// Mutation is allowed only when this Job is the controller owner.
+	currentPGTemplate := workload.Spec.PodGroupTemplates
+	if metav1.IsControlledBy(workload, job) &&
+		len(currentPGTemplate) == 1 &&
+		currentPGTemplate[0].SchedulingPolicy.Gang != nil &&
+		currentPGTemplate[0].SchedulingPolicy.Gang.MinCount != desiredMinCount {
+
+		patched, err := jm.patchWorkloadMinCount(ctx, workload, desiredMinCount)
+		if err != nil {
+			return nil, err
+		}
+		workload = patched
+	}
+	return workload, nil
 }
 
-// getOrCreateWorkload returns the Workload for this Job, creating one if needed.
-// Returns (nil, nil) when the Job should fall back to default scheduling
-// (i.e., ambiguous matches, not owned by this controller, unsupported structure, or
-// not a new Job).
-func (jm *Controller) getOrCreateWorkload(ctx context.Context, job *batch.Job, pods []*v1.Pod) (*schedulingv1alpha3.Workload, error) {
+func (jm *Controller) syncPodGroupMinCount(ctx context.Context, job *batch.Job,
+	podGroup *schedulingv1beta1.PodGroup, desiredMinCount int32) error {
+	// A terminating PodGroup is about to be replaced and patching it
+	// would race with its deletion.
+	if podGroup == nil || podGroup.DeletionTimestamp != nil ||
+		!metav1.IsControlledBy(podGroup, job) ||
+		podGroup.Spec.SchedulingPolicy.Gang == nil ||
+		podGroup.Spec.SchedulingPolicy.Gang.MinCount == desiredMinCount {
+		return nil
+	}
+	return jm.patchPodGroupMinCount(ctx, podGroup, desiredMinCount)
+}
+
+// patchWorkloadMinCount sets the gang minCount on the Workload's single
+// PodGroupTemplate and returns the patched Workload. minCount is the only
+// mutable field on a compiled Workload.
+func (jm *Controller) patchWorkloadMinCount(ctx context.Context, workload *schedulingv1beta1.Workload, minCount int32) (*schedulingv1beta1.Workload, error) {
+	updatedW := workload.DeepCopy()
+	updatedW.Spec.PodGroupTemplates[0].SchedulingPolicy.Gang.MinCount = minCount
+
+	patch, err := createStrategicMergePatch(workload, updatedW, &schedulingv1beta1.Workload{})
+	if err != nil {
+		return nil, err
+	}
+	patchedW, err := jm.kubeClient.SchedulingV1beta1().Workloads(workload.Namespace).
+		Patch(ctx, workload.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+	jm.recordSchedulingObjectSync(metrics.Workload, metrics.Update, err)
+	if err != nil {
+		return nil, err
+	}
+	return patchedW, nil
+}
+
+// patchPodGroupMinCount sets the gang minCount on the runtime PodGroup.
+func (jm *Controller) patchPodGroupMinCount(ctx context.Context, podGroup *schedulingv1beta1.PodGroup, minCount int32) error {
+	updatedPG := podGroup.DeepCopy()
+	updatedPG.Spec.SchedulingPolicy.Gang.MinCount = minCount
+
+	patch, err := createStrategicMergePatch(podGroup, updatedPG, &schedulingv1beta1.PodGroup{})
+	if err != nil {
+		return err
+	}
+	_, err = jm.kubeClient.SchedulingV1beta1().PodGroups(podGroup.Namespace).
+		Patch(ctx, podGroup.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+	jm.recordSchedulingObjectSync(metrics.PodGroup, metrics.Update, err)
+	return err
+}
+
+// createStrategicMergePatch returns the strategic merge patch that turns
+// original into updated. dataStruct must be an empty object of their type.
+func createStrategicMergePatch(original, updated, dataStruct any) ([]byte, error) {
+	oldData, err := json.Marshal(original)
+	if err != nil {
+		return nil, err
+	}
+	newData, err := json.Marshal(updated)
+	if err != nil {
+		return nil, err
+	}
+	return strategicpatch.CreateTwoWayMergePatch(oldData, newData, dataStruct)
+}
+
+// recordSchedulingObjectSync records the result of one Workload or PodGroup
+// API write.
+func (jm *Controller) recordSchedulingObjectSync(kind, action string, err error) {
+	result := metrics.Success
+	if err != nil {
+		result = metrics.Error
+	}
+	metrics.JobSchedulingObjectSyncsTotal.WithLabelValues(kind, action, result).Inc()
+}
+
+// ensureSchedulingObjectsAndCondition reports whether the condition changed.
+// The Warning event is emitted only on that change.
+func (jm *Controller) ensureSchedulingObjectsAndCondition(ctx context.Context, job *batch.Job, pods []*v1.Pod) (*schedulingv1beta1.PodGroup, bool, error) {
+	pg, err := jm.ensureWorkloadAndPodGroup(ctx, job, pods)
+	blockedErr, blocked := errors.AsType[*schedulingBlockedError](err)
+	if err != nil && !blocked {
+		return nil, false, err
+	}
+
+	var changed bool
+	if blocked {
+		job.Status.Conditions, changed = ensureJobConditionStatus(job.Status.Conditions, batch.JobSchedulingBlocked,
+			v1.ConditionTrue, blockedErr.reason, blockedErr.message, jm.clock.Now())
+		if changed {
+			jm.recorder.Event(job, v1.EventTypeWarning, blockedErr.reason, blockedErr.message)
+		}
+	} else {
+		// No-op unless SchedulingBlocked=True was recorded by an earlier sync.
+		job.Status.Conditions, changed = ensureJobConditionStatus(job.Status.Conditions, batch.JobSchedulingBlocked,
+			v1.ConditionFalse, ReasonSchedulingObjectsValid, "Scheduling objects for the Job are valid", jm.clock.Now())
+	}
+	return pg, changed, err
+}
+
+func (jm *Controller) getWorkload(namespace, name string) (*schedulingv1beta1.Workload, error) {
+	if jm.workloadLister == nil {
+		return nil, fmt.Errorf("workload lister is not configured")
+	}
+	wl, err := jm.workloadLister.Workloads(namespace).Get(name)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	return wl, err
+}
+
+func (jm *Controller) getPodGroup(namespace, name string) (*schedulingv1beta1.PodGroup, error) {
+	if jm.podGroupLister == nil {
+		return nil, fmt.Errorf("podgroup lister is not configured")
+	}
+	pg, err := jm.podGroupLister.PodGroups(namespace).Get(name)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	return pg, err
+}
+
+// ensureDelegatedPodGroup discovers or creates the runtime PodGroup for a
+// Job that selects a template in an external Workload, or deletes it while the
+// Job is suspended. The PodGroup references the Workload named by the
+// workload-name annotation and the template named by the group-template-name
+// annotation, and carries only a controller ownerRef to the Job.
+func (jm *Controller) ensureDelegatedPodGroup(ctx context.Context,
+	job *batch.Job, canCreate bool) (*schedulingv1beta1.PodGroup, error) {
 	logger := klog.FromContext(ctx)
 
-	var result *schedulingv1alpha3.Workload
-	err := retry.OnError(retry.DefaultRetry, apierrors.IsAlreadyExists, func() error {
-		matched, err := jm.listWorkloadsForJob(job)
-		if err != nil {
-			logger.V(2).Info("Failed to list Workloads, falling back to default scheduling",
-				"job", klog.KObj(job), "err", err)
-			return nil
+	workloadName := job.Annotations[apischeduling.WorkloadNameAnnotation]
+	templateName := job.Annotations[apischeduling.GroupTemplateNameAnnotation]
+	if workloadName == "" {
+		return nil, &schedulingBlockedError{
+			reason:  ReasonInvalidSchedulingObjects,
+			message: fmt.Sprintf("Job %s/%s is missing or has an empty %s annotation", job.Namespace, job.Name, apischeduling.WorkloadNameAnnotation),
 		}
+	}
+	if templateName == "" {
+		return nil, &schedulingBlockedError{
+			reason:  ReasonInvalidSchedulingObjects,
+			message: fmt.Sprintf("Job %s/%s is missing or has an empty %s annotation", job.Namespace, job.Name, apischeduling.GroupTemplateNameAnnotation),
+		}
+	}
+	// The PodGroup name depends only on the annotations, so a suspended Job's
+	// PodGroup is deleted even when the external Workload or its template has
+	// gone away and the Job is blocked below.
+	if jobSuspended(job) {
+		pgName := workloadbuilder.GeneratePodGroupName(workloadName, templateName, job.UID)
+		if err := jm.deleteSuspendedPodGroup(ctx, job, pgName); err != nil {
+			return nil, err
+		}
+	}
+	parentWorkload, err := jm.getWorkload(job.Namespace, workloadName)
+	if err != nil {
+		return nil, err
+	}
+	if parentWorkload == nil {
+		logger.V(2).Info("Named Workload not found yet for delegated Job, will retry",
+			"job", klog.KObj(job), "workload", workloadName)
+		return nil, &schedulingBlockedError{
+			reason:  ReasonSchedulingDependencyNotFound,
+			message: fmt.Sprintf("Workload %s/%s not found for Job %s", job.Namespace, workloadName, job.Name),
+		}
+	}
 
-		switch len(matched) {
-		case 0:
-			if !isNewJob(job, pods) {
-				return nil
-			}
-			wl, err := jm.createWorkloadForJob(ctx, job)
-			if err != nil {
-				return err
-			}
-			result = wl
-			return nil
-		case 1:
-			wl := matched[0]
-			if !metav1.IsControlledBy(wl, job) {
-				logger.V(2).Info("Workload not owned by this Job, skipping workload integration",
-					"job", klog.KObj(job), "workload", klog.KObj(wl))
-				return nil
-			}
-			result, err = jm.validateWorkloadStructure(logger, job, wl)
-			return err
-		default:
-			utilruntime.HandleError(fmt.Errorf("found %d Workloads referencing Job %s/%s, falling back to default scheduling",
-				len(matched), job.Namespace, job.Name))
-			return nil
+	template := getPodGroupTemplateByName(parentWorkload, templateName)
+	if template == nil {
+		logger.V(2).Info("Delegated PodGroupTemplate not found in Workload, will retry",
+			"job", klog.KObj(job), "workload", klog.KObj(parentWorkload), "template", templateName)
+		return nil, &schedulingBlockedError{
+			reason:  ReasonSchedulingDependencyNotFound,
+			message: fmt.Sprintf("PodGroupTemplate %q not found in Workload %s/%s for Job %s", templateName, parentWorkload.Namespace, parentWorkload.Name, job.Name),
 		}
-	})
-	return result, err
+	}
+	// The PodGroup was already deleted on suspend
+	if jobSuspended(job) {
+		return nil, nil
+	}
+
+	// The external Workload is never linked as an owner.
+	updatedPG, err := jm.getOrCreatePodGroup(ctx, job, parentWorkload, template.Name, canCreate, false)
+	if err != nil {
+		return nil, err
+	}
+	// The parent controller may resize the gang on its Workload's template
+	// after the PodGroup exists. The parent's template is the source of truth
+	// in the delegated mode, so follow it.
+	if template.SchedulingPolicy.Gang != nil {
+		if err := jm.syncPodGroupMinCount(ctx, job, updatedPG, template.SchedulingPolicy.Gang.MinCount); err != nil {
+			return nil, err
+		}
+	}
+	return updatedPG, nil
 }
 
-// validateWorkloadStructure checks alpha constraints on the Workload.
-// Returns (nil, nil) if the structure is unsupported.
-//
-// TODO(beta): This only validates the initial shape. A user (or another
-// controller) could mutate the Workload after creation, breaking our
-// assumptions (e.g., adding/removing PodGroupTemplates, changing the
-// scheduling policy). Before beta we need to decide how to handle such
-// mutations; overwrite them back to the expected state, fall back to
-// default scheduling, or reject the update via admission.
-func (jm *Controller) validateWorkloadStructure(logger klog.Logger, job *batch.Job, wl *schedulingv1alpha3.Workload) (*schedulingv1alpha3.Workload, error) {
-	if len(wl.Spec.PodGroupTemplates) != 1 {
-		logger.V(2).Info("Workload has unsupported number of PodGroupTemplates, falling back to default scheduling",
-			"job", klog.KObj(job), "workload", klog.KObj(wl), "count", len(wl.Spec.PodGroupTemplates))
-		return nil, nil
+// canCreateWorkload reports whether the Job has never run where it owns
+// no pods, active or terminal.
+func canCreateWorkload(job *batch.Job, pods []*v1.Pod) bool {
+	return len(pods) == 0 &&
+		job.Status.StartTime == nil &&
+		job.Status.Succeeded == 0 &&
+		job.Status.Failed == 0
+}
+
+// canCreatePodGroup reports whether the Job is running and has no active pods,
+// so grouped and ungrouped pods are not mixed. Suspend deletes the active pods,
+// which lets resume recreate the PodGroup deleted on suspend.
+func canCreatePodGroup(job *batch.Job, pods []*v1.Pod) bool {
+	return !jobSuspended(job) && !slices.ContainsFunc(pods, controller.IsPodActive)
+}
+
+// deleteSuspendedRootPodGroup deletes the PodGroup of a suspended root Job.
+// The PodGroup is named after the Workload's template, which a reused Workload
+// may name differently from the Job. The Job's own template name covers a
+// Workload that is gone.
+func (jm *Controller) deleteSuspendedRootPodGroup(ctx context.Context, job *batch.Job) error {
+	workloadName := workloadbuilder.GenerateWorkloadName(job.Name, job.UID)
+	wl, err := jm.getWorkload(job.Namespace, workloadName)
+	if err != nil {
+		return err
+	}
+	templateName := podGroupTemplateName(job)
+	if wl != nil && len(wl.Spec.PodGroupTemplates) == 1 {
+		templateName = wl.Spec.PodGroupTemplates[0].Name
+	}
+	return jm.deleteSuspendedPodGroup(ctx, job, workloadbuilder.GeneratePodGroupName(workloadName, templateName, job.UID))
+}
+
+// deleteSuspendedPodGroup deletes the named PodGroup of a suspended Job so the
+// Job is scheduled as a new gang on resume. A PodGroup the Job does not control
+// is left untouched, and the Workload is never deleted.
+func (jm *Controller) deleteSuspendedPodGroup(ctx context.Context, job *batch.Job, name string) error {
+	podGroup, err := jm.getPodGroup(job.Namespace, name)
+	if err != nil {
+		return err
+	}
+	if podGroup == nil || podGroup.DeletionTimestamp != nil || !metav1.IsControlledBy(podGroup, job) {
+		return nil
+	}
+	res, err := jm.kubeClient.SchedulingV1beta1().PodGroups(podGroup.Namespace).DeleteWithResult(ctx, podGroup.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{
+			UID: &podGroup.UID,
+		},
+	})
+	if apierrors.IsNotFound(err) {
+		// Deleted by another actor since the lister was read. Count as
+		// success so informer lag does not inflate the error counter.
+		jm.recordSchedulingObjectSync(metrics.PodGroup, metrics.Delete, nil)
+		return nil
+	}
+
+	jm.recordSchedulingObjectSync(metrics.PodGroup, metrics.Delete, err)
+	if err != nil {
+		return fmt.Errorf("deleting PodGroup %s/%s of suspended Job %s/%s: %w", podGroup.Namespace, podGroup.Name, job.Namespace, job.Name, err)
+	}
+	jm.recorder.Eventf(job, v1.EventTypeNormal, "PodGroupDeleted",
+		"Deleted PodGroup %s for suspended Job %s", podGroup.Name, job.Name)
+
+	// Record the write so a quick resume waits for the informer to observe
+	// the deletion instead of reusing the cached PodGroup. A finalizer-protected
+	// PodGroup comes back terminating; an immediate delete returns a Status.
+	// Both carry the resource version of the delete.
+	var rv string
+	if obj, getErr := res.Get(); getErr == nil {
+		switch o := obj.(type) {
+		case *schedulingv1beta1.PodGroup:
+			rv = o.ResourceVersion
+		case *metav1.Status:
+			rv = o.ResourceVersion
+		}
+	}
+	if rv == "" {
+		klog.FromContext(ctx).V(2).Info("PodGroup delete returned no resource version, not recording the write",
+			"job", klog.KObj(job), "podGroup", klog.KObj(podGroup))
+		return nil
+	}
+	jm.consistencyStore.WroteAt(
+		types.NamespacedName{Namespace: job.Namespace, Name: job.Name},
+		job.UID,
+		podGroupsGroupResource,
+		rv,
+	)
+	return nil
+}
+
+// getOrCreateWorkload returns the Workload for this root Job, looked up by the
+// deterministic name. An unsupported object at that name blocks the Job.
+// Returns (nil, nil) when no Workload exists and canCreate is false.
+func (jm *Controller) getOrCreateWorkload(ctx context.Context,
+	job *batch.Job, canCreate bool) (*schedulingv1beta1.Workload, error) {
+	name := workloadbuilder.GenerateWorkloadName(job.Name, job.UID)
+	wl, err := jm.getWorkload(job.Namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	if wl == nil {
+		if !canCreate {
+			return nil, nil
+		}
+		return jm.createWorkloadForJob(ctx, job)
+	}
+	if err := validateWorkloadStructure(job, wl); err != nil {
+		return nil, &schedulingBlockedError{reason: ReasonInvalidSchedulingObjects, message: err.Error()}
 	}
 	return wl, nil
 }
 
-// getOrCreatePodGroup returns the PodGroup for this Workload, creating one if needed.
-// Returns (nil, nil) when the Job should fall back to default scheduling
-// (ambiguous matches or not owned by this controller).
-func (jm *Controller) getOrCreatePodGroup(ctx context.Context, job *batch.Job, workload *schedulingv1alpha3.Workload) (*schedulingv1alpha3.PodGroup, error) {
-	logger := klog.FromContext(ctx)
-
-	var result *schedulingv1alpha3.PodGroup
-	err := retry.OnError(retry.DefaultRetry, apierrors.IsAlreadyExists, func() error {
-		matched, err := jm.listPodGroupsForWorkload(workload)
-		if err != nil {
-			logger.V(2).Info("Failed to list PodGroups, falling back to default scheduling",
-				"job", klog.KObj(job), "workload", klog.KObj(workload), "err", err)
-			return nil
-		}
-
-		switch len(matched) {
-		case 0:
-			pg, err := jm.createPodGroupForWorkload(ctx, job, workload)
-			if err != nil {
-				return err
-			}
-			result = pg
-			return nil
-		case 1:
-			pg := matched[0]
-			if !metav1.IsControlledBy(pg, job) {
-				logger.V(2).Info("PodGroup not owned by this Job, skipping workload integration",
-					"job", klog.KObj(job), "workload", klog.KObj(workload), "podGroup", klog.KObj(pg))
-				return nil
-			}
-			result = pg
-			return nil
-		default:
-			utilruntime.HandleError(fmt.Errorf("found %d PodGroups referencing Workload %s/%s, falling back to default scheduling",
-				len(matched), workload.Namespace, workload.Name))
-			return nil
-		}
-	})
-	return result, err
+// validateWorkloadStructure returns an error when a root Job's Workload does not have
+// exactly one template or its controllerRef does not point at this Job.
+func validateWorkloadStructure(job *batch.Job, wl *schedulingv1beta1.Workload) error {
+	var errMessages []string
+	if n := len(wl.Spec.PodGroupTemplates); n != 1 {
+		errMessages = append(errMessages, fmt.Sprintf("has %d PodGroupTemplates, want exactly 1", n))
+	}
+	if !workloadControllerRefMatchesJob(wl, job) {
+		errMessages = append(errMessages, fmt.Sprintf("controllerRef does not point at job %s/%s", job.Namespace, job.Name))
+	}
+	if len(errMessages) == 0 {
+		return nil
+	}
+	return fmt.Errorf("workload %s/%s for job %s/%s: %s",
+		wl.Namespace, wl.Name, job.Namespace, job.Name, strings.Join(errMessages, ", "))
 }
 
-// listWorkloadsForJob returns all Workloads in the Job's namespace whose
-// spec.controllerRef points to the given Job.
-func (jm *Controller) listWorkloadsForJob(job *batch.Job) ([]*schedulingv1alpha3.Workload, error) {
-	if jm.workloadIndexer == nil {
-		return nil, fmt.Errorf("workload indexer is not configured")
-	}
-	key := namespacedNameIndexKey(job.Namespace, job.Name)
-	all, err := jm.workloadIndexer.ByIndex(workloadByJobNameIndexKey, key)
+func workloadControllerRefMatchesJob(wl *schedulingv1beta1.Workload, job *batch.Job) bool {
+	ref := wl.Spec.ControllerRef
+	return ref != nil &&
+		ref.APIGroup == controllerKind.Group &&
+		ref.Kind == controllerKind.Kind &&
+		ref.Name == job.Name
+}
+
+func podGroupMatchesTemplate(pg *schedulingv1beta1.PodGroup, workloadName, templateName string) bool {
+	ref := pg.Spec.WorkloadRef
+	return ref != nil && ref.WorkloadName == workloadName && ref.TemplateName == templateName
+}
+
+// getOrCreatePodGroup returns the Job's PodGroup for the Workload's template
+// templateName, looked up by the deterministic name. An object at that name
+// that does not reference the template blocks the Job. A terminating PodGroup
+// is returned as is and pod creation waits for it to go away.
+func (jm *Controller) getOrCreatePodGroup(ctx context.Context, job *batch.Job,
+	workload *schedulingv1beta1.Workload, templateName string,
+	canCreate, linkWorkloadOwner bool) (*schedulingv1beta1.PodGroup, error) {
+	// The Job UID keeps sibling Jobs that select the same template on
+	// distinct PodGroups.
+	pgName := workloadbuilder.GeneratePodGroupName(workload.Name, templateName, job.UID)
+	pg, err := jm.getPodGroup(job.Namespace, pgName)
 	if err != nil {
 		return nil, err
 	}
-	matched := make([]*schedulingv1alpha3.Workload, 0, len(all))
-	for _, wl := range all {
-		workload, ok := wl.(*schedulingv1alpha3.Workload)
-		if !ok {
-			continue
+	if pg != nil && !podGroupMatchesTemplate(pg, workload.Name, templateName) {
+		return nil, &schedulingBlockedError{
+			reason: ReasonInvalidSchedulingObjects,
+			message: fmt.Sprintf("PodGroup %s/%s does not reference Workload %q template %q",
+				pg.Namespace, pg.Name, workload.Name, templateName),
 		}
-		matched = append(matched, workload)
 	}
-	return matched, nil
+	if pg == nil && canCreate {
+		return jm.createPodGroup(ctx, job, workload, templateName, linkWorkloadOwner)
+	}
+	return pg, nil
 }
 
-// listPodGroupsForWorkload returns all PodGroups in the Workload's namespace
-// whose spec.podGroupTemplateRef references the given Workload.
-func (jm *Controller) listPodGroupsForWorkload(workload *schedulingv1alpha3.Workload) ([]*schedulingv1alpha3.PodGroup, error) {
-	if jm.podGroupIndexer == nil {
-		return nil, fmt.Errorf("podgroup indexer is not configured")
+// podGroupTemplateName returns the name of the single PodGroupTemplate the
+// controller compiles for a Job. A Job-owned Workload has exactly one template.
+func podGroupTemplateName(job *batch.Job) string {
+	const suffix = "-pgt-0"
+	templateName := strings.ReplaceAll(job.Name, ".", "-") + suffix
+	// Preserve the suffix while keeping the name within the DNS label limit.
+	if len(templateName) > validation.DNS1123LabelMaxLength {
+		templateName = templateName[:validation.DNS1123LabelMaxLength-len(suffix)] + suffix
 	}
-	key := namespacedNameIndexKey(workload.Namespace, workload.Name)
-	all, err := jm.podGroupIndexer.ByIndex(podGroupByWorkloadNameIndexKey, key)
+	return templateName
+}
+
+// buildWorkloadItem assembles the single-node logical workload tree for a Job.
+// The Job defaults to Basic scheduling; the user's spec.scheduling overrides it.
+func buildWorkloadItem(job *batch.Job) *workloadbuilder.WorkloadItem {
+	var input workloadbuilder.WorkloadInput
+	if s := job.Spec.Scheduling; s != nil {
+		input = jobutil.WorkloadInputForJobV1(s)
+	}
+	return jobutil.WorkloadItemForJob(podGroupTemplateName(job),
+		job.Spec.Template.Spec.PriorityClassName, job.Spec.Parallelism, input, nil)
+}
+
+// generateWorkload compiles the Job's spec.scheduling into a Workload via the
+// shared workloadbuilder library. BuildWorkload also sets the controller
+// ownerReference and spec.controllerRef pointing at the Job.
+func generateWorkload(job *batch.Job) (*schedulingv1beta1.Workload, error) {
+	return workloadbuilder.NewBuilder(buildWorkloadItem(job), workloadbuilder.BuildOptions{
+		Name:      workloadbuilder.GenerateWorkloadName(job.Name, job.UID),
+		Namespace: job.Namespace,
+		Owner:     metav1.NewControllerRef(job, controllerKind),
+	}).BuildWorkload()
+}
+
+// createWorkloadForJob compiles and creates a new Workload object for the given Job.
+func (jm *Controller) createWorkloadForJob(ctx context.Context, job *batch.Job) (*schedulingv1beta1.Workload, error) {
+	workload, err := generateWorkload(job)
 	if err != nil {
-		return nil, err
-	}
-	matched := make([]*schedulingv1alpha3.PodGroup, 0, len(all))
-	for _, pg := range all {
-		podGroup, ok := pg.(*schedulingv1alpha3.PodGroup)
-		if !ok {
-			continue
-		}
-		matched = append(matched, podGroup)
-	}
-	return matched, nil
-}
-
-// buildPodGroupTemplates constructs the PodGroupTemplate slice for a Job's Workload.
-// For alpha, a single template is created covering all of the Job's pods.
-// This is the single place to extend when supporting multiple PodGroupTemplates per
-// Workload in future.
-func buildPodGroupTemplates(job *batch.Job) []schedulingv1alpha3.PodGroupTemplate {
-	return []schedulingv1alpha3.PodGroupTemplate{
-		{
-			Name: fmt.Sprintf("%s-pgt-%d", job.Name, 0),
-			SchedulingPolicy: schedulingv1alpha3.PodGroupSchedulingPolicy{
-				Gang: &schedulingv1alpha3.GangSchedulingPolicy{
-					MinCount: *job.Spec.Parallelism,
-				},
-			},
-		},
-	}
-}
-
-// createWorkloadForJob creates a new Workload object for the given Job.
-func (jm *Controller) createWorkloadForJob(ctx context.Context, job *batch.Job) (*schedulingv1alpha3.Workload, error) {
-	workloadName := computeWorkloadName(job)
-	templates := buildPodGroupTemplates(job)
-
-	workload := &schedulingv1alpha3.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      workloadName,
-			Namespace: job.Namespace,
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(job, controllerKind),
-			},
-		},
-		Spec: schedulingv1alpha3.WorkloadSpec{
-			ControllerRef: &schedulingv1alpha3.TypedLocalObjectReference{
-				APIGroup: batch.SchemeGroupVersion.Group,
-				Kind:     "Job",
-				Name:     job.Name,
-			},
-			PodGroupTemplates: templates,
-		},
+		return nil, fmt.Errorf("compiling Workload for Job %s/%s: %w", job.Namespace, job.Name, err)
 	}
 
-	created, err := jm.kubeClient.SchedulingV1alpha3().Workloads(job.Namespace).Create(ctx, workload, metav1.CreateOptions{})
+	created, err := jm.kubeClient.SchedulingV1beta1().Workloads(job.Namespace).Create(ctx, workload, metav1.CreateOptions{})
+	jm.recordSchedulingObjectSync(metrics.Workload, metrics.Create, err)
 	if err != nil {
+		jm.recorder.Eventf(job, v1.EventTypeWarning, "FailedWorkloadCreate",
+			"Failed to create Workload for Job %s: %v", job.Name, err)
 		return nil, err
 	}
 
@@ -301,177 +632,77 @@ func (jm *Controller) createWorkloadForJob(ctx context.Context, job *batch.Job) 
 	return created, nil
 }
 
-// createPodGroupForWorkload creates a new PodGroup for the given Workload.
-func (jm *Controller) createPodGroupForWorkload(ctx context.Context, job *batch.Job, workload *schedulingv1alpha3.Workload) (*schedulingv1alpha3.PodGroup, error) {
-	if len(workload.Spec.PodGroupTemplates) == 0 {
-		return nil, fmt.Errorf("workload %s/%s has no PodGroupTemplates", workload.Namespace, workload.Name)
-	}
-
-	template := workload.Spec.PodGroupTemplates[0]
-	podGroupName := computePodGroupName(workload.Name, template.Name)
-
-	podGroup := &schedulingv1alpha3.PodGroup{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      podGroupName,
-			Namespace: job.Namespace,
-			OwnerReferences: []metav1.OwnerReference{
-				// Controller ownerRef to Job
-				*metav1.NewControllerRef(job, controllerKind),
-				// Non-controller ownerRef to Workload.
-				// BlockOwnerDeletion is intentionally left nil (false) so that
-				// Workload deletion is not blocked by surviving PodGroups.
-				{
-					APIVersion: schedulingv1alpha3.SchemeGroupVersion.String(),
-					Kind:       "Workload",
-					Name:       workload.Name,
-					UID:        workload.UID,
-				},
-			},
-		},
-		Spec: schedulingv1alpha3.PodGroupSpec{
-			PodGroupTemplateRef: &schedulingv1alpha3.PodGroupTemplateReference{
-				Workload: &schedulingv1alpha3.WorkloadPodGroupTemplateReference{
-					WorkloadName:         workload.Name,
-					PodGroupTemplateName: template.Name,
-				},
-			},
-			SchedulingPolicy: *template.SchedulingPolicy.DeepCopy(),
-		},
-	}
-
-	return jm.kubeClient.SchedulingV1alpha3().PodGroups(job.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
-}
-
-// computeWorkloadName generates a deterministic name for a Workload associated with a Job.
-// The pattern is: <truncated-job-name>-<hash>
-// The hash is derived from the Job UID to ensure uniqueness and stability across restarts.
-func computeWorkloadName(job *batch.Job) string {
-	hasher := fnv.New32a()
-	hashutil.DeepHashObject(hasher, job.UID)
-	hash := rand.SafeEncodeString(fmt.Sprint(hasher.Sum32()))
-
-	// hash is ~10 chars; include separator "-"
-	maxPrefixLen := validation.DNS1123SubdomainMaxLength - len(hash) - 1
-	prefix := job.Name
-	if len(prefix) > maxPrefixLen {
-		prefix = prefix[:maxPrefixLen]
-	}
-	return fmt.Sprintf("%s-%s", prefix, hash)
-}
-
-// computePodGroupName generates a deterministic name for a PodGroup associated with a Workload.
-// The pattern is: <truncated-workload-name>-<truncated-template-name>-<hash>
-// The hash is derived from the workload name and template name for uniqueness.
-func computePodGroupName(workloadName, templateName string) string {
-	hasher := fnv.New32a()
-	// hash the full combination for uniqueness.
-	hasher.Write([]byte(workloadName))
-	hasher.Write([]byte(templateName))
-	hash := rand.SafeEncodeString(fmt.Sprint(hasher.Sum32()))
-
-	// Truncate workloadName and templateName to fit within the DNS subdomain
-	// max length, reserving space for the hash and two "-" separators.
-	maxAvailable := validation.DNS1123SubdomainMaxLength - len(hash) - 2
-	wl := workloadName
-	tpl := templateName
-
-	if len(wl)+len(tpl) > maxAvailable {
-		// only truncate the part that exceeds its fair share.
-		// give each part up to half the space; if one is short, the other
-		// gets the remainder.
-		half := maxAvailable / 2
-		switch {
-		case len(wl) <= half:
-			// workload name fits in its half, give template the rest.
-			tpl = tpl[:maxAvailable-len(wl)]
-		case len(tpl) <= half:
-			// template name fits in its half, give workload the rest.
-			wl = wl[:maxAvailable-len(tpl)]
-		default:
-			// both exceed half, split evenly (workload gets the extra char if odd).
-			wl = wl[:maxAvailable-half]
-			tpl = tpl[:half]
+// getPodGroupTemplateByName returns the named PodGroupTemplate from the Workload,
+// or nil if there is none.
+func getPodGroupTemplateByName(workload *schedulingv1beta1.Workload, name string) *schedulingv1beta1.PodGroupTemplate {
+	for i := range workload.Spec.PodGroupTemplates {
+		if workload.Spec.PodGroupTemplates[i].Name == name {
+			return &workload.Spec.PodGroupTemplates[i]
 		}
 	}
-
-	return fmt.Sprintf("%s-%s-%s", wl, tpl, hash)
+	return nil
 }
 
-// addSchedulingInformers wires up Workload and PodGroup informers
-// and indexers so that changes to those objects re-enqueue the owning Job.
-func (jm *Controller) addSchedulingInformers(logger klog.Logger, workloadInformer schedulinginformers.WorkloadInformer, podGroupInformer schedulinginformers.PodGroupInformer) error {
+// newBuilderFromExistingWorkload returns a builder that materializes PodGroups
+// from an already-persisted Workload, stamping a controller ownerRef to the Job.
+func newBuilderFromExistingWorkload(job *batch.Job, workload *schedulingv1beta1.Workload) *workloadbuilder.Builder {
+	return workloadbuilder.NewBuilderFromExistingWorkload(workload, workloadbuilder.BuildOptions{
+		Owner: metav1.NewControllerRef(job, controllerKind),
+	})
+}
+
+// createPodGroup creates a runtime PodGroup for the Job from the Workload's
+// PodGroupTemplate named templateName. The persisted Workload is authoritative,
+// so the PodGroup is created from it rather than recompiled from the Job's spec.
+// It always carries a controller ownerRef to the Job. When linkWorkloadOwner is
+// true, it gets a non-controller ownerRef to the Workload. BlockOwnerDeletion is
+// left unset so Workload deletion is never blocked by surviving PodGroups.
+func (jm *Controller) createPodGroup(ctx context.Context, job *batch.Job, workload *schedulingv1beta1.Workload,
+	templateName string, linkWorkloadOwner bool) (*schedulingv1beta1.PodGroup, error) {
+	podGroup, err := newBuilderFromExistingWorkload(job, workload).
+		NewPodGroup(workloadbuilder.GeneratePodGroupName(workload.Name, templateName, job.UID), templateName)
+	if err != nil {
+		return nil, err
+	}
+	if parent := job.Annotations[apischeduling.ParentCompositePodGroupAnnotation]; parent != "" {
+		podGroup.Spec.ParentCompositePodGroupName = &parent
+	}
+	if linkWorkloadOwner {
+		podGroup.OwnerReferences = append(podGroup.OwnerReferences, metav1.OwnerReference{
+			APIVersion: schedulingv1beta1.SchemeGroupVersion.String(),
+			Kind:       "Workload",
+			Name:       workload.Name,
+			UID:        workload.UID,
+		})
+	}
+
+	created, err := jm.kubeClient.SchedulingV1beta1().PodGroups(job.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
+	jm.recordSchedulingObjectSync(metrics.PodGroup, metrics.Create, err)
+	if err != nil {
+		jm.recorder.Eventf(job, v1.EventTypeWarning, "FailedPodGroupCreate",
+			"Failed to create PodGroup %s for Job %s: %v", podGroup.Name, job.Name, err)
+		return nil, err
+	}
+
+	jm.recorder.Eventf(job, v1.EventTypeNormal, "PodGroupCreated",
+		"Created PodGroup %s for Job %s", created.Name, job.Name)
+	return created, nil
+}
+
+// addSchedulingInformers wires Workload and PodGroup listers. Objects are
+// discovered by name, so no secondary indexes are required.
+func (jm *Controller) addSchedulingInformers(workloadInformer schedulinginformers.WorkloadInformer, podGroupInformer schedulinginformers.PodGroupInformer) error {
 	if workloadInformer == nil {
 		return fmt.Errorf("workload informer is required when the feature gate %q is enabled", features.WorkloadWithJob)
 	}
 	if podGroupInformer == nil {
 		return fmt.Errorf("pod group informer is required when the feature gate %q is enabled", features.WorkloadWithJob)
 	}
-	if err := workloadInformer.Informer().AddIndexers(cache.Indexers{
-		workloadByJobNameIndexKey: workloadByJobNameIndexFunc,
-	}); err != nil {
-		return fmt.Errorf("adding Workload indexer: %w", err)
-	}
-	if err := podGroupInformer.Informer().AddIndexers(cache.Indexers{
-		podGroupByWorkloadNameIndexKey: podGroupByWorkloadNameIndexFunc,
-	}); err != nil {
-		return fmt.Errorf("adding PodGroup indexer: %w", err)
-	}
 	jm.workloadLister = workloadInformer.Lister()
-	jm.workloadIndexer = workloadInformer.Informer().GetIndexer()
 	jm.workloadStoreSynced = workloadInformer.Informer().HasSynced
 
 	jm.podGroupLister = podGroupInformer.Lister()
-	jm.podGroupIndexer = podGroupInformer.Informer().GetIndexer()
 	jm.podGroupStoreSynced = podGroupInformer.Informer().HasSynced
 
 	return nil
-}
-
-func namespacedNameIndexKey(namespace, name string) string {
-	return cache.NewObjectName(namespace, name).String()
-}
-
-// workloadControllerRefJobName returns the Job name from the Workload's
-// spec.controllerRef if it points to a batch Job, or "" otherwise.
-func workloadControllerRefJobName(wl *schedulingv1alpha3.Workload) string {
-	if wl.Spec.ControllerRef == nil ||
-		wl.Spec.ControllerRef.APIGroup != batch.SchemeGroupVersion.Group ||
-		wl.Spec.ControllerRef.Kind != "Job" ||
-		wl.Spec.ControllerRef.Name == "" {
-		return ""
-	}
-	return wl.Spec.ControllerRef.Name
-}
-
-// podGroupWorkloadName returns the workload name from the PodGroup's
-// spec.podGroupTemplateRef, or "" if the reference is not set.
-func podGroupWorkloadName(pg *schedulingv1alpha3.PodGroup) string {
-	if pg.Spec.PodGroupTemplateRef == nil ||
-		pg.Spec.PodGroupTemplateRef.Workload == nil ||
-		pg.Spec.PodGroupTemplateRef.Workload.WorkloadName == "" {
-		return ""
-	}
-	return pg.Spec.PodGroupTemplateRef.Workload.WorkloadName
-}
-
-func workloadByJobNameIndexFunc(obj interface{}) ([]string, error) {
-	wl, ok := obj.(*schedulingv1alpha3.Workload)
-	if !ok {
-		return nil, fmt.Errorf("unexpected object type %T", obj)
-	}
-	if name := workloadControllerRefJobName(wl); name != "" {
-		return []string{namespacedNameIndexKey(wl.Namespace, name)}, nil
-	}
-	return nil, nil
-}
-
-func podGroupByWorkloadNameIndexFunc(obj interface{}) ([]string, error) {
-	pg, ok := obj.(*schedulingv1alpha3.PodGroup)
-	if !ok {
-		return nil, fmt.Errorf("unexpected object type %T", obj)
-	}
-	if name := podGroupWorkloadName(pg); name != "" {
-		return []string{namespacedNameIndexKey(pg.Namespace, name)}, nil
-	}
-	return nil, nil
 }

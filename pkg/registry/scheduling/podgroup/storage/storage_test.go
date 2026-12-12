@@ -60,11 +60,9 @@ func validNewPodGroup() *scheduling.PodGroup {
 			Namespace: metav1.NamespaceDefault,
 		},
 		Spec: scheduling.PodGroupSpec{
-			PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-				Workload: &scheduling.WorkloadPodGroupTemplateReference{
-					WorkloadName:         "w",
-					PodGroupTemplateName: "t",
-				},
+			WorkloadRef: &scheduling.WorkloadReference{
+				WorkloadName: "w",
+				TemplateName: "t",
 			},
 			SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
 				Gang: &scheduling.GangSchedulingPolicy{
@@ -81,7 +79,7 @@ func validNewPodGroup() *scheduling.PodGroup {
 func newTester(t *testing.T, storage *genericregistry.Store) *genericregistrytest.Tester {
 	return genericregistrytest.New(t, storage).SetRequestInfo(&genericapirequest.RequestInfo{
 		APIGroup:   "scheduling.k8s.io",
-		APIVersion: "v1alpha3",
+		APIVersion: "v1beta1",
 		Resource:   "podgroups",
 	})
 }
@@ -140,14 +138,12 @@ func TestUpdate(t *testing.T) {
 			return pg
 		},
 		// invalid update
-		// Update PodGroupTemplateRef
+		// Update WorkloadRef
 		func(obj runtime.Object) runtime.Object {
 			pg := obj.(*scheduling.PodGroup)
-			pg.Spec.PodGroupTemplateRef = &scheduling.PodGroupTemplateReference{
-				Workload: &scheduling.WorkloadPodGroupTemplateReference{
-					WorkloadName:         "foo",
-					PodGroupTemplateName: "baz",
-				},
+			pg.Spec.WorkloadRef = &scheduling.WorkloadReference{
+				WorkloadName: "foo",
+				TemplateName: "baz",
 			}
 			return pg
 		},
@@ -210,12 +206,14 @@ func TestUpdateStatus(t *testing.T) {
 
 	key, _ := storage.KeyFunc(ctx, "foo")
 	podGroupStart := validNewPodGroup()
-	err := storage.Storage.Create(ctx, key, podGroupStart, nil, 0, false)
+	createdPodGroup := &scheduling.PodGroup{}
+	err := storage.Storage.Create(ctx, key, podGroupStart, createdPodGroup, 0, false)
 	if err != nil {
 		t.Fatalf("Unexpected error %v", err)
 	}
 
 	podGroup := podGroupStart.DeepCopy()
+	podGroup.ResourceVersion = createdPodGroup.ResourceVersion
 	podGroup.Status = scheduling.PodGroupStatus{
 		Conditions: []metav1.Condition{
 			{
@@ -230,7 +228,7 @@ func TestUpdateStatus(t *testing.T) {
 	statusCtx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
 		APIPrefix:   "apis",
 		APIGroup:    "scheduling.k8s.io",
-		APIVersion:  "v1alpha3",
+		APIVersion:  "v1beta1",
 		Resource:    "podgroups",
 		Subresource: "status",
 		Verb:        "update",

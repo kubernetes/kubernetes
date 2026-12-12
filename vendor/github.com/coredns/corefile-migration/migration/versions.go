@@ -30,7 +30,37 @@ type release struct {
 
 // Versions holds a map of plugin/option migrations per CoreDNS release (since 1.1.4)
 var Versions = map[string]release{
+	"1.15.0": {
+		priorVersion:   "1.14.7",
+		dockerImageSHA: "0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
+		plugins:        plugins_1_15_0,
+	},
+	"1.14.7": {
+		nextVersion:    "1.15.0",
+		priorVersion:   "1.14.6",
+		dockerImageSHA: "7efd3c635b03efd68c4e8398fc45f0d993d0e9ab016f72c1cefb0fd6d01aa286",
+		plugins:        plugins_1_14_0,
+	},
+	"1.14.6": {
+		nextVersion:    "1.14.7",
+		priorVersion:   "1.14.4",
+		dockerImageSHA: "900f9c109f7a33545d3c811516e8376df9019147b750f5ce3e254468769176ea",
+		plugins:        plugins_1_14_0,
+	},
+	"1.14.4": {
+		nextVersion:    "1.14.6",
+		priorVersion:   "1.14.3",
+		dockerImageSHA: "3e98f280fd601b37411c5fb7075fd9f337833c480f1644970b727ae0af067782",
+		plugins:        plugins_1_14_0,
+	},
+	"1.14.3": {
+		nextVersion:    "1.14.4",
+		priorVersion:   "1.14.2",
+		dockerImageSHA: "b21d26b915e10acb5bc78715c1e8b6047ab2675389b2bcc18b3a6499d90e74c0",
+		plugins:        plugins_1_14_0,
+	},
 	"1.14.2": {
+		nextVersion:    "1.14.3",
 		priorVersion:   "1.14.1",
 		dockerImageSHA: "fd5079792b93909db3adefa91e41c3995455013394f0197c7346786ae19079fc",
 		plugins:        plugins_1_14_0,
@@ -833,6 +863,25 @@ var Versions = map[string]release{
 	cache 30
 	reload
 }`},
+}
+
+var plugins_1_15_0 = map[string]plugin{
+	"errors":       plugins["errors"]["v3"],
+	"log":          plugins["log"]["v1"],
+	"health":       plugins["health"]["v1"],
+	"ready":        {},
+	"autopath":     {},
+	"kubernetes":   plugins["kubernetes"]["v8"],
+	"k8s_external": plugins["k8s_external"]["v2"],
+	"prometheus":   {},
+	"forward":      plugins["forward"]["v5"],
+	"cache":        plugins["cache"]["v4"],
+	"loop":         {},
+	"reload":       {},
+	"loadbalance":  {},
+	"hosts":        plugins["hosts"]["v1"],
+	"rewrite":      plugins["rewrite"]["v3"],
+	"transfer":     plugins["transfer"]["v1"],
 }
 
 var plugins_1_14_0 = map[string]plugin{

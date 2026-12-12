@@ -21,24 +21,32 @@ import (
 	"strings"
 	"testing"
 
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	apitesting "k8s.io/kubernetes/pkg/api/testing"
 	"k8s.io/kubernetes/pkg/apis/resource"
 	_ "k8s.io/kubernetes/pkg/apis/resource/install"
+	"k8s.io/kubernetes/pkg/features"
 	registry "k8s.io/kubernetes/pkg/registry/resource/deviceclass"
+	"k8s.io/kubernetes/test/declarative_validation/meta"
 	"k8s.io/utils/ptr"
 )
 
 func TestDeclarativeValidate(t *testing.T) {
 	for _, apiVersion := range apiVersions {
 		t.Run(apiVersion, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResourceCapacity, true)
 			ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
-				APIGroup:   "resource.k8s.io",
-				APIVersion: apiVersion,
-				Resource:   "deviceclasses",
+				APIGroup:          "resource.k8s.io",
+				APIVersion:        apiVersion,
+				Resource:          "deviceclasses",
+				IsResourceRequest: true,
+				Verb:              "create",
 			})
 
 			strategy := registry.Strategy
@@ -63,13 +71,13 @@ func TestDeclarativeValidate(t *testing.T) {
 				"name: invalid (uppercase)": {
 					input: mkDeviceClass(tweakName("Invalid-Name")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("metadata", "name"), "Invalid-Name", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+						field.Invalid(field.NewPath("metadata", "name"), "Invalid-Name", "").WithOrigin("format=k8s-long-name").MarkBeta(),
 					},
 				},
 				"name: invalid (start with dash)": {
 					input: mkDeviceClass(tweakName("-invalid")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("metadata", "name"), "-invalid", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+						field.Invalid(field.NewPath("metadata", "name"), "-invalid", "").WithOrigin("format=k8s-long-name").MarkBeta(),
 					},
 				},
 				"name: max length": {
@@ -78,7 +86,7 @@ func TestDeclarativeValidate(t *testing.T) {
 				"name: too long": {
 					input: mkDeviceClass(tweakName(strings.Repeat("a", 254))),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("metadata", "name"), strings.Repeat("a", 254), "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+						field.Invalid(field.NewPath("metadata", "name"), strings.Repeat("a", 254), "").WithOrigin("format=k8s-long-name").MarkBeta(),
 					},
 				},
 				// spec.selectors.
@@ -88,14 +96,14 @@ func TestDeclarativeValidate(t *testing.T) {
 				"too many selectors": {
 					input: mkDeviceClass(tweakSelectors(33)),
 					expectedErrs: field.ErrorList{
-						field.TooMany(field.NewPath("spec", "selectors"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+						field.TooMany(field.NewPath("spec", "selectors"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 					},
 				},
 				// spec.config
 				"too many configs": {
 					input: mkDeviceClass(tweakConfig(33)),
 					expectedErrs: field.ErrorList{
-						field.TooMany(field.NewPath("spec", "config"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+						field.TooMany(field.NewPath("spec", "config"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 					},
 				},
 				"valid: at limit configs": {
@@ -112,19 +120,19 @@ func TestDeclarativeValidate(t *testing.T) {
 				"invalid opaque driver, empty": {
 					input: mkDeviceClass(tweakConfigOpaqueDriver("")),
 					expectedErrs: field.ErrorList{
-						field.Required(field.NewPath("spec", "config").Index(0).Child("opaque", "driver"), "").MarkAlpha(),
+						field.Required(field.NewPath("spec", "config").Index(0).Child("opaque", "driver"), "").MarkBeta(),
 					},
 				},
 				"invalid opaque driver, too long": {
 					input: mkDeviceClass(tweakConfigOpaqueDriver(strings.Repeat("a", 64))),
 					expectedErrs: field.ErrorList{
-						field.TooLong(field.NewPath("spec", "config").Index(0).Child("opaque", "driver"), "", 63).WithOrigin("maxLength").MarkAlpha(),
+						field.TooLong(field.NewPath("spec", "config").Index(0).Child("opaque", "driver"), "", 63).WithOrigin("maxLength").MarkBeta(),
 					},
 				},
 				"invalid opaque driver, invalid character": {
 					input: mkDeviceClass(tweakConfigOpaqueDriver("dra_example.com")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "config").Index(0).Child("opaque", "driver"), "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "config").Index(0).Child("opaque", "driver"), "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 					},
 				},
 
@@ -135,31 +143,47 @@ func TestDeclarativeValidate(t *testing.T) {
 				"invalid extended resource name": {
 					input: mkDeviceClass(tweakExtendedResourceName("invalid_name")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "invalid_name", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "invalid_name", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name, no slash": {
 					input: mkDeviceClass(tweakExtendedResourceName("noslash")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "noslash", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "noslash", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name, kubernetes.io domain": {
 					input: mkDeviceClass(tweakExtendedResourceName("kubernetes.io/foo")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "kubernetes.io/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "kubernetes.io/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name, requests. prefix": {
 					input: mkDeviceClass(tweakExtendedResourceName("requests.example.com/foo")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "requests.example.com/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "requests.example.com/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name, too long": {
 					input: mkDeviceClass(tweakExtendedResourceName("example.com/" + strings.Repeat("a", 64))),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "example.com/"+strings.Repeat("a", 64), "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "example.com/"+strings.Repeat("a", 64), "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
+					},
+				},
+				// spec.extendedResourceRequest.capacity
+				"extendedResourceRequest-capacity: valid": {
+					input: mkDeviceClass(tweakExtendedResourceCapacityRequests(32, "1")),
+				},
+				"extendedResourceRequest-capacity: too many": {
+					input: mkDeviceClass(tweakExtendedResourceCapacityRequests(33, "1")),
+					expectedErrs: field.ErrorList{
+						field.TooMany(field.NewPath("spec", "extendedResourceRequest", "capacity", "requests"), 33, 32).WithOrigin("maxProperties"),
+					},
+				},
+				"extendedResourceRequest-capacity: negative": {
+					input: mkDeviceClass(tweakExtendedResourceCapacityRequests(1, "-1")),
+					expectedErrs: field.ErrorList{
+						field.Invalid(field.NewPath("spec", "extendedResourceRequest", "capacity", "requests").Key("dra.example.com/cap0"), "-1", "").WithOrigin("minimum"),
 					},
 				},
 				// TODO: Add more test cases
@@ -170,6 +194,9 @@ func TestDeclarativeValidate(t *testing.T) {
 					apitesting.VerifyValidationEquivalence(t, ctx, &tc.input, strategy, tc.expectedErrs)
 				})
 			}
+
+			obj := mkDeviceClass()
+			meta.RunObjectMetaTestCases(t, ctx, &obj, strategy, meta.WithStringentFinalizerValidation())
 		})
 	}
 }
@@ -177,10 +204,13 @@ func TestDeclarativeValidate(t *testing.T) {
 func TestDeclarativeValidateUpdate(t *testing.T) {
 	for _, apiVersion := range apiVersions {
 		t.Run(apiVersion, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResourceCapacity, true)
 			ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
-				APIGroup:   "resource.k8s.io",
-				APIVersion: apiVersion,
-				Resource:   "deviceclasses",
+				APIGroup:          "resource.k8s.io",
+				APIVersion:        apiVersion,
+				Resource:          "deviceclasses",
+				IsResourceRequest: true,
+				Verb:              "update",
 			})
 
 			strategy := registry.Strategy
@@ -210,7 +240,7 @@ func TestDeclarativeValidateUpdate(t *testing.T) {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakSelectors(33)),
 					expectedErrs: field.ErrorList{
-						field.TooMany(field.NewPath("spec", "selectors"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+						field.TooMany(field.NewPath("spec", "selectors"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 					},
 				},
 				"valid update: at limit configs": {
@@ -221,7 +251,7 @@ func TestDeclarativeValidateUpdate(t *testing.T) {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakConfig(33)),
 					expectedErrs: field.ErrorList{
-						field.TooMany(field.NewPath("spec", "config"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+						field.TooMany(field.NewPath("spec", "config"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 					},
 				},
 
@@ -234,35 +264,49 @@ func TestDeclarativeValidateUpdate(t *testing.T) {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakExtendedResourceName("invalid_name")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "invalid_name", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "invalid_name", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name update, no slash": {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakExtendedResourceName("noslash")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "noslash", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "noslash", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name update, kubernetes.io domain": {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakExtendedResourceName("kubernetes.io/foo")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "kubernetes.io/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "kubernetes.io/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name update, requests. prefix": {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakExtendedResourceName("requests.example.com/foo")),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "requests.example.com/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "requests.example.com/foo", "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
 					},
 				},
 				"invalid extended resource name update, too long": {
 					old:    mkDeviceClass(),
 					update: mkDeviceClass(tweakExtendedResourceName("example.com/" + strings.Repeat("a", 64))),
 					expectedErrs: field.ErrorList{
-						field.Invalid(field.NewPath("spec", "extendedResourceName"), "example.com/"+strings.Repeat("a", 64), "").WithOrigin("format=k8s-extended-resource-name").MarkAlpha(),
+						field.Invalid(field.NewPath("spec", "extendedResourceName"), "example.com/"+strings.Repeat("a", 64), "").WithOrigin("format=k8s-extended-resource-name").MarkBeta(),
+					},
+				},
+				"extendedResourceRequest-capacity: added, too many": {
+					old:    mkDeviceClass(),
+					update: mkDeviceClass(tweakExtendedResourceCapacityRequests(33, "1")),
+					expectedErrs: field.ErrorList{
+						field.TooMany(field.NewPath("spec", "extendedResourceRequest", "capacity", "requests"), 33, 32).WithOrigin("maxProperties"),
+					},
+				},
+				"extendedResourceRequest-capacity: changed to negative": {
+					old:    mkDeviceClass(tweakExtendedResourceCapacityRequests(1, "1")),
+					update: mkDeviceClass(tweakExtendedResourceCapacityRequests(1, "-1")),
+					expectedErrs: field.ErrorList{
+						field.Invalid(field.NewPath("spec", "extendedResourceRequest", "capacity", "requests").Key("dra.example.com/cap0"), "-1", "").WithOrigin("minimum"),
 					},
 				},
 				// TODO: Add more test cases
@@ -275,6 +319,9 @@ func TestDeclarativeValidateUpdate(t *testing.T) {
 					apitesting.VerifyUpdateValidationEquivalence(t, ctx, &tc.update, &tc.old, strategy, tc.expectedErrs)
 				})
 			}
+
+			updateObj := mkDeviceClass()
+			meta.RunObjectMetaUpdateTestCases(t, ctx, &updateObj, strategy, meta.WithStringentFinalizerValidation())
 		})
 	}
 }
@@ -371,5 +418,15 @@ func tweakExtendedResourceName(name string) func(*resource.DeviceClass) {
 	return func(dc *resource.DeviceClass) {
 		nameCopy := name
 		dc.Spec.ExtendedResourceName = &nameCopy
+	}
+}
+
+func tweakExtendedResourceCapacityRequests(count int, quantity string) func(*resource.DeviceClass) {
+	return func(dc *resource.DeviceClass) {
+		requests := make(map[resource.QualifiedName]apiresource.Quantity, count)
+		for i := range count {
+			requests[resource.QualifiedName(fmt.Sprintf("dra.example.com/cap%d", i))] = apiresource.MustParse(quantity)
+		}
+		dc.Spec.ExtendedResourceRequest = &resource.ExtendedResourceRequest{Capacity: &resource.CapacityRequirements{Requests: requests}}
 	}
 }

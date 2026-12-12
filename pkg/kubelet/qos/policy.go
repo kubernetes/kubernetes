@@ -20,6 +20,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	resourcehelper "k8s.io/component-helpers/resource"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/types"
@@ -64,7 +65,7 @@ func GetContainerOOMScoreAdjust(pod *v1.Pod, container *v1.Container, memoryCapa
 	// which use more than their request will have an OOM score of 1000 and will be prime
 	// targets for OOM kills.
 	// Note that this is a heuristic, it won't work if a container has many small processes.
-	containerMemReq := container.Resources.Requests.Memory().Value()
+	containerMemReq := getEffectiveContainerMemoryRequest(pod, container)
 
 	var oomScoreAdjust, remainingReqPerContainer int64
 	// When PodLevelResources feature is enabled, the OOM score adjustment formula is modified
@@ -74,31 +75,23 @@ func GetContainerOOMScoreAdjust(pod *v1.Pod, container *v1.Container, memoryCapa
 	// adjustment. Otherwise, only container-level memory requests are used. See
 	// https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/2837-pod-level-resource-spec/README.md#oom-score-adjustment
 	// for more details.
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources) &&
-		resourcehelper.IsPodLevelRequestsSet(pod) {
-		// TODO(ndixita): Refactor to use this formula in all cases, as
-		// remainingReqPerContainer will be 0 when pod-level resources are not set.
+	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources) && pod.Spec.Resources != nil {
 		remainingReqPerContainer = remainingPodMemReqPerContainer(pod)
-		oomScoreAdjust = 1000 - (1000 * (containerMemReq + remainingReqPerContainer) / memoryCapacity)
-	} else {
-		oomScoreAdjust = 1000 - (1000*containerMemReq)/memoryCapacity
 	}
+	oomScoreAdjust = 1000 - (1000 * (containerMemReq + remainingReqPerContainer) / memoryCapacity)
 
 	// adapt the sidecarContainer memoryRequest for OOM ADJ calculation
 	// calculate the oom score adjustment based on: max-memory( currentSideCarContainer , min-memory(regular containers) ) .
 	if isSidecarContainer(pod, container) {
 		// check min memory quantity in regular containers
-		minMemoryRequest := minRegularContainerMemory(*pod)
+		minMemoryRequest := minRegularContainerMemory(pod)
 
 		// When calculating minMemoryOomScoreAdjust for sidecar containers with PodLevelResources enabled,
 		// we add the per-container share of unallocated pod memory requests to the minimum memory request.
 		// This ensures the OOM score adjustment i.e. minMemoryOomScoreAdjust
 		// calculation remains consistent
 		//  with how we handle pod-level memory requests for regular containers.
-		if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources) &&
-			resourcehelper.IsPodLevelRequestsSet(pod) {
-			minMemoryRequest += remainingReqPerContainer
-		}
+		minMemoryRequest += remainingReqPerContainer
 		minMemoryOomScoreAdjust := 1000 - (1000*minMemoryRequest)/memoryCapacity
 		// the OOM adjustment for sidecar container will match
 		// or fall below the OOM score adjustment of regular containers in the Pod.
@@ -132,4 +125,51 @@ func isSidecarContainer(pod *v1.Pod, container *v1.Container) bool {
 		}
 	}
 	return false
+}
+
+// getEffectiveContainerMemoryRequest returns the effective container memory request,
+// including DRA memory allocations if the feature is enabled.
+func getEffectiveContainerMemoryRequest(pod *v1.Pod, container *v1.Container) int64 {
+	memReq := container.Resources.Requests.Memory().Value()
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
+		return memReq
+	}
+	return memReq + extraNodeAllocatableMemoryRequest(pod, container.Name)
+}
+
+// extraNodeAllocatableMemoryRequest returns the memory of the container's
+// pod.Status.ExtraNodeAllocatableResources entry, plus its part of the shared extra memory.
+func extraNodeAllocatableMemoryRequest(pod *v1.Pod, containerName string) int64 {
+	containerReq := resourcehelper.GetExtraNodeAllocatableResourcesRequests(pod, containerName)
+	return containerReq.Memory().Value() + sharedExtraMemory(pod, containerName)
+}
+
+// sharedExtraMemory returns the part of the shared extra memory that counts toward the container,
+// such as a DRA device that several containers use. The containers split it in proportion to how much of it each one can access.
+func sharedExtraMemory(pod *v1.Pod, containerName string) int64 {
+	// containerSharedMemory returns the shared memory that the container can access.
+	containerSharedMemory := func(name string) int64 {
+		accessible := resourcehelper.GetPodScopedExtraNodeAllocatableResourcesRequests(pod, name)[v1.ResourceMemory]
+		return accessible.Value()
+	}
+	accessible := containerSharedMemory(containerName)
+	if accessible == 0 {
+		return 0
+	}
+	var totalAccessible int64
+	for c, containerType := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
+		// Non-restartable init containers finish before the other containers start, so they do not
+		// compete with them for the memory.
+		if containerType == podutil.InitContainers && !podutil.IsRestartableInitContainer(c) {
+			continue
+		}
+		totalAccessible += containerSharedMemory(c.Name)
+	}
+	podShared := resourcehelper.GetPodScopedExtraNodeAllocatableResourcesRequests(pod, "")
+	podSharedMem := podShared.Memory().Value()
+	// No container gets more than it can access.
+	if podSharedMem >= totalAccessible {
+		return accessible
+	}
+	return int64(float64(accessible) * (float64(podSharedMem) / float64(totalAccessible)))
 }

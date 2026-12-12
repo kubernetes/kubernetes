@@ -3,7 +3,7 @@
 
 // Package tracetransform provides conversion functionality for the otlptrace
 // exporters.
-package tracetransform // import "go.opentelemetry.io/otel/exporters/otlp/otlptrace/internal/tracetransform"
+package tracetransform
 
 import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -46,7 +46,7 @@ func ResourceAttributes(res *resource.Resource) []*commonpb.KeyValue {
 
 // KeyValue transforms an attribute KeyValue into an OTLP key-value.
 func KeyValue(kv attribute.KeyValue) *commonpb.KeyValue {
-	return &commonpb.KeyValue{Key: string(kv.Key), Value: Value(kv.Value)}
+	return &commonpb.KeyValue{Key: validUTF8(string(kv.Key)), Value: Value(kv.Value)}
 }
 
 // Value transforms an attribute Value into an OTLP AnyValue.
@@ -84,9 +84,7 @@ func Value(v attribute.Value) *commonpb.AnyValue {
 			},
 		}
 	case attribute.STRING:
-		av.Value = &commonpb.AnyValue_StringValue{
-			StringValue: v.AsString(),
-		}
+		setString(av, v.AsString())
 	case attribute.BYTESLICE:
 		av.Value = &commonpb.AnyValue_BytesValue{
 			BytesValue: v.AsByteSlice(),
@@ -95,6 +93,12 @@ func Value(v attribute.Value) *commonpb.AnyValue {
 		av.Value = &commonpb.AnyValue_ArrayValue{
 			ArrayValue: &commonpb.ArrayValue{
 				Values: values(v.AsSlice()),
+			},
+		}
+	case attribute.MAP:
+		av.Value = &commonpb.AnyValue_KvlistValue{
+			KvlistValue: &commonpb.KeyValueList{
+				Values: KeyValues(v.AsMap()),
 			},
 		}
 	case attribute.STRINGSLICE:
@@ -150,12 +154,10 @@ func float64SliceValues(vals []float64) []*commonpb.AnyValue {
 
 func stringSliceValues(vals []string) []*commonpb.AnyValue {
 	converted := make([]*commonpb.AnyValue, len(vals))
+	backing := make([]commonpb.AnyValue, len(vals))
 	for i, v := range vals {
-		converted[i] = &commonpb.AnyValue{
-			Value: &commonpb.AnyValue_StringValue{
-				StringValue: v,
-			},
-		}
+		setString(&backing[i], v)
+		converted[i] = &backing[i]
 	}
 	return converted
 }

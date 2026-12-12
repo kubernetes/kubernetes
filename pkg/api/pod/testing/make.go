@@ -127,6 +127,16 @@ func SetActiveDeadlineSeconds(deadline int64) Tweak {
 func SetServiceAccountName(name string) Tweak {
 	return func(pod *api.Pod) {
 		pod.Spec.ServiceAccountName = name
+		pod.Spec.DeprecatedServiceAccount = name //nolint:staticcheck // SA1019 to match defaulting
+	}
+}
+
+// SetDeprecatedServiceAccount should only be used to test that validation ensures
+// defaulting works correctly. SetServiceAccountName sets it correctly for other
+// test cases.
+func SetDeprecatedServiceAccount(name string) Tweak {
+	return func(pod *api.Pod) {
+		pod.Spec.DeprecatedServiceAccount = name //nolint:staticcheck // SA1019 for testing
 	}
 }
 
@@ -139,6 +149,12 @@ func SetSecurityContext(ctx *api.PodSecurityContext) Tweak {
 func SetHostNetwork(b bool) Tweak {
 	return func(pod *api.Pod) {
 		pod.Spec.HostNetwork = b
+	}
+}
+
+func SetPodNetwork(network api.PodNetwork) Tweak {
+	return func(pod *api.Pod) {
+		pod.Spec.PodNetwork = &network
 	}
 }
 
@@ -286,6 +302,12 @@ func SetSchedulingGroup(schedulingGroup *api.PodSchedulingGroup) Tweak {
 	}
 }
 
+func SetEvictionResponders(evictionResponders ...api.EvictionResponder) Tweak {
+	return func(pod *api.Pod) {
+		pod.Spec.EvictionResponders = evictionResponders
+	}
+}
+
 func MakeContainer(name string, tweaks ...TweakContainer) api.Container {
 	cnr := api.Container{
 		Name: name, Image: "image", ImagePullPolicy: "IfNotPresent",
@@ -309,6 +331,24 @@ func SetContainerImage(image string) TweakContainer {
 func SetContainerLifecycle(lifecycle api.Lifecycle) TweakContainer {
 	return func(cnr *api.Container) {
 		cnr.Lifecycle = &lifecycle
+	}
+}
+
+func SetContainerLivenessProbe(probe api.Probe) TweakContainer {
+	return func(cnr *api.Container) {
+		cnr.LivenessProbe = &probe
+	}
+}
+
+func SetContainerReadinessProbe(probe api.Probe) TweakContainer {
+	return func(cnr *api.Container) {
+		cnr.ReadinessProbe = &probe
+	}
+}
+
+func SetContainerStartupProbe(probe api.Probe) TweakContainer {
+	return func(cnr *api.Container) {
+		cnr.StartupProbe = &probe
 	}
 }
 

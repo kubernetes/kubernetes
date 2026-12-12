@@ -20,16 +20,14 @@ package kuberuntime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
-	cadvisorv1 "github.com/google/cadvisor/info/v1"
+	cadvisorv1 "github.com/google/cadvisor/lib/model"
 	libcontainercgroups "github.com/opencontainers/cgroups"
 
 	v1 "k8s.io/api/core/v1"
@@ -45,6 +43,7 @@ import (
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/qos"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/utils/ptr"
@@ -96,32 +95,56 @@ func (m *kubeGenericRuntimeManager) generateLinuxContainerConfig(ctx context.Con
 	return lc, nil
 }
 
-// getCPULimit returns the memory limit for the container to be used to calculate
+// getCPULimit returns the CPU limit for the container to be used to calculate
 // Linux Container Resources.
-func getCPULimit(pod *v1.Pod, container *v1.Container) *resource.Quantity {
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		// When container-level CPU limit is not set, the pod-level
-		// limit is used in the calculation for components relying on linux resource limits
-		// to be set.
-		if container.Resources.Limits.Cpu().IsZero() {
+func getCPULimit(pod *v1.Pod, container *v1.Container, extraNodeAllocatableLimits v1.ResourceList) *resource.Quantity {
+	// When container-level CPU limit is not set, the pod-level
+	// limit is used in the calculation for components relying on linux resource limits
+	// to be set.
+	if container.Resources.Limits.Cpu().IsZero() {
+		if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && pod.Spec.Resources != nil {
 			return pod.Spec.Resources.Limits.Cpu()
 		}
 	}
-	return container.Resources.Limits.Cpu()
+	limit := container.Resources.Limits.Cpu()
+	extraNodeAllocatableCPULimit, exists := extraNodeAllocatableLimits[v1.ResourceCPU]
+	if limit.IsZero() || !exists || extraNodeAllocatableCPULimit.IsZero() {
+		return limit
+	}
+	// Only add DRA values to limits if limits are explicitly specified in the container spec.
+	// If not, we retain the current defaults which is setting to pod-level limits if specified, or unlimited.
+	if origContainer := kubecontainer.GetContainerSpec(pod, container.Name); origContainer != nil && origContainer.Resources.Limits.Cpu().IsZero() {
+		return limit
+	}
+	q := limit.DeepCopy()
+	q.Add(extraNodeAllocatableCPULimit)
+	return &q
 }
 
 // getMemoryLimit returns the memory limit for the container to be used to calculate
 // Linux Container Resources.
-func getMemoryLimit(pod *v1.Pod, container *v1.Container) *resource.Quantity {
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		// When container-level memory limit is not set, the pod-level
-		// limit is used in the calculation for components relying on linux resource limits
-		// to be set.
-		if container.Resources.Limits.Memory().IsZero() {
+func getMemoryLimit(pod *v1.Pod, container *v1.Container, extraNodeAllocatableLimits v1.ResourceList) *resource.Quantity {
+	// When container-level memory limit is not set, the pod-level
+	// limit is used in the calculation for components relying on linux resource limits
+	// to be set.
+	if container.Resources.Limits.Memory().IsZero() {
+		if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && pod.Spec.Resources != nil {
 			return pod.Spec.Resources.Limits.Memory()
 		}
 	}
-	return container.Resources.Limits.Memory()
+	limit := container.Resources.Limits.Memory()
+	extraNodeAllocatableMemoryLimit, exists := extraNodeAllocatableLimits[v1.ResourceMemory]
+	if limit.IsZero() || !exists || extraNodeAllocatableMemoryLimit.IsZero() {
+		return limit
+	}
+	// Only add DRA values to limits if limits are explicitly specified in the container spec.
+	// If not, we retain the current defaults which is setting to pod-level limits if specified, or unlimited.
+	if origContainer := kubecontainer.GetContainerSpec(pod, container.Name); origContainer != nil && origContainer.Resources.Limits.Memory().IsZero() {
+		return limit
+	}
+	q := limit.DeepCopy()
+	q.Add(extraNodeAllocatableMemoryLimit)
+	return &q
 }
 
 // generateLinuxContainerResources generates linux container resources config for runtime
@@ -133,19 +156,36 @@ func (m *kubeGenericRuntimeManager) generateLinuxContainerResources(ctx context.
 		cpuRequest = container.Resources.Requests.Cpu()
 	}
 
-	memoryLimit := getMemoryLimit(pod, container)
-	cpuLimit := getCPULimit(pod, container)
+	var extraNodeAllocatableLimits, extraNodeAllocatableRequests v1.ResourceList
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRANodeAllocatableResources) {
+		extraNodeAllocatableLimits = resourcehelper.GetExtraNodeAllocatableResourcesLimits(pod, container.Name)
+		extraNodeAllocatableRequests = resourcehelper.GetExtraNodeAllocatableResourcesRequests(pod, container.Name)
+	}
+	memoryLimit := getMemoryLimit(pod, container, extraNodeAllocatableLimits)
+	cpuLimit := getCPULimit(pod, container, extraNodeAllocatableLimits)
+
+	// If request is not specified, default it to CPU limit without DRA allocations to prevent
+	// calculateLinuxResources from falling back to the DRA-inflated cpuLimit.
+	if cpuRequest == nil {
+		cpuRequest = getCPULimit(pod, container, nil)
+	}
+	// Unlike limits, a request that is omitted in the spec is zero, so DRA requests are always added.
+	if extraCPURequest := extraNodeAllocatableRequests.Cpu(); !extraCPURequest.IsZero() {
+		q := *cpuRequest
+		q.Add(*extraCPURequest)
+		cpuRequest = &q
+	}
 
 	// If pod has exclusive cpu and the container in question has integer cpu requests
 	// the cfs quota will not be enforced
-	disableCPUQuota := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DisableCPUQuotaWithExclusiveCPUs) && m.containerManager.ContainerHasExclusiveCPUs(pod, container)
-	logger.V(5).Info("Enforcing CFS quota", "pod", klog.KObj(pod), "unlimited", disableCPUQuota)
-	lcr := m.calculateLinuxResources(cpuRequest, cpuLimit, memoryLimit, disableCPUQuota)
+	hasExclusiveCPUs := m.containerManager.ContainerHasExclusiveCPUs(logger, pod, container)
+	logger.V(5).Info("Enforcing CFS quota", "pod", klog.KObj(pod), "unlimited", hasExclusiveCPUs)
+	lcr := m.calculateLinuxResources(cpuRequest, cpuLimit, memoryLimit, hasExclusiveCPUs)
 
 	lcr.OomScoreAdj = int64(qos.GetContainerOOMScoreAdjust(pod, container,
 		int64(m.machineInfo.MemoryCapacity)))
 
-	lcr.HugepageLimits = GetHugepageLimitsFromResources(ctx, pod, container.Resources)
+	lcr.HugepageLimits = GetHugepageLimitsFromResources(ctx, pod, container.Resources, extraNodeAllocatableLimits)
 
 	// Configure swap for the container
 	m.configureContainerSwapResources(ctx, lcr, pod, container)
@@ -153,41 +193,65 @@ func (m *kubeGenericRuntimeManager) generateLinuxContainerResources(ctx context.
 	// Set memory.min and memory.high to enforce MemoryQoS
 	if enforceMemoryQoS {
 		unified := map[string]string{}
-		memoryRequest := container.Resources.Requests.Memory().Value()
-		memoryLimit := container.Resources.Limits.Memory().Value()
-		if memoryRequest != 0 && m.memoryReservationPolicy == kubeletconfiginternal.TieredReservationMemoryReservationPolicy {
-			// Guaranteed pods get memory.min (hard protection).
-			// Burstable pods get memory.low (soft protection).
-			if kubeapiqos.GetPodQOS(pod) == v1.PodQOSGuaranteed {
+		memoryRequestSpec := container.Resources.Requests.Memory().Value()
+		memoryRequest := memoryRequestSpec + extraNodeAllocatableRequests.Memory().Value()
+		memoryLimitSpec := container.Resources.Limits.Memory().Value()
+		qosClass := kubeapiqos.GetPodQOS(pod)
+		// DRA overhead can make requests positive even for containers in BestEffort pods.
+		// Preserve the existing TieredReservation behavior for compatibility.
+		if memoryRequest != 0 && m.memoryReservationPolicy.EnforcesMemoryProtection() &&
+			(qosClass != v1.PodQOSBestEffort || m.memoryReservationPolicy == kubeletconfiginternal.TieredReservationMemoryReservationPolicy) {
+			switch m.memoryReservationPolicy {
+			case kubeletconfiginternal.HardMemoryReservationPolicy:
 				unified[cm.Cgroup2MemoryMin] = strconv.FormatInt(memoryRequest, 10)
-			} else {
+			case kubeletconfiginternal.SoftMemoryReservationPolicy:
 				unified[cm.Cgroup2MemoryLow] = strconv.FormatInt(memoryRequest, 10)
+			case kubeletconfiginternal.TieredReservationMemoryReservationPolicy:
+				if qosClass == v1.PodQOSGuaranteed {
+					unified[cm.Cgroup2MemoryMin] = strconv.FormatInt(memoryRequest, 10)
+				} else {
+					unified[cm.Cgroup2MemoryLow] = strconv.FormatInt(memoryRequest, 10)
+				}
 			}
 		} else {
 			unified[cm.Cgroup2MemoryMin] = "0"
 			unified[cm.Cgroup2MemoryLow] = "0"
 		}
-
-		// Skip memory.high only for equal, positive memory request/limit (container guaranteed memory).
-		// For Burstable pods, memory.high uses the memory limit, for BestEffort pods (request=limit=0), node allocatable is used.
-		if memoryRequest != memoryLimit || memoryRequest == 0 {
+		// When PodLevelResources is active and the container has no memory limit,
+		// skip container-level memory.high — the pod cgroup's memory.high handles
+		// throttling hierarchically (kernel walks ancestors in try_charge_memcg).
+		skipContainerMemoryHigh := memoryLimitSpec == 0 &&
+			utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) &&
+			pod.Spec.Resources != nil &&
+			!pod.Spec.Resources.Limits.Memory().IsZero()
+		if m.memoryThrottlingFactor != nil && !skipContainerMemoryHigh && (memoryRequestSpec != memoryLimitSpec || memoryRequestSpec == 0) {
+			memoryLimitVal := memoryLimitSpec
+			if _, exists := extraNodeAllocatableLimits[v1.ResourceMemory]; exists && memoryLimit != nil && memoryLimitSpec != 0 {
+				// memoryLimit computed above should include DRA already.
+				// We use the DRA-inflated memory limit to calculate the throttling threshold (memory.high)
+				// so that Burstable pods are not throttled early at their standard Spec limit.
+				// However, the QoS classification remains strictly based on the pure spec requests and limits
+				// and does not consider DRA. With DRA node allocatable claims, we continue to
+				// 1. Skip setting memory.high for guaranteed pods.
+				// 2. Set memory.high based on node memory capacity for besteffort pods.
+				memoryLimitVal = memoryLimit.Value()
+			}
 			// The formula for memory.high for container cgroup is modified in Alpha stage of the feature in K8s v1.27.
 			// It will be set based on formula:
 			// `memory.high=floor[(requests.memory + memory throttling factor * (limits.memory or node allocatable memory - requests.memory))/pageSize] * pageSize`
-			// where default value of memory throttling factor is set to 0.9
 			// More info: https://git.k8s.io/enhancements/keps/sig-node/2570-memory-qos
 			memoryHigh := int64(0)
-			if memoryLimit != 0 {
+			if memoryLimitVal != 0 {
 				memoryHigh = int64(math.Floor(
 					float64(memoryRequest)+
-						(float64(memoryLimit)-float64(memoryRequest))*float64(m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
+						(float64(memoryLimitVal)-float64(memoryRequest))*float64(*m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
 			} else {
 				allocatable := m.getNodeAllocatable()
 				allocatableMemory, ok := allocatable[v1.ResourceMemory]
 				if ok && allocatableMemory.Value() > 0 {
 					memoryHigh = int64(math.Floor(
 						float64(memoryRequest)+
-							(float64(allocatableMemory.Value())-float64(memoryRequest))*float64(m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
+							(float64(allocatableMemory.Value())-float64(memoryRequest))*(*m.memoryThrottlingFactor))/float64(defaultPageSize)) * defaultPageSize
 				}
 			}
 			if memoryHigh != 0 && memoryHigh > memoryRequest {
@@ -218,48 +282,180 @@ func (m *kubeGenericRuntimeManager) generateLinuxContainerResources(ctx context.
 }
 
 // configureContainerSwapResources configures the swap resources for a specified (linux) container.
-// Swap is only configured if a swap cgroup controller is available and the NodeSwap feature gate is enabled.
+// Swap is only configured if a swap cgroup controller is available.
 func (m *kubeGenericRuntimeManager) configureContainerSwapResources(ctx context.Context, lcr *runtimeapi.LinuxContainerResources, pod *v1.Pod, container *v1.Container) {
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.WorkloadControlledSwap) {
+		// KEP-5359: the swap limit is a single number derived by effectiveSwapLimit,
+		// shared with the in-place resize path so creation and resize agree.
+		if !m.nodeSwapEnabled() {
+			// Warn only on container creation (when container points to the pod spec entry).
+			// The in-place resize path passes a synthetic container copy (see updatePodContainerResources).
+			explicit := false
+			if spec := kubecontainer.GetContainerSpec(pod, container.Name); spec != nil && spec == container {
+				explicit = cm.HasExplicitSwapLimit(pod, spec)
+			}
+			if explicit && m.recorder != nil {
+				m.recordContainerEvent(ctx, pod, container, "", v1.EventTypeWarning, events.SwapLimitNotEnforced,
+					"Container %s has a swap limit (resources.limits.swap on the container or the pod) but this node cannot enforce it (swapBehavior=%q, cgroup v2: %t, swap controller: %t)",
+					container.Name, m.memorySwapBehavior, isCgroup2UnifiedMode(), m.getSwapControllerAvailable())
+			}
+			if m.getSwapControllerAvailable() {
+				swapConfigurationHelper := newSwapConfigurationHelper(*m.machineInfo, m.getSwapControllerAvailable)
+				swapConfigurationHelper.ConfigureNoSwap(ctx, lcr)
+			}
+			return
+		}
+		if spec := kubecontainer.GetContainerSpec(pod, container.Name); spec != nil && spec == container {
+			// Container creation only, as above.
+			m.warnSwapLimitAbovePodLimit(ctx, pod, container)
+		}
+		swapConfigurationHelper := newSwapConfigurationHelper(*m.machineInfo, m.getSwapControllerAvailable)
+		swapConfigurationHelper.configureSwap(ctx, lcr, formatSwapLimit(m.effectiveSwapLimit(pod, container)))
+		return
+	}
+
 	if !m.getSwapControllerAvailable() {
 		return
 	}
 
 	swapConfigurationHelper := newSwapConfigurationHelper(*m.machineInfo, m.getSwapControllerAvailable)
+
 	// NOTE(ehashman): Behavior is defined in the opencontainers runtime spec:
 	// https://github.com/opencontainers/runtime-spec/blob/1c3f411f041711bbeecf35ff7e93461ea6789220/config-linux.md#memory
 	switch m.GetContainerSwapBehavior(pod, container) {
 	case types.NoSwap:
 		swapConfigurationHelper.ConfigureNoSwap(ctx, lcr)
 	case types.LimitedSwap:
-		swapConfigurationHelper.ConfigureLimitedSwap(ctx, lcr, pod, container)
+		swapConfigurationHelper.ConfigureLimitedSwap(ctx, lcr, container)
 	default:
 		swapConfigurationHelper.ConfigureNoSwap(ctx, lcr)
 	}
 }
 
+// nodeSwapEnabled reports whether this kubelet can configure swap at all.
+func (m *kubeGenericRuntimeManager) nodeSwapEnabled() bool {
+	if !cm.IsSwapBehaviorEnabled(m.memorySwapBehavior) {
+		return false
+	}
+	if !m.getSwapControllerAvailable() {
+		return false
+	}
+	return isCgroup2UnifiedMode()
+}
+
+// limitedSwapPodLimit returns the swap limit that LimitedSwap puts on the pod
+// cgroup of a pod with pod-level resources (see cm.ApplyPodLevelSwapConfig),
+// and whether one applies. A pod-level limits.swap replaces it.
+func (m *kubeGenericRuntimeManager) limitedSwapPodLimit(pod *v1.Pod) (int64, bool) {
+	if !m.workloadSwapLimitsEnabled() || types.SwapBehavior(m.memorySwapBehavior) != types.LimitedSwap {
+		return 0, false
+	}
+	if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) || !resourcehelper.IsPodLevelResourcesSet(pod) || cm.HasExplicitSwapLimit(pod, nil) {
+		return 0, false
+	}
+	eligible, podMemoryRequest := cm.IsPodEligibleForSwap(pod)
+	if !eligible {
+		return 0, true
+	}
+	limit, err := cm.CalcSwapForBurstablePods(podMemoryRequest, int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
+	if err != nil {
+		return 0, true
+	}
+	return limit, true
+}
+
+// warnSwapLimitAbovePodLimit emits SwapLimitNotEnforced when container declares
+// a limits.swap above the swap limit LimitedSwap put on its pod cgroup. The
+// pod cgroup caps the container, so the declared limit is not fully available
+// until the pod sets its own limits.swap.
+func (m *kubeGenericRuntimeManager) warnSwapLimitAbovePodLimit(ctx context.Context, pod *v1.Pod, container *v1.Container) {
+	declared, ok := container.Resources.Limits[v1.ResourceSwap]
+	if !ok || m.recorder == nil {
+		return
+	}
+	podLimit, capped := m.limitedSwapPodLimit(pod)
+	if !capped || declared.Value() <= podLimit {
+		return
+	}
+	m.recordContainerEvent(ctx, pod, container, "", v1.EventTypeWarning, events.SwapLimitNotEnforced,
+		"Container %s resources.limits.swap (%s) exceeds the pod swap limit (%s) that LimitedSwap calculates for a pod with pod-level resources; set resources.limits.swap on the pod to raise it",
+		container.Name, declared.String(), resource.NewQuantity(podLimit, resource.BinarySI).String())
+}
+
+// swapLimitMax is the effectiveSwapLimit of a container whose memory.swap.max
+// is "max": LimitedSwap leaves a container without a memory request unbounded
+// when pod-level resources are set, and the pod cgroup caps its swap.
+const swapLimitMax = int64(math.MaxInt64)
+
+func formatSwapLimit(limit int64) string {
+	if limit == swapLimitMax {
+		return cm.Cgroup2MaxSwapLimit
+	}
+	return strconv.FormatInt(limit, 10)
+}
+
+// effectiveSwapLimit returns the memory.swap.max value (bytes) the kubelet
+// intends for container. It is evaluated against whatever resources are on the
+// given pod/container, so the resize path can call it with actuated copies as
+// well as the desired spec. It returns 0 when the node cannot enforce swap
+// (see nodeSwapEnabled).
+//
+// Precedence (KEP-5359 "workload swap wins"):
+//  1. container resources.limits.swap
+//  2. pod resources.limits.swap (PodLevelResources)
+//  3. node mode default: the LimitedSwap value (proportional to the memory
+//     request, or swapLimitMax), otherwise 0
+func (m *kubeGenericRuntimeManager) effectiveSwapLimit(pod *v1.Pod, container *v1.Container) int64 {
+	if !m.nodeSwapEnabled() {
+		return 0
+	}
+	if q, ok := container.Resources.Limits[v1.ResourceSwap]; ok {
+		return q.Value()
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) {
+		if limit, ok := cm.PodSwapLimit(pod); ok {
+			return limit
+		}
+	}
+	// Same derivation as ConfigureLimitedSwap, which serves this case when the
+	// WorkloadControlledSwap gate is off.
+	if types.SwapBehavior(m.memorySwapBehavior) != types.LimitedSwap || !cm.IsContainerEligibleForSwap(pod, container) {
+		return 0
+	}
+	memoryRequest := container.Resources.Requests.Memory()
+	if memoryRequest.IsZero() {
+		return swapLimitMax
+	}
+	limit, err := cm.CalcSwapForBurstablePods(memoryRequest.Value(), int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
+	if err != nil {
+		return 0
+	}
+	return limit
+}
+
 // GetContainerSwapBehavior checks what swap behavior should be configured for a container,
 // considering the requirements for enabling swap.
 func (m *kubeGenericRuntimeManager) GetContainerSwapBehavior(pod *v1.Pod, container *v1.Container) types.SwapBehavior {
-	c := types.SwapBehavior(m.memorySwapBehavior)
-	if c == types.LimitedSwap {
-		if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.NodeSwap) || !m.getSwapControllerAvailable() {
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.WorkloadControlledSwap) {
+		if !m.nodeSwapEnabled() {
 			return types.NoSwap
 		}
-
-		if !isCgroup2UnifiedMode() {
-			return types.NoSwap
+		// A nil container asks about the node.
+		if container == nil {
+			return types.SwapBehavior(m.memorySwapBehavior)
 		}
-
-		if types.IsCriticalPod(pod) {
-			return types.NoSwap
+		if cm.HasExplicitSwapLimit(pod, container) {
+			return types.WorkloadControlledSwap
 		}
-		podQos := kubeapiqos.GetPodQOS(pod)
-		containerDoesNotRequestMemory := container.Resources.Requests.Memory().IsZero() && container.Resources.Limits.Memory().IsZero()
-		memoryRequestEqualsToLimit := container.Resources.Requests.Memory().Cmp(*container.Resources.Limits.Memory()) == 0
-		if podQos != v1.PodQOSBurstable || containerDoesNotRequestMemory || memoryRequestEqualsToLimit {
-			return types.NoSwap
-		}
-		return c
+		// Without a swap limit from the workload the node mode decides: the
+		// LimitedSwap rules below, and no swap on a WorkloadControlledSwap node.
+	}
+	if types.SwapBehavior(m.memorySwapBehavior) == types.LimitedSwap &&
+		m.getSwapControllerAvailable != nil &&
+		m.getSwapControllerAvailable() &&
+		isCgroup2UnifiedMode() &&
+		cm.IsContainerEligibleForSwap(pod, container) {
+		return types.LimitedSwap
 	}
 	return types.NoSwap
 }
@@ -289,7 +485,7 @@ func (m *kubeGenericRuntimeManager) generateUpdatePodSandboxResourcesRequest(san
 }
 
 // calculateLinuxResources will create the linuxContainerResources type based on the provided CPU and memory resource requests, limits
-func (m *kubeGenericRuntimeManager) calculateLinuxResources(cpuRequest, cpuLimit, memoryLimit *resource.Quantity, disableCPUQuota bool) *runtimeapi.LinuxContainerResources {
+func (m *kubeGenericRuntimeManager) calculateLinuxResources(cpuRequest, cpuLimit, memoryLimit *resource.Quantity, hasExclusiveCPUs bool) *runtimeapi.LinuxContainerResources {
 	resources := runtimeapi.LinuxContainerResources{}
 	var cpuShares int64
 
@@ -321,7 +517,8 @@ func (m *kubeGenericRuntimeManager) calculateLinuxResources(cpuRequest, cpuLimit
 		}
 		cpuQuota := cm.MilliCPUToQuota(cpuLimit.MilliValue(), cpuPeriod)
 		resources.CpuQuota = cpuQuota
-		if disableCPUQuota {
+		// If pod has exclusive cpu the sandbox will not have cfs quota enforced
+		if hasExclusiveCPUs {
 			resources.CpuQuota = int64(-1)
 		}
 		resources.CpuPeriod = cpuPeriod
@@ -340,7 +537,7 @@ func (m *kubeGenericRuntimeManager) calculateLinuxResources(cpuRequest, cpuLimit
 }
 
 // GetHugepageLimitsFromResources returns limits of each hugepages from resources.
-func GetHugepageLimitsFromResources(ctx context.Context, pod *v1.Pod, containerResources v1.ResourceRequirements) []*runtimeapi.HugepageLimit {
+func GetHugepageLimitsFromResources(ctx context.Context, pod *v1.Pod, containerResources v1.ResourceRequirements, extraNodeAllocatableLimits v1.ResourceList) []*runtimeapi.HugepageLimit {
 	var hugepageLimits []*runtimeapi.HugepageLimit
 
 	// For each page size, limit to 0.
@@ -355,7 +552,7 @@ func GetHugepageLimitsFromResources(ctx context.Context, pod *v1.Pod, containerR
 
 	// When hugepage limits are specified at pod level and no hugepage limits are
 	// specified at container level, the container's cgroup will reflect the pod level limit.
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && resourcehelper.IsPodLevelResourcesSet(pod) {
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && pod.Spec.Resources != nil {
 		for limitName, limitAmount := range pod.Spec.Resources.Limits {
 			readAndDefineRequiredHugepageLimit(ctx, requiredHugepageLimits, limitName, limitAmount)
 		}
@@ -366,6 +563,40 @@ func GetHugepageLimitsFromResources(ctx context.Context, pod *v1.Pod, containerR
 	// in the container's cgroup values.
 	for resourceObj, amountObj := range containerResources.Limits {
 		readAndDefineRequiredHugepageLimit(ctx, requiredHugepageLimits, resourceObj, amountObj)
+	}
+
+	// Apply DRA hugepage allocations, even if container spec limits are omitted.
+	// Unlike CPU/Memory (which default to unlimited), hugepages default to 0 (disallowed)
+	// when its not specified in the spec.
+	// We must explicitly set the limit to the DRA allocation to allow container processes
+	// to allocate hugepages when pod-level limits are absent.
+	for resourceObj, amountObj := range extraNodeAllocatableLimits {
+		if v1helper.IsHugePageResourceName(resourceObj) {
+			pageSize, err := v1helper.HugePageSizeFromResourceName(resourceObj)
+			if err != nil {
+				continue
+			}
+			sizeString, err := v1helper.HugePageUnitSizeFromByteSize(pageSize.Value())
+			if err != nil {
+				continue
+			}
+
+			// Determine if a pod-level limit is set for this specific hugepage resource.
+			podLevelLimitsSet := false
+			if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && pod.Spec.Resources != nil {
+				_, podLevelLimitsSet = pod.Spec.Resources.Limits[resourceObj]
+			}
+			_, containerSpecLimitsSet := containerResources.Limits[resourceObj]
+
+			if containerSpecLimitsSet {
+				// Case A: Container limit is explicitly specified -> inflate it with DRA.
+				requiredHugepageLimits[sizeString] += uint64(amountObj.Value())
+			} else if !podLevelLimitsSet {
+				// Case B: No pod-level limit is set for this hugepage size, and container limit is omitted -> set limit to DRA allocation.
+				requiredHugepageLimits[sizeString] = uint64(amountObj.Value())
+			}
+			// Case C: Pod-level limit for this hugepage size is set, but container limit is omitted -> retain the inherited pod-level limit already set in requiredHugepageLimits.
+		}
 	}
 
 	for _, hugepageLimit := range hugepageLimits {
@@ -434,41 +665,30 @@ func toKubeContainerResources(statusResources *runtimeapi.ContainerResources) *k
 // the cgroup version would solely depend on the environment running the test.
 var isCgroup2UnifiedMode = libcontainercgroups.IsCgroup2UnifiedMode
 
-// checkSwapControllerAvailability checks if swap controller is available.
-// It returns true if the swap controller is available, false otherwise.
-func checkSwapControllerAvailability(ctx context.Context) bool {
-	// See https://github.com/containerd/containerd/pull/7838/
-	logger := klog.FromContext(ctx)
-	const warn = "Failed to detect the availability of the swap controller, assuming not available"
-	p := "/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes"
-	if isCgroup2UnifiedMode() {
-		// memory.swap.max does not exist in the cgroup root, so we check /sys/fs/cgroup/<SELF>/memory.swap.max
-		cm, err := libcontainercgroups.ParseCgroupFile("/proc/self/cgroup")
-		if err != nil {
-			logger.V(5).Info(warn, "err", fmt.Errorf("failed to parse /proc/self/cgroup: %w", err))
-			return false
-		}
-		// For cgroup v2 unified hierarchy, there are no per-controller
-		// cgroup paths, so the cm map returned by ParseCgroupFile above
-		// has a single element where the key is empty string ("") and
-		// the value is the cgroup path the <pid> is in.
-		p = filepath.Join("/sys/fs/cgroup", cm[""], "memory.swap.max")
-	}
-	if _, err := os.Stat(p); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			logger.V(5).Info(warn, "err", err)
-		}
-		return false
-	}
+// isMemoryQoSEnforced reports whether MemoryQoS is enabled on cgroup v2.
+func (m *kubeGenericRuntimeManager) isMemoryQoSEnforced() bool {
+	return utilfeature.DefaultFeatureGate.Enabled(kubefeatures.MemoryQoS) && isCgroup2UnifiedMode()
+}
 
-	return true
+// applyPodLevelMemoryHigh sets pod-level memory.high; kernel enforces hierarchically.
+func (m *kubeGenericRuntimeManager) applyPodLevelMemoryHigh(pod *v1.Pod, rc *cm.ResourceConfig) {
+	if m.memoryThrottlingFactor != nil {
+		cm.ApplyPodLevelMemoryHigh(pod, rc, *m.memoryThrottlingFactor)
+	}
+	// An unlimited pod memory limit doesn't throttle either.
+	if rc.Memory != nil && *rc.Memory < 0 {
+		if rc.Unified == nil {
+			rc.Unified = map[string]string{}
+		}
+		rc.Unified[cm.Cgroup2MemoryHigh] = "max"
+	}
 }
 
 // initSwapControllerAvailabilityCheck returns a function that checks swap controller availability
 // with lazy initialization using sync.OnceValue
 func initSwapControllerAvailabilityCheck(ctx context.Context) func() bool {
 	return sync.OnceValue(func() bool {
-		return checkSwapControllerAvailability(ctx)
+		return cm.CheckSwapControllerAvailability(ctx, isCgroup2UnifiedMode())
 	})
 }
 
@@ -484,17 +704,25 @@ func newSwapConfigurationHelper(machineInfo cadvisorv1.MachineInfo, getSwapContr
 	}
 }
 
-func (m swapConfigurationHelper) ConfigureLimitedSwap(ctx context.Context, lcr *runtimeapi.LinuxContainerResources, pod *v1.Pod, container *v1.Container) {
+func (m swapConfigurationHelper) ConfigureLimitedSwap(ctx context.Context, lcr *runtimeapi.LinuxContainerResources, container *v1.Container) {
 	logger := klog.FromContext(ctx)
 	containerMemoryRequest := container.Resources.Requests.Memory()
-	swapLimit, err := calcSwapForBurstablePods(containerMemoryRequest.Value(), int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
+	if containerMemoryRequest.IsZero() {
+		// Reached only when GetContainerSwapBehavior approved an unbounded container
+		// in a swap-eligible pod with pod-level resources set; the
+		// parent pod cgroup's memory.swap.max caps its swap usage.
+		m.configureSwap(ctx, lcr, cm.Cgroup2MaxSwapLimit)
+		return
+	}
+
+	swapLimit, err := cm.CalcSwapForBurstablePods(containerMemoryRequest.Value(), int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
 	if err != nil {
 		logger.Error(err, "Cannot calculate swap allocation amount; disallowing swap")
 		m.ConfigureNoSwap(ctx, lcr)
 		return
 	}
 
-	m.configureSwap(ctx, lcr, swapLimit)
+	m.configureSwap(ctx, lcr, strconv.FormatInt(swapLimit, 10))
 }
 
 func (m swapConfigurationHelper) ConfigureNoSwap(ctx context.Context, lcr *runtimeapi.LinuxContainerResources) {
@@ -508,10 +736,10 @@ func (m swapConfigurationHelper) ConfigureNoSwap(ctx context.Context, lcr *runti
 		return
 	}
 
-	m.configureSwap(ctx, lcr, 0)
+	m.configureSwap(ctx, lcr, "0")
 }
 
-func (m swapConfigurationHelper) configureSwap(ctx context.Context, lcr *runtimeapi.LinuxContainerResources, swapMemory int64) {
+func (m swapConfigurationHelper) configureSwap(ctx context.Context, lcr *runtimeapi.LinuxContainerResources, swapMemory string) {
 	logger := klog.FromContext(ctx)
 	if !isCgroup2UnifiedMode() {
 		logger.Error(fmt.Errorf("swap configuration is not supported with cgroup v1"), "Swap configuration under cgroup v1 is unexpected")
@@ -522,23 +750,7 @@ func (m swapConfigurationHelper) configureSwap(ctx context.Context, lcr *runtime
 		lcr.Unified = map[string]string{}
 	}
 
-	lcr.Unified[cm.Cgroup2MaxSwapFilename] = fmt.Sprintf("%d", swapMemory)
-}
-
-// The swap limit is calculated as (<containerMemoryRequest>/<nodeTotalMemory>)*<totalPodsSwapAvailable>.
-// For more info, please look at the following KEP: https://kep.k8s.io/2400
-func calcSwapForBurstablePods(containerMemoryRequest, nodeTotalMemory, totalPodsSwapAvailable int64) (int64, error) {
-	if nodeTotalMemory <= 0 {
-		return 0, fmt.Errorf("total node memory is 0")
-	}
-	if containerMemoryRequest > nodeTotalMemory {
-		return 0, fmt.Errorf("container request %d is larger than total node memory %d", containerMemoryRequest, nodeTotalMemory)
-	}
-
-	containerMemoryProportion := float64(containerMemoryRequest) / float64(nodeTotalMemory)
-	swapAllocation := containerMemoryProportion * float64(totalPodsSwapAvailable)
-
-	return int64(swapAllocation), nil
+	lcr.Unified[cm.Cgroup2MaxSwapFilename] = swapMemory
 }
 
 func toKubeContainerUser(statusUser *runtimeapi.ContainerUser) *kubecontainer.ContainerUser {

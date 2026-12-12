@@ -20,11 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	goruntime "runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -47,23 +49,29 @@ import (
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/cri-streaming/pkg/streaming/portforward"
 	"k8s.io/cri-streaming/pkg/streaming/remotecommand"
+	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/cm"
+	cmtesting "k8s.io/kubernetes/pkg/kubelet/cm/testing"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/network/dns"
+	"k8s.io/kubernetes/pkg/kubelet/prober"
 	"k8s.io/kubernetes/pkg/kubelet/prober/results"
 	"k8s.io/kubernetes/pkg/kubelet/secret"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
 	"k8s.io/kubernetes/pkg/volume/util/subpath"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	netutils "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 )
@@ -155,7 +163,7 @@ fe00::2	ip6-allrouters
 			hostsFileName: "hosts_test_file2_with_host_aliases",
 			hostAliases: []v1.HostAlias{
 				{IP: "123.45.67.89", Hostnames: []string{"foo", "bar", "baz"}},
-				{IP: "456.78.90.123", Hostnames: []string{"park", "doo", "boo"}},
+				{IP: "45.67.89.123", Hostnames: []string{"park", "doo", "boo"}},
 			},
 			rawHostsFileContent: `# another hosts file for testing.
 127.0.0.1	localhost
@@ -178,7 +186,7 @@ fe00::2	ip6-allrouters
 
 # Entries added by HostAliases.
 123.45.67.89	foo	bar	baz
-456.78.90.123	park	doo	boo
+45.67.89.123	park	doo	boo
 `,
 		},
 	}
@@ -269,7 +277,7 @@ fe00::2	ip6-allrouters
 			hostDomainName: "domainFoo",
 			hostAliases: []v1.HostAlias{
 				{IP: "123.45.67.89", Hostnames: []string{"foo", "bar", "baz"}},
-				{IP: "456.78.90.123", Hostnames: []string{"park", "doo", "boo"}},
+				{IP: "45.67.89.123", Hostnames: []string{"park", "doo", "boo"}},
 			},
 			expectedContent: `# Kubernetes-managed hosts file.
 127.0.0.1	localhost
@@ -282,7 +290,7 @@ fe00::2	ip6-allrouters
 
 # Entries added by HostAliases.
 123.45.67.89	foo	bar	baz
-456.78.90.123	park	doo	boo
+45.67.89.123	park	doo	boo
 `,
 		},
 		{
@@ -736,112 +744,6 @@ func TestMakeEnvironmentVariables(t *testing.T) {
 				{Name: "POD_NAMESPACE", Value: "downward-api"},
 				{Name: "POD_NODE_NAME", Value: "node-name"},
 				{Name: "POD_SERVICE_ACCOUNT_NAME", Value: "special"},
-				{Name: "POD_IP", Value: "1.2.3.4"},
-				{Name: "POD_IPS", Value: "1.2.3.4,fd00::6"},
-				{Name: "HOST_IP", Value: testKubeletHostIP},
-				{Name: "HOST_IPS", Value: testKubeletHostIP + "," + testKubeletHostIPv6},
-			},
-		},
-		{
-			name:               "downward api pod ips reverse order",
-			ns:                 "downward-api",
-			enableServiceLinks: &falseValue,
-			container: &v1.Container{
-				Env: []v1.EnvVar{
-					{
-						Name: "POD_IP",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.podIP",
-							},
-						},
-					},
-					{
-						Name: "POD_IPS",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.podIPs",
-							},
-						},
-					},
-					{
-						Name: "HOST_IP",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.hostIP",
-							},
-						},
-					},
-					{
-						Name: "HOST_IPS",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.hostIPs",
-							},
-						},
-					},
-				},
-			},
-			podIPs:    []string{"fd00::6", "1.2.3.4"},
-			nilLister: true,
-			expectedEnvs: []kubecontainer.EnvVar{
-				{Name: "POD_IP", Value: "1.2.3.4"},
-				{Name: "POD_IPS", Value: "1.2.3.4,fd00::6"},
-				{Name: "HOST_IP", Value: testKubeletHostIP},
-				{Name: "HOST_IPS", Value: testKubeletHostIP + "," + testKubeletHostIPv6},
-			},
-		},
-		{
-			name:               "downward api pod ips multiple ips",
-			ns:                 "downward-api",
-			enableServiceLinks: &falseValue,
-			container: &v1.Container{
-				Env: []v1.EnvVar{
-					{
-						Name: "POD_IP",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.podIP",
-							},
-						},
-					},
-					{
-						Name: "POD_IPS",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.podIPs",
-							},
-						},
-					},
-					{
-						Name: "HOST_IP",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.hostIP",
-							},
-						},
-					},
-					{
-						Name: "HOST_IPS",
-						ValueFrom: &v1.EnvVarSource{
-							FieldRef: &v1.ObjectFieldSelector{
-								APIVersion: "v1",
-								FieldPath:  "status.hostIPs",
-							},
-						},
-					},
-				},
-			},
-			podIPs:    []string{"1.2.3.4", "192.168.1.1.", "fd00::6"},
-			nilLister: true,
-			expectedEnvs: []kubecontainer.EnvVar{
 				{Name: "POD_IP", Value: "1.2.3.4"},
 				{Name: "POD_IPS", Value: "1.2.3.4,fd00::6"},
 				{Name: "HOST_IP", Value: testKubeletHostIP},
@@ -2347,7 +2249,7 @@ func TestPodPhaseWithRestartAlways(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		status := getPhase(logger, test.pod, test.pod.Status.ContainerStatuses, test.podIsTerminal, false)
+		status := getPhase(logger, test.pod, test.pod.Status.ContainerStatuses, test.podIsTerminal, false, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -2452,7 +2354,7 @@ func TestPodPhaseWithRestartAlwaysInitContainers(t *testing.T) {
 	for _, test := range tests {
 		statusInfo := test.pod.Status.InitContainerStatuses
 		statusInfo = append(statusInfo, test.pod.Status.ContainerStatuses...)
-		status := getPhase(logger, test.pod, statusInfo, false, false)
+		status := getPhase(logger, test.pod, statusInfo, false, false, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -2696,7 +2598,7 @@ func TestPodPhaseWithRestartAlwaysRestartableInitContainers(t *testing.T) {
 	for _, test := range tests {
 		statusInfo := test.pod.Status.InitContainerStatuses
 		statusInfo = append(statusInfo, test.pod.Status.ContainerStatuses...)
-		status := getPhase(logger, test.pod, statusInfo, test.podIsTerminal, test.podHasInitialized)
+		status := getPhase(logger, test.pod, statusInfo, test.podIsTerminal, test.podHasInitialized, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -2810,7 +2712,7 @@ func TestPodPhaseWithRestartAlwaysAndPodHasRun(t *testing.T) {
 	for _, test := range tests {
 		statusInfo := test.pod.Status.InitContainerStatuses
 		statusInfo = append(statusInfo, test.pod.Status.ContainerStatuses...)
-		status := getPhase(logger, test.pod, statusInfo, false, test.podHasInitialized)
+		status := getPhase(logger, test.pod, statusInfo, false, test.podHasInitialized, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -2911,7 +2813,7 @@ func TestPodPhaseWithRestartNever(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		status := getPhase(logger, test.pod, test.pod.Status.ContainerStatuses, false, false)
+		status := getPhase(logger, test.pod, test.pod.Status.ContainerStatuses, false, false, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -3016,7 +2918,7 @@ func TestPodPhaseWithRestartNeverInitContainers(t *testing.T) {
 	for _, test := range tests {
 		statusInfo := test.pod.Status.InitContainerStatuses
 		statusInfo = append(statusInfo, test.pod.Status.ContainerStatuses...)
-		status := getPhase(logger, test.pod, statusInfo, false, false)
+		status := getPhase(logger, test.pod, statusInfo, false, false, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -3229,7 +3131,7 @@ func TestPodPhaseWithRestartNeverRestartableInitContainers(t *testing.T) {
 	for _, test := range tests {
 		statusInfo := test.pod.Status.InitContainerStatuses
 		statusInfo = append(statusInfo, test.pod.Status.ContainerStatuses...)
-		status := getPhase(logger, test.pod, statusInfo, false, test.podHasInitialized)
+		status := getPhase(logger, test.pod, statusInfo, false, test.podHasInitialized, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -3343,7 +3245,7 @@ func TestPodPhaseWithRestartOnFailure(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		status := getPhase(logger, test.pod, test.pod.Status.ContainerStatuses, false, false)
+		status := getPhase(logger, test.pod, test.pod.Status.ContainerStatuses, false, false, "")
 		assert.Equal(t, test.status, status, "[test %s]", test.test)
 	}
 }
@@ -3474,7 +3376,7 @@ func TestPodPhaseWithContainerRestartPolicy(t *testing.T) {
 					ContainerStatuses: tc.statuses,
 				},
 			}
-			phase := getPhase(logger, pod, tc.statuses, tc.podIsTerminal, true)
+			phase := getPhase(logger, pod, tc.statuses, tc.podIsTerminal, true, "")
 			assert.Equal(t, tc.expectedPhase, phase)
 		})
 	}
@@ -3548,7 +3450,7 @@ func TestPodPhaseWithContainerRestartPolicyInitContainers(t *testing.T) {
 					ContainerStatuses: tc.statuses,
 				},
 			}
-			phase := getPhase(logger, pod, tc.statuses, tc.podIsTerminal, true)
+			phase := getPhase(logger, pod, tc.statuses, tc.podIsTerminal, true, "")
 			assert.Equal(t, tc.expectedPhase, phase)
 		})
 	}
@@ -3800,7 +3702,94 @@ func TestPodPhaseWithRestartAllContainers(t *testing.T) {
 					ContainerStatuses: tc.statuses,
 				},
 			}
-			phase := getPhase(logger, pod, tc.statuses, false, true)
+			phase := getPhase(logger, pod, tc.statuses, false, true, "")
+			assert.Equal(t, tc.expectedPhase, phase)
+		})
+	}
+}
+
+func TestPodPhaseWithDynamicContainers(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	spec := func(restartPolicy v1.RestartPolicy, names ...string) v1.PodSpec {
+		s := v1.PodSpec{RestartPolicy: restartPolicy}
+		for _, name := range names {
+			s.Containers = append(s.Containers, v1.Container{Name: name})
+		}
+		return s
+	}
+	tests := []struct {
+		name           string
+		disableGate    bool
+		podIsTerminal  bool
+		notInitialized bool
+		spec           v1.PodSpec
+		statuses       []v1.ContainerStatus
+		previousPhase  v1.PodPhase
+		expectedPhase  v1.PodPhase
+	}{{
+		name:          "added container waiting in running pod",
+		spec:          spec(v1.RestartPolicyAlways, "a", "added"),
+		statuses:      []v1.ContainerStatus{runningState("a"), waitingState("added")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodRunning,
+	}, {
+		name:          "added container waiting after the other container succeeded",
+		spec:          spec(v1.RestartPolicyNever, "a", "added"),
+		statuses:      []v1.ContainerStatus{succeededState("a"), waitingState("added")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodRunning,
+	}, {
+		name:          "added container waiting in pending pod",
+		spec:          spec(v1.RestartPolicyAlways, "a", "added"),
+		statuses:      []v1.ContainerStatus{runningState("a"), waitingState("added")},
+		previousPhase: v1.PodPending,
+		expectedPhase: v1.PodPending,
+	}, {
+		name:          "added container waiting with gate disabled",
+		disableGate:   true,
+		spec:          spec(v1.RestartPolicyAlways, "a", "added"),
+		statuses:      []v1.ContainerStatus{runningState("a"), waitingState("added")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodPending,
+	}, {
+		name:          "added container waiting in terminal pod",
+		podIsTerminal: true,
+		spec:          spec(v1.RestartPolicyNever, "a", "added"),
+		statuses:      []v1.ContainerStatus{succeededState("a"), waitingState("added")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodPending,
+	}, {
+		name:           "containers waiting in recreated sandbox",
+		notInitialized: true,
+		spec:           spec(v1.RestartPolicyAlways, "a", "added"),
+		statuses:       []v1.ContainerStatus{waitingState("a"), waitingState("added")},
+		previousPhase:  v1.PodRunning,
+		expectedPhase:  v1.PodPending,
+	}, {
+		name:          "removed container still running",
+		spec:          spec(v1.RestartPolicyNever, "a"),
+		statuses:      []v1.ContainerStatus{succeededState("a"), runningState("removed")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodRunning,
+	}, {
+		name:          "removed container stopped",
+		spec:          spec(v1.RestartPolicyNever, "a"),
+		statuses:      []v1.ContainerStatus{succeededState("a"), failedState("removed")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodSucceeded,
+	}, {
+		name:          "removed container still running with gate disabled",
+		disableGate:   true,
+		spec:          spec(v1.RestartPolicyNever, "a"),
+		statuses:      []v1.ContainerStatus{succeededState("a"), runningState("removed")},
+		previousPhase: v1.PodRunning,
+		expectedPhase: v1.PodSucceeded,
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, !tc.disableGate)
+			pod := &v1.Pod{Spec: tc.spec, Status: v1.PodStatus{ContainerStatuses: tc.statuses}}
+			phase := getPhase(logger, pod, tc.statuses, tc.podIsTerminal, !tc.notInitialized, tc.previousPhase)
 			assert.Equal(t, tc.expectedPhase, phase)
 		})
 	}
@@ -3955,6 +3944,50 @@ func TestConvertToAPIContainerStatuses(t *testing.T) {
 						ExitCode: -1,
 					},
 				}), 6),
+			},
+		},
+		{
+			name: "preserves Started for the same running container after kubelet restart",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{{Name: "containerA"}},
+				},
+			},
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{{
+					Name:  "containerA",
+					ID:    kubecontainer.ContainerID{Type: "test", ID: "old"},
+					State: kubecontainer.ContainerStateRunning,
+				}},
+			},
+			previousStatus: []v1.ContainerStatus{
+				withID(startedState("containerA"), "test://old"),
+			},
+			containers: []v1.Container{{Name: "containerA"}},
+			expected: []v1.ContainerStatus{
+				startedState("containerA"),
+			},
+		},
+		{
+			name: "does not preserve Started for a replacement container after kubelet restart",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{{Name: "containerA"}},
+				},
+			},
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{{
+					Name:  "containerA",
+					ID:    kubecontainer.ContainerID{Type: "test", ID: "new"},
+					State: kubecontainer.ContainerStateRunning,
+				}},
+			},
+			previousStatus: []v1.ContainerStatus{
+				withID(startedState("containerA"), "test://old"),
+			},
+			containers: []v1.Container{{Name: "containerA"}},
+			expected: []v1.ContainerStatus{
+				runningState("containerA"),
 			},
 		},
 		{
@@ -4192,9 +4225,10 @@ func TestConvertToAPIContainerStatuses(t *testing.T) {
 		},
 	}
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.ContainerRestartRules:                true,
-		features.NodeDeclaredFeatures:                 true,
-		features.RestartAllContainersOnContainerExits: true,
+		features.ChangeContainerStatusOnKubeletRestart: false,
+		features.ContainerRestartRules:                 true,
+		features.NodeDeclaredFeatures:                  true,
+		features.RestartAllContainersOnContainerExits:  true,
 	})
 
 	for _, test := range tests {
@@ -4202,6 +4236,10 @@ func TestConvertToAPIContainerStatuses(t *testing.T) {
 			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 			defer testKubelet.Cleanup()
 			kl := testKubelet.kubelet
+			containerType := podutil.Containers
+			if test.isInitContainer {
+				containerType = podutil.InitContainers
+			}
 			containerStatuses := kl.convertToAPIContainerStatuses(
 				tCtx,
 				test.pod,
@@ -4210,7 +4248,7 @@ func TestConvertToAPIContainerStatuses(t *testing.T) {
 				test.containers,
 				nil,
 				test.hasInitContainers,
-				test.isInitContainer,
+				containerType,
 				test.podRestarting,
 			)
 			for i, status := range containerStatuses {
@@ -4397,11 +4435,564 @@ func TestConvertToAPIContainerStatusesWithImageVolumeDigest(t *testing.T) {
 				test.pod.Spec.Containers,
 				sets.New(imageVolumeName),
 				false,
-				false,
+				podutil.Containers,
 				false,
 			)
 			for i, status := range containerStatuses {
 				assert.Equal(t, test.expected[i], status, "[test %s]", test.name)
+			}
+		})
+	}
+}
+
+func TestConvertToAPIContainerStatusesVolumeMounts(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	rroDisabled := v1.RecursiveReadOnlyDisabled
+
+	volMount1 := v1.VolumeMount{
+		Name:      "vol1",
+		MountPath: "/mnt/vol1",
+	}
+	volMount2 := v1.VolumeMount{
+		Name:      "vol2",
+		MountPath: "/mnt/vol2",
+		ReadOnly:  true,
+	}
+	volMountStatus1 := v1.VolumeMountStatus{
+		Name:      "vol1",
+		MountPath: "/mnt/vol1",
+	}
+	volMountStatus2 := v1.VolumeMountStatus{
+		Name:              "vol2",
+		MountPath:         "/mnt/vol2",
+		ReadOnly:          true,
+		RecursiveReadOnly: &rroDisabled,
+	}
+
+	makePod := func(mounts []v1.VolumeMount) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-pod", UID: "pod-uid"},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{
+						Name:         "containerA",
+						Image:        "busybox",
+						VolumeMounts: mounts,
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name                string
+		featureGateDisabled bool
+		pod                 *v1.Pod
+		setActuated         bool
+		actuatedMounts      []v1.VolumeMount
+		currentStatus       *kubecontainer.PodStatus
+		previousStatus      []v1.ContainerStatus
+		expectedMounts      []v1.VolumeMountStatus
+	}{
+		{
+			name:           "waiting container uses spec volumeMounts",
+			pod:            makePod([]v1.VolumeMount{volMount1}),
+			currentStatus:  &kubecontainer.PodStatus{},
+			expectedMounts: []v1.VolumeMountStatus{volMountStatus1},
+		},
+		{
+			name:           "running container without previousStatus uses actuated volumeMounts",
+			pod:            makePod([]v1.VolumeMount{volMount1, volMount2}),
+			setActuated:    true,
+			actuatedMounts: []v1.VolumeMount{volMount1, volMount2},
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c1"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			expectedMounts: []v1.VolumeMountStatus{volMountStatus1, volMountStatus2},
+		},
+		{
+			name:           "running container before restart reports actuated volumeMounts instead of updated spec",
+			pod:            makePod([]v1.VolumeMount{volMount1, volMount2}),
+			setActuated:    true,
+			actuatedMounts: []v1.VolumeMount{volMount1},
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c1"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			previousStatus: []v1.ContainerStatus{
+				{
+					Name:         "containerA",
+					ContainerID:  "test://c1",
+					State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+					VolumeMounts: []v1.VolumeMountStatus{volMountStatus1},
+				},
+			},
+			expectedMounts: []v1.VolumeMountStatus{volMountStatus1},
+		},
+		{
+			name:           "restarted container with added volumeMount updates status from actuated state",
+			pod:            makePod([]v1.VolumeMount{volMount1, volMount2}),
+			setActuated:    true,
+			actuatedMounts: []v1.VolumeMount{volMount1, volMount2},
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c2"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			previousStatus: []v1.ContainerStatus{
+				{
+					Name:         "containerA",
+					ContainerID:  "test://c1",
+					State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+					VolumeMounts: []v1.VolumeMountStatus{volMountStatus1},
+				},
+			},
+			expectedMounts: []v1.VolumeMountStatus{volMountStatus1, volMountStatus2},
+		},
+		{
+			name:           "restarted container with all volumeMounts removed clears old volumeMounts",
+			pod:            makePod(nil),
+			setActuated:    true,
+			actuatedMounts: nil,
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c2"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			previousStatus: []v1.ContainerStatus{
+				{
+					Name:         "containerA",
+					ContainerID:  "test://c1",
+					State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+					VolumeMounts: []v1.VolumeMountStatus{volMountStatus1},
+				},
+			},
+			expectedMounts: nil,
+		},
+		{
+			name: "container without actuated volumeMounts preserves previousStatus volumeMounts for same container ID",
+			pod:  makePod([]v1.VolumeMount{volMount1}),
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c1"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			previousStatus: []v1.ContainerStatus{
+				{
+					Name:         "containerA",
+					ContainerID:  "test://c1",
+					State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+					VolumeMounts: []v1.VolumeMountStatus{volMountStatus1},
+				},
+			},
+			expectedMounts: []v1.VolumeMountStatus{volMountStatus1},
+		},
+		{
+			name:           "container starting with no volumeMounts after waiting with volumeMounts clears waiting volumeMounts",
+			pod:            makePod(nil),
+			setActuated:    true,
+			actuatedMounts: nil,
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c1"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			previousStatus: []v1.ContainerStatus{
+				{
+					Name:         "containerA",
+					ContainerID:  "",
+					State:        v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: PodInitializing}},
+					VolumeMounts: []v1.VolumeMountStatus{volMountStatus1},
+				},
+			},
+			expectedMounts: nil,
+		},
+		{
+			name:                "feature gate disabled preserves previousStatus volumeMounts as immutable",
+			featureGateDisabled: true,
+			pod:                 makePod([]v1.VolumeMount{volMount1, volMount2}),
+			setActuated:         true,
+			actuatedMounts:      []v1.VolumeMount{volMount1, volMount2},
+			currentStatus: &kubecontainer.PodStatus{
+				ContainerStatuses: []*kubecontainer.Status{
+					{
+						ID:    kubecontainer.ContainerID{Type: "test", ID: "c2"},
+						Name:  "containerA",
+						State: kubecontainer.ContainerStateRunning,
+					},
+				},
+			},
+			previousStatus: []v1.ContainerStatus{
+				{
+					Name:         "containerA",
+					ContainerID:  "test://c1",
+					State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+					VolumeMounts: []v1.VolumeMountStatus{volMountStatus1},
+				},
+			},
+			expectedMounts: []v1.VolumeMountStatus{volMountStatus1},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, !test.featureGateDisabled)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+			if test.setActuated {
+				require.NoError(t, kl.actuatedState.SetContainer(tCtx.Logger(), test.pod.UID, podutil.Containers, v1.Container{
+					Name:         "containerA",
+					VolumeMounts: test.actuatedMounts,
+				}))
+			}
+
+			statuses := kl.convertToAPIContainerStatuses(
+				tCtx,
+				test.pod,
+				test.currentStatus,
+				test.previousStatus,
+				test.pod.Spec.Containers,
+				nil,
+				false,
+				podutil.Containers,
+				false,
+			)
+			require.Len(t, statuses, 1)
+			assert.Equal(t, test.expectedMounts, statuses[0].VolumeMounts)
+		})
+	}
+}
+
+func TestConvertToAPIPodLevelResourcesStatusWithOverhead(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.PodLevelResources:                       true,
+		features.InPlacePodLevelResourcesVerticalScaling: true,
+	})
+
+	testKubelet := newTestKubelet(t, false)
+	defer testKubelet.Cleanup()
+	kl := testKubelet.kubelet
+
+	mockPCM := cmtesting.NewMockPodContainerManager(t)
+	mockCM := cmtesting.NewMockContainerManager(t)
+	mockCM.EXPECT().NewPodContainerManager().Return(mockPCM).Maybe()
+	kl.containerManager = mockCM
+
+	mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceMemory).Return(nil, errors.New("cgroup not found")).Maybe()
+	mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceCPU).Return(nil, errors.New("cgroup not found")).Maybe()
+
+	cases := []struct {
+		name        string
+		pod         *v1.Pod
+		oldStatus   v1.PodStatus
+		expectedRes *v1.ResourceRequirements
+	}{
+		{
+			name: "running pod with overhead adds overhead to fallback requests and limits",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{Phase: v1.PodRunning},
+				Spec: v1.PodSpec{
+					Overhead: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("500m"),
+						v1.ResourceMemory: resource.MustParse("200Mi"),
+					},
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1"),
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{Phase: v1.PodRunning},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1.5"),
+					v1.ResourceMemory: resource.MustParse("1224Mi"),
+				},
+				Limits: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2.5"),
+					v1.ResourceMemory: resource.MustParse("2248Mi"),
+				},
+			},
+		},
+		{
+			name: "running pod preserves old status resources without double-adding overhead",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1.5"),
+							v1.ResourceMemory: resource.MustParse("1224Mi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2.5"),
+							v1.ResourceMemory: resource.MustParse("2248Mi"),
+						},
+					},
+					AllocatedResources: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("1.5"),
+						v1.ResourceMemory: resource.MustParse("1224Mi"),
+					},
+				},
+				Spec: v1.PodSpec{
+					Overhead: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("500m"),
+						v1.ResourceMemory: resource.MustParse("200Mi"),
+					},
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1"),
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{
+				Phase: v1.PodRunning,
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("1.5"),
+						v1.ResourceMemory: resource.MustParse("1224Mi"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2.5"),
+						v1.ResourceMemory: resource.MustParse("2248Mi"),
+					},
+				},
+			},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1.5"),
+					v1.ResourceMemory: resource.MustParse("1224Mi"),
+				},
+				Limits: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2.5"),
+					v1.ResourceMemory: resource.MustParse("2248Mi"),
+				},
+			},
+		},
+		{
+			name: "running pod memory request upsize updates status to new spec value rather than preserving old status",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("1224Mi"),
+						},
+					},
+					AllocatedResources: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("1224Mi"),
+					},
+				},
+				Spec: v1.PodSpec{
+					Overhead: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("200Mi"),
+					},
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{
+				Phase: v1.PodRunning,
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("1224Mi"),
+					},
+				},
+			},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("2248Mi"),
+				},
+				Limits: v1.ResourceList{},
+			},
+		},
+		{
+			name: "running pod memory request downsize updates status to new spec value rather than preserving old status",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("2248Mi"),
+						},
+					},
+					AllocatedResources: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("2248Mi"),
+					},
+				},
+				Spec: v1.PodSpec{
+					Overhead: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("200Mi"),
+					},
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{
+				Phase: v1.PodRunning,
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("2248Mi"),
+					},
+				},
+			},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("1224Mi"),
+				},
+				Limits: v1.ResourceList{},
+			},
+		},
+		{
+			name: "running pod without memory request clears memory request from status",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("1224Mi"),
+						},
+					},
+					AllocatedResources: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("1224Mi"),
+					},
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{Name: "c1"},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{
+				Phase: v1.PodRunning,
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("1224Mi"),
+					},
+				},
+			},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{},
+				Limits:   v1.ResourceList{},
+			},
+		},
+		{
+			name: "running pod with container-level resources and overhead (spec.resources nil) adds overhead to fallback requests and limits",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{Phase: v1.PodRunning},
+				Spec: v1.PodSpec{
+					Overhead: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("500m"),
+						v1.ResourceMemory: resource.MustParse("200Mi"),
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("2"),
+									v1.ResourceMemory: resource.MustParse("2Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{Phase: v1.PodRunning},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1.5"),
+					v1.ResourceMemory: resource.MustParse("1224Mi"),
+				},
+				Limits: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2.5"),
+					v1.ResourceMemory: resource.MustParse("2248Mi"),
+				},
+			},
+		},
+		{
+			name: "running pod with requests and overhead but no limits does not add overhead as a limit",
+			pod: &v1.Pod{
+				Status: v1.PodStatus{Phase: v1.PodRunning},
+				Spec: v1.PodSpec{
+					Overhead: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("500m"),
+						v1.ResourceMemory: resource.MustParse("200Mi"),
+					},
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1"),
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+			oldStatus: v1.PodStatus{Phase: v1.PodRunning},
+			expectedRes: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1.5"),
+					v1.ResourceMemory: resource.MustParse("1224Mi"),
+				},
+				Limits: v1.ResourceList{},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := kl.convertToAPIPodLevelResourcesStatus(klog.Background(), tc.pod, tc.oldStatus, tc.pod.Status.Phase)
+			if !apiequality.Semantic.DeepEqual(tc.expectedRes, got) {
+				t.Errorf("Unexpected resources (-want,+got):\n%s", cmp.Diff(tc.expectedRes, got))
 			}
 		})
 	}
@@ -4446,6 +5037,7 @@ func Test_generateAPIPodStatus(t *testing.T) {
 		expectedPodDisruptionCondition                 *v1.PodCondition
 		expectedPodReadyToStartContainersCondition     v1.PodCondition
 		inPlacePodLevelResourcesVerticalScalingEnabled bool
+		enableDRANodeAllocatableResources              bool
 	}{
 		{
 			name: "pod disruption condition is copied over and the phase is set to failed when deleted",
@@ -5109,6 +5701,176 @@ func Test_generateAPIPodStatus(t *testing.T) {
 			inPlacePodLevelResourcesVerticalScalingEnabled: true,
 		},
 		{
+			name: "InPlacePodLevelResourcesVerticalScaling enabled, partial limits omitted from status",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "containerA",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:              resource.MustParse("100m"),
+									v1.ResourceMemory:           resource.MustParse("100Mi"),
+									v1.ResourceEphemeralStorage: resource.MustParse("500Mi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:              resource.MustParse("200m"),
+									v1.ResourceMemory:           resource.MustParse("200Mi"),
+									v1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+								},
+							},
+						},
+						{
+							Name: "containerB",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("50m"),
+									v1.ResourceMemory: resource.MustParse("50Mi"),
+								},
+							},
+						},
+					},
+				},
+				Status: v1.PodStatus{
+					Phase: v1.PodPending,
+				},
+			},
+			currentStatus: sandboxReadyStatus,
+			expected: v1.PodStatus{
+				Phase:    v1.PodPending,
+				HostIP:   "127.0.0.1",
+				HostIPs:  []v1.HostIP{{IP: "127.0.0.1"}, {IP: "::1"}},
+				QOSClass: v1.PodQOSBurstable,
+				Conditions: []v1.PodCondition{
+					{Type: v1.PodInitialized, Status: v1.ConditionTrue},
+					{Type: v1.PodReady, Status: v1.ConditionTrue},
+					{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+					{Type: v1.PodScheduled, Status: v1.ConditionTrue},
+				},
+				ContainerStatuses: []v1.ContainerStatus{
+					{
+						Name:  "containerA",
+						State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: ContainerCreating}},
+						Ready: true,
+					},
+					{
+						Name:  "containerB",
+						State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: ContainerCreating}},
+						Ready: true,
+					},
+				},
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:              resource.MustParse("150m"),
+						v1.ResourceMemory:           resource.MustParse("150Mi"),
+						v1.ResourceEphemeralStorage: resource.MustParse("500Mi"),
+					},
+					// cpu and memory limits are declared by only some containers, so they are omitted in status
+					Limits: v1.ResourceList{
+						v1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+					},
+				},
+				AllocatedResources: v1.ResourceList{
+					v1.ResourceCPU:              resource.MustParse("150m"),
+					v1.ResourceMemory:           resource.MustParse("150Mi"),
+					v1.ResourceEphemeralStorage: resource.MustParse("500Mi"),
+				},
+				InitContainerStatuses:      []v1.ContainerStatus{},
+				EphemeralContainerStatuses: []v1.ContainerStatus{},
+			},
+			expectedPodReadyToStartContainersCondition: v1.PodCondition{
+				Type:   v1.PodReadyToStartContainers,
+				Status: v1.ConditionTrue,
+			},
+			inPlacePodLevelResourcesVerticalScalingEnabled: true,
+		},
+		{
+			name: "InPlacePodLevelResourcesVerticalScaling enabled, partial container limits not omitted with pod level limits",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							v1.ResourceCPU: resource.MustParse("4"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "containerA",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("100m"),
+									v1.ResourceMemory: resource.MustParse("100Mi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("200m"),
+									v1.ResourceMemory: resource.MustParse("200Mi"),
+								},
+							},
+						},
+						{
+							Name: "containerB",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("50m"),
+									v1.ResourceMemory: resource.MustParse("50Mi"),
+								},
+							},
+						},
+					},
+				},
+				Status: v1.PodStatus{
+					Phase: v1.PodPending,
+				},
+			},
+			currentStatus: sandboxReadyStatus,
+			expected: v1.PodStatus{
+				Phase:    v1.PodPending,
+				HostIP:   "127.0.0.1",
+				HostIPs:  []v1.HostIP{{IP: "127.0.0.1"}, {IP: "::1"}},
+				QOSClass: v1.PodQOSBurstable,
+				Conditions: []v1.PodCondition{
+					{Type: v1.PodInitialized, Status: v1.ConditionTrue},
+					{Type: v1.PodReady, Status: v1.ConditionTrue},
+					{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+					{Type: v1.PodScheduled, Status: v1.ConditionTrue},
+				},
+				ContainerStatuses: []v1.ContainerStatus{
+					{
+						Name:  "containerA",
+						State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: ContainerCreating}},
+						Ready: true,
+					},
+					{
+						Name:  "containerB",
+						State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: ContainerCreating}},
+						Ready: true,
+					},
+				},
+				// The pod-level cpu limit covers the container that omits one; the memory
+				// limit is not declared by every container and is not reported.
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("150m"),
+						v1.ResourceMemory: resource.MustParse("150Mi"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceCPU: resource.MustParse("4"),
+					},
+				},
+				AllocatedResources: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("150m"),
+					v1.ResourceMemory: resource.MustParse("150Mi"),
+				},
+				InitContainerStatuses:      []v1.ContainerStatus{},
+				EphemeralContainerStatuses: []v1.ContainerStatus{},
+			},
+			expectedPodReadyToStartContainersCondition: v1.PodCondition{
+				Type:   v1.PodReadyToStartContainers,
+				Status: v1.ConditionTrue,
+			},
+			inPlacePodLevelResourcesVerticalScalingEnabled: true,
+		},
+		{
 			name: "InPlacePodLevelResourcesVerticalScaling enabled, running pod",
 			pod: &v1.Pod{
 				Spec: v1.PodSpec{
@@ -5721,34 +6483,256 @@ func Test_generateAPIPodStatus(t *testing.T) {
 			},
 			inPlacePodLevelResourcesVerticalScalingEnabled: true,
 		},
+		{
+			name: "pod status AllocatedResources includes DRA claim allocations",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:       "uid-dra-alloc",
+					Name:      "pod-dra-alloc",
+					Namespace: "foo",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("100m"),
+									v1.ResourceMemory: resource.MustParse("100Mi"),
+								},
+							},
+						},
+					},
+				},
+				Status: v1.PodStatus{
+					ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+						{
+							ContainerName: "",
+							Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("50m"), v1.ResourceMemory: resource.MustParse("50Mi")},
+							Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("50m"), v1.ResourceMemory: resource.MustParse("50Mi")},
+						},
+					},
+				},
+			},
+			currentStatus: sandboxReadyStatus,
+			expected: v1.PodStatus{
+				Phase:   v1.PodPending,
+				HostIP:  "127.0.0.1",
+				HostIPs: []v1.HostIP{{IP: "127.0.0.1"}, {IP: "::1"}},
+				Conditions: []v1.PodCondition{
+					{Type: v1.PodInitialized, Status: v1.ConditionTrue},
+					{Type: v1.PodReady, Status: v1.ConditionTrue},
+					{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+					{Type: v1.PodScheduled, Status: v1.ConditionTrue},
+				},
+				QOSClass: v1.PodQOSBurstable,
+				ContainerStatuses: []v1.ContainerStatus{
+					{
+						Name: "c1",
+						State: v1.ContainerState{
+							Waiting: &v1.ContainerStateWaiting{Reason: "ContainerCreating"},
+						},
+						Ready: true,
+					},
+				},
+				// Resources field should reflect total allocated pod level requests (standard + DRA).
+				// Limits stay empty: DRA is not added to limits the containers do not declare.
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("150m"),
+						v1.ResourceMemory: resource.MustParse("150Mi"),
+					},
+					Limits: v1.ResourceList{},
+				},
+				// AllocatedResources should sum standard requests (100m, 100Mi) + DRA allocations (50m, 50Mi)
+				AllocatedResources: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("150m"),
+					v1.ResourceMemory: resource.MustParse("150Mi"),
+				},
+				InitContainerStatuses:      []v1.ContainerStatus{},
+				EphemeralContainerStatuses: []v1.ContainerStatus{},
+			},
+			expectedPodReadyToStartContainersCondition: v1.PodCondition{
+				Type:   v1.PodReadyToStartContainers,
+				Status: v1.ConditionTrue,
+			},
+			inPlacePodLevelResourcesVerticalScalingEnabled: true,
+			enableDRANodeAllocatableResources:              true,
+		},
 	}
 	for _, test := range tests {
-		for _, enablePodReadyToStartContainersCondition := range []bool{false, true} {
-			t.Run(test.name, func(t *testing.T) {
-				logger, tCtx := ktesting.NewTestContext(t)
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodReadyToStartContainersCondition, enablePodReadyToStartContainersCondition)
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, test.inPlacePodLevelResourcesVerticalScalingEnabled)
+		t.Run(test.name, func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+			if !test.inPlacePodLevelResourcesVerticalScalingEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, test.inPlacePodLevelResourcesVerticalScalingEnabled)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, test.enableDRANodeAllocatableResources)
 
-				testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-				defer testKubelet.Cleanup()
-				kl := testKubelet.kubelet
-				kl.statusManager.SetPodStatus(logger, test.pod, test.previousStatus)
-				for _, name := range test.unreadyContainer {
-					kl.readinessManager.Set(kubecontainer.BuildContainerID("", findContainerStatusByName(test.expected, name).ContainerID), results.Failure, test.pod)
-				}
-				expected := test.expected.DeepCopy()
-				actual := kl.generateAPIPodStatus(tCtx, test.pod, test.currentStatus, test.isPodTerminal)
-				if enablePodReadyToStartContainersCondition {
-					expected.Conditions = append([]v1.PodCondition{test.expectedPodReadyToStartContainersCondition}, expected.Conditions...)
-				}
-				if test.expectedPodDisruptionCondition != nil {
-					expected.Conditions = append([]v1.PodCondition{*test.expectedPodDisruptionCondition}, expected.Conditions...)
-				}
-				if !apiequality.Semantic.DeepEqual(*expected, actual) {
-					t.Fatalf("Unexpected status: %s", cmp.Diff(*expected, actual))
-				}
-			})
-		}
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+			kl.statusManager.SetPodStatus(logger, test.pod, test.previousStatus)
+			for _, name := range test.unreadyContainer {
+				kl.readinessManager.Set(t.Context(), kubecontainer.BuildContainerID("", findContainerStatusByName(test.expected, name).ContainerID), results.Failure, test.pod)
+			}
+			expected := test.expected.DeepCopy()
+			podState := SyncPod
+			if test.isPodTerminal {
+				podState = TerminatedPod
+			}
+			actual := kl.generateAPIPodStatus(tCtx, test.pod, test.currentStatus, podState)
+			expected.Conditions = append([]v1.PodCondition{test.expectedPodReadyToStartContainersCondition}, expected.Conditions...)
+			if test.expectedPodDisruptionCondition != nil {
+				expected.Conditions = append([]v1.PodCondition{*test.expectedPodDisruptionCondition}, expected.Conditions...)
+			}
+			if !apiequality.Semantic.DeepEqual(*expected, actual) {
+				t.Fatalf("Unexpected status: %s", cmp.Diff(*expected, actual))
+			}
+		})
+	}
+}
+
+// Test_generateAPIPodStatusOnKubeletRestart verifies that a new container does not inherit
+// the readiness the API server still reports for the container it replaced. Readiness is
+// preserved across a kubelet restart only when the container the kubelet last observed from
+// the API server is the one the runtime reports.
+//
+// An e2e test could restart the kubelet, but it could not reliably create the stale API
+// server status this depends on. That status appears only when the container is replaced
+// while the kubelet cannot update the API server. An e2e test would have to race the
+// runtime or write the pod status behind the kubelet's back. This test instead builds the
+// same situation from an empty status manager cache and a CRI status whose container
+// differs from the one the pod status still reports.
+//
+// See https://github.com/kubernetes/kubernetes/issues/141473
+func Test_generateAPIPodStatusOnKubeletRestart(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ChangeContainerStatusOnKubeletRestart, false)
+
+	const containerName = "containerA"
+	oldContainerID := kubecontainer.ContainerID{Type: "test", ID: "old_container_id"}
+	newContainerID := kubecontainer.ContainerID{Type: "test", ID: "new_container_id"}
+
+	tests := []struct {
+		name string
+		// apiContainerID is the container ID in the pod status the kubelet last
+		// observed from the API server, which may be outdated.
+		apiContainerID               kubecontainer.ContainerID
+		firstSyncAfterKubeletRestart bool
+		expectedReady                bool
+	}{
+		{
+			name:                         "the same container survived the kubelet restart, first sync",
+			apiContainerID:               newContainerID,
+			firstSyncAfterKubeletRestart: true,
+			expectedReady:                true,
+		},
+		{
+			name:           "the same container survived the kubelet restart",
+			apiContainerID: newContainerID,
+			expectedReady:  true,
+		},
+		{
+			name:                         "a new container was created while the API server was unreachable, first sync",
+			apiContainerID:               oldContainerID,
+			firstSyncAfterKubeletRestart: true,
+			expectedReady:                false,
+		},
+		{
+			name:           "a new container was created while the API server was unreachable",
+			apiContainerID: oldContainerID,
+			expectedReady:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, tCtx := ktesting.NewTestContext(t)
+
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			// newTestKubelet installs a fake probe manager.
+			// Use the real one so that the readiness preservation logic runs.
+			kl.probeManager = prober.NewManager(
+				kl.statusManager,
+				kl.livenessManager,
+				kl.readinessManager,
+				kl.startupManager,
+				kl.runner,
+				&record.FakeRecorder{},
+			)
+
+			// The pod as the kubelet last observed it from the API server. The status
+			// manager cache is empty after a kubelet restart, so generateAPIPodStatus
+			// falls back to this as the previous status.
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:       "12345678",
+					Name:      "probe-state-preservation",
+					Namespace: "foo",
+				},
+				Spec: v1.PodSpec{
+					NodeName:      "machine",
+					RestartPolicy: v1.RestartPolicyAlways,
+					Containers: []v1.Container{{
+						Name: containerName,
+						ReadinessProbe: &v1.Probe{
+							ProbeHandler:        v1.ProbeHandler{Exec: &v1.ExecAction{}},
+							InitialDelaySeconds: 3600,
+							PeriodSeconds:       1,
+						},
+					}},
+				},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{{
+						Type:   v1.PodReady,
+						Status: v1.ConditionTrue,
+					}},
+					ContainerStatuses: []v1.ContainerStatus{{
+						Name:        containerName,
+						ContainerID: tc.apiContainerID.String(),
+						State:       v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+						Ready:       true,
+					}},
+				},
+			}
+
+			// On the first sync after a kubelet restart there is no readiness worker yet,
+			// because SyncPod calls generateAPIPodStatus before probeManager.SyncPod in the legacy manager.
+			if !tc.firstSyncAfterKubeletRestart {
+				kl.probeManager.SyncPod(tCtx, pod, nil)
+				t.Cleanup(func() { kl.probeManager.RemovePod(pod) })
+			}
+
+			// The runtime reports a container that started long before the kubelet, so
+			// its start time alone makes it look like a container that survived the
+			// restart.
+			criStatus := &kubecontainer.PodStatus{
+				ID:        pod.UID,
+				Name:      pod.Name,
+				Namespace: pod.Namespace,
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{{
+					Metadata: &runtimeapi.PodSandboxMetadata{Attempt: uint32(0)},
+					State:    runtimeapi.PodSandboxState_SANDBOX_READY,
+				}},
+				ContainerStatuses: []*kubecontainer.Status{{
+					Name:      containerName,
+					ID:        newContainerID,
+					State:     kubecontainer.ContainerStateRunning,
+					StartedAt: time.Now().Add(-time.Hour),
+				}},
+			}
+
+			actual := kl.generateAPIPodStatus(tCtx, pod, criStatus, SyncPod)
+
+			require.Len(t, actual.ContainerStatuses, 1)
+			cStatus := actual.ContainerStatuses[0]
+			require.Equal(t, newContainerID.String(), cStatus.ContainerID, "the generated status should report the container the runtime runs")
+			assert.Equal(t, tc.expectedReady, cStatus.Ready, "unexpected readiness for container %q", containerName)
+		})
 	}
 }
 
@@ -5756,7 +6740,6 @@ func Test_generateAPIPodStatusForInPlaceVPAEnabled(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("InPlacePodVerticalScaling cgroup resource reporting is only supported on Linux")
 	}
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
 	testContainerName := "ctr0"
 	testContainerID := kubecontainer.ContainerID{Type: "test", ID: testContainerName}
 
@@ -5856,7 +6839,7 @@ func Test_generateAPIPodStatusForInPlaceVPAEnabled(t *testing.T) {
 
 			oldStatus := test.pod.Status
 			kl.statusManager.SetPodStatus(logger, test.pod, oldStatus)
-			actual := kl.generateAPIPodStatus(tCtx, test.pod, &testKubecontainerPodStatus /* criStatus */, false /* test.isPodTerminal */)
+			actual := kl.generateAPIPodStatus(tCtx, test.pod, &testKubecontainerPodStatus /* criStatus */, SyncPod)
 			for _, c := range actual.Conditions {
 				if c.Type == v1.PodResizePending || c.Type == v1.PodResizeInProgress {
 					t.Fatalf("unexpected resize status: %v", c)
@@ -5965,6 +6948,83 @@ func TestGetExec(t *testing.T) {
 				assert.NoError(t, err, description)
 				assert.Equal(t, containertest.FakeHost, redirect.Host, description+": redirect")
 			}
+		})
+	}
+}
+
+func TestGetAttachDynamicContainers(t *testing.T) {
+	const (
+		podName      = "podFoo"
+		podNamespace = "nsFoo"
+		podUID       = types.UID("12345678")
+	)
+	testcases := []struct {
+		description string
+		disableGate bool
+		container   string
+		actuated    *v1.Container
+		expectError bool
+	}{{
+		description: "spec container",
+		container:   "spec",
+	}, {
+		description: "removed container with recorded spec",
+		container:   "removed",
+		actuated:    &v1.Container{Name: "removed", Image: "image", TTY: true},
+	}, {
+		description: "removed container without recorded spec",
+		container:   "removed",
+		actuated:    &v1.Container{Name: "removed"},
+		expectError: true,
+	}, {
+		description: "removed container without record",
+		container:   "removed",
+		expectError: true,
+	}, {
+		description: "removed container with gate disabled",
+		disableGate: true,
+		container:   "removed",
+		actuated:    &v1.Container{Name: "removed", Image: "image", TTY: true},
+		expectError: true,
+	}}
+
+	for _, tc := range testcases {
+		t.Run(tc.description, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, !tc.disableGate)
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kubelet := testKubelet.kubelet
+
+			pod := podWithUIDNameNs(podUID, podName, podNamespace)
+			pod.Spec.Containers = []v1.Container{{Name: "spec", Image: "image", TTY: true}}
+			kubelet.podManager.SetPods([]*v1.Pod{pod})
+			require.NoError(t, kubelet.allocationManager.SetAllocatedPod(tCtx.Logger(), pod))
+			if tc.actuated != nil {
+				require.NoError(t, kubelet.actuatedState.SetContainer(tCtx.Logger(), podUID, podutil.Containers, *tc.actuated))
+			}
+			testKubelet.fakeRuntime.PodList = []*containertest.FakePod{{Pod: &kubecontainer.Pod{
+				ID:        podUID,
+				Name:      podName,
+				Namespace: podNamespace,
+				Containers: []*kubecontainer.Container{
+					{Name: "spec", ID: kubecontainer.ContainerID{Type: "test", ID: "spec"}},
+					{Name: "removed", ID: kubecontainer.ContainerID{Type: "test", ID: "removed"}},
+				},
+			}}}
+			fakeRuntime := &containertest.FakeStreamingRuntime{FakeRuntime: testKubelet.fakeRuntime}
+			kubelet.containerRuntime = fakeRuntime
+			kubelet.streamingRuntime = fakeRuntime
+
+			_, err := kubelet.GetAttach(tCtx, kubecontainer.GetPodFullName(pod), podUID, tc.container, remotecommand.Options{})
+			if tc.expectError {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			containerSpec := kubelet.getAttachContainerSpec(pod, tc.container)
+			require.NotNil(t, containerSpec)
+			assert.True(t, containerSpec.TTY, "TTY should come from the spec the container was started with")
 		})
 	}
 }
@@ -6135,19 +7195,6 @@ func TestGenerateAPIPodStatusHostNetworkPodIPs(t *testing.T) {
 				{IP: "2001:db8::2"},
 			},
 		},
-		{
-			// by default the cluster prefers IPv4
-			name: "CRI dual-stack PodIPs override NodeAddresses prefer IPv4",
-			nodeAddresses: []v1.NodeAddress{
-				{Type: v1.NodeInternalIP, Address: "10.0.0.1"},
-				{Type: v1.NodeInternalIP, Address: "fd01::1234"},
-			},
-			criPodIPs: []string{"2001:db8::2", "192.168.0.1"},
-			podIPs: []v1.PodIP{
-				{IP: "192.168.0.1"},
-				{IP: "2001:db8::2"},
-			},
-		},
 	}
 
 	for _, tc := range testcases {
@@ -6175,7 +7222,7 @@ func TestGenerateAPIPodStatusHostNetworkPodIPs(t *testing.T) {
 				IPs:       tc.criPodIPs,
 			}
 
-			status := kl.generateAPIPodStatus(tCtx, pod, criStatus, false)
+			status := kl.generateAPIPodStatus(tCtx, pod, criStatus, SyncPod)
 			if !reflect.DeepEqual(status.PodIPs, tc.podIPs) {
 				t.Fatalf("Expected PodIPs %#v, got %#v", tc.podIPs, status.PodIPs)
 			}
@@ -6300,7 +7347,7 @@ func TestNodeAddressUpdatesGenerateAPIPodStatusHostNetworkPodIPs(t *testing.T) {
 			}
 			podStatus.IPs = tc.nodeIPs
 
-			status := kl.generateAPIPodStatus(tCtx, pod, podStatus, false)
+			status := kl.generateAPIPodStatus(tCtx, pod, podStatus, SyncPod)
 			if !reflect.DeepEqual(status.PodIPs, tc.expectedPodIPs) {
 				t.Fatalf("Expected PodIPs %#v, got %#v", tc.expectedPodIPs, status.PodIPs)
 			}
@@ -6315,103 +7362,37 @@ func TestGenerateAPIPodStatusPodIPs(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	testcases := []struct {
 		name      string
-		nodeIP    string
 		criPodIPs []string
 		podIPs    []v1.PodIP
 	}{
 		{
 			name:      "Simple",
-			nodeIP:    "",
 			criPodIPs: []string{"10.0.0.1"},
 			podIPs: []v1.PodIP{
 				{IP: "10.0.0.1"},
 			},
 		},
 		{
-			name:      "Dual-stack",
-			nodeIP:    "",
-			criPodIPs: []string{"10.0.0.1", "fd01::1234"},
-			podIPs: []v1.PodIP{
-				{IP: "10.0.0.1"},
-				{IP: "fd01::1234"},
-			},
-		},
-		{
-			name:      "Dual-stack with explicit node IP",
-			nodeIP:    "192.168.1.1",
-			criPodIPs: []string{"10.0.0.1", "fd01::1234"},
-			podIPs: []v1.PodIP{
-				{IP: "10.0.0.1"},
-				{IP: "fd01::1234"},
-			},
-		},
-		{
-			name:      "Dual-stack with CRI returning wrong family first",
-			nodeIP:    "",
-			criPodIPs: []string{"fd01::1234", "10.0.0.1"},
-			podIPs: []v1.PodIP{
-				{IP: "10.0.0.1"},
-				{IP: "fd01::1234"},
-			},
-		},
-		{
-			name:      "Dual-stack with explicit node IP with CRI returning wrong family first",
-			nodeIP:    "192.168.1.1",
-			criPodIPs: []string{"fd01::1234", "10.0.0.1"},
-			podIPs: []v1.PodIP{
-				{IP: "10.0.0.1"},
-				{IP: "fd01::1234"},
-			},
-		},
-		{
-			name:      "Dual-stack with IPv6 node IP",
-			nodeIP:    "fd00::5678",
-			criPodIPs: []string{"10.0.0.1", "fd01::1234"},
-			podIPs: []v1.PodIP{
-				{IP: "fd01::1234"},
-				{IP: "10.0.0.1"},
-			},
-		},
-		{
-			name:      "Dual-stack with IPv6 node IP, other CRI order",
-			nodeIP:    "fd00::5678",
-			criPodIPs: []string{"fd01::1234", "10.0.0.1"},
-			podIPs: []v1.PodIP{
-				{IP: "fd01::1234"},
-				{IP: "10.0.0.1"},
-			},
-		},
-		{
-			name:      "No Pod IP matching Node IP",
-			nodeIP:    "fd00::5678",
-			criPodIPs: []string{"10.0.0.1"},
-			podIPs: []v1.PodIP{
-				{IP: "10.0.0.1"},
-			},
-		},
-		{
-			name:      "No Pod IP matching (unspecified) Node IP",
-			nodeIP:    "",
+			name:      "Simple IPv6",
 			criPodIPs: []string{"fd01::1234"},
 			podIPs: []v1.PodIP{
 				{IP: "fd01::1234"},
 			},
 		},
 		{
-			name:      "Multiple IPv4 IPs",
-			nodeIP:    "",
-			criPodIPs: []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
-			podIPs: []v1.PodIP{
-				{IP: "10.0.0.1"},
-			},
-		},
-		{
-			name:      "Multiple Dual-Stack IPs",
-			nodeIP:    "",
-			criPodIPs: []string{"10.0.0.1", "10.0.0.2", "fd01::1234", "10.0.0.3", "fd01::5678"},
+			name:      "Dual-stack IPv4 primary",
+			criPodIPs: []string{"10.0.0.1", "fd01::1234"},
 			podIPs: []v1.PodIP{
 				{IP: "10.0.0.1"},
 				{IP: "fd01::1234"},
+			},
+		},
+		{
+			name:      "Dual-stack IPv6 primary",
+			criPodIPs: []string{"fd01::1234", "10.0.0.1"},
+			podIPs: []v1.PodIP{
+				{IP: "fd01::1234"},
+				{IP: "10.0.0.1"},
 			},
 		},
 	}
@@ -6421,9 +7402,6 @@ func TestGenerateAPIPodStatusPodIPs(t *testing.T) {
 			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 			defer testKubelet.Cleanup()
 			kl := testKubelet.kubelet
-			if tc.nodeIP != "" {
-				kl.nodeIPs = []net.IP{netutils.ParseIPSloppy(tc.nodeIP)}
-			}
 
 			pod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
 
@@ -6434,110 +7412,12 @@ func TestGenerateAPIPodStatusPodIPs(t *testing.T) {
 				IPs:       tc.criPodIPs,
 			}
 
-			status := kl.generateAPIPodStatus(tCtx, pod, criStatus, false)
+			status := kl.generateAPIPodStatus(tCtx, pod, criStatus, SyncPod)
 			if !reflect.DeepEqual(status.PodIPs, tc.podIPs) {
 				t.Fatalf("Expected PodIPs %#v, got %#v", tc.podIPs, status.PodIPs)
 			}
 			if status.PodIP != status.PodIPs[0].IP {
 				t.Fatalf("Expected PodIP %q to equal PodIPs[0].IP %q", status.PodIP, status.PodIPs[0].IP)
-			}
-		})
-	}
-}
-
-func TestSortPodIPs(t *testing.T) {
-	testcases := []struct {
-		name        string
-		nodeIP      string
-		podIPs      []string
-		expectedIPs []string
-	}{
-		{
-			name:        "Simple",
-			nodeIP:      "",
-			podIPs:      []string{"10.0.0.1"},
-			expectedIPs: []string{"10.0.0.1"},
-		},
-		{
-			name:        "Dual-stack",
-			nodeIP:      "",
-			podIPs:      []string{"10.0.0.1", "fd01::1234"},
-			expectedIPs: []string{"10.0.0.1", "fd01::1234"},
-		},
-		{
-			name:        "Dual-stack with explicit node IP",
-			nodeIP:      "192.168.1.1",
-			podIPs:      []string{"10.0.0.1", "fd01::1234"},
-			expectedIPs: []string{"10.0.0.1", "fd01::1234"},
-		},
-		{
-			name:        "Dual-stack with CRI returning wrong family first",
-			nodeIP:      "",
-			podIPs:      []string{"fd01::1234", "10.0.0.1"},
-			expectedIPs: []string{"10.0.0.1", "fd01::1234"},
-		},
-		{
-			name:        "Dual-stack with explicit node IP with CRI returning wrong family first",
-			nodeIP:      "192.168.1.1",
-			podIPs:      []string{"fd01::1234", "10.0.0.1"},
-			expectedIPs: []string{"10.0.0.1", "fd01::1234"},
-		},
-		{
-			name:        "Dual-stack with IPv6 node IP",
-			nodeIP:      "fd00::5678",
-			podIPs:      []string{"10.0.0.1", "fd01::1234"},
-			expectedIPs: []string{"fd01::1234", "10.0.0.1"},
-		},
-		{
-			name:        "Dual-stack with IPv6 node IP, other CRI order",
-			nodeIP:      "fd00::5678",
-			podIPs:      []string{"fd01::1234", "10.0.0.1"},
-			expectedIPs: []string{"fd01::1234", "10.0.0.1"},
-		},
-		{
-			name:        "No Pod IP matching Node IP",
-			nodeIP:      "fd00::5678",
-			podIPs:      []string{"10.0.0.1"},
-			expectedIPs: []string{"10.0.0.1"},
-		},
-		{
-			name:        "No Pod IP matching (unspecified) Node IP",
-			nodeIP:      "",
-			podIPs:      []string{"fd01::1234"},
-			expectedIPs: []string{"fd01::1234"},
-		},
-		{
-			name:        "Multiple IPv4 IPs",
-			nodeIP:      "",
-			podIPs:      []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
-			expectedIPs: []string{"10.0.0.1"},
-		},
-		{
-			name:        "Multiple Dual-Stack IPs",
-			nodeIP:      "",
-			podIPs:      []string{"10.0.0.1", "10.0.0.2", "fd01::1234", "10.0.0.3", "fd01::5678"},
-			expectedIPs: []string{"10.0.0.1", "fd01::1234"},
-		},
-		{
-			name:        "Badly-formatted IPs from CRI",
-			nodeIP:      "",
-			podIPs:      []string{"010.000.000.001", "fd01:0:0:0:0:0:0:1234"},
-			expectedIPs: []string{"10.0.0.1", "fd01::1234"},
-		},
-	}
-
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
-			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-			defer testKubelet.Cleanup()
-			kl := testKubelet.kubelet
-			if tc.nodeIP != "" {
-				kl.nodeIPs = []net.IP{netutils.ParseIPSloppy(tc.nodeIP)}
-			}
-
-			podIPs := kl.sortPodIPs(tc.podIPs)
-			if !reflect.DeepEqual(podIPs, tc.expectedIPs) {
-				t.Fatalf("Expected PodIPs %#v, got %#v", tc.expectedIPs, podIPs)
 			}
 		})
 	}
@@ -6569,17 +7449,258 @@ func TestConvertToAPIContainerStatusesDataRace(t *testing.T) {
 	// detection, so would catch a race condition consistently, despite only spawning 2 goroutines
 	for i := 0; i < 2; i++ {
 		go func() {
-			kl.convertToAPIContainerStatuses(tCtx, pod, criStatus, []v1.ContainerStatus{}, []v1.Container{}, nil, false, false, false)
+			kl.convertToAPIContainerStatuses(tCtx, pod, criStatus, []v1.ContainerStatus{}, []v1.Container{}, nil, false, podutil.Containers, false)
 		}()
 	}
 }
 
+func TestConvertToAPIContainerStatusesByType(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	pod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
+	pod.Spec = v1.PodSpec{
+		InitContainers: []v1.Container{{Name: "init"}},
+		Containers:     []v1.Container{{Name: "main"}},
+		EphemeralContainers: []v1.EphemeralContainer{{
+			EphemeralContainerCommon: v1.EphemeralContainerCommon{Name: "debug"},
+		}},
+		RestartPolicy: v1.RestartPolicyAlways,
+	}
+	now := time.Now()
+	status := func(name, id string, state kubecontainer.State, age time.Duration) *kubecontainer.Status {
+		return &kubecontainer.Status{
+			Name:      name,
+			ID:        kubecontainer.ContainerID{Type: "test", ID: id},
+			State:     state,
+			CreatedAt: now.Add(-age),
+		}
+	}
+	inSpec := []*kubecontainer.Status{
+		status("init", "init-id", kubecontainer.ContainerStateExited, 3*time.Minute),
+		status("main", "main-id", kubecontainer.ContainerStateRunning, 2*time.Minute),
+		status("debug", "debug-id", kubecontainer.ContainerStateRunning, time.Minute),
+	}
+
+	// Each expected map is container name -> container ID.
+	tests := []struct {
+		name              string
+		statuses          []*kubecontainer.Status
+		expectedMain      map[string]string
+		expectedInit      map[string]string
+		expectedEphemeral map[string]string
+	}{{
+		name:              "in-spec containers",
+		statuses:          inSpec,
+		expectedInit:      map[string]string{"init": "test://init-id"},
+		expectedMain:      map[string]string{"main": "test://main-id"},
+		expectedEphemeral: map[string]string{"debug": "test://debug-id"},
+	}, {
+		name:              "container missing from the spec",
+		statuses:          append(append([]*kubecontainer.Status{}, inSpec...), status("removed", "removed-id", kubecontainer.ContainerStateExited, time.Minute)),
+		expectedInit:      map[string]string{"init": "test://init-id"},
+		expectedMain:      map[string]string{"main": "test://main-id", "removed": "test://removed-id"},
+		expectedEphemeral: map[string]string{"debug": "test://debug-id"},
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+			podStatus := &kubecontainer.PodStatus{
+				ID:                pod.UID,
+				Name:              pod.Name,
+				Namespace:         pod.Namespace,
+				ContainerStatuses: test.statuses,
+			}
+			var ecSpecs []v1.Container
+			for i := range pod.Spec.EphemeralContainers {
+				ecSpecs = append(ecSpecs, v1.Container(pod.Spec.EphemeralContainers[i].EphemeralContainerCommon))
+			}
+			for _, tc := range []struct {
+				containerType podutil.ContainerType
+				containers    []v1.Container
+				expected      map[string]string
+			}{
+				{podutil.InitContainers, pod.Spec.InitContainers, test.expectedInit},
+				{podutil.Containers, pod.Spec.Containers, test.expectedMain},
+				{podutil.EphemeralContainers, ecSpecs, test.expectedEphemeral},
+			} {
+				statuses := kl.convertToAPIContainerStatuses(tCtx, pod, podStatus, nil, tc.containers, nil, true, tc.containerType, false)
+				actual := map[string]string{}
+				for _, s := range statuses {
+					actual[s.Name] = s.ContainerID
+				}
+				assert.Equal(t, tc.expected, actual, "container type %v", tc.containerType)
+			}
+		})
+	}
+}
+
+// A container removed from the spec is no longer allocated, so its status has no
+// AllocatedResources. While it runs, it reports the resources it was started with.
+func TestConvertToAPIContainerStatusesRemovedContainerResources(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	pod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
+	pod.Spec = v1.PodSpec{
+		Containers:    []v1.Container{{Name: "main"}},
+		RestartPolicy: v1.RestartPolicyAlways,
+	}
+	cpu := v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")}
+	oldStatuses := []v1.ContainerStatus{{
+		Name:               "removed",
+		ContainerID:        "test://removed-id",
+		State:              v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+		Resources:          &v1.ResourceRequirements{Requests: cpu, Limits: cpu},
+		AllocatedResources: cpu,
+	}}
+	actuated := v1.ResourceRequirements{
+		Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("150m"), v1.ResourceMemory: resource.MustParse("64Mi")},
+		Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("150m")},
+	}
+	// The CPU comes from the CRI, and the memory request, which the CRI doesn't report, from the record.
+	wantRunning := v1.ResourceRequirements{
+		Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m"), v1.ResourceMemory: resource.MustParse("64Mi")},
+		Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m")},
+	}
+	now := time.Now()
+	tests := []struct {
+		name          string
+		state         kubecontainer.State
+		disableGate   bool
+		noActuated    bool
+		wantResources *v1.ResourceRequirements
+	}{
+		{name: "running", state: kubecontainer.ContainerStateRunning, wantResources: &wantRunning},
+		{name: "exited", state: kubecontainer.ContainerStateExited},
+		{name: "running without the gate", state: kubecontainer.ContainerStateRunning, disableGate: true},
+		{name: "running without an actuated record", state: kubecontainer.ContainerStateRunning, noActuated: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, !tc.disableGate)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			if !tc.noActuated {
+				require.NoError(t, testKubelet.kubelet.actuatedState.SetContainerResources(tCtx.Logger(), pod.UID, "removed", podutil.Containers, actuated))
+			}
+			podStatus := &kubecontainer.PodStatus{
+				ID:        pod.UID,
+				Name:      pod.Name,
+				Namespace: pod.Namespace,
+				ContainerStatuses: []*kubecontainer.Status{{
+					Name:      "removed",
+					ID:        kubecontainer.ContainerID{Type: "test", ID: "removed-id"},
+					State:     tc.state,
+					CreatedAt: now.Add(-time.Minute),
+					// The CRI reports the resources of a running container.
+					Resources: &kubecontainer.ContainerResources{
+						CPURequest: new(resource.MustParse("200m")),
+						CPULimit:   new(resource.MustParse("200m")),
+					},
+				}},
+			}
+			statuses := testKubelet.kubelet.convertToAPIContainerStatuses(tCtx, pod, podStatus, oldStatuses, pod.Spec.Containers, nil, false, podutil.Containers, false)
+			removed, ok := podutil.GetContainerStatus(statuses, "removed")
+			require.True(t, ok)
+			assert.Equal(t, tc.wantResources, removed.Resources)
+			assert.Nil(t, removed.AllocatedResources)
+		})
+	}
+}
+
+func TestGenerateAPIPodStatusUnallocatedContainers(t *testing.T) {
+	unallocated := func(name, image string) v1.ContainerStatus {
+		return v1.ContainerStatus{
+			Name:  name,
+			Image: image,
+			State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{
+				Reason:  kubecontainer.ContainerReasonUnallocated,
+				Message: "The container has not been allocated by the kubelet yet",
+			}},
+		}
+	}
+	tests := []struct {
+		name              string
+		dynamicContainers bool
+		// apiContainers are the main containers of the pod in the API. The allocated pod only has c1.
+		apiContainers []v1.Container
+		// expectedUnallocated are the statuses expected besides the one of c1.
+		expectedUnallocated []v1.ContainerStatus
+	}{{
+		name:                "container added",
+		dynamicContainers:   true,
+		apiContainers:       []v1.Container{{Name: "c1", Image: "i1"}, {Name: "c0", Image: "i0"}, {Name: "c2", Image: "i2"}},
+		expectedUnallocated: []v1.ContainerStatus{unallocated("c0", "i0"), unallocated("c2", "i2")},
+	}, {
+		name:                "container added while another is removed",
+		dynamicContainers:   true,
+		apiContainers:       []v1.Container{{Name: "c2", Image: "i2"}},
+		expectedUnallocated: []v1.ContainerStatus{unallocated("c2", "i2")},
+	}, {
+		name:              "container added with the gate disabled",
+		dynamicContainers: false,
+		apiContainers:     []v1.Container{{Name: "c1", Image: "i1"}, {Name: "c2", Image: "i2"}},
+	}, {
+		name:              "nothing pending",
+		dynamicContainers: true,
+		apiContainers:     []v1.Container{{Name: "c1", Image: "i1"}},
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.dynamicContainers {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, true)
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, test.dynamicContainers)
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			allocatedPod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
+			allocatedPod.Spec = v1.PodSpec{
+				Containers:    []v1.Container{{Name: "c1", Image: "i1"}},
+				RestartPolicy: v1.RestartPolicyAlways,
+			}
+			apiPod := allocatedPod.DeepCopy()
+			apiPod.Spec.Containers = test.apiContainers
+			kl.podManager.SetPods([]*v1.Pod{apiPod})
+
+			podStatus := &kubecontainer.PodStatus{
+				ID:        allocatedPod.UID,
+				Name:      allocatedPod.Name,
+				Namespace: allocatedPod.Namespace,
+				ContainerStatuses: []*kubecontainer.Status{{
+					Name:  "c1",
+					ID:    kubecontainer.ContainerID{Type: "test", ID: "c1-id"},
+					State: kubecontainer.ContainerStateRunning,
+					Image: "i1",
+				}},
+			}
+			status := kl.generateAPIPodStatus(tCtx, allocatedPod, podStatus, SyncPod)
+
+			var names []string
+			var unallocatedStatuses []v1.ContainerStatus
+			for _, s := range status.ContainerStatuses {
+				names = append(names, s.Name)
+				if s.Name == "c1" {
+					assert.NotNil(t, s.State.Running, "c1 is running")
+					continue
+				}
+				s.Ready = false // The fake prober marks every container ready.
+				unallocatedStatuses = append(unallocatedStatuses, s)
+			}
+			assert.True(t, slices.IsSorted(names), "statuses are sorted: %v", names)
+			assert.Equal(t, test.expectedUnallocated, unallocatedStatuses)
+			assert.Equal(t, v1.PodRunning, status.Phase)
+		})
+	}
+}
+
 func TestConvertToAPIContainerStatusesForResources(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
 	if goruntime.GOOS != "linux" {
 		t.Skip("InPlacePodVerticalScaling cgroup resource reporting is only supported on Linux")
 	}
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
 
 	nowTime := time.Now()
 	testContainerName := "ctr0"
@@ -6631,7 +7752,9 @@ func TestConvertToAPIContainerStatusesForResources(t *testing.T) {
 	}
 
 	CPU1AndMem1G := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")}
+	CPU1AndMem2G := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("2Gi")}
 	CPU2AndMem2G := v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("2Gi")}
+	Mem2G := v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")}
 	CPU1AndMem1GAndStorage2G := CPU1AndMem1G.DeepCopy()
 	CPU1AndMem1GAndStorage2G[v1.ResourceEphemeralStorage] = resource.MustParse("2Gi")
 	CPU1AndMem1GAndStorage2G[v1.ResourceStorage] = resource.MustParse("2Gi")
@@ -6661,12 +7784,13 @@ func TestConvertToAPIContainerStatusesForResources(t *testing.T) {
 
 	idx := 0
 	for tdesc, tc := range map[string]struct {
-		State              kubecontainer.State // Defaults to Running
-		Resources          v1.ResourceRequirements
-		AllocatedResources *v1.ResourceRequirements          // Defaults to Resources
-		ActualResources    *kubecontainer.ContainerResources // Defaults to Resources equivalent
-		OldStatus          v1.ContainerStatus
-		Expected           v1.ContainerStatus
+		State                kubecontainer.State // Defaults to Running
+		Resources            v1.ResourceRequirements
+		AllocatedResources   *v1.ResourceRequirements          // Defaults to Resources
+		ActualResources      *kubecontainer.ContainerResources // Defaults to Resources equivalent
+		OldStatus            v1.ContainerStatus
+		Expected             v1.ContainerStatus
+		MockHasExclusiveCPUs bool // Defines what FakeContainerManager returns
 	}{
 		"GuaranteedQoSPod with CPU and memory CRI status": {
 			Resources: v1.ResourceRequirements{Limits: CPU1AndMem1G, Requests: CPU1AndMem1G},
@@ -7013,8 +8137,97 @@ func TestConvertToAPIContainerStatusesForResources(t *testing.T) {
 				Resources:          &v1.ResourceRequirements{Limits: CPU1AndMem1GAndStorage2G, Requests: CPU1AndMem1GAndStorage2G},
 			},
 		},
+		"resizing Pod with update of resources without exclusive CPUs": {
+			Resources:          v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			AllocatedResources: &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			OldStatus: v1.ContainerStatus{
+				Name:      testContainerName,
+				Image:     "img",
+				ImageID:   "img1234",
+				State:     v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+				Resources: &v1.ResourceRequirements{Limits: CPU1AndMem1G, Requests: CPU1AndMem1G},
+			},
+			Expected: v1.ContainerStatus{
+				Name:               testContainerName,
+				ContainerID:        testContainerID.String(),
+				Image:              "img",
+				ImageID:            "img1234",
+				State:              v1.ContainerState{Running: &v1.ContainerStateRunning{StartedAt: metav1.NewTime(nowTime)}},
+				AllocatedResources: CPU2AndMem2G,
+				Resources:          &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			},
+			MockHasExclusiveCPUs: false,
+		},
+		"resizing Pod with update of resources with exclusive CPUs": {
+			Resources:          v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			AllocatedResources: &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			OldStatus: v1.ContainerStatus{
+				Name:      testContainerName,
+				Image:     "img",
+				ImageID:   "img1234",
+				State:     v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+				Resources: &v1.ResourceRequirements{Limits: CPU1AndMem1G, Requests: CPU1AndMem1G},
+			},
+			Expected: v1.ContainerStatus{
+				Name:               testContainerName,
+				ContainerID:        testContainerID.String(),
+				Image:              "img",
+				ImageID:            "img1234",
+				State:              v1.ContainerState{Running: &v1.ContainerStateRunning{StartedAt: metav1.NewTime(nowTime)}},
+				AllocatedResources: CPU2AndMem2G,
+				Resources:          &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			},
+			MockHasExclusiveCPUs: true,
+		},
+		"resizing Pod with update of resources having no CPU limits without exclusive CPUs": {
+			Resources:          v1.ResourceRequirements{Limits: Mem2G, Requests: CPU2AndMem2G},
+			AllocatedResources: &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			OldStatus: v1.ContainerStatus{
+				Name:        testContainerName,
+				ContainerID: testContainerID.String(),
+				Image:       "img",
+				ImageID:     "img1234",
+				State:       v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+				Resources:   &v1.ResourceRequirements{Limits: CPU1AndMem1G, Requests: CPU1AndMem1G},
+			},
+			Expected: v1.ContainerStatus{
+				Name:               testContainerName,
+				ContainerID:        testContainerID.String(),
+				Image:              "img",
+				ImageID:            "img1234",
+				State:              v1.ContainerState{Running: &v1.ContainerStateRunning{StartedAt: metav1.NewTime(nowTime)}},
+				AllocatedResources: CPU2AndMem2G,
+				// This is behavior expected in this test case: CPU Limit is not updated and preserves old status value (1 CPU).
+				Resources: &v1.ResourceRequirements{Limits: CPU1AndMem2G, Requests: CPU2AndMem2G},
+			},
+			MockHasExclusiveCPUs: false,
+		},
+		"resizing Pod with update of resources having no CPU limits with exclusive CPUs": {
+			Resources:          v1.ResourceRequirements{Limits: Mem2G, Requests: CPU2AndMem2G},
+			AllocatedResources: &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			OldStatus: v1.ContainerStatus{
+				Name:        testContainerName,
+				ContainerID: testContainerID.String(),
+				Image:       "img",
+				ImageID:     "img1234",
+				State:       v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+				Resources:   &v1.ResourceRequirements{Limits: CPU1AndMem1G, Requests: CPU1AndMem1G},
+			},
+			Expected: v1.ContainerStatus{
+				Name:               testContainerName,
+				ContainerID:        testContainerID.String(),
+				Image:              "img",
+				ImageID:            "img1234",
+				State:              v1.ContainerState{Running: &v1.ContainerStateRunning{StartedAt: metav1.NewTime(nowTime)}},
+				AllocatedResources: CPU2AndMem2G,
+				Resources:          &v1.ResourceRequirements{Limits: CPU2AndMem2G, Requests: CPU2AndMem2G},
+			},
+			MockHasExclusiveCPUs: true,
+		},
 	} {
 		t.Run(tdesc, func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+
 			tPod := testPod.DeepCopy()
 			tPod.Name = fmt.Sprintf("%s-%d", testPod.Name, idx)
 
@@ -7023,7 +8236,7 @@ func TestConvertToAPIContainerStatusesForResources(t *testing.T) {
 			} else {
 				tPod.Spec.Containers[0].Resources = tc.Resources
 			}
-			err := kubelet.allocationManager.SetAllocatedResources(logger, tPod)
+			err := kubelet.allocationManager.SetAllocatedPod(logger, tPod)
 			require.NoError(t, err)
 			resources := tc.ActualResources
 			if resources == nil {
@@ -7039,7 +8252,12 @@ func TestConvertToAPIContainerStatusesForResources(t *testing.T) {
 				state = tc.State
 			}
 			podStatus := testPodStatus(state, resources)
-			cStatuses := kubelet.convertToAPIContainerStatuses(tCtx, tPod, podStatus, []v1.ContainerStatus{tc.OldStatus}, tPod.Spec.Containers, nil, false, false, false)
+			if fakeCM, ok := kubelet.containerManager.(*cm.FakeContainerManager); ok {
+				fakeCM.ExclusiveCPUs = tc.MockHasExclusiveCPUs
+				hasExclusiveCPUs := kubelet.containerManager.ContainerHasExclusiveCPUs(logger, tPod, &tPod.Spec.Containers[0])
+				assert.Equal(t, tc.MockHasExclusiveCPUs, hasExclusiveCPUs)
+			}
+			cStatuses := kubelet.convertToAPIContainerStatuses(tCtx, tPod, podStatus, []v1.ContainerStatus{tc.OldStatus}, tPod.Spec.Containers, nil, false, podutil.Containers, false)
 			actual := cStatuses[0]
 			// Explicitly test AllocatedResources and Resources separately for debuggability.
 			assert.Equal(t, tc.Expected.AllocatedResources, actual.AllocatedResources, "AllocatedResources")
@@ -7109,41 +8327,17 @@ func TestConvertToAPIContainerStatusesForUser(t *testing.T) {
 
 	for tdesc, tc := range map[string]struct {
 		testPodStatus           *kubecontainer.PodStatus
-		featureEnabled          bool
 		expectedContainerStatus []v1.ContainerStatus
 	}{
-		"nil user, SupplementalGroupsPolicy is disabled": {
+		"nil user": {
 			testPodStaus(nil),
-			false,
 			expectedContainerStatuses(nil),
 		},
-		"empty user, SupplementalGroupsPolicy is disabled": {
+		"empty user": {
 			testPodStaus(&kubecontainer.ContainerUser{}),
-			false,
-			expectedContainerStatuses(nil),
-		},
-		"linux user, SupplementalGroupsPolicy is disabled": {
-			testPodStaus(&kubecontainer.ContainerUser{
-				Linux: &kubecontainer.LinuxContainerUser{
-					UID:                0,
-					GID:                0,
-					SupplementalGroups: []int64{10},
-				},
-			}),
-			false,
-			expectedContainerStatuses(nil),
-		},
-		"nil user, SupplementalGroupsPolicy is enabled": {
-			testPodStaus(nil),
-			true,
-			expectedContainerStatuses(nil),
-		},
-		"empty user, SupplementalGroupsPolicy is enabled": {
-			testPodStaus(&kubecontainer.ContainerUser{}),
-			true,
 			expectedContainerStatuses(&v1.ContainerUser{}),
 		},
-		"linux user, SupplementalGroupsPolicy is enabled": {
+		"linux user": {
 			testPodStaus(&kubecontainer.ContainerUser{
 				Linux: &kubecontainer.LinuxContainerUser{
 					UID:                0,
@@ -7151,7 +8345,6 @@ func TestConvertToAPIContainerStatusesForUser(t *testing.T) {
 					SupplementalGroups: []int64{10},
 				},
 			}),
-			true,
 			expectedContainerStatuses(&v1.ContainerUser{
 				Linux: &v1.LinuxContainerUser{
 					UID:                0,
@@ -7161,13 +8354,10 @@ func TestConvertToAPIContainerStatusesForUser(t *testing.T) {
 			}),
 		},
 	} {
-		// Set emulation version so that the feature gate can be disabled in the test
-		featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SupplementalGroupsPolicy, tc.featureEnabled)
 		tPod := testPod.DeepCopy()
 		t.Logf("TestCase: %q", tdesc)
 
-		cStatuses := kubelet.convertToAPIContainerStatuses(tCtx, tPod, tc.testPodStatus, tPod.Status.ContainerStatuses, tPod.Spec.Containers, nil, false, false, false)
+		cStatuses := kubelet.convertToAPIContainerStatuses(tCtx, tPod, tc.testPodStatus, tPod.Status.ContainerStatuses, tPod.Spec.Containers, nil, false, podutil.Containers, false)
 
 		assert.Equal(t, tc.expectedContainerStatus, cStatuses)
 	}
@@ -8389,13 +9579,9 @@ func testMetric(t *testing.T, metricName string, expectedMetric string) {
 func TestGetNonExistentImagePullSecret(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	secrets := make([]*v1.Secret, 0)
-	fakeRecorder := record.NewFakeRecorder(1)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-	testKubelet.kubelet.recorder = fakeRecorder
 	testKubelet.kubelet.secretManager = secret.NewFakeManagerWithSecrets(secrets)
 	defer testKubelet.Cleanup()
-
-	expectedEvent := "Warning FailedToRetrieveImagePullSecret Unable to retrieve some image pull secrets (secretFoo); attempting to pull the image may not succeed."
 
 	testPod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -8410,12 +9596,9 @@ func TestGetNonExistentImagePullSecret(t *testing.T) {
 		},
 	}
 
-	pullSecrets := testKubelet.kubelet.getPullSecretsForPod(logger, testPod)
+	pullSecrets, missingPullSecrets := testKubelet.kubelet.getPullSecretsForPod(logger, testPod)
 	assert.Empty(t, pullSecrets)
-
-	assert.Len(t, fakeRecorder.Events, 1)
-	event := <-fakeRecorder.Events
-	assert.Equal(t, expectedEvent, event)
+	assert.Equal(t, []string{"secretFoo"}, missingPullSecrets)
 }
 
 func TestParseGetSubIdsOutput(t *testing.T) {
@@ -8488,6 +9671,97 @@ func TestParseGetSubIdsOutput(t *testing.T) {
 					t.Errorf("%s: got (%d, %d), want (%d, %d)", tc.name, gotFirstID, gotRangeLen, tc.wantFirstID, tc.wantRangeLen)
 				}
 			}
+		})
+	}
+}
+
+func TestGetentUserExists(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("getent is a Linux tool")
+	}
+	tests := []struct {
+		name       string
+		getentExit string // shell script body for a fake "getent"; empty means no getent on PATH
+		wantFound  bool
+		wantErr    bool
+	}{
+		{
+			name:       "user found",
+			getentExit: "exit 0",
+			wantFound:  true,
+		},
+		{
+			name:       "user not found",
+			getentExit: "exit 2", // getent(1): 2 = key not found
+			wantFound:  false,
+		},
+		{
+			name:       "getent fails for another reason",
+			getentExit: "exit 1",
+			wantErr:    true,
+		},
+		{
+			name:      "getent not installed",
+			wantFound: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			if tc.getentExit != "" {
+				script := "#!/bin/sh\n" + tc.getentExit + "\n"
+				if err := os.WriteFile(filepath.Join(binDir, "getent"), []byte(script), 0o755); err != nil {
+					t.Fatalf("writing fake getent: %v", err)
+				}
+			}
+			t.Setenv("PATH", binDir)
+
+			found, err := getentUserExists("kubelet")
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("%s: expected error, got nil", tc.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("%s: unexpected error: %v", tc.name, err)
+			}
+			if found != tc.wantFound {
+				t.Errorf("%s: got found=%v, want %v", tc.name, found, tc.wantFound)
+			}
+		})
+	}
+}
+
+func TestDefaultKubeletMappings(t *testing.T) {
+	tests := []struct {
+		name         string
+		idsPerPod    uint32
+		wantFirstID  uint32
+		wantRangeLen uint32
+	}{
+		{
+			name:         "default idsPerPod",
+			idsPerPod:    65536,
+			wantFirstID:  65536,
+			wantRangeLen: (1 << 32) - 2*65536,
+		},
+		{
+			name:         "custom idsPerPod",
+			idsPerPod:    65536 * 16,
+			wantFirstID:  65536 * 16,
+			wantRangeLen: (1 << 32) - 2*65536*16,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotFirstID, gotRangeLen := defaultKubeletMappings(tc.idsPerPod)
+			assert.Equal(t, tc.wantFirstID, gotFirstID)
+			assert.Equal(t, tc.wantRangeLen, gotRangeLen)
+			// The last ID of the range must stay below 2^32-1, which the kernel
+			// treats as an invalid ID.
+			assert.Less(t, uint64(gotFirstID)+uint64(gotRangeLen)-1, uint64(math.MaxUint32))
 		})
 	}
 }
@@ -8839,6 +10113,148 @@ func TestMakeEnvironmentVariablesWithFileKeyRef(t *testing.T) {
 				return []string{} // No files created
 			},
 		},
+		// Regression test for https://github.com/kubernetes/kubernetes/issues/142662.
+		{
+			name: "file does not exist with optional flag",
+			container: &v1.Container{
+				Env: []v1.EnvVar{
+					{
+						Name: "DATABASE",
+						ValueFrom: &v1.EnvVarSource{
+							FileKeyRef: &v1.FileKeySelector{
+								VolumeName: "config-volume",
+								Path:       "nonexistent.env",
+								Key:        "DATABASE",
+								Optional:   new(true),
+							},
+						},
+					},
+				},
+			},
+			podVolumes: map[string]kubecontainer.VolumeInfo{
+				"config-volume": {
+					Mounter: &testVolumeMounter{path: tmpDir},
+				},
+			},
+			expectedEnvs: nil,
+			setupFiles: func() []string {
+				return []string{} // No files created
+			},
+		},
+		// Regression test for https://github.com/kubernetes/kubernetes/issues/142662.
+		{
+			name: "key with empty value is published",
+			container: &v1.Container{
+				Env: []v1.EnvVar{
+					{
+						Name: "EMPTY",
+						ValueFrom: &v1.EnvVarSource{
+							FileKeyRef: &v1.FileKeySelector{
+								VolumeName: "config-volume",
+								Path:       "empty.env",
+								Key:        "EMPTY",
+							},
+						},
+					},
+				},
+			},
+			podVolumes: map[string]kubecontainer.VolumeInfo{
+				"config-volume": {
+					Mounter: &testVolumeMounter{path: tmpDir},
+				},
+			},
+			expectedEnvs: []kubecontainer.EnvVar{
+				{Name: "EMPTY", Value: ""},
+			},
+			setupFiles: func() []string {
+				return []string{createEnvFile("empty.env", "EMPTY=''\n")}
+			},
+		},
+		// POSIX shell reads KEY= # comment as an empty assignment.
+		{
+			name: "whitespace and comment after equals sign is published as empty",
+			container: &v1.Container{
+				Env: []v1.EnvVar{
+					{
+						Name: "EMPTY",
+						ValueFrom: &v1.EnvVarSource{
+							FileKeyRef: &v1.FileKeySelector{
+								VolumeName: "config-volume",
+								Path:       "empty-comment.env",
+								Key:        "EMPTY",
+							},
+						},
+					},
+				},
+			},
+			podVolumes: map[string]kubecontainer.VolumeInfo{
+				"config-volume": {
+					Mounter: &testVolumeMounter{path: tmpDir},
+				},
+			},
+			expectedEnvs: []kubecontainer.EnvVar{
+				{Name: "EMPTY", Value: ""},
+			},
+			setupFiles: func() []string {
+				return []string{createEnvFile("empty-comment.env", "EMPTY= # comment\n")}
+			},
+		},
+		{
+			name: "value after whitespace following equals sign",
+			container: &v1.Container{
+				Env: []v1.EnvVar{
+					{
+						Name: "DATABASE",
+						ValueFrom: &v1.EnvVarSource{
+							FileKeyRef: &v1.FileKeySelector{
+								VolumeName: "config-volume",
+								Path:       "space.env",
+								Key:        "DATABASE",
+							},
+						},
+					},
+				},
+			},
+			podVolumes: map[string]kubecontainer.VolumeInfo{
+				"config-volume": {
+					Mounter: &testVolumeMounter{path: tmpDir},
+				},
+			},
+			expectedError: true,
+			errorContains: "couldn't parse env file",
+			setupFiles: func() []string {
+				return []string{createEnvFile("space.env", "DATABASE= 'db'\n")}
+			},
+		},
+		// optional only covers a missing file or key, never invalid syntax.
+		{
+			name: "value after whitespace following equals sign with optional flag",
+			container: &v1.Container{
+				Env: []v1.EnvVar{
+					{
+						Name: "DATABASE",
+						ValueFrom: &v1.EnvVarSource{
+							FileKeyRef: &v1.FileKeySelector{
+								VolumeName: "config-volume",
+								Path:       "space.env",
+								Key:        "DATABASE",
+								Optional:   new(true),
+							},
+						},
+					},
+				},
+			},
+			podVolumes: map[string]kubecontainer.VolumeInfo{
+				"config-volume": {
+					Mounter: &testVolumeMounter{path: tmpDir},
+				},
+			},
+			expectedError: true,
+			errorContains: "couldn't parse env file",
+			setupFiles: func() []string {
+				return []string{createEnvFile("space.env", "DATABASE= 'db'\n")}
+			},
+		},
 		{
 			name: "volume not found",
 			container: &v1.Container{
@@ -9036,7 +10452,6 @@ func TestGeneratePodHostNameAndDomain(t *testing.T) {
 		podHostname         string
 		podSubdomain        string
 		podHostnameOverride *string
-		featureGateEnabled  bool
 		expectedHostname    string
 		expectedDomain      string
 		expectError         bool
@@ -9075,42 +10490,29 @@ func TestGeneratePodHostNameAndDomain(t *testing.T) {
 			expectedDomain:   "my-subdomain.default.svc.cluster.local",
 		},
 		{
-			name:                "HostnameOverride - enabled - overrides all",
+			name:                "HostnameOverride - overrides all",
 			podName:             "test-pod",
 			podHostname:         "custom-hostname",
 			podSubdomain:        "my-subdomain",
 			podHostnameOverride: ptr.To("override-hostname"),
-			featureGateEnabled:  true,
 			expectedHostname:    "override-hostname",
 			expectedDomain:      "",
 		},
 		{
-			name:                "HostnameOverride - enabled - overrides all - invalid hostname",
+			name:                "HostnameOverride - overrides all - invalid hostname",
 			podName:             "test-pod",
 			podHostname:         "custom-hostname",
 			podSubdomain:        "my-subdomain",
 			podHostnameOverride: ptr.To("Invalid-Hostname-!"),
-			featureGateEnabled:  true,
 			expectError:         true,
 			errorContains:       "pod HostnameOverride \"Invalid-Hostname-!\" is not a valid DNS subdomain",
 		},
 		{
-			name:                "HostnameOverride - enabled - overrides all - valid DNS hostname",
+			name:                "HostnameOverride - overrides all - valid DNS hostname",
 			podName:             "test-pod",
 			podHostnameOverride: ptr.To("valid.hostname"),
 			expectedHostname:    "valid.hostname",
-			featureGateEnabled:  true,
 			errorContains:       "",
-		},
-		{
-			name:                "HostnameOverride - disabled - is ignored",
-			podName:             "test-pod",
-			podHostname:         "custom-hostname",
-			podSubdomain:        "my-subdomain",
-			podHostnameOverride: ptr.To("override-hostname"),
-			featureGateEnabled:  false,
-			expectedHostname:    "custom-hostname",
-			expectedDomain:      "my-subdomain.default.svc.cluster.local",
 		},
 		{
 			name:             "Hostname Truncation - pod name is too long",
@@ -9145,7 +10547,6 @@ func TestGeneratePodHostNameAndDomain(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HostnameOverride, tc.featureGateEnabled)
 			pod := &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      tc.podName,
@@ -9323,4 +10724,787 @@ func TestMakemountsSubpathCleanupAccumulation(t *testing.T) {
 				"expected cleaned subpaths %v but got %v", tc.expectedCleanedSubPaths, tracker.cleanedSubPaths)
 		})
 	}
+}
+
+func TestRecordPodLevelResourcesAdmission(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+	_ = legacyregistry.Register(metrics.PodLevelResourcesAdmissionTotal)
+
+	metricHeader := `
+# HELP kubelet_pod_level_resources_admission_total [ALPHA] Total number of pods admitted during Kubelet admission, categorized by resource configuration mode (pod_and_container_level, pod_level, container_level, or empty for unconfigured/BestEffort) and QoS class.
+# TYPE kubelet_pod_level_resources_admission_total counter
+`
+
+	testCases := []struct {
+		name           string
+		pod            *v1.Pod
+		expectedMetric string
+	}{
+		{
+			name: "pod and container level resources",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU: resource.MustParse("1"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceMemory: resource.MustParse("100Mi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedMetric: `kubelet_pod_level_resources_admission_total{config_mode="pod_and_container_level",qos_class="burstable"} 1`,
+		},
+		{
+			name: "pod level only resources",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU: resource.MustParse("1"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+						},
+					},
+				},
+			},
+			expectedMetric: `kubelet_pod_level_resources_admission_total{config_mode="pod_level",qos_class="burstable"} 1`,
+		},
+		{
+			name: "container level only resources",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceMemory: resource.MustParse("100Mi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedMetric: `kubelet_pod_level_resources_admission_total{config_mode="container_level",qos_class="burstable"} 1`,
+		},
+		{
+			name: "no resources best effort",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+						},
+					},
+				},
+			},
+			expectedMetric: `kubelet_pod_level_resources_admission_total{config_mode="",qos_class="besteffort"} 1`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics.PodLevelResourcesAdmissionTotal.Reset()
+			recordPodLevelResourcesAdmission(tc.pod)
+
+			expected := metricHeader + tc.expectedMetric + "\n"
+			testMetric(t, metrics.PodLevelResourcesAdmissionTotal.FQName(), expected)
+		})
+	}
+}
+
+func TestMakeMountsBindMountOptions(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+
+	podDir := t.TempDir()
+	volPath := filepath.Join(podDir, "volumes", "disk")
+	require.NoError(t, os.MkdirAll(volPath, 0755))
+
+	container := v1.Container{
+		VolumeMounts: []v1.VolumeMount{
+			{MountPath: "/mnt/a", Name: "disk", BindMountOptions: []string{"noexec", "nosuid"}},
+			{MountPath: "/mnt/b", Name: "disk"},
+		},
+	}
+
+	fhu := hostutil.NewFakeHostUtil(nil)
+	podVolumes := kubecontainer.VolumeMap{
+		"disk": kubecontainer.VolumeInfo{Mounter: &stubVolume{path: volPath}},
+	}
+	pod := v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "test-pod-uid"},
+	}
+
+	mounts, _, err := makeMounts(logger, &pod, podDir, &container, "fakepod", "", []string{""}, podVolumes, fhu, &trackingSubpath{}, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, mounts, 3) // 2 volume mounts + /etc/hosts
+	assert.Equal(t, []string{"noexec", "nosuid"}, mounts[0].BindMountOptions)
+	assert.Empty(t, mounts[1].BindMountOptions)
+}
+
+func TestGenerateAPIPodStatusResizeConditionsByPodWorkerState(t *testing.T) {
+	tests := []struct {
+		name             string
+		podState         PodWorkerState
+		expectPending    bool
+		expectInProgress bool
+	}{
+		{
+			name:             "SyncPod preserves both PodResizePending and PodResizeInProgress",
+			podState:         SyncPod,
+			expectPending:    true,
+			expectInProgress: true,
+		},
+		{
+			name:             "TerminatingPod clears PodResizePending but preserves PodResizeInProgress",
+			podState:         TerminatingPod,
+			expectPending:    false,
+			expectInProgress: true,
+		},
+		{
+			name:             "TerminatedPod clears both PodResizePending and PodResizeInProgress",
+			podState:         TerminatedPod,
+			expectPending:    false,
+			expectInProgress: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:        "resize-state-pod",
+					Name:       "resize-state-pod",
+					Namespace:  "default",
+					Generation: 3,
+				},
+				Spec: v1.PodSpec{
+					NodeName:      "machine",
+					RestartPolicy: v1.RestartPolicyAlways,
+					Containers: []v1.Container{{
+						Name:  "c1",
+						Image: "img",
+					}},
+				},
+			}
+			criStatus := &kubecontainer.PodStatus{
+				ID:        pod.UID,
+				Name:      pod.Name,
+				Namespace: pod.Namespace,
+			}
+
+			kl.statusManager.SetPodResizeInProgressCondition(pod.UID, "", "", 2)
+			kl.statusManager.SetPodResizePendingCondition(pod.UID, v1.PodReasonDeferred, "insufficient cpu", 3)
+
+			apiStatus := kl.generateAPIPodStatus(tCtx, pod, criStatus, tc.podState)
+
+			var gotPending, gotInProgress bool
+			for _, c := range apiStatus.Conditions {
+				switch c.Type {
+				case v1.PodResizePending:
+					gotPending = true
+				case v1.PodResizeInProgress:
+					gotInProgress = true
+				}
+			}
+			assert.Equal(t, tc.expectPending, gotPending, "PodResizePending in generated status")
+			assert.Equal(t, tc.expectInProgress, gotInProgress, "PodResizeInProgress in generated status")
+
+			var cachedPending, cachedInProgress bool
+			for _, c := range kl.statusManager.GetPodResizeConditions(pod.UID) {
+				switch c.Type {
+				case v1.PodResizePending:
+					cachedPending = true
+				case v1.PodResizeInProgress:
+					cachedInProgress = true
+				}
+			}
+			assert.Equal(t, tc.expectPending, cachedPending, "PodResizePending in statusManager")
+			assert.Equal(t, tc.expectInProgress, cachedInProgress, "PodResizeInProgress in statusManager")
+		})
+	}
+}
+
+// Statuses of containers removed from the spec follow their runtime
+// containers: once a runtime container is gone (garbage collected, or pruned
+// by kuberuntime beyond maxRemovedContainers), its status is gone too, even
+// though the old API status still has it.
+func TestConvertStatusToAPIStatusRemovedContainers(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, true)
+	tCtx := ktesting.Init(t)
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+
+	now := time.Now()
+	pod := podWithUIDNameNs("12345", "test-pod", "test-namespace")
+	pod.Spec = v1.PodSpec{
+		Containers:    []v1.Container{{Name: "main"}},
+		RestartPolicy: v1.RestartPolicyAlways,
+	}
+	podStatus := &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			Name:      "main",
+			ID:        kubecontainer.ContainerID{Type: "test", ID: "main"},
+			State:     kubecontainer.ContainerStateRunning,
+			CreatedAt: now.Add(-time.Hour),
+			StartedAt: now.Add(-time.Hour),
+		}, {
+			Name:       "removed",
+			ID:         kubecontainer.ContainerID{Type: "test", ID: "removed"},
+			State:      kubecontainer.ContainerStateExited,
+			CreatedAt:  now.Add(-time.Hour),
+			StartedAt:  now.Add(-time.Hour),
+			FinishedAt: now.Add(-time.Minute),
+		}},
+	}
+	terminated := v1.ContainerState{Terminated: &v1.ContainerStateTerminated{FinishedAt: metav1.NewTime(now)}}
+	oldStatus := v1.PodStatus{ContainerStatuses: []v1.ContainerStatus{
+		{Name: "removed", ContainerID: "test://removed", State: terminated},
+		// "gc" was removed and its runtime container has since been deleted.
+		{Name: "gc", ContainerID: "test://gc", State: terminated},
+	}}
+
+	status := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, podStatus, oldStatus, false)
+	var names []string
+	for _, s := range status.ContainerStatuses {
+		names = append(names, s.Name)
+	}
+	assert.Equal(t, []string{"main", "removed"}, names)
+}
+
+func TestGenerateAPIPodStatusSwapEnforcement(t *testing.T) {
+	swap1Gi := resource.MustParse("1Gi")
+	swap2Gi := resource.MustParse("2Gi")
+	swap512Mi := resource.MustParse("512Mi")
+	swap1536Mi := resource.MustParse("1536Mi")
+
+	for _, tc := range []struct {
+		name             string
+		gateEnabled      bool
+		nodeSwapBehavior kubetypes.SwapBehavior
+		// actuatedSwap is what the kubelet recorded after the last successful
+		// UpdateContainerResources; nil means no actuated record.
+		actuatedSwap *resource.Quantity
+		// podCgroupSwap is the pod cgroup's memory.swap.max; nil means "max"
+		// (no pod-level limit actuated yet).
+		podCgroupSwap     *resource.Quantity
+		wantContainerSwap *resource.Quantity
+		wantPodStatusSwap *resource.Quantity
+	}{
+		{
+			name:             "WorkloadControlledSwap disabled omits swap from container and pod status",
+			gateEnabled:      false,
+			nodeSwapBehavior: kubetypes.WorkloadControlledSwap,
+			actuatedSwap:     &swap512Mi, podCgroupSwap: &swap2Gi,
+		},
+		{
+			name:             "NoSwap node omits un-enforced swap from container and pod status",
+			gateEnabled:      true,
+			nodeSwapBehavior: kubetypes.NoSwap,
+			actuatedSwap:     &swap512Mi, podCgroupSwap: &swap2Gi,
+		},
+		{
+			name:              "reports actuated container swap and pod cgroup swap",
+			gateEnabled:       true,
+			nodeSwapBehavior:  kubetypes.WorkloadControlledSwap,
+			actuatedSwap:      &swap512Mi,
+			podCgroupSwap:     &swap2Gi,
+			wantContainerSwap: &swap512Mi,
+			wantPodStatusSwap: &swap2Gi,
+		},
+		{
+			name:              "deferred resize: status keeps the last actuated values, not the allocated ones",
+			gateEnabled:       true,
+			nodeSwapBehavior:  kubetypes.WorkloadControlledSwap,
+			actuatedSwap:      &swap512Mi,
+			podCgroupSwap:     &swap1536Mi,
+			wantContainerSwap: &swap512Mi,
+			wantPodStatusSwap: &swap1536Mi,
+		},
+		{
+			name:              "pod-level swap added by a deferred resize is omitted while the pod cgroup is still max",
+			gateEnabled:       true,
+			nodeSwapBehavior:  kubetypes.WorkloadControlledSwap,
+			actuatedSwap:      &swap512Mi,
+			podCgroupSwap:     nil,
+			wantContainerSwap: &swap512Mi,
+			wantPodStatusSwap: nil,
+		},
+		{
+			name:              "no actuated record omits container swap rather than report the allocated value",
+			gateEnabled:       true,
+			nodeSwapBehavior:  kubetypes.WorkloadControlledSwap,
+			actuatedSwap:      nil,
+			podCgroupSwap:     &swap2Gi,
+			wantContainerSwap: nil,
+			wantPodStatusSwap: &swap2Gi,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, tc.gateEnabled)
+
+			testKubelet := newTestKubelet(t, false)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+			testKubelet.fakeRuntime.SwapBehavior = map[string]kubetypes.SwapBehavior{
+				"":   tc.nodeSwapBehavior,
+				"c1": tc.nodeSwapBehavior,
+			}
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:       "swap-status-pod",
+					Name:      "swap-status-pod",
+					Namespace: "default",
+				},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("4Gi"),
+							v1.ResourceSwap:   swap2Gi,
+						},
+					},
+					Containers: []v1.Container{{
+						Name:  "c1",
+						Image: "img",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("2Gi"),
+								v1.ResourceSwap:   swap1Gi,
+							},
+						},
+					}},
+				},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+				},
+			}
+
+			if tc.actuatedSwap != nil {
+				actuated := pod.Spec.Containers[0].Resources.DeepCopy()
+				actuated.Limits[v1.ResourceSwap] = *tc.actuatedSwap
+				require.NoError(t, kl.actuatedState.SetContainerResources(tCtx.Logger(), pod.UID, "c1", podutil.Containers, *actuated))
+			}
+			podSwapConfig := &cm.ResourceConfig{}
+			if tc.podCgroupSwap != nil {
+				limit := tc.podCgroupSwap.Value()
+				cm.SetSwapLimit(podSwapConfig, &limit)
+			} else {
+				cm.SetSwapLimit(podSwapConfig, nil)
+			}
+			testKubelet.fakeContainerManager.PodContainerManager.PodCgroupConfigs = map[v1.ResourceName]*cm.ResourceConfig{
+				v1.ResourceSwap: podSwapConfig,
+			}
+
+			criStatus := &kubecontainer.PodStatus{
+				ID:        pod.UID,
+				Name:      pod.Name,
+				Namespace: pod.Namespace,
+				ContainerStatuses: []*kubecontainer.Status{{
+					ID:    kubecontainer.ContainerID{Type: "fake", ID: "c1-id"},
+					Name:  "c1",
+					State: kubecontainer.ContainerStateRunning,
+				}},
+			}
+
+			apiStatus := kl.generateAPIPodStatus(tCtx, pod, criStatus, SyncPod)
+			require.Len(t, apiStatus.ContainerStatuses, 1)
+			require.NotNil(t, apiStatus.ContainerStatuses[0].Resources)
+			gotContainerSwap, hasContainerSwap := apiStatus.ContainerStatuses[0].Resources.Limits[v1.ResourceSwap]
+			if tc.wantContainerSwap == nil {
+				assert.False(t, hasContainerSwap, "expected container status limits.swap to be omitted, got %s", gotContainerSwap.String())
+			} else {
+				require.True(t, hasContainerSwap, "expected container status limits.swap to be present")
+				assert.True(t, tc.wantContainerSwap.Equal(gotContainerSwap), "got %v, want %v", gotContainerSwap, *tc.wantContainerSwap)
+			}
+
+			require.NotNil(t, apiStatus.Resources)
+			gotPodSwap, hasPodSwap := apiStatus.Resources.Limits[v1.ResourceSwap]
+			if tc.wantPodStatusSwap == nil {
+				assert.False(t, hasPodSwap, "expected pod status limits.swap to be omitted, got %s", gotPodSwap.String())
+			} else {
+				require.True(t, hasPodSwap, "expected pod status limits.swap to be present")
+				assert.True(t, tc.wantPodStatusSwap.Equal(gotPodSwap), "got %v, want %v", gotPodSwap, *tc.wantPodStatusSwap)
+			}
+		})
+	}
+}
+
+func TestCheckCgroupNamespaceSupport(t *testing.T) {
+	testCases := []struct {
+		name         string
+		gateEnabled  bool
+		handlers     []kubecontainer.RuntimeHandler
+		hostCgroupNS *bool
+		expectedErr  string
+	}{
+		{
+			name:         "unset",
+			gateEnabled:  true,
+			handlers:     []kubecontainer.RuntimeHandler{{Name: ""}},
+			hostCgroupNS: nil,
+		},
+		{
+			name:         "supported",
+			gateEnabled:  true,
+			handlers:     []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}},
+			hostCgroupNS: new(true),
+		},
+		{
+			name:         "unsupported",
+			gateEnabled:  true,
+			handlers:     []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: false}, {Name: "other", SupportsCgroupNamespaces: true}},
+			hostCgroupNS: new(false),
+			expectedErr:  `container "ctr" specifies hostCgroupNamespace, but the runtime handler "" does not support cgroup namespaces`,
+		},
+		{
+			name:         "runtime does not report handlers",
+			gateEnabled:  true,
+			handlers:     nil,
+			hostCgroupNS: new(true),
+			expectedErr:  `container "ctr" specifies hostCgroupNamespace, but the runtime handler "" does not support cgroup namespaces`,
+		},
+		{
+			name:         "gate disabled",
+			gateEnabled:  false,
+			handlers:     []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}},
+			hostCgroupNS: new(true),
+			expectedErr:  `container "ctr" specifies hostCgroupNamespace, but the CgroupNamespacesSupport feature gate is disabled on the kubelet`,
+		},
+		{
+			name:         "gate disabled, unset",
+			gateEnabled:  false,
+			handlers:     []kubecontainer.RuntimeHandler{{Name: ""}},
+			hostCgroupNS: nil,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CgroupNamespacesSupport, tc.gateEnabled)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+			kl.runtimeState.setRuntimeHandlers(tc.handlers)
+
+			container := v1.Container{Name: "ctr", HostCgroupNamespace: tc.hostCgroupNS}
+			pod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{container}}}
+			err := kl.checkCgroupNamespaceSupport(pod, &container)
+			if tc.expectedErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tc.expectedErr)
+			}
+		})
+	}
+}
+
+func TestConvertStatusToAPIStatusFirstStartFailurePreservesVolumeMounts(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+	tCtx := ktesting.Init(t)
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+
+	pod := podWithUIDNameNs("first-start-uid", "test-pod", "test-namespace")
+	pod.Spec = v1.PodSpec{
+		Volumes: []v1.Volume{{Name: "vol1", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}},
+		InitContainers: []v1.Container{{
+			Name:  "init-rro",
+			Image: "busybox",
+			VolumeMounts: []v1.VolumeMount{{
+				Name:      "vol1",
+				MountPath: "/mnt/rro",
+				ReadOnly:  true,
+			}},
+		}},
+		Containers: []v1.Container{{
+			Name:         "c-immutable",
+			Image:        "busybox",
+			VolumeMounts: []v1.VolumeMount{{Name: "vol1", MountPath: "/mnt/immutable"}},
+		}},
+		RestartPolicy: v1.RestartPolicyOnFailure,
+	}
+
+	// Step 1: Pod sandbox ready before CreateContainer populates Waiting(PodInitializing) with VolumeMounts.
+	initialStatus := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+	}, v1.PodStatus{}, false)
+	require.Len(t, initialStatus.InitContainerStatuses, 1)
+	require.Len(t, initialStatus.InitContainerStatuses[0].VolumeMounts, 1)
+	require.Len(t, initialStatus.ContainerStatuses, 1)
+	assert.Equal(t, "c-immutable", initialStatus.ContainerStatuses[0].Name)
+	require.Len(t, initialStatus.ContainerStatuses[0].VolumeMounts, 1)
+	assert.Equal(t, "/mnt/immutable", initialStatus.ContainerStatuses[0].VolumeMounts[0].MountPath)
+
+	// Step 2: Resource-only actuatedState entry (Image == "", e.g. V1 checkpoint upgrade before
+	// InitializeActuatedPod runs) populates VolumeMounts from pod.Spec even when ContainerID changed
+	// or oldStatus was Waiting with empty VolumeMounts.
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainerResources(tCtx.Logger(), pod.UID, "c-immutable", podutil.Containers, v1.ResourceRequirements{}))
+	oldDiffCID := v1.PodStatus{
+		ContainerStatuses: []v1.ContainerStatus{{
+			Name:        "c-immutable",
+			ContainerID: "test://old-cid",
+			State:       v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+		}},
+	}
+	v1RunningDiffCID := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			ID:    kubecontainer.ContainerID{Type: "test", ID: "new-cid"},
+			Name:  "c-immutable",
+			Image: "busybox",
+			State: kubecontainer.ContainerStateRunning,
+		}},
+	}, oldDiffCID, false)
+	require.Len(t, v1RunningDiffCID.ContainerStatuses, 1)
+	assert.Equal(t, initialStatus.ContainerStatuses[0].VolumeMounts, v1RunningDiffCID.ContainerStatuses[0].VolumeMounts,
+		"in-spec running container with resource-only actuated record and changed ContainerID must build VolumeMounts from spec")
+
+	oldWaitingNoMounts := v1.PodStatus{
+		ContainerStatuses: []v1.ContainerStatus{{
+			Name:  "c-immutable",
+			State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "Unallocated"}},
+		}},
+	}
+	createdStatus := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			ID:    kubecontainer.ContainerID{Type: "test", ID: "created-cid"},
+			Name:  "c-immutable",
+			Image: "busybox",
+			State: kubecontainer.ContainerStateCreated,
+		}},
+	}, oldWaitingNoMounts, false)
+	require.Len(t, createdStatus.ContainerStatuses, 1)
+	assert.Equal(t, initialStatus.ContainerStatuses[0].VolumeMounts, createdStatus.ContainerStatuses[0].VolumeMounts,
+		"in-spec container with resource-only actuated record and old Waiting status must build VolumeMounts from spec")
+
+	// Step 3: Containers still in pod.Spec retain their actuated VolumeMounts on exit, while a
+	// removed dynamic container (c-removed) drops ContainerStatus.VolumeMounts immediately on exit
+	// even if actuatedState still records its VolumeMounts (before reconcileNonRunningActuatedContainers runs).
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.InitContainers, pod.Spec.InitContainers[0]))
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, pod.Spec.Containers[0]))
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, v1.Container{
+		Name:         "c-removed",
+		Image:        "busybox",
+		VolumeMounts: []v1.VolumeMount{{Name: "vol1", MountPath: "/mnt/removed"}},
+	}))
+	runningOld := *createdStatus
+	runningOld.ContainerStatuses = append(runningOld.ContainerStatuses, v1.ContainerStatus{
+		Name:         "c-removed",
+		ContainerID:  "test://ran-removed",
+		VolumeMounts: []v1.VolumeMountStatus{{Name: "vol1", MountPath: "/mnt/removed"}},
+	})
+	exitedStatus := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{
+			{
+				ID:       kubecontainer.ContainerID{Type: "test", ID: "ran-init"},
+				Name:     "init-rro",
+				Image:    "busybox",
+				State:    kubecontainer.ContainerStateExited,
+				ExitCode: 0,
+			},
+			{
+				ID:       kubecontainer.ContainerID{Type: "test", ID: "ran-imm"},
+				Name:     "c-immutable",
+				Image:    "busybox",
+				State:    kubecontainer.ContainerStateExited,
+				ExitCode: 0,
+			},
+			{
+				ID:       kubecontainer.ContainerID{Type: "test", ID: "ran-removed"},
+				Name:     "c-removed",
+				Image:    "busybox",
+				State:    kubecontainer.ContainerStateExited,
+				ExitCode: 0,
+			},
+		},
+	}, runningOld, false)
+	require.Len(t, exitedStatus.InitContainerStatuses, 1)
+	assert.Equal(t, initialStatus.InitContainerStatuses[0].VolumeMounts, exitedStatus.InitContainerStatuses[0].VolumeMounts,
+		"completed initContainer must preserve InitContainerStatuses.VolumeMounts")
+	require.Len(t, exitedStatus.ContainerStatuses, 2)
+	assert.Equal(t, "c-immutable", exitedStatus.ContainerStatuses[0].Name)
+	assert.Equal(t, initialStatus.ContainerStatuses[0].VolumeMounts, exitedStatus.ContainerStatuses[0].VolumeMounts,
+		"completed container in pod.Spec must preserve ContainerStatus.VolumeMounts")
+	assert.Equal(t, "c-removed", exitedStatus.ContainerStatuses[1].Name)
+	assert.Empty(t, exitedStatus.ContainerStatuses[1].VolumeMounts,
+		"exited removed container must report no VolumeMounts even before reconcileNonRunningActuatedContainers clears actuatedState")
+
+	// Step 4: A removed container with [Exited (newer), Unknown (older)] retains VolumeMounts while
+	// the older instance is still Unknown/Running, and drops them once no Running/Unknown instance remains.
+	now := time.Now()
+	multiInstanceRemoved := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{
+			{
+				ID:        kubecontainer.ContainerID{Type: "test", ID: "removed-newer-exited"},
+				Name:      "c-removed",
+				Image:     "busybox",
+				State:     kubecontainer.ContainerStateExited,
+				CreatedAt: now,
+			},
+			{
+				ID:        kubecontainer.ContainerID{Type: "test", ID: "removed-older-unknown"},
+				Name:      "c-removed",
+				Image:     "busybox",
+				State:     kubecontainer.ContainerStateUnknown,
+				CreatedAt: now.Add(-time.Minute),
+			},
+		},
+	}, runningOld, false)
+	require.Len(t, multiInstanceRemoved.ContainerStatuses, 2)
+	assert.Equal(t, "c-removed", multiInstanceRemoved.ContainerStatuses[1].Name)
+	assert.Equal(t, []v1.VolumeMountStatus{{Name: "vol1", MountPath: "/mnt/removed"}}, multiInstanceRemoved.ContainerStatuses[1].VolumeMounts,
+		"removed container with an older Unknown instance must keep VolumeMounts until all instances stop")
+
+	// Step 5: Running removed container with ImageVolumeWithDigest enabled preserves VolumeStatus.Image.ImageRef
+	// from oldStatus even after the OCI Image volume has been removed from pod.Spec.Volumes.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ImageVolume, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ImageVolumeWithDigest, true)
+	expectedImgMounts := []v1.VolumeMountStatus{{
+		Name:      "removed-img-vol",
+		MountPath: "/mnt/img",
+		VolumeStatus: &v1.VolumeStatus{
+			Image: &v1.ImageVolumeStatus{ImageRef: "registry.k8s.io/example@sha256:123456"},
+		},
+	}}
+	imgOld := v1.PodStatus{
+		ContainerStatuses: []v1.ContainerStatus{{
+			Name:         "c-removed-img",
+			ContainerID:  "test://removed-img-cid",
+			State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+			VolumeMounts: expectedImgMounts,
+		}},
+	}
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, v1.Container{
+		Name:         "c-removed-img",
+		Image:        "busybox",
+		VolumeMounts: []v1.VolumeMount{{Name: "removed-img-vol", MountPath: "/mnt/img"}},
+	}))
+	removedImgRunning := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			ID:    kubecontainer.ContainerID{Type: "test", ID: "removed-img-cid"},
+			Name:  "c-removed-img",
+			Image: "busybox",
+			State: kubecontainer.ContainerStateRunning,
+		}},
+	}, imgOld, false)
+	require.Len(t, removedImgRunning.ContainerStatuses, 2)
+	assert.Equal(t, "c-removed-img", removedImgRunning.ContainerStatuses[1].Name)
+	assert.Equal(t, expectedImgMounts, removedImgRunning.ContainerStatuses[1].VolumeMounts,
+		"running removed container must preserve VolumeStatus.Image.ImageRef when image volume was removed from pod.Spec")
+
+	// Step 5b: Joint container + Image volume removal where oldStatus had not yet recorded ImageRef
+	// populates ImageRef via actuatedState.GetPodVolumes without mutating oldStatus.VolumeMounts in place.
+	testKubelet.kubelet.containerRuntime = &imageDigestRuntime{
+		FakeRuntime: testKubelet.fakeRuntime,
+		digest:      "registry.k8s.io/example@sha256:abcdef",
+	}
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetPodVolume(tCtx.Logger(), pod.UID, v1.Volume{
+		Name:         "removed-img-vol",
+		VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "registry.k8s.io/example:v1"}},
+	}))
+	imgOldNoDigest := v1.PodStatus{
+		ContainerStatuses: []v1.ContainerStatus{{
+			Name:         "c-removed-img",
+			ContainerID:  "test://removed-img-cid",
+			State:        v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+			VolumeMounts: []v1.VolumeMountStatus{{Name: "removed-img-vol", MountPath: "/mnt/img"}},
+		}},
+	}
+	jointRemovedImg := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, pod, &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			ID:    kubecontainer.ContainerID{Type: "test", ID: "removed-img-cid"},
+			Name:  "c-removed-img",
+			Image: "busybox",
+			State: kubecontainer.ContainerStateRunning,
+			Mounts: []kubecontainer.Mount{{
+				Name:          "removed-img-vol",
+				ContainerPath: "/mnt/img",
+				Image:         &runtimeapi.ImageSpec{Image: "registry.k8s.io/example:v1"},
+			}},
+		}},
+	}, imgOldNoDigest, false)
+	require.Len(t, jointRemovedImg.ContainerStatuses, 2)
+	require.NotNil(t, jointRemovedImg.ContainerStatuses[1].VolumeMounts[0].VolumeStatus)
+	assert.Equal(t, "registry.k8s.io/example@sha256:abcdef", jointRemovedImg.ContainerStatuses[1].VolumeMounts[0].VolumeStatus.Image.ImageRef)
+	assert.Nil(t, imgOldNoDigest.ContainerStatuses[0].VolumeMounts[0].VolumeStatus,
+		"populating ImageRef on a removed container must not mutate oldStatus.VolumeMounts in place")
+
+	// Step 5c: An in-spec container preserves oldStatus's VolumeStatus.Image.ImageRef when CRI status
+	// transiently omits Mounts (e.g. ContainerStateUnknown).
+	podWithImgSpec := pod.DeepCopy()
+	podWithImgSpec.Spec.Volumes = append(podWithImgSpec.Spec.Volumes, v1.Volume{
+		Name:         "spec-img-vol",
+		VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "registry.k8s.io/example:v1"}},
+	})
+	podWithImgSpec.Spec.Containers[0].VolumeMounts = []v1.VolumeMount{{Name: "spec-img-vol", MountPath: "/mnt/spec-img"}}
+	require.NoError(t, testKubelet.kubelet.actuatedState.SetContainer(tCtx.Logger(), podWithImgSpec.UID, podutil.Containers, podWithImgSpec.Spec.Containers[0]))
+	inSpecImgOld := v1.PodStatus{
+		ContainerStatuses: []v1.ContainerStatus{{
+			Name:        "c-immutable",
+			ContainerID: "test://c-immutable-cid",
+			State:       v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+			VolumeMounts: []v1.VolumeMountStatus{{
+				Name:      "spec-img-vol",
+				MountPath: "/mnt/spec-img",
+				VolumeStatus: &v1.VolumeStatus{
+					Image: &v1.ImageVolumeStatus{ImageRef: "registry.k8s.io/example@sha256:abcdef"},
+				},
+			}},
+		}},
+	}
+	unknownImgStatus := testKubelet.kubelet.convertStatusToAPIStatus(tCtx, podWithImgSpec, &kubecontainer.PodStatus{
+		ID:        podWithImgSpec.UID,
+		Name:      podWithImgSpec.Name,
+		Namespace: podWithImgSpec.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			ID:    kubecontainer.ContainerID{Type: "test", ID: "c-immutable-cid"},
+			Name:  "c-immutable",
+			Image: "busybox",
+			State: kubecontainer.ContainerStateUnknown,
+		}},
+	}, inSpecImgOld, false)
+	require.Len(t, unknownImgStatus.ContainerStatuses, 1)
+	require.NotNil(t, unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus)
+	assert.Equal(t, "registry.k8s.io/example@sha256:abcdef", unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus.Image.ImageRef,
+		"in-spec container must preserve oldStatus VolumeStatus.Image.ImageRef across ContainerStateUnknown")
 }

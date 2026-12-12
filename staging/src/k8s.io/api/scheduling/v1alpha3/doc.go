@@ -21,4 +21,18 @@ limitations under the License.
 
 // +groupName=scheduling.k8s.io
 
+// +k8s:validation-gen=*
+// +k8s:validation-gen-input=k8s.io/api/scheduling/v1alpha3
+// +k8s:validation-gen-scheme-registry=nil
+
+// A non-registering copy of the declarative validation is generated in this
+// package so out-of-tree consumers can run the same validation the
+// kube-apiserver enforces without importing k8s.io/kubernetes/pkg or mutating
+// a shared scheme on import. The registered copy lives in
+// k8s.io/kubernetes/pkg/apis/scheduling/v1alpha3.
+// The `*` selector generates validators for all types, including those not
+// reachable from a TypeMeta root. The WorkloadPodGroup* building blocks are
+// Go type aliases of their scheduling/v1 counterparts, so their validators
+// are generated in k8s.io/api/scheduling/v1 instead.
+
 package v1alpha3

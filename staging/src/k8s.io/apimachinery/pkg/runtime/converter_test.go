@@ -52,6 +52,7 @@ type A struct {
 	A int    `json:"aa,omitempty"`
 	B string `json:"ab,omitempty"`
 	C bool   `json:"ac,omitempty"`
+	D uint   `json:"ad,omitempty"`
 }
 
 type B struct {
@@ -206,6 +207,14 @@ func doRoundTrip(t *testing.T, item interface{}) {
 		return
 	}
 
+	copiedNewUnstr := runtime.DeepCopyJSONValue(newUnstr)
+	if value, ok := copiedNewUnstr.(map[string]interface{}); ok {
+		newUnstr = value
+	} else {
+		t.Errorf("DeepCopyJSONValue return unexpected type %T", copiedNewUnstr)
+		return
+	}
+
 	newObj := reflect.New(reflect.TypeOf(item).Elem()).Interface()
 	err = runtime.NewTestUnstructuredConverter(simpleEquality).FromUnstructured(newUnstr, newObj)
 	if err != nil {
@@ -329,6 +338,12 @@ func TestRoundTrip(t *testing.T) {
 			// Test slice of interface{} with different values.
 			obj: &D{
 				A: []interface{}{float64(3.5), int64(4), "3.0", nil},
+			},
+		},
+		{
+			// Test uint values.
+			obj: &A{
+				D: 1,
 			},
 		},
 	}
@@ -995,6 +1010,41 @@ func TestCustomToUnstructuredTopLevel(t *testing.T) {
 			assert.Equal(t, expected, result)
 		})
 	}
+
+	t.Run("TopLevelKeys", func(t *testing.T) {
+		t.Parallel()
+		type Inlined struct {
+			Kind string `json:"kind,omitempty"`
+		}
+		type TopLevelObj struct {
+			Inlined `json:",inline"`
+			Spec    map[string]string `json:"spec,omitempty"`
+			Status  map[string]string `json:"status,omitempty"`
+		}
+		orig := &TopLevelObj{
+			Inlined: Inlined{Kind: "Pod"},
+			Spec:    map[string]string{"a": "1"},
+			Status:  map[string]string{"phase": "Pending"},
+		}
+		topKeys := map[string]interface{}{"status": nil}
+		u, err := runtime.DefaultUnstructuredConverter.ToUnstructuredTopLevel(orig, topKeys)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]interface{}{
+			"kind":   "Pod",
+			"status": map[string]interface{}{"phase": "Pending"},
+		}, u)
+
+		dst := &TopLevelObj{
+			Inlined: orig.Inlined,
+			Spec:    map[string]string{"a": "1"},
+			Status:  map[string]string{"phase": "Pending", "stale": "true"},
+		}
+		u["status"] = map[string]interface{}{"phase": "Running"}
+		require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidationTopLevel(u, dst, true, topKeys))
+		assert.Equal(t, "Pod", dst.Kind)
+		assert.Equal(t, map[string]string{"a": "1"}, dst.Spec)
+		assert.Equal(t, map[string]string{"phase": "Running"}, dst.Status)
+	})
 }
 
 type OmitemptyNameField struct {

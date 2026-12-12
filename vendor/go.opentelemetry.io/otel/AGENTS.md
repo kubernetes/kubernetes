@@ -5,6 +5,13 @@ This file contains active, task-oriented instructions for autonomous and semi-au
 Before starting any task, read `.github/copilot-instructions.md`, `CONTRIBUTING.md`, and this file.
 Treat `.github/copilot-instructions.md` as global passive guidance for every task, including docs-only and review-only work.
 
+## Before opening issues or pull requests
+
+- Before creating any issue or pull request, double-check whether the finding or proposed change could involve a security vulnerability.
+- Do not create public issues or public pull requests, including drafts, for known or suspected security vulnerabilities or their fixes.
+- If a vulnerability is suspected or you are unsure, use the private reporting process in the [OpenTelemetry security policy](https://github.com/open-telemetry/.github/blob/main/SECURITY.md), starting with [Report a vulnerability](https://github.com/open-telemetry/opentelemetry-go/security/advisories/new).
+- Keep vulnerability details, reproductions, and fixes private. Follow the maintainers' instructions for coordinated disclosure.
+
 ## Core expectations
 
 - Preserve OpenTelemetry specification compliance, API stability, and idiomatic Go.
@@ -47,6 +54,9 @@ For docs-only, test-only, or review-only tasks, still start with the required re
 - Prefer examples over long code snippets in GoDoc when practical.
 - Keep docs aligned with actual behavior. Do not leave stale comments, stale examples, or stale package documentation behind.
 - For user-visible changes, update `CHANGELOG.md` under the appropriate `Added`, `Changed`, `Deprecated`, `Fixed`, or `Removed` section within `## [Unreleased]`.
+  - Always put the PR number at the end of the line (e.g., `(#1234)`), NOT the issue number.
+  - If the PR number is not yet known, omit it until the PR is created, then update the changelog entry before merging.
+  - Always use references to the go module that is updated (e.g., `go.opentelemetry.io/otel/sdk/metric`), instead of just the path (e.g., `sdk/metric`).
 
 ## Repository habits
 

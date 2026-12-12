@@ -100,10 +100,25 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 				enableServiceLinks := v1.DefaultEnableServiceLinks
 				s.EnableServiceLinks = &enableServiceLinks
 			}
+			// podNetwork may not be set on a host network pod.
+			switch {
+			case s.HostNetwork || c.Bool():
+				s.PodNetwork = nil
+			case c.Bool():
+				s.PodNetwork = new(core.PodNetworkDefault)
+			default:
+				s.PodNetwork = new(core.PodNetworkIsolated)
+			}
 		},
 		func(s *core.PodStatus, c randfill.Continue) {
 			c.Fill(&s)
 			s.HostIPs = []core.HostIP{{IP: s.HostIP}}
+			// PodIP and PodIPs[0] are kept in sync by defaulting
+			if len(s.PodIP) > 0 {
+				s.PodIPs = []core.PodIP{{IP: s.PodIP}}
+			} else {
+				s.PodIPs = nil
+			}
 		},
 		func(j *core.PodPhase, c randfill.Continue) {
 			statuses := []core.PodPhase{core.PodPending, core.PodRunning, core.PodFailed, core.PodUnknown}
@@ -514,6 +529,17 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 			c.FillNoCustom(http)            // fuzz self without calling this function again
 			http.Path = "/" + http.Path     // can't be blank
 			http.Scheme = "x" + http.Scheme // can't be blank
+			// Protocol must never be left nil: SetDefaults_PodSpec defaults a nil
+			// Protocol to HTTP1 when H2CContainerProbe is enabled, which would
+			// otherwise break round-trip equality.
+			switch c.Intn(2) {
+			case 0:
+				protocol := core.HTTPProtocolHTTP1
+				http.Protocol = &protocol
+			default:
+				protocol := core.HTTPProtocolHTTP2
+				http.Protocol = &protocol
+			}
 		},
 		func(ss *core.ServiceSpec, c randfill.Continue) {
 			c.FillNoCustom(ss) // fuzz self without calling this function again
@@ -562,6 +588,16 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 			empty := ""
 			if j.Service == nil {
 				j.Service = &empty
+			}
+			switch c.Intn(3) {
+			case 0:
+				j.Mode = nil
+			case 1:
+				mode := core.GRPCProbeModePlaintext
+				j.Mode = &mode
+			default:
+				mode := core.GRPCProbeModeTLS
+				j.Mode = &mode
 			}
 		},
 		func(j *core.LoadBalancerStatus, c randfill.Continue) {

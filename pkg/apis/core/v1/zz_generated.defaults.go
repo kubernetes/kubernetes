@@ -521,6 +521,7 @@ func SetObjectDefaults_Pod(in *corev1.Pod) {
 		SetDefaults_ResourceList(&in.Spec.Resources.Limits)
 		SetDefaults_ResourceList(&in.Spec.Resources.Requests)
 	}
+	SetDefaults_PodStatus(&in.Status)
 	for i := range in.Status.InitContainerStatuses {
 		a := &in.Status.InitContainerStatuses[i]
 		SetDefaults_ResourceList(&a.AllocatedResources)
@@ -549,6 +550,11 @@ func SetObjectDefaults_Pod(in *corev1.Pod) {
 	if in.Status.Resources != nil {
 		SetDefaults_ResourceList(&in.Status.Resources.Limits)
 		SetDefaults_ResourceList(&in.Status.Resources.Requests)
+	}
+	for i := range in.Status.ExtraNodeAllocatableResources {
+		a := &in.Status.ExtraNodeAllocatableResources[i]
+		SetDefaults_ResourceList(&a.Requests)
+		SetDefaults_ResourceList(&a.Limits)
 	}
 }
 

@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path"
 	"reflect"
 	"strconv"
 	"strings"
@@ -29,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/randfill"
 
 	"k8s.io/apimachinery/pkg/api/apitesting"
@@ -43,12 +43,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/apis/example"
 	examplev1 "k8s.io/apiserver/pkg/apis/example/v1"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
+	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/apiserver/pkg/storage"
@@ -57,7 +60,10 @@ import (
 	"k8s.io/apiserver/pkg/storage/names"
 	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
 	storagetesting "k8s.io/apiserver/pkg/storage/testing"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/cache"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/utils/ptr"
 )
 
 var scheme = runtime.NewScheme()
@@ -147,25 +153,43 @@ func NewTestGenericStoreRegistry(t *testing.T) (factory.DestroyFunc, *Store) {
 
 func TestCompleteWithOptionsDefaultsStoreKeyFuncs(t *testing.T) {
 	testCases := []struct {
-		name          string
-		namespaced    bool
-		ctx           context.Context
-		expectRootKey string
-		expectKey     string
+		name           string
+		namespaced     bool
+		ctx            context.Context
+		resourcePrefix string
+		expectRootKey  string
+		expectKey      string
+		expectName     string
+		expectNS       string
 	}{
 		{
-			name:          "namespaced",
-			namespaced:    true,
-			ctx:           genericapirequest.WithNamespace(genericapirequest.NewContext(), "ns1"),
-			expectRootKey: "/pods/ns1",
-			expectKey:     "/pods/ns1/pod1",
+			name:           "namespaced",
+			namespaced:     true,
+			ctx:            genericapirequest.WithNamespace(genericapirequest.NewContext(), "ns1"),
+			resourcePrefix: "pods",
+			expectRootKey:  "/pods/ns1",
+			expectKey:      "/pods/ns1/pod1",
+			expectName:     "pod1",
+			expectNS:       "ns1",
 		},
 		{
-			name:          "cluster scoped",
-			namespaced:    false,
-			ctx:           genericapirequest.NewContext(),
-			expectRootKey: "/pods",
-			expectKey:     "/pods/pod1",
+			name:           "cluster scoped",
+			namespaced:     false,
+			ctx:            genericapirequest.NewContext(),
+			resourcePrefix: "pods",
+			expectRootKey:  "/pods",
+			expectKey:      "/pods/pod1",
+			expectName:     "pod1",
+		},
+		{
+			name:           "resource prefix with trailing slash",
+			namespaced:     true,
+			ctx:            genericapirequest.WithNamespace(genericapirequest.NewContext(), "ns1"),
+			resourcePrefix: "pods/",
+			expectRootKey:  "/pods/ns1",
+			expectKey:      "/pods/ns1/pod1",
+			expectName:     "pod1",
+			expectNS:       "ns1",
 		},
 	}
 
@@ -182,9 +206,10 @@ func TestCompleteWithOptionsDefaultsStoreKeyFuncs(t *testing.T) {
 			store.KeyFunc = nil
 			store.TableConvertor = rest.NewDefaultTableConvertor(store.DefaultQualifiedResource)
 
-			if err := store.CompleteWithOptions(&generic.StoreOptions{
-				RESTOptions: generic.RESTOptions{ResourcePrefix: "pods"},
-			}); err != nil {
+			err := store.CompleteWithOptions(&generic.StoreOptions{
+				RESTOptions: generic.RESTOptions{ResourcePrefix: tc.resourcePrefix},
+			})
+			if err != nil {
 				t.Fatalf("CompleteWithOptions failed: %v", err)
 			}
 
@@ -204,6 +229,16 @@ func TestCompleteWithOptionsDefaultsStoreKeyFuncs(t *testing.T) {
 			}
 			if got != tc.expectKey {
 				t.Fatalf("KeyFunc returned %q, expect %q", got, tc.expectKey)
+			}
+			if store.ReverseKeyFunc == nil {
+				t.Fatal("ReverseKeyFunc was not defaulted")
+			}
+			name, namespace, err := store.ReverseKeyFunc(tc.expectKey)
+			if err != nil {
+				t.Fatalf("ReverseKeyFunc failed: %v", err)
+			}
+			if name != tc.expectName || namespace != tc.expectNS {
+				t.Fatalf("ReverseKeyFunc returned name=%q namespace=%q, expect name=%q namespace=%q", name, namespace, tc.expectName, tc.expectNS)
 			}
 		})
 	}
@@ -306,32 +341,167 @@ func TestDefaultStoreKeyFuncs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			keyFuncs := defaultStoreKeyFuncs("/pods", tc.namespaced)
 
-			if got := keyFuncs.storageRootKeyFunc(tc.ctx); got != tc.expectRootKey {
-				t.Fatalf("storageRootKeyFunc returned %q, expect %q", got, tc.expectRootKey)
+			if got := keyFuncs.requestKeyRootFunc(tc.ctx); got != tc.expectRootKey {
+				t.Fatalf("requestKeyRootFunc returned %q, expect %q", got, tc.expectRootKey)
 			}
 
-			gotKey, err := keyFuncs.storageKeyFunc(tc.ctx, tc.keyName)
+			gotKey, err := keyFuncs.requestKeyFunc(tc.ctx, tc.keyName)
 			if (err != nil) != tc.expectKeyErr {
-				t.Fatalf("storageKeyFunc error = %v, expectErr %t", err, tc.expectKeyErr)
+				t.Fatalf("requestKeyFunc error = %v, expectErr %t", err, tc.expectKeyErr)
 			}
 			if err == nil && gotKey != tc.expectKey {
-				t.Fatalf("storageKeyFunc returned %q, expect %q", gotKey, tc.expectKey)
+				t.Fatalf("requestKeyFunc returned %q, expect %q", gotKey, tc.expectKey)
 			}
 
-			gotCacheKey, err := keyFuncs.cacheKeyFunc(tc.obj)
+			gotCacheKey, err := keyFuncs.objectKeyFunc(tc.obj)
 			if (err != nil) != tc.expectCacheKeyErr {
-				t.Fatalf("cacheKeyFunc error = %v, expectErr %t", err, tc.expectCacheKeyErr)
+				t.Fatalf("objectKeyFunc error = %v, expectErr %t", err, tc.expectCacheKeyErr)
 			}
 			if err == nil && gotCacheKey != tc.expectCacheKey {
-				t.Fatalf("cacheKeyFunc returned %q, expect %q", gotCacheKey, tc.expectCacheKey)
+				t.Fatalf("objectKeyFunc returned %q, expect %q", gotCacheKey, tc.expectCacheKey)
+			}
+
+			if tc.expectKey != "" {
+				if keyFuncs.reverseKeyFunc == nil {
+					t.Fatal("ReverseKeyFunc is nil")
+				}
+				name, namespace, err := keyFuncs.reverseKeyFunc(tc.expectKey)
+				if err != nil {
+					t.Fatalf("ReverseKeyFunc error = %v", err)
+				}
+				accessor, err := meta.Accessor(tc.obj)
+				if err != nil {
+					t.Fatalf("failed to access test object: %v", err)
+				}
+				expectedNamespace := ""
+				if tc.namespaced {
+					expectedNamespace = accessor.GetNamespace()
+				}
+				if name != accessor.GetName() || namespace != expectedNamespace {
+					t.Fatalf("ReverseKeyFunc returned name=%q namespace=%q, expect name=%q namespace=%q", name, namespace, accessor.GetName(), expectedNamespace)
+				}
 			}
 		})
 	}
 }
 
+func TestReverseKeyFunc(t *testing.T) {
+	namespacedReverseKeyFunc := NamespaceReverseKeyFunc("/pods")
+	clusterScopedReverseKeyFunc := NoNamespaceReverseKeyFunc("/nodes")
+	testCases := []struct {
+		name           string
+		reverseKeyFunc storage.ReverseKeyFunc
+		key            string
+		expectName     string
+		expectNS       string
+		expectErr      bool
+	}{
+		{
+			name:           "namespaced",
+			reverseKeyFunc: namespacedReverseKeyFunc,
+			key:            "/pods/ns1/pod1",
+			expectName:     "pod1",
+			expectNS:       "ns1",
+		},
+		{
+			name:           "cluster scoped",
+			reverseKeyFunc: clusterScopedReverseKeyFunc,
+			key:            "/nodes/node1",
+			expectName:     "node1",
+		},
+		{
+			name:           "namespaced rejects a different resource prefix",
+			reverseKeyFunc: namespacedReverseKeyFunc,
+			key:            "/services/ns1/pod1",
+			expectErr:      true,
+		},
+		{
+			name:           "namespaced rejects an extra instance segment",
+			reverseKeyFunc: namespacedReverseKeyFunc,
+			key:            "/pods/ns1/pod1/extra",
+			expectErr:      true,
+		},
+		{
+			name:           "namespaced requires non-empty namespace",
+			reverseKeyFunc: namespacedReverseKeyFunc,
+			key:            "/pods//pod1",
+			expectErr:      true,
+		},
+		{
+			name:           "namespaced requires non-empty name",
+			reverseKeyFunc: namespacedReverseKeyFunc,
+			key:            "/pods/ns1/",
+			expectErr:      true,
+		},
+		{
+			name:           "cluster scoped rejects an extra instance segment",
+			reverseKeyFunc: clusterScopedReverseKeyFunc,
+			key:            "/nodes/group/node1",
+			expectErr:      true,
+		},
+		{
+			name:           "cluster scoped requires non-empty name",
+			reverseKeyFunc: clusterScopedReverseKeyFunc,
+			key:            "/nodes/",
+			expectErr:      true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			name, namespace, err := tc.reverseKeyFunc(tc.key)
+			if (err != nil) != tc.expectErr {
+				t.Fatalf("reverseKeyFunc error = %v, expectErr %t", err, tc.expectErr)
+			}
+			if err != nil {
+				return
+			}
+			if name != tc.expectName || namespace != tc.expectNS {
+				t.Fatalf("reverseKeyFunc returned name=%q namespace=%q, expect name=%q namespace=%q", name, namespace, tc.expectName, tc.expectNS)
+			}
+		})
+	}
+}
+
+func TestNewStoreKeyFuncsPreservesCustomReverseKeyFunc(t *testing.T) {
+	customReverseKeyFunc := func(key string) (name string, namespace string, err error) {
+		if key != "/custom/ns1/pod1" {
+			return "", "", fmt.Errorf("unexpected key %q", key)
+		}
+		return "pod1", "ns1", nil
+	}
+	keyFuncs := newStoreKeyFuncs(
+		true,
+		func(context.Context) string { return "/custom" },
+		func(context.Context, string) (string, error) { return "/custom/ns1/pod1", nil },
+		customReverseKeyFunc,
+	)
+
+	name, namespace, err := keyFuncs.reverseKeyFunc("/custom/ns1/pod1")
+	if err != nil {
+		t.Fatalf("custom ReverseKeyFunc failed: %v", err)
+	}
+	if name != "pod1" || namespace != "ns1" {
+		t.Fatalf("custom ReverseKeyFunc returned name=%q namespace=%q", name, namespace)
+	}
+
+	keyFuncs = newStoreKeyFuncs(
+		true,
+		func(context.Context) string { return "/custom" },
+		func(context.Context, string) (string, error) { return "/custom/ns1/pod1", nil },
+		nil,
+	)
+	if keyFuncs.reverseKeyFunc != nil {
+		t.Fatal("custom key funcs without ReverseKeyFunc must preserve the decode-fallback signal")
+	}
+}
+
 func getPodAttrs(obj runtime.Object) (labels.Set, fields.Set, error) {
-	pod := obj.(*example.Pod)
-	return labels.Set{"name": pod.ObjectMeta.Name}, nil, nil
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return nil, nil, err
+	}
+	return labels.Set{"name": accessor.GetName()}, nil, nil
 }
 
 // matchPodName returns selection predicate that matches any pod with name in the set.
@@ -369,6 +539,10 @@ func TestStoreList(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "foo"},
 		Spec:       example.PodSpec{NodeName: "machine"},
 	}
+	podInOtherNamespace := &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "bar"},
+		Spec:       example.PodSpec{NodeName: "other-machine"},
+	}
 
 	testContext := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
 	noNamespaceContext := genericapirequest.NewContext()
@@ -405,33 +579,49 @@ func TestStoreList(t *testing.T) {
 			m:   matchPodName("foo", "makeMatchSingleReturnFalse"),
 			out: &example.PodList{Items: []example.Pod{*podB}},
 		},
+		"namespaceIsolation": {
+			in:  &example.PodList{Items: []example.Pod{*podA, *podB, *podInOtherNamespace}},
+			m:   matchEverything(),
+			out: &example.PodList{Items: []example.Pod{*podA, *podB}},
+		},
+		"sameNameAcrossNamespaces": {
+			in:      &example.PodList{Items: []example.Pod{*podA, *podInOtherNamespace}},
+			m:       matchEverything(),
+			out:     &example.PodList{Items: []example.Pod{*podInOtherNamespace, *podA}},
+			context: noNamespaceContext,
+		},
 	}
 
 	for name, item := range table {
-		t.Run(name, func(t *testing.T) {
-			ctx := testContext
-			if item.context != nil {
-				ctx = item.context
-			}
-			destroyFunc, registry := NewTestGenericStoreRegistry(t)
-			defer destroyFunc()
+		for _, cacheEnabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cacheEnabled=%t", name, cacheEnabled), func(t *testing.T) {
+				ctx := testContext
+				if item.context != nil {
+					ctx = item.context
+				}
+				destroyFunc, registry := newTestGenericStoreRegistry(t, scheme, cacheEnabled)
+				defer destroyFunc()
 
-			if item.in != nil {
-				if err := storagetesting.CreateList("/pods", registry.Storage.Storage, item.in); err != nil {
+				if item.in != nil {
+					for _, pod := range item.in.Items {
+						createCtx := genericapirequest.WithNamespace(genericapirequest.NewContext(), pod.Namespace)
+						if err := storagetesting.CreateObjList(registry.KeyRootFunc(createCtx), registry.Storage.Storage, []runtime.Object{pod.DeepCopy()}); err != nil {
+							t.Fatalf("Unexpected error %v", err)
+						}
+					}
+				}
+
+				list, err := registry.ListPredicate(ctx, item.m, nil)
+				if err != nil {
 					t.Fatalf("Unexpected error %v", err)
 				}
-			}
 
-			list, err := registry.ListPredicate(ctx, item.m, nil)
-			if err != nil {
-				t.Fatalf("Unexpected error %v", err)
-			}
-
-			// DeepDerivative e,a is needed here b/c the storage layer sets ResourceVersion
-			if e, a := item.out, list; !apiequality.Semantic.DeepDerivative(e, a) {
-				t.Fatalf("%v: Expected %#v, got %#v", name, e, a)
-			}
-		})
+				// DeepDerivative e,a is needed here b/c the storage layer sets ResourceVersion
+				if e, a := item.out, list; !apiequality.Semantic.DeepDerivative(e, a) {
+					t.Fatalf("%v: Expected %#v, got %#v", name, e, a)
+				}
+			})
+		}
 	}
 }
 
@@ -762,7 +952,6 @@ func TestStoreCreateHooks(t *testing.T) {
 
 	testCases := []struct {
 		name        string
-		decorator   func(runtime.Object)
 		beginCreate BeginCreateFunc
 		afterCreate AfterCreateFunc
 		// the TTLFunc is an easy hook to force a failure
@@ -772,12 +961,6 @@ func TestStoreCreateHooks(t *testing.T) {
 		expectMilestones []string // to test sequence
 	}{{
 		name: "no hooks",
-	}, {
-		name: "Decorator mutation",
-		decorator: func(obj runtime.Object) {
-			setAnn(obj, "DecoratorWasCalled")
-		},
-		expectAnnotation: "DecoratorWasCalled",
 	}, {
 		name: "AfterCreate mutation",
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
@@ -793,9 +976,6 @@ func TestStoreCreateHooks(t *testing.T) {
 		expectAnnotation: "BeginCreateWasCalled",
 	}, {
 		name: "success ordering",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -805,12 +985,9 @@ func TestStoreCreateHooks(t *testing.T) {
 				mile(fmt.Sprintf("FinishCreate(%v)", success))
 			}, nil
 		},
-		expectMilestones: []string{"BeginCreate", "FinishCreate(true)", "AfterCreate", "Decorator"},
+		expectMilestones: []string{"BeginCreate", "FinishCreate(true)", "AfterCreate"},
 	}, {
 		name: "fail ordering",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -829,9 +1006,6 @@ func TestStoreCreateHooks(t *testing.T) {
 	}, {
 		name:        "fail BeginCreate ordering",
 		expectError: true,
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -854,7 +1028,6 @@ func TestStoreCreateHooks(t *testing.T) {
 			testContext := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
 			destroyFunc, registry := NewTestGenericStoreRegistry(t)
 			defer destroyFunc()
-			registry.Decorator = tc.decorator
 			registry.BeginCreate = tc.beginCreate
 			registry.AfterCreate = tc.afterCreate
 			registry.TTLFunc = tc.ttl
@@ -1069,8 +1242,7 @@ func TestStoreUpdateHooks(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name      string
-		decorator func(runtime.Object)
+		name string
 		// create-on-update is tested elsewhere, but this proves non-use here
 		beginCreate      BeginCreateFunc
 		afterCreate      AfterCreateFunc
@@ -1081,12 +1253,6 @@ func TestStoreUpdateHooks(t *testing.T) {
 		expectMilestones []string // to test sequence
 	}{{
 		name: "no hooks",
-	}, {
-		name: "Decorator mutation",
-		decorator: func(obj runtime.Object) {
-			setAnn(obj, "DecoratorWasCalled")
-		},
-		expectAnnotation: "DecoratorWasCalled",
 	}, {
 		name: "AfterUpdate mutation",
 		afterUpdate: func(obj runtime.Object, opts *metav1.UpdateOptions) {
@@ -1102,9 +1268,6 @@ func TestStoreUpdateHooks(t *testing.T) {
 		expectAnnotation: "BeginUpdateWasCalled",
 	}, {
 		name: "success ordering",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -1123,13 +1286,10 @@ func TestStoreUpdateHooks(t *testing.T) {
 				mile(fmt.Sprintf("FinishUpdate(%v)", success))
 			}, nil
 		},
-		expectMilestones: []string{"BeginUpdate", "FinishUpdate(true)", "AfterUpdate", "Decorator"},
+		expectMilestones: []string{"BeginUpdate", "FinishUpdate(true)", "AfterUpdate"},
 	}, /* fail ordering is covered in TestStoreUpdateHooksInnerRetry */ {
 		name:        "fail BeginUpdate ordering",
 		expectError: true,
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterUpdate: func(obj runtime.Object, opts *metav1.UpdateOptions) {
 			mile("AfterUpdate")
 		},
@@ -1162,7 +1322,6 @@ func TestStoreUpdateHooks(t *testing.T) {
 				t.Fatalf("Unexpected error: %v", err)
 			}
 			milestones = nil
-			registry.Decorator = tc.decorator
 			obj, _, err := registry.Update(testContext, pod.Name, rest.DefaultUpdatedObjectInfo(pod), rest.ValidateAllObjectFunc, rest.ValidateAllObjectUpdateFunc, false, &metav1.UpdateOptions{})
 			if err != nil && !tc.expectError {
 				t.Fatalf("Unexpected error: %v", err)
@@ -1200,7 +1359,6 @@ func TestStoreCreateOnUpdateHooks(t *testing.T) {
 
 	testCases := []struct {
 		name        string
-		decorator   func(runtime.Object)
 		beginCreate BeginCreateFunc
 		afterCreate AfterCreateFunc
 		beginUpdate BeginUpdateFunc
@@ -1213,9 +1371,6 @@ func TestStoreCreateOnUpdateHooks(t *testing.T) {
 		name: "no hooks",
 	}, {
 		name: "success ordering",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -1234,12 +1389,9 @@ func TestStoreCreateOnUpdateHooks(t *testing.T) {
 				mile(fmt.Sprintf("FinishUpdate(%v)", success))
 			}, nil
 		},
-		expectMilestones: []string{"BeginCreate", "FinishCreate(true)", "AfterCreate", "Decorator"},
+		expectMilestones: []string{"BeginCreate", "FinishCreate(true)", "AfterCreate"},
 	}, {
 		name: "fail ordering",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -1267,9 +1419,6 @@ func TestStoreCreateOnUpdateHooks(t *testing.T) {
 	}, {
 		name:        "fail BeginCreate ordering",
 		expectError: true,
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterCreate: func(obj runtime.Object, opts *metav1.CreateOptions) {
 			mile("AfterCreate")
 		},
@@ -1301,7 +1450,6 @@ func TestStoreCreateOnUpdateHooks(t *testing.T) {
 			testContext := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
 			destroyFunc, registry := NewTestGenericStoreRegistry(t)
 			defer destroyFunc()
-			registry.Decorator = tc.decorator
 			registry.UpdateStrategy.(*testRESTStrategy).allowCreateOnUpdate = true
 			registry.BeginUpdate = tc.beginUpdate
 			registry.AfterUpdate = tc.afterUpdate
@@ -1354,7 +1502,6 @@ func TestStoreUpdateHooksInnerRetry(t *testing.T) {
 
 	testCases := []struct {
 		name        string
-		decorator   func(runtime.Object)
 		beginUpdate func(context.Context, runtime.Object, runtime.Object, *metav1.UpdateOptions) (FinishFunc, error)
 		afterUpdate AfterUpdateFunc
 		// the TTLFunc is an easy hook to force an inner-loop retry
@@ -1363,9 +1510,6 @@ func TestStoreUpdateHooksInnerRetry(t *testing.T) {
 		expectMilestones []string // to test sequence
 	}{{
 		name: "inner retry success",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterUpdate: func(obj runtime.Object, opts *metav1.UpdateOptions) {
 			mile("AfterUpdate")
 		},
@@ -1376,12 +1520,9 @@ func TestStoreUpdateHooksInnerRetry(t *testing.T) {
 			}, nil
 		},
 		ttl:              ttlFailOnce,
-		expectMilestones: []string{"BeginUpdate", "TTLError", "FinishUpdate(false)", "BeginUpdate", "TTL", "FinishUpdate(true)", "AfterUpdate", "Decorator"},
+		expectMilestones: []string{"BeginUpdate", "TTLError", "FinishUpdate(false)", "BeginUpdate", "TTL", "FinishUpdate(true)", "AfterUpdate"},
 	}, {
 		name: "inner retry fail",
-		decorator: func(obj runtime.Object) {
-			mile("Decorator")
-		},
 		afterUpdate: func(obj runtime.Object, opts *metav1.UpdateOptions) {
 			mile("AfterUpdate")
 		},
@@ -1414,7 +1555,6 @@ func TestStoreUpdateHooksInnerRetry(t *testing.T) {
 				t.Fatalf("Unexpected error: %v", err)
 			}
 			milestones = nil
-			registry.Decorator = tc.decorator
 			ttlFailDone = false
 			registry.TTLFunc = tc.ttl
 			// force storage to use a cached object with a non-matching resourceVersion to guarantee a live lookup + retry
@@ -2579,15 +2719,24 @@ func TestStoreWatch(t *testing.T) {
 }
 
 func newTestGenericStoreRegistry(t *testing.T, scheme *runtime.Scheme, hasCacheEnabled bool) (factory.DestroyFunc, *Store) {
+	return newTestStoreRegistry(
+		t,
+		scheme,
+		apitesting.TestStorageCodec(codecs, examplev1.SchemeGroupVersion),
+		func() runtime.Object { return &example.Pod{} },
+		func() runtime.Object { return &example.PodList{} },
+		hasCacheEnabled,
+	)
+}
+
+func newTestStoreRegistry(t *testing.T, scheme *runtime.Scheme, codec runtime.Codec, newFunc, newListFunc func() runtime.Object, hasCacheEnabled bool) (factory.DestroyFunc, *Store) {
 	podPrefix := "/pods/"
 	server, sc := etcd3testing.NewUnsecuredEtcd3TestClientServer(t)
 	strategy := &testRESTStrategy{scheme, names.SimpleNameGenerator, true, false, true}
+	keyFuncs := defaultStoreKeyFuncs(strings.TrimSuffix(podPrefix, "/"), strategy.NamespaceScoped())
 
-	newFunc := func() runtime.Object { return &example.Pod{} }
-	newListFunc := func() runtime.Object { return &example.PodList{} }
-
-	sc.Codec = apitesting.TestStorageCodec(codecs, examplev1.SchemeGroupVersion)
-	s, dFunc, err := factory.Create(*sc.ForResource(schema.GroupResource{Resource: "pods"}), newFunc, newListFunc, "/pods")
+	sc.Codec = codec
+	s, dFunc, err := factory.Create(*sc.ForResource(schema.GroupResource{Resource: "pods"}), newFunc, newListFunc, keyFuncs.reverseKeyFunc, "/pods")
 	if err != nil {
 		t.Fatalf("Error creating storage: %v", err)
 	}
@@ -2602,7 +2751,7 @@ func newTestGenericStoreRegistry(t *testing.T, scheme *runtime.Scheme, hasCacheE
 			GroupResource:       schema.GroupResource{Resource: "pods"},
 			EventsHistoryWindow: cacherstorage.DefaultEventFreshDuration,
 			ResourcePrefix:      podPrefix,
-			KeyFunc:             func(obj runtime.Object) (string, error) { return storage.NoNamespaceKeyFunc(podPrefix, obj) },
+			KeyFunc:             keyFuncs.objectKeyFunc,
 			GetAttrsFunc:        getPodAttrs,
 			NewFunc:             newFunc,
 			NewListFunc:         newListFunc,
@@ -2629,37 +2778,31 @@ func newTestGenericStoreRegistry(t *testing.T, scheme *runtime.Scheme, hasCacheE
 	}
 
 	return destroyFunc, &Store{
-		NewFunc:                   func() runtime.Object { return &example.Pod{} },
-		NewListFunc:               func() runtime.Object { return &example.PodList{} },
+		NewFunc:                   newFunc,
+		NewListFunc:               newListFunc,
 		DefaultQualifiedResource:  example.Resource("pods"),
 		SingularQualifiedResource: example.Resource("pod"),
 		CreateStrategy:            strategy,
 		UpdateStrategy:            strategy,
 		DeleteStrategy:            strategy,
-		KeyRootFunc: func(ctx context.Context) string {
-			return podPrefix
-		},
-		KeyFunc: func(ctx context.Context, id string) (string, error) {
-			if _, ok := genericapirequest.NamespaceFrom(ctx); !ok {
-				return "", fmt.Errorf("namespace is required")
+		KeyRootFunc:               keyFuncs.requestKeyRootFunc,
+		KeyFunc:                   keyFuncs.requestKeyFunc,
+		ReverseKeyFunc:            keyFuncs.reverseKeyFunc,
+		ObjectNameFunc: func(obj runtime.Object) (string, error) {
+			accessor, err := meta.Accessor(obj)
+			if err != nil {
+				return "", err
 			}
-			return path.Join(podPrefix, id), nil
+			return accessor.GetName(), nil
 		},
-		ObjectNameFunc: func(obj runtime.Object) (string, error) { return obj.(*example.Pod).Name, nil },
 		PredicateFunc: func(label labels.Selector, field fields.Selector) storage.SelectionPredicate {
 			return storage.SelectionPredicate{
-				Label: label,
-				Field: field,
-				GetAttrs: func(obj runtime.Object) (labels.Set, fields.Set, error) {
-					pod, ok := obj.(*example.Pod)
-					if !ok {
-						return nil, nil, fmt.Errorf("not a pod")
-					}
-					return labels.Set(pod.ObjectMeta.Labels), generic.ObjectMetaFieldsSet(&pod.ObjectMeta, true), nil
-				},
+				Label:    label,
+				Field:    field,
+				GetAttrs: storage.DefaultNamespaceScopedAttr,
 			}
 		},
-		Storage: DryRunnableStorage{Storage: s},
+		Storage: DryRunnableStorage{Storage: s, Codec: sc.Codec},
 	}
 }
 
@@ -3135,4 +3278,626 @@ func TestValidateIndexers(t *testing.T) {
 			t.Errorf("%v: expected no error, but got %v", tc.name, err)
 		}
 	}
+}
+
+func TestUpdateEmptyFinalizersRV(t *testing.T) {
+	podName := "foo"
+	podWithFinalizer := &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Finalizers: []string{"foo.com/x"}},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}
+
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := newTestGenericStoreRegistry(t, scheme, false)
+	defer destroyFunc()
+
+	// 1. Create the pod with finalizer
+	if _, err := registry.Create(ctx, podWithFinalizer, rest.ValidateAllObjectFunc, &metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	// 2. Delete object with nil delete options to mark it as deleting but not delete it immediately
+	_, wasDeleted, err := registry.Delete(ctx, podName, rest.ValidateAllObjectFunc, nil)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if wasDeleted {
+		t.Fatalf("Expected pod not to be deleted immediately")
+	}
+
+	// 3. Retrieve the pod to get the latest ResourceVersion with DeletionTimestamp set
+	obj, err := registry.Get(ctx, podName, &metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	podAfterDelete := obj.(*example.Pod)
+	if podAfterDelete.DeletionTimestamp == nil {
+		t.Fatalf("Expected DeletionTimestamp to be set")
+	}
+
+	// 4. Perform an Update that removes the finalizer AND makes another change (Spec.NodeName)
+	podWithNoFinalizer := &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, ResourceVersion: podAfterDelete.ResourceVersion},
+		Spec:       example.PodSpec{NodeName: "anothermachine"},
+	}
+
+	// Enable ReturnDeletedObject on registry to return the full object
+	registry.ReturnDeletedObject = true
+
+	updatedObj, creating, err := registry.Update(ctx, podName, rest.DefaultUpdatedObjectInfo(podWithNoFinalizer), rest.ValidateAllObjectFunc, rest.ValidateAllObjectUpdateFunc, false, &metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if creating {
+		t.Fatalf("Expected creating to be false")
+	}
+
+	updatedPod, ok := updatedObj.(*example.Pod)
+	if !ok {
+		t.Fatalf("Expected updated object to be *example.Pod, got %T", updatedObj)
+	}
+
+	// Verify that the finalizer is gone
+	if len(updatedPod.Finalizers) != 0 {
+		t.Errorf("Expected finalizers to be empty, but got %v", updatedPod.Finalizers)
+	}
+	// Verify that other changes (Spec.NodeName) are correctly reflected in the returned object
+	if updatedPod.Spec.NodeName != "anothermachine" {
+		t.Errorf("Expected Spec.NodeName to be %q, but got %q", "anothermachine", updatedPod.Spec.NodeName)
+	}
+	// Verify that the returned ResourceVersion is greater than the one before the update (indicating it represents the deletion transaction)
+	cmp, err := resourceversion.CompareResourceVersion(updatedPod.ResourceVersion, podAfterDelete.ResourceVersion)
+	if err != nil {
+		t.Fatalf("Unexpected error comparing resource versions: %v", err)
+	}
+	if cmp <= 0 {
+		t.Errorf("Expected ResourceVersion %q to be greater than the one before update %q", updatedPod.ResourceVersion, podAfterDelete.ResourceVersion)
+	}
+}
+
+func TestStoreDeleteRaceRV(t *testing.T) {
+	podName := "foo"
+	pod := &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+
+	testCases := []struct {
+		name                string
+		raceAlreadyDeleting bool
+		returnDeletedObject bool
+		expectedWasDeleted  bool
+		expectEmptyRV       bool
+	}{
+		{
+			name:                "404 Physical Deletion race, ReturnDeletedObject=true",
+			raceAlreadyDeleting: false,
+			returnDeletedObject: true,
+			expectedWasDeleted:  true,
+			expectEmptyRV:       true, // setRVFromNotFound clears RV when returning object
+		},
+		{
+			name:                "404 Physical Deletion race, ReturnDeletedObject=false",
+			raceAlreadyDeleting: false,
+			returnDeletedObject: false,
+			expectedWasDeleted:  true,
+			expectEmptyRV:       false, // setRVFromNotFound populates RV from NotFound error
+		},
+		{
+			name:                "AlreadyDeleting Update race, ReturnDeletedObject=true",
+			raceAlreadyDeleting: true,
+			returnDeletedObject: true,
+			expectedWasDeleted:  false, // object is not deleted immediately
+			expectEmptyRV:       false, // returns the deleting object with its RV
+		},
+		{
+			name:                "AlreadyDeleting Update race, ReturnDeletedObject=false",
+			raceAlreadyDeleting: true,
+			returnDeletedObject: false,
+			expectedWasDeleted:  false, // object is not deleted immediately
+			expectEmptyRV:       false, // returns Status with object's RV
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			destroyFunc, registry := newTestGenericStoreRegistry(t, scheme, false)
+			defer destroyFunc()
+
+			defaultDeleteStrategy := testRESTStrategy{scheme, names.SimpleNameGenerator, true, false, true}
+			registry.DeleteStrategy = testGracefulStrategy{defaultDeleteStrategy}
+			registry.ReturnDeletedObject = tc.returnDeletedObject
+
+			objCreated, err := registry.Create(ctx, pod, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			createdPod := objCreated.(*example.Pod)
+			podKey, _ := registry.KeyFunc(ctx, podName)
+
+			racingStorage := &racingDeleteStorage{
+				Interface:           registry.Storage.Storage,
+				t:                   t,
+				keyToRace:           podKey,
+				raceAlreadyDeleting: tc.raceAlreadyDeleting,
+			}
+			registry.Storage.Storage = racingStorage
+
+			var gracePeriod int64
+			if tc.raceAlreadyDeleting {
+				gracePeriod = 30 // graceful delete to trigger GuaranteedUpdate
+			} else {
+				gracePeriod = 0 // delete immediately to trigger storage.Delete
+			}
+			delOpts := &metav1.DeleteOptions{GracePeriodSeconds: &gracePeriod}
+
+			obj, wasDeleted, err := registry.Delete(ctx, podName, rest.ValidateAllObjectFunc, delOpts)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if wasDeleted != tc.expectedWasDeleted {
+				t.Fatalf("Expected wasDeleted=%v, got %v", tc.expectedWasDeleted, wasDeleted)
+			}
+
+			var returnedRV string
+			if tc.returnDeletedObject {
+				returnedAccessor, err := meta.Accessor(obj)
+				if err != nil {
+					t.Fatalf("Failed to get accessor: %v", err)
+				}
+				returnedRV = returnedAccessor.GetResourceVersion()
+			} else {
+				statusObj, ok := obj.(*metav1.Status)
+				if !ok {
+					t.Fatalf("Expected *metav1.Status, got %T", obj)
+				}
+				returnedRV = statusObj.ResourceVersion
+			}
+
+			if tc.expectEmptyRV {
+				if returnedRV != "" {
+					t.Errorf("Expected empty ResourceVersion, but got %q", returnedRV)
+				}
+			} else {
+				if returnedRV == "" {
+					t.Errorf("Expected non-empty ResourceVersion")
+				}
+				cmp, err := resourceversion.CompareResourceVersion(returnedRV, createdPod.ResourceVersion)
+				if err != nil {
+					t.Fatalf("Unexpected error comparing resource versions: %v", err)
+				}
+				if cmp <= 0 {
+					t.Errorf("Expected final ResourceVersion %q to be greater than created ResourceVersion %q", returnedRV, createdPod.ResourceVersion)
+				}
+				racingStorage.capturedRVMux.Lock()
+				expectedRV := racingStorage.capturedRV
+				racingStorage.capturedRVMux.Unlock()
+				if returnedRV != expectedRV {
+					t.Errorf("Expected final ResourceVersion to be identical to actual deletion revision (%q), but got %q", expectedRV, returnedRV)
+				}
+			}
+		})
+	}
+}
+
+type racingDeleteStorage struct {
+	storage.Interface
+	t                   *testing.T
+	keyToRace           string
+	raceAlreadyDeleting bool
+	once                sync.Once
+	capturedRV          string
+	capturedRVMux       sync.Mutex
+}
+
+func (s *racingDeleteStorage) Delete(ctx context.Context, key string, out runtime.Object, preconditions *storage.Preconditions, validateDeletion storage.ValidateObjectFunc, cachedExistingObject runtime.Object, opts storage.DeleteOptions) error {
+	if key == s.keyToRace && !s.raceAlreadyDeleting {
+		s.once.Do(func() {
+			// Perform the delete operation directly against the underlying storage.
+			// This deletes the key and increments revision so the subsequent delete gets NotFound.
+			err := s.Interface.Delete(ctx, key, out, nil, validateDeletion, nil, opts)
+			if err != nil {
+				s.t.Errorf("Failed to delete key in racing goroutine: %v", err)
+			}
+			if acc, err := meta.Accessor(out); err == nil {
+				s.capturedRVMux.Lock()
+				s.capturedRV = acc.GetResourceVersion()
+				s.capturedRVMux.Unlock()
+			}
+		})
+	}
+	return s.Interface.Delete(ctx, key, out, preconditions, validateDeletion, cachedExistingObject, opts)
+}
+
+func (s *racingDeleteStorage) GuaranteedUpdate(ctx context.Context, key string, destination runtime.Object, ignoreNotFound bool, preconditions *storage.Preconditions, tryUpdate storage.UpdateFunc, cachedExistingObject runtime.Object) error {
+	if key == s.keyToRace && s.raceAlreadyDeleting {
+		s.once.Do(func() {
+			// Concurrently mark the object as deleting directly in storage before GuaranteedUpdate's update loop executes.
+			out := &example.Pod{}
+			err := s.Interface.GuaranteedUpdate(ctx, key, out, false, nil, storage.SimpleUpdate(func(existing runtime.Object) (runtime.Object, error) {
+				p := existing.(*example.Pod)
+				now := metav1.Now()
+				p.DeletionTimestamp = &now
+				period := int64(30)
+				p.DeletionGracePeriodSeconds = &period
+				return p, nil
+			}), nil)
+			if err != nil {
+				s.t.Fatalf("Failed to mark object as deleting in racing goroutine: %v", err)
+			}
+			acc, err := meta.Accessor(out)
+			if err != nil {
+				s.t.Fatalf("Failed to get accessor: %v", err)
+			}
+			s.capturedRVMux.Lock()
+			s.capturedRV = acc.GetResourceVersion()
+			s.capturedRVMux.Unlock()
+		})
+	}
+	return s.Interface.GuaranteedUpdate(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate, cachedExistingObject)
+}
+
+func TestStorePendingGracefulDeleteRV(t *testing.T) {
+	podName := "foo"
+	pod := &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+
+	testCases := []struct {
+		name                string
+		returnDeletedObject bool
+	}{
+		{"ReturnDeletedObject=true", true},
+		{"ReturnDeletedObject=false", false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			destroyFunc, registry := newTestGenericStoreRegistry(t, scheme, false)
+			defer destroyFunc()
+
+			defaultDeleteStrategy := testRESTStrategy{scheme, names.SimpleNameGenerator, true, false, true}
+			registry.DeleteStrategy = testGracefulStrategy{defaultDeleteStrategy}
+			registry.ReturnDeletedObject = tc.returnDeletedObject
+
+			// 1. Create pod
+			if _, err := registry.Create(ctx, pod, rest.ValidateAllObjectFunc, &metav1.CreateOptions{}); err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			// 2. Perform initial graceful delete with 30s grace period to transition pod into pendingGraceful state
+			gracePeriod := int64(30)
+			delOpts := &metav1.DeleteOptions{GracePeriodSeconds: &gracePeriod}
+			_, wasDeleted, err := registry.Delete(ctx, podName, rest.ValidateAllObjectFunc, delOpts)
+			if err != nil {
+				t.Fatalf("Unexpected error on initial delete: %v", err)
+			}
+			if wasDeleted {
+				t.Fatalf("Expected pod not to be deleted immediately")
+			}
+
+			// 3. Fetch current pod from storage to get the expected ResourceVersion after graceful deletion was initiated
+			obj, err := registry.Get(ctx, podName, &metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Unexpected error on Get(): %v", err)
+			}
+			podAfterFirstDelete := obj.(*example.Pod)
+			if podAfterFirstDelete.DeletionTimestamp == nil {
+				t.Fatalf("Expected DeletionTimestamp to be set")
+			}
+			expectedRV := podAfterFirstDelete.ResourceVersion
+
+			// 4. Perform second delete with equal or longer grace period (30s).
+			// This exercises the `if pendingGraceful` branch in Store.Delete().
+			resObj, wasDeleted, err := registry.Delete(ctx, podName, rest.ValidateAllObjectFunc, delOpts)
+			if err != nil {
+				t.Fatalf("Unexpected error on second delete: %v", err)
+			}
+			if wasDeleted {
+				t.Fatalf("Expected wasDeleted to be false for pending graceful delete")
+			}
+
+			var returnedRV string
+			if tc.returnDeletedObject {
+				returnedPod, ok := resObj.(*example.Pod)
+				if !ok {
+					t.Fatalf("Expected *example.Pod, got %T", resObj)
+				}
+				returnedRV = returnedPod.ResourceVersion
+			} else {
+				statusObj, ok := resObj.(*metav1.Status)
+				if !ok {
+					t.Fatalf("Expected *metav1.Status, got %T", resObj)
+				}
+				returnedRV = statusObj.ResourceVersion
+			}
+
+			if returnedRV != expectedRV {
+				t.Errorf("Expected ResourceVersion %q, got %q", expectedRV, returnedRV)
+			}
+		})
+	}
+}
+
+func TestStoreInvalidShardSelector(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ShardedListAndWatch, true)
+
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := NewTestGenericStoreRegistry(t)
+	defer destroyFunc()
+
+	opts := &metainternalversion.ListOptions{
+		ShardSelector: "invalidSelector()",
+	}
+	if _, err := registry.List(ctx, opts); !errors.IsBadRequest(err) {
+		t.Errorf("List with invalid ShardSelector: expected BadRequest (400), got %v", err)
+	}
+
+	w, err := registry.Watch(ctx, opts)
+	if err == nil {
+		w.Stop()
+	}
+	if !errors.IsBadRequest(err) {
+		t.Errorf("Watch with invalid ShardSelector: expected BadRequest (400), got %v", err)
+	}
+}
+
+func TestStoreDecodeDecorator(t *testing.T) {
+	server, sc := etcd3testing.NewUnsecuredEtcd3TestClientServer(t)
+	defer server.Terminate(t)
+
+	sc.Codec = apitesting.TestStorageCodec(codecs, examplev1.SchemeGroupVersion)
+	sc.EventsHistoryWindow = cacherstorage.DefaultEventFreshDuration
+
+	strategy := &testRESTStrategy{scheme, names.SimpleNameGenerator, true, false, true}
+	resource := example.Resource("pods")
+	store := &Store{
+		NewFunc:                   func() runtime.Object { return &example.Pod{} },
+		NewListFunc:               func() runtime.Object { return &example.PodList{} },
+		DefaultQualifiedResource:  resource,
+		SingularQualifiedResource: example.Resource("pod"),
+		CreateStrategy:            strategy,
+		UpdateStrategy:            strategy,
+		DeleteStrategy:            strategy,
+		TableConvertor:            rest.NewDefaultTableConvertor(resource),
+	}
+
+	err := store.CompleteWithOptions(&generic.StoreOptions{
+		RESTOptions: generic.RESTOptions{
+			StorageConfig:  sc.ForResource(resource),
+			Decorator:      StorageWithCacher(),
+			ResourcePrefix: "pods",
+		},
+		DecodeDecorator: func(obj runtime.Object) {
+			if pod, ok := obj.(*example.Pod); ok {
+				pod.Labels = map[string]string{"decorated": "true"}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteWithOptions failed: %v", err)
+	}
+	defer store.DestroyFunc()
+
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		return store.ReadinessCheck() == nil, nil
+	}); err != nil {
+		t.Fatalf("storage did not become ready: %v", err)
+	}
+	w, err := store.Watch(ctx, &metainternalversion.ListOptions{ResourceVersion: "0"})
+	if err != nil {
+		t.Fatalf("Watch failed: %v", err)
+	}
+	defer w.Stop()
+
+	pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "test"}}
+	key, err := store.KeyFunc(ctx, pod.Name)
+	if err != nil {
+		t.Fatalf("KeyFunc failed: %v", err)
+	}
+	out := &example.Pod{}
+	if err := store.Storage.Create(ctx, key, pod, out, 0, false); err != nil {
+		t.Fatalf("Storage.Create failed: %v", err)
+	}
+	if out.Labels["decorated"] != "true" {
+		t.Errorf("Create: expected decorated pod, got labels %v", out.Labels)
+	}
+
+	select {
+	case event, ok := <-w.ResultChan():
+		if !ok || event.Type != watch.Added {
+			t.Fatalf("Watch: expected Added event, got ok=%v event=%+v", ok, event)
+		}
+		cacheable, ok := event.Object.(runtime.CacheableObject)
+		if !ok {
+			t.Fatalf("Watch: expected runtime.CacheableObject, got %T", event.Object)
+		}
+		if watchedPod := cacheable.GetObject().(*example.Pod); watchedPod.Labels["decorated"] != "true" {
+			t.Errorf("Watch: expected decorated pod, got labels %v", watchedPod.Labels)
+		}
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for watch event")
+	}
+
+	gotObj, err := store.Get(ctx, pod.Name, &metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if gotPod := gotObj.(*example.Pod); gotPod.Labels["decorated"] != "true" {
+		t.Errorf("Get: expected decorated pod, got labels %v", gotPod.Labels)
+	}
+
+	listObj, err := store.List(ctx, &metainternalversion.ListOptions{})
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if items := listObj.(*example.PodList).Items; len(items) != 1 || items[0].Labels["decorated"] != "true" {
+		t.Errorf("List: expected 1 decorated pod, got %+v", items)
+	}
+}
+
+func patchTestPod(t *testing.T, registry *Store, name string, mutate func(*example.Pod)) {
+	t.Helper()
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	_, _, err := registry.Update(ctx, name, rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, _, oldObj runtime.Object) (runtime.Object, error) {
+		pod := oldObj.DeepCopyObject().(*example.Pod)
+		mutate(pod)
+		return pod, nil
+	}), rest.ValidateAllObjectFunc, rest.ValidateAllObjectUpdateFunc, false, &metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+func TestStoreDeleteOrphanFinalizerWithResourceVersionPrecondition(t *testing.T) {
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := NewTestGenericStoreRegistry(t)
+	defer destroyFunc()
+	registry.EnableGarbageCollection = true
+
+	created, err := registry.Create(ctx, &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "foo",
+			Finalizers: []string{metav1.FinalizerOrphanDependents},
+		},
+	}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+	require.NoError(t, err)
+	rv := created.(*example.Pod).ResourceVersion
+
+	_, wasDeleted, err := registry.Delete(ctx, "foo", rest.ValidateAllObjectFunc, &metav1.DeleteOptions{
+		OrphanDependents: ptr.To(false),
+		Preconditions:    &metav1.Preconditions{ResourceVersion: &rv},
+	})
+	// TODO(#77988): errDeleteNow leaves out.ResourceVersion empty and overwrites Preconditions.ResourceVersion,
+	// causing a spurious 409 Conflict instead of deleting the object (wasDeleted=true, err=nil).
+	require.True(t, errors.IsConflict(err), "expected Conflict on current master, got: %v", err)
+	require.False(t, wasDeleted)
+}
+
+func TestStoreDeleteConcurrentWhenGracePeriodZero(t *testing.T) {
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := NewTestGenericStoreRegistry(t)
+	defer destroyFunc()
+	registry.EnableGarbageCollection = true
+	defaultDeleteStrategy := testRESTStrategy{scheme, names.SimpleNameGenerator, true, false, true}
+	registry.DeleteStrategy = testGracefulStrategy{defaultDeleteStrategy}
+
+	_, err := registry.Create(ctx, &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// First Delete(0) sets DeletionTimestamp and DeletionGracePeriodSeconds=0, then fails validation before storage delete.
+	_, _, err = registry.Delete(ctx, "foo", func(_ context.Context, obj runtime.Object) error {
+		if obj.(*example.Pod).DeletionTimestamp != nil {
+			return fmt.Errorf("abort final delete")
+		}
+		return nil
+	}, metav1.NewDeleteOptions(0))
+	require.Error(t, err)
+
+	// Retry Delete(0) while another actor finishes deleting the pod concurrently.
+	var once sync.Once
+	_, wasDeleted, err := registry.Delete(ctx, "foo", func(ctx context.Context, _ runtime.Object) error {
+		once.Do(func() {
+			_, deleted, delErr := registry.Delete(ctx, "foo", rest.ValidateAllObjectFunc, metav1.NewDeleteOptions(0))
+			require.NoError(t, delErr)
+			require.True(t, deleted)
+		})
+		return nil
+	}, metav1.NewDeleteOptions(0))
+	// TODO(#77988): BeforeDelete returns graceful=false when DeletionGracePeriodSeconds is already 0,
+	// leaving ignoreNotFound=false and returning 404 NotFound instead of succeeding (wasDeleted=true, err=nil).
+	require.True(t, errors.IsNotFound(err), "expected NotFound on current master, got: %v", err)
+	require.False(t, wasDeleted)
+}
+
+func TestStoreDeleteConcurrentNonGracefulLabelUpdate(t *testing.T) {
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := NewTestGenericStoreRegistry(t)
+	defer destroyFunc()
+	registry.EnableGarbageCollection = true
+
+	_, err := registry.Create(ctx, &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	var once sync.Once
+	_, wasDeleted, err := registry.Delete(ctx, "foo", func(_ context.Context, _ runtime.Object) error {
+		once.Do(func() {
+			patchTestPod(t, registry, "foo", func(p *example.Pod) {
+				p.Labels = map[string]string{"updated": "true"}
+			})
+		})
+		return nil
+	}, metav1.NewDeleteOptions(0))
+	require.NoError(t, err)
+	require.True(t, wasDeleted)
+	_, err = registry.Get(ctx, "foo", &metav1.GetOptions{})
+	require.True(t, errors.IsNotFound(err))
+}
+
+func TestStoreDeleteConcurrentGracefulLabelUpdate(t *testing.T) {
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := NewTestGenericStoreRegistry(t)
+	defer destroyFunc()
+	registry.EnableGarbageCollection = true
+	defaultDeleteStrategy := testRESTStrategy{scheme, names.SimpleNameGenerator, true, false, true}
+	registry.DeleteStrategy = testGracefulStrategy{defaultDeleteStrategy}
+
+	_, err := registry.Create(ctx, &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	var once sync.Once
+	_, wasDeleted, err := registry.Delete(ctx, "foo", func(_ context.Context, obj runtime.Object) error {
+		if obj.(*example.Pod).DeletionTimestamp != nil {
+			once.Do(func() {
+				patchTestPod(t, registry, "foo", func(p *example.Pod) {
+					p.Labels = map[string]string{"updated": "true"}
+				})
+			})
+		}
+		return nil
+	}, metav1.NewDeleteOptions(0))
+	require.NoError(t, err)
+	require.True(t, wasDeleted)
+	_, err = registry.Get(ctx, "foo", &metav1.GetOptions{})
+	require.True(t, errors.IsNotFound(err))
+}
+
+func TestStoreDeleteConcurrentFinalizerAdded(t *testing.T) {
+	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "test")
+	destroyFunc, registry := NewTestGenericStoreRegistry(t)
+	defer destroyFunc()
+	registry.EnableGarbageCollection = true
+
+	_, err := registry.Create(ctx, &example.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+		Spec:       example.PodSpec{NodeName: "machine"},
+	}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	var once sync.Once
+	_, wasDeleted, err := registry.Delete(ctx, "foo", func(_ context.Context, _ runtime.Object) error {
+		once.Do(func() {
+			patchTestPod(t, registry, "foo", func(p *example.Pod) {
+				p.Finalizers = append(p.Finalizers, "example.com/finalizer")
+			})
+		})
+		return nil
+	}, metav1.NewDeleteOptions(0))
+	require.NoError(t, err)
+	// TODO(#77988): Delete deletes the object despite the concurrently added finalizer,
+	// instead of marking it as deleting with wasDeleted=false and keeping ["example.com/finalizer"].
+	require.True(t, wasDeleted)
+	_, err = registry.Get(ctx, "foo", &metav1.GetOptions{})
+	require.True(t, errors.IsNotFound(err))
 }

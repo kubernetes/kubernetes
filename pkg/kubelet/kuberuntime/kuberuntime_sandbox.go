@@ -19,14 +19,19 @@ package kuberuntime
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"runtime"
 	"sort"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	kubetypes "k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	runtimeutil "k8s.io/kubernetes/pkg/kubelet/kuberuntime/util"
 	"k8s.io/kubernetes/pkg/kubelet/util"
@@ -89,6 +94,10 @@ func (m *kubeGenericRuntimeManager) generatePodSandboxConfig(ctx context.Context
 		},
 		Labels:      newPodLabels(pod),
 		Annotations: newPodAnnotations(pod),
+	}
+
+	if kubecontainer.IsNetworkIsolatedPod(pod) {
+		podSandboxConfig.PodNetwork = runtimeapi.PodNetwork_POD_NETWORK_ISOLATED
 	}
 
 	dnsConfig, err := m.runtimeHelper.GetPodDNS(ctx, pod)
@@ -176,6 +185,9 @@ func (m *kubeGenericRuntimeManager) generatePodSandboxLinuxConfig(ctx context.Co
 	}
 
 	sysctls := make(map[string]string)
+	if utilfeature.DefaultFeatureGate.Enabled(features.DefaultPodSysctls) {
+		applyPodSysctls(sysctls, m.defaultPodSysctls, pod)
+	}
 	if pod.Spec.SecurityContext != nil {
 		for _, c := range pod.Spec.SecurityContext.Sysctls {
 			sysctls[c.Name] = c.Value
@@ -278,7 +290,8 @@ func (m *kubeGenericRuntimeManager) generatePodSandboxWindowsConfig(pod *v1.Pod)
 	return wc, nil
 }
 
-// determinePodSandboxIP determines the IP addresses of the given pod sandbox.
+// determinePodSandboxIPs determines the IP addresses of the given pod sandbox,
+// sorted and truncated by the node IP family preference.
 func (m *kubeGenericRuntimeManager) determinePodSandboxIPs(ctx context.Context, podNamespace, podName string, podSandbox *runtimeapi.PodSandboxStatus) []string {
 	logger := klog.FromContext(ctx)
 	podIPs := make([]string, 0)
@@ -308,7 +321,40 @@ func (m *kubeGenericRuntimeManager) determinePodSandboxIPs(ctx context.Context, 
 		podIPs = append(podIPs, podIP.Ip)
 	}
 
-	return podIPs
+	return m.sortPodIPs(podIPs)
+}
+
+// sortPodIPs returns the PodIPs sorted and truncated by the cluster IP family preference.
+// The runtime pod status may have an arbitrary number of IPs, in an arbitrary order.
+// Pick out the first returned IP of the same IP family as the node IP
+// first, followed by the first IP of the opposite IP family (if any).
+func (m *kubeGenericRuntimeManager) sortPodIPs(podIPs []string) []string {
+	ips := make([]string, 0, 2)
+	var validPrimaryIP, validSecondaryIP func(ip net.IP) bool
+	if len(m.nodeIPs) == 0 || netutils.IsIPv4(m.nodeIPs[0]) {
+		validPrimaryIP = netutils.IsIPv4
+		validSecondaryIP = netutils.IsIPv6
+	} else {
+		validPrimaryIP = netutils.IsIPv6
+		validSecondaryIP = netutils.IsIPv4
+	}
+
+	// We parse and re-stringify the IPs in case the values from CRI use an irregular format.
+	for _, ipStr := range podIPs {
+		ip := netutils.ParseIPSloppy(ipStr)
+		if validPrimaryIP(ip) {
+			ips = append(ips, ip.String())
+			break
+		}
+	}
+	for _, ipStr := range podIPs {
+		ip := netutils.ParseIPSloppy(ipStr)
+		if validSecondaryIP(ip) {
+			ips = append(ips, ip.String())
+			break
+		}
+	}
+	return ips
 }
 
 // getPodSandboxIDByPodUID gets the sandbox id by podUID and returns ([]sandboxID, error).
@@ -353,4 +399,55 @@ func (m *kubeGenericRuntimeManager) GetPortForward(ctx context.Context, podName,
 		return nil, err
 	}
 	return url.Parse(resp.Url)
+}
+
+var validSysctlMap = map[string]bool{
+	"kernel.msgmax":          true,
+	"kernel.msgmnb":          true,
+	"kernel.msgmni":          true,
+	"kernel.sem":             true,
+	"kernel.shmall":          true,
+	"kernel.shmmax":          true,
+	"kernel.shmmni":          true,
+	"kernel.shm_rmid_forced": true,
+}
+
+// From https://github.com/opencontainers/runc/blob/master/libcontainer/configs/validate/validator.go
+func applyPodSysctls(sysctls, podSysctls map[string]string, pod *v1.Pod) {
+	for k, v := range podSysctls {
+		normalizedKey := utilsysctl.NormalizeName(k)
+		if validSysctlMap[normalizedKey] || strings.HasPrefix(normalizedKey, "fs.mqueue.") {
+			if !pod.Spec.HostIPC {
+				// Set the IPC parameters unless the pod runs in the host IPC
+				// namespace.
+				sysctls[normalizedKey] = v
+			}
+			continue
+		}
+		if strings.HasPrefix(normalizedKey, "net.") {
+			if !pod.Spec.HostNetwork {
+				// Set the networking parameters unless the pod runs in the
+				// host network namespace.
+				sysctls[normalizedKey] = v
+			}
+			continue
+		}
+		if strings.HasPrefix(normalizedKey, "user.") {
+			// The default for HostUsers is true, so a nil HostUsers means the
+			// pod runs in the host user namespace.
+			if pod.Spec.HostUsers != nil && !*pod.Spec.HostUsers {
+				// Set the user parameters unless the pod runs in the host user
+				// namespace.
+				sysctls[normalizedKey] = v
+			}
+			continue
+		}
+		if !pod.Spec.HostNetwork {
+			if normalizedKey == "kernel.domainname" {
+				// This is namespaced and there's no explicit OCI field for it.
+				sysctls[normalizedKey] = v
+			}
+			continue
+		}
+	}
 }

@@ -55,6 +55,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/watch"
+	clientfeatures "k8s.io/client-go/features"
+	clientfeaturestesting "k8s.io/client-go/features/testing"
 	"k8s.io/client-go/kubernetes/scheme"
 	restclientwatch "k8s.io/client-go/rest/watch"
 	"k8s.io/client-go/tools/metrics"
@@ -72,6 +74,20 @@ func TestNewRequestSetsAccept(t *testing.T) {
 	}
 	r = NewRequestWithClient(&url.URL{Path: "/path/"}, "", ClientContentConfig{ContentType: "application/other"}, nil).Verb("get")
 	if r.headers.Get("Accept") != "application/other, */*" {
+		t.Errorf("unexpected headers: %#v", r.headers)
+	}
+
+	// A CBOR ContentType set directly still needs the ClientsAllowCBOR feature gate.
+	clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.ClientsAllowCBOR, false)
+	r = NewRequestWithClient(&url.URL{Path: "/path/"}, "", ClientContentConfig{ContentType: "application/cbor"}, nil).Verb("get")
+	if r.headers.Get("Accept") != "application/json, */*" {
+		t.Errorf("unexpected headers: %#v", r.headers)
+	}
+
+	// DropManagedFields set directly still needs the ManagedFieldsOptOutClient feature gate.
+	clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.ManagedFieldsOptOutClient, false)
+	r = NewRequestWithClient(&url.URL{Path: "/path/"}, "", ClientContentConfig{DropManagedFields: true}, nil).Verb("get")
+	if r.headers.Get("Accept") != "application/json, */*" {
 		t.Errorf("unexpected headers: %#v", r.headers)
 	}
 }
@@ -825,6 +841,33 @@ func TestTransformResponseNegotiate(t *testing.T) {
 		if negotiator.contentType != test.ExpectContentType {
 			t.Errorf("%d: unexpected content type: %s", i, negotiator.contentType)
 		}
+	}
+}
+
+func TestTransformResponseStreamError(t *testing.T) {
+	// The server sends the headers and part of the body, then resets the stream.
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"PodList"`))
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	client, err := RESTClientFor(&Config{
+		Host:            ts.URL,
+		TLSClientConfig: TLSClientConfig{Insecure: true},
+		ContentConfig:   ContentConfig{GroupVersion: &v1.SchemeGroupVersion, NegotiatedSerializer: scheme.Codecs.WithoutConversion()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ctx := ktesting.NewTestContext(t)
+	err = client.Get().AbsPath("/api/v1/pods").Do(ctx).Error()
+	if err == nil || !strings.Contains(err.Error(), "stream error when reading response body") {
+		t.Errorf("expected a stream error when reading the response body, got: %v", err)
 	}
 }
 
@@ -2074,6 +2117,37 @@ func TestBody(t *testing.T) {
 	}
 }
 
+func TestNewWatchEventDecoder(t *testing.T) {
+	tests := []struct {
+		name              string
+		featureEnabled    bool
+		sendInitialEvents string
+		wantConcurrent    bool
+	}{
+		{name: "feature enabled with initial events", featureEnabled: true, sendInitialEvents: "true", wantConcurrent: true},
+		{name: "feature disabled with initial events", sendInitialEvents: "true", wantConcurrent: false},
+		{name: "feature enabled without initial events", featureEnabled: true, wantConcurrent: false},
+		{name: "feature enabled with initial events disabled", featureEnabled: true, sendInitialEvents: "false", wantConcurrent: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClientConcurrentDecoding, tt.featureEnabled)
+			r := &Request{params: url.Values{
+				"sendInitialEvents": {tt.sendInitialEvents},
+			}}
+			stream := streaming.NewDecoder(io.NopCloser(strings.NewReader("")), scheme.Codecs.UniversalDecoder())
+			decoder := r.newWatchEventDecoder(stream, scheme.Codecs.UniversalDecoder())
+			t.Cleanup(decoder.Close)
+
+			if tt.wantConcurrent {
+				require.IsType(t, &restclientwatch.ConcurrentWatchEventDecoder{}, decoder)
+			} else {
+				require.IsType(t, &restclientwatch.Decoder{}, decoder)
+			}
+		})
+	}
+}
+
 func TestWatch(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -2530,26 +2604,6 @@ func TestThrottledLogger(t *testing.T) {
 }
 
 func TestRequestMaxRetries(t *testing.T) {
-	successAtNthCalls := 1
-	actualCalls := 0
-	retryOneTimeHandler := func(w http.ResponseWriter, req *http.Request) {
-		defer func() { actualCalls++ }()
-		if actualCalls >= successAtNthCalls {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusTooManyRequests)
-		actualCalls++
-	}
-	testServer := httptest.NewServer(http.HandlerFunc(retryOneTimeHandler))
-	defer testServer.Close()
-
-	u, err := url.Parse(testServer.URL)
-	if err != nil {
-		t.Error(err)
-	}
-
 	testCases := []struct {
 		name        string
 		maxRetries  int
@@ -2574,8 +2628,26 @@ func TestRequestMaxRetries(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			defer func() { actualCalls = 0 }()
-			_, err := NewRequestWithClient(u, "", defaultContentConfig(), testServer.Client()).
+			const successAtNthCall = 1
+			var actualCalls atomic.Int64
+
+			testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if actualCalls.Load() >= successAtNthCall {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				actualCalls.Add(1)
+			}))
+			defer testServer.Close()
+
+			u, err := url.Parse(testServer.URL)
+			if err != nil {
+				t.Error(err)
+			}
+
+			_, err = NewRequestWithClient(u, "", defaultContentConfig(), testServer.Client()).
 				Verb("get").
 				MaxRetries(testCase.maxRetries).
 				AbsPath("/foo").

@@ -23,6 +23,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
+
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/runtime"
+	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
 	"k8s.io/utils/ptr"
 )
@@ -1244,10 +1246,10 @@ func TestVolumeBinding(t *testing.T) {
 			}
 
 			t.Log("Start informer factory after initialization")
-			informerFactory.Start(ctx.Done())
+			informerFactory.StartWithContext(ctx)
 
 			t.Log("Wait for all started informers' cache were synced")
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			t.Log("Verify")
 
@@ -1310,6 +1312,56 @@ func TestVolumeBinding(t *testing.T) {
 				if score != item.wantScores[i] {
 					t.Errorf("Score expects score %d for node %q, got: %d", item.wantScores[i], nodeName, score)
 				}
+			}
+		})
+	}
+}
+
+func TestPreBindPreemption(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		victimPreemptedBeforeBinding bool
+		volumeBindingCompleted       bool
+	}{
+		{name: "before volume binding", victimPreemptedBeforeBinding: true},
+		{name: "after volume binding starts"},
+		{name: "volumes already bound", volumeBindingCompleted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			client := fake.NewClientset()
+			fh, err := runtime.NewFramework(ctx, nil, nil,
+				runtime.WithClientSet(client),
+				runtime.WithInformerFactory(informers.NewSharedInformerFactory(client, 0)),
+				runtime.WithPodsInPreBind(runtime.NewPodsInPreBindMap()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plugin, err := New(ctx, &config.VolumeBindingArgs{BindTimeoutSeconds: 300}, fh, feature.Features{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			binder := NewFakeVolumeBinder(&FakeVolumeBinderConfig{})
+			pl := plugin.(*VolumeBinding)
+			pl.Binder = binder
+			pod := st.MakePod().Name("victim").UID("victim").Obj()
+			fh.AddPodInPreBind(pod.UID, cancel)
+			bindingPod := fh.GetPodInPreBind(pod.UID)
+			if tc.victimPreemptedBeforeBinding {
+				bindingPod.CancelPod("preempted")
+			}
+			state := framework.NewCycleState()
+			state.Write(stateKey, &stateData{
+				allBound:         tc.volumeBindingCompleted,
+				podVolumesByNode: map[string]*PodVolumes{"node": {}},
+			})
+			status := pl.PreBind(ctx, state, pod, "node")
+			assert.Equal(t, !tc.victimPreemptedBeforeBinding, status.IsSuccess())
+			assert.Equal(t, !tc.victimPreemptedBeforeBinding && !tc.volumeBindingCompleted, binder.BindCalled)
+			if !tc.victimPreemptedBeforeBinding {
+				assert.Equal(t, tc.volumeBindingCompleted, bindingPod.CancelPod("preempted"), "only pods without volume binding work can be preempted in memory")
 			}
 		})
 	}

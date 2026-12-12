@@ -148,7 +148,7 @@ func serveWatchHandler(watcher watch.Interface, scope *RequestScope, mediaTypeOp
 			return nil, fmt.Errorf("unexpected options type: %T", options)
 		}
 	}
-	embeddedEncoder := newWatchEmbeddedEncoder(ctx, negotiatedEncoder, mediaTypeOptions.Convert, tableOptions, scope)
+	embeddedEncoder := newWatchEmbeddedEncoder(ctx, negotiatedEncoder, mediaTypeOptions.Convert, tableOptions, mediaTypeOptions.Drop, scope)
 
 	if encoderWithAllocator, supportsAllocator := encoder.(runtime.EncoderWithAllocator); supportsAllocator {
 		if memoryAllocator == nil {
@@ -159,9 +159,9 @@ func serveWatchHandler(watcher watch.Interface, scope *RequestScope, mediaTypeOp
 		encoder = runtime.NewEncoderWithAllocator(encoderWithAllocator, memoryAllocator)
 	}
 
-	var serverShuttingDownCh <-chan struct{}
+	var drainWatchCh <-chan struct{}
 	if signals := apirequest.ServerShutdownSignalFrom(req.Context()); signals != nil {
-		serverShuttingDownCh = signals.ShuttingDown()
+		drainWatchCh = signals.DrainingWatches()
 	}
 
 	server := &WatchServer{
@@ -174,9 +174,9 @@ func serveWatchHandler(watcher watch.Interface, scope *RequestScope, mediaTypeOp
 		Encoder:         encoder,
 		EmbeddedEncoder: embeddedEncoder,
 
-		MemoryAllocator:      memoryAllocator,
-		TimeoutFactory:       &realTimeoutFactory{timeout},
-		ServerShuttingDownCh: serverShuttingDownCh,
+		MemoryAllocator: memoryAllocator,
+		TimeoutFactory:  &realTimeoutFactory{timeout},
+		DrainWatchCh:    drainWatchCh,
 
 		metricsScope:          metricsScope,
 		isWatchListRequest:    isWatchListRequest,
@@ -206,9 +206,9 @@ type WatchServer struct {
 	// used to encode the nested object in the watch stream
 	EmbeddedEncoder runtime.Encoder
 
-	MemoryAllocator      runtime.MemoryAllocator
-	TimeoutFactory       TimeoutFactory
-	ServerShuttingDownCh <-chan struct{}
+	MemoryAllocator runtime.MemoryAllocator
+	TimeoutFactory  TimeoutFactory
+	DrainWatchCh    <-chan struct{}
 
 	metricsScope          string
 	isWatchListRequest    bool
@@ -269,36 +269,45 @@ func (p *plainResponseWriter) Close() error {
 	return nil
 }
 
-var _ watchStreamWriter = &gzipResponseWriter{}
+var _ watchStreamWriter = &perFlushGzipWriter{}
 
-type gzipResponseWriter struct {
-	gw      *gzip.Writer
-	flusher http.Flusher
+type perFlushGzipWriter struct {
+	delegateRW http.ResponseWriter
+	flusher    http.Flusher
+	gw         *gzip.Writer
 }
 
-func (g *gzipResponseWriter) Write(b []byte) (int, error) {
-	return g.gw.Write(b)
-}
-
-// Flush pushes data through two buffers: gzip's internal buffer into the
-// http.ResponseWriter, then the http.ResponseWriter's buffer to the network.
-func (g *gzipResponseWriter) Flush() error {
-	if err := g.gw.Flush(); err != nil {
-		return err
+func (p *perFlushGzipWriter) Write(b []byte) (int, error) {
+	if p.gw == nil {
+		p.gw = watchGzipPool.Get().(*gzip.Writer)
+		p.gw.Reset(p.delegateRW)
 	}
-	g.flusher.Flush()
-	return nil
+	return p.gw.Write(b)
 }
 
-func (g *gzipResponseWriter) Close() error {
-	if g.gw == nil {
+// Flush writes compressed data to the client and releases the gzip.Writer back to the pool.
+func (p *perFlushGzipWriter) Flush() error {
+	// no writer means Write was not called, nothing to flush
+	if p.gw == nil {
 		return nil
 	}
-	err := g.gw.Close()
-	g.gw.Reset(nil)
-	watchGzipPool.Put(g.gw)
+	if err := p.gw.Flush(); err != nil {
+		return err
+	}
+	err := p.Close()
+	p.flusher.Flush()
+	return err
+}
+
+func (p *perFlushGzipWriter) Close() error {
+	if p.gw == nil {
+		return nil
+	}
+	err := p.gw.Close()
+	p.gw.Reset(nil)
+	watchGzipPool.Put(p.gw)
 	// prevent double-close returning the writer to the pool twice
-	g.gw = nil
+	p.gw = nil
 	return err
 }
 
@@ -328,9 +337,7 @@ func (w *watchResponseWriter) BeginStream(mediaType string) {
 	if w.contentEncoding == "gzip" && w.isWatchListRequest {
 		w.delegateRW.Header().Set("Content-Encoding", "gzip")
 		w.delegateRW.Header().Add("Vary", "Accept-Encoding")
-		gw := watchGzipPool.Get().(*gzip.Writer)
-		gw.Reset(w.delegateRW)
-		w.writer = &gzipResponseWriter{gw: gw, flusher: w.flusher}
+		w.writer = &perFlushGzipWriter{delegateRW: w.delegateRW, flusher: w.flusher}
 	}
 	w.delegateRW.WriteHeader(http.StatusOK)
 	// Flush HTTP headers only
@@ -364,7 +371,7 @@ func (s *WatchServer) HandleHTTP(w http.ResponseWriter, req *http.Request) {
 	req = req.WithContext(ctx)
 	defer func() {
 		if s.MemoryAllocator != nil {
-			runtime.AllocatorPool.Put(s.MemoryAllocator)
+			runtime.PutAllocator(s.MemoryAllocator)
 		}
 	}()
 
@@ -415,14 +422,11 @@ func (s *WatchServer) HandleHTTP(w http.ResponseWriter, req *http.Request) {
 	span.AddEvent("About to start writing response")
 	for {
 		select {
-		case <-s.ServerShuttingDownCh:
-			// the server has signaled that it is shutting down (not accepting
-			// any new request), all active watch request(s) should return
-			// immediately here. The WithWatchTerminationDuringShutdown server
-			// filter will ensure that the response to the client is rate
-			// limited in order to avoid any thundering herd issue when the
-			// client(s) try to reestablish the WATCH on the other
-			// available apiserver instance(s).
+		case <-s.DrainWatchCh:
+			// The server has signaled that active watch requests should start
+			// draining. Return now so WithWatchTerminationDuringShutdown can
+			// rate limit response completion and avoid a thundering herd when
+			// clients reestablish watches on other apiserver instances.
 			return
 		case <-done:
 			return
@@ -463,6 +467,11 @@ func (s *WatchServer) HandleHTTP(w http.ResponseWriter, req *http.Request) {
 					span.End(5 * time.Second)
 					s.watchListCompleteHook()
 				}
+				// release the gzip writer back to the pool so idle watches don't hold gzip state.
+				if err := rw.Flush(); err != nil {
+					utilruntime.HandleErrorWithContext(req.Context(), err, "Failed to flush watch response after initial events")
+					return
+				}
 			}
 		}
 	}
@@ -475,7 +484,7 @@ func (s *WatchServer) HandleWS(ws *websocket.Conn) {
 
 	defer func() {
 		if s.MemoryAllocator != nil {
-			runtime.AllocatorPool.Put(s.MemoryAllocator)
+			runtime.PutAllocator(s.MemoryAllocator)
 		}
 	}()
 

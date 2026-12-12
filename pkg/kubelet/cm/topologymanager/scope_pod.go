@@ -23,6 +23,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	resourcehelper "k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/admission"
 	"k8s.io/kubernetes/pkg/kubelet/cm/containermap"
@@ -49,29 +50,32 @@ func NewPodScope(policy Policy) Scope {
 	}
 }
 
-func (s *podScope) Admit(ctx context.Context, pod *v1.Pod) lifecycle.PodAdmitResult {
+func (s *podScope) Admit(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) lifecycle.PodAdmitResult {
 	// If the PodLevelResourceManagers feature is enabled, delegate the resource
 	// allocation to the hint providers (CPU and Memory managers) via the AllocatePod call.
 	// This is a one-time allocation for the entire pod.
 	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		return s.admitUsingPodResources(ctx, pod)
+		return s.admitUsingPodResources(ctx, pod, operation, dryRun)
 	}
-	return s.admitUsingContainerResources(ctx, pod)
+	return s.admitUsingContainerResources(ctx, pod, operation, dryRun)
 }
 
-func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod) lifecycle.PodAdmitResult {
+func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) lifecycle.PodAdmitResult {
 	logger := klog.FromContext(ctx)
 
-	bestHint, admit := s.checkAffinity(logger, pod)
+	bestHint, admit := s.checkAffinity(logger, pod, operation)
 	if !admit {
-		return admission.GetPodAdmitResult(NewTopologyAffinityError())
+		return admission.GetPodAdmitResult(NewTopologyAffinityError(operation))
+	}
+	if dryRun {
+		return admission.GetPodAdmitResult(nil)
 	}
 
-	for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+	for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
 		logger.Info("Topology Affinity", "bestHint", bestHint, "pod", klog.KObj(pod), "containerName", container.Name)
 		s.setTopologyHints(string(pod.UID), container.Name, bestHint)
 
-		err := s.allocateAlignedResources(pod, &container)
+		err := s.allocateAlignedResources(ctx, pod, container, operation)
 		if err != nil {
 			metrics.TopologyManagerAdmissionErrorsTotal.Inc()
 			return admission.GetPodAdmitResult(err)
@@ -82,12 +86,15 @@ func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod
 	return admission.GetPodAdmitResult(nil)
 }
 
-func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod) lifecycle.PodAdmitResult {
+func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) lifecycle.PodAdmitResult {
 	logger := klog.FromContext(ctx)
 
-	bestHint, admit := s.checkAffinity(logger, pod)
+	bestHint, admit := s.checkAffinity(logger, pod, operation)
 	if !admit {
-		return admission.GetPodAdmitResult(NewPodLevelTopologyAffinityError("pod with pod-level resources failed admission under pod-scope topology manager"))
+		return admission.GetPodAdmitResult(NewPodLevelTopologyAffinityError("pod with pod-level resources failed admission under pod-scope topology manager", operation))
+	}
+	if dryRun {
+		return admission.GetPodAdmitResult(nil)
 	}
 
 	// If the PodLevelResourceManagers feature is enabled, delegate the resource
@@ -96,12 +103,12 @@ func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod) life
 	logger.V(4).Info("Calling AllocatePod on hint providers", "pod", klog.KObj(pod))
 
 	// Store the best hint for all containers.
-	for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+	for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
 		logger.Info("Topology Affinity", "bestHint", bestHint, "pod", klog.KObj(pod), "containerName", container.Name)
 		s.setTopologyHints(string(pod.UID), container.Name, bestHint)
 	}
 
-	err := s.allocatePodAlignedResources(pod)
+	err := s.allocatePodAlignedResources(logger, pod, operation)
 	if err != nil {
 		logger.Error(err, "Pod-level allocation failed", "pod", klog.KObj(pod))
 		metrics.TopologyManagerAdmissionErrorsTotal.Inc()
@@ -112,10 +119,10 @@ func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod) life
 	return admission.GetPodAdmitResult(nil)
 }
 
-func (s *podScope) checkAffinity(logger klog.Logger, pod *v1.Pod) (TopologyHint, bool) {
+func (s *podScope) checkAffinity(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) (TopologyHint, bool) {
 	// Calculate the best NUMA affinity for the pod as a whole.
-	bestHint, admit := s.calculateAffinity(logger, pod)
-	logger.Info("Best TopologyHint", "bestHint", bestHint, "pod", klog.KObj(pod))
+	bestHint, admit := s.calculateAffinity(logger, pod, operation)
+	logger.Info("Best TopologyHint", "bestHint", bestHint, "pod", klog.KObj(pod), "operation", operation)
 	if !admit {
 		if IsAlignmentGuaranteed(s.policy) {
 			// Increment failure metric only if alignment was guaranteed.
@@ -136,21 +143,21 @@ func (s *podScope) updateSuccessMetrics(logger klog.Logger, pod *v1.Pod) {
 	}
 }
 
-func (s *podScope) accumulateProvidersHints(logger klog.Logger, pod *v1.Pod) []map[string][]TopologyHint {
+func (s *podScope) accumulateProvidersHints(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) []map[string][]TopologyHint {
 	var providersHints []map[string][]TopologyHint
 
 	for _, provider := range s.hintProviders {
 		// Get the TopologyHints for a Pod from a provider.
-		hints := provider.GetPodTopologyHints(pod)
+		hints := provider.GetPodTopologyHints(logger, pod, operation)
 		providersHints = append(providersHints, hints)
-		logger.Info("TopologyHints", "hints", hints, "pod", klog.KObj(pod))
+		logger.Info("TopologyHints", "hints", hints, "pod", klog.KObj(pod), "operation", operation)
 	}
 	return providersHints
 }
 
-func (s *podScope) calculateAffinity(logger klog.Logger, pod *v1.Pod) (TopologyHint, bool) {
-	providersHints := s.accumulateProvidersHints(logger, pod)
+func (s *podScope) calculateAffinity(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) (TopologyHint, bool) {
+	providersHints := s.accumulateProvidersHints(logger, pod, operation)
 	bestHint, admit := s.policy.Merge(logger, providersHints)
-	logger.Info("PodTopologyHint", "bestHint", bestHint, "pod", klog.KObj(pod))
+	logger.Info("PodTopologyHint", "bestHint", bestHint, "pod", klog.KObj(pod), "operation", operation)
 	return bestHint, admit
 }

@@ -41,13 +41,8 @@ func newDisruptionController(ctx context.Context, controllerContext ControllerCo
 		return nil, err
 	}
 
-	config, err := controllerContext.NewClientConfig("disruption-controller")
-	if err != nil {
-		return nil, err
-	}
-
 	scaleKindResolver := scale.NewDiscoveryScaleKindResolver(client.Discovery())
-	scaleClient, err := scale.NewForConfig(config, controllerContext.RESTMapper, dynamic.LegacyAPIPathResolverFunc, scaleKindResolver)
+	scaleClient, err := controllerContext.ClientBuilder.ScaleClient("disruption-controller", controllerContext.RESTMapper, dynamic.LegacyAPIPathResolverFunc, scaleKindResolver)
 	if err != nil {
 		return nil, err
 	}
@@ -65,5 +60,7 @@ func newDisruptionController(ctx context.Context, controllerContext ControllerCo
 		scaleClient,
 		client.Discovery(),
 	)
-	return newControllerLoop(dc.Run, controllerName), nil
+	return newControllerLoop(func(ctx context.Context) {
+		dc.Run(ctx, int(controllerContext.ComponentConfig.DisruptionController.ConcurrentDisruptionSyncs))
+	}, controllerName), nil
 }

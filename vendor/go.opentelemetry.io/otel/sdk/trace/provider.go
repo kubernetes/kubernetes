@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package trace // import "go.opentelemetry.io/otel/sdk/trace"
+package trace
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/internal/attrnorm"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace/internal/observ"
 	"go.opentelemetry.io/otel/trace"
@@ -42,22 +43,27 @@ type tracerProviderConfig struct {
 
 	// resource contains attributes representing an entity that produces telemetry.
 	resource *resource.Resource
+
+	// panicRecordingDisabled disables recording exception events from panics.
+	panicRecordingDisabled bool
 }
 
 // MarshalLog is the marshaling function used by the logging system to represent this Provider.
 func (cfg tracerProviderConfig) MarshalLog() any {
 	return struct {
-		SpanProcessors  []SpanProcessor
-		SamplerType     string
-		IDGeneratorType string
-		SpanLimits      SpanLimits
-		Resource        *resource.Resource
+		SpanProcessors         []SpanProcessor
+		SamplerType            string
+		IDGeneratorType        string
+		SpanLimits             SpanLimits
+		Resource               *resource.Resource
+		PanicRecordingDisabled bool
 	}{
-		SpanProcessors:  cfg.processors,
-		SamplerType:     fmt.Sprintf("%T", cfg.sampler),
-		IDGeneratorType: fmt.Sprintf("%T", cfg.idGenerator),
-		SpanLimits:      cfg.spanLimits,
-		Resource:        cfg.resource,
+		SpanProcessors:         cfg.processors,
+		SamplerType:            fmt.Sprintf("%T", cfg.sampler),
+		IDGeneratorType:        fmt.Sprintf("%T", cfg.idGenerator),
+		SpanLimits:             cfg.spanLimits,
+		Resource:               cfg.resource,
+		PanicRecordingDisabled: cfg.panicRecordingDisabled,
 	}
 }
 
@@ -69,15 +75,22 @@ type TracerProvider struct {
 	mu             sync.Mutex
 	namedTracer    map[instrumentation.Scope]*tracer
 	spanProcessors atomic.Pointer[spanProcessorStates]
+	// unregistering maps processors removed from spanProcessors, whose
+	// UnregisterSpanProcessor call has not finished cleaning them up yet, to
+	// a channel closed when it does. Shutdown waits on these channels so it
+	// cannot return while one is still running callbacks. It is protected by
+	// mu.
+	unregistering map[*spanProcessorState]chan struct{}
 
 	isShutdown atomic.Bool
 
 	// These fields are not protected by the lock mu. They are assumed to be
 	// immutable after creation of the TracerProvider.
-	sampler     Sampler
-	idGenerator IDGenerator
-	spanLimits  SpanLimits
-	resource    *resource.Resource
+	sampler                Sampler
+	idGenerator            IDGenerator
+	spanLimits             SpanLimits
+	resource               *resource.Resource
+	panicRecordingDisabled bool
 }
 
 var _ trace.TracerProvider = &TracerProvider{}
@@ -112,11 +125,12 @@ func NewTracerProvider(opts ...TracerProviderOption) *TracerProvider {
 	o = ensureValidTracerProviderConfig(o)
 
 	tp := &TracerProvider{
-		namedTracer: make(map[instrumentation.Scope]*tracer),
-		sampler:     o.sampler,
-		idGenerator: o.idGenerator,
-		spanLimits:  o.spanLimits,
-		resource:    o.resource,
+		namedTracer:            make(map[instrumentation.Scope]*tracer),
+		sampler:                o.sampler,
+		idGenerator:            o.idGenerator,
+		spanLimits:             o.spanLimits,
+		resource:               o.resource,
+		panicRecordingDisabled: o.panicRecordingDisabled,
 	}
 	global.Info("TracerProvider created", "config", o)
 
@@ -142,6 +156,10 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		return noop.NewTracerProvider().Tracer(name, opts...)
 	}
 	c := trace.NewTracerConfig(opts...)
+	attrs, _, _ := attrnorm.SetDedupLimitDepth(
+		c.InstrumentationAttributes(),
+		p.spanLimits.AttributeValueDepthLimit,
+	)
 	if name == "" {
 		name = defaultTracerName
 	}
@@ -149,7 +167,7 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 		Name:       name,
 		Version:    c.InstrumentationVersion(),
 		SchemaURL:  c.SchemaURL(),
-		Attributes: c.InstrumentationAttributes(),
+		Attributes: attrs,
 	}
 
 	t, ok := func() (trace.Tracer, bool) {
@@ -199,7 +217,11 @@ func (p *TracerProvider) Tracer(name string, opts ...trace.TracerOption) trace.T
 }
 
 // RegisterSpanProcessor adds the given SpanProcessor to the list of SpanProcessors.
+// If sp is nil, this method has no effect.
 func (p *TracerProvider) RegisterSpanProcessor(sp SpanProcessor) {
+	if sp == nil {
+		return
+	}
 	// This check prevents calls during a shutdown.
 	if p.isShutdown.Load() {
 		return
@@ -218,58 +240,87 @@ func (p *TracerProvider) RegisterSpanProcessor(sp SpanProcessor) {
 	p.spanProcessors.Store(&newSPS)
 }
 
-// UnregisterSpanProcessor removes the given SpanProcessor from the list of SpanProcessors.
+// UnregisterSpanProcessor removes the given SpanProcessor from the list of
+// SpanProcessors.
+//
+// Before invoking sp's Shutdown method, this stops admitting new operations
+// that invoke an OnStart, OnEnd, or ForceFlush method on sp and waits for
+// already-admitted operations to complete, so that none of those methods are
+// called on sp once it has been shut down. Other processors remain available
+// while this waits.
+//
+// UnregisterSpanProcessor must not be called directly or indirectly from a
+// SpanProcessor method.
 func (p *TracerProvider) UnregisterSpanProcessor(sp SpanProcessor) {
 	// This check prevents calls during a shutdown.
 	if p.isShutdown.Load() {
 		return
 	}
+	stopOnce, done := p.removeSpanProcessor(sp)
+	if stopOnce == nil {
+		return
+	}
+
+	defer func() {
+		p.mu.Lock()
+		delete(p.unregistering, stopOnce)
+		p.mu.Unlock()
+		close(done)
+	}()
+
+	// p.mu is not held here so that admitted operations, and the processor's
+	// own Shutdown, can still use the provider (e.g. to create tracers).
+	_ = stopOnce.wait(context.Background())
+	stopOnce.state.Do(func() {
+		if err := sp.Shutdown(context.Background()); err != nil {
+			otel.Handle(err)
+		}
+	})
+}
+
+// removeSpanProcessor removes sp from the list of processors and stops
+// admitting new operations for it. It returns nil if sp is not registered.
+// The returned channel must be closed once sp has been cleaned up.
+func (p *TracerProvider) removeSpanProcessor(sp SpanProcessor) (*spanProcessorState, chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// This check prevents calls after a shutdown.
 	if p.isShutdown.Load() {
-		return
+		return nil, nil
 	}
 	old := p.getSpanProcessors()
-	if len(old) == 0 {
-		return
-	}
-	spss := make(spanProcessorStates, len(old))
-	copy(spss, old)
-
-	// stop the span processor if it is started and remove it from the list
-	var stopOnce *spanProcessorState
-	var idx int
-	for i, sps := range spss {
+	idx := -1
+	for i, sps := range old {
 		if sps.sp == sp {
-			stopOnce = sps
 			idx = i
 		}
 	}
-	if stopOnce != nil {
-		stopOnce.state.Do(func() {
-			if err := sp.Shutdown(context.Background()); err != nil {
-				otel.Handle(err)
-			}
-		})
+	if idx < 0 {
+		return nil, nil
 	}
-	if len(spss) > 1 {
-		copy(spss[idx:], spss[idx+1:])
-	}
-	spss[len(spss)-1] = nil
-	spss = spss[:len(spss)-1]
+	stopOnce := old[idx]
+	stopOnce.stop()
 
+	spss := make(spanProcessorStates, 0, len(old)-1)
+	spss = append(spss, old[:idx]...)
+	spss = append(spss, old[idx+1:]...)
 	p.spanProcessors.Store(&spss)
+	if p.unregistering == nil {
+		p.unregistering = make(map[*spanProcessorState]chan struct{})
+	}
+	done := make(chan struct{})
+	p.unregistering[stopOnce] = done
+	return stopOnce, done
 }
 
 // ForceFlush immediately exports all spans that have not yet been exported for
 // all the registered span processors.
+//
+// Once Shutdown starts, ForceFlush performs no operation and returns nil.
+//
+// This method can be called concurrently.
 func (p *TracerProvider) ForceFlush(ctx context.Context) error {
 	spss := p.getSpanProcessors()
-	if len(spss) == 0 {
-		return nil
-	}
-
 	var err error
 	for _, sps := range spss {
 		select {
@@ -278,7 +329,7 @@ func (p *TracerProvider) ForceFlush(ctx context.Context) error {
 		default:
 		}
 
-		err = errors.Join(err, sps.sp.ForceFlush(ctx))
+		err = errors.Join(err, sps.forceFlush(ctx))
 	}
 	return err
 }
@@ -286,20 +337,51 @@ func (p *TracerProvider) ForceFlush(ctx context.Context) error {
 // Shutdown shuts down TracerProvider. All registered span processors are shut down
 // in the order they were registered and any held computational resources are released.
 // After Shutdown is called, all methods are no-ops.
+//
+// The first call stops admitting new operations that invoke a processor's
+// OnStart, OnEnd, or ForceFlush method. It waits for operations already
+// admitted to complete before synchronously invoking each processor's
+// Shutdown method. If ctx is canceled before the admitted operations
+// complete, Shutdown returns ctx.Err() without invoking any processor's
+// Shutdown method.
+//
+// Concurrent or subsequent Shutdown calls return nil without invoking any
+// processor's Shutdown method.
+//
+// Shutdown must not be called directly or indirectly from a SpanProcessor
+// method.
+//
+// This method can be called concurrently.
 func (p *TracerProvider) Shutdown(ctx context.Context) error {
 	// This check prevents deadlocks in case of recursive shutdown.
 	if p.isShutdown.Load() {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	// This check prevents calls after a shutdown has already been done concurrently.
-	if !p.isShutdown.CompareAndSwap(false, true) { // did toggle?
+	spss, unregistering, ok := p.beginShutdown()
+	if !ok {
 		return nil
 	}
 
 	var retErr error
-	for _, sps := range p.getSpanProcessors() {
+	for _, sps := range spss {
+		// Admission is already closed for every processor, so spans created
+		// by an exporter during its Shutdown never reach a stopped processor.
+		if err := sps.wait(ctx); err != nil {
+			return err
+		}
+	}
+	// Each of these processors is shut down by the UnregisterSpanProcessor
+	// call that owns it, so only wait for those calls to finish. This happens
+	// before any processor is shut down to keep the drain-before-shutdown
+	// guarantee.
+	for _, done := range unregistering {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for _, sps := range spss {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -312,8 +394,31 @@ func (p *TracerProvider) Shutdown(ctx context.Context) error {
 		})
 		retErr = errors.Join(retErr, err)
 	}
-	p.spanProcessors.Store(&spanProcessorStates{})
+
 	return retErr
+}
+
+// beginShutdown marks p as shut down and stops admitting new processor
+// operations. It returns false if a shutdown was already started. p.mu is
+// released before returning so that admitted operations can still use p.
+func (p *TracerProvider) beginShutdown() (spanProcessorStates, []<-chan struct{}, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// This check prevents calls after a shutdown has already been done concurrently.
+	if !p.isShutdown.CompareAndSwap(false, true) { // did toggle?
+		return nil, nil, false
+	}
+	spss := p.getSpanProcessors()
+	for _, sps := range spss {
+		sps.stop()
+	}
+	p.spanProcessors.Store(&spanProcessorStates{})
+
+	unregistering := make([]<-chan struct{}, 0, len(p.unregistering))
+	for _, done := range p.unregistering {
+		unregistering = append(unregistering, done)
+	}
+	return spss, unregistering, true
 }
 
 func (p *TracerProvider) getSpanProcessors() spanProcessorStates {
@@ -350,9 +455,22 @@ func WithBatcher(e SpanExporter, opts ...BatchSpanProcessorOption) TracerProvide
 }
 
 // WithSpanProcessor registers the SpanProcessor with a TracerProvider.
+// If sp is nil, this option has no effect.
 func WithSpanProcessor(sp SpanProcessor) TracerProviderOption {
 	return traceProviderOptionFunc(func(cfg tracerProviderConfig) tracerProviderConfig {
-		cfg.processors = append(cfg.processors, sp)
+		if sp != nil {
+			cfg.processors = append(cfg.processors, sp)
+		}
+		return cfg
+	})
+}
+
+// WithoutPanicRecording configures the TracerProvider to not record exception
+// events when a Span is ended while panicking. The panic continues to
+// propagate, and the span is ended without adding the event.
+func WithoutPanicRecording() TracerProviderOption {
+	return traceProviderOptionFunc(func(cfg tracerProviderConfig) tracerProviderConfig {
+		cfg.panicRecordingDisabled = true
 		return cfg
 	})
 }
@@ -361,6 +479,9 @@ func WithSpanProcessor(sp SpanProcessor) TracerProviderOption {
 // Resource r as a TracerProvider's Resource. The configured Resource is
 // referenced by all the Tracers the TracerProvider creates. It represents the
 // entity producing telemetry.
+//
+// Resource r is merged onto [resource.Environment] according to
+// [resource.Merge], where r takes precedence.
 //
 // If this option is not used, the TracerProvider will use the
 // resource.Default() Resource by default.
@@ -410,6 +531,29 @@ func WithSampler(s Sampler) TracerProviderOption {
 	})
 }
 
+// WithAttributeValueDepthLimit sets the maximum allowed depth for attribute
+// values. Depth starts at one for the top-level value and increments when
+// descending into an array element or map value. An array or map beyond this
+// depth is replaced by an empty value.
+//
+// This limit applies to span, event, link, and instrumentation scope
+// attributes processed by this TracerProvider. It does not apply to Resource
+// attributes.
+//
+// Setting this to zero means the default limit of 64 is used. Setting this to
+// a negative value means no limit is applied.
+//
+// There is no environment variable for this limit.
+func WithAttributeValueDepthLimit(limit int) TracerProviderOption {
+	if limit == 0 {
+		limit = DefaultAttributeValueDepthLimit
+	}
+	return traceProviderOptionFunc(func(cfg tracerProviderConfig) tracerProviderConfig {
+		cfg.spanLimits.AttributeValueDepthLimit = limit
+		return cfg
+	})
+}
+
 // WithSpanLimits returns a TracerProviderOption that configures a
 // TracerProvider to use the SpanLimits sl. These SpanLimits bound any Span
 // created by a Tracer from the TracerProvider.
@@ -428,6 +572,9 @@ func WithSampler(s Sampler) TracerProviderOption {
 func WithSpanLimits(sl SpanLimits) TracerProviderOption {
 	if sl.AttributeValueLengthLimit <= 0 {
 		sl.AttributeValueLengthLimit = DefaultAttributeValueLengthLimit
+	}
+	if sl.AttributeValueDepthLimit <= 0 {
+		sl.AttributeValueDepthLimit = DefaultAttributeValueDepthLimit
 	}
 	if sl.AttributeCountLimit <= 0 {
 		sl.AttributeCountLimit = DefaultAttributeCountLimit
@@ -454,13 +601,14 @@ func WithSpanLimits(sl SpanLimits) TracerProviderOption {
 // TracerProvider to use these limits. These limits bound any Span created by
 // a Tracer from the TracerProvider.
 //
-// The limits will be used as-is. Zero or negative values will not be changed
-// to the default value like WithSpanLimits does. Setting a limit to zero will
-// effectively disable the related resource it limits and setting to a
-// negative value will mean that resource is unlimited. Consequentially, this
-// means that the zero-value SpanLimits will disable all span resources.
-// Because of this, limits should be constructed using NewSpanLimits and
-// updated accordingly.
+// The limits will be used as-is, except that an AttributeValueDepthLimit of
+// zero means the default limit is used. Other zero or negative values will not
+// be changed to the default value like WithSpanLimits does. Setting a limit to
+// zero will effectively disable the related resource it limits and setting to
+// a negative value will mean that resource is unlimited. Consequentially, the
+// zero-value SpanLimits will disable all span resources except the attribute
+// value depth limit. Because of this, limits should be constructed using
+// NewSpanLimits and updated accordingly.
 //
 // If this or WithSpanLimits are not provided, the TracerProvider will use the
 // limits defined by environment variables, or the defaults if unset. Refer to
@@ -505,6 +653,9 @@ func ensureValidTracerProviderConfig(cfg tracerProviderConfig) tracerProviderCon
 	}
 	if cfg.resource == nil {
 		cfg.resource = resource.Default()
+	}
+	if cfg.spanLimits.AttributeValueDepthLimit == 0 {
+		cfg.spanLimits.AttributeValueDepthLimit = DefaultAttributeValueDepthLimit
 	}
 	return cfg
 }

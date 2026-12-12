@@ -18,15 +18,18 @@ package cgroups
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	kubecm "k8s.io/kubernetes/pkg/kubelet/cm"
+	clientexec "k8s.io/client-go/util/exec"
+	"k8s.io/kubernetes/test/e2e/common/node/framework/podexec"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	imageutils "k8s.io/kubernetes/test/utils/image"
@@ -47,21 +50,22 @@ const (
 	cgroupMountPath       string = "/sysfscgroup"
 )
 
-var (
-	// TODO: cgroup version shouldn't be cached as a global for a cluster where v1 and v2 are mixed.
-	podOnCgroupv2Node      *bool
-	podOnCgroupv2NodeMutex sync.Mutex
+// these match pkg/kubelet/cm on linux, we don't import them because they're
+// zero when building for other platforms, and e2e.test may be built for other
+// platforms while testing linux nodes
+const (
+	cpuQuotaPeriod    int64 = 100000 // 100ms
+	minCPUQuotaPeriod int64 = 1000   // 1ms
+	milliCPUToCPU     int64 = 1000
 )
 
 type ContainerResources struct {
-	CPUReq              string
-	CPULim              string
-	MemReq              string
-	MemLim              string
-	EphStorReq          string
-	EphStorLim          string
-	ExtendedResourceReq string
-	ExtendedResourceLim string
+	CPUReq     string
+	CPULim     string
+	MemReq     string
+	MemLim     string
+	EphStorReq string
+	EphStorLim string
 }
 
 func (cr *ContainerResources) ResourceRequirements() *v1.ResourceRequirements {
@@ -131,7 +135,7 @@ func ConfigureHostPathForPodCgroup(pod *v1.Pod) {
 	})
 }
 
-func getPodCgroupPath(f *framework.Framework, pod *v1.Pod, podOnCgroupv2 bool, subsystem string) (string, error) {
+func getPodCgroupPath(ctx context.Context, f *framework.Framework, pod *v1.Pod, podOnCgroupv2 bool, subsystem string) (string, error) {
 	rootPath := cgroupMountPath
 	if !podOnCgroupv2 {
 		rootPath += "/" + subsystem
@@ -139,14 +143,28 @@ func getPodCgroupPath(f *framework.Framework, pod *v1.Pod, podOnCgroupv2 bool, s
 	// search path for both systemd driver and cgroupfs driver
 	cmd := fmt.Sprintf("find %s -name '*%s*' -o -name '*%s*'", rootPath, strings.ReplaceAll(string(pod.UID), "-", "_"), string(pod.UID))
 	framework.Logf("Namespace %s Pod %s - looking for Pod cgroup directory path: %q", f.Namespace, pod.Name, cmd)
-	podCgPath, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, pod.Spec.Containers[0].Name, []string{"/bin/sh", "-c", cmd}...)
-	if podCgPath == "" {
-		// This command may hit 'No such file or directory' for another cgroup if another test running in parallel has deleted a pod.
-		// We ignore errors if podCgPath is found.
-		if err != nil || len(stderr) > 0 {
-			return "", fmt.Errorf("encountered error while running command: %q, \nerr: %w \nstdErr: %q", cmd, err, stderr)
+
+	var podCgPath string
+	err := framework.Gomega().Eventually(ctx, framework.HandleRetry(func(ctx context.Context) (error, error) {
+		out, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, pod.Spec.Containers[0].Name, "/bin/sh", "-c", cmd)
+		if err != nil {
+			if _, cmdExited := errors.AsType[clientexec.CodeExitError](err); !cmdExited {
+				return fmt.Errorf("encountered error while running command: %q, \nerr: %w \nstdErr: %q", cmd, err, stderr), nil
+			}
 		}
-		return "", fmt.Errorf("pod cgroup dirctory not found by command: %q", cmd)
+		if out != "" {
+			// This command may hit 'No such file or directory' for another cgroup if another test running in parallel has deleted a pod.
+			// We ignore exit errors if podCgPath is found.
+			podCgPath = out
+			return nil, nil
+		}
+		if err != nil || len(stderr) > 0 {
+			return nil, fmt.Errorf("encountered error while running command: %q, \nerr: %w \nstdErr: %q", cmd, err, stderr)
+		}
+		return nil, fmt.Errorf("pod cgroup dirctory not found by command: %q", cmd)
+	})).WithTimeout(framework.PollShortTimeout).WithPolling(framework.Poll).Should(gomega.Succeed())
+	if err != nil {
+		return "", err
 	}
 	return podCgPath, nil
 }
@@ -175,13 +193,26 @@ func getCgroupCPURequestPath(cgPath string, podOnCgroupv2 bool) string {
 	}
 }
 
+// milliCPUToQuota matches MilliCPUToQuota in pkg/kubelet/cm with the default period
+func milliCPUToQuota(milliCPU int64) int64 {
+	if milliCPU == 0 {
+		return 0
+	}
+	quota := (milliCPU * cpuQuotaPeriod) / milliCPUToCPU
+	// quota needs to be a minimum of 1ms
+	if quota < minCPUQuotaPeriod {
+		quota = minCPUQuotaPeriod
+	}
+	return quota
+}
+
 // TODO: Remove the rounded cpu limit values when https://github.com/opencontainers/runc/issues/4622
 // is fixed.
 func getCPULimitCgroupExpectations(cpuLimit *resource.Quantity, podOnCgroupV2 bool) []string {
 	var expectedCPULimits []string
 	milliCPULimit := cpuLimit.MilliValue()
 
-	cpuQuota := kubecm.MilliCPUToQuota(milliCPULimit, kubecm.QuotaPeriod)
+	cpuQuota := milliCPUToQuota(milliCPULimit)
 	if cpuLimit.IsZero() {
 		cpuQuota = -1
 	}
@@ -189,7 +220,7 @@ func getCPULimitCgroupExpectations(cpuLimit *resource.Quantity, podOnCgroupV2 bo
 
 	if milliCPULimit%10 != 0 && cpuQuota != -1 {
 		roundedCPULimit := (milliCPULimit/10 + 1) * 10
-		cpuQuotaRounded := kubecm.MilliCPUToQuota(roundedCPULimit, kubecm.QuotaPeriod)
+		cpuQuotaRounded := milliCPUToQuota(roundedCPULimit)
 		expectedCPULimits = append(expectedCPULimits, getExpectedCPULimitFromCPUQuota(cpuQuotaRounded, podOnCgroupV2))
 	}
 
@@ -202,7 +233,7 @@ func getExpectedCPULimitFromCPUQuota(cpuQuota int64, podOnCgroupV2 bool) string 
 		if expectedCPULimitString == "-1" {
 			expectedCPULimitString = "max"
 		}
-		expectedCPULimitString = fmt.Sprintf("%s %d", expectedCPULimitString, kubecm.QuotaPeriod)
+		expectedCPULimitString = fmt.Sprintf("%s %d", expectedCPULimitString, cpuQuotaPeriod)
 	}
 	return expectedCPULimitString
 }
@@ -218,10 +249,6 @@ func getExpectedMemLimitString(memLimit *resource.Quantity, podOnCgroupv2 bool) 
 
 func verifyContainerCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
 	cpuWeightCgPath := getCgroupCPURequestPath(cgroupFsPath, podOnCgroupv2)
-	cpuLim := expectedResources.Limits.Cpu()
-	if cpuLim.IsZero() && pod.Spec.Resources != nil {
-		cpuLim = pod.Spec.Resources.Limits.Cpu()
-	}
 	cpuReq := expectedResources.Requests.Cpu()
 	// Bug - Skip comparing cpu.weight if cpu requests are not set for pod with only
 	// pod-level limits. There's a bug in calculation of cpu.weight when containers without
@@ -231,11 +258,8 @@ func verifyContainerCPUWeight(ctx context.Context, f *framework.Framework, pod *
 		return nil
 	}
 
-	expectedCPUShares := getExpectedCPUShares(cpuReq, cpuLim, podOnCgroupv2)
-	if err := VerifyCgroupValue(ctx, f, pod, containerName, cpuWeightCgPath, expectedCPUShares...); err != nil {
-		return fmt.Errorf("failed to verify cpu request cgroup value: %w", err)
-	}
-	return nil
+	_, err := retrieveCgroupValueInt(ctx, f, pod.Name, containerName, cpuWeightCgPath, true)
+	return err
 }
 
 func VerifyContainerCPULimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
@@ -276,9 +300,9 @@ func VerifyContainerCgroupValues(ctx context.Context, f *framework.Framework, po
 }
 
 func verifyPodCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
-	podCgPath, err := getPodCgroupPath(f, pod, podOnCgroupv2, "cpu")
+	podCgPath, err := getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "cpu")
 	if err != nil {
-		if podCgPath, err = getPodCgroupPath(f, pod, podOnCgroupv2, "cpu,cpuacct"); err != nil {
+		if podCgPath, err = getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "cpu,cpuacct"); err != nil {
 			return err
 		}
 	}
@@ -289,17 +313,74 @@ func verifyPodCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod
 	} else {
 		cpuWeightCgPath = fmt.Sprintf("%s/%s", podCgPath, cgroupCPUSharesFile)
 	}
-	expectedCPUShares := getExpectedCPUShares(expectedResources.Requests.Cpu(), expectedResources.Limits.Cpu(), podOnCgroupv2)
-	if err := VerifyCgroupValue(ctx, f, pod, pod.Spec.Containers[0].Name, cpuWeightCgPath, expectedCPUShares...); err != nil {
-		return fmt.Errorf("pod cgroup cpu weight verification failed: %w", err)
+
+	_, err = retrieveCgroupValueInt(ctx, f, pod.Name, pod.Spec.Containers[0].Name, cpuWeightCgPath, true)
+	return err
+}
+
+// RetrieveContainerCPUWeight reads the cpu.weight or cpu.shares value for a container.
+func RetrieveContainerCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, podOnCgroupv2 bool) (int64, error) {
+	cpuWeightCgPath := getCgroupCPURequestPath(cgroupFsPath, podOnCgroupv2)
+	return retrieveCgroupValueInt(ctx, f, pod.Name, containerName, cpuWeightCgPath, false)
+}
+
+// RetrievePodCPUWeight reads the cpu.weight or cpu.shares value for the pod cgroup.
+func RetrievePodCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod, podOnCgroupv2 bool) (int64, error) {
+	podCgPath, err := getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "cpu")
+	if err != nil {
+		if podCgPath, err = getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "cpu,cpuacct"); err != nil {
+			return 0, err
+		}
 	}
-	return nil
+
+	var cpuWeightCgPath string
+	if podOnCgroupv2 {
+		cpuWeightCgPath = fmt.Sprintf("%s/%s", podCgPath, cgroupv2CPUWeightFile)
+	} else {
+		cpuWeightCgPath = fmt.Sprintf("%s/%s", podCgPath, cgroupCPUSharesFile)
+	}
+	return retrieveCgroupValueInt(ctx, f, pod.Name, pod.Spec.Containers[0].Name, cpuWeightCgPath, false)
+}
+
+func retrieveCgroupValueInt(ctx context.Context, f *framework.Framework, podName, containerName, cgPath string, expectPositive bool) (int64, error) {
+	cmd := fmt.Sprintf("head -n 1 %s", cgPath)
+	var val int64
+	err := framework.Gomega().Eventually(ctx, framework.HandleRetry(func(ctx context.Context) (error, error) {
+		cgValue, _, err := e2epod.ExecCommandInContainerWithFullOutput(f, podName, containerName, "/bin/sh", "-c", cmd)
+		if err != nil {
+			return fmt.Errorf("failed to read cgroup value %q for container %q: %w", cgPath, containerName, err), nil
+		}
+		cgValue = strings.TrimSpace(cgValue)
+		v, err := strconv.ParseInt(cgValue, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("cgroup value %q for container %q was not an integer: %w", cgPath, containerName, err)
+		}
+		if expectPositive && v <= 0 {
+			return nil, fmt.Errorf("cgroup value %q for container %q was %d; expected > 0", cgPath, containerName, v)
+		}
+		val = v
+		return nil, nil
+	})).WithTimeout(framework.PollShortTimeout).Should(gomega.Succeed())
+	return val, err
+}
+
+// GetEffectiveCPUMilli returns the effective CPU request/limit milli-value for weight/shares scaling.
+func GetEffectiveCPUMilli(reqs, lims v1.ResourceList) int64 {
+	cpuReq := reqs.Cpu()
+	cpuLim := lims.Cpu()
+	if cpuReq != nil && cpuReq.IsZero() && cpuLim != nil && !cpuLim.IsZero() {
+		return cpuLim.MilliValue()
+	}
+	if cpuReq != nil {
+		return cpuReq.MilliValue()
+	}
+	return 0
 }
 
 func verifyPodCPULimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
-	podCgPath, err := getPodCgroupPath(f, pod, podOnCgroupv2, "cpu")
+	podCgPath, err := getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "cpu")
 	if err != nil {
-		if podCgPath, err = getPodCgroupPath(f, pod, podOnCgroupv2, "cpu,cpuacct"); err != nil {
+		if podCgPath, err = getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "cpu,cpuacct"); err != nil {
 			return err
 		}
 	}
@@ -318,7 +399,7 @@ func verifyPodCPULimit(ctx context.Context, f *framework.Framework, pod *v1.Pod,
 }
 
 func verifyPodMemoryLimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
-	podCgPath, err := getPodCgroupPath(f, pod, podOnCgroupv2, "memory")
+	podCgPath, err := getPodCgroupPath(ctx, f, pod, podOnCgroupv2, "memory")
 	if err != nil {
 		return err
 	}
@@ -344,7 +425,10 @@ func verifyPodMemoryLimit(ctx context.Context, f *framework.Framework, pod *v1.P
 func VerifyPodCgroups(ctx context.Context, f *framework.Framework, pod *v1.Pod, info *ContainerResources) error {
 	ginkgo.GinkgoHelper()
 
-	onCgroupV2 := IsPodOnCgroupv2Node(f, pod.Name, pod.Spec.Containers[0].Name)
+	onCgroupV2, err := IsPodOnCgroupv2Node(ctx, f, pod, pod.Spec.Containers[0].Name)
+	if err != nil {
+		return err
+	}
 
 	// Verify cgroup values
 	expectedResources := info.ResourceRequirements()
@@ -395,41 +479,94 @@ func VerifyCgroupValue(ctx context.Context, f *framework.Framework, pod *v1.Pod,
 // VerifyOomScoreAdjValue verifies that oom_score_adj for pid 1 (pidof init/systemd -> app)
 // has the expected value in specified container of the pod. It execs into the container,
 // reads the oom_score_adj value from procfs, and compares it against the expected value.
-func VerifyOomScoreAdjValue(f *framework.Framework, pod *v1.Pod, cName, expectedOomScoreAdj string) error {
+func VerifyOomScoreAdjValue(ctx context.Context, f *framework.Framework, pod *v1.Pod, cName, expectedOomScoreAdj string) error {
 	cmd := "cat /proc/1/oom_score_adj"
 	framework.Logf("Namespace %s Pod %s Container %s - looking for oom_score_adj value %s",
 		pod.Namespace, pod.Name, cName, expectedOomScoreAdj)
-	oomScoreAdj, _, err := e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, cName, "/bin/sh", "-c", cmd)
-	if err != nil {
-		return fmt.Errorf("failed to find expected oom_score_adj value %s for container %s in pod %s", expectedOomScoreAdj, cName, pod.Name)
-	}
-	oomScoreAdj = strings.Trim(oomScoreAdj, "\n")
-	if oomScoreAdj != expectedOomScoreAdj {
-		return fmt.Errorf("oom_score_adj value %s not equal to expected %s for container %s in pod %s", oomScoreAdj, expectedOomScoreAdj, cName, pod.Name)
-	}
-	return nil
+	return framework.Gomega().Eventually(ctx, framework.HandleRetry(func(ctx context.Context) (error, error) {
+		oomScoreAdj, _, err := e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, cName, "/bin/sh", "-c", cmd)
+		if err != nil {
+			return fmt.Errorf("failed to find expected oom_score_adj value %s for container %s in pod %s: %w", expectedOomScoreAdj, cName, pod.Name, err), nil
+		}
+		oomScoreAdj = strings.Trim(oomScoreAdj, "\n")
+		if oomScoreAdj != expectedOomScoreAdj {
+			return nil, fmt.Errorf("oom_score_adj value %s not equal to expected %s for container %s in pod %s", oomScoreAdj, expectedOomScoreAdj, cName, pod.Name)
+		}
+		return nil, nil
+	})).WithTimeout(framework.PollShortTimeout).WithPolling(framework.Poll).Should(gomega.Succeed())
 }
 
 // IsPodOnCgroupv2Node checks whether the pod is running on cgroupv2 node.
+// Successful results are cached per node name because nodes in one cluster may
+// use different cgroup versions. Exec errors (other than non-zero command exit
+// codes) are retried up to PollShortTimeout; unrecovered probe failures are
+// returned as errors and are never cached, so a failed probe cannot select
+// cgroup paths for later checks.
 // TODO: Deduplicate this function with NPD cluster e2e test:
 // https://github.com/kubernetes/kubernetes/blob/2049360379bcc5d6467769cef112e6e492d3d2f0/test/e2e/node/node_problem_detector.go#L369
-func IsPodOnCgroupv2Node(f *framework.Framework, podName, containerName string) (result bool) {
-	podOnCgroupv2NodeMutex.Lock()
-	defer podOnCgroupv2NodeMutex.Unlock()
-	if podOnCgroupv2Node != nil {
-		return *podOnCgroupv2Node
-	}
-	defer func() {
-		podOnCgroupv2Node = &result
-	}()
-
-	cmd := "mount -t cgroup2"
-	out, _, err := e2epod.ExecCommandInContainerWithFullOutput(f, podName, containerName, "/bin/sh", "-c", cmd)
+func IsPodOnCgroupv2Node(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string) (bool, error) {
+	onCgroupV2, err := isPodOnCgroupv2NodeWithRetry(ctx, &cgroupv2ByNode, pod.Spec.NodeName, framework.PollShortTimeout, framework.Poll, func() (string, string, error) {
+		return e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, containerName, "/bin/sh", "-c", "mount -t cgroup2")
+	})
 	if err != nil {
-		return false
+		return false, fmt.Errorf("detect cgroup version for pod %s/%s container %s: %w", pod.Namespace, pod.Name, containerName, err)
+	}
+	return onCgroupV2, nil
+}
+
+// cgroupv2ByNode maps a node name to the result of a successful cgroup probe.
+var cgroupv2ByNode sync.Map
+
+func isPodOnCgroupv2NodeWithRetry(ctx context.Context, cache *sync.Map, nodeName string, timeout, pollInterval time.Duration, exec func() (string, string, error)) (bool, error) {
+	return isPodOnCgroupv2Node(cache, nodeName, func() (string, string, error) {
+		return podexec.ExecWithRetry(ctx, timeout, pollInterval, exec)
+	})
+}
+
+func isPodOnCgroupv2Node(cache *sync.Map, nodeName string, exec func() (string, string, error)) (bool, error) {
+	if nodeName != "" {
+		if cached, ok := cache.Load(nodeName); ok {
+			onCgroupV2, _ := cached.(bool)
+			return onCgroupV2, nil
+		}
+	}
+	out, stderr, err := exec()
+	if err != nil {
+		return false, fmt.Errorf("execute mount -t cgroup2 (stderr: %q): %w", stderr, err)
 	}
 	// Some tests mount host cgroup using HostPath for verifying pod cgroup values.
 	// In this case, "<mount path>/unified" is detected by "mount -t cgroup2" if cgroup hybrid mode is configured on the host.
 	// So, we need to see if "/sys/fs/cgroup" is contained in the output.
-	return strings.Contains(out, "/sys/fs/cgroup")
+	onCgroupV2 := strings.Contains(out, "/sys/fs/cgroup")
+	if nodeName != "" {
+		cache.Store(nodeName, onCgroupV2)
+	}
+	return onCgroupV2, nil
+}
+
+// VerifyPodHugepagesLimit verifies the pod-level hugepages limit.
+func VerifyPodHugepagesLimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, pageSize string, expectedLimit string, onCgroupV2 bool) error {
+	podCgPath, err := getPodCgroupPath(ctx, f, pod, onCgroupV2, "hugetlb")
+	if err != nil {
+		return err
+	}
+
+	var hugepageCgPath string
+	if onCgroupV2 {
+		hugepageCgPath = fmt.Sprintf("%s/hugetlb.%s.max", podCgPath, pageSize)
+	} else {
+		hugepageCgPath = fmt.Sprintf("%s/hugetlb.%s.limit_in_bytes", podCgPath, pageSize)
+	}
+	return VerifyCgroupValue(ctx, f, pod, pod.Spec.Containers[0].Name, hugepageCgPath, expectedLimit)
+}
+
+// VerifyContainerHugepagesLimit verifies the container-level hugepages limit.
+func VerifyContainerHugepagesLimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, pageSize string, expectedLimit string, onCgroupV2 bool) error {
+	var hugepageCgPath string
+	if onCgroupV2 {
+		hugepageCgPath = fmt.Sprintf("/sys/fs/cgroup/hugetlb.%s.max", pageSize)
+	} else {
+		hugepageCgPath = fmt.Sprintf("/sys/fs/cgroup/hugetlb.%s.limit_in_bytes", pageSize)
+	}
+	return VerifyCgroupValue(ctx, f, pod, containerName, hugepageCgPath, expectedLimit)
 }

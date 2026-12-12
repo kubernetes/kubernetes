@@ -21,17 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	cadvisormemory "github.com/google/cadvisor/cache/memory"
-	cadvisorfs "github.com/google/cadvisor/fs"
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
+	cadvisormemory "github.com/google/cadvisor/lib/cache/memory"
+	cadvisorfs "github.com/google/cadvisor/lib/fs"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,17 +79,16 @@ type criStatsProvider struct {
 	windowsNetworkStatsProvider interface{} //nolint:unused // U1000 We can't import hcsshim due to Build constraints in hcsshim
 	// clock is used report current time
 	clock clock.Clock
-	// fallbackStatsProvider is used to fill in missing information incase the CRI
-	// provides insufficient data.
-	// TODO: A lot of the cadvisorStatsProvider logic is duplicated in this file, and should be read
-	//       from the fallbackStatsProvider instead.
-	// Remove this once the CRI stats migration is complete.
+	// fallbackStatsProvider is a cadvisor-backed stats provider used when
+	// the CRI does not implement PodSandboxStats.
 	fallbackStatsProvider containerStatsProvider
+	// useCRIPodSandboxStats is true when PodAndContainerStatsFromCRI is
+	// enabled and the CRI implements PodSandboxStats.
+	useCRIPodSandboxStats bool
 
 	// cpuUsageCache caches the cpu usage for containers.
-	cpuUsageCache               map[string]*cpuUsageRecord
-	mutex                       sync.RWMutex
-	podAndContainerStatsFromCRI bool
+	cpuUsageCache map[string]*cpuUsageRecord
+	mutex         sync.RWMutex
 }
 
 // newCRIStatsProvider returns a containerStatsProvider implementation that
@@ -103,18 +100,19 @@ func newCRIStatsProvider(
 	imageService internalapi.ImageManagerService,
 	hostStatsProvider HostStatsProvider,
 	podAndContainerStatsFromCRI bool,
+	podSandboxStatsUnimplemented bool,
 	fallbackStatsProvider containerStatsProvider,
 ) containerStatsProvider {
 	return &criStatsProvider{
-		cadvisor:                    cadvisor,
-		resourceAnalyzer:            resourceAnalyzer,
-		runtimeService:              runtimeService,
-		imageService:                imageService,
-		hostStatsProvider:           hostStatsProvider,
-		cpuUsageCache:               make(map[string]*cpuUsageRecord),
-		podAndContainerStatsFromCRI: podAndContainerStatsFromCRI,
-		clock:                       clock.RealClock{},
-		fallbackStatsProvider:       fallbackStatsProvider,
+		cadvisor:              cadvisor,
+		resourceAnalyzer:      resourceAnalyzer,
+		runtimeService:        runtimeService,
+		imageService:          imageService,
+		hostStatsProvider:     hostStatsProvider,
+		cpuUsageCache:         make(map[string]*cpuUsageRecord),
+		useCRIPodSandboxStats: podAndContainerStatsFromCRI && !podSandboxStatsUnimplemented,
+		clock:                 clock.RealClock{},
+		fallbackStatsProvider: fallbackStatsProvider,
 	}
 }
 
@@ -152,29 +150,17 @@ func (p *criStatsProvider) listPodStats(ctx context.Context, updateCPUNanoCoreUs
 		return nil, fmt.Errorf("failed to get pod or container map: %v", err)
 	}
 
-	logger := klog.FromContext(ctx)
-	if p.podAndContainerStatsFromCRI {
-		result, err := p.listPodStatsStrictlyFromCRI(ctx, updateCPUNanoCoreUsage, containerMap, podSandboxMap, &rootFsInfo)
-		if err == nil {
-			// Call succeeded
-			return result, nil
-		}
-		s, ok := status.FromError(err)
-		// Legitimate failure, rather than the CRI implementation does not support ListPodSandboxStats.
-		if !ok || s.Code() != codes.Unimplemented {
-			return nil, err
-		}
-		// CRI implementation doesn't support ListPodSandboxStats, warn and fallback.
-		logger.V(5).Info("CRI implementation must be updated to support ListPodSandboxStats if PodAndContainerStatsFromCRI feature gate is enabled. Falling back to populating with cAdvisor; this call will fail in the future.", "err", err)
+	if p.useCRIPodSandboxStats {
+		return p.listPodStatsStrictlyFromCRI(ctx, updateCPUNanoCoreUsage, containerMap, podSandboxMap, &rootFsInfo)
 	}
 	return p.listPodStatsPartiallyFromCRI(ctx, updateCPUNanoCoreUsage, containerMap, podSandboxMap, &rootFsInfo)
 }
 
-func (p *criStatsProvider) listPodStatsPartiallyFromCRI(ctx context.Context, updateCPUNanoCoreUsage bool, containerMap map[string]*runtimeapi.Container, podSandboxMap map[string]*runtimeapi.PodSandbox, rootFsInfo *cadvisorapiv2.FsInfo) ([]statsapi.PodStats, error) {
+func (p *criStatsProvider) listPodStatsPartiallyFromCRI(ctx context.Context, updateCPUNanoCoreUsage bool, containerMap map[string]*runtimeapi.Container, podSandboxMap map[string]*runtimeapi.PodSandbox, rootFsInfo *cadvisorapi.FsInfo) ([]statsapi.PodStats, error) {
 	// fsIDtoInfo is a map from mountpoint to its stats. This will be used
 	// as a cache to avoid querying cAdvisor for the filesystem stats with the
 	// same filesystem id many times.
-	fsIDtoInfo := make(map[string]*cadvisorapiv2.FsInfo)
+	fsIDtoInfo := make(map[string]*cadvisorapi.FsInfo)
 
 	// sandboxIDToPodStats is a temporary map from sandbox ID to its pod stats.
 	sandboxIDToPodStats := make(map[string]*statsapi.PodStats)
@@ -251,14 +237,14 @@ func (p *criStatsProvider) listPodStatsPartiallyFromCRI(ctx context.Context, upd
 	return result, nil
 }
 
-func (p *criStatsProvider) listPodStatsStrictlyFromCRI(ctx context.Context, updateCPUNanoCoreUsage bool, containerMap map[string]*runtimeapi.Container, podSandboxMap map[string]*runtimeapi.PodSandbox, rootFsInfo *cadvisorapiv2.FsInfo) ([]statsapi.PodStats, error) {
+func (p *criStatsProvider) listPodStatsStrictlyFromCRI(ctx context.Context, updateCPUNanoCoreUsage bool, containerMap map[string]*runtimeapi.Container, podSandboxMap map[string]*runtimeapi.PodSandbox, rootFsInfo *cadvisorapi.FsInfo) ([]statsapi.PodStats, error) {
 	criSandboxStats, err := p.runtimeService.ListPodSandboxStats(ctx, &runtimeapi.PodSandboxStatsFilter{})
 	if err != nil {
 		return nil, err
 	}
 	logger := klog.FromContext(ctx)
 
-	fsIDtoInfo := make(map[string]*cadvisorapiv2.FsInfo)
+	fsIDtoInfo := make(map[string]*cadvisorapi.FsInfo)
 	summarySandboxStats := make([]statsapi.PodStats, 0, len(podSandboxMap))
 	for _, criSandboxStat := range criSandboxStats {
 		if criSandboxStat == nil || criSandboxStat.Attributes == nil {
@@ -299,25 +285,14 @@ func (p *criStatsProvider) PodCPUAndMemoryStats(ctx context.Context, pod *v1.Pod
 		// The StartTime in the summary API is the pod creation time.
 		StartTime: metav1.NewTime(time.Unix(0, podSandbox.CreatedAt)),
 	}
-	if p.podAndContainerStatsFromCRI {
+	if p.useCRIPodSandboxStats {
 		criSandboxStats, err := p.runtimeService.PodSandboxStats(ctx, podSandbox.Id)
 		if err != nil {
-			// Call failed, why?
-			s, ok := status.FromError(err)
-			// Legitimate failure, rather than the CRI implementation does not support PodSandboxStats.
-			if !ok || s.Code() != codes.Unimplemented {
-				return nil, err
-			}
-			// CRI implementation doesn't support PodSandboxStats, warn and fallback.
-			logger.Error(err,
-				"CRI implementation must be updated to support PodSandboxStats if PodAndContainerStatsFromCRI feature gate is enabled. Falling back to populating with cAdvisor; this call will fail in the future.",
-			)
-		} else {
-			addCRIPodCPUStats(ps, criSandboxStats)
-			addCRIPodMemoryStats(ps, criSandboxStats)
+			return nil, err
 		}
+		addCRIPodCPUStats(ps, criSandboxStats)
+		addCRIPodMemoryStats(ps, criSandboxStats)
 	}
-
 	resp, err := p.runtimeService.ListContainerStats(ctx, &runtimeapi.ContainerStatsFilter{
 		PodSandboxId: podSandbox.Id,
 	})
@@ -325,32 +300,24 @@ func (p *criStatsProvider) PodCPUAndMemoryStats(ctx context.Context, pod *v1.Pod
 		return nil, fmt.Errorf("failed to list container stats from pod %s (sandbox %s): %w", format.Pod(pod), podSandbox.Id, err)
 	}
 
-	// Fallback if ListContainerStats doesn't return any results.
-	useFallback := ps.CPU == nil || ps.Memory == nil || len(resp) == 0
 	for _, stats := range resp {
 		containerStatus := podStatus.FindContainerStatusByName(stats.Attributes.Metadata.Name)
 		if containerStatus == nil {
 			logger.V(4).Info("Received stats for unknown container", "pod", klog.KObj(pod), "container", stats.Attributes.Metadata)
 			continue
 		}
-
-		// Fill available CPU and memory stats for full set of required pod stats
 		cs := p.makeContainerCPUAndMemoryStats(stats, containerStatus.CreatedAt, false)
-		useFallback = useFallback || cs.CPU == nil || cs.Memory == nil
 		ps.Containers = append(ps.Containers, *cs)
 	}
 
-	if useFallback {
+	if !p.useCRIPodSandboxStats {
 		fallbackStats, err := p.fallbackStatsProvider.PodCPUAndMemoryStats(ctx, pod, podStatus)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch stats for pod %s from fallback provider: %w", format.Pod(pod), err)
 		}
-		if ps.CPU == nil {
-			ps.CPU = fallbackStats.CPU
-		}
-		if ps.Memory == nil {
-			ps.Memory = fallbackStats.Memory
-		}
+		ps.CPU = fallbackStats.CPU
+		ps.Memory = fallbackStats.Memory
+		ps.Swap = fallbackStats.Swap
 
 		for _, fb := range fallbackStats.Containers {
 			var container *statsapi.ContainerStats
@@ -367,13 +334,34 @@ func (p *criStatsProvider) PodCPUAndMemoryStats(ctx context.Context, pod *v1.Pod
 				if container.Memory == nil {
 					container.Memory = fb.Memory
 				}
+				if container.Swap == nil {
+					container.Swap = fb.Swap
+				}
 			} else {
 				ps.Containers = append(ps.Containers, fb)
 			}
 		}
 	}
 
+	// Pod-level swap usage feeds the in-place resize swap-decrease validation
+	// (KEP-5359). CRI sandbox stats carry no swap field, so aggregate from
+	// containers (the pod cgroup's memory.swap.current is hierarchical and would
+	// be the exact source; see cgroupManager.MemoryUsage for the pattern).
+	if utilfeature.DefaultFeatureGate.Enabled(features.WorkloadControlledSwap) && ps.Swap == nil {
+		aggregatePodSwapStats(ps)
+	}
+
 	return ps, nil
+}
+
+// PodSwapStats returns swap usage for the pod and its containers. Runtimes may
+// leave ContainerStats.Swap empty over CRI, so read it from cAdvisor when a
+// fallback provider is configured.
+func (p *criStatsProvider) PodSwapStats(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) (*statsapi.PodStats, error) {
+	if p.fallbackStatsProvider != nil {
+		return p.fallbackStatsProvider.PodCPUAndMemoryStats(ctx, pod, podStatus)
+	}
+	return p.PodCPUAndMemoryStats(ctx, pod, podStatus)
 }
 
 // ListPodCPUAndMemoryStats returns the CPU and Memory stats of all the pod-managed containers.
@@ -387,36 +375,24 @@ func (p *criStatsProvider) ListPodCPUAndMemoryStats(ctx context.Context) ([]stat
 	logger := klog.FromContext(ctx)
 
 	result := make([]statsapi.PodStats, 0, len(podSandboxMap))
-	if p.podAndContainerStatsFromCRI {
+	if p.useCRIPodSandboxStats {
 		criSandboxStats, err := p.runtimeService.ListPodSandboxStats(ctx, &runtimeapi.PodSandboxStatsFilter{})
-		// Call succeeded
-		if err == nil {
-			for _, criSandboxStat := range criSandboxStats {
-				podSandbox, found := podSandboxMap[criSandboxStat.Attributes.Id]
-				if !found {
-					continue
-				}
-				ps := buildPodStats(podSandbox)
-				// Add container-level CPU and memory stats from CRI
-				p.addCRIPodContainerCPUAndMemoryStats(criSandboxStat, ps, containerMap)
-				addCRIPodCPUStats(ps, criSandboxStat)
-				addCRIPodMemoryStats(ps, criSandboxStat)
-				// Aggregate pod swap from container swap stats (CRI doesn't have pod-level swap)
-				aggregatePodSwapStats(ps)
-				result = append(result, *ps)
-			}
-			return result, err
-		}
-		// Call failed, why?
-		s, ok := status.FromError(err)
-		// Legitimate failure, rather than the CRI implementation does not support ListPodSandboxStats.
-		if !ok || s.Code() != codes.Unimplemented {
+		if err != nil {
 			return nil, err
 		}
-		// CRI implementation doesn't support ListPodSandboxStats, warn and fallback.
-		logger.Error(err,
-			"CRI implementation must be updated to support ListPodSandboxStats if PodAndContainerStatsFromCRI feature gate is enabled. Falling back to populating with cAdvisor; this call will fail in the future.",
-		)
+		for _, criSandboxStat := range criSandboxStats {
+			podSandbox, found := podSandboxMap[criSandboxStat.Attributes.Id]
+			if !found {
+				continue
+			}
+			ps := buildPodStats(podSandbox)
+			p.addCRIPodContainerCPUAndMemoryStats(criSandboxStat, ps, containerMap)
+			addCRIPodCPUStats(ps, criSandboxStat)
+			addCRIPodMemoryStats(ps, criSandboxStat)
+			aggregatePodSwapStats(ps)
+			result = append(result, *ps)
+		}
+		return result, nil
 	}
 
 	resp, err := p.runtimeService.ListContainerStats(ctx, &runtimeapi.ContainerStatsFilter{})
@@ -563,7 +539,7 @@ func (p *criStatsProvider) ImageFsDevice(ctx context.Context) (string, error) {
 // getFsInfo returns the information of the filesystem with the specified
 // fsID. If any error occurs, this function logs the error and returns
 // nil.
-func (p *criStatsProvider) getFsInfo(logger klog.Logger, fsID *runtimeapi.FilesystemIdentifier) (*cadvisorapiv2.FsInfo, error) {
+func (p *criStatsProvider) getFsInfo(logger klog.Logger, fsID *runtimeapi.FilesystemIdentifier) (*cadvisorapi.FsInfo, error) {
 	if fsID == nil {
 		logger.V(2).Info("Failed to get filesystem info: fsID is nil")
 		return nil, nil
@@ -602,7 +578,7 @@ func (p *criStatsProvider) addPodNetworkStats(
 	logger klog.Logger,
 	ps *statsapi.PodStats,
 	podSandboxID string,
-	caInfos map[string]cadvisorapiv2.ContainerInfo,
+	caInfos map[string]cadvisorapi.ContainerInfo,
 	cs *statsapi.ContainerStats,
 	netStats *statsapi.NetworkStats,
 ) {
@@ -629,7 +605,7 @@ func (p *criStatsProvider) addPodNetworkStats(
 func (p *criStatsProvider) addPodCPUMemoryStats(
 	ps *statsapi.PodStats,
 	podUID types.UID,
-	allInfos map[string]cadvisorapiv2.ContainerInfo,
+	allInfos map[string]cadvisorapi.ContainerInfo,
 	cs *statsapi.ContainerStats,
 ) {
 	// try get cpu and memory stats from cadvisor first.
@@ -642,6 +618,10 @@ func (p *criStatsProvider) addPodCPUMemoryStats(
 	}
 
 	// Sum Pod cpu and memory stats from containers stats.
+	// Windows resource metrics require a complete committed-memory total, not a
+	// partial sum or a synthesized zero when any container's usage is missing.
+	missingUsage := runtime.GOOS == "windows" && (cs.Memory == nil || cs.Memory.UsageBytes == nil ||
+		(ps.Memory != nil && ps.Memory.UsageBytes == nil))
 	if cs.CPU != nil {
 		if ps.CPU == nil {
 			ps.CPU = &statsapi.CPUStats{}
@@ -675,12 +655,18 @@ func (p *criStatsProvider) addPodCPUMemoryStats(
 		ps.Memory.MajorPageFaults = &majorPageFaults
 		// Pod level PSI stats cannot be calculated from container level
 	}
+	if missingUsage {
+		if ps.Memory == nil {
+			ps.Memory = &statsapi.MemoryStats{}
+		}
+		ps.Memory.UsageBytes = nil
+	}
 }
 
 func (p *criStatsProvider) addSwapStats(
 	ps *statsapi.PodStats,
 	podUID types.UID,
-	allInfos map[string]cadvisorapiv2.ContainerInfo,
+	allInfos map[string]cadvisorapi.ContainerInfo,
 	cs *statsapi.ContainerStats,
 ) {
 	// try get swap stats from cadvisor first.
@@ -732,7 +718,7 @@ func aggregatePodSwapStats(ps *statsapi.PodStats) {
 func (p *criStatsProvider) addIOStats(
 	ps *statsapi.PodStats,
 	podUID types.UID,
-	allInfos map[string]cadvisorapiv2.ContainerInfo,
+	allInfos map[string]cadvisorapi.ContainerInfo,
 	cs *statsapi.ContainerStats,
 ) {
 	if !utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
@@ -755,7 +741,7 @@ func (p *criStatsProvider) addIOStats(
 
 func (p *criStatsProvider) addProcessStats(
 	ps *statsapi.PodStats,
-	container *cadvisorapiv2.ContainerInfo,
+	container *cadvisorapi.ContainerInfo,
 ) {
 	processStats := cadvisorInfoToProcessStats(container)
 	// Sum up all of the process stats for each of the containers to obtain the cumulative pod level process count
@@ -766,8 +752,8 @@ func (p *criStatsProvider) makeContainerStats(
 	logger klog.Logger,
 	stats *runtimeapi.ContainerStats,
 	container *runtimeapi.Container,
-	rootFsInfo *cadvisorapiv2.FsInfo,
-	fsIDtoInfo map[string]*cadvisorapiv2.FsInfo,
+	rootFsInfo *cadvisorapi.FsInfo,
+	fsIDtoInfo map[string]*cadvisorapi.FsInfo,
 	meta *runtimeapi.PodSandboxMetadata,
 	updateCPUNanoCoreUsage bool,
 ) (*statsapi.ContainerStats, error) {
@@ -825,7 +811,9 @@ func (p *criStatsProvider) makeContainerStats(
 	} else {
 		result.Memory.Time = metav1.NewTime(time.Unix(0, time.Now().UnixNano()))
 		result.Memory.WorkingSetBytes = ptr.To[uint64](0)
-		result.Memory.UsageBytes = ptr.To[uint64](0)
+		if runtime.GOOS != "windows" {
+			result.Memory.UsageBytes = ptr.To[uint64](0)
+		}
 		result.Memory.RSSBytes = ptr.To[uint64](0)
 	}
 	if stats.Swap != nil {
@@ -946,6 +934,10 @@ func (p *criStatsProvider) makeContainerCPUAndMemoryStats(
 			PageFaults:      ptr.To[uint64](0),
 			MajorPageFaults: ptr.To[uint64](0),
 		}
+	}
+	if runtime.GOOS == "windows" && result.Memory != nil {
+		// Missing committed memory must remain distinguishable from a real zero.
+		result.Memory.UsageBytes = valueOfUInt64Value(stats.GetMemory().GetUsageBytes())
 	}
 	if stats.Swap != nil {
 		result.Swap = &statsapi.SwapStats{
@@ -1152,7 +1144,7 @@ func removeTerminatedContainers(containers []*runtimeapi.Container) []*runtimeap
 func (p *criStatsProvider) addCadvisorContainerStats(
 	logger klog.Logger,
 	cs *statsapi.ContainerStats,
-	caPodStats *cadvisorapiv2.ContainerInfo,
+	caPodStats *cadvisorapi.ContainerInfo,
 ) {
 	if caPodStats.Spec.HasCustomMetrics {
 		cs.UserDefinedMetrics = cadvisorInfoToUserDefinedMetrics(logger, caPodStats)
@@ -1182,7 +1174,7 @@ func (p *criStatsProvider) addCadvisorContainerStats(
 func (p *criStatsProvider) addCadvisorContainerCPUAndMemoryStats(
 	logger klog.Logger,
 	cs *statsapi.ContainerStats,
-	caPodStats *cadvisorapiv2.ContainerInfo,
+	caPodStats *cadvisorapi.ContainerInfo,
 ) {
 	if caPodStats.Spec.HasCustomMetrics {
 		cs.UserDefinedMetrics = cadvisorInfoToUserDefinedMetrics(logger, caPodStats)
@@ -1202,8 +1194,8 @@ func (p *criStatsProvider) addCadvisorContainerCPUAndMemoryStats(
 	}
 }
 
-func getCRICadvisorStats(logger klog.Logger, infos map[string]cadvisorapiv2.ContainerInfo) (map[string]cadvisorapiv2.ContainerInfo, map[string]cadvisorapiv2.ContainerInfo) {
-	stats := make(map[string]cadvisorapiv2.ContainerInfo)
+func getCRICadvisorStats(logger klog.Logger, infos map[string]cadvisorapi.ContainerInfo) (map[string]cadvisorapi.ContainerInfo, map[string]cadvisorapi.ContainerInfo) {
+	stats := make(map[string]cadvisorapi.ContainerInfo)
 	filteredInfos, cinfosByPodCgroupKey := filterTerminatedContainerInfoAndAssembleByPodCgroupKey(logger, infos)
 	for key, info := range filteredInfos {
 		// On systemd using devicemapper each mount into the container has an

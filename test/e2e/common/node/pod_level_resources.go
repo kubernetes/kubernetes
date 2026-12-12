@@ -26,10 +26,9 @@ import (
 	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/test/e2e/common/node/framework/cgroups"
-	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -42,31 +41,55 @@ var (
 	cmd = e2epod.InfiniteSleepCommand
 )
 
-var _ = SIGDescribe("Pod Level Resources", framework.WithSerial(), feature.PodLevelResources, framework.WithFeatureGate(features.PodLevelResources), func() {
+var _ = SIGDescribe("Pod Level Resources", func() {
+	f := framework.NewDefaultFramework("pod-level-resources-conformance")
+	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+
+	/*
+		Release : v1.38
+		Testname: Pod Level Resources Spec and QoS
+		Description: Ensure pods created with pod-level resources (requests and limits) are successfully created with correct pod-level resources defaulted and assigned appropriate QoS class.
+		[LinuxOnly]: This test is marked as LinuxOnly since the Windows kubelet rejects pods that set pod-level resources.
+	*/
+	framework.ConformanceIt("should support pod-level resource limits and requests specification [LinuxOnly]", func(ctx context.Context) {
+		podMetadata := makeObjectMetadata("testpod", f.Namespace.Name)
+		testPod := makePod(&podMetadata, &cgroups.ContainerResources{CPUReq: "100m", CPULim: "100m", MemReq: "100Mi", MemLim: "100Mi"}, []containerInfo{{Name: "c1"}, {Name: "c2"}}, false)
+
+		podClient := e2epod.NewPodClient(f)
+		pod := podClient.CreateSync(ctx, testPod)
+
+		verifyPodResources(*pod, &cgroups.ContainerResources{CPUReq: "100m", CPULim: "100m", MemReq: "100Mi", MemLim: "100Mi"}, &cgroups.ContainerResources{CPUReq: "100m", CPULim: "100m", MemReq: "100Mi", MemLim: "100Mi"})
+		verifyQoS(*pod, v1.PodQOSGuaranteed)
+	})
+})
+
+var _ = SIGDescribe("Pod Level Resources Node Cgroups", framework.WithSerial(), func() {
 	f := framework.NewDefaultFramework("pod-level-resources-tests")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 
 	ginkgo.BeforeEach(func(ctx context.Context) {
 		_, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
-		framework.ExpectNoError(err)
+		framework.ExpectNoError(err, "select a ready schedulable node")
 
 		if framework.NodeOSDistroIs("windows") {
 			e2eskipper.Skipf("not supported on windows -- skipping")
 		}
 
 		// skip the test on nodes with cgroupv2 not enabled.
-		if !isCgroupv2Node(f, ctx) {
+		onCgroupV2, err := isCgroupv2Node(f, ctx)
+		framework.ExpectNoError(err)
+		if !onCgroupV2 {
 			e2eskipper.Skipf("not supported on cgroupv1 -- skipping")
 		}
 	})
-	podLevelResourcesTests(f)
+	podLevelResourcesTests(f, true)
 })
 
 // isCgroupv2Node creates a small pod and check if it is running on a node
 // with cgroupv2 enabled.
 // TODO: refactor to mark this test with cgroupv2 label, and rather check
 // the label in the test job, to tun this test on a node with cgroupv2.
-func isCgroupv2Node(f *framework.Framework, ctx context.Context) bool {
+func isCgroupv2Node(f *framework.Framework, ctx context.Context) (bool, error) {
 	podClient := e2epod.NewPodClient(f)
 	containerResources := cgroups.ContainerResources{CPULim: "1m", MemReq: "1Mi"}
 	cgroupv2Testpod := &v1.Pod{
@@ -87,15 +110,15 @@ func isCgroupv2Node(f *framework.Framework, ctx context.Context) bool {
 	defer func() {
 		framework.Logf("Deleting %q pod", cgroupv2Testpod.Name)
 		delErr := e2epod.DeletePodWithWait(ctx, f.ClientSet, pod)
-		framework.ExpectNoError(delErr, "failed to delete pod %s", delErr)
+		framework.ExpectNoError(delErr, "delete pod %s", delErr)
 	}()
 
-	return cgroups.IsPodOnCgroupv2Node(f, pod.Name, pod.Spec.Containers[0].Name)
+	return cgroups.IsPodOnCgroupv2Node(ctx, f, pod, pod.Spec.Containers[0].Name)
 }
 
 func makeObjectMetadata(name, namespace string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
-		Name: "testpod", Namespace: namespace,
+		Name: name, Namespace: namespace,
 		Labels: map[string]string{"time": strconv.Itoa(time.Now().Nanosecond())},
 	}
 }
@@ -105,7 +128,7 @@ type containerInfo struct {
 	Resources *cgroups.ContainerResources
 }
 
-func makePod(metadata *metav1.ObjectMeta, podResources *cgroups.ContainerResources, containers []containerInfo) *v1.Pod {
+func makePod(metadata *metav1.ObjectMeta, podResources *cgroups.ContainerResources, containers []containerInfo, verifyCgroups bool) *v1.Pod {
 	var testContainers []v1.Container
 	for _, container := range containers {
 		c := cgroups.MakeContainerWithResources(container.Name, container.Resources, cmd)
@@ -119,7 +142,9 @@ func makePod(metadata *metav1.ObjectMeta, podResources *cgroups.ContainerResourc
 			Containers: testContainers,
 		},
 	}
-	cgroups.ConfigureHostPathForPodCgroup(pod)
+	if verifyCgroups {
+		cgroups.ConfigureHostPathForPodCgroup(pod)
+	}
 
 	if podResources != nil {
 		res := podResources.ResourceRequirements()
@@ -145,7 +170,7 @@ func verifyQoS(gotPod v1.Pod, expectedQoS v1.PodQOSClass) {
 	gomega.Expect(expectedQoS).To(gomega.Equal(gotPod.Status.QOSClass))
 }
 
-func podLevelResourcesTests(f *framework.Framework) {
+func podLevelResourcesTests(f *framework.Framework, verifyCgroups bool) {
 	type expectedPodConfig struct {
 		qos v1.PodQOSClass
 		// totalPodResources represents the aggregate resource requests
@@ -286,17 +311,16 @@ func podLevelResourcesTests(f *framework.Framework) {
 			},
 		},
 		{
-			name:         "Burstable QoS pod, pod resources requests, container resources limits",
+			name:         "Guaranteed QoS pod, pod resources requests, container resources limits",
 			podResources: &cgroups.ContainerResources{CPUReq: "100m", MemReq: "100Mi"},
 			containers: []containerInfo{
 				{Name: "c1", Resources: &cgroups.ContainerResources{CPULim: "50m", MemLim: "50Mi"}},
 				{Name: "c2", Resources: &cgroups.ContainerResources{CPULim: "50m", MemLim: "50Mi"}},
 			},
 			expected: expectedPodConfig{
-				qos:               v1.PodQOSBurstable,
+				qos:               v1.PodQOSGuaranteed,
 				totalPodResources: &cgroups.ContainerResources{CPUReq: "100m", CPULim: "100m", MemReq: "100Mi", MemLim: "100Mi"},
 			},
-			expectedPodLevelResourcesOverride: &cgroups.ContainerResources{CPUReq: "100m", MemReq: "100Mi"},
 		},
 		{
 			name:         "Burstable QoS pod, pod resources requests, partial container resources limits",
@@ -314,22 +338,16 @@ func podLevelResourcesTests(f *framework.Framework) {
 			expectedPodLevelResourcesOverride: &cgroups.ContainerResources{CPUReq: "100m", MemReq: "100Mi"},
 		},
 		{
-			name:         "Burstable QoS pod, pod resources requests, container resources requests and limits",
+			name:         "Guaranteed QoS pod, pod resources requests, container resources requests and limits",
 			podResources: &cgroups.ContainerResources{CPUReq: "100m", MemReq: "100Mi"},
 			containers: []containerInfo{
 				{Name: "c1", Resources: &cgroups.ContainerResources{CPUReq: "30m", CPULim: "30m", MemReq: "30Mi", MemLim: "30Mi"}},
 				{Name: "c2", Resources: &cgroups.ContainerResources{CPUReq: "30m", CPULim: "30m", MemReq: "30Mi", MemLim: "30Mi"}},
 			},
 			expected: expectedPodConfig{
-				qos: v1.PodQOSBurstable,
-				// At first glance, this may seem invalid. However, the value of CPUReq is only used
-				// to calculate the ratio for cpu.weight (i.e., CPU shares), and the absolute value
-				// of CPUReq is not directly applied. Therefore, it’s not a problem even if CPUReq
-				// exceeds CPULim. Similarly, when the MemoryQoS feature is disabled, MemReq is not
-				// used for memory.min, so it’s also fine for MemReq to exceed MemLim.
-				totalPodResources: &cgroups.ContainerResources{CPUReq: "100m", CPULim: "60m", MemReq: "100Mi", MemLim: "60Mi"},
+				qos:               v1.PodQOSGuaranteed,
+				totalPodResources: &cgroups.ContainerResources{CPUReq: "100m", CPULim: "100m", MemReq: "100Mi", MemLim: "100Mi"},
 			},
-			expectedPodLevelResourcesOverride: &cgroups.ContainerResources{CPUReq: "100m", MemReq: "100Mi"},
 		},
 		{
 			name:         "Burstable QoS pod, no container resources",
@@ -419,7 +437,7 @@ func podLevelResourcesTests(f *framework.Framework) {
 	for _, tc := range tests {
 		ginkgo.It(tc.name, func(ctx context.Context) {
 			podMetadata := makeObjectMetadata("testpod", f.Namespace.Name)
-			testPod := makePod(&podMetadata, tc.podResources, tc.containers)
+			testPod := makePod(&podMetadata, tc.podResources, tc.containers, verifyCgroups)
 
 			ginkgo.By("creating pods")
 			podClient := e2epod.NewPodClient(f)
@@ -435,17 +453,19 @@ func podLevelResourcesTests(f *framework.Framework) {
 			ginkgo.By("verifying pod QoS as expected")
 			verifyQoS(*pod, tc.expected.qos)
 
-			ginkgo.By("verifying pod cgroup values")
-			err := cgroups.VerifyPodCgroups(ctx, f, pod, tc.expected.totalPodResources)
-			framework.ExpectNoError(err, "failed to verify pod's cgroup values: %v", err)
+			if verifyCgroups {
+				ginkgo.By("verifying pod cgroup values")
+				err := cgroups.VerifyPodCgroups(ctx, f, pod, tc.expected.totalPodResources)
+				framework.ExpectNoError(err, "verify pod's cgroup values: %v", err)
 
-			ginkgo.By("verifying containers cgroup limits are same as pod container's cgroup limits")
-			err = verifyContainersCgroupLimits(ctx, f, pod)
-			framework.ExpectNoError(err, "failed to verify containers cgroup values: %v", err)
+				ginkgo.By("verifying containers cgroup limits are same as pod container's cgroup limits")
+				err = verifyContainersCgroupLimits(ctx, f, pod)
+				framework.ExpectNoError(err, "verify containers cgroup values: %v", err)
+			}
 
 			ginkgo.By("deleting pods")
 			delErr := e2epod.DeletePodWithWait(ctx, f.ClientSet, pod)
-			framework.ExpectNoError(delErr, "failed to delete pod %s", delErr)
+			framework.ExpectNoError(delErr, "delete pod %s", delErr)
 		})
 	}
 }
@@ -471,3 +491,103 @@ func verifyContainersCgroupLimits(ctx context.Context, f *framework.Framework, p
 	}
 	return utilerrors.NewAggregate(errs)
 }
+
+// podLevelResourcesFixDefaultingTests contains tests that require both
+// PodLevelResources and PodLevelResourcesFixDefaulting feature gates.
+func podLevelResourcesFixDefaultingTests(f *framework.Framework) {
+	// When pod-level requests are set and all containers define limits, pod-level
+	// limits are auto-defaulted to the aggregated container limits. Since req==lim
+	// after defaulting, the pod gets Guaranteed QoS.
+	ginkgo.It("Guaranteed QoS pod, pod resources requests, container resources limits auto-defaulted", func(ctx context.Context) {
+		containers := []containerInfo{
+			{Name: "c1", Resources: &cgroups.ContainerResources{CPULim: "50m", MemLim: "50Mi"}},
+			{Name: "c2", Resources: &cgroups.ContainerResources{CPULim: "50m", MemLim: "50Mi"}},
+		}
+		podResources := &cgroups.ContainerResources{CPUReq: "100m", MemReq: "100Mi"}
+		expectedResources := &cgroups.ContainerResources{CPUReq: "100m", CPULim: "100m", MemReq: "100Mi", MemLim: "100Mi"}
+
+		podMetadata := makeObjectMetadata("testpod", f.Namespace.Name)
+		testPod := makePod(&podMetadata, podResources, containers, true)
+
+		ginkgo.By("creating pod")
+		podClient := e2epod.NewPodClient(f)
+		pod := podClient.CreateSync(ctx, testPod)
+
+		ginkgo.By("verifying pod resources are as expected")
+		verifyPodResources(*pod, podResources, expectedResources)
+
+		ginkgo.By("verifying pod QoS as expected")
+		verifyQoS(*pod, v1.PodQOSGuaranteed)
+
+		ginkgo.By("verifying pod cgroup values")
+		err := cgroups.VerifyPodCgroups(ctx, f, pod, expectedResources)
+		framework.ExpectNoError(err, "verify pod's cgroup values: %v", err)
+
+		ginkgo.By("verifying containers cgroup limits are same as pod container's cgroup limits")
+		err = verifyContainersCgroupLimits(ctx, f, pod)
+		framework.ExpectNoError(err, "verify containers cgroup values: %v", err)
+
+		ginkgo.By("deleting pod")
+		delErr := e2epod.DeletePodWithWait(ctx, f.ClientSet, pod)
+		framework.ExpectNoError(delErr, "delete pod %s", delErr)
+	})
+
+	// When only a CPU request is set at pod level (no memory request or limits), defaulting
+	// populates missing pod-level requests from aggregated container requests and missing
+	// pod-level limits from container limits to maintain complete pod-level accounting.
+	// Furthermore, subsequent updates preserve these defaulted values.
+	ginkgo.It("partial pod-level request: all missing pod requests and limits defaulted from containers, stable across updates", func(ctx context.Context) {
+		containers := []containerInfo{
+			{Name: "c1", Resources: &cgroups.ContainerResources{CPUReq: "50m", CPULim: "50m", MemReq: "50Mi", MemLim: "50Mi"}},
+		}
+		// Only CPU request set at pod level — no memory request or limits.
+		podResources := &cgroups.ContainerResources{CPUReq: "50m"}
+		// Expected: memory request defaulted from container, CPU and memory limits defaulted from container limits.
+		expectedResources := &cgroups.ContainerResources{CPUReq: "50m", CPULim: "50m", MemReq: "50Mi", MemLim: "50Mi"}
+
+		podMetadata := makeObjectMetadata("testpod-partial-req", f.Namespace.Name)
+		testPod := makePod(&podMetadata, podResources, containers, true)
+
+		ginkgo.By("creating pod")
+		podClient := e2epod.NewPodClient(f)
+		pod := podClient.CreateSync(ctx, testPod)
+
+		ginkgo.By("verifying pod resources after create: missing memory request and limits defaulted from container")
+		verifyPodResources(*pod, podResources, expectedResources)
+
+		ginkgo.By("patching an annotation to trigger a decode+update cycle")
+		patch := []byte(`{"metadata":{"annotations":{"test-annotation":"trigger-defaulting"}}}`)
+		updatedPod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Patch(
+			ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		framework.ExpectNoError(err, "patch pod annotation")
+
+		ginkgo.By("verifying pod resources after annotation update: defaulted memory request and limits remain unchanged")
+		verifyPodResources(*updatedPod, podResources, expectedResources)
+
+		ginkgo.By("deleting pod")
+		delErr := e2epod.DeletePodWithWait(ctx, f.ClientSet, pod)
+		framework.ExpectNoError(delErr, "delete pod %s", delErr)
+	})
+}
+
+var _ = SIGDescribe("Pod Level Resources Fix Defaulting", framework.WithSerial(), func() {
+	f := framework.NewDefaultFramework("pod-level-resources-fix-defaulting-tests")
+	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+
+	ginkgo.BeforeEach(func(ctx context.Context) {
+		_, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
+		framework.ExpectNoError(err, "select a ready schedulable node")
+
+		if framework.NodeOSDistroIs("windows") {
+			e2eskipper.Skipf("not supported on windows -- skipping")
+		}
+
+		onCgroupV2, err := isCgroupv2Node(f, ctx)
+		framework.ExpectNoError(err)
+		if !onCgroupV2 {
+			e2eskipper.Skipf("not supported on cgroupv1 -- skipping")
+		}
+	})
+
+	podLevelResourcesFixDefaultingTests(f)
+})

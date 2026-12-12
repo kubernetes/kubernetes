@@ -29,7 +29,7 @@ import (
 
 	batch "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
-	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -42,22 +42,22 @@ import (
 	"k8s.io/apiserver/pkg/util/feature"
 	batchinformers "k8s.io/client-go/informers/batch/v1"
 	coreinformers "k8s.io/client-go/informers/core/v1"
-	schedulinginformers "k8s.io/client-go/informers/scheduling/v1alpha3"
+	schedulinginformers "k8s.io/client-go/informers/scheduling/v1beta1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 	batchv1listers "k8s.io/client-go/listers/batch/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
-	schedulinglisters "k8s.io/client-go/listers/scheduling/v1alpha3"
+	schedulinglisters "k8s.io/client-go/listers/scheduling/v1beta1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+	consistencyutil "k8s.io/client-go/util/consistency"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/job/metrics"
 	"k8s.io/kubernetes/pkg/controller/job/util"
-	consistencyutil "k8s.io/kubernetes/pkg/controller/util/consistency"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -94,7 +94,6 @@ type Controller struct {
 
 	// To allow injection of the following for testing.
 	updateStatusHandler func(ctx context.Context, job *batch.Job) (*batch.Job, error)
-	patchJobHandler     func(ctx context.Context, job *batch.Job, patch []byte) error
 	syncHandler         func(ctx context.Context, jobKey string) error
 	// podStoreSynced returns true if the pod store has been synced at least once.
 	// Added as a member to the struct to allow injection for testing.
@@ -118,11 +117,6 @@ type Controller struct {
 
 	// podIndexer allows looking up pods by ControllerRef UID
 	podIndexer cache.Indexer
-
-	// workloadIndexer allows looking up workloads by Job name
-	workloadIndexer cache.Indexer
-	// podGroupIndexer allows looking up pod groups by Workload name
-	podGroupIndexer cache.Indexer
 
 	// Workload/PodGroup listers and synced checks for workload APIs.
 	// These are nil when the feature gate is disabled.
@@ -174,7 +168,7 @@ type syncJobCtx struct {
 
 	// Set only when the Job is eligible for workload integration, as
 	// determined by shouldManageWorkloadForJob function.
-	podGroup *schedulingv1alpha3.PodGroup
+	podGroup *schedulingv1beta1.PodGroup
 }
 
 type orphanPodKeyKind int
@@ -203,6 +197,10 @@ var (
 		Group:    "",
 		Resource: "pods",
 	}
+	podGroupsGroupResource = schema.GroupResource{
+		Group:    schedulingv1beta1.GroupName,
+		Resource: "podgroups",
+	}
 )
 
 // NewController creates a new Job controller that keeps the relevant pods
@@ -229,9 +227,15 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 	var consistencyStore consistencyutil.ConsistencyStore
 	var podWriteCallback func(pod *v1.Pod, ds *metav1.OwnerReference)
 	if feature.DefaultFeatureGate.Enabled(features.StaleControllerConsistencyJob) {
+		// The PodGroup informer is nil when WorkloadWithJob is off
+		var podGroupsStore consistencyutil.LastSyncRVGetter
+		if podGroupInformer != nil {
+			podGroupsStore = podGroupInformer.Informer().GetStore()
+		}
 		consistencyStore = consistencyutil.NewConsistencyStore(map[schema.GroupResource]consistencyutil.LastSyncRVGetter{
-			podGroupResource: podInformer.Informer().GetStore(),
-			jobGroupResource: jobInformer.Informer().GetStore(),
+			podGroupResource:       podInformer.Informer().GetStore(),
+			jobGroupResource:       jobInformer.Informer().GetStore(),
+			podGroupsGroupResource: podGroupsStore,
 		})
 		podWriteCallback = func(pod *v1.Pod, job *metav1.OwnerReference) {
 			if job == nil {
@@ -258,10 +262,18 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 			Recorder:   eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "job-controller"}),
 			OnWrite:    podWriteCallback,
 		},
-		expectations:            controller.NewControllerExpectations(),
-		finalizerExpectations:   newUIDTrackingExpectations(),
-		queue:                   workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.NewTypedItemExponentialFailureRateLimiter[string](DefaultJobApiBackOff, MaxJobApiBackOff), workqueue.TypedRateLimitingQueueConfig[string]{Name: "job", Clock: clock}),
-		orphanQueue:             workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.NewTypedItemExponentialFailureRateLimiter[orphanPodKey](DefaultJobApiBackOff, MaxJobApiBackOff), workqueue.TypedRateLimitingQueueConfig[orphanPodKey]{Name: "job_orphan_pod", Clock: clock}),
+		expectations:          controller.NewControllerExpectations(),
+		finalizerExpectations: newUIDTrackingExpectations(),
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.NewTypedItemExponentialFailureRateLimiter[string](DefaultJobApiBackOff, MaxJobApiBackOff), workqueue.TypedRateLimitingQueueConfig[string]{
+			Logger: new(klog.FromContext(ctx)),
+			Name:   "job",
+			Clock:  clock,
+		}),
+		orphanQueue: workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.NewTypedItemExponentialFailureRateLimiter[orphanPodKey](DefaultJobApiBackOff, MaxJobApiBackOff), workqueue.TypedRateLimitingQueueConfig[orphanPodKey]{
+			Logger: new(klog.FromContext(ctx)),
+			Name:   "job_orphan_pod",
+			Clock:  clock,
+		}),
 		broadcaster:             eventBroadcaster,
 		recorder:                eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "job-controller"}),
 		clock:                   clock,
@@ -270,7 +282,7 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 		consistencyStore:        consistencyStore,
 	}
 
-	if _, err := jobInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	if _, err := jobInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			jm.addJob(logger, obj)
 		},
@@ -280,13 +292,13 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 		DeleteFunc: func(obj interface{}) {
 			jm.deleteJob(logger, obj)
 		},
-	}); err != nil {
+	}, cache.HandlerOptions{Logger: &logger}); err != nil {
 		return nil, fmt.Errorf("adding Job event handler: %w", err)
 	}
 	jm.jobLister = jobInformer.Lister()
 	jm.jobStoreSynced = jobInformer.Informer().HasSynced
 
-	if _, err := podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	if _, err := podInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			jm.addPod(logger, obj)
 		},
@@ -296,7 +308,7 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 		DeleteFunc: func(obj interface{}) {
 			jm.deletePod(logger, obj, true)
 		},
-	}); err != nil {
+	}, cache.HandlerOptions{Logger: &logger}); err != nil {
 		return nil, fmt.Errorf("adding Pod event handler: %w", err)
 	}
 	jm.podStore = podInformer.Lister()
@@ -309,11 +321,10 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 	jm.podIndexer = podInformer.Informer().GetIndexer()
 
 	jm.updateStatusHandler = jm.updateJobStatus
-	jm.patchJobHandler = jm.patchJob
 	jm.syncHandler = jm.syncJob
 
 	if feature.DefaultFeatureGate.Enabled(features.WorkloadWithJob) {
-		if err := jm.addSchedulingInformers(logger, workloadInformer, podGroupInformer); err != nil {
+		if err := jm.addSchedulingInformers(workloadInformer, podGroupInformer); err != nil {
 			return nil, err
 		}
 	}
@@ -325,7 +336,7 @@ func newControllerWithClock(ctx context.Context, kubeClient clientset.Interface,
 
 // Run the main goroutine responsible for watching and syncing jobs.
 func (jm *Controller) Run(ctx context.Context, workers int) {
-	defer utilruntime.HandleCrash()
+	defer utilruntime.HandleCrashWithContext(ctx)
 
 	// Start events processing pipeline.
 	jm.broadcaster.StartStructuredLogging(3)
@@ -430,7 +441,7 @@ func (jm *Controller) addPod(logger klog.Logger, obj interface{}) {
 	// Otherwise, it's an orphan.
 	// Clean the finalizer.
 	if hasJobTrackingFinalizer(pod) {
-		jm.enqueueOrphanPod(pod)
+		jm.enqueueOrphanPod(pod, false)
 	}
 	// Get a list of all matching controllers and sync
 	// them to see if anyone wants to adopt it.
@@ -503,7 +514,7 @@ func (jm *Controller) updatePod(logger klog.Logger, old, cur interface{}) {
 	// Otherwise, it's an orphan.
 	// Clean the finalizer.
 	if hasJobTrackingFinalizer(curPod) {
-		jm.enqueueOrphanPod(curPod)
+		jm.enqueueOrphanPod(curPod, false)
 	}
 	// If anything changed, sync matching controllers
 	// to see if anyone wants to adopt it now.
@@ -546,7 +557,7 @@ func (jm *Controller) deletePod(logger klog.Logger, obj interface{}, final bool)
 		// No controller should care about orphans being deleted.
 		// But this pod might have belonged to a Job and the GC removed the reference.
 		if hasFinalizer {
-			jm.enqueueOrphanPod(pod)
+			jm.enqueueOrphanPod(pod, false)
 		}
 		return
 	}
@@ -554,7 +565,7 @@ func (jm *Controller) deletePod(logger klog.Logger, obj interface{}, final bool)
 	if job == nil || util.IsJobFinished(job) {
 		// syncJob will not remove this finalizer.
 		if hasFinalizer {
-			jm.enqueueOrphanPod(pod)
+			jm.enqueueOrphanPod(pod, false)
 		}
 		return
 	}
@@ -651,6 +662,8 @@ func (jm *Controller) deleteJob(logger klog.Logger, obj interface{}) {
 	jm.enqueueLabelSelector(jobObj)
 
 	key := cache.MetaObjectToName(jobObj).String()
+	// Delete expectations for the Job so a replacement with the same name starts clean.
+	jm.expectations.DeleteExpectations(logger, key)
 	err := jm.podBackoffStore.removeBackoffRecord(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("error removing backoff record %w", err))
@@ -717,13 +730,17 @@ func (jm *Controller) enqueueSyncJobInternal(logger klog.Logger, obj interface{}
 	jm.queue.AddAfter(key, delay)
 }
 
-func (jm *Controller) enqueueOrphanPod(obj *v1.Pod) {
+func (jm *Controller) enqueueOrphanPod(obj *v1.Pod, backoff bool) {
 	orphanPodKey := orphanPodKey{
 		kind:      OrphanPodKeyKindName,
 		namespace: obj.Namespace,
 		value:     obj.Name,
 	}
-	jm.orphanQueue.Add(orphanPodKey)
+	if backoff {
+		jm.orphanQueue.AddRateLimited(orphanPodKey)
+	} else {
+		jm.orphanQueue.Add(orphanPodKey)
+	}
 }
 
 // worker runs a worker thread that just dequeues items, processes them, and marks them done.
@@ -818,6 +835,7 @@ func (jm *Controller) syncOrphanPodsBySelector(ctx context.Context, namespace st
 	for _, pod := range pods {
 		if err := jm.handleSingleOrphanPod(ctx, pod); err != nil {
 			logger.Error(err, "syncing orphan pod failed", "pod", klog.KObj(pod))
+			jm.enqueueOrphanPod(pod, true)
 		}
 	}
 	return nil
@@ -1021,10 +1039,15 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 
 	// ensure Workload and PodGroup exist for eligible Jobs.
 	// This must happen before pod management so that pods can reference the PodGroup.
-	var podGroup *schedulingv1alpha3.PodGroup
-	if shouldManageWorkloadForJob(&job) {
-		_, podGroup, err = jm.ensureWorkloadAndPodGroup(ctx, &job, pods)
-		if err != nil {
+	var podGroup *schedulingv1beta1.PodGroup
+	var schedulingBlockedErr error
+	schedulingCondChanged := false
+	if shouldManageWorkloadForJob(&job) && satisfiedExpectations &&
+		job.DeletionTimestamp == nil && !hasTerminalCriteriaCondition(&job) {
+		podGroup, schedulingCondChanged, err = jm.ensureSchedulingObjectsAndCondition(ctx, &job, pods)
+		if _, ok := errors.AsType[*schedulingBlockedError](err); ok {
+			schedulingBlockedErr = err
+		} else if err != nil {
 			return fmt.Errorf("ensuring Workload and PodGroup for Job %s/%s: %w", job.Namespace, job.Name, err)
 		}
 	}
@@ -1045,8 +1068,7 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 	jobCtx.succeeded = job.Status.Succeeded + int32(len(newSucceededPods)) + int32(len(jobCtx.uncounted.succeeded))
 	jobCtx.failed = job.Status.Failed + int32(nonIgnoredFailedPodsCount(jobCtx, newFailedPods)) + int32(len(jobCtx.uncounted.failed))
 
-	// Job first start. Set StartTime only if the job is not in the suspended state.
-	if job.Status.StartTime == nil && !jobSuspended(&job) {
+	if job.Status.StartTime == nil && !jobSuspended(&job) && schedulingBlockedErr == nil {
 		now := metav1.NewTime(jm.clock.Now())
 		job.Status.StartTime = &now
 	}
@@ -1087,7 +1109,7 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 			jobCtx.finishedCondition = jm.newFailureCondition(batch.JobReasonBackoffLimitExceeded, "Job has reached the specified backoff limit")
 		} else if jm.pastActiveDeadline(&job) {
 			jobCtx.finishedCondition = jm.newFailureCondition(batch.JobReasonDeadlineExceeded, "Job was active longer than specified deadline")
-		} else if job.Spec.ActiveDeadlineSeconds != nil && !jobSuspended(&job) {
+		} else if job.Spec.ActiveDeadlineSeconds != nil && !jobSuspended(&job) && job.Status.StartTime != nil {
 			syncDuration := time.Duration(*job.Spec.ActiveDeadlineSeconds)*time.Second - jm.clock.Since(job.Status.StartTime.Time)
 			logger.V(2).Info("Job has activeDeadlineSeconds configuration. Will sync this job again", "key", key, "nextSyncIn", syncDuration)
 			jm.queue.AddAfter(key, syncDuration)
@@ -1131,7 +1153,10 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 		manageJobErr = err
 	} else {
 		manageJobCalled := false
-		if satisfiedExpectations && job.DeletionTimestamp == nil {
+		// Do not call manageJob when scheduling is blocked, unless the Job is
+		// suspended and manageJob needs to delete active pods.
+		if satisfiedExpectations && job.DeletionTimestamp == nil &&
+			(schedulingBlockedErr == nil || jobSuspended(&job)) {
 			active, action, manageJobErr = jm.manageJob(ctx, &job, jobCtx)
 			manageJobCalled = true
 		}
@@ -1189,17 +1214,14 @@ func (jm *Controller) syncJob(ctx context.Context, key string) (rErr error) {
 		}
 	}
 
-	needsStatusUpdate := suspendCondChanged || active != job.Status.Active || !ptr.Equal(&jobCtx.ready, job.Status.Ready)
-	needsStatusUpdate = needsStatusUpdate || !ptr.Equal(job.Status.Terminating, jobCtx.terminating)
-	job.Status.Active = active
-	job.Status.Ready = &jobCtx.ready
-	job.Status.Terminating = jobCtx.terminating
+	countersChanged := setPodCounters(&job, active, jobCtx.ready, jobCtx.terminating)
+	needsStatusUpdate := suspendCondChanged || schedulingCondChanged || countersChanged
 	err = jm.trackJobStatusAndRemoveFinalizers(ctx, jobCtx, needsStatusUpdate)
 	if err != nil {
 		return fmt.Errorf("tracking status: %w", err)
 	}
 
-	return manageJobErr
+	return errors.Join(manageJobErr, schedulingBlockedErr)
 }
 
 func (jm *Controller) newFailureCondition(reason, message string) *batch.JobCondition {
@@ -1229,8 +1251,7 @@ func (jm *Controller) deleteActivePods(ctx context.Context, job *batch.Job, pods
 				atomic.AddInt32(&successfulDeletes, -1)
 				errCh <- err
 				utilruntime.HandleError(err)
-			}
-			if podutil.IsPodReady(pod) {
+			} else if podutil.IsPodReady(pod) {
 				atomic.AddInt32(&deletedReady, 1)
 			}
 		}(pods[i])
@@ -1282,10 +1303,11 @@ func (jm *Controller) deleteJobPods(ctx context.Context, job *batch.Job, jobKey 
 					return
 				}
 			}
-			if err := jm.podControl.DeletePod(ctx, job.Namespace, pod.Name, job); err != nil {
+			err := jm.podControl.DeletePod(ctx, job.Namespace, pod.Name, job)
+			if err != nil {
 				failDelete(pod, err)
 			}
-			if podutil.IsPodReady(pod) {
+			if podutil.IsPodReady(pod) && (err == nil || apierrors.IsNotFound(err)) {
 				atomic.AddInt32(&deletedReady, 1)
 			}
 		}(pods[i])
@@ -1707,7 +1729,8 @@ func newCondition(conditionType batch.JobConditionType, status v1.ConditionStatu
 	}
 }
 
-// getFailJobMessage returns a job failure message if the job should fail with the current counters
+// getFailJobMessage returns a job failure message if a failed pod matches a
+// FailJob rule of the pod failure policy.
 func getFailJobMessage(job *batch.Job, pods []*v1.Pod) *string {
 	if job.Spec.PodFailurePolicy == nil {
 		return nil
@@ -1829,6 +1852,25 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 			// than active"), blocking finalizer removal and status flushing.
 			return active, metrics.JobSyncActionPodsCreated, nil
 		}
+		podGroup := jobCtx.podGroup
+		if podGroup != nil && podGroup.DeletionTimestamp != nil {
+			// Pods must not join the old gang. The PodGroup is recreated once it is gone.
+			logger.V(2).Info("Waiting for terminating PodGroup before creating pods", "job", klog.KObj(job), "podGroup", klog.KObj(podGroup))
+			jm.enqueueSyncJobWithDelay(logger, job, DefaultJobApiBackOff)
+			return active, metrics.JobSyncActionPodsCreated, nil
+		}
+		if podGroup != nil &&
+			slices.ContainsFunc(jobCtx.activePods, func(p *v1.Pod) bool {
+				return p.Spec.SchedulingGroup == nil
+			}) {
+			// Avoid mixing pods with and without a schedulingGroup (for example, after the
+			// feature gate is re-enabled). For gang scheduling this is especially problematic,
+			// as the PodGroup would never reach its minCount.
+			jm.recorder.Eventf(job, v1.EventTypeWarning, "MixedSchedulingGroup",
+				"Job %s has active pods without a schedulingGroup; creating new pods without PodGroup %s", job.Name, podGroup.Name)
+			podGroup = nil
+		}
+
 		if diff > int32(MaxPodCreateDeletePerSync) {
 			diff = int32(MaxPodCreateDeletePerSync)
 		}
@@ -1862,23 +1904,14 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 		}
 		podTemplate.Finalizers = appendJobCompletionFinalizerIfNotFound(podTemplate.Finalizers)
 
-		if jobCtx.podGroup != nil {
-			pg := jobCtx.podGroup
+		if podGroup != nil {
+			// Pods must not carry an ownerReference to the PodGroup: on
+			// background deletion of the Job, the garbage collector would keep
+			// the pods alive for the terminating PodGroup while the PodGroup
+			// protection finalizer waits for the pods, deadlocking both.
 			podTemplate.Spec.SchedulingGroup = &v1.PodSchedulingGroup{
-				PodGroupName: &pg.Name,
+				PodGroupName: &podGroup.Name,
 			}
-			podTemplate.OwnerReferences = append(podTemplate.OwnerReferences,
-				// Non-controller ownerRef to PodGroup (the controller ownerRef
-				// points to the Job and is set by CreatePodsWithGenerateName).
-				// BlockOwnerDeletion is intentionally left nil (false) so that
-				// PodGroup deletion is not blocked by surviving pods, because
-				// the Job's cascading GC already ensures proper cleanup ordering.
-				metav1.OwnerReference{
-					APIVersion: schedulingv1alpha3.SchemeGroupVersion.String(),
-					Kind:       "PodGroup",
-					Name:       pg.Name,
-					UID:        pg.UID,
-				})
 		}
 
 		// Counters for pod creation status (used by the job_pods_creation_total metric)
@@ -1922,8 +1955,7 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 							// this error since all subsequent creations will fail.
 							return
 						}
-					}
-					if err != nil {
+
 						defer utilruntime.HandleError(err)
 						// Decrement the expected number of creates because the informer won't observe this pod
 						logger.V(2).Info("Failed creation, decrementing expectations", "job", klog.KObj(job))
@@ -1931,8 +1963,9 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 						atomic.AddInt32(&active, -1)
 						errCh <- err
 						atomic.AddInt32(&creationsFailed, 1)
+					} else {
+						atomic.AddInt32(&creationsSucceeded, 1)
 					}
-					atomic.AddInt32(&creationsSucceeded, 1)
 				}()
 			}
 			wait.Wait()
@@ -2015,21 +2048,6 @@ func (jm *Controller) updateJobStatus(ctx context.Context, job *batch.Job) (*bat
 		job.ResourceVersion,
 	)
 	return job, err
-}
-
-func (jm *Controller) patchJob(ctx context.Context, job *batch.Job, data []byte) error {
-	job, err := jm.kubeClient.BatchV1().Jobs(job.Namespace).Patch(
-		ctx, job.Name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
-	if err != nil {
-		return err
-	}
-	jm.consistencyStore.WroteAt(
-		types.NamespacedName{Name: job.Name, Namespace: job.Namespace},
-		job.UID,
-		jobGroupResource,
-		job.ResourceVersion,
-	)
-	return err
 }
 
 // getValidPodsWithFilter returns the valid pods that pass the filter.
@@ -2152,6 +2170,16 @@ func isPodFailed(p *v1.Pod, job *batch.Job) bool {
 	return p.DeletionTimestamp != nil && p.Status.Phase != v1.PodSucceeded
 }
 
+// hasTerminalCriteriaCondition reports whether an earlier sync already decided
+// the Job's outcome via SuccessCriteriaMet or FailureTarget.
+func hasTerminalCriteriaCondition(job *batch.Job) bool {
+	if hasSuccessCriteriaMetCondition(job) != nil {
+		return true
+	}
+	failureTarget := findConditionByType(job.Status.Conditions, batch.JobFailureTarget)
+	return failureTarget != nil && failureTarget.Status == v1.ConditionTrue
+}
+
 func findConditionByType(list []batch.JobCondition, cType batch.JobConditionType) *batch.JobCondition {
 	for i := range list {
 		if list[i].Type == cType {
@@ -2222,6 +2250,15 @@ func countReadyPods(pods []*v1.Pod) int32 {
 	return cnt
 }
 
+// setPodCounters records the pod counters on the Job status and reports whether any changed.
+func setPodCounters(job *batch.Job, active, ready int32, terminating *int32) bool {
+	changed := active != job.Status.Active || !ptr.Equal(&ready, job.Status.Ready) || !ptr.Equal(job.Status.Terminating, terminating)
+	job.Status.Active = active
+	job.Status.Ready = &ready
+	job.Status.Terminating = terminating
+	return changed
+}
+
 // This checks if we should apply PodReplacementPolicy.
 // PodReplacementPolicy controls when we recreate pods if they are marked as terminating
 // Failed means that we recreate only once the pod has terminated.
@@ -2245,10 +2282,8 @@ func recordJobPodsCreationTotal(job *batch.Job, jobCtx *syncJobCtx, succeeded, f
 }
 
 func managedByExternalController(jobObj *batch.Job) *string {
-	if feature.DefaultFeatureGate.Enabled(features.JobManagedBy) {
-		if controllerName := jobObj.Spec.ManagedBy; controllerName != nil && *controllerName != batch.JobControllerName {
-			return controllerName
-		}
+	if controllerName := jobObj.Spec.ManagedBy; controllerName != nil && *controllerName != batch.JobControllerName {
+		return controllerName
 	}
 	return nil
 }

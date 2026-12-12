@@ -52,14 +52,17 @@ func (in *KubeControllerManagerConfiguration) DeepCopyInto(out *KubeControllerMa
 	out.CSRSigningController = in.CSRSigningController
 	out.DaemonSetController = in.DaemonSetController
 	out.DeploymentController = in.DeploymentController
+	out.DisruptionController = in.DisruptionController
 	out.DeviceTaintEvictionController = in.DeviceTaintEvictionController
 	out.DeprecatedController = in.DeprecatedController
 	out.EndpointController = in.EndpointController
 	out.EndpointSliceController = in.EndpointSliceController
 	out.EndpointSliceMirroringController = in.EndpointSliceMirroringController
 	out.EphemeralVolumeController = in.EphemeralVolumeController
+	out.EvictionRequestController = in.EvictionRequestController
 	in.GarbageCollectorController.DeepCopyInto(&out.GarbageCollectorController)
 	out.HPAController = in.HPAController
+	out.ImperativeEvictionResponderController = in.ImperativeEvictionResponderController
 	out.JobController = in.JobController
 	out.LegacySATokenCleaner = in.LegacySATokenCleaner
 	out.NamespaceController = in.NamespaceController
@@ -71,6 +74,7 @@ func (in *KubeControllerManagerConfiguration) DeepCopyInto(out *KubeControllerMa
 	out.ReplicationController = in.ReplicationController
 	out.ResourceQuotaController = in.ResourceQuotaController
 	out.SAController = in.SAController
+	out.ServiceServingSigner = in.ServiceServingSigner
 	out.ServiceController = in.ServiceController
 	out.StatefulSetController = in.StatefulSetController
 	out.TTLAfterFinishedController = in.TTLAfterFinishedController

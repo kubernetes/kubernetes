@@ -33,10 +33,9 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/klog/v2"
+	consistencyutil "k8s.io/client-go/util/consistency"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/replicaset"
-	consistencyutil "k8s.io/kubernetes/pkg/controller/util/consistency"
 )
 
 const (
@@ -52,22 +51,25 @@ type ReplicationManager struct {
 
 // NewReplicationManager configures a replication manager with the specified event recorder
 func NewReplicationManager(ctx context.Context, podInformer coreinformers.PodInformer, rcInformer coreinformers.ReplicationControllerInformer, kubeClient clientset.Interface, burstReplicas int) *ReplicationManager {
-	logger := klog.FromContext(ctx)
 	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
+	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "replication-controller"})
 	return &ReplicationManager{
-		*replicaset.NewBaseController(logger, informerAdapter{rcInformer}, podInformer, clientsetAdapter{kubeClient}, burstReplicas,
+		*replicaset.NewBaseController(ctx, informerAdapter{rcInformer}, podInformer, clientsetAdapter{kubeClient}, burstReplicas,
 			v1.SchemeGroupVersion.WithKind("ReplicationController"),
 			"replication_controller",
 			"replicationmanager",
 			podControlAdapter{controller.RealPodControl{
 				KubeClient: kubeClient,
-				Recorder:   eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "replication-controller"}),
+				Recorder:   recorder,
 			}},
 			eventBroadcaster,
+			recorder,
 			replicaset.ReplicaSetControllerFeatures{
 				// ReplicationController API does not support the .status.terminatingReplicas field. However,
 				// ReplicaSets do support this field, which is then propagated to Deployments for higher-level features.
 				EnableStatusTerminatingReplicas: false,
+				// Workload/PodGroup scheduling integration applies to ReplicaSet only.
+				EnableWorkloadScheduling: false,
 			},
 			// TODO: Replication controller does not currently support stale controller consistency.
 			// In order to support stale controller consistency, we would need to parameterize the metrics

@@ -22,9 +22,9 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
-	"github.com/google/cel-go/common/types/traits"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -120,17 +120,20 @@ func (v *ObjectVal) ConvertToNative(typeDesc reflect.Type) (any, error) {
 		}
 		result[k] = converted
 	}
-	if typeDesc == reflect.TypeOf(result) {
+	switch typeDesc {
+	case reflect.TypeFor[map[string]any]():
 		return result, nil
-	}
 	// CEL's builtin data literal values all support conversion to structpb.Value, which
 	// can then be serialized to JSON. This is convenient for CEL expressions that return
 	// an arbitrary JSON value, such as our MutatingAdmissionPolicy JSON Patch valueExpression
 	// field, so we support the conversion here, for Object data literals, as well.
-	if typeDesc == reflect.TypeOf(&structpb.Value{}) {
+	case reflect.TypeFor[*structpb.Struct]():
 		return structpb.NewStruct(result)
+	case reflect.TypeFor[*structpb.Value]():
+		return structpb.NewValue(result)
+	default:
+		return nil, fmt.Errorf("unable to convert to %v", typeDesc)
 	}
-	return nil, fmt.Errorf("unable to convert to %v", typeDesc)
 }
 
 // ConvertToType supports type conversions between CEL value types supported by the expression language.
@@ -223,9 +226,14 @@ func (v *ObjectVal) IsZeroValue() bool {
 // It will return an error if the request type is a map but the key
 // is not a string.
 func convertField(value ref.Val) (any, error) {
+	// ObjectVal handles its own fast path and returns map[string]any directly via ConvertToNative
+	if objVal, isObj := value.(*ObjectVal); isObj {
+		return objVal.ConvertToNative(reflect.TypeFor[map[string]any]())
+	}
+	rawVal := value.Value()
 	// special handling for lists, where the elements are converted with Value() instead of ConvertToNative
 	// to allow them to become native value of any type.
-	if listOfVal, ok := value.Value().([]ref.Val); ok {
+	if listOfVal, ok := rawVal.([]ref.Val); ok {
 		var result []any
 		for _, v := range listOfVal {
 			result = append(result, v.Value())
@@ -234,7 +242,7 @@ func convertField(value ref.Val) (any, error) {
 	}
 	// unstructured maps, as seen in annotations
 	// map keys must be strings
-	if mapOfVal, ok := value.Value().(map[ref.Val]ref.Val); ok {
+	if mapOfVal, ok := rawVal.(map[ref.Val]ref.Val); ok {
 		result := make(map[string]any, len(mapOfVal))
 		for k, v := range mapOfVal {
 			stringKey, ok := k.Value().(string)
@@ -259,15 +267,6 @@ func convertField(value ref.Val) (any, error) {
 		return result, nil
 	}
 	if mapper, ok := value.(traits.Mapper); ok {
-		// ObjectVal handles its own fast path and returns map[string]any directly via ConvertToNative
-		if objVal, isObj := value.(*ObjectVal); isObj {
-			native, err := objVal.ConvertToNative(reflect.TypeFor[map[string]any]())
-			if err != nil {
-				return nil, err
-			}
-			return native, nil
-		}
-
 		result := make(map[string]any)
 		it := mapper.Iterator()
 		for it.HasNext() == types.True {
@@ -285,5 +284,5 @@ func convertField(value ref.Val) (any, error) {
 		}
 		return result, nil
 	}
-	return value.Value(), nil
+	return rawVal, nil
 }

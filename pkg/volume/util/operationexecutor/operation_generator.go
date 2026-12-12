@@ -89,6 +89,7 @@ func NewOperationGenerator(kubeClient clientset.Interface,
 	recorder record.EventRecorder,
 	blkUtil volumepathhandler.BlockVolumePathHandler) OperationGenerator {
 
+	util.RegisterMetrics()
 	return &operationGenerator{
 		kubeClient:      kubeClient,
 		volumePluginMgr: volumePluginMgr,
@@ -131,8 +132,6 @@ type OperationGenerator interface {
 
 	// GetVolumePluginMgr returns volume plugin manager
 	GetVolumePluginMgr() *volume.VolumePluginMgr
-
-	GenerateExpandVolumeFunc(*v1.PersistentVolumeClaim, *v1.PersistentVolume) (volumetypes.GeneratedOperations, error)
 
 	GenerateExpandAndRecoverVolumeFunc(*v1.PersistentVolumeClaim, *v1.PersistentVolume, string) (volumetypes.GeneratedOperations, error)
 
@@ -354,7 +353,7 @@ func (og *operationGenerator) GenerateDetachVolumeFunc(
 	var err error
 
 	if volumeToDetach.VolumeSpec != nil {
-		attachableVolumePlugin, err = findDetachablePluginBySpec(volumeToDetach.VolumeSpec, og.volumePluginMgr)
+		attachableVolumePlugin, err = util.FindDetachablePluginBySpec(volumeToDetach.VolumeSpec, og.volumePluginMgr)
 		if err != nil || attachableVolumePlugin == nil {
 			return volumetypes.GeneratedOperations{}, volumeToDetach.GenerateErrorDetailed("DetachVolume.findDetachablePluginBySpec failed", err)
 		}
@@ -541,6 +540,7 @@ func (og *operationGenerator) GenerateMountVolumeFunc(
 			}
 
 			// Mount device to global mount path
+			og.markVolumeMountAsAttempted(actualStateOfWorld, volumeToMount.PodName, volumeToMount.VolumeName)
 			err = volumeDeviceMounter.MountDevice(
 				volumeToMount.VolumeSpec,
 				devicePath,
@@ -580,6 +580,7 @@ func (og *operationGenerator) GenerateMountVolumeFunc(
 		}
 
 		// Execute mount
+		og.markVolumeMountAsAttempted(actualStateOfWorld, volumeToMount.PodName, volumeToMount.VolumeName)
 		mountErr := volumeMounter.SetUp(volume.MounterArgs{
 			FsUser:              util.FsUserFrom(volumeToMount.Pod),
 			FsGroup:             fsGroup,
@@ -594,6 +595,7 @@ func (og *operationGenerator) GenerateMountVolumeFunc(
 		markOpts := MarkVolumeOpts{
 			PodName:             volumeToMount.PodName,
 			PodUID:              volumeToMount.Pod.UID,
+			Pod:                 volumeToMount.Pod,
 			VolumeName:          volumeToMount.VolumeName,
 			Mounter:             volumeMounter,
 			VolumeGIDVolume:     volumeToMount.VolumeGIDValue,
@@ -670,6 +672,12 @@ func (og *operationGenerator) checkForFailedMount(volumeToMount VolumeToMount, m
 	if volumetypes.IsFilesystemMismatchError(mountError) {
 		simpleMsg, _ := volumeToMount.GenerateMsg("MountVolume failed", mountError.Error())
 		og.recorder.Eventf(pv, v1.EventTypeWarning, kevents.FailedMountOnFilesystemMismatch, "%s", simpleMsg)
+	}
+}
+
+func (og *operationGenerator) markVolumeMountAsAttempted(actualStateOfWorld ActualStateOfWorldMounterUpdater, podName volumetypes.UniquePodName, volumeName v1.UniqueVolumeName) {
+	if utilfeature.DefaultFeatureGate.Enabled(features.CSIVolumeHealth) {
+		actualStateOfWorld.MarkVolumeAsMountAttempted(podName, volumeName)
 	}
 }
 
@@ -874,6 +882,11 @@ func (og *operationGenerator) GenerateUnmountDeviceFunc(
 		// use hostutil.PathIsDevice to check if the path is a device,
 		// if so use hostutil.DeviceOpened to check if the device is in use anywhere
 		// else on the system. Retry if it returns true.
+		// Note: this in-use safety check only takes effect on platforms with a
+		// device node tree (Linux). On Windows, hostutil.PathIsDevice and
+		// hostutil.DeviceOpened always report (false, nil), so the check is a
+		// no-op there; Node.status.volumesAttached[].devicePath carries the CSI
+		// VolumeID on Windows rather than a device path.
 		deviceOpened, deviceOpenedErr := isDeviceOpened(deviceToDetach, hostutil)
 		if deviceOpenedErr != nil {
 			return volumetypes.NewOperationContext(nil, deviceOpenedErr, migrated)
@@ -1005,6 +1018,7 @@ func (og *operationGenerator) GenerateMapVolumeFunc(
 		// Call SetUpDevice if blockVolumeMapper implements CustomBlockVolumeMapper
 		if customBlockVolumeMapper, ok := blockVolumeMapper.(volume.CustomBlockVolumeMapper); ok && actualStateOfWorld.GetDeviceMountState(volumeToMount.VolumeName) != DeviceGloballyMounted {
 			var mapErr error
+			og.markVolumeMountAsAttempted(actualStateOfWorld, volumeToMount.PodName, volumeToMount.VolumeName)
 			stagingPath, mapErr = customBlockVolumeMapper.SetUpDevice()
 			if mapErr != nil {
 				og.markDeviceErrorState(volumeToMount, devicePath, globalMapPath, mapErr, actualStateOfWorld)
@@ -1347,6 +1361,11 @@ func (og *operationGenerator) GenerateUnmapDeviceFunc(
 		// use hostutil.PathIsDevice to check if the path is a device,
 		// if so use hostutil.DeviceOpened to check if the device is in use anywhere
 		// else on the system. Retry if it returns true.
+		// Note: this in-use safety check only takes effect on platforms with a
+		// device node tree (Linux). On Windows, hostutil.PathIsDevice and
+		// hostutil.DeviceOpened always report (false, nil), so the check is a
+		// no-op there; Node.status.volumesAttached[].devicePath carries the CSI
+		// VolumeID on Windows rather than a device path.
 		deviceOpened, deviceOpenedErr := isDeviceOpened(deviceToDetach, hostutil)
 		if deviceOpenedErr != nil {
 			return volumetypes.NewOperationContext(nil, deviceOpenedErr, migrated)
@@ -1513,98 +1532,6 @@ func (og *operationGenerator) verifyVolumeIsSafeToDetach(
 	return nil
 }
 
-func (og *operationGenerator) GenerateExpandVolumeFunc(
-	pvc *v1.PersistentVolumeClaim,
-	pv *v1.PersistentVolume) (volumetypes.GeneratedOperations, error) {
-
-	volumeSpec := volume.NewSpecFromPersistentVolume(pv, false)
-
-	volumePlugin, err := og.volumePluginMgr.FindExpandablePluginBySpec(volumeSpec)
-	if err != nil {
-		return volumetypes.GeneratedOperations{}, fmt.Errorf("error finding plugin for expanding volume: %q with error %v", util.GetPersistentVolumeClaimQualifiedName(pvc), err)
-	}
-
-	if volumePlugin == nil {
-		return volumetypes.GeneratedOperations{}, fmt.Errorf("can not find plugin for expanding volume: %q", util.GetPersistentVolumeClaimQualifiedName(pvc))
-	}
-
-	expandVolumeFunc := func() volumetypes.OperationContext {
-		migrated := false
-
-		newSize := pvc.Spec.Resources.Requests[v1.ResourceStorage]
-		statusSize := pvc.Status.Capacity[v1.ResourceStorage]
-		pvSize := pv.Spec.Capacity[v1.ResourceStorage]
-		if pvSize.Cmp(newSize) < 0 {
-			updatedSize, expandErr := volumePlugin.ExpandVolumeDevice(
-				volumeSpec,
-				newSize,
-				statusSize)
-			if expandErr != nil {
-				detailedErr := fmt.Errorf("error expanding volume %q of plugin %q: %v", util.GetPersistentVolumeClaimQualifiedName(pvc), volumePlugin.GetPluginName(), expandErr)
-				return volumetypes.NewOperationContext(detailedErr, detailedErr, migrated)
-			}
-
-			klog.Infof("ExpandVolume succeeded for volume %s", util.GetPersistentVolumeClaimQualifiedName(pvc))
-
-			newSize = updatedSize
-			// k8s doesn't have transactions, we can't guarantee that after updating PV - updating PVC will be
-			// successful, that is why all PVCs for which pvc.Spec.Size > pvc.Status.Size must be reprocessed
-			// until they reflect user requested size in pvc.Status.Size
-			_, updateErr := util.UpdatePVSize(pv, newSize, og.kubeClient)
-			if updateErr != nil {
-				detailedErr := fmt.Errorf("error updating PV spec capacity for volume %q with : %v", util.GetPersistentVolumeClaimQualifiedName(pvc), updateErr)
-				return volumetypes.NewOperationContext(detailedErr, detailedErr, migrated)
-			}
-
-			klog.Infof("ExpandVolume.UpdatePV succeeded for volume %s", util.GetPersistentVolumeClaimQualifiedName(pvc))
-		}
-
-		fsVolume, _ := util.CheckVolumeModeFilesystem(volumeSpec)
-		// No Cloudprovider resize needed, lets mark resizing as done
-		// Rest of the volume expand controller code will assume PVC as *not* resized until pvc.Status.Size
-		// reflects user requested size.
-		if !volumePlugin.RequiresFSResize() || !fsVolume {
-			klog.V(4).Infof("Controller resizing done for PVC %s", util.GetPersistentVolumeClaimQualifiedName(pvc))
-			_, err := util.MarkResizeFinished(pvc, newSize, og.kubeClient)
-			if err != nil {
-				detailedErr := fmt.Errorf("error marking pvc %s as resized: %w", util.GetPersistentVolumeClaimQualifiedName(pvc), err)
-				return volumetypes.NewOperationContext(detailedErr, detailedErr, migrated)
-			}
-			successMsg := fmt.Sprintf("ExpandVolume succeeded for volume %s", util.GetPersistentVolumeClaimQualifiedName(pvc))
-			og.recorder.Eventf(pvc, v1.EventTypeNormal, kevents.VolumeResizeSuccess, "%s", successMsg)
-		} else {
-			_, err := util.MarkForFSResize(pvc, og.kubeClient)
-			if err != nil {
-				detailedErr := fmt.Errorf("error updating pvc %s condition for fs resize: %w", util.GetPersistentVolumeClaimQualifiedName(pvc), err)
-				klog.Warning(detailedErr)
-				return volumetypes.NewOperationContext(nil, nil, migrated)
-			}
-			oldCapacity := pvc.Status.Capacity[v1.ResourceStorage]
-			err = util.AddAnnPreResizeCapacity(pv, oldCapacity, og.kubeClient)
-			if err != nil {
-				detailedErr := fmt.Errorf("error updating pv %s annotation (%s) with pre-resize capacity %s: %v", pv.ObjectMeta.Name, util.AnnPreResizeCapacity, oldCapacity.String(), err)
-				klog.Warning(detailedErr)
-				return volumetypes.NewOperationContext(nil, nil, migrated)
-			}
-
-		}
-		return volumetypes.NewOperationContext(nil, nil, migrated)
-	}
-
-	eventRecorderFunc := func(err *error) {
-		if *err != nil {
-			og.recorder.Eventf(pvc, v1.EventTypeWarning, kevents.VolumeResizeFailed, "%s", (*err).Error())
-		}
-	}
-
-	return volumetypes.GeneratedOperations{
-		OperationName:     "expand_volume",
-		OperationFunc:     expandVolumeFunc,
-		EventRecorderFunc: eventRecorderFunc,
-		CompleteFunc:      util.OperationCompleteHook(util.GetFullQualifiedPluginNameForVolume(volumePlugin.GetPluginName(), volumeSpec), "expand_volume"),
-	}, nil
-}
-
 func (og *operationGenerator) GenerateExpandAndRecoverVolumeFunc(
 	pvc *v1.PersistentVolumeClaim,
 	pv *v1.PersistentVolume, resizerName string) (volumetypes.GeneratedOperations, error) {
@@ -1650,7 +1577,7 @@ func (og *operationGenerator) GenerateExpandAndRecoverVolumeFunc(
 	}, nil
 }
 
-// Deprecated: This function should not called by any controller code in future and should be removed
+// Deprecated: This function should not be called by any controller code in future and should be removed
 // from kubernetes code
 func (og *operationGenerator) expandAndRecoverFunction(resizeOpts inTreeResizeOpts) inTreeResizeResponse {
 	pvc := resizeOpts.pvc
@@ -2066,18 +1993,8 @@ func (og *operationGenerator) nodeExpandVolume(
 func (og *operationGenerator) checkForRecoveryFromExpansion(pvc *v1.PersistentVolumeClaim, volumeToMount VolumeToMount) bool {
 	resizeStatus := pvc.Status.AllocatedResourceStatuses[v1.ResourceStorage]
 	allocatedResource := pvc.Status.AllocatedResources
-	featureGateStatus := utilfeature.DefaultFeatureGate.Enabled(features.RecoverVolumeExpansionFailure)
 
-	if !featureGateStatus {
-		// even though RecoverVolumeExpansionFailure feature-gate is disabled, we should consider it enabled
-		// if resizeStatus is not empty or allocatedresources is set
-		if resizeStatus != "" || allocatedResource != nil {
-			return true
-		}
-		return false
-	}
-
-	// Even though RecoverVolumeExpansionFailure feature gate is enabled, it appears that we are running with older version
+	// It appears that we are running with older version
 	// of resize controller, which will not populate allocatedResource and resizeStatus. This can happen because of version skew
 	// and hence we are going to keep expanding using older logic.
 	if resizeStatus == "" && allocatedResource == nil {
@@ -2089,8 +2006,7 @@ func (og *operationGenerator) checkForRecoveryFromExpansion(pvc *v1.PersistentVo
 }
 
 // legacyCallNodeExpandOnPlugin is old version of calling node expansion on plugin, which does not support
-// recovery from volume expansion failure
-// TODO: Removing this code when RecoverVolumeExpansionFailure feature goes GA.
+// recovery from volume expansion failure. It is still used during version skew with older resize controllers.
 func (og *operationGenerator) legacyCallNodeExpandOnPlugin(resizeOp nodeResizeOperationOpts) (bool, error) {
 	pvc := resizeOp.pvc
 	volumeToMount := resizeOp.vmt
@@ -2111,9 +2027,8 @@ func (og *operationGenerator) legacyCallNodeExpandOnPlugin(resizeOp nodeResizeOp
 
 	_, resizeErr := expandableVolumePlugin.NodeExpand(rsOpts)
 	if resizeErr != nil {
-		// This is a workaround for now, until RecoverFromVolumeExpansionFailure feature goes GA.
-		// If RecoverFromVolumeExpansionFailure feature is enabled, we will not ever hit this state, because
-		// we will wait for VolumeExpansionPendingOnNode before trying to expand volume in kubelet.
+		// This is only expected during version skew with older resize controllers because
+		// newer controllers set VolumeExpansionPendingOnNode before kubelet tries to expand.
 		if volumetypes.IsOperationNotSupportedError(resizeErr) {
 			klog.V(4).InfoS(volumeToMount.GenerateMsgDetailed("MountVolume.NodeExpandVolume failed", "NodeExpandVolume not supported"), "pod", klog.KObj(volumeToMount.Pod))
 			return true, nil
@@ -2176,6 +2091,9 @@ func checkNodeAffinity(og *operationGenerator, volumeToMount VolumeToMount) erro
 }
 
 // isDeviceOpened checks the device status if the device is in use anywhere else on the system
+// The check is meaningful only on platforms with a device node tree (Linux): on Windows,
+// hostutil.PathIsDevice and hostutil.DeviceOpened always report (false, nil), so this
+// unconditionally reports the device as not in use; detach proceeds without the check.
 func isDeviceOpened(deviceToDetach AttachedVolume, hostUtil hostutil.HostUtils) (bool, error) {
 	isDevicePath, devicePathErr := hostUtil.PathIsDevice(deviceToDetach.DevicePath)
 	var deviceOpened bool
@@ -2195,28 +2113,6 @@ func isDeviceOpened(deviceToDetach AttachedVolume, hostUtil hostutil.HostUtils) 
 		}
 	}
 	return deviceOpened, nil
-}
-
-// findDetachablePluginBySpec is a variant of VolumePluginMgr.FindAttachablePluginByName() function.
-// The difference is that it bypass the CanAttach() check for CSI plugin, i.e. it assumes all CSI plugin supports detach.
-// The intention here is that a CSI plugin volume can end up in an Uncertain state,  so that a detach
-// operation will help it to detach no matter it actually has the ability to attach/detach.
-func findDetachablePluginBySpec(spec *volume.Spec, pm *volume.VolumePluginMgr) (volume.AttachableVolumePlugin, error) {
-	volumePlugin, err := pm.FindPluginBySpec(spec)
-	if err != nil {
-		return nil, err
-	}
-	if attachableVolumePlugin, ok := volumePlugin.(volume.AttachableVolumePlugin); ok {
-		if attachableVolumePlugin.GetPluginName() == "kubernetes.io/csi" {
-			return attachableVolumePlugin, nil
-		}
-		if canAttach, err := attachableVolumePlugin.CanAttach(spec); err != nil {
-			return nil, err
-		} else if canAttach {
-			return attachableVolumePlugin, nil
-		}
-	}
-	return nil, nil
 }
 
 func getMigratedStatusBySpec(spec *volume.Spec) bool {

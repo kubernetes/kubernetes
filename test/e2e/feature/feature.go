@@ -29,12 +29,6 @@ var (
 	// TODO: document the feature (when to use this feature for a test)
 	APIServerIdentity = framework.WithFeature(framework.ValidFeatures.Add("APIServerIdentity"))
 
-	// Owner: sig-lifecycle
-	// This label is used for tests which need the following controllers to be enabled:
-	// - bootstrap-signer-controller
-	// - token-cleaner-controller
-	BootstrapTokens = framework.WithFeature(framework.ValidFeatures.Add("BootstrapTokens"))
-
 	// Owner: sig-auth
 	// TODO: document the feature (when to use this feature for a test)
 	BoundServiceAccountTokenVolume = framework.WithFeature(framework.ValidFeatures.Add("BoundServiceAccountTokenVolume"))
@@ -85,10 +79,6 @@ var (
 	// Owner: sig-node
 	// Enables configuring per-container restart policy and restart policy rules.
 	ContainerRestartRules = framework.WithFeature(framework.ValidFeatures.Add("ContainerRestartRules"))
-
-	// Owner: sig-node
-	// Enables configuring custom stop signals for containers from container lifecycle
-	ContainerStopSignals = framework.WithFeature(framework.ValidFeatures.Add("ContainerStopSignals"))
 
 	// Owner: sig-api-machinery
 	// Marks tests that require coordinated leader election
@@ -209,10 +199,10 @@ var (
 	// InPlacePodVerticalScaling is used for testing in-place pod vertical scaling (https://kep.k8s.io/1287).
 	InPlacePodVerticalScaling = framework.WithFeature(framework.ValidFeatures.Add("InPlacePodVerticalScaling"))
 
-	// Owner: sig-network
-	// Marks tests that require a conforming implementation of
-	// Ingress.networking.k8s.io to be present.
-	Ingress = framework.WithFeature(framework.ValidFeatures.Add("Ingress"))
+	// Owner: sig-node
+	// Marks a test for InPlacePodVerticalScalingExclusiveCPUs feature that requires
+	// InPlacePodVerticalScalingExclusiveCPUs feature gate to be enabled.
+	InPlacePodVerticalScalingExclusiveCPUs = framework.WithFeature(framework.ValidFeatures.Add("InPlacePodVerticalScalingExclusiveCPUs"))
 
 	// Owner: sig-storage
 	// Marks tests that only work with a sigs.k8s.io/kind cluster
@@ -221,18 +211,6 @@ var (
 	// Owner: sig-network
 	// Marks tests that require kube-dns-autoscaler
 	KubeDNSAutoscaler = framework.WithFeature(framework.ValidFeatures.Add("KubeDNSAutoscaler"))
-
-	// Owner: sig-network
-	// TODO: document the feature (when to use this feature for a test)
-	KubeProxyDaemonSetDowngrade = framework.WithFeature(framework.ValidFeatures.Add("KubeProxyDaemonSetDowngrade"))
-
-	// Owner: sig-network
-	// TODO: document the feature (when to use this feature for a test)
-	KubeProxyDaemonSetMigration = framework.WithFeature(framework.ValidFeatures.Add("KubeProxyDaemonSetMigration"))
-
-	// Owner: sig-network
-	// TODO: document the feature (when to use this feature for a test)
-	KubeProxyDaemonSetUpgrade = framework.WithFeature(framework.ValidFeatures.Add("KubeProxyDaemonSetUpgrade"))
 
 	// Owner: sig-network
 	// Marks tests that require the kernel to have support for the nfacct subsystem.
@@ -246,6 +224,10 @@ var (
 	// Owner: sig-node
 	// TODO: document the feature (when to use this feature for a test)
 	KubeletCredentialProviders = framework.WithFeature(framework.ValidFeatures.Add("KubeletCredentialProviders"))
+
+	// Owner: sig-node
+	// Marks tests that require a cluster with KubeletInUserNamespace <https://kep.k8s.io/2033>
+	KubeletInUserNamespace = framework.WithFeature(framework.ValidFeatures.Add("KubeletInUserNamespace"))
 
 	// Owner: sig-node
 	// TODO: document the feature (when to use this feature for a test)
@@ -266,6 +248,10 @@ var (
 	// TODO: document the feature (when to use this feature for a test)
 	LocalStorageCapacityIsolationQuota = framework.WithFeature(framework.ValidFeatures.Add("LocalStorageCapacityIsolationQuota"))
 
+	// Owner: sig-network
+	// Marks tests that require the service proxy to support localhost NodePort services
+	LocalhostNodePorts = framework.WithFeature(framework.ValidFeatures.Add("LocalhostNodePorts"))
+
 	// owning-sig: sig-node
 	// Marks a disruptive test for lock contention
 	LockContention = framework.WithFeature(framework.ValidFeatures.Add("LockContention"))
@@ -277,6 +263,12 @@ var (
 	// Owner: sig-node
 	// TODO: document the feature (when to use this feature for a test)
 	MemoryManager = framework.WithFeature(framework.ValidFeatures.Add("MemoryManager"))
+
+	// NetworkIsolatedPodsSupport is in test-infra nodes whose container
+	// runtime reports the pod_network_isolated CRI capability, i.e. it can
+	// create sandboxes with spec.podNetwork "Isolated" (https://kep.k8s.io/6313).
+	// Owner: sig-network
+	NetworkIsolatedPodsSupport = framework.WithFeature(framework.ValidFeatures.Add("NetworkIsolatedPodsSupport"))
 
 	// Owner: sig-network
 	// Marks tests that require a conforming implementation of
@@ -317,10 +309,6 @@ var (
 	// Owner: sig-node
 	// Node Problem Detect e2e tests in tree.
 	NodeProblemDetector = framework.WithFeature(framework.ValidFeatures.Add("NodeProblemDetector"))
-
-	// Owner: sig-node
-	// Tests aiming to verify oom_score functionality
-	OOMScoreAdj = framework.WithFeature(framework.ValidFeatures.Add("OOMScoreAdj"))
 
 	// Owner: sig-network
 	// Marks a single test that tests cluster DNS performance with many services.
@@ -399,8 +387,17 @@ var (
 	SchedulerAsyncPreemption = framework.WithFeature(framework.ValidFeatures.Add("SchedulerAsyncPreemption"))
 
 	// Owner: sig-node
-	// TODO: document the feature (when to use this feature for a test)
-	SeccompDefault = framework.WithFeature(framework.ValidFeatures.Add("SeccompDefault"))
+	// KEP: https://kep.k8s.io/6061
+	// Marks tests of seccomp profiles of type OCI, which require the
+	// `SecurityProfileOCI` feature gate and a container runtime that supports
+	// the PullSecurityProfile CRI call.
+	SecurityProfileOCI = framework.WithFeature(framework.ValidFeatures.Add("SecurityProfileOCI"))
+
+	// Owner: sig-auth
+	// Marks tests of the service-serving certificate signer, which need kube-controller-manager
+	// to be given a signer CA keypair and trust bundle (--service-serving-signer-cert,
+	// --service-serving-signer-key and --service-serving-trust-bundle).
+	ServiceServingSigner = framework.WithFeature(framework.ValidFeatures.Add("ServiceServingSigner"))
 
 	// Owner: sig-storage
 	// KEP: https://kep.k8s.io/3314
@@ -416,14 +413,6 @@ var (
 	// Tests validating the behavior of kubelet when running without the API server.
 	StandaloneMode = framework.WithFeature(framework.ValidFeatures.Add("StandaloneMode"))
 
-	// Owner: sig-apps
-	// TODO: document the feature (when to use this feature for a test)
-	StatefulSet = framework.WithFeature(framework.ValidFeatures.Add("StatefulSet"))
-
-	// Owner: sig-apps
-	// TODO: document the feature (when to use this feature for a test)
-	StatefulUpgrade = framework.WithFeature(framework.ValidFeatures.Add("StatefulUpgrade"))
-
 	// Owner: sig-storage
 	// Tests marked with this feature exercise scheduling behavior that scores nodes based on CSI storage capacity.
 	StorageCapacityScoring = framework.WithFeature(framework.ValidFeatures.Add("StorageCapacityScoring"))
@@ -435,10 +424,6 @@ var (
 	// Owner: sig-api-machinery
 	// TODO: document the feature (when to use this feature for a test)
 	StorageVersionAPI = framework.WithFeature(framework.ValidFeatures.Add("StorageVersionAPI"))
-
-	// Owner: sig-node
-	// SupplementalGroupsPolicy is used for testing the SupplementalGroupsPolicy feature.
-	SupplementalGroupsPolicy = framework.WithFeature(framework.ValidFeatures.Add("SupplementalGroupsPolicy"))
 
 	// The Swap feature tests must run on nodes with the swap memory allocated and kubelet swap enabled. KEP-2400 (Node Swap Support)
 	Swap = framework.WithFeature(framework.ValidFeatures.Add("NodeSwap"))
@@ -464,11 +449,15 @@ var (
 	VolumeAttributesClass = framework.WithFeature(framework.ValidFeatures.Add("VolumeAttributesClass"))
 
 	// Owner: sig-storage
-	// Volume group snapshot tests
-	VolumeGroupSnapshotDataSource = framework.WithFeature(framework.ValidFeatures.Add("volumegroupsnapshot"))
+	// Volume group snapshot tests. Tests with this feature require a cluster
+	// with volume group snapshot support, i.e. with the external
+	// snapshot-controller deployed and the VolumeGroupSnapshot CRDs installed.
+	VolumeGroupSnapshotDataSource = framework.WithFeature(framework.ValidFeatures.Add("VolumeGroupSnapshotDataSource"))
 
 	// Owner: sig-storage
-	// TODO: document the feature (when to use this feature for a test)
+	// Volume snapshot tests. Tests with this feature require a cluster
+	// with volume snapshot support, i.e. with the external snapshot-controller
+	// deployed and the VolumeSnapshot CRDs installed.
 	VolumeSnapshotDataSource = framework.WithFeature(framework.ValidFeatures.Add("VolumeSnapshotDataSource"))
 
 	// Owner: sig-storage

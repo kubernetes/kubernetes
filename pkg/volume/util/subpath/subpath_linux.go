@@ -20,7 +20,6 @@ package subpath
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -55,6 +54,10 @@ func New(mounter mount.Interface) Interface {
 
 func (sp *subpath) CleanSubPaths(podDir string, volumeName string) error {
 	return doCleanSubPaths(sp.mounter, podDir, volumeName)
+}
+
+func (sp *subpath) CleanContainerSubPaths(podDir string, containerName string) error {
+	return doCleanContainerSubPaths(sp.mounter, podDir, containerName)
 }
 
 func (sp *subpath) SafeMakeDir(subdir string, base string, perm os.FileMode) error {
@@ -117,9 +120,10 @@ func prepareSubpathTarget(mounter mount.Interface, subpath Subpath) (bool, strin
 			return false, "", fmt.Errorf("error checking subpath mount info for %s: %s", bindPathTarget, err)
 		}
 		if !samePath {
-			// It's already mounted but not what we want, unmount it
-			if err = mounter.Unmount(bindPathTarget); err != nil {
-				return false, "", fmt.Errorf("error unmounting %s: %w", bindPathTarget, err)
+			// Use lazy unmount so a hung FUSE/GlusterFS flush cannot block pod recovery.
+			klog.V(4).Infof("Subpath bind mount at %s points to a different inode/device than source, will lazy-unmount and recreate", bindPathTarget)
+			if err = lazyUnmountFn(bindPathTarget); err != nil {
+				return false, "", fmt.Errorf("error lazy-unmounting stale subpath mount %s: %w", bindPathTarget, err)
 			}
 		} else {
 			// It's already mounted
@@ -141,7 +145,18 @@ func prepareSubpathTarget(mounter mount.Interface, subpath Subpath) (bool, strin
 		return false, "", fmt.Errorf("lstat %s failed: %s", subpath.Path, err)
 	}
 
-	if t.Mode()&os.ModeDir > 0 {
+	wantDir := t.Mode()&os.ModeDir > 0
+	if existing, statErr := os.Lstat(bindPathTarget); statErr == nil {
+		if (existing.Mode()&os.ModeDir > 0) != wantDir {
+			// If a newly added dynamic container reuses a pruned or failed container's name with a
+			// different subpath target type (file vs directory), remove the leftover stub first.
+			if rmErr := os.Remove(bindPathTarget); rmErr != nil && !os.IsNotExist(rmErr) {
+				return false, "", fmt.Errorf("error removing stale subpath target %s: %w", bindPathTarget, rmErr)
+			}
+		}
+	}
+
+	if wantDir {
 		if err = os.Mkdir(bindPathTarget, 0750); err != nil && !os.IsExist(err) {
 			return false, "", fmt.Errorf("error creating directory %s: %s", bindPathTarget, err)
 		}
@@ -150,11 +165,17 @@ func prepareSubpathTarget(mounter mount.Interface, subpath Subpath) (bool, strin
 		// A file is enough for all possible targets (symlink, device, pipe,
 		// socket, ...), bind-mounting them into a file correctly changes type
 		// of the target file.
-		if err = ioutil.WriteFile(bindPathTarget, []byte{}, 0640); err != nil {
+		if err = os.WriteFile(bindPathTarget, []byte{}, 0640); err != nil {
 			return false, "", fmt.Errorf("error creating file %s: %s", bindPathTarget, err)
 		}
 	}
 	return false, bindPathTarget, nil
+}
+
+// lazyUnmountFn is a package-level variable so tests can replace it without
+// forking the binary.
+var lazyUnmountFn = func(path string) error {
+	return syscall.Unmount(path, syscall.MNT_DETACH)
 }
 
 func checkSubPathFileEqual(subpath Subpath, bindMountTarget string) (bool, error) {
@@ -245,7 +266,7 @@ func doCleanSubPaths(mounter mount.Interface, podDir string, volumeName string) 
 	subPathDir := filepath.Join(podDir, containerSubPathDirectoryName, volumeName)
 	klog.V(4).Infof("Cleaning up subpath mounts for %s", subPathDir)
 
-	containerDirs, err := ioutil.ReadDir(subPathDir)
+	containerDirs, err := os.ReadDir(subPathDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -262,31 +283,7 @@ func doCleanSubPaths(mounter mount.Interface, podDir string, volumeName string) 
 
 		// scan /var/lib/kubelet/pods/<uid>/volume-subpaths/<volume>/<container name>/*
 		fullContainerDirPath := filepath.Join(subPathDir, containerDir.Name())
-		// The original traversal method here was ReadDir, which was not so robust to handle some error such as "stale NFS file handle",
-		// so it was replaced with filepath.Walk in a later patch, which can pass through error and handled by the callback WalkFunc.
-		// After go 1.16, WalkDir was introduced, it's more effective than Walk because the callback WalkDirFunc is called before
-		// reading a directory, making it save some time when a container's subPath contains lots of dirs.
-		// See https://github.com/kubernetes/kubernetes/pull/71804 and https://github.com/kubernetes/kubernetes/issues/107667 for more details.
-		err = filepath.WalkDir(fullContainerDirPath, func(path string, info os.DirEntry, _ error) error {
-			if path == fullContainerDirPath {
-				// Skip top level directory
-				return nil
-			}
-
-			// pass through errors and let doCleanSubPath handle them
-			if err = doCleanSubPath(mounter, fullContainerDirPath, filepath.Base(path)); err != nil {
-				return err
-			}
-
-			// We need to check that info is not nil. This may happen when the incoming err is not nil due to stale mounts or permission errors.
-			if info != nil && info.IsDir() {
-				// skip subdirs of the volume: it only matters the first level to unmount, otherwise it would try to unmount subdir of the volume
-				return filepath.SkipDir
-			}
-
-			return nil
-		})
-		if err != nil {
+		if err = cleanContainerDirSubPaths(mounter, fullContainerDirPath); err != nil {
 			return fmt.Errorf("error processing %s: %s", fullContainerDirPath, err)
 		}
 
@@ -304,10 +301,74 @@ func doCleanSubPaths(mounter mount.Interface, podDir string, volumeName string) 
 
 	// Remove entire subpath directory if it's the last one
 	podSubPathDir := filepath.Join(podDir, containerSubPathDirectoryName)
-	if err := os.Remove(podSubPathDir); err != nil && !os.IsExist(err) {
+	if err := os.Remove(podSubPathDir); err != nil && !os.IsExist(err) && !os.IsNotExist(err) {
 		return fmt.Errorf("error deleting %s: %s", podSubPathDir, err)
 	}
 	klog.V(5).Infof("Removed %s", podSubPathDir)
+	return nil
+}
+
+func cleanContainerDirSubPaths(mounter mount.Interface, fullContainerDirPath string) error {
+	// The original traversal method here was ReadDir, which was not so robust to handle some error such as "stale NFS file handle",
+	// so it was replaced with filepath.Walk in a later patch, which can pass through error and handled by the callback WalkFunc.
+	// After go 1.16, WalkDir was introduced, it's more effective than Walk because the callback WalkDirFunc is called before
+	// reading a directory, making it save some time when a container's subPath contains lots of dirs.
+	// See https://github.com/kubernetes/kubernetes/pull/71804 and https://github.com/kubernetes/kubernetes/issues/107667 for more details.
+	return filepath.WalkDir(fullContainerDirPath, func(path string, info os.DirEntry, _ error) error {
+		if path == fullContainerDirPath {
+			// Skip top level directory
+			return nil
+		}
+
+		// pass through errors and let doCleanSubPath handle them
+		if err := doCleanSubPath(mounter, fullContainerDirPath, filepath.Base(path)); err != nil {
+			return err
+		}
+
+		// We need to check that info is not nil. This may happen when the incoming err is not nil due to stale mounts or permission errors.
+		if info != nil && info.IsDir() {
+			// skip subdirs of the volume: it only matters the first level to unmount, otherwise it would try to unmount subdir of the volume
+			return filepath.SkipDir
+		}
+
+		return nil
+	})
+}
+
+// doCleanContainerSubPaths tears down all subpath bind mounts for containerName under podDir.
+func doCleanContainerSubPaths(mounter mount.Interface, podDir string, containerName string) error {
+	podSubPathDir := filepath.Join(podDir, containerSubPathDirectoryName)
+	volDirs, err := os.ReadDir(podSubPathDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("error reading %s: %w", podSubPathDir, err)
+	}
+
+	for _, volDir := range volDirs {
+		if !volDir.IsDir() {
+			continue
+		}
+		fullContainerDirPath := filepath.Join(podSubPathDir, volDir.Name(), containerName)
+		fi, err := os.Lstat(fullContainerDirPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("error stat %s: %w", fullContainerDirPath, err)
+		}
+		if !fi.IsDir() {
+			klog.V(4).Infof("Container file is not a directory: %s", fullContainerDirPath)
+			continue
+		}
+		if err := cleanContainerDirSubPaths(mounter, fullContainerDirPath); err != nil {
+			return fmt.Errorf("error processing %s: %w", fullContainerDirPath, err)
+		}
+		if err := removeEmptyDirs(podDir, fullContainerDirPath); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -366,6 +427,9 @@ func removeEmptyDirs(baseDir, endDir string) error {
 		if os.IsExist(err) {
 			klog.V(5).Infof("Directory %q not empty, not removing", curDir)
 			break
+		} else if os.IsNotExist(err) {
+			klog.V(5).Infof("Directory %q already removed concurrently, continuing", curDir)
+			continue
 		} else if err != nil {
 			return fmt.Errorf("error removing directory %q: %v", curDir, err)
 		}

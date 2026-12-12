@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer/streaming"
 	"k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/watch"
+	clientfeatures "k8s.io/client-go/features"
 	restclientwatch "k8s.io/client-go/rest/watch"
 	"k8s.io/client-go/tools/metrics"
 	"k8s.io/client-go/util/flowcontrol"
@@ -181,7 +182,7 @@ func NewRequestWithClient(base *url.URL, versionedAPIPath string, content Client
 	return NewRequest(&RESTClient{
 		base:             base,
 		versionedAPIPath: versionedAPIPath,
-		content:          requestClientContentConfigProvider{base: content},
+		content:          requestClientContentConfigProvider{base: configureDropManagedFields(scrubCBORContentConfigIfDisabled(content))},
 		Client:           client,
 	})
 }
@@ -462,6 +463,9 @@ func (r *Request) setParam(paramName, value string) *Request {
 func (r *Request) SetHeader(key string, values ...string) *Request {
 	if r.headers == nil {
 		r.headers = http.Header{}
+	}
+	if r.contentConfig.DropManagedFields && strings.EqualFold(key, "Accept") && len(values) > 0 {
+		values = []string{acceptDroppingManagedFields(strings.Join(values, ","))}
 	}
 	r.headers.Del(key)
 	for _, value := range values {
@@ -848,11 +852,18 @@ func (r *Request) newStreamWatcher(ctx context.Context, resp *http.Response) (wa
 
 	return watch.NewStreamWatcherWithLogger(
 		klog.FromContext(ctx),
-		restclientwatch.NewDecoder(watchEventDecoder, objectDecoder),
+		r.newWatchEventDecoder(watchEventDecoder, objectDecoder),
 		// use 500 to indicate that the cause of the error is unknown - other error codes
 		// are more specific to HTTP interactions, and set a reason
 		errors.NewClientErrorReporter(http.StatusInternalServerError, r.verb, "ClientWatchDecoding"),
 	), nil
+}
+
+func (r *Request) newWatchEventDecoder(streamDecoder streaming.Decoder, objectDecoder runtime.Decoder) watch.Decoder {
+	if clientfeatures.FeatureGates().Enabled(clientfeatures.WatchListClientConcurrentDecoding) && r.params.Get("sendInitialEvents") == "true" {
+		return restclientwatch.NewConcurrentWatchEventDecoder(streamDecoder, objectDecoder)
+	}
+	return restclientwatch.NewDecoder(streamDecoder, objectDecoder)
 }
 
 // updateRequestResultMetric increments the RequestResult metric counter,
@@ -1177,17 +1188,13 @@ func (r *Request) transformResponse(ctx context.Context, resp *http.Response, re
 	var body []byte
 	if resp.Body != nil {
 		data, err := io.ReadAll(resp.Body)
-		switch err.(type) {
-		case nil:
+		switch {
+		case err == nil:
 			body = data
-		case http2.StreamError:
+		// net/http has its own stream error type since Go 1.27, so a type switch does not match it.
+		case stderrors.As(err, new(http2.StreamError)):
 			// This is trying to catch the scenario that the server may close the connection when sending the
 			// response body. This can be caused by server timeout due to a slow network connection.
-			// TODO: Add test for this. Steps may be:
-			// 1. client-go (or kubectl) sends a GET request.
-			// 2. Apiserver sends back the headers and then part of the body
-			// 3. Apiserver closes connection.
-			// 4. client-go should catch this and return an error.
 			logger.V(2).Info("Stream error when reading response body, may be caused by closed connection", "err", err)
 			streamErr := fmt.Errorf("stream error when reading response body, may be caused by closed connection. Please retry. Original error: %w", err)
 			return Result{

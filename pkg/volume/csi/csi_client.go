@@ -24,6 +24,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"unicode/utf8"
 
 	csipbv1 "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
@@ -31,16 +32,20 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	api "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
 )
 
 type csiClient interface {
-	NodeGetInfo(ctx context.Context) (
+	// NodeGetInfo sets controller_get_node_info in the request to controllerGetNodeInfo.
+	// The caller is responsible for checking that the driver has the NODE_INFO_FROM_CONTROLLER
+	// node capability before setting it. If it is true, the caller must ignore maxVolumePerNode
+	// and accessibleTopology.
+	NodeGetInfo(ctx context.Context, controllerGetNodeInfo bool) (
 		nodeID string,
 		maxVolumePerNode int64,
 		accessibleTopology map[string]string,
@@ -91,10 +96,28 @@ type csiClient interface {
 		volID string,
 		targetPath string,
 	) (*volume.Metrics, error)
+	// NodeGetVolumeHealth returns adverse health conditions for a volume.
+	// An empty slice means the volume is healthy. stagingTargetPath and
+	// volumePublishPath are optional and may be empty when the volume was
+	// never successfully staged/published.
+	NodeGetVolumeHealth(
+		ctx context.Context,
+		volID string,
+		stagingTargetPath string,
+		volumePublishPath string,
+	) ([]api.VolumeHealthCondition, error)
+	// NodeGetStorageHealth returns adverse health conditions for the driver's
+	// storage backend on this node. An empty slice means the backend is healthy.
+	NodeGetStorageHealth(
+		ctx context.Context,
+		secrets map[string]string,
+	) ([]storagev1.StorageHealthCondition, error)
 	NodeUnstageVolume(ctx context.Context, volID, stagingTargetPath string) error
 	NodeSupportsStageUnstage(ctx context.Context) (bool, error)
 	NodeSupportsNodeExpand(ctx context.Context) (bool, error)
 	NodeSupportsVolumeStats(ctx context.Context) (bool, error)
+	NodeSupportsVolumeHealth(ctx context.Context) (bool, error)
+	NodeSupportsStorageHealth(ctx context.Context) (bool, error)
 	NodeSupportsSingleNodeMultiWriterAccessMode(ctx context.Context) (bool, error)
 	NodeSupportsVolumeMountGroup(ctx context.Context) (bool, error)
 }
@@ -126,6 +149,18 @@ type csiResizeOptions struct {
 
 var _ csiClient = &csiDriverClient{}
 
+const (
+	maxVolumeHealthConditions = 16
+	// Volume and storage health conditions share the same reason and message limits.
+	maxHealthReasonLen  = 256
+	maxHealthMessageLen = 1024
+	// invalidHealthReason replaces driver reasons the API server would reject.
+	// A rejected reason fails the whole pod or CSINode status update.
+	invalidHealthReason = "InvalidDriverReason"
+
+	maxStorageHealthConditions = 16
+)
+
 type nodeV1ClientCreator func(addr csiAddr, metricsManager *MetricsManager) (
 	nodeClient csipbv1.NodeClient,
 	closer io.Closer,
@@ -150,6 +185,10 @@ func newV1NodeClient(addr csiAddr, metricsManager *MetricsManager) (nodeClient c
 	return nodeClient, conn, nil
 }
 
+// defaultNodeV1ClientCreator is the nodeV1ClientCreator used by newCsiDriverClient.
+// Unit tests replace it with a fake.
+var defaultNodeV1ClientCreator nodeV1ClientCreator = newV1NodeClient
+
 func newCsiDriverClient(driverName csiDriverName) (*csiDriverClient, error) {
 	if driverName == "" {
 		return nil, fmt.Errorf("driver name is empty")
@@ -160,16 +199,19 @@ func newCsiDriverClient(driverName csiDriverName) (*csiDriverClient, error) {
 		return nil, fmt.Errorf("driver name %s not found in the list of registered CSI drivers", driverName)
 	}
 
-	nodeV1ClientCreator := newV1NodeClient
-	return &csiDriverClient{
-		driverName:          driverName,
-		addr:                csiAddr(existingDriver.endpoint),
-		nodeV1ClientCreator: nodeV1ClientCreator,
-		metricsManager:      NewCSIMetricsManager(string(driverName)),
-	}, nil
+	return newCsiDriverClientForEndpoint(driverName, existingDriver.endpoint), nil
 }
 
-func (c *csiDriverClient) NodeGetInfo(ctx context.Context) (
+func newCsiDriverClientForEndpoint(driverName csiDriverName, endpoint string) *csiDriverClient {
+	return &csiDriverClient{
+		driverName:          driverName,
+		addr:                csiAddr(endpoint),
+		nodeV1ClientCreator: defaultNodeV1ClientCreator,
+		metricsManager:      NewCSIMetricsManager(string(driverName)),
+	}
+}
+
+func (c *csiDriverClient) NodeGetInfo(ctx context.Context, controllerGetNodeInfo bool) (
 	nodeID string,
 	maxVolumePerNode int64,
 	accessibleTopology map[string]string,
@@ -177,14 +219,14 @@ func (c *csiDriverClient) NodeGetInfo(ctx context.Context) (
 	klog.V(4).InfoS(log("calling NodeGetInfo rpc"))
 
 	var getNodeInfoError error
-	nodeID, maxVolumePerNode, accessibleTopology, getNodeInfoError = c.nodeGetInfoV1(ctx)
+	nodeID, maxVolumePerNode, accessibleTopology, getNodeInfoError = c.nodeGetInfoV1(ctx, controllerGetNodeInfo)
 	if getNodeInfoError != nil {
 		klog.InfoS("Error calling CSI NodeGetInfo()", "err", getNodeInfoError.Error())
 	}
 	return nodeID, maxVolumePerNode, accessibleTopology, getNodeInfoError
 }
 
-func (c *csiDriverClient) nodeGetInfoV1(ctx context.Context) (
+func (c *csiDriverClient) nodeGetInfoV1(ctx context.Context, controllerGetNodeInfo bool) (
 	nodeID string,
 	maxVolumePerNode int64,
 	accessibleTopology map[string]string,
@@ -196,7 +238,7 @@ func (c *csiDriverClient) nodeGetInfoV1(ctx context.Context) (
 	}
 	defer closer.Close()
 
-	res, err := nodeClient.NodeGetInfo(ctx, &csipbv1.NodeGetInfoRequest{})
+	res, err := nodeClient.NodeGetInfo(ctx, &csipbv1.NodeGetInfoRequest{ControllerGetNodeInfo: controllerGetNodeInfo})
 	if err != nil {
 		return "", 0, nil, err
 	}
@@ -298,7 +340,10 @@ func (c *csiDriverClient) NodeExpandVolume(ctx context.Context, opts csiResizeOp
 		return opts.newSize, errors.New("missing volume path")
 	}
 
-	if opts.newSize.Value() < 0 {
+	// Use Sign rather than Value to test for a negative size. Value can overflow
+	// an int64, and on overflow it does not preserve the sign, so a negative
+	// quantity such as "-9.5Gi" reports a positive Value and slips past the check.
+	if opts.newSize.Sign() < 0 {
 		return opts.newSize, errors.New("size can not be less than 0")
 	}
 
@@ -622,22 +667,8 @@ func (c *csiDriverClient) NodeGetVolumeStats(ctx context.Context, volID string, 
 		InodesFree: resource.NewQuantity(int64(0), resource.BinarySI),
 	}
 
-	var isSupportNodeVolumeCondition bool
-	if utilfeature.DefaultFeatureGate.Enabled(features.CSIVolumeHealth) {
-		isSupportNodeVolumeCondition, err = c.nodeSupportsVolumeCondition(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		if isSupportNodeVolumeCondition {
-			abnormal, message := resp.VolumeCondition.GetAbnormal(), resp.VolumeCondition.GetMessage()
-			metrics.Abnormal, metrics.Message = &abnormal, &message
-		}
-	}
-
 	usages := resp.GetUsage()
-	// If the driver does not support volume condition and usages is nil, return an error
-	if !isSupportNodeVolumeCondition && usages == nil {
+	if usages == nil {
 		return nil, fmt.Errorf("failed to get usage from response. usage is nil")
 	}
 
@@ -663,12 +694,224 @@ func (c *csiDriverClient) NodeGetVolumeStats(ctx context.Context, volID string, 
 	return metrics, nil
 }
 
-func (c *csiDriverClient) nodeSupportsVolumeCondition(ctx context.Context) (bool, error) {
-	return c.nodeSupportsCapability(ctx, csipbv1.NodeServiceCapability_RPC_VOLUME_CONDITION)
+func (c *csiDriverClient) NodeSupportsVolumeHealth(ctx context.Context) (bool, error) {
+	return c.nodeSupportsCapability(ctx, csipbv1.NodeServiceCapability_RPC_GET_VOLUME_HEALTH)
+}
+
+func (c *csiDriverClient) NodeSupportsStorageHealth(ctx context.Context) (bool, error) {
+	return c.nodeSupportsCapability(ctx, csipbv1.NodeServiceCapability_RPC_GET_STORAGE_HEALTH)
+}
+
+func (c *csiDriverClient) NodeGetVolumeHealth(ctx context.Context, volID, stagingTargetPath, volumePublishPath string) ([]api.VolumeHealthCondition, error) {
+	klog.V(4).InfoS(log("calling NodeGetVolumeHealth rpc"), "volID", volID, "stagingTargetPath", stagingTargetPath, "volumePublishPath", volumePublishPath)
+	if volID == "" {
+		return nil, errors.New("missing volume id")
+	}
+	if c.nodeV1ClientCreator == nil {
+		return nil, errors.New("nodeV1ClientCreate is nil")
+	}
+
+	nodeClient, closer, err := c.nodeV1ClientCreator(c.addr, c.metricsManager)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err := closer.Close()
+		if err != nil {
+			klog.Errorf("error closing node client %v", err)
+		}
+	}()
+
+	req := &csipbv1.NodeGetVolumeHealthRequest{
+		VolumeId:          volID,
+		StagingTargetPath: stagingTargetPath,
+		VolumePublishPath: volumePublishPath,
+	}
+	resp, err := nodeClient.NodeGetVolumeHealth(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return mapVolumeHealthConditions(resp.GetVolumeHealth()), nil
+}
+
+func (c *csiDriverClient) NodeGetStorageHealth(ctx context.Context, secrets map[string]string) ([]storagev1.StorageHealthCondition, error) {
+	klog.V(4).InfoS(log("calling NodeGetStorageHealth rpc"))
+	if c.nodeV1ClientCreator == nil {
+		return nil, errors.New("nodeV1ClientCreate is nil")
+	}
+
+	nodeClient, closer, err := c.nodeV1ClientCreator(c.addr, c.metricsManager)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err := closer.Close()
+		if err != nil {
+			klog.Errorf("error closing node client: %v", err)
+		}
+	}()
+
+	req := &csipbv1.NodeGetStorageHealthRequest{
+		Secrets: secrets,
+	}
+	resp, err := nodeClient.NodeGetStorageHealth(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return mapStorageBackendHealth(resp.GetBackendHealth())
+}
+
+func mapVolumeHealthConditions(vh *csipbv1.VolumeHealth) []api.VolumeHealthCondition {
+	if vh == nil {
+		return nil
+	}
+	entries := vh.GetHealthStatuses()
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]api.VolumeHealthCondition, 0, min(len(entries), maxVolumeHealthConditions))
+	type conditionKey struct {
+		status api.VolumeHealthStatusType
+		reason string
+	}
+	seen := make(map[conditionKey]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry == nil {
+			continue
+		}
+		status := mapVolumeHealthStatus(entry.GetStatus())
+		reason := mapHealthReason(entry.GetReason())
+		key := conditionKey{status: status, reason: reason}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, api.VolumeHealthCondition{
+			Status:  status,
+			Reason:  reason,
+			Message: truncateHealthMessage(entry.GetMessage()),
+		})
+		if len(out) == maxVolumeHealthConditions {
+			break
+		}
+	}
+	return out
+}
+
+func mapHealthReason(reason string) string {
+	if len(reason) == 0 || len(reason) > maxHealthReasonLen || len(metav1validation.IsValidConditionReason(reason)) > 0 {
+		klog.V(4).Info(log("replacing invalid health reason %q with %q", reason, invalidHealthReason))
+		return invalidHealthReason
+	}
+	return reason
+}
+
+// truncateHealthMessage cuts message to the API limit without splitting
+// a multi-byte UTF-8 character.
+func truncateHealthMessage(message string) string {
+	if len(message) <= maxHealthMessageLen {
+		return message
+	}
+	n := maxHealthMessageLen
+	for n > 0 && !utf8.RuneStart(message[n]) {
+		n--
+	}
+	return message[:n]
+}
+
+func mapVolumeHealthStatus(status csipbv1.VolumeHealthErrorType) api.VolumeHealthStatusType {
+	switch status {
+	case csipbv1.VolumeHealthErrorType_INACCESSIBLE:
+		return api.VolumeHealthInaccessible
+	case csipbv1.VolumeHealthErrorType_DATA_LOSS:
+		return api.VolumeHealthDataLoss
+	case csipbv1.VolumeHealthErrorType_DEGRADED:
+		return api.VolumeHealthDegraded
+	default:
+		return api.VolumeHealthUnknown
+	}
+}
+
+func mapStorageBackendHealth(entries []*csipbv1.NodeGetStorageHealthResponse_StorageBackendHealth) ([]storagev1.StorageHealthCondition, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]storagev1.StorageHealthCondition, 0, len(entries))
+	for i, entry := range entries {
+		if entry == nil {
+			continue
+		}
+		condition := storagev1.StorageHealthCondition{
+			Status:  mapStorageHealthStatus(entry.GetStatus()),
+			Reason:  mapHealthReason(entry.GetReason()),
+			Message: truncateHealthMessage(entry.GetMessage()),
+		}
+		if capability := entry.GetVolumeCapability(); capability != nil {
+			accessMode, volumeMode, err := mapStorageHealthVolumeCapability(capability)
+			if err != nil {
+				return nil, fmt.Errorf("NodeGetStorageHealth condition %d has invalid volume capability: %w", i, err)
+			}
+			condition.AccessMode = &accessMode
+			condition.VolumeMode = &volumeMode
+		}
+		out = append(out, condition)
+		if len(out) == maxStorageHealthConditions {
+			break
+		}
+	}
+	return out, nil
+}
+
+func mapStorageHealthVolumeCapability(capability *csipbv1.VolumeCapability) (api.PersistentVolumeAccessMode, api.PersistentVolumeMode, error) {
+	var volumeMode api.PersistentVolumeMode
+	switch capability.GetAccessType().(type) {
+	case *csipbv1.VolumeCapability_Block:
+		volumeMode = api.PersistentVolumeBlock
+	case *csipbv1.VolumeCapability_Mount:
+		volumeMode = api.PersistentVolumeFilesystem
+	default:
+		return "", "", errors.New("access type is required")
+	}
+
+	if capability.GetAccessMode() == nil {
+		return "", "", errors.New("access mode is required")
+	}
+	var accessMode api.PersistentVolumeAccessMode
+	switch capability.GetAccessMode().GetMode() {
+	case csipbv1.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		csipbv1.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+		csipbv1.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:
+		accessMode = api.ReadWriteOnce
+	case csipbv1.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER:
+		accessMode = api.ReadWriteOncePod
+	case csipbv1.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
+		accessMode = api.ReadOnlyMany
+	case csipbv1.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER,
+		csipbv1.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER:
+		accessMode = api.ReadWriteMany
+	default:
+		return "", "", fmt.Errorf("unsupported access mode %q", capability.GetAccessMode().GetMode())
+	}
+	return accessMode, volumeMode, nil
+}
+
+func mapStorageHealthStatus(status csipbv1.StorageHealthErrorType) storagev1.StorageHealthStatusType {
+	switch status {
+	case csipbv1.StorageHealthErrorType_STORAGE_UNREACHABLE:
+		return storagev1.StorageUnreachable
+	case csipbv1.StorageHealthErrorType_STORAGE_DEGRADED:
+		return storagev1.StorageDegraded
+	default:
+		return storagev1.StorageHealthUnknown
+	}
 }
 
 func (c *csiDriverClient) NodeSupportsVolumeMountGroup(ctx context.Context) (bool, error) {
 	return c.nodeSupportsCapability(ctx, csipbv1.NodeServiceCapability_RPC_VOLUME_MOUNT_GROUP)
+}
+
+func (c *csiDriverClient) NodeSupportsNodeInfoFromController(ctx context.Context) (bool, error) {
+	return c.nodeSupportsCapability(ctx, csipbv1.NodeServiceCapability_RPC_NODE_INFO_FROM_CONTROLLER)
 }
 
 func (c *csiDriverClient) nodeSupportsCapability(ctx context.Context, capabilityType csipbv1.NodeServiceCapability_RPC_Type) (bool, error) {

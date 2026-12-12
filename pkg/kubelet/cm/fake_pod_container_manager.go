@@ -30,6 +30,8 @@ type FakePodContainerManager struct {
 	sync.Mutex
 	CalledFunctions []string
 	Cgroups         map[types.UID]CgroupName
+	// PodCgroupConfigs is returned by GetPodCgroupConfig, keyed by resource name.
+	PodCgroupConfigs map[v1.ResourceName]*ResourceConfig
 }
 
 var _ PodContainerManager = &FakePodContainerManager{}
@@ -87,7 +89,7 @@ func (m *FakePodContainerManager) ReduceCPULimits(_ klog.Logger, _ CgroupName) e
 	return nil
 }
 
-func (m *FakePodContainerManager) GetAllPodsFromCgroups() (map[types.UID]CgroupName, error) {
+func (m *FakePodContainerManager) GetAllPodsFromCgroups(_ klog.Logger) (map[types.UID]CgroupName, error) {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "GetAllPodsFromCgroups")
@@ -99,7 +101,7 @@ func (m *FakePodContainerManager) GetAllPodsFromCgroups() (map[types.UID]CgroupN
 	return grp, nil
 }
 
-func (m *FakePodContainerManager) IsPodCgroup(cgroupfs string) (bool, types.UID) {
+func (m *FakePodContainerManager) IsPodCgroup(_ string) (bool, types.UID) {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "IsPodCgroup")
@@ -113,14 +115,14 @@ func (cm *FakePodContainerManager) GetPodCgroupMemoryUsage(_ *v1.Pod) (uint64, e
 	return 0, nil
 }
 
-func (cm *FakePodContainerManager) GetPodCgroupConfig(_ *v1.Pod, _ v1.ResourceName) (*ResourceConfig, error) {
+func (cm *FakePodContainerManager) GetPodCgroupConfig(_ *v1.Pod, resource v1.ResourceName) (*ResourceConfig, error) {
 	cm.Lock()
 	defer cm.Unlock()
 	cm.CalledFunctions = append(cm.CalledFunctions, "GetPodCgroupConfig")
-	return nil, nil
+	return cm.PodCgroupConfigs[resource], nil
 }
 
-func (cm *FakePodContainerManager) SetPodCgroupConfig(_ klog.Logger, pod *v1.Pod, resourceConfig *ResourceConfig) error {
+func (cm *FakePodContainerManager) SetPodCgroupConfig(_ klog.Logger, _ *v1.Pod, _ *ResourceConfig) error {
 	cm.Lock()
 	defer cm.Unlock()
 	cm.CalledFunctions = append(cm.CalledFunctions, "SetPodCgroupConfig")

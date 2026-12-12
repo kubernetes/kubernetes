@@ -247,7 +247,11 @@ func (kvh *kubeletVolumeHost) GetSecretFunc() func(namespace, name string) (*v1.
 
 func (kvh *kubeletVolumeHost) GetConfigMapFunc() func(namespace, name string) (*v1.ConfigMap, error) {
 	if kvh.configMapManager != nil {
-		return kvh.configMapManager.GetConfigMap
+		return func(namespace, name string) (*v1.ConfigMap, error) {
+			// Use context.TODO() because we currently do not have a proper context to pass in.
+			// This should be replaced with an appropriate context when refactoring this function to accept a context parameter.
+			return kvh.configMapManager.GetConfigMap(context.TODO(), namespace, name)
+		}
 	}
 	return func(namespace, name string) (*v1.ConfigMap, error) {
 		return nil, fmt.Errorf("not supported due to running kubelet in standalone mode")
@@ -262,12 +266,12 @@ func (kvh *kubeletVolumeHost) DeleteServiceAccountTokenFunc() func(podUID types.
 	return kvh.tokenManager.DeleteServiceAccountToken
 }
 
-func (kvh *kubeletVolumeHost) GetTrustAnchorsByName(name string, allowMissing bool) ([]byte, error) {
-	return kvh.clusterTrustBundleManager.GetTrustAnchorsByName(name, allowMissing)
+func (kvh *kubeletVolumeHost) GetTrustAnchorsByName(ctx context.Context, name string, allowMissing bool) ([]byte, error) {
+	return kvh.clusterTrustBundleManager.GetTrustAnchorsByName(ctx, name, allowMissing)
 }
 
-func (kvh *kubeletVolumeHost) GetTrustAnchorsBySigner(signerName string, labelSelector *metav1.LabelSelector, allowMissing bool) ([]byte, error) {
-	return kvh.clusterTrustBundleManager.GetTrustAnchorsBySigner(signerName, labelSelector, allowMissing)
+func (kvh *kubeletVolumeHost) GetTrustAnchorsBySigner(ctx context.Context, signerName string, labelSelector *metav1.LabelSelector, allowMissing bool) ([]byte, error) {
+	return kvh.clusterTrustBundleManager.GetTrustAnchorsBySigner(ctx, signerName, labelSelector, allowMissing)
 }
 
 func (kvh *kubeletVolumeHost) GetPodCertificateCredentialBundle(ctx context.Context, namespace, podName, podUID, volumeName string, sourceIndex int) ([]byte, []byte, error) {

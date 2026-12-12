@@ -27,6 +27,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	apitesting "k8s.io/kubernetes/pkg/api/testing"
+	"k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 	registry "k8s.io/kubernetes/pkg/registry/scheduling/podgroup"
@@ -59,6 +60,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		input                           scheduling.PodGroup
 		enableTopologyAwareScheduling   bool
 		enableDRAWorkloadResourceClaims bool
+		enableCompositePodGroup         bool
 		expectedErrs                    field.ErrorList
 	}{
 		"valid": {
@@ -77,36 +79,39 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 			input:        mkValidPodGroup(setPodGroupMinCount(-1)),
 			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "schedulingPolicy", "gang", "minCount"), nil, "").WithOrigin("minimum")},
 		},
-		"no podGroupTemplateRef": {
-			input: mkValidPodGroup(unsetPodGroupTemplateRef()),
+		"no workloadRef": {
+			input: mkValidPodGroup(unsetWorkloadRef()),
 		},
-		"empty podGroupTemplateRef": {
-			input:        mkValidPodGroup(setEmptyPodGroupTemplateRef()),
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "podGroupTemplateRef"), nil, "").WithOrigin("union")},
+		"empty workloadRef": {
+			input: mkValidPodGroup(setEmptyWorkloadRef()),
+			expectedErrs: field.ErrorList{
+				field.Required(field.NewPath("spec", "workloadRef", "workloadName"), ""),
+				field.Required(field.NewPath("spec", "workloadRef", "templateName"), ""),
+			},
 		},
-		"podGroupTemplateRef with empty template name": {
-			input:        mkValidPodGroup(setPodGroupTemplateRef("", "workload")),
-			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec", "podGroupTemplateRef", "workload", "podGroupTemplateName"), "")},
+		"workloadRef with empty template name": {
+			input:        mkValidPodGroup(setWorkloadRef("", "workload")),
+			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec", "workloadRef", "templateName"), "")},
 		},
-		"podGroupTemplateRef invalid template name": {
-			input:        mkValidPodGroup(setPodGroupTemplateRef("temp/late", "workload")),
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "podGroupTemplateRef", "workload", "podGroupTemplateName"), nil, "").WithOrigin("format=k8s-short-name")},
+		"workloadRef invalid template name": {
+			input:        mkValidPodGroup(setWorkloadRef("temp/late", "workload")),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "workloadRef", "templateName"), nil, "").WithOrigin("format=k8s-short-name")},
 		},
-		"podGroupTemplateRef with empty workload name": {
-			input:        mkValidPodGroup(setPodGroupTemplateRef("template", "")),
-			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec", "podGroupTemplateRef", "workload", "workloadName"), "")},
+		"workloadRef with empty workload name": {
+			input:        mkValidPodGroup(setWorkloadRef("template", "")),
+			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec", "workloadRef", "workloadName"), "")},
 		},
-		"podGroupTemplateRef invalid workload name": {
-			input:        mkValidPodGroup(setPodGroupTemplateRef("template", "work/load")),
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "podGroupTemplateRef", "workload", "workloadName"), nil, "").WithOrigin("format=k8s-long-name")},
+		"workloadRef invalid workload name": {
+			input:        mkValidPodGroup(setWorkloadRef("template", "work/load")),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "workloadRef", "workloadName"), nil, "").WithOrigin("format=k8s-long-name")},
 		},
-		"podGroupTemplateRef too long workload name": {
-			input:        mkValidPodGroup(setPodGroupTemplateRef("template", strings.Repeat("g", 254))),
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "podGroupTemplateRef", "workload", "workloadName"), nil, "").WithOrigin("format=k8s-long-name")},
+		"workloadRef too long workload name": {
+			input:        mkValidPodGroup(setWorkloadRef("template", strings.Repeat("g", 254))),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "workloadRef", "workloadName"), nil, "").WithOrigin("format=k8s-long-name")},
 		},
-		"podGroupTemplateRef too long template name": {
-			input:        mkValidPodGroup(setPodGroupTemplateRef(strings.Repeat("g", 254), "workload")),
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "podGroupTemplateRef", "workload", "podGroupTemplateName"), nil, "").WithOrigin("format=k8s-short-name")},
+		"workloadRef too long template name": {
+			input:        mkValidPodGroup(setWorkloadRef(strings.Repeat("g", 254), "workload")),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "workloadRef", "templateName"), nil, "").WithOrigin("format=k8s-short-name")},
 		},
 		"policy with neither basic nor gang": {
 			input:        mkValidPodGroup(clearPodGroupPolicy()),
@@ -169,6 +174,25 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		"pod group disruption mode": {
 			input: mkValidPodGroup(setDisruptionModeAll()),
 		},
+		"basic policy with disruption mode all": {
+			input: mkValidPodGroup(setBasicPolicy(), setDisruptionModeAll()),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "disruptionMode"), nil, `cannot have "all" disruption mode when scheduling policy is other than "gang"`).MarkFromImperative(),
+			},
+		},
+		"neither basic nor gang policy with disruption mode all": {
+			input: mkValidPodGroup(clearPodGroupPolicy(), setDisruptionModeAll()),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "schedulingPolicy"), nil, "").WithOrigin("union"),
+				field.Invalid(field.NewPath("spec", "disruptionMode"), nil, `cannot have "all" disruption mode when scheduling policy is other than "gang"`).MarkFromImperative(),
+			},
+		},
+		"both basic and gang policy with disruption mode all": {
+			input: mkValidPodGroup(setBothPolicies(), setDisruptionModeAll()),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "schedulingPolicy"), nil, "").WithOrigin("union"),
+			},
+		},
 		"disruption mode with neither single nor all": {
 			input:        mkValidPodGroup(setDisruptionModeNeither()),
 			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "disruptionMode"), nil, "").WithOrigin("union")},
@@ -196,11 +220,26 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		"valid negative priority": {
 			input: mkValidPodGroup(setPriority(-2147483648)),
 		},
-		"too high priority": {
+		"valid priority above user-defined maximum": {
 			input: mkValidPodGroup(setPriority(scheduling.HighestUserDefinablePriority + 1)),
+		},
+		"valid system-cluster-critical priority": {
+			input: mkValidPodGroup(setPriority(scheduling.SystemCriticalPriority)),
+		},
+		"valid system-node-critical priority": {
+			input: mkValidPodGroup(setPriority(scheduling.SystemCriticalPriority + 1000)),
+		},
+		"valid preemption policy (Never)": {
+			input: mkValidPodGroup(setPreemptionPolicy(scheduling.PreemptNever)),
+		},
+		"invalid preemption policy": {
+			input: mkValidPodGroup(setPreemptionPolicy(scheduling.PreemptionPolicy("Invalid"))),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "priority"), nil, "").WithOrigin("maximum"),
+				field.NotSupported(field.NewPath("spec", "preemptionPolicy"), core.PreemptionPolicy("Invalid"), []string{"Never", "PreemptLowerPriority"}),
 			},
+		},
+		"pod group without preemption policy": {
+			input: mkValidPodGroup(clearPreemptionPolicy()),
 		},
 		"ok resourceClaimName reference": {
 			input: mkValidPodGroup(addResourceClaims(scheduling.PodGroupResourceClaim{Name: "claim", ResourceClaimName: new("resource-claim")})),
@@ -291,6 +330,27 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				field.Required(field.NewPath("spec", "resourceClaims").Index(0).Child("name"), ""),
 			},
 		},
+		"correct parentCompositePodGroupName": {
+			input:                         mkValidPodGroup(setParentCompositePodGroupName("my-parent")),
+			enableCompositePodGroup:       true,
+			enableTopologyAwareScheduling: true,
+		},
+		"forbidden parentCompositePodGroupName (feature disabled)": {
+			input:        mkValidPodGroup(setParentCompositePodGroupName("my-parent")),
+			expectedErrs: field.ErrorList{field.Forbidden(field.NewPath("spec", "parentCompositePodGroupName"), "")},
+		},
+		"invalid parentCompositePodGroupName": {
+			input:                         mkValidPodGroup(setParentCompositePodGroupName("invalid/name")),
+			enableCompositePodGroup:       true,
+			enableTopologyAwareScheduling: true,
+			expectedErrs:                  field.ErrorList{field.Invalid(field.NewPath("spec", "parentCompositePodGroupName"), nil, "").WithOrigin("format=k8s-long-name")},
+		},
+		"dependentRequired missing workloadRef when parent is set": {
+			input:                         mkValidPodGroup(setParentCompositePodGroupName("my-parent"), unsetWorkloadRef()),
+			enableCompositePodGroup:       true,
+			enableTopologyAwareScheduling: true,
+			expectedErrs:                  field.ErrorList{field.Required(field.NewPath("spec", "workloadRef"), "").WithOrigin("dependentRequired").MarkBeta()},
+		},
 	}
 	for k, tc := range testCases {
 		t.Run(k, func(t *testing.T) {
@@ -298,10 +358,14 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				features.GenericWorkload:                 true,
 				features.TopologyAwareWorkloadScheduling: tc.enableTopologyAwareScheduling,
 				features.DRAWorkloadResourceClaims:       tc.enableDRAWorkloadResourceClaims,
+				features.CompositePodGroup:               tc.enableCompositePodGroup,
 			})
 			apitesting.VerifyValidationEquivalence(t, ctx, &tc.input, strategy, tc.expectedErrs)
 		})
 	}
+
+	obj := mkValidPodGroup()
+	meta.RunObjectMetaTestCases(t, ctx, &obj, strategy, meta.WithStringentFinalizerValidation())
 }
 
 func TestDeclarativeValidateUpdate(t *testing.T) {
@@ -328,42 +392,47 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 		updateObj                       scheduling.PodGroup
 		enableTopologyAwareScheduling   bool
 		enableDRAWorkloadResourceClaims bool
+		enableCompositePodGroup         bool
 		expectedErrs                    field.ErrorList
 	}{
 		"valid update": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
-			updateObj: mkValidPodGroup(setResourceVersion("1")),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setLabel("foo", "bar")),
+		},
+		"valid update with existing basic policy and disruption mode all": {
+			oldObj:    mkValidPodGroup(setResourceVersion("1"), setBasicPolicy(), setDisruptionModeAll()),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setBasicPolicy(), setDisruptionModeAll(), setLabel("foo", "bar")),
 		},
 		"valid update minCount": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
 			updateObj: mkValidPodGroup(setResourceVersion("1"), setPodGroupMinCount(10)),
 		},
-		"invalid update empty podGroupTemplateRef": {
+		"invalid update empty workloadRef": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
-			updateObj: mkValidPodGroup(setResourceVersion("1"), setEmptyPodGroupTemplateRef()),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setEmptyWorkloadRef()),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "podGroupTemplateRef"), nil, "").WithOrigin("immutable"),
+				field.Invalid(field.NewPath("spec", "workloadRef"), nil, "").WithOrigin("immutable"),
 			},
 		},
-		"invalid update unset podGroupTemplateRef": {
+		"invalid update unset workloadRef": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
-			updateObj: mkValidPodGroup(setResourceVersion("1"), unsetPodGroupTemplateRef()),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), unsetWorkloadRef()),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "podGroupTemplateRef"), nil, "").WithOrigin("immutable"),
+				field.Invalid(field.NewPath("spec", "workloadRef"), nil, "").WithOrigin("immutable"),
 			},
 		},
-		"invalid update change podGroupTemplateRef template name": {
+		"invalid update change workloadRef template name": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
-			updateObj: mkValidPodGroup(setResourceVersion("1"), setPodGroupTemplateRef("other-template", "workload")),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setWorkloadRef("other-template", "workload")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "podGroupTemplateRef"), nil, "").WithOrigin("immutable"),
+				field.Invalid(field.NewPath("spec", "workloadRef"), nil, "").WithOrigin("immutable"),
 			},
 		},
-		"invalid update change podGroupTemplateRef workload name": {
+		"invalid update change workloadRef workload name": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
-			updateObj: mkValidPodGroup(setResourceVersion("1"), setPodGroupTemplateRef("template", "other-workload")),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setWorkloadRef("template", "other-workload")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "podGroupTemplateRef"), nil, "").WithOrigin("immutable"),
+				field.Invalid(field.NewPath("spec", "workloadRef"), nil, "").WithOrigin("immutable"),
 			},
 		},
 		"invalid update with neither basic nor gang": {
@@ -382,6 +451,13 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 				field.Invalid(field.NewPath("spec", "schedulingPolicy", "basic"), nil, "").WithOrigin("immutable"),
 			},
 		},
+		"invalid update of gang minCount to 0": {
+			oldObj:    mkValidPodGroup(setResourceVersion("1")),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setPodGroupMinCount(0)),
+			expectedErrs: field.ErrorList{
+				field.Required(field.NewPath("spec", "schedulingPolicy", "gang", "minCount"), ""),
+			},
+		},
 		"invalid update of gang minCount": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1")),
 			updateObj: mkValidPodGroup(setResourceVersion("1"), setPodGroupMinCount(-1)),
@@ -397,13 +473,37 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 				field.Invalid(field.NewPath("spec", "schedulingPolicy", "gang"), nil, "").WithOrigin("update"),
 			},
 		},
+		"invalid update from basic to gang policy": {
+			oldObj:    mkValidPodGroup(setResourceVersion("1"), setBasicPolicy()),
+			updateObj: mkValidPodGroup(setResourceVersion("1")),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "schedulingPolicy", "basic"), nil, "").WithOrigin("immutable"),
+				field.Invalid(field.NewPath("spec", "schedulingPolicy", "gang"), nil, "").WithOrigin("update"),
+			},
+		},
+		"invalid update from basic policy with neither basic nor gang": {
+			oldObj:    mkValidPodGroup(setResourceVersion("1"), setBasicPolicy()),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), clearPodGroupPolicy()),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "schedulingPolicy"), nil, "").WithOrigin("union"),
+				field.Invalid(field.NewPath("spec", "schedulingPolicy", "basic"), nil, "").WithOrigin("immutable"),
+			},
+		},
+		"invalid update from basic policy with both basic and gang": {
+			oldObj:    mkValidPodGroup(setResourceVersion("1"), setBasicPolicy()),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), setBothPolicies()),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "schedulingPolicy"), nil, "").WithOrigin("union"),
+				field.Invalid(field.NewPath("spec", "schedulingPolicy", "gang"), nil, "").WithOrigin("update"),
+			},
+		},
 		"valid update with unchanged scheduling constraints and TAS disabled": {
 			oldObj:    mkValidPodGroup(setResourceVersion("1"), addTopologyConstraint("foo")),
-			updateObj: mkValidPodGroup(setResourceVersion("1"), addTopologyConstraint("foo")),
+			updateObj: mkValidPodGroup(setResourceVersion("1"), addTopologyConstraint("foo"), setLabel("foo", "bar")),
 		},
 		"valid update with unchanged scheduling constraints": {
 			oldObj:                        mkValidPodGroup(setResourceVersion("1"), addTopologyConstraint("foo")),
-			updateObj:                     mkValidPodGroup(setResourceVersion("1"), addTopologyConstraint("foo")),
+			updateObj:                     mkValidPodGroup(setResourceVersion("1"), addTopologyConstraint("foo"), setLabel("foo", "bar")),
 			enableTopologyAwareScheduling: true,
 		},
 		"invalid update to scheduling constraints": {
@@ -503,6 +603,23 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 			updateObj:    mkValidPodGroup(setResourceVersion("1"), setPriority(2000)),
 			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "priority"), nil, "").WithOrigin("immutable")},
 		},
+		"invalid update of preemption policy": {
+			oldObj:       mkValidPodGroup(setResourceVersion("1"), setPreemptionPolicy(scheduling.PreemptNever)),
+			updateObj:    mkValidPodGroup(setResourceVersion("1"), setPreemptionPolicy(scheduling.PreemptLowerPriority)),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "preemptionPolicy"), nil, "").WithOrigin("immutable")},
+		},
+		"invalid clearing of preemption policy": {
+			oldObj:       mkValidPodGroup(setResourceVersion("1"), setPreemptionPolicy(scheduling.PreemptNever)),
+			updateObj:    mkValidPodGroup(setResourceVersion("1"), clearPreemptionPolicy()),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "preemptionPolicy"), nil, "").WithOrigin("immutable")},
+		},
+		"invalid update of parentCompositePodGroupName": {
+			oldObj:                        mkValidPodGroup(setResourceVersion("1")),
+			updateObj:                     mkValidPodGroup(setResourceVersion("1"), setParentCompositePodGroupName("new-parent")),
+			enableTopologyAwareScheduling: true,
+			enableCompositePodGroup:       true,
+			expectedErrs:                  field.ErrorList{field.Invalid(field.NewPath("spec", "parentCompositePodGroupName"), "new-parent", "").WithOrigin("immutable")},
+		},
 	}
 	for k, tc := range testCases {
 		t.Run(k, func(t *testing.T) {
@@ -510,11 +627,15 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 				features.GenericWorkload:                 true,
 				features.TopologyAwareWorkloadScheduling: tc.enableTopologyAwareScheduling,
 				features.DRAWorkloadResourceClaims:       tc.enableDRAWorkloadResourceClaims,
+				features.CompositePodGroup:               tc.enableCompositePodGroup,
 			})
 			strategy := registry.NewStrategy()
 			apitesting.VerifyUpdateValidationEquivalence(t, ctx, &tc.updateObj, &tc.oldObj, strategy, tc.expectedErrs)
 		})
 	}
+
+	updateObj := mkValidPodGroup()
+	meta.RunObjectMetaUpdateTestCases(t, ctx, &updateObj, registry.NewStrategy(), meta.WithStringentFinalizerValidation())
 }
 
 func TestDeclarativeValidateStatusUpdate(t *testing.T) {
@@ -654,11 +775,9 @@ func mkValidPodGroup(tweaks ...func(pg *scheduling.PodGroup)) scheduling.PodGrou
 	obj := scheduling.PodGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "podgroup", Namespace: "ns"},
 		Spec: scheduling.PodGroupSpec{
-			PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-				Workload: &scheduling.WorkloadPodGroupTemplateReference{
-					WorkloadName:         "workload",
-					PodGroupTemplateName: "template",
-				},
+			WorkloadRef: &scheduling.WorkloadReference{
+				WorkloadName: "workload",
+				TemplateName: "template",
 			},
 			SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
 				Gang: &scheduling.GangSchedulingPolicy{
@@ -682,15 +801,15 @@ func setResourceVersion(v string) func(obj *scheduling.PodGroup) {
 	}
 }
 
-func unsetPodGroupTemplateRef() func(obj *scheduling.PodGroup) {
+func unsetWorkloadRef() func(obj *scheduling.PodGroup) {
 	return func(obj *scheduling.PodGroup) {
-		obj.Spec.PodGroupTemplateRef = nil
+		obj.Spec.WorkloadRef = nil
 	}
 }
 
-func setEmptyPodGroupTemplateRef() func(obj *scheduling.PodGroup) {
+func setEmptyWorkloadRef() func(obj *scheduling.PodGroup) {
 	return func(obj *scheduling.PodGroup) {
-		obj.Spec.PodGroupTemplateRef = &scheduling.PodGroupTemplateReference{}
+		obj.Spec.WorkloadRef = &scheduling.WorkloadReference{}
 	}
 }
 
@@ -723,13 +842,11 @@ func setBothPolicies() func(obj *scheduling.PodGroup) {
 	}
 }
 
-func setPodGroupTemplateRef(templateName, workloadName string) func(obj *scheduling.PodGroup) {
+func setWorkloadRef(templateName, workloadName string) func(obj *scheduling.PodGroup) {
 	return func(obj *scheduling.PodGroup) {
-		obj.Spec.PodGroupTemplateRef = &scheduling.PodGroupTemplateReference{
-			Workload: &scheduling.WorkloadPodGroupTemplateReference{
-				PodGroupTemplateName: templateName,
-				WorkloadName:         workloadName,
-			},
+		obj.Spec.WorkloadRef = &scheduling.WorkloadReference{
+			TemplateName: templateName,
+			WorkloadName: workloadName,
 		}
 	}
 }
@@ -818,6 +935,12 @@ func setDisruptionModeBoth() func(obj *scheduling.PodGroup) {
 	}
 }
 
+func clearDisruptionMode() func(obj *scheduling.PodGroup) {
+	return func(obj *scheduling.PodGroup) {
+		obj.Spec.DisruptionMode = nil
+	}
+}
+
 func setPriorityClassName(priorityClassName string) func(obj *scheduling.PodGroup) {
 	return func(obj *scheduling.PodGroup) {
 		obj.Spec.PriorityClassName = priorityClassName
@@ -830,8 +953,29 @@ func setPriority(priority int32) func(obj *scheduling.PodGroup) {
 	}
 }
 
-func clearDisruptionMode() func(obj *scheduling.PodGroup) {
+func setPreemptionPolicy(policy scheduling.PreemptionPolicy) func(obj *scheduling.PodGroup) {
 	return func(obj *scheduling.PodGroup) {
-		obj.Spec.DisruptionMode = nil
+		obj.Spec.PreemptionPolicy = &policy
+	}
+}
+
+func clearPreemptionPolicy() func(obj *scheduling.PodGroup) {
+	return func(obj *scheduling.PodGroup) {
+		obj.Spec.PreemptionPolicy = nil
+	}
+}
+
+func setParentCompositePodGroupName(name string) func(obj *scheduling.PodGroup) {
+	return func(obj *scheduling.PodGroup) {
+		obj.Spec.ParentCompositePodGroupName = &name
+	}
+}
+
+func setLabel(k, v string) func(obj *scheduling.PodGroup) {
+	return func(obj *scheduling.PodGroup) {
+		if obj.Labels == nil {
+			obj.Labels = make(map[string]string)
+		}
+		obj.Labels[k] = v
 	}
 }

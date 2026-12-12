@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	cadvisorapiv1 "github.com/google/cadvisor/info/v1"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,16 +38,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/component-base/featuregate"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/version"
 	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	kubecontainertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/util/sliceutils"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	netutils "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 )
@@ -444,7 +444,7 @@ func TestMachineInfo(t *testing.T) {
 		node                                 *v1.Node
 		maxPods                              int
 		podsPerCore                          int
-		machineInfo                          *cadvisorapiv1.MachineInfo
+		machineInfo                          *cadvisorapi.MachineInfo
 		machineInfoError                     error
 		capacity                             v1.ResourceList
 		devicePluginResourceCapacity         dprc
@@ -452,13 +452,12 @@ func TestMachineInfo(t *testing.T) {
 		expectNode                           *v1.Node
 		expectEvents                         []testEvent
 		disableLocalStorageCapacityIsolation bool
-		featureGateDependencies              []featuregate.Feature
 	}{
 		{
 			desc:    "machine identifiers, basic capacity and allocatable",
 			node:    &v1.Node{},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				MachineID:      "MachineID",
 				SystemUUID:     "SystemUUID",
 				NumCores:       2,
@@ -488,7 +487,7 @@ func TestMachineInfo(t *testing.T) {
 			node:        &v1.Node{},
 			maxPods:     10,
 			podsPerCore: 4,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -512,7 +511,7 @@ func TestMachineInfo(t *testing.T) {
 			node:        &v1.Node{},
 			maxPods:     10,
 			podsPerCore: 6,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -535,7 +534,7 @@ func TestMachineInfo(t *testing.T) {
 			desc:    "allocatable should equal capacity minus reservations",
 			node:    &v1.Node{},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -573,7 +572,7 @@ func TestMachineInfo(t *testing.T) {
 				},
 			},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -605,7 +604,7 @@ func TestMachineInfo(t *testing.T) {
 				},
 			},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -636,7 +635,7 @@ func TestMachineInfo(t *testing.T) {
 				},
 			},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -661,7 +660,7 @@ func TestMachineInfo(t *testing.T) {
 			desc:    "ephemeral storage is reflected in capacity and allocatable",
 			node:    &v1.Node{},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -689,7 +688,7 @@ func TestMachineInfo(t *testing.T) {
 			desc:    "ephemeral storage is not reflected in capacity and allocatable because localStorageCapacityIsolation is disabled",
 			node:    &v1.Node{},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -718,7 +717,7 @@ func TestMachineInfo(t *testing.T) {
 			desc:    "device plugin resources are reflected in capacity and allocatable",
 			node:    &v1.Node{},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -757,7 +756,7 @@ func TestMachineInfo(t *testing.T) {
 				},
 			},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -791,7 +790,7 @@ func TestMachineInfo(t *testing.T) {
 				},
 			},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				NumCores:       2,
 				MemoryCapacity: 1024,
 			},
@@ -842,7 +841,7 @@ func TestMachineInfo(t *testing.T) {
 				},
 			},
 			maxPods: 110,
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				BootID:         "bar",
 				NumCores:       2,
 				MemoryCapacity: 1024,
@@ -875,7 +874,7 @@ func TestMachineInfo(t *testing.T) {
 		{
 			desc: "with swap info",
 			node: &v1.Node{},
-			machineInfo: &cadvisorapiv1.MachineInfo{
+			machineInfo: &cadvisorapi.MachineInfo{
 				SwapCapacity: uint64(20 * 1024 * 1024 * 1024),
 			},
 			expectNode: &v1.Node{
@@ -897,32 +896,19 @@ func TestMachineInfo(t *testing.T) {
 					},
 				},
 			},
-			featureGateDependencies: []featuregate.Feature{features.NodeSwap},
 		},
 	}
 
 	for _, tc := range cases {
-		featureGatesMissing := false
-		for _, featureGateDependency := range tc.featureGateDependencies {
-			if !utilfeature.DefaultFeatureGate.Enabled(featureGateDependency) {
-				featureGatesMissing = true
-				break
-			}
-		}
-
-		if featureGatesMissing {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			ctx := ktesting.Init(t)
-			machineInfoFunc := func() (*cadvisorapiv1.MachineInfo, error) {
+			machineInfoFunc := func() (*cadvisorapi.MachineInfo, error) {
 				return tc.machineInfo, tc.machineInfoError
 			}
-			capacityFunc := func(localStorageCapacityIsolation bool) v1.ResourceList {
+			capacityFunc := func(_ klog.Logger, localStorageCapacityIsolation bool) v1.ResourceList {
 				return tc.capacity
 			}
-			devicePluginResourceCapacityFunc := func() (v1.ResourceList, v1.ResourceList, []string) {
+			devicePluginResourceCapacityFunc := func(_ klog.Logger) (v1.ResourceList, v1.ResourceList, []string) {
 				c := tc.devicePluginResourceCapacity
 				return c.capacity, c.allocatable, c.inactive
 			}
@@ -938,9 +924,12 @@ func TestMachineInfo(t *testing.T) {
 					message:   message,
 				})
 			}
+			runningInUserNSFunc := func() *bool {
+				return nil
+			}
 			// construct setter
 			setter := MachineInfo(nodeName, tc.maxPods, tc.podsPerCore, machineInfoFunc, capacityFunc,
-				devicePluginResourceCapacityFunc, nodeAllocatableReservationFunc, recordEventFunc, tc.disableLocalStorageCapacityIsolation)
+				devicePluginResourceCapacityFunc, nodeAllocatableReservationFunc, recordEventFunc, runningInUserNSFunc, tc.disableLocalStorageCapacityIsolation)
 			// call setter on node
 			if err := setter(ctx, tc.node); err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -962,7 +951,7 @@ func TestVersionInfo(t *testing.T) {
 	cases := []struct {
 		desc                string
 		node                *v1.Node
-		versionInfo         *cadvisorapiv1.VersionInfo
+		versionInfo         *cadvisorapi.VersionInfo
 		versionInfoError    error
 		runtimeType         string
 		runtimeVersion      kubecontainer.Version
@@ -973,7 +962,7 @@ func TestVersionInfo(t *testing.T) {
 		{
 			desc: "versions set in node info",
 			node: &v1.Node{},
-			versionInfo: &cadvisorapiv1.VersionInfo{
+			versionInfo: &cadvisorapi.VersionInfo{
 				KernelVersion:      "KernelVersion",
 				ContainerOsVersion: "ContainerOSVersion",
 			},
@@ -1003,7 +992,7 @@ func TestVersionInfo(t *testing.T) {
 		{
 			desc:                "error getting runtime version results in Unknown runtime",
 			node:                &v1.Node{},
-			versionInfo:         &cadvisorapiv1.VersionInfo{},
+			versionInfo:         &cadvisorapi.VersionInfo{},
 			runtimeType:         "RuntimeType",
 			runtimeVersionError: fmt.Errorf("foo"),
 			expectNode: &v1.Node{
@@ -1019,7 +1008,7 @@ func TestVersionInfo(t *testing.T) {
 		{
 			desc: "DisableNodeKubeProxyVersion FeatureGate enable, versions set in node info",
 			node: &v1.Node{},
-			versionInfo: &cadvisorapiv1.VersionInfo{
+			versionInfo: &cadvisorapi.VersionInfo{
 				KernelVersion:      "KernelVersion",
 				ContainerOsVersion: "ContainerOSVersion",
 			},
@@ -1052,7 +1041,7 @@ func TestVersionInfo(t *testing.T) {
 					},
 				},
 			},
-			versionInfo: &cadvisorapiv1.VersionInfo{
+			versionInfo: &cadvisorapi.VersionInfo{
 				KernelVersion:      "KernelVersion",
 				ContainerOsVersion: "ContainerOSVersion",
 			},
@@ -1077,7 +1066,7 @@ func TestVersionInfo(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
 			ctx := ktesting.Init(t)
-			versionInfoFunc := func() (*cadvisorapiv1.VersionInfo, error) {
+			versionInfoFunc := func() (*cadvisorapi.VersionInfo, error) {
 				return tc.versionInfo, tc.versionInfoError
 			}
 			runtimeTypeFunc := func() string {
@@ -1154,7 +1143,7 @@ func TestImages(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
 			ctx := ktesting.Init(t)
-			imageListFunc := func() ([]kubecontainer.Image, error) {
+			imageListFunc := func(_ context.Context) ([]kubecontainer.Image, error) {
 				// today, imageListFunc is expected to return a sorted list,
 				// but we may choose to sort in the setter at some future point
 				// (e.g. if the image cache stopped sorting for us)
@@ -1953,5 +1942,48 @@ func makeDiskPressureCondition(pressure bool, transition, heartbeat time.Time) *
 		Message:            "kubelet has no disk pressure",
 		LastTransitionTime: metav1.NewTime(transition),
 		LastHeartbeatTime:  metav1.NewTime(heartbeat),
+	}
+}
+
+func TestRuntimeHandlersCgroupNamespaces(t *testing.T) {
+	handlers := []kubecontainer.RuntimeHandler{
+		{Name: "supported", SupportsRecursiveReadOnlyMounts: true, SupportsUserNamespaces: true, SupportsCgroupNamespaces: true},
+		{Name: "unsupported"},
+	}
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("CgroupNamespacesSupport=%v", enabled), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CgroupNamespacesSupport, enabled)
+			tCtx := ktesting.Init(t)
+			node := &v1.Node{}
+			require.NoError(t, RuntimeHandlers(func() []kubecontainer.RuntimeHandler { return handlers })(tCtx, node))
+
+			cgroupNamespaces := func(b bool) *bool {
+				if !enabled {
+					return nil
+				}
+				return new(b)
+			}
+			expected := []v1.NodeRuntimeHandler{
+				{
+					Name: "supported",
+					Features: &v1.NodeRuntimeHandlerFeatures{
+						RecursiveReadOnlyMounts: new(true),
+						UserNamespaces:          new(true),
+						CgroupNamespaces:        cgroupNamespaces(true),
+					},
+				},
+				{
+					Name: "unsupported",
+					Features: &v1.NodeRuntimeHandlerFeatures{
+						RecursiveReadOnlyMounts: new(false),
+						UserNamespaces:          new(false),
+						CgroupNamespaces:        cgroupNamespaces(false),
+					},
+				},
+			}
+			if diff := cmp.Diff(expected, node.Status.RuntimeHandlers); diff != "" {
+				t.Errorf("unexpected runtime handlers (-want, +got):\n%s", diff)
+			}
+		})
 	}
 }

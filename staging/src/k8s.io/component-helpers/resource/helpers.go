@@ -17,6 +17,7 @@ limitations under the License.
 package resource
 
 import (
+	"iter"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
@@ -39,8 +40,7 @@ type PodResourcesOptions struct {
 	// functions. All existing values in Reuse will be lost.
 	Reuse v1.ResourceList
 	// UseStatusResources indicates whether resources reported by the PodStatus should be considered
-	// when evaluating the pod resources. This MUST be false if the InPlacePodVerticalScaling
-	// feature is not enabled.
+	// when evaluating the pod resources.
 	UseStatusResources bool
 	// InPlacePodLevelResourcesVerticalScalingEnabled indicates whether resources reported by the
 	// PodStatus should be considered when evaluating the pod resources.
@@ -49,8 +49,6 @@ type PodResourcesOptions struct {
 	InPlacePodLevelResourcesVerticalScalingEnabled bool
 	// ExcludeOverhead controls if pod overhead is excluded from the calculation.
 	ExcludeOverhead bool
-	// ContainerFn is called with the effective resources required for each container within the pod.
-	ContainerFn func(res v1.ResourceList, containerType ContainerType)
 	// NonMissingContainerRequests if provided will replace any missing container level requests for the specified resources
 	// with the given values.  If the requests for those resources are explicitly set, even if zero, they will not be modified.
 	NonMissingContainerRequests v1.ResourceList
@@ -60,14 +58,14 @@ type PodResourcesOptions struct {
 	SkipPodLevelResources bool
 	// SkipContainerLevelResources
 	SkipContainerLevelResources bool
-	// Use node allocatable resource claim information from pod status to compute the effective pod resource request.
-	UseDRANodeAllocatableResourceClaimStatus bool
+	// Use the ExtraNodeAllocatableResources from pod status to compute the effective pod resources.
+	UseExtraNodeAllocatableResources bool
 }
 
-var supportedPodLevelResources = sets.New(v1.ResourceCPU, v1.ResourceMemory)
+var supportedPodLevelResources = sets.New(v1.ResourceCPU, v1.ResourceMemory, v1.ResourceHugePagesPrefix)
 
 func SupportedPodLevelResources() sets.Set[v1.ResourceName] {
-	return supportedPodLevelResources.Clone().Insert(v1.ResourceHugePagesPrefix)
+	return supportedPodLevelResources.Clone()
 }
 
 // IsSupportedPodLevelResources checks if a given resource is supported by pod-level
@@ -79,6 +77,7 @@ func IsSupportedPodLevelResource(name v1.ResourceName) bool {
 
 // IsPodLevelResourcesSet check if PodLevelResources pod-level resources are set.
 // It returns true if either the Requests or Limits maps are non-empty.
+// Note: keep this in sync with k8s.io/kubernetes/pkg/apis/core/helper.IsPodLevelResourcesSet
 func IsPodLevelResourcesSet(pod *v1.Pod) bool {
 	if pod.Spec.Resources == nil {
 		return false
@@ -143,6 +142,19 @@ func IsPodLevelLimitsSet(pod *v1.Pod) bool {
 	return false
 }
 
+// limitOnlyResources are resources that only support cgroup limits (e.g. swap, pids).
+// Requests must not be set and must not be defaulted from limits for these resources.
+// Keeping limitOnlyResources disjoint from supportedPodLevelResources and
+// standardContainerResources ensures that QoS, PodRequests/PodLimits aggregation,
+// defaultPodRequests, LimitRange, and ResourceQuota invariants remain untouched for all callers.
+var limitOnlyResources = sets.New(v1.ResourceSwap, v1.ResourcePID)
+
+// IsLimitOnlyResource returns true for resources that only support limits
+// (e.g. swap, pids). Requests must not be set or defaulted for these resources.
+func IsLimitOnlyResource(name v1.ResourceName) bool {
+	return limitOnlyResources.Has(name)
+}
+
 // PodRequests computes the total pod requests per the PodResourcesOptions supplied.
 // If PodResourcesOptions is nil, then the requests are returned including pod overhead.
 // If the PodLevelResources feature is enabled AND the pod-level resources are set,
@@ -155,27 +167,16 @@ func PodRequests(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
 	}
 
 	if !opts.SkipPodLevelResources && IsPodLevelRequestsSet(pod) {
-
-		var effectiveReqs v1.ResourceList
-		if opts.InPlacePodLevelResourcesVerticalScalingEnabled && opts.UseStatusResources {
+		effectiveReqs := pod.Spec.Resources.Requests
+		if opts.InPlacePodLevelResourcesVerticalScalingEnabled && opts.UseStatusResources && (pod.Status.Resources != nil || pod.Status.AllocatedResources != nil) {
+			var statusRequests v1.ResourceList
 			if pod.Status.Resources != nil {
-				effectiveReqs = determineEffectiveRequests(pod, &ResourceState{
-					Spec:      pod.Spec.Resources.Requests,
-					Actuated:  pod.Status.Resources.Requests,
-					Allocated: pod.Status.AllocatedResources,
-				})
+				statusRequests = pod.Status.Resources.Requests
 			}
+			effectiveReqs = effectivePodLevelResources(pod, pod.Spec.Resources.Requests, statusRequests, pod.Status.AllocatedResources)
 		}
 
-		for resourceName, quantity := range pod.Spec.Resources.Requests {
-			if IsSupportedPodLevelResource(resourceName) {
-				reqs[resourceName] = quantity
-				if effectiveReqs != nil {
-					reqs[resourceName] = effectiveReqs[resourceName]
-				}
-
-			}
-		}
+		applyPodLevelResources(reqs, effectiveReqs)
 	}
 
 	// Add overhead for running a pod to the sum of requests if requested:
@@ -186,50 +187,127 @@ func PodRequests(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
 	return reqs
 }
 
-// AggregateContainerRequests computes the total resource requests of all the containers
-// in a pod. This computation folows the formula defined in the KEP for sidecar
-// containers. See https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#resources-calculation-for-scheduling-and-pod-admission
-// for more details.
-func AggregateContainerRequests(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
-	// attempt to reuse the maps if passed, or allocate otherwise
-	reqs := reuseOrClearResourceList(opts.Reuse)
-	var containerStatuses map[string]*v1.ContainerStatus
-	if opts.UseStatusResources {
-		containerStatuses = make(map[string]*v1.ContainerStatus, len(pod.Status.ContainerStatuses)+len(pod.Status.InitContainerStatuses))
-		for i := range pod.Status.ContainerStatuses {
-			containerStatuses[pod.Status.ContainerStatuses[i].Name] = &pod.Status.ContainerStatuses[i]
-		}
-		for i := range pod.Status.InitContainerStatuses {
-			containerStatuses[pod.Status.InitContainerStatuses[i].Name] = &pod.Status.InitContainerStatuses[i]
+func applyPodLevelResources(result, effectiveResources v1.ResourceList) {
+	for resourceName, quantity := range effectiveResources {
+		if IsSupportedPodLevelResource(resourceName) {
+			result[resourceName] = quantity
 		}
 	}
+}
 
-	for _, container := range pod.Spec.Containers {
-		containerReqs := container.Resources.Requests
-		if opts.UseStatusResources {
-			cs, found := containerStatuses[container.Name]
-			if found && cs.Resources != nil {
-				containerReqs = determineEffectiveRequests(pod, &ResourceState{
-					Spec:      container.Resources.Requests,
-					Actuated:  cs.Resources.Requests,
-					Allocated: cs.AllocatedResources,
-				})
+// effectivePodLevelResources returns max(spec, statuses...) with pod.Spec.Overhead excluded.
+// Status lists from kubelet include pod.Spec.Overhead, so overhead is subtracted before comparing
+// with spec (safe because pod.Spec.Overhead is immutable; revisit if it ever becomes mutable).
+func effectivePodLevelResources(pod *v1.Pod, spec v1.ResourceList, statuses ...v1.ResourceList) v1.ResourceList {
+	if IsPodResizeInfeasible(pod) {
+		spec = nil
+	}
+	if pod.Spec.Overhead == nil {
+		return max(spec, statuses...)
+	}
+	result := max(spec)
+	for _, status := range statuses {
+		maxResourceList(result, subtractResourceList(status, pod.Spec.Overhead))
+	}
+	return result
+}
+
+func containerSpecRequests(container *v1.Container, _ *v1.ContainerStatus, _ bool) v1.ResourceList {
+	if container == nil {
+		return nil
+	}
+	return container.Resources.Requests
+}
+
+func containerAllocatedRequests(container *v1.Container, containerStatus *v1.ContainerStatus, isResizeInfeasible bool) v1.ResourceList {
+	if containerStatus != nil && containerStatus.AllocatedResources != nil {
+		return containerStatus.AllocatedResources
+	}
+	if isResizeInfeasible || container == nil {
+		return nil
+	}
+	return container.Resources.Requests
+}
+
+func containerActuatedRequests(container *v1.Container, containerStatus *v1.ContainerStatus, isResizeInfeasible bool) v1.ResourceList {
+	if containerStatus != nil && containerStatus.Resources != nil && containerStatus.Resources.Requests != nil {
+		return containerStatus.Resources.Requests
+	}
+	if containerStatus != nil && containerStatus.AllocatedResources != nil {
+		return containerStatus.AllocatedResources
+	}
+	if isResizeInfeasible || container == nil {
+		return nil
+	}
+	return container.Resources.Requests
+}
+
+// containerStatusPair is a container in the pod spec and its status, either of which may be nil.
+type containerStatusPair struct {
+	container *v1.Container
+	status    *v1.ContainerStatus
+}
+
+// containerStatusPairs yields each container with its status, or a nil status if it has none,
+// followed by each status of a running container that matches no container, with a nil container.
+// Such a container was removed from the pod, but holds the resources its status reports until it
+// stops.
+func containerStatusPairs(containers []v1.Container, statuses []v1.ContainerStatus) iter.Seq[containerStatusPair] {
+	return func(yield func(containerStatusPair) bool) {
+		for i := range containers {
+			pair := containerStatusPair{container: &containers[i]}
+			for j := range statuses {
+				if statuses[j].Name == containers[i].Name {
+					pair.status = &statuses[j]
+					break
+				}
+			}
+			if !yield(pair) {
+				return
 			}
 		}
-
-		if len(opts.NonMissingContainerRequests) > 0 {
-			containerReqs = applyNonMissing(containerReqs, opts.NonMissingContainerRequests)
+	statuses:
+		for i := range statuses {
+			if statuses[i].State.Running == nil {
+				continue
+			}
+			for j := range containers {
+				if containers[j].Name == statuses[i].Name {
+					continue statuses
+				}
+			}
+			if !yield(containerStatusPair{status: &statuses[i]}) {
+				return
+			}
 		}
+	}
+}
 
-		if opts.ContainerFn != nil {
-			opts.ContainerFn(containerReqs, Containers)
+func isRestartableInitContainer(container *v1.Container) bool {
+	return container != nil && container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways
+}
+
+// aggregateContainerResourcesByFn aggregates the resources that getResourceList returns for the
+// containers in the pod spec and, with UseStatusResources, for the running containers removed
+// from it.
+func aggregateContainerResourcesByFn(pod *v1.Pod, opts PodResourcesOptions, getResourceList func(container *v1.Container, containerStatus *v1.ContainerStatus, isResizeInfeasible bool) v1.ResourceList) v1.ResourceList {
+	var isResizeInfeasible bool
+	var statuses, initStatuses []v1.ContainerStatus
+	if opts.UseStatusResources {
+		isResizeInfeasible = IsPodResizeInfeasible(pod)
+		statuses, initStatuses = pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses
+	}
+	result := v1.ResourceList{}
+	for pair := range containerStatusPairs(pod.Spec.Containers, statuses) {
+		containerResources := getResourceList(pair.container, pair.status, isResizeInfeasible)
+		if pair.container != nil && len(opts.NonMissingContainerRequests) > 0 {
+			containerResources = applyNonMissing(containerResources, opts.NonMissingContainerRequests)
 		}
-
-		addResourceList(reqs, containerReqs)
+		addResourceList(result, containerResources)
 	}
 
-	restartableInitContainerReqs := v1.ResourceList{}
-	initContainerReqs := v1.ResourceList{}
+	restartableInitContainerResources := v1.ResourceList{}
+	initContainerResources := v1.ResourceList{}
 	// init containers define the minimum of any resource
 	//
 	// Let's say `InitContainerUse(i)` is the resource requirements when the i-th
@@ -237,77 +315,94 @@ func AggregateContainerRequests(pod *v1.Pod, opts PodResourcesOptions) v1.Resour
 	// `InitContainerUse(i) = sum(Resources of restartable init containers with index < i) + Resources of i-th init container`.
 	//
 	// See https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#exposing-pod-resource-requirements for the detail.
-	for _, container := range pod.Spec.InitContainers {
-		containerReqs := container.Resources.Requests
-		if opts.UseStatusResources {
-			if container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways {
-				cs, found := containerStatuses[container.Name]
-				if found && cs.Resources != nil {
-					containerReqs = determineEffectiveRequests(pod, &ResourceState{
-						Spec:      container.Resources.Requests,
-						Actuated:  cs.Resources.Requests,
-						Allocated: cs.AllocatedResources,
-					})
-				}
-			}
+	for pair := range containerStatusPairs(pod.Spec.InitContainers, initStatuses) {
+		containerResources := getResourceList(pair.container, pair.status, isResizeInfeasible)
+		if pair.container != nil && len(opts.NonMissingContainerRequests) > 0 {
+			containerResources = applyNonMissing(containerResources, opts.NonMissingContainerRequests)
 		}
-
-		if len(opts.NonMissingContainerRequests) > 0 {
-			containerReqs = applyNonMissing(containerReqs, opts.NonMissingContainerRequests)
-		}
-
-		if container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways {
+		// Is the init container marked as a restartable init container?
+		if isRestartableInitContainer(pair.container) {
 			// and add them to the resulting cumulative container requests
-			addResourceList(reqs, containerReqs)
+			addResourceList(result, containerResources)
 
 			// track our cumulative restartable init container resources
-			addResourceList(restartableInitContainerReqs, containerReqs)
-			containerReqs = restartableInitContainerReqs
+			addResourceList(restartableInitContainerResources, containerResources)
+			containerResources = restartableInitContainerResources
 		} else {
-			tmp := v1.ResourceList{}
-			addResourceList(tmp, containerReqs)
-			addResourceList(tmp, restartableInitContainerReqs)
-			containerReqs = tmp
+			combinedResources := v1.ResourceList{}
+			addResourceList(combinedResources, containerResources)
+			addResourceList(combinedResources, restartableInitContainerResources)
+			containerResources = combinedResources
 		}
-
-		if opts.ContainerFn != nil {
-			opts.ContainerFn(containerReqs, InitContainers)
-		}
-		maxResourceList(initContainerReqs, containerReqs)
+		maxResourceList(initContainerResources, containerResources)
 	}
+	maxResourceList(result, initContainerResources)
+	return result
+}
 
-	maxResourceList(reqs, initContainerReqs)
-
-	// Add resources from node allocatable ResourceClaims
-	if opts.UseDRANodeAllocatableResourceClaimStatus && len(pod.Status.NodeAllocatableResourceClaimStatuses) > 0 {
-		for _, claimStatus := range pod.Status.NodeAllocatableResourceClaimStatuses {
-			for resName, resQty := range claimStatus.Resources {
-				addResourceList(reqs, v1.ResourceList{resName: resQty})
+// AggregateContainerRequests computes the total resource requests of all the containers
+// in a pod. pod.Spec.Overhead is never included in the result. This computation follows the
+// formula defined in the KEP for sidecar containers. See
+// https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#resources-calculation-for-scheduling-and-pod-admission
+// for more details.
+func AggregateContainerRequests(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
+	// attempt to reuse the maps if passed, or allocate otherwise
+	reqs := reuseOrClearResourceList(opts.Reuse)
+	var extraReqs v1.ResourceList
+	if opts.UseExtraNodeAllocatableResources {
+		extraReqs = getExtraNodeAllocatableResources(pod, "").Requests
+	}
+	if !opts.UseStatusResources {
+		addResourceList(reqs, aggregateContainerResourcesByFn(pod, opts, containerSpecRequests))
+		addResourceList(reqs, extraReqs)
+	} else {
+		isResizeInfeasible := IsPodResizeInfeasible(pod)
+		specReqs := aggregateContainerResourcesByFn(pod, opts, containerSpecRequests)
+		addResourceList(specReqs, extraReqs)
+		var allocatedReqs, actuatedReqs v1.ResourceList
+		// When pod-level status maps are populated, they already contain the aggregate values across all containers.
+		// When unpopulated (e.g., at creation time or when feature gates are disabled), we fall back to container status aggregation.
+		// Once InPlacePodLevelResourcesVerticalScaling is GA and its feature gate is removed,
+		// container-level fallback becomes redundant because max(spec, actuated, allocated) naturally evaluates to spec at creation time.
+		if opts.InPlacePodLevelResourcesVerticalScalingEnabled && pod.Status.AllocatedResources != nil && pod.Status.Resources != nil && pod.Status.Resources.Requests != nil {
+			allocatedReqs = pod.Status.AllocatedResources
+			actuatedReqs = pod.Status.Resources.Requests
+			// DRA values are not added to allocatedReqs and actuatedReqs because
+			// 1. Kubelet adds DRA allocations when setting pod.Status.AllocatedResources.
+			// 2. Kubelet adds DRA allocations when configuring pod-level cgroups. Since pod.Status.Resources.Requests is read from cgroup settings, it already contains DRA values.
+			// Pod overhead is subtracted (safe because pod.Spec.Overhead is immutable) because
+			// AggregateContainerRequests never includes pod.Spec.Overhead.
+			if pod.Spec.Overhead != nil {
+				allocatedReqs = subtractResourceList(allocatedReqs, pod.Spec.Overhead)
+				actuatedReqs = subtractResourceList(actuatedReqs, pod.Spec.Overhead)
 			}
+		} else {
+			// DRA allocations are added to allocatedReqs here because Kubelet does not include DRA in pod.Status.ContainerStatuses[].AllocatedResources. Adding them prevents under-reporting.
+			// This is a temporary fallback until InPlacePodLevelResourcesVerticalScaling is Beta/GA on all nodes and pod-level status fields which natively include DRA are always available.
+			allocatedReqs = aggregateContainerResourcesByFn(pod, opts, containerAllocatedRequests)
+			addResourceList(allocatedReqs, extraReqs)
+			actuatedReqs = aggregateContainerResourcesByFn(pod, opts, containerActuatedRequests)
+		}
+
+		if isResizeInfeasible {
+			addResourceList(reqs, max(actuatedReqs, allocatedReqs))
+		} else {
+			addResourceList(reqs, max(specReqs, actuatedReqs, allocatedReqs))
 		}
 	}
 
 	return reqs
 }
 
-type ResourceState struct {
-	Spec      v1.ResourceList
-	Actuated  v1.ResourceList
-	Allocated v1.ResourceList
-}
-
-func determineEffectiveRequests(pod *v1.Pod, rs *ResourceState) v1.ResourceList {
-	if IsPodResizeInfeasible(pod) {
-		return max(rs.Actuated, rs.Allocated)
-	}
-	return max(rs.Spec, rs.Actuated, rs.Allocated)
-}
-
-func determineEffectiveLimits(pod *v1.Pod, rs *ResourceState) v1.ResourceList {
-	if IsPodResizeInfeasible(pod) {
-		return rs.Actuated.DeepCopy()
-	}
-	return max(rs.Spec, rs.Actuated)
+// AggregateContainerRequestsFromSource computes a pod-level total the same way AggregateContainerRequests
+// computes the pod's requests: regular containers and sidecars add up, and each other init container
+// counts only at its peak, together with the sidecars started before it. Each container's amount comes
+// from source, keyed by container name, not the container's spec requests. Containers without an
+// entry in source return nil, which counts as zero.
+func AggregateContainerRequestsFromSource(pod *v1.Pod, source map[string]v1.ResourceList) v1.ResourceList {
+	return aggregateContainerResourcesByFn(pod, PodResourcesOptions{}, func(container *v1.Container, _ *v1.ContainerStatus, _ bool) v1.ResourceList {
+		return source[container.Name]
+	})
 }
 
 // IsPodResizeInfeasible returns true if the pod condition PodResizePending is set to infeasible.
@@ -347,6 +442,23 @@ func applyNonMissing(reqs v1.ResourceList, nonMissing v1.ResourceList) v1.Resour
 	return cp
 }
 
+func containerSpecLimits(c *v1.Container, _ *v1.ContainerStatus, _ bool) v1.ResourceList {
+	if c == nil {
+		return nil
+	}
+	return c.Resources.Limits
+}
+
+func containerActuatedLimits(c *v1.Container, cs *v1.ContainerStatus, isResizeInfeasible bool) v1.ResourceList {
+	if cs != nil && cs.Resources != nil && cs.Resources.Limits != nil {
+		return cs.Resources.Limits
+	}
+	if isResizeInfeasible || c == nil {
+		return nil
+	}
+	return c.Resources.Limits
+}
+
 // PodLimits computes the pod limits per the PodResourcesOptions supplied. If PodResourcesOptions is nil, then
 // the limits are returned including pod overhead for any non-zero limits. The computation is part of the API and must be reviewed
 // as an API change.
@@ -354,24 +466,11 @@ func PodLimits(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
 	// attempt to reuse the maps if passed, or allocate otherwise
 	limits := AggregateContainerLimits(pod, opts)
 	if !opts.SkipPodLevelResources && IsPodLevelResourcesSet(pod) {
-
-		var effectiveLims v1.ResourceList
-		if opts.InPlacePodLevelResourcesVerticalScalingEnabled && opts.UseStatusResources {
-			if pod.Status.Resources != nil {
-				effectiveLims = determineEffectiveLimits(pod, &ResourceState{
-					Spec:     pod.Spec.Resources.Limits,
-					Actuated: pod.Status.Resources.Limits,
-				})
-			}
+		effectiveLims := pod.Spec.Resources.Limits
+		if opts.InPlacePodLevelResourcesVerticalScalingEnabled && opts.UseStatusResources && pod.Status.Resources != nil {
+			effectiveLims = effectivePodLevelResources(pod, pod.Spec.Resources.Limits, pod.Status.Resources.Limits)
 		}
-		for resourceName, quantity := range pod.Spec.Resources.Limits {
-			if IsSupportedPodLevelResource(resourceName) {
-				limits[resourceName] = quantity
-				if effectiveLims != nil {
-					limits[resourceName] = effectiveLims[resourceName]
-				}
-			}
-		}
+		applyPodLevelResources(limits, effectiveLims)
 	}
 
 	// Add overhead to non-zero limits if requested:
@@ -387,92 +486,113 @@ func PodLimits(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
 	return limits
 }
 
+// omitPartiallySetCPUMemLimits deletes the cpu and memory limits from limits unless every
+// init and regular container sets them to a non-zero value.
+func omitPartiallySetCPUMemLimits(pod *v1.Pod, limits v1.ResourceList) {
+	_, cpuPresent := limits[v1.ResourceCPU]
+	_, memoryPresent := limits[v1.ResourceMemory]
+	for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			if !cpuPresent && !memoryPresent {
+				return
+			}
+			ctrLimits := containers[i].Resources.Limits
+			if limit, found := ctrLimits[v1.ResourceCPU]; cpuPresent && (!found || limit.IsZero()) {
+				cpuPresent = false
+				delete(limits, v1.ResourceCPU)
+			}
+			if limit, found := ctrLimits[v1.ResourceMemory]; memoryPresent && (!found || limit.IsZero()) {
+				memoryPresent = false
+				delete(limits, v1.ResourceMemory)
+			}
+		}
+	}
+}
+
+// omitPartiallySetEphemeralStorageLimit deletes the ephemeral-storage limit if no
+// container sets one. Extra node allocatable resources (like DRA allocations) raise a declared
+// limit but must not create one, so a pod without ephemeral-storage limits stays unbounded.
+//
+// Unlike omitPartiallySetCPUMemLimits, which omits the cpu and memory
+// limits when ANY container does not set them, it keeps the partial sum when only some containers
+// set an ephemeral-storage limit.
+// TODO(pravk03): Omit partially set ephemeral-storage limits like cpu and memory, and remove this
+// function. That changes pod-level eviction and the limits.ephemeral-storage quota for all pods.
+func omitPartiallySetEphemeralStorageLimit(pod *v1.Pod, limits v1.ResourceList, extraLimits v1.ResourceList) {
+	if len(extraLimits) == 0 {
+		return
+	}
+	for _, containers := range [][]v1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			if _, found := containers[i].Resources.Limits[v1.ResourceEphemeralStorage]; found {
+				return
+			}
+		}
+	}
+	delete(limits, v1.ResourceEphemeralStorage)
+}
+
 // AggregateContainerLimits computes the aggregated resource limits of all the containers
-// in a pod. This computation follows the formula defined in the KEP for sidecar
-// containers. See https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#resources-calculation-for-scheduling-and-pod-admission
+// in a pod. pod.Spec.Overhead is never included in the result. This computation follows the
+// formula defined in the KEP for sidecar containers. See
+// https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#resources-calculation-for-scheduling-and-pod-admission
 // for more details.
+//
+// If any container does not set a cpu or memory limit, or sets it to zero, that limit is
+// omitted in the aggregate instead of returned as a partial sum, because the kubelet treats
+// such a container as unlimited. Other resources, like hugepages or swap, are always summed and an unset limit
+// for them means zero.
 func AggregateContainerLimits(pod *v1.Pod, opts PodResourcesOptions) v1.ResourceList {
+	opts.NonMissingContainerRequests = nil
 	// attempt to reuse the maps if passed, or allocate otherwise
 	limits := reuseOrClearResourceList(opts.Reuse)
-	var containerStatuses map[string]*v1.ContainerStatus
-	if opts.UseStatusResources {
-		containerStatuses = make(map[string]*v1.ContainerStatus, len(pod.Status.ContainerStatuses)+len(pod.Status.InitContainerStatuses))
-		for i := range pod.Status.ContainerStatuses {
-			containerStatuses[pod.Status.ContainerStatuses[i].Name] = &pod.Status.ContainerStatuses[i]
-		}
-		for i := range pod.Status.InitContainerStatuses {
-			containerStatuses[pod.Status.InitContainerStatuses[i].Name] = &pod.Status.InitContainerStatuses[i]
-		}
+	var extraLimits v1.ResourceList
+	if opts.UseExtraNodeAllocatableResources {
+		extraLimits = getExtraNodeAllocatableResources(pod, "").Limits
 	}
-
-	for _, container := range pod.Spec.Containers {
-		containerLimits := container.Resources.Limits
-		if opts.UseStatusResources {
-			cs, found := containerStatuses[container.Name]
-			if found && cs.Resources != nil {
-				containerLimits = determineEffectiveLimits(pod, &ResourceState{
-					Spec:     containerLimits,
-					Actuated: cs.Resources.Limits,
-				})
+	if !opts.UseStatusResources {
+		addResourceList(limits, aggregateContainerResourcesByFn(pod, opts, containerSpecLimits))
+		addResourceList(limits, extraLimits)
+	} else {
+		isResizeInfeasible := IsPodResizeInfeasible(pod)
+		specLimits := aggregateContainerResourcesByFn(pod, opts, containerSpecLimits)
+		addResourceList(specLimits, extraLimits)
+		var actuatedLimits v1.ResourceList
+		// When pod-level status maps are populated, they already contain the aggregate values across all containers.
+		// When unpopulated (e.g., at creation time or when feature gates are disabled), we fall back to container status aggregation.
+		// Once InPlacePodLevelResourcesVerticalScaling is GA and its feature gate is removed,
+		// container-level fallback becomes redundant because max(spec, actuated) naturally evaluates to spec at creation time.
+		if opts.InPlacePodLevelResourcesVerticalScalingEnabled && pod.Status.Resources != nil && pod.Status.Resources.Limits != nil {
+			actuatedLimits = pod.Status.Resources.Limits
+			// Kubelet includes DRA values when populating pod limits. Since pod.Status.Resources.Limits is updated based on cgroup settings, it already contains DRA values, so we should not add them again here.
+			// Pod overhead is subtracted (safe because pod.Spec.Overhead is immutable) because
+			// AggregateContainerLimits never includes pod.Spec.Overhead.
+			if pod.Spec.Overhead != nil {
+				actuatedLimits = subtractResourceList(actuatedLimits, pod.Spec.Overhead)
 			}
-		}
-
-		if opts.ContainerFn != nil {
-			opts.ContainerFn(containerLimits, Containers)
-		}
-		addResourceList(limits, containerLimits)
-	}
-
-	restartableInitContainerLimits := v1.ResourceList{}
-	initContainerLimits := v1.ResourceList{}
-	// init containers define the minimum of any resource
-	//
-	// Let's say `InitContainerUse(i)` is the resource requirements when the i-th
-	// init container is initializing, then
-	// `InitContainerUse(i) = sum(Resources of restartable init containers with index < i) + Resources of i-th init container`.
-	//
-	// See https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#exposing-pod-resource-requirements for the detail.
-	for _, container := range pod.Spec.InitContainers {
-		containerLimits := container.Resources.Limits
-		if opts.UseStatusResources {
-			if container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways {
-				cs, found := containerStatuses[container.Name]
-				if found && cs.Resources != nil {
-					containerLimits = determineEffectiveLimits(pod, &ResourceState{
-						Spec:     containerLimits,
-						Actuated: cs.Resources.Limits,
-					})
-				}
-			}
-		}
-
-		// Is the init container marked as a restartable init container?
-		if container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways {
-			addResourceList(limits, containerLimits)
-
-			// track our cumulative restartable init container resources
-			addResourceList(restartableInitContainerLimits, containerLimits)
-			containerLimits = restartableInitContainerLimits
 		} else {
-			tmp := v1.ResourceList{}
-			addResourceList(tmp, containerLimits)
-			addResourceList(tmp, restartableInitContainerLimits)
-			containerLimits = tmp
+			// Kubelet considers DRA values while updating container limits. We should not be adding it here again.
+			actuatedLimits = aggregateContainerResourcesByFn(pod, opts, containerActuatedLimits)
 		}
 
-		if opts.ContainerFn != nil {
-			opts.ContainerFn(containerLimits, InitContainers)
+		if isResizeInfeasible {
+			addResourceList(limits, actuatedLimits)
+		} else {
+			addResourceList(limits, max(specLimits, actuatedLimits))
 		}
-		maxResourceList(initContainerLimits, containerLimits)
 	}
 
-	maxResourceList(limits, initContainerLimits)
+	omitPartiallySetCPUMemLimits(pod, limits)
+	omitPartiallySetEphemeralStorageLimit(pod, limits, extraLimits)
 	return limits
 }
 
 // addResourceList adds the resources in newList to list.
 func addResourceList(list, newList v1.ResourceList) {
 	for name, quantity := range newList {
+		if IsLimitOnlyResource(name) {
+			continue
+		}
 		if value, ok := list[name]; !ok {
 			list[name] = quantity.DeepCopy()
 		} else {
@@ -482,9 +602,32 @@ func addResourceList(list, newList v1.ResourceList) {
 	}
 }
 
+// subtractResourceList subtracts matching keys in newList from a copy of list, clamping
+// negative results to zero and ignoring keys absent from list (unlike subtractNonNegative).
+// If either list or newList is empty, it returns list as-is.
+func subtractResourceList(list, newList v1.ResourceList) v1.ResourceList {
+	if len(list) == 0 || len(newList) == 0 {
+		return list
+	}
+	result := list.DeepCopy()
+	for name, quantity := range newList {
+		if value, ok := result[name]; ok {
+			value.Sub(quantity)
+			if value.Sign() < 0 {
+				value.Set(0)
+			}
+			result[name] = value
+		}
+	}
+	return result
+}
+
 // maxResourceList sets list to the greater of list/newList for every resource in newList
 func maxResourceList(list, newList v1.ResourceList) {
 	for name, quantity := range newList {
+		if IsLimitOnlyResource(name) {
+			continue
+		}
 		if value, ok := list[name]; !ok || quantity.Cmp(value) > 0 {
 			list[name] = quantity.DeepCopy()
 		}
@@ -506,6 +649,23 @@ func max(a v1.ResourceList, b ...v1.ResourceList) v1.ResourceList {
 	return result
 }
 
+// subtractNonNegative returns a - b for each named resource, with negative results set to zero.
+func subtractNonNegative(a, b v1.ResourceList) v1.ResourceList {
+	result := a.DeepCopy()
+	if result == nil {
+		result = v1.ResourceList{}
+	}
+	for name, quantity := range b {
+		q := result[name]
+		q.Sub(quantity)
+		if q.Sign() < 0 {
+			q.Set(0)
+		}
+		result[name] = q
+	}
+	return result
+}
+
 // reuseOrClearResourceList is a helper for avoiding excessive allocations of
 // resource lists within the inner loop of resource calculations.
 func reuseOrClearResourceList(reuse v1.ResourceList) v1.ResourceList {
@@ -516,4 +676,58 @@ func reuseOrClearResourceList(reuse v1.ResourceList) v1.ResourceList {
 		delete(reuse, k)
 	}
 	return reuse
+}
+
+// GetExtraNodeAllocatableResourcesRequests returns the requests of the pod.Status.ExtraNodeAllocatableResources
+// entry for the container, charged exclusively for the container. For DRA, it includes the perContainer
+// overhead of the devices it uses. If containerName is empty, it returns the requests of the pod level entry,
+// which holds the totals for the entire pod. It returns nil if there is no entry.
+func GetExtraNodeAllocatableResourcesRequests(pod *v1.Pod, containerName string) v1.ResourceList {
+	return getExtraNodeAllocatableResources(pod, containerName).Requests.DeepCopy()
+}
+
+// GetPodScopedExtraNodeAllocatableResourcesRequests returns the pod-scoped requests of the
+// pod.Status.ExtraNodeAllocatableResources. They are charged once for the pod and shared by the containers that
+// can access them, for example the DRA mapping and perPod overhead. If containerName is empty, it returns the
+// requests of the pod level entry minus the requests of the regular and sidecar container entries. Otherwise it
+// returns the limits of the container entry minus its requests, which is the pod-scoped part the container can
+// access.
+func GetPodScopedExtraNodeAllocatableResourcesRequests(pod *v1.Pod, containerName string) v1.ResourceList {
+	if containerName == "" {
+		containerRequests := map[string]v1.ResourceList{}
+		for _, res := range pod.Status.ExtraNodeAllocatableResources {
+			if res.ContainerName != "" {
+				containerRequests[res.ContainerName] = res.Requests
+			}
+		}
+		// The pod level entry does not cover non-restartable init containers.
+		for i := range pod.Spec.InitContainers {
+			if !isRestartableInitContainer(&pod.Spec.InitContainers[i]) {
+				delete(containerRequests, pod.Spec.InitContainers[i].Name)
+			}
+		}
+		podRequests := getExtraNodeAllocatableResources(pod, "").Requests
+		// The value cannot be negative, the check is defensive.
+		return subtractNonNegative(podRequests, AggregateContainerRequestsFromSource(pod, containerRequests))
+	}
+	entry := getExtraNodeAllocatableResources(pod, containerName)
+	return subtractNonNegative(entry.Limits, entry.Requests)
+}
+
+// GetExtraNodeAllocatableResourcesLimits returns the limits of the pod.Status.ExtraNodeAllocatableResources
+// entry for the container: everything the container can access, which is its requests plus the pod-scoped
+// part it can access (see GetPodScopedExtraNodeAllocatableResourcesRequests). If containerName is empty, it
+// returns the limits of the pod level entry, which holds the totals for the entire pod, already aggregated over
+// its containers. It returns nil if there is no entry.
+func GetExtraNodeAllocatableResourcesLimits(pod *v1.Pod, containerName string) v1.ResourceList {
+	return getExtraNodeAllocatableResources(pod, containerName).Limits.DeepCopy()
+}
+
+func getExtraNodeAllocatableResources(pod *v1.Pod, containerName string) v1.ExtraNodeAllocatableResource {
+	for _, res := range pod.Status.ExtraNodeAllocatableResources {
+		if res.ContainerName == containerName {
+			return res
+		}
+	}
+	return v1.ExtraNodeAllocatableResource{}
 }

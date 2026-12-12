@@ -35,17 +35,19 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/types"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/utils/cpuset"
 	"k8s.io/utils/ptr"
 )
@@ -119,7 +121,8 @@ func TestGenerateContainerConfig(t *testing.T) {
 		},
 	}
 
-	expectedConfig := makeExpectedConfig(t, tCtx, m, pod, 0, false)
+	enforceMemoryQoS := utilfeature.DefaultFeatureGate.Enabled(features.MemoryQoS) && isCgroup2UnifiedMode()
+	expectedConfig := makeExpectedConfig(t, tCtx, m, pod, 0, enforceMemoryQoS)
 	containerConfig, _, err := m.generateContainerConfig(tCtx, &pod.Spec.Containers[0], pod, 0, "", pod.Spec.Containers[0].Image, []string{}, nil, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, expectedConfig, containerConfig, "generate container config for kubelet runtime v1.")
@@ -402,6 +405,7 @@ func TestCalculateLinuxResources(t *testing.T) {
 		expected             *runtimeapi.LinuxContainerResources
 		cgroupVersion        CgroupVersion
 		singleProcessOOMKill bool
+		hasExclusiveCPUs     bool
 	}{
 		{
 			name:   "Request128MBLimit256MB",
@@ -523,11 +527,26 @@ func TestCalculateLinuxResources(t *testing.T) {
 			},
 			cgroupVersion: cgroupV2,
 		},
+		{
+			name:   "RequestExclusiveCPU",
+			cpuReq: generateResourceQuantity("2"),
+			cpuLim: generateResourceQuantity("2"),
+			memLim: generateResourceQuantity("0"),
+			expected: &runtimeapi.LinuxContainerResources{
+				CpuPeriod:          100000,
+				CpuQuota:           -1,
+				CpuShares:          2048,
+				MemoryLimitInBytes: 0,
+				Unified:            map[string]string{"memory.oom.group": "1"},
+			},
+			cgroupVersion:    cgroupV2,
+			hasExclusiveCPUs: true,
+		},
 	}
 	for _, test := range tests {
 		setCgroupVersionDuringTest(test.cgroupVersion)
 		m.singleProcessOOMKill = ptr.To(test.singleProcessOOMKill)
-		linuxContainerResources := m.calculateLinuxResources(test.cpuReq, test.cpuLim, test.memLim, false)
+		linuxContainerResources := m.calculateLinuxResources(test.cpuReq, test.cpuLim, test.memLim, test.hasExclusiveCPUs)
 		assert.Equal(t, test.expected, linuxContainerResources)
 	}
 }
@@ -536,7 +555,15 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	_, _, m, err := createTestRuntimeManager(tCtx)
 	assert.NoError(t, err)
-	m.memoryReservationPolicy = kubeletconfiginternal.TieredReservationMemoryReservationPolicy
+	m.memoryThrottlingFactor = new(float64(0.9))
+
+	pageSize := int64(os.Getpagesize())
+	memoryNodeAllocatable := resource.MustParse(fakeNodeAllocatableMemory)
+
+	calculateMemoryHigh := func(reqVal, limVal int64) int64 {
+		return int64(math.Floor(float64(reqVal)+
+			(float64(limVal)-float64(reqVal))*float64(*m.memoryThrottlingFactor))/float64(pageSize)) * pageSize
+	}
 
 	podRequestMemory := resource.MustParse("128Mi")
 	pod1LimitMemory := resource.MustParse("256Mi")
@@ -569,8 +596,8 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 
 	pod2 := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			UID:       "12345678",
-			Name:      "bar",
+			UID:       "12345678-nolimit",
+			Name:      "bar-nolimit",
 			Namespace: "new",
 		},
 		Spec: v1.PodSpec{
@@ -610,66 +637,414 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			},
 		},
 	}
-	pageSize := int64(os.Getpagesize())
-	memoryNodeAllocatable := resource.MustParse(fakeNodeAllocatableMemory)
-	pod1MemoryHigh := int64(math.Floor(
-		float64(podRequestMemory.Value())+
-			(float64(pod1LimitMemory.Value())-float64(podRequestMemory.Value()))*float64(m.memoryThrottlingFactor))/float64(pageSize)) * pageSize
-	pod2MemoryHigh := int64(math.Floor(
-		float64(podRequestMemory.Value())+
-			(float64(memoryNodeAllocatable.Value())-float64(podRequestMemory.Value()))*float64(m.memoryThrottlingFactor))/float64(pageSize)) * pageSize
-	pod3MemoryHigh := int64(math.Floor(
-		float64(memoryNodeAllocatable.Value())*float64(m.memoryThrottlingFactor))/float64(pageSize)) * pageSize
+
+	// Guaranteed pod (256Mi requests, 256Mi limits) - Non-DRA
+	pod4 := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "12345678-guaranteed",
+			Name:      "bar-guaranteed",
+			Namespace: "new",
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:            "foo",
+					Image:           "busybox",
+					ImagePullPolicy: v1.PullIfNotPresent,
+					Command:         []string{"testCommand"},
+					WorkingDir:      "testWorkingDir",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("256Mi"),
+							v1.ResourceCPU:    resource.MustParse("1"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("256Mi"),
+							v1.ResourceCPU:    resource.MustParse("1"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Burstable + 256Mi DRA Memory (DRA version of pod1)
+	pod5 := pod1.DeepCopy()
+	pod5.Status = v1.PodStatus{
+		ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+			{
+				ContainerName: "",
+				Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+			{
+				ContainerName: "foo",
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+		},
+	}
+
+	// BestEffort + 256Mi DRA Memory (DRA version of pod3)
+	pod6 := pod3.DeepCopy()
+	pod6.Status = v1.PodStatus{
+		ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+			{
+				ContainerName: "",
+				Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+			{
+				ContainerName: "foo",
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+		},
+	}
+
+	// Guaranteed + 256Mi DRA Memory (DRA version of pod4)
+	pod7 := pod4.DeepCopy()
+	pod7.Status = v1.PodStatus{
+		ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+			{
+				ContainerName: "",
+				Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+			{
+				ContainerName: "foo",
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+		},
+	}
+
+	// Burstable with DRA and missing limits in spec (DRA version of pod2)
+	pod8 := pod2.DeepCopy()
+	pod8.Status = v1.PodStatus{
+		ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+			{
+				ContainerName: "",
+				Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+			{
+				ContainerName: "foo",
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+		},
+	}
+
+	// Burstable + 256Mi DRA Memory, 64Mi of it per-container overhead (DRA version of pod1)
+	pod9 := pod1.DeepCopy()
+	pod9.Status = v1.PodStatus{
+		ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+			{
+				ContainerName: "",
+				Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+			{
+				ContainerName: "foo",
+				Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("64Mi")},
+				Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			},
+		},
+	}
+
+	// BestEffort with 64Mi per-container DRA overhead.
+	pod10 := pod9.DeepCopy()
+	pod10.Spec.Containers[0].Resources = v1.ResourceRequirements{}
 
 	type expectedResult struct {
-		containerConfig *runtimeapi.LinuxContainerConfig
-		memoryLow       int64
-		memoryHigh      int64
+		memoryMin  int64 // set to -1 if skipped for the pod
+		memoryLow  int64 // set to -1 if skipped for the pod
+		memoryHigh int64 // set to -1 if skipped for the pod
 	}
-	l1, _ := m.generateLinuxContainerConfig(tCtx, &pod1.Spec.Containers[0], pod1, new(int64), "", nil, true)
-	l2, _ := m.generateLinuxContainerConfig(tCtx, &pod2.Spec.Containers[0], pod2, new(int64), "", nil, true)
-	l3, _ := m.generateLinuxContainerConfig(tCtx, &pod3.Spec.Containers[0], pod3, new(int64), "", nil, true)
+
 	tests := []struct {
-		name     string
-		pod      *v1.Pod
-		expected *expectedResult
+		name               string
+		pod                *v1.Pod
+		policy             kubeletconfiginternal.MemoryReservationPolicy
+		draNodeAllocatable bool
+		expected           *expectedResult
 	}{
 		{
-			name: "Request128MBLimit256MB",
-			pod:  pod1,
+			name:               "Burstable pod (128Mi requests, 256Mi limits) - set memory.high based on limits",
+			pod:                pod1,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: false,
 			expected: &expectedResult{
-				l1,
-				128 * 1024 * 1024,
-				int64(pod1MemoryHigh),
+				memoryMin:  -1,
+				memoryLow:  128 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(128*1024*1024, 256*1024*1024),
 			},
 		},
 		{
-			name: "Request128MBWithoutLimit",
-			pod:  pod2,
+			name:               "Burstable pod (128Mi requests, no limits) - set memory.high based on node capacity",
+			pod:                pod2,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: false,
 			expected: &expectedResult{
-				l2,
-				128 * 1024 * 1024,
-				int64(pod2MemoryHigh),
+				memoryMin:  -1,
+				memoryLow:  128 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(128*1024*1024, memoryNodeAllocatable.Value()),
 			},
 		},
 		{
-			name: "BestEffortUsesNodeAllocatableForMemoryHigh",
-			pod:  pod3,
+			name:               "BestEffort pod - set memory.high based on node capacity",
+			pod:                pod3,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: false,
 			expected: &expectedResult{
-				l3,
-				0,
-				int64(pod3MemoryHigh),
+				memoryMin:  0,
+				memoryLow:  0,
+				memoryHigh: calculateMemoryHigh(0, memoryNodeAllocatable.Value()),
+			},
+		},
+		{
+			name:               "Guaranteed pod (256Mi requests, 256Mi limits) - skip setting memory.high",
+			pod:                pod4,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: false,
+			expected: &expectedResult{
+				memoryMin:  256 * 1024 * 1024,
+				memoryLow:  -1, // -1 is used to indicate that the setting is omitted
+				memoryHigh: -1, // -1 is used to indicate that the setting is omitted
+			},
+		},
+		{
+			name:               "Burstable pod with DRA (128Mi requests, 256Mi limits + 256Mi DRA) - set memory.high based on DRA-inflated limits",
+			pod:                pod5,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  -1,
+				memoryLow:  128 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(128*1024*1024, 512*1024*1024),
+			},
+		},
+		{
+			name:               "BestEffort pod with DRA (no requests, no limits + 256Mi DRA) - set memory.high based on node capacity",
+			pod:                pod6,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  0,
+				memoryLow:  0,
+				memoryHigh: calculateMemoryHigh(0, memoryNodeAllocatable.Value()),
+			},
+		},
+		{
+			name:               "Guaranteed pod with DRA (256Mi requests, 256Mi limits + 256Mi DRA) - skip setting memory.high",
+			pod:                pod7,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  256 * 1024 * 1024,
+				memoryLow:  -1, // -1 is used to indicate that the setting is omitted
+				memoryHigh: -1, // -1 is used to indicate that the setting is omitted
+			},
+		},
+		{
+			name:               "Burstable pod with DRA (128Mi requests, no limits + 256Mi DRA) - set memory.high based on node capacity",
+			pod:                pod8,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  -1,
+				memoryLow:  128 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(128*1024*1024, memoryNodeAllocatable.Value()),
+			},
+		},
+		{
+			name:               "Burstable pod with DRA (128Mi requests + 64Mi DRA, 256Mi limits + 256Mi DRA) - set memory.low and memory.high based on DRA-inflated requests and limits",
+			pod:                pod9,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  -1,
+				memoryLow:  192 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(192*1024*1024, 512*1024*1024),
+			},
+		},
+		{
+			name:   "Burstable pod with soft reservation",
+			pod:    pod1,
+			policy: kubeletconfiginternal.SoftMemoryReservationPolicy,
+			expected: &expectedResult{
+				memoryMin:  -1,
+				memoryLow:  128 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(128*1024*1024, 256*1024*1024),
+			},
+		},
+		{
+			name:   "Guaranteed pod with soft reservation",
+			pod:    pod4,
+			policy: kubeletconfiginternal.SoftMemoryReservationPolicy,
+			expected: &expectedResult{
+				memoryMin:  -1,
+				memoryLow:  256 * 1024 * 1024,
+				memoryHigh: -1,
+			},
+		},
+		{
+			name:   "Burstable pod with hard reservation",
+			pod:    pod1,
+			policy: kubeletconfiginternal.HardMemoryReservationPolicy,
+			expected: &expectedResult{
+				memoryMin:  128 * 1024 * 1024,
+				memoryLow:  -1,
+				memoryHigh: calculateMemoryHigh(128*1024*1024, 256*1024*1024),
+			},
+		},
+		{
+			name:   "Guaranteed pod with hard reservation",
+			pod:    pod4,
+			policy: kubeletconfiginternal.HardMemoryReservationPolicy,
+			expected: &expectedResult{
+				memoryMin:  256 * 1024 * 1024,
+				memoryLow:  -1,
+				memoryHigh: -1,
+			},
+		},
+		{
+			name:               "BestEffort pod with DRA requests and soft reservation",
+			pod:                pod10,
+			policy:             kubeletconfiginternal.SoftMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  0,
+				memoryLow:  0,
+				memoryHigh: calculateMemoryHigh(64*1024*1024, memoryNodeAllocatable.Value()),
+			},
+		},
+		{
+			name:               "BestEffort pod with DRA requests and hard reservation",
+			pod:                pod10,
+			policy:             kubeletconfiginternal.HardMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  0,
+				memoryLow:  0,
+				memoryHigh: calculateMemoryHigh(64*1024*1024, memoryNodeAllocatable.Value()),
+			},
+		},
+		{
+			name:               "BestEffort pod with DRA requests preserves tiered reservation behavior",
+			pod:                pod10,
+			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
+			draNodeAllocatable: true,
+			expected: &expectedResult{
+				memoryMin:  -1,
+				memoryLow:  64 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(64*1024*1024, memoryNodeAllocatable.Value()),
 			},
 		},
 	}
 
 	for _, test := range tests {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, test.draNodeAllocatable)
+		m.memoryReservationPolicy = test.policy
 		linuxConfig, err := m.generateLinuxContainerConfig(tCtx, &test.pod.Spec.Containers[0], test.pod, new(int64), "", nil, true)
 		assert.NoError(t, err)
-		assert.Equal(t, test.expected.containerConfig, linuxConfig, test.name)
-		assert.Equal(t, linuxConfig.GetResources().GetUnified()["memory.low"], strconv.FormatInt(test.expected.memoryLow, 10), test.name)
-		assert.Equal(t, linuxConfig.GetResources().GetUnified()["memory.high"], strconv.FormatInt(test.expected.memoryHigh, 10), test.name)
+
+		unified := linuxConfig.GetResources().GetUnified()
+
+		if test.expected.memoryMin == -1 {
+			_, exists := unified["memory.min"]
+			assert.False(t, exists, test.name)
+		} else {
+			assert.Equal(t, strconv.FormatInt(test.expected.memoryMin, 10), unified["memory.min"], test.name)
+		}
+
+		if test.expected.memoryLow == -1 {
+			_, exists := unified["memory.low"]
+			assert.False(t, exists, test.name)
+		} else {
+			assert.Equal(t, strconv.FormatInt(test.expected.memoryLow, 10), unified["memory.low"], test.name)
+		}
+
+		if test.expected.memoryHigh == -1 {
+			_, exists := unified["memory.high"]
+			assert.False(t, exists, test.name)
+		} else {
+			assert.Equal(t, strconv.FormatInt(test.expected.memoryHigh, 10), unified["memory.high"], test.name)
+		}
 	}
+}
+
+func TestGenerateContainerConfigMemoryHighNotSetWhenThrottlingFactorNil(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.memoryReservationPolicy = kubeletconfiginternal.TieredReservationMemoryReservationPolicy
+	m.memoryThrottlingFactor = nil
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "12345678",
+			Name:      "bar",
+			Namespace: "new",
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:            "foo",
+					Image:           "busybox",
+					ImagePullPolicy: v1.PullIfNotPresent,
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+					},
+				},
+			},
+		},
+	}
+
+	linuxConfig, err := m.generateLinuxContainerConfig(tCtx, &pod.Spec.Containers[0], pod, new(int64), "", nil, true)
+	require.NoError(t, err)
+	unified := linuxConfig.GetResources().GetUnified()
+	assert.Equal(t, strconv.FormatInt(128*1024*1024, 10), unified["memory.low"],
+		"memory.low should still be set for burstable pod with TieredReservation")
+	_, hasMemoryHigh := unified["memory.high"]
+	assert.False(t, hasMemoryHigh, "memory.high should not be set when memoryThrottlingFactor is nil")
+}
+
+func TestGenerateContainerConfigDefaultNilThrottlingFactor(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.memoryReservationPolicy = kubeletconfiginternal.NoneMemoryReservationPolicy
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "12345678",
+			Name:      "bar",
+			Namespace: "new",
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:            "foo",
+					Image:           "busybox",
+					ImagePullPolicy: v1.PullIfNotPresent,
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+					},
+				},
+			},
+		},
+	}
+
+	linuxConfig, err := m.generateLinuxContainerConfig(tCtx, &pod.Spec.Containers[0], pod, new(int64), "", nil, true)
+	require.NoError(t, err)
+	unified := linuxConfig.GetResources().GetUnified()
+	assert.Equal(t, "0", unified["memory.min"],
+		"memory.min should be 0 with NoneMemoryReservationPolicy")
+	assert.Equal(t, "0", unified["memory.low"],
+		"memory.low should be 0 with NoneMemoryReservationPolicy")
+	_, hasMemoryHigh := unified["memory.high"]
+	assert.False(t, hasMemoryHigh,
+		"memory.high should not be set when memoryThrottlingFactor is nil")
 }
 
 func TestGenerateContainerConfigMemoryQoSPolicyNone(t *testing.T) {
@@ -677,6 +1052,7 @@ func TestGenerateContainerConfigMemoryQoSPolicyNone(t *testing.T) {
 	_, _, m, err := createTestRuntimeManager(tCtx)
 	require.NoError(t, err)
 	m.memoryReservationPolicy = kubeletconfiginternal.NoneMemoryReservationPolicy
+	m.memoryThrottlingFactor = new(float64(0.9))
 
 	podRequestMemory := resource.MustParse("128Mi")
 	podLimitMemory := resource.MustParse("256Mi")
@@ -712,6 +1088,7 @@ func TestMemoryHighClearedWhenMemoryQoSDisabled(t *testing.T) {
 	_, _, m, err := createTestRuntimeManager(tCtx)
 	require.NoError(t, err)
 	m.memoryReservationPolicy = kubeletconfiginternal.TieredReservationMemoryReservationPolicy
+	m.memoryThrottlingFactor = new(float64(0.9))
 
 	setCgroupVersionDuringTest(cgroupV2)
 	t.Cleanup(func() {
@@ -742,8 +1119,15 @@ func TestMemoryHighClearedWhenMemoryQoSDisabled(t *testing.T) {
 	enabledResources := m.generateContainerResources(tCtx, pod, &pod.Spec.Containers[0])
 	require.NotNil(t, enabledResources)
 	memoryHigh := enabledResources.GetLinux().GetUnified()["memory.high"]
-	assert.NotEmpty(t, memoryHigh, "memory.high should be set when MemoryQoS is enabled")
-	assert.NotEqual(t, "max", memoryHigh, "memory.high should not be 'max' when MemoryQoS is enabled")
+	assert.NotEmpty(t, memoryHigh, "memory.high should be set when MemoryQoS is enabled and memoryThrottlingFactor is non-nil")
+	assert.NotEqual(t, "max", memoryHigh, "memory.high should not be 'max' when MemoryQoS is enabled and memoryThrottlingFactor is non-nil")
+
+	m.memoryThrottlingFactor = nil
+	nilFactorResources := m.generateContainerResources(tCtx, pod, &pod.Spec.Containers[0])
+	require.NotNil(t, nilFactorResources)
+	_, hasMemoryHigh := nilFactorResources.GetLinux().GetUnified()["memory.high"]
+	assert.False(t, hasMemoryHigh,
+		"memory.high should not be set when memoryThrottlingFactor is nil")
 
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MemoryQoS, false)
 	disabledResources := m.generateContainerResources(tCtx, pod, &pod.Spec.Containers[0])
@@ -1024,16 +1408,21 @@ func TestGetHugepageLimitsFromResources(t *testing.T) {
 			}
 		}
 
-		testPod := &v1.Pod{}
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, test.podLevelResourcesEnabled)
-		if test.podLevelResourcesEnabled {
-			testPod.Spec.Resources = &test.podResources
-		}
+		t.Run(test.name, func(t *testing.T) {
+			testPod := &v1.Pod{}
+			if !test.podLevelResourcesEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, test.podLevelResourcesEnabled)
+			if test.podLevelResourcesEnabled {
+				testPod.Spec.Resources = &test.podResources
+			}
 
-		results := GetHugepageLimitsFromResources(tCtx, testPod, test.resources)
-		if !reflect.DeepEqual(expectedHugepages, results) {
-			t.Errorf("%s test failed. Expected %v but got %v", test.name, expectedHugepages, results)
-		}
+			results := GetHugepageLimitsFromResources(tCtx, testPod, test.resources, nil)
+			if !reflect.DeepEqual(expectedHugepages, results) {
+				t.Errorf("%s test failed. Expected %v but got %v", test.name, expectedHugepages, results)
+			}
+		})
 
 		for _, hugepage := range baseHugepage {
 			hugepage.Limit = uint64(0)
@@ -1049,10 +1438,11 @@ func TestGenerateLinuxContainerConfigNamespaces(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name   string
-		pod    *v1.Pod
-		target *kubecontainer.ContainerID
-		want   *runtimeapi.NamespaceOption
+		name             string
+		pod              *v1.Pod
+		target           *kubecontainer.ContainerID
+		want             *runtimeapi.NamespaceOption
+		cgroupnsDisabled bool
 	}{
 		{
 			"Default namespaces",
@@ -1067,6 +1457,7 @@ func TestGenerateLinuxContainerConfigNamespaces(t *testing.T) {
 			&runtimeapi.NamespaceOption{
 				Pid: runtimeapi.NamespaceMode_CONTAINER,
 			},
+			false,
 		},
 		{
 			"PID Namespace POD",
@@ -1082,6 +1473,7 @@ func TestGenerateLinuxContainerConfigNamespaces(t *testing.T) {
 			&runtimeapi.NamespaceOption{
 				Pid: runtimeapi.NamespaceMode_POD,
 			},
+			false,
 		},
 		{
 			"PID Namespace TARGET",
@@ -1097,9 +1489,58 @@ func TestGenerateLinuxContainerConfigNamespaces(t *testing.T) {
 				Pid:      runtimeapi.NamespaceMode_TARGET,
 				TargetId: "really-long-id-string",
 			},
+			false,
+		},
+		{
+			"Cgroup Namespace NODE",
+			&v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{Name: "test", HostCgroupNamespace: new(true)},
+					},
+				},
+			},
+			nil,
+			&runtimeapi.NamespaceOption{
+				Pid:             runtimeapi.NamespaceMode_CONTAINER,
+				CgroupnsOptions: &runtimeapi.CgroupNamespace{Mode: runtimeapi.NamespaceMode_NODE},
+			},
+			false,
+		},
+		{
+			"Cgroup Namespace CONTAINER",
+			&v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{Name: "test", HostCgroupNamespace: new(false)},
+					},
+				},
+			},
+			nil,
+			&runtimeapi.NamespaceOption{
+				Pid:             runtimeapi.NamespaceMode_CONTAINER,
+				CgroupnsOptions: &runtimeapi.CgroupNamespace{Mode: runtimeapi.NamespaceMode_CONTAINER},
+			},
+			false,
+		},
+		{
+			"Cgroup Namespace with the feature gate disabled",
+			&v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{Name: "test", HostCgroupNamespace: new(true)},
+					},
+				},
+			},
+			nil,
+			&runtimeapi.NamespaceOption{
+				Pid: runtimeapi.NamespaceMode_CONTAINER,
+			},
+			true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CgroupNamespacesSupport, !tc.cgroupnsDisabled)
 			got, err := m.generateLinuxContainerConfig(tCtx, &tc.pod.Spec.Containers[0], tc.pod, nil, "", tc.target, false)
 			assert.NoError(t, err)
 			if !proto.Equal(tc.want, got.SecurityContext.NamespaceOptions) {
@@ -1286,6 +1727,437 @@ func TestGenerateLinuxContainerResources(t *testing.T) {
 			resources := m.generateLinuxContainerResources(tCtx, pod, &pod.Spec.Containers[0], false)
 			tc.expected.HugepageLimits = resources.HugepageLimits
 			assert.Equal(t, tc.expected, resources)
+		})
+	}
+}
+
+func TestGenerateLinuxContainerResourcesWithDRA(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	const Mi = int64(1024 * 1024)
+	const Gi = int64(1024 * 1024 * 1024)
+	m.machineInfo.MemoryCapacity = uint64(16 * Gi) // 16GB
+	m.cpuCFSQuota = true
+
+	tests := []struct {
+		name                          string
+		draNodeAllocatable            bool
+		podLevelResources             bool
+		podLimits                     v1.ResourceList
+		podRequests                   v1.ResourceList
+		containerLimits               v1.ResourceList
+		containerRequests             v1.ResourceList
+		actuatedContainerLimits       v1.ResourceList
+		backfilledContainerRequests   v1.ResourceList
+		extraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
+		expectedCPUShares             int64
+		expectedCPUQuota              int64
+		expectedMemoryLimit           int64
+		expectedHugepages             map[string]uint64
+	}{
+		{
+			name:               "feature gate DRANodeAllocatableResources disabled",
+			draNodeAllocatable: false,
+			containerLimits:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("500Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(2 * 1000)),       // spec 2 CPUs (requests omitted defaults to limits)
+			expectedCPUQuota:    cm.MilliCPUToQuota(2*1000, cm.QuotaPeriod), // spec 2 CPUs
+			expectedMemoryLimit: 500 * Mi,                                   // spec 500Mi
+			expectedHugepages:   map[string]uint64{"2MB": uint64(2 * Mi)},   // spec 2Mi
+		},
+		{
+			name:               "explicit container spec limits + DRA allocations",
+			draNodeAllocatable: true,
+			containerRequests:  v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi")},
+			containerLimits:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("500Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(1 * 1000)),           // spec 1 CPU (does not include DRA)
+			expectedCPUQuota:    cm.MilliCPUToQuota((2+1)*1000, cm.QuotaPeriod), // spec 2 CPUs + DRA 1 CPU
+			expectedMemoryLimit: (500 + 300) * Mi,                               // spec 500Mi + DRA 300Mi
+			expectedHugepages:   map[string]uint64{"2MB": uint64((2 + 2) * Mi)}, // spec 2Mi + DRA 2Mi
+		},
+		{
+			name:               "container limits omitted + pod level resource limits set + DRA allocations",
+			draNodeAllocatable: true,
+			podLevelResources:  true,
+			podLimits:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("1Gi"), "hugepages-2Mi": resource.MustParse("4Mi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(4 * 1000)),       // pod spec 4 CPUs (no container requests, fallbacks to pod level, DRA does not change the behavior)
+			expectedCPUQuota:    cm.MilliCPUToQuota(4*1000, cm.QuotaPeriod), // pod spec 4 CPUs (no container limit, falls back to pod limit, DRA does not change the behavior)
+			expectedMemoryLimit: 1 * Gi,                                     // pod spec 1Gi
+			expectedHugepages:   map[string]uint64{"2MB": uint64(4 * Mi)},   // inherits pod spec 4Mi
+		},
+		{
+			name:               "container limits omitted + pod level limits omitted + DRA allocations",
+			draNodeAllocatable: true,
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(0)),            // default, DRA does not change the behavior when spec values are omitted
+			expectedCPUQuota:    0,                                        // default, DRA does not change the behavior when spec values are omitted
+			expectedMemoryLimit: 0,                                        // default, DRA does not change the behavior when spec values are omitted
+			expectedHugepages:   map[string]uint64{"2MB": uint64(2 * Mi)}, // with hugepages, we do not fallback to default and use DRA even when spec values are omitted
+		},
+		{
+			name:                "container limits specified + no DRA allocations",
+			draNodeAllocatable:  true,
+			containerLimits:     v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("500Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(2 * 1000)),       // spec 2 CPUs, requests omitted defaults to limits
+			expectedCPUQuota:    cm.MilliCPUToQuota(2*1000, cm.QuotaPeriod), // spec 2 CPUs
+			expectedMemoryLimit: 500 * Mi,                                   // spec 500Mi
+			expectedHugepages:   map[string]uint64{"2MB": uint64(2 * Mi)},   // spec 2Mi
+		},
+		{
+			name:                "container limits omitted + pod level resource limits set + no DRA allocations (no inflation fallback)",
+			draNodeAllocatable:  true,
+			podLevelResources:   true,
+			podLimits:           v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("1Gi"), "hugepages-2Mi": resource.MustParse("4Mi")},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(4 * 1000)),       // pod spec 4 CPUs
+			expectedCPUQuota:    cm.MilliCPUToQuota(4*1000, cm.QuotaPeriod), // pod spec 4 CPUs
+			expectedMemoryLimit: 1 * Gi,                                     // pod spec 1Gi
+			expectedHugepages:   map[string]uint64{"2MB": uint64(4 * Mi)},   // pod spec 4Mi
+		},
+		{
+			name:                "container limits omitted + pod level limits omitted + no DRA allocations (default disallowed/unlimited)",
+			draNodeAllocatable:  true,
+			expectedCPUShares:   int64(cm.MilliCPUToShares(0)), // defaults to MinShares
+			expectedCPUQuota:    0,
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": 0}, // defaults to 0
+		},
+		{
+			name:               "multiple claims for the same resource",
+			draNodeAllocatable: true,
+			containerLimits:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(2 * 1000)),             // since request is omitted in the spec, we fallback to setting it to spec limit (without DRA inflated values)
+			expectedCPUQuota:    cm.MilliCPUToQuota((2+1+2)*1000, cm.QuotaPeriod), // spec 2 CPUs + DRA claim1 1 CPU + DRA claim2 2 CPUs
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": 0},
+		},
+		{
+			name:               "per-pod and per-container DRA overhead",
+			draNodeAllocatable: true,
+			containerLimits:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares((1 + 2) * 1000)),       // spec 1 CPU + DRA per-container 2 CPUs
+			expectedCPUQuota:    cm.MilliCPUToQuota((1+1+2)*1000, cm.QuotaPeriod), // spec 1 CPU + DRA per-pod 1 CPU + DRA per-container 2 CPUs
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": 0},
+		},
+		{
+			name:               "combined mapping and overhead DRA allocations",
+			draNodeAllocatable: true,
+			containerLimits:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("500Mi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("600Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("600Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("2"), v1.ResourceMemory: resource.MustParse("200Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("600Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares((2 + 2) * 1000)),         // spec 2 CPUs (requests omitted defaults to limits) + DRA per-container 2 CPUs
+			expectedCPUQuota:    cm.MilliCPUToQuota((2+1+1+2)*1000, cm.QuotaPeriod), // spec 2 CPU + DRA mapping 1 CPU + DRA per-pod 1 CPU + DRA per-container 2 CPU
+			expectedMemoryLimit: (500 + 300 + 100 + 200) * Mi,
+			expectedHugepages:   map[string]uint64{"2MB": 0},
+		},
+		{
+			name:               "explicit container spec requests + per-container DRA overhead",
+			draNodeAllocatable: true,
+			containerRequests:  v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+			containerLimits:    v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares((1 + 2) * 1000)),       // spec 1 CPU + DRA per-container 2 CPUs
+			expectedCPUQuota:    cm.MilliCPUToQuota((2+1+2)*1000, cm.QuotaPeriod), // spec 2 CPUs + DRA per-pod 1 CPU + DRA per-container 2 CPUs
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": 0},
+		},
+		{
+			name:               "container requests and limits omitted + per-container DRA overhead",
+			draNodeAllocatable: true,
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(2 * 1000)), // DRA per-container 2 CPUs, an omitted request is zero
+			expectedCPUQuota:    0,                                    // default, DRA does not change the behavior when spec limits are omitted
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": 0},
+		},
+		{
+			name:               "hugepages omitted at container level + pod level limits set + DRA allocations",
+			draNodeAllocatable: true,
+			podLevelResources:  true,
+			podLimits:          v1.ResourceList{"hugepages-2Mi": resource.MustParse("4Mi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(0)),
+			expectedCPUQuota:    0,
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": uint64(4 * Mi)}, // inherits pod spec 4Mi
+		},
+		{
+			name:               "hugepages omitted at pod and container level + pod level cpu/memory limits set + DRA allocations",
+			draNodeAllocatable: true,
+			podLevelResources:  true,
+			podLimits:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("1Gi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(4 * 1000)),
+			expectedCPUQuota:    cm.MilliCPUToQuota(4*1000, cm.QuotaPeriod),
+			expectedMemoryLimit: 1 * Gi,
+			expectedHugepages:   map[string]uint64{"2MB": uint64(2 * Mi)}, // pod level has no hugepage limit to inherit, so the DRA allocation must be set to allow allocation
+		},
+		{
+			name:               "hugepages at pod level + container level + DRA allocations",
+			draNodeAllocatable: true,
+			podLevelResources:  true,
+			podLimits:          v1.ResourceList{"hugepages-2Mi": resource.MustParse("4Mi")},
+			containerLimits:    v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{"hugepages-2Mi": resource.MustParse("1Mi")},
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("1Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("1Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(0)),
+			expectedCPUQuota:    0,
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": uint64((2 + 1) * Mi)}, // spec 2Mi + DRA 1Mi
+		},
+		{
+			name:               "hugepages omitted at pod and container level + DRA allocations",
+			draNodeAllocatable: true,
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(0)),
+			expectedCPUQuota:    0,
+			expectedMemoryLimit: 0,
+			expectedHugepages:   map[string]uint64{"2MB": uint64(2 * Mi)}, // gets DRA 2Mi even though hugepage limit is missing in spec. This is to allow allocation.
+		},
+		{
+			name:               "DRA allocations not added to container cgroup limits when container limits are omitted in the original spec, even when actuated values are different after resize",
+			draNodeAllocatable: true,
+			podLevelResources:  true,
+			podLimits:          v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("1Gi")},
+			containerLimits:    nil, // Omitted in original spec
+			actuatedContainerLimits: v1.ResourceList{ // Set to pod level values in the actuated state
+				v1.ResourceCPU:    resource.MustParse("4"),
+				v1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("300Mi"), "hugepages-2Mi": resource.MustParse("2Mi")},
+				},
+			},
+			expectedCPUShares:   int64(cm.MilliCPUToShares(4 * 1000)),
+			expectedCPUQuota:    cm.MilliCPUToQuota(4*1000, cm.QuotaPeriod), // pod spec 4 CPUs (DRA is not added because limits were originally omitted in container spec)
+			expectedMemoryLimit: 1 * Gi,                                     // pod spec 1Gi (DRA is not added because limits were originally omitted in container spec)
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.podLevelResources {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, tc.draNodeAllocatable)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.podLevelResources)
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:       "12345678",
+					Name:      "foo",
+					Namespace: "bar",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name:  "c1",
+							Image: "busybox",
+							Resources: v1.ResourceRequirements{
+								Requests: tc.containerRequests,
+								Limits:   tc.containerLimits,
+							},
+						},
+					},
+				},
+				Status: v1.PodStatus{
+					ExtraNodeAllocatableResources: tc.extraNodeAllocatableResources,
+				},
+			}
+
+			if tc.podLevelResources {
+				pod.Spec.Resources = &v1.ResourceRequirements{
+					Limits:   tc.podLimits,
+					Requests: tc.podRequests,
+				}
+			}
+
+			setCgroupVersionDuringTest(cgroupV2)
+			m.getSwapControllerAvailable = func() bool { return false }
+			m.singleProcessOOMKill = new(false)
+
+			containerArg := &pod.Spec.Containers[0]
+			if tc.actuatedContainerLimits != nil || tc.backfilledContainerRequests != nil {
+				containerArg = containerArg.DeepCopy()
+				if tc.actuatedContainerLimits != nil {
+					containerArg.Resources.Limits = tc.actuatedContainerLimits
+				}
+				if tc.backfilledContainerRequests != nil {
+					containerArg.Resources.Requests = tc.backfilledContainerRequests
+				}
+			}
+			resources := m.generateLinuxContainerResources(tCtx, pod, containerArg, false)
+
+			assert.Equal(t, tc.expectedCPUShares, resources.CpuShares)
+			assert.Equal(t, tc.expectedCPUQuota, resources.CpuQuota)
+			assert.Equal(t, tc.expectedMemoryLimit, resources.MemoryLimitInBytes)
+
+			supportedSizes := make(map[string]bool)
+			for _, size := range libcontainercgroups.HugePageSizes() {
+				supportedSizes[size] = true
+			}
+
+			for pageSize, expectedLimit := range tc.expectedHugepages {
+				if !supportedSizes[pageSize] {
+					t.Logf("Skipping assertion for unsupported hugepage size %q on this machine", pageSize)
+					continue
+				}
+				var actualLimit uint64
+				found := false
+				for _, limit := range resources.HugepageLimits {
+					if limit.PageSize == pageSize {
+						actualLimit = limit.Limit
+						found = true
+						break
+					}
+				}
+				assert.True(t, found, "Expected page size %q not found in hugepage limits", pageSize)
+				assert.Equal(t, expectedLimit, actualLimit, "Page size %q limit mismatch", pageSize)
+			}
 		})
 	}
 }
@@ -1478,7 +2350,7 @@ func TestGenerateLinuxContainerResourcesWithSwap(t *testing.T) {
 	}
 
 	calcSwapForBurstablePods := func(containerMemoryRequest int64) int64 {
-		swapSize, err := calcSwapForBurstablePods(containerMemoryRequest, int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
+		swapSize, err := cm.CalcSwapForBurstablePods(containerMemoryRequest, int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
 		assert.NoError(t, err)
 
 		return swapSize
@@ -1709,6 +2581,677 @@ func TestGenerateLinuxContainerResourcesWithSwap(t *testing.T) {
 
 			expectSwap(tc.cgroupVersion, c1ExpectedSwap, resourcesC1)
 			expectSwap(tc.cgroupVersion, c2ExpectedSwap, resourcesC2)
+		})
+	}
+}
+
+func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.machineInfo.MemoryCapacity = 42949672960 // 40Gi
+	m.machineInfo.SwapCapacity = 5368709120    // 5Gi
+
+	swapForReq := func(req string) string {
+		q := resource.MustParse(req)
+		swapBytes, err := cm.CalcSwapForBurstablePods(q.Value(), int64(m.machineInfo.MemoryCapacity), int64(m.machineInfo.SwapCapacity))
+		require.NoError(t, err)
+		return strconv.FormatInt(swapBytes, 10)
+	}
+
+	tests := []struct {
+		name               string
+		plrEnabled         bool
+		swapBehavior       types.SwapBehavior
+		cgroupVersion      CgroupVersion
+		swapDisabledOnNode bool
+		pod                *v1.Pod
+		expectedBehavior   map[string]types.SwapBehavior
+		expectedSwapMax    map[string]string
+	}{
+		{
+			name:          "Case 1a: pod-level resources only (req < lim) sets container memory.swap.max to max",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case1a", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					},
+					Containers: []v1.Container{{Name: "c1"}, {Name: "c2"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+				"c2": types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": cm.Cgroup2MaxSwapLimit,
+				"c2": cm.Cgroup2MaxSwapLimit,
+			},
+		},
+		{
+			name:          "Case 1b: pod-level memory request only (no memory limit) sets container memory.swap.max to max",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case1b", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					Containers: []v1.Container{{Name: "c1"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": cm.Cgroup2MaxSwapLimit,
+			},
+		},
+		{
+			name:          "Case 2: mixed pod with sum of container requests < pod request",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case2", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("8Gi")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("3Gi")},
+							},
+						},
+						{Name: "c2"},
+						{
+							Name: "c3",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+							},
+						},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+				"c2": types.LimitedSwap,
+				"c3": types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": swapForReq("2Gi"),
+				"c2": cm.Cgroup2MaxSwapLimit,
+				"c3": swapForReq("1Gi"),
+			},
+		},
+		{
+			name:          "Case 3: mixed pod with sum of container requests == pod request",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case3", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("8Gi")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("6Gi")},
+							},
+						},
+						{Name: "c2"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+				"c2": types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": swapForReq("4Gi"),
+				"c2": cm.Cgroup2MaxSwapLimit,
+			},
+		},
+		{
+			name:          "Case 4: container opt-out (request == limit or un-defaulted limit only) inside eligible pod",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case4", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("6Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("10Gi")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{
+							Name: "c2-limit-only",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+							},
+						},
+						{Name: "c3"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1":            types.NoSwap,
+				"c2-limit-only": types.NoSwap,
+				"c3":            types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1":            "0",
+				"c2-limit-only": "0",
+				"c3":            cm.Cgroup2MaxSwapLimit,
+			},
+		},
+		{
+			name:          "Case 5: regular, sidecar, init, and ephemeral containers",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case5", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("8Gi")},
+					},
+					InitContainers: []v1.Container{
+						{
+							Name: "init-no-res",
+						},
+						{
+							Name: "init-burstable",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+							},
+						},
+						{
+							Name: "init-guaranteed",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+							},
+						},
+						{
+							Name:          "sidecar-burstable",
+							RestartPolicy: ptr.To(v1.ContainerRestartPolicyAlways),
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{
+							Name:          "sidecar-no-res",
+							RestartPolicy: ptr.To(v1.ContainerRestartPolicyAlways),
+						},
+						{
+							Name:          "sidecar-guaranteed",
+							RestartPolicy: ptr.To(v1.ContainerRestartPolicyAlways),
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+							},
+						},
+					},
+					Containers: []v1.Container{
+						{Name: "app"},
+					},
+					EphemeralContainers: []v1.EphemeralContainer{
+						{
+							EphemeralContainerCommon: v1.EphemeralContainerCommon{
+								Name: "debugger",
+							},
+						},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"init-no-res":        types.LimitedSwap,
+				"init-burstable":     types.LimitedSwap,
+				"init-guaranteed":    types.NoSwap,
+				"sidecar-burstable":  types.LimitedSwap,
+				"sidecar-no-res":     types.LimitedSwap,
+				"sidecar-guaranteed": types.NoSwap,
+				"app":                types.LimitedSwap,
+				"debugger":           types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"init-no-res":        cm.Cgroup2MaxSwapLimit,
+				"init-burstable":     swapForReq("512Mi"),
+				"init-guaranteed":    "0",
+				"sidecar-burstable":  swapForReq("1Gi"),
+				"sidecar-no-res":     cm.Cgroup2MaxSwapLimit,
+				"sidecar-guaranteed": "0",
+				"app":                cm.Cgroup2MaxSwapLimit,
+				"debugger":           "0",
+			},
+		},
+		{
+			name:          "Case 6: Burstable pod with CPU req < lim and PodMemoryRequest == PodMemoryLimit disables swap",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-case6", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1"),
+							v1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("4Gi"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{Name: "c2"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+				"c2": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "0",
+				"c2": "0",
+			},
+		},
+		{
+			name:          "pod-level CPU only with no memory anywhere disables swap on all containers",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-cpu-no-mem", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
+						Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+					},
+					Containers: []v1.Container{{Name: "c1"}, {Name: "c2"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+				"c2": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "0",
+				"c2": "0",
+			},
+		},
+		{
+			name:          "pod-level CPU with container c1 req < lim and c2 unbounded sets c2 to max",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-cpu-ctr-mem-defaulted", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("500m"),
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{Name: "c2"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+				"c2": types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": swapForReq("1Gi"),
+				"c2": cm.Cgroup2MaxSwapLimit,
+			},
+		},
+		{
+			name:          "pod-level CPU (no pod memory request) with c1 req == lim and c2 unbounded sets both to 0",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-cpu-c1-guar-c2-unbounded", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
+						Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{Name: "c2"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+				"c2": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "0",
+				"c2": "0",
+			},
+		},
+		{
+			name:          "pod-level CPU with single container req == lim sets container to 0",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-cpu-c1-guar-only", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
+						Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "0",
+			},
+		},
+		{
+			name:          "container-only pod (pod.spec.resources unset) preserves KEP-2400 behavior with c2 at 0",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "ctr-only-burstable", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{Name: "c2"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+				"c2": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": swapForReq("1Gi"),
+				"c2": "0",
+			},
+		},
+		{
+			name:          "container-only pod with larger Guaranteed init container preserves Burstable app swap",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "ctr-only-guar-init", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					InitContainers: []v1.Container{
+						{
+							Name: "init1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"init1": types.NoSwap,
+				"c1":    types.LimitedSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"init1": "0",
+				"c1":    swapForReq("1Gi"),
+			},
+		},
+		{
+			name:          "critical Burstable pod with pod-level resources disables swap",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-critical", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Priority: new(int32(2000001000)),
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					},
+					Containers: []v1.Container{{Name: "c1"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "0",
+			},
+		},
+		{
+			name:          "NoSwap sets all containers to 0 even when pod-level memory request < limit",
+			plrEnabled:    true,
+			swapBehavior:  types.NoSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-noswap", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					},
+					Containers: []v1.Container{{Name: "c1"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "0",
+			},
+		},
+		{
+			name:               "swap controller unavailable on node falls back to NoSwap without Unified swap entry",
+			plrEnabled:         true,
+			swapBehavior:       types.LimitedSwap,
+			cgroupVersion:      cgroupV2,
+			swapDisabledOnNode: true,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-no-swap-ctrl", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					},
+					Containers: []v1.Container{{Name: "c1"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "",
+			},
+		},
+		{
+			name:          "cgroup v1 falls back to NoSwap without Unified swap entry",
+			plrEnabled:    true,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV1,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-cgroupv1", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					},
+					Containers: []v1.Container{{Name: "c1"}},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": "",
+			},
+		},
+		{
+			name:          "PodLevelResources gate disabled falls back to container-level KEP-2400 behavior",
+			plrEnabled:    false,
+			swapBehavior:  types.LimitedSwap,
+			cgroupVersion: cgroupV2,
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "plr-disabled", Name: "pod", Namespace: "ns"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+								Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+							},
+						},
+						{Name: "c2"},
+					},
+				},
+			},
+			expectedBehavior: map[string]types.SwapBehavior{
+				"c1": types.LimitedSwap,
+				"c2": types.NoSwap,
+			},
+			expectedSwapMax: map[string]string{
+				"c1": swapForReq("1Gi"),
+				"c2": "0",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.plrEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.plrEnabled)
+			setCgroupVersionDuringTest(tc.cgroupVersion)
+			m.getSwapControllerAvailable = func() bool { return !tc.swapDisabledOnNode }
+			m.memorySwapBehavior = string(tc.swapBehavior)
+
+			checkContainer := func(ctr *v1.Container) {
+				require.Equal(t, tc.expectedBehavior[ctr.Name], m.GetContainerSwapBehavior(tc.pod, ctr), "GetContainerSwapBehavior(%s)", ctr.Name)
+				lcr := m.generateLinuxContainerResources(tCtx, tc.pod, ctr, false)
+				require.Equal(t, tc.expectedSwapMax[ctr.Name], lcr.Unified[cm.Cgroup2MaxSwapFilename], "memory.swap.max(%s)", ctr.Name)
+
+				// Also verify that a synthetic resize container copy (where updatePodContainerResources
+				// populates an omitted container memory limit from pod.Spec.Resources.Limits[memory])
+				// produces the exact same swap behavior and memory.swap.max value.
+				if tc.plrEnabled && tc.pod.Spec.Resources != nil &&
+					!tc.pod.Spec.Resources.Limits.Memory().IsZero() &&
+					ctr.Resources.Limits.Memory().IsZero() {
+					resizedCtr := ctr.DeepCopy()
+					if resizedCtr.Resources.Limits == nil {
+						resizedCtr.Resources.Limits = v1.ResourceList{}
+					}
+					if resizedCtr.Resources.Requests == nil {
+						resizedCtr.Resources.Requests = v1.ResourceList{}
+					}
+					resizedCtr.Resources.Limits[v1.ResourceMemory] = *tc.pod.Spec.Resources.Limits.Memory()
+					resizedCtr.Resources.Requests[v1.ResourceMemory] = *resource.NewQuantity(ctr.Resources.Requests.Memory().Value(), resource.BinarySI)
+					require.Equal(t, tc.expectedBehavior[ctr.Name], m.GetContainerSwapBehavior(tc.pod, resizedCtr), "GetContainerSwapBehavior(resized %s)", ctr.Name)
+					resizedLcr := m.generateLinuxContainerResources(tCtx, tc.pod, resizedCtr, false)
+					require.Equal(t, tc.expectedSwapMax[ctr.Name], resizedLcr.Unified[cm.Cgroup2MaxSwapFilename], "memory.swap.max(resized %s)", ctr.Name)
+				}
+			}
+
+			for i := range tc.pod.Spec.InitContainers {
+				checkContainer(&tc.pod.Spec.InitContainers[i])
+			}
+			for i := range tc.pod.Spec.Containers {
+				checkContainer(&tc.pod.Spec.Containers[i])
+			}
+			for i := range tc.pod.Spec.EphemeralContainers {
+				ec := (*v1.Container)(&tc.pod.Spec.EphemeralContainers[i].EphemeralContainerCommon)
+				checkContainer(ec)
+			}
 		})
 	}
 }
@@ -2168,5 +3711,299 @@ const (
 func setCgroupVersionDuringTest(version CgroupVersion) {
 	isCgroup2UnifiedMode = func() bool {
 		return version == cgroupV2
+	}
+}
+
+func TestContainerMemoryHighSkippedWithPodLevelResources(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	setCgroupVersionDuringTest(cgroupV2)
+	m.memoryThrottlingFactor = new(float64(0.9))
+	m.memoryReservationPolicy = kubeletconfiginternal.NoneMemoryReservationPolicy
+
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MemoryQoS, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+
+	containerRequest := resource.MustParse("256Mi")
+	containerLimit := resource.MustParse("512Mi")
+	podLimitMemory := resource.MustParse("1Gi")
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "12345678",
+			Name:      "pod-level-test",
+			Namespace: "test",
+		},
+		Spec: v1.PodSpec{
+			Resources: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{
+					v1.ResourceMemory: podLimitMemory,
+				},
+			},
+			Containers: []v1.Container{
+				{
+					Name:  "c1-with-limit",
+					Image: "busybox",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: containerRequest,
+							v1.ResourceCPU:    resource.MustParse("100m"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: containerLimit,
+							v1.ResourceCPU:    resource.MustParse("200m"),
+						},
+					},
+				},
+				{
+					Name:  "c2-no-limit",
+					Image: "busybox",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: containerRequest,
+							v1.ResourceCPU:    resource.MustParse("100m"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("container with own limit gets per-container memory.high", func(t *testing.T) {
+		lcr := m.generateLinuxContainerResources(tCtx, pod, &pod.Spec.Containers[0], true)
+		pageSize := int64(os.Getpagesize())
+		expectedHigh := int64(math.Floor(
+			float64(containerRequest.Value())+
+				(float64(containerLimit.Value())-float64(containerRequest.Value()))*0.9)/float64(pageSize)) * pageSize
+		actualHigh, ok := lcr.Unified[cm.Cgroup2MemoryHigh]
+		assert.True(t, ok, "memory.high should be set for container with own limit")
+		assert.Equal(t, strconv.FormatInt(expectedHigh, 10), actualHigh)
+	})
+
+	t.Run("container without limit skips memory.high (pod-level handles it)", func(t *testing.T) {
+		lcr := m.generateLinuxContainerResources(tCtx, pod, &pod.Spec.Containers[1], true)
+		_, ok := lcr.Unified[cm.Cgroup2MemoryHigh]
+		assert.False(t, ok, "memory.high should NOT be set on container without own limit when PodLevelResources is active")
+	})
+
+	t.Run("cpu-only pod-level resources does not skip container memory.high", func(t *testing.T) {
+		cpuOnlyPod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{UID: "cpu-only", Name: "cpu-only-test", Namespace: "test"},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+				},
+				Containers: []v1.Container{{
+					Name: "c1", Image: "busybox",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceMemory: containerRequest,
+							v1.ResourceCPU:    resource.MustParse("100m"),
+						},
+					},
+				}},
+			},
+		}
+		lcr := m.generateLinuxContainerResources(tCtx, cpuOnlyPod, &cpuOnlyPod.Spec.Containers[0], true)
+		_, ok := lcr.Unified[cm.Cgroup2MemoryHigh]
+		assert.True(t, ok, "memory.high should be set via node-allocatable fallback when pod has CPU-only resources")
+	})
+
+	// Pod is Guaranteed via pod-level req==limit, but container req!=limit:
+	// memory.high is gated by the container's own req vs limit, not the pod's QoS class.
+	t.Run("guaranteed pod with container req!=limit sets container memory.high", func(t *testing.T) {
+		guaranteedPod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       "12345678",
+				Name:      "guaranteed-test",
+				Namespace: "test",
+			},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("1Gi"),
+						v1.ResourceCPU:    resource.MustParse("1"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("1Gi"),
+						v1.ResourceCPU:    resource.MustParse("1"),
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name:  "c1",
+						Image: "busybox",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceMemory: containerRequest,
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: containerLimit,
+							},
+						},
+					},
+				},
+			},
+		}
+		lcr := m.generateLinuxContainerResources(tCtx, guaranteedPod, &guaranteedPod.Spec.Containers[0], true)
+		pageSize := int64(os.Getpagesize())
+		expectedHigh := int64(math.Floor(
+			float64(containerRequest.Value())+
+				(float64(containerLimit.Value())-float64(containerRequest.Value()))*0.9)/float64(pageSize)) * pageSize
+		actualHigh, ok := lcr.Unified[cm.Cgroup2MemoryHigh]
+		assert.True(t, ok, "memory.high should be set when container req!=limit")
+		assert.Equal(t, strconv.FormatInt(expectedHigh, 10), actualHigh)
+	})
+
+	// memory.high is skipped when container memory req==limit regardless of pod QoS class.
+	t.Run("burstable pod with container memory req==limit skips memory.high", func(t *testing.T) {
+		burstablePod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       "12345678",
+				Name:      "burstable-test",
+				Namespace: "test",
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{
+						Name:  "c1",
+						Image: "busybox",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceMemory: containerRequest,
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: containerRequest,
+							},
+						},
+					},
+				},
+			},
+		}
+		lcr := m.generateLinuxContainerResources(tCtx, burstablePod, &burstablePod.Spec.Containers[0], true)
+		_, ok := lcr.Unified[cm.Cgroup2MemoryHigh]
+		assert.False(t, ok, "memory.high should NOT be set when container memory req==limit, even if pod is Burstable")
+	})
+}
+func TestConfigureContainerSwapResourcesWorkloadControlled(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.machineInfo.MemoryCapacity = 42949672960 // 40Gi
+	m.machineInfo.SwapCapacity = 5368709120    // 5Gi
+
+	t.Run("WorkloadControlledSwap mode enforces explicit container and pod swap limits", func(t *testing.T) {
+		setCgroupVersionDuringTest(cgroupV2)
+		m.getSwapControllerAvailable = func() bool { return true }
+		m.memorySwapBehavior = string(types.WorkloadControlledSwap)
+		fakeRecorder := record.NewFakeRecorder(10)
+		m.recorder = fakeRecorder
+
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Limits: v1.ResourceList{v1.ResourceSwap: resource.MustParse("512Mi")},
+				},
+				Containers: []v1.Container{
+					{
+						Name: "c-explicit",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+							Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi"), v1.ResourceSwap: resource.MustParse("256Mi")},
+						},
+					},
+					{
+						Name: "c-inherits-pod",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+						},
+					},
+				},
+			},
+		}
+
+		res0 := m.generateLinuxContainerResources(tCtx, pod, &pod.Spec.Containers[0], false)
+		res1 := m.generateLinuxContainerResources(tCtx, pod, &pod.Spec.Containers[1], false)
+		assert.Equal(t, strconv.FormatInt(256*1024*1024, 10), res0.Unified[cm.Cgroup2MaxSwapFilename])
+		assert.Equal(t, strconv.FormatInt(512*1024*1024, 10), res1.Unified[cm.Cgroup2MaxSwapFilename])
+		assert.Empty(t, fakeRecorder.Events)
+	})
+
+	t.Run("NoSwap node emits SwapLimitNotEnforced on creation and suppresses on resize", func(t *testing.T) {
+		setCgroupVersionDuringTest(cgroupV2)
+		m.getSwapControllerAvailable = func() bool { return true }
+		m.memorySwapBehavior = string(types.NoSwap)
+		fakeRecorder := record.NewFakeRecorder(10)
+		m.recorder = kubecontainer.FilterEventRecorder(fakeRecorder)
+
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-pod",
+				Namespace: "default",
+				UID:       "12345",
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{
+						Name: "c-swap",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+							Limits:   v1.ResourceList{v1.ResourceSwap: resource.MustParse("256Mi")},
+						},
+					},
+				},
+			},
+		}
+
+		// Container creation passes &pod.Spec.Containers[0] -> emits SwapLimitNotEnforced once.
+		resCreate := m.generateLinuxContainerResources(tCtx, pod, &pod.Spec.Containers[0], false)
+		assert.Equal(t, "0", resCreate.Unified[cm.Cgroup2MaxSwapFilename])
+		require.Len(t, fakeRecorder.Events, 1)
+		event := <-fakeRecorder.Events
+		assert.Contains(t, event, "SwapLimitNotEnforced")
+
+		// In-place resize passes a synthetic container copy -> must not emit duplicate SwapLimitNotEnforced.
+		syntheticContainer := pod.Spec.Containers[0]
+		resResize := m.generateLinuxContainerResources(tCtx, pod, &syntheticContainer, false)
+		assert.Equal(t, "0", resResize.Unified[cm.Cgroup2MaxSwapFilename])
+		assert.Empty(t, fakeRecorder.Events)
+	})
+}
+
+func TestValidateCgroupNamespaceMountMode(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        *runtimeapi.NamespaceMode
+		mountMode   runtimeapi.CgroupMountMode
+		privileged  bool
+		expectedErr bool
+	}{
+		{name: "default", mountMode: runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE},
+		{name: "CONTAINER, READ_WRITE", mode: ptr.To(runtimeapi.NamespaceMode_CONTAINER), mountMode: runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE},
+		{name: "NODE, unspecified", mode: ptr.To(runtimeapi.NamespaceMode_NODE)},
+		{name: "NODE, READ_ONLY", mode: ptr.To(runtimeapi.NamespaceMode_NODE), mountMode: runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_ONLY},
+		{name: "NODE, READ_WRITE, privileged", mode: ptr.To(runtimeapi.NamespaceMode_NODE), mountMode: runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE, privileged: true},
+		{name: "NODE, READ_WRITE, non-privileged", mode: ptr.To(runtimeapi.NamespaceMode_NODE), mountMode: runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE, expectedErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := &runtimeapi.LinuxContainerSecurityContext{
+				NamespaceOptions: &runtimeapi.NamespaceOption{},
+				CgroupMountMode:  tc.mountMode,
+				Privileged:       tc.privileged,
+			}
+			if tc.mode != nil {
+				sc.NamespaceOptions.CgroupnsOptions = &runtimeapi.CgroupNamespace{Mode: *tc.mode}
+			}
+			err := validateCgroupNamespaceMountMode("test", sc)
+			if tc.expectedErr {
+				assert.EqualError(t, err, `container "test" must be privileged to use a read-write cgroup mount with the host cgroup namespace`)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
 	}
 }

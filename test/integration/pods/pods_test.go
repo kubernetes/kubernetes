@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -47,6 +48,8 @@ import (
 	"k8s.io/kubernetes/test/integration"
 	"k8s.io/kubernetes/test/integration/authutil"
 	"k8s.io/kubernetes/test/integration/framework"
+	testutils "k8s.io/kubernetes/test/utils"
+	"k8s.io/utils/ptr"
 )
 
 func TestPodTopologyLabels(t *testing.T) {
@@ -855,7 +858,6 @@ func TestPodUpdateEphemeralContainers(t *testing.T) {
 }
 
 func TestPodResizeRBAC(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
 	server := kubeapiservertesting.StartTestServerOrDie(t, nil,
 		append(framework.DefaultTestServerFlags(), "--authorization-mode=RBAC"), framework.SharedEtcd())
 	defer server.TearDownFn()
@@ -887,7 +889,7 @@ func TestPodResizeRBAC(t *testing.T) {
 
 	testcases := []struct {
 		name               string
-		serviceAccountFn   func(t *testing.T, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset
+		serviceAccountFn   func(t testutils.TB, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset
 		serviceAccountRBAC rbacv1.PolicyRule
 		allowResize        bool
 		allowUpdate        bool
@@ -959,7 +961,6 @@ func TestPodResizeRBAC(t *testing.T) {
 }
 
 func TestPodResize(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
 	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
 	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
 	defer server.TearDownFn()
@@ -1478,9 +1479,10 @@ func TestDNSSearchValidation(t *testing.T) {
 
 func TestNodeDeclaredFeatureAdmission(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.NodeDeclaredFeatures:                    true,
-		features.PodLevelResources:                       true,
-		features.InPlacePodLevelResourcesVerticalScaling: true,
+		features.NodeDeclaredFeatures:                         true,
+		features.PodLevelResources:                            true,
+		features.InPlacePodLevelResourcesVerticalScaling:      true,
+		features.InPlacePodVerticalScalingMemoryBackedVolumes: true,
 	})
 	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
 	defer server.TearDownFn()
@@ -1488,6 +1490,7 @@ func TestNodeDeclaredFeatureAdmission(t *testing.T) {
 	ns := framework.CreateNamespaceOrDie(client, "pod-resize-feature-admission", t)
 	defer framework.DeleteNamespaceOrDie(client, ns, t)
 
+	limit100 := resource.MustParse("100Mi")
 	nodeName := "test-node"
 	testPod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1506,6 +1509,26 @@ func TestNodeDeclaredFeatureAdmission(t *testing.T) {
 				},
 			},
 			RestartPolicy: v1.RestartPolicyAlways,
+			Volumes: []v1.Volume{
+				{
+					Name: "vol-memory",
+					VolumeSource: v1.VolumeSource{
+						EmptyDir: &v1.EmptyDirVolumeSource{
+							Medium:    v1.StorageMediumMemory,
+							SizeLimit: &limit100,
+						},
+					},
+				},
+				{
+					Name: "vol-default",
+					VolumeSource: v1.VolumeSource{
+						EmptyDir: &v1.EmptyDirVolumeSource{
+							Medium:    v1.StorageMediumDefault,
+							SizeLimit: &limit100,
+						},
+					},
+				},
+			},
 		},
 		Status: v1.PodStatus{
 			Phase: v1.PodRunning,
@@ -1549,6 +1572,40 @@ func TestNodeDeclaredFeatureAdmission(t *testing.T) {
 				pod.ObjectMeta.Labels = map[string]string{"foo": "bar"}
 			},
 			expectError: "",
+		},
+
+		{
+			name:                 "memory backed volume resize admission fails when required feature is not declared on node",
+			nodeDeclaredFeatures: []string{"SomeOtherFeature"},
+			nodeVersion:          "1.35.0",
+			podUpdateFn: func(pod *v1.Pod) {
+				limit200 := resource.MustParse("200Mi")
+				pod.Spec.Volumes[0].EmptyDir.SizeLimit = &limit200
+			},
+			expectError: "pod update requires features InPlacePodVerticalScalingMemoryBackedVolumes which are not available on node",
+		},
+
+		{
+			name:                 "memory backed volume resize admission succeeds when required feature is declared on node",
+			nodeDeclaredFeatures: []string{ipprfeature.MemoryBackedVolumesResizeFeature.Name()},
+			nodeVersion:          "1.35.0",
+			podUpdateFn: func(pod *v1.Pod) {
+				limit200 := resource.MustParse("200Mi")
+				pod.Spec.Volumes[0].EmptyDir.SizeLimit = &limit200
+			},
+			expectError: "",
+		},
+
+		{
+			name:                 "non-memory backed volume resize admission passes NDF but fails regular validation",
+			nodeDeclaredFeatures: []string{"SomeOtherFeature"},
+			nodeVersion:          "1.35.0",
+			podUpdateFn: func(pod *v1.Pod) {
+				limit200 := resource.MustParse("200Mi")
+				pod.Spec.Volumes[1].EmptyDir.SizeLimit = &limit200
+			},
+			// Regular validation will throw an error for this case, but NDF should not.
+			expectError: "Forbidden: sizeLimit is only mutable for memory-backed emptyDir volumes",
 		},
 	}
 
@@ -1747,4 +1804,1263 @@ func TestPodResizeValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPodLevelResourcesValidationAndDefaulting(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+
+	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	defer server.TearDownFn()
+
+	client := clientset.NewForConfigOrDie(server.ClientConfig)
+
+	ns := framework.CreateNamespaceOrDie(client, "pod-level-resources", t)
+	defer framework.DeleteNamespaceOrDie(client, ns, t)
+
+	cpu := func(val string) v1.ResourceList {
+		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(val)}
+	}
+
+	cReq := cpu("1")
+	cLim := cpu("2")
+	pReq := cpu("3")
+	pLim := cpu("4")
+
+	aggReq := cpu("2") // aggregated request for the 2 container cases
+	aggLim := cpu("4") // aggregated limit for the 2 containers cases
+
+	// For generating test case names.
+	quantityName := func(q v1.ResourceList) string {
+		switch {
+		case len(q) == 0:
+			return ""
+		case apiequality.Semantic.DeepEqual(q, cReq):
+			return "cReq"
+		case apiequality.Semantic.DeepEqual(q, cLim):
+			return "cLim"
+		case apiequality.Semantic.DeepEqual(q, pReq):
+			return "pReq"
+		case apiequality.Semantic.DeepEqual(q, pLim):
+			return "pLim"
+		case apiequality.Semantic.DeepEqual(q, aggReq):
+			return "aggReq"
+		case apiequality.Semantic.DeepEqual(q, aggLim):
+			return "aggLim"
+		}
+		return "custom"
+	}
+	resourceSummary := func(reqs, lims v1.ResourceList) string {
+		if len(reqs) == 0 && len(lims) == 0 {
+			return "none"
+		}
+		summary := quantityName(reqs) + "+" + quantityName(lims)
+		return strings.Trim(summary, "+") // Remove + if either reqs or lims is nil
+	}
+
+	type resources struct {
+		podReqs, podLims             v1.ResourceList
+		containerReqs, containerLims v1.ResourceList
+	}
+
+	tests := []struct {
+		name             string
+		featureOverrides featuregatetesting.FeatureOverrides
+		initial          resources
+		secondContainer  bool
+		tweakPod         func(pod *v1.Pod)
+		expected         resources
+		expectError      bool
+		expectedQOS      v1.PodQOSClass
+	}{
+		{
+			initial:     resources{nil, nil, nil, nil},
+			expected:    resources{nil, nil, nil, nil},
+			expectedQOS: v1.PodQOSBestEffort,
+		}, {
+			initial:  resources{nil, nil, nil, cLim},
+			expected: resources{nil, nil, cLim, cLim},
+		}, {
+			initial:  resources{nil, nil, cReq, nil},
+			expected: resources{nil, nil, cReq, nil},
+		}, {
+			initial:  resources{nil, nil, cReq, cLim},
+			expected: resources{nil, nil, cReq, cLim},
+		}, {
+			initial:  resources{nil, pLim, nil, nil},
+			expected: resources{pLim, pLim, nil, nil},
+		}, {
+			initial:  resources{nil, pLim, nil, cLim},
+			expected: resources{cLim, pLim, cLim, cLim}, // Pod requests default to container requests
+		}, {
+			initial:  resources{nil, pLim, cReq, nil},
+			expected: resources{cReq, pLim, cReq, nil}, // Pod requests default to container requests
+		}, {
+			initial:  resources{nil, pLim, cReq, cLim},
+			expected: resources{cReq, pLim, cReq, cLim}, // Pod requests default to container requests
+		}, {
+			initial:  resources{pReq, nil, nil, nil},
+			expected: resources{pReq, nil, nil, nil},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting disabled: pod limits not defaulted from container limits (1 container)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial:          resources{pReq, nil, nil, cLim},
+			expected:         resources{pReq, nil, cLim, cLim},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting enabled: pod limits defaulted from container limits (1 container)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial:          resources{pReq, nil, nil, cLim},
+			expected:         resources{pReq, pReq, cLim, cLim},
+		}, {
+			initial:  resources{pReq, nil, cReq, nil},
+			expected: resources{pReq, nil, cReq, nil},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting disabled: pod limits not defaulted when container requests specified",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial:          resources{pReq, nil, cReq, cLim},
+			expected:         resources{pReq, nil, cReq, cLim},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting enabled: pod limits defaulted when container requests specified",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial:          resources{pReq, nil, cReq, cLim},
+			expected:         resources{pReq, pReq, cReq, cLim},
+		}, {
+			initial:  resources{pReq, pLim, nil, nil},
+			expected: resources{pReq, pLim, nil, nil},
+		}, {
+			initial:  resources{pReq, pLim, nil, cLim},
+			expected: resources{pReq, pLim, cLim, cLim},
+		}, {
+			initial:  resources{pReq, pLim, cReq, nil},
+			expected: resources{pReq, pLim, cReq, nil},
+		}, {
+			initial:  resources{pReq, pLim, cReq, cLim},
+			expected: resources{pReq, pLim, cReq, cLim},
+		},
+		// 2 Container cases
+		{
+			secondContainer: true,
+			initial:         resources{nil, nil, nil, nil},
+			expected:        resources{nil, nil, nil, nil},
+			expectedQOS:     v1.PodQOSBestEffort,
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, nil, nil, cLim},
+			expected:        resources{nil, nil, cLim, cLim},
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, nil, cReq, nil},
+			expected:        resources{nil, nil, cReq, nil},
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, nil, cReq, cLim},
+			expected:        resources{nil, nil, cReq, cLim},
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, pLim, nil, nil},
+			expected:        resources{pLim, pLim, nil, nil},
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, pLim, nil, cLim},
+			expected:        resources{aggLim, pLim, cLim, cLim},
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, pLim, cReq, nil},
+			expected:        resources{aggReq, pLim, cReq, nil},
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, pLim, cReq, cLim},
+			expected:        resources{aggReq, pLim, cReq, cLim},
+		}, {
+			secondContainer: true,
+			initial:         resources{pReq, nil, nil, nil},
+			expected:        resources{pReq, nil, nil, nil},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting disabled: pod limits not defaulted with 2 containers",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			secondContainer:  true,
+			initial:          resources{aggLim, nil, nil, cLim},
+			expected:         resources{aggLim, nil, cLim, cLim},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting enabled: pod limits defaulted with 2 containers",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			secondContainer:  true,
+			initial:          resources{aggLim, nil, nil, cLim},
+			expected:         resources{aggLim, aggLim, cLim, cLim},
+		}, {
+			secondContainer: true,
+			initial:         resources{pReq, nil, cReq, nil},
+			expected:        resources{pReq, nil, cReq, nil},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting disabled: pod limits not defaulted with 2 containers and container requests",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			secondContainer:  true,
+			initial:          resources{pReq, nil, cReq, cLim},
+			expected:         resources{pReq, nil, cReq, cLim},
+		}, {
+			name:             "PodLevelResourcesFixDefaulting enabled: pod limits defaulted with 2 containers and container requests",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			secondContainer:  true,
+			initial:          resources{pReq, nil, cReq, cLim},
+			expected:         resources{pReq, aggLim, cReq, cLim},
+		}, {
+			secondContainer: true,
+			initial:         resources{pReq, pLim, nil, nil},
+			expected:        resources{pReq, pLim, nil, nil},
+		}, {
+			secondContainer: true,
+			initial:         resources{pReq, pLim, nil, cLim},
+			expectError:     true, // pReq(3) < 2 * cLim(2)
+		}, {
+			secondContainer: true,
+			initial:         resources{pReq, pLim, cReq, nil},
+			expected:        resources{pReq, pLim, cReq, nil},
+		}, {
+			secondContainer: true,
+			initial:         resources{pReq, pLim, cReq, cLim},
+			expected:        resources{pReq, pLim, cReq, cLim},
+		},
+		// The following test cases invert the container & pod values to test error conditions.
+		{
+			initial:     resources{nil, cLim, nil, pLim},
+			expectError: true, // cLim < pLim
+		}, {
+			initial:     resources{nil, cLim, pReq, nil},
+			expectError: true, // Pod defaulted reqs to pReq > cLim
+		}, {
+			initial:     resources{nil, cLim, pReq, pLim},
+			expectError: true, // Pod defaulted reqs to pReq > cLim
+		}, {
+			initial:     resources{nil, cLim, cReq, pLim},
+			expectError: true, // Individual container limits must be <= pod limits
+		}, {
+			initial:     resources{cReq, nil, nil, pLim},
+			expectError: true, // Container defaulted reqs to pLim > cReq
+		}, {
+			initial:     resources{cReq, nil, pReq, nil},
+			expectError: true, // cReq < pReq
+		}, {
+			initial:     resources{cReq, nil, pReq, pLim},
+			expectError: true, // cReq < pReq
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, cLim, nil, cLim},
+			expectError:     true, // pod req defaults to 2x cLim
+		}, {
+			secondContainer: true,
+			initial:         resources{nil, cLim, cReq, cLim},
+			expected:        resources{aggReq, cLim, cReq, cLim}, // aggReq == cLim
+		},
+		{
+			name:             "CPU + memory at container level, only CPU at pod level (fix disabled)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial: resources{
+				podReqs: cpu("2"),
+				podLims: cpu("2"),
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("200Mi"),
+				},
+			},
+			expected: resources{
+				podReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				podLims: cpu("2"),
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("200Mi"),
+				},
+			},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name:             "CPU + memory at container level, only CPU at pod level (fix enabled)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial: resources{
+				podReqs: cpu("2"),
+				podLims: cpu("2"),
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("200Mi"),
+				},
+			},
+			expected: resources{
+				podReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				podLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("200Mi"),
+				},
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("200Mi"),
+				},
+			},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name: "Ephemeral storage at pod level, cpu + mem at container level",
+			initial: resources{
+				podReqs: v1.ResourceList{v1.ResourceEphemeralStorage: resource.MustParse("1Gi")},
+				podLims: v1.ResourceList{v1.ResourceEphemeralStorage: resource.MustParse("1Gi")},
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("200Mi"),
+				},
+			},
+			expectError: true,
+		},
+		{
+			name: "Ephemeral storage at container level, cpu + mem at pod level",
+			initial: resources{
+				podReqs: pReq,
+				podLims: pLim,
+				containerReqs: v1.ResourceList{
+					v1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
+				},
+			},
+			expected: resources{
+				podReqs: pReq,
+				podLims: pLim,
+				containerReqs: v1.ResourceList{
+					v1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
+				},
+			},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name:             "Combining propagation: pod requests cpu, container requests memory (fix disabled)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial: resources{
+				podReqs:       cpu("1"),
+				containerReqs: v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+			},
+			expected: resources{
+				podReqs: cpu("1"),
+				containerReqs: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+			},
+		},
+		{
+			name:             "Combining propagation: pod requests cpu, container requests memory (fix enabled)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial: resources{
+				podReqs:       cpu("1"),
+				containerReqs: v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+			},
+			expected: resources{
+				podReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				containerReqs: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("100Mi"),
+				},
+			},
+		},
+		{
+			name:             "Empty map pod resources (Requests: {}, Limits: {}) - fix disabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: false},
+			initial: resources{
+				podReqs:       v1.ResourceList{},
+				podLims:       v1.ResourceList{},
+				containerReqs: cReq,
+				containerLims: cLim,
+			},
+			expected:    resources{v1.ResourceList{}, v1.ResourceList{}, cReq, cLim},
+			expectedQOS: v1.PodQOSBestEffort,
+		},
+		{
+			name:             "Empty map pod resources (Requests: {}, Limits: {}) - fix enabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: true},
+			initial: resources{
+				podReqs:       v1.ResourceList{},
+				podLims:       v1.ResourceList{},
+				containerReqs: cReq,
+				containerLims: cLim,
+			},
+			expected:    resources{v1.ResourceList{}, v1.ResourceList{}, cReq, cLim},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name:        "Empty requests map (Requests: {}, Limits: pLim)",
+			initial:     resources{v1.ResourceList{}, pLim, cReq, cLim},
+			expected:    resources{cReq, pLim, cReq, cLim},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name:             "Empty limits map (Requests: pReq, Limits: {}) - fix disabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial:          resources{pReq, v1.ResourceList{}, cReq, cLim},
+			expected:         resources{pReq, v1.ResourceList{}, cReq, cLim},
+		},
+		{
+			name:             "Empty limits map (Requests: pReq, Limits: {}) - fix enabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial:          resources{pReq, v1.ResourceList{}, cReq, cLim},
+			expected:         resources{pReq, pReq, cReq, cLim},
+		},
+		{
+			name:             "Empty requests map with container limits (Requests: {}, Limits: nil) - fix disabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: false},
+			initial:          resources{v1.ResourceList{}, nil, cReq, cLim},
+			expected:         resources{v1.ResourceList{}, nil, cReq, cLim},
+			expectedQOS:      v1.PodQOSBestEffort,
+		},
+		{
+			name:             "Empty requests map with container limits (Requests: {}, Limits: nil) - fix enabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: true},
+			initial:          resources{v1.ResourceList{}, nil, cReq, cLim},
+			expected:         resources{v1.ResourceList{}, nil, cReq, cLim},
+			expectedQOS:      v1.PodQOSBurstable,
+		},
+		{
+			name:             "Empty limits map with container requests (Requests: nil, Limits: {}) - fix disabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: false},
+			initial:          resources{nil, v1.ResourceList{}, cReq, cLim},
+			expected:         resources{nil, v1.ResourceList{}, cReq, cLim},
+			expectedQOS:      v1.PodQOSBestEffort,
+		},
+		{
+			name:             "Empty limits map with container requests (Requests: nil, Limits: {}) - fix enabled",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: true},
+			initial:          resources{nil, v1.ResourceList{}, cReq, cLim},
+			expected:         resources{nil, v1.ResourceList{}, cReq, cLim},
+			expectedQOS:      v1.PodQOSBurstable,
+		},
+		{
+			name: "Zero variant: pod requests cpu 0, container requests cpu 1",
+			initial: resources{
+				podReqs:       cpu("0"),
+				containerReqs: cpu("1"),
+			},
+			expectError: true,
+		},
+		{
+			name: "Zero variant: pod requests cpu 0, pod limits cpu 0, container requests cpu 0, container limits cpu 0",
+			initial: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("0"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("0"),
+			},
+			expected: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("0"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("0"),
+			},
+			expectedQOS: v1.PodQOSBestEffort,
+		},
+		{
+			name: "Zero variant: pod requests cpu 0, pod limits cpu 0, container requests cpu 0",
+			initial: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("0"),
+				containerReqs: cpu("0"),
+			},
+			expected: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("0"),
+				containerReqs: cpu("0"),
+			},
+			expectedQOS: v1.PodQOSBestEffort,
+		},
+		{
+			name: "Zero variant: pod requests cpu 0, pod limits cpu 1, container requests cpu 0, container limits cpu 1",
+			initial: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("1"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("1"),
+			},
+			expected: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("1"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("1"),
+			},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name:             "Zero variant (fix disabled): pod requests cpu 0, container requests cpu 0, container limits cpu 1",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial: resources{
+				podReqs:       cpu("0"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("1"),
+			},
+			expected: resources{
+				podReqs:       cpu("0"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("1"),
+			},
+			expectedQOS: v1.PodQOSBestEffort,
+		},
+		{
+			name:             "Zero variant (fix enabled): pod requests cpu 0, container requests cpu 0, container limits cpu 1",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial: resources{
+				podReqs:       cpu("0"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("1"),
+			},
+			expected: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("1"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("1"),
+			},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+		{
+			name: "Zero variant: pod limits cpu 0, container limits cpu 0",
+			initial: resources{
+				podLims:       cpu("0"),
+				containerLims: cpu("0"),
+			},
+			expected: resources{
+				podReqs:       cpu("0"),
+				podLims:       cpu("0"),
+				containerReqs: cpu("0"),
+				containerLims: cpu("0"),
+			},
+			expectedQOS: v1.PodQOSBestEffort,
+		},
+		{
+			name: "Zero variant: pod limits cpu 0, container requests cpu 1",
+			initial: resources{
+				podLims:       cpu("0"),
+				containerReqs: cpu("1"),
+			},
+			expectError: true,
+		},
+		// ---------------------------------------------------------------------
+		// Feature Gate Comparison Test Cases (Disabled vs. Enabled Side-by-Side)
+		// ---------------------------------------------------------------------
+
+		// 1. PR #137150: Empty pod resources QoS determination (BestEffort vs Guaranteed)
+		{
+			name:             "Empty pod resources QoS determination (fix disabled)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: false},
+			initial: resources{
+				podReqs: v1.ResourceList{},
+				podLims: v1.ResourceList{},
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			expected: resources{
+				podReqs: v1.ResourceList{},
+				podLims: v1.ResourceList{},
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			expectedQOS: v1.PodQOSBestEffort,
+		},
+		{
+			name:             "Empty pod resources QoS determination (fix enabled)",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixKubeletQOSClass: true},
+			initial: resources{
+				podReqs: v1.ResourceList{},
+				podLims: v1.ResourceList{},
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			expected: resources{
+				podReqs: v1.ResourceList{},
+				podLims: v1.ResourceList{},
+				containerReqs: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+				containerLims: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			expectedQOS: v1.PodQOSGuaranteed,
+		},
+
+		// 2. PR #140514: Pod limits defaulted from container aggregate limits
+		{
+			name:             "PodLevelResourcesFixDefaulting disabled: pod limits not defaulted from container limits",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			secondContainer:  true,
+			initial:          resources{aggLim, nil, nil, cLim},
+			expected:         resources{aggLim, nil, cLim, cLim},
+		},
+		{
+			name:             "PodLevelResourcesFixDefaulting enabled: pod limits defaulted from container limits",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			secondContainer:  true,
+			initial:          resources{aggLim, nil, nil, cLim},
+			expected:         resources{aggLim, aggLim, cLim, cLim},
+		},
+
+		// 3. PR #140514: Pod requests defaulted from containers when pod limits empty
+		{
+			name:             "PodLevelResourcesFixDefaulting disabled: pod requests not defaulted from containers when pod limits empty",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			initial:          resources{nil, nil, cReq, nil},
+			expected:         resources{nil, nil, cReq, nil},
+		},
+		{
+			name:             "PodLevelResourcesFixDefaulting enabled: pod requests defaulted from containers when pod limits empty",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			initial:          resources{nil, nil, cReq, nil},
+			expected:         resources{nil, nil, cReq, nil},
+		},
+
+		// 4. PR #140514: Pod limits raised to pod request when aggregate container limit < pod request
+		{
+			name:             "PodLevelResourcesFixDefaulting disabled: pod limit not defaulted when aggregate limit less than pod request",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			secondContainer:  true,
+			initial:          resources{pReq, nil, cReq, cReq},
+			expected:         resources{pReq, nil, cReq, cReq},
+		},
+		{
+			name:             "PodLevelResourcesFixDefaulting enabled: pod limit raised to pod request when aggregate limit less than pod request",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			secondContainer:  true,
+			initial:          resources{pReq, nil, cReq, cReq},
+			expected:         resources{pReq, pReq, cReq, cReq},
+		},
+
+		// 5. PR #140514: Pod requests and limits defaulted from 2 containers when pod limits empty
+		{
+			name:             "PodLevelResourcesFixDefaulting disabled: pod requests and limits not defaulted from 2 containers when pod limits empty",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: false},
+			secondContainer:  true,
+			initial:          resources{nil, nil, cReq, cLim},
+			expected:         resources{nil, nil, cReq, cLim},
+		},
+		{
+			name:             "PodLevelResourcesFixDefaulting enabled: pod requests and limits defaulted from 2 containers when pod limits empty",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixDefaulting: true},
+			secondContainer:  true,
+			initial:          resources{nil, nil, cReq, cLim},
+			expected:         resources{nil, nil, cReq, cLim},
+		},
+
+		// 6. Init container limits validated against pod-level limits
+		{
+			name:             "PodLevelResourcesFixInitContainerLimits disabled: init container limits exceeding pod limits is allowed",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixInitContainerLimits: false},
+			initial:          resources{cReq, cLim, cReq, cLim},
+			tweakPod: func(pod *v1.Pod) {
+				pod.Spec.InitContainers = []v1.Container{{
+					Name:  "init-1",
+					Image: "fakeimage",
+					Resources: v1.ResourceRequirements{
+						Requests: cReq,
+						Limits:   pLim,
+					},
+				}}
+			},
+			expected: resources{cReq, cLim, cReq, cLim},
+		},
+		{
+			name:             "PodLevelResourcesFixInitContainerLimits enabled: init container limits exceeding pod limits is rejected",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixInitContainerLimits: true},
+			initial:          resources{cReq, cLim, cReq, cLim},
+			tweakPod: func(pod *v1.Pod) {
+				pod.Spec.InitContainers = []v1.Container{{
+					Name:  "init-1",
+					Image: "fakeimage",
+					Resources: v1.ResourceRequirements{
+						Requests: cReq,
+						Limits:   pLim,
+					},
+				}}
+			},
+			expectError: true,
+		},
+		{
+			name:             "PodLevelResourcesFixInitContainerLimits enabled: init container limits within pod limits is accepted",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixInitContainerLimits: true},
+			initial:          resources{pReq, pLim, cReq, cLim},
+			tweakPod: func(pod *v1.Pod) {
+				pod.Spec.InitContainers = []v1.Container{{
+					Name:  "init-1",
+					Image: "fakeimage",
+					Resources: v1.ResourceRequirements{
+						Requests: cReq,
+						Limits:   pLim,
+					},
+				}}
+			},
+			expected:    resources{pReq, pLim, cReq, cLim},
+			expectedQOS: v1.PodQOSBurstable,
+		},
+	}
+
+	for i, test := range tests {
+		testName := test.name
+		if testName == "" {
+			testName = fmt.Sprintf("%d_pod:%s_container:%s", i,
+				resourceSummary(test.initial.podReqs, test.initial.podLims),
+				resourceSummary(test.initial.containerReqs, test.initial.containerLims))
+			if test.secondContainer {
+				testName += "_2containers"
+			}
+		}
+		t.Run(testName, func(t *testing.T) {
+			if len(test.featureOverrides) > 0 {
+				for fg, enabled := range test.featureOverrides {
+					if !enabled && (fg == features.PodLevelResources || fg == features.PodLevelResourcesFixDefaulting || fg == features.PodLevelResourcesFixKubeletQOSClass) {
+						featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+						break
+					}
+				}
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, test.featureOverrides)
+			}
+
+			var podResources *v1.ResourceRequirements
+			if test.initial.podReqs != nil || test.initial.podLims != nil {
+				podResources = &v1.ResourceRequirements{
+					Requests: test.initial.podReqs,
+					Limits:   test.initial.podLims,
+				}
+			}
+
+			containerResources := v1.ResourceRequirements{
+				Requests: test.initial.containerReqs,
+				Limits:   test.initial.containerLims,
+			}
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test",
+				},
+				Spec: v1.PodSpec{
+					Resources: podResources,
+					Containers: []v1.Container{
+						{
+							Name:      "fake-name",
+							Image:     "fakeimage",
+							Resources: containerResources,
+						},
+					},
+				},
+			}
+
+			if test.secondContainer {
+				c2 := pod.Spec.Containers[0].DeepCopy()
+				c2.Name = "fake-name2"
+				pod.Spec.Containers = append(pod.Spec.Containers, *c2)
+			}
+
+			if test.tweakPod != nil {
+				test.tweakPod(pod)
+			}
+
+			result, err := client.CoreV1().Pods(ns.Name).Create(t.Context(), pod, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			if !test.expectError && err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			} else if test.expectError {
+				if err == nil {
+					t.Fatalf("Expected an error, but received none")
+				} else if !apierrors.IsInvalid(err) {
+					t.Fatalf("Expected an Invalid error, but got: %v", err)
+				} else {
+					return
+				}
+			}
+
+			expQOS := v1.PodQOSBurstable
+			if test.expectedQOS != "" {
+				expQOS = test.expectedQOS
+			}
+
+			if result.Status.QOSClass != expQOS {
+				t.Errorf("Expected QoS class %s; got: %s", expQOS, result.Status.QOSClass)
+			}
+
+			exp := test.expected
+			if exp.podReqs != nil || exp.podLims != nil {
+				expectedPodResources := &v1.ResourceRequirements{
+					Requests: exp.podReqs,
+					Limits:   exp.podLims,
+				}
+				if !apiequality.Semantic.DeepEqual(result.Spec.Resources, expectedPodResources) {
+					t.Errorf("Expected pod resources %s; got: %s", expectedPodResources.String(), result.Spec.Resources.String())
+				}
+			} else if result.Spec.Resources != nil {
+				t.Errorf("Expected empty pod resources, but got: %s", result.Spec.Resources.String())
+			}
+
+			if len(exp.containerReqs) > 0 || len(exp.containerLims) > 0 {
+				expectedContainerResources := v1.ResourceRequirements{
+					Requests: exp.containerReqs,
+					Limits:   exp.containerLims,
+				}
+				if !apiequality.Semantic.DeepEqual(result.Spec.Containers[0].Resources, expectedContainerResources) {
+					t.Errorf("Expected container resources %s; got: %s", expectedContainerResources.String(), result.Spec.Containers[0].Resources.String())
+				}
+				if test.secondContainer && len(result.Spec.Containers) > 1 {
+					if !apiequality.Semantic.DeepEqual(result.Spec.Containers[1].Resources, expectedContainerResources) {
+						t.Errorf("Expected second container resources %s; got: %s", expectedContainerResources.String(), result.Spec.Containers[1].Resources.String())
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("UpdateRatchetingForInitContainerLimitsExceedingPodLimits", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourcesFixInitContainerLimits, false)
+
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ratcheted-init-limits-pod",
+			},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Requests: cReq,
+					Limits:   cLim,
+				},
+				InitContainers: []v1.Container{{
+					Name:  "init-1",
+					Image: "fakeimage",
+					Resources: v1.ResourceRequirements{
+						Requests: cReq,
+						Limits:   pLim,
+					},
+				}},
+				Containers: []v1.Container{{
+					Name:  "c-1",
+					Image: "fakeimage",
+					Resources: v1.ResourceRequirements{
+						Requests: cReq,
+						Limits:   cLim,
+					},
+				}},
+			},
+		}
+
+		created, err := client.CoreV1().Pods(ns.Name).Create(t.Context(), pod, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("Failed to create pod with PodLevelResourcesFixInitContainerLimits disabled: %v", err)
+		}
+		defer integration.DeletePodOrErrorf(t, client, ns.Name, created.Name)
+
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourcesFixInitContainerLimits, true)
+
+		created.Labels = map[string]string{"updated": "true"}
+		updated, err := client.CoreV1().Pods(ns.Name).Update(t.Context(), created, metav1.UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Expected existing pod with init container limits > pod limits to remain updatable after enabling PodLevelResourcesFixInitContainerLimits, got: %v", err)
+		}
+
+		// 1. invalid pod -> allows initContainer resize that is still invalid (3 > pod limit 2)
+		updated.Spec.InitContainers[0].Resources.Limits = pReq
+		resizedStillInvalid, err := client.CoreV1().Pods(ns.Name).UpdateResize(t.Context(), updated.Name, updated, metav1.UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Expected invalid pod to allow initContainer resize that is still invalid, got: %v", err)
+		}
+
+		// 2. invalid pod -> allows initContainer resize that makes it valid (2 <= pod limit 2)
+		resizedStillInvalid.Spec.InitContainers[0].Resources.Limits = cLim
+		resizedValid, err := client.CoreV1().Pods(ns.Name).UpdateResize(t.Context(), resizedStillInvalid.Name, resizedStillInvalid, metav1.UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Expected invalid pod to allow initContainer resize that makes it valid, got: %v", err)
+		}
+
+		// 3. valid pod -> fails initContainer resize that becomes invalid (4 > pod limit 2)
+		resizedValid.Spec.InitContainers[0].Resources.Limits = pLim
+		if _, err := client.CoreV1().Pods(ns.Name).UpdateResize(t.Context(), resizedValid.Name, resizedValid, metav1.UpdateOptions{}); err == nil {
+			t.Fatalf("Expected valid pod to fail initContainer resize that becomes invalid")
+		}
+	})
+}
+
+// TestDRAStatusPreservedOnStatusUpdate verifies that the apiserver preserves
+// ResourceClaimStatuses when a DRA-unaware client overwrites the status of a
+// running pod and omits fields that it does not know about.
+func TestDRAStatusPreservedOnStatusUpdate(t *testing.T) {
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	defer server.TearDownFn()
+
+	client := clientset.NewForConfigOrDie(server.ClientConfig)
+	ns := framework.CreateNamespaceOrDie(client, "dra-status-preserve", t)
+	defer framework.DeleteNamespaceOrDie(client, ns, t)
+
+	ctx := context.Background()
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "dra-pod",
+			Namespace: ns.Name,
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name:  "c",
+				Image: "pause",
+			}},
+			ResourceClaims: []v1.PodResourceClaim{
+				{Name: "gpu", ResourceClaimName: new("dra-pod-gpu")},
+			},
+		},
+	}
+	pod, err := client.CoreV1().Pods(ns.Name).Create(ctx, pod, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+
+	// Simulate DRA controller writing resourceClaimStatuses.
+	wantStatuses := []v1.PodResourceClaimStatus{
+		{Name: "gpu", ResourceClaimName: new("dra-pod-gpu")},
+	}
+	pod.Status.ResourceClaimStatuses = wantStatuses
+	pod, err = client.CoreV1().Pods(ns.Name).UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatalf("set ResourceClaimStatuses: %v", err)
+	}
+	if len(pod.Status.ResourceClaimStatuses) == 0 {
+		t.Fatal("ResourceClaimStatuses not persisted after initial UpdateStatus")
+	}
+
+	// Simulate an old DRA-unaware client (e.g. Multus using k8s.io/client-go v0.29)
+	// calling UpdateStatus to write annotations. The round-tripped pod omits
+	// ResourceClaimStatuses because the old client does not know the field.
+	oldClientPod := pod.DeepCopy()
+	oldClientPod.Status.ResourceClaimStatuses = nil
+
+	updated, err := client.CoreV1().Pods(ns.Name).UpdateStatus(ctx, oldClientPod, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatalf("old-client UpdateStatus: %v", err)
+	}
+
+	if diff := cmp.Diff(wantStatuses, updated.Status.ResourceClaimStatuses); diff != "" {
+		t.Errorf("ResourceClaimStatuses changed after old-client UpdateStatus (-want,+got):\n%s", diff)
+	}
+
+	// An explicit empty list remains a valid way for a field-aware client to
+	// clear a slice field.
+	clearPatch := []byte(`{"status":{"resourceClaimStatuses":[]}}`)
+	cleared, err := client.CoreV1().Pods(ns.Name).Patch(ctx, pod.Name, types.MergePatchType, clearPatch, metav1.PatchOptions{}, "status")
+	if err != nil {
+		t.Fatalf("clear ResourceClaimStatuses: %v", err)
+	}
+	if len(cleared.Status.ResourceClaimStatuses) != 0 {
+		t.Errorf("ResourceClaimStatuses not cleared: %v", cleared.Status.ResourceClaimStatuses)
+	}
+}
+
+func TestSecurityProfileOCI(t *testing.T) {
+	const ref = "registry.example.com/profiles/seccomp@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	etcdConfig := framework.SharedEtcd()
+
+	ociPod := func(name, ref string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1.PodSpec{
+				SecurityContext: &v1.PodSecurityContext{
+					SeccompProfile: &v1.SeccompProfile{
+						Type: v1.SeccompProfileTypeOCI,
+						OCI:  &v1.SecurityProfileOCI{Ref: ref},
+					},
+				},
+				Containers: []v1.Container{{Name: "fake-name", Image: "fakeimage"}},
+			},
+		}
+	}
+
+	// With the feature enabled, valid OCI profiles are accepted.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SecurityProfileOCI, true)
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), etcdConfig)
+	client := clientset.NewForConfigOrDie(server.ClientConfig)
+	ns := framework.CreateNamespaceOrDie(client, "security-profile-oci", t)
+
+	if _, err := client.CoreV1().Pods(ns.Name).Create(t.Context(), ociPod("oci", ref), metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Unexpected error creating pod with an OCI seccomp profile: %v", err)
+	}
+	for name, base := range map[string]*v1.SecurityProfileOCIBase{
+		"oci-base-runtime-default": {Type: v1.SecurityProfileOCIBaseTypeRuntimeDefault},
+		"oci-base-localhost":       {Type: v1.SecurityProfileOCIBaseTypeLocalhost, LocalhostProfile: new("profiles/base.json")},
+	} {
+		pod := ociPod(name, ref)
+		pod.Spec.SecurityContext.SeccompProfile.OCI.BaseProfile = base
+		if _, err := client.CoreV1().Pods(ns.Name).Create(t.Context(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("Unexpected error creating pod %s with a base profile: %v", name, err)
+		}
+	}
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "oci"},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "oci"}},
+			Template: v1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "oci"}},
+				Spec:       ociPod("", ref).Spec,
+			},
+		},
+	}
+	if _, err := client.AppsV1().Deployments(ns.Name).Create(t.Context(), deployment, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Unexpected error creating deployment with an OCI seccomp profile: %v", err)
+	}
+
+	for name, invalidRef := range map[string]string{
+		"tag":        "registry.example.com/profiles/seccomp:v1",
+		"short-name": "seccomp@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	} {
+		_, err := client.CoreV1().Pods(ns.Name).Create(t.Context(), ociPod(name, invalidRef), metav1.CreateOptions{})
+		if !apierrors.IsInvalid(err) {
+			t.Errorf("%s: expected invalid error, got %v", name, err)
+		}
+	}
+
+	// PodSecurity baseline and restricted keep rejecting OCI profiles.
+	for _, level := range []string{"baseline", "restricted"} {
+		psaNS, err := client.CoreV1().Namespaces().Create(t.Context(), &v1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "security-profile-oci-" + level + "-",
+				Labels:       map[string]string{"pod-security.kubernetes.io/enforce": level},
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("Failed to create %s namespace: %v", level, err)
+		}
+		_, err = client.CoreV1().Pods(psaNS.Name).Create(t.Context(), ociPod("oci", ref), metav1.CreateOptions{})
+		if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), `"OCI"`) {
+			t.Errorf("%s: expected PodSecurity to reject the seccomp profile, got %v", level, err)
+		}
+		framework.DeleteNamespaceOrDie(client, psaNS, t)
+	}
+	server.TearDownFn()
+
+	// With the feature disabled, existing pods keep the field and new ones are rejected.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SecurityProfileOCI, false)
+	server = kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), etcdConfig)
+	defer server.TearDownFn()
+	client = clientset.NewForConfigOrDie(server.ClientConfig)
+	defer framework.DeleteNamespaceOrDie(client, ns, t)
+
+	pod, err := client.CoreV1().Pods(ns.Name).Get(t.Context(), "oci", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get pod: %v", err)
+	}
+	pod.Labels = map[string]string{"updated": "true"}
+	pod, err = client.CoreV1().Pods(ns.Name).Update(t.Context(), pod, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatalf("Unexpected error updating existing pod with an OCI seccomp profile: %v", err)
+	}
+	if profile := pod.Spec.SecurityContext.SeccompProfile; profile.OCI == nil || profile.OCI.Ref != ref {
+		t.Errorf("Expected the oci field to be retained, got %+v", profile)
+	}
+
+	if _, err := client.CoreV1().Pods(ns.Name).Create(t.Context(), ociPod("oci-disabled", ref), metav1.CreateOptions{}); !apierrors.IsInvalid(err) {
+		t.Errorf("Expected invalid error creating pod with the feature disabled, got %v", err)
+	}
+
+	// Workloads created while the feature was enabled can still be scaled, and
+	// their template can move to another profile type.
+	deployment, err = client.AppsV1().Deployments(ns.Name).Get(t.Context(), "oci", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get deployment: %v", err)
+	}
+	deployment.Spec.Replicas = new(int32(2))
+	if deployment, err = client.AppsV1().Deployments(ns.Name).Update(t.Context(), deployment, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Unexpected error scaling deployment with an OCI seccomp profile: %v", err)
+	}
+	deployment.Spec.Template.Spec.SecurityContext.SeccompProfile = &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault}
+	if _, err := client.AppsV1().Deployments(ns.Name).Update(t.Context(), deployment, metav1.UpdateOptions{}); err != nil {
+		t.Errorf("Unexpected error switching deployment to RuntimeDefault: %v", err)
+	}
+}
+
+func cgroupOptionsPod(name string, mountMode v1.CgroupMountMode) *v1.Pod {
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name:            "fake-name",
+				Image:           "fakeimage",
+				SecurityContext: &v1.SecurityContext{CgroupOptions: &v1.CgroupOptions{MountMode: &mountMode}},
+			}},
+		},
+	}
+}
+
+func TestPodCgroupOptions(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.CgroupOptions: true,
+	})
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	defer server.TearDownFn()
+
+	client := clientset.NewForConfigOrDie(server.ClientConfig)
+	ns := framework.CreateNamespaceOrDie(client, "pod-cgroup-options", t)
+	defer framework.DeleteNamespaceOrDie(client, ns, t)
+
+	t.Run("read-write mount mode is accepted and persisted", func(t *testing.T) {
+		pod := cgroupOptionsPod("read-write", v1.CgroupMountModeReadWrite)
+		created, err := client.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("failed to create pod: %v", err)
+		}
+		defer integration.DeletePodOrErrorf(t, client, ns.Name, pod.Name)
+
+		got := created.Spec.Containers[0].SecurityContext.CgroupOptions
+		if got == nil || got.MountMode == nil || *got.MountMode != v1.CgroupMountModeReadWrite {
+			t.Errorf("expected cgroupOptions.mountMode=ReadWrite, got %v", got)
+		}
+	})
+
+	t.Run("unsupported mount mode is rejected", func(t *testing.T) {
+		pod := cgroupOptionsPod("invalid", "Invalid")
+		_, err := client.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("expected an invalid error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "cgroupOptions.mountMode") {
+			t.Errorf("expected the error to name cgroupOptions.mountMode, got %v", err)
+		}
+	})
+
+	t.Run("rejected on a windows pod", func(t *testing.T) {
+		pod := cgroupOptionsPod("windows", v1.CgroupMountModeReadWrite)
+		pod.Spec.OS = &v1.PodOS{Name: v1.Windows}
+		_, err := client.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("expected an invalid error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "cgroupOptions") {
+			t.Errorf("expected the error to name cgroupOptions, got %v", err)
+		}
+	})
+
+	t.Run("rejected on ephemeral containers", func(t *testing.T) {
+		pod := cgroupOptionsPod("ephemeral", v1.CgroupMountModeReadWrite)
+		created, err := client.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("failed to create pod: %v", err)
+		}
+		defer integration.DeletePodOrErrorf(t, client, ns.Name, pod.Name)
+
+		for _, tc := range []struct {
+			name          string
+			cgroupOptions *v1.CgroupOptions
+		}{
+			{name: "empty", cgroupOptions: &v1.CgroupOptions{}},
+			{name: "read-only", cgroupOptions: &v1.CgroupOptions{MountMode: ptr.To(v1.CgroupMountModeReadOnly)}},
+			{name: "read-write", cgroupOptions: &v1.CgroupOptions{MountMode: ptr.To(v1.CgroupMountModeReadWrite)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				update := created.DeepCopy()
+				update.Spec.EphemeralContainers = []v1.EphemeralContainer{{
+					EphemeralContainerCommon: v1.EphemeralContainerCommon{
+						Name:            "debug",
+						Image:           "fakeimage",
+						SecurityContext: &v1.SecurityContext{CgroupOptions: tc.cgroupOptions},
+					},
+				}}
+				_, err := client.CoreV1().Pods(ns.Name).UpdateEphemeralContainers(context.TODO(), pod.Name, update, metav1.UpdateOptions{})
+				if !apierrors.IsInvalid(err) {
+					t.Fatalf("expected an invalid error, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "spec.ephemeralContainers[0].securityContext.cgroupOptions") {
+					t.Errorf("expected the error to name the ephemeral container's cgroupOptions, got %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestPodCgroupOptionsFeatureDisabled(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.CgroupOptions: true,
+	})
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	defer server.TearDownFn()
+
+	client := clientset.NewForConfigOrDie(server.ClientConfig)
+	ns := framework.CreateNamespaceOrDie(client, "pod-cgroup-options-disabled", t)
+	defer framework.DeleteNamespaceOrDie(client, ns, t)
+
+	existing, err := client.CoreV1().Pods(ns.Name).Create(context.TODO(),
+		cgroupOptionsPod("preexisting", v1.CgroupMountModeReadWrite), metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create pod: %v", err)
+	}
+	defer integration.DeletePodOrErrorf(t, client, ns.Name, existing.Name)
+
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.CgroupOptions: false,
+	})
+
+	t.Run("field is dropped on create", func(t *testing.T) {
+		pod := cgroupOptionsPod("dropped", v1.CgroupMountModeReadWrite)
+		created, err := client.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("failed to create pod: %v", err)
+		}
+		defer integration.DeletePodOrErrorf(t, client, ns.Name, pod.Name)
+
+		if got := created.Spec.Containers[0].SecurityContext.CgroupOptions; got != nil {
+			t.Errorf("expected cgroupOptions to be dropped, got %v", got)
+		}
+	})
+
+	t.Run("field is kept on a pod that already had it", func(t *testing.T) {
+		update := existing.DeepCopy()
+		update.Spec.Containers[0].Image = "fakeimage2"
+		updated, err := client.CoreV1().Pods(ns.Name).Update(context.TODO(), update, metav1.UpdateOptions{})
+		if err != nil {
+			t.Fatalf("failed to update pod: %v", err)
+		}
+
+		got := updated.Spec.Containers[0].SecurityContext.CgroupOptions
+		if got == nil || got.MountMode == nil || *got.MountMode != v1.CgroupMountModeReadWrite {
+			t.Errorf("expected cgroupOptions.mountMode=ReadWrite to be preserved, got %v", got)
+		}
+	})
 }

@@ -1,22 +1,10 @@
 # See the OWNERS docs at https://go.k8s.io/owners
 
 approvers:
-  - neolit123
-  - SataQiu
-  - pacoxu
-  - carlory
-  - HirazawaUi
+  - sig-node-approvers
+  - atiratree
 reviewers:
-  - neolit123
-  - SataQiu
-  - pacoxu
-  - carlory
-  - HirazawaUi
+  - atiratree
 labels:
-  - sig/cluster-lifecycle
-emeritus_approvers:
-  - fabriziopandini
-  - rosti
-  - ereslibre
-  - timothysc
-  - luxas
+  - sig/node
+  - wg/node-lifecycle

@@ -17,6 +17,7 @@ limitations under the License.
 package resourceclaimtemplate
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/version"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -175,8 +177,80 @@ var objWithPrioritizedList = &resource.ResourceClaimTemplate{
 	},
 }
 
+var objWithDerivedAttributes = &resource.ResourceClaimTemplate{
+	ObjectMeta: metav1.ObjectMeta{
+		Name:      "valid-claim-template",
+		Namespace: "kube-system",
+	},
+	Spec: resource.ResourceClaimTemplateSpec{
+		Spec: resource.ResourceClaimSpec{
+			Devices: resource.DeviceClaim{
+				Requests: []resource.DeviceRequest{
+					{
+						Name: "req-0",
+						Exactly: &resource.ExactDeviceRequest{
+							DeviceClassName: "class",
+							AllocationMode:  resource.DeviceAllocationModeAll,
+							DerivedAttributes: []resource.DeviceDerivedAttribute{
+								{
+									Name:       "derived/sharedNumaNode",
+									Expression: `device.attributes["dra.example.com"]["numa"]`,
+								},
+							},
+						},
+					},
+				},
+				Constraints: []resource.DeviceConstraint{
+					{
+						Requests:       []string{"req-0"},
+						MatchAttribute: ptr.To(resource.FullyQualifiedName("derived/sharedNumaNode")),
+					},
+				},
+			},
+		},
+	},
+}
+
+var objWithDerivedAttributesInPrioritizedList = &resource.ResourceClaimTemplate{
+	ObjectMeta: metav1.ObjectMeta{
+		Name:      "valid-claim-template",
+		Namespace: "kube-system",
+	},
+	Spec: resource.ResourceClaimTemplateSpec{
+		Spec: resource.ResourceClaimSpec{
+			Devices: resource.DeviceClaim{
+				Requests: []resource.DeviceRequest{
+					{
+						Name: "req-0",
+						FirstAvailable: []resource.DeviceSubRequest{
+							{
+								Name:            "subreq-0",
+								DeviceClassName: "class",
+								AllocationMode:  resource.DeviceAllocationModeExactCount,
+								Count:           1,
+								DerivedAttributes: []resource.DeviceDerivedAttribute{
+									{
+										Name:       "derived/sharedNumaNode",
+										Expression: `device.attributes["dra.example.com"]["numa"]`,
+									},
+								},
+							},
+						},
+					},
+				},
+				Constraints: []resource.DeviceConstraint{
+					{
+						Requests:       []string{"req-0"},
+						MatchAttribute: ptr.To(resource.FullyQualifiedName("derived/sharedNumaNode")),
+					},
+				},
+			},
+		},
+	},
+}
+
 var testCapacity = map[resource.QualifiedName]apiresource.Quantity{
-	resource.QualifiedName("test-capacity"): apiresource.MustParse("1"),
+	resource.QualifiedName("test_capacity"): apiresource.MustParse("1"),
 }
 
 var objWithCapacityRequests = func() *resource.ResourceClaimTemplate {
@@ -184,6 +258,17 @@ var objWithCapacityRequests = func() *resource.ResourceClaimTemplate {
 	addSpecDeviceRequestWithCapacityRequests(obj, testCapacity, false)
 	return obj
 }()
+
+// objWithStoredInvalidCapacityName has a capacity request name which was
+// accepted before capacity request names were validated.
+func objWithStoredInvalidCapacityName(prioritizedList bool, finalizers ...string) *resource.ResourceClaimTemplate {
+	obj := obj.DeepCopy()
+	obj.Finalizers = finalizers
+	addSpecDeviceRequestWithCapacityRequests(obj, map[resource.QualifiedName]apiresource.Quantity{
+		"test-capacity": apiresource.MustParse("1"),
+	}, prioritizedList)
+	return obj
+}
 
 func addSpecDeviceRequestWithCapacityRequests(resourceClaimTemplate *resource.ResourceClaimTemplate,
 	capacity map[resource.QualifiedName]apiresource.Quantity, prioritizedListFeature bool) {
@@ -281,10 +366,8 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 
 	testcases := map[string]struct {
 		obj                   *resource.ResourceClaimTemplate
-		adminAccess           bool
-		deviceTaints          bool
-		prioritizedList       bool
-		consumableCapacity    bool
+		featureOverrides      featuregatetesting.FeatureOverrides
+		emulatedVersion       string
 		expectValidationError string
 		expectObj             *resource.ResourceClaimTemplate
 		verify                func(*testing.T, []testclient.Action)
@@ -312,9 +395,10 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"drop-fields-admin-access": {
-			obj:         objWithAdminAccess,
-			adminAccess: false,
-			expectObj:   obj,
+			obj:              objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAAdminAccess: false},
+			emulatedVersion:  "1.35",
+			expectObj:        obj,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -322,9 +406,9 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"keep-fields-admin-access": {
-			obj:         objWithAdminAccess,
-			adminAccess: true,
-			expectObj:   objWithAdminAccess,
+			obj:              objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAAdminAccess: true},
+			expectObj:        objWithAdminAccess,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 1 {
 					t.Errorf("expected one action but got %d", len(as))
@@ -337,9 +421,10 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"drop-fields-device-taints": {
-			obj:          objWithDeviceTaints,
-			deviceTaints: false,
-			expectObj:    obj,
+			obj:              objWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: false},
+			emulatedVersion:  "1.37",
+			expectObj:        obj,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -347,9 +432,9 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"keep-fields-device-taints": {
-			obj:          objWithDeviceTaints,
-			deviceTaints: true,
-			expectObj:    objWithDeviceTaints,
+			obj:              objWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: true},
+			expectObj:        objWithDeviceTaints,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -357,9 +442,12 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"drop-fields-device-taints-in-prioritized-list": {
-			obj:             objWithDeviceTaintsInPrioritizedList,
-			deviceTaints:    false,
-			prioritizedList: true,
+			obj: objWithDeviceTaintsInPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    false,
+				features.DRAPrioritizedList: true,
+			},
+			emulatedVersion: "1.37",
 			expectObj:       objWithPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -368,10 +456,12 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"keep-fields-device-taints-in-prioritized-list": {
-			obj:             objWithDeviceTaintsInPrioritizedList,
-			deviceTaints:    true,
-			prioritizedList: true,
-			expectObj:       objWithDeviceTaintsInPrioritizedList,
+			obj: objWithDeviceTaintsInPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    true,
+				features.DRAPrioritizedList: true,
+			},
+			expectObj: objWithDeviceTaintsInPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -379,8 +469,11 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"drop-fields-prioritized-list": {
-			obj:                   objWithPrioritizedList,
-			prioritizedList:       false,
+			obj: objWithPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAPrioritizedList: false,
+			},
+			emulatedVersion:       "1.36",
 			expectValidationError: deviceRequestError,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -389,9 +482,11 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"keep-fields-prioritized-list": {
-			obj:             objWithPrioritizedList,
-			prioritizedList: true,
-			expectObj:       objWithPrioritizedList,
+			obj: objWithPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAPrioritizedList: true,
+			},
+			expectObj: objWithPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -399,9 +494,11 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"admin-access-admin-namespace": {
-			obj:         objWithAdminAccess,
-			adminAccess: true,
-			expectObj:   objWithAdminAccess,
+			obj: objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: true,
+			},
+			expectObj: objWithAdminAccess,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 1 {
 					t.Errorf("expected one action but got %d", len(as))
@@ -414,8 +511,10 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"admin-access-non-admin-namespace": {
-			obj:                   objWithAdminAccessInNonAdminNamespace,
-			adminAccess:           true,
+			obj: objWithAdminAccessInNonAdminNamespace,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: true,
+			},
 			expectObj:             objWithAdminAccessInNonAdminNamespace,
 			expectValidationError: adminAccessError,
 			verify: func(t *testing.T, as []testclient.Action) {
@@ -430,9 +529,11 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"keep-consumable-capacity-fields": {
-			obj:                objWithCapacityRequests,
-			consumableCapacity: true,
-			expectObj:          objWithCapacityRequests,
+			obj: objWithCapacityRequests,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: true,
+			},
+			expectObj: objWithCapacityRequests,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -440,8 +541,10 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 			},
 		},
 		"drop-consumable-capacity-fields-disabled-feature": {
-			obj:                objWithCapacityRequests,
-			consumableCapacity: false,
+			obj: objWithCapacityRequests,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: false,
+			},
 			expectObj: func() *resource.ResourceClaimTemplate {
 				obj := obj.DeepCopy()
 				addSpecDeviceRequestWithCapacityRequests(obj, nil, false)
@@ -459,8 +562,10 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 				addSpecDeviceRequestWithCapacityRequests(obj, testCapacity, true)
 				return obj
 			}(),
-			consumableCapacity: false,
-			prioritizedList:    true,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: false,
+				features.DRAPrioritizedList:    true,
+			},
 			expectObj: func() *resource.ResourceClaimTemplate {
 				obj := obj.DeepCopy()
 				addSpecDeviceRequestWithCapacityRequests(obj, nil, true)
@@ -478,15 +583,10 @@ func TestClaimTemplateStrategyCreate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fakeClient := fake.NewSimpleClientset(ns1, ns2)
 			mockNSClient := fakeClient.CoreV1().Namespaces()
-			if !tc.adminAccess {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
+			if tc.emulatedVersion != "" {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse(tc.emulatedVersion))
 			}
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.DRAAdminAccess:        tc.adminAccess,
-				features.DRADeviceTaints:       tc.deviceTaints,
-				features.DRAPrioritizedList:    tc.prioritizedList,
-				features.DRAConsumableCapacity: tc.consumableCapacity,
-			})
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.featureOverrides)
 			strategy := NewStrategy(mockNSClient)
 
 			obj := tc.obj.DeepCopy()
@@ -586,10 +686,8 @@ func TestStrategyUpdate(t *testing.T) {
 	testcases := map[string]struct {
 		oldObj                 *resource.ResourceClaimTemplate
 		newObj                 *resource.ResourceClaimTemplate
-		adminAccess            bool
-		deviceTaints           bool
-		prioritizedList        bool
-		consumableCapacity     bool
+		featureOverrides       featuregatetesting.FeatureOverrides
+		emulatedVersion        string
 		expectValidationErrors []string
 		expectObj              *resource.ResourceClaimTemplate
 		verify                 func(*testing.T, []testclient.Action)
@@ -619,10 +717,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"drop-fields-admin-access": {
-			oldObj:      obj,
-			newObj:      objWithAdminAccess,
-			adminAccess: false,
-			expectObj:   obj,
+			oldObj: obj,
+			newObj: objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: false,
+			},
+			emulatedVersion: "1.35",
+			expectObj:       obj,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -630,9 +731,11 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-fields-admin-access": {
-			oldObj:                 obj,
-			newObj:                 objWithAdminAccess,
-			adminAccess:            true,
+			oldObj: obj,
+			newObj: objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: true,
+			},
 			expectValidationErrors: []string{fieldImmutableError}, // Spec is immutable.
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -641,10 +744,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-admin-access": {
-			oldObj:      objWithAdminAccess,
-			newObj:      objWithAdminAccess,
-			adminAccess: true,
-			expectObj:   objWithAdminAccess,
+			oldObj: objWithAdminAccess,
+			newObj: objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: true,
+			},
+			expectObj: objWithAdminAccess,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -652,10 +757,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"admin-access-admin-namespace": {
-			oldObj:      objWithAdminAccess,
-			newObj:      objWithAdminAccess,
-			adminAccess: true,
-			expectObj:   objWithAdminAccess,
+			oldObj: objWithAdminAccess,
+			newObj: objWithAdminAccess,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: true,
+			},
+			expectObj: objWithAdminAccess,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -663,9 +770,11 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"admin-access-non-admin-namespace": {
-			oldObj:                 objInNonAdminNamespace,
-			newObj:                 objWithAdminAccessInNonAdminNamespace,
-			adminAccess:            true,
+			oldObj: objInNonAdminNamespace,
+			newObj: objWithAdminAccessInNonAdminNamespace,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAAdminAccess: true,
+			},
 			expectValidationErrors: []string{fieldImmutableError},
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -674,9 +783,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"drop-fields-prioritized-list": {
-			oldObj:                 obj,
-			newObj:                 objWithPrioritizedList,
-			prioritizedList:        false,
+			oldObj: obj,
+			newObj: objWithPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAPrioritizedList: false,
+			},
+			emulatedVersion:        "1.36",
 			expectValidationErrors: []string{deviceRequestError, fieldImmutableError},
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -685,9 +797,11 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-fields-prioritized-list": {
-			oldObj:                 obj,
-			newObj:                 objWithPrioritizedList,
-			prioritizedList:        true,
+			oldObj: obj,
+			newObj: objWithPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAPrioritizedList: true,
+			},
 			expectValidationErrors: []string{fieldImmutableError}, // Spec is immutable.
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -696,10 +810,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-prioritized-list": {
-			oldObj:          objWithPrioritizedList,
-			newObj:          objWithPrioritizedList,
-			prioritizedList: true,
-			expectObj:       objWithPrioritizedList,
+			oldObj: objWithPrioritizedList,
+			newObj: objWithPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAPrioritizedList: true,
+			},
+			expectObj: objWithPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -707,9 +823,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-prioritized-list-disabled-feature": {
-			oldObj:          objWithPrioritizedList,
-			newObj:          objWithPrioritizedList,
-			prioritizedList: false,
+			oldObj: objWithPrioritizedList,
+			newObj: objWithPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAPrioritizedList: false,
+			},
+			emulatedVersion: "1.36",
 			expectObj:       objWithPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -718,10 +837,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"drop-fields-device-taints": {
-			oldObj:          obj,
-			newObj:          objWithDeviceTaints,
-			deviceTaints:    false,
-			prioritizedList: true,
+			oldObj: obj,
+			newObj: objWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    false,
+				features.DRAPrioritizedList: true,
+			},
+			emulatedVersion: "1.37",
 			expectObj:       obj,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -730,10 +852,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-fields-device-taints": {
-			oldObj:                 obj,
-			newObj:                 objWithDeviceTaints,
-			deviceTaints:           true,
-			prioritizedList:        true,
+			oldObj: obj,
+			newObj: objWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    true,
+				features.DRAPrioritizedList: true,
+			},
 			expectValidationErrors: []string{fieldImmutableError}, // Spec is immutable, cannot add tolerations.
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -742,11 +866,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-device-taints": {
-			oldObj:          objWithDeviceTaints,
-			newObj:          objWithDeviceTaints,
-			deviceTaints:    true,
-			prioritizedList: true,
-			expectObj:       objWithDeviceTaints,
+			oldObj: objWithDeviceTaints,
+			newObj: objWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    true,
+				features.DRAPrioritizedList: true,
+			},
+			expectObj: objWithDeviceTaints,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -754,10 +880,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-device-taints-disabled-feature": {
-			oldObj:          objWithDeviceTaints,
-			newObj:          objWithDeviceTaints,
-			deviceTaints:    false,
-			prioritizedList: true,
+			oldObj: objWithDeviceTaints,
+			newObj: objWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    false,
+				features.DRAPrioritizedList: true,
+			},
+			emulatedVersion: "1.37",
 			expectObj:       objWithDeviceTaints,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -766,10 +895,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"drop-fields-device-taints-in-prioritized-list": {
-			oldObj:          objWithPrioritizedList,
-			newObj:          objWithDeviceTaintsInPrioritizedList,
-			deviceTaints:    false,
-			prioritizedList: true,
+			oldObj: objWithPrioritizedList,
+			newObj: objWithDeviceTaintsInPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    false,
+				features.DRAPrioritizedList: true,
+			},
+			emulatedVersion: "1.37",
 			expectObj:       objWithPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -778,10 +910,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-fields-device-taints-in-prioritized-list": {
-			oldObj:                 objWithPrioritizedList,
-			newObj:                 objWithDeviceTaintsInPrioritizedList,
-			deviceTaints:           true,
-			prioritizedList:        true,
+			oldObj: objWithPrioritizedList,
+			newObj: objWithDeviceTaintsInPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    true,
+				features.DRAPrioritizedList: true,
+			},
 			expectValidationErrors: []string{fieldImmutableError}, // Spec is immutable, cannot add tolerations.
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -790,11 +924,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-device-taints-in-prioritized-list": {
-			oldObj:          objWithDeviceTaintsInPrioritizedList,
-			newObj:          objWithDeviceTaintsInPrioritizedList,
-			deviceTaints:    true,
-			prioritizedList: true,
-			expectObj:       objWithDeviceTaintsInPrioritizedList,
+			oldObj: objWithDeviceTaintsInPrioritizedList,
+			newObj: objWithDeviceTaintsInPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    true,
+				features.DRAPrioritizedList: true,
+			},
+			expectObj: objWithDeviceTaintsInPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -802,10 +938,13 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-device-taints-in-prioritized-list-disabled-feature": {
-			oldObj:          objWithDeviceTaintsInPrioritizedList,
-			newObj:          objWithDeviceTaintsInPrioritizedList,
-			deviceTaints:    false,
-			prioritizedList: true,
+			oldObj: objWithDeviceTaintsInPrioritizedList,
+			newObj: objWithDeviceTaintsInPrioritizedList,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRADeviceTaints:    false,
+				features.DRAPrioritizedList: true,
+			},
+			emulatedVersion: "1.37",
 			expectObj:       objWithDeviceTaintsInPrioritizedList,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
@@ -814,10 +953,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-consumable-capacity": {
-			oldObj:             objWithCapacityRequests,
-			newObj:             objWithCapacityRequests,
-			consumableCapacity: true,
-			expectObj:          objWithCapacityRequests,
+			oldObj: objWithCapacityRequests,
+			newObj: objWithCapacityRequests,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: true,
+			},
+			expectObj: objWithCapacityRequests,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -825,10 +966,12 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"keep-existing-fields-consumable-capacity-disabled-feature": {
-			oldObj:             objWithCapacityRequests,
-			newObj:             objWithCapacityRequests,
-			consumableCapacity: false,
-			expectObj:          objWithCapacityRequests,
+			oldObj: objWithCapacityRequests,
+			newObj: objWithCapacityRequests,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: false,
+			},
+			expectObj: objWithCapacityRequests,
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -836,10 +979,38 @@ func TestStrategyUpdate(t *testing.T) {
 			},
 		},
 		"drop-fields-consumable-capacity": {
-			oldObj:                 obj,
-			newObj:                 objWithCapacityRequests,
-			consumableCapacity:     false,
+			oldObj: obj,
+			newObj: objWithCapacityRequests,
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: false,
+			},
 			expectValidationErrors: []string{fieldImmutableError}, // Spec is immutable.
+			verify: func(t *testing.T, as []testclient.Action) {
+				if len(as) != 0 {
+					t.Errorf("expected no action to be taken")
+				}
+			},
+		},
+		"remove-finalizer-with-stored-invalid-capacity-name": {
+			oldObj: objWithStoredInvalidCapacityName(false, "example.com/finalizer"),
+			newObj: objWithStoredInvalidCapacityName(false),
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: true,
+			},
+			expectObj: objWithStoredInvalidCapacityName(false),
+			verify: func(t *testing.T, as []testclient.Action) {
+				if len(as) != 0 {
+					t.Errorf("expected no action to be taken")
+				}
+			},
+		},
+		"remove-finalizer-with-stored-invalid-capacity-name-in-subrequest": {
+			oldObj: objWithStoredInvalidCapacityName(true, "example.com/finalizer"),
+			newObj: objWithStoredInvalidCapacityName(true),
+			featureOverrides: featuregatetesting.FeatureOverrides{
+				features.DRAConsumableCapacity: true,
+			},
+			expectObj: objWithStoredInvalidCapacityName(true),
 			verify: func(t *testing.T, as []testclient.Action) {
 				if len(as) != 0 {
 					t.Errorf("expected no action to be taken")
@@ -853,13 +1024,10 @@ func TestStrategyUpdate(t *testing.T) {
 			fakeClient := fake.NewSimpleClientset(ns1, ns2)
 			mockNSClient := fakeClient.CoreV1().Namespaces()
 
-			if !tc.adminAccess {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
+			if tc.emulatedVersion != "" {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse(tc.emulatedVersion))
 			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAAdminAccess, tc.adminAccess)
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRADeviceTaints, tc.deviceTaints)
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAPrioritizedList, tc.prioritizedList)
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAConsumableCapacity, tc.consumableCapacity)
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.featureOverrides)
 			strategy := NewStrategy(mockNSClient)
 
 			oldObj := tc.oldObj.DeepCopy()
@@ -888,5 +1056,170 @@ func TestStrategyUpdate(t *testing.T) {
 			assert.Equal(t, expectObj, newObj)
 			tc.verify(t, fakeClient.Actions())
 		})
+	}
+}
+
+func stripDerivedAttributes(obj *resource.ResourceClaimTemplate) *resource.ResourceClaimTemplate {
+	res := obj.DeepCopy()
+	for i := range res.Spec.Spec.Devices.Requests {
+		if res.Spec.Spec.Devices.Requests[i].Exactly != nil {
+			res.Spec.Spec.Devices.Requests[i].Exactly.DerivedAttributes = nil
+		}
+		for j := range res.Spec.Spec.Devices.Requests[i].FirstAvailable {
+			res.Spec.Spec.Devices.Requests[i].FirstAvailable[j].DerivedAttributes = nil
+		}
+	}
+	return res
+}
+
+func TestStrategyCreateWithDerivedAttributes(t *testing.T) {
+	ctx := genericapirequest.NewDefaultContext()
+	testcases := []struct {
+		name              string
+		obj               *resource.ResourceClaimTemplate
+		derivedAttributes bool // DRADerivedAttributes feature gate
+		expectObj         *resource.ResourceClaimTemplate
+	}{
+		{
+			name:              "should drop derivedAttributes during creation when the feature gate is disabled",
+			obj:               objWithDerivedAttributes,
+			derivedAttributes: false,
+			expectObj:         stripDerivedAttributes(objWithDerivedAttributes),
+		},
+		{
+			name:              "should preserve derivedAttributes during creation when the feature gate is enabled",
+			obj:               objWithDerivedAttributes,
+			derivedAttributes: true,
+			expectObj:         objWithDerivedAttributes,
+		},
+		{
+			name:              "should drop derivedAttributes in prioritized list during creation when the feature gate is disabled",
+			obj:               objWithDerivedAttributesInPrioritizedList,
+			derivedAttributes: false,
+			expectObj:         stripDerivedAttributes(objWithDerivedAttributesInPrioritizedList),
+		},
+		{
+			name:              "should preserve derivedAttributes in prioritized list during creation when the feature gate is enabled",
+			obj:               objWithDerivedAttributesInPrioritizedList,
+			derivedAttributes: true,
+			expectObj:         objWithDerivedAttributesInPrioritizedList,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewSimpleClientset(ns1, ns2)
+			mockNSClient := fakeClient.CoreV1().Namespaces()
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRADerivedAttributes, tc.derivedAttributes)
+			strategy := NewStrategy(mockNSClient)
+
+			obj := tc.obj.DeepCopy()
+			strategy.PrepareForCreate(ctx, obj)
+			if errs := strategy.Validate(ctx, obj); len(errs) != 0 {
+				t.Fatalf("unexpected error(s): %v", errs)
+			}
+			strategy.Canonicalize(obj)
+			assert.Equal(t, tc.expectObj, obj)
+		})
+	}
+}
+
+func TestStrategyUpdateWithDerivedAttributes(t *testing.T) {
+	ctx := genericapirequest.NewDefaultContext()
+	testcases := []struct {
+		name                   string
+		oldObj                 *resource.ResourceClaimTemplate
+		newObj                 *resource.ResourceClaimTemplate
+		derivedAttributes      bool // DRADerivedAttributes feature gate
+		expectValidationErrors []string
+		expectObj              *resource.ResourceClaimTemplate
+	}{
+		{
+			name:              "should drop derivedAttributes during update when the feature gate is disabled and they were not previously in use",
+			oldObj:            stripDerivedAttributes(objWithDerivedAttributes),
+			newObj:            objWithDerivedAttributes,
+			derivedAttributes: false,
+			expectObj:         stripDerivedAttributes(objWithDerivedAttributes),
+		},
+		{
+			name:                   "should fail validation on update when the feature gate is enabled because spec is immutable",
+			oldObj:                 stripDerivedAttributes(objWithDerivedAttributes),
+			newObj:                 objWithDerivedAttributes,
+			derivedAttributes:      true,
+			expectValidationErrors: []string{fieldImmutableError}, // Spec is immutable, cannot add derived attributes.
+		},
+		{
+			name:              "should preserve derivedAttributes during update when the feature gate is enabled and they were already in use",
+			oldObj:            objWithDerivedAttributes,
+			newObj:            objWithDerivedAttributes,
+			derivedAttributes: true,
+			expectObj:         objWithDerivedAttributes,
+		},
+		{
+			name:              "should preserve derivedAttributes during update even if the feature gate is disabled because they were already in use",
+			oldObj:            objWithDerivedAttributes,
+			newObj:            objWithDerivedAttributes,
+			derivedAttributes: false,
+			expectObj:         objWithDerivedAttributes,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewSimpleClientset(ns1, ns2)
+			mockNSClient := fakeClient.CoreV1().Namespaces()
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRADerivedAttributes, tc.derivedAttributes)
+			strategy := NewStrategy(mockNSClient)
+
+			oldObj := tc.oldObj.DeepCopy()
+			newObj := tc.newObj.DeepCopy()
+			newObj.ResourceVersion = "4"
+
+			strategy.PrepareForUpdate(ctx, newObj, oldObj)
+			expectedErrLen := len(tc.expectValidationErrors)
+			if errs := strategy.ValidateUpdate(ctx, newObj, oldObj); len(errs) != 0 {
+				if assert.Len(t, errs, expectedErrLen, "exact number of errors expected") {
+					for i, expectErr := range tc.expectValidationErrors {
+						assert.ErrorContains(t, errs[i], expectErr, "the error message should have contained the expected error message")
+					}
+					return
+				}
+			}
+			if expectedErrLen > 0 {
+				t.Fatal("expected validation error(s), got none")
+			}
+			strategy.Canonicalize(newObj)
+			expectObj := tc.expectObj.DeepCopy()
+			expectObj.ResourceVersion = "4"
+			assert.Equal(t, expectObj, newObj)
+		})
+	}
+}
+
+func TestPrepareForUpdateOpaqueParameters(t *testing.T) {
+	old := obj.DeepCopy()
+	old.ResourceVersion = "1"
+	old.Spec.Spec.Devices.Config = []resource.DeviceClaimConfiguration{{
+		Requests: []string{"req-0"},
+		DeviceConfiguration: resource.DeviceConfiguration{Opaque: &resource.OpaqueDeviceConfiguration{
+			Driver:     "driver.example.com",
+			Parameters: runtime.RawExtension{Raw: []byte(`{"z": 1, "a": "b"}`)},
+		}},
+	}}
+	updated := old.DeepCopy()
+	updated.Labels = map[string]string{"test": "updated"}
+	updated.Spec.Spec.Devices.Config[0].Opaque.Parameters.Raw = []byte(`{"a":"b","z":1}`)
+	strategy := NewStrategy(nil)
+	strategy.PrepareForUpdate(context.Background(), updated, old)
+	if !bytes.Equal(updated.Spec.Spec.Devices.Config[0].Opaque.Parameters.Raw, old.Spec.Spec.Devices.Config[0].Opaque.Parameters.Raw) {
+		t.Error("PrepareForUpdate did not preserve the original opaque parameters")
+	}
+	if errs := strategy.ValidateUpdate(context.Background(), updated, old); len(errs) != 0 {
+		t.Fatalf("metadata-only update rejected: %v", errs)
+	}
+	updated.Spec.Spec.Devices.Requests[0].Exactly.DeviceClassName = "changed"
+	strategy.PrepareForUpdate(context.Background(), updated, old)
+	if errs := strategy.ValidateUpdate(context.Background(), updated, old); len(errs) == 0 {
+		t.Fatal("expected immutable spec validation to reject changed device class")
 	}
 }

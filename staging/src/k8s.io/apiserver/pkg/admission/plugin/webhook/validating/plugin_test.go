@@ -78,13 +78,13 @@ func BenchmarkValidate(b *testing.B) {
 			wh.SetExternalKubeClientSet(client)
 			wh.SetExternalKubeInformerFactory(informer)
 
-			informer.Start(stopCh)
-			informer.WaitForCacheSync(stopCh)
-
 			if err = wh.ValidateInitialization(); err != nil {
 				b.Errorf("%s: failed to validate initialization: %v", tt.Name, err)
 				return
 			}
+
+			informer.Start(stopCh)
+			informer.WaitForCacheSync(stopCh)
 
 			attr := webhooktesting.NewAttribute(ns, nil, tt.IsDryRun)
 
@@ -129,13 +129,13 @@ func TestValidate(t *testing.T) {
 		wh.SetExternalKubeClientSet(client)
 		wh.SetExternalKubeInformerFactory(informer)
 
-		informer.Start(stopCh)
-		informer.WaitForCacheSync(stopCh)
-
 		if err = wh.ValidateInitialization(); err != nil {
 			t.Errorf("%s: failed to validate initialization: %v", tt.Name, err)
 			continue
 		}
+
+		informer.Start(stopCh)
+		informer.WaitForCacheSync(stopCh)
 
 		if len(tt.ExpectRejectionMetrics) > 0 {
 			admissionmetrics.Metrics.WebhookRejectionGathererForTest().Reset()
@@ -157,10 +157,10 @@ func TestValidate(t *testing.T) {
 		}
 		if len(tt.ExpectRejectionMetrics) > 0 {
 			expectedMetrics := `
-# HELP apiserver_admission_webhook_rejection_count [ALPHA] Admission webhook rejection count, identified by name and broken out for each admission type (validating or admit) and operation. Additional labels specify an error type (calling_webhook_error or apiserver_internal_error if an error occurred; no_error otherwise) and optionally a non-zero rejection code if the webhook rejects the request with an HTTP status code (honored by the apiserver when the code is greater or equal to 400). Codes greater than 600 are truncated to 600, to keep the metrics cardinality bounded.
-# TYPE apiserver_admission_webhook_rejection_count counter
+# HELP apiserver_admission_webhook_rejection_total [BETA] Total number of admission webhook rejections, identified by name and broken out for each admission type (validating or admit) and operation. Additional labels specify an error type (calling_webhook_error or apiserver_internal_error if an error occurred; no_error otherwise) and optionally a non-zero rejection code if the webhook rejects the request with an HTTP status code (honored by the apiserver when the code is greater or equal to 400). Codes greater than 600 are truncated to 600, to keep the metrics cardinality bounded.
+# TYPE apiserver_admission_webhook_rejection_total counter
 ` + tt.ExpectRejectionMetrics + "\n"
-			if err := testutil.CollectAndCompare(admissionmetrics.Metrics.WebhookRejectionGathererForTest(), strings.NewReader(expectedMetrics), "apiserver_admission_webhook_rejection_count"); err != nil {
+			if err := testutil.CollectAndCompare(admissionmetrics.Metrics.WebhookRejectionGathererForTest(), strings.NewReader(expectedMetrics), "apiserver_admission_webhook_rejection_total"); err != nil {
 				t.Errorf("unexpected collecting result:\n%s", err)
 			}
 		}
@@ -208,13 +208,13 @@ func TestValidateCachedClient(t *testing.T) {
 		wh.SetExternalKubeClientSet(client)
 		wh.SetExternalKubeInformerFactory(informer)
 
-		informer.Start(stopCh)
-		informer.WaitForCacheSync(stopCh)
-
 		if err = wh.ValidateInitialization(); err != nil {
 			t.Errorf("%s: failed to validate initialization: %v", tt.Name, err)
 			continue
 		}
+
+		informer.Start(stopCh)
+		informer.WaitForCacheSync(stopCh)
 
 		err = wh.Validate(context.TODO(), webhooktesting.NewAttribute(ns, nil, false), objectInterfaces)
 		if tt.ExpectAllow != (err == nil) {
@@ -267,13 +267,13 @@ func TestValidateWebhookDuration(ts *testing.T) {
 			wh.SetExternalKubeClientSet(client)
 			wh.SetExternalKubeInformerFactory(informer)
 
-			informer.Start(stopCh)
-			informer.WaitForCacheSync(stopCh)
-
 			if err = wh.ValidateInitialization(); err != nil {
 				t.Errorf("failed to validate initialization: %v", err)
 				return
 			}
+
+			informer.Start(stopCh)
+			informer.WaitForCacheSync(stopCh)
 
 			_ = wh.Validate(ctx, webhooktesting.NewAttribute(ns, nil, test.IsDryRun), objectInterfaces)
 			wd, ok := request.LatencyTrackersFrom(ctx)
@@ -328,13 +328,13 @@ func TestValidatePanicHandling(t *testing.T) {
 		wh.SetExternalKubeClientSet(client)
 		wh.SetExternalKubeInformerFactory(informer)
 
-		informer.Start(stopCh)
-		informer.WaitForCacheSync(stopCh)
-
 		if err = wh.ValidateInitialization(); err != nil {
 			t.Errorf("%s: failed to validate initialization: %v", tt.Name, err)
 			continue
 		}
+
+		informer.Start(stopCh)
+		informer.WaitForCacheSync(stopCh)
 
 		attr := webhooktesting.NewAttribute(ns, nil, tt.IsDryRun)
 		err = wh.Validate(context.TODO(), attr, objectInterfaces)

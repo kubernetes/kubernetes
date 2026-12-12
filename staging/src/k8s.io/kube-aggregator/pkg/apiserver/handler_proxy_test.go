@@ -976,10 +976,11 @@ func TestTracerProvider(t *testing.T) {
 	}
 
 	t.Log("Ensure that the expected spans were recorded when sending a request through the proxy")
-	expectedSpanNames := []string{"HTTP GET", "GET"}
+	// otelhttp names the client span "HTTP GET" up to v0.72.0 and "GET" from v0.73.0.
+	expectedSpanNames := []string{"GET", "GET"}
 	spanNames := []string{}
 	for _, span := range fakeRecorder.Ended() {
-		spanNames = append(spanNames, span.Name())
+		spanNames = append(spanNames, strings.TrimPrefix(span.Name(), "HTTP "))
 	}
 	if e, a := expectedSpanNames, spanNames; !reflect.DeepEqual(e, a) {
 		t.Errorf("expected span names %v, got %v", e, a)

@@ -30,6 +30,7 @@ import (
 	"k8s.io/kubernetes/pkg/volume/csimigration"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/mount-utils"
 
 	v1 "k8s.io/api/core/v1"
@@ -38,16 +39,22 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/klog/v2/ktesting/init"
+	"k8s.io/kubernetes/pkg/api/v1/pod"
+	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetesting "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
+	"k8s.io/kubernetes/pkg/volume/util/nestedpendingoperations"
 	"k8s.io/kubernetes/pkg/volume/util/operationexecutor"
 	"k8s.io/kubernetes/pkg/volume/util/types"
 )
@@ -75,7 +82,7 @@ func Test_Run_Positive_DoNothing(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -98,7 +105,8 @@ func Test_Run_Positive_DoNothing(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 
 	// Act
 	runReconciler(ctx, reconciler)
@@ -121,7 +129,7 @@ func Test_Run_Positive_VolumeAttachAndMount(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -143,7 +151,8 @@ func Test_Run_Positive_VolumeAttachAndMount(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -214,7 +223,7 @@ func Test_Run_Positive_VolumeAttachAndMountMigrationEnabled(t *testing.T) {
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
 
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient(v1.AttachedVolume{
 		Name:       v1.UniqueVolumeName(fmt.Sprintf("fake-plugin/%s", "pd.csi.storage.gke.io-fake-device1")),
 		DevicePath: "fake/path",
@@ -240,7 +249,8 @@ func Test_Run_Positive_VolumeAttachAndMountMigrationEnabled(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -321,7 +331,7 @@ func Test_Run_Positive_VolumeMountControllerAttachEnabled(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgrWithNode(t, node)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -343,7 +353,8 @@ func Test_Run_Positive_VolumeMountControllerAttachEnabled(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -402,7 +413,7 @@ func Test_Run_Negative_VolumeMountControllerAttachEnabled(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -424,7 +435,8 @@ func Test_Run_Negative_VolumeMountControllerAttachEnabled(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -482,7 +494,7 @@ func Test_Run_Positive_VolumeAttachMountUnmountDetach(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -504,7 +516,8 @@ func Test_Run_Positive_VolumeAttachMountUnmountDetach(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -586,7 +599,7 @@ func Test_Run_Positive_VolumeUnmountControllerAttachEnabled(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgrWithNode(t, node)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -608,7 +621,8 @@ func Test_Run_Positive_VolumeUnmountControllerAttachEnabled(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -711,7 +725,7 @@ func Test_Run_Positive_VolumeAttachAndMap(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createtestClientWithPVPVC(gcepv, gcepvc)
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -733,7 +747,8 @@ func Test_Run_Positive_VolumeAttachAndMap(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 
 	volumeSpec := &volume.Spec{
 		PersistentVolume: gcepv,
@@ -825,7 +840,7 @@ func Test_Run_Positive_BlockVolumeMapControllerAttachEnabled(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgrWithNode(t, node)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createtestClientWithPVPVC(gcepv, gcepvc, v1.AttachedVolume{
 		Name:       "fake-plugin/fake-device1",
 		DevicePath: "/fake/path",
@@ -850,7 +865,8 @@ func Test_Run_Positive_BlockVolumeMapControllerAttachEnabled(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 
 	podName := util.GetUniquePodName(pod)
 	generatedVolumeName, err := dsw.AddPodToVolume(
@@ -927,7 +943,7 @@ func Test_Run_Positive_BlockVolumeAttachMapUnmapDetach(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createtestClientWithPVPVC(gcepv, gcepvc)
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -949,7 +965,8 @@ func Test_Run_Positive_BlockVolumeAttachMapUnmapDetach(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 
 	podName := util.GetUniquePodName(pod)
 	generatedVolumeName, err := dsw.AddPodToVolume(
@@ -1050,7 +1067,7 @@ func Test_Run_Positive_VolumeUnmapControllerAttachEnabled(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgrWithNode(t, node)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createtestClientWithPVPVC(gcepv, gcepvc, v1.AttachedVolume{
 		Name:       "fake-plugin/fake-device1",
 		DevicePath: "/fake/path",
@@ -1075,7 +1092,8 @@ func Test_Run_Positive_VolumeUnmapControllerAttachEnabled(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 
 	podName := util.GetUniquePodName(pod)
 	generatedVolumeName, err := dsw.AddPodToVolume(
@@ -1133,7 +1151,7 @@ func Test_GenerateMapVolumeFunc_Plugin_Not_Found(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			volumePluginMgr := &volume.VolumePluginMgr{}
 			volumePluginMgr.InitPlugins(tc.volumePlugins, nil, nil)
-			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 			oex := operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
 				nil, /* kubeClient */
 				volumePluginMgr,
@@ -1183,7 +1201,7 @@ func Test_GenerateUnmapVolumeFunc_Plugin_Not_Found(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			volumePluginMgr := &volume.VolumePluginMgr{}
 			volumePluginMgr.InitPlugins(tc.volumePlugins, nil, nil)
-			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 			oex := operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
 				nil, /* kubeClient */
 				volumePluginMgr,
@@ -1225,7 +1243,7 @@ func Test_GenerateUnmapDeviceFunc_Plugin_Not_Found(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			volumePluginMgr := &volume.VolumePluginMgr{}
 			volumePluginMgr.InitPlugins(tc.volumePlugins, nil, nil)
-			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 			oex := operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
 				nil, /* kubeClient */
 				volumePluginMgr,
@@ -1331,7 +1349,7 @@ func Test_Run_Positive_VolumeFSResizeControllerAttachEnabled(t *testing.T) {
 			volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgrWithNode(t, node)
 			seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 			dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+			asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 			kubeClient := createtestClientWithPVPVC(pv, pvc, v1.AttachedVolume{
 				Name:       v1.UniqueVolumeName(fmt.Sprintf("fake-plugin/%s", tc.pvName)),
 				DevicePath: "fake/path",
@@ -1357,7 +1375,8 @@ func Test_Run_Positive_VolumeFSResizeControllerAttachEnabled(t *testing.T) {
 				mount.NewFakeMounter(nil),
 				hostutil.NewFakeHostUtil(nil),
 				volumePluginMgr,
-				kubeletPodsDir)
+				kubeletPodsDir,
+				nil)
 
 			volumeSpec := &volume.Spec{PersistentVolume: pv}
 			podName := util.GetUniquePodName(pod)
@@ -1370,14 +1389,15 @@ func Test_Run_Positive_VolumeFSResizeControllerAttachEnabled(t *testing.T) {
 			dsw.MarkVolumesReportedInUse([]v1.UniqueVolumeName{volumeName})
 
 			// Start the reconciler to fill ASW.
-			stopChan, stoppedChan := make(chan struct{}), make(chan struct{})
+			runCtx, cancel := context.WithCancel(ctx)
+			stoppedChan := make(chan struct{})
 			go func() {
 				defer close(stoppedChan)
-				reconciler.Run(ctx, stopChan)
+				reconciler.Run(runCtx)
 			}()
 			waitForMount(t, fakePlugin, volumeName, asw)
 			// Stop the reconciler.
-			close(stopChan)
+			cancel()
 			<-stoppedChan
 
 			// Simulate what DSOWP does
@@ -1401,7 +1421,7 @@ func Test_Run_Positive_VolumeFSResizeControllerAttachEnabled(t *testing.T) {
 				if !cache.IsFSResizeRequiredError(podExistErr) {
 					t.Fatalf("Volume should be marked as fsResizeRequired, but receive unexpected error: %v", podExistErr)
 				}
-				go reconciler.Run(ctx, wait.NeverStop)
+				runReconciler(ctx, reconciler)
 
 				waitErr := retryWithExponentialBackOff(testOperationBackOffDuration, func() (done bool, err error) {
 					mounted, _, err := asw.PodExistsInVolume(logger, podName, volumeName, newSize, "" /* SELinuxContext */)
@@ -1480,7 +1500,6 @@ func getTestPod(claimName string) *v1.Pod {
 }
 
 func Test_UncertainDeviceGlobalMounts(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
 	var tests = []struct {
 		name                   string
 		deviceState            operationexecutor.DeviceMountState
@@ -1534,6 +1553,7 @@ func Test_UncertainDeviceGlobalMounts(t *testing.T) {
 			uniquePodDir := fmt.Sprintf("%s-%x", kubeletPodsDir, hasher.Sum([]byte(uniqueTestString)))
 			t.Run(testName+"[", func(t *testing.T) {
 				t.Parallel()
+				logger, ctx := ktesting.NewTestContext(t)
 				pv := &v1.PersistentVolume{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: tc.volumeName,
@@ -1592,7 +1612,7 @@ func Test_UncertainDeviceGlobalMounts(t *testing.T) {
 				seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 
 				dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-				asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+				asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 				kubeClient := createtestClientWithPVPVC(pv, pvc, v1.AttachedVolume{
 					Name:       v1.UniqueVolumeName(fmt.Sprintf("fake-plugin/%s", tc.volumeName)),
 					DevicePath: "fake/path",
@@ -1618,7 +1638,8 @@ func Test_UncertainDeviceGlobalMounts(t *testing.T) {
 					&mount.FakeMounter{},
 					hostutil.NewFakeHostUtil(nil),
 					volumePluginMgr,
-					uniquePodDir)
+					uniquePodDir,
+					nil)
 				volumeSpec := &volume.Spec{PersistentVolume: pv}
 				podName := util.GetUniquePodName(pod)
 				volumeName, err := dsw.AddPodToVolume(
@@ -1630,11 +1651,7 @@ func Test_UncertainDeviceGlobalMounts(t *testing.T) {
 				dsw.MarkVolumesReportedInUse([]v1.UniqueVolumeName{volumeName})
 
 				// Start the reconciler to fill ASW.
-				stopChan, stoppedChan := make(chan struct{}), make(chan struct{})
-				go func() {
-					reconciler.Run(ctx, stopChan)
-					close(stoppedChan)
-				}()
+				runReconciler(ctx, reconciler)
 				waitForVolumeToExistInASW(t, volumeName, asw)
 				if tc.volumeName == volumetesting.TimeoutAndFailOnMountDeviceVolumeName {
 					// Wait upto 10s for reconciler to catch up
@@ -1677,7 +1694,6 @@ func Test_UncertainDeviceGlobalMounts(t *testing.T) {
 }
 
 func Test_UncertainVolumeMountState(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
 	var tests = []struct {
 		name                   string
 		volumeState            operationexecutor.VolumeMountState
@@ -1748,6 +1764,7 @@ func Test_UncertainVolumeMountState(t *testing.T) {
 			uniquePodDir := fmt.Sprintf("%s-%x", kubeletPodsDir, hasher.Sum([]byte(uniqueTestString)))
 			t.Run(testName, func(t *testing.T) {
 				t.Parallel()
+				logger, ctx := ktesting.NewTestContext(t)
 				pv := &v1.PersistentVolume{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: tc.volumeName,
@@ -1817,7 +1834,7 @@ func Test_UncertainVolumeMountState(t *testing.T) {
 				fakePlugin.SupportsRemount = tc.supportRemount
 				seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 				dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-				asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+				asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 				kubeClient := createtestClientWithPVPVC(pv, pvc, v1.AttachedVolume{
 					Name:       v1.UniqueVolumeName(fmt.Sprintf("fake-plugin/%s", tc.volumeName)),
 					DevicePath: "fake/path",
@@ -1843,7 +1860,8 @@ func Test_UncertainVolumeMountState(t *testing.T) {
 					&mount.FakeMounter{},
 					hostutil.NewFakeHostUtil(nil),
 					volumePluginMgr,
-					uniquePodDir)
+					uniquePodDir,
+					nil)
 				volumeSpec := &volume.Spec{PersistentVolume: pv}
 				podName := util.GetUniquePodName(pod)
 				volumeName, err := dsw.AddPodToVolume(
@@ -1855,11 +1873,7 @@ func Test_UncertainVolumeMountState(t *testing.T) {
 				dsw.MarkVolumesReportedInUse([]v1.UniqueVolumeName{volumeName})
 
 				// Start the reconciler to fill ASW.
-				stopChan, stoppedChan := make(chan struct{}), make(chan struct{})
-				go func() {
-					reconciler.Run(ctx, stopChan)
-					close(stoppedChan)
-				}()
+				runReconciler(ctx, reconciler)
 				waitForVolumeToExistInASW(t, volumeName, asw)
 				// all of these tests rely on device to be globally mounted and hence waiting for global
 				// mount ensures that unmountDevice is called as expected.
@@ -2105,7 +2119,7 @@ func createTestClient(attachedVolumes ...v1.AttachedVolume) *fake.Clientset {
 }
 
 func runReconciler(ctx context.Context, reconciler Reconciler) {
-	go reconciler.Run(ctx, wait.NeverStop)
+	go reconciler.Run(ctx)
 }
 
 func createtestClientWithPVPVC(pv *v1.PersistentVolume, pvc *v1.PersistentVolumeClaim, attachedVolumes ...v1.AttachedVolume) *fake.Clientset {
@@ -2163,7 +2177,7 @@ func Test_Run_Positive_VolumeMountControllerAttachEnabledRace(t *testing.T) {
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -2185,7 +2199,8 @@ func Test_Run_Positive_VolumeMountControllerAttachEnabledRace(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -2220,14 +2235,15 @@ func Test_Run_Positive_VolumeMountControllerAttachEnabledRace(t *testing.T) {
 		t.Fatalf("AddPodToVolume failed. Expected: <no error> Actual: <%v>", err)
 	}
 	// Start the reconciler to fill ASW.
-	stopChan, stoppedChan := make(chan struct{}), make(chan struct{})
+	runCtx, cancel := context.WithCancel(ctx)
+	stoppedChan := make(chan struct{})
 	go func() {
-		reconciler.Run(ctx, stopChan)
+		reconciler.Run(runCtx)
 		close(stoppedChan)
 	}()
 	waitForMount(t, fakePlugin, generatedVolumeName, asw)
 	// Stop the reconciler.
-	close(stopChan)
+	cancel()
 	<-stoppedChan
 
 	finished := make(chan interface{})
@@ -2260,7 +2276,7 @@ func Test_Run_Positive_VolumeMountControllerAttachEnabledRace(t *testing.T) {
 	fakePlugin.Unlock()
 
 	// Start the reconciler again.
-	go reconciler.Run(ctx, wait.NeverStop)
+	runReconciler(ctx, reconciler)
 
 	// 2. Delete the volume from DSW (and wait for callbacks)
 	dsw.DeletePodFromVolume(podName, generatedVolumeName)
@@ -2314,7 +2330,7 @@ func getReconciler(kubeletDir string, t *testing.T, volumePaths []string, kubeCl
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	if kubeClient == nil {
 		kubeClient = createTestClient()
 	}
@@ -2343,7 +2359,8 @@ func getReconciler(kubeletDir string, t *testing.T, volumePaths []string, kubeCl
 		mount.NewFakeMounter(mountPoints),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		tmpKubeletPodDir)
+		tmpKubeletPodDir,
+		nil)
 	return rc, fakePlugin
 }
 
@@ -2369,7 +2386,7 @@ func TestReconcileWithUpdateReconstructedFromAPIServer(t *testing.T) {
 	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgrWithNode(t, node)
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -2391,7 +2408,8 @@ func TestReconcileWithUpdateReconstructedFromAPIServer(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	reconciler := rc.(*reconciler)
 
 	// The pod has two volumes, fake-device1 is attachable, fake-device2 is not.
@@ -2473,7 +2491,7 @@ func TestReconstructedVolumeShouldUnmountSucceedAfterSetupFailed(t *testing.T) {
 	}
 	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
 	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
-	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, nil)
 	kubeClient := createTestClient()
 	fakeRecorder := &record.FakeRecorder{}
 	fakeHandler := volumetesting.NewBlockVolumePathHandler()
@@ -2495,7 +2513,8 @@ func TestReconstructedVolumeShouldUnmountSucceedAfterSetupFailed(t *testing.T) {
 		mount.NewFakeMounter(nil),
 		hostutil.NewFakeHostUtil(nil),
 		volumePluginMgr,
-		kubeletPodsDir)
+		kubeletPodsDir,
+		nil)
 	reconciler := rc.(*reconciler)
 
 	mode := v1.PersistentVolumeFilesystem
@@ -2591,18 +2610,26 @@ func TestReconstructedVolumeShouldUnmountSucceedAfterSetupFailed(t *testing.T) {
 	// Act first reconcile to trigger mount reconstructed volume
 	reconciler.reconcile(ctx)
 
-	// Wait for the async mount operation to actually complete before proceeding.
-	// The mount runs in a goroutine and creates directories on disk. We must
-	// wait for it to finish so the subsequent unmount is not blocked by a
-	// pending mount operation.
+	// Wait for the operation executor to finish processing the mount failure.
+	// SetUp returning is not sufficient because the executor clears the pending
+	// operation after the generated operation handles the error.
 	err = retryWithExponentialBackOff(
 		testOperationBackOffDuration,
 		func() (bool, error) {
-			return volumetesting.VerifySetUpCallCount(1, fakePlugin) == nil, nil
+			return !oex.IsOperationPending(
+				generatedVolumeName,
+				nestedpendingoperations.EmptyUniquePodName,
+				nestedpendingoperations.EmptyNodeName,
+			), nil
 		},
 	)
 	if err != nil {
-		t.Fatalf("Timed out waiting for mount operation to complete")
+		t.Fatalf("Timed out waiting for failed mount operation to stop being pending")
+	}
+	// The mount must have reached SetUp, otherwise the test would not exercise
+	// the failed-setup path it is named after.
+	if err := volumetesting.VerifySetUpCallCount(1, fakePlugin); err != nil {
+		t.Fatalf("Expected SetUp() to be called: %v", err)
 	}
 
 	waitForUncertainPodMount(t, generatedVolumeName, podName, asw)
@@ -2614,4 +2641,254 @@ func TestReconstructedVolumeShouldUnmountSucceedAfterSetupFailed(t *testing.T) {
 
 	// assert volume unmount succeed
 	waitForUnmount(t, generatedVolumeName, podName, asw)
+}
+
+type fakePodState struct {
+	pods           map[k8stypes.UID]*v1.Pod
+	runtimeRemoved map[k8stypes.UID]bool
+}
+
+func (f *fakePodState) GetPodByUID(uid k8stypes.UID) (*v1.Pod, bool) {
+	p, ok := f.pods[uid]
+	return p, ok
+}
+
+func (f *fakePodState) ShouldPodRuntimeBeRemoved(uid k8stypes.UID) bool {
+	return f.runtimeRemoved[uid]
+}
+
+func TestUnmountVolumesRemovesNonUnmountVolumeFromActuatedState(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+	logger, _ := ktesting.NewTestContext(t)
+
+	volumePluginMgr, _ := volumetesting.GetTestKubeletVolumePluginMgr(t)
+	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
+	actuatedState := state.NewStateMemory(logger, nil, nil)
+	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, actuatedState)
+	kubeClient := createTestClient()
+	oex := operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
+		kubeClient,
+		volumePluginMgr,
+		&record.FakeRecorder{},
+		volumetesting.NewBlockVolumePathHandler()))
+	podState := &fakePodState{
+		pods:           map[k8stypes.UID]*v1.Pod{},
+		runtimeRemoved: map[k8stypes.UID]bool{},
+	}
+	rc := NewReconcilerWithPodState(
+		kubeClient,
+		true,
+		reconcilerLoopSleepDuration,
+		waitForAttachTimeout,
+		nodeName,
+		dsw,
+		asw,
+		hasAddedPods,
+		oex,
+		mount.NewFakeMounter(nil),
+		hostutil.NewFakeHostUtil(nil),
+		volumePluginMgr,
+		kubeletPodsDir,
+		actuatedState,
+		podState,
+		podState).(*reconciler)
+
+	podUID := k8stypes.UID("pod-img-uid")
+	imgVol := v1.Volume{
+		Name: "img-vol",
+		VolumeSource: v1.VolumeSource{
+			Image: &v1.ImageVolumeSource{Reference: "registry.k8s.io/pause:3.10"},
+		},
+	}
+	edVol := v1.Volume{
+		Name: "ed-vol",
+		VolumeSource: v1.VolumeSource{
+			EmptyDir: &v1.EmptyDirVolumeSource{},
+		},
+	}
+	podState.pods[podUID] = &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: podUID, Name: "pod-img", Namespace: "default"},
+		Spec:       v1.PodSpec{Volumes: []v1.Volume{imgVol, edVol}},
+	}
+	require.NoError(t, actuatedState.SetPodVolume(logger, podUID, imgVol))
+	require.NoError(t, actuatedState.SetPodVolume(logger, podUID, edVol))
+	require.NoError(t, actuatedState.SetContainer(logger, podUID, pod.Containers, v1.Container{
+		Name: "c1",
+	}))
+
+	// Before DSWP populates DSW or dynamic container c2 starts to mount img-vol, unmountVolumes must
+	// keep img-vol because the active pod still declares it in spec.Volumes.
+	rc.unmountVolumes(logger)
+	vols, ok := actuatedState.GetPodVolumes(podUID)
+	require.True(t, ok)
+	require.Equal(t, []v1.Volume{imgVol, edVol}, vols)
+
+	// Once dynamic container c2 mounts img-vol and both c2 and img-vol are later removed from pod.Spec,
+	// unmountVolumes must still keep img-vol until c2 stops and clears its actuated mounts.
+	require.NoError(t, actuatedState.SetContainer(logger, podUID, pod.Containers, v1.Container{
+		Name: "c2",
+		VolumeMounts: []v1.VolumeMount{
+			{Name: "img-vol", MountPath: "/mnt/img"},
+		},
+	}))
+	podState.pods[podUID] = &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: podUID, Name: "pod-img", Namespace: "default"},
+		Spec:       v1.PodSpec{Volumes: []v1.Volume{edVol}},
+	}
+	rc.unmountVolumes(logger)
+	vols, ok = actuatedState.GetPodVolumes(podUID)
+	require.True(t, ok)
+	require.Equal(t, []v1.Volume{imgVol, edVol}, vols)
+
+	// Once removed container c2 stops and clears its actuated VolumeMounts, unmountVolumes removes
+	// img-vol while leaving ed-vol intact.
+	require.NoError(t, actuatedState.SetContainer(logger, podUID, pod.Containers, v1.Container{
+		Name: "c2",
+	}))
+	rc.unmountVolumes(logger)
+
+	vols, ok = actuatedState.GetPodVolumes(podUID)
+	require.True(t, ok)
+	require.Equal(t, []v1.Volume{edVol}, vols)
+
+	// When a pod's runtime has terminated, unmountVolumes prunes non-unmount volumes even if the
+	// terminated pod still exists in podManager with the volume in spec.Volumes and actuated mounts.
+	termUID := k8stypes.UID("pod-terminated-uid")
+	podState.pods[termUID] = &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: termUID, Name: "pod-term", Namespace: "default"},
+		Spec:       v1.PodSpec{Volumes: []v1.Volume{imgVol}},
+	}
+	podState.runtimeRemoved[termUID] = true
+	require.NoError(t, actuatedState.SetPodVolume(logger, termUID, imgVol))
+	require.NoError(t, actuatedState.SetContainer(logger, termUID, pod.Containers, v1.Container{
+		Name:         "c1",
+		VolumeMounts: []v1.VolumeMount{{Name: "img-vol", MountPath: "/mnt/img"}},
+	}))
+	rc.unmountVolumes(logger)
+	_, ok = actuatedState.GetPodVolumes(termUID)
+	assert.False(t, ok)
+}
+
+func TestMountOrAttachVolumesSkipsRemountForDynamicallyRemovedVolume(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+	logger, _ := ktesting.NewTestContext(t)
+
+	volumePluginMgr, fakePlugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
+	fakePlugin.SupportsRemount = true
+	setUpCalled := make(chan struct{}, 1)
+	fakePlugin.SetUpHook = func(plugin volume.VolumePlugin, mounterArgs volume.MounterArgs) error {
+		select {
+		case setUpCalled <- struct{}{}:
+		default:
+		}
+		return errors.New("object not registered")
+	}
+	seLinuxTranslator := util.NewFakeSELinuxLabelTranslator()
+	actuatedState := state.NewStateMemory(logger, nil, nil)
+	dsw := cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator)
+	asw := cache.NewActualStateOfWorld(nodeName, volumePluginMgr, actuatedState)
+	kubeClient := createTestClient()
+	oex := operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
+		kubeClient,
+		volumePluginMgr,
+		&record.FakeRecorder{},
+		volumetesting.NewBlockVolumePathHandler()))
+	podState := &fakePodState{
+		pods:           map[k8stypes.UID]*v1.Pod{},
+		runtimeRemoved: map[k8stypes.UID]bool{},
+	}
+	rc := NewReconcilerWithPodState(
+		kubeClient,
+		true,
+		reconcilerLoopSleepDuration,
+		waitForAttachTimeout,
+		nodeName,
+		dsw,
+		asw,
+		hasAddedPods,
+		oex,
+		mount.NewFakeMounter(nil),
+		hostutil.NewFakeHostUtil(nil),
+		volumePluginMgr,
+		kubeletPodsDir,
+		actuatedState,
+		podState,
+		podState).(*reconciler)
+
+	podUID := k8stypes.UID("pod-remount-skip-uid")
+	testPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: podUID, Name: "pod-remount-skip", Namespace: "default"},
+		Spec: v1.PodSpec{
+			Volumes: []v1.Volume{{
+				Name:         "removed-vol",
+				VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}},
+			}},
+		},
+	}
+	uniquePodName := util.GetUniquePodName(testPod)
+	volSpec := &volume.Spec{Volume: &testPod.Spec.Volumes[0]}
+	uniqueVolName, err := dsw.AddPodToVolume(logger, uniquePodName, testPod, volSpec, "removed-vol", "", nil)
+	require.NoError(t, err)
+
+	mounter, err := fakePlugin.NewMounter(volSpec, testPod)
+	require.NoError(t, err)
+	require.NoError(t, asw.MarkVolumeAsAttached(logger, uniqueVolName, volSpec, nodeName, ""))
+	require.NoError(t, asw.MarkVolumeAsMounted(operationexecutor.MarkVolumeOpts{
+		PodName:          uniquePodName,
+		PodUID:           podUID,
+		Pod:              testPod,
+		VolumeName:       uniqueVolName,
+		Mounter:          mounter,
+		VolumeSpec:       volSpec,
+		VolumeMountState: operationexecutor.VolumeMounted,
+	}))
+	asw.MarkRemountRequired(logger, uniquePodName)
+
+	// Remove "removed-vol" from the allocated pod spec while DSW still retains it awaiting container exit.
+	podWithoutVol := testPod.DeepCopy()
+	podWithoutVol.Spec.Volumes = nil
+	podState.pods[podUID] = podWithoutVol
+
+	rc.mountOrAttachVolumes(logger)
+	assert.False(t, oex.IsOperationPending(uniqueVolName, uniquePodName, nestedpendingoperations.EmptyNodeName), "removed volume awaiting container exit must not start MountVolume")
+	select {
+	case <-setUpCalled:
+		t.Fatal("expected SetUp not to be called for dynamically removed volume")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Simulate kubelet restart where the removed volume was reconstructed as VolumeMountUncertain:
+	// MountVolume must still be skipped while the volume is absent from allocatedPod.Spec.Volumes.
+	require.NoError(t, asw.MarkVolumeAsUnmounted(uniquePodName, uniqueVolName))
+	marked, err := asw.CheckAndMarkVolumeAsUncertainViaReconstruction(operationexecutor.MarkVolumeOpts{
+		PodName:             uniquePodName,
+		PodUID:              podUID,
+		Pod:                 testPod,
+		VolumeName:          uniqueVolName,
+		Mounter:             mounter,
+		VolumeSpec:          volSpec,
+		VolumeMountState:    operationexecutor.VolumeMountUncertain,
+		SELinuxMountContext: "",
+	})
+	require.NoError(t, err)
+	require.True(t, marked)
+	require.True(t, asw.IsVolumeReconstructed(uniqueVolName, uniquePodName))
+
+	rc.mountOrAttachVolumes(logger)
+	assert.False(t, oex.IsOperationPending(uniqueVolName, uniquePodName, nestedpendingoperations.EmptyNodeName), "reconstructed removed volume must not start MountVolume")
+	select {
+	case <-setUpCalled:
+		t.Fatal("expected SetUp not to be called for reconstructed dynamically removed volume")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Control check: when the volume is still present in the allocated pod spec, MountVolume proceeds.
+	podState.pods[podUID] = testPod
+	rc.mountOrAttachVolumes(logger)
+	select {
+	case <-setUpCalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected SetUp to be called when volume remains in allocated pod spec")
+	}
 }
