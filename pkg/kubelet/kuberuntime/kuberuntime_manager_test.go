@@ -749,6 +749,48 @@ func TestSyncPod(t *testing.T) {
 	}
 }
 
+func TestSyncPodDefersContainerStartUntilServiceCacheSyncs(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	recorder := record.NewFakeRecorder(10)
+	fakeRuntime, _, m, err := createTestRuntimeManager(tCtx, withRecorder(recorder))
+	require.NoError(t, err)
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", Name: "pod", Namespace: "default"},
+		Spec: v1.PodSpec{
+			RestartPolicy: v1.RestartPolicyAlways,
+			Containers: []v1.Container{{
+				Name: "container", Image: "busybox", ImagePullPolicy: v1.PullIfNotPresent,
+			}},
+		},
+	}
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	podStatus := &kubecontainer.PodStatus{
+		ContainerStatuses: []*kubecontainer.Status{{
+			Name: pod.Spec.Containers[0].Name, State: kubecontainer.ContainerStateExited, FinishedAt: fakeClock.Now(),
+		}},
+	}
+	backOff := flowcontrol.NewFakeBackOff(10*time.Second, time.Minute, fakeClock)
+	helper := m.runtimeHelper.(*containertest.FakeRuntimeHelper)
+	waitingForServices := errors.New("waiting for the initial Service cache sync")
+	helper.PodServiceEnvVarsError = kubecontainer.NewBackoffError(waitingForServices, fakeClock.Now().Add(time.Second))
+
+	result := m.SyncPod(tCtx, pod, podStatus, nil, backOff, false)
+	require.ErrorIs(t, result.Error(), waitingForServices)
+	assert.Empty(t, result.SyncResults)
+	assert.Empty(t, fakeRuntime.Containers)
+	assert.Empty(t, recorder.Events)
+	assert.Zero(t, backOff.Get(GetBackoffKey(pod, &pod.Spec.Containers[0])))
+
+	helper.PodServiceEnvVarsError = nil
+	fakeClock.Step(time.Second)
+	result = m.SyncPod(tCtx, pod, podStatus, nil, backOff, false)
+	require.NoError(t, result.Error())
+	require.Len(t, fakeRuntime.Containers, 1)
+	for _, container := range fakeRuntime.Containers {
+		assert.Equal(t, runtimeapi.ContainerState_CONTAINER_RUNNING, container.State)
+	}
+}
+
 func TestSyncPodKillRemovedContainer(t *testing.T) {
 	setDynamicContainersGate(t, true)
 	tCtx := ktesting.Init(t)
