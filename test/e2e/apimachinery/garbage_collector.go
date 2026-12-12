@@ -1047,6 +1047,24 @@ var _ = SIGDescribe("Garbage collector", func() {
 
 		apiVersion := definition.Spec.Group + "/" + version.Name
 
+		// The garbage collector deletes a foreground-deleted canary only once it watches the new resource.
+		canaryName := names.SimpleNameGenerator.GenerateName("canary")
+		canary := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": apiVersion,
+				"kind":       definition.Spec.Names.Kind,
+				"metadata":   map[string]interface{}{"name": canaryName}},
+		}
+		_, err = resourceClient.Create(ctx, canary, metav1.CreateOptions{})
+		framework.ExpectNoError(err, "failed to create canary resource %q", canaryName)
+		err = resourceClient.Delete(ctx, canaryName, getForegroundOptions())
+		framework.ExpectNoError(err, "failed to delete canary resource %q", canaryName)
+		err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+			_, err := resourceClient.Get(ctx, canaryName, metav1.GetOptions{})
+			return apierrors.IsNotFound(err), nil
+		})
+		framework.ExpectNoError(err, "failed waiting for canary resource %q to be deleted", canaryName)
+
 		// Create a custom owner resource.
 		ownerName := names.SimpleNameGenerator.GenerateName("owner")
 		owner := &unstructured.Unstructured{
