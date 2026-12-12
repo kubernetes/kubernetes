@@ -123,6 +123,22 @@ type ListerWatcherWithContext interface {
 	WatcherWithContext
 }
 
+// ToListerWatcher adapts a ListerWatcherWithContext for APIs such as
+// NewReflectorWithOptions that accept a ListerWatcher. The returned value also
+// implements ListerWatcherWithContext, preserving the caller's context when its
+// context-aware methods are used. If lw already implements ListerWatcher, it is
+// returned unchanged. Otherwise, the adapter's List and Watch methods use
+// context.Background. The underlying client's WatchList support is preserved.
+func ToListerWatcher(lw ListerWatcherWithContext) ListerWatcher {
+	if lw, ok := lw.(ListerWatcher); ok {
+		return lw
+	}
+	return ToListWatcherWithWatchListSemantics(&ListWatch{
+		ListWithContextFunc:  lw.ListWithContext,
+		WatchFuncWithContext: lw.WatchWithContext,
+	}, lw)
+}
+
 func ToListerWatcherWithContext(lw ListerWatcher) ListerWatcherWithContext {
 	if lw, ok := lw.(ListerWatcherWithContext); ok {
 		return lw
