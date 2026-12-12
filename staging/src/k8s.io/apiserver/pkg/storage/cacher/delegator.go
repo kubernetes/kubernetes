@@ -77,6 +77,10 @@ func (c *CacheDelegator) Create(ctx context.Context, key string, obj, out runtim
 	return c.storage.Create(ctx, key, obj, out, ttl)
 }
 
+func (c *CacheDelegator) CreateWithExisting(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) (runtime.Object, error) {
+	return storage.CreateWithExisting(ctx, c.storage, key, obj, out, ttl)
+}
+
 func (c *CacheDelegator) GetCurrentResourceVersion(ctx context.Context) (uint64, error) {
 	return c.storage.GetCurrentResourceVersion(ctx)
 }

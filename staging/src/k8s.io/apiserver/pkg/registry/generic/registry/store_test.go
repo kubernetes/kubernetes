@@ -689,6 +689,24 @@ func TestStoreListResourceVersion(t *testing.T) {
 	}
 }
 
+type countingGetStorage struct {
+	storage.Interface
+	gets int
+}
+
+func (s *countingGetStorage) Get(ctx context.Context, key string, opts storage.GetOptions, out runtime.Object) error {
+	s.gets++
+	return s.Interface.Get(ctx, key, opts, out)
+}
+
+type countingCreateWithExistingStorage struct {
+	*countingGetStorage
+}
+
+func (s countingCreateWithExistingStorage) CreateWithExisting(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) (runtime.Object, error) {
+	return storage.CreateWithExisting(ctx, s.Interface, key, obj, out, ttl)
+}
+
 func TestStoreCreate(t *testing.T) {
 	gracefulPeriod := int64(50)
 	podA := &example.Pod{
@@ -749,16 +767,33 @@ func TestStoreCreate(t *testing.T) {
 		t.Fatalf("Failed to delete pod gracefully. Unexpected error: %v", err)
 	}
 
-	// try to create before graceful deletion period is over
-	_, err = registry.Create(testContext, podA, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
-	if err == nil || !errors.IsAlreadyExists(err) {
-		t.Fatalf("Expected 'already exists' error from storage, but got %v", err)
-	}
-
-	// check the 'alredy exists' msg was edited
-	msg := &err.(*errors.StatusError).ErrStatus.Message
-	if !strings.Contains(*msg, "object is being deleted:") {
-		t.Errorf("Unexpected error without the 'object is being deleted:' in message: %v", err)
+	// A conflict during graceful deletion must retain the deletion message
+	// even when the storage backend cannot return the conflicting object.
+	backend := registry.Storage.Storage
+	for _, tc := range []struct {
+		name         string
+		withExisting bool
+		dryRun       []string
+		wantGets     int
+	}{
+		{name: "transaction", withExisting: true},
+		{name: "fallback", wantGets: 1},
+		{name: "dry run", dryRun: []string{metav1.DryRunAll}, wantGets: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := &countingGetStorage{Interface: backend}
+			registry.Storage.Storage = counter
+			if tc.withExisting {
+				registry.Storage.Storage = countingCreateWithExistingStorage{counter}
+			}
+			_, err := registry.Create(testContext, podA.DeepCopy(), rest.ValidateAllObjectFunc, &metav1.CreateOptions{DryRun: tc.dryRun})
+			if !errors.IsAlreadyExists(err) || !strings.Contains(err.Error(), "object is being deleted:") {
+				t.Fatalf("expected AlreadyExists with deletion message, got %v", err)
+			}
+			if counter.gets != tc.wantGets {
+				t.Errorf("got %d storage Get calls, want %d", counter.gets, tc.wantGets)
+			}
+		})
 	}
 }
 
