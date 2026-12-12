@@ -129,6 +129,11 @@ func TestParseEnvWithHashInStdin(t *testing.T) {
 			input:    "TOKEN=ab #cd\n",
 			expected: []v1.EnvVar{{Name: "TOKEN", Value: "ab #cd"}},
 		},
+		{
+			name:     "indented comment line with '=' is skipped",
+			input:    "\t# KEY=VALUE\n",
+			expected: []v1.EnvVar{},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
