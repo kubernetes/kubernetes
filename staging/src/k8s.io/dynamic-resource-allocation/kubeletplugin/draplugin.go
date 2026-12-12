@@ -22,10 +22,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"google.golang.org/grpc"
@@ -1387,27 +1389,48 @@ func (d *nodePluginImplementation) NodePrepareResources(ctx context.Context, req
 	resp := &drapbv1.NodePrepareResourcesResponse{Claims: map[string]*drapbv1.NodePrepareResourceResponse{}}
 	for uid, claimResult := range result {
 		var devices []*drapbv1.Device
+		var firstEmptyReqDevice *Device
 		injectedRequests := make(map[string]bool)
-		for _, result := range claimResult.Devices {
+		ids := metadataCDIIDs[uid]
+		for i := range claimResult.Devices {
+			dev := claimResult.Devices[i]
+			if firstEmptyReqDevice == nil && len(dev.Requests) == 0 {
+				firstEmptyReqDevice = &claimResult.Devices[i]
+			}
 			device := &drapbv1.Device{
-				RequestNames: stripSubrequestNames(result.Requests),
-				PoolName:     result.PoolName,
-				DeviceName:   result.DeviceName,
-				CdiDeviceIds: result.CDIDeviceIDs,
-				ShareId:      (*string)(result.ShareID),
+				RequestNames: stripSubrequestNames(dev.Requests),
+				PoolName:     dev.PoolName,
+				DeviceName:   dev.DeviceName,
+				CdiDeviceIds: dev.CDIDeviceIDs,
+				ShareId:      (*string)(dev.ShareID),
 			}
 			// Inject metadata CDI device IDs into the first device
 			// per request so the container runtime bind-mounts the
 			// metadata file.
-			if ids, ok := metadataCDIIDs[uid]; ok {
-				for _, reqName := range device.RequestNames {
-					if cdiID, exists := ids[reqName]; exists && !injectedRequests[reqName] {
-						device.CdiDeviceIds = append(device.CdiDeviceIds, cdiID)
-						injectedRequests[reqName] = true
-					}
+			for _, reqName := range device.RequestNames {
+				if cdiID, exists := ids[reqName]; exists && !injectedRequests[reqName] {
+					device.CdiDeviceIds = append(device.CdiDeviceIds, cdiID)
+					injectedRequests[reqName] = true
 				}
 			}
 			devices = append(devices, device)
+		}
+		// Devices with empty Requests apply to all requests of the claim.
+		// Emit each remaining request's metadata CDI ID on a request-scoped
+		// device entry so containers requesting a single request do not
+		// receive metadata files belonging to other requests.
+		if firstEmptyReqDevice != nil && len(ids) > len(injectedRequests) {
+			for _, reqName := range slices.Sorted(maps.Keys(ids)) {
+				if injectedRequests[reqName] {
+					continue
+				}
+				devices = append(devices, &drapbv1.Device{
+					RequestNames: []string{reqName},
+					PoolName:     firstEmptyReqDevice.PoolName,
+					DeviceName:   firstEmptyReqDevice.DeviceName,
+					CdiDeviceIds: []string{ids[reqName]},
+				})
+			}
 		}
 		resp.Claims[string(uid)] = &drapbv1.NodePrepareResourceResponse{
 			Error:   errorString(claimResult.Err),

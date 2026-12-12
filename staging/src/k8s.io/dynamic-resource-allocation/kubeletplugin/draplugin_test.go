@@ -32,11 +32,15 @@ import (
 	"google.golang.org/grpc/status"
 
 	resourceapi "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
+	metadatav1beta1 "k8s.io/dynamic-resource-allocation/api/metadata/v1beta1"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
+	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 )
 
 // stubPlugin implements the minimal [DRAPlugin] interface and opts out of
@@ -428,6 +432,185 @@ func TestMinHealthCheckTimeout(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tc.want, minHealthCheckTimeout(tc.report))
+		})
+	}
+}
+
+type preparePlugin struct {
+	stubPlugin
+	result map[types.UID]PrepareResult
+}
+
+func (p *preparePlugin) PrepareResourceClaims(ctx context.Context, claims []*resourceapi.ResourceClaim) (map[types.UID]PrepareResult, error) {
+	return p.result, nil
+}
+
+// TestNodePrepareResourcesMetadata verifies that NodePrepareResources writes
+// metadata and injects CDI device IDs properly when devices use empty Requests
+// (request-scoped injection per request) or mix base and subrequest names.
+func TestNodePrepareResourcesMetadata(t *testing.T) {
+	const (
+		driverName = "test.example.com"
+		claimNS    = "default"
+		claimName  = "my-claim"
+		claimUID   = types.UID("1234-claim-uid")
+	)
+
+	testcases := map[string]struct {
+		requests       []resourceapi.DeviceRequest
+		allocResults   []resourceapi.DeviceRequestAllocationResult
+		prepareDevices []Device
+		wantDevices    []*drapbv1.Device
+		wantMetaFiles  map[string][]string // baseReq -> expected device names in metadata file
+	}{
+		"empty-requests-multi-request": {
+			requests: []resourceapi.DeviceRequest{
+				{Name: "gpu"},
+				{Name: "nic"},
+			},
+			allocResults: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu/high", Driver: driverName, Pool: "pool", Device: "shared-0"},
+				{Request: "nic", Driver: driverName, Pool: "pool", Device: "shared-0"},
+			},
+			prepareDevices: []Device{
+				{
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CDIDeviceIDs: []string{driverName + "/device=shared-0"},
+				},
+			},
+			wantDevices: []*drapbv1.Device{
+				{
+					RequestNames: []string{},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/device=shared-0"},
+				},
+				{
+					RequestNames: []string{"gpu"},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_gpu"},
+				},
+				{
+					RequestNames: []string{"nic"},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_nic"},
+				},
+			},
+			wantMetaFiles: map[string][]string{
+				"gpu": {"shared-0"},
+				"nic": {"shared-0"},
+			},
+		},
+		"mixed-base-and-subrequest": {
+			requests: []resourceapi.DeviceRequest{
+				{Name: "gpu"},
+			},
+			allocResults: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu/high", Driver: driverName, Pool: "pool", Device: "dev-a"},
+				{Request: "gpu/high", Driver: driverName, Pool: "pool", Device: "dev-b"},
+			},
+			prepareDevices: []Device{
+				{
+					Requests:     []string{"gpu"},
+					PoolName:     "pool",
+					DeviceName:   "dev-a",
+					CDIDeviceIDs: []string{driverName + "/device=dev-a"},
+				},
+				{
+					Requests:     []string{"gpu/high"},
+					PoolName:     "pool",
+					DeviceName:   "dev-b",
+					CDIDeviceIDs: []string{driverName + "/device=dev-b"},
+				},
+			},
+			wantDevices: []*drapbv1.Device{
+				{
+					RequestNames: []string{"gpu"},
+					PoolName:     "pool",
+					DeviceName:   "dev-a",
+					CdiDeviceIds: []string{
+						driverName + "/device=dev-a",
+						driverName + "/metadata=" + string(claimUID) + "_gpu",
+					},
+				},
+				{
+					RequestNames: []string{"gpu"},
+					PoolName:     "pool",
+					DeviceName:   "dev-b",
+					CdiDeviceIds: []string{driverName + "/device=dev-b"},
+				},
+			},
+			wantMetaFiles: map[string][]string{
+				"gpu": {"dev-a", "dev-b"},
+			},
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			claim := &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      claimName,
+					Namespace: claimNS,
+					UID:       claimUID,
+				},
+				Spec: resourceapi.ResourceClaimSpec{
+					Devices: resourceapi.DeviceClaim{Requests: tc.requests},
+				},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: tc.allocResults},
+					},
+				},
+			}
+
+			plugin := &preparePlugin{
+				result: map[types.UID]PrepareResult{
+					claimUID: {Devices: tc.prepareDevices},
+				},
+			}
+
+			pluginDir := t.TempDir()
+			ctx := t.Context()
+			helper, err := Start(ctx, plugin,
+				DriverName(driverName),
+				KubeClient(fake.NewClientset(claim)),
+				PluginDataDirectoryPath(pluginDir),
+				CDIDirectory(t.TempDir()),
+				EnableDeviceMetadata(true, []schema.GroupVersion{metadatav1beta1.SchemeGroupVersion}),
+				RegistrationService(false),
+				DRAService(false),
+			)
+			require.NoError(t, err)
+			defer helper.Stop()
+
+			impl := &nodePluginImplementation{Helper: helper}
+			resp, err := impl.NodePrepareResources(ctx, &drapbv1.NodePrepareResourcesRequest{
+				Claims: []*drapbv1.Claim{{
+					Namespace: claimNS,
+					Name:      claimName,
+					Uid:       string(claimUID),
+				}},
+			})
+			require.NoError(t, err)
+
+			claimResp := resp.Claims[string(claimUID)]
+			require.NotNil(t, claimResp)
+			require.Empty(t, claimResp.Error)
+			require.Equal(t, tc.wantDevices, claimResp.Devices)
+
+			for baseReq, wantDevNames := range tc.wantMetaFiles {
+				dm := readMetadataFile(t, helper.metadataWriter.metadataFilePath(claimNS, claimName, baseReq))
+				require.Len(t, dm.Requests, 1)
+				var gotNames []string
+				for _, d := range dm.Requests[0].Devices {
+					gotNames = append(gotNames, d.Name)
+				}
+				require.Equal(t, wantDevNames, gotNames)
+			}
 		})
 	}
 }
