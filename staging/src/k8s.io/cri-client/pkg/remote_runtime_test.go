@@ -19,8 +19,11 @@ package cri
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,4 +327,75 @@ func TestNewRemoteRuntimeServiceUnixSocketEndpoint(t *testing.T) {
 	version, err := rtSvc.Version(ctx, apitest.FakeVersion)
 	require.NoError(t, err)
 	assert.Equal(t, apitest.FakeVersion, version.Version)
+}
+
+// countingListener counts the connections a server accepts and how many of
+// them it has closed since. A gRPC server closes its end once the client
+// closes, so accepted - closed is the number of client connections still open.
+type countingListener struct {
+	net.Listener
+	accepted atomic.Int64
+	closed   atomic.Int64
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted.Add(1)
+	return &countingConn{Conn: conn, closed: &l.closed}, nil
+}
+
+func (l *countingListener) open() int64 { return l.accepted.Load() - l.closed.Load() }
+
+type countingConn struct {
+	net.Conn
+	once   sync.Once
+	closed *atomic.Int64
+}
+
+func (c *countingConn) Close() error {
+	c.once.Do(func() { c.closed.Add(1) })
+	return c.Conn.Close()
+}
+
+// startServerWithoutCRI serves gRPC on a unix socket without registering the
+// CRI services, so every CRI call fails with Unimplemented.
+func startServerWithoutCRI(t *testing.T) (string, *countingListener) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test is not applicable on windows")
+	}
+	dir, err := os.MkdirTemp("", "cri-client")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	l, err := net.Listen("unix", filepath.Join(dir, "cri.sock"))
+	require.NoError(t, err)
+	listener := &countingListener{Listener: l}
+	server := grpc.NewServer()
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	return "unix://" + filepath.Join(dir, "cri.sock"), listener
+}
+
+// requireAllConnectionsClosed fails unless the server accepted a connection
+// and has seen every accepted connection closed by the client.
+func requireAllConnectionsClosed(t *testing.T, listener *countingListener) {
+	t.Helper()
+	require.Positive(t, listener.accepted.Load(), "no connection was made")
+	require.Eventually(t, func() bool { return listener.open() == 0 }, 2*time.Second, 10*time.Millisecond,
+		"connections left open: accepted=%d closed=%d", listener.accepted.Load(), listener.closed.Load())
+}
+
+func TestBuildClosesConnectionWhenValidationFails(t *testing.T) {
+	endpoint, listener := startServerWithoutCRI(t)
+
+	rtSvc, err := NewRemoteRuntimeServiceBuilder().
+		WithEndpoint(endpoint).
+		WithConnectionTimeout(defaultConnectionTimeout).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, rtSvc)
+	requireAllConnectionsClosed(t, listener)
 }
