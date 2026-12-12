@@ -141,6 +141,86 @@ func newMetadataWriter(driverName, pluginDataDir, cdiDir string, versions []sche
 	}, nil
 }
 
+// preparedRequestDevices holds devices grouped under a single base request
+// along with the canonical request reference (which may include a subrequest
+// suffix) to record inside the metadata file.
+type preparedRequestDevices struct {
+	requestRef string
+	devices    []Device
+}
+
+// claimRequestRefs returns a map from base request name to canonical request
+// reference for all requests in claim belonging to driverName.
+func claimRequestRefs(claim *resourceapi.ResourceClaim, driverName string) map[string]string {
+	refs := make(map[string]string)
+	if claim.Status.Allocation != nil {
+		for _, res := range claim.Status.Allocation.Devices.Results {
+			if res.Driver != driverName {
+				continue
+			}
+			refs[resourceclaim.BaseRequestRef(res.Request)] = res.Request
+		}
+		return refs
+	}
+	for _, req := range claim.Spec.Devices.Requests {
+		refs[req.Name] = req.Name
+	}
+	return refs
+}
+
+// groupPreparedDevicesByRequest groups prepared devices by base request name.
+// Devices with an empty Requests list are associated with all requests for
+// driverName in the claim; devices mixing base and subrequest names for the
+// same request are merged into a single group.
+func groupPreparedDevicesByRequest(
+	claim *resourceapi.ResourceClaim,
+	driverName string,
+	devices []Device,
+) map[string]*preparedRequestDevices {
+	claimReqs := claimRequestRefs(claim, driverName)
+	groups := make(map[string]*preparedRequestDevices)
+
+	ensureGroup := func(baseReq, reqRef string) *preparedRequestDevices {
+		g, ok := groups[baseReq]
+		if !ok {
+			canonicalRef := reqRef
+			if allocatedRef, hasAlloc := claimReqs[baseReq]; hasAlloc {
+				canonicalRef = allocatedRef
+			}
+			g = &preparedRequestDevices{requestRef: canonicalRef}
+			groups[baseReq] = g
+			return g
+		}
+		// When allocation results are absent (e.g., synthetic unit tests),
+		// prefer the more specific subrequest reference over the base name.
+		if _, hasAlloc := claimReqs[baseReq]; !hasAlloc && resourceclaim.IsSubRequestRef(reqRef) {
+			g.requestRef = reqRef
+		}
+		return g
+	}
+
+	for _, dev := range devices {
+		if len(dev.Requests) == 0 {
+			for baseReq, reqRef := range claimReqs {
+				g := ensureGroup(baseReq, reqRef)
+				g.devices = append(g.devices, dev)
+			}
+			continue
+		}
+		seen := make(map[string]bool, len(dev.Requests))
+		for _, reqRef := range dev.Requests {
+			baseReq := resourceclaim.BaseRequestRef(reqRef)
+			g := ensureGroup(baseReq, reqRef)
+			if !seen[baseReq] {
+				seen[baseReq] = true
+				g.devices = append(g.devices, dev)
+			}
+		}
+	}
+
+	return groups
+}
+
 // processPreparedClaim writes metadata files and CDI specs for all requests
 // in the prepared claim. It returns a map of base request name to CDI device
 // ID that the caller should inject into the gRPC response.
@@ -149,26 +229,17 @@ func (w *metadataWriter) processPreparedClaim(
 	devices []Device,
 ) (map[string]string, error) {
 	ref := newClaimRef(claim)
+	groups := groupPreparedDevicesByRequest(claim, w.driverName, devices)
+	cdiDeviceIDs := make(map[string]string, len(groups))
 
-	preparedDevicesByRequest := make(map[string][]Device)
-	for _, dev := range devices {
-		for _, reqName := range dev.Requests {
-			preparedDevicesByRequest[reqName] = append(preparedDevicesByRequest[reqName], dev)
-		}
-	}
-
-	cdiDeviceIDs := make(map[string]string)
-
-	for requestRef, devs := range preparedDevicesByRequest {
-		baseReq := resourceclaim.BaseRequestRef(requestRef)
-
-		if err := w.writeMetadataFile(ref, baseReq, requestRef, devs); err != nil {
-			return nil, fmt.Errorf("write metadata for request %q: %w", requestRef, err)
+	for baseReq, group := range groups {
+		if err := w.writeMetadataFile(ref, baseReq, group.requestRef, group.devices); err != nil {
+			return nil, fmt.Errorf("write metadata for request %q: %w", group.requestRef, err)
 		}
 
 		cdiID, err := w.writeCDISpec(ref, claim, baseReq)
 		if err != nil {
-			return nil, fmt.Errorf("write CDI spec for request %q: %w", requestRef, err)
+			return nil, fmt.Errorf("write CDI spec for request %q: %w", group.requestRef, err)
 		}
 
 		cdiDeviceIDs[baseReq] = cdiID

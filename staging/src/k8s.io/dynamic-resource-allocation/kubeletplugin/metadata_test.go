@@ -597,3 +597,158 @@ func TestUpdateRequestMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestMetadataRequestForms(t *testing.T) {
+	newSubrequestClaim := func() *resourceapi.ResourceClaim {
+		claim := testClaim()
+		claim.Spec.Devices.Requests = []resourceapi.DeviceRequest{{
+			Name: "gpu",
+			FirstAvailable: []resourceapi.DeviceSubRequest{{
+				Name:            "high",
+				DeviceClassName: "gpu.example.com",
+				AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+				Count:           2,
+			}},
+		}}
+		claim.Status.Allocation = &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu/high", Driver: testDriverName, Pool: "pool", Device: "dev-a"},
+				{Request: "gpu/high", Driver: testDriverName, Pool: "pool", Device: "dev-b"},
+			},
+		}}
+		return claim
+	}
+
+	t.Run("mixed base and subrequest", func(t *testing.T) {
+		w, _, _ := newTestWriter(t)
+		claim := newSubrequestClaim()
+		cdiIDs, err := w.processPreparedClaim(claim, []Device{
+			{Requests: []string{"gpu"}, PoolName: "pool", DeviceName: "dev-a"},
+			{Requests: []string{"gpu/high"}, PoolName: "pool", DeviceName: "dev-b"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cdiIDs["gpu"]; !ok {
+			t.Fatalf("missing CDI ID for base request gpu in %v", cdiIDs)
+		}
+		dm := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "gpu"))
+		expected := expectedRequestMetadata("gpu/high", []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "dev-b"},
+		})
+		if diff := cmp.Diff(expected, dm); diff != "" {
+			t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("mixed without allocation status prefers subrequest name", func(t *testing.T) {
+		w, _, _ := newTestWriter(t)
+		claim := testClaim()
+		if _, err := w.processPreparedClaim(claim, []Device{
+			{Requests: []string{"gpu/high"}, PoolName: "pool", DeviceName: "dev-a"},
+			{Requests: []string{"gpu"}, PoolName: "pool", DeviceName: "dev-b"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dm := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "gpu"))
+		expected := expectedRequestMetadata("gpu/high", []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "dev-b"},
+		})
+		if diff := cmp.Diff(expected, dm); diff != "" {
+			t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("single device listing both base and subrequest is not duplicated", func(t *testing.T) {
+		w, _, _ := newTestWriter(t)
+		claim := testClaim()
+		if _, err := w.processPreparedClaim(claim, []Device{
+			{Requests: []string{"gpu", "gpu/high"}, PoolName: "pool", DeviceName: "dev-a"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dm := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "gpu"))
+		expected := expectedRequestMetadata("gpu/high", []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+		})
+		if diff := cmp.Diff(expected, dm); diff != "" {
+			t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("empty requests", func(t *testing.T) {
+		w, _, _ := newTestWriter(t)
+		claim := newSubrequestClaim()
+		cdiIDs, err := w.processPreparedClaim(claim, []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "dev-b"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cdiIDs["gpu"]; !ok {
+			t.Fatalf("missing CDI ID for base request gpu in %v", cdiIDs)
+		}
+		dm := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "gpu"))
+		expected := expectedRequestMetadata("gpu/high", []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "dev-b"},
+		})
+		if diff := cmp.Diff(expected, dm); diff != "" {
+			t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("empty requests across multiple requests ignores other drivers", func(t *testing.T) {
+		w, _, _ := newTestWriter(t)
+		claim := newSubrequestClaim()
+		claim.Spec.Devices.Requests = append(claim.Spec.Devices.Requests,
+			resourceapi.DeviceRequest{Name: "nic"},
+			resourceapi.DeviceRequest{Name: "fpga"},
+		)
+		claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results,
+			resourceapi.DeviceRequestAllocationResult{Request: "nic", Driver: testDriverName, Pool: "pool", Device: "nic-0"},
+			resourceapi.DeviceRequestAllocationResult{Request: "fpga", Driver: "other.example.com", Pool: "pool", Device: "fpga-0"},
+		)
+
+		cdiIDs, err := w.processPreparedClaim(claim, []Device{
+			{Requests: []string{"gpu"}, PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "shared-dev"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cdiIDs["fpga"]; ok {
+			t.Errorf("unexpected CDI ID for other driver's request fpga: %v", cdiIDs)
+		}
+		if _, ok := cdiIDs["gpu"]; !ok {
+			t.Errorf("missing CDI ID for gpu in %v", cdiIDs)
+		}
+		if _, ok := cdiIDs["nic"]; !ok {
+			t.Errorf("missing CDI ID for nic in %v", cdiIDs)
+		}
+
+		gpuDM := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "gpu"))
+		expectedGPU := expectedRequestMetadata("gpu/high", []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "shared-dev"},
+		})
+		if diff := cmp.Diff(expectedGPU, gpuDM); diff != "" {
+			t.Errorf("gpu metadata mismatch (-want +got):\n%s", diff)
+		}
+
+		nicDM := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "nic"))
+		expectedNIC := expectedRequestMetadata("nic", []Device{
+			{PoolName: "pool", DeviceName: "shared-dev"},
+		})
+		if diff := cmp.Diff(expectedNIC, nicDM); diff != "" {
+			t.Errorf("nic metadata mismatch (-want +got):\n%s", diff)
+		}
+
+		if _, err := os.Stat(w.metadataFilePath(claim.Namespace, claim.Name, "fpga")); !os.IsNotExist(err) {
+			t.Errorf("expected no metadata file for other driver's request fpga, got err: %v", err)
+		}
+	})
+}
