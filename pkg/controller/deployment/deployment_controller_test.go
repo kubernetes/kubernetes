@@ -1020,6 +1020,130 @@ func BenchmarkGetPodMapForDeployment(b *testing.B) {
 	}
 }
 
+// TestSyncDeploymentRecreateScaledWithMultipleActiveReplicaSets covers a
+// Deployment that is switched to the Recreate strategy while a rolling update
+// still has pods in more than one ReplicaSet, and is scaled at the same time.
+// The scaling event must be recorded on the ReplicaSets so that the next sync
+// runs the Recreate rollout instead of treating it as a scaling event forever.
+func TestSyncDeploymentRecreateScaledWithMultipleActiveReplicaSets(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+
+	f := newFixture(t)
+
+	d := newDeployment("foo", 5, nil, nil, nil, map[string]string{"foo": "bar"})
+	d.Spec.Strategy = apps.DeploymentStrategy{Type: apps.RecreateDeploymentStrategyType}
+	d.Annotations[util.RevisionAnnotation] = "2"
+
+	oldRS := newReplicaSet(d, "foo-old", 2)
+	oldRS.Spec.Template = *d.Spec.Template.DeepCopy()
+	oldRS.Spec.Template.Spec.Containers[0].Image = "foo/old"
+	oldRS.Annotations = map[string]string{util.RevisionAnnotation: "1"}
+	util.SetReplicasAnnotations(oldRS, 3, 4)
+
+	newRS := newReplicaSet(d, "foo-new", 2)
+	newRS.Spec.Template = *d.Spec.Template.DeepCopy()
+	newRS.Annotations = map[string]string{util.RevisionAnnotation: "2"}
+	util.SetReplicasAnnotations(newRS, 3, 4)
+
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, oldRS, newRS)
+	f.objects = append(f.objects, d, oldRS, newRS)
+
+	c, informers, err := f.newController(ctx)
+	if err != nil {
+		t.Fatalf("error creating Deployment controller: %v", err)
+	}
+	key := testutil.GetKey(d, t)
+
+	// First sync: 3 -> 5 is a scaling event.
+	if err := c.syncDeployment(ctx, key); err != nil {
+		t.Fatalf("error syncing deployment: %v", err)
+	}
+
+	// Feed the ReplicaSets as stored by the API server back into the cache.
+	rsIndexer := informers.Apps().V1().ReplicaSets().Informer().GetIndexer()
+	var rsList []*apps.ReplicaSet
+	for _, name := range []string{oldRS.Name, newRS.Name} {
+		rs, err := f.client.AppsV1().ReplicaSets(d.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("error getting ReplicaSet %s: %v", name, err)
+		}
+		if err := rsIndexer.Update(rs); err != nil {
+			t.Fatalf("error updating ReplicaSet %s in cache: %v", name, err)
+		}
+		rsList = append(rsList, rs)
+	}
+	scalingEvent, err := c.isScalingEvent(ctx, d, rsList)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if scalingEvent {
+		t.Errorf("deployment is still seen as a scaling event after it was synced")
+	}
+
+	// Second sync: the Recreate rollout must start by scaling down the old ReplicaSet.
+	f.client.ClearActions()
+	if err := c.syncDeployment(ctx, key); err != nil {
+		t.Fatalf("error syncing deployment: %v", err)
+	}
+	scaledDown := false
+	for _, action := range f.client.Actions() {
+		update, ok := action.(core.UpdateAction)
+		if !ok || action.GetResource().Resource != "replicasets" {
+			continue
+		}
+		if rs := update.GetObject().(*apps.ReplicaSet); rs.Name == oldRS.Name && *rs.Spec.Replicas == 0 {
+			scaledDown = true
+		}
+	}
+	if !scaledDown {
+		t.Errorf("expected the Recreate rollout to scale down ReplicaSet %s, got actions: %v", oldRS.Name, f.client.Actions())
+	}
+}
+
+// TestSyncDeploymentRecreatePausedWithMultipleActiveReplicaSets checks that a
+// paused Recreate Deployment with several active ReplicaSets is not touched when
+// it is scaled: with the new size recorded, a saturated new ReplicaSet would let
+// the next sync scale the old ReplicaSets down while the Deployment is paused.
+func TestSyncDeploymentRecreatePausedWithMultipleActiveReplicaSets(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+
+	f := newFixture(t)
+
+	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
+	d.Spec.Strategy = apps.DeploymentStrategy{Type: apps.RecreateDeploymentStrategyType}
+	d.Spec.Paused = true
+	d.Annotations[util.RevisionAnnotation] = "2"
+
+	oldRS := newReplicaSet(d, "foo-old", 3)
+	oldRS.Spec.Template = *d.Spec.Template.DeepCopy()
+	oldRS.Spec.Template.Spec.Containers[0].Image = "foo/old"
+	oldRS.Annotations = map[string]string{util.RevisionAnnotation: "1"}
+	util.SetReplicasAnnotations(oldRS, 3, 4)
+
+	newRS := newReplicaSet(d, "foo-new", 1)
+	newRS.Annotations = map[string]string{util.RevisionAnnotation: "2"}
+	newRS.Status.AvailableReplicas = 1
+	util.SetReplicasAnnotations(newRS, 3, 4)
+
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, oldRS, newRS)
+	f.objects = append(f.objects, d, oldRS, newRS)
+
+	c, _, err := f.newController(ctx)
+	if err != nil {
+		t.Fatalf("error creating Deployment controller: %v", err)
+	}
+	if err := c.syncDeployment(ctx, testutil.GetKey(d, t)); err != nil {
+		t.Fatalf("error syncing deployment: %v", err)
+	}
+	for _, action := range f.client.Actions() {
+		if action.GetVerb() == "update" && action.GetResource().Resource == "replicasets" {
+			t.Errorf("expected no ReplicaSet update while the deployment is paused, got %v", action)
+		}
+	}
+}
+
 func bumpResourceVersion(obj metav1.Object) {
 	ver, _ := strconv.ParseInt(obj.GetResourceVersion(), 10, 32)
 	obj.SetResourceVersion(strconv.FormatInt(ver+1, 10))
