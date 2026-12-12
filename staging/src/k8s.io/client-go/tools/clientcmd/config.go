@@ -66,14 +66,16 @@ var (
 	UseModifyConfigLock = true
 )
 
+// GetEnvVarFiles returns nil when the environment variable is unset or empty.
+// A list containing only separators must not fall back to GlobalFile.
 func (o *PathOptions) GetEnvVarFiles() []string {
 	if len(o.EnvVar) == 0 {
-		return []string{}
+		return nil
 	}
 
 	envVarValue := os.Getenv(o.EnvVar)
 	if len(envVarValue) == 0 {
-		return []string{}
+		return nil
 	}
 
 	fileList := filepath.SplitList(envVarValue)
@@ -86,7 +88,7 @@ func (o *PathOptions) GetLoadingPrecedence() []string {
 		return []string{o.GetExplicitFile()}
 	}
 
-	if envVarFiles := o.GetEnvVarFiles(); len(envVarFiles) > 0 {
+	if envVarFiles := o.GetEnvVarFiles(); envVarFiles != nil {
 		return envVarFiles
 	}
 	return []string{o.GlobalFile}
@@ -114,7 +116,10 @@ func (o *PathOptions) GetDefaultFilename() string {
 		return o.GetExplicitFile()
 	}
 
-	if envVarFiles := o.GetEnvVarFiles(); len(envVarFiles) > 0 {
+	if envVarFiles := o.GetEnvVarFiles(); envVarFiles != nil {
+		if len(envVarFiles) == 0 {
+			return ""
+		}
 		if len(envVarFiles) == 1 {
 			return envVarFiles[0]
 		}

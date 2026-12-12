@@ -117,3 +117,42 @@ current-context: `+contextNameB+`
 		t.Errorf("Config should be modified, but was not. Expected %q, got %q", newContextName, config2.CurrentContext)
 	}
 }
+
+func TestModifyConfigIgnoresEmptyKubeconfigPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile(".lock", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, "config")
+	t.Setenv(RecommendedConfigPathEnvVar, fmt.Sprintf("%c%s%c", filepath.ListSeparator, path, filepath.ListSeparator))
+	options := NewDefaultPathOptions()
+	config, err := options.GetStartingConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.CurrentContext = "test"
+	if err := ModifyConfig(options, *config, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CurrentContext != "test" {
+		t.Errorf("expected current context test, got %q", got.CurrentContext)
+	}
+}
+
+func TestEmptyKubeconfigPathsDoNotSelectGlobalFile(t *testing.T) {
+	t.Setenv(RecommendedConfigPathEnvVar, string(filepath.ListSeparator))
+	options := NewDefaultPathOptions()
+	options.GlobalFile = filepath.Join(t.TempDir(), "config")
+	if got := options.GetDefaultFilename(); got != "" {
+		t.Errorf("expected no destination, got %q", got)
+	}
+	if got := options.GetLoadingPrecedence(); len(got) != 0 {
+		t.Errorf("expected no config files, got %q", got)
+	}
+}
