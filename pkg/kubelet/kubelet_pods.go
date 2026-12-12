@@ -795,23 +795,26 @@ func (kl *Kubelet) getServiceEnvVarMap(ns string, enableServiceLinks bool) (map[
 	return m, nil
 }
 
+var errServiceEnvVarsNotReady = goerrors.New("waiting for the initial Service cache sync to construct container environment variables")
+
+// CheckPodServiceEnvVars defers the start of API pods until the first Service list
+// because they can rely on KUBERNETES_SERVICE_HOST even with service links disabled.
+// Static pods can be needed to bring up API connectivity in the first place.
+func (kl *Kubelet) CheckPodServiceEnvVars(pod *v1.Pod) error {
+	if kubetypes.IsStaticPod(pod) || kl.serviceHasSynced() {
+		return nil
+	}
+	return kubecontainer.NewBackoffError(errServiceEnvVarsNotReady, kl.clock.Now().Add(backOffOnTransientErrorPeriod))
+}
+
 // Make the environment variables for a pod in the given namespace.
 func (kl *Kubelet) makeEnvironmentVariables(ctx context.Context, pod *v1.Pod, container *v1.Container, podIP string, podIPs []string, podVolumes kubecontainer.VolumeMap) ([]kubecontainer.EnvVar, error) {
 	logger := klog.FromContext(ctx)
 	if pod.Spec.EnableServiceLinks == nil {
 		return nil, fmt.Errorf("nil pod.spec.enableServiceLinks encountered, cannot construct envvars")
 	}
-
-	// If the pod originates from the kube-api, when we know that the kube-apiserver is responding and the kubelet's credentials are valid.
-	// Knowing this, it is reasonable to wait until the service lister has synchronized at least once before attempting to build
-	// a service env var map.  This doesn't present the race below from happening entirely, but it does prevent the "obvious"
-	// failure case of services simply not having completed a list operation that can reasonably be expected to succeed.
-	// One common case this prevents is a kubelet restart reading pods before services and some pod not having the
-	// KUBERNETES_SERVICE_HOST injected because we didn't wait a short time for services to sync before proceeding.
-	// The KUBERNETES_SERVICE_HOST link is special because it is unconditionally injected into pods and is read by the
-	// in-cluster-config for pod clients
-	if !kubetypes.IsStaticPod(pod) && !kl.serviceHasSynced() {
-		return nil, fmt.Errorf("services have not yet been read at least once, cannot construct envvars")
+	if err := kl.CheckPodServiceEnvVars(pod); err != nil {
+		return nil, err
 	}
 
 	var result []kubecontainer.EnvVar
