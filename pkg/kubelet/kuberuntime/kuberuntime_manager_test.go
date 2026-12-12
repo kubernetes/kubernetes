@@ -5070,6 +5070,7 @@ func TestDoPodResizeAction(t *testing.T) {
 		// Mock configuration and runtime error injection
 		runtimeErrors               map[string][]error // mock failures for CRI calls to verify error propagation
 		injectPodUpdateCgroupsError error              // mock failures for cgroup writes to verify rollback flow
+		noPodCgroups                bool               // the pod container manager keeps no pod cgroups (cgroupsPerQOS=false)
 
 		// Expected overall test execution results
 		expectedError        string // overall Kubelet error type expected
@@ -5526,6 +5527,26 @@ func TestDoPodResizeAction(t *testing.T) {
 				Memory: ptr.To[int64](250),
 			},
 		},
+		{
+			testName: "Resize cpu and memory without pod cgroups (cgroupsPerQOS=false)",
+			currentResources: resourceRequirements{
+				cpuRequest: 100, cpuLimit: 100,
+				memoryRequest: 100, memoryLimit: 100,
+			},
+			desiredResources: resourceRequirements{
+				cpuRequest: 200, cpuLimit: 200,
+				memoryRequest: 200, memoryLimit: 200,
+			},
+			otherContainersHaveLimits: true,
+			updatedResources:          []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory},
+			noPodCgroups:              true,
+			expectPodCgroupUpdates:    0, // no pod cgroup to write
+			expectedContainerResources: &cm.ResourceConfig{
+				CPUShares: ptr.To[uint64](204),
+				CPUQuota:  ptr.To[int64](20000),
+				Memory:    ptr.To[int64](200),
+			},
+		},
 	} {
 		t.Run(tc.testName, func(t *testing.T) {
 			fakeRuntime, _, m, err := createTestRuntimeManager(tCtx, withErrors(tc.runtimeErrors))
@@ -5544,6 +5565,10 @@ func TestDoPodResizeAction(t *testing.T) {
 			mockPCM := cmtesting.NewMockPodContainerManager(t)
 			mockCM.EXPECT().NewPodContainerManager().Return(mockPCM)
 
+			if tc.noPodCgroups {
+				// podContainerManagerNoop: no pod cgroup, so no config read.
+				mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+			}
 			mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceMemory).Return(&cm.ResourceConfig{
 				Memory: ptr.To(tc.currentResources.memoryLimit),
 			}, nil).Maybe()
