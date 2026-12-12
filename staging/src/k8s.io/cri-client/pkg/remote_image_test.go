@@ -295,3 +295,15 @@ func TestListAndRemoveSecurityProfiles(t *testing.T) {
 	_, err = imgSvc.ListSecurityProfiles(ctx)
 	require.Equal(t, codes.Unimplemented, status.Code(err))
 }
+
+func TestImageServiceBuildClosesConnectionWhenValidationFails(t *testing.T) {
+	endpoint, listener := startServerWithoutCRI(t)
+
+	imgSvc, err := NewRemoteImageServiceBuilder().
+		WithEndpoint(endpoint).
+		WithConnectionTimeout(defaultConnectionTimeout).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, imgSvc)
+	requireAllConnectionsClosed(t, listener)
+}
