@@ -117,3 +117,52 @@ current-context: `+contextNameB+`
 		t.Errorf("Config should be modified, but was not. Expected %q, got %q", newContextName, config2.CurrentContext)
 	}
 }
+
+func TestModifyConfigIgnoresEmptyKubeconfigPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		suffix string
+	}{
+		{name: "leading separator", prefix: string(filepath.ListSeparator)},
+		{name: "trailing separator", suffix: string(filepath.ListSeparator)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			configFile := filepath.Join(dir, "config")
+			t.Setenv(RecommendedConfigPathEnvVar, tc.prefix+configFile+tc.suffix)
+
+			const lockContents = "unrelated working-directory file"
+			if err := os.WriteFile(".lock", []byte(lockContents), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			pathOptions := NewDefaultPathOptions()
+			pathOptions.LoadingRules.MigrationRules = nil
+			config, err := pathOptions.GetStartingConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.CurrentContext = "new-context"
+			if err := ModifyConfig(pathOptions, *config, false); err != nil {
+				t.Fatal(err)
+			}
+
+			saved, err := LoadFromFile(configFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.CurrentContext != config.CurrentContext {
+				t.Errorf("saved current context = %q, want %q", saved.CurrentContext, config.CurrentContext)
+			}
+			lock, err := os.ReadFile(".lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(lock) != lockContents {
+				t.Errorf("working-directory lock changed: got %q, want %q", lock, lockContents)
+			}
+		})
+	}
+}

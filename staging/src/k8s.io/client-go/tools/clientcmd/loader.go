@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	goruntime "runtime"
+	"slices"
 	"strings"
 
 	"k8s.io/klog/v2"
@@ -158,18 +159,10 @@ var _ ClientConfigLoader = &ClientConfigLoadingRules{}
 // NewDefaultClientConfigLoadingRules returns a ClientConfigLoadingRules object with default fields filled in.  You are not required to
 // use this constructor
 func NewDefaultClientConfigLoadingRules() *ClientConfigLoadingRules {
-	chain := []string{}
-	warnIfAllMissing := false
-
-	envVarFiles := os.Getenv(RecommendedConfigPathEnvVar)
-	if len(envVarFiles) != 0 {
-		fileList := filepath.SplitList(envVarFiles)
-		// prevent the same path load multiple times
-		chain = append(chain, deduplicate(fileList)...)
-		warnIfAllMissing = true
-
-	} else {
-		chain = append(chain, RecommendedHomeFile)
+	chain := splitKubeconfigPaths(os.Getenv(RecommendedConfigPathEnvVar))
+	warnIfAllMissing := len(chain) > 0
+	if !warnIfAllMissing {
+		chain = []string{RecommendedHomeFile}
 	}
 
 	return &ClientConfigLoadingRules{
@@ -665,6 +658,11 @@ func MakeRelative(path, base string) (string, error) {
 		return rel, nil
 	}
 	return path, nil
+}
+
+func splitKubeconfigPaths(value string) []string {
+	paths := slices.DeleteFunc(filepath.SplitList(value), func(path string) bool { return path == "" })
+	return deduplicate(paths)
 }
 
 // deduplicate removes any duplicated values and returns a new slice, keeping the order unchanged

@@ -71,14 +71,7 @@ func (o *PathOptions) GetEnvVarFiles() []string {
 		return []string{}
 	}
 
-	envVarValue := os.Getenv(o.EnvVar)
-	if len(envVarValue) == 0 {
-		return []string{}
-	}
-
-	fileList := filepath.SplitList(envVarValue)
-	// prevent the same path load multiple times
-	return deduplicate(fileList)
+	return splitKubeconfigPaths(os.Getenv(o.EnvVar))
 }
 
 func (o *PathOptions) GetLoadingPrecedence() []string {

@@ -1089,6 +1089,14 @@ func TestLoadingGetLoadingPrecedence(t *testing.T) {
 			env:        "/env/kubeconfig",
 			precedence: []string{"/env/kubeconfig"},
 		},
+		"envvar-empty-entries": {
+			env:        strings.Join([]string{"", "/env/kubeconfig", "", "/other/kubeconfig", "/env/kubeconfig", ""}, string(filepath.ListSeparator)),
+			precedence: []string{"/env/kubeconfig", "/other/kubeconfig"},
+		},
+		"envvar-only-separators": {
+			env:        string(filepath.ListSeparator),
+			precedence: []string{filepath.Join(homedir.HomeDir(), RecommendedHomeDir, RecommendedFileName)},
+		},
 		"envvar-multiple": {
 			env:        strings.Join([]string{"/env/kubeconfig", "/other/kubeconfig"}, string(filepath.ListSeparator)),
 			precedence: []string{"/env/kubeconfig", "/other/kubeconfig"},
