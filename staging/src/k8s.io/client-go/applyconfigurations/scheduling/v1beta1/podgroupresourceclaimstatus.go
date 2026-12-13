@@ -21,18 +21,15 @@ package v1beta1
 // PodGroupResourceClaimStatusApplyConfiguration represents a declarative configuration of the PodGroupResourceClaimStatus type for use
 // with apply.
 //
-// PodGroupResourceClaimStatus is stored in the PodGroupStatus for each
-// PodGroupResourceClaim which references a ResourceClaimTemplate. It stores the
-// generated name for the corresponding ResourceClaim.
+// PodGroupResourceClaimStatus records the result of resolving a template
+// declared by a PodGroup or CompositePodGroup.
 type PodGroupResourceClaimStatusApplyConfiguration struct {
-	// name uniquely identifies this resource claim inside the PodGroup. This
-	// must match the name of an entry in podgroup.spec.resourceClaims, which
+	// name uniquely identifies this resource claim within the group. This
+	// must match the name of an entry in spec.resourceClaims, which
 	// implies that the string must be a DNS_LABEL.
 	Name *string `json:"name,omitempty"`
-	// resourceClaimName is the name of the ResourceClaim that was generated for
-	// the PodGroup in the namespace of the PodGroup. If this is unset, then
-	// generating a ResourceClaim was not necessary. The
-	// podgroup.spec.resourceClaims entry can be ignored in this case.
+	// resourceClaimName is the name of the ResourceClaim generated for the group.
+	// An entry without a resourceClaimName means that generation was skipped.
 	ResourceClaimName *string `json:"resourceClaimName,omitempty"`
 }
 

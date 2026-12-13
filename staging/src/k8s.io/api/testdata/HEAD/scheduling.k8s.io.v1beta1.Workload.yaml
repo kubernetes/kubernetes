@@ -60,6 +60,10 @@ spec:
     preemptionPolicy: preemptionPolicyValue
     priority: 6
     priorityClassName: priorityClassNameValue
+    resourceClaims:
+    - name: nameValue
+      resourceClaimName: resourceClaimNameValue
+      resourceClaimTemplateName: resourceClaimTemplateNameValue
     schedulingConstraints:
       topology:
       - key: keyValue

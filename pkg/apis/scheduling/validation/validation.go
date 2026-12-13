@@ -392,5 +392,6 @@ func ValidateCompositePodGroupStatusUpdate(compositePodGroup, oldCompositePodGro
 	allErrs := apivalidation.ValidateObjectMetaUpdate(&compositePodGroup.ObjectMeta, &oldCompositePodGroup.ObjectMeta, field.NewPath("metadata"))
 	fldPath := field.NewPath("status")
 	allErrs = append(allErrs, metav1validation.ValidateConditions(compositePodGroup.Status.Conditions, fldPath.Child("conditions"))...)
+	allErrs = append(allErrs, validatePodGroupResourceClaimStatuses(compositePodGroup.Status.ResourceClaimStatuses, compositePodGroup.Spec.ResourceClaims, fldPath.Child("resourceClaimStatuses"))...)
 	return allErrs
 }

@@ -69,6 +69,12 @@ type CompositePodGroupSpecApplyConfiguration struct {
 	// and defaults to PreemptLowerPriority if value is unset in PriorityClass.
 	// This field is immutable.
 	PreemptionPolicy *schedulingv1alpha3.PreemptionPolicy `json:"preemptionPolicy,omitempty"`
+	// resourceClaims declares claims shared by descendant Pods. A Pod opts
+	// in by specifying the same name and the same ResourceClaim or
+	// ResourceClaimTemplate. The nearest group declaring that name takes
+	// precedence. A template creates one claim for the entire subtree.
+	// This field is immutable.
+	ResourceClaims []PodGroupResourceClaimApplyConfiguration `json:"resourceClaims,omitempty"`
 }
 
 // CompositePodGroupSpecApplyConfiguration constructs a declarative configuration of the CompositePodGroupSpec type for use with
@@ -138,5 +144,18 @@ func (b *CompositePodGroupSpecApplyConfiguration) WithPriority(value int32) *Com
 // If called multiple times, the PreemptionPolicy field is set to the value of the last call.
 func (b *CompositePodGroupSpecApplyConfiguration) WithPreemptionPolicy(value schedulingv1alpha3.PreemptionPolicy) *CompositePodGroupSpecApplyConfiguration {
 	b.PreemptionPolicy = &value
+	return b
+}
+
+// WithResourceClaims adds the given value to the ResourceClaims field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ResourceClaims field.
+func (b *CompositePodGroupSpecApplyConfiguration) WithResourceClaims(values ...*PodGroupResourceClaimApplyConfiguration) *CompositePodGroupSpecApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithResourceClaims")
+		}
+		b.ResourceClaims = append(b.ResourceClaims, *values[i])
+	}
 	return b
 }

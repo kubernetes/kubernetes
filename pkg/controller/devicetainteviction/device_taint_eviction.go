@@ -1062,7 +1062,13 @@ func (tc *Controller) addIndexers() error {
 		if pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
 			return nil, nil
 		}
-		return []string{pod.Namespace + "/" + *pod.Spec.SchedulingGroup.PodGroupName}, nil
+		keys := []string{pod.Namespace + "/" + *pod.Spec.SchedulingGroup.PodGroupName}
+		for _, status := range pod.Status.ResourceClaimStatuses {
+			if status.CompositePodGroupUID != nil {
+				keys = append(keys, pod.Namespace+"/composite/"+string(*status.CompositePodGroupUID))
+			}
+		}
+		return keys, nil
 	}})
 	if err != nil {
 		return fmt.Errorf("adding %s indexer for pods: %w", podGroupIndex, err)
@@ -1533,7 +1539,7 @@ func (tc *Controller) handlePods(claim *resourceapi.ResourceClaim) {
 				continue
 			}
 			tc.handlePod(pod)
-		case consumer.APIGroup == schedulingapi.GroupName && consumer.Resource == "podgroups":
+		case consumer.APIGroup == schedulingapi.GroupName && consumer.Resource == "podgroups", resourceclaim.IsCompositeConsumer(consumer):
 			// PodGroups may persist in a ResourceClaim's status.reservedFor if
 			// the DRAWorkloadResourceClaims feature is disabled after having
 			// been enabled, so we need to check again here that the feature is
@@ -1542,6 +1548,9 @@ func (tc *Controller) handlePods(claim *resourceapi.ResourceClaim) {
 				continue
 			}
 			podGroupKey := claim.Namespace + "/" + consumer.Name
+			if resourceclaim.IsCompositeConsumer(consumer) {
+				podGroupKey = claim.Namespace + "/composite/" + string(consumer.UID)
+			}
 			pods, err := tc.podInformer.Informer().GetIndexer().ByIndex(podGroupIndex, podGroupKey)
 			if err != nil {
 				utilruntime.HandleErrorWithLogger(tc.logger, err, "retrieve Pods for PodGroup from cache", "podGroup", klog.KRef(claim.Namespace, consumer.Name))

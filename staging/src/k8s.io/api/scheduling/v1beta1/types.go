@@ -390,6 +390,25 @@ type CompositePodGroupTemplate struct {
 	// +k8s:update=NoAddItem
 	// +k8s:update=NoRemoveItem
 	CompositePodGroupTemplates []CompositePodGroupTemplate `json:"compositePodGroupTemplates,omitempty" protobuf:"bytes,9,rep,name=compositePodGroupTemplates"`
+
+	// resourceClaims declares claims shared by descendant Pods. A Pod opts
+	// in by specifying the same name and the same ResourceClaim or
+	// ResourceClaimTemplate. The nearest group declaring that name takes
+	// precedence. A template creates one claim for the entire subtree.
+	// This field is immutable.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	// +k8s:optional
+	// +k8s:listType=map
+	// +k8s:listMapKey=name
+	// +k8s:maxItems=4
+	// +featureGate=DRAWorkloadResourceClaims
+	// +k8s:immutable
+	ResourceClaims []PodGroupResourceClaim `json:"resourceClaims,omitempty" patchStrategy:"merge,retainKeys" patchMergeKey:"name" protobuf:"bytes,10,rep,name=resourceClaims"`
 }
 
 // PodGroupSchedulingPolicy defines the scheduling configuration for a PodGroup.
@@ -451,16 +470,11 @@ type GangSchedulingPolicy struct {
 	MinCount int32 `json:"minCount" protobuf:"varint,1,opt,name=minCount"`
 }
 
-// PodGroupResourceClaim references exactly one ResourceClaim, either directly
-// or by naming a ResourceClaimTemplate which is then turned into a ResourceClaim
-// for the PodGroup.
-//
-// It adds a name to it that uniquely identifies the ResourceClaim inside the PodGroup.
-// Pods that need access to the ResourceClaim define a matching reference in its
-// own Spec.ResourceClaims. The Pod's claim must match all fields of the
-// PodGroup's claim exactly.
+// PodGroupResourceClaim declares a ResourceClaim shared by the Pods of a
+// PodGroup or CompositePodGroup. A Pod requests it by specifying the same
+// name and source in spec.resourceClaims.
 type PodGroupResourceClaim struct {
-	// name uniquely identifies this resource claim inside the PodGroup.
+	// name uniquely identifies this resource claim within the group.
 	// This must be a DNS_LABEL.
 	//
 	// +required
@@ -469,8 +483,7 @@ type PodGroupResourceClaim struct {
 	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
 
 	// resourceClaimName is the name of a ResourceClaim object in the same
-	// namespace as this PodGroup. The ResourceClaim will be reserved for the
-	// PodGroup instead of its individual pods.
+	// namespace as the group. The group holds the reservation.
 	//
 	// Exactly one of ResourceClaimName and ResourceClaimTemplateName must
 	// be set.
@@ -482,13 +495,11 @@ type PodGroupResourceClaim struct {
 	ResourceClaimName *string `json:"resourceClaimName,omitempty" protobuf:"bytes,2,opt,name=resourceClaimName"`
 
 	// resourceClaimTemplateName is the name of a ResourceClaimTemplate
-	// object in the same namespace as this PodGroup.
+	// object in the same namespace as the group.
 	//
-	// The template will be used to create a new ResourceClaim, which will
-	// be bound to this PodGroup. When this PodGroup is deleted, the ResourceClaim
-	// will also be deleted. The PodGroup name and resource name, along with a
-	// generated component, will be used to form a unique name for the
-	// ResourceClaim, which will be recorded in podgroup.status.resourceClaimStatuses.
+	// The group owns the generated ResourceClaim. Its name is recorded
+	// in the group's status.resourceClaimStatuses. Deleting the group
+	// also deletes the generated ResourceClaim.
 	//
 	// This field is immutable and no changes will be made to the
 	// corresponding ResourceClaim by the control plane after creating the
@@ -782,21 +793,18 @@ const (
 	PodGroupReasonPreemptionByScheduler string = "PreemptionByScheduler"
 )
 
-// PodGroupResourceClaimStatus is stored in the PodGroupStatus for each
-// PodGroupResourceClaim which references a ResourceClaimTemplate. It stores the
-// generated name for the corresponding ResourceClaim.
+// PodGroupResourceClaimStatus records the result of resolving a template
+// declared by a PodGroup or CompositePodGroup.
 type PodGroupResourceClaimStatus struct {
-	// name uniquely identifies this resource claim inside the PodGroup. This
-	// must match the name of an entry in podgroup.spec.resourceClaims, which
+	// name uniquely identifies this resource claim within the group. This
+	// must match the name of an entry in spec.resourceClaims, which
 	// implies that the string must be a DNS_LABEL.
 	//
 	// +required
 	Name string `json:"name" protobuf:"bytes,1,name=name"`
 
-	// resourceClaimName is the name of the ResourceClaim that was generated for
-	// the PodGroup in the namespace of the PodGroup. If this is unset, then
-	// generating a ResourceClaim was not necessary. The
-	// podgroup.spec.resourceClaims entry can be ignored in this case.
+	// resourceClaimName is the name of the ResourceClaim generated for the group.
+	// An entry without a resourceClaimName means that generation was skipped.
 	//
 	// +optional
 	// +k8s:optional
@@ -1088,6 +1096,25 @@ type CompositePodGroupSpec struct {
 	// +k8s:optional
 	// +k8s:immutable
 	PreemptionPolicy *PreemptionPolicy `json:"preemptionPolicy,omitempty" protobuf:"bytes,8,opt,name=preemptionPolicy"`
+
+	// resourceClaims declares claims shared by descendant Pods. A Pod opts
+	// in by specifying the same name and the same ResourceClaim or
+	// ResourceClaimTemplate. The nearest group declaring that name takes
+	// precedence. A template creates one claim for the entire subtree.
+	// This field is immutable.
+	//
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	// +k8s:optional
+	// +k8s:listType=map
+	// +k8s:listMapKey=name
+	// +k8s:maxItems=4
+	// +featureGate=DRAWorkloadResourceClaims
+	// +k8s:immutable
+	ResourceClaims []PodGroupResourceClaim `json:"resourceClaims,omitempty" patchStrategy:"merge,retainKeys" patchMergeKey:"name" protobuf:"bytes,9,rep,name=resourceClaims"`
 }
 
 // CompositePodGroupStatus represents information about the status of a composite pod group.
@@ -1125,6 +1152,19 @@ type CompositePodGroupStatus struct {
 	// +k8s:beta(since: "1.38")=+k8s:listType=map
 	// +k8s:beta(since: "1.38")=+k8s:listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
+
+	// resourceClaimStatuses records the claims generated for this CompositePodGroup.
+	// +optional
+	// +patchMergeKey=name
+	// +patchStrategy=merge,retainKeys
+	// +listType=map
+	// +listMapKey=name
+	// +k8s:optional
+	// +k8s:listType=map
+	// +k8s:listMapKey=name
+	// +k8s:maxItems=4
+	// +featureGate=DRAWorkloadResourceClaims
+	ResourceClaimStatuses []PodGroupResourceClaimStatus `json:"resourceClaimStatuses,omitempty" patchStrategy:"merge,retainKeys" patchMergeKey:"name" protobuf:"bytes,2,rep,name=resourceClaimStatuses"`
 }
 
 // Well-known condition types for CompositePodGroups.

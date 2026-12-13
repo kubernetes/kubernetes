@@ -65,6 +65,9 @@ func (*compositePodGroupStrategy) PrepareForCreate(ctx context.Context, obj runt
 	cpg := obj.(*scheduling.CompositePodGroup)
 	// Status must not be set by user on create.
 	cpg.Status = scheduling.CompositePodGroupStatus{}
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims) {
+		cpg.Spec.ResourceClaims = nil
+	}
 }
 
 func (*compositePodGroupStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
@@ -94,6 +97,9 @@ func (*compositePodGroupStrategy) PrepareForUpdate(ctx context.Context, obj, old
 	newCPG := obj.(*scheduling.CompositePodGroup)
 	oldCPG := old.(*scheduling.CompositePodGroup)
 	newCPG.Status = oldCPG.Status
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims) && len(oldCPG.Spec.ResourceClaims) == 0 {
+		newCPG.Spec.ResourceClaims = nil
+	}
 }
 
 func (*compositePodGroupStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
@@ -136,6 +142,9 @@ func (*compositePodGroupStatusStrategy) PrepareForUpdate(ctx context.Context, ob
 	newCPG := obj.(*scheduling.CompositePodGroup)
 	oldCPG := old.(*scheduling.CompositePodGroup)
 	newCPG.Spec = oldCPG.Spec
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims) && len(oldCPG.Spec.ResourceClaims) == 0 {
+		newCPG.Status.ResourceClaimStatuses = nil
+	}
 	metav1.ResetObjectMetaForStatus(&newCPG.ObjectMeta, &oldCPG.ObjectMeta)
 }
 

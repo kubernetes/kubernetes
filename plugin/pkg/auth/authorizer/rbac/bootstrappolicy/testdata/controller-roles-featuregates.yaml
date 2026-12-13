@@ -1663,6 +1663,20 @@ items:
     - patch
     - update
   - apiGroups:
+    - scheduling.k8s.io
+    resources:
+    - compositepodgroups
+    verbs:
+    - get
+    - list
+    - watch
+  - apiGroups:
+    - scheduling.k8s.io
+    resources:
+    - compositepodgroups/status
+    verbs:
+    - patch
+  - apiGroups:
     - resource.k8s.io
     resources:
     - resourceclaims/binding

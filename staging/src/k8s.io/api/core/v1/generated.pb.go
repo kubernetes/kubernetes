@@ -9749,6 +9749,13 @@ func (m *PodResourceClaimStatus) MarshalToSizedBuffer(dAtA []byte) (int, error) 
 	_ = i
 	var l int
 	_ = l
+	if m.CompositePodGroupUID != nil {
+		i -= len(*m.CompositePodGroupUID)
+		copy(dAtA[i:], *m.CompositePodGroupUID)
+		i = encodeVarintGenerated(dAtA, i, uint64(len(*m.CompositePodGroupUID)))
+		i--
+		dAtA[i] = 0x1a
+	}
 	if m.ResourceClaimName != nil {
 		i -= len(*m.ResourceClaimName)
 		copy(dAtA[i:], *m.ResourceClaimName)
@@ -19072,6 +19079,10 @@ func (m *PodResourceClaimStatus) Size() (n int) {
 		l = len(*m.ResourceClaimName)
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	if m.CompositePodGroupUID != nil {
+		l = len(*m.CompositePodGroupUID)
+		n += 1 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -23794,6 +23805,7 @@ func (this *PodResourceClaimStatus) String() string {
 	s := strings.Join([]string{`&PodResourceClaimStatus{`,
 		`Name:` + fmt.Sprintf("%v", this.Name) + `,`,
 		`ResourceClaimName:` + valueToStringGenerated(this.ResourceClaimName) + `,`,
+		`CompositePodGroupUID:` + valueToStringGenerated(this.CompositePodGroupUID) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -54821,6 +54833,39 @@ func (m *PodResourceClaimStatus) Unmarshal(dAtA []byte) error {
 			}
 			s := string(dAtA[iNdEx:postIndex])
 			m.ResourceClaimName = &s
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CompositePodGroupUID", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			s := k8s_io_apimachinery_pkg_types.UID(dAtA[iNdEx:postIndex])
+			m.CompositePodGroupUID = &s
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

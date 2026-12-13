@@ -29,6 +29,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -127,6 +128,10 @@ type Controller struct {
 	podGroupLister schedulinglisters.PodGroupLister
 	podGroupSynced cache.InformerSynced
 
+	compositeLister  schedulinglisters.CompositePodGroupLister
+	compositeIndexer cache.Indexer
+	compositeSynced  cache.InformerSynced
+
 	// templateLister is the shared ResourceClaimTemplate lister used to
 	// fetch template objects from the API server. It is shared with other
 	// controllers and therefore the objects in its store should be treated
@@ -157,9 +162,10 @@ type Controller struct {
 }
 
 const (
-	claimKeyPrefix    = "claim:"
-	podKeyPrefix      = "pod:"
-	podGroupKeyPrefix = "podgroup:"
+	claimKeyPrefix     = "claim:"
+	podKeyPrefix       = "pod:"
+	podGroupKeyPrefix  = "podgroup:"
+	compositeKeyPrefix = "compositepodgroup:"
 )
 
 // controllerFeatures defines which features should be enabled in the controller.
@@ -168,6 +174,7 @@ type controllerFeatures struct {
 	GenericWorkload        bool
 	PrioritizedList        bool
 	WorkloadResourceClaims bool
+	CompositePodGroup      bool
 }
 
 // String describes the features suitably for unit test names.
@@ -179,11 +186,12 @@ func (f controllerFeatures) String() string {
 		return "disabled"
 	}
 	return fmt.Sprintf(
-		"adminaccess-%s-genericworkload-%s-prioritizedlist-%s-workloadresourceclaims-%s",
+		"adminaccess-%s-genericworkload-%s-prioritizedlist-%s-workloadresourceclaims-%s-compositepodgroup-%s",
 		enabled(f.AdminAccess),
 		enabled(f.GenericWorkload),
 		enabled(f.PrioritizedList),
 		enabled(f.WorkloadResourceClaims),
+		enabled(f.CompositePodGroup),
 	)
 }
 
@@ -197,14 +205,14 @@ func NewController(
 	logger klog.Logger,
 	kubeClient clientset.Interface,
 	podInformer v1informers.PodInformer,
-	podGroupInformer schedulinginformers.PodGroupInformer,
+	schedulingInformers schedulinginformers.Interface,
 	claimInformer resourceinformers.ResourceClaimInformer,
 	templateInformer resourceinformers.ResourceClaimTemplateInformer) (*Controller, error) {
 	return newControllerWithFeatures(
 		logger,
 		kubeClient,
 		podInformer,
-		podGroupInformer,
+		schedulingInformers,
 		claimInformer,
 		templateInformer,
 		controllerFeatures{
@@ -212,6 +220,7 @@ func NewController(
 			GenericWorkload:        utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload),
 			PrioritizedList:        utilfeature.DefaultFeatureGate.Enabled(features.DRAPrioritizedList),
 			WorkloadResourceClaims: utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims),
+			CompositePodGroup:      utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup),
 		},
 	)
 }
@@ -220,7 +229,7 @@ func newControllerWithFeatures(
 	logger klog.Logger,
 	kubeClient clientset.Interface,
 	podInformer v1informers.PodInformer,
-	podGroupInformer schedulinginformers.PodGroupInformer,
+	schedulingInformers schedulinginformers.Interface,
 	claimInformer resourceinformers.ResourceClaimInformer,
 	templateInformer resourceinformers.ResourceClaimTemplateInformer,
 	features controllerFeatures) (*Controller, error) {
@@ -301,26 +310,39 @@ func newControllerWithFeatures(
 		return nil, fmt.Errorf("could not initialize ResourceClaim controller: %w", err)
 	}
 
+	podGroupInformer := schedulingInformers.PodGroups()
 	if features.GenericWorkload {
 		ec.podGroupLister = podGroupInformer.Lister()
 	}
 	ec.podGroupSynced = func() bool { return true }
-	if features.WorkloadResourceClaims {
+	if features.WorkloadResourceClaims || features.CompositePodGroup {
 		ec.podGroupSynced = podGroupInformer.Informer().HasSynced
+	}
+	if features.WorkloadResourceClaims {
 		ec.podGroupIndexer = podGroupInformer.Informer().GetIndexer()
 
-		if _, err := podGroupInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj any) {
-				logger.V(6).Info("New PodGroup", "podGroupDump", obj)
-				ec.enqueuePodGroup(logger, obj, false)
+		addPodGroup := func(group *schedulingapi.PodGroup) {
+			// Pods may be waiting for a group with no local declarations.
+			if len(group.Spec.ResourceClaims) == 0 {
+				ec.enqueueGroupMembers(logger, group)
+				return
+			}
+			ec.enqueuePodGroup(logger, group, false)
+		}
+		if _, err := podGroupInformer.TypedInformer().AddTypedEventHandler(schedulinginformers.PodGroupHandlerFuncs{
+			AddFunc: addPodGroup,
+			UpdateFunc: func(old, group *schedulingapi.PodGroup) {
+				if old.UID != group.UID {
+					ec.enqueuePodGroup(logger, old, true)
+					addPodGroup(group)
+					return
+				}
+				ec.enqueuePodGroup(logger, group, false)
 			},
-			UpdateFunc: func(old, updated any) {
-				logger.V(6).Info("Updated PodGroup", "podGroupDump", updated)
-				ec.enqueuePodGroup(logger, updated, false)
-			},
-			DeleteFunc: func(obj any) {
-				logger.V(6).Info("Deleted PodGroup", "podGroupDump", obj)
-				ec.enqueuePodGroup(logger, obj, true)
+			DeleteFunc: func(deleted schedulinginformers.DeletedPodGroup) {
+				if deleted.OptionalObj != nil {
+					ec.enqueuePodGroup(logger, deleted.OptionalObj, true)
+				}
 			},
 		}, cache.HandlerOptions{Logger: &logger}); err != nil {
 			return nil, err
@@ -339,6 +361,48 @@ func newControllerWithFeatures(
 
 		if err := claimInformer.Informer().GetIndexer().AddIndexers(cache.Indexers{claimPodGroupOwnerIndex: claimPodGroupOwnerIndexFunc}); err != nil {
 			return nil, fmt.Errorf("could not initialize ResourceClaim controller: %w", err)
+		}
+	}
+
+	ec.compositeSynced = func() bool { return true }
+	// After a downgrade, a parent can still declare claims. Keep reading
+	// the hierarchy to distinguish inherited claims from private templates.
+	composites := schedulingInformers.CompositePodGroups()
+	if features.CompositePodGroup {
+		ec.compositeLister = composites.Lister()
+		ec.compositeSynced = composites.Informer().HasSynced
+	}
+	if features.WorkloadResourceClaims && features.CompositePodGroup {
+		ec.compositeIndexer = composites.Informer().GetIndexer()
+		if err := ec.podGroupIndexer.AddIndexers(cache.Indexers{groupParentIndex: groupParentIndexFunc}); err != nil {
+			return nil, err
+		}
+		if err := ec.compositeIndexer.AddIndexers(cache.Indexers{
+			podGroupResourceClaimTemplateIndex: podGroupResourceClaimTemplateIndexFunc,
+			groupParentIndex:                   groupParentIndexFunc,
+		}); err != nil {
+			return nil, err
+		}
+		if _, err := composites.TypedInformer().AddTypedEventHandler(schedulinginformers.CompositePodGroupHandlerFuncs{
+			AddFunc: func(group *schedulingapi.CompositePodGroup) {
+				ec.enqueueComposite(logger, group)
+			},
+			UpdateFunc: func(old, group *schedulingapi.CompositePodGroup) {
+				// A relist can report a delete and recreate as a single update.
+				if old.UID != group.UID {
+					ec.deleteComposite(old)
+				} else if apiequality.Semantic.DeepEqual(old.Status.ResourceClaimStatuses, group.Status.ResourceClaimStatuses) {
+					return
+				}
+				ec.enqueueComposite(logger, group)
+			},
+			DeleteFunc: func(deleted schedulinginformers.DeletedCompositePodGroup) {
+				if deleted.OptionalObj != nil {
+					ec.deleteComposite(deleted.OptionalObj)
+				}
+			},
+		}, cache.HandlerOptions{Logger: &logger}); err != nil {
+			return nil, err
 		}
 	}
 
@@ -411,6 +475,18 @@ func (ec *Controller) enqueueResourceClaimTemplate(logger klog.Logger, obj any) 
 		ec.enqueuePod(logger, object, false)
 	}
 
+	if ec.compositeIndexer != nil {
+		groups, err := ec.compositeIndexer.ByIndex(podGroupResourceClaimTemplateIndex, template.Namespace+"/"+template.Name)
+		if err != nil {
+			runtime.HandleErrorWithLogger(logger, err, "Unable to list CompositePodGroups for claim template", "resourceClaimTemplate", klog.KObj(template))
+			return
+		}
+		for _, obj := range groups {
+			group := obj.(*schedulingapi.CompositePodGroup)
+			ec.queue.Add(compositeKeyPrefix + group.Namespace + "/" + group.Name)
+		}
+	}
+
 	if ec.features.WorkloadResourceClaims {
 		// Enqueue all PodGroups with this template name
 		objects, err := ec.podGroupIndexer.ByIndex(podGroupResourceClaimTemplateIndex, fmt.Sprintf("%s/%s", template.Namespace, template.Name))
@@ -433,7 +509,7 @@ func (ec *Controller) enqueueResourceClaimTemplate(logger klog.Logger, obj any) 
 				"resourceClaimTemplate", klog.KObj(template),
 				"podgroup", klog.KObj(podGroup),
 			)
-			ec.enqueuePodGroup(logger, object, false)
+			ec.enqueuePodGroup(logger, podGroup, false)
 		}
 	}
 }
@@ -516,9 +592,37 @@ func (ec *Controller) podNeedsWork(pod *v1.Pod) (bool, string) {
 		return false, "pod has terminated"
 	}
 
-	var doNothingReasons []string
+	var pg *schedulingapi.PodGroup
+	if (ec.features.WorkloadResourceClaims || ec.features.CompositePodGroup) && pod.Spec.SchedulingGroup != nil && len(pod.Spec.ResourceClaims) > 0 {
+		var err error
+		pg, err = ec.getPodGroup(pod)
+		if apierrors.IsNotFound(err) && ec.features.WorkloadResourceClaims {
+			return false, "waiting for PodGroup"
+		}
+		if err != nil {
+			return true, err.Error()
+		}
+	}
 
+	var doNothingReasons []string
 	for _, podClaim := range pod.Spec.ResourceClaims {
+		binding, update, err := ec.resolveBinding(pod, pg, &podClaim)
+		if _, disabled := errors.AsType[nonRetryableError](err); disabled {
+			return false, err.Error()
+		}
+		if apierrors.IsNotFound(err) && ec.features.WorkloadResourceClaims {
+			return false, "waiting for CompositePodGroup"
+		}
+		if errors.Is(err, resourceclaim.ErrClaimNotFound) {
+			// The group's status update will enqueue Pods waiting on this template.
+			continue
+		}
+		if err != nil {
+			return true, err.Error()
+		}
+		if update != nil {
+			return true, "resolve CompositePodGroup claim " + podClaim.Name
+		}
 		claimName, checkOwner, err := resourceclaim.Name(pod, &podClaim)
 		if err != nil {
 			return true, err.Error()
@@ -532,17 +636,8 @@ func (ec *Controller) podNeedsWork(pod *v1.Pod) (bool, string) {
 		claim, err := ec.claimLister.ResourceClaims(pod.Namespace).Get(*claimName)
 		if apierrors.IsNotFound(err) {
 			if podClaim.ResourceClaimTemplateName != nil {
-				podGroup, err := ec.getPodGroup(pod)
-				if err != nil {
-					return true, "ResourceClaim might have to be created from template: " + err.Error()
-				}
-				bindTo, err := resourceclaim.BindTo(pod, podGroup, &podClaim)
-				if err != nil {
-					doNothingReasons = append(doNothingReasons, fmt.Sprintf("not sure what to do for ResourceClaim for claim %s: %v", podClaim.Name, err))
-					continue
-				}
-				if bindTo.APIGroup == schedulingapi.GroupName && bindTo.Resource == "podgroups" {
-					doNothingReasons = append(doNothingReasons, fmt.Sprintf("ResourceClaim needs to be created for the PodGroup claim %s", podClaim.Name))
+				if binding.APIGroup == schedulingapi.GroupName {
+					doNothingReasons = append(doNothingReasons, fmt.Sprintf("waiting for group claim %s", podClaim.Name))
 					continue
 				}
 				return true, "must create ResourceClaim from template"
@@ -582,21 +677,8 @@ func (ec *Controller) podNeedsWork(pod *v1.Pod) (bool, string) {
 	return false, "nothing to do for any claim: " + strings.Join(doNothingReasons, ", ")
 }
 
-func (ec *Controller) enqueuePodGroup(logger klog.Logger, obj any, deleted bool) {
-	if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = d.Obj
-	}
-	podGroup, ok := obj.(*schedulingapi.PodGroup)
-	if !ok {
-		// Not a PodGroup?!
-		logger.Error(nil, "enqueuePodGroup called for unexpected object", "type", fmt.Sprintf("%T", obj))
-		return
-	}
-
-	// Check if PodGroup has any resource claims to process.
-	hasResourceClaims := len(podGroup.Spec.ResourceClaims) > 0
-	if !hasResourceClaims {
-		// Nothing to do for it at all.
+func (ec *Controller) enqueuePodGroup(logger klog.Logger, podGroup *schedulingapi.PodGroup, deleted bool) {
+	if len(podGroup.Spec.ResourceClaims) == 0 {
 		return
 	}
 
@@ -643,6 +725,10 @@ func (ec *Controller) enqueuePodGroup(logger klog.Logger, obj any, deleted bool)
 	// PodGroup available to the group's Pods. Pods enqueued here will have
 	// their status updated to reflect the status of their claims which match
 	// the PodGroup's to bootstrap the ResourceClaim->Pod index.
+	ec.enqueueGroupMembers(logger, podGroup)
+}
+
+func (ec *Controller) enqueueGroupMembers(logger klog.Logger, podGroup *schedulingapi.PodGroup) {
 	objects, err := ec.podIndexer.ByIndex(podGroupMembersIndex, podGroup.Namespace+"/"+podGroup.Name)
 	if err != nil {
 		runtime.HandleErrorWithLogger(logger, err, "Unable to list Pods for PodGroup", "podgroup", klog.KObj(podGroup))
@@ -742,6 +828,14 @@ func (ec *Controller) enqueueResourceClaim(logger klog.Logger, oldObj, newObj an
 		return
 	}
 
+	if ec.compositeIndexer != nil && oldClaim != nil && (deleted || oldClaim.UID != newClaim.UID) {
+		if owner := metav1.GetControllerOfNoCopy(oldClaim); owner != nil && owner.Kind == "CompositePodGroup" && strings.HasPrefix(owner.APIVersion, schedulingAPIGroupPrefix) {
+			// A late Create response must not hide the deletion from syncComposite.
+			ec.claimCache.OnDelete(oldClaim)
+			ec.queue.Add(compositeKeyPrefix + oldClaim.Namespace + "/" + owner.Name)
+		}
+	}
+
 	claim := newClaim
 	if claim == nil {
 		claim = oldClaim
@@ -782,8 +876,8 @@ func (ec *Controller) enqueueResourceClaim(logger klog.Logger, oldObj, newObj an
 		if len(podGroups) == 0 {
 			logger.V(6).Info("ResourceClaim change unrelated to any known PodGroup", "claim", klog.KObj(claim))
 		}
-		for _, podGroup := range podGroups {
-			ec.enqueuePodGroup(logger, podGroup, false)
+		for _, obj := range podGroups {
+			ec.enqueuePodGroup(logger, obj.(*schedulingapi.PodGroup), false)
 		}
 	}
 }
@@ -807,7 +901,7 @@ func (ec *Controller) Run(ctx context.Context, workers int) {
 		wg.Wait()
 	}()
 
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, ec.podSynced, ec.podGroupSynced, ec.claimsSynced, ec.templatesSynced) {
+	if !cache.WaitForNamedCacheSyncWithContext(ctx, ec.podSynced, ec.podGroupSynced, ec.compositeSynced, ec.claimsSynced, ec.templatesSynced) {
 		return
 	}
 
@@ -863,6 +957,8 @@ func (ec *Controller) syncHandler(ctx context.Context, key string) error {
 	switch prefix {
 	case podKeyPrefix:
 		return ec.syncPod(ctx, namespace, name)
+	case compositeKeyPrefix:
+		return ec.syncComposite(ctx, namespace, name)
 	case podGroupKeyPrefix:
 		return ec.syncPodGroup(ctx, namespace, name)
 	case claimKeyPrefix:
@@ -906,41 +1002,45 @@ func (ec *Controller) syncPod(ctx context.Context, namespace, name string) error
 		ctx = klog.NewContext(ctx, logger)
 	}
 
-	var newPodClaims map[string]string
+	// A nil value removes a stale group reference from the apply set.
+	updates := make(map[string]*v1.PodResourceClaimStatus)
 	for _, podClaim := range pod.Spec.ResourceClaims {
-		if err := ec.handleClaim(ctx, pod, podGroup, podClaim, &newPodClaims); err != nil {
+		if err := ec.handleClaim(ctx, pod, podGroup, podClaim, updates); err != nil {
 			if ec.recorder != nil {
 				ec.recorder.Event(pod, v1.EventTypeWarning, "FailedResourceClaimCreation", fmt.Sprintf("PodResourceClaim %s: %v", podClaim.Name, err))
 			}
-			return fmt.Errorf("pod %s/%s, PodResourceClaim %s: %v", namespace, name, podClaim.Name, err)
+			return fmt.Errorf("pod %s/%s, PodResourceClaim %s: %w", namespace, name, podClaim.Name, err)
 		}
 	}
 
-	if newPodClaims != nil {
-		// Patch the pod status with the new information about
-		// generated ResourceClaims.
-		mergedStatuses := make(map[string]string)
-		for _, status := range pod.Status.ResourceClaimStatuses {
-			if status.ResourceClaimName != nil {
-				mergedStatuses[status.Name] = *status.ResourceClaimName
+	if len(updates) > 0 {
+		// Keep all entries owned by this field manager on a partial update.
+		for i := range pod.Status.ResourceClaimStatuses {
+			status := &pod.Status.ResourceClaimStatuses[i]
+			if _, changed := updates[status.Name]; !changed {
+				updates[status.Name] = status
 			}
 		}
-		maps.Copy(mergedStatuses, newPodClaims)
-
-		names := make([]string, 0, len(mergedStatuses))
-		for name := range mergedStatuses {
-			names = append(names, name)
+		statuses := make([]*corev1apply.PodResourceClaimStatusApplyConfiguration, 0, len(updates))
+		for _, key := range slices.Sorted(maps.Keys(updates)) {
+			status := updates[key]
+			if status == nil {
+				continue
+			}
+			entry := corev1apply.PodResourceClaimStatus().WithName(key)
+			// A name-only entry records that the template was intentionally skipped.
+			if status.ResourceClaimName != nil {
+				entry.WithResourceClaimName(*status.ResourceClaimName)
+			}
+			if status.CompositePodGroupUID != nil {
+				entry.WithCompositePodGroupUID(*status.CompositePodGroupUID)
+			}
+			statuses = append(statuses, entry)
 		}
-		slices.Sort(names)
-
-		statuses := make([]*corev1apply.PodResourceClaimStatusApplyConfiguration, 0, len(names))
-		for _, name := range names {
-			statuses = append(statuses, corev1apply.PodResourceClaimStatus().WithName(name).WithResourceClaimName(mergedStatuses[name]))
-		}
-
-		podApply := corev1apply.Pod(name, namespace).WithStatus(corev1apply.PodStatus().WithResourceClaimStatuses(statuses...))
-		if _, err := ec.kubeClient.CoreV1().Pods(namespace).ApplyStatus(ctx, podApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true}); err != nil {
-			return fmt.Errorf("update pod %s/%s ResourceClaimStatuses: %v", namespace, name, err)
+		podApply := corev1apply.Pod(name, namespace).WithUID(pod.UID).WithStatus(corev1apply.PodStatus().WithResourceClaimStatuses(statuses...))
+		pod, err = ec.kubeClient.CoreV1().Pods(namespace).ApplyStatus(ctx, podApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+		if err != nil {
+			return fmt.Errorf("update pod %s/%s ResourceClaimStatuses: %w", namespace, name, err)
 		}
 	}
 
@@ -975,9 +1075,13 @@ func (ec *Controller) syncPod(ctx context.Context, namespace, name string) error
 		if claim.Status.Allocation != nil &&
 			!resourceclaim.IsReservedForPod(pod, claim, ec.features.WorkloadResourceClaims) &&
 			resourceclaim.CanBeReserved(claim) {
-			bindTo, err := resourceclaim.BindTo(pod, podGroup, &podClaim)
+			bindTo, update, err := ec.resolveBinding(pod, podGroup, &podClaim)
 			if err != nil {
 				return err
+			}
+			if update != nil {
+				// A group changed since the status update. Resolve it on the next sync.
+				continue
 			}
 			if isPodGroupClaim(bindTo) && !ec.features.WorkloadResourceClaims {
 				// It's not expected for ResourceClaims to remain allocated but
@@ -998,11 +1102,37 @@ func (ec *Controller) syncPod(ctx context.Context, namespace, name string) error
 	return nil
 }
 
+func (ec *Controller) resolveBinding(pod *v1.Pod, pg *schedulingapi.PodGroup, claim *v1.PodResourceClaim) (resourceapi.ResourceClaimConsumerReference, *v1.PodResourceClaimStatus, error) {
+	binding, update, err := resourceclaim.ResolveBinding(pod, pg, claim, ec.getComposite)
+	if !ec.features.WorkloadResourceClaims && (resourceclaim.IsCompositeConsumer(binding) || errors.Is(err, resourceclaim.ErrStaleCompositeClaim)) {
+		return binding, nil, nonRetryableError{fmt.Errorf("claim %s is a CompositePodGroup claim but the %s feature is disabled", claim.Name, features.DRAWorkloadResourceClaims)}
+	}
+	return binding, update, err
+}
+
 // handleClaim is invoked for each resource claim of a pod.
-func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *schedulingapi.PodGroup, podClaim v1.PodResourceClaim, newPodClaims *map[string]string) error {
+func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *schedulingapi.PodGroup, podClaim v1.PodResourceClaim, updates map[string]*v1.PodResourceClaimStatus) error {
 	logger := klog.LoggerWithValues(klog.FromContext(ctx), "podClaim", podClaim.Name)
 	ctx = klog.NewContext(ctx, logger)
 	logger.V(5).Info("Checking", "podClaim", podClaim.Name)
+
+	bindTo, update, err := ec.resolveBinding(pod, podGroup, &podClaim)
+	if errors.Is(err, resourceclaim.ErrStaleCompositeClaim) {
+		updates[podClaim.Name] = nil
+		return nil
+	}
+	if errors.Is(err, resourceclaim.ErrClaimNotFound) {
+		return nil // The group controller will publish the generated name.
+	}
+	if err != nil {
+		return err
+	}
+	if resourceclaim.IsCompositeConsumer(bindTo) {
+		if update != nil {
+			updates[podClaim.Name] = update
+		}
+		return nil
+	}
 
 	// resourceclaim.Name checks for the situation that the client doesn't
 	// know some future addition to the API. Therefore it gets called here
@@ -1051,18 +1181,12 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 		return nil
 	}
 
-	bindTo, err := resourceclaim.BindTo(pod, podGroup, &podClaim)
-	if err != nil {
-		return err
-	}
 	var claim *resourceapi.ResourceClaim
 	if isPodGroupClaim(bindTo) {
 		if !ec.features.WorkloadResourceClaims {
 			return nonRetryableError{fmt.Errorf("claim %s is a PodGroup claim but the %s feature is disabled", podClaim.Name, features.DRAWorkloadResourceClaims)}
 		}
-		claim, err = ec.findPodGroupResourceClaim(podGroup, schedulingapi.PodGroupResourceClaim{
-			Name: podClaim.Name,
-		})
+		claim, err = ec.findGroupResourceClaim(podGroup, podClaim.Name)
 		if err != nil {
 			return fmt.Errorf("finding ResourceClaim for claim %s in PodGroup %s/%s failed: %w", podClaim.Name, podGroup.Namespace, podGroup.Name, err)
 		}
@@ -1141,10 +1265,7 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 
 	// Remember the new ResourceClaim for a batch PodStatus update in our caller.
 	if claim != nil {
-		if *newPodClaims == nil {
-			*newPodClaims = make(map[string]string)
-		}
-		(*newPodClaims)[podClaim.Name] = claim.Name
+		updates[podClaim.Name] = &v1.PodResourceClaimStatus{Name: podClaim.Name, ResourceClaimName: &claim.Name}
 	}
 
 	return nil
@@ -1309,29 +1430,42 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 		return nil
 	}
 
-	// Before we create a new ResourceClaim, check if there is an orphaned one.
-	// This covers the case that the controller has created it, but then fails
-	// before it can update the pod status.
-	claim, err := ec.findPodGroupResourceClaim(podGroup, podGroupClaim)
+	claim, err := ec.ensureGroupClaim(ctx, podGroup, "PodGroup", podGroupClaim)
 	if err != nil {
-		return fmt.Errorf("finding ResourceClaim for claim %s in PodGroup %s/%s failed: %w", podGroupClaim.Name, podGroup.Namespace, podGroup.Name, err)
+		return err
+	}
+	if *newPodGroupClaims == nil {
+		*newPodGroupClaims = make(map[string]string)
+	}
+	(*newPodGroupClaims)[podGroupClaim.Name] = claim.Name
+	return nil
+}
+
+func (ec *Controller) ensureGroupClaim(ctx context.Context, group metav1.Object, kind string, podGroupClaim schedulingapi.PodGroupResourceClaim) (*resourceapi.ResourceClaim, error) {
+	logger := klog.FromContext(ctx)
+	templateName := podGroupClaim.ResourceClaimTemplateName
+	// Before we create a new ResourceClaim, check if there is an orphaned one.
+	// A previous sync may have created it without publishing the group status.
+	claim, err := ec.findGroupResourceClaim(group, podGroupClaim.Name)
+	if err != nil {
+		return nil, fmt.Errorf("finding ResourceClaim for claim %s in %s %s/%s failed: %w", podGroupClaim.Name, kind, group.GetNamespace(), group.GetName(), err)
 	}
 
 	if claim == nil {
-		template, err := ec.templateLister.ResourceClaimTemplates(podGroup.Namespace).Get(*templateName)
+		template, err := ec.templateLister.ResourceClaimTemplates(group.GetNamespace()).Get(*templateName)
 		if err != nil {
-			return fmt.Errorf("resource claim template %q: %w", *templateName, err)
+			return nil, fmt.Errorf("resource claim template %q: %w", *templateName, err)
 		}
 
 		if !ec.features.AdminAccess && needsAdminAccess(template) {
-			return errors.New("admin access is requested, but the feature is disabled")
+			return nil, errors.New("admin access is requested, but the feature is disabled")
 		}
 
 		if !ec.features.PrioritizedList && hasPrioritizedList(template) {
-			return errors.New("template includes a prioritized list of subrequests, but the feature is disabled")
+			return nil, errors.New("template includes a prioritized list of subrequests, but the feature is disabled")
 		}
 
-		// Create the ResourceClaim with PodGroup as owner, with a generated name that uses
+		// Create the ResourceClaim with the group as owner, with a generated name that uses
 		// <podgroup>-<claim name> as base.
 		isTrue := true
 		annotations := maps.Clone(template.Spec.ObjectMeta.Annotations)
@@ -1339,7 +1473,7 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 			annotations = make(map[string]string)
 		}
 		annotations[resourceapi.PodResourceClaimAnnotation] = podGroupClaim.Name
-		generateName := podGroup.Name + "-" + podGroupClaim.Name + "-"
+		generateName := group.GetName() + "-" + podGroupClaim.Name + "-"
 		maxBaseLen := 57 // Leave space for hyphen and 5 random characters in a name with 63 characters.
 		if len(generateName) > maxBaseLen {
 			// We could leave truncation to the apiserver, but as
@@ -1347,7 +1481,7 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 			// from the pod group claim name when the pod group name is long.
 			// We can do better and truncate both strings,
 			// proportional to their length.
-			generateName = podGroup.Name[0:len(podGroup.Name)*maxBaseLen/len(generateName)] +
+			generateName = group.GetName()[0:len(group.GetName())*maxBaseLen/len(generateName)] +
 				"-" +
 				podGroupClaim.Name[0:len(podGroupClaim.Name)*maxBaseLen/len(generateName)]
 		}
@@ -1357,9 +1491,9 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 				OwnerReferences: []metav1.OwnerReference{
 					{
 						APIVersion: schedulingapi.SchemeGroupVersion.String(),
-						Kind:       "PodGroup",
-						Name:       podGroup.Name,
-						UID:        podGroup.UID,
+						Kind:       kind,
+						Name:       group.GetName(),
+						UID:        group.GetUID(),
 						Controller: &isTrue,
 					},
 				},
@@ -1370,23 +1504,17 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 		}
 		getMetricLabels := getClaimCreateMetricLabels(claim)
 		claimName := claim.Name
-		claim, err = ec.kubeClient.ResourceV1().ResourceClaims(podGroup.Namespace).Create(ctx, claim, metav1.CreateOptions{})
+		claim, err = ec.kubeClient.ResourceV1().ResourceClaims(group.GetNamespace()).Create(ctx, claim, metav1.CreateOptions{})
 		if err != nil {
 			resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(getMetricLabels("failure")...).Inc()
-			return fmt.Errorf("create ResourceClaim %s: %w", claimName, err)
+			return nil, fmt.Errorf("create ResourceClaim %s: %w", claimName, err)
 		}
 		resourceclaimmetrics.ResourceClaimCreate.WithLabelValues(getMetricLabels("success")...).Inc()
-		logger.V(4).Info("Created ResourceClaim", "claim", klog.KObj(claim), "podgroup", klog.KObj(podGroup))
+		logger.V(4).Info("Created ResourceClaim", "claim", klog.KObj(claim), "group", klog.KObj(group))
 		ec.claimCache.Mutation(claim)
 	}
 
-	// Remember the new ResourceClaim for a batch PodStatus update in our caller.
-	if *newPodGroupClaims == nil {
-		*newPodGroupClaims = make(map[string]string)
-	}
-	(*newPodGroupClaims)[podGroupClaim.Name] = claim.Name
-
-	return nil
+	return claim, nil
 }
 
 type checkClaimOwnerFunc func(claim *resourceapi.ResourceClaim) bool
@@ -1425,12 +1553,12 @@ func (ec *Controller) claimExists(ctx context.Context, namespace, claimName stri
 	return true, nil
 }
 
-// findPodGroupResourceClaim looks for an existing ResourceClaim with the right
+// findGroupResourceClaim looks for an existing ResourceClaim with the right
 // annotation (ties it to the pod group claim) and the right ownership (ties it to
 // the pod group).
-func (ec *Controller) findPodGroupResourceClaim(podGroup *schedulingapi.PodGroup, podGroupClaim schedulingapi.PodGroupResourceClaim) (*resourceapi.ResourceClaim, error) {
-	// Only claims owned by the PodGroup will get returned here.
-	claims, err := ec.claimCache.ByIndex(claimPodGroupOwnerIndex, podGroup.Namespace+"/"+string(podGroup.UID))
+func (ec *Controller) findGroupResourceClaim(group metav1.Object, claimName string) (*resourceapi.ResourceClaim, error) {
+	// Only claims owned by the group will get returned here.
+	claims, err := ec.claimCache.ByIndex(claimPodGroupOwnerIndex, group.GetNamespace()+"/"+string(group.GetUID()))
 	if err != nil {
 		return nil, err
 	}
@@ -1446,13 +1574,13 @@ func (ec *Controller) findPodGroupResourceClaim(podGroup *schedulingapi.PodGroup
 			continue
 		}
 
-		// Not the claim for this particular PodGroup claim?
-		if podGroupClaimName != podGroupClaim.Name {
+		// Not the claim for this particular group claim?
+		if podGroupClaimName != claimName {
 			continue
 		}
 
 		// Pick the first one that matches. There shouldn't be more than one. If there is,
-		// then all others will be ignored until the PodGroup gets deleted. Then they also get
+		// then all others will be ignored until the group gets deleted. Then they also get
 		// cleaned up.
 		return claim, nil
 	}
@@ -1524,6 +1652,25 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 			}
 
 			if keepEntry {
+				remaining = append(remaining, reservedFor)
+			}
+			continue
+		}
+		if ec.compositeIndexer != nil && resourceclaim.IsCompositeConsumer(reservedFor) {
+			if ec.deletedObjects.Has(reservedFor.UID) {
+				continue
+			}
+			group, err := ec.getComposite(namespace, reservedFor.Name)
+			// The claim watch may deliver a new reservation before the group
+			// watch observes a same-name replacement. Confirm both cache misses
+			// and UID mismatches before releasing the allocation.
+			if apierrors.IsNotFound(err) || (err == nil && group.UID != reservedFor.UID) {
+				group, err = ec.kubeClient.SchedulingV1beta1().CompositePodGroups(namespace).Get(ctx, reservedFor.Name, metav1.GetOptions{})
+			}
+			if err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+			if err == nil && group.UID == reservedFor.UID {
 				remaining = append(remaining, reservedFor)
 			}
 			continue
@@ -1779,21 +1926,23 @@ func podGroupMemberIndexFunc(obj any) ([]string, error) {
 // podGroupResourceClaimTemplateIndexFunc is an index function that returns
 // ResourceClaimTemplate keys (= namespace/name) for a given PodGroup.
 func podGroupResourceClaimTemplateIndexFunc(obj any) ([]string, error) {
-	podGroup, ok := obj.(*schedulingapi.PodGroup)
-	if !ok {
+	var namespace string
+	var claims []schedulingapi.PodGroupResourceClaim
+	switch group := obj.(type) {
+	case *schedulingapi.PodGroup:
+		namespace, claims = group.Namespace, group.Spec.ResourceClaims
+	case *schedulingapi.CompositePodGroup:
+		namespace, claims = group.Namespace, group.Spec.ResourceClaims
+	default:
 		return nil, nil
 	}
-
-	keySet := sets.New[string]()
-
-	for _, podGroupClaim := range podGroup.Spec.ResourceClaims {
-		if podGroupClaim.ResourceClaimTemplateName != nil {
-			resourceTemplate := *podGroupClaim.ResourceClaimTemplateName
-			keySet.Insert(fmt.Sprintf("%s/%s", podGroup.Namespace, resourceTemplate))
+	keys := sets.New[string]()
+	for _, claim := range claims {
+		if claim.ResourceClaimTemplateName != nil {
+			keys.Insert(namespace + "/" + *claim.ResourceClaimTemplateName)
 		}
 	}
-
-	return sets.List(keySet), nil
+	return sets.List(keys), nil
 }
 
 // podGroupResourceClaimIndexFunc is an index function that returns
@@ -1852,7 +2001,7 @@ func claimPodGroupOwnerIndexFunc(obj any) ([]string, error) {
 		return nil, nil
 	}
 	controller := metav1.GetControllerOfNoCopy(claim)
-	if controller == nil || controller.Kind != "PodGroup" || !strings.HasPrefix(controller.APIVersion, schedulingAPIGroupPrefix) {
+	if controller == nil || (controller.Kind != "PodGroup" && controller.Kind != "CompositePodGroup") || !strings.HasPrefix(controller.APIVersion, schedulingAPIGroupPrefix) {
 		return nil, nil
 	}
 	return []string{claim.Namespace + "/" + string(controller.UID)}, nil

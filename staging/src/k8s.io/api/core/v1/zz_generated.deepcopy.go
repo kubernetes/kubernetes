@@ -4454,6 +4454,11 @@ func (in *PodResourceClaimStatus) DeepCopyInto(out *PodResourceClaimStatus) {
 		*out = new(string)
 		**out = **in
 	}
+	if in.CompositePodGroupUID != nil {
+		in, out := &in.CompositePodGroupUID, &out.CompositePodGroupUID
+		*out = new(types.UID)
+		**out = **in
+	}
 	return
 }
 

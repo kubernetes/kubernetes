@@ -558,3 +558,36 @@ func TestStatusStrategyUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestCompositeResourceClaimStrategy(t *testing.T) {
+	ctx := ctxWithRequestInfo()
+	strategy := NewStrategy()
+	status := NewStatusStrategy(strategy)
+	withClaim := cpg.DeepCopy()
+	name := "fabric"
+	withClaim.Spec.ResourceClaims = []scheduling.PodGroupResourceClaim{{Name: name, ResourceClaimName: &name}}
+	withStatus := withClaim.DeepCopy()
+	withStatus.Status.ResourceClaimStatuses = []scheduling.PodGroupResourceClaimStatus{{Name: name, ResourceClaimName: &name}}
+
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAWorkloadResourceClaims, false)
+	create := withClaim.DeepCopy()
+	strategy.PrepareForCreate(ctx, create)
+	if len(create.Spec.ResourceClaims) != 0 {
+		t.Fatal("disabled claims must be dropped on create")
+	}
+	update := withClaim.DeepCopy()
+	strategy.PrepareForUpdate(ctx, update, cpg)
+	if len(update.Spec.ResourceClaims) != 0 {
+		t.Fatal("disabled claims must be dropped on update")
+	}
+	update = withStatus.DeepCopy()
+	status.PrepareForUpdate(ctx, update, cpg)
+	if len(update.Status.ResourceClaimStatuses) != 0 {
+		t.Fatal("disabled claim statuses must be dropped")
+	}
+	update = withStatus.DeepCopy()
+	status.PrepareForUpdate(ctx, update, withClaim)
+	if diff := cmp.Diff(withStatus, update); diff != "" {
+		t.Fatalf("existing declarations must survive a rollback (-want +got):\n%s", diff)
+	}
+}

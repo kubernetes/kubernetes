@@ -23,10 +23,16 @@ import (
 	fwk "k8s.io/kube-scheduler/framework"
 )
 
+// Both the scheduling snapshot and the live PodGroupManager expose these listers.
+type podGroupStateLister interface {
+	PodGroupStates() fwk.PodGroupStateLister
+	CompositePodGroupStates() fwk.CompositePodGroupStateLister
+}
+
 // GetPodGroupStates returns an iterator sequence over all leaf PodGroupStates for the given rootEntityKey.
 // If rootEntityKey is a CompositePodGroupKeyType, it recursively traverses its children.
 // If rootEntityKey is a PodGroupKeyType, it yields its PodGroupState.
-func GetPodGroupStates(sharedLister fwk.SharedLister, rootEntityKey fwk.EntityKey) iter.Seq2[fwk.PodGroupState, error] {
+func GetPodGroupStates(sharedLister podGroupStateLister, rootEntityKey fwk.EntityKey) iter.Seq2[fwk.PodGroupState, error] {
 	return func(yield func(fwk.PodGroupState, error) bool) {
 		var walk func(entityKey fwk.EntityKey) bool
 		walk = func(entityKey fwk.EntityKey) bool {

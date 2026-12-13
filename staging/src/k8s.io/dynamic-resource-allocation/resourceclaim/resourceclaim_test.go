@@ -28,6 +28,7 @@ import (
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 )
 
 func TestResourceClaimIsFor(t *testing.T) {
@@ -1149,4 +1150,103 @@ func TestConfigForResult(t *testing.T) {
 			assert.Equal(t, tc.expectedConfigs, configs)
 		})
 	}
+}
+
+func TestCompositeClaimOwner(t *testing.T) {
+	request := &v1.PodResourceClaim{Name: "fabric", ResourceClaimTemplateName: ptr.To("domain")}
+	matching := schedulingapi.PodGroupResourceClaim{Name: request.Name, ResourceClaimTemplateName: ptr.To("domain")}
+	different := schedulingapi.PodGroupResourceClaim{Name: request.Name, ResourceClaimName: ptr.To("domain")}
+	for _, tc := range []struct {
+		name        string
+		leaf, inner []schedulingapi.PodGroupResourceClaim
+		want        string
+	}{
+		{name: "inherit across intermediate group", want: "outer"},
+		{name: "nearest declaration wins", inner: []schedulingapi.PodGroupResourceClaim{matching}, want: "inner"},
+		{name: "different source shadows outer", inner: []schedulingapi.PodGroupResourceClaim{different}},
+		{name: "leaf takes precedence", leaf: []schedulingapi.PodGroupResourceClaim{matching}},
+		{name: "leaf with different source shadows outer", leaf: []schedulingapi.PodGroupResourceClaim{different}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaf := &schedulingapi.PodGroup{ObjectMeta: metav1.ObjectMeta{Namespace: "ns"}}
+			leaf.Spec.ResourceClaims = tc.leaf
+			leaf.Spec.ParentCompositePodGroupName = ptr.To("inner")
+			group, err := compositeClaimOwner(leaf, request, func(namespace, name string) (*schedulingapi.CompositePodGroup, error) {
+				require.Equal(t, "ns", namespace)
+				g := &schedulingapi.CompositePodGroup{ObjectMeta: metav1.ObjectMeta{Name: name}}
+				switch name {
+				case "inner":
+					g.Spec.ParentCompositePodGroupName = ptr.To("outer")
+					g.Spec.ResourceClaims = tc.inner
+				case "outer":
+					g.Spec.ResourceClaims = []schedulingapi.PodGroupResourceClaim{matching}
+				default:
+					t.Fatalf("unexpected group %q", name)
+				}
+				return g, nil
+			})
+			require.NoError(t, err)
+			if tc.want == "" {
+				assert.Nil(t, group)
+			} else {
+				require.NotNil(t, group)
+				assert.Equal(t, tc.want, group.Name)
+			}
+		})
+	}
+
+	leaf := &schedulingapi.PodGroup{}
+	leaf.Spec.ParentCompositePodGroupName = ptr.To("missing")
+	missing := fmt.Errorf("ancestor is missing")
+	_, err := compositeClaimOwner(leaf, request, func(_, _ string) (*schedulingapi.CompositePodGroup, error) {
+		return nil, missing
+	})
+	require.ErrorIs(t, err, missing, "missing parents must never cause a private allocation")
+	_, err = compositeClaimOwner(leaf, request, func(_, name string) (*schedulingapi.CompositePodGroup, error) {
+		group := &schedulingapi.CompositePodGroup{}
+		group.Spec.ParentCompositePodGroupName = &name
+		return group, nil
+	})
+	require.ErrorContains(t, err, "depth")
+}
+
+func TestCompositeClaimReservation(t *testing.T) {
+	group := &schedulingapi.CompositePodGroup{ObjectMeta: metav1.ObjectMeta{Name: "domain", UID: "original"}}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod"}}
+	pod.Spec.SchedulingGroup = &v1.PodSchedulingGroup{PodGroupName: ptr.To("decode")}
+	pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "fabric", ResourceClaimTemplateName: ptr.To("template")}}
+	leaf := &schedulingapi.PodGroup{ObjectMeta: metav1.ObjectMeta{Name: "decode"}}
+	leaf.Spec.ParentCompositePodGroupName = &group.Name
+	group.Spec.ResourceClaims = []schedulingapi.PodGroupResourceClaim{{Name: "fabric", ResourceClaimTemplateName: ptr.To("template")}}
+	get := func(_, _ string) (*schedulingapi.CompositePodGroup, error) { return group, nil }
+	_, _, err := ResolveBinding(pod, leaf, &pod.Spec.ResourceClaims[0], get)
+	require.ErrorIs(t, err, ErrClaimNotFound)
+	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "generated", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(group, schedulingapi.SchemeGroupVersion.WithKind("CompositePodGroup"))},
+	}}
+	claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{CompositeConsumer(group)}
+	group.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{{Name: "fabric", ResourceClaimName: &claim.Name}}
+	consumer, update, err := ResolveBinding(pod, leaf, &pod.Spec.ResourceClaims[0], get)
+	require.NoError(t, err)
+	require.Equal(t, CompositeConsumer(group), consumer)
+	require.Equal(t, &v1.PodResourceClaimStatus{Name: "fabric", ResourceClaimName: &claim.Name, CompositePodGroupUID: &group.UID}, update)
+	pod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{*update}
+	_, update, err = ResolveBinding(pod, leaf, &pod.Spec.ResourceClaims[0], get)
+	require.NoError(t, err)
+	require.Nil(t, update, "no status write on the next sync")
+	require.NoError(t, IsForPod(pod, claim, true))
+	require.True(t, IsReservedForPod(pod, claim, true))
+	assert.Error(t, IsForPod(pod, claim, false))
+	assert.False(t, IsReservedForPod(pod, claim, false))
+
+	other := pod.DeepCopy()
+	other.Status.ResourceClaimStatuses[0].ResourceClaimName = ptr.To("different")
+	assert.Error(t, IsForPod(other, claim, true))
+	assert.False(t, IsReservedForPod(other, claim, true))
+
+	replaced := pod.DeepCopy()
+	replaced.Status.ResourceClaimStatuses[0].CompositePodGroupUID = ptr.To(types.UID("replacement"))
+	assert.False(t, PodStatusEqual(pod.Status.ResourceClaimStatuses, replaced.Status.ResourceClaimStatuses))
+	assert.Error(t, IsForPod(replaced, claim, true))
+	assert.False(t, IsReservedForPod(replaced, claim, true))
 }

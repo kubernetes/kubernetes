@@ -60,6 +60,12 @@ type CompositePodGroupTemplateApplyConfiguration struct {
 	// The maximum number of templates is 8. At least one entry in CompositePodGroupTemplates
 	// or PodGroupTemplates must be set.
 	CompositePodGroupTemplates []CompositePodGroupTemplateApplyConfiguration `json:"compositePodGroupTemplates,omitempty"`
+	// resourceClaims declares claims shared by descendant Pods. A Pod opts
+	// in by specifying the same name and the same ResourceClaim or
+	// ResourceClaimTemplate. The nearest group declaring that name takes
+	// precedence. A template creates one claim for the entire subtree.
+	// This field is immutable.
+	ResourceClaims []PodGroupResourceClaimApplyConfiguration `json:"resourceClaims,omitempty"`
 }
 
 // CompositePodGroupTemplateApplyConfiguration constructs a declarative configuration of the CompositePodGroupTemplate type for use with
@@ -146,6 +152,19 @@ func (b *CompositePodGroupTemplateApplyConfiguration) WithCompositePodGroupTempl
 			panic("nil value passed to WithCompositePodGroupTemplates")
 		}
 		b.CompositePodGroupTemplates = append(b.CompositePodGroupTemplates, *values[i])
+	}
+	return b
+}
+
+// WithResourceClaims adds the given value to the ResourceClaims field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ResourceClaims field.
+func (b *CompositePodGroupTemplateApplyConfiguration) WithResourceClaims(values ...*PodGroupResourceClaimApplyConfiguration) *CompositePodGroupTemplateApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithResourceClaims")
+		}
+		b.ResourceClaims = append(b.ResourceClaims, *values[i])
 	}
 	return b
 }

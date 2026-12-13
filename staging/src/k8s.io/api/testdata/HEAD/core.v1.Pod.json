@@ -2219,7 +2219,8 @@
     "resourceClaimStatuses": [
       {
         "name": "nameValue",
-        "resourceClaimName": "resourceClaimNameValue"
+        "resourceClaimName": "resourceClaimNameValue",
+        "compositePodGroupUID": "compositePodGroupUIDValue"
       }
     ],
     "extendedResourceClaimStatus": {

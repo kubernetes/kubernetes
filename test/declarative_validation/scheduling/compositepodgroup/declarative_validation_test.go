@@ -17,6 +17,7 @@ limitations under the License.
 package compositepodgroup
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -53,10 +54,36 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 	})
 	strategy := registry.NewStrategy()
 
+	claimsPath := field.NewPath("spec", "resourceClaims")
 	testCases := map[string]struct {
 		input        scheduling.CompositePodGroup
 		expectedErrs field.ErrorList
 	}{
+		"invalid composite claim sources and names": {
+			input: mkValidCompositePodGroup(setCompositeClaims(
+				scheduling.PodGroupResourceClaim{Name: "both", ResourceClaimName: new("claim"), ResourceClaimTemplateName: new("template")},
+				scheduling.PodGroupResourceClaim{Name: "bad/name", ResourceClaimName: new("bad/ref")},
+				scheduling.PodGroupResourceClaim{ResourceClaimTemplateName: new("bad/template")},
+			)),
+			expectedErrs: field.ErrorList{
+				field.Invalid(claimsPath.Index(0), nil, "").WithOrigin("union"),
+				field.Invalid(claimsPath.Index(1).Child("name"), nil, "").WithOrigin("format=k8s-short-name"),
+				field.Invalid(claimsPath.Index(1).Child("resourceClaimName"), nil, "").WithOrigin("format=k8s-long-name"),
+				field.Required(claimsPath.Index(2).Child("name"), ""),
+				field.Invalid(claimsPath.Index(2).Child("resourceClaimTemplateName"), nil, "").WithOrigin("format=k8s-long-name"),
+			},
+		},
+		"duplicate composite claim name": {
+			input: mkValidCompositePodGroup(setCompositeClaims(
+				scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimName: new("claim")},
+				scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimTemplateName: new("template")},
+			)),
+			expectedErrs: field.ErrorList{field.Duplicate(claimsPath.Index(1), nil)},
+		},
+		"too many composite claims": {
+			input:        mkValidCompositePodGroup(setCompositeClaims(manyCompositeClaims()...)),
+			expectedErrs: field.ErrorList{field.TooMany(claimsPath, scheduling.MaxPodGroupResourceClaims+1, scheduling.MaxPodGroupResourceClaims).WithOrigin("maxItems")},
+		},
 		"valid": {
 			input: mkValidCompositePodGroup(),
 		},
@@ -238,6 +265,13 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 		updateObj    scheduling.CompositePodGroup
 		expectedErrs field.ErrorList
 	}{
+		"composite claims are immutable": {
+			oldObj: mkValidCompositePodGroup(setResourceVersion("1")),
+			updateObj: mkValidCompositePodGroup(setResourceVersion("1"), setCompositeClaims(
+				scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimName: new("claim")},
+			)),
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec", "resourceClaims"), nil, "").WithOrigin("immutable")},
+		},
 		"valid update": {
 			oldObj:    mkValidCompositePodGroup(setResourceVersion("1")),
 			updateObj: mkValidCompositePodGroup(setResourceVersion("1"), setLabel("foo", "bar")),
@@ -426,11 +460,35 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 		Subresource: "status",
 		Verb:        "update",
 	})
+	statusPath := field.NewPath("status", "resourceClaimStatuses")
+	claim := scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimTemplateName: new("template")}
 	testCases := map[string]struct {
 		oldObj       scheduling.CompositePodGroup
 		updateObj    scheduling.CompositePodGroup
 		expectedErrs field.ErrorList
 	}{
+		"invalid generated claim and duplicate status": {
+			oldObj: mkValidCompositePodGroup(setResourceVersion("1"), setCompositeClaims(claim)),
+			updateObj: mkValidCompositePodGroup(setResourceVersion("1"), setCompositeClaims(claim), func(group *scheduling.CompositePodGroup) {
+				group.Status.ResourceClaimStatuses = []scheduling.PodGroupResourceClaimStatus{
+					{Name: "fabric", ResourceClaimName: new("bad/ref")},
+					{Name: "fabric", ResourceClaimName: new("another")},
+				}
+			}),
+			expectedErrs: field.ErrorList{
+				field.Invalid(statusPath.Index(0).Child("resourceClaimName"), nil, "").WithOrigin("format=k8s-long-name"),
+				field.Duplicate(statusPath.Index(1), nil),
+			},
+		},
+		"too many composite claim statuses": {
+			oldObj: mkValidCompositePodGroup(setResourceVersion("1"), setCompositeClaims(manyCompositeClaims()...)),
+			updateObj: mkValidCompositePodGroup(setResourceVersion("1"), setCompositeClaims(manyCompositeClaims()...), func(group *scheduling.CompositePodGroup) {
+				for _, declared := range group.Spec.ResourceClaims {
+					group.Status.ResourceClaimStatuses = append(group.Status.ResourceClaimStatuses, scheduling.PodGroupResourceClaimStatus{Name: declared.Name})
+				}
+			}),
+			expectedErrs: field.ErrorList{field.TooMany(statusPath, scheduling.MaxPodGroupResourceClaims+1, scheduling.MaxPodGroupResourceClaims).WithOrigin("maxItems")},
+		},
 		"invalid status condition observedGeneration minimum": {
 			oldObj: mkValidCompositePodGroup(setResourceVersion("1")),
 			updateObj: mkValidCompositePodGroup(setResourceVersion("1"), func(obj *scheduling.CompositePodGroup) {
@@ -638,4 +696,18 @@ func setLabel(k, v string) func(obj *scheduling.CompositePodGroup) {
 		}
 		obj.Labels[k] = v
 	}
+}
+
+func setCompositeClaims(claims ...scheduling.PodGroupResourceClaim) func(*scheduling.CompositePodGroup) {
+	return func(obj *scheduling.CompositePodGroup) {
+		obj.Spec.ResourceClaims = claims
+	}
+}
+
+func manyCompositeClaims() []scheduling.PodGroupResourceClaim {
+	claims := make([]scheduling.PodGroupResourceClaim, scheduling.MaxPodGroupResourceClaims+1)
+	for i := range claims {
+		claims[i] = scheduling.PodGroupResourceClaim{Name: fmt.Sprintf("claim-%d", i), ResourceClaimTemplateName: new("template")}
+	}
+	return claims
 }

@@ -60,6 +60,7 @@ import (
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/draoptionalnodeoperations"
 	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/dynamic-resource-allocation/structured/schedulerapi"
@@ -1785,6 +1786,305 @@ func TestReserveMixedPendingAndFreshClaims(t *testing.T) {
 	if got := pluginState.informationsForClaim[1].allocation.Devices.Results[0].Device; got != "instance-2" {
 		t.Errorf("claim needing fresh allocation: got device %q, want instance-2", got)
 	}
+}
+
+func setupCompositeClaim(tCtx ktesting.TContext, initial *resourceapi.ResourceClaim, slice *resourceapi.ResourceSlice) (*testContext, *framework.PodGroupInfo) {
+	tCtx.Helper()
+	featuregatetesting.SetFeatureGatesDuringTest(tCtx, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.GenericWorkload:                 true,
+		features.TopologyAwareWorkloadScheduling: true,
+		features.CompositePodGroup:               true,
+		features.DRAWorkloadResourceClaims:       true,
+	})
+	parent := &schedulingapi.CompositePodGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "slice", UID: "slice-uid"},
+		Spec:       schedulingapi.CompositePodGroupSpec{ResourceClaims: podGroupWithClaimName.Spec.ResourceClaims},
+	}
+	pods := []*v1.Pod{groupedPodWithClaimName.DeepCopy(), groupedPodWithClaimName2.DeepCopy()}
+	var leaves []*schedulingapi.PodGroup
+	var children []*framework.PodGroupInfo
+	for i, name := range []string{"prefill", "decode"} {
+		leaf := st.MakePodGroup().Name(name).Namespace(namespace).UID(types.UID(name)).Obj()
+		leaf.Spec.ParentCompositePodGroupName = &parent.Name
+		leaves = append(leaves, leaf)
+		pods[i].Spec.SchedulingGroup.PodGroupName = &leaf.Name
+		pods[i].Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{{
+			Name: resourceName, ResourceClaimName: &claimName, CompositePodGroupUID: &parent.UID,
+		}}
+		child := framework.NewPodGroupInfo(fwk.NewGenericPodGroup(leaf))
+		child.UnscheduledPods = []*v1.Pod{pods[i]}
+		children = append(children, child)
+	}
+	feats := feature.Features{
+		EnableDRADeviceBindingConditions:   true,
+		EnableDRAResourceClaimDeviceStatus: true,
+		EnableDRASchedulerFilterTimeout:    true,
+		EnableDRAWorkloadResourceClaims:    true,
+		EnableCompositePodGroup:            true,
+	}
+	args := getDefaultDynamicResourcesArgs()
+	args.BindingTimeout = &metav1.Duration{Duration: time.Second}
+	tc := setup(tCtx, args, []*v1.Node{workerNode}, []*resourceapi.ResourceClaim{initial}, []*resourceapi.DeviceClass{deviceClass}, leaves, []apiruntime.Object{slice, parent}, feats, false, nil)
+	return tc, framework.NewPodGroupInfo(fwk.NewGenericCompositePodGroup(parent), children...)
+}
+
+func newLeafCycleState(root *framework.CycleState) *framework.CycleState {
+	placement := framework.NewCycleState()
+	placement.SetPodGroupCycleState(root)
+	leaf := framework.NewCycleState()
+	leaf.SetPlacementCycleState(placement)
+	state := framework.NewCycleState()
+	state.SetPodGroupCycleState(leaf)
+	return state
+}
+
+func (tc *testContext) reserveCompositeClaim(tCtx ktesting.TContext, root *framework.CycleState, pod *v1.Pod) *framework.CycleState {
+	tCtx.Helper()
+	state := newLeafCycleState(root)
+	_, status := tc.p.PreFilter(tCtx, state, pod, tc.nodeInfos)
+	require.True(tCtx, status.IsSuccess(), "PreFilter: %v", status.AsError())
+	status = tc.p.Filter(tCtx, state, pod, tc.nodeInfos[0])
+	require.True(tCtx, status.IsSuccess(), "Filter: %v", status.AsError())
+	status = tc.p.Reserve(tCtx, state, pod, nodeName)
+	require.True(tCtx, status.IsSuccess(), "Reserve: %v", status.AsError())
+	return state
+}
+
+func TestCompositeClaimRollback(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	tc, group := setupCompositeClaim(tCtx, claim, st.MakeResourceSlice(nodeName, driver).Device("fabric").Obj())
+	pods := group.GetAllUnscheduledPods()
+	root := framework.NewCycleState()
+	states := make([]*framework.CycleState, len(pods))
+	for i, pod := range pods {
+		states[i] = tc.reserveCompositeClaim(tCtx, root, pod)
+		if i == 0 {
+			// Placement evaluation rolls back the trial and then reserves the
+			// winner without running another PreFilter.
+			tc.p.Unreserve(tCtx, states[i], pod, nodeName)
+			require.Empty(t, tc.listInFlightClaims())
+			status := tc.p.Reserve(tCtx, states[i], pod, nodeName)
+			require.True(t, status.IsSuccess(), "Reserve winning placement: %v", status.AsError())
+		}
+	}
+	require.Len(t, tc.listInFlightClaims(), 1)
+	_, status := tc.p.PreFilter(tCtx, newLeafCycleState(framework.NewCycleState()), pods[0], tc.nodeInfos)
+	require.Equal(t, fwk.UnschedulableAndUnresolvable, status.Code(), "a separate cycle must not reuse an in-flight allocation")
+
+	tc.p.Unreserve(tCtx, states[0], pods[0], nodeName)
+	require.Len(t, tc.listInFlightClaims(), 1, "the sibling is still using the claim")
+	tc.p.Unreserve(tCtx, states[1], pods[1], nodeName)
+	require.Empty(t, tc.listInFlightClaims())
+	retry := newLeafCycleState(root)
+	_, status = tc.p.PreFilter(tCtx, retry, pods[0], tc.nodeInfos)
+	require.True(t, status.IsSuccess(), "PreFilter after rollback: %v", status.AsError())
+	state, err := getStateData(retry)
+	require.NoError(t, err)
+	assert.Nil(t, state.informationsForClaim[0].allocation, "a rejected placement must not leak into the next attempt")
+}
+
+// A ResourceClaim can be released and reallocated without changing its UID.
+// A conflict retry must still reserve the devices that passed Filter.
+func TestCompositeClaimBindingConflict(t *testing.T) {
+	for _, reallocate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reallocate=%t", reallocate), func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			existing := claim.DeepCopy()
+			existing.Status.Allocation = allocationResult.DeepCopy()
+			existing.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", Name: "earlier", UID: "old-pod"}}
+			tc, group := setupCompositeClaim(tCtx, existing, st.MakeResourceSlice(nodeName, driver).Device("instance-1").Obj())
+			pod := group.GetAllUnscheduledPods()[0]
+			state := tc.reserveCompositeClaim(tCtx, framework.NewCycleState(), pod)
+			state.SetPodGroupCycleState(nil)
+
+			client := tc.client.ResourceV1().ResourceClaims(namespace)
+			current, err := client.Get(tCtx, claimName, metav1.GetOptions{})
+			require.NoError(t, err)
+			if reallocate {
+				current.Status = resourceapi.ResourceClaimStatus{}
+				current, err = client.UpdateStatus(tCtx, current, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				current.Status.Allocation = allocationResult.DeepCopy()
+				current.Status.Allocation.NodeSelector = st.MakeNodeSelector().In("metadata.name", []string{"other-node"}, st.NodeSelectorTypeMatchFields).Obj()
+				current.Status.Allocation.Devices.Results[0].Pool = "other-node"
+			}
+			other := resourceapi.ResourceClaimConsumerReference{Resource: "pods", Name: "another", UID: "new-pod"}
+			current.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{other}
+			_, err = client.UpdateStatus(tCtx, current, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			status := tc.p.PreBind(tCtx, state, pod, nodeName)
+			got, err := client.Get(tCtx, claimName, metav1.GetOptions{})
+			require.NoError(t, err)
+			want := []resourceapi.ResourceClaimConsumerReference{other}
+			if reallocate {
+				require.ErrorContains(t, status.AsError(), "allocation changed")
+			} else {
+				require.True(t, status.IsSuccess(), "PreBind: %v", status.AsError())
+				want = append(want, resourceclaim.CompositeConsumer(group.GetCompositePodGroup()))
+			}
+			assert.Equal(t, want, got.Status.ReservedFor)
+			assert.Equal(t, current.Status.Allocation.Devices, got.Status.Allocation.Devices)
+		})
+	}
+}
+
+// PreBind may need to wait for a driver even if a sibling has already
+// reserved the claim. Readiness for a later allocation cannot satisfy it.
+func TestCompositeClaimReallocatedWhileWaiting(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	initial := bindClaim.DeepCopy()
+	initial.Status.Allocation.AllocationTimestamp = ptr.To(metav1.Now())
+	initial.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{
+		APIGroup: schedulingapi.GroupName, Resource: "compositepodgroups", Name: "slice", UID: "slice-uid",
+	}}
+	tc, group := setupCompositeClaim(tCtx, initial, fabricSlice.DeepCopy())
+	pod := group.GetAllUnscheduledPods()[0]
+	state := tc.reserveCompositeClaim(tCtx, framework.NewCycleState(), pod)
+	state.SetPodGroupCycleState(nil)
+
+	client := tc.client.ResourceV1().ResourceClaims(namespace)
+	current, err := client.Get(tCtx, claimName, metav1.GetOptions{})
+	require.NoError(t, err)
+	current.Status = resourceapi.ResourceClaimStatus{}
+	current, err = client.UpdateStatus(tCtx, current, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	current.Status.Allocation = allocationResult.DeepCopy()
+	current.Status.Allocation.NodeSelector = st.MakeNodeSelector().In("metadata.name", []string{"other-node"}, st.NodeSelectorTypeMatchFields).Obj()
+	current.Status.ReservedFor = initial.Status.ReservedFor
+	current, err = client.UpdateStatus(tCtx, current, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, tc.draManager.ResourceClaims().AssumeClaimAfterAPICall(current))
+	status := tc.p.PreBind(tCtx, state, pod, nodeName)
+	require.ErrorContains(t, status.AsError(), "allocation changed")
+}
+
+func TestCompositeClaimExistingPodReservation(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	existing := claim.DeepCopy()
+	existing.Status.Allocation = allocationResult.DeepCopy()
+	for _, pod := range []*v1.Pod{groupedPodWithClaimName, groupedPodWithClaimName2} {
+		existing.Status.ReservedFor = append(existing.Status.ReservedFor, resourceapi.ResourceClaimConsumerReference{Resource: "pods", Name: pod.Name, UID: pod.UID})
+	}
+	tc, group := setupCompositeClaim(tCtx, existing, st.MakeResourceSlice(nodeName, driver).Device("instance-1").Obj())
+	pod := group.GetAllUnscheduledPods()[0]
+	state := tc.reserveCompositeClaim(tCtx, framework.NewCycleState(), pod)
+	state.SetPodGroupCycleState(nil)
+	status := tc.p.PreBind(tCtx, state, pod, nodeName)
+	require.True(t, status.IsSuccess(), "PreBind: %v", status.AsError())
+	got, err := tc.client.ResourceV1().ResourceClaims(namespace).Get(tCtx, claimName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Contains(t, got.Status.ReservedFor, resourceclaim.CompositeConsumer(group.GetCompositePodGroup()))
+}
+
+func TestCompositeClaimBindingTimeout(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	tc, group := setupCompositeClaim(tCtx, claim, fabricSlice.DeepCopy())
+	root := framework.NewCycleState()
+	pods := group.GetAllUnscheduledPods()
+	states := make([]*framework.CycleState, len(pods))
+	for i, pod := range pods {
+		states[i] = tc.reserveCompositeClaim(tCtx, root, pod)
+		states[i].SetPodGroupCycleState(nil)
+	}
+	for i, pod := range pods {
+		status := tc.p.PreBind(tCtx, states[i], pod, nodeName)
+		require.ErrorIs(t, status.AsError(), ErrDeviceBindingTimeout)
+	}
+	for i, pod := range pods {
+		tc.p.Unreserve(tCtx, states[i], pod, nodeName)
+	}
+	require.Empty(t, tc.listInFlightClaims())
+
+	// An assigned sibling may be absent from this scheduling attempt.
+	sibling := pods[1].DeepCopy()
+	sibling.Spec.NodeName = nodeName
+	tc.podGroupManager.AddPodGroupMember(sibling)
+	retry := func() *resourceapi.ResourceClaim {
+		t.Helper()
+		root := framework.NewCycleState()
+		state := newLeafCycleState(root)
+		_, status := tc.p.PreFilter(tCtx, state, pods[0], tc.nodeInfos)
+		require.True(t, status.IsSuccess(), "PreFilter: %v", status.AsError())
+		status = tc.p.Filter(tCtx, state, pods[0], tc.nodeInfos[0])
+		require.True(t, status.IsRejected(), "Filter: %v", status.AsError())
+		_, post := tc.p.PodGroupPostFilter(tCtx, root, group, nil)
+		require.Equal(t, fwk.Unschedulable, post.Code(), "PostFilter: %v", post.AsError())
+		updated, err := tc.client.ResourceV1().ResourceClaims(namespace).Get(tCtx, claimName, metav1.GetOptions{})
+		require.NoError(t, err)
+		return updated
+	}
+	inUse := retry()
+	require.NotNil(t, inUse.Status.Allocation)
+	require.Equal(t, []resourceapi.ResourceClaimConsumerReference{resourceclaim.CompositeConsumer(group.GetCompositePodGroup())}, inUse.Status.ReservedFor)
+
+	tc.podGroupManager.RemovePodGroupMember(sibling)
+	// A running Pod in the same subtree which did not request the
+	// shared device must not block recovery of the failed allocation.
+	unrelated := sibling.DeepCopy()
+	unrelated.Name, unrelated.UID = "unrelated", "unrelated"
+	unrelated.Spec.ResourceClaims = nil
+	unrelated.Status.ResourceClaimStatuses = nil
+	tc.podGroupManager.AddPodGroupMember(unrelated)
+	released := retry()
+	assert.Nil(t, released.Status.Allocation)
+	assert.Empty(t, released.Status.Devices)
+	assert.Empty(t, released.Status.ReservedFor)
+}
+
+func TestCompositeClaimFeatureDisabled(t *testing.T) {
+	for _, disabled := range []string{"CompositePodGroup", "DRAWorkloadResourceClaims"} {
+		t.Run(disabled, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			tc, group := setupCompositeClaim(tCtx, claim, fabricSlice.DeepCopy())
+			tc.p.fts.EnableCompositePodGroup = disabled != "CompositePodGroup"
+			tc.p.fts.EnableDRAWorkloadResourceClaims = disabled != "DRAWorkloadResourceClaims"
+			pod := group.GetAllUnscheduledPods()[0].DeepCopy()
+			for _, projected := range []bool{true, false} {
+				if !projected {
+					// A new Pod may still be waiting for its controller.
+					pod.Status.ResourceClaimStatuses = nil
+				}
+				_, status := tc.p.PreFilter(tCtx, newLeafCycleState(framework.NewCycleState()), pod, tc.nodeInfos)
+				require.Equal(t, fwk.UnschedulableAndUnresolvable, status.Code(), "projected: %t", projected)
+			}
+		})
+	}
+}
+
+// The controller and scheduler can see a group status change at different
+// times. A stale skip on the Pod must not bypass the shared allocation.
+func TestCompositeClaimPendingProjection(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	tc, group := setupCompositeClaim(tCtx, claim, fabricSlice.DeepCopy())
+	parent := group.GetCompositePodGroup().DeepCopy()
+	parent.Spec.ResourceClaims = []schedulingapi.PodGroupResourceClaim{{Name: resourceName, ResourceClaimTemplateName: ptr.To("fabric")}}
+	parent.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{{Name: resourceName, ResourceClaimName: &claimName}}
+	snapshot := tc.p.fh.SnapshotSharedLister().(*internalcache.Snapshot)
+	require.NoError(t, snapshot.RemoveGenericPodGroup(fwk.NewGenericCompositePodGroup(group.GetCompositePodGroup())))
+	require.NoError(t, snapshot.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(parent)))
+	pod := group.GetAllUnscheduledPods()[0].DeepCopy()
+	pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: resourceName, ResourceClaimTemplateName: ptr.To("fabric")}}
+	pod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{{Name: resourceName}}
+	_, status := tc.p.PreFilter(tCtx, newLeafCycleState(framework.NewCycleState()), pod, tc.nodeInfos)
+	require.Equal(t, fwk.UnschedulableAndUnresolvable, status.Code())
+}
+
+func TestCompositeClaimAfterSkippedTemplate(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	tc, group := setupCompositeClaim(tCtx, claim, st.MakeResourceSlice(nodeName, driver).Device("fabric").Obj())
+	pod := group.GetAllUnscheduledPods()[0].DeepCopy()
+	// A status without a generated name intentionally skips the first claim.
+	skipped := v1.PodResourceClaim{Name: "unused", ResourceClaimTemplateName: ptr.To("unused-template")}
+	pod.Spec.ResourceClaims = append([]v1.PodResourceClaim{skipped}, pod.Spec.ResourceClaims...)
+	pod.Status.ResourceClaimStatuses = append(pod.Status.ResourceClaimStatuses, v1.PodResourceClaimStatus{Name: skipped.Name})
+	state := tc.reserveCompositeClaim(tCtx, framework.NewCycleState(), pod)
+	state.SetPodGroupCycleState(nil)
+	status := tc.p.PreBind(tCtx, state, pod, nodeName)
+	require.True(t, status.IsSuccess(), "PreBind: %v", status.AsError())
+	updated, err := tc.client.ResourceV1().ResourceClaims(namespace).Get(tCtx, claimName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []resourceapi.ResourceClaimConsumerReference{resourceclaim.CompositeConsumer(group.GetCompositePodGroup())}, updated.Status.ReservedFor)
 }
 
 // TestUnreserveSharedPendingAllocation covers two Pods of a PodGroup which
@@ -5951,16 +6251,21 @@ func setup(tCtx ktesting.TContext, args *config.DynamicResourcesArgs, nodes []*v
 		draManager:      env.draManager,
 	}
 
-	tc.podGroupManager = internalcache.New(tCtx, nil, true /* genericWorkloadEnabled */, false /* compositePodGroupEnabled */)
+	tc.podGroupManager = internalcache.New(tCtx, nil, true /* genericWorkloadEnabled */, features.EnableCompositePodGroup)
+	var compositeGroups []*schedulingapi.CompositePodGroup
 	for _, obj := range objs {
-		if pod, ok := obj.(*v1.Pod); ok {
-			tc.podGroupManager.AddPodGroupMember(pod)
+		switch obj := obj.(type) {
+		case *v1.Pod:
+			tc.podGroupManager.AddPodGroupMember(obj)
+		case *schedulingapi.CompositePodGroup:
+			compositeGroups = append(compositeGroups, obj)
+			tc.podGroupManager.AddGenericPodGroup(fwk.NewGenericCompositePodGroup(obj))
 		}
 	}
 	for _, podGroup := range podGroups {
 		tc.podGroupManager.AddGenericPodGroup(fwk.NewGenericPodGroup(podGroup))
 	}
-	snapshot := internalcache.NewTestSnapshotWithPodGroups(nil, nil, podGroups, nil)
+	snapshot := internalcache.NewTestSnapshotWithPodGroups(nil, nil, podGroups, compositeGroups)
 
 	opts := []runtime.Option{
 		runtime.WithClientSet(tc.client),
@@ -7531,7 +7836,7 @@ func TestPodGroupPostFilter(t *testing.T) {
 			for _, pod := range tc.unscheduledPods {
 				// Initialize the stateData of the pod with unavailable claims
 				s := &stateData{}
-				userClaims, err := testCtx.p.podResourceClaims(pod)
+				userClaims, _, err := testCtx.p.podResourceClaims(pod)
 				require.NoError(tCtx, err)
 				extendedResourceClaim := findExtendedResourceClaim(pod, testClaims)
 				s.claims = newClaimStore(userClaims, extendedResourceClaim, nil)

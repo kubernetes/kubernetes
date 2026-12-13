@@ -803,6 +803,16 @@ func TestController(t *testing.T) { testController(ktesting.Init(t)) }
 func testController(tCtx ktesting.TContext) {
 	tCtx.Parallel()
 
+	compositeClaim := inUseClaimByPodGroup.DeepCopy()
+	compositeClaim.OwnerReferences = nil
+	compositeClaim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{
+		APIGroup: schedulingapi.GroupName, Resource: "compositepodgroups", Name: "parent", UID: "parent-uid",
+	}}
+	descendant := podWithPodGroupClaim.DeepCopy()
+	descendant.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{{
+		Name: resourceName, ResourceClaimName: &claimName, CompositePodGroupUID: &compositeClaim.Status.ReservedFor[0].UID,
+	}}
+
 	for name, tc := range map[string]testCase{
 		"empty": {},
 		"populate-pools": {
@@ -900,6 +910,22 @@ func testController(tCtx ktesting.TContext) {
 				allocatedClaims: l(ac(inUseClaimByPodGroup, newEvictionTime(taintTime, sliceTainted, sliceTainted.Spec.Devices[0].Name, 0))),
 				deletePodAt:     evictMap{newObject(podWithPodGroupClaim): *newEvictionTime(taintTime, sliceTainted, sliceTainted.Spec.Devices[0].Name, 0)},
 				queued:          MockState[workItem]{Ready: newWorkItems(podWithPodGroupClaim)},
+			},
+			wantEvents: l(deletePodEvent),
+		},
+		"evict-descendant-when-composite-claim-becomes-tainted": {
+			workloadResourceClaimsEnabled: true,
+			events: []any{
+				add(descendant),
+				add(compositeClaim),
+				add(slice2),
+				add(sliceTainted),
+			},
+			finalState: state{
+				slices:          l(sliceTainted, slice2),
+				allocatedClaims: l(ac(compositeClaim, newEvictionTime(taintTime, sliceTainted, sliceTainted.Spec.Devices[0].Name, 0))),
+				deletePodAt:     evictMap{newObject(descendant): *newEvictionTime(taintTime, sliceTainted, sliceTainted.Spec.Devices[0].Name, 0)},
+				queued:          MockState[workItem]{Ready: newWorkItems(descendant)},
 			},
 			wantEvents: l(deletePodEvent),
 		},

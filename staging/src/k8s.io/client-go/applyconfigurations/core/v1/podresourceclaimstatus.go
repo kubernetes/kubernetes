@@ -18,29 +18,33 @@ limitations under the License.
 
 package v1
 
+import (
+	types "k8s.io/apimachinery/pkg/types"
+)
+
 // PodResourceClaimStatusApplyConfiguration represents a declarative configuration of the PodResourceClaimStatus type for use
 // with apply.
 //
-// PodResourceClaimStatus is stored in the PodStatus for each PodResourceClaim
-// which references a ResourceClaimTemplate. It stores the generated name for
-// the corresponding ResourceClaim.
+// PodResourceClaimStatus records the resolved claim for a Pod template request
+// or a claim shared through a CompositePodGroup.
 type PodResourceClaimStatusApplyConfiguration struct {
 	// name uniquely identifies this resource claim inside the pod.
 	// This must match the name of an entry in pod.spec.resourceClaims,
 	// which implies that the string must be a DNS_LABEL.
 	Name *string `json:"name,omitempty"`
-	// resourceClaimName is the name of the ResourceClaim that was
-	// generated for the Pod in the namespace of the Pod.
-	//
-	// When the DRAWorkloadResourceClaims feature is enabled and the
-	// corresponding PodResourceClaim matches a PodGroupResourceClaim
-	// made by the Pod's PodGroup, then this is the name of the
-	// ResourceClaim generated and reserved for the PodGroup.
+	// resourceClaimName is the name of the resolved ResourceClaim in the Pod's
+	// namespace. For a shared template, this is the claim generated for the
+	// declaring group. For a direct reference inherited from a CompositePodGroup,
+	// this is the name from the Pod's spec.
 	//
 	// If this is unset, then generating a ResourceClaim was not
 	// necessary. The pod.spec.resourceClaims entry can be ignored in
 	// this case.
 	ResourceClaimName *string `json:"resourceClaimName,omitempty"`
+	// compositePodGroupUID identifies the ancestor for which this claim must be
+	// reserved before the Pod can start. The resource claim controller sets
+	// this field only for claims inherited from a CompositePodGroup.
+	CompositePodGroupUID *types.UID `json:"compositePodGroupUID,omitempty"`
 }
 
 // PodResourceClaimStatusApplyConfiguration constructs a declarative configuration of the PodResourceClaimStatus type for use with
@@ -62,5 +66,13 @@ func (b *PodResourceClaimStatusApplyConfiguration) WithName(value string) *PodRe
 // If called multiple times, the ResourceClaimName field is set to the value of the last call.
 func (b *PodResourceClaimStatusApplyConfiguration) WithResourceClaimName(value string) *PodResourceClaimStatusApplyConfiguration {
 	b.ResourceClaimName = &value
+	return b
+}
+
+// WithCompositePodGroupUID sets the CompositePodGroupUID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the CompositePodGroupUID field is set to the value of the last call.
+func (b *PodResourceClaimStatusApplyConfiguration) WithCompositePodGroupUID(value types.UID) *PodResourceClaimStatusApplyConfiguration {
+	b.CompositePodGroupUID = &value
 	return b
 }

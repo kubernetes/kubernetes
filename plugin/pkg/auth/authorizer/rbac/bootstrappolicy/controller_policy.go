@@ -222,11 +222,19 @@ func buildControllerRoles() ([]rbacv1.ClusterRole, []rbacv1.ClusterRoleBinding) 
 		rbacv1helpers.NewRule("update", "patch").Groups(legacyGroup).Resources("pods/status").RuleOrDie(),
 		eventsRule(),
 	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims) {
-		rules = append(rules,
-			rbacv1helpers.NewRule("get", "list", "watch").Groups(schedulingGroup).Resources("podgroups").RuleOrDie(),
-			rbacv1helpers.NewRule("update", "patch").Groups(schedulingGroup).Resources("podgroups/status").RuleOrDie(),
-		)
+	workloadClaims := utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims)
+	compositeGroups := utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup)
+	if workloadClaims || compositeGroups {
+		rules = append(rules, rbacv1helpers.NewRule("get", "list", "watch").Groups(schedulingGroup).Resources("podgroups").RuleOrDie())
+	}
+	if workloadClaims {
+		rules = append(rules, rbacv1helpers.NewRule("update", "patch").Groups(schedulingGroup).Resources("podgroups/status").RuleOrDie())
+	}
+	if compositeGroups {
+		rules = append(rules, rbacv1helpers.NewRule("get", "list", "watch").Groups(schedulingGroup).Resources("compositepodgroups").RuleOrDie())
+	}
+	if workloadClaims && compositeGroups {
+		rules = append(rules, rbacv1helpers.NewRule("patch").Groups(schedulingGroup).Resources("compositepodgroups/status").RuleOrDie())
 	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.DRAResourceClaimGranularStatusAuthorization) {
 		rules = append(rules,

@@ -19,6 +19,7 @@ package pod
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -767,6 +768,20 @@ func dropDisabledPodStatusFields(podStatus, oldPodStatus *api.PodStatus, podSpec
 		// Drop Resources and AllocatedResources fields from PodStatus
 		podStatus.Resources = nil
 		podStatus.AllocatedResources = nil
+	}
+
+	if !utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) || !utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims) {
+		for i := range podStatus.ResourceClaimStatuses {
+			status := &podStatus.ResourceClaimStatuses[i]
+			if status.CompositePodGroupUID == nil {
+				continue
+			}
+			if oldPodStatus == nil || !slices.ContainsFunc(oldPodStatus.ResourceClaimStatuses, func(old api.PodResourceClaimStatus) bool {
+				return old.Name == status.Name && old.CompositePodGroupUID != nil
+			}) {
+				status.CompositePodGroupUID = nil
+			}
+		}
 	}
 
 	if !utilfeature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) && !draExendedResourceInUse(oldPodStatus) {

@@ -4953,13 +4953,10 @@ type PodSpec struct {
 // It adds a name to it that uniquely identifies the ResourceClaim inside the Pod.
 // Containers that need access to the ResourceClaim reference it with this name.
 //
-// When the DRAWorkloadResourceClaims feature gate is enabled and this Pod
-// belongs to a PodGroup, a PodResourceClaim is matched to a
-// PodGroupResourceClaim if all of their fields are equal (Name,
-// ResourceClaimName, and ResourceClaimTemplateName). A matched claim references
-// a single ResourceClaim shared across all Pods in the PodGroup, reserved for
-// the PodGroup in ResourceClaimStatus.ReservedFor rather than for individual
-// Pods.
+// With DRAWorkloadResourceClaims enabled, a Pod can share a claim declared
+// by its PodGroup or, with CompositePodGroup enabled, an ancestor. The nearest
+// group declaring the same name takes precedence. If the source also matches,
+// the ResourceClaim is reserved for that group and shared by all matching Pods.
 type PodResourceClaim struct {
 	// name uniquely identifies this resource claim inside the pod.
 	// This must be a DNS_LABEL.
@@ -4986,15 +4983,8 @@ type PodResourceClaim struct {
 	// generated component, will be used to form a unique name for the
 	// ResourceClaim, which will be recorded in pod.status.resourceClaimStatuses.
 	//
-	// When the DRAWorkloadResourceClaims feature gate is enabled and the pod
-	// belongs to a PodGroup that defines a PodGroupResourceClaim with the same
-	// Name and ResourceClaimTemplateName, this PodResourceClaim resolves to the
-	// ResourceClaim generated for the PodGroup. All pods in the group that
-	// define an equivalent PodResourceClaim matching the
-	// PodGroupResourceClaim's Name and ResourceClaimTemplateName share the same
-	// generated ResourceClaim. ResourceClaims generated for a PodGroup are
-	// owned by the PodGroup and their lifecycles are tied to the PodGroup
-	// instead of any individual pod.
+	// For a matching group claim, the group owns the generated ResourceClaim
+	// and all matching Pods share it until the group is deleted.
 	//
 	// This field is immutable and no changes will be made to the
 	// corresponding ResourceClaim by the control plane after creating the
@@ -5005,22 +4995,18 @@ type PodResourceClaim struct {
 	ResourceClaimTemplateName *string `json:"resourceClaimTemplateName,omitempty" protobuf:"bytes,4,opt,name=resourceClaimTemplateName"`
 }
 
-// PodResourceClaimStatus is stored in the PodStatus for each PodResourceClaim
-// which references a ResourceClaimTemplate. It stores the generated name for
-// the corresponding ResourceClaim.
+// PodResourceClaimStatus records the resolved claim for a Pod template request
+// or a claim shared through a CompositePodGroup.
 type PodResourceClaimStatus struct {
 	// name uniquely identifies this resource claim inside the pod.
 	// This must match the name of an entry in pod.spec.resourceClaims,
 	// which implies that the string must be a DNS_LABEL.
 	Name string `json:"name" protobuf:"bytes,1,name=name"`
 
-	// resourceClaimName is the name of the ResourceClaim that was
-	// generated for the Pod in the namespace of the Pod.
-	//
-	// When the DRAWorkloadResourceClaims feature is enabled and the
-	// corresponding PodResourceClaim matches a PodGroupResourceClaim
-	// made by the Pod's PodGroup, then this is the name of the
-	// ResourceClaim generated and reserved for the PodGroup.
+	// resourceClaimName is the name of the resolved ResourceClaim in the Pod's
+	// namespace. For a shared template, this is the claim generated for the
+	// declaring group. For a direct reference inherited from a CompositePodGroup,
+	// this is the name from the Pod's spec.
 	//
 	// If this is unset, then generating a ResourceClaim was not
 	// necessary. The pod.spec.resourceClaims entry can be ignored in
@@ -5028,6 +5014,13 @@ type PodResourceClaimStatus struct {
 	//
 	// +optional
 	ResourceClaimName *string `json:"resourceClaimName,omitempty" protobuf:"bytes,2,opt,name=resourceClaimName"`
+
+	// compositePodGroupUID identifies the ancestor for which this claim must be
+	// reserved before the Pod can start. The resource claim controller sets
+	// this field only for claims inherited from a CompositePodGroup.
+	// +optional
+	// +featureGate=DRAWorkloadResourceClaims
+	CompositePodGroupUID *types.UID `json:"compositePodGroupUID,omitempty" protobuf:"bytes,3,opt,name=compositePodGroupUID"`
 }
 
 // PodExtendedResourceClaimStatus is stored in the PodStatus for the extended

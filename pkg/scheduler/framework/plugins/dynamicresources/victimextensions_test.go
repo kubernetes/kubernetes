@@ -737,7 +737,7 @@ func testPodGroupPostFilterDeallocatesVictimClaim(tCtx ktesting.TContext) {
 		claim.Status.ReservedFor = nil
 	})
 
-	userClaims, err := testCtx.p.podResourceClaims(victim)
+	userClaims, _, err := testCtx.p.podResourceClaims(victim)
 	tCtx.ExpectNoError(err)
 	podGroupCycleState := framework.NewCycleState()
 	podGroupCycleState.Write(stateKey, &podGroupStateData{

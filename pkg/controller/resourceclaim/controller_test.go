@@ -27,6 +27,7 @@ import (
 
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	resourcelisters "k8s.io/client-go/listers/resource/v1"
@@ -119,6 +121,7 @@ var (
 	testPodWithPodGroupAndNodeName = podInPodGroup(testPodWithNodeName, testPodName, testPodGroupName)
 	adminAccessFeatureOffError     = "admin access is requested, but the feature is disabled"
 
+	compositeClaimsEnabled                               = controllerFeatures{GenericWorkload: true, WorkloadResourceClaims: true, CompositePodGroup: true}
 	allPossibleFeatures                                  = expandedControllerFeatures(nil, nil, nil, nil)
 	adminAccessDisabled                                  = expandedControllerFeatures(new(false), nil, nil, nil)
 	adminAccessEnabled                                   = expandedControllerFeatures(new(true), nil, nil, nil)
@@ -130,6 +133,248 @@ var (
 )
 
 func TestSyncHandler(t *testing.T) { testSyncHandler(ktesting.Init(t)) }
+
+func setupCompositeController(tCtx ktesting.TContext, client *fake.Clientset, gates controllerFeatures) *Controller {
+	tCtx.Helper()
+	factory := informers.NewSharedInformerFactory(client, controller.NoResyncPeriodFunc())
+	setupMetrics()
+	ec, err := newControllerWithFeatures(tCtx.Logger(), client, factory.Core().V1().Pods(), factory.Scheduling().V1beta1(),
+		factory.Resource().V1().ResourceClaims(), factory.Resource().V1().ResourceClaimTemplates(),
+		gates)
+	require.NoError(tCtx, err)
+	tCtx.Cleanup(ec.queue.ShutDown)
+	factory.StartWithContext(tCtx)
+	tCtx.Cleanup(func() {
+		tCtx.Cancel("stopping informers")
+		factory.Shutdown()
+	})
+	factory.WaitForCacheSyncWithContext(tCtx)
+	return ec
+}
+
+// Existing groups can retain their declarations and parent links when
+// either feature is disabled. Private templates must keep working.
+func TestCompositeClaimFeatureDisabled(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		gates   controllerFeatures
+		private bool
+	}{
+		{"parent unavailable", controllerFeatures{GenericWorkload: true, WorkloadResourceClaims: true}, false},
+		{"sharing disabled", controllerFeatures{GenericWorkload: true, CompositePodGroup: true}, false},
+		{"private template", controllerFeatures{GenericWorkload: true, CompositePodGroup: true}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			group := &schedulingapi.CompositePodGroup{ObjectMeta: metav1.ObjectMeta{Name: "inference", Namespace: testNamespace, UID: "parent"}}
+			if !test.private {
+				group.Spec.ResourceClaims = testPodGroupWithResource.Spec.ResourceClaims
+			}
+			leaf := makePodGroup("prefill", testNamespace, "prefill")
+			leaf.Spec.ParentCompositePodGroupName = &group.Name
+			pod := podInPodGroup(testPodWithResource, "prefill-0", leaf.Name)
+			client := createTestClient(group, leaf, pod, template.DeepCopy())
+			ec := setupCompositeController(tCtx, client, test.gates)
+			needsWork, reason := ec.podNeedsWork(pod)
+			assert.Equal(t, test.private, needsWork, reason)
+			// The Pod might already have been queued when the controller started.
+			err := ec.syncHandler(tCtx, podKey(pod))
+			claims, listErr := client.ResourceV1().ResourceClaims(testNamespace).List(tCtx, metav1.ListOptions{})
+			require.NoError(t, listErr)
+			if test.private {
+				require.NoError(t, err)
+				require.Len(t, claims.Items, 1)
+				assert.True(t, metav1.IsControlledBy(&claims.Items[0], pod))
+			} else {
+				require.ErrorAs(t, err, &nonRetryableError{})
+				assert.Empty(t, claims.Items)
+			}
+		})
+	}
+}
+
+// The claim and group watches can advance independently during a delete
+// and recreate. Either object can reach the cache first.
+func TestCompositeClaimRecreatedGroup(t *testing.T) {
+	for _, current := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reservation-current=%t", current), func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			group := &schedulingapi.CompositePodGroup{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "inference", UID: "new"},
+			}
+			claim := testClaimAllocated.DeepCopy()
+			claim.OwnerReferences = nil
+			claim.Finalizers = []string{resourceapi.Finalizer}
+			group.Spec.ResourceClaims = []schedulingapi.PodGroupResourceClaim{{Name: podResourceClaimName, ResourceClaimName: &claim.Name}}
+			reservation := resourceapi.ResourceClaimConsumerReference{APIGroup: schedulingapi.GroupName, Resource: "compositepodgroups", Name: group.Name, UID: group.UID}
+			if !current {
+				reservation.UID = "old"
+			}
+			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{reservation}
+			client := createTestClient(group, claim)
+			ec := setupCompositeController(tCtx, client, compositeClaimsEnabled)
+			if current {
+				stale := group.DeepCopy()
+				stale.UID = "old"
+				require.NoError(t, ec.compositeIndexer.Update(stale))
+			}
+			require.NoError(t, ec.syncClaim(tCtx, claim.Namespace, claim.Name))
+			got, err := client.ResourceV1().ResourceClaims(testNamespace).Get(tCtx, claim.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if current {
+				assert.Equal(t, claim.Status, got.Status)
+				assert.Equal(t, claim.Finalizers, got.Finalizers)
+			} else {
+				assert.Empty(t, got.Status.ReservedFor)
+				assert.Nil(t, got.Status.Allocation)
+				assert.Empty(t, got.Finalizers)
+			}
+		})
+	}
+}
+
+// The Pod watch can reach the controller while the group cache still shows
+// the previous owner. A replacement group may no longer declare the claim.
+func TestCompositeClaimNoLongerInherited(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	pod := testPodWithPodGroupResource.DeepCopy()
+	pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: podResourceClaimName, ResourceClaimName: &testClaim.Name}}
+	leaf := testPodGroup.DeepCopy()
+	leaf.Spec.ParentCompositePodGroupName = new("inference")
+	group := &schedulingapi.CompositePodGroup{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "inference", UID: "new"}}
+	client := fake.NewClientset(pod, leaf, group)
+	pods := client.CoreV1().Pods(testNamespace)
+	stale := corev1apply.PodResourceClaimStatus().WithName(podResourceClaimName).WithResourceClaimName(testClaim.Name).WithCompositePodGroupUID("old")
+	apply := corev1apply.Pod(pod.Name, pod.Namespace).WithStatus(corev1apply.PodStatus().WithResourceClaimStatuses(stale))
+	pod, err := pods.ApplyStatus(tCtx, apply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+	require.NoError(t, err)
+	ec := setupCompositeController(tCtx, client, compositeClaimsEnabled)
+
+	needsWork, reason := ec.podNeedsWork(pod)
+	assert.True(t, needsWork, reason)
+	require.NoError(t, ec.syncPod(tCtx, pod.Namespace, pod.Name))
+	updated, err := pods.Get(tCtx, pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, updated.Status.ResourceClaimStatuses)
+}
+
+func TestCompositeClaimPreservesSkippedTemplate(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	group := &schedulingapi.CompositePodGroup{ObjectMeta: metav1.ObjectMeta{Name: "inference", Namespace: testNamespace, UID: "parent"}}
+	group.Spec.ResourceClaims = testPodGroupWithResource.Spec.ResourceClaims
+	group.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{{Name: podResourceClaimName, ResourceClaimName: &testClaim.Name}}
+	leaf := makePodGroup("prefill", testNamespace, "prefill")
+	leaf.Spec.ParentCompositePodGroupName = &group.Name
+	pod := podInPodGroup(testPodWithResource, "prefill-0", leaf.Name)
+	skipped := v1.PodResourceClaim{Name: "skipped", ResourceClaimTemplateName: &template.Name}
+	pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, skipped)
+	// Apply by the same manager so that the second write prunes omitted fields.
+	client := fake.NewClientset(group, leaf, pod)
+	pods := client.CoreV1().Pods(testNamespace)
+	apply := corev1apply.Pod(pod.Name, pod.Namespace).WithStatus(corev1apply.PodStatus().WithResourceClaimStatuses(corev1apply.PodResourceClaimStatus().WithName(skipped.Name)))
+	_, err := pods.ApplyStatus(tCtx, apply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+	require.NoError(t, err)
+	ec := setupCompositeController(tCtx, client, compositeClaimsEnabled)
+	require.NoError(t, ec.syncHandler(tCtx, podKey(pod)))
+	updated, err := pods.Get(tCtx, pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []v1.PodResourceClaimStatus{
+		{Name: skipped.Name},
+		{Name: podResourceClaimName, ResourceClaimName: &testClaim.Name, CompositePodGroupUID: &group.UID},
+	}, updated.Status.ResourceClaimStatuses)
+}
+
+// A group can explicitly skip a template. A second, unresolved template
+// must not turn that decision back into a request for a device.
+func TestCompositeClaimSkippedByGroup(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	group := &schedulingapi.CompositePodGroup{ObjectMeta: metav1.ObjectMeta{Name: "inference", Namespace: testNamespace, UID: "parent"}}
+	group.Spec.ResourceClaims = []schedulingapi.PodGroupResourceClaim{
+		*makePodGroupResourceClaim(podResourceClaimName, templateName),
+		*makePodGroupResourceClaim("other", templateName),
+	}
+	skipped := schedulingapi.PodGroupResourceClaimStatus{Name: podResourceClaimName}
+	group.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{skipped}
+	leaf := testPodGroup.DeepCopy()
+	leaf.Spec.ParentCompositePodGroupName = &group.Name
+	pod := testPodWithPodGroupResource.DeepCopy()
+	client := createTestClient(group, leaf, pod, template.DeepCopy())
+	ec := setupCompositeController(tCtx, client, compositeClaimsEnabled)
+
+	require.NoError(t, ec.syncPod(tCtx, pod.Namespace, pod.Name))
+	updatedPod, err := client.CoreV1().Pods(testNamespace).Get(tCtx, pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []v1.PodResourceClaimStatus{{Name: skipped.Name}}, updatedPod.Status.ResourceClaimStatuses)
+	require.NoError(t, ec.syncComposite(tCtx, group.Namespace, group.Name))
+	claims, err := client.ResourceV1().ResourceClaims(testNamespace).List(tCtx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, claims.Items, 1)
+	updated, err := client.SchedulingV1beta1().CompositePodGroups(testNamespace).Get(tCtx, group.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []schedulingapi.PodGroupResourceClaimStatus{
+		skipped, {Name: "other", ResourceClaimName: &claims.Items[0].Name},
+	}, updated.Status.ResourceClaimStatuses)
+}
+
+// A delete notification can arrive before the controller sees its own
+// Create response. The mutation cache must not resurrect the deleted claim.
+func TestCompositeClaimDeletedDuringCreate(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	group := &schedulingapi.CompositePodGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "parent", UID: "parent-uid"},
+		Spec:       schedulingapi.CompositePodGroupSpec{ResourceClaims: testPodGroupWithResource.Spec.ResourceClaims},
+	}
+	owner := metav1.NewControllerRef(group, schedulingapi.SchemeGroupVersion.WithKind("CompositePodGroup"))
+	deleted := makeTemplatedClaim(podResourceClaimName, "deleted", testNamespace, 1, owner, nil)
+	deleted.UID = "deleted"
+	group.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{{Name: podResourceClaimName, ResourceClaimName: &deleted.Name}}
+	client := createTestClient(group, template.DeepCopy())
+	ec := setupCompositeController(tCtx, client, compositeClaimsEnabled)
+	ec.enqueueResourceClaim(tCtx.Logger(), deleted, nil)
+	ec.claimCache.Mutation(deleted)
+	require.NoError(t, ec.syncComposite(tCtx, group.Namespace, group.Name))
+
+	claims, err := client.ResourceV1().ResourceClaims(testNamespace).List(tCtx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, claims.Items, 1)
+	updated, err := client.SchedulingV1beta1().CompositePodGroups(testNamespace).Get(tCtx, group.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, updated.Status.ResourceClaimStatuses, 1)
+	assert.Equal(t, &claims.Items[0].Name, updated.Status.ResourceClaimStatuses[0].ResourceClaimName)
+}
+
+// Losing the status write after a successful Create must not cause the
+// controller to instantiate another device claim on retry.
+func TestCompositeClaimStatusRetry(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	group := &schedulingapi.CompositePodGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "parent", UID: "parent-uid"},
+		Spec:       schedulingapi.CompositePodGroupSpec{ResourceClaims: testPodGroupWithResource.Spec.ResourceClaims},
+	}
+	client := createTestClient(group, template.DeepCopy())
+	failure := errors.New("status unavailable")
+	failNext := true
+	client.PrependReactor("patch", "compositepodgroups", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "status" && failNext {
+			failNext = false
+			return true, nil, failure
+		}
+		return false, nil, nil
+	})
+	ec := setupCompositeController(tCtx, client, compositeClaimsEnabled)
+	key := compositeKeyPrefix + testNamespace + "/" + group.Name
+	require.ErrorIs(t, ec.syncHandler(tCtx, key), failure)
+	require.NoError(t, ec.syncHandler(tCtx, key))
+	claims, err := client.ResourceV1().ResourceClaims(testNamespace).List(tCtx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, claims.Items, 1)
+	assert.True(t, metav1.IsControlledBy(&claims.Items[0], group))
+	updated, err := client.SchedulingV1beta1().CompositePodGroups(testNamespace).Get(tCtx, group.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []schedulingapi.PodGroupResourceClaimStatus{{
+		Name: podResourceClaimName, ResourceClaimName: &claims.Items[0].Name,
+	}}, updated.Status.ResourceClaimStatuses)
+}
 
 // TestCreateClaimDoesNotMutateTemplate verifies that creating a ResourceClaim
 // from a ResourceClaimTemplate with pre-existing annotations copies the map and
@@ -153,12 +398,11 @@ func TestCreateClaimDoesNotMutateTemplate(t *testing.T) {
 			fakeKubeClient := createTestClient(tc.trigger, template)
 			informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
 			podInformer := informerFactory.Core().V1().Pods()
-			podGroupInformer := informerFactory.Scheduling().V1beta1().PodGroups()
 			claimInformer := informerFactory.Resource().V1().ResourceClaims()
 			templateInformer := informerFactory.Resource().V1().ResourceClaimTemplates()
 			setupMetrics()
 
-			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient, podInformer, podGroupInformer, claimInformer, templateInformer, tc.features)
+			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient, podInformer, informerFactory.Scheduling().V1beta1(), claimInformer, templateInformer, tc.features)
 			if err != nil {
 				tCtx.Fatalf("error creating controller: %v", err)
 			}
@@ -1119,12 +1363,11 @@ func testSyncHandler(tCtx ktesting.TContext) {
 			})
 			informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
 			podInformer := informerFactory.Core().V1().Pods()
-			podGroupInformer := informerFactory.Scheduling().V1beta1().PodGroups()
 			claimInformer := informerFactory.Resource().V1().ResourceClaims()
 			templateInformer := informerFactory.Resource().V1().ResourceClaimTemplates()
 			setupMetrics()
 
-			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient, podInformer, podGroupInformer, claimInformer, templateInformer, features)
+			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient, podInformer, informerFactory.Scheduling().V1beta1(), claimInformer, templateInformer, features)
 			if err != nil {
 				tCtx.Fatalf("error creating ephemeral controller : %v", err)
 			}
@@ -1300,7 +1543,7 @@ func testClaimExists(tCtx ktesting.TContext) {
 			informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
 			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient,
 				informerFactory.Core().V1().Pods(),
-				informerFactory.Scheduling().V1beta1().PodGroups(),
+				informerFactory.Scheduling().V1beta1(),
 				informerFactory.Resource().V1().ResourceClaims(),
 				informerFactory.Resource().V1().ResourceClaimTemplates(),
 				controllerFeatures{})
@@ -1369,6 +1612,28 @@ func testEventHandlers(tCtx ktesting.TContext) {
 	templatedOtherClaimKey := templatedTestClaimKey + "2"
 	extendedResourceTemplatedClaimKey := claimKeyPrefix + testNamespace + "/" + testPodName + "-extended-resources--1"
 
+	compositeFeatures := []controllerFeatures{compositeClaimsEnabled}
+	parent := &schedulingapi.CompositePodGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "parent", UID: "old"},
+		Spec: schedulingapi.CompositePodGroupSpec{ResourceClaims: []schedulingapi.PodGroupResourceClaim{
+			{Name: podResourceClaimName, ResourceClaimName: &testClaim.Name},
+		}},
+	}
+	parentKey := compositeKeyPrefix + testNamespace + "/" + parent.Name
+	leaf := testPodGroup.DeepCopy()
+	leaf.Spec.ParentCompositePodGroupName = &parent.Name
+	leaf.UID = "replacement"
+	member := testPodWithPodGroupResource.DeepCopy()
+	member.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: podResourceClaimName, ResourceClaimName: &testClaim.Name}}
+	replacement := parent.DeepCopy()
+	replacement.UID = "new"
+	replacement.Spec.ResourceClaims = testPodGroupWithResource.Spec.ResourceClaims
+
+	generated := makeClaim(testClaim.Name, testNamespace, metav1.NewControllerRef(parent, schedulingapi.SchemeGroupVersion.WithKind("CompositePodGroup")))
+	generated.UID = "generated"
+	unrelated := makeClaim(generated.Name, testNamespace, nil)
+	unrelated.UID = "unrelated"
+
 	otherNSTemplate := makeTemplate(templateName, otherNamespace, nil)
 
 	otherNSPod := makePod("fake-1", otherNamespace, "uidpod2", *makePodResourceClaim(podResourceClaimName, templateName))
@@ -1411,6 +1676,28 @@ func testEventHandlers(tCtx ktesting.TContext) {
 		expectedIndexedPodsByResourceClaimTemplate []string
 	}{
 		"nothing": {},
+		// The informer may coalesce a delete and a create into one update.
+		"replace-composite-with-empty-status": {
+			featureCombinations: compositeFeatures,
+			initialObjects:      []runtime.Object{parent},
+			updateObjects:       []object{replacement},
+			expectedKeys:        []string{testClaimKey, parentKey},
+		},
+		"replace-leaf-inheriting-claim": {
+			featureCombinations: compositeFeatures,
+			initialObjects:      []runtime.Object{testPodGroup, parent, member},
+			updateObjects:       []object{leaf},
+			expectedKeys:        []string{testPodKey},
+		},
+		"replace-claim-generated-for-composite": {
+			featureCombinations: compositeFeatures,
+			initialObjects:      []runtime.Object{generated},
+			updateObjects:       []object{unrelated},
+			expectedKeys:        []string{testClaimKey, parentKey},
+			expectedMetrics: map[controllermetrics.NumResourceClaimLabels]float64{
+				{Allocated: "false", AdminAccess: "false"}: 1,
+			},
+		},
 		"new-claim": {
 			createObjects: []object{testClaim},
 			expectedKeys:  []string{testClaimKey},
@@ -1669,12 +1956,11 @@ func testEventHandlers(tCtx ktesting.TContext) {
 			fakeKubeClient := createTestClient(test.initialObjects...)
 			informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
 			podInformer := informerFactory.Core().V1().Pods()
-			podGroupInformer := informerFactory.Scheduling().V1beta1().PodGroups()
 			claimInformer := informerFactory.Resource().V1().ResourceClaims()
 			templateInformer := informerFactory.Resource().V1().ResourceClaimTemplates()
 			setupMetrics()
 
-			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient, podInformer, podGroupInformer, claimInformer, templateInformer, features)
+			ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient, podInformer, informerFactory.Scheduling().V1beta1(), claimInformer, templateInformer, features)
 			tCtx.ExpectNoError(err, "creating ephemeral controller")
 			tCtx.Cleanup(ec.queue.ShutDown)
 
@@ -1699,6 +1985,8 @@ func testEventHandlers(tCtx ktesting.TContext) {
 					return v1.SchemeGroupVersion.WithResource("pods")
 				case *schedulingapi.PodGroup:
 					return schedulingapi.SchemeGroupVersion.WithResource("podgroups")
+				case *schedulingapi.CompositePodGroup:
+					return schedulingapi.SchemeGroupVersion.WithResource("compositepodgroups")
 				case *resourceapi.ResourceClaim:
 					return resourceapi.SchemeGroupVersion.WithResource("resourceclaims")
 				case *resourceapi.ResourceClaimTemplate:

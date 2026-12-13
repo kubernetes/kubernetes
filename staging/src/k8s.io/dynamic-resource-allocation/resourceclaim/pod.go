@@ -78,7 +78,8 @@ func PodStatusEqual(statusA, statusB []corev1.PodResourceClaimStatus) bool {
 		if statusA[i].Name != statusB[i].Name {
 			return false
 		}
-		if !ptr.Equal(statusA[i].ResourceClaimName, statusB[i].ResourceClaimName) {
+		if !ptr.Equal(statusA[i].ResourceClaimName, statusB[i].ResourceClaimName) ||
+			!ptr.Equal(statusA[i].CompositePodGroupUID, statusB[i].CompositePodGroupUID) {
 			return false
 		}
 	}

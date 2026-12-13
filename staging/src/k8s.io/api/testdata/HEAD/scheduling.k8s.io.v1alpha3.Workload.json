@@ -135,6 +135,13 @@
             "priority": 7,
             "preemptionPolicy": "preemptionPolicyValue"
           }
+        ],
+        "resourceClaims": [
+          {
+            "name": "nameValue",
+            "resourceClaimName": "resourceClaimNameValue",
+            "resourceClaimTemplateName": "resourceClaimTemplateNameValue"
+          }
         ]
       }
     ]

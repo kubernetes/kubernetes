@@ -57,6 +57,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		Verb:              "create",
 	})
 
+	claimsPath := field.NewPath("spec", "compositePodGroupTemplates").Index(0).Child("resourceClaims")
 	testCases := map[string]struct {
 		input                           scheduling.Workload
 		enableTopologyAwareScheduling   bool
@@ -64,6 +65,40 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		enableCompositePodGroup         bool
 		expectedErrs                    field.ErrorList
 	}{
+		"invalid composite claim sources and names": {
+			input: mkValidWorkload(addCompositePodGroupTemplate(), setCompositeClaims(
+				scheduling.PodGroupResourceClaim{Name: "both", ResourceClaimName: new("claim"), ResourceClaimTemplateName: new("template")},
+				scheduling.PodGroupResourceClaim{Name: "bad/name", ResourceClaimName: new("bad/ref")},
+				scheduling.PodGroupResourceClaim{ResourceClaimTemplateName: new("bad/template")},
+			)),
+			enableTopologyAwareScheduling:   true,
+			enableCompositePodGroup:         true,
+			enableDRAWorkloadResourceClaims: true,
+			expectedErrs: field.ErrorList{
+				field.Invalid(claimsPath.Index(0), nil, "").WithOrigin("union"),
+				field.Invalid(claimsPath.Index(1).Child("name"), nil, "").WithOrigin("format=k8s-short-name"),
+				field.Invalid(claimsPath.Index(1).Child("resourceClaimName"), nil, "").WithOrigin("format=k8s-long-name"),
+				field.Required(claimsPath.Index(2).Child("name"), ""),
+				field.Invalid(claimsPath.Index(2).Child("resourceClaimTemplateName"), nil, "").WithOrigin("format=k8s-long-name"),
+			},
+		},
+		"duplicate composite claim name": {
+			input: mkValidWorkload(addCompositePodGroupTemplate(), setCompositeClaims(
+				scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimName: new("claim")},
+				scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimTemplateName: new("template")},
+			)),
+			enableTopologyAwareScheduling:   true,
+			enableCompositePodGroup:         true,
+			enableDRAWorkloadResourceClaims: true,
+			expectedErrs:                    field.ErrorList{field.Duplicate(claimsPath.Index(1), nil)},
+		},
+		"too many composite claims": {
+			input:                           mkValidWorkload(addCompositePodGroupTemplate(), setCompositeClaims(manyCompositeClaims()...)),
+			enableTopologyAwareScheduling:   true,
+			enableCompositePodGroup:         true,
+			enableDRAWorkloadResourceClaims: true,
+			expectedErrs:                    field.ErrorList{field.TooMany(claimsPath, scheduling.MaxPodGroupResourceClaims+1, scheduling.MaxPodGroupResourceClaims).WithOrigin("maxItems")},
+		},
 		"valid": {
 			input: mkValidWorkload(),
 		},
@@ -967,6 +1002,16 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 		enableCompositePodGroup         bool
 		expectedErrs                    field.ErrorList
 	}{
+		"composite claims are immutable": {
+			oldObj: mkValidWorkload(addCompositePodGroupTemplate(), setResourceVersion("1")),
+			updateObj: mkValidWorkload(addCompositePodGroupTemplate(), setResourceVersion("1"), setCompositeClaims(
+				scheduling.PodGroupResourceClaim{Name: "fabric", ResourceClaimName: new("claim")},
+			)),
+			enableTopologyAwareScheduling:   true,
+			enableCompositePodGroup:         true,
+			enableDRAWorkloadResourceClaims: true,
+			expectedErrs:                    field.ErrorList{field.Invalid(field.NewPath("spec", "compositePodGroupTemplates").Index(0).Child("resourceClaims"), nil, "").WithOrigin("immutable")},
+		},
 		"valid update": {
 			oldObj:    mkValidWorkload(setResourceVersion("1")),
 			updateObj: mkValidWorkload(setResourceVersion("1"), setLabel("foo", "bar")),
@@ -2523,4 +2568,18 @@ func setLabel(k, v string) func(obj *scheduling.Workload) {
 		}
 		obj.Labels[k] = v
 	}
+}
+
+func setCompositeClaims(claims ...scheduling.PodGroupResourceClaim) func(*scheduling.Workload) {
+	return func(obj *scheduling.Workload) {
+		obj.Spec.CompositePodGroupTemplates[0].ResourceClaims = claims
+	}
+}
+
+func manyCompositeClaims() []scheduling.PodGroupResourceClaim {
+	claims := make([]scheduling.PodGroupResourceClaim, scheduling.MaxPodGroupResourceClaims+1)
+	for i := range claims {
+		claims[i] = scheduling.PodGroupResourceClaim{Name: fmt.Sprintf("claim-%d", i), ResourceClaimTemplateName: new("template")}
+	}
+	return claims
 }

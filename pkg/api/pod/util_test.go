@@ -30,6 +30,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -6632,4 +6633,19 @@ func TestIsSupportedDynamicVolumeSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDropDisabledCompositePodGroupUID(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CompositePodGroup, false)
+	current := &api.PodStatus{ResourceClaimStatuses: []api.PodResourceClaimStatus{
+		{Name: "existing", ResourceClaimName: ptr.To("fabric"), CompositePodGroupUID: ptr.To(types.UID("parent"))},
+	}}
+	update := current.DeepCopy()
+	update.ResourceClaimStatuses = append(update.ResourceClaimStatuses, api.PodResourceClaimStatus{
+		Name: "new", ResourceClaimName: ptr.To("other"), CompositePodGroupUID: ptr.To(types.UID("parent")),
+	})
+	dropDisabledPodStatusFields(update, current, &api.PodSpec{}, &api.PodSpec{})
+	assert.Equal(t, current.ResourceClaimStatuses[0], update.ResourceClaimStatuses[0])
+	assert.Nil(t, update.ResourceClaimStatuses[1].CompositePodGroupUID)
+	assert.Equal(t, "other", *update.ResourceClaimStatuses[1].ResourceClaimName)
 }

@@ -1542,7 +1542,8 @@ status:
   reason: reasonValue
   resize: resizeValue
   resourceClaimStatuses:
-  - name: nameValue
+  - compositePodGroupUID: compositePodGroupUIDValue
+    name: nameValue
     resourceClaimName: resourceClaimNameValue
   resources:
     claims:

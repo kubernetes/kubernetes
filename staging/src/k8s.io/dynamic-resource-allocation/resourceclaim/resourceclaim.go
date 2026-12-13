@@ -33,6 +33,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 )
 
@@ -46,6 +47,11 @@ var (
 	// ErrClaimNotFound is wrapped by the actual errors returned by Name and
 	// indicates that the claim has not been created yet.
 	ErrClaimNotFound = errors.New("ResourceClaim not created yet")
+
+	// ErrStaleCompositeClaim means the Pod still references a group that
+	// no longer declares this claim. The controller must clear the entry
+	// before the claim can be resolved against the new hierarchy.
+	ErrStaleCompositeClaim = errors.New("claim is no longer inherited from a CompositePodGroup")
 )
 
 // Name returns the name of the ResourceClaim object that gets referenced by or
@@ -82,6 +88,18 @@ func Name(pod *v1.Pod, podClaim *v1.PodResourceClaim) (name *string, mustCheckOw
 	}
 }
 
+// GroupClaimName looks up a template request in a PodGroup or CompositePodGroup.
+// An absent entry is pending. A present entry with a nil name is an explicit
+// decision to skip generation.
+func GroupClaimName(statuses []schedulingapi.PodGroupResourceClaimStatus, name string) (*string, bool) {
+	for _, status := range statuses {
+		if status.Name == name {
+			return status.ResourceClaimName, true
+		}
+	}
+	return nil, false
+}
+
 // NameFromPodGroup returns the name of the ResourceClaim object that gets
 // referenced by or created for the PodGroupResourceClaim. Three different
 // results are possible:
@@ -104,10 +122,8 @@ func NameFromPodGroup(podGroup *schedulingapi.PodGroup, podGroupClaim *schedulin
 	case podGroupClaim.ResourceClaimName != nil:
 		return podGroupClaim.ResourceClaimName, false, nil
 	case podGroupClaim.ResourceClaimTemplateName != nil:
-		for _, status := range podGroup.Status.ResourceClaimStatuses {
-			if status.Name == podGroupClaim.Name {
-				return status.ResourceClaimName, true, nil
-			}
+		if name, found := GroupClaimName(podGroup.Status.ResourceClaimStatuses, podGroupClaim.Name); found {
+			return name, true, nil
 		}
 		return nil, false, fmt.Errorf("PodGroup %s/%s: %w", podGroup.Namespace, podGroup.Name, ErrClaimNotFound)
 	default:
@@ -116,7 +132,7 @@ func NameFromPodGroup(podGroup *schedulingapi.PodGroup, podGroupClaim *schedulin
 }
 
 // IsForPod checks that the ResourceClaim is the one that was created for the
-// Pod or, if acceptPodGroupOwner is true, its PodGroup. PodGroup owners should
+// Pod or, if acceptPodGroupOwner is true, an ancestor group. Group owners should
 // only be considered when the DRAWorkloadResourceClaims feature gate is
 // enabled. It returns an error that is informative enough to be returned by the
 // caller without adding further details about the Pod or ResourceClaim.
@@ -129,6 +145,11 @@ func IsForPod(pod *v1.Pod, claim *resourceapi.ResourceClaim, acceptPodGroupOwner
 	}
 	if !metav1.IsControlledBy(claim, pod) {
 		if acceptPodGroupOwner && pod.Spec.SchedulingGroup != nil && pod.Spec.SchedulingGroup.PodGroupName != nil {
+			if owner := metav1.GetControllerOfNoCopy(claim); owner != nil &&
+				owner.Kind == "CompositePodGroup" && strings.HasPrefix(owner.APIVersion, schedulingAPIGroupPrefix) &&
+				ptr.Equal(compositeClaimUID(pod, claim.Name), &owner.UID) {
+				return nil
+			}
 			if !isForPodGroupByPod(pod, claim) {
 				return fmt.Errorf("ResourceClaim %s/%s was not created for Pod %s/%s (neither Pod nor PodGroup %s is the owner)", claim.Namespace, claim.Name, pod.Namespace, pod.Name, *pod.Spec.SchedulingGroup.PodGroupName)
 			}
@@ -172,13 +193,18 @@ func isForPodGroupByPod(pod *v1.Pod, claim *resourceapi.ResourceClaim) bool {
 		strings.HasPrefix(controller.APIVersion, schedulingAPIGroupPrefix)
 }
 
-// IsReservedForPod checks whether a claim lists the Pod as one
-// of the objects that the claim was reserved for. When the
-// acceptPodGroupReservation parameter is true, it also returns true when the
-// claim lists the Pod's PodGroup as one of the objects that the claim was
-// reserved for. The acceptPodGroupReservation parameter should only be set when
-// the DRAWorkloadResourceClaims feature is enabled.
+// IsReservedForPod checks the reservation for a Pod, including group
+// reservations when DRAWorkloadResourceClaims is enabled. For an inherited
+// claim the declaring group must hold the reservation: a reservation for
+// just one Pod would end when that Pod exits.
 func IsReservedForPod(pod *v1.Pod, claim *resourceapi.ResourceClaim, acceptPodGroupReservation bool) bool {
+	if acceptPodGroupReservation {
+		if uid := compositeClaimUID(pod, claim.Name); uid != nil {
+			return slices.ContainsFunc(claim.Status.ReservedFor, func(consumer resourceapi.ResourceClaimConsumerReference) bool {
+				return IsCompositeConsumer(consumer) && consumer.UID == *uid
+			})
+		}
+	}
 	for _, reserved := range claim.Status.ReservedFor {
 		if reserved.UID == pod.UID {
 			return true
@@ -194,6 +220,114 @@ func IsReservedForPod(pod *v1.Pod, claim *resourceapi.ResourceClaim, acceptPodGr
 		}
 	}
 	return false
+}
+
+// A group name alone cannot distinguish a replacement group.
+func compositeClaimUID(pod *v1.Pod, claimName string) *types.UID {
+	if pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
+		return nil
+	}
+	for _, status := range pod.Status.ResourceClaimStatuses {
+		if status.CompositePodGroupUID != nil && status.ResourceClaimName != nil && *status.ResourceClaimName == claimName {
+			return status.CompositePodGroupUID
+		}
+	}
+	return nil
+}
+
+// ResolveBinding resolves a Pod claim against the leaf PodGroup and its
+// ancestors. A non-nil status must be published on the Pod before the
+// scheduler can bind it. A missing ancestor is an error, not permission
+// to instantiate a private claim.
+func ResolveBinding(pod *v1.Pod, podGroup *schedulingapi.PodGroup, claim *v1.PodResourceClaim, get func(namespace, name string) (*schedulingapi.CompositePodGroup, error)) (resourceapi.ResourceClaimConsumerReference, *v1.PodResourceClaimStatus, error) {
+	consumer, err := BindTo(pod, podGroup, claim)
+	if err != nil {
+		return consumer, nil, err
+	}
+	group, err := compositeClaimOwner(podGroup, claim, get)
+	if err != nil {
+		return consumer, nil, err
+	}
+	if group == nil {
+		for _, status := range pod.Status.ResourceClaimStatuses {
+			if status.Name == claim.Name && status.CompositePodGroupUID != nil {
+				return consumer, nil, fmt.Errorf("Pod %s/%s claim %q: %w", pod.Namespace, pod.Name, claim.Name, ErrStaleCompositeClaim)
+			}
+		}
+		return consumer, nil, nil
+	}
+	consumer = CompositeConsumer(group)
+	name, uid := claim.ResourceClaimName, &group.UID
+	if name == nil {
+		var found bool
+		name, found = GroupClaimName(group.Status.ResourceClaimStatuses, claim.Name)
+		if !found {
+			return consumer, nil, fmt.Errorf("CompositePodGroup %s/%s claim %q: %w", group.Namespace, group.Name, claim.Name, ErrClaimNotFound)
+		}
+		if name == nil {
+			uid = nil // Skipped templates have no reservation.
+		}
+	}
+	for _, status := range pod.Status.ResourceClaimStatuses {
+		if status.Name == claim.Name && ptr.Equal(status.ResourceClaimName, name) && ptr.Equal(status.CompositePodGroupUID, uid) {
+			return consumer, nil, nil
+		}
+	}
+	return consumer, &v1.PodResourceClaimStatus{Name: claim.Name, ResourceClaimName: name, CompositePodGroupUID: uid}, nil
+}
+
+// compositeClaimOwner resolves a Pod's claim against its group hierarchy.
+// A declaration shadows the same name further up the tree, even if the
+// source differs. A missing ancestor must not cause a private allocation.
+func compositeClaimOwner(podGroup *schedulingapi.PodGroup, claim *v1.PodResourceClaim, get func(namespace, name string) (*schedulingapi.CompositePodGroup, error)) (*schedulingapi.CompositePodGroup, error) {
+	if podGroup == nil || podGroup.Spec.ParentCompositePodGroupName == nil {
+		return nil, nil
+	}
+	for _, local := range podGroup.Spec.ResourceClaims {
+		if local.Name == claim.Name {
+			return nil, nil
+		}
+	}
+	parent := podGroup.Spec.ParentCompositePodGroupName
+	for depth := 1; parent != nil; depth++ {
+		if depth >= schedulingapi.WorkloadMaxTreeDepth {
+			return nil, fmt.Errorf("PodGroup %s/%s exceeds the maximum hierarchy depth", podGroup.Namespace, podGroup.Name)
+		}
+		group, err := get(podGroup.Namespace, *parent)
+		if err != nil {
+			return nil, err
+		}
+		if group.DeletionTimestamp != nil {
+			return nil, fmt.Errorf("CompositePodGroup %s/%s is being deleted", group.Namespace, group.Name)
+		}
+		for _, declared := range group.Spec.ResourceClaims {
+			if declared.Name != claim.Name {
+				continue
+			}
+			if ptr.Equal(declared.ResourceClaimName, claim.ResourceClaimName) &&
+				ptr.Equal(declared.ResourceClaimTemplateName, claim.ResourceClaimTemplateName) {
+				return group, nil
+			}
+			return nil, nil
+		}
+		parent = group.Spec.ParentCompositePodGroupName
+	}
+	return nil, nil
+}
+
+// IsCompositeConsumer reports whether a reservation belongs to a CompositePodGroup.
+func IsCompositeConsumer(consumer resourceapi.ResourceClaimConsumerReference) bool {
+	return consumer.APIGroup == schedulingapi.GroupName && consumer.Resource == "compositepodgroups"
+}
+
+// CompositeConsumer returns the single reservation shared by the subtree.
+func CompositeConsumer(group *schedulingapi.CompositePodGroup) resourceapi.ResourceClaimConsumerReference {
+	return resourceapi.ResourceClaimConsumerReference{
+		APIGroup: schedulingapi.GroupName,
+		Resource: "compositepodgroups",
+		Name:     group.Name,
+		UID:      group.UID,
+	}
 }
 
 // CanBeReserved checks whether the claim could be reserved for another object.

@@ -21,33 +21,25 @@ package v1alpha3
 // PodGroupResourceClaimApplyConfiguration represents a declarative configuration of the PodGroupResourceClaim type for use
 // with apply.
 //
-// PodGroupResourceClaim references exactly one ResourceClaim, either directly
-// or by naming a ResourceClaimTemplate which is then turned into a ResourceClaim
-// for the PodGroup.
-//
-// It adds a name to it that uniquely identifies the ResourceClaim inside the PodGroup.
-// Pods that need access to the ResourceClaim define a matching reference in its
-// own Spec.ResourceClaims. The Pod's claim must match all fields of the
-// PodGroup's claim exactly.
+// PodGroupResourceClaim declares a ResourceClaim shared by the Pods of a
+// PodGroup or CompositePodGroup. A Pod requests it by specifying the same
+// name and source in spec.resourceClaims.
 type PodGroupResourceClaimApplyConfiguration struct {
-	// name uniquely identifies this resource claim inside the PodGroup.
+	// name uniquely identifies this resource claim within the group.
 	// This must be a DNS_LABEL.
 	Name *string `json:"name,omitempty"`
 	// resourceClaimName is the name of a ResourceClaim object in the same
-	// namespace as this PodGroup. The ResourceClaim will be reserved for the
-	// PodGroup instead of its individual pods.
+	// namespace as the group. The group holds the reservation.
 	//
 	// Exactly one of ResourceClaimName and ResourceClaimTemplateName must
 	// be set.
 	ResourceClaimName *string `json:"resourceClaimName,omitempty"`
 	// resourceClaimTemplateName is the name of a ResourceClaimTemplate
-	// object in the same namespace as this PodGroup.
+	// object in the same namespace as the group.
 	//
-	// The template will be used to create a new ResourceClaim, which will
-	// be bound to this PodGroup. When this PodGroup is deleted, the ResourceClaim
-	// will also be deleted. The PodGroup name and resource name, along with a
-	// generated component, will be used to form a unique name for the
-	// ResourceClaim, which will be recorded in podgroup.status.resourceClaimStatuses.
+	// The group owns the generated ResourceClaim. Its name is recorded
+	// in the group's status.resourceClaimStatuses. Deleting the group
+	// also deletes the generated ResourceClaim.
 	//
 	// This field is immutable and no changes will be made to the
 	// corresponding ResourceClaim by the control plane after creating the

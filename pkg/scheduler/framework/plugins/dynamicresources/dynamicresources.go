@@ -183,6 +183,58 @@ func (d *podGroupStateData) Clone() fwk.StateData {
 	return d
 }
 
+// A leaf's CycleState ends before the next leaf is evaluated. The root
+// cycle tracks both pending allocations shared by sibling gangs and the
+// allocated claims that PostFilter may have to release after a failed bind.
+type compositeClaimKey struct {
+	consumer resourceapi.ResourceClaimConsumerReference
+	claimUID types.UID
+}
+
+type compositeClaim struct {
+	claim *resourceapi.ResourceClaim
+	pods  sets.Set[types.UID]
+}
+
+type compositeClaims map[compositeClaimKey]compositeClaim
+
+func (c compositeClaims) Clone() fwk.StateData { return c }
+
+const compositeClaimsKey = stateKey + "/composite"
+
+func getCompositeClaims(root fwk.PodGroupCycleState) (compositeClaims, error) {
+	data, err := root.Read(compositeClaimsKey)
+	if errors.Is(err, fwk.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return data.(compositeClaims), nil
+}
+
+func (d *podGroupStateData) shareClaim(group fwk.PodGroupCycleState, consumer resourceapi.ResourceClaimConsumerReference, claim *resourceapi.ResourceClaim) error {
+	for group.GetParentPlacementCycleState() != nil {
+		group = group.GetParentPlacementCycleState().GetPodGroupCycleState()
+	}
+	shared, err := getCompositeClaims(group)
+	if err != nil {
+		return err
+	}
+	if shared == nil {
+		shared = make(compositeClaims)
+		group.Write(compositeClaimsKey, shared)
+	}
+	key := compositeClaimKey{consumer, claim.UID}
+	entry, found := shared[key]
+	if !found {
+		entry = compositeClaim{claim: claim, pods: sets.New[types.UID]()}
+		shared[key] = entry
+	}
+	d.pendingAllocations[claim.UID] = entry.pods
+	return nil
+}
+
 type informationForClaim struct {
 	// Node selector based on the claim status if allocated.
 	availableOnNodes *nodeaffinity.NodeSelector
@@ -582,77 +634,97 @@ func (pl *DynamicResources) isSchedulableAfterTargetPodUpdate(logger klog.Logger
 	return fwk.Queue, nil
 }
 
-// podResourceClaims returns the ResourceClaims for all pod.Spec.PodResourceClaims.
-func (pl *DynamicResources) podResourceClaims(pod *v1.Pod) ([]*resourceapi.ResourceClaim, error) {
-	claims := make([]*resourceapi.ResourceClaim, 0, len(pod.Spec.ResourceClaims))
-	if err := pl.foreachPodResourceClaim(pod, func(_ string, claim *resourceapi.ResourceClaim) {
-		// We store the pointer as returned by the lister. The
-		// assumption is that if a claim gets modified while our code
-		// runs, the cache will store a new pointer, not mutate the
-		// existing object that we point to here.
-		claims = append(claims, claim)
-	}); err != nil {
-		return nil, err
+// Resolve each claim and its consumer together. A template with a name-only
+// status is skipped, so a claim's index in the store can differ from its
+// index in pod.Spec.ResourceClaims.
+func (pl *DynamicResources) podResourceClaims(pod *v1.Pod) ([]*resourceapi.ResourceClaim, []resourceapi.ResourceClaimConsumerReference, error) {
+	if len(pod.Spec.ResourceClaims) == 0 {
+		return nil, nil, nil
 	}
-	return claims, nil
-}
-
-// podResourceClaimBindings returns a list of references to objects to which
-// each of the Pod's claims should be bound, as recorded in ResourceClaims'
-// Status.ReservedFor. References are either to the Pod itself or its PodGroup.
-func (pl *DynamicResources) podResourceClaimBindings(pod *v1.Pod) ([]resourceapi.ResourceClaimConsumerReference, error) {
 	if !pl.fts.EnableDRAWorkloadResourceClaims {
-		return nil, nil
+		for _, status := range pod.Status.ResourceClaimStatuses {
+			if status.CompositePodGroupUID != nil {
+				return nil, nil, fmt.Errorf("Pod %s/%s has a CompositePodGroup claim %q but DRAWorkloadResourceClaims is disabled", pod.Namespace, pod.Name, status.Name)
+			}
+		}
 	}
-
-	bindings := make([]resourceapi.ResourceClaimConsumerReference, 0, len(pod.Spec.ResourceClaims))
 	podGroup, err := pl.getPodGroupSnapshot(pod)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for _, podClaim := range pod.Spec.ResourceClaims {
-		bindTo, err := resourceclaim.BindTo(pod, podGroup, &podClaim)
+
+	claims := make([]*resourceapi.ResourceClaim, 0, len(pod.Spec.ResourceClaims))
+	var bindings []resourceapi.ResourceClaimConsumerReference
+	for i := range pod.Spec.ResourceClaims {
+		ref := &pod.Spec.ResourceClaims[i]
+		claim, err := pl.podResourceClaim(pod, ref)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		bindings = append(bindings, bindTo)
+		if claim != nil {
+			claims = append(claims, claim)
+		}
+		if podGroup == nil {
+			// claimStore defaults to a Pod reservation.
+			continue
+		}
+		// A skipped template also needs to agree with the group snapshot.
+		consumer, update, err := resourceclaim.ResolveBinding(pod, podGroup, ref, pl.getCompositeSnapshot)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !pl.fts.EnableDRAWorkloadResourceClaims && resourceclaim.IsCompositeConsumer(consumer) {
+			return nil, nil, fmt.Errorf("Pod %s/%s inherits claim %q but DRAWorkloadResourceClaims is disabled", pod.Namespace, pod.Name, ref.Name)
+		}
+		if update != nil {
+			return nil, nil, fmt.Errorf("waiting for Pod %s/%s to reference claim %q of CompositePodGroup %q", pod.Namespace, pod.Name, ref.Name, consumer.Name)
+		}
+		if claim == nil || !pl.fts.EnableDRAWorkloadResourceClaims {
+			continue
+		}
+		if bindings == nil {
+			bindings = make([]resourceapi.ResourceClaimConsumerReference, 0, len(pod.Spec.ResourceClaims)-i)
+		}
+		bindings = append(bindings, consumer)
 	}
-	return bindings, nil
+	return claims, bindings, nil
 }
 
 // foreachPodResourceClaim checks that each ResourceClaim for the pod exists.
 // It calls an optional handler for those claims that it finds.
 func (pl *DynamicResources) foreachPodResourceClaim(pod *v1.Pod, cb func(podResourceName string, claim *resourceapi.ResourceClaim)) error {
-	for _, resource := range pod.Spec.ResourceClaims {
-		claimName, mustCheckOwner, err := resourceclaim.Name(pod, &resource)
+	for i := range pod.Spec.ResourceClaims {
+		ref := &pod.Spec.ResourceClaims[i]
+		claim, err := pl.podResourceClaim(pod, ref)
 		if err != nil {
 			return err
 		}
-		// The claim name might be nil if no underlying resource claim
-		// was generated for the referenced claim. There are valid use
-		// cases when this might happen, so we simply skip it.
-		if claimName == nil {
-			continue
-		}
-		claim, err := pl.draManager.ResourceClaims().Get(pod.Namespace, *claimName)
-		if err != nil {
-			return err
-		}
-
-		if claim.DeletionTimestamp != nil {
-			return fmt.Errorf("resourceclaim %q is being deleted", claim.Name)
-		}
-
-		if mustCheckOwner {
-			if err := resourceclaim.IsForPod(pod, claim, pl.fts.EnableDRAWorkloadResourceClaims); err != nil {
-				return err
-			}
-		}
-		if cb != nil {
-			cb(resource.Name, claim)
+		if claim != nil && cb != nil {
+			cb(ref.Name, claim)
 		}
 	}
 	return nil
+}
+
+// podResourceClaim returns a read-only cache entry or nil for a skipped template.
+func (pl *DynamicResources) podResourceClaim(pod *v1.Pod, ref *v1.PodResourceClaim) (*resourceapi.ResourceClaim, error) {
+	name, mustCheckOwner, err := resourceclaim.Name(pod, ref)
+	if err != nil || name == nil {
+		return nil, err
+	}
+	claim, err := pl.draManager.ResourceClaims().Get(pod.Namespace, *name)
+	if err != nil {
+		return nil, err
+	}
+	if claim.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("resourceclaim %q is being deleted", claim.Name)
+	}
+	if mustCheckOwner {
+		if err := resourceclaim.IsForPod(pod, claim, pl.fts.EnableDRAWorkloadResourceClaims); err != nil {
+			return nil, err
+		}
+	}
+	return claim, nil
 }
 
 // PreFilter invoked at the prefilter extension point to check if pod has all
@@ -682,7 +754,7 @@ func (pl *DynamicResources) PreFilter(ctx context.Context, state fwk.CycleState,
 		podGroupState.podsStateData[types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}] = s
 	}
 
-	userClaims, err := pl.podResourceClaims(pod)
+	userClaims, claimBindings, err := pl.podResourceClaims(pod)
 	if err != nil {
 		return nil, statusUnschedulableAndUnresolvable(logger, err.Error())
 	}
@@ -690,10 +762,6 @@ func (pl *DynamicResources) PreFilter(ctx context.Context, state fwk.CycleState,
 	extendedResourceClaim, status := pl.preFilterExtendedResources(pod, logger, s)
 	if status != nil {
 		return nil, status
-	}
-	claimBindings, err := pl.podResourceClaimBindings(pod)
-	if err != nil {
-		return nil, statusUnschedulableAndUnresolvable(logger, err.Error())
 	}
 	claims := newClaimStore(userClaims, extendedResourceClaim, claimBindings)
 
@@ -723,6 +791,12 @@ func (pl *DynamicResources) PreFilter(ctx context.Context, state fwk.CycleState,
 			return nil, statusUnschedulableAndUnresolvable(logger, "resourceclaim in use", "pod", klog.KObj(pod), "resourceclaim", klog.KObj(claim))
 		}
 
+		if binding := claims.getBinding(index, pod); podGroupState != nil && resourceclaim.IsCompositeConsumer(binding) {
+			if err := podGroupState.shareClaim(state.GetPodGroupCycleState(), binding, claim); err != nil {
+				return nil, statusError(logger, err)
+			}
+		}
+
 		if claim.Status.Allocation != nil {
 			nodeSelector, err := nodeSelectorFromAllocation(claim.Status.Allocation)
 			if err != nil {
@@ -744,15 +818,7 @@ func (pl *DynamicResources) PreFilter(ctx context.Context, state fwk.CycleState,
 			// with pending allocations are not input to the allocator, though
 			// we numClaimsToAllocate increment to create an allocator anyway to
 			// signal that some claims need their status updated in PreBind.
-			//
-			// Currently, sharing is limited to a single PodGroup scheduling
-			// cycle. Ungrouped Pods and Pods across different PodGroup
-			// scheduling cycles cannot share claims with pending allocations
-			// for now to limit potential impact outside of the alpha
-			// GenericWorkload feature gate. Sharing claims this way more
-			// broadly may have benefits:
-			// https://github.com/kubernetes/kubernetes/issues/137932
-			if podGroupState != nil && podGroupState.pendingAllocations[claim.UID] != nil {
+			if podGroupState != nil && len(podGroupState.pendingAllocations[claim.UID]) > 0 {
 				if pendingAllocation := pl.draManager.ResourceClaims().GetPendingAllocation(claim.UID); pendingAllocation != nil {
 					s.informationsForClaim[index].allocation = pendingAllocation
 					nodeSelector, err := nodeSelectorFromAllocation(pendingAllocation)
@@ -1410,7 +1476,12 @@ func (pl *DynamicResources) PodGroupPostFilter(
 	}
 
 	if pgInfo.GetType() == fwk.CompositePodGroupKeyType {
-		logger.V(5).Info("DRA PodGroupPostFilter is not supporting CompositePodGroups", "podGroup", pgInfo.GetName())
+		if pl.fts.EnableDRAWorkloadResourceClaims && pl.fts.EnableCompositePodGroup &&
+			pl.fts.EnableDRADeviceBindingConditions && pl.fts.EnableDRAResourceClaimDeviceStatus {
+			if err := pl.deallocateFailedCompositeClaim(ctx, state); err != nil {
+				return nil, statusError(logger, err)
+			}
+		}
 		return nil, fwk.NewStatus(fwk.Unschedulable)
 	}
 
@@ -1462,6 +1533,54 @@ func (pl *DynamicResources) PodGroupPostFilter(
 	}
 
 	return nil, fwk.NewStatus(fwk.Unschedulable, "deallocation and deletion of ResourceClaims completed")
+}
+
+// A PreBind failure can leave a reservation in the API after every sibling
+// has been unreserved. Retry one failed allocation per cycle, just as for
+// a leaf PodGroup. A placement failure alone does not invalidate a device.
+func (pl *DynamicResources) deallocateFailedCompositeClaim(ctx context.Context, root fwk.PodGroupCycleState) error {
+	shared, err := getCompositeClaims(root)
+	if err != nil {
+		return err
+	}
+	groups := pl.fh.PodGroupManager()
+claims:
+	for key, entry := range shared {
+		claim := entry.claim
+		if claim.Status.Allocation == nil || len(claim.Status.ReservedFor) != 1 || claim.Status.ReservedFor[0] != key.consumer {
+			continue
+		}
+		ready, err := pl.isClaimReadyForBinding(claim)
+		if err == nil && (ready || !pl.isClaimTimeout(claim)) {
+			continue
+		}
+		// The current placement omits already scheduled siblings. Check the
+		// entire declaring subtree in the live cache, including assumed Pods.
+		group, err := groups.CompositePodGroups().Get(claim.Namespace, key.consumer.Name)
+		if err != nil {
+			return err
+		}
+		if resourceclaim.CompositeConsumer(group) != key.consumer {
+			continue
+		}
+		for leaf, err := range helper.GetPodGroupStates(groups, fwk.CompositePodGroupKey(group.Namespace, group.Name)) {
+			if err != nil {
+				return err
+			}
+			// Inheritance is opt-in. A running sibling may use a different
+			// claim or no devices at all.
+			for _, pod := range leaf.ScheduledPods() {
+				for name := range resourceclaim.PodClaims(pod) {
+					if name == claim.Name {
+						continue claims
+					}
+				}
+			}
+		}
+		_, err = pl.deallocateClaim(ctx, claim)
+		return err
+	}
+	return nil
 }
 
 func (pl *DynamicResources) deallocatePodGroupClaims(ctx context.Context, state *podGroupStateData, pod *v1.Pod) *fwk.Status {
@@ -1807,7 +1926,13 @@ func (pl *DynamicResources) Unreserve(ctx context.Context, cs fwk.CycleState, po
 			// completes for all the Pods sharing that pending allocation and
 			// they can be Reserved again in another cycle.
 			if podGroupState != nil {
-				delete(podGroupState.pendingAllocations, claim.UID)
+				if resourceclaim.IsCompositeConsumer(state.claims.getBinding(index, pod)) {
+					// The winning placement is reserved again without PreFilter.
+					// Keep its link to the set shared with sibling gangs.
+					clear(podGroupState.pendingAllocations[claim.UID])
+				} else {
+					delete(podGroupState.pendingAllocations, claim.UID)
+				}
 			}
 		}
 
@@ -1982,7 +2107,7 @@ func (pl *DynamicResources) PreBind(ctx context.Context, cs fwk.CycleState, pod 
 	start := time.Now()
 	err = wait.PollUntilContextTimeout(ctx, 5*time.Second, pl.bindingTimeout, true,
 		func(ctx context.Context) (bool, error) {
-			return pl.isPodReadyForBinding(state)
+			return pl.isPodReadyForBinding(state, pod)
 		})
 	// GOAL: Calculate duration since start for metrics recording
 	duration := time.Since(start)
@@ -2230,6 +2355,18 @@ func (pl *DynamicResources) bindClaim(ctx context.Context, state *stateData, ind
 			return fmt.Errorf("claim %s got deleted in the meantime", klog.KObj(claim))
 		}
 
+		// A claim can be reallocated on another node without changing its UID.
+		// On conflict, validate the allocation even if our reservation is absent.
+		if resourceclaim.IsCompositeConsumer(binding) {
+			if err := checkCompositeAllocation(claim, state.claims.get(index), allocation); err != nil {
+				return err
+			}
+			if slices.Contains(claim.Status.ReservedFor, binding) {
+				// A sibling already stored this allocation and reservation.
+				return nil
+			}
+		}
+
 		// Do we need to store an allocation result from Reserve?
 		if allocation != nil {
 			if claim.Status.Allocation != nil {
@@ -2266,6 +2403,11 @@ func (pl *DynamicResources) bindClaim(ctx context.Context, state *stateData, ind
 				return fmt.Errorf("claim %s got deallocated elsewhere in the meantime", klog.KObj(claim))
 			}
 			if update.Status.Allocation.AllocationTimestamp == nil {
+				if resourceclaim.IsCompositeConsumer(binding) {
+					// Siblings may still be reading the pending allocation in PreBind.
+					result := *update.Status.Allocation
+					update.Status.Allocation = &result
+				}
 				update.Status.Allocation.AllocationTimestamp = &metav1.Time{Time: time.Now()}
 			}
 		}
@@ -2288,6 +2430,30 @@ func (pl *DynamicResources) bindClaim(ctx context.Context, state *stateData, ind
 	logger.V(5).Info("reserved", "pod", klog.KObj(pod), "node", nodeName, "resourceclaim", klog.Format(claim))
 
 	return claim, prebindSuccessCleanup, nil
+}
+
+// A sibling may have persisted the pending allocation while we were binding.
+// A different allocation must go through Filter again, even for the same UID.
+func checkCompositeAllocation(current, original *resourceapi.ResourceClaim, pending *resourceapi.AllocationResult) error {
+	if current.UID != original.UID {
+		return fmt.Errorf("claim %s was replaced during binding", klog.KObj(current))
+	}
+	expected := original.Status.Allocation
+	if pending != nil {
+		if current.Status.Allocation == nil {
+			return nil // This Pod can still publish the pending allocation.
+		}
+		expected = pending
+	}
+	if current.Status.Allocation != nil && expected != nil {
+		// The first successful PreBind sets the timestamp.
+		got := *current.Status.Allocation
+		got.AllocationTimestamp = expected.AllocationTimestamp
+		if apiequality.Semantic.DeepEqual(&got, expected) {
+			return nil
+		}
+	}
+	return fmt.Errorf("claim %s allocation changed during binding", klog.KObj(current))
 }
 
 // allocationResultRequiresDRAOptionalNodeOperations checks whether an allocation result
@@ -2369,11 +2535,19 @@ func (pl *DynamicResources) isClaimTimeout(claim *resourceapi.ResourceClaim) boo
 // and no binding failure conditions are true,
 // which includes the case when there are no binding conditions.
 // It returns an error if any binding failure condition is set.
-func (pl *DynamicResources) isPodReadyForBinding(state *stateData) (bool, error) {
-	for claimIndex, claim := range state.claims.all() {
-		claim, err := pl.draManager.ResourceClaims().Get(claim.Namespace, claim.Name)
+func (pl *DynamicResources) isPodReadyForBinding(state *stateData, pod *v1.Pod) (bool, error) {
+	for claimIndex, previous := range state.claims.all() {
+		claim, err := pl.draManager.ResourceClaims().Get(previous.Namespace, previous.Name)
 		if err != nil {
 			return false, err
+		}
+		if binding := state.claims.getBinding(claimIndex, pod); claim != previous && resourceclaim.IsCompositeConsumer(binding) {
+			if err := checkCompositeAllocation(claim, previous, nil); err != nil {
+				return false, err
+			}
+			if !slices.Contains(claim.Status.ReservedFor, binding) {
+				return false, fmt.Errorf("claim %s is no longer reserved for CompositePodGroup %q", klog.KObj(claim), binding.Name)
+			}
 		}
 		state.claims.set(claimIndex, claim)
 		ready, err := pl.isClaimReadyForBinding(claim)
@@ -2390,9 +2564,18 @@ func (pl *DynamicResources) isPodReadyForBinding(state *stateData) (bool, error)
 	return true, nil
 }
 
+func (pl *DynamicResources) getCompositeSnapshot(namespace, name string) (*schedulingapi.CompositePodGroup, error) {
+	if !pl.fts.EnableCompositePodGroup {
+		return nil, fmt.Errorf("cannot resolve claims of CompositePodGroup %s/%s when CompositePodGroup is disabled", namespace, name)
+	}
+	return pl.fh.SnapshotSharedLister().CompositePodGroups().Get(namespace, name)
+}
+
 func (pl *DynamicResources) getPodGroupSnapshot(pod *v1.Pod) (*schedulingapi.PodGroup, error) {
-	if !pl.fts.EnableDRAWorkloadResourceClaims ||
-		pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
+	if !pl.fts.EnableDRAWorkloadResourceClaims && !pl.fts.EnableCompositePodGroup {
+		return nil, nil
+	}
+	if pod.Spec.SchedulingGroup == nil || pod.Spec.SchedulingGroup.PodGroupName == nil {
 		return nil, nil
 	}
 	return pl.fh.SnapshotSharedLister().PodGroups().Get(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)

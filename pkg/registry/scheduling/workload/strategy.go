@@ -148,6 +148,9 @@ func dropDisabledCompositePodGroupTemplatesFields(templates, oldTemplates []sche
 	for i := range templates {
 		template := &templates[i]
 		oldTemplate := oldTemplatesMap[template.Name]
+		if !utilfeature.DefaultFeatureGate.Enabled(features.DRAWorkloadResourceClaims) && (oldTemplate == nil || len(oldTemplate.ResourceClaims) == 0) {
+			template.ResourceClaims = nil
+		}
 
 		var cpgTemplates, oldCpgTemplates []scheduling.CompositePodGroupTemplate
 		cpgTemplates = template.CompositePodGroupTemplates

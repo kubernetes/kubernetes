@@ -7160,6 +7160,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.api.core.v1.PodResourceClaimStatus
   map:
     fields:
+    - name: compositePodGroupUID
+      type:
+        scalar: string
     - name: name
       type:
         scalar: string
@@ -16033,6 +16036,14 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: priorityClassName
       type:
         scalar: string
+    - name: resourceClaims
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.api.scheduling.v1alpha3.PodGroupResourceClaim
+          elementRelationship: associative
+          keys:
+          - name
     - name: schedulingConstraints
       type:
         namedType: io.k8s.api.scheduling.v1alpha3.CompositePodGroupSchedulingConstraints
@@ -16054,6 +16065,14 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - type
+    - name: resourceClaimStatuses
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.api.scheduling.v1alpha3.PodGroupResourceClaimStatus
+          elementRelationship: associative
+          keys:
+          - name
 - name: io.k8s.api.scheduling.v1alpha3.CompositePodGroupTemplate
   map:
     fields:
@@ -16089,6 +16108,14 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: priorityClassName
       type:
         scalar: string
+    - name: resourceClaims
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.api.scheduling.v1alpha3.PodGroupResourceClaim
+          elementRelationship: associative
+          keys:
+          - name
     - name: schedulingConstraints
       type:
         namedType: io.k8s.api.scheduling.v1alpha3.CompositePodGroupSchedulingConstraints
@@ -16507,6 +16534,14 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: priorityClassName
       type:
         scalar: string
+    - name: resourceClaims
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.api.scheduling.v1beta1.PodGroupResourceClaim
+          elementRelationship: associative
+          keys:
+          - name
     - name: schedulingConstraints
       type:
         namedType: io.k8s.api.scheduling.v1beta1.CompositePodGroupSchedulingConstraints
@@ -16528,6 +16563,14 @@ var schemaYAML = typed.YAMLObject(`types:
           elementRelationship: associative
           keys:
           - type
+    - name: resourceClaimStatuses
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.api.scheduling.v1beta1.PodGroupResourceClaimStatus
+          elementRelationship: associative
+          keys:
+          - name
 - name: io.k8s.api.scheduling.v1beta1.CompositePodGroupTemplate
   map:
     fields:
@@ -16563,6 +16606,14 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: priorityClassName
       type:
         scalar: string
+    - name: resourceClaims
+      type:
+        list:
+          elementType:
+            namedType: io.k8s.api.scheduling.v1beta1.PodGroupResourceClaim
+          elementRelationship: associative
+          keys:
+          - name
     - name: schedulingConstraints
       type:
         namedType: io.k8s.api.scheduling.v1beta1.CompositePodGroupSchedulingConstraints

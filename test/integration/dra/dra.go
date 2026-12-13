@@ -317,6 +317,10 @@ func run(tCtx ktesting.TContext, whatRE string) {
 				features.DRAWorkloadResourceClaims:    true,
 				features.GenericWorkload:              true, // dependency of DRAWorkloadResourceClaims
 				features.NodeDeclaredFeatures:         true, // dependency of DRAOptionalNodeOperations
+
+				// Nested gangs sharing a claim across PodGroups.
+				features.CompositePodGroup:               true,
+				features.TopologyAwareWorkloadScheduling: true,
 			},
 			f: func(tCtx ktesting.TContext) {
 				// These tests must run in parallel as much as possible to keep overall runtime low!
@@ -360,6 +364,7 @@ func run(tCtx ktesting.TContext, whatRE string) {
 				runSubTest(tCtx, "DRANodeAllocatableResources", func(tCtx ktesting.TContext) { testNodeAllocatableResources(tCtx, true) })
 				runSubTest(tCtx, "PodGroup", testPodGroup)
 				runSubTest(tCtx, "WorkloadResourceClaims", func(tCtx ktesting.TContext) { testWorkloadResourceClaims(tCtx, true, true) })
+				runSubTest(tCtx, "CompositePodGroupResourceClaims", testCompositePodGroupResourceClaims)
 			},
 		},
 	} {
@@ -704,7 +709,7 @@ func (claimController *claimControllerSingleton) start(tCtx ktesting.TContext) {
 		klog.FromContext(claimControllerCtx),
 		claimControllerCtx.Client(),
 		claimController.informerFactory.Core().V1().Pods(),
-		claimController.informerFactory.Scheduling().V1beta1().PodGroups(),
+		claimController.informerFactory.Scheduling().V1beta1(),
 		claimController.informerFactory.Resource().V1().ResourceClaims(),
 		claimController.informerFactory.Resource().V1().ResourceClaimTemplates(),
 	)
