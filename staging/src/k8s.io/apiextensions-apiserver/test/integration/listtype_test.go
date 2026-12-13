@@ -208,14 +208,26 @@ func TestListTypes(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	t.Logf("Updating again with invalid values, eventually successfully due to ratcheting logic")
+	invalidMapInstance := validInstance.DeepCopy()
+	l := invalidMapInstance.Object["correct-map"].([]interface{})
+	invalidMapInstance.Object["correct-map"] = append(l, l[0])
+
+	t.Logf("Updating with a new duplicate in correct-set, which is still valid, and expecting an error")
+	invalidSetInstance := validInstance.DeepCopy()
+	set := invalidSetInstance.Object["correct-set"].([]interface{})
+	invalidSetInstance.Object["correct-set"] = append(set, set[0])
+	if _, err := fooClient.Update(context.TODO(), invalidSetInstance, metav1.UpdateOptions{}); !errors.IsInvalid(err) || !strings.Contains(err.Error(), "correct-set") {
+		t.Fatalf("expected a validation error for correct-set, got: %v", err)
+	}
+
+	t.Logf("Updating again with invalid values in the list that became invalid, eventually successfully due to ratcheting logic")
 	err = wait.PollUntilContextTimeout(context.Background(), time.Millisecond*100, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
-		_, updateErr := fooClient.Update(ctx, modifiedInstance, metav1.UpdateOptions{})
+		_, updateErr := fooClient.Update(ctx, invalidMapInstance, metav1.UpdateOptions{})
 		if updateErr == nil {
 			return true, nil
 		}
 		if errors.IsInvalid(updateErr) {
-			// wait until modifiedInstance becomes valid again
+			// wait until invalidMapInstance becomes valid again
 			return false, nil
 		}
 		return false, updateErr

@@ -17,6 +17,8 @@ limitations under the License.
 package listtype
 
 import (
+	"strings"
+
 	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
@@ -46,6 +48,55 @@ func ValidateListSetsAndMaps(fldPath *field.Path, s *schema.Structural, obj map[
 	}
 
 	return errs
+}
+
+// ValidateListSetsAndMapsUpdate validates obj like ValidateListSetsAndMaps, but tolerates errors
+// in lists that already had an error in oldObj, so that an object with a pre-existing violation
+// stays updatable. Violations in any other list are reported.
+//
+// Lists are matched by schema location: all indices and map keys are dropped from the path, so
+// items[0].tags and items[1].tags are the same location. This keeps a violation tolerated when
+// elements are added, removed or reordered. The price is that if any instance of a nested list
+// was invalid in oldObj, new violations in every instance of it are tolerated too.
+func ValidateListSetsAndMapsUpdate(fldPath *field.Path, s *schema.Structural, obj, oldObj map[string]interface{}) field.ErrorList {
+	errs := ValidateListSetsAndMaps(fldPath, s, obj)
+	if len(errs) == 0 {
+		return nil
+	}
+	oldErrs := ValidateListSetsAndMaps(fldPath, s, oldObj)
+	if len(oldErrs) == 0 {
+		return errs
+	}
+	invalidLocations := make(map[string]struct{}, len(oldErrs))
+	for _, err := range oldErrs {
+		invalidLocations[schemaLocation(err.Field)] = struct{}{}
+	}
+	var filtered field.ErrorList
+	for _, err := range errs {
+		if _, found := invalidLocations[schemaLocation(err.Field)]; !found {
+			filtered = append(filtered, err)
+		}
+	}
+	return filtered
+}
+
+// schemaLocation removes the "[...]" segments (indices and map keys) from the string form of a field.Path.
+func schemaLocation(p string) string {
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(p, '[')
+		if i < 0 {
+			break
+		}
+		b.WriteString(p[:i])
+		j := strings.IndexByte(p[i:], ']')
+		if j < 0 {
+			return b.String()
+		}
+		p = p[i+j+1:]
+	}
+	b.WriteString(p)
+	return b.String()
 }
 
 func validationListSetAndMaps(fldPath *field.Path, s *schema.Structural, obj interface{}) field.ErrorList {
