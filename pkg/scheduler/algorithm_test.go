@@ -121,6 +121,7 @@ func newAssumeReserveFixtureWithNominations(t *testing.T, ctx context.Context, n
 		frameworkruntime.WithSnapshotSharedLister(snapshot),
 		frameworkruntime.WithPodNominator(queue),
 		frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 	)
 	if err != nil {
 		t.Fatalf("Failed to create framework: %v", err)
