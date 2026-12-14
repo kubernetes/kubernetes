@@ -1679,9 +1679,9 @@ func (p *podWorkers) completeWork(logger klog.Logger, podUID types.UID, phaseTra
 // or syncing.
 func (p *podWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) map[types.UID]PodWorkerSync {
 	workers := make(map[types.UID]PodWorkerSync)
-	known := make(map[types.UID]struct{})
+	known := make(map[types.UID]*v1.Pod, len(desiredPods))
 	for _, pod := range desiredPods {
-		known[pod.UID] = struct{}{}
+		known[pod.UID] = pod
 	}
 
 	p.podLock.Lock()
@@ -1703,7 +1703,7 @@ func (p *podWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) ma
 		// we restart the static pod. If we succeed at removing the worker, then we
 		// omit it from the returned map of known workers, and the caller of SyncKnownPods
 		// is expected to send a new UpdatePod({UpdateType: Create}).
-		_, knownPod := known[uid]
+		desiredPod, knownPod := known[uid]
 		orphan := !knownPod
 		if status.restartRequested || orphan {
 			if p.removeTerminatedWorker(logger, uid, status, orphan) {
@@ -1742,8 +1742,11 @@ func (p *podWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) ma
 				sync.Static = kubetypes.IsStaticPod(status.pendingUpdate.Pod)
 			}
 		}
-		if status.IsFinished() && status.IsWorking() && !sync.HasConfig {
-			sync.Orphan = true
+		if status.IsFinished() && status.IsWorking() && !sync.HasConfig && knownPod {
+			// A finished pod that never started has no activeUpdate.Pod, but it is
+			// still in desiredPods so we still have its config.
+			sync.HasConfig = true
+			sync.Static = kubetypes.IsStaticPod(desiredPod)
 		}
 		workers[uid] = sync
 	}

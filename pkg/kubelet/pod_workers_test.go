@@ -2017,6 +2017,14 @@ func TestSyncKnownPodsExcludesFinishedPodsAndKillsLingeringRuntimePod(t *testing
 	})
 	<-runtimeKillEntered
 
+	// While still in desiredPods, SyncKnownPods must report it as desired (not orphan/runtime_only).
+	workers = podWorkers.SyncKnownPods(logger, []*v1.Pod{pod})
+	if e, a := map[types.UID]PodWorkerSync{
+		pod.UID: {State: TerminatingPod, HasConfig: true},
+	}, workers; !reflect.DeepEqual(e, a) {
+		t.Fatalf("unexpected workers while runtime kill in flight on desired finished pod: %s", cmp.Diff(e, a))
+	}
+
 	workers = podWorkers.SyncKnownPods(logger, nil)
 	if e, a := map[types.UID]PodWorkerSync{
 		pod.UID: {State: TerminatingPod, Orphan: true, HasConfig: true},
@@ -2059,6 +2067,43 @@ func TestSyncKnownPodsExcludesFinishedPodsAndKillsLingeringRuntimePod(t *testing
 	if len(podWorkers.podSyncStatuses) != 0 {
 		t.Fatalf("expected podSyncStatuses to be empty after orphan purge, got: %#v", podWorkers.podSyncStatuses)
 	}
+
+	// Verify an unstarted finished static pod (activeUpdate == nil) still in desiredPods
+	// is reported with HasConfig: true, Static: true, Orphan: false during an in-flight runtime kill.
+	unstartedStatic := newNamedPod("2", "ns", "static-pod", true)
+	unstartedRunning := &kubecontainer.Pod{ID: unstartedStatic.UID, Name: unstartedStatic.Name, Namespace: unstartedStatic.Namespace}
+	blockRuntimeKill = false
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		Pod:        unstartedStatic,
+		UpdateType: kubetypes.SyncPodKill,
+	})
+	drainAllWorkers(podWorkers)
+
+	runtimeKillEntered = make(chan struct{})
+	releaseRuntimeKill = make(chan struct{})
+	blockRuntimeKill = true
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+		UpdateType: kubetypes.SyncPodKill,
+		RunningPod: unstartedRunning,
+	})
+	<-runtimeKillEntered
+
+	workers = podWorkers.SyncKnownPods(logger, []*v1.Pod{unstartedStatic})
+	if e, a := map[types.UID]PodWorkerSync{
+		unstartedStatic.UID: {State: TerminatingPod, HasConfig: true, Static: true},
+	}, workers; !reflect.DeepEqual(e, a) {
+		t.Fatalf("unexpected workers for unstarted finished static pod in desiredPods: %s", cmp.Diff(e, a))
+	}
+	// If removed from desiredPods while the runtime kill is in flight, it reports as runtime_only (Orphan: true, HasConfig: false).
+	workers = podWorkers.SyncKnownPods(logger, nil)
+	if e, a := map[types.UID]PodWorkerSync{
+		unstartedStatic.UID: {State: TerminatingPod, Orphan: true},
+	}, workers; !reflect.DeepEqual(e, a) {
+		t.Fatalf("unexpected workers for unstarted finished static pod removed from desiredPods: %s", cmp.Diff(e, a))
+	}
+
+	close(releaseRuntimeKill)
+	drainAllWorkers(podWorkers)
 }
 
 func Test_removeTerminatedWorker(t *testing.T) {
