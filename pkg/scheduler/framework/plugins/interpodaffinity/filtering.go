@@ -23,6 +23,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -512,6 +513,7 @@ func (pl *InterPodAffinity) getIncomingAffinityAntiAffinityCounts(ctx context.Co
 //
 // Finally, if no global tracking maps were populated, no host-scoped evaluation is needed, and the incoming pod
 // has no terms of its own, PreFilter returns `fwk.Skip` to completely bypass this plugin during the Filter phase.
+// Otherwise, it reports in PreFilterResult how far other pods can affect Filter for the incoming pod.
 func (pl *InterPodAffinity) PreFilter(ctx context.Context, cycleState fwk.CycleState, pod *v1.Pod, allNodes []fwk.NodeInfo) (*fwk.PreFilterResult, *fwk.Status) {
 	s := &preFilterState{
 		enableInterPodAffinityHostnameFastPath: pl.enableInterPodAffinityHostnameFastPath,
@@ -578,7 +580,36 @@ func (pl *InterPodAffinity) PreFilter(ctx context.Context, cycleState fwk.CycleS
 	}
 
 	cycleState.Write(preFilterStateKey, s)
-	return nil, nil
+	scope := pl.schedulingScope(s)
+	return &fwk.PreFilterResult{Scope: &scope}, nil
+}
+
+// schedulingScope returns how far from a node other pods can affect Filter for the pod on that node.
+func (pl *InterPodAffinity) schedulingScope(s *preFilterState) fwk.SchedulingScope {
+	// When no pod in the cluster matches the required affinity terms, a pod matching its own terms
+	// may go to any node that has the topology labels (see satisfiesSelfAffinityCheck), so a matching
+	// pod anywhere can change feasibility on every node, even for hostname-scoped terms.
+	if len(s.podInfo.GetRequiredAffinityTerms()) > 0 {
+		return fwk.SchedulingScope{}
+	}
+	// Anti-affinity terms of the pod and of existing pods only count pods in the topology domain
+	// of the node. Adding a pod whose own anti-affinity terms match this pod affects the domains of
+	// those terms, which callers have to account for (see fwk.SchedulingScope).
+	keys := sets.New[string]()
+	for _, t := range s.podInfo.GetRequiredAntiAffinityTerms() {
+		keys.Insert(t.TopologyKey)
+	}
+	for tp := range s.existingClusterWideAntiAffinityCounts {
+		keys.Insert(tp.key)
+	}
+	if s.enableInterPodAffinityHostnameFastPath {
+		// Hostname-scoped terms are evaluated against the pods of the candidate node only.
+		keys.Delete(v1.LabelHostname)
+	}
+	if len(keys) == 0 {
+		return fwk.NodeLocalScope()
+	}
+	return fwk.SchedulingScope{Kind: fwk.ScopeTopology, TopologyKeys: keys}
 }
 
 func (pl *InterPodAffinity) countMatchingHostScopedAffinityPodsGlobally(ctx context.Context, allNodes []fwk.NodeInfo, s *preFilterState) int64 {

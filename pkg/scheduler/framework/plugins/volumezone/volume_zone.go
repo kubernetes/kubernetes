@@ -49,6 +49,7 @@ var _ fwk.FilterPlugin = &VolumeZone{}
 var _ fwk.PreFilterPlugin = &VolumeZone{}
 var _ fwk.EnqueueExtensions = &VolumeZone{}
 var _ fwk.SignPlugin = &VolumeZone{}
+var _ fwk.ScopedPlugin = &VolumeZone{}
 
 const (
 	// Name is the name of the plugin used in the plugin registry and configurations.
@@ -100,6 +101,12 @@ func translateToGALabel(label string) string {
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *VolumeZone) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only compares the topology of the pod
+// volumes with the labels of the candidate node, not with any other pod.
+func (pl *VolumeZone) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // Feasibility and scoring based on the non-synthetic volume sources.

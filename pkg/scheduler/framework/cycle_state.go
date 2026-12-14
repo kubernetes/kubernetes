@@ -39,6 +39,8 @@ type CycleState struct {
 	skipPreBindPlugins sets.Set[string]
 	// skipAllPostFilterPlugins indicates whether to skip all plugins in the PostFilter extension point.
 	skipAllPostFilterPlugins bool
+	// schedulingScope is the SchedulingScope of the pod computed at the end of a successful PreFilter.
+	schedulingScope fwk.SchedulingScope
 	// GetParallelPreBindPlugins returns plugins that can be run in parallel with other plugins
 	// in the PreBind extension point.
 	parallelPreBindPlugins sets.Set[string]
@@ -249,6 +251,22 @@ func (c *CycleState) ShouldSkipAllPostFilterPlugins() bool {
 	return c.skipAllPostFilterPlugins
 }
 
+// GetSchedulingScope returns the SchedulingScope of the pod, or ScopeGlobal if it was never set.
+func (c *CycleState) GetSchedulingScope() fwk.SchedulingScope {
+	if c == nil {
+		return fwk.SchedulingScope{}
+	}
+	return c.schedulingScope
+}
+
+// SetSchedulingScope sets the SchedulingScope of the pod.
+func (c *CycleState) SetSchedulingScope(scope fwk.SchedulingScope) {
+	if c == nil {
+		return
+	}
+	c.schedulingScope = scope
+}
+
 // Clone creates a copy of CycleState and returns its pointer. Clone returns
 // nil if the context being cloned is nil.
 func (c *CycleState) Clone() fwk.CycleState {
@@ -270,6 +288,8 @@ func (c *CycleState) Clone() fwk.CycleState {
 	copy.podGroupCycleState = c.podGroupCycleState
 	copy.placementCycleState = c.placementCycleState
 	copy.skipAllPostFilterPlugins = c.skipAllPostFilterPlugins
+	// TopologyKeys of a scope are immutable, so the clone can share them.
+	copy.schedulingScope = c.schedulingScope
 
 	// Deep copy the per-placement states so the clone does not share mutable StateData.
 	c.placementStatesLock.Lock()

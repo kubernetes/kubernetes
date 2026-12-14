@@ -45,6 +45,7 @@ var _ fwk.EnqueueExtensions = &DeferredPodScheduling{}
 var _ fwk.BindPlugin = &DeferredPodScheduling{}
 var _ fwk.RelevancePlugin = &DeferredPodScheduling{}
 var _ fwk.SignPlugin = &DeferredPodScheduling{}
+var _ fwk.ScopedPlugin = &DeferredPodScheduling{}
 
 const (
 	Name                                  = names.DeferredPodScheduling
@@ -53,6 +54,12 @@ const (
 
 func (pl *DeferredPodScheduling) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only depends on the candidate node,
+// not on any pod.
+func (pl *DeferredPodScheduling) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // IsRelevantForPodResize returns true to indicate that DeferredPodScheduling is relevant for pod resizes.

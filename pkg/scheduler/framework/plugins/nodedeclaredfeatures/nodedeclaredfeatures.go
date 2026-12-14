@@ -64,10 +64,17 @@ var _ fwk.PreFilterPlugin = &NodeDeclaredFeatures{}
 var _ fwk.FilterPlugin = &NodeDeclaredFeatures{}
 var _ fwk.EnqueueExtensions = &NodeDeclaredFeatures{}
 var _ fwk.SignPlugin = &NodeDeclaredFeatures{}
+var _ fwk.ScopedPlugin = &NodeDeclaredFeatures{}
 
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *NodeDeclaredFeatures) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only depends on the features declared
+// by the candidate node, not on any pod.
+func (pl *NodeDeclaredFeatures) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // New initializes a new plugin and returns it.

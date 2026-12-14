@@ -36,6 +36,7 @@ var _ fwk.PreFilterPlugin = &NodePorts{}
 var _ fwk.FilterPlugin = &NodePorts{}
 var _ fwk.EnqueueExtensions = &NodePorts{}
 var _ fwk.SignPlugin = &NodePorts{}
+var _ fwk.ScopedPlugin = &NodePorts{}
 
 const (
 	// Name is the name of the plugin used in the plugin registry and configurations.
@@ -60,6 +61,12 @@ func (s preFilterState) Clone() fwk.StateData {
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *NodePorts) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only checks the host ports used by
+// the pods of the candidate node.
+func (pl *NodePorts) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // NodePort feasibility and scheduling is based on the host ports for the containers.

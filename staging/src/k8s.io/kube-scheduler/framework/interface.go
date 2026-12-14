@@ -395,6 +395,94 @@ type PreFilterResult struct {
 	// The set of nodes that should be considered downstream; if nil then
 	// all nodes are eligible.
 	NodeNames sets.Set[string]
+	// Scope optionally reports the SchedulingScope of the plugin for the pod being scheduled,
+	// overriding the static scope returned by ScopedPlugin (or the ScopeGlobal default).
+	// Plugins whose scope depends on the pod or on the cluster state set it in PreFilter.
+	// Nil means the static scope applies. Scope does not restrict the nodes considered downstream
+	// and is not preserved by Merge.
+	Scope *SchedulingScope
+}
+
+// ScopeKind classifies how far from a candidate node another pod can be and still
+// affect the feasibility of the pod being scheduled on that node.
+type ScopeKind int
+
+const (
+	// ScopeGlobal means that a pod on any node in the cluster may affect feasibility on the candidate node.
+	// It is the zero value, so pods and plugins that report no scope are treated conservatively.
+	ScopeGlobal ScopeKind = iota
+	// ScopeNodeLocal means that only pods on the candidate node itself may affect feasibility on it.
+	ScopeNodeLocal
+	// ScopeTopology means that only pods on the candidate node, or on nodes that have the same value
+	// as the candidate node for at least one of the SchedulingScope.TopologyKeys labels,
+	// may affect feasibility on it.
+	ScopeTopology
+)
+
+// SchedulingScope describes how far the presence of another pod can affect the feasibility of a pod
+// on a candidate node N: adding or removing a pod outside of the scope relative to N does not change
+// the results of Filter, PreFilterExtensions and Reserve for the pod on N.
+//
+// The scope covers the constraints of the pod being scheduled and of the pods that already exist.
+// It does not cover constraints carried by a pod that is added, such as the required pod
+// anti-affinity of that pod matching the pod being scheduled: callers that add pods with such
+// constraints must account for their domains separately.
+//
+// The scheduler uses scopes to skip work that cannot change a scheduling outcome, for example
+// when reprieving preemption victims that are outside of the scope of every preemptor pod.
+// The zero value is ScopeGlobal, which is always safe.
+type SchedulingScope struct {
+	// Kind is the kind of the scope.
+	Kind ScopeKind
+	// TopologyKeys are the node label keys that define the topology domains of a ScopeTopology scope.
+	// It is set if and only if Kind is ScopeTopology. Scopes may share the set, so it must not be
+	// modified once the scope is created.
+	TopologyKeys sets.Set[string]
+}
+
+// NodeLocalScope returns a SchedulingScope of kind ScopeNodeLocal.
+func NodeLocalScope() SchedulingScope {
+	return SchedulingScope{Kind: ScopeNodeLocal}
+}
+
+// TopologyScope returns a SchedulingScope of kind ScopeTopology for the given node label keys.
+// Without keys only the candidate node itself is in scope, so it returns NodeLocalScope().
+func TopologyScope(keys ...string) SchedulingScope {
+	if len(keys) == 0 {
+		return NodeLocalScope()
+	}
+	return SchedulingScope{Kind: ScopeTopology, TopologyKeys: sets.New(keys...)}
+}
+
+// IsGlobal returns true if pods on any node may be in scope.
+// Unknown kinds are treated as ScopeGlobal.
+func (s SchedulingScope) IsGlobal() bool {
+	return s.Kind != ScopeNodeLocal && s.Kind != ScopeTopology
+}
+
+// IsNodeLocal returns true if only pods on the candidate node are in scope.
+func (s SchedulingScope) IsNodeLocal() bool {
+	return s.Kind == ScopeNodeLocal
+}
+
+// Union returns the narrowest scope that contains both s and other: ScopeNodeLocal is the identity,
+// ScopeGlobal absorbs any scope, and two ScopeTopology scopes merge their topology keys.
+// It allocates only when both scopes are topology scopes and neither contains the keys of the other.
+func (s SchedulingScope) Union(other SchedulingScope) SchedulingScope {
+	switch {
+	case s.IsGlobal() || other.IsGlobal():
+		return SchedulingScope{}
+	case s.IsNodeLocal():
+		return other
+	case other.IsNodeLocal():
+		return s
+	case s.TopologyKeys.IsSuperset(other.TopologyKeys):
+		return s
+	case other.TopologyKeys.IsSuperset(s.TopologyKeys):
+		return other
+	default:
+		return SchedulingScope{Kind: ScopeTopology, TopologyKeys: s.TopologyKeys.Union(other.TopologyKeys)}
+	}
 }
 
 func (p *PreFilterResult) AllNodes() bool {
@@ -456,6 +544,25 @@ type RelevancePlugin interface {
 	// and skips its PreEnqueue check. QueueSort, Sign and EnqueueExtensions are unaffected.
 	// Reserve and Unreserve never run for a pod with a deferred resize, relevant or not.
 	IsRelevantForPodResize() bool
+}
+
+// ScopedPlugin is an optional interface for Filter and Reserve plugins whose SchedulingScope
+// is the same for every pod. A Filter or Reserve plugin that neither implements ScopedPlugin
+// nor reports PreFilterResult.Scope is treated as ScopeGlobal for every pod it is active for.
+// A plugin is not active for a pod when its PreFilter returned Skip, which means that its Filter,
+// PreFilterExtensions and Reserve neither depend on nor affect other pods for that pod.
+//
+// By returning a scope, a plugin promises that for every pod, the results of its Filter,
+// PreFilterExtensions and Reserve on a candidate node only depend on the pods within the
+// returned scope relative to that node. A plugin returning ScopeNodeLocal must only read pods
+// from the NodeInfo passed to Filter, never from other nodes. If such a plugin also has no
+// PreFilterExtensions and does not implement ReservePlugin, the framework may run its Filter
+// in a read-only probe (see PluginsRunner.RunNodeLocalProbeFilterPlugins).
+type ScopedPlugin interface {
+	Plugin
+	// Scope returns the static SchedulingScope of the plugin.
+	// The framework reads it once, when the framework is created.
+	Scope() SchedulingScope
 }
 
 // PreEnqueuePlugin is an interface that must be implemented by "PreEnqueue" plugins.
@@ -1176,4 +1283,11 @@ type PluginsRunner interface {
 	// RunReservePluginsUnreserve runs the Unreserve method of the set of
 	// configured Reserve plugins.
 	RunReservePluginsUnreserve(ctx context.Context, state CycleState, pod *v1.Pod, nodeName string)
+	// RunNodeLocalProbeFilterPlugins runs the Filter plugins that are statically ScopeNodeLocal
+	// (see ScopedPlugin), have no PreFilterExtensions and do not implement ReservePlugin, except
+	// the plugins that returned Skip from PreFilter for the pod. It does not add nominated pods,
+	// run Reserve plugins or modify state. Because the full pipeline runs the same plugins on the
+	// same NodeInfo, a non-success status implies that RunFilterPluginsWithNominatedPods fails too,
+	// so callers can use it to reject a node before running PreFilterExtensions or other plugins.
+	RunNodeLocalProbeFilterPlugins(ctx context.Context, state CycleState, pod *v1.Pod, nodeInfo NodeInfo) *Status
 }

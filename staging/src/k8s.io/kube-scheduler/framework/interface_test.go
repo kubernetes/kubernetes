@@ -179,6 +179,54 @@ func TestPreFilterResultMerge(t *testing.T) {
 	}
 }
 
+func TestSchedulingScopeUnion(t *testing.T) {
+	global := SchedulingScope{}
+	nodeLocal := NodeLocalScope()
+	zone := TopologyScope("zone")
+	rack := TopologyScope("rack")
+	zoneAndRack := TopologyScope("zone", "rack")
+	unknown := SchedulingScope{Kind: ScopeKind(42)}
+
+	tests := map[string]struct {
+		a, b SchedulingScope
+		want SchedulingScope
+	}{
+		"node-local is the identity":                  {a: nodeLocal, b: nodeLocal, want: nodeLocal},
+		"node-local and topology":                     {a: nodeLocal, b: zone, want: zone},
+		"topology and node-local":                     {a: zone, b: nodeLocal, want: zone},
+		"global absorbs node-local":                   {a: global, b: nodeLocal, want: global},
+		"global absorbs topology":                     {a: zone, b: global, want: global},
+		"unknown kind is global":                      {a: unknown, b: nodeLocal, want: global},
+		"disjoint topology keys are merged":           {a: zone, b: rack, want: zoneAndRack},
+		"topology keys that are a subset are dropped": {a: zoneAndRack, b: rack, want: zoneAndRack},
+		"topology keys that are a superset are kept":  {a: rack, b: zoneAndRack, want: zoneAndRack},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(test.want, test.a.Union(test.b)); diff != "" {
+				t.Errorf("unexpected diff (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(test.want, test.b.Union(test.a)); diff != "" {
+				t.Errorf("Union is not commutative (-want, +got):\n%s", diff)
+			}
+		})
+	}
+
+	if !global.IsGlobal() || global.IsNodeLocal() {
+		t.Errorf("zero SchedulingScope must be global, got %+v", global)
+	}
+	if got := TopologyScope(); !got.IsNodeLocal() {
+		t.Errorf("TopologyScope without keys = %+v, want node-local", got)
+	}
+
+	// Scopes are unioned for every pod in PreFilter, so the common cases must not allocate.
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = nodeLocal.Union(zone).Union(nodeLocal).Union(zoneAndRack).Union(rack).Union(global)
+	}); allocs != 0 {
+		t.Errorf("Union allocated %v times, want 0", allocs)
+	}
+}
+
 func TestIsStatusEqual(t *testing.T) {
 	tests := []struct {
 		name string

@@ -75,6 +75,7 @@ var _ fwk.PreFilterPlugin = &CSILimits{}
 var _ fwk.FilterPlugin = &CSILimits{}
 var _ fwk.EnqueueExtensions = &CSILimits{}
 var _ fwk.SignPlugin = &CSILimits{}
+var _ fwk.ScopedPlugin = &CSILimits{}
 
 // CSIName is the name of the plugin used in the plugin registry and configurations.
 const CSIName = names.NodeVolumeLimits
@@ -82,6 +83,12 @@ const CSIName = names.NodeVolumeLimits
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *CSILimits) Name() string {
 	return CSIName
+}
+
+// Scope returns ScopeNodeLocal because Filter only counts the volumes attached to the
+// candidate node and used by its pods.
+func (pl *CSILimits) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // EventsToRegister returns the possible events that may make a Pod.

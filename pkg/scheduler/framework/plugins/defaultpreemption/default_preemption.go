@@ -108,10 +108,17 @@ var _ fwk.PodGroupPostFilterPlugin = &DefaultPreemption{}
 var _ framework.RankNodesPlugin = &DefaultPreemption{}
 var _ fwk.ReservePlugin = &DefaultPreemption{}
 var _ fwk.RelevancePlugin = &DefaultPreemption{}
+var _ fwk.ScopedPlugin = &DefaultPreemption{}
 
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *DefaultPreemption) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Reserve never rejects a pod: it only condemns
+// victims on the node the pod is reserved on, which changes node ranking, not feasibility.
+func (pl *DefaultPreemption) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // IsRelevantForPodResize returns true to indicate that DefaultPreemption is relevant for pod resizes,

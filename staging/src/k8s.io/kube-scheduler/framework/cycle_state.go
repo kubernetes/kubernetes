@@ -76,6 +76,13 @@ type CycleState interface {
 	// ShouldSkipAllPostFilterPlugins returns whether all plugins should be skipped in the PostFilter extension point.
 	// This function is mostly for the scheduling framework runtime, plugins usually don't have to use it.
 	ShouldSkipAllPostFilterPlugins() bool
+	// GetSchedulingScope returns the SchedulingScope of the pod, which the framework computes at the end of
+	// a successful PreFilter. It returns ScopeGlobal if PreFilter didn't run or didn't succeed.
+	// This function is mostly for the scheduling framework runtime, plugins usually don't have to use it.
+	GetSchedulingScope() SchedulingScope
+	// SetSchedulingScope sets the SchedulingScope of the pod.
+	// This function is mostly for the scheduling framework runtime, plugins usually don't have to use it.
+	SetSchedulingScope(scope SchedulingScope)
 
 	// Read retrieves data with the given "key" from CycleState. If the key is not
 	// present, ErrNotFound is returned.

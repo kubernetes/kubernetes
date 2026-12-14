@@ -195,6 +195,27 @@ func TestCycleStateClone(t *testing.T) {
 	}
 }
 
+func TestCycleStateSchedulingScope(t *testing.T) {
+	var nilState *CycleState
+	if got := nilState.GetSchedulingScope(); !got.IsGlobal() {
+		t.Errorf("nil CycleState scope = %+v, want global", got)
+	}
+	nilState.SetSchedulingScope(fwk.NodeLocalScope())
+
+	state := NewCycleState()
+	if got := state.GetSchedulingScope(); !got.IsGlobal() {
+		t.Errorf("default scope = %+v, want global", got)
+	}
+	want := fwk.TopologyScope("zone")
+	state.SetSchedulingScope(want)
+	if diff := cmp.Diff(want, state.GetSchedulingScope()); diff != "" {
+		t.Errorf("unexpected scope (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want, state.Clone().GetSchedulingScope()); diff != "" {
+		t.Errorf("Clone didn't preserve the scope (-want, +got):\n%s", diff)
+	}
+}
+
 func TestPlacementCycleState(t *testing.T) {
 	t.Run("nil by default", func(t *testing.T) {
 		state := NewCycleState()
