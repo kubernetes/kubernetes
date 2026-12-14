@@ -852,35 +852,6 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		p.podSyncStatuses[uid] = status
 	}
 
-	// RunningPods represent an unknown pod execution and don't contain pod spec information
-	// sufficient to perform any action other than termination. If we received a RunningPod
-	// after a real pod has already been provided, use the most recent spec instead. Also,
-	// once we observe a runtime pod we must drive it to completion, even if we weren't the
-	// ones who started it.
-	pod := options.Pod
-	if isRuntimePod {
-		status.observedRuntime = true
-		switch {
-		case status.IsFinished():
-			// The pod worker has already finished; keep this as a runtime-only kill
-			// so we only tear down lingering CRI containers without re-running
-			// SyncTerminatingPod / SyncTerminatedPod or mutating pod status.
-			pod = options.RunningPod.ToAPIPod()
-		case status.pendingUpdate != nil && status.pendingUpdate.Pod != nil:
-			pod = status.pendingUpdate.Pod
-			options.Pod = pod
-			options.RunningPod = nil
-		case status.activeUpdate != nil && status.activeUpdate.Pod != nil:
-			pod = status.activeUpdate.Pod
-			options.Pod = pod
-			options.RunningPod = nil
-		default:
-			// we will continue to use RunningPod.ToAPIPod() as pod here, but
-			// options.Pod will be nil and other methods must handle that appropriately.
-			pod = options.RunningPod.ToAPIPod()
-		}
-	}
-
 	// When we see a create update on an already terminating pod, that implies two pods with the same UID were created in
 	// close temporal proximity (usually static pod but it's possible for an apiserver to extremely rarely do something
 	// similar) - flag the sync status to indicate that after the pod terminates it should be reset to "not running" to
@@ -896,9 +867,37 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 
 	// once a pod is terminated by UID, it cannot reenter the pod worker (until the UID is purged by housekeeping),
 	// except for a runtime-only kill to clean up lingering containers observed in CRI.
-	if status.IsFinished() && !isRuntimePod {
-		updateLogger.V(4).Info("Pod is finished processing, no further updates")
+	if status.IsFinished() {
+		if isRuntimePod {
+			p.enqueueFinishedRuntimePodKill(ctx, updateLogger, uid, status, options)
+		} else {
+			updateLogger.V(4).Info("Pod is finished processing, no further updates")
+		}
 		return
+	}
+
+	// RunningPods represent an unknown pod execution and don't contain pod spec information
+	// sufficient to perform any action other than termination. If we received a RunningPod
+	// after a real pod has already been provided, use the most recent spec instead. Also,
+	// once we observe a runtime pod we must drive it to completion, even if we weren't the
+	// ones who started it.
+	pod := options.Pod
+	if isRuntimePod {
+		status.observedRuntime = true
+		switch {
+		case status.pendingUpdate != nil && status.pendingUpdate.Pod != nil:
+			pod = status.pendingUpdate.Pod
+			options.Pod = pod
+			options.RunningPod = nil
+		case status.activeUpdate != nil && status.activeUpdate.Pod != nil:
+			pod = status.activeUpdate.Pod
+			options.Pod = pod
+			options.RunningPod = nil
+		default:
+			// we will continue to use RunningPod.ToAPIPod() as pod here, but
+			// options.Pod will be nil and other methods must handle that appropriately.
+			pod = options.RunningPod.ToAPIPod()
+		}
 	}
 
 	// check for a transition to terminating
@@ -938,7 +937,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		// A terminated pod may still be waiting for cleanup - if we receive a runtime pod kill request
 		// due to housekeeping seeing an older cached version of the runtime pod simply ignore it until
 		// after the pod worker completes.
-		if isRuntimePod && !status.IsFinished() {
+		if isRuntimePod {
 			updateLogger.V(3).Info("Pod is waiting for termination, ignoring runtime-only kill until after pod worker is fully terminated")
 			return
 		}
@@ -948,9 +947,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 				close(ch)
 			}
 		}
-		if !isRuntimePod {
-			options.KillPodOptions = nil
-		}
+		options.KillPodOptions = nil
 
 	case status.IsTerminationRequested():
 		if options.KillPodOptions == nil {
@@ -990,7 +987,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		p.podUpdates[uid] = podUpdates
 
 		// ensure that static pods start in the order they are received by UpdatePod
-		if !isRuntimePod && kubetypes.IsStaticPod(pod) {
+		if kubetypes.IsStaticPod(pod) {
 			p.waitingToStartStaticPodsByFullname[status.fullname] =
 				append(p.waitingToStartStaticPodsByFullname[status.fullname], uid)
 		}
@@ -1033,6 +1030,52 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		updateLogger.V(3).Info("Cancelling current pod sync", "workType", status.WorkType())
 		status.cancelFn()
 		return
+	}
+}
+
+// enqueueFinishedRuntimePodKill starts or notifies a temporary pod worker to run
+// SyncTerminatingRuntimePod for lingering CRI containers of an already-finished pod,
+// without mutating its finished lifecycle state or re-running SyncTerminatingPod /
+// SyncTerminatedPod. Must be called while holding p.podLock.
+func (p *podWorkers) enqueueFinishedRuntimePodKill(ctx context.Context, updateLogger klog.Logger, uid types.UID, status *podSyncStatus, options UpdatePodOptions) {
+	status.observedRuntime = true
+	if options.KillPodOptions != nil {
+		if ch := options.KillPodOptions.CompletedCh; ch != nil {
+			close(ch)
+		}
+		options.KillPodOptions = nil
+	}
+
+	podUpdates, exists := p.podUpdates[uid]
+	if !exists {
+		podUpdates = make(chan struct{}, 1)
+		p.podUpdates[uid] = podUpdates
+
+		var outCh <-chan struct{}
+		if p.workerChannelFn != nil {
+			outCh = p.workerChannelFn(uid, podUpdates)
+		} else {
+			outCh = podUpdates
+		}
+
+		logger := klog.FromContext(ctx)
+		go func() {
+			defer runtime.HandleCrashWithContext(ctx)
+			defer logger.V(3).Info("Pod worker has stopped", "podUID", uid)
+			p.podWorkerLoop(ctx, uid, outCh)
+		}()
+	}
+
+	if status.pendingUpdate != nil && !status.pendingUpdate.StartTime.IsZero() && status.pendingUpdate.StartTime.Before(options.StartTime) {
+		options.StartTime = status.pendingUpdate.StartTime
+	}
+
+	status.pendingUpdate = &options
+	status.working = true
+	updateLogger.V(4).Info("Notifying pod of pending runtime-only kill", "workType", TerminatingPod)
+	select {
+	case podUpdates <- struct{}{}:
+	default:
 	}
 }
 
