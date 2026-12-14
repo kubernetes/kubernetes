@@ -631,7 +631,14 @@ func (o *DebugOptions) debugByCopy(ctx context.Context, pod *corev1.Pod) (*corev
 		return nil, "", err
 	}
 	if o.Replace {
-		err := o.podClient.Pods(pod.Namespace).Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+		// Use the default grace period of the Pod, so it is not removed before its
+		// containers are stopped. When the Pod was read from the server, only
+		// delete it if it is still the same Pod that was copied.
+		deleteOptions := metav1.DeleteOptions{}
+		if len(pod.UID) > 0 {
+			deleteOptions.Preconditions = metav1.NewUIDPreconditions(string(pod.UID))
+		}
+		err := o.podClient.Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOptions)
 		if err != nil {
 			return nil, "", err
 		}
