@@ -17,6 +17,7 @@ limitations under the License.
 package cpumanager
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"testing"
@@ -1214,7 +1215,7 @@ func TestStaticPolicyMetricsCPUsAlignment(t *testing.T) {
 				if tc.expectedErr == nil {
 					require.NoError(t, err)
 				} else {
-					require.IsType(t, tc.expectedErr, err)
+					require.Equal(t, fmt.Sprintf("%T", tc.expectedErr), fmt.Sprintf("%T", err))
 				}
 				assertCPUsAlignmentMetrics(t, unusedScope, 0, 0)
 				assertCPUsAlignmentMetrics(t, tc.scope, tc.expectedAligned, tc.expectedFailed)
@@ -1226,6 +1227,75 @@ func TestStaticPolicyMetricsCPUsAlignment(t *testing.T) {
 				// Emulate a kubelet restart: counters are lost, allocation is restored from state.
 				allocateAndAssert()
 			}
+		})
+	}
+}
+
+func TestStaticPolicyMetricsCPUsAlignmentResize(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.InPlacePodVerticalScalingExclusiveCPUs, true)
+
+	testCases := []struct {
+		name            string
+		allocated       cpuMetricsSnapshot
+		baselineCPUs    string
+		resizedCPUs     string
+		expectedAligned float64
+		expectedFailed  float64
+		expectedErr     error
+	}{
+		{
+			name:            "resize to full physical cores (4 CPUs) is counted as aligned",
+			baselineCPUs:    "2",
+			resizedCPUs:     "4",
+			expectedAligned: 1,
+			allocated:       cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}},
+		},
+		{
+			name:           "resize to a partial physical cores (3 CPUs) fails",
+			baselineCPUs:   "2",
+			resizedCPUs:    "3",
+			expectedFailed: 1,
+			expectedErr:    SMTAlignmentError{},
+			allocated:      cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}},
+		},
+		{
+			name:           "resize below the baseline fails, non-SMT error does not count as alignment failure",
+			baselineCPUs:   "4",
+			resizedCPUs:    "2",
+			expectedFailed: 0,
+			expectedErr:    resizeFeasibilityError{},
+			allocated:      cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+
+			p := newMetricsTestPolicy(t, topoSingleSocketHT, 1, cpuset.New(0), nil)
+			p.options = StaticPolicyOptions{FullPhysicalCPUsOnly: true}
+
+			st := state.NewMemoryState(logger)
+			require.NoError(t, p.Start(logger, st))
+
+			pod := makePod("pod1", "ctn1", tc.baselineCPUs, tc.baselineCPUs)
+			require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+
+			// Emulate a kubelet restart: counters are lost, resize was admitted but not
+			// committed => spec has the resized CPUs, the state still holds the baseline assignment.
+			metrics.ContainerAlignedComputeResources.Reset()
+			metrics.ContainerAlignedComputeResourcesFailure.Reset()
+			resizedPod := makePod("pod1", "ctn1", tc.resizedCPUs, tc.resizedCPUs)
+
+			err := p.Allocate(logger, st, resizedPod, &resizedPod.Spec.Containers[0], lifecycle.AddOperation)
+			if tc.expectedErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, fmt.Sprintf("%T", tc.expectedErr), fmt.Sprintf("%T", err))
+			}
+
+			assertCPUsAlignmentMetrics(t, metrics.AlignScopeContainer, tc.expectedAligned, tc.expectedFailed)
+			assertCPUsAlignmentMetrics(t, metrics.AlignScopePod, 0, 0)
+			assertCPUMetrics(t, tc.allocated)
 		})
 	}
 }
