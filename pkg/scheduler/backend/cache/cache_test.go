@@ -3059,7 +3059,8 @@ func TestSchedulerCache_UpdateSnapshot(t *testing.T) {
 			name: "Restore PVC ref counts when a ghost node receives an update",
 			operations: []operation{
 				// Artificial event ordering: node updates do not normally arrive
-				// while the removed node is still tracked as a ghost.
+				// while the removed node is still tracked as a ghost. This covers
+				// the defensive Node() == nil branch in UpdateNode.
 				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(),
 				removeNode(0), updateNode(0), updateSnapshot(),
 			},

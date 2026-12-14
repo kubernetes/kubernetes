@@ -748,10 +748,10 @@ func (cache *cacheImpl) UpdateNode(logger klog.Logger, oldNode, newNode *v1.Node
 		cache.nodes[newNode.Name] = n
 	}
 
-	// The add and update paths are defensive. Under normal informer semantics,
-	// UpdateNode happens after AddNode and before RemoveNode, but keeping the
-	// node tree authoritative also keeps snapshots correct if event ordering
-	// is violated.
+	// Under normal informer semantics, UpdateNode happens after AddNode and
+	// before RemoveNode. The missing entry checks (!ok above and Node() == nil
+	// here) are defensive: they keep the node tree authoritative, and thus
+	// snapshots correct, if events arrive out of order.
 	if n.info.Node() == nil {
 		cache.nodeTree.addNode(logger, newNode)
 	} else {
