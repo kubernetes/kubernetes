@@ -57,6 +57,9 @@ func (a *ProtocolAuthenticator) AuthenticateRequest(req *http.Request) (*authent
 	for _, protocolHeader := range req.Header[protocolHeader] {
 		for _, protocol := range strings.Split(protocolHeader, ",") {
 			protocol = strings.TrimSpace(protocol)
+			if len(protocol) == 0 {
+				continue
+			}
 
 			if !strings.HasPrefix(protocol, bearerProtocolPrefix) {
 				filteredProtocols = append(filteredProtocols, protocol)
