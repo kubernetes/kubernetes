@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net/url"
 	"os"
@@ -249,6 +250,50 @@ func WaitForNamespacesDeleted(ctx context.Context, c clientset.Interface, namesp
 		})
 }
 
+// WaitForTerminatingFrameworkNamespaces waits until all terminating namespaces
+// labeled with FrameworkNamespaceLabel have been deleted. Active namespaces are
+// ignored so that long-lived framework namespaces (such as image puller
+// namespaces) or preserved failed-test namespaces do not block execution.
+func WaitForTerminatingFrameworkNamespaces(ctx context.Context, c clientset.Interface, timeout time.Duration) error {
+	return waitForTerminatingFrameworkNamespaces(ctx, c, 2*time.Second, timeout)
+}
+
+func waitForTerminatingFrameworkNamespaces(ctx context.Context, c clientset.Interface, pollInterval, timeout time.Duration) error {
+	var terminating []string
+	var listErr error
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true,
+		func(ctx context.Context) (bool, error) {
+			nsList, err := c.CoreV1().Namespaces().List(ctx, metav1.ListOptions{
+				LabelSelector: FrameworkNamespaceLabel,
+			})
+			if err != nil {
+				listErr = err
+				return false, err
+			}
+			terminating = terminating[:0]
+			for _, ns := range nsList.Items {
+				if ns.DeletionTimestamp != nil || ns.Status.Phase == v1.NamespaceTerminating {
+					terminating = append(terminating, ns.Name)
+				}
+			}
+			if len(terminating) > 0 {
+				Logf("Waiting for terminating framework namespaces to be deleted: %v", terminating)
+				return false, nil
+			}
+			return true, nil
+		})
+	if err != nil {
+		if listErr != nil {
+			return fmt.Errorf("failed to list framework namespaces: %w", err)
+		}
+		if len(terminating) > 0 {
+			return fmt.Errorf("failed waiting for terminating framework namespaces %v to be deleted: %w", terminating, err)
+		}
+		return fmt.Errorf("failed waiting for terminating framework namespaces to be deleted: %w", err)
+	}
+	return nil
+}
+
 func waitForConfigMapInNamespace(ctx context.Context, c clientset.Interface, ns, name string, timeout time.Duration) error {
 	fieldSelector := fields.OneTermEqualSelector("metadata.name", name).String()
 	ctx, cancel := watchtools.ContextWithOptionalTimeout(ctx, timeout)
@@ -323,8 +368,13 @@ func WaitForKubeRootCAInNamespace(ctx context.Context, c clientset.Interface, na
 func CreateTestingNS(ctx context.Context, baseName string, c clientset.Interface, labels map[string]string) (*v1.Namespace, error) {
 	if labels == nil {
 		labels = map[string]string{}
+	} else {
+		labels = maps.Clone(labels)
 	}
 	labels["e2e-run"] = string(RunID)
+	if _, exists := labels[FrameworkNamespaceLabel]; !exists {
+		labels[FrameworkNamespaceLabel] = baseName
+	}
 
 	// We don't use ObjectMeta.GenerateName feature, as in case of API call
 	// failure we don't know whether the namespace was created and what is its

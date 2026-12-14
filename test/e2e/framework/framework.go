@@ -57,7 +57,9 @@ import (
 const (
 	// DefaultNamespaceDeletionTimeout is timeout duration for waiting for a namespace deletion.
 	DefaultNamespaceDeletionTimeout = 5 * time.Minute
-	defaultServiceAccountName       = "default"
+	// FrameworkNamespaceLabel is applied to all namespaces created by the e2e framework.
+	FrameworkNamespaceLabel   = "e2e-framework"
+	defaultServiceAccountName = "default"
 )
 
 var (
@@ -124,6 +126,7 @@ type Framework struct {
 
 	SkipNamespaceCreation            bool            // Whether to skip creating a namespace
 	SkipSecretCreation               bool            // Whether to skip creating secret for a test
+	WaitForTerminatingNamespaces     bool            // Whether BeforeEach waits for terminating framework namespaces to be deleted
 	Namespace                        *v1.Namespace   // Every test has at least one namespace unless creation is skipped
 	namespacesToDelete               []*v1.Namespace // Some tests have more than one.
 	NamespaceDeletionTimeout         time.Duration
@@ -362,10 +365,19 @@ func (f *Framework) BeforeEach(ctx context.Context) {
 
 	TestContext.CloudConfig.Provider.FrameworkBeforeEach(f)
 
+	if f.WaitForTerminatingNamespaces {
+		timeout := DefaultNamespaceDeletionTimeout
+		if f.NamespaceDeletionTimeout != 0 {
+			timeout = f.NamespaceDeletionTimeout
+		}
+		ginkgo.By("Waiting for terminating framework namespaces to be deleted")
+		ExpectNoError(WaitForTerminatingFrameworkNamespaces(ctx, f.ClientSet, timeout))
+	}
+
 	if !f.SkipNamespaceCreation {
 		ginkgo.By(fmt.Sprintf("Building a namespace api object, basename %s", f.BaseName))
 		namespace, err := f.CreateNamespace(ctx, f.BaseName, map[string]string{
-			"e2e-framework": f.BaseName,
+			FrameworkNamespaceLabel: f.BaseName,
 		})
 		ExpectNoError(err)
 
@@ -463,7 +475,6 @@ func (f *Framework) AfterEach(ctx context.Context) {
 		// if delete-namespace set to false, namespace will always be preserved.
 		// if delete-namespace is true and delete-namespace-on-failure is false, namespace will be preserved if test failed.
 		if TestContext.DeleteNamespace && (TestContext.DeleteNamespaceOnFailure || !ginkgo.CurrentSpecReport().Failed()) {
-			var namespacesToWait []string
 			for _, ns := range f.namespacesToDelete {
 				ginkgo.By(fmt.Sprintf("Destroying namespace %q for this suite.", ns.Name))
 				if err := f.ClientSet.CoreV1().Namespaces().Delete(ctx, ns.Name, metav1.DeleteOptions{}); err != nil {
@@ -476,29 +487,6 @@ func (f *Framework) AfterEach(ctx context.Context) {
 						}
 					} else {
 						Logf("Namespace %v was already deleted", ns.Name)
-					}
-				} else {
-					namespacesToWait = append(namespacesToWait, ns.Name)
-				}
-			}
-			// Wait for namespace deletion in [Serial] tests so terminating pods
-			// and other namespaced resources do not leak into subsequent [Serial] tests.
-			if ginkgo.CurrentSpecReport().IsSerial && len(namespacesToWait) > 0 {
-				timeout := DefaultNamespaceDeletionTimeout
-				if f.NamespaceDeletionTimeout != 0 {
-					timeout = f.NamespaceDeletionTimeout
-				}
-				if err := WaitForNamespacesDeleted(ctx, f.ClientSet, namespacesToWait, timeout); err != nil {
-					for _, nsName := range namespacesToWait {
-						_, getErr := f.ClientSet.CoreV1().Namespaces().Get(ctx, nsName, metav1.GetOptions{})
-						if getErr == nil {
-							nsDeletionErrors[nsName] = err
-							if !ginkgo.CurrentSpecReport().Failed() && TestContext.DumpLogsOnFailure && f.DumpAllNamespaceInfo != nil {
-								f.DumpAllNamespaceInfo(ctx, f, nsName)
-							}
-						} else if !apierrors.IsNotFound(getErr) {
-							nsDeletionErrors[nsName] = fmt.Errorf("%w (get error: %v)", err, getErr)
-						}
 					}
 				}
 			}
@@ -587,6 +575,10 @@ func (f *Framework) CreateNamespace(ctx context.Context, baseName string, labels
 			labelsCopy[k] = v
 		}
 		labels = labelsCopy
+	}
+
+	if _, exists := labels[FrameworkNamespaceLabel]; !exists {
+		labels[FrameworkNamespaceLabel] = baseName
 	}
 
 	labels[admissionapi.EnforceLevelLabel] = firstNonEmptyPSaLevelOrRestricted(f.NamespacePodSecurityEnforceLevel, f.NamespacePodSecurityLevel)
