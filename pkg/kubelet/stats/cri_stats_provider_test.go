@@ -1814,3 +1814,8 @@ func getCRIContainerStatsStrictlyFromCRI(seed int, containerName string) statsap
 
 	return result
 }
+
+func TestCriInterfaceToSummaryNil(t *testing.T) {
+	got := criInterfaceToSummary(nil)
+	assert.Equal(t, statsapi.InterfaceStats{}, got)
+}
