@@ -311,6 +311,17 @@ func TestAccept(t *testing.T) {
 			method:        "POST",
 			expectAccept:  false,
 		},
+		{
+			name:          "test26",
+			acceptPaths:   DefaultPathAcceptRE,
+			rejectPaths:   DefaultPathRejectRE,
+			acceptHosts:   DefaultHostAcceptRE,
+			rejectMethods: DefaultMethodRejectRE,
+			path:          "/api/v1/namespaces/default/pods/somepod/portforward",
+			host:          "localhost",
+			method:        "GET",
+			expectAccept:  false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
