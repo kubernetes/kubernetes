@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -802,6 +803,15 @@ func TestRepairIPAddress_runOnce(t *testing.T) {
 			expectedErr:  false,
 		},
 		{
+			name:          "Retry on AlreadyExists",
+			conflictCount: 2,
+			errorType: func(name string) error {
+				return apierrors.NewAlreadyExists(networkingv1.Resource("ipaddresses"), name)
+			},
+			expectedRuns: 3,
+			expectedErr:  false,
+		},
+		{
 			name:          "No Retry on InternalError",
 			conflictCount: 1, // It will fail once and stop
 			errorType: func(name string) error {
@@ -853,4 +863,116 @@ func TestRepairIPAddress_runOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRepairIPAddress_syncServiceAlreadyExists(t *testing.T) {
+	t.Run("valid live IPAddress", func(t *testing.T) {
+		c, r := newFakeRepair(testTimeNow)
+		if err := r.serviceCIDRStore.Add(newServiceCIDR("kubernetes", serviceCIDRv4, serviceCIDRv6)); err != nil {
+			t.Fatal(err)
+		}
+		svc := newService("test-svc", []string{"10.0.1.1"})
+		if err := r.serviceStore.Add(svc); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Tracker().Add(newIPAddress("10.0.1.1", svc)); err != nil {
+			t.Fatal(err)
+		}
+		recorder := events.NewFakeRecorder(10)
+		r.recorder = recorder
+
+		if err := r.syncService("bar/test-svc"); err != nil {
+			t.Fatalf("syncService() error = %v", err)
+		}
+		expectAction(t, c.Actions(), [][]string{{"create", "ipaddresses"}, {"get", "ipaddresses"}})
+		expectEvents(t, recorder.Events, []string{})
+	})
+
+	t.Run("live IPAddress with wrong ParentRef", func(t *testing.T) {
+		c, r := newFakeRepair(testTimeNow)
+		if err := r.serviceCIDRStore.Add(newServiceCIDR("kubernetes", serviceCIDRv4, serviceCIDRv6)); err != nil {
+			t.Fatal(err)
+		}
+		svc := newService("test-svc", []string{"10.0.1.1"})
+		if err := r.serviceStore.Add(svc); err != nil {
+			t.Fatal(err)
+		}
+		staleIP := newIPAddress("10.0.1.1", newService("other-svc", []string{"10.0.1.1"}))
+		if err := c.Tracker().Add(staleIP); err != nil {
+			t.Fatal(err)
+		}
+		recorder := events.NewFakeRecorder(10)
+		r.recorder = recorder
+
+		if err := r.syncService("bar/test-svc"); err != nil {
+			t.Fatalf("syncService() error = %v", err)
+		}
+		expectAction(t, c.Actions(), [][]string{
+			{"create", "ipaddresses"},
+			{"get", "ipaddresses"},
+			{"delete", "ipaddresses"},
+			{"create", "ipaddresses"},
+		})
+		expectEvents(t, recorder.Events, []string{
+			"Warning ClusterIPNotAllocated the ClusterIP [IPv4]: 10.0.1.1 for Service bar/test-svc has a wrong reference; repairing",
+		})
+		got, err := c.NetworkingV1().IPAddresses().Get(context.Background(), "10.0.1.1", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if got.Spec.ParentRef == nil || got.Spec.ParentRef.Name != "test-svc" {
+			t.Fatalf("expected ParentRef.Name test-svc, got %#v", got.Spec.ParentRef)
+		}
+	})
+
+	t.Run("live IPAddress assigned to another existing Service", func(t *testing.T) {
+		c, r := newFakeRepair(testTimeNow)
+		if err := r.serviceCIDRStore.Add(newServiceCIDR("kubernetes", serviceCIDRv4, serviceCIDRv6)); err != nil {
+			t.Fatal(err)
+		}
+		svc1 := newService("test-svc", []string{"10.0.1.1"})
+		svc2 := newService("test-svc2", []string{"10.0.1.1"})
+		if err := r.serviceStore.Add(svc1); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.serviceStore.Add(svc2); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Tracker().Add(newIPAddress("10.0.1.1", svc2)); err != nil {
+			t.Fatal(err)
+		}
+		recorder := events.NewFakeRecorder(10)
+		r.recorder = recorder
+
+		if err := r.syncService("bar/test-svc"); err != nil {
+			t.Fatalf("syncService() error = %v", err)
+		}
+		expectAction(t, c.Actions(), [][]string{{"create", "ipaddresses"}, {"get", "ipaddresses"}})
+		expectEvents(t, recorder.Events, []string{
+			"Warning ClusterIPAlreadyAllocated Cluster IP [IPv4]:10.0.1.1 was assigned to multiple services; please recreate service",
+		})
+	})
+
+	t.Run("live Get returns InternalError after AlreadyExists", func(t *testing.T) {
+		c, r := newFakeRepair(testTimeNow)
+		if err := r.serviceCIDRStore.Add(newServiceCIDR("kubernetes", serviceCIDRv4, serviceCIDRv6)); err != nil {
+			t.Fatal(err)
+		}
+		svc := newService("test-svc", []string{"10.0.1.1"})
+		if err := r.serviceStore.Add(svc); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Tracker().Add(newIPAddress("10.0.1.1", svc)); err != nil {
+			t.Fatal(err)
+		}
+		c.PrependReactor("get", "ipaddresses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(fmt.Errorf("internal error"))
+		})
+
+		err := r.runOnce()
+		if !apierrors.IsInternalError(err) {
+			t.Fatalf("expected InternalError, got %v", err)
+		}
+		expectAction(t, c.Actions(), [][]string{{"create", "ipaddresses"}, {"get", "ipaddresses"}})
+	})
 }
