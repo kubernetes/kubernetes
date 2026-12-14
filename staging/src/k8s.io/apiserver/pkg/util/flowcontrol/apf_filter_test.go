@@ -207,7 +207,8 @@ func occupySeat(t *testing.T, controller *configController, rd RequestDigest) fu
 }
 
 // TestQueueWaitDurationExecuteLabel tests the execute label of
-// apiserver_flowcontrol_request_wait_duration_seconds.
+// apiserver_flowcontrol_request_wait_duration_seconds at the three
+// places where Handle records it.
 func TestQueueWaitDurationExecuteLabel(t *testing.T) {
 	metrics.Register()
 
@@ -217,6 +218,67 @@ func TestQueueWaitDurationExecuteLabel(t *testing.T) {
 		# HELP apiserver_flowcontrol_request_wait_duration_seconds [BETA] Length of time a request spent waiting in its queue
 		# TYPE apiserver_flowcontrol_request_wait_duration_seconds histogram
 `
+
+	t.Run("canceled while queued", func(t *testing.T) {
+		metrics.Reset()
+		// With one seat, the second request has to wait in a queue.
+		controller, clk, rd := startTestController(t, 1)
+		occupySeat(t, controller, rd)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var queued, executed bool
+		qnf := fq.QueueNoteFn(func(inQueue bool) {
+			if inQueue {
+				queued = true
+				clk.FakePassiveClock.SetTime(clk.Now().Add(2 * time.Second))
+				cancel()
+			}
+		})
+		controller.Handle(ctx, rd, noteFn, workEstr, qnf, func() { executed = true })
+		if !queued || executed {
+			t.Fatalf("expected the second request to be queued and not executed, got queued=%v, executed=%v", queued, executed)
+		}
+
+		// The first request ran without waiting. The second one waited 2s and did not run.
+		expected := header + `
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0.005"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0.02"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0.05"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0.1"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0.2"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="0.5"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="1"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="2"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="5"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="10"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="15"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="30"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="false",flow_schema="test-fs",priority_level="test-pl",le="+Inf"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_sum{execute="false",flow_schema="test-fs",priority_level="test-pl"} 2
+			apiserver_flowcontrol_request_wait_duration_seconds_count{execute="false",flow_schema="test-fs",priority_level="test-pl"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0.005"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0.02"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0.05"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0.1"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0.2"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="0.5"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="1"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="2"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="5"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="10"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="15"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="30"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_bucket{execute="true",flow_schema="test-fs",priority_level="test-pl",le="+Inf"} 1
+			apiserver_flowcontrol_request_wait_duration_seconds_sum{execute="true",flow_schema="test-fs",priority_level="test-pl"} 0
+			apiserver_flowcontrol_request_wait_duration_seconds_count{execute="true",flow_schema="test-fs",priority_level="test-pl"} 1
+		`
+		if err := metrics.GatherAndCompare(expected, "apiserver_flowcontrol_request_wait_duration_seconds"); err != nil {
+			t.Error(err)
+		}
+	})
 
 	t.Run("dispatched after waiting", func(t *testing.T) {
 		metrics.Reset()
