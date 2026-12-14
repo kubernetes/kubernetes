@@ -166,7 +166,7 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 	// it computed on the cluster without victims. The CycleState of the Nth preemptor pod was created with:
 	// - all previous preemptor pods assumed and reserved
 	// - no knowledge of upcoming preemptor pods
-	reprieved, err := ev.reprieveVictims(ctx, potentialVictims, validAssignment, reprieveFilter)
+	reprieved, err := reprieveVictimsFunc(ev, ctx, potentialVictims, validAssignment, reprieveFilter)
 	if err != nil {
 		return nil, fwk.AsStatus(err)
 	}
