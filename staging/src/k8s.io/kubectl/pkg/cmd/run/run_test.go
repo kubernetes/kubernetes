@@ -744,3 +744,40 @@ func TestParseEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestRunValidatePort(t *testing.T) {
+	tests := []struct {
+		name      string
+		port      string
+		expectErr bool
+	}{
+		{name: "valid standard port", port: "80", expectErr: false},
+		{name: "valid min port", port: "1", expectErr: false},
+		{name: "valid max port", port: "65535", expectErr: false},
+		{name: "zero port", port: "0", expectErr: true},
+		{name: "negative port", port: "-1", expectErr: true},
+		{name: "plus-signed port", port: "+80", expectErr: true},
+		{name: "out-of-range port", port: "65536", expectErr: true},
+		{name: "non-numeric port", port: "http", expectErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := &RunOptions{
+				Image:         "nginx",
+				Port:          tt.port,
+				ArgsLenAtDash: -1,
+			}
+			err := opts.Validate([]string{"my-pod"})
+			if tt.expectErr {
+				if err == nil || !strings.Contains(err.Error(), "--port must be a number between 1 and 65535") {
+					t.Fatalf("expected port error for --port=%q, got %v", tt.port, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for --port=%q: %v", tt.port, err)
+			}
+		})
+	}
+}
