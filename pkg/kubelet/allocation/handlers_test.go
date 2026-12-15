@@ -17,6 +17,7 @@ limitations under the License.
 package allocation
 
 import (
+	goruntime "runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -295,4 +296,54 @@ func TestDisallowResizeForSwappableContainers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDisallowResizeForMemoryBackedVolumes(t *testing.T) {
+	mkPod := func(sizeLimit string) *v1.Pod {
+		q := resource.MustParse(sizeLimit)
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p"},
+			Spec: v1.PodSpec{
+				Volumes: []v1.Volume{{
+					Name: "mem-vol",
+					VolumeSource: v1.VolumeSource{
+						EmptyDir: &v1.EmptyDirVolumeSource{
+							Medium:    v1.StorageMediumMemory,
+							SizeLimit: &q,
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	allocated := mkPod("100Mi")
+	desired := mkPod("200Mi")
+
+	t.Run("gate disabled rejects resize", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, false)
+		disallowed, _, reason := disallowResizeForMemoryBackedVolumes(desired, allocated, 2)
+		assert.True(t, disallowed)
+		assert.Equal(t, "memory_volume_resize_gate_off", reason)
+	})
+
+	t.Run("gate enabled on Windows or cgroups v1", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
+		disallowed, msg, reason := disallowResizeForMemoryBackedVolumes(desired, allocated, 0)
+		if goruntime.GOOS == "windows" {
+			assert.True(t, disallowed)
+			assert.Equal(t, "windows", reason)
+			assert.Contains(t, msg, "Windows")
+		} else {
+			assert.False(t, disallowed)
+		}
+
+		disallowedV1, _, reasonV1 := disallowResizeForMemoryBackedVolumes(desired, allocated, 1)
+		assert.True(t, disallowedV1)
+		if goruntime.GOOS == "windows" {
+			assert.Equal(t, "windows", reasonV1)
+		} else {
+			assert.Equal(t, "cgroups_v1_unsupported", reasonV1)
+		}
+	})
 }

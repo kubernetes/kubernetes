@@ -24,8 +24,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/ktesting"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/winstats"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
 	"k8s.io/kubernetes/pkg/volume/util/subpath"
 )
@@ -156,4 +160,82 @@ func TestMakeMountsWindows(t *testing.T) {
 		},
 	}
 	assert.Equal(t, expectedMounts, mounts, "mounts of container %+v", container)
+}
+
+func TestWindowsCPULimitEqualAfterRoundTrip(t *testing.T) {
+	tests := []struct {
+		name      string
+		allocated int64
+		readback  int64
+		cpuCount  int64
+		want      bool
+	}{
+		{name: "1500m truncates to 1499m on 16 cores", allocated: 1500, readback: 1499, cpuCount: 16, want: true},
+		{name: "exact value matches", allocated: 1000, readback: 1000, cpuCount: 4, want: true},
+		{name: "distinct readback does not match", allocated: 1500, readback: 1000, cpuCount: 16, want: false},
+		{name: "clamped above 10000 matches full node capacity", allocated: 32000, readback: 16000, cpuCount: 16, want: true},
+		{name: "zero allocated returns false", allocated: 0, readback: 0, cpuCount: 16, want: false},
+		{name: "zero cpuCount returns false", allocated: 1500, readback: 1499, cpuCount: 0, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, windowsCPULimitEqualAfterRoundTrip(tc.allocated, tc.readback, tc.cpuCount))
+		})
+	}
+}
+
+func TestConvertContainerStatusResourcesWindowsCPURoundTrip(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	cpuCount := int64(winstats.ProcessorCount())
+	// Find an allocated milliCPU whose Windows CpuMaximum round-trip truncates (or falls back to exact on 1/2/5/10-core hosts).
+	allocatedMilli := int64(1500)
+	for candidate := int64(1001); candidate <= 2000; candidate++ {
+		cpuMax := 10 * candidate / cpuCount
+		if cpuMax >= 1 && cpuMax <= 10000 && cpuMax*cpuCount/10 != candidate {
+			allocatedMilli = candidate
+			break
+		}
+	}
+	cpuMax := 10 * allocatedMilli / cpuCount
+	if cpuMax < 1 {
+		cpuMax = 1
+	} else if cpuMax > 10000 {
+		cpuMax = 10000
+	}
+	readbackMilli := cpuMax * cpuCount / 10
+
+	testKubelet := newTestKubelet(t, false)
+	defer testKubelet.Cleanup()
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "win-cpu-roundtrip", Name: "win-cpu-roundtrip", Namespace: "default"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name: "app",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceCPU: *resource.NewMilliQuantity(500, resource.DecimalSI)},
+					Limits:   v1.ResourceList{v1.ResourceCPU: *resource.NewMilliQuantity(allocatedMilli, resource.DecimalSI)},
+				},
+			}},
+		},
+	}
+	podStatus := &kubecontainer.PodStatus{
+		ID:        pod.UID,
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		ContainerStatuses: []*kubecontainer.Status{{
+			Name:  "app",
+			ID:    kubecontainer.ContainerID{Type: "containerd", ID: "app-id"},
+			State: kubecontainer.ContainerStateRunning,
+			Resources: &kubecontainer.ContainerResources{
+				CPURequest: resource.NewMilliQuantity(500, resource.DecimalSI),
+				CPULimit:   resource.NewMilliQuantity(readbackMilli, resource.DecimalSI),
+			},
+		}},
+	}
+
+	statuses := testKubelet.kubelet.convertToAPIContainerStatuses(tCtx, pod, podStatus, nil, pod.Spec.Containers, nil, false, podutil.Containers, false)
+	require.Len(t, statuses, 1)
+	require.NotNil(t, statuses[0].Resources)
+	assert.Equal(t, allocatedMilli, statuses[0].Resources.Limits.Cpu().MilliValue())
 }

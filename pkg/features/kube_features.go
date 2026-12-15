@@ -643,6 +643,12 @@ const (
 	// volumes.
 	KubeAPIServerWorkloadsTrust featuregate.Feature = "KubeAPIServerWorkloadsTrust"
 
+	// owner: @MartinForReal
+	// kep: https://kep.k8s.io/6303
+	//
+	// Enables in-place pod vertical scaling for Windows containers.
+	WindowsInPlacePodResize featuregate.Feature = "WindowsInPlacePodResize"
+
 	// owner: @adrianmoisey @danwinship
 	// kep: https://kep.k8s.io/5495
 	//
@@ -1774,6 +1780,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
+	WindowsInPlacePodResize: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	KubeProxyIPVS: {
 		{Version: version.MustParse("1.0"), Default: true, PreRelease: featuregate.GA},
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.Deprecated},
@@ -2706,6 +2716,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	InterPodAffinityHostnameFastPath: {},
 
 	KubeAPIServerWorkloadsTrust: {ClusterTrustBundle, ClusterTrustBundleProjection},
+
+	WindowsInPlacePodResize: {},
 
 	KubeProxyIPVS: {},
 

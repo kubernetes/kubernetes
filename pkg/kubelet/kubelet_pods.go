@@ -2722,7 +2722,9 @@ func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Po
 				// allocated value in the API to avoid confusion and simplify comparisons.
 				if cStatus.Resources.CPULimit.MilliValue() > cm.MinMilliCPULimit ||
 					resources.Limits.Cpu().MilliValue() > cm.MinMilliCPULimit {
-					resources.Limits[v1.ResourceCPU] = cStatus.Resources.CPULimit.DeepCopy()
+					if !cpuLimitEqualAfterRoundTrip(resources.Limits.Cpu().MilliValue(), cStatus.Resources.CPULimit.MilliValue()) {
+						resources.Limits[v1.ResourceCPU] = cStatus.Resources.CPULimit.DeepCopy()
+					}
 				}
 			} else {
 				// CPU quota is disabled for containers with exclusive CPUs.
