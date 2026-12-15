@@ -26,7 +26,54 @@ import (
 	"k8s.io/ktesting"
 	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
 	drahealthv1alpha1 "k8s.io/kubelet/pkg/apis/dra-health/v1alpha1"
+	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 )
+
+func TestValidateSupportedServices(t *testing.T) {
+	pm := &DRAPluginManager{}
+	for name, tc := range map[string]struct {
+		supportedServices []string
+		want              string
+		wantErr           bool
+	}{
+		"empty": {
+			supportedServices: nil,
+			wantErr:           true,
+		},
+		"unsupported": {
+			supportedServices: []string{"v1alpha1.DRAPlugin"},
+			wantErr:           true,
+		},
+		"only-removed-v1beta1": {
+			supportedServices: []string{"v1beta1.DRAPlugin"},
+			wantErr:           true,
+		},
+		"only-v1": {
+			supportedServices: []string{drapbv1.DRAPluginService},
+			want:              drapbv1.DRAPluginService,
+		},
+		"v1-then-v1beta1-picks-v1": {
+			supportedServices: []string{drapbv1.DRAPluginService, "v1beta1.DRAPlugin"},
+			want:              drapbv1.DRAPluginService,
+		},
+		"v1beta1-then-v1-picks-v1": {
+			supportedServices: []string{"v1beta1.DRAPlugin", drapbv1.DRAPluginService},
+			want:              drapbv1.DRAPluginService,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := pm.validateSupportedServices("test-driver", tc.supportedServices)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if got != tc.want {
+				t.Errorf("validateSupportedServices(%v) = %q, want %q", tc.supportedServices, got, tc.want)
+			}
+		})
+	}
+}
 
 func TestPickHealthService(t *testing.T) {
 	for name, tc := range map[string]struct {
