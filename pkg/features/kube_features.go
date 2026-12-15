@@ -955,6 +955,8 @@ const (
 	// kep: https://kep.k8s.io/2837
 	//
 	// Validates that individual init container resource limits do not exceed pod-level resource limits.
+	// Off by default because ratcheting only covers updates: an existing Deployment whose template
+	// exceeds the limits stays editable, but its new pods are rejected.
 	PodLevelResourcesFixInitContainerLimits featuregate.Feature = "PodLevelResourcesFixInitContainerLimits"
 
 	// owner: @KevinTMtz
@@ -2007,7 +2009,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	},
 
 	PodLevelResourcesFixInitContainerLimits: {
-		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Beta},
 	},
 
 	PodLevelResourcesFixKubeletQOSClass: {

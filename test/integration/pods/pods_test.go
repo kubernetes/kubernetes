@@ -2494,6 +2494,22 @@ func TestPodLevelResourcesValidationAndDefaulting(t *testing.T) {
 
 		// 6. Init container limits validated against pod-level limits
 		{
+			// Workloads created before the validation was added must be able to create new pods after an upgrade.
+			name:    "defaults: init container limits exceeding pod limits is allowed",
+			initial: resources{cReq, cLim, cReq, cLim},
+			tweakPod: func(pod *v1.Pod) {
+				pod.Spec.InitContainers = []v1.Container{{
+					Name:  "init-1",
+					Image: "fakeimage",
+					Resources: v1.ResourceRequirements{
+						Requests: cReq,
+						Limits:   pLim,
+					},
+				}}
+			},
+			expected: resources{cReq, cLim, cReq, cLim},
+		},
+		{
 			name:             "PodLevelResourcesFixInitContainerLimits disabled: init container limits exceeding pod limits is allowed",
 			featureOverrides: featuregatetesting.FeatureOverrides{features.PodLevelResourcesFixInitContainerLimits: false},
 			initial:          resources{cReq, cLim, cReq, cLim},

@@ -1645,7 +1645,7 @@
     version: "1.38"
 - name: PodLevelResourcesFixInitContainerLimits
   versionedSpecs:
-  - default: true
+  - default: false
     lockToDefault: false
     preRelease: Beta
     version: "1.38"
