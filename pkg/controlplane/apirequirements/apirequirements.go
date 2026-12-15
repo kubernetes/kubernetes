@@ -29,26 +29,21 @@ import (
 	schedulingapiv1 "k8s.io/api/scheduling/v1"
 	svmv1 "k8s.io/api/storagemigration/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/version"
 	serverstorage "k8s.io/apiserver/pkg/server/storage"
 	"k8s.io/kubernetes/pkg/features"
 )
 
-// Each gate lists one entry per change to the set of APIs it needs. The Version says when the
-// gate started to need that set, so it is the gate's own version unless the set changed later.
-func since(v string, resources ...schema.GroupResource) serverstorage.VersionedAPIRequirements {
-	return serverstorage.VersionedAPIRequirements{{Version: version.MustParse(v), Resources: resources}}
-}
-
 // DefaultForGenericControlPlane returns the APIs that must be served for a feature gate to
 // function in a generic control plane.
 //
-// A gate's API dependencies are the same in every component, the only difference is in
-// which gates they list.
+// A gate's API dependencies are the same in every component and at every emulation version,
+// the only difference between components is in which gates they list. Do not change the
+// resources of an existing gate. A feature that starts to need another resource must guard
+// that use with a new feature gate and declare the resource under it.
 func DefaultForGenericControlPlane() serverstorage.FeatureGateAPIRequirements {
 	return serverstorage.FeatureGateAPIRequirements{
-		features.ClusterTrustBundle:     since("1.27", schema.GroupResource{Group: certificatesapiv1.GroupName, Resource: "clustertrustbundles"}),
-		features.StorageVersionMigrator: since("1.30", schema.GroupResource{Group: svmv1.GroupName, Resource: "storageversionmigrations"}),
+		features.ClusterTrustBundle:     {schema.GroupResource{Group: certificatesapiv1.GroupName, Resource: "clustertrustbundles"}},
+		features.StorageVersionMigrator: {schema.GroupResource{Group: svmv1.GroupName, Resource: "storageversionmigrations"}},
 	}
 }
 
@@ -59,16 +54,16 @@ func DefaultForKubeAPIServer() serverstorage.FeatureGateAPIRequirements {
 	ret := DefaultForGenericControlPlane()
 	// The gates below depend on resources only kube-apiserver installs.
 	maps.Copy(ret, serverstorage.FeatureGateAPIRequirements{
-		features.CompositePodGroup: since("1.37", schema.GroupResource{Group: schedulingapiv1.GroupName, Resource: "compositepodgroups"}),
-		features.EvictionRequestAPI: since("1.37",
+		features.CompositePodGroup: {schema.GroupResource{Group: schedulingapiv1.GroupName, Resource: "compositepodgroups"}},
+		features.EvictionRequestAPI: {
 			schema.GroupResource{Group: lifecyclev1alpha1.GroupName, Resource: "evictions"},
 			schema.GroupResource{Group: lifecyclev1alpha1.GroupName, Resource: "evictionrequests"},
-		),
-		features.GenericWorkload: since("1.35",
+		},
+		features.GenericWorkload: {
 			schema.GroupResource{Group: schedulingapiv1.GroupName, Resource: "workloads"},
 			schema.GroupResource{Group: schedulingapiv1.GroupName, Resource: "podgroups"},
-		),
-		features.PodCertificateRequest: since("1.34", schema.GroupResource{Group: certificatesapiv1.GroupName, Resource: "podcertificaterequests"}),
+		},
+		features.PodCertificateRequest: {schema.GroupResource{Group: certificatesapiv1.GroupName, Resource: "podcertificaterequests"}},
 	})
 	return ret
 }

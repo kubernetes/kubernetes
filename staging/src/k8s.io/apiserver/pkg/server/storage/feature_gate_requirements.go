@@ -29,45 +29,15 @@ import (
 	"k8s.io/component-base/featuregate"
 )
 
-// APIRequirement is the set of GroupResources a feature gate has required since Version.
-//
-// Version records when the gate started to need Resources. Whether a resource exists at
-// the emulation version is decided by its API lifecycle tags when the server installs it.
-type APIRequirement struct {
-	Version   *version.Version
-	Resources []schema.GroupResource
-}
-
-// VersionedAPIRequirements lists the gate requirements in ascending Version order. The
-// entry with the highest Version at or below the emulation version applies.
-type VersionedAPIRequirements []APIRequirement
-
-// atVersion returns the resources that apply at emulationVersion.
-func (v VersionedAPIRequirements) atVersion(emulationVersion *version.Version) []schema.GroupResource {
-	for _, requirement := range slices.Backward(v) {
-		if requirement.Version.GreaterThan(emulationVersion) {
-			continue
-		}
-		return requirement.Resources
-	}
-	return nil
-}
-
 // FeatureGateAPIRequirements declares the GroupResources that must be served per feature
 // gate. A gate requires its resources, and a resource requires every gate it is listed under.
-type FeatureGateAPIRequirements map[featuregate.Feature]VersionedAPIRequirements
-
-// AtVersion resolves the requirements that apply at emulationVersion. Gates whose entries all
-// start after emulationVersion are omitted.
-func (r FeatureGateAPIRequirements) AtVersion(emulationVersion *version.Version) map[featuregate.Feature][]schema.GroupResource {
-	ret := map[featuregate.Feature][]schema.GroupResource{}
-	for feature, versioned := range r {
-		if resources := versioned.atVersion(emulationVersion); resources != nil {
-			ret[feature] = resources
-		}
-	}
-	return ret
-}
+//
+// The declaration is not versioned. It describes the resources the code behind a gate uses, and
+// under emulation that code is selected by gate state alone. A feature that starts to need an
+// additional resource must guard that use with a new feature gate, which gets its own entry here.
+// Whether a resource exists at the emulation version is decided by its API lifecycle tags when
+// the server installs it.
+type FeatureGateAPIRequirements map[featuregate.Feature][]schema.GroupResource
 
 // explicitFeatureGate is satisfied by featuregate.MutableVersionedFeatureGate, which is what
 // the ComponentGlobalsRegistry hands out and what utilfeature.DefaultFeatureGate is.
@@ -83,21 +53,20 @@ func explicitlyEnabled(gate featuregate.FeatureGate, feature featuregate.Feature
 	return ok && explicit.ExplicitlySet(feature) && gate.Enabled(feature)
 }
 
-// Validate checks every enabled feature gate against the resources that are served at
-// emulationVersion.
+// Validate checks every enabled feature gate against the served resources. Resources in
+// unavailable were removed by API lifecycle because they do not exist at emulationVersion.
 func (r FeatureGateAPIRequirements) Validate(gate featuregate.FeatureGate, emulationVersion *version.Version,
 	served, unavailable sets.Set[schema.GroupResource]) (warnings []string, err error) {
 	var errs []error
-	resolved := r.AtVersion(emulationVersion)
 
 	// Sorted so a misconfiguration touching several gates reports them in a stable order.
-	for _, feature := range slices.Sorted(maps.Keys(resolved)) {
+	for _, feature := range slices.Sorted(maps.Keys(r)) {
 		if !gate.Enabled(feature) {
 			continue
 		}
 
 		var missing, notApplicable []string
-		for _, gr := range resolved[feature] {
+		for _, gr := range r[feature] {
 			switch {
 			case served.Has(gr):
 			case unavailable.Has(gr):
@@ -127,14 +96,13 @@ func (r FeatureGateAPIRequirements) Validate(gate featuregate.FeatureGate, emula
 	return warnings, utilerrors.NewAggregate(errs)
 }
 
-// gatesByResource maps each resource to the gates that list it at emulationVersion of the
-// reverse of the declaration. A resource listed under several gates requires all of them,
-// matching the conjunction the storage providers use to guard it.
-func (r FeatureGateAPIRequirements) gatesByResource(emulationVersion *version.Version) map[schema.GroupResource][]featuregate.Feature {
-	resolved := r.AtVersion(emulationVersion)
+// gatesByResource maps each resource to the gates that list it, the reverse of the
+// declaration. A resource listed under several gates requires all of them, matching the
+// conjunction the storage providers use to guard it.
+func (r FeatureGateAPIRequirements) gatesByResource() map[schema.GroupResource][]featuregate.Feature {
 	ret := map[schema.GroupResource][]featuregate.Feature{}
-	for _, feature := range slices.Sorted(maps.Keys(resolved)) {
-		for _, gr := range resolved[feature] {
+	for _, feature := range slices.Sorted(maps.Keys(r)) {
+		for _, gr := range r[feature] {
 			ret[gr] = append(ret[gr], feature)
 		}
 	}
@@ -143,11 +111,11 @@ func (r FeatureGateAPIRequirements) gatesByResource(emulationVersion *version.Ve
 
 // ValidateExplicitlyEnabledAPIs reports every required API resource that was explicitly
 // enabled by name with --runtime-config (group/version/resource=true) while a feature gate it
-// requires at emulationVersion is disabled. The storage providers skip such a resource, so the
+// requires is disabled. The storage providers skip such a resource, so the
 // explicit request could never be honoured.
-func (r FeatureGateAPIRequirements) ValidateExplicitlyEnabledAPIs(gate featuregate.FeatureGate, emulationVersion *version.Version,
+func (r FeatureGateAPIRequirements) ValidateExplicitlyEnabledAPIs(gate featuregate.FeatureGate,
 	cfg APIResourceConfigSource, registered sets.Set[schema.GroupVersionResource]) error {
-	byResource := r.gatesByResource(emulationVersion)
+	byResource := r.gatesByResource()
 
 	type request struct {
 		keys     sets.Set[string]

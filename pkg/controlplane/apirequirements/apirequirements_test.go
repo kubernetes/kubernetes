@@ -34,11 +34,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
 	serverstorage "k8s.io/apiserver/pkg/server/storage"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
+	"k8s.io/kubernetes/pkg/features"
 
 	// Register the groups the declared requirements refer to into legacyscheme.Scheme.
 	// pkg/controlplane registers all of them, but importing it here would be a cycle.
@@ -68,39 +68,19 @@ func TestFeatureGateAPIRequirementsWellFormed(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for feature, versioned := range tc.requirements {
-				specs, ok := registeredFeatures[feature]
-				if !ok {
+			for feature, resources := range tc.requirements {
+				if _, ok := registeredFeatures[feature]; !ok {
 					t.Errorf("feature gate %q declares API requirements but is not registered in the DefaultFeatureGate", feature)
 				}
-				if len(versioned) == 0 {
-					t.Errorf("feature gate %q declares no requirement entries; omit the gate instead", feature)
+				if len(resources) == 0 {
+					t.Errorf("feature gate %q declares an empty resource list; omit the gate instead", feature)
 				}
-
-				var previous *version.Version
-				for i, entry := range versioned {
-					prefix := fmt.Sprintf("feature gate %q entry %d", feature, i)
-					switch {
-					case entry.Version == nil:
-						t.Errorf("%s has no Version; set it to the release from which the gate has needed these resources", prefix)
-						continue
-					case len(specs) > 0 && entry.Version.LessThan(specs[0].Version):
-						t.Errorf("%s starts at %s, before the gate was introduced in %s", prefix, entry.Version, specs[0].Version)
-					case previous != nil && !entry.Version.GreaterThan(previous):
-						t.Errorf("%s starts at %s, not after the previous entry at %s", prefix, entry.Version, previous)
+				seen := sets.New[schema.GroupResource]()
+				for _, gr := range resources {
+					if gr.Resource == "" || seen.Has(gr) {
+						t.Errorf("feature gate %q lists %#v, which is malformed or a duplicate", feature, gr)
 					}
-					previous = entry.Version
-
-					if len(entry.Resources) == 0 {
-						t.Errorf("%s (%s) declares an empty resource list; a gate that stopped needing APIs should drop its entries instead", prefix, entry.Version)
-					}
-					seen := sets.New[schema.GroupResource]()
-					for _, gr := range entry.Resources {
-						if gr.Resource == "" || seen.Has(gr) {
-							t.Errorf("%s (%s) lists %#v, which is malformed or a duplicate", prefix, entry.Version, gr)
-						}
-						seen.Insert(gr)
-					}
+					seen.Insert(gr)
 				}
 			}
 		})
@@ -109,18 +89,50 @@ func TestFeatureGateAPIRequirementsWellFormed(t *testing.T) {
 	// kube-apiserver serves a superset of the generic control plane, so a gate validated on a
 	// generic control plane must be validated identically on kube-apiserver.
 	kube := DefaultForKubeAPIServer()
-	for feature, versioned := range DefaultForGenericControlPlane() {
-		if !reflect.DeepEqual(kube[feature], versioned) {
-			t.Errorf("feature gate %q requires %v generically but %v in kube-apiserver; the kube requirements must include the generic ones", feature, versioned, kube[feature])
+	for feature, resources := range DefaultForGenericControlPlane() {
+		if !reflect.DeepEqual(kube[feature], resources) {
+			t.Errorf("feature gate %q requires %v generically but %v in kube-apiserver; the kube requirements must include the generic ones", feature, resources, kube[feature])
 		}
 	}
 }
 
-func latestResources(versioned serverstorage.VersionedAPIRequirements) []schema.GroupResource {
-	if len(versioned) == 0 {
-		return nil
+// pinnedAPIRequirements records, in sorted group.resource form, the resources each gate has
+// required since it was introduced. It is written out by hand so it stays an independent record
+// of the declaration. Never edit an existing entry. A feature that starts to need another
+// resource guards that use with a new feature gate, which gets a new entry here and in the
+// declaration. Delete an entry only together with the removal of the gate itself.
+var pinnedAPIRequirements = map[featuregate.Feature][]string{
+	features.ClusterTrustBundle:     {"clustertrustbundles.certificates.k8s.io"},
+	features.CompositePodGroup:      {"compositepodgroups.scheduling.k8s.io"},
+	features.EvictionRequestAPI:     {"evictionrequests.lifecycle.k8s.io", "evictions.lifecycle.k8s.io"},
+	features.GenericWorkload:        {"podgroups.scheduling.k8s.io", "workloads.scheduling.k8s.io"},
+	features.PodCertificateRequest:  {"podcertificaterequests.certificates.k8s.io"},
+	features.StorageVersionMigrator: {"storageversionmigrations.storagemigration.k8s.io"},
+}
+
+func TestFeatureGateAPIRequirementsArePinned(t *testing.T) {
+	declared := map[featuregate.Feature][]string{}
+	for feature, resources := range DefaultForKubeAPIServer() {
+		for _, gr := range resources {
+			declared[feature] = append(declared[feature], gr.String())
+		}
+		slices.Sort(declared[feature])
 	}
-	return versioned[len(versioned)-1].Resources
+
+	for _, feature := range sets.List(sets.KeySet(declared).Union(sets.KeySet(pinnedAPIRequirements))) {
+		t.Run(string(feature), func(t *testing.T) {
+			got, isDeclared := declared[feature]
+			want, isPinned := pinnedAPIRequirements[feature]
+			switch {
+			case !isPinned:
+				t.Errorf("feature gate %q requires %v but is not pinned. Add it to pinnedAPIRequirements", feature, got)
+			case !isDeclared:
+				t.Errorf("feature gate %q is pinned to %v but no longer declared. Remove the pin only if the gate itself is being removed", feature, want)
+			case !slices.Equal(got, want):
+				t.Errorf("feature gate %q requires %v but is pinned to %v. The required APIs of an existing gate must not change, so guard the new dependency with a new feature gate", feature, got, want)
+			}
+		})
+	}
 }
 
 func TestFeatureGateAPIRequirementsMatchScheme(t *testing.T) {
@@ -140,16 +152,14 @@ func TestFeatureGateAPIRequirementsMatchScheme(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for feature, versioned := range tc.requirements {
-				for _, entry := range versioned {
-					for _, gr := range entry.Resources {
-						if !legacyscheme.Scheme.IsGroupRegistered(gr.Group) {
-							t.Errorf("feature gate %q requires %s from %s, but group %q is not registered in legacyscheme.Scheme", feature, gr, entry.Version, gr.Group)
-							continue
-						}
-						if len(schemeVersionsCarrying(gr)) == 0 {
-							t.Errorf("feature gate %q requires %s from %s, but no version of group %q has a kind whose plural is %q", feature, gr, entry.Version, gr.Group, gr.Resource)
-						}
+			for feature, resources := range tc.requirements {
+				for _, gr := range resources {
+					if !legacyscheme.Scheme.IsGroupRegistered(gr.Group) {
+						t.Errorf("feature gate %q requires %s, but group %q is not registered in legacyscheme.Scheme", feature, gr, gr.Group)
+						continue
+					}
+					if len(schemeVersionsCarrying(gr)) == 0 {
+						t.Errorf("feature gate %q requires %s, but no version of group %q has a kind whose plural is %q", feature, gr, gr.Group, gr.Resource)
 					}
 				}
 			}
@@ -219,9 +229,9 @@ func TestFeatureGateAPIRequirementsMatchProviders(t *testing.T) {
 	}
 
 	declared := map[featuregate.Feature]sets.Set[string]{}
-	for feature, versioned := range DefaultForKubeAPIServer() {
+	for feature, resources := range DefaultForKubeAPIServer() {
 		declared[feature] = sets.New[string]()
-		for _, gr := range latestResources(versioned) {
+		for _, gr := range resources {
 			declared[feature].Insert(gr.Resource)
 		}
 	}

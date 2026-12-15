@@ -225,6 +225,6 @@ func (s *Server) ValidateFeatureGateAPIRequirements(requirements serverstorage.F
 	return utilerrors.NewAggregate([]error{
 		err,
 		requirements.ValidateExplicitlyEnabledAPIs(s.GenericAPIServer.FeatureGate,
-			emulationVersion, s.APIResourceConfigSource, s.registeredResources),
+			s.APIResourceConfigSource, s.registeredResources),
 	})
 }
