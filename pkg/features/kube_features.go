@@ -511,13 +511,6 @@ const (
 	// Enables support for generic Workload API.
 	GenericWorkload featuregate.Feature = "GenericWorkload"
 
-	// owner: @vinayakankugoyal @thockin
-	//
-	// Controls if the gitRepo volume plugin is supported or not.
-	// KEP #5040 disables the gitRepo volume plugin by default starting v1.33,
-	// this provides a way for users to override it.
-	GitRepoVolumeDriver featuregate.Feature = "GitRepoVolumeDriver"
-
 	// owner: @bobbypage
 	// Adds support for kubelet to detect node shutdown and gracefully terminate pods prior to the node being shutdown.
 	GracefulNodeShutdown featuregate.Feature = "GracefulNodeShutdown"
@@ -1665,12 +1658,6 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Beta},
 	},
 
-	GitRepoVolumeDriver: {
-		{Version: version.MustParse("1.0"), Default: true, PreRelease: featuregate.GA},
-		{Version: version.MustParse("1.33"), Default: false, PreRelease: featuregate.Deprecated},
-		{Version: version.MustParse("1.36"), Default: false, PreRelease: featuregate.Deprecated, LockToDefault: true},
-	},
-
 	GracefulNodeShutdown: {
 		{Version: version.MustParse("1.20"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.21"), Default: true, PreRelease: featuregate.Beta},
@@ -2662,8 +2649,6 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	GRPCContainerProbeTLS: {},
 
 	GenericWorkload: {},
-
-	GitRepoVolumeDriver: {},
 
 	GracefulNodeShutdown: {},
 
