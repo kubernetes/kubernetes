@@ -18,7 +18,6 @@ package admission
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -29,7 +28,9 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	kjson "sigs.k8s.io/json"
 
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -262,8 +263,13 @@ func extractLocalIssuer(tokenFile string) (string, error) {
 		return "", fmt.Errorf("admission: parsing projected ServiceAccount token: %w", err)
 	}
 	var claims jwt.Claims
-	if err := json.Unmarshal(token.UnsafePayloadWithoutVerification(), &claims); err != nil {
+	// Claims intentionally ignores the projected token's private claims.
+	strictErrs, err := kjson.UnmarshalStrict(token.UnsafePayloadWithoutVerification(), &claims, kjson.DisallowDuplicateFields)
+	if err != nil {
 		return "", fmt.Errorf("admission: reading projected ServiceAccount issuer: %w", err)
+	}
+	if len(strictErrs) > 0 {
+		return "", fmt.Errorf("admission: reading projected ServiceAccount issuer: %w", runtime.NewStrictDecodingError(strictErrs))
 	}
 	return claims.Issuer, nil
 }
