@@ -236,11 +236,13 @@ func cadvisorInfoToNetworkStats(info *cadvisorapi.ContainerInfo) *statsapi.Netwo
 	for i := range cstat.Network.Interfaces {
 		inter := cstat.Network.Interfaces[i]
 		iStat := statsapi.InterfaceStats{
-			Name:     inter.Name,
-			RxBytes:  &inter.RxBytes,
-			RxErrors: &inter.RxErrors,
-			TxBytes:  &inter.TxBytes,
-			TxErrors: &inter.TxErrors,
+			Name:      inter.Name,
+			RxBytes:   &inter.RxBytes,
+			RxErrors:  &inter.RxErrors,
+			RxDropped: &inter.RxDropped,
+			TxBytes:   &inter.TxBytes,
+			TxErrors:  &inter.TxErrors,
+			TxDropped: &inter.TxDropped,
 		}
 
 		if inter.Name == defaultNetworkInterfaceName {
