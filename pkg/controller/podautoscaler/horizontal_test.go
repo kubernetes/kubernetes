@@ -7181,3 +7181,117 @@ func TestDeleteHPAClearsConsistencyStore(t *testing.T) {
 		})
 	}
 }
+
+// A recreated HPA with the same namespace and name must not inherit the stored
+// recommendations or scale events of the deleted HPA, even when the controller
+// never saw the delete.
+func TestRecreatedHPADoesNotInheritHistory(t *testing.T) {
+	tenSecondsAgo := time.Now().Add(-10 * time.Second)
+	testCases := []struct {
+		name            string
+		reportedLevel   uint64
+		recommendations []timestampedRecommendation
+		scaleUpEvents   []timestampedScaleEvent
+		scaleDownEvents []timestampedScaleEvent
+		scaleUpRules    *autoscalingv2.HPAScalingRules
+		scaleDownRules  *autoscalingv2.HPAScalingRules
+		// Replicas the recreated HPA scales to, or 0 if it must not scale.
+		wantReplicas int32
+	}{
+		{
+			// At 10% CPU, the deleted HPA's recommendation of 10 replicas a minute ago
+			// would scale the new HPA up to maxReplicas.
+			name:            "recommendations",
+			reportedLevel:   10,
+			recommendations: []timestampedRecommendation{{10, time.Now().Add(-1 * time.Minute)}},
+		},
+		{
+			// The deleted HPA removed a pod 10s ago, which used up the 1 pod per
+			// minute scale-down budget, so the new HPA would stay at 4.
+			name:            "scale-down events",
+			reportedLevel:   10,
+			scaleDownEvents: []timestampedScaleEvent{{replicaChange: 1, timestamp: tenSecondsAgo}},
+			scaleDownRules:  generateScalingRules(1, 60, 0, 0, 0),
+			wantReplicas:    3,
+		},
+		{
+			// The deleted HPA added a pod 10s ago, which used up the 1 pod per
+			// minute scale-up budget, so the new HPA would stay at 4.
+			name:          "scale-up events",
+			reportedLevel: 300,
+			scaleUpEvents: []timestampedScaleEvent{{replicaChange: 1, timestamp: tenSecondsAgo}},
+			scaleUpRules:  generateScalingRules(1, 60, 0, 0, 0),
+			wantReplicas:  5,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := horizontalScenario{
+				minReplicas:         1,
+				maxReplicas:         5,
+				specReplicas:        4,
+				statusReplicas:      4,
+				CPUTarget:           100,
+				reportedLevels:      []uint64{tc.reportedLevel, tc.reportedLevel, tc.reportedLevel},
+				reportedCPURequests: []resource.Quantity{resource.MustParse("0.1"), resource.MustParse("0.1"), resource.MustParse("0.1")},
+				resource:            &fakeResource{name: "test-rc", apiVersion: "v1", kind: "ReplicationController"},
+				recommendations:     tc.recommendations,
+				scaleUpRules:        tc.scaleUpRules,
+				scaleDownRules:      tc.scaleDownRules,
+			}
+
+			logger, _ := ktesting.NewTestContext(t)
+			fakeWatch := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
+			testClient := &fake.Clientset{}
+			testClient.AddWatchReactor("*", core.DefaultWatchReactor(fakeWatch, nil))
+
+			oldHPA := buildHPA(t, &fixture)
+			oldHPA.UID = "old-uid"
+
+			AddListHPAReactor(testClient, oldHPA)
+			AddListPodsReactor(testClient, &fixture)
+			AddUpdateAutoscalingReactor(testClient)
+
+			fakeScaleClient := &scalefake.FakeScaleClient{}
+			AddGetScaleReactor(fakeScaleClient, "replicationcontrollers", &fixture)
+			AddUpdateScaleReactor(fakeScaleClient, "replicationcontrollers")
+
+			fakeMetricsClient := &metricsfake.Clientset{}
+			AddListPodMetricsReactor(fakeMetricsClient, &fixture)
+
+			eventClient := &fake.Clientset{}
+			AddCreateEventReactor(eventClient)
+
+			setup := newHorizontalSetup(t, &fixture, testClient, eventClient, fakeMetricsClient, nil, nil, fakeScaleClient)
+
+			key := fmt.Sprintf("%s/%s", oldHPA.Namespace, oldHPA.Name)
+			hpaKey := selectors.Key{Name: oldHPA.Name, Namespace: oldHPA.Namespace}
+			setup.controller.selectorTracker.PutIfAbsent(oldHPA.Namespace, hpaKey, labels.Nothing())
+			if tc.scaleUpEvents != nil {
+				setup.controller.scaleUpEvents[key] = tc.scaleUpEvents
+			}
+			if tc.scaleDownEvents != nil {
+				setup.controller.scaleDownEvents[key] = tc.scaleDownEvents
+			}
+
+			// The old HPA uses its own history.
+			require.NoError(t, setup.controller.reconcileAutoscaler(setup.ctx, oldHPA, key))
+			setup.scaleClient.ClearActions()
+
+			// The HPA is deleted and created again between two syncs, so the controller only sees the new object.
+			newHPA := buildHPA(t, &fixture)
+			newHPA.UID = "new-uid"
+			require.NoError(t, setup.controller.reconcileAutoscaler(setup.ctx, newHPA, key))
+
+			var gotReplicas int32
+			for _, action := range setup.scaleClient.Actions() {
+				if action.GetVerb() == "update" {
+					gotReplicas = action.(core.UpdateAction).GetObject().(*autoscalingv1.Scale).Spec.Replicas
+				}
+			}
+			if gotReplicas != tc.wantReplicas {
+				t.Errorf("recreated HPA scaled to %d replicas, want %d (0 means no scale update)", gotReplicas, tc.wantReplicas)
+			}
+		})
+	}
+}
