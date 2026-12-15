@@ -63,6 +63,7 @@ func (f *fakeGRPCServer) NodePrepareResources(ctx context.Context, in *drapbv1.N
 			{
 				RequestNames: []string{"test-request"},
 				CdiDeviceIds: []string{"test-cdi-id"},
+				ShareId:      new("test-share-id"),
 			},
 		},
 	}}}, nil
@@ -394,8 +395,11 @@ func TestGRPCMethods(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			_, err = plugin.NodePrepareResources(tCtx, &drapbv1.NodePrepareResourcesRequest{})
+			resp, err := plugin.NodePrepareResources(tCtx, &drapbv1.NodePrepareResourcesRequest{})
 			assertError(t, test.expectError, err)
+			if test.expectError == "" {
+				require.Equal(t, new("test-share-id"), resp.Claims["claim-uid"].Devices[0].ShareId)
+			}
 
 			_, err = plugin.NodeUnprepareResources(tCtx, &drapbv1.NodeUnprepareResourcesRequest{})
 			assertError(t, test.expectError, err)
