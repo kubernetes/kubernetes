@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -401,7 +400,7 @@ func parsePorts(portString string) (int32, intstr.IntOrString, error) {
 	}
 
 	var targetPort intstr.IntOrString
-	if portNum, err := strconv.Atoi(portStringSlice[1]); err != nil {
+	if portNum, err := utilsnet.ParsePort(portStringSlice[1], true); err != nil {
 		if errs := validation.IsValidPortName(portStringSlice[1]); len(errs) != 0 {
 			return 0, intstr.FromInt32(0), errors.New(strings.Join(errs, ","))
 		}
