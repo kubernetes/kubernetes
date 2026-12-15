@@ -29,6 +29,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 )
 
@@ -372,5 +373,44 @@ func TestNominatedNodeName(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestNominationOfInFlightPodGroupMember checks that a nominated member of a pod group which got
+// popped for its scheduling cycle is returned with the pod object it got popped with.
+func TestNominationOfInFlightPodGroupMember(t *testing.T) {
+	podGroup := st.MakePodGroup().Name("pg").Namespace("ns").Obj()
+	pod := st.MakePod().Name("p").Namespace("ns").UID("p").Priority(highPriority).PodGroupName("pg").NominatedNodeName("node1").Obj()
+
+	for _, draPreemption := range []bool{false, true} {
+		t.Run(fmt.Sprintf("DRAPreemption=%v", draPreemption), func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload: true,
+				features.DRAPreemption:   draPreemption,
+			})
+			logger, ctx := ktesting.NewTestContext(t)
+			q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{podGroup, pod})
+			q.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(podGroup))
+			q.Add(ctx, pod)
+			entity, err := q.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop: %v", err)
+			}
+			if _, ok := entity.(*framework.QueuedPodGroupInfo); !ok {
+				t.Fatalf("Pop: got %T, want a pod group", entity)
+			}
+
+			nominatedPods := q.NominatedPodsForNode(logger, "node1")
+			if len(nominatedPods) != 1 {
+				t.Fatalf("Nominated pods of node1: got %d, want 1", len(nominatedPods))
+			}
+			wantPriority := int32(0)
+			if draPreemption {
+				wantPriority = highPriority
+			}
+			if priority := corev1helpers.PodPriority(nominatedPods[0].GetPod()); priority != wantPriority {
+				t.Errorf("Priority of the nominated in-flight pod: got %d, want %d", priority, wantPriority)
+			}
+		})
 	}
 }
