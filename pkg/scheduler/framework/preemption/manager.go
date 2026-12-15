@@ -173,14 +173,21 @@ func getPreemptionPolicy(pgInfo fwk.PodGroupInfo) v1.PreemptionPolicy {
 type victimWithPDBViolations struct {
 	Victim
 	numPDBViolations int
-	// pdbsPerPod stores matching PDBs for each pod in Victim.Pods() that is protected by at least one PDB (ignoring already disrupted pods).
-	pdbsPerPod [][]*policy.PodDisruptionBudget
+	// pdbPodCounts and pdbsPerPod store the PDBs that protect the pods in Victim.Pods() (ignoring already disrupted pods).
+	// At most one of them is set, depending on whether any pod is protected by more than one PDB (see getVictimPDBs).
+	pdbPodCounts []pdbPodCount
+	pdbsPerPod   [][]*policy.PodDisruptionBudget
 }
 
 var _ fwk.PreemptionVictim = &victimWithPDBViolations{}
 
 func (v *victimWithPDBViolations) NumPDBViolations() int {
 	return v.numPDBViolations
+}
+
+// isPDBProtected returns true if at least one pod of the victim is protected by a PDB.
+func (v *victimWithPDBViolations) isPDBProtected() bool {
+	return len(v.pdbPodCounts) > 0 || len(v.pdbsPerPod) > 0
 }
 
 // prepareDomainVictims filters domain victims that are eligible for preemption by preemptorPriority, computes their PDB
@@ -193,10 +200,8 @@ func prepareDomainVictims(victims []Victim, preemptorPriority int32, pdbs []*pol
 	pdbDisruptionsAllowed := make(map[*policy.PodDisruptionBudget]int32)
 	for _, victim := range victims {
 		if victim.Priority() < preemptorPriority {
-			vw := &victimWithPDBViolations{
-				Victim:     victim,
-				pdbsPerPod: getPDBsPerPod(victim, pdbs),
-			}
+			vw := &victimWithPDBViolations{Victim: victim}
+			vw.pdbPodCounts, vw.pdbsPerPod = getVictimPDBs(victim, pdbs)
 			initPDBDisruptionsAllowed(pdbDisruptionsAllowed, vw)
 			potentialVictims = append(potentialVictims, vw)
 		}
@@ -210,7 +215,7 @@ func prepareDomainVictims(victims []Victim, preemptorPriority int32, pdbs []*pol
 	// If evicting any pod of the victim violates a PDB, the whole victim is violating.
 	var violatingVictims, nonViolatingVictims []fwk.PreemptionVictim
 	for _, vw := range slices.Backward(potentialVictims) {
-		vw.numPDBViolations = countVictimPDBViolations(vw, pdbDisruptionsAllowed)
+		vw.numPDBViolations = countVictimPDBViolations(vw, pdbDisruptionsAllowed, nil)
 		if vw.numPDBViolations > 0 {
 			violatingVictims = append(violatingVictims, vw)
 		} else {

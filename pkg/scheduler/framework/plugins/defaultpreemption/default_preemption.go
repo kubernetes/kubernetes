@@ -584,6 +584,7 @@ func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.Cycle
 	}
 	rankedNodes := make([]framework.NodeWithRank, 0, len(nodes))
 	evals := make([]nodeVictimEval, 0, len(nodes))
+	victimSetBuilder := preemptionState.NewVictimSetBuilder()
 	for _, nodeInfo := range nodes {
 		victims := pl.computeDeltaVictimsOnNode(nodeInfo.Node().Name, preemptionState)
 		if len(victims) == 0 {
@@ -595,7 +596,7 @@ func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.Cycle
 		}
 		evals = append(evals, nodeVictimEval{
 			nodeInfo:  nodeInfo,
-			victimSet: preemptionState.VictimSet(victims),
+			victimSet: victimSetBuilder.Build(victims),
 		})
 	}
 

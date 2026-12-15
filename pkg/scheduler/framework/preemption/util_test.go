@@ -922,3 +922,63 @@ func TestPodTerminatingByPreemption(t *testing.T) {
 		})
 	}
 }
+
+func TestGetVictimPDBs(t *testing.T) {
+	newPodInfo := func(name string, labels map[string]string) fwk.PodInfo {
+		pi, err := framework.NewPodInfo(st.MakePod().Name(name).Namespace(metav1.NamespaceDefault).Labels(labels).Obj())
+		if err != nil {
+			t.Fatalf("NewPodInfo failed: %v", err)
+		}
+		return pi
+	}
+	webLabels := map[string]string{"app": "web"}
+	dbLabels := map[string]string{"app": "db"}
+
+	pdbWeb := st.MakePDB().Name("pdb-web").Namespace(metav1.NamespaceDefault).MatchLabel("app", "web").Obj()
+	pdbDB := st.MakePDB().Name("pdb-db").Namespace(metav1.NamespaceDefault).MatchLabel("app", "db").Obj()
+	pdbFrontend := st.MakePDB().Name("pdb-frontend").Namespace(metav1.NamespaceDefault).MatchLabel("tier", "frontend").Obj()
+	pdbs := []*policy.PodDisruptionBudget{pdbWeb, pdbDB, pdbFrontend}
+
+	tests := []struct {
+		name             string
+		pods             []fwk.PodInfo
+		wantPDBPodCounts []pdbPodCount
+		wantPDBsPerPod   [][]*policy.PodDisruptionBudget
+	}{
+		{
+			name: "no pod is protected by a PDB",
+			pods: []fwk.PodInfo{newPodInfo("unprotected-1", nil), newPodInfo("unprotected-2", nil)},
+		},
+		{
+			name: "pods protected by at most one PDB are counted per PDB",
+			pods: []fwk.PodInfo{
+				newPodInfo("web-1", webLabels),
+				newPodInfo("db-1", dbLabels),
+				newPodInfo("unprotected", nil),
+				newPodInfo("web-2", webLabels),
+			},
+			wantPDBPodCounts: []pdbPodCount{{pdb: pdbWeb, pods: 2}, {pdb: pdbDB, pods: 1}},
+		},
+		{
+			name: "a pod protected by multiple PDBs keeps the PDBs of every protected pod",
+			pods: []fwk.PodInfo{
+				newPodInfo("web-1", webLabels),
+				newPodInfo("unprotected", nil),
+				newPodInfo("web-frontend", map[string]string{"app": "web", "tier": "frontend"}),
+			},
+			wantPDBsPerPod: [][]*policy.PodDisruptionBudget{{pdbWeb}, {pdbWeb, pdbFrontend}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotPDBPodCounts, gotPDBsPerPod := getVictimPDBs(&victim{pods: tt.pods, keyType: fwk.PodGroupKeyType}, pdbs)
+			if diff := cmp.Diff(tt.wantPDBPodCounts, gotPDBPodCounts, cmp.AllowUnexported(pdbPodCount{})); diff != "" {
+				t.Errorf("getVictimPDBs() pdbPodCounts mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantPDBsPerPod, gotPDBsPerPod); diff != "" {
+				t.Errorf("getVictimPDBs() pdbsPerPod mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

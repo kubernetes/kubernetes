@@ -325,7 +325,7 @@ func TestPodGroupPreemptionState_DynamicPDBTracking(t *testing.T) {
 		return v
 	}
 
-	// nodeVictimSet is the comparable form of the fwk.PreemptionVictimSet that VictimSet returns for a node:
+	// nodeVictimSet is the comparable form of the fwk.PreemptionVictimSet that VictimSetBuilder builds for a node:
 	// Victims() as victimPods, each victim listed by the names of its pods, and NumPDBViolations().
 	type nodeVictimSet struct {
 		victimPods       [][]string
@@ -334,8 +334,11 @@ func TestPodGroupPreemptionState_DynamicPDBTracking(t *testing.T) {
 
 	gotNodeVictimSets := func(state *PodGroupPreemptionState, nodes map[string]nodeVictimSet) map[string]nodeVictimSet {
 		res := make(map[string]nodeVictimSet, len(nodes))
+		// One builder evaluates all the nodes, like in RankNodes, so that a node must not see the disruptions
+		// consumed by the victims of the nodes evaluated before it.
+		builder := state.NewVictimSetBuilder()
 		for node := range nodes {
-			set := state.VictimSet(state.SurvivingVictimsOnNode(node))
+			set := builder.Build(state.SurvivingVictimsOnNode(node))
 			got := nodeVictimSet{numPDBViolations: set.NumPDBViolations()}
 			for _, v := range set.Victims() {
 				var podNames []string
@@ -474,6 +477,54 @@ func TestPodGroupPreemptionState_DynamicPDBTracking(t *testing.T) {
 				"node2": {},
 			},
 		},
+		{
+			name: "a PodGroup victim with more pods than the remaining disruptions allowed violates only for the excess pods",
+			victims: []Victim{
+				makeGroupVictim(20,
+					st.MakePod().Name("pg-web-1").UID("pg-web-1").Namespace("default").Node("node1").Priority(20).Labels(appLabels).Obj(),
+					st.MakePod().Name("pg-web-2").UID("pg-web-2").Namespace("default").Node("node1").Priority(20).Labels(appLabels).Obj(),
+					st.MakePod().Name("pg-web-3").UID("pg-web-3").Namespace("default").Node("node2").Priority(20).Labels(appLabels).Obj(),
+				),
+				makePodVictim("low-web", "node3", 10, appLabels),
+			},
+			pdbs: []*policy.PodDisruptionBudget{
+				st.MakePDB().Name("pdb-web").Namespace("default").MatchLabel("app", "web").DisruptionsAllowed(2).Obj(),
+			},
+			wantInitial: map[string]nodeVictimSet{
+				"node1": {victimPods: [][]string{{"pg-web-1", "pg-web-2", "pg-web-3"}}, numPDBViolations: 1},
+				"node3": {victimPods: [][]string{{"low-web"}}, numPDBViolations: 0},
+			},
+			condemnNode: "node3",
+			wantAfterCondemn: map[string]nodeVictimSet{
+				"node1": {victimPods: [][]string{{"pg-web-1", "pg-web-2", "pg-web-3"}}, numPDBViolations: 2},
+				"node3": {},
+			},
+		},
+		{
+			name: "a PodGroup victim with a pod matching multiple PDBs consumes disruptions pod by pod",
+			victims: []Victim{
+				makeGroupVictim(20,
+					st.MakePod().Name("pg-both").UID("pg-both").Namespace("default").Node("node1").Priority(20).Labels(map[string]string{"app": "web", "tier": "frontend"}).Obj(),
+					st.MakePod().Name("pg-web").UID("pg-web").Namespace("default").Node("node1").Priority(20).Labels(appLabels).Obj(),
+				),
+				makePodVictim("low-web", "node2", 10, appLabels),
+			},
+			pdbs: []*policy.PodDisruptionBudget{
+				st.MakePDB().Name("pdb-web").Namespace("default").MatchLabel("app", "web").DisruptionsAllowed(2).Obj(),
+				st.MakePDB().Name("pdb-frontend").Namespace("default").MatchLabel("tier", "frontend").DisruptionsAllowed(0).Obj(),
+			},
+			// pg-both violates pdb-frontend and consumes one disruption of pdb-web, which leaves the other one to pg-web.
+			wantInitial: map[string]nodeVictimSet{
+				"node1": {victimPods: [][]string{{"pg-both", "pg-web"}}, numPDBViolations: 1},
+				"node2": {victimPods: [][]string{{"low-web"}}, numPDBViolations: 0},
+			},
+			condemnNode: "node2",
+			// low-web took one disruption of pdb-web, so pg-both consumes the last one and pg-web violates pdb-web.
+			wantAfterCondemn: map[string]nodeVictimSet{
+				"node1": {victimPods: [][]string{{"pg-both", "pg-web"}}, numPDBViolations: 2},
+				"node2": {},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -525,11 +576,11 @@ func TestPodGroupPreemptionState_CustomPreemptionManagerVictims(t *testing.T) {
 	victims := []fwk.PreemptionVictim{makeVictim("custom-1", 1), makeVictim("custom-2", 2)}
 	preemptionState := NewPodGroupPreemptionState(victims)
 
-	// Custom PreemptionManager victims don't expose their PDBs, so VictimSet and
+	// Custom PreemptionManager victims don't expose their PDBs, so VictimSetBuilder and
 	// countPDBViolations add up the NumPDBViolations() each victim reports.
 	const want = 3
-	if got := preemptionState.VictimSet(preemptionState.SurvivingVictimsOnNode("node1")).NumPDBViolations(); got != want {
-		t.Errorf("VictimSet(node1).NumPDBViolations() = %d, want %d", got, want)
+	if got := preemptionState.NewVictimSetBuilder().Build(preemptionState.SurvivingVictimsOnNode("node1")).NumPDBViolations(); got != want {
+		t.Errorf("VictimSetBuilder.Build(node1).NumPDBViolations() = %d, want %d", got, want)
 	}
 	if got := countPDBViolations(victims); got != want {
 		t.Errorf("countPDBViolations() = %d, want %d", got, want)

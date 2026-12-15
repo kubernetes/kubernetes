@@ -18,6 +18,7 @@ package preemption
 
 import (
 	"cmp"
+	"slices"
 
 	v1 "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
@@ -188,8 +189,17 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 	return violatingVictims, nonViolatingVictims
 }
 
+// pdbPodCount is the number of pods of a victim that a PDB protects.
+type pdbPodCount struct {
+	pdb  *policy.PodDisruptionBudget
+	pods int32
+}
+
 // initPDBDisruptionsAllowed sets pdbDisruptionsAllowed for every PDB protecting any pod of the given victim.
 func initPDBDisruptionsAllowed(pdbDisruptionsAllowed map[*policy.PodDisruptionBudget]int32, vw *victimWithPDBViolations) {
+	for _, c := range vw.pdbPodCounts {
+		pdbDisruptionsAllowed[c.pdb] = c.pdb.Status.DisruptionsAllowed
+	}
 	for _, podPDBs := range vw.pdbsPerPod {
 		for _, pdb := range podPDBs {
 			pdbDisruptionsAllowed[pdb] = pdb.Status.DisruptionsAllowed
@@ -201,13 +211,28 @@ func initPDBDisruptionsAllowed(pdbDisruptionsAllowed map[*policy.PodDisruptionBu
 // evicted. Each pod consumes one disruption in remainingDisruptionsAllowed from every PDB that protects
 // it. Once a PDB has no disruptions left, the further pods it protects are violations (a pod counts once
 // even if it violates several PDBs).
-func countVictimPDBViolations(vw *victimWithPDBViolations, remainingDisruptionsAllowed map[*policy.PodDisruptionBudget]int32) int {
+// A PDB that is not in remainingDisruptionsAllowed yet starts from its value in initialDisruptionsAllowed,
+// which can be nil when remainingDisruptionsAllowed already holds every PDB of the victim.
+func countVictimPDBViolations(vw *victimWithPDBViolations, remainingDisruptionsAllowed, initialDisruptionsAllowed map[*policy.PodDisruptionBudget]int32) int {
+	// consume takes disruptions for the given number of pods from pdb and returns
+	// how many of those pods the PDB does not allow to disrupt.
+	consume := func(pdb *policy.PodDisruptionBudget, pods int32) int32 {
+		allowed, ok := remainingDisruptionsAllowed[pdb]
+		if !ok {
+			allowed = initialDisruptionsAllowed[pdb]
+		}
+		remainingDisruptionsAllowed[pdb] = allowed - pods
+		return pods - min(max(allowed, 0), pods)
+	}
+
 	violatingPods := 0
+	for _, c := range vw.pdbPodCounts {
+		violatingPods += int(consume(c.pdb, c.pods))
+	}
 	for _, podPDBs := range vw.pdbsPerPod {
 		podViolates := false
 		for _, pdb := range podPDBs {
-			remainingDisruptionsAllowed[pdb]--
-			if remainingDisruptionsAllowed[pdb] < 0 {
+			if consume(pdb, 1) > 0 {
 				podViolates = true
 			}
 		}
@@ -216,6 +241,38 @@ func countVictimPDBViolations(vw *victimWithPDBViolations, remainingDisruptionsA
 		}
 	}
 	return violatingPods
+}
+
+// getVictimPDBs returns the PDBs that protect the pods of the given victim (ignoring already disrupted pods)
+// in one of two forms:
+//   - pdbPodCounts, when every pod is protected by at most one PDB: the number of pods each PDB protects.
+//     Each PDB is then consumed independently of the others, so the pods it protects can be counted at once
+//     and counting violations scales with the number of PDBs instead of the number of pods.
+//   - pdbsPerPod, when a pod is protected by more than one PDB: the matching PDBs of each protected pod,
+//     because the order in which such pods consume disruptions changes the number of violations.
+func getVictimPDBs(victim Victim, pdbs []*policy.PodDisruptionBudget) (pdbPodCounts []pdbPodCount, pdbsPerPod [][]*policy.PodDisruptionBudget) {
+	for _, pi := range victim.Pods() {
+		pod := pi.GetPod()
+		var podPDB *policy.PodDisruptionBudget
+		for _, pdb := range pdbs {
+			if !podMatchesPDB(pod, pdb) {
+				continue
+			}
+			if podPDB != nil {
+				return nil, getPDBsPerPod(victim, pdbs)
+			}
+			podPDB = pdb
+		}
+		if podPDB == nil {
+			continue
+		}
+		if i := slices.IndexFunc(pdbPodCounts, func(c pdbPodCount) bool { return c.pdb == podPDB }); i >= 0 {
+			pdbPodCounts[i].pods++
+		} else {
+			pdbPodCounts = append(pdbPodCounts, pdbPodCount{pdb: podPDB, pods: 1})
+		}
+	}
+	return pdbPodCounts, nil
 }
 
 // getPDBsPerPod returns matching PDBs for each pod in victim.Pods() that is protected by at least one PDB (ignoring already disrupted pods).
