@@ -19,6 +19,7 @@ limitations under the License.
 package winstats
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -66,10 +67,14 @@ func TestGetMachineInfo(t *testing.T) {
 	machineInfo, err := p.getMachineInfo(logger)
 	assert.NoError(t, err)
 	assert.Equal(t, uint64(100), machineInfo.MemoryCapacity)
-	hostname, _ := os.Hostname()
-	assert.Equal(t, hostname, machineInfo.MachineID)
 
-	// Check if it's an UUID.
+	// MachineID must be non-empty and consistent with the value produced by
+	// getMachineID() (the stable per-install OS GUID, or the hostname fallback
+	// when the registry cannot be read).
+	assert.NotEmpty(t, machineInfo.MachineID)
+	assert.Equal(t, getMachineID(logger), machineInfo.MachineID)
+
+	// Check SystemUUID is a UUID.
 	_, err = uuid.Parse(machineInfo.SystemUUID)
 	assert.NoError(t, err)
 
@@ -204,4 +209,108 @@ func TestGetSystemUUID(t *testing.T) {
 	assert.NoError(t, err)
 	uuidFromWmiString := strings.Trim(string(uuidFromWmi), "\r\n")
 	assert.Equal(t, uuidFromWmiString, uuidFromRegistry)
+}
+
+func TestGetMachineID(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	// The result is deterministic on a given machine: when the MachineGuid
+	// registry value is readable it is used as-is (as a lower-case UUID);
+	// otherwise getMachineID() falls back to the hostname so node identity
+	// still resolves without a registry read error stopping the kubelet.
+	guid, guidErr := getMachineGuid()
+	machineID := getMachineID(logger)
+	hostname, _ := os.Hostname()
+
+	assert.NotEmpty(t, machineID)
+	if guidErr != nil {
+		// Registry unavailable: fall back to the hostname.
+		assert.Equal(t, hostname, machineID)
+	} else {
+		// Registry available: the stable machine ID is used and must be a valid UUID.
+		assert.Equal(t, guid, machineID)
+		assert.NotEqual(t, hostname, machineID)
+		_, err := uuid.Parse(machineID)
+		assert.NoError(t, err)
+	}
+
+	t.Run("falls back to hostname on registry error", func(t *testing.T) {
+		orig := readMachineGuid
+		t.Cleanup(func() { readMachineGuid = orig })
+		readMachineGuid = func() (string, error) {
+			return "", errors.New("registry read failed")
+		}
+		assert.Equal(t, hostname, getMachineID(logger))
+	})
+
+	t.Run("falls back to hostname on empty guid", func(t *testing.T) {
+		orig := readMachineGuid
+		t.Cleanup(func() { readMachineGuid = orig })
+		readMachineGuid = func() (string, error) {
+			return "", nil
+		}
+		assert.Equal(t, hostname, getMachineID(logger))
+	})
+}
+
+func TestNormalizeMachineGuid(t *testing.T) {
+	testCases := []struct {
+		name      string
+		input     string
+		expected  string
+		expectErr bool
+	}{
+		{
+			name:     "braced uppercase GUID",
+			input:    "{UPPER-CASE-GUID}",
+			expected: "upper-case-guid",
+		},
+		{
+			name:     "lowercase hyphenated UUID",
+			input:    "12345678-1234-1234-1234-123456789abc",
+			expected: "12345678-1234-1234-1234-123456789abc",
+		},
+		{
+			name:     "surrounding whitespace and braces",
+			input:    "  \t{UPPER-CASE-GUID}\r\n ",
+			expected: "upper-case-guid",
+		},
+		{
+			name:     "surrounding whitespace without braces",
+			input:    "  UPPER-CASE-GUID  ",
+			expected: "upper-case-guid",
+		},
+		{
+			name:      "empty string",
+			input:     "",
+			expectErr: true,
+		},
+		{
+			name:      "whitespace only",
+			input:     "   \t\r\n",
+			expectErr: true,
+		},
+		{
+			name:      "empty braces",
+			input:     "{}",
+			expectErr: true,
+		},
+		{
+			name:      "empty braces with surrounding whitespace",
+			input:     "  {}  ",
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizeMachineGuid(tc.input)
+			if tc.expectErr {
+				assert.Error(t, err)
+				assert.Empty(t, got)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tc.expected, got)
+			}
+		})
+	}
 }
