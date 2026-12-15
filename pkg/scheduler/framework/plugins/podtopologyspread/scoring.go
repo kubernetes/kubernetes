@@ -184,7 +184,10 @@ func (pl *PodTopologySpread) PreScore(
 				continue
 			}
 			count := countPodsMatchSelector(nodeInfo.GetPods(), c.Selector, pod.Namespace)
-			atomic.AddInt64(tpCount, int64(count))
+			// Avoid contended atomic writes and cache-line invalidation on nodes with no matching pods.
+			if count != 0 {
+				atomic.AddInt64(tpCount, int64(count))
+			}
 		}
 	}
 	pl.parallelizer.Until(ctx, len(allNodes), processAllNode, pl.Name())
