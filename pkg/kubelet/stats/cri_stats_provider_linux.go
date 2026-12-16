@@ -88,6 +88,9 @@ func addCRIPodNetworkStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSand
 		Interfaces:     make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
 	}
 	for _, iface := range criNetwork.Interfaces {
+		if iface == nil {
+			continue
+		}
 		iStats.Interfaces = append(iStats.Interfaces, criInterfaceToSummary(iface))
 	}
 	ps.Network = &iStats
