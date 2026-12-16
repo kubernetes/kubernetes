@@ -1814,3 +1814,137 @@ func getCRIContainerStatsStrictlyFromCRI(seed int, containerName string) statsap
 
 	return result
 }
+
+func TestCRIInterfaceToSummary(t *testing.T) {
+	assert.Equal(t, statsapi.InterfaceStats{}, criInterfaceToSummary(nil))
+	assert.Equal(t, statsapi.InterfaceStats{
+		Name:     "eth0",
+		RxBytes:  new(uint64(100)),
+		RxErrors: new(uint64(1)),
+		TxBytes:  new(uint64(200)),
+		TxErrors: new(uint64(2)),
+	}, criInterfaceToSummary(&runtimeapi.NetworkInterfaceUsage{
+		Name:     "eth0",
+		RxBytes:  &runtimeapi.UInt64Value{Value: 100},
+		RxErrors: &runtimeapi.UInt64Value{Value: 1},
+		TxBytes:  &runtimeapi.UInt64Value{Value: 200},
+		TxErrors: &runtimeapi.UInt64Value{Value: 2},
+	}))
+}
+
+func TestListPodStatsStrictlyFromCRINetworkStats(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux PodSandboxStats network stats are only populated on Linux.")
+	}
+
+	ts := time.Unix(1234, 0).UnixNano()
+	eth0CRI := &runtimeapi.NetworkInterfaceUsage{
+		Name:     "eth0",
+		RxBytes:  &runtimeapi.UInt64Value{Value: 100},
+		RxErrors: &runtimeapi.UInt64Value{Value: 1},
+		TxBytes:  &runtimeapi.UInt64Value{Value: 200},
+		TxErrors: &runtimeapi.UInt64Value{Value: 2},
+	}
+	eth0Summary := statsapi.InterfaceStats{
+		Name:     "eth0",
+		RxBytes:  new(uint64(100)),
+		RxErrors: new(uint64(1)),
+		TxBytes:  new(uint64(200)),
+		TxErrors: new(uint64(2)),
+	}
+	net1CRI := &runtimeapi.NetworkInterfaceUsage{
+		Name:    "net1",
+		RxBytes: &runtimeapi.UInt64Value{Value: 300},
+		TxBytes: &runtimeapi.UInt64Value{Value: 400},
+	}
+	net1Summary := statsapi.InterfaceStats{
+		Name:    "net1",
+		RxBytes: new(uint64(300)),
+		TxBytes: new(uint64(400)),
+	}
+
+	tests := []struct {
+		name    string
+		network *runtimeapi.NetworkUsage
+		want    *statsapi.NetworkStats
+	}{
+		{
+			name:    "nil network stats",
+			network: nil,
+			want:    nil,
+		},
+		{
+			name: "nil default interface and empty interfaces",
+			network: &runtimeapi.NetworkUsage{
+				Timestamp: ts,
+			},
+			want: &statsapi.NetworkStats{
+				Time:       metav1.NewTime(time.Unix(0, ts)),
+				Interfaces: []statsapi.InterfaceStats{},
+			},
+		},
+		{
+			name: "nil default interface with nil and populated interfaces",
+			network: &runtimeapi.NetworkUsage{
+				Timestamp:  ts,
+				Interfaces: []*runtimeapi.NetworkInterfaceUsage{nil, net1CRI},
+			},
+			want: &statsapi.NetworkStats{
+				Time:       metav1.NewTime(time.Unix(0, ts)),
+				Interfaces: []statsapi.InterfaceStats{net1Summary},
+			},
+		},
+		{
+			name: "populated default interface with nil and populated interfaces",
+			network: &runtimeapi.NetworkUsage{
+				Timestamp:        ts,
+				DefaultInterface: eth0CRI,
+				Interfaces:       []*runtimeapi.NetworkInterfaceUsage{eth0CRI, nil, net1CRI},
+			},
+			want: &statsapi.NetworkStats{
+				Time:           metav1.NewTime(time.Unix(0, ts)),
+				InterfaceStats: eth0Summary,
+				Interfaces:     []statsapi.InterfaceStats{eth0Summary, net1Summary},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			sandbox := makeFakePodSandbox("pod", "pod-uid", "default", false)
+			runtimeService := critest.NewFakeRuntimeService()
+			runtimeService.SetFakeSandboxes([]*critest.FakePodSandbox{sandbox})
+			runtimeService.SetFakePodSandboxStats([]*runtimeapi.PodSandboxStats{
+				{
+					Attributes: &runtimeapi.PodSandboxAttributes{
+						Id:       sandbox.Id,
+						Metadata: sandbox.Metadata,
+					},
+					Linux: &runtimeapi.LinuxPodSandboxStats{
+						Network: tc.network,
+					},
+				},
+			})
+
+			mockCadvisor := cadvisortest.NewMockInterface(t)
+			mockCadvisor.EXPECT().RootFsInfo().Return(getTestFsInfo(1000), nil)
+
+			provider := newCRIStatsProvider(
+				mockCadvisor,
+				new(fakeResourceAnalyzer),
+				runtimeService,
+				nil,
+				NewFakeHostStatsProvider(&kubecontainertest.FakeOS{}),
+				true,
+				false,
+				nil,
+			)
+
+			pods, err := provider.ListPodStats(tCtx)
+			require.NoError(t, err)
+			require.Len(t, pods, 1)
+			assert.Equal(t, tc.want, pods[0].Network)
+		})
+	}
+}
