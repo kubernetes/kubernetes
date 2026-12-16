@@ -177,6 +177,10 @@ const (
 	// From the inverse of the conversion in MilliCPUToQuota:
 	// MinQuotaPeriod * MilliCPUToCPU / QuotaPeriod
 	MinMilliCPULimit = 10
+
+	// DefaultCgroupV2CPUWeight is the Linux kernel's default cpu.weight
+	// (CGROUP_WEIGHT_DFL) for newly created cgroup v2 directories.
+	DefaultCgroupV2CPUWeight uint64 = 100
 )
 
 // MilliCPUToQuota converts milliCPU to CFS quota and period values.
@@ -500,6 +504,18 @@ func CPURequestsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
 // equivalent to the originally allocated shares.
 func CPUSharesEqualAfterV2RoundTrip(allocatedShares, readbackShares uint64) bool {
 	return cpuWeightToCPUShares(getCPUWeight(&allocatedShares)) == readbackShares
+}
+
+// IsDefaultCgroupV2CPUShares reports whether readbackShares corresponds to
+// the Linux kernel's unconfigured default cgroup v2 cpu.weight (100).
+// Reading cpu.weight=100 via cpuWeightToCPUShares yields 2597 shares
+// (floor division), while shares values mapping to cpu.weight=100 start at 2598.
+func IsDefaultCgroupV2CPUShares(readbackShares uint64) bool {
+	if readbackShares < MinShares {
+		return false
+	}
+	return readbackShares == cpuWeightToCPUShares(DefaultCgroupV2CPUWeight) ||
+		getCPUWeight(&readbackShares) == DefaultCgroupV2CPUWeight
 }
 
 func CPULimitsFromConfig(podConfig *ResourceConfig) *resource.Quantity {

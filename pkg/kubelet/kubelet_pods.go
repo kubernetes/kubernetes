@@ -2376,29 +2376,59 @@ func (kl *Kubelet) convertToAPIPodLevelResourcesStatus(logger klog.Logger, alloc
 		oldPodStatus.Resources = &v1.ResourceRequirements{}
 	}
 
-	if cpuRequest != nil {
-		// If both the allocated and actual values are at or below MinShares,
-		// preserve the allocated value in the API to avoid confusion and simplify
-		// comparisons at the cgroup minimum floor.
-		if cpuRequest.MilliValue() > cm.MinShares || resources.Requests.Cpu().MilliValue() > cm.MinShares {
-			allocatedMilliCPU := resources.Requests.Cpu().MilliValue()
-			allocatedShares := cm.MilliCPUToShares(allocatedMilliCPU)
-			// On cgroup v2, cpu.weight has coarse granularity and converting
-			// shares -> weight -> shares can be lossy. If the cgroup readback
-			// matches the round-tripped allocated shares, preserve the allocated
-			// milliCPU in the API. Otherwise treat it as a real change and use
-			// the actuated value.
-			if cpuConfig != nil && cpuConfig.CPUShares != nil &&
-				cm.CPUSharesEqualAfterV2RoundTrip(allocatedShares, *cpuConfig.CPUShares) {
-				logger.V(4).Info("Preserving allocated CPU request due to cgroup v2 round-trip",
-					"allocated", allocatedMilliCPU, "actuated", cpuRequest.MilliValue(),
-					"allocatedShares", allocatedShares, "readbackShares", *cpuConfig.CPUShares)
-			} else {
-				resources.Requests[v1.ResourceCPU] = cpuRequest.DeepCopy()
+	cpuRequestHandled := false
+	if kl.actuatedState != nil {
+		if actuated, found := kl.actuatedState.GetPodLevelResources(allocatedPod.UID); found && actuated != nil {
+			actuatedCPU := actuated.Requests[v1.ResourceCPU].DeepCopy()
+			if overheadCPU, ok := allocatedPod.Spec.Overhead[v1.ResourceCPU]; ok {
+				actuatedCPU.Add(overheadCPU)
 			}
+			if !actuatedCPU.IsZero() {
+				if resources.Requests == nil {
+					resources.Requests = make(v1.ResourceList)
+				}
+				resources.Requests[v1.ResourceCPU] = actuatedCPU
+			} else if !resources.Requests.Cpu().IsZero() {
+				delete(resources.Requests, v1.ResourceCPU)
+			}
+			cpuRequestHandled = true
 		}
-	} else {
-		preserveOldResourcesValue(v1.ResourceCPU, oldPodStatus.Resources.Requests, resources.Requests)
+	}
+
+	if !cpuRequestHandled {
+		if cpuRequest != nil {
+			// If both the allocated and actual values are at or below MinShares,
+			// preserve the allocated value in the API to avoid confusion and simplify
+			// comparisons at the cgroup minimum floor.
+			if cpuRequest.MilliValue() > cm.MinShares || resources.Requests.Cpu().MilliValue() > cm.MinShares {
+				allocatedMilliCPU := resources.Requests.Cpu().MilliValue()
+				allocatedShares := cm.MilliCPUToShares(allocatedMilliCPU)
+				oldMilliCPU := oldPodStatus.Resources.Requests.Cpu().MilliValue()
+				// On cgroup v2, cpu.weight has coarse granularity and converting
+				// shares -> weight -> shares can be lossy. Also, a pod cgroup left
+				// at the kernel default cpu.weight=100 reads back as 2597 shares (2537m)
+				// even when the pod has no CPU request or a smaller request.
+				if allocatedMilliCPU == 0 && oldMilliCPU == 0 {
+					logger.V(4).Info("Preserving unset CPU request despite cgroup readback",
+						"actuated", cpuRequest.MilliValue(), "pod", klog.KObj(allocatedPod))
+				} else if cpuConfig != nil && cpuConfig.CPUShares != nil &&
+					cm.CPUSharesEqualAfterV2RoundTrip(allocatedShares, *cpuConfig.CPUShares) {
+					logger.V(4).Info("Preserving allocated CPU request due to cgroup v2 round-trip",
+						"allocated", allocatedMilliCPU, "actuated", cpuRequest.MilliValue(),
+						"allocatedShares", allocatedShares, "readbackShares", *cpuConfig.CPUShares)
+				} else if cpuConfig != nil && cpuConfig.CPUShares != nil &&
+					cm.IsDefaultCgroupV2CPUShares(*cpuConfig.CPUShares) &&
+					!cm.IsDefaultCgroupV2CPUShares(cm.MilliCPUToShares(oldMilliCPU)) {
+					logger.V(4).Info("Preserving allocated CPU request for default cgroup v2 cpu.weight readback",
+						"allocated", allocatedMilliCPU, "actuated", cpuRequest.MilliValue(),
+						"readbackShares", *cpuConfig.CPUShares, "pod", klog.KObj(allocatedPod))
+				} else {
+					resources.Requests[v1.ResourceCPU] = cpuRequest.DeepCopy()
+				}
+			}
+		} else {
+			preserveOldResourcesValue(v1.ResourceCPU, oldPodStatus.Resources.Requests, resources.Requests)
+		}
 	}
 
 	if cpuLimit != nil {
