@@ -526,13 +526,7 @@ func (m *Manager) GetResources(pod *v1.Pod, container *v1.Container) (*Container
 	claimRequests := make(map[string][]string)
 
 	// Collect regular ResourceClaims
-	containerClaimsMap := make(map[string][]string, len(container.Resources.Claims))
-	for _, claim := range container.Resources.Claims {
-		if _, ok := containerClaimsMap[claim.Name]; !ok {
-			containerClaimsMap[claim.Name] = []string{}
-		}
-		containerClaimsMap[claim.Name] = append(containerClaimsMap[claim.Name], claim.Request)
-	}
+	containerClaimsMap := containerClaimRequests(container)
 
 	for i := range pod.Spec.ResourceClaims {
 		podClaim := &pod.Spec.ResourceClaims[i]
@@ -556,28 +550,11 @@ func (m *Manager) GetResources(pod *v1.Pod, container *v1.Container) (*Container
 		claimRequests[*claimName] = append(claimRequests[*claimName], requests...)
 	}
 
-	// Collect extended resource claims if feature is enabled
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRAExtendedResource) && pod.Status.ExtendedResourceClaimStatus != nil {
-		claimName := pod.Status.ExtendedResourceClaimStatus.ResourceClaimName
-		// if the container has requests for extended resources backed by DRA,
-		// they must have been allocated via the extendedResourceClaim created
-		// by the kube-scheduler.
-
-		// Build map of this container's extended resource requests
-		extendedResourceRequests := make(map[string]bool)
-		for rName, rValue := range container.Resources.Requests {
-			if !rValue.IsZero() && schedutil.IsDRAExtendedResourceName(rName) {
-				extendedResourceRequests[rName.String()] = true
-			}
-		}
-
-		// Collect request names matching this container's extended resources
-		for _, rm := range pod.Status.ExtendedResourceClaimStatus.RequestMappings {
-			// allow multiple device requests per container per resource.
-			if rm.ContainerName == container.Name && extendedResourceRequests[rm.ResourceName] {
-				claimRequests[claimName] = append(claimRequests[claimName], rm.RequestName)
-			}
-		}
+	// if the container has requests for extended resources backed by DRA,
+	// they must have been allocated via the extendedResourceClaim created
+	// by the kube-scheduler.
+	if claimName, requestNames := extendedResourceRequestNames(pod, container); len(requestNames) > 0 {
+		claimRequests[claimName] = append(claimRequests[claimName], requestNames...)
 	}
 
 	// Process all collected claims
@@ -795,19 +772,17 @@ func (m *Manager) PodMightNeedToUnprepareResources(uid types.UID) bool {
 	return m.cache.hasPodReference(uid)
 }
 
-// GetContainerClaimInfos gets Container's ClaimInfo
+// GetContainerClaimInfos returns a copy of each ClaimInfo the container uses,
+// with only the devices of the requests it selects.
 func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) ([]*ClaimInfo, error) {
 	claimInfos := make([]*ClaimInfo, 0, len(pod.Spec.ResourceClaims))
 
-	// Build a map of container claims for O(1) lookup
-	containerClaimsMap := make(map[string]bool, len(container.Resources.Claims))
-	for _, claim := range container.Resources.Claims {
-		containerClaimsMap[claim.Name] = true
-	}
+	containerClaimsMap := containerClaimRequests(container)
 
 	for i, podResourceClaim := range pod.Spec.ResourceClaims {
 		// Only process claims that this container actually uses
-		if !containerClaimsMap[podResourceClaim.Name] {
+		requestNames, ok := containerClaimsMap[podResourceClaim.Name]
+		if !ok {
 			continue
 		}
 
@@ -829,7 +804,7 @@ func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) (
 			if !exists {
 				return fmt.Errorf("unable to get information for ResourceClaim %s", *claimName)
 			}
-			claimInfos = append(claimInfos, claimInfo.DeepCopy())
+			claimInfos = append(claimInfos, claimInfo.forRequests(requestNames))
 			return nil
 		})
 		if err != nil {
@@ -838,35 +813,56 @@ func (m *Manager) GetContainerClaimInfos(pod *v1.Pod, container *v1.Container) (
 		}
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRAExtendedResource) {
-		// Handle the special claim for extended resources backed by DRA in the pod
-		if pod.Status.ExtendedResourceClaimStatus != nil {
-			var hasExtendedResourceClaim bool
-			for _, n := range pod.Status.ExtendedResourceClaimStatus.RequestMappings {
-				if n.ContainerName == container.Name {
-					hasExtendedResourceClaim = true
-					break
-				}
-			}
-			if !hasExtendedResourceClaim {
-				return claimInfos, nil
-			}
-			claimName := &pod.Status.ExtendedResourceClaimStatus.ResourceClaimName
-			err := m.cache.withRLock(func() error {
-				claimInfo, exists := m.cache.get(*claimName, pod.Namespace)
-				if !exists {
-					return fmt.Errorf("unable to get claim info for claim %s in namespace %s", *claimName, pod.Namespace)
-				}
-				claimInfos = append(claimInfos, claimInfo.DeepCopy())
-				return nil
-			})
-			if err != nil {
-				// No wrapping, this is the error above.
-				return nil, err
-			}
+	// Handle the special claim for extended resources backed by DRA in the pod
+	claimName, requestNames := extendedResourceRequestNames(pod, container)
+	if len(requestNames) == 0 {
+		return claimInfos, nil
+	}
+	err := m.cache.withRLock(func() error {
+		claimInfo, exists := m.cache.get(claimName, pod.Namespace)
+		if !exists {
+			return fmt.Errorf("unable to get claim info for claim %s in namespace %s", claimName, pod.Namespace)
 		}
+		claimInfos = append(claimInfos, claimInfo.forRequests(requestNames))
+		return nil
+	})
+	if err != nil {
+		// No wrapping, this is the error above.
+		return nil, err
 	}
 	return claimInfos, nil
+}
+
+// containerClaimRequests returns the requests used by the container,
+// keyed by claim name.
+func containerClaimRequests(container *v1.Container) map[string][]string {
+	claimRequests := make(map[string][]string, len(container.Resources.Claims))
+	for _, claim := range container.Resources.Claims {
+		claimRequests[claim.Name] = append(claimRequests[claim.Name], claim.Request)
+	}
+	return claimRequests
+}
+
+// extendedResourceRequestNames returns the extended resource claim of the pod
+// and its requests for the DRA extended resources that the container requests.
+func extendedResourceRequestNames(pod *v1.Pod, container *v1.Container) (string, []string) {
+	if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRAExtendedResource) || pod.Status.ExtendedResourceClaimStatus == nil {
+		return "", nil
+	}
+	extendedResourceRequests := make(map[string]bool)
+	for rName, rValue := range container.Resources.Requests {
+		if !rValue.IsZero() && schedutil.IsDRAExtendedResourceName(rName) {
+			extendedResourceRequests[rName.String()] = true
+		}
+	}
+	var requestNames []string
+	for _, rm := range pod.Status.ExtendedResourceClaimStatus.RequestMappings {
+		// allow multiple device requests per container per resource.
+		if rm.ContainerName == container.Name && extendedResourceRequests[rm.ResourceName] {
+			requestNames = append(requestNames, rm.RequestName)
+		}
+	}
+	return pod.Status.ExtendedResourceClaimStatus.ResourceClaimName, requestNames
 }
 
 // UpdateAllocatedResourcesStatus updates the health status of allocated DRA resources in the pod's container statuses.
@@ -976,7 +972,7 @@ func (m *Manager) UpdateAllocatedResourcesStatus(logger klog.Logger, pod *v1.Pod
 						// Skip devices that don't match the request we're reporting for.
 						// Use BaseRequestRef to handle subrequests (e.g., "request/subrequest" -> "request")
 						// since device.RequestNames are stored with subrequest suffixes stripped.
-						if claim.Request != "" && len(device.RequestNames) > 0 && !slices.Contains(device.RequestNames, resourceclaim.BaseRequestRef(claim.Request)) {
+						if !deviceUsedByRequest(device, resourceclaim.BaseRequestRef(claim.Request)) {
 							continue
 						}
 

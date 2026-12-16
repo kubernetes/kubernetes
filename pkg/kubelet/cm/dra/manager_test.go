@@ -675,6 +675,65 @@ func genTestClaimInfo(claimUID types.UID, podUIDs []string, prepared bool, share
 	}
 }
 
+// genTestPodWithRequests generates a pod whose container selects the given requests of the claim.
+func genTestPodWithRequests(requests ...string) *v1.Pod {
+	pod := genTestPod()
+	claims := make([]v1.ResourceClaim, 0, len(requests))
+	for _, request := range requests {
+		claims = append(claims, v1.ResourceClaim{Name: claimName, Request: request})
+	}
+	pod.Spec.Containers[0].Resources.Claims = claims
+	return pod
+}
+
+// genTestPodWithTwoExtendedResourceContainers generates a pod whose second
+// container gets another request of the extended resource claim.
+func genTestPodWithTwoExtendedResourceContainers() *v1.Pod {
+	pod := genTestPodWithExtendedResource()
+	other := *pod.Spec.Containers[0].DeepCopy()
+	other.Name = "other-container"
+	pod.Spec.Containers = append(pod.Spec.Containers, other)
+	pod.Status.ExtendedResourceClaimStatus.RequestMappings = append(pod.Status.ExtendedResourceClaimStatus.RequestMappings, v1.ContainerExtendedResourceRequest{
+		ContainerName: other.Name,
+		ResourceName:  "example.com/gpu",
+		RequestName:   "container-1-request-0",
+	})
+	return pod
+}
+
+// genTestPodWithSecondExtendedResource extends genTestPodWithTwoExtendedResourceContainers
+// so that the first container also requests the given quantity of example.com/nic,
+// with a request mapping for it.
+func genTestPodWithSecondExtendedResource(quantity string) *v1.Pod {
+	pod := genTestPodWithTwoExtendedResourceContainers()
+	pod.Spec.Containers[0].Resources.Requests["example.com/nic"] = resource.MustParse(quantity)
+	pod.Status.ExtendedResourceClaimStatus.RequestMappings = append(pod.Status.ExtendedResourceClaimStatus.RequestMappings, v1.ContainerExtendedResourceRequest{
+		ContainerName: containerName,
+		ResourceName:  "example.com/nic",
+		RequestName:   "container-0-request-1",
+	})
+	return pod
+}
+
+// genTestClaimInfoWithRequests generates claim info with one device per
+// request, named after it, and one device without request names.
+func genTestClaimInfoWithRequests(requests ...string) *ClaimInfo {
+	devices := make([]state.Device, 0, len(requests)+1)
+	for _, request := range requests {
+		devices = append(devices, state.Device{PoolName: poolName, DeviceName: request + "-device", RequestNames: []string{request}, CDIDeviceIDs: []string{"test-driver/test=" + request}})
+	}
+	devices = append(devices, state.Device{PoolName: poolName, DeviceName: "shared-device", CDIDeviceIDs: []string{"test-driver/test=shared-device"}})
+	return &ClaimInfo{
+		ClaimInfoState: state.ClaimInfoState{
+			ClaimUID:    claimUID,
+			ClaimName:   claimName,
+			Namespace:   namespace,
+			PodUIDs:     sets.New[string](podUID),
+			DriverState: map[string]state.DriverState{driverName: {Devices: devices}},
+		},
+	}
+}
+
 // genTestClaimInfoWithExtendedResource generates claim info object
 func genTestClaimInfoWithExtendedResource(podUIDs []string, prepared bool) *ClaimInfo {
 	return &ClaimInfo{
@@ -1913,6 +1972,7 @@ func TestGetContainerClaimInfos(t *testing.T) {
 		claimInfo   *ClaimInfo
 
 		expectedClaimName string
+		expectedDevices   []string
 		expectedErrMsg    string
 	}{
 		{
@@ -1920,6 +1980,49 @@ func TestGetContainerClaimInfos(t *testing.T) {
 			expectedClaimName: claimName,
 			pod:               genTestPod(),
 			claimInfo:         genTestClaimInfo(claimUID, []string{podUID}, false, nil),
+		},
+		{
+			description:       "should get all devices for the whole claim",
+			expectedClaimName: claimName,
+			expectedDevices:   []string{requestName + "-device", "other-request-device", "shared-device"},
+			pod:               genTestPod(),
+			claimInfo:         genTestClaimInfoWithRequests(requestName, "other-request"),
+		},
+		{
+			description:       "should get only the devices of the selected request",
+			expectedClaimName: claimName,
+			expectedDevices:   []string{requestName + "-device", "shared-device"},
+			pod:               genTestPodWithRequests(requestName),
+			claimInfo:         genTestClaimInfoWithRequests(requestName, "other-request"),
+		},
+		{
+			description:       "should get the devices of all selected requests",
+			expectedClaimName: claimName,
+			expectedDevices:   []string{requestName + "-device", "other-request-device", "shared-device"},
+			pod:               genTestPodWithRequests(requestName, "other-request"),
+			claimInfo:         genTestClaimInfoWithRequests(requestName, "other-request", "third-request"),
+		},
+		{
+			description:       "should get only the extended resource devices of the container",
+			expectedClaimName: claimName,
+			expectedDevices:   []string{"container-0-request-0-device", "shared-device"},
+			pod:               genTestPodWithTwoExtendedResourceContainers(),
+			claimInfo:         genTestClaimInfoWithRequests("container-0-request-0", "container-1-request-0"),
+		},
+		{
+			description:       "should get the extended resource devices of every mapping of the container",
+			expectedClaimName: claimName,
+			expectedDevices:   []string{"container-0-request-0-device", "container-0-request-1-device", "shared-device"},
+			pod:               genTestPodWithSecondExtendedResource("1"),
+			claimInfo:         genTestClaimInfoWithRequests("container-0-request-0", "container-0-request-1", "container-1-request-0"),
+		},
+		{
+			// kube-scheduler creates no mapping for a zero request, but GetResources skips one, so this does too.
+			description:       "should skip an extended resource mapping whose request is zero",
+			expectedClaimName: claimName,
+			expectedDevices:   []string{"container-0-request-0-device", "shared-device"},
+			pod:               genTestPodWithSecondExtendedResource("0"),
+			claimInfo:         genTestClaimInfoWithRequests("container-0-request-0", "container-0-request-1", "container-1-request-0"),
 		},
 		{
 			description:       "should get extended resource claim info",
@@ -1976,8 +2079,10 @@ func TestGetContainerClaimInfos(t *testing.T) {
 			require.NoError(t, err, "create DRA manager")
 			defer manager.Stop()
 
+			var cachedBefore *ClaimInfo
 			if test.claimInfo != nil {
 				manager.cache.add(test.claimInfo)
+				cachedBefore = test.claimInfo.DeepCopy()
 			}
 
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, true)
@@ -1994,6 +2099,16 @@ func TestGetContainerClaimInfos(t *testing.T) {
 			require.NoError(t, err)
 			assert.Len(t, claimInfos, 1)
 			assert.Equal(t, test.expectedClaimName, claimInfos[0].ClaimInfoState.ClaimName)
+			if test.expectedDevices != nil {
+				var devices []string
+				for _, driverState := range claimInfos[0].DriverState {
+					for _, device := range driverState.Devices {
+						devices = append(devices, device.DeviceName)
+					}
+				}
+				assert.Equal(t, test.expectedDevices, devices)
+				assert.Equal(t, cachedBefore.ClaimInfoState, test.claimInfo.ClaimInfoState, "cached claim info must not change")
+			}
 		})
 	}
 }
