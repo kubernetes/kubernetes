@@ -1387,56 +1387,60 @@ func (d *nodePluginImplementation) NodePrepareResources(ctx context.Context, req
 
 	resp := &drapbv1.NodePrepareResourcesResponse{Claims: map[string]*drapbv1.NodePrepareResourceResponse{}}
 	for uid, claimResult := range result {
-		var devices []*drapbv1.Device
-		var firstEmptyReqDevice *Device
-		injectedRequests := make(map[string]bool)
-		ids := metadataCDIIDs[uid]
-		for i := range claimResult.Devices {
-			dev := claimResult.Devices[i]
-			if firstEmptyReqDevice == nil && len(dev.Requests) == 0 {
-				firstEmptyReqDevice = &claimResult.Devices[i]
-			}
-			device := &drapbv1.Device{
-				RequestNames: stripSubrequestNames(dev.Requests),
-				PoolName:     dev.PoolName,
-				DeviceName:   dev.DeviceName,
-				CdiDeviceIds: dev.CDIDeviceIDs,
-				ShareId:      (*string)(dev.ShareID),
-			}
-			// Inject metadata CDI device IDs into the first device
-			// per request so the container runtime bind-mounts the
-			// metadata file.
-			for _, reqName := range device.RequestNames {
-				if cdiID, exists := ids[reqName]; exists && !injectedRequests[reqName] {
-					device.CdiDeviceIds = append(device.CdiDeviceIds, cdiID)
-					injectedRequests[reqName] = true
-				}
-			}
-			devices = append(devices, device)
-		}
-		// Devices with empty Requests apply to all requests of the claim.
-		// Emit each remaining request's metadata CDI ID on a request-scoped
-		// device entry so containers requesting a single request do not
-		// receive metadata files belonging to other requests.
-		if firstEmptyReqDevice != nil && len(ids) > len(injectedRequests) {
-			for _, reqName := range slices.Sorted(maps.Keys(ids)) {
-				if injectedRequests[reqName] {
-					continue
-				}
-				devices = append(devices, &drapbv1.Device{
-					RequestNames: []string{reqName},
-					PoolName:     firstEmptyReqDevice.PoolName,
-					DeviceName:   firstEmptyReqDevice.DeviceName,
-					CdiDeviceIds: []string{ids[reqName]},
-				})
-			}
-		}
 		resp.Claims[string(uid)] = &drapbv1.NodePrepareResourceResponse{
 			Error:   errorString(claimResult.Err),
-			Devices: devices,
+			Devices: buildPreparedDevices(claimResult.Devices, metadataCDIIDs[uid]),
 		}
 	}
 	return resp, nil
+}
+
+func buildPreparedDevices(preparedDevices []Device, metadataIDs map[string]string) []*drapbv1.Device {
+	var devices []*drapbv1.Device
+	var firstEmptyReqDevice *Device
+	injectedRequests := make(map[string]bool)
+	for i := range preparedDevices {
+		dev := preparedDevices[i]
+		if firstEmptyReqDevice == nil && len(dev.Requests) == 0 {
+			firstEmptyReqDevice = &preparedDevices[i]
+		}
+		device := &drapbv1.Device{
+			RequestNames: stripSubrequestNames(dev.Requests),
+			PoolName:     dev.PoolName,
+			DeviceName:   dev.DeviceName,
+			CdiDeviceIds: slices.Clone(dev.CDIDeviceIDs),
+			ShareId:      (*string)(dev.ShareID),
+		}
+		// Inject metadata CDI device IDs into the first device
+		// per request so the container runtime bind-mounts the
+		// metadata file.
+		for _, reqName := range device.RequestNames {
+			if cdiID, exists := metadataIDs[reqName]; exists && !injectedRequests[reqName] {
+				device.CdiDeviceIds = append(device.CdiDeviceIds, cdiID)
+				injectedRequests[reqName] = true
+			}
+		}
+		devices = append(devices, device)
+	}
+	// Devices with empty Requests apply to all requests of the claim.
+	// Emit each remaining request's metadata CDI ID on a request-scoped
+	// device entry so containers requesting a single request do not
+	// receive metadata files belonging to other requests.
+	if firstEmptyReqDevice != nil && len(metadataIDs) > len(injectedRequests) {
+		for _, reqName := range slices.Sorted(maps.Keys(metadataIDs)) {
+			if injectedRequests[reqName] {
+				continue
+			}
+			devices = append(devices, &drapbv1.Device{
+				RequestNames: []string{reqName},
+				PoolName:     firstEmptyReqDevice.PoolName,
+				DeviceName:   firstEmptyReqDevice.DeviceName,
+				CdiDeviceIds: []string{metadataIDs[reqName]},
+				ShareId:      (*string)(firstEmptyReqDevice.ShareID),
+			})
+		}
+	}
+	return devices
 }
 
 func errorString(err error) string {

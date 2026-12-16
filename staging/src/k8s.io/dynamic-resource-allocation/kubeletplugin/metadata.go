@@ -150,8 +150,9 @@ type preparedRequestDevices struct {
 }
 
 // claimRequestRefs returns a map from base request name to canonical request
-// reference for all requests in claim belonging to driverName.
-func claimRequestRefs(claim *resourceapi.ResourceClaim, driverName string) map[string]string {
+// reference for all requests in claim belonging to driverName, along with
+// whether the references come from claim.Status.Allocation.
+func claimRequestRefs(claim *resourceapi.ResourceClaim, driverName string) (map[string]string, bool) {
 	refs := make(map[string]string)
 	if claim.Status.Allocation != nil {
 		for _, res := range claim.Status.Allocation.Devices.Results {
@@ -160,12 +161,12 @@ func claimRequestRefs(claim *resourceapi.ResourceClaim, driverName string) map[s
 			}
 			refs[resourceclaim.BaseRequestRef(res.Request)] = res.Request
 		}
-		return refs
+		return refs, true
 	}
 	for _, req := range claim.Spec.Devices.Requests {
 		refs[req.Name] = req.Name
 	}
-	return refs
+	return refs, false
 }
 
 // groupPreparedDevicesByRequest groups prepared devices by base request name.
@@ -177,15 +178,17 @@ func groupPreparedDevicesByRequest(
 	driverName string,
 	devices []Device,
 ) map[string]*preparedRequestDevices {
-	claimReqs := claimRequestRefs(claim, driverName)
+	claimReqs, hasAllocation := claimRequestRefs(claim, driverName)
 	groups := make(map[string]*preparedRequestDevices)
 
 	ensureGroup := func(baseReq, reqRef string) *preparedRequestDevices {
 		g, ok := groups[baseReq]
 		if !ok {
 			canonicalRef := reqRef
-			if allocatedRef, hasAlloc := claimReqs[baseReq]; hasAlloc {
-				canonicalRef = allocatedRef
+			if hasAllocation {
+				if allocatedRef, hasAlloc := claimReqs[baseReq]; hasAlloc {
+					canonicalRef = allocatedRef
+				}
 			}
 			g = &preparedRequestDevices{requestRef: canonicalRef}
 			groups[baseReq] = g
@@ -193,7 +196,7 @@ func groupPreparedDevicesByRequest(
 		}
 		// When allocation results are absent (e.g., synthetic unit tests),
 		// prefer the more specific subrequest reference over the base name.
-		if _, hasAlloc := claimReqs[baseReq]; !hasAlloc && resourceclaim.IsSubRequestRef(reqRef) {
+		if _, hasAlloc := claimReqs[baseReq]; (!hasAllocation || !hasAlloc) && resourceclaim.IsSubRequestRef(reqRef) {
 			g.requestRef = reqRef
 		}
 		return g

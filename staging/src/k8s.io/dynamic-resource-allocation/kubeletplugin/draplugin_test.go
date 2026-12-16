@@ -43,6 +43,7 @@ import (
 	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
+	"k8s.io/utils/ptr"
 )
 
 // stubPlugin implements the minimal [DRAPlugin] interface and opts out of
@@ -526,6 +527,51 @@ func TestNodePrepareResourcesMetadata(t *testing.T) {
 					PoolName:     "pool",
 					DeviceName:   "shared-0",
 					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_nic"},
+				},
+			},
+			wantMetaFiles: map[string][]string{
+				"gpu": {"shared-0"},
+				"nic": {"shared-0"},
+			},
+		},
+		"empty-requests-multi-request-shared-device": {
+			requests: []resourceapi.DeviceRequest{
+				{Name: "gpu"},
+				{Name: "nic"},
+			},
+			allocResults: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu/high", Driver: driverName, Pool: "pool", Device: "shared-0", ShareID: ptr.To(types.UID("share-1"))},
+				{Request: "nic", Driver: driverName, Pool: "pool", Device: "shared-0", ShareID: ptr.To(types.UID("share-1"))},
+			},
+			prepareDevices: []Device{
+				{
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CDIDeviceIDs: []string{driverName + "/device=shared-0"},
+					ShareID:      ptr.To(types.UID("share-1")),
+				},
+			},
+			wantDevices: []*drapbv1.Device{
+				{
+					RequestNames: []string{},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/device=shared-0"},
+					ShareId:      ptr.To("share-1"),
+				},
+				{
+					RequestNames: []string{"gpu"},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_gpu"},
+					ShareId:      ptr.To("share-1"),
+				},
+				{
+					RequestNames: []string{"nic"},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_nic"},
+					ShareId:      ptr.To("share-1"),
 				},
 			},
 			wantMetaFiles: map[string][]string{

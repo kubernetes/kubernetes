@@ -661,6 +661,26 @@ func TestMetadataRequestForms(t *testing.T) {
 		}
 	})
 
+	t.Run("mixed with spec requests and without allocation status prefers subrequest name", func(t *testing.T) {
+		w, _, _ := newTestWriter(t)
+		claim := newSubrequestClaim()
+		claim.Status.Allocation = nil
+		if _, err := w.processPreparedClaim(claim, []Device{
+			{Requests: []string{"gpu"}, PoolName: "pool", DeviceName: "dev-a"},
+			{Requests: []string{"gpu/high"}, PoolName: "pool", DeviceName: "dev-b"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dm := readMetadataFile(t, w.metadataFilePath(claim.Namespace, claim.Name, "gpu"))
+		expected := expectedRequestMetadata("gpu/high", []Device{
+			{PoolName: "pool", DeviceName: "dev-a"},
+			{PoolName: "pool", DeviceName: "dev-b"},
+		})
+		if diff := cmp.Diff(expected, dm); diff != "" {
+			t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("single device listing both base and subrequest is not duplicated", func(t *testing.T) {
 		w, _, _ := newTestWriter(t)
 		claim := testClaim()
