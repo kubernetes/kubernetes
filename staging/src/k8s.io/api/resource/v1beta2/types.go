@@ -22,7 +22,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -329,7 +328,10 @@ const ResourceSliceMaxDevices = 128
 // - list attributes (DRAListTypeAttributes feature gate)
 const ResourceSliceMaxDevicesWithAdvancedFeatures = 64
 
-const PoolNameMaxLength = validation.DNS1123SubdomainMaxLength // Same as for a single node name.
+// PoolNameMaxLength is the maximum length of a resource pool name, matching
+// [k8s.io/apimachinery/pkg/util/validation.DNS1123SubdomainMaxLength] (same as for a single node name).
+const PoolNameMaxLength int = 253
+
 const BindingConditionsMaxSize = 4
 const BindingFailureConditionsMaxSize = 4
 

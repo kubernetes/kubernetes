@@ -24,8 +24,12 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
+	resourcev1beta1 "k8s.io/api/resource/v1beta1"
+	resourcev1beta2 "k8s.io/api/resource/v1beta2"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -2730,4 +2734,22 @@ func createConsumesCounters(count int) []resourceapi.DeviceCounterConsumption {
 		}
 	}
 	return consumeCapacity
+}
+
+func TestPoolNameMaxLengthParity(t *testing.T) {
+	want := validation.DNS1123SubdomainMaxLength
+	cases := []struct {
+		name string
+		got  int
+	}{
+		{name: "internal", got: resourceapi.PoolNameMaxLength},
+		{name: "v1", got: resourcev1.PoolNameMaxLength},
+		{name: "v1beta1", got: resourcev1beta1.PoolNameMaxLength},
+		{name: "v1beta2", got: resourcev1beta2.PoolNameMaxLength},
+	}
+	for _, tc := range cases {
+		if tc.got != want {
+			t.Errorf("%s PoolNameMaxLength = %d, want %d (DNS1123SubdomainMaxLength)", tc.name, tc.got, want)
+		}
+	}
 }
