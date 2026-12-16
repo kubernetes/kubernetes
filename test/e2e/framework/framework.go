@@ -132,9 +132,6 @@ type Framework struct {
 	NamespacePodSecurityAuditLevel   admissionapi.Level // The pod security audit (server logging) level for namespaces to be applied.
 	NamespacePodSecurityLevel        admissionapi.Level // The pod security level to be used for all of enforcement, warn and audit. Can be rewritten by more specific configuration attributes.
 
-	// Flaky operation failures in an e2e test can be captured through this.
-	flakeReport *FlakeReport
-
 	// configuration for framework's client
 	Options Options
 
@@ -387,8 +384,6 @@ func (f *Framework) BeforeEach(ctx context.Context) {
 		// not guaranteed to be unique, but very likely
 		f.UniqueName = fmt.Sprintf("%s-%08x", f.BaseName, rand.Int31())
 	}
-
-	f.flakeReport = NewFlakeReport()
 }
 
 func (f *Framework) dumpNamespaceInfo(ctx context.Context) {
@@ -507,12 +502,6 @@ func (f *Framework) AfterEach(ctx context.Context) {
 
 	TestContext.CloudConfig.Provider.FrameworkAfterEach(f)
 
-	// Report any flakes that were observed in the e2e test and reset.
-	if f.flakeReport != nil && f.flakeReport.GetFlakeCount() > 0 {
-		f.TestSummaries = append(f.TestSummaries, f.flakeReport)
-		f.flakeReport = nil
-	}
-
 	printSummaries(f.TestSummaries, f.BaseName)
 }
 
@@ -623,12 +612,6 @@ func (f *Framework) createSecretFromDockerConfig(ctx context.Context, namespace 
 	secret, err := f.ClientSet.CoreV1().Secrets(namespace).Create(ctx, secretObject, metav1.CreateOptions{})
 
 	return secret, err
-}
-
-// RecordFlakeIfError records flakeness info if error happens.
-// NOTE: This function is not used at any places yet, but we are in progress for https://github.com/kubernetes/kubernetes/issues/66239 which requires this. Please don't remove this.
-func (f *Framework) RecordFlakeIfError(err error, optionalDescription ...interface{}) {
-	f.flakeReport.RecordFlakeIfError(err, optionalDescription...)
 }
 
 // AddNamespacesToDelete adds one or more namespaces to be deleted when the test
