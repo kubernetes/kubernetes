@@ -572,4 +572,118 @@
       disruptionMode: All
       stageRequirement: Attempted
 
-
+# GangPreemptionManySmallVictims benchmarks gang preemption when the cluster is packed
+# with many small low-priority PodGroups and multiple small high-priority PodGroups arrive.
+# Each node is filled to 100% CPU capacity (4000m) by low-priority PodGroup pods, while
+# each small preemptor gang only needs to evict a small number of victims per node,
+# leaving the vast majority of potential victims across the cluster to be reprieved on
+# every preemption cycle.
+- name: GangPreemptionManySmallVictims
+  featureGates:
+    GenericWorkload: true
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+  - opcode: createNamespaces
+    prefix: gang-preempt
+    count: 2
+  - opcode: createPodGroups
+    countParam: $lowPriorityGroups
+    namespace: gang-preempt-1
+    templatePath: templates/podgroup.yaml
+    templateParams:
+      podsPerGroup: $lowPriorityPodsPerGroup
+      priority: 1000
+      disruptionMode: $disruptionMode
+  - opcode: createPods
+    countParam: $lowPriorityGroups
+    countMultiplierParam: $lowPriorityPodsPerGroup
+    namespace: gang-preempt-1
+    podTemplatePath: templates/gang-pod.yaml
+    templateParams:
+      podsPerGroup: $lowPriorityPodsPerGroup
+      cpuRequest: $lowPriorityCpuRequest
+      hostPortBase: 10000
+      priority: 1000
+  - opcode: createPodGroups
+    countParam: $highPriorityGroups
+    namespace: gang-preempt-0
+    templatePath: templates/podgroup.yaml
+    templateParams:
+      podsPerGroup: $highPriorityPodsPerGroup
+      priority: 10000
+      disruptionMode: $disruptionMode
+  - opcode: createPods
+    collectMetrics: true
+    countParam: $highPriorityGroups
+    countMultiplierParam: $highPriorityPodsPerGroup
+    namespace: gang-preempt-0
+    podTemplatePath: templates/gang-pod.yaml
+    templateParams:
+      podsPerGroup: $highPriorityPodsPerGroup
+      cpuRequest: $highPriorityCpuRequest
+      hostPortBase: 8000
+      priority: 10000
+  workloads:
+  - name: 10Nodes_2PreemptorGangs_2Pods_10VictimGangs_10Pods_SingleDisruptionMode
+    labels: [short, integration-test]
+    params:
+      initNodes: 10
+      lowPriorityGroups: 10
+      lowPriorityPodsPerGroup: 10
+      lowPriorityCpuRequest: 400m
+      highPriorityGroups: 2
+      highPriorityPodsPerGroup: 2
+      highPriorityCpuRequest: 400m
+      disruptionMode: Single
+  - name: 10Nodes_2PreemptorGangs_2Pods_10VictimGangs_10Pods_AllDisruptionMode
+    labels: [short, integration-test]
+    params:
+      initNodes: 10
+      lowPriorityGroups: 10
+      lowPriorityPodsPerGroup: 10
+      lowPriorityCpuRequest: 400m
+      highPriorityGroups: 2
+      highPriorityPodsPerGroup: 2
+      highPriorityCpuRequest: 400m
+      disruptionMode: All
+  # 100 nodes packed with 200 low-priority PodGroups (10 pods each = 2000 pods, 20 pods/node * 200m = 4000m).
+  # 20 small high-priority PodGroups (10 pods each, 400m/pod) each evict 20 victims (2/node)
+  # while reprieving nearly all remaining victims across the cluster.
+  - name: 100Nodes_20PreemptorGangs_10Pods_200VictimGangs_10Pods_SingleDisruptionMode
+    labels: [performance]
+    params:
+      initNodes: 100
+      lowPriorityGroups: 200
+      lowPriorityPodsPerGroup: 10
+      lowPriorityCpuRequest: 200m
+      highPriorityGroups: 20
+      highPriorityPodsPerGroup: 10
+      highPriorityCpuRequest: 400m
+      disruptionMode: Single
+  # 500 nodes packed with 1000 low-priority PodGroups (10 pods each = 10000 pods, 20 pods/node * 200m = 4000m).
+  # 15 small high-priority PodGroups (10 pods each, 800m/pod) each evict 40 victims (4/node, leaving 16/node
+  # and ~9400-9960 cluster-wide victims to be reprieved on every preemption cycle).
+  - name: 500Nodes_15PreemptorGangs_10Pods_1000VictimGangs_10Pods_SingleDisruptionMode
+    labels: [performance]
+    params:
+      initNodes: 500
+      lowPriorityGroups: 1000
+      lowPriorityPodsPerGroup: 10
+      lowPriorityCpuRequest: 200m
+      highPriorityGroups: 15
+      highPriorityPodsPerGroup: 10
+      highPriorityCpuRequest: 800m
+      disruptionMode: Single
+  # Same cluster layout with disruptionMode All (1000 10-pod victim units instead of 10000 individual pods).
+  - name: 500Nodes_15PreemptorGangs_10Pods_1000VictimGangs_10Pods_AllDisruptionMode
+    labels: [performance]
+    params:
+      initNodes: 500
+      lowPriorityGroups: 1000
+      lowPriorityPodsPerGroup: 10
+      lowPriorityCpuRequest: 200m
+      highPriorityGroups: 15
+      highPriorityPodsPerGroup: 10
+      highPriorityCpuRequest: 800m
+      disruptionMode: All
