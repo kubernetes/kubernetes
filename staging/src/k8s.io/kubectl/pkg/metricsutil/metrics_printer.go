@@ -22,8 +22,10 @@ import (
 	"slices"
 	"sort"
 
+	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/printers"
 	metricsapi "k8s.io/metrics/pkg/apis/metrics"
 )
@@ -33,7 +35,21 @@ var (
 	PodColumn       = "POD"
 )
 
-const ResourceSwap = "swap"
+const (
+	ResourceSwap = "swap"
+	ShowRequests = "requests"
+	ShowLimits   = "limits"
+)
+
+type PodMetricsPrintOptions struct {
+	Show      []string
+	Resources map[types.NamespacedName]PodResources
+}
+
+type PodResources struct {
+	Requests corev1.ResourceList
+	Limits   corev1.ResourceList
+}
 
 type ResourceMetricsInfo struct {
 	Name      string
@@ -102,14 +118,17 @@ func (printer *TopCmdPrinter) PrintNodeMetrics(metrics []metricsapi.NodeMetrics,
 	return nil
 }
 
-func (printer *TopCmdPrinter) PrintPodMetrics(metrics []metricsapi.PodMetrics, printContainers bool, withNamespace bool, noHeaders bool, sortBy string, sum bool) error {
+func (printer *TopCmdPrinter) PrintPodMetrics(metrics []metricsapi.PodMetrics, printContainers bool, withNamespace bool, noHeaders bool, sortBy string, sum bool, options PodMetricsPrintOptions) error {
 	if len(metrics) == 0 {
 		return nil
 	}
 	w := printers.GetNewTabWriter(printer.out)
 	defer w.Flush()
 
-	columnWidth := len(printer.podColumns)
+	columns := slices.Clone(printer.podColumns)
+	columns = append(columns, getAdditionalPodColumns(options.Show)...)
+
+	columnWidth := len(columns)
 	if withNamespace {
 		columnWidth++
 	}
@@ -124,7 +143,7 @@ func (printer *TopCmdPrinter) PrintPodMetrics(metrics []metricsapi.PodMetrics, p
 		if printContainers {
 			printValue(w, PodColumn)
 		}
-		printColumnNames(w, printer.podColumns)
+		printColumnNames(w, columns)
 	}
 
 	sort.Sort(NewPodMetricsSorter(metrics, withNamespace, sortBy, printer.measuredResources))
@@ -134,7 +153,7 @@ func (printer *TopCmdPrinter) PrintPodMetrics(metrics []metricsapi.PodMetrics, p
 			sort.Sort(NewContainerMetricsSorter(m.Containers, sortBy))
 			printer.printSinglePodContainerMetrics(w, &m, withNamespace, printer.measuredResources)
 		} else {
-			printer.printSinglePodMetrics(w, &m, withNamespace, printer.measuredResources)
+			printer.printSinglePodMetrics(w, &m, withNamespace, printer.measuredResources, options)
 		}
 	}
 
@@ -147,6 +166,43 @@ func (printer *TopCmdPrinter) PrintPodMetrics(metrics []metricsapi.PodMetrics, p
 	}
 
 	return nil
+}
+
+func getAdditionalPodColumns(show []string) []string {
+	var columns []string
+	for _, column := range show {
+		switch column {
+		case ShowRequests:
+			columns = append(columns, "CPU REQ(cores)", "MEM REQ(bytes)")
+		case ShowLimits:
+			columns = append(columns, "CPU LIM(cores)", "MEMORY LIM(bytes)")
+		}
+	}
+
+	return columns
+}
+
+func printPodResourceValues(out io.Writer, resources v1.ResourceList) {
+	for _, resourceName := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		quantity, found := resources[resourceName]
+		if !found {
+			printValue(out, "<unset>")
+			continue
+		}
+		printSingleResourceUsage(out, resourceName, quantity)
+		fmt.Fprint(out, "\t")
+	}
+}
+
+func printAdditionalPodResources(out io.Writer, resources PodResources, show []string) {
+	for _, column := range show {
+		switch column {
+		case ShowRequests:
+			printPodResourceValues(out, resources.Requests)
+		case ShowLimits:
+			printPodResourceValues(out, resources.Limits)
+		}
+	}
 }
 
 func (printer *TopCmdPrinter) RegisterMissingResource(nodeName, resourceName string) {
@@ -163,16 +219,24 @@ func printColumnNames(out io.Writer, names []string) {
 	fmt.Fprint(out, "\n")
 }
 
-func (printer *TopCmdPrinter) printSinglePodMetrics(out io.Writer, m *metricsapi.PodMetrics, withNamespace bool, measuredResources []v1.ResourceName) {
+func (printer *TopCmdPrinter) printSinglePodMetrics(out io.Writer, m *metricsapi.PodMetrics, withNamespace bool, measuredResources []v1.ResourceName, options PodMetricsPrintOptions) {
 	podMetrics := getPodMetrics(m, measuredResources)
 	if withNamespace {
 		printValue(out, m.Namespace)
 	}
-	printer.printMetricsLine(out, &ResourceMetricsInfo{
+	printValue(out, m.Name)
+	printer.printAllResourceUsages(out, &ResourceMetricsInfo{
 		Name:      m.Name,
 		Metrics:   podMetrics,
 		Available: v1.ResourceList{},
 	}, measuredResources)
+	key := types.NamespacedName{
+		Namespace: m.Namespace,
+		Name:      m.Name,
+	}
+	resources := options.Resources[key]
+	printAdditionalPodResources(out, resources, options.Show)
+	fmt.Fprint(out, "\n")
 }
 
 func (printer *TopCmdPrinter) printSinglePodContainerMetrics(out io.Writer, m *metricsapi.PodMetrics, withNamespace bool, measuredResources []v1.ResourceName) {
