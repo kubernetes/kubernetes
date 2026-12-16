@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -40,7 +41,273 @@ const maxTriesPerEvent = 12
 
 var defaultSleepDuration = 10 * time.Second
 
-const maxQueuedEvents = 1000
+const (
+	maxQueuedEvents                 = 1000
+	initialWatcherQueueCapacity     = 8
+	maxRetainedWatcherQueueCapacity = 32
+)
+
+var closedWatchEventChan = func() <-chan watch.Event {
+	ch := make(chan watch.Event)
+	close(ch)
+	return ch
+}()
+
+type eventActionBroadcaster interface {
+	ActionOrDrop(action watch.EventType, obj runtime.Object) (bool, error)
+}
+
+// lazyEventBroadcaster delivers events directly to registered watchers using
+// lazily allocated, dynamically growing per-watcher ring buffers and lazily
+// spawned delivery goroutines so idle broadcasters and watchers retain zero
+// channel buffers and zero goroutines while preserving up to maxQueue burst
+// capacity without drops.
+type lazyEventBroadcaster struct {
+	mu       sync.RWMutex
+	watchers []*lazyEventWatcher
+	stopped  bool
+	maxQueue int
+}
+
+func newLazyEventBroadcaster(maxQueue int) *lazyEventBroadcaster {
+	return &lazyEventBroadcaster{
+		maxQueue: maxQueue,
+	}
+}
+
+func (b *lazyEventBroadcaster) ActionOrDrop(_ watch.EventType, obj runtime.Object) (bool, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.stopped {
+		return false, fmt.Errorf("broadcaster already stopped")
+	}
+	allSent := true
+	for _, w := range b.watchers {
+		if w.shouldEnqueue != nil && !w.shouldEnqueue() {
+			continue
+		}
+		if !w.enqueue(obj) {
+			allSent = false
+		}
+	}
+	return allSent, nil
+}
+
+func (b *lazyEventBroadcaster) startWatcher(ctx context.Context, handler func(*v1.Event), shouldEnqueue func() bool) (*lazyEventWatcher, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped {
+		return nil, fmt.Errorf("broadcaster already stopped")
+	}
+	w := &lazyEventWatcher{
+		broadcaster:   b,
+		ctx:           ctx,
+		handler:       handler,
+		shouldEnqueue: shouldEnqueue,
+		maxQueue:      b.maxQueue,
+	}
+	b.watchers = append(b.watchers, w)
+	return w, nil
+}
+
+func (b *lazyEventBroadcaster) removeWatcher(target *lazyEventWatcher) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, w := range b.watchers {
+		if w == target {
+			last := len(b.watchers) - 1
+			b.watchers[i] = b.watchers[last]
+			b.watchers[last] = nil
+			b.watchers = b.watchers[:last]
+			return
+		}
+	}
+}
+
+func (b *lazyEventBroadcaster) Shutdown() {
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return
+	}
+	b.stopped = true
+	watchers := b.watchers
+	b.watchers = nil
+	b.mu.Unlock()
+
+	for _, w := range watchers {
+		w.closeFromShutdown()
+	}
+}
+
+type lazyEventWatcher struct {
+	broadcaster   *lazyEventBroadcaster
+	ctx           context.Context
+	handler       func(*v1.Event)
+	shouldEnqueue func() bool
+	maxQueue      int
+
+	mu           sync.Mutex
+	notify       chan struct{}
+	queue        []runtime.Object
+	head         int
+	count        int
+	started      bool
+	stopped      bool
+	closed       bool
+	notifyClosed bool
+}
+
+var _ watch.Interface = (*lazyEventWatcher)(nil)
+
+func (w *lazyEventWatcher) ResultChan() <-chan watch.Event {
+	return closedWatchEventChan
+}
+
+func (w *lazyEventWatcher) enqueue(obj runtime.Object) bool {
+	w.mu.Lock()
+	if w.stopped || w.closed {
+		w.mu.Unlock()
+		return true
+	}
+	if w.count >= w.maxQueue {
+		w.mu.Unlock()
+		return false
+	}
+	if w.count == len(w.queue) {
+		newCap := len(w.queue) * 2
+		if newCap == 0 {
+			newCap = initialWatcherQueueCapacity
+		}
+		if newCap > w.maxQueue {
+			newCap = w.maxQueue
+		}
+		newQueue := make([]runtime.Object, newCap)
+		if w.count > 0 {
+			n := copy(newQueue, w.queue[w.head:])
+			copy(newQueue[n:], w.queue[:w.head])
+		}
+		w.queue = newQueue
+		w.head = 0
+	}
+	tail := w.head + w.count
+	if tail >= len(w.queue) {
+		tail -= len(w.queue)
+	}
+	w.queue[tail] = obj
+	w.count++
+
+	if !w.started {
+		w.started = true
+		w.notify = make(chan struct{}, 1)
+		w.mu.Unlock()
+		go w.run()
+		return true
+	}
+	notify := w.notify
+	w.mu.Unlock()
+
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (w *lazyEventWatcher) pop() (runtime.Object, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.count == 0 {
+		return nil, false
+	}
+	obj := w.queue[w.head]
+	w.queue[w.head] = nil
+	w.head++
+	if w.head == len(w.queue) {
+		w.head = 0
+	}
+	w.count--
+	if w.count == 0 {
+		w.head = 0
+		if cap(w.queue) > maxRetainedWatcherQueueCapacity {
+			w.queue = nil
+		}
+	}
+	return obj, true
+}
+
+func (w *lazyEventWatcher) isDone() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped || (w.closed && w.count == 0)
+}
+
+func (w *lazyEventWatcher) closeNotifyLocked() {
+	if w.notify != nil && !w.notifyClosed {
+		w.notifyClosed = true
+		close(w.notify)
+	}
+}
+
+func (w *lazyEventWatcher) closeFromShutdown() {
+	w.mu.Lock()
+	w.closed = true
+	w.closeNotifyLocked()
+	w.mu.Unlock()
+}
+
+func (w *lazyEventWatcher) Stop() {
+	w.broadcaster.removeWatcher(w)
+	w.mu.Lock()
+	if !w.stopped {
+		w.stopped = true
+		for i := 0; i < w.count; i++ {
+			idx := w.head + i
+			if idx >= len(w.queue) {
+				idx -= len(w.queue)
+			}
+			w.queue[idx] = nil
+		}
+		w.queue = nil
+		w.head = 0
+		w.count = 0
+		w.closeNotifyLocked()
+	}
+	w.mu.Unlock()
+}
+
+func (w *lazyEventWatcher) run() {
+	defer utilruntime.HandleCrashWithContext(w.ctx)
+	for {
+		for {
+			obj, ok := w.pop()
+			if !ok {
+				break
+			}
+			if w.ctx.Err() != nil {
+				w.Stop()
+				return
+			}
+			event, ok := obj.(*v1.Event)
+			if !ok {
+				continue
+			}
+			w.handler(event)
+		}
+		if w.isDone() {
+			return
+		}
+		select {
+		case <-w.ctx.Done():
+			w.Stop()
+			return
+		case _, ok := <-w.notify:
+			if !ok {
+				continue
+			}
+		}
+	}
+}
 
 // EventSink knows how to store events (client.Client implements it.)
 // EventSink must respect the namespace that will be embedded in 'event'.
@@ -197,7 +464,7 @@ func NewBroadcaster(opts ...BroadcasterOption) EventBroadcaster {
 		opt(&c)
 	}
 	eventBroadcaster := &eventBroadcasterImpl{
-		Broadcaster:   watch.NewLongQueueBroadcaster(maxQueuedEvents, watch.DropIfChannelFull),
+		Broadcaster:   newLazyEventBroadcaster(maxQueuedEvents),
 		sleepDuration: c.sleepDuration,
 		options:       c.CorrelatorOptions,
 	}
@@ -216,15 +483,11 @@ func NewBroadcaster(opts ...BroadcasterOption) EventBroadcaster {
 
 	if haveCtxCancelation {
 		// Calling Shutdown is not required when a context was provided:
-		// when the context is canceled, this goroutine will shut down
-		// the broadcaster.
-		//
-		// If Shutdown is called first, then this goroutine will
-		// also stop.
-		go func() {
-			<-eventBroadcaster.cancelationCtx.Done()
+		// when the context is canceled, AfterFunc will shut down the
+		// broadcaster without pinning an idle goroutine.
+		eventBroadcaster.stopCancel = context.AfterFunc(eventBroadcaster.cancelationCtx, func() {
 			eventBroadcaster.Broadcaster.Shutdown()
-		}()
+		})
 	}
 
 	return eventBroadcaster
@@ -268,11 +531,12 @@ type config struct {
 }
 
 type eventBroadcasterImpl struct {
-	*watch.Broadcaster
+	Broadcaster    *lazyEventBroadcaster
 	sleepDuration  time.Duration
 	options        CorrelatorOptions
 	cancelationCtx context.Context
 	cancel         func()
+	stopCancel     func() bool
 }
 
 // StartRecordingToSink starts sending events received from the specified eventBroadcaster to the given sink.
@@ -287,8 +551,15 @@ func (e *eventBroadcasterImpl) StartRecordingToSink(sink EventSink) watch.Interf
 }
 
 func (e *eventBroadcasterImpl) Shutdown() {
-	e.Broadcaster.Shutdown()
-	e.cancel()
+	if e.stopCancel != nil {
+		e.stopCancel()
+	}
+	if e.Broadcaster != nil {
+		e.Broadcaster.Shutdown()
+	}
+	if e.cancel != nil {
+		e.cancel()
+	}
 }
 
 func (e *eventBroadcasterImpl) recordToSink(sink EventSink, event *v1.Event, eventCorrelator *EventCorrelator) {
@@ -390,16 +661,25 @@ func (e *eventBroadcasterImpl) StartLogging(logf func(format string, args ...int
 // The return value can be ignored or used to stop recording, if desired.
 func (e *eventBroadcasterImpl) StartStructuredLogging(verbosity klog.Level) watch.Interface {
 	loggerV := klog.FromContext(e.cancelationCtx).V(int(verbosity))
-	return e.StartEventWatcher(
+	return e.startEventWatcher(
 		func(e *v1.Event) {
+			if !loggerV.Enabled() {
+				return
+			}
 			loggerV.Info("Event occurred", "object", klog.KRef(e.InvolvedObject.Namespace, e.InvolvedObject.Name), "fieldPath", e.InvolvedObject.FieldPath, "kind", e.InvolvedObject.Kind, "apiVersion", e.InvolvedObject.APIVersion, "type", e.Type, "reason", e.Reason, "message", e.Message)
-		})
+		},
+		loggerV.Enabled,
+	)
 }
 
 // StartEventWatcher starts sending events received from this EventBroadcaster to the given event handler function.
 // The return value can be ignored or used to stop recording, if desired.
 func (e *eventBroadcasterImpl) StartEventWatcher(eventHandler func(*v1.Event)) watch.Interface {
-	watcher, err := e.Watch()
+	return e.startEventWatcher(eventHandler, nil)
+}
+
+func (e *eventBroadcasterImpl) startEventWatcher(eventHandler func(*v1.Event), shouldEnqueue func() bool) watch.Interface {
+	watcher, err := e.Broadcaster.startWatcher(e.cancelationCtx, eventHandler, shouldEnqueue)
 	if err != nil {
 		// This function traditionally returns no error even though it can fail.
 		// Instead, it logs the error and returns an empty watch. The empty
@@ -407,27 +687,6 @@ func (e *eventBroadcasterImpl) StartEventWatcher(eventHandler func(*v1.Event)) w
 		klog.FromContext(e.cancelationCtx).Error(err, "Unable start event watcher (will not retry!)")
 		return watch.NewEmptyWatch()
 	}
-	go func() {
-		defer utilruntime.HandleCrashWithContext(e.cancelationCtx)
-		for {
-			select {
-			case <-e.cancelationCtx.Done():
-				watcher.Stop()
-				return
-			case watchEvent, ok := <-watcher.ResultChan():
-				if !ok {
-					return
-				}
-				event, ok := watchEvent.Object.(*v1.Event)
-				if !ok {
-					// This is all local, so there's no reason this should
-					// ever happen.
-					continue
-				}
-				eventHandler(event)
-			}
-		}
-	}()
 	return watcher
 }
 
@@ -437,10 +696,10 @@ func (e *eventBroadcasterImpl) NewRecorder(scheme *runtime.Scheme, source v1.Eve
 }
 
 type recorderImpl struct {
-	scheme *runtime.Scheme
-	source v1.EventSource
-	*watch.Broadcaster
-	clock clock.PassiveClock
+	scheme      *runtime.Scheme
+	source      v1.EventSource
+	Broadcaster eventActionBroadcaster
+	clock       clock.PassiveClock
 }
 
 var _ EventRecorder = &recorderImpl{}
@@ -468,7 +727,7 @@ func (recorder *recorderImpl) generateEvent(logger klog.Logger, object runtime.O
 	// when we go to shut down this broadcaster.  Just drop events if we get overloaded,
 	// and log an error if that happens (we've configured the broadcaster to drop
 	// outgoing events anyway).
-	sent, err := recorder.ActionOrDrop(watch.Added, event)
+	sent, err := recorder.Broadcaster.ActionOrDrop(watch.Added, event)
 	if err != nil {
 		logger.Error(err, "Unable to record event (will not retry!)")
 		return

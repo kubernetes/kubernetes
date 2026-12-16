@@ -1083,3 +1083,113 @@ func TestMultiSinkCache(t *testing.T) {
 
 	sinkWatcher2.Stop()
 }
+
+func TestLazyBroadcasterMemoryAndBurst(t *testing.T) {
+	logger := ktesting.NewLogger(t, ktesting.NewConfig(ktesting.Verbosity(0), ktesting.BufferLogs(true)))
+	ctx := klog.NewContext(context.Background(), logger)
+	caster := NewBroadcaster(WithSleepDuration(0), WithContext(ctx)).(*eventBroadcasterImpl)
+	defer caster.Shutdown()
+
+	// Disabled structured logging watcher must stay completely idle (no queue, no goroutine).
+	disabledLogWatcher := caster.StartStructuredLogging(4).(*lazyEventWatcher)
+	defer disabledLogWatcher.Stop()
+
+	blockCh := make(chan struct{})
+	firstEntered := make(chan struct{})
+	var delivered int
+	var mu sync.Mutex
+	doneBurst := make(chan struct{}, 2)
+
+	var blockFirst bool
+	var muBlock sync.Mutex
+	muBlock.Lock()
+	blockFirst = true
+	muBlock.Unlock()
+
+	watcher := caster.StartEventWatcher(func(ev *v1.Event) {
+		muBlock.Lock()
+		shouldBlock := blockFirst
+		if shouldBlock {
+			blockFirst = false
+		}
+		muBlock.Unlock()
+		if shouldBlock {
+			close(firstEntered)
+			<-blockCh
+		}
+		mu.Lock()
+		delivered++
+		n := delivered
+		mu.Unlock()
+		if n == 64 || n == 64+16 {
+			doneBurst <- struct{}{}
+		}
+	}).(*lazyEventWatcher)
+	defer watcher.Stop()
+
+	// Idle watcher starts with zero queue allocation and no spawned goroutine.
+	watcher.mu.Lock()
+	if watcher.queue != nil || watcher.started {
+		watcher.mu.Unlock()
+		t.Fatalf("expected idle watcher to have nil queue and started=false")
+	}
+	watcher.mu.Unlock()
+
+	// Send 64 events while the watcher blocks on event #0 (> maxRetainedWatcherQueueCapacity=32).
+	for i := 0; i < 64; i++ {
+		ev := &v1.Event{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ev-%d", i)}}
+		sent, err := caster.Broadcaster.ActionOrDrop("ADDED", ev)
+		if err != nil || !sent {
+			t.Fatalf("ActionOrDrop(%d) = (%v, %v), want (true, nil)", i, sent, err)
+		}
+		if i == 0 {
+			<-firstEntered
+		}
+	}
+
+	// Disabled structured logging watcher must still have nil queue and no spawned goroutine.
+	disabledLogWatcher.mu.Lock()
+	if disabledLogWatcher.queue != nil || disabledLogWatcher.started {
+		disabledLogWatcher.mu.Unlock()
+		t.Fatalf("expected disabled structured logging watcher to remain unallocated and unstarted")
+	}
+	disabledLogWatcher.mu.Unlock()
+
+	watcher.mu.Lock()
+	peakCap := cap(watcher.queue)
+	watcher.mu.Unlock()
+	if peakCap <= maxRetainedWatcherQueueCapacity {
+		t.Fatalf("expected burst queue cap > %d, got %d", maxRetainedWatcherQueueCapacity, peakCap)
+	}
+
+	close(blockCh)
+	<-doneBurst
+
+	// Large burst (>32) must shrink back to nil once drained.
+	assert.Eventually(t, func() bool {
+		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
+		return watcher.count == 0 && watcher.queue == nil
+	}, time.Second, time.Millisecond, "expected >32 burst queue to shrink to nil on drain")
+
+	// Small burst (<=32) retains its compact slice to avoid realloc churn.
+	for i := 0; i < 16; i++ {
+		ev := &v1.Event{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("small-%d", i)}}
+		if sent, err := caster.Broadcaster.ActionOrDrop("ADDED", ev); err != nil || !sent {
+			t.Fatalf("small burst ActionOrDrop(%d) = (%v, %v), want (true, nil)", i, sent, err)
+		}
+	}
+	<-doneBurst
+
+	watcher.mu.Lock()
+	retainedCap := cap(watcher.queue)
+	watcher.mu.Unlock()
+	if retainedCap == 0 || retainedCap > maxRetainedWatcherQueueCapacity {
+		t.Fatalf("expected small burst to retain compact cap in (0, %d], got %d", maxRetainedWatcherQueueCapacity, retainedCap)
+	}
+
+	watcher.Stop()
+	disabledLogWatcher.Stop()
+	caster.Shutdown()
+	goleak.VerifyNone(t)
+}
