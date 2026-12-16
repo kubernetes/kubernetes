@@ -799,13 +799,6 @@ func dropDisabledPodStatusFields(podStatus, oldPodStatus *api.PodStatus, podSpec
 		dropMessageField(podStatus.EphemeralContainerStatuses)
 	}
 
-	if !utilfeature.DefaultFeatureGate.Enabled(features.PodObservedGenerationTracking) && !podObservedGenerationTrackingInUse(oldPodStatus) {
-		podStatus.ObservedGeneration = 0
-		for i := range podStatus.Conditions {
-			podStatus.Conditions[i].ObservedGeneration = 0
-		}
-	}
-
 	if !utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) && !imageVolumeWithDigestInUse(oldPodStatus) {
 		dropImageVolumeWithDigest(podStatus)
 	}
@@ -1084,24 +1077,6 @@ func nodeTaintsPolicyInUse(podSpec *api.PodSpec) bool {
 // hostUsersInUse returns true if the pod spec has spec.hostUsers field set.
 func hostUsersInUse(podSpec *api.PodSpec) bool {
 	return podSpec != nil && podSpec.HostUsers != nil
-}
-
-func podObservedGenerationTrackingInUse(podStatus *api.PodStatus) bool {
-	if podStatus == nil {
-		return false
-	}
-
-	if podStatus.ObservedGeneration != 0 {
-		return true
-	}
-
-	for _, condition := range podStatus.Conditions {
-		if condition.ObservedGeneration != 0 {
-			return true
-		}
-	}
-
-	return false
 }
 
 // podLevelResourcesInUse returns true if pod-spec is non-nil and Resources field at

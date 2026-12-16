@@ -123,7 +123,7 @@ func (c *CriticalPodAdmissionHandler) evictPodsToFreeRequests(ctx context.Contex
 			status.Message = message
 			podutil.UpdatePodCondition(status, &v1.PodCondition{
 				Type:               v1.DisruptionTarget,
-				ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(status, pod.Generation, v1.DisruptionTarget),
+				ObservedGeneration: pod.Generation,
 				Status:             v1.ConditionTrue,
 				Reason:             v1.PodReasonTerminationByKubelet,
 				Message:            "Pod was preempted by Kubelet to accommodate a critical pod.",

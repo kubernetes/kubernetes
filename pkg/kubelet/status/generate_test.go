@@ -207,7 +207,7 @@ func TestGenerateContainersReadyCondition(t *testing.T) {
 
 	for i, test := range tests {
 		pod := &v1.Pod{Spec: test.spec}
-		ready := GenerateContainersReadyCondition(pod, &v1.PodStatus{}, test.containerStatuses, test.podPhase)
+		ready := GenerateContainersReadyCondition(pod, test.containerStatuses, test.podPhase)
 		if !reflect.DeepEqual(ready, test.expectReady) {
 			t.Errorf("On test case %v, expectReady:\n%+v\ngot\n%+v\n", i, test.expectReady, ready)
 		}
@@ -268,11 +268,11 @@ func TestGeneratePodReadyConditionUnallocatedContainers(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, test.dynamicContainers)
 			pod := &v1.Pod{Spec: spec}
 
-			containersReady := GenerateContainersReadyCondition(pod, &v1.PodStatus{}, test.statuses, v1.PodRunning)
+			containersReady := GenerateContainersReadyCondition(pod, test.statuses, v1.PodRunning)
 			assert.Equal(t, test.expectReady, containersReady.Status, "ContainersReady")
 			assert.Equal(t, test.expectMessage, containersReady.Message, "ContainersReady message")
 
-			ready := GeneratePodReadyCondition(pod, &v1.PodStatus{}, nil, test.statuses, v1.PodRunning)
+			ready := GeneratePodReadyCondition(pod, nil, test.statuses, v1.PodRunning)
 			assert.Equal(t, test.expectReady, ready.Status, "Ready")
 		})
 	}
@@ -469,7 +469,7 @@ func TestGeneratePodReadyCondition(t *testing.T) {
 
 	for i, test := range tests {
 		pod := &v1.Pod{Spec: test.spec}
-		ready := GeneratePodReadyCondition(pod, &v1.PodStatus{}, test.conditions, test.containerStatuses, test.podPhase)
+		ready := GeneratePodReadyCondition(pod, test.conditions, test.containerStatuses, test.podPhase)
 		if !reflect.DeepEqual(ready, test.expectReady) {
 			t.Errorf("On test case %v, expectReady:\n%+v\ngot\n%+v\n", i, test.expectReady, ready)
 		}
@@ -808,7 +808,7 @@ func TestGeneratePodReadyToStartContainersCondition(t *testing.T) {
 	} {
 		t.Run(desc, func(t *testing.T) {
 			test.expected.Type = v1.PodReadyToStartContainers
-			condition := GeneratePodReadyToStartContainersCondition(logger, test.pod, &v1.PodStatus{}, test.status)
+			condition := GeneratePodReadyToStartContainersCondition(logger, test.pod, test.status)
 			require.Equal(t, test.expected.Type, condition.Type)
 			require.Equal(t, test.expected.Status, condition.Status)
 			require.Equal(t, test.expected.Reason, condition.Reason)

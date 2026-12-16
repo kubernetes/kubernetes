@@ -670,7 +670,7 @@ func (m *managerImpl) evictPod(logger klog.Logger, pod *v1.Pod, gracePeriodOverr
 		status.Reason = Reason
 		status.Message = evictMsg
 		if condition != nil {
-			condition.ObservedGeneration = podutil.CalculatePodConditionObservedGeneration(status, pod.Generation, v1.DisruptionTarget)
+			condition.ObservedGeneration = pod.Generation
 			podutil.UpdatePodCondition(status, condition)
 		}
 	})

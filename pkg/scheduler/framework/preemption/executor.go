@@ -140,7 +140,7 @@ func NewExecutor(fh fwk.Handle, fts feature.Features) *Executor {
 		if !preemptedInMemory {
 			condition := &v1.PodCondition{
 				Type:               v1.DisruptionTarget,
-				ObservedGeneration: apipod.CalculatePodConditionObservedGeneration(&victim.Status, victim.Generation, v1.DisruptionTarget),
+				ObservedGeneration: victim.Generation,
 				Status:             v1.ConditionTrue,
 				Reason:             v1.PodReasonPreemptionByScheduler,
 				Message:            fmt.Sprintf("%s: preempting to accommodate a higher priority %s", preemptor.SchedulerName(), preemptor.Type()),
