@@ -42,6 +42,10 @@ const (
 	CertAlgoMLDSA65v01Go = "ssh-mldsa-65-cert-v01@golang.org"
 	CertAlgoMLDSA87v01Go = "ssh-mldsa-87-cert-v01@golang.org"
 
+	// CertAlgoMLDSA44Ed25519 is the certificate algorithm for
+	// [KeyAlgoMLDSA44Ed25519] keys of [SSH-COMPOSITE-SIGS].
+	CertAlgoMLDSA44Ed25519 = "ssh-mldsa44-ed25519-cert"
+
 	// CertAlgoRSASHA256v01 and CertAlgoRSASHA512v01 can't appear as a
 	// Certificate.Type (or PublicKey.Type), but only in
 	// ClientConfig.HostKeyAlgorithms.
@@ -523,18 +527,19 @@ func (c *Certificate) SignCert(rand io.Reader, authority Signer) error {
 //
 // This map must be kept in sync with the one in agent/client.go.
 var certKeyAlgoNames = map[string]string{
-	CertAlgoRSAv01:        KeyAlgoRSA,
-	CertAlgoRSASHA256v01:  KeyAlgoRSASHA256,
-	CertAlgoRSASHA512v01:  KeyAlgoRSASHA512,
-	CertAlgoECDSA256v01:   KeyAlgoECDSA256,
-	CertAlgoECDSA384v01:   KeyAlgoECDSA384,
-	CertAlgoECDSA521v01:   KeyAlgoECDSA521,
-	CertAlgoSKECDSA256v01: KeyAlgoSKECDSA256,
-	CertAlgoED25519v01:    KeyAlgoED25519,
-	CertAlgoSKED25519v01:  KeyAlgoSKED25519,
-	CertAlgoMLDSA44v01Go:  KeyAlgoMLDSA44,
-	CertAlgoMLDSA65v01Go:  KeyAlgoMLDSA65,
-	CertAlgoMLDSA87v01Go:  KeyAlgoMLDSA87,
+	CertAlgoRSAv01:         KeyAlgoRSA,
+	CertAlgoRSASHA256v01:   KeyAlgoRSASHA256,
+	CertAlgoRSASHA512v01:   KeyAlgoRSASHA512,
+	CertAlgoECDSA256v01:    KeyAlgoECDSA256,
+	CertAlgoECDSA384v01:    KeyAlgoECDSA384,
+	CertAlgoECDSA521v01:    KeyAlgoECDSA521,
+	CertAlgoSKECDSA256v01:  KeyAlgoSKECDSA256,
+	CertAlgoED25519v01:     KeyAlgoED25519,
+	CertAlgoSKED25519v01:   KeyAlgoSKED25519,
+	CertAlgoMLDSA44v01Go:   KeyAlgoMLDSA44,
+	CertAlgoMLDSA65v01Go:   KeyAlgoMLDSA65,
+	CertAlgoMLDSA87v01Go:   KeyAlgoMLDSA87,
+	CertAlgoMLDSA44Ed25519: KeyAlgoMLDSA44Ed25519,
 }
 
 // underlyingAlgo returns the signature algorithm associated with algo (which is

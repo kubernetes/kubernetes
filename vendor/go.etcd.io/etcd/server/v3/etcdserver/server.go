@@ -922,6 +922,13 @@ func (s *EtcdServer) ensureLeadership() bool {
 		return true
 	}
 
+	if newLeaderID := s.raftStatus().Lead; newLeaderID != uint64(s.MemberID()) {
+		lg.Warn("Current member isn't a leader, skip waiting for the read index",
+			zap.Uint64("local-member-id", uint64(s.MemberID())),
+			zap.Uint64("new-lead", newLeaderID))
+		return false
+	}
+
 	ctx, cancel := context.WithTimeout(s.ctx, s.Cfg.ReqTimeout())
 	defer cancel()
 	if err := s.read.LinearizableReadNotify(ctx); err != nil {

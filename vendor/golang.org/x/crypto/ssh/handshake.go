@@ -5,6 +5,7 @@
 package ssh
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -110,6 +111,10 @@ type handshakeTransport struct {
 	hostKeyCallback HostKeyCallback
 	dialAddress     string
 	remoteAddr      net.Addr
+
+	// acceptedHostKey is the SHA-256 hash of the last host key accepted by
+	// hostKeyCallback.
+	acceptedHostKey [sha256.Size]byte
 
 	// bannerCallback is non-empty if we are the client and it has been set in
 	// ClientConfig. In that case it is called during the user authentication
@@ -841,9 +846,11 @@ func (t *handshakeTransport) client(kex kexAlgorithm, hostKeyAlgo string, magics
 		return nil, err
 	}
 
-	err = t.hostKeyCallback(t.dialAddress, t.remoteAddr, hostKey)
-	if err != nil {
-		return nil, err
+	if h := sha256.Sum256(result.HostKey); h != t.acceptedHostKey {
+		if err := t.hostKeyCallback(t.dialAddress, t.remoteAddr, hostKey); err != nil {
+			return nil, err
+		}
+		t.acceptedHostKey = h
 	}
 
 	return result, nil
