@@ -91,7 +91,7 @@ func TestValidateResourceQuantityValueIntegerBoundary(t *testing.T) {
 			for _, form := range []string{"parsed", "promoted to inf.Dec"} {
 				q := resource.MustParse(tc.value)
 				if form != "parsed" {
-					q.ToDec()
+					q.ToDec() //nolint:forbidigo,staticcheck // Test-only use of inf.Dec
 				}
 				errs := ValidateResourceQuantityValue(intResource, q, field.NewPath("x"))
 				if gotErr := len(errs) > 0; gotErr != tc.wantErr {
