@@ -218,6 +218,10 @@ func (o *TopPodOptions) Validate() error {
 	if len(o.ResourceName) > 0 && (len(o.LabelSelector) > 0 || len(o.FieldSelector) > 0) {
 		return errors.New("only one of NAME or selector can be provided")
 	}
+	if len(o.Show) > 0 && o.Sum {
+		return fmt.Errorf("--show cannot be used with --sum")
+	}
+
 	//deduplicating show values
 	if len(o.Show) > 0 {
 		seen := sets.New[string]()
@@ -346,9 +350,26 @@ func getPodResources(pods []corev1.Pod) map[types.NamespacedName]metricsutil.Pod
 			Namespace: pod.Namespace,
 			Name:      pod.Name,
 		}
+
+		containers := make(map[string]metricsutil.ResourceRequirements, len(pod.Spec.Containers)+len(pod.Spec.InitContainers))
+		for _, container := range pod.Spec.Containers {
+			containers[container.Name] = metricsutil.ResourceRequirements{
+				Requests: container.Resources.Requests,
+				Limits:   container.Resources.Limits,
+			}
+		}
+		for _, container := range pod.Spec.InitContainers {
+			containers[container.Name] = metricsutil.ResourceRequirements{
+				Requests: container.Resources.Requests,
+				Limits:   container.Resources.Limits,
+			}
+		}
 		resources[key] = metricsutil.PodResources{
-			Requests: resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}),
-			Limits:   resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{}),
+			ResourceRequirements: metricsutil.ResourceRequirements{
+				Requests: resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}),
+				Limits:   resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{}),
+			},
+			Containers: containers,
 		}
 	}
 
