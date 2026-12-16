@@ -48,6 +48,7 @@ var _ fwk.ScorePlugin = &Fit{}
 var _ fwk.SignPlugin = &Fit{}
 var _ fwk.PlacementScorePlugin = &Fit{}
 var _ fwk.RelevancePlugin = &Fit{}
+var _ fwk.ScopedPlugin = &Fit{}
 
 const (
 	// Name is the name of the plugin used in the plugin registry and configurations.
@@ -175,6 +176,12 @@ func getPreScoreState(cycleState fwk.CycleState) (*preScoreState, error) {
 // Name returns name of the plugin. It is used in logs, etc.
 func (f *Fit) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only compares the pod requests with
+// the allocatable resources and the pods of the candidate node.
+func (f *Fit) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // Filtering and scoring based on the container resources and overheads.

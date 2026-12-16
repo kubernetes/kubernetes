@@ -105,6 +105,17 @@ type frameworkImpl struct {
 	resizePostBindPlugins   []fwk.PostBindPlugin
 	resizePermitPlugins     []fwk.PermitPlugin
 
+	// The static scopes of Filter and Reserve plugins are index-aligned with filterPlugins,
+	// reservePlugins and their resize variants, so computing the scope of a pod in
+	// RunPreFilterPlugins doesn't need a type assertion per plugin and pod.
+	filterPluginScopes        []fwk.SchedulingScope
+	resizeFilterPluginScopes  []fwk.SchedulingScope
+	reservePluginScopes       []fwk.SchedulingScope
+	resizeReservePluginScopes []fwk.SchedulingScope
+	// nodeLocalProbeFilterPlugins are the Filter plugins run by RunNodeLocalProbeFilterPlugins.
+	nodeLocalProbeFilterPlugins       []fwk.FilterPlugin
+	resizeNodeLocalProbeFilterPlugins []fwk.FilterPlugin
+
 	clientSet                      clientset.Interface
 	kubeConfig                     *restclient.Config
 	eventRecorder                  events.EventRecorderLogger
@@ -593,6 +604,7 @@ func NewFramework(ctx context.Context, r Registry, profile *config.KubeScheduler
 	logger.V(2).Info("the scheduler starts to work with those plugins", "Plugins", *f.ListPlugins())
 	f.setInstrumentedPlugins()
 	f.setResizePlugins()
+	f.setPluginScopes()
 	return f, nil
 }
 
@@ -666,6 +678,60 @@ func relevantPlugins[T fwk.Plugin](plugins []T, pluginsMap map[string]fwk.Plugin
 
 func (f *frameworkImpl) isPodResize(pod *v1.Pod) bool {
 	return f.enableInPlacePodVerticalScalingSchedulerPreemption && pod != nil && len(pod.Spec.NodeName) > 0 && resource.IsPodResizeDeferred(pod)
+}
+
+// setPluginScopes precomputes the static scopes of Filter and Reserve plugins and the Filter plugins
+// run by RunNodeLocalProbeFilterPlugins. It must run after setInstrumentedPlugins and setResizePlugins.
+func (f *frameworkImpl) setPluginScopes() {
+	f.filterPluginScopes = staticPluginScopes(f.filterPlugins, f.pluginsMap)
+	f.resizeFilterPluginScopes = staticPluginScopes(f.resizeFilterPlugins, f.pluginsMap)
+	f.reservePluginScopes = staticPluginScopes(f.reservePlugins, f.pluginsMap)
+	f.resizeReservePluginScopes = staticPluginScopes(f.resizeReservePlugins, f.pluginsMap)
+	f.nodeLocalProbeFilterPlugins = nodeLocalProbePlugins(f.filterPlugins, f.filterPluginScopes, f.pluginsMap)
+	f.resizeNodeLocalProbeFilterPlugins = nodeLocalProbePlugins(f.resizeFilterPlugins, f.resizeFilterPluginScopes, f.pluginsMap)
+}
+
+// registeredPlugin returns the plugin instance created by the plugin factory. Optional interfaces
+// such as ScopedPlugin are not visible through the instrumented wrappers of Filter and PreFilter plugins.
+func registeredPlugin(pl fwk.Plugin, pluginsMap map[string]fwk.Plugin) fwk.Plugin {
+	if registered, ok := pluginsMap[pl.Name()]; ok {
+		return registered
+	}
+	return pl
+}
+
+// staticPluginScopes returns the static scope of each plugin, defaulting to ScopeGlobal for plugins
+// that don't implement ScopedPlugin.
+func staticPluginScopes[T fwk.Plugin](plugins []T, pluginsMap map[string]fwk.Plugin) []fwk.SchedulingScope {
+	scopes := make([]fwk.SchedulingScope, len(plugins))
+	for i, pl := range plugins {
+		if sp, ok := registeredPlugin(pl, pluginsMap).(fwk.ScopedPlugin); ok {
+			scopes[i] = sp.Scope()
+		}
+	}
+	return scopes
+}
+
+// nodeLocalProbePlugins returns the Filter plugins whose Filter result on a node can be evaluated
+// without the rest of the pipeline: they only read pods from the given NodeInfo, they have no
+// PreFilterExtensions whose updates they could depend on, and no Reserve that could change state.
+// The returned plugins keep their instrumented wrappers, so probes are counted in plugin metrics.
+func nodeLocalProbePlugins(plugins []fwk.FilterPlugin, scopes []fwk.SchedulingScope, pluginsMap map[string]fwk.Plugin) []fwk.FilterPlugin {
+	var probePlugins []fwk.FilterPlugin
+	for i, pl := range plugins {
+		if !scopes[i].IsNodeLocal() {
+			continue
+		}
+		registered := registeredPlugin(pl, pluginsMap)
+		if pfp, ok := registered.(fwk.PreFilterPlugin); ok && pfp.PreFilterExtensions() != nil {
+			continue
+		}
+		if _, ok := registered.(fwk.ReservePlugin); ok {
+			continue
+		}
+		probePlugins = append(probePlugins, pl)
+	}
+	return probePlugins
 }
 
 func pluginsForPod[T fwk.Plugin](f *frameworkImpl, pod *v1.Pod, all, resize []T) []T {
@@ -1119,8 +1185,11 @@ func (f *frameworkImpl) runRankNodesPlugin(ctx context.Context, pl framework.Ran
 func (f *frameworkImpl) RunPreFilterPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (_ *fwk.PreFilterResult, status *fwk.Status, _ sets.Set[string]) {
 	startTime := time.Now()
 	skipPlugins := sets.New[string]()
+	// podScope stays ScopeGlobal unless every PreFilter plugin succeeds.
+	var podScope fwk.SchedulingScope
 	defer func() {
 		state.SetSkipFilterPlugins(skipPlugins)
+		state.SetSchedulingScope(podScope)
 		metrics.FrameworkExtensionPointDuration.WithLabelValues(metrics.PreFilter, status.Code().String(), f.profileName).Observe(metrics.SinceInSeconds(startTime))
 	}()
 	nodes, err := f.SnapshotSharedLister().NodeInfos().List()
@@ -1135,6 +1204,7 @@ func (f *frameworkImpl) RunPreFilterPlugins(ctx context.Context, state fwk.Cycle
 		logger = klog.LoggerWithName(logger, "PreFilter")
 	}
 	var returnStatus *fwk.Status
+	var dynamicScopes []pluginScope
 	for _, pl := range pluginsForPod(f, pod, f.preFilterPlugins, f.resizePreFilterPlugins) {
 		ctx := ctx
 		if verboseLogs {
@@ -1162,6 +1232,9 @@ func (f *frameworkImpl) RunPreFilterPlugins(ctx context.Context, state fwk.Cycle
 			}
 			return nil, fwk.AsStatus(fmt.Errorf("running PreFilter plugin %q: %w", pl.Name(), s.AsError())).WithPlugin(pl.Name()), nil
 		}
+		if r != nil && r.Scope != nil {
+			dynamicScopes = append(dynamicScopes, pluginScope{name: pl.Name(), scope: *r.Scope})
+		}
 		if !r.AllNodes() {
 			pluginsWithNodes.Insert(pl.Name())
 		}
@@ -1176,7 +1249,57 @@ func (f *frameworkImpl) RunPreFilterPlugins(ctx context.Context, state fwk.Cycle
 			return result, fwk.NewStatus(fwk.UnschedulableAndUnresolvable, msg), pluginsWithNodes
 		}
 	}
+	if returnStatus.IsSuccess() {
+		podScope = f.podSchedulingScope(pod, skipPlugins, dynamicScopes)
+	}
 	return result, returnStatus, pluginsWithNodes
+}
+
+// pluginScope is a SchedulingScope reported by a PreFilter plugin for the pod being scheduled.
+type pluginScope struct {
+	name  string
+	scope fwk.SchedulingScope
+}
+
+// podSchedulingScope returns the union of the scopes of the Filter and Reserve plugins that are active for the pod.
+// A plugin is active unless its PreFilter returned Skip. Its scope is the one reported in PreFilterResult if any,
+// otherwise its static scope, which is ScopeGlobal for plugins that don't implement ScopedPlugin.
+func (f *frameworkImpl) podSchedulingScope(pod *v1.Pod, skipPlugins sets.Set[string], dynamicScopes []pluginScope) fwk.SchedulingScope {
+	filterPlugins, filterScopes := f.filterPlugins, f.filterPluginScopes
+	reservePlugins, reserveScopes := f.reservePlugins, f.reservePluginScopes
+	if f.isPodResize(pod) {
+		filterPlugins, filterScopes = f.resizeFilterPlugins, f.resizeFilterPluginScopes
+		reservePlugins, reserveScopes = f.resizeReservePlugins, f.resizeReservePluginScopes
+	}
+	scope := unionPluginScopes(fwk.NodeLocalScope(), filterPlugins, filterScopes, skipPlugins, dynamicScopes)
+	if scope.IsGlobal() {
+		return scope
+	}
+	return unionPluginScopes(scope, reservePlugins, reserveScopes, skipPlugins, dynamicScopes)
+}
+
+func unionPluginScopes[T fwk.Plugin](scope fwk.SchedulingScope, plugins []T, staticScopes []fwk.SchedulingScope, skipPlugins sets.Set[string], dynamicScopes []pluginScope) fwk.SchedulingScope {
+	for i, pl := range plugins {
+		name := pl.Name()
+		if skipPlugins.Has(name) {
+			continue
+		}
+		// Frameworks that were not built by NewFramework have no static scopes, so their plugins are global.
+		var plScope fwk.SchedulingScope
+		if i < len(staticScopes) {
+			plScope = staticScopes[i]
+		}
+		for _, ds := range dynamicScopes {
+			if ds.name == name {
+				plScope = ds.scope
+				break
+			}
+		}
+		if scope = scope.Union(plScope); scope.IsGlobal() {
+			return scope
+		}
+	}
+	return scope
 }
 
 func (f *frameworkImpl) runPreFilterPlugin(ctx context.Context, pl fwk.PreFilterPlugin, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) (*fwk.PreFilterResult, *fwk.Status) {
@@ -1330,6 +1453,26 @@ func (f *frameworkImpl) runFilterPlugin(ctx context.Context, pl fwk.FilterPlugin
 	status := pl.Filter(ctx, state, pod, nodeInfo)
 	f.metricsRecorder.ObservePluginDurationAsync(metrics.Filter, pl.Name(), status.Code().String(), metrics.SinceInSeconds(startTime))
 	return status
+}
+
+// RunNodeLocalProbeFilterPlugins runs the Filter plugins that are statically ScopeNodeLocal,
+// have no PreFilterExtensions and don't implement ReservePlugin, except the ones that returned
+// Skip from PreFilter. It doesn't add nominated pods, run Reserve plugins or modify state.
+func (f *frameworkImpl) RunNodeLocalProbeFilterPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
+	skipPlugins := state.GetSkipFilterPlugins()
+	for _, pl := range pluginsForPod(f, pod, f.nodeLocalProbeFilterPlugins, f.resizeNodeLocalProbeFilterPlugins) {
+		if skipPlugins.Has(pl.Name()) {
+			continue
+		}
+		if status := f.runFilterPlugin(ctx, pl, state, pod, nodeInfo); !status.IsSuccess() {
+			if !status.IsRejected() {
+				status = fwk.AsStatus(fmt.Errorf("running %q filter plugin: %w", pl.Name(), status.AsError()))
+			}
+			status.SetPlugin(pl.Name())
+			return status
+		}
+	}
+	return nil
 }
 
 // RunPostFilterPlugins runs the set of configured PostFilter plugins until the first

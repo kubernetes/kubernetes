@@ -40,11 +40,19 @@ type PodGroupPreemptionState struct {
 
 	// condemned tracks the set of PreemptionVictims that assumed preemptor pods require to be evicted.
 	condemned sets.Set[fwk.PreemptionVictim]
+
+	// rankCacheValid is true when nodeRanks and maxRank describe the current surviving victims.
+	rankCacheValid bool
+	// nodeRanks maps every node with surviving victims to the rank of their preemption cost among all nodes,
+	// from 1 for the cheapest to maxRank, with equal ranks for equal costs. Nodes without surviving victims
+	// are absent, which stands for rank 0.
+	nodeRanks map[string]int
+	maxRank   int
 }
 
 // Clone implements fwk.StateData.
 // victimsByNode is read-only after initialization in NewPodGroupPreemptionState,
-// so the clone shares the map and copies the mutable condemned set.
+// so the clone shares the map, copies the mutable condemned set, and computes node ranks again when needed.
 func (s *PodGroupPreemptionState) Clone() fwk.StateData {
 	if s == nil {
 		return nil
@@ -121,6 +129,10 @@ func NewPodGroupPreemptionState(potentialVictims []fwk.PreemptionVictim) *PodGro
 func (s *PodGroupPreemptionState) SurvivingVictimsOnNode(nodeName string) []fwk.PreemptionVictim {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
+	return s.survivingVictimsOnNodeLocked(nodeName)
+}
+
+func (s *PodGroupPreemptionState) survivingVictimsOnNodeLocked(nodeName string) []fwk.PreemptionVictim {
 	victims := s.victimsByNode[nodeName]
 	if len(victims) == 0 || len(s.condemned) == 0 {
 		return victims
@@ -147,6 +159,25 @@ func (s *PodGroupPreemptionState) AddCondemned(victims []fwk.PreemptionVictim) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.condemned.Insert(victims...)
+	if !s.rankCacheValid {
+		return
+	}
+	// Condemning victims only changes the surviving victims of the nodes they run on, so the other nodes
+	// keep their order. A node left without surviving victims drops to rank 0, while a node that keeps some
+	// can move relative to the other nodes, which requires ranking them again.
+	for _, v := range victims {
+		for _, pi := range v.Pods() {
+			nodeName := pi.GetPod().Spec.NodeName
+			if _, ok := s.nodeRanks[nodeName]; !ok {
+				continue
+			}
+			if s.hasSurvivingVictimsLocked(nodeName) {
+				s.invalidateRanksLocked()
+				return
+			}
+			delete(s.nodeRanks, nodeName)
+		}
+	}
 }
 
 // RemoveCondemned unmarks the given victims as condemned when reverting condemnation.
@@ -154,4 +185,72 @@ func (s *PodGroupPreemptionState) RemoveCondemned(victims []fwk.PreemptionVictim
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.condemned.Delete(victims...)
+	s.invalidateRanksLocked()
+}
+
+// WithNodeRanks calls fn with the rank of the preemption cost of every node with surviving victims, from 1 for
+// the cheapest to maxRank, with equal ranks for equal costs according to compare. Nodes without surviving victims
+// are not in nodeRanks. Ranks are computed with a single sort on first use and kept up to date as victims are
+// condemned, so compare must be a strict weak ordering that only depends on the compared victim sets.
+// fn runs under a read lock and must neither retain nor modify nodeRanks.
+func (s *PodGroupPreemptionState) WithNodeRanks(compare func(set1, set2 []fwk.PreemptionVictim) int, fn func(nodeRanks map[string]int, maxRank int)) {
+	for !s.readRanks(fn) {
+		s.lock.Lock()
+		if !s.rankCacheValid {
+			s.rankNodesLocked(compare)
+		}
+		s.lock.Unlock()
+	}
+}
+
+// readRanks calls fn with valid node ranks and returns true, or returns false if the ranks have to be computed.
+func (s *PodGroupPreemptionState) readRanks(fn func(nodeRanks map[string]int, maxRank int)) bool {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	if !s.rankCacheValid {
+		return false
+	}
+	fn(s.nodeRanks, s.maxRank)
+	return true
+}
+
+func (s *PodGroupPreemptionState) rankNodesLocked(compare func(set1, set2 []fwk.PreemptionVictim) int) {
+	type nodeVictims struct {
+		nodeName string
+		victims  []fwk.PreemptionVictim
+	}
+	nodes := make([]nodeVictims, 0, len(s.victimsByNode))
+	for nodeName := range s.victimsByNode {
+		if victims := s.survivingVictimsOnNodeLocked(nodeName); len(victims) > 0 {
+			nodes = append(nodes, nodeVictims{nodeName: nodeName, victims: victims})
+		}
+	}
+	// Nodes with equal costs get equal ranks, so the sort doesn't need to be stable.
+	slices.SortFunc(nodes, func(a, b nodeVictims) int {
+		return compare(a.victims, b.victims)
+	})
+	s.nodeRanks = make(map[string]int, len(nodes))
+	s.maxRank = 0
+	for i := range nodes {
+		if i == 0 || compare(nodes[i-1].victims, nodes[i].victims) != 0 {
+			s.maxRank++
+		}
+		s.nodeRanks[nodes[i].nodeName] = s.maxRank
+	}
+	s.rankCacheValid = true
+}
+
+func (s *PodGroupPreemptionState) hasSurvivingVictimsLocked(nodeName string) bool {
+	for _, v := range s.victimsByNode[nodeName] {
+		if !s.condemned.Has(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *PodGroupPreemptionState) invalidateRanksLocked() {
+	s.rankCacheValid = false
+	s.nodeRanks = nil
+	s.maxRank = 0
 }

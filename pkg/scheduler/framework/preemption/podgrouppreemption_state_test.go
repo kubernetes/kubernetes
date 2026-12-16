@@ -17,7 +17,9 @@ limitations under the License.
 package preemption
 
 import (
+	stdcmp "cmp"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -284,4 +286,84 @@ func TestPodGroupPreemptionState(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestPodGroupPreemptionStateNodeRanks(t *testing.T) {
+	newVictim := func(name string, nodes ...string) fwk.PreemptionVictim {
+		var pods []fwk.PodInfo
+		for i, node := range nodes {
+			podName := fmt.Sprintf("%s-%d", name, i)
+			pi, err := framework.NewPodInfo(st.MakePod().Name(podName).UID(podName).Priority(10).Node(node).Obj())
+			if err != nil {
+				t.Fatalf("NewPodInfo failed: %v", err)
+			}
+			pods = append(pods, pi)
+		}
+		v, err := NewVictim(pods, 10, fwk.PodGroupKeyType)
+		if err != nil {
+			t.Fatalf("NewVictim failed: %v", err)
+		}
+		return &victimWithPDBViolations{Victim: v}
+	}
+	a := newVictim("a", "node1")
+	b := newVictim("b", "node2", "node2")
+	c := newVictim("c", "node3", "node4")
+	d := newVictim("d", "node4")
+
+	// compare orders victim sets by their number of pods and counts its calls.
+	compareCalls := 0
+	compare := func(set1, set2 []fwk.PreemptionVictim) int {
+		compareCalls++
+		count := func(set []fwk.PreemptionVictim) int {
+			pods := 0
+			for _, v := range set {
+				pods += len(v.Pods())
+			}
+			return pods
+		}
+		return stdcmp.Compare(count(set1), count(set2))
+	}
+	type ranks struct {
+		NodeRanks map[string]int
+		MaxRank   int
+	}
+	checkRanks := func(t *testing.T, state *PodGroupPreemptionState, want ranks, wantRanked bool) {
+		t.Helper()
+		callsBefore := compareCalls
+		var got ranks
+		state.WithNodeRanks(compare, func(nodeRanks map[string]int, maxRank int) {
+			got = ranks{NodeRanks: maps.Clone(nodeRanks), MaxRank: maxRank}
+		})
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("Unexpected node ranks (-want, +got):\n%s", diff)
+		}
+		if ranked := compareCalls > callsBefore; ranked != wantRanked {
+			t.Errorf("Nodes ranked again = %v, want %v", ranked, wantRanked)
+		}
+	}
+
+	state := NewPodGroupPreemptionState([]fwk.PreemptionVictim{a, b, c, d})
+	// Costs in pods: node1 = 1 (a), node2 = 2 (b), node3 = 2 (c), node4 = 3 (c and d).
+	checkRanks(t, state, ranks{NodeRanks: map[string]int{"node1": 1, "node2": 2, "node3": 2, "node4": 3}, MaxRank: 3}, true)
+	checkRanks(t, state, ranks{NodeRanks: map[string]int{"node1": 1, "node2": 2, "node3": 2, "node4": 3}, MaxRank: 3}, false)
+
+	// node1 is left without surviving victims, which only drops it to rank 0.
+	state.AddCondemned([]fwk.PreemptionVictim{a})
+	checkRanks(t, state, ranks{NodeRanks: map[string]int{"node2": 2, "node3": 2, "node4": 3}, MaxRank: 3}, false)
+
+	// node4 keeps d, which makes it cheaper than node2, so nodes are ranked again.
+	state.AddCondemned([]fwk.PreemptionVictim{c})
+	checkRanks(t, state, ranks{NodeRanks: map[string]int{"node2": 2, "node4": 1}, MaxRank: 2}, true)
+
+	state.RemoveCondemned([]fwk.PreemptionVictim{c})
+	afterRevert := ranks{NodeRanks: map[string]int{"node2": 1, "node3": 1, "node4": 2}, MaxRank: 2}
+	checkRanks(t, state, afterRevert, true)
+
+	// A clone ranks nodes on its own, and the original keeps its ranks.
+	cloned := state.Clone().(*PodGroupPreemptionState)
+	checkRanks(t, cloned, afterRevert, true)
+	checkRanks(t, state, afterRevert, false)
+	cloned.AddCondemned([]fwk.PreemptionVictim{b})
+	checkRanks(t, cloned, ranks{NodeRanks: map[string]int{"node3": 1, "node4": 2}, MaxRank: 2}, false)
+	checkRanks(t, state, afterRevert, false)
 }

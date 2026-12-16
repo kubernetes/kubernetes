@@ -42,6 +42,7 @@ var _ fwk.PreScorePlugin = &TaintToleration{}
 var _ fwk.ScorePlugin = &TaintToleration{}
 var _ fwk.EnqueueExtensions = &TaintToleration{}
 var _ fwk.SignPlugin = &TaintToleration{}
+var _ fwk.ScopedPlugin = &TaintToleration{}
 
 const (
 	// Name is the name of the plugin used in the plugin registry and configurations.
@@ -55,6 +56,12 @@ const (
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *TaintToleration) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only depends on the taints of the
+// candidate node, not on any pod.
+func (pl *TaintToleration) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // Feasibility and scoring based on the pod's tolerations.

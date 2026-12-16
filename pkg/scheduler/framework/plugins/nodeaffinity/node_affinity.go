@@ -48,6 +48,7 @@ var _ fwk.PreScorePlugin = &NodeAffinity{}
 var _ fwk.ScorePlugin = &NodeAffinity{}
 var _ fwk.EnqueueExtensions = &NodeAffinity{}
 var _ fwk.SignPlugin = &NodeAffinity{}
+var _ fwk.ScopedPlugin = &NodeAffinity{}
 
 const (
 	// Name is the name of the plugin used in the plugin registry and configurations.
@@ -72,6 +73,12 @@ const (
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *NodeAffinity) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only depends on the candidate node,
+// not on any pod.
+func (pl *NodeAffinity) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // Node affinity filtering and scoring depend on NodeAffinity and NodeSelectors.

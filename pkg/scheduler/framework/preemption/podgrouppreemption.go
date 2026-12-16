@@ -18,18 +18,12 @@ package preemption
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"slices"
-	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 
@@ -136,52 +130,6 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 		return nil
 	}
 
-	// addVictimPodsWithPreFilter simulates adding back victim's pods to the snapshot
-	// and calls PreFilterExtensionAddPod() for all preemptor pods's proposed valid assignments.
-	// The node passed to the RunPreFilterExtensionAddPod will have the victim pod
-	// added.
-	addVictimPodsWithPreFilter := func(v fwk.PreemptionVictim, preemptorAssignments []fwk.ProposedAssignment) error {
-		for _, pi := range v.Pods() {
-			nodeInfo, err := mutableLister.NodeInfos().Get(pi.GetPod().Spec.NodeName)
-			if err != nil {
-				return err
-			}
-			if err := mutableLister.AddPod(pi, pi.GetPod().Spec.NodeName); err != nil {
-				return err
-			}
-			for _, assignment := range preemptorAssignments {
-				status := ev.Handle.RunPreFilterExtensionAddPod(ctx, assignment.GetCycleState(), assignment.GetPod(), pi, nodeInfo)
-				if !status.IsSuccess() {
-					return status.AsError()
-				}
-			}
-		}
-		return nil
-	}
-
-	// removeVictimPodsWithPreFilter removes all victims from the snapshot
-	// and calls PreFilterExtensionRemovePod(victim) for all preemptor pods.
-	// The node passed to the RunPreFilterExtensionRemovePod will have the victim pod
-	// removed.
-	removeVictimPodsWithPreFilter := func(v fwk.PreemptionVictim, preemptorAssignments []fwk.ProposedAssignment) error {
-		for _, pi := range v.Pods() {
-			nodeInfo, err := mutableLister.NodeInfos().Get(pi.GetPod().Spec.NodeName)
-			if err != nil {
-				return err
-			}
-			if err := mutableLister.RemovePod(logger, pi.GetPod(), pi.GetPod().Spec.NodeName); err != nil {
-				return err
-			}
-			for _, assignment := range preemptorAssignments {
-				status := ev.Handle.RunPreFilterExtensionRemovePod(ctx, assignment.GetCycleState(), assignment.GetPod(), pi, nodeInfo)
-				if !status.IsSuccess() {
-					return status.AsError()
-				}
-			}
-		}
-		return nil
-	}
-
 	for _, victim := range potentialVictims {
 		if err := removePods(victim); err != nil {
 			return nil, fwk.AsStatus(err)
@@ -199,8 +147,6 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 		return nil, status
 	}
 
-	numViolatingVictim := 0
-
 	validAssignment := make([]fwk.ProposedAssignment, 0, len(podGroupAssignments.ProposedAssignments))
 
 	// Prepare podInfos for each of the assigned preemptor pods
@@ -214,100 +160,19 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 	if reprieveFilter == nil {
 		return nil, fwk.NewStatus(fwk.Error, "got nil reprieve filter")
 	}
-	// reprieveVictim tries to reprieve a victim as a single unit.
-	// If reprieveFilter allows reprieving the victim, it adds all victim's pods back to snapshot
-	// and to CycleStates of preemptor pods.
-	// It then goes through preemptor's proposed assignments and runs FilterPlugins for a given preemptor
-	// pod on proposed node.
-	// If all FilterPlugins succeed, it notifies reprieveFilter and returns true.
-	// Preemptor pods are evaluated in the same order as in the scheduling cycle.
-	// This logic uses the CycleState returned for each of the preemptor pods from the
-	// scheduling algorithm called on a cluster without victims.
-	// This means that the CycleState for the Nth preemptor pod was created with:
+	// Try to reprieve as many victims as possible. Each victim is reprieved as a single unit if the
+	// reprieveFilter allows it and the proposed assignments of the preemptor pods stay feasible with it.
+	// Preemptor pods are evaluated in the same order as in the scheduling cycle, using the CycleStates
+	// it computed on the cluster without victims. The CycleState of the Nth preemptor pod was created with:
 	// - all previous preemptor pods assumed and reserved
 	// - no knowledge of upcoming preemptor pods
-	reprieveVictim := func(v fwk.PreemptionVictim, preemptorAssignments []fwk.ProposedAssignment) (fits bool, err error) {
-		ok, err := reprieveFilter.ShouldAttemptReprieval(ctx, v)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
-		if err = addVictimPodsWithPreFilter(v, preemptorAssignments); err != nil {
-			return false, err
-		}
-		cleanupFns := []func() error{}
-		defer func() {
-			for i := len(cleanupFns) - 1; i >= 0; i-- {
-				if cleanupErr := cleanupFns[i](); cleanupErr != nil {
-					err = errors.Join(err, cleanupErr)
-				}
-			}
-		}()
-		for _, assignment := range preemptorAssignments {
-			nodeInfo, err := mutableLister.NodeInfos().Get(assignment.GetNodeName())
-			if err != nil {
-				return false, err
-			}
-			s := ev.Handle.RunFilterPluginsWithNominatedPods(ctx, assignment.GetCycleState(), assignment.GetPod(), nodeInfo)
-			if !s.IsSuccess() {
-				if err = removeVictimPodsWithPreFilter(v, preemptorAssignments); err != nil {
-					return false, err
-				}
-				if l := logger.V(6); l.Enabled() {
-					l.Info("Pods are potential preemption victims", "pods", toPodNames(v.Pods()))
-				}
-				return false, nil
-			}
-			// Simulate assuming a preemptor pod and reserving stateful plugins resources.
-			// We do not need to add the preemptor pod to the cycle state of upcoming preemptor pods.
-			// This is because the cycle state was created with them already assumed.
-			podInfo := assignment.GetPodInfo()
-			if utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
-				// The pod's extra node allocatable resources for the node are only in the cycle state.
-				if extraResources := framework.GetExtraNodeAllocatableResources(assignment.GetCycleState(), assignment.GetNodeName()); len(extraResources) > 0 {
-					assumedPod := assignment.GetPod().DeepCopy()
-					// As for the assumed pod, so NodeInfo counts the entries, which it ignores on unbound pods.
-					assumedPod.Spec.NodeName = assignment.GetNodeName()
-					assumedPod.Status.ExtraNodeAllocatableResources = extraResources
-					if podInfo, err = framework.NewPodInfo(assumedPod); err != nil {
-						return false, err
-					}
-				}
-			}
-			if err = mutableLister.AddPod(podInfo, assignment.GetNodeName()); err != nil {
-				return false, err
-			}
-			ev.Handle.RunReservePluginsReserve(ctx, assignment.GetCycleState(), assignment.GetPod(), nodeInfo.Node().GetName())
-			cleanupFns = append(cleanupFns, func() error {
-				if ev.Handle.RunReservePluginsUnreserve(ctx, assignment.GetCycleState(), assignment.GetPod(), nodeInfo.Node().GetName()); err != nil {
-					return err
-				}
-				return mutableLister.RemovePod(logger, assignment.GetPod(), assignment.GetNodeName())
-			})
-		}
-		if err = reprieveFilter.OnVictimReprieved(ctx, v); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-
-	// Try to reprieve as many pods as possible. The provided victims are ordered
-	// from least to most important, so we iterate in reverse to reprieve the most
-	// important victims first.
-	var victimsToPreempt []fwk.PreemptionVictim
-	for _, v := range slices.Backward(potentialVictims) {
-		if fits, err := reprieveVictim(v, validAssignment); err != nil {
-			return nil, fwk.AsStatus(err)
-		} else if !fits {
-			victimsToPreempt = append(victimsToPreempt, v)
-			numViolatingVictim += v.NumPDBViolations()
-		}
+	reprieved, err := reprieveVictimsFunc(ev, ctx, potentialVictims, validAssignment, reprieveFilter)
+	if err != nil {
+		return nil, fwk.AsStatus(err)
 	}
 	disruptions := make(map[fwk.EntityKeyType]int)
 	var podsToPreempt []*v1.Pod
-	for _, v := range victimsToPreempt {
+	for _, v := range reprieved.victimsToPreempt {
 		disruptions[v.Type()]++
 		for _, pi := range v.Pods() {
 			podsToPreempt = append(podsToPreempt, pi.GetPod())
@@ -316,7 +181,7 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 
 	v := &extenderv1.Victims{
 		Pods:             podsToPreempt,
-		NumPDBViolations: int64(numViolatingVictim),
+		NumPDBViolations: int64(reprieved.numViolatingVictims),
 	}
 	n := make(map[types.NamespacedName]*fwk.NominatingInfo)
 	for _, p := range validAssignment {
@@ -333,14 +198,6 @@ func (ev *PodGroupEvaluator) selectVictimsOnDomain(
 		victims:            v,
 		disruptions:        disruptions,
 	}, nil
-}
-
-func toPodNames(pods []fwk.PodInfo) string {
-	names := make([]string, len(pods))
-	for i, p := range pods {
-		names[i] = p.GetPod().Namespace + "/" + p.GetPod().Name
-	}
-	return strings.Join(names, ",")
 }
 
 // buildCurrentNominatingInfos builds a map of nominating infos based on

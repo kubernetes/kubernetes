@@ -38,6 +38,7 @@ type NodeUnschedulable struct {
 var _ fwk.FilterPlugin = &NodeUnschedulable{}
 var _ fwk.EnqueueExtensions = &NodeUnschedulable{}
 var _ fwk.SignPlugin = &NodeUnschedulable{}
+var _ fwk.ScopedPlugin = &NodeUnschedulable{}
 
 // Name is the name of the plugin used in the plugin registry and configurations.
 const Name = names.NodeUnschedulable
@@ -110,6 +111,12 @@ func (pl *NodeUnschedulable) isSchedulableAfterNodeChange(logger klog.Logger, po
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *NodeUnschedulable) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Filter only depends on the candidate node,
+// not on any pod.
+func (pl *NodeUnschedulable) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // Feasibility and scoring based on the pod's tolerations.

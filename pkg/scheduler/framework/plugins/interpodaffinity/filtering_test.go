@@ -1895,3 +1895,114 @@ func TestFastTrackInterPodAffinity(t *testing.T) {
 		})
 	}
 }
+
+func TestPreFilterSchedulingScope(t *testing.T) {
+	zoneLabels := map[string]string{v1.LabelHostname: "node1", v1.LabelTopologyZone: "zone1"}
+	node1 := makeNodeWithLabels("node1", zoneLabels)
+	fooPod := st.MakePod().Name("foo").Namespace(defaultNamespace).Label("app", "foo").Node("node1").Obj()
+	existingZoneAntiAffinity := st.MakePod().Name("zone-anti").Namespace(defaultNamespace).Node("node1").
+		PodAntiAffinityExists("app", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).Obj()
+	existingHostAntiAffinity := st.MakePod().Name("host-anti").Namespace(defaultNamespace).Node("node1").
+		PodAntiAffinityExists("app", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).Obj()
+
+	tests := []struct {
+		name         string
+		pod          *v1.Pod
+		existingPods []*v1.Pod
+		// wantScope is the expected scope with the hostname fast path enabled and disabled.
+		wantScope map[bool]fwk.SchedulingScope
+	}{
+		{
+			name: "hostname anti-affinity",
+			pod:  st.MakePod().Name("p").Namespace(defaultNamespace).Label("app", "bar").PodAntiAffinityExists("app", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).Obj(),
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  fwk.NodeLocalScope(),
+				false: fwk.TopologyScope(v1.LabelHostname),
+			},
+		},
+		{
+			name:         "zone anti-affinity",
+			pod:          st.MakePod().Name("p").Namespace(defaultNamespace).PodAntiAffinityExists("app", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).Obj(),
+			existingPods: []*v1.Pod{fooPod},
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  fwk.TopologyScope(v1.LabelTopologyZone),
+				false: fwk.TopologyScope(v1.LabelTopologyZone),
+			},
+		},
+		{
+			name:         "zone anti-affinity of an existing pod matching the pod",
+			pod:          st.MakePod().Name("p").Namespace(defaultNamespace).Label("app", "bar").Obj(),
+			existingPods: []*v1.Pod{existingZoneAntiAffinity},
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  fwk.TopologyScope(v1.LabelTopologyZone),
+				false: fwk.TopologyScope(v1.LabelTopologyZone),
+			},
+		},
+		{
+			name:         "hostname anti-affinity of an existing pod matching the pod",
+			pod:          st.MakePod().Name("p").Namespace(defaultNamespace).Label("app", "bar").Obj(),
+			existingPods: []*v1.Pod{existingHostAntiAffinity},
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  fwk.NodeLocalScope(),
+				false: fwk.TopologyScope(v1.LabelHostname),
+			},
+		},
+		{
+			name:         "hostname anti-affinity and zone anti-affinity of an existing pod",
+			pod:          st.MakePod().Name("p").Namespace(defaultNamespace).Label("app", "bar").PodAntiAffinityExists("app", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).Obj(),
+			existingPods: []*v1.Pod{existingZoneAntiAffinity},
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  fwk.TopologyScope(v1.LabelTopologyZone),
+				false: fwk.TopologyScope(v1.LabelTopologyZone, v1.LabelHostname),
+			},
+		},
+		{
+			// Without a matching pod anywhere, the self-affinity check admits the pod on every node.
+			name:         "hostname affinity",
+			pod:          st.MakePod().Name("p").Namespace(defaultNamespace).Label("app", "foo").PodAffinityExists("app", v1.LabelHostname, st.PodAffinityWithRequiredReq).Obj(),
+			existingPods: []*v1.Pod{fooPod},
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  {},
+				false: {},
+			},
+		},
+		{
+			name: "zone affinity and hostname anti-affinity",
+			pod: st.MakePod().Name("p").Namespace(defaultNamespace).Label("app", "foo").
+				PodAffinityExists("app", v1.LabelTopologyZone, st.PodAffinityWithRequiredReq).
+				PodAntiAffinityExists("app", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).Obj(),
+			wantScope: map[bool]fwk.SchedulingScope{
+				true:  {},
+				false: {},
+			},
+		},
+	}
+
+	for _, fastPath := range []bool{true, false} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s/InterPodAffinityHostnameFastPath=%v", test.name, fastPath), func(t *testing.T) {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InterPodAffinityHostnameFastPath, fastPath)
+				_, ctx := ktesting.NewTestContext(t)
+				snapshot := cache.NewSnapshot(test.existingPods, []*v1.Node{node1})
+				nodeInfos, err := snapshot.NodeInfos().List()
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := plugintesting.SetupPluginWithInformers(ctx, t, schedruntime.FactoryAdapter(feature.Features{EnableInterPodAffinityHostnameFastPath: fastPath}, New), &config.InterPodAffinityArgs{}, snapshot, namespaces)
+				result, status := p.(fwk.PreFilterPlugin).PreFilter(ctx, framework.NewCycleState(), test.pod, nodeInfos)
+				if !status.IsSuccess() {
+					t.Fatalf("PreFilter returned %v, want success", status)
+				}
+				if result == nil || result.Scope == nil {
+					t.Fatalf("PreFilter didn't report a scope, got result %+v", result)
+				}
+				if !result.AllNodes() {
+					t.Errorf("PreFilter restricted nodes to %v, want all nodes", result.NodeNames)
+				}
+				if diff := cmp.Diff(test.wantScope[fastPath], *result.Scope); diff != "" {
+					t.Errorf("Unexpected scope (-want, +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}

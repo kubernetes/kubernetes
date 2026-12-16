@@ -17,6 +17,7 @@ limitations under the License.
 package defaultpreemption
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand"
@@ -108,10 +109,17 @@ var _ fwk.PodGroupPostFilterPlugin = &DefaultPreemption{}
 var _ framework.RankNodesPlugin = &DefaultPreemption{}
 var _ fwk.ReservePlugin = &DefaultPreemption{}
 var _ fwk.RelevancePlugin = &DefaultPreemption{}
+var _ fwk.ScopedPlugin = &DefaultPreemption{}
 
 // Name returns name of the plugin. It is used in logs, etc.
 func (pl *DefaultPreemption) Name() string {
 	return Name
+}
+
+// Scope returns ScopeNodeLocal because Reserve never rejects a pod: it only condemns
+// victims on the node the pod is reserved on, which changes node ranking, not feasibility.
+func (pl *DefaultPreemption) Scope() fwk.SchedulingScope {
+	return fwk.NodeLocalScope()
 }
 
 // IsRelevantForPodResize returns true to indicate that DefaultPreemption is relevant for pod resizes,
@@ -569,6 +577,10 @@ func (s *reserveState) Clone() fwk.StateData {
 // It assigns Rank 0 to nodes that require zero new preemptions (either naturally free capacity
 // or space freed up by already-condemned victims) and ranks remaining nodes starting from 1 by victim cost.
 // When cycleState has no PodGroupPreemptionState or nodes is empty, it returns (nil, fwk.NewStatus(fwk.Skip)).
+//
+// The cost of a node only depends on its surviving victims, so PodGroupPreemptionState ranks all nodes once
+// and updates the ranks as victims are condemned, instead of sorting the candidate nodes for every pod.
+// This relies on the victims to condemn on a node not depending on the pod (see computeDeltaVictimsOnNode).
 func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]framework.NodeWithRank, *fwk.Status) {
 	preemptionState, err := preemption.GetPodGroupPreemptionState(cycleState)
 	if err != nil {
@@ -578,44 +590,68 @@ func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.Cycle
 		return nil, fwk.NewStatus(fwk.Skip)
 	}
 
-	type nodeVictimEval struct {
-		nodeInfo fwk.NodeInfo
-		victims  []fwk.PreemptionVictim
-	}
-	rankedNodes := make([]framework.NodeWithRank, 0, len(nodes))
-	evals := make([]nodeVictimEval, 0, len(nodes))
-	for _, nodeInfo := range nodes {
-		victims := pl.computeDeltaVictimsOnNode(nodeInfo.Node().Name, preemptionState)
-		if len(victims) == 0 {
-			rankedNodes = append(rankedNodes, framework.NodeWithRank{
-				NodeInfo: nodeInfo,
-				Rank:     0,
-			})
-			continue
-		}
-		evals = append(evals, nodeVictimEval{
-			nodeInfo: nodeInfo,
-			victims:  victims,
-		})
-	}
-
 	preemptionManager := pl.fh.PreemptionManager()
-	slices.SortStableFunc(evals, func(a, b nodeVictimEval) int {
-		return preemptionManager.CompareVictimSets(ctx, a.victims, b.victims)
+	compare := func(set1, set2 []fwk.PreemptionVictim) int {
+		return preemptionManager.CompareVictimSets(ctx, set1, set2)
+	}
+	var rankedNodes []framework.NodeWithRank
+	preemptionState.WithNodeRanks(compare, func(nodeRanks map[string]int, maxRank int) {
+		rankedNodes = orderNodesByRank(nodes, nodeRanks, maxRank)
 	})
+	return rankedNodes, nil
+}
 
-	rank := 0
-	for i := range evals {
-		if i == 0 || preemptionManager.CompareVictimSets(ctx, evals[i-1].victims, evals[i].victims) != 0 {
-			rank++
+// orderNodesByRank orders nodes by their rank in nodeRanks (0 when absent), keeping the input order of nodes
+// with equal ranks, and renumbers the ranks present among the nodes as 0 for nodes without surviving victims,
+// and 1, 2, ... for the others, which is the same result as sorting the nodes by their victim costs.
+func orderNodesByRank(nodes []fwk.NodeInfo, nodeRanks map[string]int, maxRank int) []framework.NodeWithRank {
+	ranks := make([]int, len(nodes))
+	for i, nodeInfo := range nodes {
+		ranks[i] = nodeRanks[nodeInfo.Node().Name]
+	}
+	rankedNodes := make([]framework.NodeWithRank, len(nodes))
+
+	if maxRank > len(nodes) {
+		// A pass over all ranks would cost more than sorting the nodes.
+		order := make([]int, len(nodes))
+		for i := range order {
+			order[i] = i
 		}
-		rankedNodes = append(rankedNodes, framework.NodeWithRank{
-			NodeInfo: evals[i].nodeInfo,
-			Rank:     rank,
+		slices.SortStableFunc(order, func(a, b int) int {
+			return cmp.Compare(ranks[a], ranks[b])
 		})
+		denseRank, previous := 0, 0
+		for k, i := range order {
+			if ranks[i] != previous {
+				denseRank++
+				previous = ranks[i]
+			}
+			rankedNodes[k] = framework.NodeWithRank{NodeInfo: nodes[i], Rank: denseRank}
+		}
+		return rankedNodes
 	}
 
-	return rankedNodes, nil
+	// Counting sort, which keeps the input order of nodes with equal ranks.
+	counts := make([]int, maxRank+1)
+	for _, rank := range ranks {
+		counts[rank]++
+	}
+	next := make([]int, maxRank+1)
+	denseRanks := make([]int, maxRank+1)
+	position, denseRank := 0, 0
+	for rank := range counts {
+		next[rank] = position
+		position += counts[rank]
+		if rank > 0 && counts[rank] > 0 {
+			denseRank++
+		}
+		denseRanks[rank] = denseRank
+	}
+	for i, rank := range ranks {
+		rankedNodes[next[rank]] = framework.NodeWithRank{NodeInfo: nodes[i], Rank: denseRanks[rank]}
+		next[rank]++
+	}
+	return rankedNodes
 }
 
 // Reserve records newly condemned victims when a pod in a PodGroup is tentatively assumed on nodeName.
