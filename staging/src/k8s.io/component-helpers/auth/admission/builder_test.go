@@ -217,6 +217,72 @@ func TestInClusterRequiresTrustedAudienceBeforeBootstrap(t *testing.T) {
 	}
 }
 
+func TestExtractLocalIssuerCaseSensitive(t *testing.T) {
+	ts := newOIDCTestServer(t)
+	for _, tc := range []struct {
+		name       string
+		payload    string
+		wantIssuer string
+		wantErrMsg string
+	}{
+		{
+			name:       "succeeds with canonical issuer and no shadow claim",
+			payload:    `{"iss":"https://projected-issuer.example"}`,
+			wantIssuer: "https://projected-issuer.example",
+		},
+		{
+			name:       "succeeds with canonical issuer and additional projected token claims",
+			payload:    `{"iss":"https://projected-issuer.example","kubernetes.io":{"namespace":"default"}}`,
+			wantIssuer: "https://projected-issuer.example",
+		},
+		// Unlike the verifier cases with mismatched canonical GVKs, the canonical
+		// issuer here is usable: ignoring ISS must preserve it, not cause an error.
+		// Keep ISS last so case-insensitive decoding would overwrite iss.
+		{
+			name:       "ignores uppercase shadow and succeeds because canonical issuer remains valid",
+			payload:    `{"iss":"https://projected-issuer.example","ISS":"https://shadow-issuer.example"}`,
+			wantIssuer: "https://projected-issuer.example",
+		},
+		{
+			name:       "fails because canonical issuer is not a string",
+			payload:    `{"iss":123}`,
+			wantErrMsg: "admission: reading projected ServiceAccount issuer: json: cannot unmarshal number into Go struct field Claims.iss of type string",
+		},
+		{
+			name:       "fails on duplicate canonical issuer rather than choosing the last value",
+			payload:    `{"iss":"https://other-issuer.example","iss":"https://projected-issuer.example"}`,
+			wantErrMsg: `admission: reading projected ServiceAccount issuer: strict decoding error: duplicate field "iss"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jws, err := ts.signer.Sign([]byte(tc.payload))
+			if err != nil {
+				t.Fatalf("sign projected claims: %v", err)
+			}
+			token, err := jws.CompactSerialize()
+			if err != nil {
+				t.Fatalf("serialize projected token: %v", err)
+			}
+			tokenFile := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenFile, []byte(token), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			issuer, err := extractLocalIssuer(tokenFile)
+			if tc.wantErrMsg == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err == nil || err.Error() != tc.wantErrMsg {
+				t.Fatalf("error = %v, want %q", err, tc.wantErrMsg)
+			}
+			if issuer != tc.wantIssuer {
+				t.Fatalf("issuer = %q, want %q", issuer, tc.wantIssuer)
+			}
+		})
+	}
+}
+
 func TestLocalVerificationUsesProjectedIssuerAndTransport(t *testing.T) {
 	ts := newOIDCTestServer(t)
 	const projectedIssuer = "https://projected-issuer.example"
