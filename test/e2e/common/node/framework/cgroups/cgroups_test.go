@@ -247,77 +247,59 @@ func TestGetCPULimitCgroupExpectations(t *testing.T) {
 	}
 }
 
-func TestClassifyCgroupReads(t *testing.T) {
-	memLimit := cgroupExpectation{path: "memory.max", values: []string{"100"}}
-	cpuLimit := cgroupExpectation{path: "cpu.max", values: []string{"10 100"}}
+func TestCgroupExpectationCheck(t *testing.T) {
+	cpuLimit := cgroupExpectation{path: "cpu.max", values: []string{"1500 100000", "2000 100000"}}
 	cpuWeight := cgroupExpectation{path: "cpu.weight"} // no values: an integer > 0
-	checks := []cgroupExpectation{memLimit, cpuLimit, cpuWeight}
-	read := func(v string) cgroupRead { return cgroupRead{value: v, ok: true} }
-	unread := cgroupRead{}
-
 	for _, tc := range []struct {
-		name         string
-		reads        []cgroupRead
-		wantRetry    bool
-		wantTerminal bool
+		name    string
+		c       cgroupExpectation
+		value   string
+		wantErr bool
 	}{
-		{name: "all correct", reads: []cgroupRead{read("100"), read("10 100"), read("39")}},
-		{name: "wrong limit is terminal", reads: []cgroupRead{read("200"), read("10 100"), read("39")}, wantTerminal: true},
-		{name: "non-integer weight is terminal", reads: []cgroupRead{read("100"), read("10 100"), read("x")}, wantTerminal: true},
-		{name: "zero weight is terminal", reads: []cgroupRead{read("100"), read("10 100"), read("0")}, wantTerminal: true},
-		{name: "empty value is terminal", reads: []cgroupRead{read(""), read("10 100"), read("39")}, wantTerminal: true},
-		{name: "unread file is retried", reads: []cgroupRead{read("100"), unread, read("39")}, wantRetry: true},
-		{name: "all unread is retried", reads: []cgroupRead{unread, unread, unread}, wantRetry: true},
-		// A wrong value must stay terminal even when another file in the batch was not read.
-		{name: "wrong value with an unread sibling is terminal", reads: []cgroupRead{read("200"), unread, read("39")}, wantTerminal: true},
+		{name: "expected value", c: cpuLimit, value: "1500 100000"},
+		{name: "rounded value", c: cpuLimit, value: "2000 100000"},
+		{name: "wrong value", c: cpuLimit, value: "2500 100000", wantErr: true},
+		{name: "empty value", c: cpuLimit, value: "", wantErr: true},
+		{name: "positive weight", c: cpuWeight, value: "39"},
+		{name: "zero weight", c: cpuWeight, value: "0", wantErr: true},
+		{name: "non-integer weight", c: cpuWeight, value: "x", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			retry, terminal := classifyCgroupReads(tc.reads, checks, "c")
-			assert.Equal(t, tc.wantRetry, retry != nil, "retry=%v", retry)
-			assert.Equal(t, tc.wantTerminal, terminal != nil, "terminal=%v", terminal)
+			err := tc.c.check(tc.value, "c")
+			assert.Equal(t, tc.wantErr, err != nil, "err=%v", err)
 		})
 	}
 }
 
-// TestParseCgroupReads feeds the exec helper's trimmed output through to the batch's outcome.
-func TestParseCgroupReads(t *testing.T) {
+func TestCheckCgroupValues(t *testing.T) {
 	checks := []cgroupExpectation{
 		{path: "memory.max", values: []string{"100"}},
 		{path: "cpu.max", values: []string{"10 100"}},
 		{path: "cpu.weight"},
 	}
 	for _, tc := range []struct {
-		name         string
-		out          string
-		wantErr      bool
-		wantRetry    bool
-		wantTerminal bool
+		name    string
+		out     string
+		wantErr []string
 	}{
-		{name: "all correct", out: "ok:100\nok:10 100\nok:39"},
-		{name: "untrimmed output", out: "ok:100\nok:10 100\nok:39\n"},
-		{name: "wrong first value, last file unread", out: "ok:200\nok:10 100\nerr:", wantTerminal: true},
-		{name: "first file unread, wrong second value", out: "err:\nok:20 100\nok:39", wantTerminal: true},
-		{name: "middle file unread", out: "ok:100\nerr:\nok:39", wantRetry: true},
-		{name: "all unread", out: "err:\nerr:\nerr:", wantRetry: true},
-		{name: "empty file read successfully", out: "ok:\nok:10 100\nok:39", wantTerminal: true},
-		{name: "missing record", out: "ok:100\nok:10 100", wantErr: true},
-		{name: "record without status", out: "100\n10 100\n39", wantErr: true},
+		{name: "all correct", out: "100\n10 100\n39"},
+		{name: "every wrong value is reported", out: "200\n20 100\n0", wantErr: []string{`was "200"`, `was "20 100"`, "was 0"}},
+		{name: "empty file", out: "100\n39", wantErr: []string{"expected a line"}},
+		{name: "file without a trailing newline", out: "10010 100\n39", wantErr: []string{"expected a line"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reads, err := parseCgroupReads(tc.out, len(checks))
-			if tc.wantErr {
-				require.Error(t, err)
-				return
+			err := checkCgroupValues(tc.out, checks, "c")
+			if len(tc.wantErr) == 0 {
+				require.NoError(t, err)
 			}
-			require.NoError(t, err)
-			retry, terminal := classifyCgroupReads(reads, checks, "c")
-			assert.Equal(t, tc.wantRetry, retry != nil, "retry=%v", retry)
-			assert.Equal(t, tc.wantTerminal, terminal != nil, "terminal=%v", terminal)
+			for _, s := range tc.wantErr {
+				require.ErrorContains(t, err, s)
+			}
 		})
 	}
 }
 
-// TestReadCgroupScript runs readCgroupScript locally on an unreadable path, an empty file and a value with a space.
+// TestReadCgroupScript runs readCgroupScript with the local /bin/sh.
 func TestReadCgroupScript(t *testing.T) {
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("no /bin/sh")
@@ -328,12 +310,22 @@ func TestReadCgroupScript(t *testing.T) {
 		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
 		return p
 	}
-	paths := []string{write("memory.max", "200\n"), filepath.Join(dir, "missing"), write("empty", ""), write("cpu.max", "max 100000\n")}
-	out, err := osexec.CommandContext(t.Context(), "/bin/sh", append([]string{"-c", readCgroupScript, "sh"}, paths...)...).Output()
+	run := func(paths ...string) (string, error) {
+		out, err := osexec.CommandContext(t.Context(), "/bin/sh", append([]string{"-c", readCgroupScript, "sh"}, paths...)...).Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	memMax, cpuMax := write("memory.max", "200\n"), write("cpu.max", "max 100000\nsecond line\n")
+
+	out, err := run(memMax, cpuMax)
 	require.NoError(t, err)
-	reads, err := parseCgroupReads(strings.TrimSpace(string(out)), len(paths))
+	assert.Equal(t, "200\nmax 100000", out)
+
+	out, err = run(memMax, write("empty", ""), cpuMax)
 	require.NoError(t, err)
-	assert.Equal(t, []cgroupRead{{value: "200", ok: true}, {}, {value: "", ok: true}, {value: "max 100000", ok: true}}, reads)
+	assert.Equal(t, "200\nmax 100000", out, "an empty file prints no line")
+
+	_, err = run(memMax, filepath.Join(dir, "missing"), cpuMax)
+	require.Error(t, err)
 }
 
 func TestContainerCgroupExpectations(t *testing.T) {

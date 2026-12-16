@@ -248,7 +248,8 @@ func getExpectedMemLimitString(memLimit *resource.Quantity, podOnCgroupv2 bool) 
 	return expectedMemLimitString
 }
 
-// limitsWithPodFallback returns the container's expected CPU and memory limits, using the pod-level limit for any it does not set.
+// limitsWithPodFallback returns the CPU and memory limits expected for the
+// container, taking the pod-level limit for any the container does not set.
 func limitsWithPodFallback(pod *v1.Pod, expected *v1.ResourceRequirements) (cpu, mem *resource.Quantity) {
 	cpu, mem = expected.Limits.Cpu(), expected.Limits.Memory()
 	if pod.Spec.Resources != nil {
@@ -285,12 +286,14 @@ func VerifyContainerMemoryLimit(ctx context.Context, f *framework.Framework, pod
 	return nil
 }
 
-// VerifyContainerCgroupValues checks the container's memory limit, CPU limit and CPU weight, one exec per attempt.
+// VerifyContainerCgroupValues checks the container's memory and CPU limits and
+// that its CPU weight is positive, with one exec per attempt.
 func VerifyContainerCgroupValues(ctx context.Context, f *framework.Framework, pod *v1.Pod, tc *v1.Container, podOnCgroupv2 bool) error {
 	return verifyCgroupExpectations(ctx, f, pod, tc.Name, containerCgroupExpectations(pod, tc, podOnCgroupv2))
 }
 
-// containerCgroupExpectations lists the files VerifyContainerCgroupValues reads and the values they may hold.
+// containerCgroupExpectations returns the cgroup files that
+// VerifyContainerCgroupValues reads and the values each may hold.
 func containerCgroupExpectations(pod *v1.Pod, tc *v1.Container, podOnCgroupv2 bool) []cgroupExpectation {
 	cpuLim, memLim := limitsWithPodFallback(pod, &tc.Resources)
 	var checks []cgroupExpectation
@@ -299,17 +302,18 @@ func containerCgroupExpectations(pod *v1.Pod, tc *v1.Container, podOnCgroupv2 bo
 	}
 	cpuLimits := getCPULimitCgroupExpectations(cpuLim, podOnCgroupv2)
 	checks = append(checks, cgroupExpectation{path: getCgroupCPULimitPath(cgroupFsPath, podOnCgroupv2), values: cpuLimits})
-	// Bug - Skip comparing cpu.weight if cpu requests are not set for pod with only
+	// Skip comparing cpu.weight if cpu requests are not set for pod with only
 	// pod-level limits. There's a bug in calculation of cpu.weight when containers without
 	// limits are resized and then restarted because of pod-level limits resize.
-	// Check for cpu.weight when the bug is fixed - https://github.com/kubernetes/kubernetes/issues/135260
+	// TODO(#135260): Check for cpu.weight when the bug is fixed.
 	if !tc.Resources.Requests.Cpu().IsZero() || pod.Spec.Resources == nil {
 		checks = append(checks, cgroupExpectation{path: getCgroupCPURequestPath(cgroupFsPath, podOnCgroupv2)})
 	}
 	return checks
 }
 
-// cgroupExpectation is a cgroup file and the values its first line may hold; no values means any positive integer.
+// cgroupExpectation is a cgroup file and the values its first line may hold.
+// No values means any positive integer.
 type cgroupExpectation struct {
 	path   string
 	values []string
@@ -339,77 +343,37 @@ func (c cgroupExpectation) String() string {
 	return fmt.Sprintf("%s in %q", c.path, c.values)
 }
 
-// readCgroupScript prints "ok:" and the first line of each path argument, or "err:" if it cannot be read.
-const readCgroupScript = `for p in "$@"; do if v=$(head -n 1 "$p"); then printf 'ok:%s\n' "$v"; else echo err:; fi; done`
+// readCgroupScript prints each file's first line, or exits 1.
+const readCgroupScript = `for p; do head -n 1 "$p" || exit 1; done`
 
-// cgroupRead is the result of reading one file in a batch.
-type cgroupRead struct {
-	value string
-	ok    bool
-}
-
-// readCgroupValues reads the first line of every path in one exec, in order.
-func readCgroupValues(f *framework.Framework, podName, cName string, paths []string) ([]cgroupRead, error) {
-	args := append([]string{"/bin/sh", "-c", readCgroupScript, "sh"}, paths...)
-	out, _, err := e2epod.ExecCommandInContainerWithFullOutput(f, podName, cName, args...)
-	if err != nil {
-		return nil, err
+// checkCgroupValues compares line i of out with checks[i].
+func checkCgroupValues(out string, checks []cgroupExpectation, cName string) error {
+	values := strings.Split(out, "\n")
+	// Without one line per file, the lines cannot be matched to checks.
+	if len(values) != len(checks) {
+		return fmt.Errorf("expected a line for each of %v in container %q, got %q", checks, cName, out)
 	}
-	return parseCgroupReads(out, len(paths))
-}
-
-// parseCgroupReads splits the output of readCgroupScript into one result per path; records are never blank, so the exec helper's trimming cannot drop one.
-func parseCgroupReads(out string, n int) ([]cgroupRead, error) {
-	records := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	if len(records) != n {
-		return nil, fmt.Errorf("expected %d records, got %q", n, out)
-	}
-	reads := make([]cgroupRead, n)
-	for i, r := range records {
-		if v, ok := strings.CutPrefix(r, "ok:"); ok {
-			reads[i] = cgroupRead{value: strings.TrimSpace(v), ok: true}
-		} else if r != "err:" {
-			return nil, fmt.Errorf("unexpected record %q in %q", r, out)
-		}
-	}
-	return reads, nil
-}
-
-// classifyCgroupReads fails on any wrong value, even next to an unread file, and retries on unread files.
-func classifyCgroupReads(reads []cgroupRead, checks []cgroupExpectation, cName string) (retry, terminal error) {
-	var mismatches []error
-	var unread []string
+	var errs []error
 	for i, c := range checks {
-		if !reads[i].ok {
-			unread = append(unread, c.path)
-			continue
-		}
-		if err := c.check(reads[i].value, cName); err != nil {
-			mismatches = append(mismatches, err)
-		}
+		errs = append(errs, c.check(values[i], cName))
 	}
-	if err := utilerrors.NewAggregate(mismatches); err != nil {
-		return nil, err
-	}
-	if len(unread) > 0 {
-		return fmt.Errorf("cgroup files not readable yet for container %q: %v", cName, unread), nil
-	}
-	return nil, nil
+	return errors.Join(errs...)
 }
 
-// verifyCgroupExpectations repeats the read until every file is read, and fails at once on a wrong value.
+// verifyCgroupExpectations retries until every file can be read, then fails
+// at once if a value is wrong.
 func verifyCgroupExpectations(ctx context.Context, f *framework.Framework, pod *v1.Pod, cName string, checks []cgroupExpectation) error {
-	paths := make([]string, len(checks))
-	for i, c := range checks {
-		paths[i] = c.path
+	args := []string{"/bin/sh", "-c", readCgroupScript, "sh"} // "sh" is $0
+	for _, c := range checks {
+		args = append(args, c.path)
 	}
 	framework.Logf("Namespace %s Pod %s Container %s - checking cgroup values %v", pod.Namespace, pod.Name, cName, checks)
 	return framework.Gomega().Eventually(ctx, framework.HandleRetry(func(ctx context.Context) (error, error) {
-		reads, err := readCgroupValues(f, pod.Name, cName, paths)
+		out, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, cName, args...)
 		if err != nil {
-			return fmt.Errorf("failed to read cgroup values for container %q: %w", cName, err), nil
+			return fmt.Errorf("failed to read cgroup values for container %q (stderr: %q): %w", cName, stderr, err), nil
 		}
-		return classifyCgroupReads(reads, checks, cName)
+		return nil, checkCgroupValues(out, checks, cName)
 	})).WithTimeout(framework.PollShortTimeout).Should(gomega.Succeed())
 }
 
