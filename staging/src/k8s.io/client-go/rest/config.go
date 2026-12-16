@@ -413,7 +413,7 @@ func RESTClientForConfigAndClient(config *Config, httpClient *http.Client) (*RES
 	}
 
 	restClient, err := NewRESTClient(baseURL, versionedAPIPath, clientContent, rateLimiter, httpClient)
-	maybeSetWarningHandler(restClient, config.WarningHandler, config.WarningHandlerWithContext)
+	maybeSetWarningHandler(restClient, config.WarningHandler, config.WarningHandlerWithContext) //nolint:logcheck // Forwarding both handlers.
 	return restClient, err
 }
 
@@ -496,7 +496,7 @@ func UnversionedRESTClientForConfigAndClient(config *Config, httpClient *http.Cl
 	}
 
 	restClient, err := NewRESTClient(baseURL, versionedAPIPath, clientContent, rateLimiter, httpClient)
-	maybeSetWarningHandler(restClient, config.WarningHandler, config.WarningHandlerWithContext)
+	maybeSetWarningHandler(restClient, config.WarningHandler, config.WarningHandlerWithContext) //nolint:logcheck // Forwarding both handlers.
 	return restClient, err
 }
 
@@ -664,7 +664,7 @@ func AnonymousClientConfig(config *Config) *Config {
 			NextProtos: config.TLSClientConfig.NextProtos,
 		},
 		RateLimiter:               config.RateLimiter,
-		WarningHandler:            config.WarningHandler,
+		WarningHandler:            config.WarningHandler, //nolint:logcheck // Copying both handlers.
 		WarningHandlerWithContext: config.WarningHandlerWithContext,
 		UserAgent:                 config.UserAgent,
 		DisableCompression:        config.DisableCompression,
@@ -715,7 +715,7 @@ func CopyConfig(config *Config) *Config {
 		QPS:                       config.QPS,
 		Burst:                     config.Burst,
 		RateLimiter:               config.RateLimiter,
-		WarningHandler:            config.WarningHandler,
+		WarningHandler:            config.WarningHandler, //nolint:logcheck // Copying both handlers.
 		WarningHandlerWithContext: config.WarningHandlerWithContext,
 		Timeout:                   config.Timeout,
 		Dial:                      config.Dial,

@@ -629,7 +629,7 @@ func testCleanUp(tCtx ktesting.TContext) {
 			return ready == results.Success, nil
 		}
 		if ready, _ := condition(); !ready {
-			if err := wait.Poll(100*time.Millisecond, wait.ForeverTestTimeout, condition); err != nil {
+			if err := wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) { return condition() }); err != nil {
 				t.Fatalf("[%s] Error waiting for worker ready: %v", probeType, err)
 			}
 		}

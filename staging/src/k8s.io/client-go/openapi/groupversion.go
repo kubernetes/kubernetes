@@ -26,9 +26,8 @@ import (
 const ContentTypeOpenAPIV3PB = "application/com.github.proto-openapi.spec.v3@v1.0+protobuf"
 
 // GroupVersionWithContext is a better alternative because it supports contextual logging and cancellation.
-//
-// Contextual logging: Use GroupVersionWithContext instead.
 type GroupVersion interface {
+	//logcheck:context // SchemaWithContext should be used instead of Schema in code which supports contextual logging.
 	Schema(contentType string) ([]byte, error)
 
 	// ServerRelativeURL. Returns the path and parameters used to fetch the schema.
@@ -65,6 +64,7 @@ type groupVersionWrapper struct {
 }
 
 func (gv *groupVersionWrapper) SchemaWithContext(ctx context.Context, contentType string) ([]byte, error) {
+	//nolint:logcheck // Wrapper around a GroupVersion without context support.
 	return gv.Schema(contentType)
 }
 

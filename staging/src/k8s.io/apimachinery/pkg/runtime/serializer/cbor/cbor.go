@@ -33,6 +33,7 @@ import (
 	util "k8s.io/apimachinery/pkg/util/runtime"
 
 	"github.com/fxamacker/cbor/v2"
+	"k8s.io/klog/v2"
 )
 
 type metaFactory interface {
@@ -201,7 +202,7 @@ func diagnose(data []byte) string {
 	if err != nil {
 		// Since the input must already be well-formed CBOR, converting it to diagnostic
 		// notation should not fail.
-		util.HandleError(err)
+		util.HandleErrorWithLogger(klog.Background(), err, "Failed to diagnose CBOR data")
 
 		return hex.EncodeToString(data)
 	}

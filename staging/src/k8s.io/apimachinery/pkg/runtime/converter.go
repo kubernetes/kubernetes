@@ -92,7 +92,7 @@ func parseBool(key string) bool {
 	}
 	value, err := strconv.ParseBool(key)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't parse '%s' as bool for unstructured mismatch detection", key))
+		utilruntime.HandleErrorWithLogger(klog.Background(), err, "Couldn't parse value as bool for unstructured mismatch detection", "value", key)
 	}
 	return value
 }

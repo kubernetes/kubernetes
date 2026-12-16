@@ -58,6 +58,7 @@ func (o *lazyObject) KindFor(resource schema.GroupVersionResource) (schema.Group
 	if err := o.init(); err != nil {
 		return schema.GroupVersionKind{}, err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.KindFor(resource)
 }
 
@@ -65,6 +66,7 @@ func (o *lazyObject) KindsFor(resource schema.GroupVersionResource) ([]schema.Gr
 	if err := o.init(); err != nil {
 		return []schema.GroupVersionKind{}, err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.KindsFor(resource)
 }
 
@@ -72,6 +74,7 @@ func (o *lazyObject) ResourceFor(input schema.GroupVersionResource) (schema.Grou
 	if err := o.init(); err != nil {
 		return schema.GroupVersionResource{}, err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.ResourceFor(input)
 }
 
@@ -79,6 +82,7 @@ func (o *lazyObject) ResourcesFor(input schema.GroupVersionResource) ([]schema.G
 	if err := o.init(); err != nil {
 		return []schema.GroupVersionResource{}, err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.ResourcesFor(input)
 }
 
@@ -86,6 +90,7 @@ func (o *lazyObject) RESTMapping(gk schema.GroupKind, versions ...string) (*REST
 	if err := o.init(); err != nil {
 		return nil, err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.RESTMapping(gk, versions...)
 }
 
@@ -93,6 +98,7 @@ func (o *lazyObject) RESTMappings(gk schema.GroupKind, versions ...string) ([]*R
 	if err := o.init(); err != nil {
 		return nil, err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.RESTMappings(gk, versions...)
 }
 
@@ -100,6 +106,7 @@ func (o *lazyObject) ResourceSingularizer(resource string) (singular string, err
 	if err := o.init(); err != nil {
 		return "", err
 	}
+	//nolint:logcheck // Implementing the non-context interface.
 	return o.mapper.ResourceSingularizer(resource)
 }
 

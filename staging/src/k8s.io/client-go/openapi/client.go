@@ -26,9 +26,8 @@ import (
 )
 
 // ClientWithContext is a better alternative because it supports contextual logging and cancellation.
-//
-// Contextual logging: Use ClientWithContext instead.
 type Client interface {
+	//logcheck:context // PathsWithContext should be used instead of Paths in code which supports contextual logging.
 	Paths() (map[string]GroupVersion, error)
 }
 
@@ -53,6 +52,7 @@ type clientWrapper struct {
 }
 
 func (c *clientWrapper) PathsWithContext(ctx context.Context) (map[string]GroupVersionWithContext, error) {
+	//nolint:logcheck // Wrapper around a Client without context support.
 	resultWithoutContext, err := c.delegate.Paths()
 	result := make(map[string]GroupVersionWithContext, len(resultWithoutContext))
 	for key, entry := range resultWithoutContext {
@@ -68,7 +68,7 @@ type client struct {
 
 // NewClientWithContext is a better alternative because it supports contextual logging and cancellation.
 //
-// Contextual logging: Use NewClientWithContext instead.
+//logcheck:context // Use NewClientWithContext instead of NewClient in code which supports contextual logging.
 func NewClient(restClient rest.Interface) Client {
 	return newClient(restClient)
 }
@@ -85,7 +85,7 @@ func newClient(restClient rest.Interface) *client {
 
 // PathsWithContext is a better alternative because it supports contextual logging and cancellation.
 //
-// Contextual logging: Use PathsWithContext instead.
+//logcheck:context // Use PathsWithContext instead of Paths in code which supports contextual logging.
 func (c *client) Paths() (map[string]GroupVersion, error) {
 	resultWithContext, err := c.PathsWithContext(context.Background())
 	result := make(map[string]GroupVersion, len(resultWithContext))

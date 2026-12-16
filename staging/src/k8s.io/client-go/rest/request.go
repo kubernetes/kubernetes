@@ -852,16 +852,16 @@ func (r *Request) newStreamWatcher(ctx context.Context, resp *http.Response) (wa
 
 	return watch.NewStreamWatcherWithLogger(
 		klog.FromContext(ctx),
-		r.newWatchEventDecoder(watchEventDecoder, objectDecoder),
+		r.newWatchEventDecoder(klog.FromContext(ctx), watchEventDecoder, objectDecoder),
 		// use 500 to indicate that the cause of the error is unknown - other error codes
 		// are more specific to HTTP interactions, and set a reason
 		errors.NewClientErrorReporter(http.StatusInternalServerError, r.verb, "ClientWatchDecoding"),
 	), nil
 }
 
-func (r *Request) newWatchEventDecoder(streamDecoder streaming.Decoder, objectDecoder runtime.Decoder) watch.Decoder {
+func (r *Request) newWatchEventDecoder(logger klog.Logger, streamDecoder streaming.Decoder, objectDecoder runtime.Decoder) watch.Decoder {
 	if clientfeatures.FeatureGates().Enabled(clientfeatures.WatchListClientConcurrentDecoding) && r.params.Get("sendInitialEvents") == "true" {
-		return restclientwatch.NewConcurrentWatchEventDecoder(streamDecoder, objectDecoder)
+		return restclientwatch.NewConcurrentWatchEventDecoderWithLogger(logger, streamDecoder, objectDecoder)
 	}
 	return restclientwatch.NewDecoder(streamDecoder, objectDecoder)
 }

@@ -454,7 +454,7 @@ func (m *cgroupCommon) Create(logger klog.Logger, cgroupConfig *CgroupConfig) er
 	// it may confuse why we call set after we do apply, but the issue is that runc
 	// follows a similar pattern.  it's needed to ensure cpu quota is set properly.
 	if err := manager.Set(libcontainerCgroupConfig.Resources); err != nil {
-		utilruntime.HandleError(fmt.Errorf("cgroup manager.Set failed: %w", err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Cgroup manager.Set failed")
 	}
 
 	return nil

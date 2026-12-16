@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/klog/v2"
 )
 
 // Unstructured allows objects that do not have Golang structs registered to be manipulated
@@ -211,7 +212,7 @@ func (u *Unstructured) SetOwnerReferences(references []metav1.OwnerReference) {
 	for _, reference := range references {
 		out, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&reference)
 		if err != nil {
-			utilruntime.HandleError(fmt.Errorf("unable to convert Owner Reference: %v", err))
+			utilruntime.HandleErrorWithLogger(klog.Background(), err, "Unable to convert owner reference")
 			continue
 		}
 		newReferences = append(newReferences, out)
@@ -462,12 +463,12 @@ func (u *Unstructured) GetManagedFields() []metav1.ManagedFieldsEntry {
 	for _, item := range items {
 		m, ok := item.(map[string]interface{})
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("unable to retrieve managedFields for object, item %v is not a map", item))
+			utilruntime.HandleErrorWithLogger(klog.Background(), nil, "Unable to retrieve managedFields for object, item is not a map", "item", item)
 			return nil
 		}
 		out := metav1.ManagedFieldsEntry{}
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &out); err != nil {
-			utilruntime.HandleError(fmt.Errorf("unable to retrieve managedFields for object: %v", err))
+			utilruntime.HandleErrorWithLogger(klog.Background(), err, "Unable to retrieve managedFields for object")
 			return nil
 		}
 		managedFields = append(managedFields, out)
@@ -484,7 +485,7 @@ func (u *Unstructured) SetManagedFields(managedFields []metav1.ManagedFieldsEntr
 	for _, managedFieldsEntry := range managedFields {
 		out, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&managedFieldsEntry)
 		if err != nil {
-			utilruntime.HandleError(fmt.Errorf("unable to set managedFields for object: %v", err))
+			utilruntime.HandleErrorWithLogger(klog.Background(), err, "Unable to set managedFields for object")
 			return
 		}
 		items = append(items, out)

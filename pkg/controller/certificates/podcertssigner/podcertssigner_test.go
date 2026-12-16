@@ -47,6 +47,7 @@ import (
 	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/keyutil"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/klog/v2"
 	internalcerts "k8s.io/kubernetes/pkg/apis/certificates"
 )
 
@@ -748,8 +749,9 @@ type testCertMapper struct {
 	tmpl *x509.Certificate
 }
 
-func (m *testCertMapper) HookEvents(q workqueue.TypedRateLimitingInterface[types.NamespacedName]) {}
-func (m *testCertMapper) WaitUntilReady(_ context.Context) error                                  { return nil }
+func (m *testCertMapper) HookEvents(_ klog.Logger, q workqueue.TypedRateLimitingInterface[types.NamespacedName]) {
+}
+func (m *testCertMapper) WaitUntilReady(_ context.Context) error { return nil }
 func (m *testCertMapper) MapPodCertRequestToX509Template(_ context.Context, pcr *certv1.PodCertificateRequest, pod *corev1.Pod) (*x509.Certificate, *SigningErrorEvent, error) {
 	return m.tmpl, m.ev, m.err
 }

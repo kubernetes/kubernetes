@@ -819,7 +819,7 @@ func NewMainKubelet(ctx context.Context,
 		}
 	}
 
-	tokenManager := token.NewManager(kubeDeps.KubeClient)
+	tokenManager := token.NewManager(klog.FromContext(ctx), kubeDeps.KubeClient)
 	getServiceAccount := func(namespace, name string) (*v1.ServiceAccount, error) {
 		return nil, fmt.Errorf("get service account is not implemented")
 	}
@@ -1254,7 +1254,7 @@ func NewMainKubelet(ctx context.Context,
 
 	// When node allocatable changes, pending deferred pod allocations may have enough capacity to be admitted.
 	if nodeInformer != nil && utilfeature.DefaultFeatureGate.Enabled(features.InPlaceNodeResourceResize) {
-		if _, err := nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		if _, err := nodeInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 			UpdateFunc: func(oldObj, newObj interface{}) {
 				oldNode, ok1 := oldObj.(*v1.Node)
 				newNode, ok2 := newObj.(*v1.Node)
@@ -1266,7 +1266,7 @@ func NewMainKubelet(ctx context.Context,
 				}
 				klet.allocationManager.RetryPendingAllocations(ctx, allocation.TriggerReasonNodeCapacityChanged)
 			},
-		}); err != nil {
+		}, cache.HandlerOptions{Logger: &logger}); err != nil {
 			return nil, fmt.Errorf("failed to add node informer event handler for resize: %w", err)
 		}
 	}
@@ -2102,7 +2102,7 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 			// Call updateRuntimeUp once before syncNodeStatus to make sure kubelet had already checked runtime state
 			// otherwise when restart kubelet, syncNodeStatus will report node notReady in first report period
 			kl.updateRuntimeUp(ctx)
-			wait.JitterUntil(func() { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true, wait.NeverStop)
+			wait.JitterUntilWithContext(context.WithoutCancel(ctx), func(context.Context) { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true)
 		}()
 
 		// Keep the previous detached behavior from context.Background while still
@@ -2110,9 +2110,9 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 		go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
 
 		// Keep renewing the node lease until the kubelet exits.
-		// This intentionally does not use the kubelet context so lease renewal can
+		// This intentionally ignores the kubelet context cancellation so lease renewal can
 		// continue during graceful shutdown.
-		go kl.nodeLeaseController.Run(context.Background())
+		go kl.nodeLeaseController.Run(context.WithoutCancel(ctx))
 
 		// Mirror pods for static pods may not be created immediately during node startup
 		// due to node registration or informer sync delays. They will be created eventually
@@ -2722,7 +2722,7 @@ func (kl *Kubelet) SyncTerminatingRuntimePod(ctx context.Context, runningPod *ku
 		}
 		kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedToKillPod, "error killing pod: %v", err)
 		// there was an error killing the pod, so we return that error directly
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Killing orphaned pod failed", "pod", klog.KObj(pod))
 		return err
 	}
 	logger.V(4).Info("Pod termination stopped all running orphaned containers", "pod", klog.KObj(pod), "podUID", pod.UID)
@@ -3776,17 +3776,18 @@ func (kl *Kubelet) cleanUpContainersInPod(ctx context.Context, podID types.UID, 
 // kubelet state, runtime status and node statuses ASAP.
 func (kl *Kubelet) fastStatusUpdateOnce(ctx context.Context) {
 	start := kl.clock.Now()
-	stopCh := make(chan struct{})
+	loopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	// Keep trying to make fast node status update until either timeout is reached or an update is successful.
-	wait.Until(func() {
+	// Keep trying to make fast node status update until either timeout is reached, the parent context is canceled or an update is successful.
+	wait.UntilWithContext(loopCtx, func(context.Context) {
 		// fastNodeStatusUpdate returns true when it succeeds or when the grace period has expired
 		// (status was not updated within nodeReadyGracePeriod and the second argument below gets true),
 		// then we close the channel and abort the loop.
 		if kl.fastNodeStatusUpdate(ctx, kl.clock.Since(start) >= nodeReadyGracePeriod) {
-			close(stopCh)
+			cancel()
 		}
-	}, 100*time.Millisecond, stopCh)
+	}, 100*time.Millisecond)
 }
 
 // CheckpointContainer tries to checkpoint a container. The parameters are used to

@@ -112,28 +112,41 @@ type RESTMapping struct {
 // unique across groups.
 //
 // RESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
-//
-// Contextual logging: Use RESTMapperWithContext instead.
+// In-tree implementations support both interfaces. Use ToRESTMapperWithContext to get access to the
+// RESTMapperWithContext interface in code which only has a RESTMapper.
 type RESTMapper interface {
 	// KindFor takes a partial resource and returns the single match.  Returns an error if there are multiple matches
+	//
+	//logcheck:context // KindForWithContext should be used instead of KindFor in code which supports contextual logging and cancellation.
 	KindFor(resource schema.GroupVersionResource) (schema.GroupVersionKind, error)
 
 	// KindsFor takes a partial resource and returns the list of potential kinds in priority order
+	//
+	//logcheck:context // KindsForWithContext should be used instead of KindsFor in code which supports contextual logging and cancellation.
 	KindsFor(resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error)
 
 	// ResourceFor takes a partial resource and returns the single match.  Returns an error if there are multiple matches
+	//
+	//logcheck:context // ResourceForWithContext should be used instead of ResourceFor in code which supports contextual logging and cancellation.
 	ResourceFor(input schema.GroupVersionResource) (schema.GroupVersionResource, error)
 
 	// ResourcesFor takes a partial resource and returns the list of potential resource in priority order
+	//
+	//logcheck:context // ResourcesForWithContext should be used instead of ResourcesFor in code which supports contextual logging and cancellation.
 	ResourcesFor(input schema.GroupVersionResource) ([]schema.GroupVersionResource, error)
 
 	// RESTMapping identifies a preferred resource mapping for the provided group kind.
+	//
+	//logcheck:context // RESTMappingWithContext should be used instead of RESTMapping in code which supports contextual logging and cancellation.
 	RESTMapping(gk schema.GroupKind, versions ...string) (*RESTMapping, error)
 	// RESTMappings returns all resource mappings for the provided group kind if no
 	// version search is provided. Otherwise identifies a preferred resource mapping for
 	// the provided version(s).
+	//
+	//logcheck:context // RESTMappingsWithContext should be used instead of RESTMappings in code which supports contextual logging and cancellation.
 	RESTMappings(gk schema.GroupKind, versions ...string) ([]*RESTMapping, error)
 
+	//logcheck:context // ResourceSingularizerWithContext should be used instead of ResourceSingularizer in code which supports contextual logging and cancellation.
 	ResourceSingularizer(resource string) (singular string, err error)
 }
 
@@ -184,24 +197,31 @@ type restMapperWrapper struct {
 }
 
 func (m *restMapperWrapper) KindForWithContext(ctx context.Context, resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.KindFor(resource)
 }
 func (m *restMapperWrapper) KindsForWithContext(ctx context.Context, resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.KindsFor(resource)
 }
 func (m *restMapperWrapper) ResourceForWithContext(ctx context.Context, input schema.GroupVersionResource) (schema.GroupVersionResource, error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.ResourceFor(input)
 }
 func (m *restMapperWrapper) ResourcesForWithContext(ctx context.Context, input schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.ResourcesFor(input)
 }
 func (m *restMapperWrapper) RESTMappingWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) (*RESTMapping, error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.RESTMapping(gk, versions...)
 }
 func (m *restMapperWrapper) RESTMappingsWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) ([]*RESTMapping, error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.RESTMappings(gk, versions...)
 }
 func (m *restMapperWrapper) ResourceSingularizerWithContext(ctx context.Context, resource string) (singular string, err error) {
+	//nolint:logcheck // Wrapper around a RESTMapper without context support.
 	return m.delegate.ResourceSingularizer(resource)
 }
 
@@ -211,10 +231,11 @@ func (m *restMapperWrapper) ResourceSingularizerWithContext(ctx context.Context,
 // check if the delegate mapper supports the Reset() operation.
 //
 // ResettableRESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
-//
-// Contextual logging: Use ResettableRESTMapperWithContext instead.
+// In-tree implementations support both interfaces. Use ToResettableRESTMapperWithContext to get access to the
+// ResettableRESTMapperWithContext interface in code which only has a ResettableRESTMapper.
 type ResettableRESTMapper interface {
 	RESTMapper
+	//logcheck:context // ResetWithContext should be used instead of Reset in code which supports contextual logging and cancellation.
 	Reset()
 }
 
@@ -246,5 +267,6 @@ type resettableRESTMapperWrapper struct {
 }
 
 func (m *resettableRESTMapperWrapper) ResetWithContext(ctx context.Context) {
+	//nolint:logcheck // Wrapper around a ResettableRESTMapper without context support.
 	m.delegate.Reset()
 }

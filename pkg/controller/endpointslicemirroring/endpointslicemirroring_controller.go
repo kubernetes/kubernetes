@@ -118,11 +118,11 @@ func NewController(ctx context.Context, endpointsInformer coreinformers.Endpoint
 	c.endpointsSynced = endpointsInformer.Informer().HasSynced
 
 	_, _ = endpointSliceInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: c.onEndpointSliceAdd,
+		AddFunc: func(obj interface{}) { c.onEndpointSliceAdd(logger, obj) },
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			c.onEndpointSliceUpdate(logger, oldObj, newObj)
 		},
-		DeleteFunc: c.onEndpointSliceDelete,
+		DeleteFunc: func(obj interface{}) { c.onEndpointSliceDelete(logger, obj) },
 	}, cache.HandlerOptions{Logger: &logger})
 
 	c.endpointSliceLister = endpointSliceInformer.Lister()
@@ -132,9 +132,9 @@ func NewController(ctx context.Context, endpointsInformer coreinformers.Endpoint
 	c.serviceLister = serviceInformer.Lister()
 	c.servicesSynced = serviceInformer.Informer().HasSynced
 	_, _ = serviceInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc:    c.onServiceAdd,
-		UpdateFunc: c.onServiceUpdate,
-		DeleteFunc: c.onServiceDelete,
+		AddFunc:    func(obj interface{}) { c.onServiceAdd(logger, obj) },
+		UpdateFunc: func(oldObj, newObj interface{}) { c.onServiceUpdate(logger, oldObj, newObj) },
+		DeleteFunc: func(obj interface{}) { c.onServiceDelete(logger, obj) },
 	}, cache.HandlerOptions{Logger: &logger})
 
 	c.maxEndpointsPerSubset = maxEndpointsPerSubset
@@ -283,7 +283,7 @@ func (c *Controller) handleErr(logger klog.Logger, err error, key string) {
 
 	logger.Info("Retry budget exceeded, dropping Endpoints out of the queue", "key", key, "err", err)
 	c.queue.Forget(key)
-	utilruntime.HandleError(err)
+	utilruntime.HandleErrorWithLogger(logger, err, "Retry budget exceeded, dropping Endpoints out of the queue", "key", key)
 }
 
 func (c *Controller) syncEndpoints(ctx context.Context, key string) error {
@@ -353,10 +353,10 @@ func (c *Controller) syncEndpoints(ctx context.Context, key string) error {
 }
 
 // queueEndpoints queues the Endpoints resource for processing.
-func (c *Controller) queueEndpoints(obj interface{}) {
+func (c *Controller) queueEndpoints(logger klog.Logger, obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("Couldn't get key for object %+v (type %T): %v", obj, obj, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "object", obj, "type", fmt.Sprintf("%T", obj))
 		return
 	}
 
@@ -379,39 +379,39 @@ func (c *Controller) shouldMirror(endpoints *v1.Endpoints) bool {
 }
 
 // onServiceAdd queues a sync for the relevant Endpoints resource.
-func (c *Controller) onServiceAdd(obj interface{}) {
+func (c *Controller) onServiceAdd(logger klog.Logger, obj interface{}) {
 	service := obj.(*v1.Service)
 	if service == nil {
-		utilruntime.HandleError(fmt.Errorf("onServiceAdd() expected type v1.Service, got %T", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onServiceAdd() expected type v1.Service", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if service.Spec.Selector == nil {
-		c.queueEndpoints(obj)
+		c.queueEndpoints(logger, obj)
 	}
 }
 
 // onServiceUpdate queues a sync for the relevant Endpoints resource.
-func (c *Controller) onServiceUpdate(prevObj, obj interface{}) {
+func (c *Controller) onServiceUpdate(logger klog.Logger, prevObj, obj interface{}) {
 	service := obj.(*v1.Service)
 	prevService := prevObj.(*v1.Service)
 	if service == nil || prevService == nil {
-		utilruntime.HandleError(fmt.Errorf("onServiceUpdate() expected type v1.Service, got %T, %T", prevObj, obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onServiceUpdate() expected type v1.Service", "prevType", fmt.Sprintf("%T", prevObj), "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if (service.Spec.Selector == nil) != (prevService.Spec.Selector == nil) {
-		c.queueEndpoints(obj)
+		c.queueEndpoints(logger, obj)
 	}
 }
 
 // onServiceDelete queues a sync for the relevant Endpoints resource.
-func (c *Controller) onServiceDelete(obj interface{}) {
-	service := getServiceFromDeleteAction(obj)
+func (c *Controller) onServiceDelete(logger klog.Logger, obj interface{}) {
+	service := getServiceFromDeleteAction(logger, obj)
 	if service == nil {
-		utilruntime.HandleError(fmt.Errorf("onServiceDelete() expected type v1.Service, got %T", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onServiceDelete() expected type v1.Service", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if service.Spec.Selector == nil {
-		c.queueEndpoints(obj)
+		c.queueEndpoints(logger, obj)
 	}
 }
 
@@ -419,14 +419,14 @@ func (c *Controller) onServiceDelete(obj interface{}) {
 func (c *Controller) onEndpointsAdd(logger klog.Logger, obj interface{}) {
 	endpoints := obj.(*v1.Endpoints)
 	if endpoints == nil {
-		utilruntime.HandleError(fmt.Errorf("onEndpointsAdd() expected type v1.Endpoints, got %T", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onEndpointsAdd() expected type v1.Endpoints", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if !c.shouldMirror(endpoints) {
 		logger.V(5).Info("Skipping mirroring", "endpoints", klog.KObj(endpoints))
 		return
 	}
-	c.queueEndpoints(obj)
+	c.queueEndpoints(logger, obj)
 }
 
 // onEndpointsUpdate queues a sync for the relevant Endpoints resource.
@@ -434,41 +434,41 @@ func (c *Controller) onEndpointsUpdate(logger klog.Logger, prevObj, obj interfac
 	endpoints := obj.(*v1.Endpoints)
 	prevEndpoints := prevObj.(*v1.Endpoints)
 	if endpoints == nil || prevEndpoints == nil {
-		utilruntime.HandleError(fmt.Errorf("onEndpointsUpdate() expected type v1.Endpoints, got %T, %T", prevObj, obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onEndpointsUpdate() expected type v1.Endpoints", "prevType", fmt.Sprintf("%T", prevObj), "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if !c.shouldMirror(endpoints) && !c.shouldMirror(prevEndpoints) {
 		logger.V(5).Info("Skipping mirroring", "endpoints", klog.KObj(endpoints))
 		return
 	}
-	c.queueEndpoints(obj)
+	c.queueEndpoints(logger, obj)
 }
 
 // onEndpointsDelete queues a sync for the relevant Endpoints resource.
 func (c *Controller) onEndpointsDelete(logger klog.Logger, obj interface{}) {
-	endpoints := getEndpointsFromDeleteAction(obj)
+	endpoints := getEndpointsFromDeleteAction(logger, obj)
 	if endpoints == nil {
-		utilruntime.HandleError(fmt.Errorf("onEndpointsDelete() expected type v1.Endpoints, got %T", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onEndpointsDelete() expected type v1.Endpoints", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if !c.shouldMirror(endpoints) {
 		logger.V(5).Info("Skipping mirroring", "endpoints", klog.KObj(endpoints))
 		return
 	}
-	c.queueEndpoints(obj)
+	c.queueEndpoints(logger, obj)
 }
 
 // onEndpointSliceAdd queues a sync for the relevant Endpoints resource for a
 // sync if the EndpointSlice resource version does not match the expected
 // version in the endpointSliceTracker.
-func (c *Controller) onEndpointSliceAdd(obj interface{}) {
+func (c *Controller) onEndpointSliceAdd(logger klog.Logger, obj interface{}) {
 	endpointSlice := obj.(*discovery.EndpointSlice)
 	if endpointSlice == nil {
-		utilruntime.HandleError(fmt.Errorf("onEndpointSliceAdd() expected type discovery.EndpointSlice, got %T", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onEndpointSliceAdd() expected type discovery.EndpointSlice", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if managedByController(endpointSlice) && c.endpointSliceTracker.ShouldSync(endpointSlice) {
-		c.queueEndpointsForEndpointSlice(endpointSlice)
+		c.queueEndpointsForEndpointSlice(logger, endpointSlice)
 	}
 }
 
@@ -480,7 +480,7 @@ func (c *Controller) onEndpointSliceUpdate(logger klog.Logger, prevObj, obj inte
 	endpointSlice := obj.(*discovery.EndpointSlice)
 	prevEndpointSlice := prevObj.(*discovery.EndpointSlice)
 	if endpointSlice == nil || prevEndpointSlice == nil {
-		utilruntime.HandleError(fmt.Errorf("onEndpointSliceUpdated() expected type discovery.EndpointSlice, got %T, %T", prevObj, obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onEndpointSliceUpdated() expected type discovery.EndpointSlice", "prevType", fmt.Sprintf("%T", prevObj), "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	// EndpointSlice generation does not change when labels change. Although the
@@ -490,39 +490,39 @@ func (c *Controller) onEndpointSliceUpdate(logger klog.Logger, prevObj, obj inte
 	prevSvcName := prevEndpointSlice.Labels[discovery.LabelServiceName]
 	if svcName != prevSvcName {
 		logger.Info("LabelServiceName changed", "labelServiceName", discovery.LabelServiceName, "oldName", prevSvcName, "newName", svcName, "endpointSlice", klog.KObj(endpointSlice))
-		c.queueEndpointsForEndpointSlice(endpointSlice)
-		c.queueEndpointsForEndpointSlice(prevEndpointSlice)
+		c.queueEndpointsForEndpointSlice(logger, endpointSlice)
+		c.queueEndpointsForEndpointSlice(logger, prevEndpointSlice)
 		return
 	}
 	if managedByChanged(prevEndpointSlice, endpointSlice) || (managedByController(endpointSlice) && c.endpointSliceTracker.ShouldSync(endpointSlice)) {
-		c.queueEndpointsForEndpointSlice(endpointSlice)
+		c.queueEndpointsForEndpointSlice(logger, endpointSlice)
 	}
 }
 
 // onEndpointSliceDelete queues a sync for the relevant Endpoints resource for a
 // sync if the EndpointSlice resource version does not match the expected
 // version in the endpointSliceTracker.
-func (c *Controller) onEndpointSliceDelete(obj interface{}) {
-	endpointSlice := getEndpointSliceFromDeleteAction(obj)
+func (c *Controller) onEndpointSliceDelete(logger klog.Logger, obj interface{}) {
+	endpointSlice := getEndpointSliceFromDeleteAction(logger, obj)
 	if endpointSlice == nil {
-		utilruntime.HandleError(fmt.Errorf("onEndpointSliceDelete() expected type discovery.EndpointSlice, got %T", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "onEndpointSliceDelete() expected type discovery.EndpointSlice", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 	if managedByController(endpointSlice) && c.endpointSliceTracker.Has(endpointSlice) {
 		// This returns false if we didn't expect the EndpointSlice to be
 		// deleted. If that is the case, we queue the Service for another sync.
 		if !c.endpointSliceTracker.HandleDeletion(endpointSlice) {
-			c.queueEndpointsForEndpointSlice(endpointSlice)
+			c.queueEndpointsForEndpointSlice(logger, endpointSlice)
 		}
 	}
 }
 
 // queueEndpointsForEndpointSlice attempts to queue the corresponding Endpoints
 // resource for the provided EndpointSlice.
-func (c *Controller) queueEndpointsForEndpointSlice(endpointSlice *discovery.EndpointSlice) {
+func (c *Controller) queueEndpointsForEndpointSlice(logger klog.Logger, endpointSlice *discovery.EndpointSlice) {
 	key, err := endpointsControllerKey(endpointSlice)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("Couldn't get key for EndpointSlice %+v (type %T): %v", endpointSlice, endpointSlice, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for EndpointSlice", "endpointSlice", klog.KObj(endpointSlice))
 		return
 	}
 

@@ -46,6 +46,7 @@ import (
 )
 
 func TestGetServerVersion(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	expect := version.Info{
 		Major:     "foo",
 		Minor:     "bar",
@@ -67,7 +68,7 @@ func TestGetServerVersion(t *testing.T) {
 	defer server.Close()
 	client := NewDiscoveryClientForConfigOrDie(&restclient.Config{Host: server.URL})
 
-	got, err := client.ServerVersion()
+	got, err := client.ServerVersionWithContext(tCtx)
 	if err != nil {
 		t.Fatalf("unexpected encoding error: %v", err)
 	}
@@ -424,7 +425,7 @@ func TestGetServerResourcesForGroupVersion(t *testing.T) {
 
 	client := NewDiscoveryClientForConfigOrDie(&restclient.Config{Host: server.URL})
 	start := time.Now()
-	_, serverResources, err := client.ServerGroupsAndResources()
+	_, serverResources, err := client.ServerGroupsAndResourcesWithContext(tCtx)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -562,6 +563,7 @@ func openapiV3SchemaFakeServer(t *testing.T) (*httptest.Server, map[string]*spec
 }
 
 func TestGetOpenAPISchema(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	server, err := openapiSchemaFakeServer(t)
 	if err != nil {
 		t.Errorf("unexpected error starting fake server: %v", err)
@@ -569,7 +571,7 @@ func TestGetOpenAPISchema(t *testing.T) {
 	defer server.Close()
 
 	client := NewDiscoveryClientForConfigOrDie(&restclient.Config{Host: server.URL})
-	got, err := client.OpenAPISchema()
+	got, err := client.OpenAPISchemaWithContext(tCtx)
 	if err != nil {
 		t.Fatalf("unexpected error getting openapi: %v", err)
 	}
@@ -1370,6 +1372,7 @@ func TestAggregatedServerGroups(t *testing.T) {
 }
 
 func TestAggregatedServerGroupsAndResources(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tests := []struct {
 		name                  string
 		corev1                *apidiscovery.APIGroupDiscoveryList
@@ -1947,7 +1950,7 @@ func TestAggregatedServerGroupsAndResources(t *testing.T) {
 		}))
 		defer server.Close()
 		client := NewDiscoveryClientForConfigOrDie(&restclient.Config{Host: server.URL})
-		apiGroups, resources, err := client.ServerGroupsAndResources()
+		apiGroups, resources, err := client.ServerGroupsAndResourcesWithContext(tCtx)
 		if len(test.expectedFailedGVs) > 0 {
 			require.Error(t, err)
 			expectedFailedGVs := sets.NewString(test.expectedFailedGVs...)
@@ -1984,6 +1987,7 @@ func TestAggregatedServerGroupsAndResources(t *testing.T) {
 }
 
 func TestAggregatedServerGroupsAndResourcesWithErrors(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tests := []struct {
 		name              string
 		corev1            *apidiscovery.APIGroupDiscoveryList
@@ -2097,7 +2101,7 @@ func TestAggregatedServerGroupsAndResourcesWithErrors(t *testing.T) {
 		defer server.Close()
 
 		client := NewDiscoveryClientForConfigOrDie(&restclient.Config{Host: server.URL})
-		apiGroups, resources, err := client.ServerGroupsAndResources()
+		apiGroups, resources, err := client.ServerGroupsAndResourcesWithContext(tCtx)
 		if test.expectedErr {
 			require.Error(t, err)
 			require.Nil(t, apiGroups)

@@ -878,7 +878,7 @@ func pullerTestEnv(
 		keyring = &credentialprovider.BasicDockerKeyring{}
 	}
 
-	puller = NewImageManager(fakeRecorder, keyring, fakeRuntime, pullManager, backOff, serialized, maxParallelImagePulls, c.qps, c.burst, fakePodPullingTimeRecorder)
+	puller = NewImageManager(ktesting.Init(t), fakeRecorder, keyring, fakeRuntime, pullManager, backOff, serialized, maxParallelImagePulls, c.qps, c.burst, fakePodPullingTimeRecorder)
 	return
 }
 
@@ -1546,7 +1546,7 @@ func TestEnsureImageExistsWithServiceAccountCoordinates(t *testing.T) {
 			backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
 			backOff.Clock = fakeClock
 
-			puller := NewImageManager(fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
+			puller := NewImageManager(tCtx, fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
 
 			container := &v1.Container{
 				Name:            "container_name",
@@ -1628,7 +1628,7 @@ func TestEnsureImageExistsWithNodeCredentialsOnly(t *testing.T) {
 	backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
 	backOff.Clock = fakeClock
 
-	puller := NewImageManager(fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
+	puller := NewImageManager(tCtx, fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
 
 	container := &v1.Container{
 		Name:            "container_name",

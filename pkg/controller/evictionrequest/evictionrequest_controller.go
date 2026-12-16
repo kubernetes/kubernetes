@@ -282,7 +282,7 @@ func NewController(
 				(oldPod.Status.Phase != newPod.Status.Phase && podutil.IsPodTerminal(newPod)) {
 				evictions, err := c.listEvictionsForTarget(targetIndexValueForPod(newPod))
 				if err != nil {
-					utilruntime.HandleError(fmt.Errorf("failed to list eviction for pod %s/%s: %w", newPod.Namespace, newPod.Name, err))
+					utilruntime.HandleErrorWithLogger(logger, err, "Failed to list eviction for pod", "pod", klog.KObj(newPod))
 				}
 				for _, eviction := range evictions {
 					c.enqueueEviction(logger, eviction)

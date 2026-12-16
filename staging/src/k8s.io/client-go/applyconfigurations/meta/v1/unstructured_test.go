@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/client-go/openapi"
 	"k8s.io/client-go/openapi/openapitest"
+	"k8s.io/ktesting"
 )
 
 type fakeGroupVersion struct {
@@ -75,6 +76,7 @@ func (f *fakeOpenAPIClient) Paths() (map[string]openapi.GroupVersion, error) {
 // given discovery path key (e.g. "apis/apps/v1").
 func embeddedSchema(t *testing.T, gvKey string) []byte {
 	t.Helper()
+	//nolint:logcheck // Embedded file client needs no context. Returning a concrete implementation instead of the interface would have made that clear and would have avoided the linter report.
 	paths, err := openapitest.NewEmbeddedFileClient().Paths()
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +85,7 @@ func embeddedSchema(t *testing.T, gvKey string) []byte {
 	if !ok {
 		t.Fatalf("no embedded test schema for %q", gvKey)
 	}
+	//nolint:logcheck // Embedded file client needs no context.
 	data, err := gv.Schema("application/json")
 	if err != nil {
 		t.Fatal(err)
@@ -99,13 +102,16 @@ func coreV1(t *testing.T, hash string) *fakeGroupVersion {
 }
 
 func newTestExtractor(t *testing.T, client *fakeOpenAPIClient) *extractor {
+	tCtx := ktesting.Init(t)
 	t.Helper()
-	paths, err := client.Paths()
+	// fakeOpenAPIClient.Paths is fine without a context, but we want the
+	// returned paths to be of type GroupVersionWithContext, so wrap the client.
+	paths, err := openapi.ToClientWithContext(client).PathsWithContext(tCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &extractor{cache: &gvkParserCache{
-		client:      client,
+		client:      openapi.ToClientWithContext(client),
 		paths:       paths,
 		lastChecked: time.Now(),
 		parsers:     map[string]*managedfields.GvkParser{},

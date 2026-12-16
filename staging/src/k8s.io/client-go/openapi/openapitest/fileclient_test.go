@@ -20,16 +20,19 @@ import (
 	"os"
 	"testing"
 
+	"k8s.io/client-go/openapi"
 	"k8s.io/client-go/openapi/openapitest"
+	"k8s.io/ktesting"
 	"k8s.io/kube-openapi/pkg/spec3"
 	kjson "sigs.k8s.io/json"
 )
 
 func TestOpenAPIEmbeddedTest(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	client := openapitest.NewEmbeddedFileClient()
 
 	// make sure we get paths
-	paths, err := client.Paths()
+	paths, err := openapi.ToClientWithContext(client).PathsWithContext(tCtx)
 	if err != nil {
 		t.Fatalf("error fetching paths: %v", err)
 	}
@@ -53,7 +56,7 @@ func TestOpenAPIEmbeddedTest(t *testing.T) {
 
 	// make sure all paths can load
 	for path, gv := range paths {
-		data, err := gv.Schema("application/json")
+		data, err := gv.SchemaWithContext(tCtx, "application/json")
 		if err != nil {
 			t.Fatalf("error reading schema for %v: %v", path, err)
 		}
@@ -69,13 +72,14 @@ func TestOpenAPIEmbeddedTest(t *testing.T) {
 }
 
 func TestOpenAPITest(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	if _, err := os.Stat("testdata"); os.IsNotExist(err) {
 		t.Skip("testdata directory not found on disk")
 	}
 	client := openapitest.NewFileClient("testdata")
 
 	// make sure we get paths
-	paths, err := client.Paths()
+	paths, err := openapi.ToClientWithContext(client).PathsWithContext(tCtx)
 	if err != nil {
 		t.Fatalf("error fetching paths: %v", err)
 	}
@@ -99,7 +103,7 @@ func TestOpenAPITest(t *testing.T) {
 
 	// make sure all paths can load
 	for path, gv := range paths {
-		data, err := gv.Schema("application/json")
+		data, err := gv.SchemaWithContext(tCtx, "application/json")
 		if err != nil {
 			t.Fatalf("error reading schema for %v: %v", path, err)
 		}

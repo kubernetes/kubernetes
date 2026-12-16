@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/framer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/klog/v2/ktesting"
 )
 
 func podJSON(rv string) string {
@@ -156,8 +157,9 @@ func TestConcurrentWatchEventDecoder(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
 			stream := streaming.NewDecoder(framer.NewJSONFramedReader(io.NopCloser(strings.NewReader(tt.input))), getDecoder())
-			decoder := newConcurrentWatchEventDecoder(stream, getDecoder(), 1, 1, 2)
+			decoder := newConcurrentWatchEventDecoder(logger, stream, getDecoder(), 1, 1, 2)
 			t.Cleanup(decoder.Close)
 
 			for _, want := range tt.want {
@@ -193,7 +195,8 @@ func TestConcurrentWatchEventDecoderPanic(t *testing.T) {
 		})
 		input := watchEventJSON(watch.Added, podJSON("1"))
 		stream := streaming.NewDecoder(framer.NewJSONFramedReader(io.NopCloser(strings.NewReader(input))), getDecoder())
-		decoder := NewConcurrentWatchEventDecoder(stream, panickingDecoder)
+		logger, _ := ktesting.NewTestContext(t)
+		decoder := NewConcurrentWatchEventDecoderWithLogger(logger, stream, panickingDecoder)
 
 		eventType, object, err := decoder.Decode()
 		require.EqualError(t, err, "panic decoding watch event object: object decoder panic")
@@ -218,7 +221,8 @@ func TestConcurrentWatchEventDecoderPreservesOrder(t *testing.T) {
 		})
 		input := watchEventJSON(watch.Added, podJSON("1")) + watchEventJSON(watch.Modified, podJSON("2"))
 		stream := streaming.NewDecoder(framer.NewJSONFramedReader(io.NopCloser(strings.NewReader(input))), getDecoder())
-		decoder := NewConcurrentWatchEventDecoder(stream, delayedDecoder)
+		logger, _ := ktesting.NewTestContext(t)
+		decoder := NewConcurrentWatchEventDecoderWithLogger(logger, stream, delayedDecoder)
 		t.Cleanup(decoder.Close)
 
 		for _, want := range []watch.Event{podEvent(watch.Added, "1"), podEvent(watch.Modified, "2")} {
@@ -260,8 +264,9 @@ func TestConcurrentWatchEventDecoderShutdown(t *testing.T) {
 					reader, writer = io.Pipe()
 					t.Cleanup(func() { require.NoError(t, writer.Close()) })
 				}
+				logger, _ := ktesting.NewTestContext(t)
 				stream := streaming.NewDecoder(framer.NewJSONFramedReader(reader), getDecoder())
-				decoder := newConcurrentWatchEventDecoder(stream, getDecoder(), 1, 1, 2)
+				decoder := newConcurrentWatchEventDecoder(logger, stream, getDecoder(), 1, 1, 2)
 				t.Cleanup(decoder.Close)
 
 				// Let the pipeline block before checking the shutdown preconditions.

@@ -277,15 +277,15 @@ func (sched *Scheduler) addPodToSchedulingQueue(pod *v1.Pod) {
 	}
 }
 
-func (sched *Scheduler) syncPodWithDispatcher(pod *v1.Pod) *v1.Pod {
+func (sched *Scheduler) syncPodWithDispatcher(logger klog.Logger, pod *v1.Pod) *v1.Pod {
 	enrichedObj, err := sched.APIDispatcher.SyncObject(pod)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("failed to sync pod %s/%s with API dispatcher: %w", pod.Namespace, pod.Name, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to sync pod with API dispatcher", "pod", klog.KObj(pod))
 		return pod
 	}
 	enrichedPod, ok := enrichedObj.(*v1.Pod)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("cannot convert enrichedObj of type %T to *v1.Pod", enrichedObj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type from API dispatcher, cannot convert to *v1.Pod", "enrichedObjType", fmt.Sprintf("%T", enrichedObj))
 		return pod
 	}
 	return enrichedPod
@@ -358,7 +358,7 @@ func (sched *Scheduler) updatePodInSchedulingQueue(oldPod, newPod *v1.Pod) {
 	if sched.APIDispatcher != nil {
 		// If the API dispatcher is available, sync the new pod with the details.
 		// However, at the moment the updated newPod is discarded and this logic will be handled in the future releases.
-		_ = sched.syncPodWithDispatcher(newPod)
+		_ = sched.syncPodWithDispatcher(logger, newPod)
 	}
 
 	sched.Cache.UpdatePodGroupMember(logger, oldPod, newPod)
@@ -471,7 +471,7 @@ func (sched *Scheduler) updateAssignedPodInCache(oldPod, newPod *v1.Pod) {
 	if sched.APIDispatcher != nil {
 		// If the API dispatcher is available, sync the new pod with the details.
 		// However, at the moment the updated newPod is discarded and this logic will be handled in the future releases.
-		_ = sched.syncPodWithDispatcher(newPod)
+		_ = sched.syncPodWithDispatcher(logger, newPod)
 	}
 
 	logger.V(4).Info("Update event for scheduled pod", "pod", klog.KObj(oldPod))

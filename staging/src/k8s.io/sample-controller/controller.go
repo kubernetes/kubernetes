@@ -93,8 +93,8 @@ func NewController(
 	ctx context.Context,
 	kubeclientset kubernetes.Interface,
 	sampleclientset clientset.Interface,
-	deploymentInformer appsinformers.DeploymentInformer,
-	fooInformer informers.FooInformer) *Controller {
+	deploymentInformer appsinformers.TypedDeploymentInformer,
+	fooInformer informers.TypedFooInformer) *Controller {
 	logger := klog.FromContext(ctx)
 
 	// Create event broadcaster
@@ -127,9 +127,9 @@ func NewController(
 
 	logger.Info("Setting up event handlers")
 	// Set up an event handler for when Foo resources change
-	_, _ = fooInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
+	_, _ = fooInformer.TypedInformer().AddTypedEventHandler(informers.FooHandlerFuncs{
 		AddFunc: controller.enqueueFoo,
-		UpdateFunc: func(old, new interface{}) {
+		UpdateFunc: func(old, new *samplev1alpha1.Foo) {
 			controller.enqueueFoo(new)
 		},
 	}, cache.HandlerOptions{Logger: &logger})
@@ -139,19 +139,26 @@ func NewController(
 	// processing. This way, we don't need to implement custom logic for
 	// handling Deployment resources. More info on this pattern:
 	// https://github.com/kubernetes/community/blob/8cafef897a22026d42f5e5bb3f104febe7e29830/contributors/devel/controllers.md
-	_, _ = deploymentInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: controller.handleObject,
-		UpdateFunc: func(old, new interface{}) {
-			newDepl := new.(*appsv1.Deployment)
-			oldDepl := old.(*appsv1.Deployment)
-			if newDepl.ResourceVersion == oldDepl.ResourceVersion {
+	_, _ = deploymentInformer.TypedInformer().AddTypedEventHandler(appsinformers.DeploymentHandlerFuncs{
+		AddFunc: func(obj *appsv1.Deployment) {
+			controller.handleObject(logger, obj)
+		},
+		UpdateFunc: func(old, new *appsv1.Deployment) {
+			if new.ResourceVersion == old.ResourceVersion {
 				// Periodic resync will send update events for all known Deployments.
 				// Two different versions of the same Deployment will always have different RVs.
 				return
 			}
-			controller.handleObject(new)
+			controller.handleObject(logger, new)
 		},
-		DeleteFunc: controller.handleObject,
+		DeleteFunc: func(obj cache.DeletedObject[*appsv1.Deployment]) {
+			if obj.OptionalObj == nil {
+				// The informer only knows the key, so the owner cannot be determined.
+				logger.V(4).Info("Deleted object not available, ignoring", "object", obj.GetObjectName())
+				return
+			}
+			controller.handleObject(logger, obj.OptionalObj)
+		},
 	}, cache.HandlerOptions{Logger: &logger})
 
 	return controller
@@ -328,15 +335,9 @@ func (c *Controller) updateFooStatus(ctx context.Context, foo *samplev1alpha1.Fo
 }
 
 // enqueueFoo takes a Foo resource and converts it into a namespace/name
-// string which is then put onto the work queue. This method should *not* be
-// passed resources of any type other than Foo.
-func (c *Controller) enqueueFoo(obj interface{}) {
-	if objectRef, err := cache.ObjectToName(obj); err != nil {
-		utilruntime.HandleError(err)
-		return
-	} else {
-		c.workqueue.Add(objectRef)
-	}
+// string which is then put onto the work queue.
+func (c *Controller) enqueueFoo(foo *samplev1alpha1.Foo) {
+	c.workqueue.Add(cache.MetaObjectToName(foo))
 }
 
 // handleObject will take any resource implementing metav1.Object and attempt
@@ -344,27 +345,7 @@ func (c *Controller) enqueueFoo(obj interface{}) {
 // objects metadata.ownerReferences field for an appropriate OwnerReference.
 // It then enqueues that Foo resource to be processed. If the object does not
 // have an appropriate OwnerReference, it will simply be skipped.
-func (c *Controller) handleObject(obj interface{}) {
-	var object metav1.Object
-	var ok bool
-	logger := klog.FromContext(context.Background())
-	if object, ok = obj.(metav1.Object); !ok {
-		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
-		if !ok {
-			// If the object value is not too big and does not contain sensitive information then
-			// it may be useful to include it.
-			utilruntime.HandleErrorWithContext(context.Background(), nil, "Error decoding object, invalid type", "type", fmt.Sprintf("%T", obj))
-			return
-		}
-		object, ok = tombstone.Obj.(metav1.Object)
-		if !ok {
-			// If the object value is not too big and does not contain sensitive information then
-			// it may be useful to include it.
-			utilruntime.HandleErrorWithContext(context.Background(), nil, "Error decoding object tombstone, invalid type", "type", fmt.Sprintf("%T", tombstone.Obj))
-			return
-		}
-		logger.V(4).Info("Recovered deleted object", "resourceName", object.GetName())
-	}
+func (c *Controller) handleObject(logger klog.Logger, object metav1.Object) {
 	logger.V(4).Info("Processing object", "object", klog.KObj(object))
 	if ownerRef := metav1.GetControllerOf(object); ownerRef != nil {
 		// If this object is not owned by a Foo, we should not do anything more

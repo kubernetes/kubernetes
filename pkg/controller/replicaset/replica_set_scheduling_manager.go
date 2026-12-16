@@ -35,11 +35,13 @@ import (
 	schedulinginformers "k8s.io/client-go/informers/scheduling/v1beta1"
 	"k8s.io/client-go/tools/cache"
 	workloadbuilder "k8s.io/component-helpers/scheduling/schedulingv1/workloadbuilder"
+	"k8s.io/klog/v2"
 	apischeduling "k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 )
 
 func (rsc *ReplicaSetController) addSchedulingInformers(
+	logger klog.Logger,
 	workloadInformer schedulinginformers.WorkloadInformer,
 	podGroupInformer schedulinginformers.PodGroupInformer,
 ) error {
@@ -54,22 +56,22 @@ func (rsc *ReplicaSetController) addSchedulingInformers(
 	rsc.podGroupLister = podGroupInformer.Lister()
 	rsc.podGroupListerSynced = podGroupInformer.Informer().HasSynced
 
-	if _, err := workloadInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { rsc.enqueueWorkloadReplicaSets(obj) },
+	if _, err := workloadInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { rsc.enqueueWorkloadReplicaSets(logger, obj) },
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			if workloadSpecChanged(oldObj, newObj) {
-				rsc.enqueueWorkloadReplicaSets(newObj)
+				rsc.enqueueWorkloadReplicaSets(logger, newObj)
 			}
 		},
-	}); err != nil {
+	}, cache.HandlerOptions{Logger: &logger}); err != nil {
 		return fmt.Errorf("adding Workload event handler: %w", err)
 	}
 
-	if _, err := podGroupInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj interface{}) { rsc.enqueueReplicaSetForPodGroup(obj) },
-		UpdateFunc: func(_, newObj interface{}) { rsc.enqueueReplicaSetForPodGroup(newObj) },
-		DeleteFunc: func(obj interface{}) { rsc.enqueueReplicaSetForPodGroup(obj) },
-	}); err != nil {
+	if _, err := podGroupInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj interface{}) { rsc.enqueueReplicaSetForPodGroup(logger, obj) },
+		UpdateFunc: func(_, newObj interface{}) { rsc.enqueueReplicaSetForPodGroup(logger, newObj) },
+		DeleteFunc: func(obj interface{}) { rsc.enqueueReplicaSetForPodGroup(logger, obj) },
+	}, cache.HandlerOptions{Logger: &logger}); err != nil {
 		return fmt.Errorf("adding PodGroup event handler: %w", err)
 	}
 	return nil
@@ -278,17 +280,17 @@ func (rsc *ReplicaSetController) ensurePodGroupForReplicaSet(ctx context.Context
 }
 
 // enqueueReplicaSetForPodGroup re-enqueues the ReplicaSet that controls the PodGroup.
-func (rsc *ReplicaSetController) enqueueReplicaSetForPodGroup(obj interface{}) {
+func (rsc *ReplicaSetController) enqueueReplicaSetForPodGroup(logger klog.Logger, obj interface{}) {
 	podGroup, ok := obj.(*schedulingv1beta1.PodGroup)
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		podGroup, ok = tombstone.Obj.(*schedulingv1beta1.PodGroup)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a PodGroup %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a PodGroup", "object", obj)
 			return
 		}
 	}
@@ -300,26 +302,26 @@ func (rsc *ReplicaSetController) enqueueReplicaSetForPodGroup(obj interface{}) {
 	if err != nil || rs.UID != controllerRef.UID {
 		return
 	}
-	rsc.enqueueRS(rs)
+	rsc.enqueueRS(logger, rs)
 }
 
 // enqueueWorkloadReplicaSets enqueues the ReplicaSets delegating to the changed
 // Workload, so a minCount update on the Workload template reaches their PodGroups.
-func (rsc *ReplicaSetController) enqueueWorkloadReplicaSets(obj interface{}) {
+func (rsc *ReplicaSetController) enqueueWorkloadReplicaSets(logger klog.Logger, obj interface{}) {
 	workload, ok := obj.(*schedulingv1beta1.Workload)
 	if !ok {
 		return
 	}
 	replicaSets, err := rsc.rsLister.ReplicaSets(workload.Namespace).List(labels.Everything())
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("looking up ReplicaSets for Workload %s/%s: %w", workload.Namespace, workload.Name, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Looking up ReplicaSets for Workload failed", "workload", klog.KObj(workload))
 		return
 	}
 	for _, rs := range replicaSets {
 		if rs.Annotations[apischeduling.WorkloadNameAnnotation] != workload.Name {
 			continue
 		}
-		rsc.enqueueRS(rs)
+		rsc.enqueueRS(logger, rs)
 	}
 }
 

@@ -17,6 +17,7 @@ limitations under the License.
 package workqueue
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -53,7 +54,7 @@ func TestSimpleQueue(t *testing.T) {
 	// step past the next heartbeat
 	fakeClock.Step(10 * time.Second)
 
-	err := wait.Poll(1*time.Millisecond, 30*time.Millisecond, func() (done bool, err error) {
+	err := wait.PollUntilContextTimeout(t.Context(), 1*time.Millisecond, 30*time.Millisecond, false, func(context.Context) (done bool, err error) {
 		if q.Len() > 0 {
 			return false, fmt.Errorf("added to queue")
 		}
@@ -230,6 +231,7 @@ func BenchmarkDelayingQueue_AddAfter(b *testing.B) {
 }
 
 func waitForAdded(q DelayingInterface, depth int) error {
+	//nolint:logcheck // helper has no test context
 	return wait.Poll(1*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 		if q.Len() == depth {
 			return true, nil
@@ -240,6 +242,7 @@ func waitForAdded(q DelayingInterface, depth int) error {
 }
 
 func waitForWaitingQueueToFill(q DelayingInterface) error {
+	//nolint:logcheck // helper has no test context
 	return wait.Poll(1*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 		if len(q.(*pausableDelayingType[any]).waitingForAddCh) == 0 {
 			return true, nil
