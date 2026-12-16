@@ -379,6 +379,7 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 		name             string
 		opts             *DebugOptions
 		havePod, wantPod *corev1.Pod
+		wantErr          string
 	}{
 		{
 			name: "basic",
@@ -1410,6 +1411,21 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "unknown set-image container",
+			opts: &DebugOptions{
+				CopyTo:    "myapp-copy",
+				SetImages: map[string]string{"nope": "busybox"},
+				Profile:   ProfileLegacy,
+			},
+			havePod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "myapp"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "appimage"}},
+				},
+			},
+			wantErr: `unable to find container named "nope"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
@@ -1431,7 +1447,19 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 			if tc.havePod == nil {
 				tc.havePod = &corev1.Pod{}
 			}
-			gotPod, _, _ := tc.opts.generatePodCopyWithDebugContainer(tc.havePod)
+			gotPod, _, err := tc.opts.generatePodCopyWithDebugContainer(tc.havePod)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("expected error %q, got %v", tc.wantErr, err)
+				}
+				if gotPod != nil {
+					t.Errorf("expected no pod on error, got %v", gotPod)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if diff := cmp.Diff(tc.wantPod, gotPod); diff != "" {
 				t.Error("TestGeneratePodCopyWithDebugContainer: diff in generated object: (-want +got):\n", diff)
 			}
