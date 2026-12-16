@@ -21,6 +21,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
@@ -414,4 +415,200 @@ func TestPodInfoWithAllocatedResources(t *testing.T) {
 			t.Errorf("Memory = %d, want %d", gotRes.GetMemory(), mem200Mi.Value())
 		}
 	})
+}
+
+func TestFitsRequestIgnoredExtendedResources(t *testing.T) {
+	nodeInfo := framework.NewNodeInfo()
+	nodeInfo.SetNode(&v1.Node{
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("4"),
+				v1.ResourceMemory: resource.MustParse("8Gi"),
+				v1.ResourcePods:   resource.MustParse("10"),
+			},
+		},
+	})
+
+	tests := []struct {
+		name             string
+		resourceName     v1.ResourceName
+		ignoredResources sets.Set[string]
+		ignoredGroups    sets.Set[string]
+		wantIgnored      bool
+	}{
+		{
+			name:         "extended resource not ignored with nil ignore sets",
+			resourceName: "example.com/gpu",
+			wantIgnored:  false,
+		},
+		{
+			name:             "extended resource not ignored with empty ignore sets",
+			resourceName:     "example.com/gpu",
+			ignoredResources: sets.New[string](),
+			ignoredGroups:    sets.New[string](),
+			wantIgnored:      false,
+		},
+		{
+			name:             "extended resource not ignored with non-matching ignore sets",
+			resourceName:     "example.com/gpu",
+			ignoredResources: sets.New("example.com/tpu"),
+			ignoredGroups:    sets.New("other.io"),
+			wantIgnored:      false,
+		},
+		{
+			name:             "extended resource ignored via ignoredExtendedResources",
+			resourceName:     "example.com/gpu",
+			ignoredResources: sets.New("example.com/gpu"),
+			wantIgnored:      true,
+		},
+		{
+			name:          "extended resource ignored via ignoredResourceGroups",
+			resourceName:  "example.com/gpu",
+			ignoredGroups: sets.New("example.com"),
+			wantIgnored:   true,
+		},
+		{
+			name:             "kubernetes.io resource matching ignoredExtendedResources is not skipped",
+			resourceName:     "kubernetes.io/something",
+			ignoredResources: sets.New("kubernetes.io/something"),
+			wantIgnored:      false,
+		},
+		{
+			name:          "kubernetes.io resource matching ignoredResourceGroups is not skipped",
+			resourceName:  "kubernetes.io/something",
+			ignoredGroups: sets.New("kubernetes.io"),
+			wantIgnored:   false,
+		},
+		{
+			name:          "subdomain.kubernetes.io resource matching ignoredResourceGroups is not skipped",
+			resourceName:  "subdomain.kubernetes.io/something",
+			ignoredGroups: sets.New("subdomain.kubernetes.io"),
+			wantIgnored:   false,
+		},
+		{
+			name:             "hugepages resource matching ignoredExtendedResources is not skipped",
+			resourceName:     v1.ResourceHugePagesPrefix + "2Mi",
+			ignoredResources: sets.New(v1.ResourceHugePagesPrefix + "2Mi"),
+			wantIgnored:      false,
+		},
+		{
+			name:          "hugepages resource matching ignoredResourceGroups is not skipped",
+			resourceName:  v1.ResourceHugePagesPrefix + "2Mi",
+			ignoredGroups: sets.New(v1.ResourceHugePagesPrefix + "2Mi"),
+			wantIgnored:   false,
+		},
+		{
+			name:          "requests-prefixed resource matching ignoredResourceGroups is not skipped",
+			resourceName:  "requests.example.com/gpu",
+			ignoredGroups: sets.New("requests.example.com"),
+			wantIgnored:   false,
+		},
+		{
+			name:             "malformed two-slash resource matching ignoredExtendedResources is not skipped",
+			resourceName:     "example.com/a/b",
+			ignoredResources: sets.New("example.com/a/b"),
+			wantIgnored:      false,
+		},
+		{
+			name:          "malformed two-slash resource matching ignoredResourceGroups is not skipped",
+			resourceName:  "example.com/a/b",
+			ignoredGroups: sets.New("example.com"),
+			wantIgnored:   false,
+		},
+		{
+			name:             "malformed leading-slash resource matching ignoredExtendedResources is not skipped",
+			resourceName:     "/gpu",
+			ignoredResources: sets.New("/gpu"),
+			wantIgnored:      false,
+		},
+		{
+			name:          "malformed leading-slash resource matching ignoredResourceGroups is not skipped",
+			resourceName:  "/gpu",
+			ignoredGroups: sets.New(""),
+			wantIgnored:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			podRequest := &framework.Resource{
+				ScalarResources: map[v1.ResourceName]int64{
+					tc.resourceName: 1,
+				},
+			}
+			got := FitsRequest(podRequest, nodeInfo, tc.ignoredResources, tc.ignoredGroups, nil, ResourceRequestsOptions{}, nil)
+			if tc.wantIgnored {
+				if len(got) != 0 {
+					t.Errorf("expected resource %q to be ignored, got insufficient resources: %+v", tc.resourceName, got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].ResourceName != tc.resourceName {
+				t.Errorf("expected insufficient resource %q, got: %+v", tc.resourceName, got)
+			}
+		})
+	}
+}
+
+func BenchmarkFitsRequest(b *testing.B) {
+	nodeInfo := framework.NewNodeInfo()
+	nodeInfo.SetNode(&v1.Node{
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceCPU:                   resource.MustParse("16"),
+				v1.ResourceMemory:                resource.MustParse("64Gi"),
+				v1.ResourcePods:                  resource.MustParse("110"),
+				v1.ResourceName("example.com/a"): resource.MustParse("8"),
+				v1.ResourceName("example.com/b"): resource.MustParse("8"),
+			},
+		},
+	})
+	podRequest := &framework.Resource{
+		MilliCPU: 1000,
+		Memory:   1 << 30,
+		ScalarResources: map[v1.ResourceName]int64{
+			"example.com/a": 1,
+			"example.com/b": 1,
+		},
+	}
+	pod := &v1.Pod{}
+	opts := ResourceRequestsOptions{}
+
+	benchmarks := []struct {
+		name             string
+		ignoredResources sets.Set[string]
+		ignoredGroups    sets.Set[string]
+	}{
+		{
+			name:             "EmptyIgnoreSets",
+			ignoredResources: sets.New[string](),
+			ignoredGroups:    sets.New[string](),
+		},
+		{
+			name:             "NonMatchingIgnoredExtendedResources",
+			ignoredResources: sets.New("example.com/c"),
+		},
+		{
+			name:             "MatchingIgnoredExtendedResources",
+			ignoredResources: sets.New("example.com/a"),
+		},
+		{
+			name:          "NonMatchingIgnoredResourceGroups",
+			ignoredGroups: sets.New("other.io"),
+		},
+		{
+			name:          "MatchingIgnoredResourceGroups",
+			ignoredGroups: sets.New("example.com"),
+		},
+	}
+
+	for _, bm := range benchmarks {
+		b.Run(bm.name, func(b *testing.B) {
+			for b.Loop() {
+				if got := FitsRequest(podRequest, nodeInfo, bm.ignoredResources, bm.ignoredGroups, nil, opts, pod); len(got) != 0 {
+					b.Fatalf("expected pod to fit, got %+v", got)
+				}
+			}
+		})
+	}
 }
