@@ -1919,6 +1919,11 @@ func (f *frameworkImpl) RunPlacementScorePlugins(ctx context.Context, state fwk.
 	if err := errCh.Receive(); err != nil {
 		return nil, fwk.AsStatus(fmt.Errorf("applying score defaultWeights on PlacementScore plugins: %w", err))
 	}
+	// Parallelizer stops handing out work once ctx is done without reporting it,
+	// which leaves entries of allPlacementPluginScores unset.
+	if err := ctx.Err(); err != nil {
+		return nil, fwk.AsStatus(fmt.Errorf("running PlacementScore plugins: %w", err))
+	}
 
 	return allPlacementPluginScores, nil
 }
