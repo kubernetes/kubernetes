@@ -291,29 +291,27 @@ func (h *HTTPExtender) Filter(
 		return nil, nil, nil, errors.New(result.Error)
 	}
 
+	var filteredNames []string
 	if h.nodeCacheCapable && result.NodeNames != nil {
-		nodeResult = make([]fwk.NodeInfo, len(*result.NodeNames))
-		for i, nodeName := range *result.NodeNames {
-			if n, ok := fromNodeName[nodeName]; ok {
-				nodeResult[i] = n
-			} else {
-				return nil, nil, nil, fmt.Errorf(
-					"extender %q claims a filtered node %q which is not found in the input node list",
-					h.extenderURL, nodeName)
-			}
-		}
+		filteredNames = *result.NodeNames
 	} else if result.Nodes != nil {
-		nodeResult = make([]fwk.NodeInfo, len(result.Nodes.Items))
+		filteredNames = make([]string, 0, len(result.Nodes.Items))
 		for i := range result.Nodes.Items {
-			nodeName := result.Nodes.Items[i].Name
-			if n, ok := fromNodeName[nodeName]; ok {
-				// Keep the snapshot NodeInfo (pods, requested resources).
-				nodeResult[i] = n
-			} else {
+			filteredNames = append(filteredNames, result.Nodes.Items[i].Name)
+		}
+	}
+	if filteredNames != nil {
+		// Reuse the snapshot NodeInfo (pods, requested resources) for every
+		// node the extender kept, whichever form the result came back in.
+		nodeResult = make([]fwk.NodeInfo, len(filteredNames))
+		for i, nodeName := range filteredNames {
+			n, ok := fromNodeName[nodeName]
+			if !ok {
 				return nil, nil, nil, fmt.Errorf(
 					"extender %q claims a filtered node %q which is not found in the input node list",
 					h.extenderURL, nodeName)
 			}
+			nodeResult[i] = n
 		}
 	}
 
