@@ -561,26 +561,20 @@ func (jm *ControllerV2) syncCronJob(
 		// The only time this should happen is if queue is filled after restart.
 		// Otherwise, the queue is always suppose to trigger sync function at the time of
 		// the scheduled time, that will give atleast 1 unmet time schedule
-		logger.V(4).Info("No unmet start times", "cronjob", klog.KObj(cronJob))
-		t := nextScheduleTimeDuration(cronJob, now, sched)
-		return t, updateStatus, nil
-	}
+		if missedTime := missedScheduleTime(cronJob, now, sched); missedTime != nil {
+			logger.V(4).Info("Missed starting window", "cronjob", klog.KObj(cronJob))
+			jm.recorder.Eventf(cronJob, corev1.EventTypeWarning, "MissSchedule", "Missed scheduled time to start a job: %s", missedTime.UTC().Format(time.RFC1123Z))
 
-	tooLate := false
-	if cronJob.Spec.StartingDeadlineSeconds != nil {
-		tooLate = scheduledTime.Add(time.Second * time.Duration(*cronJob.Spec.StartingDeadlineSeconds)).Before(now)
-	}
-	if tooLate {
-		logger.V(4).Info("Missed starting window", "cronjob", klog.KObj(cronJob))
-		jm.recorder.Eventf(cronJob, corev1.EventTypeWarning, "MissSchedule", "Missed scheduled time to start a job: %s", scheduledTime.UTC().Format(time.RFC1123Z))
-
-		// TODO: Since we don't set LastScheduleTime when not scheduling, we are going to keep noticing
-		// the miss every cycle.  In order to avoid sending multiple events, and to avoid processing
-		// the cj again and again, we could set a Status.LastMissedTime when we notice a miss.
-		// Then, when we call getRecentUnmetScheduleTimes, we can take max(creationTimestamp,
-		// Status.LastScheduleTime, Status.LastMissedTime), and then so we won't generate
-		// and event the next time we process it, and also so the user looking at the status
-		// can see easily that there was a missed execution.
+			// TODO: Since we don't set LastScheduleTime when not scheduling, we are going to keep noticing
+			// the miss every cycle.  In order to avoid sending multiple events, and to avoid processing
+			// the cj again and again, we could set a Status.LastMissedTime when we notice a miss.
+			// Then, when we call getRecentUnmetScheduleTimes, we can take max(creationTimestamp,
+			// Status.LastScheduleTime, Status.LastMissedTime), and then so we won't generate
+			// and event the next time we process it, and also so the user looking at the status
+			// can see easily that there was a missed execution.
+		} else {
+			logger.V(4).Info("No unmet start times", "cronjob", klog.KObj(cronJob))
+		}
 		t := nextScheduleTimeDuration(cronJob, now, sched)
 		return t, updateStatus, nil
 	}
