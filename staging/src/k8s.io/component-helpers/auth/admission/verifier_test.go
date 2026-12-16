@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/rest"
@@ -318,6 +319,71 @@ func TestVerifier_SubresourceKindAndObjectGroups(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatalf("valid subresource request denied: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckRawObjectMatchesAdmittedKind(t *testing.T) {
+	admittedKind := schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
+
+	for _, tc := range []struct {
+		name       string
+		raw        string
+		wantErrMsg string
+	}{
+		{
+			name: "accepts matching canonical type metadata",
+			raw:  `{"apiVersion":"apps/v1","kind":"Deployment"}`,
+		},
+		{
+			name: "accepts matching type metadata with other object fields",
+			raw:  `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"example"},"spec":{"replicas":1}}`,
+		},
+		{
+			name:       "rejects duplicate apiVersion even when last value matches admitted group",
+			raw:        `{"apiVersion":"rbac.authorization.k8s.io/v1","apiVersion":"apps/v1","kind":"Deployment"}`,
+			wantErrMsg: `object is undecodable: strict decoding error: duplicate field "apiVersion"`,
+		},
+		{
+			name:       "rejects duplicate kind even when last value matches admitted kind",
+			raw:        `{"apiVersion":"apps/v1","kind":"StatefulSet","kind":"Deployment"}`,
+			wantErrMsg: `object is undecodable: strict decoding error: duplicate field "kind"`,
+		},
+		{
+			name:       "rejects unauthorized canonical type metadata",
+			raw:        `{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding"}`,
+			wantErrMsg: "object GVK rbac.authorization.k8s.io/v1, Kind=ClusterRoleBinding differs from the admitted kind",
+		},
+		{
+			name:       "rejects uppercase apiVersion shadow of unauthorized group",
+			raw:        `{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Deployment","APIVERSION":"apps/v1"}`,
+			wantErrMsg: "object GVK rbac.authorization.k8s.io/v1, Kind=Deployment differs from the admitted kind",
+		},
+		{
+			name:       "rejects uppercase kind shadow of mismatched kind",
+			raw:        `{"apiVersion":"apps/v1","kind":"StatefulSet","KIND":"Deployment"}`,
+			wantErrMsg: "object GVK apps/v1, Kind=StatefulSet differs from the admitted kind",
+		},
+		{
+			name:       "rejects uppercase type metadata shadows of unauthorized object",
+			raw:        `{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","APIVERSION":"apps/v1","KIND":"Deployment"}`,
+			wantErrMsg: "object GVK rbac.authorization.k8s.io/v1, Kind=ClusterRoleBinding differs from the admitted kind",
+		},
+		{
+			name:       "rejects Kelvin sign shadow of mismatched kind",
+			raw:        `{"apiVersion":"apps/v1","kind":"StatefulSet","\u212aind":"Deployment"}`,
+			wantErrMsg: "object GVK apps/v1, Kind=StatefulSet differs from the admitted kind",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkRawObjectMatchesAdmittedKind("object", []byte(tc.raw), admittedKind)
+			if tc.wantErrMsg == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err == nil || err.Error() != tc.wantErrMsg {
+				t.Fatalf("error = %v, want %q", err, tc.wantErrMsg)
 			}
 		})
 	}

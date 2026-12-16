@@ -18,7 +18,6 @@ package admission
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
+	kjson "sigs.k8s.io/json"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -348,8 +348,13 @@ func checkRawObjectMatchesAdmittedKind(name string, raw []byte, admittedKind sch
 		return nil
 	}
 	var tm metav1.TypeMeta
-	if err := json.Unmarshal(raw, &tm); err != nil {
+	// TypeMeta intentionally ignores the object's other fields.
+	strictErrs, err := kjson.UnmarshalStrict(raw, &tm, kjson.DisallowDuplicateFields)
+	if err != nil {
 		return fmt.Errorf("%s is undecodable: %w", name, err)
+	}
+	if len(strictErrs) > 0 {
+		return fmt.Errorf("%s is undecodable: %w", name, runtime.NewStrictDecodingError(strictErrs))
 	}
 	gv, err := schema.ParseGroupVersion(tm.APIVersion)
 	if err != nil {
