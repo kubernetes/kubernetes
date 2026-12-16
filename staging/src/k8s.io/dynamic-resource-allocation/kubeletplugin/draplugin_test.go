@@ -22,6 +22,7 @@ import (
 	"net"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
+	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 )
 
 // stubPlugin implements the minimal [DRAPlugin] interface and opts out of
@@ -429,5 +431,32 @@ func TestMinHealthCheckTimeout(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tc.want, minHealthCheckTimeout(tc.report))
 		})
+	}
+}
+
+// TestRegistrationServerStatusRace verifies that concurrent calls to
+// [Helper.RegistrationStatus] and [registrationServer.NotifyRegistrationStatus] do
+// not race and that a status sent by the kubelet can be read back.
+func TestRegistrationServerStatusRace(t *testing.T) {
+	d := &Helper{registrar: &nodeRegistrar{}}
+	ctx := t.Context()
+	status := &registerapi.RegistrationStatus{PluginRegistered: true}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			_, _ = d.registrar.NotifyRegistrationStatus(ctx, status)
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			d.RegistrationStatus()
+		}
+	})
+	wg.Wait()
+
+	got := d.RegistrationStatus()
+	if got == nil || !got.PluginRegistered {
+		t.Fatalf("expected a registered status, got %+v", got)
 	}
 }

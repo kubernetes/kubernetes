@@ -1290,8 +1290,7 @@ func (d *Helper) RegistrationStatus() *registerapi.RegistrationStatus {
 	if d.registrar == nil {
 		return nil
 	}
-	// TODO: protect against concurrency issues.
-	return d.registrar.status
+	return d.registrar.status.Load()
 }
 
 // SetGetInfoError configures the registration server to make
