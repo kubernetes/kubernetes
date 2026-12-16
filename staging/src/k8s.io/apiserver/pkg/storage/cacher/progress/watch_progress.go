@@ -23,7 +23,6 @@ import (
 
 	"google.golang.org/grpc/metadata"
 
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/storage"
 	etcdfeature "k8s.io/apiserver/pkg/storage/feature"
@@ -32,20 +31,16 @@ import (
 	"k8s.io/utils/clock"
 )
 
-const (
-	// progressRequestPeriod determines period of requesting progress
-	// from etcd when there is a request waiting for watch cache to be fresh.
-	progressRequestPeriod = 100 * time.Millisecond
-)
+// progressRequestPeriod limits retries while readers are still waiting.
+const progressRequestPeriod = 100 * time.Millisecond
 
 func NewConditionalProgressRequester(requestWatchProgress WatchProgressRequester, clock TickerFactory, contextMetadata metadata.MD) *ConditionalProgressRequester {
-	pr := &ConditionalProgressRequester{
+	return &ConditionalProgressRequester{
 		clock:                clock,
 		requestWatchProgress: requestWatchProgress,
 		contextMetadata:      contextMetadata,
+		requestCh:            make(chan struct{}, 1),
 	}
-	pr.cond = sync.NewCond(&pr.mux)
-	return pr
 }
 
 type WatchProgressRequester func(ctx context.Context) error
@@ -54,17 +49,16 @@ type TickerFactory interface {
 	NewTimer(time.Duration) clock.Timer
 }
 
-// ConditionalProgressRequester will request progress notification if there
-// is a request waiting for watch cache to be fresh.
+// ConditionalProgressRequester requests progress when the first reader starts
+// waiting for the watch cache to catch up and retries while readers remain.
 type ConditionalProgressRequester struct {
 	clock                TickerFactory
 	requestWatchProgress WatchProgressRequester
 	contextMetadata      metadata.MD
 
-	mux     sync.Mutex
-	cond    *sync.Cond
-	waiting int
-	stopped bool
+	mux       sync.Mutex
+	requestCh chan struct{}
+	waiting   int
 }
 
 func (pr *ConditionalProgressRequester) Run(stopCh <-chan struct{}) {
@@ -72,49 +66,43 @@ func (pr *ConditionalProgressRequester) Run(stopCh <-chan struct{}) {
 	if pr.contextMetadata != nil {
 		ctx = metadata.NewOutgoingContext(ctx, pr.contextMetadata)
 	}
-	go func() {
-		defer utilruntime.HandleCrashWithContext(ctx)
-		<-stopCh
-		pr.mux.Lock()
-		defer pr.mux.Unlock()
-		pr.stopped = true
-		pr.cond.Signal()
-	}()
 	timer := pr.clock.NewTimer(progressRequestPeriod)
 	defer timer.Stop()
 	for {
-		stopped := func() bool {
-			pr.mux.Lock()
-			defer pr.mux.Unlock()
-			for pr.waiting == 0 && !pr.stopped {
-				pr.cond.Wait()
+		select {
+		case <-stopCh:
+			return
+		case <-pr.requestCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C():
+				default:
+				}
 			}
-			return pr.stopped
-		}()
-		if stopped {
+		case <-timer.C():
+		}
+		if ctx.Err() != nil {
 			return
 		}
 
+		pr.mux.Lock()
+		// A retry and the first waiter of a new batch may be ready together.
+		// One progress request covers all readers registered so far.
 		select {
-		case <-timer.C():
-			shouldRequest := func() bool {
-				pr.mux.Lock()
-				defer pr.mux.Unlock()
-				return pr.waiting > 0 && !pr.stopped
-			}()
-			if !shouldRequest {
-				timer.Reset(0)
-				continue
+		case <-pr.requestCh:
+		default:
+		}
+		waiting := pr.waiting > 0
+		pr.mux.Unlock()
+		if !waiting {
+			continue
+		}
+
+		timer.Reset(progressRequestPeriod)
+		if etcdfeature.DefaultFeatureSupportChecker.Supports(storage.RequestWatchProgress) {
+			if err := pr.requestWatchProgress(ctx); err != nil {
+				klog.V(4).InfoS("Error requesting bookmark", "err", err)
 			}
-			timer.Reset(progressRequestPeriod)
-			if etcdfeature.DefaultFeatureSupportChecker.Supports(storage.RequestWatchProgress) {
-				err := pr.requestWatchProgress(ctx)
-				if err != nil {
-					klog.V(4).InfoS("Error requesting bookmark", "err", err)
-				}
-			}
-		case <-stopCh:
-			return
 		}
 	}
 }
@@ -122,12 +110,18 @@ func (pr *ConditionalProgressRequester) Run(stopCh <-chan struct{}) {
 func (pr *ConditionalProgressRequester) Add() {
 	pr.mux.Lock()
 	defer pr.mux.Unlock()
-	pr.waiting += 1
-	pr.cond.Signal()
+	pr.waiting++
+	// A new batch must not inherit the previous batch's retry delay.
+	if pr.waiting == 1 {
+		select {
+		case pr.requestCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (pr *ConditionalProgressRequester) Remove() {
 	pr.mux.Lock()
 	defer pr.mux.Unlock()
-	pr.waiting -= 1
+	pr.waiting--
 }

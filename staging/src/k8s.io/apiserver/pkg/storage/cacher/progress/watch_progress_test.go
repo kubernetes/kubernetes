@@ -20,6 +20,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -50,7 +51,8 @@ func (f *fakeFeatureSupportChecker) Supports(feature storage.Feature) bool {
 	return false
 }
 
-func TestConditionalProgressRequester(t *testing.T) {
+func enableProgressRequests(t *testing.T) *fakeFeatureSupportChecker {
+	t.Helper()
 	origChecker := etcdfeature.DefaultFeatureSupportChecker
 	checker := &fakeFeatureSupportChecker{}
 	checker.supported.Store(true)
@@ -59,6 +61,76 @@ func TestConditionalProgressRequester(t *testing.T) {
 		etcdfeature.DefaultFeatureSupportChecker = origChecker
 	})
 
+	return checker
+}
+
+func TestConditionalProgressRequesterNewWaiters(t *testing.T) {
+	enableProgressRequests(t)
+	synctest.Test(t, func(t *testing.T) {
+		pr := newTestConditionalProgressRequester(clock.RealClock{})
+		go pr.Run(t.Context().Done())
+
+		checkRequests := func(want int32) {
+			t.Helper()
+			synctest.Wait()
+			if got := pr.progressRequestsSentCount.Load(); got != want {
+				t.Fatalf("sent %d progress requests, want %d", got, want)
+			}
+		}
+
+		time.Sleep(2 * progressRequestPeriod)
+		pr.Add()
+		checkRequests(1)
+		pr.Remove()
+
+		// An unrelated write can make the next consistent GET wait for
+		// a newer revision well before the previous retry is due.
+		time.Sleep(time.Millisecond)
+		pr.Add()
+		checkRequests(2)
+		pr.Add()
+		pr.Remove()
+		time.Sleep(progressRequestPeriod - time.Millisecond)
+		checkRequests(2)
+		time.Sleep(time.Millisecond)
+		checkRequests(3)
+		pr.Remove()
+		time.Sleep(progressRequestPeriod)
+		checkRequests(3)
+	})
+}
+
+func TestConditionalProgressRequesterCoalescesRetry(t *testing.T) {
+	enableProgressRequests(t)
+	synctest.Test(t, func(t *testing.T) {
+		// Hold the first request until both its retry and a new waiter are ready.
+		release := make(chan struct{})
+		requests := 0
+		pr := NewConditionalProgressRequester(func(ctx context.Context) error {
+			requests++
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		}, clock.RealClock{}, nil)
+		go pr.Run(t.Context().Done())
+		pr.Add()
+		synctest.Wait()
+		pr.Remove()
+		pr.Add()
+		time.Sleep(progressRequestPeriod)
+		close(release)
+		synctest.Wait()
+		if requests != 2 {
+			t.Fatalf("sent %d progress requests, want 2", requests)
+		}
+		pr.Remove()
+	})
+}
+
+func TestConditionalProgressRequester(t *testing.T) {
+	checker := enableProgressRequests(t)
 	_, ctx := ktesting.NewTestContext(t)
 	logger := klog.FromContext(ctx)
 
