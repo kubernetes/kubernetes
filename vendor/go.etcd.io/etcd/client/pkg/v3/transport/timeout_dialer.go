@@ -15,22 +15,29 @@
 package transport
 
 import (
+	"context"
 	"net"
 	"time"
 )
 
-type rwTimeoutDialer struct {
-	wtimeoutd  time.Duration
-	rdtimeoutd time.Duration
-	net.Dialer
-}
+type dialContextFunc func(context.Context, string, string) (net.Conn, error)
 
-func (d *rwTimeoutDialer) Dial(network, address string) (net.Conn, error) {
-	conn, err := d.Dialer.Dial(network, address)
-	tconn := &timeoutConn{
-		readTimeout:  d.rdtimeoutd,
-		writeTimeout: d.wtimeoutd,
-		Conn:         conn,
+// withTimeouts wraps dial so that the connections it returns apply the read
+// and write timeouts. Wrapping the configured dial function, rather than
+// building another dialer, keeps every dialer option of NewTransport.
+func withTimeouts(dial dialContextFunc, rdtimeoutd, wtimeoutd time.Duration) dialContextFunc {
+	if rdtimeoutd == 0 && wtimeoutd == 0 {
+		return dial
 	}
-	return tconn, err
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &timeoutConn{
+			readTimeout:  rdtimeoutd,
+			writeTimeout: wtimeoutd,
+			Conn:         conn,
+		}, nil
+	}
 }
