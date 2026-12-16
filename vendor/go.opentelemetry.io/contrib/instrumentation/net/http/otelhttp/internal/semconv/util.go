@@ -15,7 +15,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	semconvNew "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconvNew "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // SplitHostPort splits a network address hostport of the form "host",
@@ -26,33 +26,43 @@ import (
 // An empty host is returned if it is not provided or unparsable. A negative
 // port is returned if it is not provided or unparsable.
 func SplitHostPort(hostport string) (host string, port int) {
+	host, port, _ = splitHostPort(hostport)
+	return host, port
+}
+
+// splitHostPort splits hostport into host and port and reports whether an
+// explicit non-empty port was present (even if invalid or out of range).
+func splitHostPort(hostport string) (host string, port int, hasPort bool) {
 	port = -1
 
 	if strings.HasPrefix(hostport, "[") {
 		addrEnd := strings.LastIndexByte(hostport, ']')
 		if addrEnd < 0 {
 			// Invalid hostport.
-			return host, port
+			return host, port, false
 		}
 		if i := strings.LastIndexByte(hostport[addrEnd:], ':'); i < 0 {
 			host = hostport[1:addrEnd]
-			return host, port
+			return host, port, false
 		}
 	} else if !strings.Contains(hostport, ":") {
 		host = hostport
-		return host, port
+		return host, port, false
 	}
 
 	host, pStr, err := net.SplitHostPort(hostport)
 	if err != nil {
-		return host, port
+		return host, port, false
+	}
+	if pStr == "" {
+		return host, port, false
 	}
 
 	p, err := strconv.ParseUint(pStr, 10, 16)
 	if err != nil {
-		return host, port
+		return host, port, true
 	}
-	return host, int(p)
+	return host, int(p), true
 }
 
 func requiredHTTPPort(https bool, port int) int { //nolint:revive // ignore linter
@@ -75,11 +85,16 @@ func serverClientIP(xForwardedFor string) string {
 	return xForwardedFor
 }
 
-func httpRoute(pattern string) string {
+// HTTPRoute returns the route path from an HTTP pattern.
+func HTTPRoute(pattern string) string {
 	if idx := strings.IndexByte(pattern, '/'); idx >= 0 {
 		return pattern[idx:]
 	}
 	return ""
+}
+
+func httpRoute(pattern string) string {
+	return HTTPRoute(pattern)
 }
 
 func netProtocol(proto string) (name, version string) {
@@ -107,6 +122,14 @@ var methodLookup = map[string]attribute.KeyValue{
 	http.MethodPost:    semconvNew.HTTPRequestMethodPost,
 	http.MethodPut:     semconvNew.HTTPRequestMethodPut,
 	http.MethodTrace:   semconvNew.HTTPRequestMethodTrace,
+}
+
+func httpMethodSpanName(method string) string {
+	method = strings.ToUpper(method)
+	if _, ok := methodLookup[method]; !ok {
+		return "HTTP"
+	}
+	return method
 }
 
 func handleErr(err error) {

@@ -35,10 +35,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"text/template"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"golang.org/x/time/rate"
 
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -2061,6 +2063,44 @@ func TestToken(t *testing.T) {
 				"username": "jane",
 				"exp": %d
 			}`, valid.Unix()),
+			want: &user.DefaultInfo{
+				Name: "jane",
+			},
+		},
+		{
+			name: "mldsa-44-remote-keys",
+			options: Options{
+				JWTAuthenticator: apiserver.JWTAuthenticator{
+					Issuer: apiserver.Issuer{
+						URL:          "https://auth.example.com",
+						DiscoveryURL: "{{.URL}}/.well-known/openid-configuration",
+						Audiences:    []string{"my-client"},
+					},
+					ClaimMappings: apiserver.ClaimMappings{
+						Username: apiserver.PrefixedClaimOrExpression{
+							Claim:  "username",
+							Prefix: new(""),
+						},
+					},
+				},
+				SupportedSigningAlgs: []string{"ML-DSA-44"},
+				now:                  func() time.Time { return now },
+			},
+			signingKey: loadMLDSAPrivKey(t, "testdata/mldsa_1.pem", jose.MLDSA44),
+			pubKeys: []*jose.JSONWebKey{
+				loadMLDSAKey(t, "testdata/mldsa_1.pem", jose.MLDSA44),
+			},
+			claims: fmt.Sprintf(`{
+				"iss": "https://auth.example.com",
+				"aud": "my-client",
+				"username": "jane",
+				"exp": %d
+			}`, valid.Unix()),
+			openIDConfig: `{
+					"issuer": "https://auth.example.com",
+					"jwks_uri": "{{.URL}}/.testing/keys"
+			}`,
+			fetchKeysFromRemote: true,
 			want: &user.DefaultInfo{
 				Name: "jane",
 			},
@@ -5105,6 +5145,36 @@ func checkJWKSMetrics(t *testing.T, jwtIssuerHash string, expectedJWKSHash strin
 	if ts == 0 {
 		t.Fatalf("failed to get the timestamp")
 	}
+}
+
+type okTransport struct{ requests int }
+
+func (o *okTransport) RoundTrip(_ *http.Request) (*http.Response, error) {
+	o.requests++
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func TestRateLimitedRoundTripper(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := &okTransport{}
+		rt := &rateLimitedRoundTripper{base: base, limiter: rate.NewLimiter(rate.Limit(0.1), 3)}
+
+		for range 10 {
+			_, _ = rt.RoundTrip(&http.Request{})
+		}
+		if base.requests != 3 {
+			t.Errorf("got %d requests, want the burst of 3", base.requests)
+		}
+
+		// a refused request must not use up a later token
+		time.Sleep(10 * time.Second)
+		for range 10 {
+			_, _ = rt.RoundTrip(&http.Request{})
+		}
+		if base.requests != 4 {
+			t.Errorf("got %d requests after 10s, want 4", base.requests)
+		}
+	})
 }
 
 type errTransport string

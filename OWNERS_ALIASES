@@ -357,6 +357,7 @@ aliases:
     - thockin
     - liggitt
     - jpbetz
+    - soltysh
   # subsets of api-approvers by sig area to help focus approval requests to those with domain knowledge
   sig-api-machinery-api-approvers:
     - deads2k
@@ -365,12 +366,14 @@ aliases:
   sig-apps-api-approvers:
     - deads2k
     - liggitt
+    - soltysh
   sig-auth-api-approvers:
     - deads2k
     - liggitt
   sig-cli-api-approvers:
     - deads2k
     - liggitt
+    - soltysh
   sig-cloud-provider-api-approvers:
     - liggitt
     - thockin
@@ -395,8 +398,9 @@ aliases:
     - danwinship
     - thockin
   sig-scheduling-api-approvers:
-    - msau42
+    - liggitt
     - thockin
+    - soltysh
   sig-security-approvers:
     - IanColdwater
     - tabbysable

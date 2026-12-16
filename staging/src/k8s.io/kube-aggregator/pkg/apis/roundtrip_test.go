@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
+	"k8s.io/apimachinery/pkg/api/apitesting/protobuf"
 	"k8s.io/apimachinery/pkg/api/apitesting/roundtrip"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -40,4 +41,12 @@ func TestRoundtripToUnstructured(t *testing.T) {
 		apiregistrationv1beta1.SchemeGroupVersion.WithKind("PatchOptions"),
 		apiregistrationv1beta1.SchemeGroupVersion.WithKind("UpdateOptions"),
 	), nil)
+}
+
+func TestProtobufStructTagWireTypes(t *testing.T) {
+	scheme := runtime.NewScheme()
+	install.Install(scheme)
+	for _, err := range protobuf.VerifyStructTagWireTypes(scheme) {
+		t.Error(err)
+	}
 }

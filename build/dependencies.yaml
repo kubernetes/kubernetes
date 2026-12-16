@@ -6,7 +6,7 @@ dependencies:
 
   # CNI plugins
   - name: "cni"
-    version: 1.9.1
+    version: 1.10.0
     refPaths:
     - path: cluster/gce/config-common.sh
       match: WINDOWS_CNI_VERSION=
@@ -71,7 +71,7 @@ dependencies:
 
   # agnhost - E2E test image
   - name: "agnhost"
-    version: 2.67.0
+    version: 2.68.0
     refPaths:
     - path: test/utils/image/manifest.go
       match: configs\[Agnhost\] = Config{list\.PromoterE2eRegistry, "agnhost", "\d+\.\d+\.\d+"}

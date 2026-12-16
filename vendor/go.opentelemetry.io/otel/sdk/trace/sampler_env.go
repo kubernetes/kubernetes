@@ -22,28 +22,12 @@ const (
 	samplerParentBasedTraceIDRatio = "parentbased_traceidratio"
 )
 
-type errUnsupportedSampler string
-
-func (e errUnsupportedSampler) Error() string {
-	return "unsupported sampler: " + string(e)
-}
-
 var (
+	errUnsupportedSampler         = errors.New("unsupported sampler")
+	errInvalidSamplerArg          = errors.New("parsing sampler argument: invalid number")
 	errNegativeTraceIDRatio       = errors.New("invalid trace ID ratio: less than 0.0")
 	errGreaterThanOneTraceIDRatio = errors.New("invalid trace ID ratio: greater than 1.0")
 )
-
-type samplerArgParseError struct {
-	parseErr error
-}
-
-func (e samplerArgParseError) Error() string {
-	return "parsing sampler argument: " + e.parseErr.Error()
-}
-
-func (e samplerArgParseError) Unwrap() error {
-	return e.parseErr
-}
 
 func samplerFromEnv() (Sampler, error) {
 	sampler := strings.ToLower(strings.TrimSpace(os.Getenv(tracesSamplerKey)))
@@ -75,14 +59,14 @@ func samplerFromEnv() (Sampler, error) {
 		ratio, err := parseTraceIDRatio(samplerArg)
 		return ParentBased(ratio), err
 	default:
-		return nil, errUnsupportedSampler(sampler)
+		return nil, errUnsupportedSampler
 	}
 }
 
 func parseTraceIDRatio(arg string) (Sampler, error) {
 	v, err := strconv.ParseFloat(arg, 64)
 	if err != nil {
-		return TraceIDRatioBased(1.0), samplerArgParseError{err}
+		return TraceIDRatioBased(1.0), errInvalidSamplerArg
 	}
 	if v < 0.0 {
 		return TraceIDRatioBased(1.0), errNegativeTraceIDRatio

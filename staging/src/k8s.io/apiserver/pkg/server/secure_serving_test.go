@@ -1,5 +1,3 @@
-//go:build go1.27
-
 /*
 Copyright The Kubernetes Authors.
 

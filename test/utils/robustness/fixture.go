@@ -217,6 +217,9 @@ func (f *RobustnessTestFixture) AssertEventually(name string, fn Invariant, time
 
 // WaitUntilSettled blocks until the controller has issued at least one mutating
 // request through the wrapped client and then gone write-idle for quietWindow.
+// A fired InjectDelay counts as activity until it releases: a controller held
+// back by a stalled watch or cache is idle but not settled, so the quiet window
+// restarts when the stall ends.
 func (f *RobustnessTestFixture) WaitUntilSettled(quietWindow, timeout time.Duration) bool {
 	f.tCtx.Helper()
 	deadline := time.Now().Add(timeout)
@@ -240,8 +243,11 @@ func (f *RobustnessTestFixture) WaitUntilSettled(quietWindow, timeout time.Durat
 			if f.activity.mutations.Load() == 0 {
 				continue
 			}
-			idle := time.Since(time.Unix(0, f.activity.lastMutation.Load()))
-			if idle >= quietWindow {
+			lastActivity := time.Unix(0, f.activity.lastMutation.Load())
+			if stallEnd := f.registry.BlockingFaultDeadline(); stallEnd.After(lastActivity) {
+				lastActivity = stallEnd
+			}
+			if time.Since(lastActivity) >= quietWindow {
 				return true
 			}
 		}

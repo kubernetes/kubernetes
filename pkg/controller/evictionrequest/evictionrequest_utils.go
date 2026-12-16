@@ -231,13 +231,23 @@ func hasEvictionIntent(targetEvictionRequests []*lifecyclev1alpha1.EvictionReque
 	return false
 }
 
-func evictionRequestAsOwnerReference(evictionRequest *lifecyclev1alpha1.EvictionRequest) *metav1ac.OwnerReferenceApplyConfiguration {
+func evictionRequestAsOwnerReference(evictionRequest *lifecyclev1alpha1.EvictionRequest) metav1.OwnerReference {
 	gvk := lifecyclev1alpha1.SchemeGroupVersion.WithKind("EvictionRequest")
+	return metav1.OwnerReference{
+		APIVersion: gvk.GroupVersion().String(),
+		Kind:       gvk.Kind,
+		Name:       evictionRequest.Name,
+		UID:        evictionRequest.UID,
+	}
+}
+
+func evictionRequestAsOwnerReferenceApply(evictionRequest *lifecyclev1alpha1.EvictionRequest) *metav1ac.OwnerReferenceApplyConfiguration {
+	ref := evictionRequestAsOwnerReference(evictionRequest)
 	return metav1ac.OwnerReference().
-		WithKind(gvk.Kind).
-		WithAPIVersion(gvk.GroupVersion().String()).
-		WithName(evictionRequest.Name).
-		WithUID(evictionRequest.UID)
+		WithKind(ref.Kind).
+		WithAPIVersion(ref.APIVersion).
+		WithName(ref.Name).
+		WithUID(ref.UID)
 }
 
 func computeEvictionLabels(eviction *lifecyclev1alpha1.Eviction, target targetInfo, targetEvictionRequests []*lifecyclev1alpha1.EvictionRequest) map[string]string {

@@ -28,6 +28,7 @@ import (
 	"go.uber.org/zap"
 
 	bolt "go.etcd.io/bbolt"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 	"go.etcd.io/etcd/client/pkg/v3/verify"
 )
 
@@ -121,6 +122,9 @@ type backend struct {
 
 	stopc chan struct{}
 	donec chan struct{}
+
+	// fsyncDir syncs a directory. Defrag uses it to make its rename durable.
+	fsyncDir func(dir string) error
 
 	hooks Hooks
 
@@ -224,6 +228,7 @@ func newBackend(bcfg BackendConfig) *backend {
 		batchInterval: bcfg.BatchInterval,
 		batchLimit:    bcfg.BatchLimit,
 		mlock:         bcfg.Mlock,
+		fsyncDir:      fsyncDBDir,
 
 		readTx: &readTx{
 			baseReadTx: baseReadTx{
@@ -580,6 +585,11 @@ func (b *backend) defrag() error {
 	if err != nil {
 		b.lg.Fatal("failed to rename tmp database", zap.Error(err))
 	}
+	// The rename is durable only once the directory is synced. Until then a crash
+	// can bring back the pre-defrag db at dbp, without the writes made after defrag.
+	if err = b.fsyncDir(filepath.Dir(dbp)); err != nil {
+		b.lg.Fatal("failed to fsync database directory", zap.String("path", filepath.Dir(dbp)), zap.Error(err))
+	}
 
 	b.db, err = bolt.Open(dbp, 0o600, b.bopts)
 	if err != nil {
@@ -611,6 +621,17 @@ func (b *backend) defrag() error {
 		zap.Duration("took", took),
 	)
 	return nil
+}
+
+// fsyncDBDir syncs dir so that a rename into it is durable. On Linux, syncing a
+// file alone does not necessarily persist the directory entry that names it.
+func fsyncDBDir(dir string) error {
+	d, err := fileutil.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return fileutil.Fsync(d)
 }
 
 func defragdb(odb, tmpdb *bolt.DB, limit int) error {

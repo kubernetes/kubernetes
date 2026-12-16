@@ -1615,8 +1615,8 @@ type CgroupNamespace struct {
 	// CONTAINER creates a new cgroup namespace for each container, rooted at the container's own cgroup.
 	// POD is not supported, as a cgroup namespace shared by all containers in a pod would be rooted at
 	// the cgroup of one of the containers, not at the cgroup of each container.
-	// The runtime MUST fail container creation for POD or TARGET, and for NODE with CGROUP_MOUNT_MODE_READ_WRITE
-	// when the container is not privileged.
+	// The runtime MUST fail container creation for POD or TARGET, for NODE with CGROUP_MOUNT_MODE_READ_WRITE
+	// when the container is not privileged, and for NODE when the user namespace mode is POD.
 	Mode          NamespaceMode `protobuf:"varint,1,opt,name=mode,proto3,enum=runtime.v1.NamespaceMode" json:"mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1686,7 +1686,8 @@ type NamespaceOption struct {
 	// do not set a user namespace.
 	UsernsOptions *UserNamespace `protobuf:"bytes,5,opt,name=userns_options,json=usernsOptions,proto3" json:"userns_options,omitempty"`
 	// CgroupnsOptions for this container.
-	// The struct must be nil for LinuxSandboxSecurityContext.
+	// The struct must be nil for LinuxSandboxSecurityContext. The runtime MUST fail
+	// RunPodSandbox if the struct is not nil for LinuxSandboxSecurityContext.
 	// If the struct is nil for LinuxContainerSecurityContext, the runtime's default mode
 	// must be applied for backward compatibility.
 	CgroupnsOptions *CgroupNamespace `protobuf:"bytes,6,opt,name=cgroupns_options,json=cgroupnsOptions,proto3" json:"cgroupns_options,omitempty"`
@@ -9668,7 +9669,8 @@ type RuntimeHandlerFeatures struct {
 	// in Kubernetes. This means support for both, user namespaces and idmap mounts.
 	UserNamespaces bool `protobuf:"varint,2,opt,name=user_namespaces,json=userNamespaces,proto3" json:"user_namespaces,omitempty"`
 	// cgroup_namespaces is set to true if the runtime handler supports CONTAINER and NODE for
-	// privileged and non-privileged containers, and fails container creation otherwise.
+	// privileged and non-privileged containers, subject to the restrictions documented in
+	// CgroupNamespace.Mode, and fails container creation otherwise.
 	CgroupNamespaces bool `protobuf:"varint,3,opt,name=cgroup_namespaces,json=cgroupNamespaces,proto3" json:"cgroup_namespaces,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/ktesting"
 	clientset "k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	restclient "k8s.io/client-go/rest"
@@ -482,6 +483,34 @@ func TestBlockingFaultIsRecordedBeforeBlocking(t *testing.T) {
 	<-done
 	if elapsed := time.Since(start); elapsed < stall {
 		t.Errorf("block released after %v; want at least %v", elapsed, stall)
+	}
+}
+
+// TestWaitUntilSettledWaitsOutStall verifies a controller that goes write-idle
+// because an injected stall holds it back is not reported as settled until the
+// stall has released and a full quiet window has passed after it.
+func TestWaitUntilSettledWaitsOutStall(t *testing.T) {
+	const (
+		stall       = 600 * time.Millisecond
+		quietWindow = 300 * time.Millisecond
+	)
+	tCtx := ktesting.Init(t)
+	reg := NewFaultRegistry()
+	reg.Register(FaultRule{Name: "stall", Match: ClientMatch{Verbs: []string{VerbWatch}, Resource: "pods"}, Condition: TriggerOnOccurrence(1), Action: InjectDelay{Duration: stall}})
+	f := &RobustnessTestFixture{tCtx: tCtx, registry: reg, ctx: tCtx, activity: &activityTracker{}}
+
+	f.activity.recordMutation()
+	start := time.Now()
+	go reg.ResolveWatchEvent(tCtx, ClientFacts{Verb: VerbWatch, Resource: "pods", Name: "p"})
+	for reg.GetHitCount("stall") == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if !f.WaitUntilSettled(quietWindow, 5*time.Second) {
+		t.Fatal("WaitUntilSettled() = false; want true once the stall released and the quiet window passed")
+	}
+	if elapsed, want := time.Since(start), stall+quietWindow; elapsed < want {
+		t.Errorf("WaitUntilSettled() returned after %v; want at least %v (stall plus quiet window)", elapsed, want)
 	}
 }
 

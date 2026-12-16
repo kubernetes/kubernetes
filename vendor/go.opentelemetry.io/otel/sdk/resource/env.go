@@ -5,6 +5,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -12,7 +13,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 const (
@@ -70,26 +71,27 @@ func constructOTResources(s string) (*Resource, error) {
 	}
 	pairs := strings.Split(s, ",")
 	var attrs []attribute.KeyValue
-	var invalid []string
+	var invalid bool
 	for _, p := range pairs {
 		k, v, found := strings.Cut(p, "=")
 		if !found {
-			invalid = append(invalid, p)
+			invalid = true
 			continue
 		}
 		key := strings.TrimSpace(k)
-		val, err := url.PathUnescape(strings.TrimSpace(v))
+		v = strings.TrimSpace(v)
+		val, err := url.PathUnescape(v)
 		if err != nil {
 			// Retain original value if decoding fails, otherwise it will be
 			// an empty string.
 			val = v
-			otel.Handle(err)
+			otel.Handle(errors.New("invalid percent-encoding in resource attribute value"))
 		}
 		attrs = append(attrs, attribute.String(key, val))
 	}
 	var err error
-	if len(invalid) > 0 {
-		err = fmt.Errorf("%w: %v", errMissingValue, invalid)
+	if invalid {
+		err = errMissingValue
 	}
 	return NewSchemaless(attrs...), err
 }

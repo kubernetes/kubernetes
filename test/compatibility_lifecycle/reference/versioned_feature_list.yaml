@@ -1236,6 +1236,10 @@
     lockToDefault: false
     preRelease: Beta
     version: "1.34"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "1.39"
 - name: KubeProxyIPVS
   versionedSpecs:
   - default: true
@@ -1949,6 +1953,10 @@
     lockToDefault: false
     preRelease: Beta
     version: "1.33"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "1.39"
 - name: ServiceAccountTokenMLDSA
   versionedSpecs:
   - default: false

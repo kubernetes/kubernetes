@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	genericfeatures "k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/quota/v1/generic"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/metadata"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/controller-manager/controller"
 	csitrans "k8s.io/csi-translation-lib"
@@ -643,7 +646,18 @@ func newGarbageCollectorController(ctx context.Context, controllerContext Contro
 	// Increase garbage collector controller's throughput: each object deletion takes two API calls,
 	// so to get |config.QPS| deletion rate we need to allow 2x more requests for this controller.
 	clientConnection := controllerContext.ComponentConfig.Generic.ClientConnection
-	metadataClient, err := controllerContext.ClientBuilder.WithRateLimits(clientConnection.QPS*2, int(clientConnection.Burst)).MetadataClient("generic-garbage-collector")
+	gcConfig, err := clientConfig(controllerContext.ClientBuilder.WithRateLimits(clientConnection.QPS*2, int(clientConnection.Burst)), "generic-garbage-collector")
+	if err != nil {
+		return nil, err
+	}
+	gcHTTPClient, err := restclient.HTTPClientFor(gcConfig)
+	if err != nil {
+		return nil, err
+	}
+	gcHTTPClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return fmt.Errorf("unexpected redirect to %q", req.URL.String())
+	}
+	metadataClient, err := metadata.NewForConfigAndClient(gcConfig, gcHTTPClient)
 	if err != nil {
 		return nil, err
 	}

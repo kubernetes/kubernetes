@@ -23,9 +23,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/endpoints/handlers/responsewriters"
-	apirequest "k8s.io/apiserver/pkg/endpoints/request"
 )
 
 // New returns an HTTP handler that is meant to be executed at the end of the delegation chain.
@@ -52,19 +50,8 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		}
 		err.ErrStatus.Details.RetryAfterSeconds = int32(5)
 
-		gv := schema.GroupVersion{Group: "unknown", Version: "unknown"}
-		requestInfo, ok := apirequest.RequestInfoFrom(req.Context())
-		if ok {
-			gv.Group = requestInfo.APIGroup
-			gv.Version = requestInfo.APIVersion
-		}
-		responsewriters.ErrorNegotiated(err, h.serializer, gv, rw, req)
+		responsewriters.ErrorNegotiated(err, h.serializer, metav1.Unversioned, rw, req)
 		return
-	}
-	gv := schema.GroupVersion{Group: "", Version: "v1"}
-	if requestInfo, ok := apirequest.RequestInfoFrom(req.Context()); ok {
-		gv.Group = requestInfo.APIGroup
-		gv.Version = requestInfo.APIVersion
 	}
 	notFoundErr := &apierrors.StatusError{
 		ErrStatus: metav1.Status{
@@ -74,5 +61,6 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			Message: "404 page not found",
 		},
 	}
-	responsewriters.ErrorNegotiated(notFoundErr, h.serializer, gv, rw, req)
+	// Status is unversioned: the encoder must not depend on the group and version of the request path.
+	responsewriters.ErrorNegotiated(notFoundErr, h.serializer, metav1.Unversioned, rw, req)
 }

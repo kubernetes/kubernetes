@@ -251,6 +251,8 @@ func (s *Server) ListenUnix(path string) (net.Listener, error) {
 func (s *Server) ServeOnListener(l net.Listener) error {
 	server := http.Server{
 		Handler: s.handler,
+		// Same limit as kube-apiserver, which gets Impersonate-Group headers one line per group.
+		MaxHeaderValueCount: 16384,
 	}
 	return server.Serve(l)
 }

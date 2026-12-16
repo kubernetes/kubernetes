@@ -844,6 +844,33 @@ func TestTransformResponseNegotiate(t *testing.T) {
 	}
 }
 
+func TestTransformResponseStreamError(t *testing.T) {
+	// The server sends the headers and part of the body, then resets the stream.
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"PodList"`))
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	client, err := RESTClientFor(&Config{
+		Host:            ts.URL,
+		TLSClientConfig: TLSClientConfig{Insecure: true},
+		ContentConfig:   ContentConfig{GroupVersion: &v1.SchemeGroupVersion, NegotiatedSerializer: scheme.Codecs.WithoutConversion()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ctx := ktesting.NewTestContext(t)
+	err = client.Get().AbsPath("/api/v1/pods").Do(ctx).Error()
+	if err == nil || !strings.Contains(err.Error(), "stream error when reading response body") {
+		t.Errorf("expected a stream error when reading the response body, got: %v", err)
+	}
+}
+
 func TestTransformUnstructuredError(t *testing.T) {
 	testCases := []struct {
 		Req *http.Request
@@ -1612,6 +1639,7 @@ func (s stepClockDuringSleep) SleepWithContext(ctx context.Context, d time.Durat
 }
 
 type testBackoffManager struct {
+	delay  time.Duration
 	sleeps []time.Duration
 }
 
@@ -1619,7 +1647,7 @@ func (b *testBackoffManager) UpdateBackoffWithContext(ctx context.Context, actua
 }
 
 func (b *testBackoffManager) CalculateBackoffWithContext(ctx context.Context, actualURL *url.URL) time.Duration {
-	return time.Duration(0)
+	return b.delay
 }
 
 func (b *testBackoffManager) SleepWithContext(ctx context.Context, d time.Duration) {
@@ -1644,17 +1672,19 @@ func TestCheckRetryClosesBody(t *testing.T) {
 
 	backoff := &testBackoffManager{}
 
-	// testBackoffManager.CalculateBackoff always returns 0
-	expectedSleeps := []time.Duration{0, time.Second, time.Second, time.Second, time.Second}
+	// testBackoffManager.CalculateBackoff returns 0, so the first sleep is 0 and
+	// each retry sleeps the Retry-After of 1s plus the injected jitter.
+	expectedSleeps := []time.Duration{0, 1100 * time.Millisecond, 1100 * time.Millisecond, 1100 * time.Millisecond, 1100 * time.Millisecond}
 
 	c := testRESTClient(t, testServer)
 	c.createBackoffMgr = func() BackoffManagerWithContext { return backoff }
-	_, err := c.Verb("POST").
+	req := c.Verb("POST").
 		Prefix("foo", "bar").
 		Suffix("baz").
 		Timeout(time.Second).
-		Body([]byte(strings.Repeat("abcd", 1000))).
-		DoRaw(context.Background())
+		Body([]byte(strings.Repeat("abcd", 1000)))
+	req.retryAfterJitterFn = func(d time.Duration) time.Duration { return d + d/10 }
+	_, err := req.DoRaw(context.Background())
 	if err != nil {
 		t.Fatalf("Unexpected error: %v %#v", err, err)
 	}

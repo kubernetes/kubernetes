@@ -31,6 +31,7 @@ import (
 	apiextensionsv1conversion "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsv1beta1conversion "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
+	"k8s.io/apimachinery/pkg/api/apitesting/protobuf"
 	"k8s.io/apimachinery/pkg/api/apitesting/roundtrip"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -129,4 +130,14 @@ func TestRoundtripToUnstructured(t *testing.T) {
 			apiextensionsv1beta1.SchemeGroupVersion.WithKind("ConversionReview"),
 		),
 	)
+}
+
+func TestProtobufStructTagWireTypes(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, builder := range groups {
+		require.NoError(t, builder.AddToScheme(scheme))
+	}
+	for _, err := range protobuf.VerifyStructTagWireTypes(scheme) {
+		t.Error(err)
+	}
 }

@@ -36,6 +36,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/runtime"
+	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
 	"k8s.io/utils/ptr"
 )
@@ -957,6 +958,51 @@ func TestVolumeBinding(t *testing.T) {
 			},
 		},
 		{
+			// Regression test for https://github.com/kubernetes/kubernetes/issues/143948.
+			// A CSIStorageCapacity may set only maximumVolumeSize. Filter accepts node-b
+			// because the request fits, but there is no free capacity to score, so
+			// before the fix Score dereferenced the nil capacity and panicked.
+			name: "storage capacity score with only maximum volume size",
+			pod:  makePod("pod-a").withPVCVolume("pvc-dynamic", "").Pod,
+			nodes: []*v1.Node{
+				makeNode("node-a").withLabel(nodeLabelKey, "node-a").Node,
+				makeNode("node-b").withLabel(nodeLabelKey, "node-b").Node,
+				makeNode("node-c").withLabel(nodeLabelKey, "node-c").Node,
+			},
+			pvcs: []*v1.PersistentVolumeClaim{
+				makePVC("pvc-dynamic", waitSCWithStorageCapacity.Name).withRequestStorage(resource.MustParse("10Gi")).PersistentVolumeClaim,
+			},
+			capacities: []*storagev1.CSIStorageCapacity{
+				makeCapacity("node-a", waitSCWithStorageCapacity.Name, makeNode("node-a").withLabel(nodeLabelKey, "node-a").Node, "100Gi", ""),
+				makeCapacity("node-b", waitSCWithStorageCapacity.Name, makeNode("node-b").withLabel(nodeLabelKey, "node-b").Node, "", "100Gi"),
+				makeCapacity("node-c", waitSCWithStorageCapacity.Name, makeNode("node-c").withLabel(nodeLabelKey, "node-c").Node, "50Gi", ""),
+			},
+			fts: feature.Features{
+				EnableStorageCapacityScoring: true,
+			},
+			wantPreFilterStatus: nil,
+			wantStateAfterPreFilter: &stateData{
+				podVolumeClaims: &PodVolumeClaims{
+					boundClaims: []*v1.PersistentVolumeClaim{},
+					unboundClaimsDelayBinding: []*v1.PersistentVolumeClaim{
+						makePVC("pvc-dynamic", waitSCWithStorageCapacity.Name).withRequestStorage(resource.MustParse("10Gi")).PersistentVolumeClaim,
+					},
+					unboundVolumesDelayBinding: map[string][]*v1.PersistentVolume{waitSCWithStorageCapacity.Name: {}},
+				},
+				podVolumesByNode: map[string]*PodVolumes{},
+			},
+			wantFilterStatus: []*fwk.Status{
+				nil,
+				nil,
+				nil,
+			},
+			wantScores: []int64{
+				90,
+				0,
+				80,
+			},
+		},
+		{
 			name: "storage capacity score with static binds",
 			pod:  makePod("pod-a").withPVCVolume("pvc-dynamic", "").withPVCVolume("pvc-static", "").Pod,
 			nodes: []*v1.Node{
@@ -1311,6 +1357,56 @@ func TestVolumeBinding(t *testing.T) {
 				if score != item.wantScores[i] {
 					t.Errorf("Score expects score %d for node %q, got: %d", item.wantScores[i], nodeName, score)
 				}
+			}
+		})
+	}
+}
+
+func TestPreBindPreemption(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		victimPreemptedBeforeBinding bool
+		volumeBindingCompleted       bool
+	}{
+		{name: "before volume binding", victimPreemptedBeforeBinding: true},
+		{name: "after volume binding starts"},
+		{name: "volumes already bound", volumeBindingCompleted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			client := fake.NewClientset()
+			fh, err := runtime.NewFramework(ctx, nil, nil,
+				runtime.WithClientSet(client),
+				runtime.WithInformerFactory(informers.NewSharedInformerFactory(client, 0)),
+				runtime.WithPodsInPreBind(runtime.NewPodsInPreBindMap()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plugin, err := New(ctx, &config.VolumeBindingArgs{BindTimeoutSeconds: 300}, fh, feature.Features{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			binder := NewFakeVolumeBinder(&FakeVolumeBinderConfig{})
+			pl := plugin.(*VolumeBinding)
+			pl.Binder = binder
+			pod := st.MakePod().Name("victim").UID("victim").Obj()
+			fh.AddPodInPreBind(pod.UID, cancel)
+			bindingPod := fh.GetPodInPreBind(pod.UID)
+			if tc.victimPreemptedBeforeBinding {
+				bindingPod.CancelPod("preempted")
+			}
+			state := framework.NewCycleState()
+			state.Write(stateKey, &stateData{
+				allBound:         tc.volumeBindingCompleted,
+				podVolumesByNode: map[string]*PodVolumes{"node": {}},
+			})
+			status := pl.PreBind(ctx, state, pod, "node")
+			assert.Equal(t, !tc.victimPreemptedBeforeBinding, status.IsSuccess())
+			assert.Equal(t, !tc.victimPreemptedBeforeBinding && !tc.volumeBindingCompleted, binder.BindCalled)
+			if !tc.victimPreemptedBeforeBinding {
+				assert.Equal(t, tc.volumeBindingCompleted, bindingPod.CancelPod("preempted"), "only pods without volume binding work can be preempted in memory")
 			}
 		})
 	}
