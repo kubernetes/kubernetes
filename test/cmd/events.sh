@@ -198,15 +198,15 @@ __EOF__
 
     # Post-Condition: events returns events when --chunk-size is set and sends the expected limit
     output_message=$(kubectl --v=6 events -n test-events --chunk-size=1 "${kube_flags[@]:?}" 2>&1)
-    kube::test::if_has_string "${output_message}" '"Response" verb="GET" url=".*/events?limit=1" status="200 OK"'
-    kube::test::if_has_string "${output_message}" '"Response" verb="GET" url=".*/events?continue=.*&limit=1" status="200 OK"'
+    kube::test::if_has_string "${output_message}" '"Response" verb="GET" url=".*/api/v1/namespaces/test-events/events?limit=1" status="200 OK"'
+    kube::test::if_has_string "${output_message}" '"Response" verb="GET" url=".*/api/v1/namespaces/test-events/events?continue=.*&limit=1" status="200 OK"'
     kube::test::if_has_string "${output_message}" "InvalidSchedule"
     kube::test::if_has_string "${output_message}" "CronJob/pi"
     kube::test::if_has_string "${output_message}" "Readiness probe failed: first line..."
 
     # Post-Condition: events defaults to chunk-size=500
     output_message=$(kubectl --v=6 events -n test-events "${kube_flags[@]:?}" 2>&1)
-    kube::test::if_has_string "${output_message}" '"Response" verb="GET" url=".*/events?limit=500" status="200 OK"'
+    kube::test::if_has_string "${output_message}" '"Response" verb="GET" url=".*/api/v1/namespaces/test-events/events?limit=500" status="200 OK"'
 
     # Post-Condition: events disables chunking when --chunk-size=0
     output_message=$(kubectl --v=6 events -n test-events --chunk-size=0 "${kube_flags[@]:?}" 2>&1)
