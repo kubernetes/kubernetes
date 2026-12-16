@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	kcache "k8s.io/client-go/tools/cache"
@@ -39,6 +40,7 @@ import (
 	controllervolumetesting "k8s.io/kubernetes/pkg/controller/volume/attachdetach/testing"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/csi"
+	volumetesting "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
 )
 
@@ -786,5 +788,181 @@ func TestPodDelete_Tombstone(t *testing.T) {
 
 	if adc.desiredStateOfWorld.VolumeExists(volumeName, "node1") {
 		t.Errorf("expected volume %s to be removed from dsw", volumeName)
+	}
+}
+
+func TestNodeDelete(t *testing.T) {
+	node1 := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	tests := []struct {
+		name string
+		obj  interface{}
+		// podOnNode keeps a pod volume scheduled on node1, as happens before PodGC
+		// deletes the pods of a deleted node.
+		podOnNode       bool
+		expectNodeInDSW bool
+		expectMounted   bool
+	}{
+		{
+			name: "node",
+			obj:  node1,
+		},
+		{
+			name: "tombstone",
+			obj:  kcache.DeletedFinalStateUnknown{Key: "node1", Obj: node1},
+		},
+		{
+			name:            "tombstone with pods still scheduled on the node",
+			obj:             kcache.DeletedFinalStateUnknown{Key: "node1", Obj: node1},
+			podOnNode:       true,
+			expectNodeInDSW: true,
+		},
+		{
+			name:            "tombstone without object",
+			obj:             kcache.DeletedFinalStateUnknown{Key: "node1"},
+			expectNodeInDSW: true,
+			expectMounted:   true,
+		},
+		{
+			name:            "tombstone with non-node object",
+			obj:             kcache.DeletedFinalStateUnknown{Key: "node1", Obj: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}},
+			expectNodeInDSW: true,
+			expectMounted:   true,
+		},
+		{
+			name:            "non-node object",
+			obj:             &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "node1"}},
+			expectNodeInDSW: true,
+			expectMounted:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			logger := tCtx.Logger()
+
+			fakeKubeClient := controllervolumetesting.CreateTestClient(logger)
+			informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
+
+			adc := createADC(t, tCtx, fakeKubeClient, informerFactory,
+				append(controllervolumetesting.CreateTestPlugin(false), csi.ProbeVolumePlugins()...))
+
+			// node2 must be left untouched by the deletion of node1.
+			volumes := map[types.NodeName]v1.UniqueVolumeName{
+				"node1": "fake-plugin/vol1",
+				"node2": "fake-plugin/vol2",
+			}
+			for nodeName, volumeName := range volumes {
+				adc.desiredStateOfWorld.AddNode(nodeName)
+				if err := adc.actualStateOfWorld.MarkVolumeAsAttached(logger, volumeName, nil, nodeName, ""); err != nil {
+					t.Fatalf("MarkVolumeAsAttached failed: %v", err)
+				}
+				adc.actualStateOfWorld.SetVolumesMountedByNode(logger, []v1.UniqueVolumeName{volumeName}, nodeName)
+			}
+			if tc.podOnNode {
+				adc.podAdd(logger, controllervolumetesting.NewPodWithVolume("pod1", "vol1", "node1"))
+			}
+
+			adc.nodeDelete(logger, tc.obj)
+
+			if got := adc.desiredStateOfWorld.NodeExists("node1"); got != tc.expectNodeInDSW {
+				t.Errorf("node1 in dsw: expected %v, got %v", tc.expectNodeInDSW, got)
+			}
+			if got := isMountedByNode(t, adc, "node1", volumes["node1"]); got != tc.expectMounted {
+				t.Errorf("volume %s mounted by node1: expected %v, got %v", volumes["node1"], tc.expectMounted, got)
+			}
+			if !adc.desiredStateOfWorld.NodeExists("node2") {
+				t.Errorf("expected node2 to stay in dsw")
+			}
+			if !isMountedByNode(t, adc, "node2", volumes["node2"]) {
+				t.Errorf("expected volume %s to stay mounted by node2", volumes["node2"])
+			}
+		})
+	}
+}
+
+func isMountedByNode(t *testing.T, adc *attachDetachController, nodeName types.NodeName, volumeName v1.UniqueVolumeName) bool {
+	t.Helper()
+	for _, vol := range adc.actualStateOfWorld.GetAttachedVolumesForNode(nodeName) {
+		if vol.VolumeName == volumeName {
+			return vol.MountedByNode
+		}
+	}
+	t.Fatalf("volume %s not attached to node %s", volumeName, nodeName)
+	return false
+}
+
+// A volume still marked as mounted by a node blocks detach. With force detach
+// disabled, only the node delete can unblock it, even when the delete arrives
+// as a tombstone.
+func TestNodeDelete_TombstoneUnblocksDetach(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+
+	// The API server has no node1: it was deleted.
+	fakeKubeClient := fake.NewClientset()
+	informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
+	plugins := volumetesting.ProbeVolumePlugins(volume.VolumeConfig{})
+	fakePlugin := plugins[0].(*volumetesting.FakeVolumePlugin)
+
+	adcObj, err := NewAttachDetachController(
+		tCtx,
+		fakeKubeClient,
+		informerFactory.Core().V1().Pods(),
+		informerFactory.Core().V1().Nodes(),
+		informerFactory.Core().V1().PersistentVolumeClaims(),
+		informerFactory.Core().V1().PersistentVolumes(),
+		informerFactory.Storage().V1().CSINodes(),
+		informerFactory.Storage().V1().CSIDrivers(),
+		informerFactory.Storage().V1().VolumeAttachments(),
+		plugins,
+		nil,  /* prober */
+		true, /* disableReconciliationSync */
+		1*time.Second,
+		true, /* disableForceDetachOnTimeout */
+		DefaultTimerConfig,
+	)
+	if err != nil {
+		t.Fatalf("NewAttachDetachController failed: %v", err)
+	}
+	adc := adcObj.(*attachDetachController)
+
+	// The volume is attached to node1 and mounted there, and no pod needs it any more.
+	spec := controllervolumetesting.GetTestVolumeSpec("vol1", "vol1")
+	attacher, err := fakePlugin.NewAttacher()
+	if err != nil {
+		t.Fatalf("NewAttacher failed: %v", err)
+	}
+	if _, err := attacher.Attach(spec, "node1"); err != nil {
+		t.Fatalf("Attach failed: %v", err)
+	}
+	volumeName, err := adc.actualStateOfWorld.AddVolumeNode(logger, "", spec, "node1", "", true)
+	if err != nil {
+		t.Fatalf("AddVolumeNode failed: %v", err)
+	}
+	adc.actualStateOfWorld.SetVolumesMountedByNode(logger, []v1.UniqueVolumeName{volumeName}, "node1")
+
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	adc.nodeDelete(logger, kcache.DeletedFinalStateUnknown{Key: "node1", Obj: node})
+
+	ctx, cancel := context.WithCancel(tCtx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	wg.Go(func() {
+		adc.reconciler.Run(ctx)
+	})
+
+	err = wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+		for _, detacher := range fakePlugin.GetDetachers() {
+			if detacher.GetDetachCallCount() > 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("volume %s was not detached after node1 was deleted: %v", volumeName, err)
 	}
 }
