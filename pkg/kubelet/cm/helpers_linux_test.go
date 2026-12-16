@@ -1603,6 +1603,32 @@ func TestCPUSharesEqualAfterV2RoundTrip(t *testing.T) {
 	}
 }
 
+func TestIsDefaultCgroupV2CPUShares(t *testing.T) {
+	testCases := []struct {
+		readbackShares uint64
+		expected       bool
+	}{
+		{readbackShares: 0, expected: false},
+		{readbackShares: 1, expected: false},
+		{readbackShares: MinShares, expected: false},
+		{readbackShares: 28, expected: false},
+		{readbackShares: 80, expected: false},
+		{readbackShares: 102, expected: false},
+		{readbackShares: 2596, expected: false},
+		// cpuWeightToCPUShares(100) == 2597; shares mapping to cpu.weight=100 are [2598, 2623].
+		{readbackShares: 2597, expected: true},
+		{readbackShares: 2598, expected: true},
+		{readbackShares: 2623, expected: true},
+		{readbackShares: 2624, expected: false},
+	}
+
+	for _, tc := range testCases {
+		if got := IsDefaultCgroupV2CPUShares(tc.readbackShares); got != tc.expected {
+			t.Errorf("IsDefaultCgroupV2CPUShares(%d) = %t, want %t", tc.readbackShares, got, tc.expected)
+		}
+	}
+}
+
 func TestIsPodEligibleForSwap(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.PodLevelResources, true)
 
