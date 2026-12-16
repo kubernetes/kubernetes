@@ -493,8 +493,10 @@ func (p *criStatsProvider) ImageFsStats(ctx context.Context) (imageFsRet *statsa
 	}
 	fs := resp.GetImageFilesystems()[0]
 	imageFsRet = &statsapi.FsStats{
-		Time:      metav1.NewTime(time.Unix(0, fs.Timestamp)),
-		UsedBytes: &fs.UsedBytes.Value,
+		Time: metav1.NewTime(time.Unix(0, fs.Timestamp)),
+	}
+	if fs.UsedBytes != nil {
+		imageFsRet.UsedBytes = &fs.UsedBytes.Value
 	}
 	if fs.InodesUsed != nil {
 		imageFsRet.InodesUsed = &fs.InodesUsed.Value

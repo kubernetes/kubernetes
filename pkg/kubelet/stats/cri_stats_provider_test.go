@@ -1814,3 +1814,39 @@ func getCRIContainerStatsStrictlyFromCRI(seed int, containerName string) statsap
 
 	return result
 }
+
+func TestCRIImageFsStatsMissingUsedBytes(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	mountpoint := "/test/mount/point"
+	fsInfo := getTestFsInfo(2000)
+	usage := makeFakeImageFsUsage(mountpoint)
+	usage.UsedBytes = nil
+
+	mockCadvisor := cadvisortest.NewMockInterface(t)
+	mockCadvisor.EXPECT().GetDirFsInfo(mountpoint).Return(fsInfo, nil)
+	fakeImageService := critest.NewFakeImageService()
+	fakeImageService.SetFakeFilesystemUsage([]*runtimeapi.FilesystemUsage{usage})
+
+	provider := NewCRIStatsProvider(
+		mockCadvisor,
+		new(fakeResourceAnalyzer),
+		new(kubepodtest.MockManager),
+		critest.NewFakeRuntimeService(),
+		fakeImageService,
+		NewFakeHostStatsProvider(&kubecontainertest.FakeOS{}),
+		false,
+		false,
+		fakeContainerStatsProvider{},
+	)
+
+	imageStats, containerStats, err := provider.ImageFsStats(tCtx)
+	require.NoError(t, err)
+	require.NotNil(t, imageStats)
+	require.NotNil(t, containerStats)
+	assert.Nil(t, imageStats.UsedBytes)
+	assert.Nil(t, containerStats.UsedBytes)
+	require.NotNil(t, imageStats.AvailableBytes)
+	assert.Equal(t, fsInfo.Available, *imageStats.AvailableBytes)
+	require.NotNil(t, imageStats.InodesUsed)
+	assert.Equal(t, usage.InodesUsed.Value, *imageStats.InodesUsed)
+}
