@@ -354,12 +354,14 @@ func TestToEvictionTargetApply(t *testing.T) {
 	testCases := []struct {
 		name                       string
 		target                     targetInfo
-		includeDefault             bool
+		expectedTarget             lifecyclev1alpha1.EvictionTarget
 		expectedApplyConfiguration *lifecycleapply.EvictionTargetApplyConfiguration
 	}{
+		{name: "no_target"},
 		{
-			name:   "target_for_Eviction",
-			target: newTargetInfoForEviction(mkValidPodTarget("my-pod", "uid-1"), nil),
+			name:           "target_for_Eviction",
+			target:         newTargetInfoForEviction(mkValidPodTarget("my-pod", "uid-1"), nil),
+			expectedTarget: mkValidPodTarget("my-pod", "uid-1"),
 			expectedApplyConfiguration: lifecycleapply.EvictionTarget().WithPod(
 				lifecycleapply.EvictionPodReference().
 					WithName("my-pod").
@@ -367,8 +369,9 @@ func TestToEvictionTargetApply(t *testing.T) {
 			),
 		},
 		{
-			name:   "target_for_EvictionRequest",
-			target: newTargetInfoForEvictionRequest(mkValidEvictionRequestPodTarget("my-pod", "uid-2"), nil),
+			name:           "target_for_EvictionRequest",
+			target:         newTargetInfoForEvictionRequest(mkValidEvictionRequestPodTarget("my-pod", "uid-2"), nil),
+			expectedTarget: mkValidPodTarget("my-pod", "uid-2"),
 			expectedApplyConfiguration: lifecycleapply.EvictionTarget().WithPod(
 				lifecycleapply.EvictionPodReference().
 					WithName("my-pod").
@@ -378,6 +381,9 @@ func TestToEvictionTargetApply(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.expectedTarget, tc.target.toEvictionTarget()); diff != "" {
+				t.Errorf("unexpected EvictionTarget (-want +got):\n%s", diff)
+			}
 			got := tc.target.toEvictionTargetApply()
 			if diff := cmp.Diff(tc.expectedApplyConfiguration, got); len(diff) > 0 {
 				t.Fatalf("unexpected ApplyConfiguration (-want +got):\n%s", diff)

@@ -753,13 +753,27 @@ func TestHasEvictionRequestEvictionIntent(t *testing.T) {
 }
 
 func TestEvictionRequestAsOwnerReference(t *testing.T) {
+	request := mkValidEvictionRequest("target", "pod-uid")
+	request.UID = "request-uid"
+	want := metav1.OwnerReference{
+		APIVersion: "lifecycle.k8s.io/v1alpha1",
+		Kind:       "EvictionRequest",
+		Name:       request.Name,
+		UID:        request.UID,
+	}
+	if diff := cmp.Diff(want, evictionRequestAsOwnerReference(request)); diff != "" {
+		t.Errorf("unexpected owner reference (-want +got):\n%s", diff)
+	}
+}
+
+func TestEvictionRequestAsOwnerReferenceApply(t *testing.T) {
 	evictionRequest := mkValidEvictionRequest("foo1", "uid-1")
 	expectedOwnerRef := metav1ac.OwnerReference().
 		WithKind("EvictionRequest").
 		WithAPIVersion("lifecycle.k8s.io/v1alpha1").
 		WithName(evictionRequest.Name).
 		WithUID(evictionRequest.UID)
-	gotOwnerRef := evictionRequestAsOwnerReference(evictionRequest)
+	gotOwnerRef := evictionRequestAsOwnerReferenceApply(evictionRequest)
 	if diff := cmp.Diff(expectedOwnerRef, gotOwnerRef); len(diff) > 0 {
 		t.Errorf(" unexpected eviction request ownerRef (-want +got):\n%s", diff)
 	}
@@ -1136,6 +1150,15 @@ func mkValidEvictionRequest(podName, podUID string, tweaks ...func(obj *lifecycl
 	}
 
 	return obj
+}
+
+func setERMeta(name, namespace string) func(obj *lifecyclev1alpha1.EvictionRequest) {
+	return func(obj *lifecyclev1alpha1.EvictionRequest) {
+		obj.Name = name
+		obj.Namespace = namespace
+		obj.UID = apimachinerytypes.UID(name)
+		obj.Generation = 1
+	}
 }
 
 func setERIntent(intent lifecyclev1alpha1.EvictionRequestIntent) func(obj *lifecyclev1alpha1.EvictionRequest) {
