@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
+	"k8s.io/apimachinery/pkg/api/apitesting/protobuf"
 	"k8s.io/apimachinery/pkg/api/apitesting/roundtrip"
 	genericfuzzer "k8s.io/apimachinery/pkg/apis/meta/fuzzer"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -71,4 +72,16 @@ func TestCompatibility(t *testing.T) {
 		}
 	}
 	roundtrip.NewCompatibilityTestOptions(scheme).Complete(t).Run(t)
+}
+
+func TestProtobufStructTagWireTypes(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, builder := range groups {
+		if err := builder.AddToScheme(scheme); err != nil {
+			t.Fatalf("unexpected error adding to scheme: %v", err)
+		}
+	}
+	for _, err := range protobuf.VerifyStructTagWireTypes(scheme) {
+		t.Error(err)
+	}
 }
