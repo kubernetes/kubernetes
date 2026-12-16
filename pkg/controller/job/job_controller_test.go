@@ -57,6 +57,7 @@ import (
 	consistencyutil "k8s.io/client-go/util/consistency"
 	"k8s.io/client-go/util/workqueue"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-base/metrics/legacyregistry"
 	metricstestutil "k8s.io/component-base/metrics/testutil"
 	workloadbuilder "k8s.io/component-helpers/scheduling/schedulingv1/workloadbuilder"
 	"k8s.io/klog/v2"
@@ -1516,6 +1517,124 @@ func TestControllerSyncJob(t *testing.T) {
 			}
 			if p := len(fakePodControl.Patches); p != tc.expectedPodPatches {
 				t.Errorf("Got %d pod patches, want %d", p, tc.expectedPodPatches)
+			}
+		})
+	}
+}
+
+func TestJobSyncMetrics(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	const syncDuration = 2 * time.Second
+
+	testCases := map[string]struct {
+		completionMode     batch.CompletionMode
+		suspend            bool
+		activePods         int
+		expectCreations    int
+		podControllerError error
+		wantMode           string
+		wantResult         string
+		wantAction         string
+		wantSyncErr        bool
+	}{
+		"non-indexed job creates pods": {
+			completionMode: batch.NonIndexedCompletion,
+			wantMode:       string(batch.NonIndexedCompletion),
+			wantResult:     "success",
+			wantAction:     metrics.JobSyncActionPodsCreated,
+		},
+		"indexed job creates pods": {
+			completionMode: batch.IndexedCompletion,
+			wantMode:       string(batch.IndexedCompletion),
+			wantResult:     "success",
+			wantAction:     metrics.JobSyncActionPodsCreated,
+		},
+		"pod creation fails": {
+			completionMode:     batch.NonIndexedCompletion,
+			podControllerError: errors.New("fake pod create error"),
+			wantMode:           string(batch.NonIndexedCompletion),
+			wantResult:         "error",
+			wantAction:         metrics.JobSyncActionPodsCreated,
+			wantSyncErr:        true,
+		},
+		"active pods match parallelism": {
+			completionMode: batch.NonIndexedCompletion,
+			activePods:     2,
+			wantMode:       string(batch.NonIndexedCompletion),
+			wantResult:     "success",
+			wantAction:     metrics.JobSyncActionTracking,
+		},
+		"suspended job deletes pods": {
+			completionMode: batch.NonIndexedCompletion,
+			suspend:        true,
+			activePods:     2,
+			wantMode:       string(batch.NonIndexedCompletion),
+			wantResult:     "success",
+			wantAction:     metrics.JobSyncActionPodsDeleted,
+		},
+		"expectations not satisfied": {
+			completionMode:  batch.NonIndexedCompletion,
+			expectCreations: 1,
+			wantMode:        string(batch.NonIndexedCompletion),
+			wantResult:      "success",
+			wantAction:      metrics.JobSyncActionReconciling,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			clientSet := clientset.NewForConfigOrDie(&restclient.Config{Host: "", ContentConfig: restclient.ContentConfig{GroupVersion: &schema.GroupVersion{Group: "", Version: "v1"}}})
+			fakeClock := clocktesting.NewFakeClock(time.Now())
+			manager, sharedInformerFactory := newControllerFromClientWithClock(ctx, t, clientSet, controller.NoResyncPeriodFunc, fakeClock)
+			manager.podControl = &controller.FakePodControl{Err: tc.podControllerError}
+			manager.podStoreSynced = alwaysReady
+			manager.jobStoreSynced = alwaysReady
+			metrics.JobSyncNum.Reset()
+			metrics.JobSyncDurationSeconds.Reset()
+
+			job := newJob(2, 2, 6, tc.completionMode)
+			job.Spec.Suspend = new(tc.suspend)
+			if err := sharedInformerFactory.Batch().V1().Jobs().Informer().GetIndexer().Add(job); err != nil {
+				t.Fatalf("Adding job to the indexer: %v", err)
+			}
+			setPodsStatuses(sharedInformerFactory.Core().V1().Pods().Informer().GetIndexer(), job, 0, tc.activePods, 0, 0, 0, 0)
+			key := testutil.GetKey(job, t)
+			if tc.expectCreations > 0 {
+				if err := manager.expectations.ExpectCreations(logger, key, tc.expectCreations); err != nil {
+					t.Fatalf("ExpectCreations() error = %v", err)
+				}
+			}
+			manager.updateStatusHandler = func(ctx context.Context, job *batch.Job) (*batch.Job, error) {
+				fakeClock.Step(syncDuration)
+				return job, nil
+			}
+
+			err := manager.syncJob(ctx, key)
+			if tc.wantSyncErr {
+				if err == nil {
+					t.Fatal("Expected syncJob to return an error")
+				}
+			} else if err != nil {
+				t.Fatalf("Unexpected syncJob error: %v", err)
+			}
+
+			labels := map[string]string{
+				"completion_mode": tc.wantMode,
+				"result":          tc.wantResult,
+				"action":          tc.wantAction,
+			}
+			metricstestutil.AssertVectorCount(t, "job_controller_job_syncs_total", labels, 1)
+
+			const histogramName = "job_controller_job_sync_duration_seconds"
+			hist, err := metricstestutil.GetHistogramVecFromGatherer(legacyregistry.DefaultGatherer, histogramName, labels)
+			if err != nil {
+				t.Fatalf("Reading %s: %v", histogramName, err)
+			}
+			if got := hist.GetAggregatedSampleCount(); got != 1 {
+				t.Errorf("%s{completion_mode=%q,result=%q,action=%q} count = %d, want 1", histogramName, tc.wantMode, tc.wantResult, tc.wantAction, got)
+			}
+			if got, want := hist.GetAggregatedSampleSum(), syncDuration.Seconds(); got != want {
+				t.Errorf("%s{completion_mode=%q,result=%q,action=%q} sum = %v, want %v", histogramName, tc.wantMode, tc.wantResult, tc.wantAction, got, want)
 			}
 		})
 	}
