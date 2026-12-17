@@ -73,6 +73,9 @@ func (tv *ifInUseTagValidator) GetValidations(context Context, tag codetags.Tag)
 	if err != nil {
 		return Validations{}, err
 	}
+	if !tv.inUse && validations.DropField {
+		validations.DropFieldGate = gateArg.Value
+	}
 
 	return WrapFunctions(validations, func(fn FunctionGen, scope DeferredScope) FunctionGen {
 		objType := context.Type
