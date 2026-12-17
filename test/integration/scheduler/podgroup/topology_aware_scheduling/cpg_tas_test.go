@@ -23,6 +23,7 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/ktesting"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler"
@@ -1515,11 +1516,7 @@ func TestCPGTopologyAwareScheduling(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runCPGTestScenario(t, tt)
-		})
-	}
+	runCPGTestScenarios(t, tests)
 }
 
 func TestCPGTopologyAwareSchedulingWorkloadAwarePreemption(t *testing.T) {
@@ -2672,11 +2669,7 @@ func TestCPGTopologyAwareSchedulingWorkloadAwarePreemption(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runCPGTestScenario(t, tt)
-		})
-	}
+	runCPGTestScenarios(t, tests)
 }
 
 // TestCPGTopologyAwareSchedulingNominatedNode covers NominatedNodeName handling for a
@@ -2866,11 +2859,7 @@ func TestCPGTopologyAwareSchedulingNominatedNode(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runCPGTestScenario(t, tt)
-		})
-	}
+	runCPGTestScenarios(t, tests)
 }
 func TestCPGTopologyAwareSchedulingWithPlacementLimit(t *testing.T) {
 	tests := []scenario{
@@ -3047,11 +3036,7 @@ func TestCPGTopologyAwareSchedulingWithPlacementLimit(t *testing.T) {
 
 	// A low percentage forces the scheduler to score only a subset of the generated placements.
 	percentageLimit := int32(1)
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runCPGTestScenario(t, tt, scheduler.WithPercentageOfPlacementsToScore(new(percentageLimit)))
-		})
-	}
+	runCPGTestScenarios(t, tests, scheduler.WithPercentageOfPlacementsToScore(new(percentageLimit)))
 }
 
 // TestCPGTopologyAwareSchedulingChildNominatedNode covers NominatedNodeName handling for the
@@ -3191,11 +3176,7 @@ func TestCPGTopologyAwareSchedulingChildNominatedNode(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runCPGTestScenario(t, tt)
-		})
-	}
+	runCPGTestScenarios(t, tests)
 }
 
 // TestCPGTopologyAwareSchedulingChildNominationStarvesSibling shows how a child nomination can
@@ -3372,24 +3353,27 @@ func TestCPGTopologyAwareSchedulingNestedNominatedNode(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			runCPGTestScenario(t, tt)
-		})
-	}
+	runCPGTestScenarios(t, tests)
 }
-func runCPGTestScenario(t *testing.T, tt scenario, opts ...scheduler.Option) {
+
+// runCPGTestScenarios runs every scenario as a subtest against a single apiserver.
+func runCPGTestScenarios(t *testing.T, tests []scenario, opts ...scheduler.Option) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.CompositePodGroup:               true,
 		features.GenericWorkload:                 true,
 		features.TopologyAwareWorkloadScheduling: true,
 	})
+	sharedAPICtx := testutils.InitTestAPIServer(t, "cpg-tas", nil)
 
-	opts = append([]scheduler.Option{
-		scheduler.WithPodMaxBackoffSeconds(0),
-		scheduler.WithPodInitialBackoffSeconds(0),
-	}, opts...)
-	testCtx := schedulerutils.InitTestSchedulerWithNS(t, "cpg-tas", opts...)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runCPGTestScenario(t, sharedAPICtx, tt, opts...)
+		})
+	}
+}
+
+func runCPGTestScenario(t *testing.T, sharedAPICtx ktesting.TContext, tt scenario, opts ...scheduler.Option) {
+	testCtx := startTestScheduler(t, sharedAPICtx, "cpg-tas", opts...)
 	ns := testCtx.Namespace()
 
 	if err := stepsframework.RunSteps(testCtx, t, ns, tt.steps); err != nil {
