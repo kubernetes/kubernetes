@@ -667,16 +667,6 @@ const (
 	// Enables the kubelet allocated pods endpoint.
 	KubeletAllocatedPodsEndpoint featuregate.Feature = "KubeletAllocatedPodsEndpoint"
 
-	// owner: @marquiz
-	// kep: http://kep.k8s.io/4033
-	//
-	// Enable detection of the kubelet cgroup driver configuration option from
-	// the CRI.  The CRI runtime also needs to support this feature in which
-	// case the kubelet will ignore the cgroupDriver (--cgroup-driver)
-	// configuration option. If runtime doesn't support it, the kubelet will
-	// fallback to using it's cgroupDriver option.
-	KubeletCgroupDriverFromCRI featuregate.Feature = "KubeletCgroupDriverFromCRI"
-
 	// owner: @lauralorenz @hankfreund
 	// kep: https://kep.k8s.io/5593
 	//
@@ -1786,12 +1776,6 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
-	KubeletCgroupDriverFromCRI: {
-		{Version: version.MustParse("1.28"), Default: false, PreRelease: featuregate.Alpha},
-		{Version: version.MustParse("1.31"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.37
-	},
-
 	KubeletCrashLoopBackOffMax: {
 		{Version: version.MustParse("1.32"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
@@ -2704,8 +2688,6 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	KubeServingCertificatesSigner: {ClusterTrustBundle, PodCertificateRequest},
 
 	KubeletAllocatedPodsEndpoint: {},
-
-	KubeletCgroupDriverFromCRI: {},
 
 	KubeletCrashLoopBackOffMax: {},
 
