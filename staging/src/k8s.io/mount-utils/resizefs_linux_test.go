@@ -304,6 +304,39 @@ func TestGetFileSystemSize(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyDiskFormat(t *testing.T) {
+	const source = "/dev/test1"
+	for _, operation := range []string{"GetDiskFormat", "Resize", "NeedResize"} {
+		t.Run(operation, func(t *testing.T) {
+			fexec := &fakeexec.FakeExec{ExactOrder: true}
+			if operation == "NeedResize" {
+				ro := &fakeexec.FakeCmd{CombinedOutputScript: []fakeexec.FakeAction{makeFakeOutput("0", nil)}}
+				fexec.CommandScript = append(fexec.CommandScript, makeFakeCmd(ro, "blockdev", "--getro", source))
+			}
+			fexec.CommandScript = append(fexec.CommandScript, fakeBlkid(source, false, makeFakeOutput("", fakeexec.FakeExitError{Status: 2})))
+			switch operation {
+			case "GetDiskFormat":
+				format, err := NewSafeFormatAndMount(nil, fexec).GetDiskFormat(source)
+				if err != nil || format != "" {
+					t.Fatalf("GetDiskFormat returned %q, %v", format, err)
+				}
+			case "Resize":
+				if resized, err := NewResizeFs(fexec).Resize(source, "/mnt/test1"); err != nil || resized {
+					t.Fatalf("Resize returned %t, %v", resized, err)
+				}
+			case "NeedResize":
+				if needed, err := NewResizeFs(fexec).NeedResize(source, "/mnt/test1"); err != nil || needed {
+					t.Fatalf("NeedResize returned %t, %v", needed, err)
+				}
+			}
+			if fexec.CommandCalls != len(fexec.CommandScript) {
+				t.Errorf("ran %d commands, want %d", fexec.CommandCalls, len(fexec.CommandScript))
+			}
+		})
+	}
+}
+
 func TestNeedResize(t *testing.T) {
 	testcases := []struct {
 		name            string
@@ -378,8 +411,8 @@ func TestNeedResize(t *testing.T) {
 			fcmd := fakeexec.FakeCmd{
 				CombinedOutputScript: []fakeexec.FakeAction{
 					func() ([]byte, []byte, error) { return []byte(test.readonly), nil, nil },
-					func() ([]byte, []byte, error) { return []byte(test.cmdOutputFsType), nil, nil },
 				},
+				RunScript: []fakeexec.FakeAction{makeFakeOutput(test.cmdOutputFsType, nil)},
 			}
 			fexec := &fakeexec.FakeExec{
 				CommandScript: []fakeexec.FakeCommandAction{
@@ -421,9 +454,8 @@ func TestNeedResizeErrorMessage(t *testing.T) {
 		CombinedOutputScript: []fakeexec.FakeAction{
 			// getDeviceRO: device is not readonly.
 			func() ([]byte, []byte, error) { return []byte("0"), nil, nil },
-			// getDiskFormat: blkid fails.
-			func() ([]byte, []byte, error) { return nil, nil, fmt.Errorf("blkid failed") },
 		},
+		RunScript: []fakeexec.FakeAction{makeFakeOutput("", fmt.Errorf("blkid failed"))},
 	}
 	fexec := &fakeexec.FakeExec{
 		CommandScript: []fakeexec.FakeCommandAction{
