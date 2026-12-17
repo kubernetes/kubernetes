@@ -357,12 +357,9 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), func() {
 		})
 
 		ginkgo.It("must retry NodePrepareResources", func(ctx context.Context) {
-			// We have exactly one host. The API version depends on the kubelet
-			// we test with (version skew!), so we need to be a bit flexible.
-			mV1Beta1 := drautils.MethodInstance{NodeName: driver.Nodenames()[0], FullMethod: "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources"}
+			// We have exactly one host.
 			mV1 := drautils.MethodInstance{NodeName: driver.Nodenames()[0], FullMethod: "/k8s.io.kubelet.pkg.apis.dra.v1.DRAPlugin/NodePrepareResources"}
 
-			driver.Fail(mV1Beta1, true)
 			driver.Fail(mV1, true)
 
 			ginkgo.By("waiting for container startup to fail")
@@ -372,19 +369,18 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), func() {
 
 			ginkgo.By("wait for NodePrepareResources call")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				if driver.CallCount(mV1Beta1)+driver.CallCount(mV1) == 0 {
+				if driver.CallCount(mV1) == 0 {
 					return errors.New("NodePrepareResources not called yet")
 				}
 				return nil
 			}).WithTimeout(podStartTimeout).Should(gomega.Succeed())
 
 			ginkgo.By("allowing container startup to succeed")
-			callCount := driver.CallCount(mV1Beta1) + driver.CallCount(mV1)
+			callCount := driver.CallCount(mV1)
 			driver.Fail(mV1, false)
-			driver.Fail(mV1Beta1, false)
 			err := e2epod.WaitForPodNameRunningInNamespace(ctx, f.ClientSet, pod.Name, pod.Namespace)
 			framework.ExpectNoError(err, "start pod with inline resource claim")
-			if driver.CallCount(mV1Beta1)+driver.CallCount(mV1) == callCount {
+			if driver.CallCount(mV1) == callCount {
 				framework.Fail("NodePrepareResources should have been called again")
 			}
 		})
@@ -4633,16 +4629,12 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), func() {
 		})
 	})
 
-	multipleDrivers := func(nodeV1beta1, nodeV1 bool) {
+	multipleDrivers := func() {
 		nodes := drautils.NewNodes(f, 1, 4)
 		driver1 := drautils.NewDriver(f, nodes, drautils.DriverResources(2))
-		driver1.NodeV1beta1 = nodeV1beta1
-		driver1.NodeV1 = nodeV1
 		b1 := drautils.NewBuilder(f, driver1)
 
 		driver2 := drautils.NewDriver(f, nodes, drautils.DriverResources(2))
-		driver2.NodeV1beta1 = nodeV1beta1
-		driver2.NodeV1 = nodeV1
 		driver2.NameSuffix = "-other"
 		b2 := drautils.NewBuilder(f, driver2)
 
@@ -4665,26 +4657,8 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), func() {
 			b1.TestPod(tCtx, pod)
 		})
 	}
-	multipleDriversContext := func(prefix string, nodeV1beta1, nodeV1 bool) {
-		args := []any{
-			prefix,
-			func() {
-				multipleDrivers(nodeV1beta1, nodeV1)
-			},
-		}
-		if !nodeV1beta1 {
-			// If the v1beta1 gRPC API is disabled, then
-			// kubelet from 1.34 is required because that is
-			// when v1 was introduced.
-			args = append(args, f.WithKubeletMinVersion("1.34"))
-		}
-		framework.Context(args...)
-	}
-
 	framework.Context("kubelet", feature.DynamicResourceAllocation, "with multiple drivers", func() {
-		multipleDriversContext("using only drapbv1beta1", true, false)
-		multipleDriversContext("using only drapbv1", false, true)
-		multipleDriversContext("using drapbv1beta1 and drapbv1", true, true)
+		multipleDrivers()
 	})
 
 	// Test for device health reporting with custom messages
