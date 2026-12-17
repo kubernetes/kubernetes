@@ -631,11 +631,29 @@ func (jm *Controller) createWorkloadForJob(ctx context.Context, job *batch.Job) 
 }
 
 // getPodGroupTemplateByName returns the named PodGroupTemplate from the Workload,
-// or nil if there is none.
+// or nil if there is none. When the CompositePodGroup feature gate is enabled,
+// it also searches recursively through CompositePodGroupTemplates.
 func getPodGroupTemplateByName(workload *schedulingv1beta1.Workload, name string) *schedulingv1beta1.PodGroupTemplate {
 	for i := range workload.Spec.PodGroupTemplates {
 		if workload.Spec.PodGroupTemplates[i].Name == name {
 			return &workload.Spec.PodGroupTemplates[i]
+		}
+	}
+	if !feature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
+		return nil
+	}
+	return findPodGroupTemplateInComposites(workload.Spec.CompositePodGroupTemplates, name)
+}
+
+func findPodGroupTemplateInComposites(composites []schedulingv1beta1.CompositePodGroupTemplate, name string) *schedulingv1beta1.PodGroupTemplate {
+	for i := range composites {
+		for j := range composites[i].PodGroupTemplates {
+			if composites[i].PodGroupTemplates[j].Name == name {
+				return &composites[i].PodGroupTemplates[j]
+			}
+		}
+		if tpl := findPodGroupTemplateInComposites(composites[i].CompositePodGroupTemplates, name); tpl != nil {
+			return tpl
 		}
 	}
 	return nil
