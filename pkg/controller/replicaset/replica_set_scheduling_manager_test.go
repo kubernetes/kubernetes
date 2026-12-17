@@ -145,15 +145,17 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name              string
-		workload          *schedulingv1beta1.Workload
-		templateName      string
-		compositePodGroup bool
-		podGroup          *schedulingv1beta1.PodGroup
-		inCache           bool
-		inAPI             bool
-		wantGangMinCount  int32
-		wantErrContains   string
+		name                string
+		workload            *schedulingv1beta1.Workload
+		templateName        string
+		parentComposite     *string
+		compositePodGroup   bool
+		podGroup            *schedulingv1beta1.PodGroup
+		inCache             bool
+		inAPI               bool
+		wantGangMinCount    int32
+		wantParentComposite string
+		wantErrContains     string
 	}{
 		{
 			name:             "creates the PodGroup when none exists",
@@ -188,6 +190,23 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 			name:              "creates PodGroup from nested template in composite Workload",
 			workload:          compositeWorkload(4),
 			templateName:      "workers",
+			compositePodGroup: true,
+			wantGangMinCount:  4,
+		},
+		{
+			name:                "creates PodGroup from nested template with parent-compositepodgroup annotation",
+			workload:            compositeWorkload(4),
+			templateName:        "workers",
+			parentComposite:     new("parent-cpg"),
+			compositePodGroup:   true,
+			wantGangMinCount:    4,
+			wantParentComposite: "parent-cpg",
+		},
+		{
+			name:              "omits ParentCompositePodGroupName when parent-compositepodgroup annotation is empty",
+			workload:          compositeWorkload(4),
+			templateName:      "workers",
+			parentComposite:   new(""),
 			compositePodGroup: true,
 			wantGangMinCount:  4,
 		},
@@ -235,6 +254,9 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 				apischeduling.WorkloadNameAnnotation:      workload.Name,
 				apischeduling.GroupTemplateNameAnnotation: templateName,
 			}
+			if tc.parentComposite != nil {
+				rsCopy.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = *tc.parentComposite
+			}
 
 			var objs []runtime.Object
 			if tc.podGroup != nil && tc.inAPI {
@@ -279,6 +301,13 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 			}
 			if stored.Spec.SchedulingPolicy.Gang == nil || stored.Spec.SchedulingPolicy.Gang.MinCount != tc.wantGangMinCount {
 				t.Fatalf("PodGroup gang policy = %#v, want minCount %d from the Workload template", stored.Spec.SchedulingPolicy.Gang, tc.wantGangMinCount)
+			}
+			if tc.wantParentComposite == "" {
+				if stored.Spec.ParentCompositePodGroupName != nil {
+					t.Fatalf("PodGroup parentCompositePodGroupName = %q, want nil", *stored.Spec.ParentCompositePodGroupName)
+				}
+			} else if stored.Spec.ParentCompositePodGroupName == nil || *stored.Spec.ParentCompositePodGroupName != tc.wantParentComposite {
+				t.Fatalf("PodGroup parentCompositePodGroupName = %v, want %q", stored.Spec.ParentCompositePodGroupName, tc.wantParentComposite)
 			}
 		})
 	}

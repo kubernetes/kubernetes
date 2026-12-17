@@ -139,6 +139,9 @@ func (rsc *ReplicaSetController) createPodGroup(ctx context.Context, rs *apps.Re
 	if err != nil {
 		return nil, fmt.Errorf("failed to build PodGroup %s/%s: %w", rs.Namespace, pgName, err)
 	}
+	if parent := rs.Annotations[apischeduling.ParentCompositePodGroupAnnotation]; parent != "" {
+		desired.Spec.ParentCompositePodGroupName = &parent
+	}
 	// priorityClassName is per-revision, so source it from this ReplicaSet's
 	// template rather than the shared Workload template.
 	// Clear inherited priority and preemptionPolicy values so admission resolves
