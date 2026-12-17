@@ -1061,6 +1061,7 @@ func TestResolveFeatureGateOptions(t *testing.T) {
 	const unknown = "NoSuchGateForTesting"
 	gvk := schema.GroupVersion{Version: "v1"}.WithKind("Pod")
 
+	const dropOnly = "DropOnlyOption"
 	newScheme := func(gates ...string) *runtime.Scheme {
 		s := runtime.NewScheme()
 		s.AddKnownTypeWithName(gvk, &v1.Pod{})
@@ -1076,6 +1077,10 @@ func TestResolveFeatureGateOptions(t *testing.T) {
 				}
 				return inUse
 			})
+		return s
+	}
+	withDropOptions := func(s *runtime.Scheme, options ...string) *runtime.Scheme {
+		s.AddDropFieldFuncs(&v1.Pod{}, options, func(operation.Operation, interface{}) bool { return false })
 		return s
 	}
 
@@ -1162,6 +1167,20 @@ func TestResolveFeatureGateOptions(t *testing.T) {
 			wantInUse:    map[string]bool{on: true, off: false},
 		},
 		{
+			name:      "drop options are defaulted alongside in-use gates",
+			scheme:    withDropOptions(newScheme(on), off, dropOnly),
+			gates:     gateWith(t, map[string]bool{dropOnly: true}),
+			want:      map[string]bool{on: true, off: false, dropOnly: true},
+			wantInUse: map[string]bool{on: true, off: false, dropOnly: true},
+		},
+		{
+			name:      "drop options honor explicit values",
+			scheme:    withDropOptions(newScheme(), off),
+			explicit:  map[string]bool{off: true},
+			want:      map[string]bool{off: true},
+			wantInUse: map[string]bool{off: true},
+		},
+		{
 			name:        "no registered gates returns the explicit map itself",
 			scheme:      newScheme(),
 			old:         oldSpecInUse,
@@ -1172,7 +1191,7 @@ func TestResolveFeatureGateOptions(t *testing.T) {
 		},
 		{
 			name:        "all gates explicit returns the explicit map itself",
-			scheme:      newScheme(on, off),
+			scheme:      withDropOptions(newScheme(on, off), off),
 			old:         oldSpecInUse,
 			explicit:    map[string]bool{on: false, off: false},
 			want:        map[string]bool{on: false, off: false},
@@ -1196,6 +1215,11 @@ func TestResolveFeatureGateOptions(t *testing.T) {
 			explicit:  map[string]bool{unknown: true},
 			want:      map[string]bool{on: true, unknown: true},
 			wantInUse: map[string]bool{on: true, unknown: true},
+		},
+		{
+			name:    "unknown drop option is an error naming the option",
+			scheme:  withDropOptions(newScheme(), unknown),
+			wantErr: unknown,
 		},
 		{
 			name:      "injected gate registry is used",
