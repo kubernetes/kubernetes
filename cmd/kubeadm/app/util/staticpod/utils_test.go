@@ -879,6 +879,22 @@ func TestPatchStaticPod(t *testing.T) {
 			},
 		},
 		{
+			name: "invalid: json patch that replaces kind is not a Pod",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "kube-apiserver",
+					Namespace: "foo",
+				},
+			},
+			expectedError: true,
+			files: []*file{
+				{
+					name: "kube-apiserver+json.json",
+					data: `[{"op":"replace","path":"/kind","value":"ConfigMap"}]`,
+				},
+			},
+		},
+		{
 			name: "invalid: unknown patch target name",
 			pod: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
