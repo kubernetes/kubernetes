@@ -678,7 +678,6 @@ func prioritizeNodes(
 			result = append(result, fwk.NodePluginScores{
 				Name:       nodes[i].Node().Name,
 				TotalScore: 1,
-				Randomizer: rand.Int(),
 			})
 		}
 		return result, nil
@@ -764,10 +763,6 @@ func prioritizeNodes(
 				nodesScores[i].TotalScore += score.TotalScore
 			}
 		}
-	}
-
-	for i := range nodesScores {
-		nodesScores[i].Randomizer = rand.Int()
 	}
 
 	if loggerVTen.Enabled() {

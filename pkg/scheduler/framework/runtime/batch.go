@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math/rand"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -315,14 +314,6 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 	if status := b.handle.NormalizeScores(ctx, rescoreState, pod, filteredScores); !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 		return false
-	}
-
-	// Re-randomize all candidates, not just the rescored node: keeping old
-	// Randomizer values while repeatedly popping the max and inserting a fresh
-	// draw ratchets the cached maximum down toward 0 and biases ties toward
-	// the last chosen node.
-	for i := range filteredScores {
-		filteredScores[i].Randomizer = rand.Int()
 	}
 
 	b.state.sortedNodes = framework.NewSortedScoredNodes(filteredScores)

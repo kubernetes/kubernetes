@@ -3724,67 +3724,6 @@ func TestUpdatePodStatus(t *testing.T) {
 	}
 }
 
-func Test_SelectHost(t *testing.T) {
-	tests := []struct {
-		name             string
-		list             []fwk.NodePluginScores
-		expectedNodeList []fwk.NodePluginScores
-	}{
-		{
-			name: "unique properly ordered scores",
-			list: []fwk.NodePluginScores{
-				{Name: "node1", TotalScore: 1},
-				{Name: "node2", TotalScore: 2},
-			},
-			expectedNodeList: []fwk.NodePluginScores{
-				{Name: "node2", TotalScore: 2},
-				{Name: "node1", TotalScore: 1},
-			},
-		},
-		{
-			name: "equal scores",
-			list: []fwk.NodePluginScores{
-				{Name: "node2.2", TotalScore: 2, Randomizer: 2},
-				{Name: "node2.1", TotalScore: 2, Randomizer: 1},
-				{Name: "node2.3", TotalScore: 2, Randomizer: 3},
-			},
-			expectedNodeList: []fwk.NodePluginScores{
-				{Name: "node2.3", TotalScore: 2, Randomizer: 3},
-				{Name: "node2.2", TotalScore: 2, Randomizer: 2},
-				{Name: "node2.1", TotalScore: 2, Randomizer: 1},
-			},
-		},
-		{
-			name: "out of order scores",
-			list: []fwk.NodePluginScores{
-				{Name: "node3.1", TotalScore: 3, Randomizer: 1},
-				{Name: "node2.1", TotalScore: 2},
-				{Name: "node1.1", TotalScore: 1},
-				{Name: "node3.2", TotalScore: 3, Randomizer: 2},
-			},
-			expectedNodeList: []fwk.NodePluginScores{
-				{Name: "node3.2", TotalScore: 3, Randomizer: 2},
-				{Name: "node3.1", TotalScore: 3, Randomizer: 1},
-				{Name: "node2.1", TotalScore: 2},
-				{Name: "node1.1", TotalScore: 1},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			var scoreList []fwk.NodePluginScores
-			h := framework.NewSortedScoredNodes(test.list)
-			for range len(test.list) {
-				scoreList = append(scoreList, h.Pop())
-			}
-			if !cmp.Equal(test.expectedNodeList, scoreList) {
-				t.Errorf("Unexpected scoreList: %v", scoreList)
-			}
-		})
-	}
-}
-
 func TestFindNodesThatPassExtenders(t *testing.T) {
 	absentStatus := fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node(s) didn't satisfy plugin(s) [PreFilter]")
 
@@ -5564,9 +5503,6 @@ func Test_prioritizeNodes(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			for i := range nodesscores {
-				nodesscores[i].Randomizer = 0
-			}
-			for i := range nodesscores {
 				sort.Slice(nodesscores[i].Scores, func(j, k int) bool {
 					return nodesscores[i].Scores[j].Name < nodesscores[i].Scores[k].Name
 				})
@@ -5596,8 +5532,8 @@ func (pl *fakeMapScorePlugin) ScoreExtensions() fwk.ScoreExtensions {
 	return nil
 }
 
-// Verify that scores with identical TotalScore receive unique Randomizer tiebreaker
-// values across successive scheduling cycles so that node selection is non-deterministic.
+// Verify that nodes with identical TotalScore have ties broken randomly
+// across successive scheduling cycles when passed to NewSortedScoredNodes.
 func Test_prioritizeNodes_TieBreaker(t *testing.T) {
 	nodes := []*v1.Node{
 		makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10),
@@ -5729,7 +5665,7 @@ func Test_prioritizeNodes_TieBreaker(t *testing.T) {
 				}
 			}
 			if selectedNodes.Len() <= 1 {
-				t.Errorf("expected randomizer to select different nodes across iterations due to tiebreaking, but only selected: %v", selectedNodes)
+				t.Errorf("expected tie-breaking to select different nodes across iterations, but only selected: %v", selectedNodes)
 			}
 		})
 	}

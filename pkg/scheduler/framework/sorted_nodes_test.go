@@ -17,10 +17,12 @@ limitations under the License.
 package framework
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"k8s.io/apimachinery/pkg/util/sets"
 	fwk "k8s.io/kube-scheduler/framework"
 )
 
@@ -57,34 +59,6 @@ func TestSortedScoredNodes_Pop(t *testing.T) {
 				{Name: "node1", TotalScore: 1},
 			},
 		},
-		{
-			name: "tie-break by Randomizer",
-			input: []fwk.NodePluginScores{
-				{Name: "nodeA", TotalScore: 5, Randomizer: 1},
-				{Name: "nodeB", TotalScore: 5, Randomizer: 3},
-				{Name: "nodeC", TotalScore: 5, Randomizer: 2},
-			},
-			expected: []fwk.NodePluginScores{
-				{Name: "nodeB", TotalScore: 5, Randomizer: 3},
-				{Name: "nodeC", TotalScore: 5, Randomizer: 2},
-				{Name: "nodeA", TotalScore: 5, Randomizer: 1},
-			},
-		},
-		{
-			name: "mixed scores and tie-breaks",
-			input: []fwk.NodePluginScores{
-				{Name: "node3.1", TotalScore: 3, Randomizer: 1},
-				{Name: "node2", TotalScore: 2},
-				{Name: "node1", TotalScore: 1},
-				{Name: "node3.2", TotalScore: 3, Randomizer: 2},
-			},
-			expected: []fwk.NodePluginScores{
-				{Name: "node3.2", TotalScore: 3, Randomizer: 2},
-				{Name: "node3.1", TotalScore: 3, Randomizer: 1},
-				{Name: "node2", TotalScore: 2},
-				{Name: "node1", TotalScore: 1},
-			},
-		},
 	}
 
 	for _, tc := range tests {
@@ -96,6 +70,81 @@ func TestSortedScoredNodes_Pop(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.expected, got, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("pop order mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSortedScoredNodes_PopTieBreak(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     []fwk.NodePluginScores
+		wantTiers []sets.Set[string]
+	}{
+		{
+			name: "equal scores",
+			input: []fwk.NodePluginScores{
+				{Name: "nodeA", TotalScore: 5},
+				{Name: "nodeB", TotalScore: 5},
+				{Name: "nodeC", TotalScore: 5},
+			},
+			wantTiers: []sets.Set[string]{
+				sets.New("nodeA", "nodeB", "nodeC"),
+			},
+		},
+		{
+			name: "mixed scores and ties",
+			input: []fwk.NodePluginScores{
+				{Name: "node3.1", TotalScore: 3},
+				{Name: "node2.1", TotalScore: 2},
+				{Name: "node1", TotalScore: 1},
+				{Name: "node3.2", TotalScore: 3},
+				{Name: "node2.2", TotalScore: 2},
+			},
+			wantTiers: []sets.Set[string]{
+				sets.New("node3.1", "node3.2"),
+				sets.New("node2.1", "node2.2"),
+				sets.New("node1"),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			seenFirst := make([]sets.Set[string], len(tc.wantTiers))
+			for i := range seenFirst {
+				seenFirst[i] = sets.New[string]()
+			}
+
+			// Probability of missing any node in a 3-node tier across 100 runs is at most 3*(2/3)^100.
+			for range 100 {
+				s := NewSortedScoredNodes(slices.Clone(tc.input))
+				allSeen := true
+				for i, wantTier := range tc.wantTiers {
+					gotTier := sets.New[string]()
+					for j := range wantTier.Len() {
+						name := s.Pop().Name
+						if j == 0 {
+							seenFirst[i].Insert(name)
+						}
+						gotTier.Insert(name)
+					}
+					if diff := cmp.Diff(wantTier, gotTier); diff != "" {
+						t.Fatalf("tier %d mismatch (-want +got):\n%s", i, diff)
+					}
+					if !seenFirst[i].Equal(wantTier) {
+						allSeen = false
+					}
+				}
+				if allSeen {
+					break
+				}
+			}
+
+			for i, wantTier := range tc.wantTiers {
+				if diff := cmp.Diff(wantTier, seenFirst[i]); diff != "" {
+					t.Errorf("tier %d did not pop every tied node first (-want +got):\n%s", i, diff)
+				}
 			}
 		})
 	}
