@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	utilexec "k8s.io/utils/exec"
 	testexec "k8s.io/utils/exec/testing"
@@ -76,7 +77,7 @@ func TestFormatConfirmationRefusals(t *testing.T) {
 			if tc.second != nil {
 				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, true, tc.second))
 			}
-			checkFormatRefused(t, path, exec)
+			require.Error(t, checkFormatRefused(t, path, exec))
 		})
 	}
 }
@@ -108,9 +109,9 @@ func TestFormatProbeStderr(t *testing.T) {
 				return nil, []byte(tc.stderr + "\n"), tc.err
 			}))
 			err := checkFormatRefused(t, path, exec)
-			assert.ErrorContains(t, err, tc.stderr)
+			require.ErrorContains(t, err, tc.stderr)
 			if tc.err != nil {
-				assert.ErrorContains(t, err, tc.err.Error())
+				require.ErrorContains(t, err, tc.err.Error())
 			}
 		})
 	}
@@ -147,7 +148,7 @@ func TestFormatDeviceChangesDuringProbe(t *testing.T) {
 					return blank()
 				}))
 			}
-			checkFormatRefused(t, path, exec)
+			require.Error(t, checkFormatRefused(t, path, exec))
 		})
 	}
 }
@@ -157,7 +158,8 @@ func checkFormatRefused(t *testing.T, path string, exec *testexec.FakeExec) erro
 	fakeMount := NewFakeMounter(nil)
 	mounter := NewSafeFormatAndMount(fakeMount, exec)
 	err := mounter.FormatAndMount(path, t.TempDir(), "ext4", nil)
-	if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+	var mountErr MountError
+	if !errors.As(err, &mountErr) || mountErr.Type != GetDiskFormatFailed {
 		t.Fatalf("got %v, want GetDiskFormatFailed", err)
 	}
 	if len(fakeMount.MountPoints) != 0 || exec.CommandCalls != len(exec.CommandScript) {
@@ -172,7 +174,8 @@ func TestFormatMissingPathRetry(t *testing.T) {
 	fakeExec := &testexec.FakeExec{ExactOrder: true}
 	mounter := &SafeFormatAndMount{Interface: fakeMount, Exec: fakeExec}
 	err := mounter.FormatAndMount(source, t.TempDir(), "ext4", nil)
-	if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+	var mountErr MountError
+	if !errors.As(err, &mountErr) || mountErr.Type != GetDiskFormatFailed {
 		t.Fatalf("missing path returned %v, want GetDiskFormatFailed", err)
 	}
 	if fakeExec.CommandCalls != 0 {
@@ -207,7 +210,8 @@ func TestFormatReadOnlyDoesNotConfirm(t *testing.T) {
 			} else {
 				err = mounter.FormatAndMount(source, t.TempDir(), "ext4", []string{"ro"})
 			}
-			if mountErr, ok := err.(MountError); !ok || mountErr.Type != UnformattedReadOnly {
+			var mountErr MountError
+			if !errors.As(err, &mountErr) || mountErr.Type != UnformattedReadOnly {
 				t.Fatalf("got %v, want UnformattedReadOnly", err)
 			}
 			if fakeExec.CommandCalls != 1 {
@@ -253,7 +257,8 @@ func TestFormatIdentityAfterSlotWait(t *testing.T) {
 	}
 	<-mounter.formatSem
 	err := <-result
-	if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+	var mountErr MountError
+	if !errors.As(err, &mountErr) || mountErr.Type != GetDiskFormatFailed {
 		t.Fatalf("retargeted path returned %v, want GetDiskFormatFailed", err)
 	}
 	if fakeExec.CommandCalls != 1 || len(fakeMount.MountPoints) != 0 {
@@ -1026,7 +1031,8 @@ func TestFormatSignatureAfterSlotWait(t *testing.T) {
 				}
 				<-mounter.formatSem
 				err := <-done
-				if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+				var mountErr MountError
+				if !errors.As(err, &mountErr) || mountErr.Type != GetDiskFormatFailed {
 					t.Fatalf("new signature returned %v, want GetDiskFormatFailed", err)
 				}
 				synctest.Wait()

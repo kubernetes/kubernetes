@@ -616,7 +616,8 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 
 		output, err := mounter.format(source, original, fstype, args)
 		if err != nil {
-			if mountErr, ok := err.(MountError); ok && mountErr.Type == GetDiskFormatFailed {
+			var mountErr MountError
+			if errors.As(err, &mountErr) && mountErr.Type == GetDiskFormatFailed {
 				return err
 			}
 			// Do not log sensitiveOptions only options
