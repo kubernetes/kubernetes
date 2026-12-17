@@ -161,3 +161,41 @@ func TestCreateDeploymentNoImage(t *testing.T) {
 	err = options.Run()
 	assert.Error(t, err, "at least one image must be specified")
 }
+
+func TestCreateDeploymentContainerNames(t *testing.T) {
+	longName := strings.Repeat("a", 63)
+	tests := []struct {
+		name      string
+		images    []string
+		wantNames []string
+	}{
+		{
+			name:      "images with the same basename",
+			images:    []string{"registry.example/blue/web:v1", "registry.example/green/web:v2"},
+			wantNames: []string{"web", "web-2"},
+		},
+		{
+			name:      "generated suffix would conflict with another image",
+			images:    []string{"web:v1", "web:v2", "web-2", "web:v3"},
+			wantNames: []string{"web", "web-3", "web-2", "web-4"},
+		},
+		{
+			name:      "basename occupies the full DNS label",
+			images:    []string{longName + ":v1", longName + ":v2"},
+			wantNames: []string{longName, longName[:61] + "-2"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options := CreateDeploymentOptions{Name: "demo", Images: tt.images}
+			containers := options.createDeployment().Spec.Template.Spec.Containers
+			var names, images []string
+			for _, container := range containers {
+				names = append(names, container.Name)
+				images = append(images, container.Image)
+			}
+			assert.Equal(t, tt.wantNames, names)
+			assert.Equal(t, tt.images, images)
+		})
+	}
+}
