@@ -1170,21 +1170,14 @@ func TestInline(t *testing.T) {
 		{
 			name: "named-zero",
 			obj:  &InlineTestNamed{},
-			expect: func() map[string]any {
-				m := map[string]any{
-					"NoTag":              map[string]any{"data0": int64(0)},
-					"nameTagEmbedded":    map[string]any{"data1": int64(0)},
-					"NoNameTag":          map[string]any{"data2": int64(0)},
-					"NoNameTagInline":    map[string]any{"data3": int64(0)},
-					"NoNameTagOmitempty": map[string]any{"data4": int64(0)},
-				}
-				if stdlibSupportsEmbedTag {
-					m["data5"] = int64(0)
-				} else {
-					m["NoNameTagEmbed"] = map[string]any{"data5": int64(0)}
-				}
-				return m
-			}(),
+			expect: map[string]any{
+				"NoTag":              map[string]any{"data0": int64(0)},
+				"nameTagEmbedded":    map[string]any{"data1": int64(0)},
+				"NoNameTag":          map[string]any{"data2": int64(0)},
+				"NoNameTagInline":    map[string]any{"data3": int64(0)},
+				"NoNameTagOmitempty": map[string]any{"data4": int64(0)},
+				"data5":              int64(0),
+			},
 		},
 		{
 			name: "named-set",
@@ -1196,21 +1189,14 @@ func TestInline(t *testing.T) {
 				NoNameTagOmitempty: NoNameTagOmitempty{Data4: 14},
 				NoNameTagEmbed:     NoNameTagEmbed{Data5: 15},
 			},
-			expect: func() map[string]any {
-				m := map[string]any{
-					"NoTag":              map[string]any{"data0": int64(10)},
-					"nameTagEmbedded":    map[string]any{"data1": int64(11)},
-					"NoNameTag":          map[string]any{"data2": int64(12)},
-					"NoNameTagInline":    map[string]any{"data3": int64(13)},
-					"NoNameTagOmitempty": map[string]any{"data4": int64(14)},
-				}
-				if stdlibSupportsEmbedTag {
-					m["data5"] = int64(15)
-				} else {
-					m["NoNameTagEmbed"] = map[string]any{"data5": int64(15)}
-				}
-				return m
-			}(),
+			expect: map[string]any{
+				"NoTag":              map[string]any{"data0": int64(10)},
+				"nameTagEmbedded":    map[string]any{"data1": int64(11)},
+				"NoNameTag":          map[string]any{"data2": int64(12)},
+				"NoNameTagInline":    map[string]any{"data3": int64(13)},
+				"NoNameTagOmitempty": map[string]any{"data4": int64(14)},
+				"data5":              int64(15),
+			},
 		},
 	}
 	for _, tc := range testcases {
