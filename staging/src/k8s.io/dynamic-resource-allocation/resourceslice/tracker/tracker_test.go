@@ -1114,7 +1114,7 @@ func benchmarkEventHandlers(tCtx ktesting.TContext) {
 			tracker := newBenchTracker(tCtx)
 
 			for _, slice := range benchmark.resourceSlices {
-				err := tracker.resourceSlices.GetIndexer().Add(slice)
+				err := tracker.resourceSlices.GetIndexer().Add(apiSlice(slice))
 				tCtx.ExpectNoError(err)
 			}
 
