@@ -17,6 +17,7 @@ limitations under the License.
 package usernamespaceshostnetwork
 
 import (
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/types"
 )
@@ -42,6 +43,7 @@ func (f *userNamespacesHostNetworkFeature) Requirements() *types.FeatureRequirem
 		RequiredRuntimeFeatures: &types.RuntimeFeatures{
 			UserNamespacesHostNetwork: true,
 		},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
@@ -50,6 +52,9 @@ func (f *userNamespacesHostNetworkFeature) Name() string {
 }
 
 func (f *userNamespacesHostNetworkFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	// This feature requires both the feature gate to be enabled AND
 	// runtime-level support for user namespaces with host network.
 	if !cfg.FeatureGates.Enabled(UserNamespacesHostNetworkSupportFeatureGate) {

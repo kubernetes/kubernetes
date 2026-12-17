@@ -40,12 +40,16 @@ func (f *nonSidecarInitContainerResizeFeature) Name() string {
 }
 
 func (f *nonSidecarInitContainerResizeFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(core.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(IPPRInitContainersFeatureGate)
 }
 
 func (f *nonSidecarInitContainerResizeFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{IPPRInitContainersFeatureGate},
+		EnabledFeatureGates:       []string{IPPRInitContainersFeatureGate},
+		SupportedOperatingSystems: []string{string(core.Linux)},
 	}
 }
 

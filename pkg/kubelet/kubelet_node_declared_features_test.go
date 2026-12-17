@@ -18,10 +18,13 @@ package kubelet
 
 import (
 	"maps"
+	goruntime "runtime"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -68,6 +71,14 @@ func TestRegisteredFeatureDiscovery(t *testing.T) {
 				allGatesOn[featuregate.Feature(gate)] = true
 			}
 
+			osSupported := len(reqs.SupportedOperatingSystems) == 0 || slices.Contains(reqs.SupportedOperatingSystems, goruntime.GOOS)
+			if !osSupported {
+				t.Run("unsupported operating system", func(t *testing.T) {
+					assert.NotContains(t, discover(t, allGatesOn, reqs.RequiredRuntimeFeatures), feature.Name())
+				})
+				return
+			}
+
 			t.Run("requirements met", func(t *testing.T) {
 				assert.Contains(t, discover(t, allGatesOn, reqs.RequiredRuntimeFeatures), feature.Name())
 			})
@@ -94,15 +105,17 @@ func TestRegisteredFeatureDiscovery(t *testing.T) {
 
 func TestCgroupNamespacesSupportFeatureDiscovery(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		gateEnabled bool
-		handlers    []kubecontainer.RuntimeHandler
-		expected    bool
+		name            string
+		operatingSystem string
+		gateEnabled     bool
+		handlers        []kubecontainer.RuntimeHandler
+		expected        bool
 	}{
-		{name: "gate disabled", gateEnabled: false, handlers: []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}}, expected: false},
-		{name: "default handler supports cgroupns", gateEnabled: true, handlers: []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}}, expected: true},
-		{name: "only a non-default handler supports cgroupns", gateEnabled: true, handlers: []kubecontainer.RuntimeHandler{{Name: ""}, {Name: "other", SupportsCgroupNamespaces: true}}, expected: false},
-		{name: "runtime does not report handlers", gateEnabled: true, handlers: nil, expected: false},
+		{name: "gate disabled", operatingSystem: string(v1.Linux), gateEnabled: false, handlers: []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}}, expected: false},
+		{name: "default handler supports cgroupns", operatingSystem: string(v1.Linux), gateEnabled: true, handlers: []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}}, expected: true},
+		{name: "only a non-default handler supports cgroupns", operatingSystem: string(v1.Linux), gateEnabled: true, handlers: []kubecontainer.RuntimeHandler{{Name: ""}, {Name: "other", SupportsCgroupNamespaces: true}}, expected: false},
+		{name: "runtime does not report handlers", operatingSystem: string(v1.Linux), gateEnabled: true, handlers: nil, expected: false},
+		{name: "windows does not support cgroupns", operatingSystem: string(v1.Windows), gateEnabled: true, handlers: []kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}}, expected: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CgroupNamespacesSupport, tc.gateEnabled)
@@ -112,7 +125,7 @@ func TestCgroupNamespacesSupportFeatureDiscovery(t *testing.T) {
 			kubelet.nodeDeclaredFeaturesFramework = ndf.New(ndffeatures.AllFeatures)
 			kubelet.runtimeState.setRuntimeHandlers(tc.handlers)
 
-			declared := kubelet.discoverNodeDeclaredFeatures()
+			declared := kubelet.discoverNodeDeclaredFeaturesForOS(tc.operatingSystem)
 			if tc.expected {
 				assert.Contains(t, declared, "CgroupNamespacesSupport")
 			} else {
@@ -120,4 +133,76 @@ func TestCgroupNamespacesSupportFeatureDiscovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodeDeclaredFeaturesByOperatingSystem(t *testing.T) {
+	gateSpecs := utilfeature.DefaultFeatureGate.DeepCopy().GetAll()
+	allGatesOn := featuregatetesting.FeatureOverrides{}
+	for _, feature := range ndffeatures.AllFeatures {
+		for _, gate := range feature.Requirements().EnabledFeatureGates {
+			if !gateSpecs[featuregate.Feature(gate)].LockToDefault {
+				allGatesOn[featuregate.Feature(gate)] = true
+			}
+		}
+	}
+
+	newDiscoveringKubelet := func(t *testing.T, withRuntimeFeatures bool) *Kubelet {
+		testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+		t.Cleanup(testKubelet.Cleanup)
+		kl := testKubelet.kubelet
+		kl.nodeDeclaredFeaturesFramework = ndf.New(ndffeatures.AllFeatures)
+		if withRuntimeFeatures {
+			kl.runtimeState.setRuntimeFeatures(&kubecontainer.RuntimeFeatures{
+				UserNamespacesHostNetwork: true,
+				MountOptions:              true,
+				SeccompProfileOCI:         true,
+				CgroupMountMode:           true,
+				PodNetworkIsolated:        true,
+			})
+			kl.runtimeState.setRuntimeHandlers([]kubecontainer.RuntimeHandler{{Name: "", SupportsCgroupNamespaces: true}})
+		}
+		return kl
+	}
+
+	t.Run("windows default gates exclude linux-only features", func(t *testing.T) {
+		kl := newDiscoveringKubelet(t, false)
+		declared := kl.discoverNodeDeclaredFeaturesForOS(string(v1.Windows))
+
+		assert.Contains(t, declared, string(features.ExtendWebSocketsToKubelet))
+		assert.Contains(t, declared, string(features.RestartAllContainersOnContainerExits))
+		assert.Contains(t, declared, string(features.PodCertificateMLDSA))
+
+		assert.NotContains(t, declared, string(features.InPlacePodLevelResourcesVerticalScaling))
+		assert.NotContains(t, declared, string(features.InPlacePodVerticalScalingInitContainers))
+		assert.NotContains(t, declared, string(features.InPlacePodVerticalScalingMemoryBackedVolumes))
+		assert.NotContains(t, declared, "DRAExtraNodeAllocatableResources")
+		assert.NotContains(t, declared, string(features.DRAOptionalNodeOperations))
+		assert.NotContains(t, declared, string(features.PerPodPIDLimit))
+		assert.NotContains(t, declared, string(features.DynamicContainers))
+	})
+
+	t.Run("windows with all gates and runtime features still excludes linux-only features", func(t *testing.T) {
+		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, allGatesOn)
+		kl := newDiscoveringKubelet(t, true)
+		declared := kl.discoverNodeDeclaredFeaturesForOS(string(v1.Windows))
+
+		expectedWindowsFeatures := []string{
+			string(features.DynamicNodeLocalEphemeralVolumes),
+			string(features.ExtendWebSocketsToKubelet),
+			string(features.NetworkIsolatedPods),
+			string(features.PodCertificateMLDSA),
+			string(features.RestartAllContainersOnContainerExits),
+		}
+		assert.Equal(t, expectedWindowsFeatures, declared)
+	})
+
+	t.Run("linux with all gates and runtime features includes all registered features", func(t *testing.T) {
+		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, allGatesOn)
+		kl := newDiscoveringKubelet(t, true)
+		declared := kl.discoverNodeDeclaredFeaturesForOS(string(v1.Linux))
+
+		for _, feature := range ndffeatures.AllFeatures {
+			assert.Contains(t, declared, feature.Name())
+		}
+	})
 }
