@@ -130,10 +130,12 @@ import (
 // `ObjectMeta.UID` U1 in the SharedInformer's local cache is deleted
 // and later (2) another object O2 with ID X and ObjectMeta.UID U2 is
 // created the informer's clients are not notified of (1) and (2) but
-// rather are notified only of an update from O1 to O2. Clients that
-// need to detect such cases might do so by comparing the `ObjectMeta.UID`
-// field of the old and the new object in the code that handles update
-// notifications (i.e. `OnUpdate` method of ResourceEventHandler).
+// rather are notified only of an update from O1 to O2. This is what a
+// relist observes when both the delete and the create happen while the
+// watch is disconnected. Clients that need the delete and the add can
+// opt in with HandlerOptions.DeleteAndAddOnUIDChange. Other clients
+// can detect the case by comparing `ObjectMeta.UID` on the old and new
+// objects in OnUpdate.
 //
 // A client must process each notification promptly; a SharedInformer
 // is not engineered to deal well with a large backlog of
@@ -296,6 +298,24 @@ type HandlerOptions struct {
 	//
 	// If nil, the default resync period of the shared informer is used.
 	ResyncPeriod *time.Duration
+
+	// DeleteAndAddOnUIDChange delivers OnDelete for the cached object and
+	// then OnAdd for the new object when an update has two different,
+	// non-empty metadata.uid values. The default is a single OnUpdate.
+	//
+	// SharedInformer identifies an object by namespace and name. A delete
+	// and a create of that name that both occur while the watch is down
+	// are seen together on the next relist and otherwise surface as an
+	// update. Empty uids are not treated as an identity change, and an
+	// update that keeps the same uid is still an update.
+	//
+	// The cache already holds the new object when OnDelete runs, so
+	// OnDelete does not mean the key is absent. Use the object passed to
+	// OnDelete for the deleted uid. That object is the last cached state
+	// of the deleted identity; its resourceVersion is the last observed
+	// version of that object, not a version at which the key was absent.
+	// The following OnAdd is not part of the initial list.
+	DeleteAndAddOnUIDChange bool
 }
 
 // SharedIndexInformer provides add and get Indexers ability based on SharedInformer.
@@ -1086,6 +1106,9 @@ func (s *sharedIndexInformer) AddEventHandlerWithOptions(handler ResourceEventHa
 	}
 
 	listener := newProcessListener(logger, handler, resyncPeriod, determineResyncPeriod(logger, resyncPeriod, s.resyncCheckPeriod), s.clock.Now(), initialBufferSize, s.HasSyncedChecker())
+	// Set before the listener is published. distribute reads the flag
+	// only after addListener, which synchronizes with that write.
+	listener.deleteAndAddOnUIDChange = options.DeleteAndAddOnUIDChange
 
 	if !s.started {
 		handle, _ := s.processor.addListener(listener)
@@ -1149,15 +1172,15 @@ func (s *sharedIndexInformer) OnAdd(obj interface{}, isInInitialList bool) {
 func (s *sharedIndexInformer) OnUpdate(old, new interface{}) {
 	isSync := false
 
-	// If is a Sync event, isSync should be true
-	// If is a Replaced event, isSync is true if resource version is unchanged.
-	// If RV is unchanged: this is a Sync/Replaced event, so isSync is true
-
-	if accessor, err := meta.Accessor(new); err == nil {
-		if oldAccessor, err := meta.Accessor(old); err == nil {
-			// Events that didn't change resourceVersion are treated as resync events
-			// and only propagated to listeners that requested resync
-			isSync = accessor.GetResourceVersion() == oldAccessor.GetResourceVersion()
+	// Equal resourceVersions are resyncs only when metadata.uid is unchanged.
+	// A uid change is a different object under the same key (a delete and a
+	// create observed together, usually by a relist). Every handler must see
+	// it, including handlers that did not request resyncs.
+	if !uidsDiffer(old, new) {
+		if accessor, err := meta.Accessor(new); err == nil {
+			if oldAccessor, err := meta.Accessor(old); err == nil {
+				isSync = accessor.GetResourceVersion() == oldAccessor.GetResourceVersion()
+			}
 		}
 	}
 
@@ -1165,6 +1188,22 @@ func (s *sharedIndexInformer) OnUpdate(old, new interface{}) {
 	// safe to distribute the notification
 	s.cacheMutationDetector.AddObject(new)
 	s.processor.distribute(updateNotification{oldObj: old, newObj: new}, isSync)
+}
+
+// uidsDiffer reports whether both objects carry a non-empty metadata.uid
+// and those uids are not equal. An empty uid is not an identity change:
+// the object may be partial, or may not have a uid at all.
+func uidsDiffer(oldObj, newObj interface{}) bool {
+	oldMeta, err := meta.Accessor(oldObj)
+	if err != nil {
+		return false
+	}
+	newMeta, err := meta.Accessor(newObj)
+	if err != nil {
+		return false
+	}
+	oldUID, newUID := oldMeta.GetUID(), newMeta.GetUID()
+	return len(oldUID) > 0 && len(newUID) > 0 && oldUID != newUID
 }
 
 // Conforms to ResourceEventHandler
@@ -1304,16 +1343,21 @@ func (p *sharedProcessor) distribute(obj interface{}, sync bool) {
 	}
 
 	for listener, isSyncing := range p.listeners {
-		switch {
-		case !sync:
-			// non-sync messages are delivered to every listener
-			listener.add(obj)
-		case isSyncing:
-			// sync messages are delivered to every syncing listener
-			listener.add(obj)
-		default:
+		if sync && !isSyncing {
 			// skipping a sync obj for a non-syncing listener
+			continue
 		}
+		// Opt-in handlers must not share this notification with handlers
+		// that still want an update: a uid change is a delete and a create
+		// for them. Two notifications so a panic in OnDelete does not drop
+		// the create.
+		update, isUpdate := obj.(updateNotification)
+		if isUpdate && listener.deleteAndAddOnUIDChange && uidsDiffer(update.oldObj, update.newObj) {
+			listener.add(deleteNotification{oldObj: update.oldObj})
+			listener.add(addNotification{newObj: update.newObj})
+			continue
+		}
+		listener.add(obj)
 	}
 }
 
@@ -1430,6 +1474,10 @@ type processorListener struct {
 	// pendingNotificationsLength tracks pendingNotifications size and is only mutated by pop().
 	// run() reads this to decide when to enable expensive time tracing.
 	pendingNotificationsLength atomic.Int64
+
+	// deleteAndAddOnUIDChange is copied from HandlerOptions before the
+	// listener is registered and is not mutated afterward.
+	deleteAndAddOnUIDChange bool
 
 	// requestedResyncPeriod is how frequently the listener wants a
 	// full resync from the shared informer, but modified by two

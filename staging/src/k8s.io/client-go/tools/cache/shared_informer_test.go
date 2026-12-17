@@ -37,6 +37,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -1580,4 +1581,312 @@ func TestShutDownEventHandler_Lifecycles(t *testing.T) {
 			t.Fatalf("Failed to shutdown event handler: %v", err)
 		}
 	})
+}
+
+// eventLogHandler records the notifications a handler receives.
+type eventLogHandler struct {
+	mu       sync.Mutex
+	events   []string
+	onDelete func(obj interface{}) string
+}
+
+func (h *eventLogHandler) OnAdd(obj interface{}, isInInitialList bool) {
+	h.add(fmt.Sprintf("add %s initial=%t", eventObjectID(obj), isInInitialList))
+}
+
+func (h *eventLogHandler) OnUpdate(oldObj, newObj interface{}) {
+	h.add(fmt.Sprintf("update %s %s", eventObjectID(oldObj), eventObjectID(newObj)))
+}
+
+func (h *eventLogHandler) OnDelete(obj interface{}) {
+	event := "delete " + eventObjectID(obj)
+	if h.onDelete != nil {
+		if note := h.onDelete(obj); note != "" {
+			event += " " + note
+		}
+	}
+	h.add(event)
+}
+
+func (h *eventLogHandler) add(event string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.events = append(h.events, event)
+}
+
+func (h *eventLogHandler) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.events = nil
+}
+
+func (h *eventLogHandler) snapshot() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.events))
+	copy(out, h.events)
+	return out
+}
+
+func eventObjectID(obj interface{}) string {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return "nometa"
+	}
+	if accessor.GetUID() == "" {
+		return "empty"
+	}
+	return string(accessor.GetUID())
+}
+
+func podWithUID(uid, rv string) *v1.Pod {
+	return &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace:       "ns",
+		Name:            "pod",
+		UID:             types.UID(uid),
+		ResourceVersion: rv,
+	}}
+}
+
+func waitForEvents(t *testing.T, timeout time.Duration, h *eventLogHandler, want []string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		got := h.snapshot()
+		if cmp.Equal(want, got) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("events differ (-want +got):\n%s", cmp.Diff(want, got))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func requireEvents(t *testing.T, h *eventLogHandler, want []string) {
+	t.Helper()
+	waitForEvents(t, 5*time.Second, h, want)
+}
+
+// TestDeleteAndAddOnUIDChange checks the per-handler notification choice
+// without a reflector. Handlers that do not opt in keep receiving an update
+// when metadata.uid changes.
+func TestDeleteAndAddOnUIDChange(t *testing.T) {
+	informer := NewSharedInformer(newFakeControllerSource(t), &v1.Pod{}, 0).(*sharedIndexInformer)
+
+	defaultHandler := &eventLogHandler{}
+	optInHandler := &eventLogHandler{}
+	_, err := informer.AddEventHandlerWithOptions(defaultHandler, HandlerOptions{})
+	require.NoError(t, err)
+	_, err = informer.AddEventHandlerWithOptions(optInHandler, HandlerOptions{DeleteAndAddOnUIDChange: true})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg wait.Group
+	wg.StartWithContext(ctx, informer.processor.run)
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+	require.Eventually(t, func() bool {
+		informer.processor.listenersLock.RLock()
+		defer informer.processor.listenersLock.RUnlock()
+		return informer.processor.listenersStarted
+	}, time.Second, 5*time.Millisecond)
+	// Resync period is zero, so an equal resourceVersion must not be delivered.
+	informer.processor.shouldResync()
+
+	informer.OnUpdate(podWithUID("uid-1", "1"), podWithUID("uid-2", "2"))
+	requireEvents(t, defaultHandler, []string{"update uid-1 uid-2"})
+	requireEvents(t, optInHandler, []string{"delete uid-1", "add uid-2 initial=false"})
+
+	defaultHandler.reset()
+	optInHandler.reset()
+	informer.OnUpdate(podWithUID("uid-2", "2"), podWithUID("uid-2", "3"))
+	requireEvents(t, defaultHandler, []string{"update uid-2 uid-2"})
+	requireEvents(t, optInHandler, []string{"update uid-2 uid-2"})
+
+	// An empty uid does not prove the object was recreated.
+	defaultHandler.reset()
+	optInHandler.reset()
+	informer.OnUpdate(podWithUID("uid-2", "3"), podWithUID("", "4"))
+	requireEvents(t, defaultHandler, []string{"update uid-2 empty"})
+	requireEvents(t, optInHandler, []string{"update uid-2 empty"})
+
+	defaultHandler.reset()
+	optInHandler.reset()
+	informer.OnUpdate(podWithUID("", "4"), podWithUID("uid-5", "5"))
+	requireEvents(t, defaultHandler, []string{"update empty uid-5"})
+	requireEvents(t, optInHandler, []string{"update empty uid-5"})
+
+	defaultHandler.reset()
+	optInHandler.reset()
+	informer.OnUpdate("old", "new")
+	requireEvents(t, defaultHandler, []string{"update nometa nometa"})
+	requireEvents(t, optInHandler, []string{"update nometa nometa"})
+
+	// Same resourceVersion with a new uid is not a resync: both handlers
+	// must observe it, or a handler that did not request resyncs would
+	// miss the recreation.
+	defaultHandler.reset()
+	optInHandler.reset()
+	informer.OnUpdate(podWithUID("uid-5", "9"), podWithUID("uid-6", "9"))
+	requireEvents(t, defaultHandler, []string{"update uid-5 uid-6"})
+	requireEvents(t, optInHandler, []string{"delete uid-5", "add uid-6 initial=false"})
+
+	defaultHandler.reset()
+	optInHandler.reset()
+	informer.OnUpdate(podWithUID("uid-6", "9"), podWithUID("uid-6", "9"))
+	gomega.NewWithT(t).Consistently(func() []string {
+		return append(defaultHandler.snapshot(), optInHandler.snapshot()...)
+	}).WithTimeout(200 * time.Millisecond).WithPolling(20 * time.Millisecond).Should(gomega.BeEmpty())
+}
+
+func TestDeleteAddOnUIDChangeHandler(t *testing.T) {
+	inner := &eventLogHandler{}
+	handler := deleteAddOnUIDChangeHandler{ResourceEventHandler: inner}
+
+	handler.OnUpdate(podWithUID("uid-1", "1"), podWithUID("uid-1", "2"))
+	handler.OnUpdate(podWithUID("uid-1", "2"), podWithUID("uid-2", "3"))
+	handler.OnAdd(podWithUID("uid-3", "4"), true)
+
+	require.Equal(t, []string{
+		"update uid-1 uid-1",
+		"delete uid-1",
+		"add uid-2 initial=false",
+		"add uid-3 initial=true",
+	}, inner.snapshot())
+}
+
+// TestSharedInformerRelistUIDRecreate is the watch-disconnect case: the
+// apiserver deleted the object and created another with the same name while
+// the watch was down. A relist used to surface that as an update. Handlers
+// that opt in get the delete and the add; other handlers do not.
+func TestSharedInformerRelistUIDRecreate(t *testing.T) {
+	source := newFakeControllerSource(t)
+	informer := NewSharedInformer(source, &v1.Pod{}, 0).(*sharedIndexInformer)
+
+	defaultHandler := &eventLogHandler{}
+	optInHandler := &eventLogHandler{}
+	optInHandler.onDelete = func(obj interface{}) string {
+		// Only the relist of uid-2 is interesting. A watch delete races
+		// with the following add, so the store contents are not stable then.
+		if eventObjectID(obj) != "uid-2" {
+			return ""
+		}
+		item, exists, err := informer.GetStore().Get(obj)
+		if err != nil || !exists {
+			return "store-absent"
+		}
+		return "store-" + eventObjectID(item)
+	}
+	_, err := informer.AddEventHandlerWithOptions(defaultHandler, HandlerOptions{})
+	require.NoError(t, err)
+	_, err = informer.AddEventHandlerWithOptions(optInHandler, HandlerOptions{DeleteAndAddOnUIDChange: true})
+	require.NoError(t, err)
+
+	// Add before Run so the initial list contains the pod. A watch event
+	// for that add would not be marked as part of the initial list.
+	original := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod", UID: "uid-1"}}
+	source.Add(original)
+
+	stop := make(chan struct{})
+	var wg wait.Group
+	wg.StartWithChannel(stop, informer.Run)
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+
+	requireEvents(t, defaultHandler, []string{"add uid-1 initial=true"})
+	requireEvents(t, optInHandler, []string{"add uid-1 initial=true"})
+
+	source.Modify(original)
+	afterModify := []string{"add uid-1 initial=true", "update uid-1 uid-1"}
+	requireEvents(t, defaultHandler, afterModify)
+	requireEvents(t, optInHandler, afterModify)
+
+	// A watch that actually delivers the delete and the create must stay a
+	// delete and a create for both handlers. Opt-in must not emit a second pair.
+	source.Delete(original)
+	replacement := original.DeepCopy()
+	replacement.UID = "uid-2"
+	source.Add(replacement)
+	afterWatchRecreate := []string{
+		"add uid-1 initial=true",
+		"update uid-1 uid-1",
+		"delete uid-1",
+		"add uid-2 initial=false",
+	}
+	requireEvents(t, defaultHandler, afterWatchRecreate)
+	requireEvents(t, optInHandler, afterWatchRecreate)
+
+	source.DeleteDropWatch(replacement)
+	recreated := replacement.DeepCopy()
+	recreated.UID = "uid-3"
+	source.AddDropWatch(recreated)
+	source.ResetWatch()
+
+	defaultAfterRelist := append(append([]string{}, afterWatchRecreate...), "update uid-2 uid-3")
+	optInAfterRelist := append(append([]string{}, afterWatchRecreate...), "delete uid-2 store-uid-3", "add uid-3 initial=false")
+	waitForEvents(t, 15*time.Second, defaultHandler, defaultAfterRelist)
+	waitForEvents(t, 15*time.Second, optInHandler, optInAfterRelist)
+
+	gomega.NewWithT(t).Consistently(func() []string {
+		return append(defaultHandler.snapshot(), optInHandler.snapshot()...)
+	}).WithTimeout(300 * time.Millisecond).WithPolling(20 * time.Millisecond).
+		Should(gomega.Equal(append(append([]string{}, defaultAfterRelist...), optInAfterRelist...)))
+
+	item, exists, err := informer.GetStore().GetByKey("ns/pod")
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, types.UID("uid-3"), item.(*v1.Pod).UID)
+}
+
+func TestInformerOptionsRelistUIDRecreate(t *testing.T) {
+	source := newFakeControllerSource(t)
+	handler := &eventLogHandler{}
+	store, controller := NewInformerWithOptions(InformerOptions{
+		ListerWatcher:           source,
+		ObjectType:              &v1.Pod{},
+		Handler:                 handler,
+		DeleteAndAddOnUIDChange: true,
+	})
+	handler.onDelete = func(obj interface{}) string {
+		item, exists, err := store.Get(obj)
+		if err != nil || !exists {
+			return "store-absent"
+		}
+		return "store-" + eventObjectID(item)
+	}
+
+	original := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod", UID: "uid-1"}}
+	source.Add(original)
+
+	stop := make(chan struct{})
+	var wg wait.Group
+	wg.StartWithChannel(stop, controller.Run)
+	t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+
+	requireEvents(t, handler, []string{"add uid-1 initial=true"})
+
+	source.DeleteDropWatch(original)
+	recreated := original.DeepCopy()
+	recreated.UID = "uid-2"
+	source.AddDropWatch(recreated)
+	source.ResetWatch()
+
+	waitForEvents(t, 15*time.Second, handler, []string{
+		"add uid-1 initial=true",
+		"delete uid-1 store-uid-2",
+		"add uid-2 initial=false",
+	})
+
+	item, exists, err := store.GetByKey("ns/pod")
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, types.UID("uid-2"), item.(*v1.Pod).UID)
 }

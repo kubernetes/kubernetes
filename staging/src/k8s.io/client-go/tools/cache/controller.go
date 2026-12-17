@@ -273,7 +273,11 @@ func (c *controller) processLoop(ctx context.Context) {
 //     were combined together, so you can't use this to see every single
 //     change. OnUpdate is also called when a re-list happens, and it will
 //     get called even if nothing changed. This is useful for periodically
-//     evaluating or syncing something.
+//     evaluating or syncing something. A re-list that finds the cached
+//     object deleted and recreated under the same name is also an OnUpdate.
+//     Set HandlerOptions.DeleteAndAddOnUIDChange or
+//     InformerOptions.DeleteAndAddOnUIDChange to receive OnDelete and OnAdd
+//     instead.
 //   - OnDelete will get the final state of the item if it is known, otherwise
 //     it will get an object of type DeletedFinalStateUnknown. This can
 //     happen if the watch is closed and misses the delete event and we don't
@@ -638,6 +642,14 @@ type InformerOptions struct {
 
 	// Handler defines functions that should called on object mutations.
 	Handler ResourceEventHandler
+
+	// DeleteAndAddOnUIDChange delivers OnDelete followed by OnAdd, instead of
+	// OnUpdate, when an update's old and new objects have different non-empty
+	// metadata.uids. The store already holds the new object when OnDelete
+	// runs. Empty uids and same-uid updates are delivered as OnUpdate.
+	// Shared informers set the same choice per handler with
+	// HandlerOptions.DeleteAndAddOnUIDChange.
+	DeleteAndAddOnUIDChange bool
 
 	// ResyncPeriod is the underlying Reflector's resync period. If non-zero, the store
 	// is re-synced with that frequency - Modify events are delivered even if objects
@@ -1057,6 +1069,11 @@ func newInformer(clientState Store, options InformerOptions, keyFunc KeyFunc) Co
 	}
 	logger, fifo := newQueueFIFO(logger, options.ObjectType, clientState, options.Transform, options.Identifier, options.InformerMetricsProvider)
 
+	handler := options.Handler
+	if options.DeleteAndAddOnUIDChange {
+		handler = deleteAddOnUIDChangeHandler{ResourceEventHandler: handler}
+	}
+
 	cfg := &Config{
 		Queue:            fifo,
 		ListerWatcher:    options.ListerWatcher,
@@ -1067,16 +1084,33 @@ func newInformer(clientState Store, options InformerOptions, keyFunc KeyFunc) Co
 		Process: func(obj interface{}, isInInitialList bool) error {
 			if deltas, ok := obj.(Deltas); ok {
 				// This must be the logger *of the fifo*.
-				return processDeltas(logger, options.Handler, clientState, deltas, isInInitialList, keyFunc)
+				return processDeltas(logger, handler, clientState, deltas, isInInitialList, keyFunc)
 			}
 			return errors.New("object given as Process argument is not Deltas")
 		},
 		ProcessBatch: func(deltaList []Delta, isInInitialList bool) error {
 			// Same here.
-			return processDeltasInBatch(logger, options.Handler, clientState, deltaList, isInInitialList, keyFunc)
+			return processDeltasInBatch(logger, handler, clientState, deltaList, isInInitialList, keyFunc)
 		},
 	}
 	return New(cfg)
+}
+
+// deleteAddOnUIDChangeHandler splits an update whose metadata.uid changed
+// into OnDelete and OnAdd. Used by InformerOptions.DeleteAndAddOnUIDChange.
+// Shared informers split per listener instead, because handlers on one
+// informer choose independently.
+type deleteAddOnUIDChangeHandler struct {
+	ResourceEventHandler
+}
+
+func (h deleteAddOnUIDChangeHandler) OnUpdate(oldObj, newObj interface{}) {
+	if uidsDiffer(oldObj, newObj) {
+		h.OnDelete(oldObj)
+		h.OnAdd(newObj, false)
+		return
+	}
+	h.ResourceEventHandler.OnUpdate(oldObj, newObj)
 }
 
 // newQueueFIFO constructs a new FIFO, choosing between real and delta FIFO
