@@ -18,6 +18,7 @@ package nodelifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	goruntime "runtime"
 	"strings"
@@ -42,6 +43,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	testcore "k8s.io/client-go/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-base/metrics/legacyregistry"
+	metricstestutil "k8s.io/component-base/metrics/testutil"
 	"k8s.io/ktesting"
 	kubeletapis "k8s.io/kubelet/pkg/apis"
 	"k8s.io/kubernetes/pkg/controller"
@@ -4236,6 +4239,194 @@ func TestNewNodeLifecycleControllerValidation(t *testing.T) {
 			_, err := NewNodeLifecycleController(tCtx, opts)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("NewNodeLifecycleController() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEvictionsTotalMetric(t *testing.T) {
+	fakeNow := metav1.Date(2017, 1, 1, 12, 0, 0, 0, time.UTC)
+	staleTime := metav1.Date(2015, 1, 1, 12, 0, 0, 0, time.UTC)
+	createdTime := metav1.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	newNode := func(name, region, zone string, readyStatus v1.ConditionStatus, heartbeat metav1.Time) *v1.Node {
+		var nodeLabels map[string]string
+		if region != "" || zone != "" {
+			nodeLabels = map[string]string{
+				v1.LabelTopologyRegion: region,
+				v1.LabelTopologyZone:   zone,
+			}
+		}
+		return &v1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				CreationTimestamp: createdTime,
+				Labels:            nodeLabels,
+			},
+			Status: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{
+					{
+						Type:               v1.NodeReady,
+						Status:             readyStatus,
+						LastHeartbeatTime:  heartbeat,
+						LastTransitionTime: heartbeat,
+					},
+				},
+			},
+		}
+	}
+
+	const metricHeader = `
+# HELP node_collector_evictions_total [STABLE] Number of Node evictions that happened since current instance of NodeController started.
+# TYPE node_collector_evictions_total counter
+`
+
+	testCases := []struct {
+		name               string
+		nodes              []*v1.Node
+		patchErr           error
+		recoverBeforeTaint string
+		wantMetric         string
+	}{
+		{
+			name: "new zone initializes metric at zero",
+			nodes: []*v1.Node{
+				newNode("node-healthy", "region1", "zone1", v1.ConditionTrue, fakeNow),
+			},
+			wantMetric: metricHeader + "node_collector_evictions_total{zone=\"region1:\x00:zone1\"} 0\n",
+		},
+		{
+			name: "NotReady node increments eviction counter",
+			nodes: []*v1.Node{
+				newNode("node-healthy", "region1", "zone1", v1.ConditionTrue, fakeNow),
+				newNode("node-not-ready", "region1", "zone1", v1.ConditionFalse, staleTime),
+			},
+			wantMetric: metricHeader + "node_collector_evictions_total{zone=\"region1:\x00:zone1\"} 1\n",
+		},
+		{
+			name: "Unreachable node increments eviction counter",
+			nodes: []*v1.Node{
+				newNode("node-healthy", "region1", "zone1", v1.ConditionTrue, fakeNow),
+				newNode("node-unreachable", "region1", "zone1", v1.ConditionUnknown, staleTime),
+			},
+			wantMetric: metricHeader + "node_collector_evictions_total{zone=\"region1:\x00:zone1\"} 1\n",
+		},
+		{
+			name: "node without topology labels uses empty zone label",
+			nodes: []*v1.Node{
+				newNode("node-healthy", "", "", v1.ConditionTrue, fakeNow),
+				newNode("node-not-ready", "", "", v1.ConditionFalse, staleTime),
+			},
+			wantMetric: metricHeader + "node_collector_evictions_total{zone=\"\"} 1\n",
+		},
+		{
+			name: "node that becomes Ready before tainting pass does not increment counter",
+			nodes: []*v1.Node{
+				newNode("node-healthy", "region1", "zone1", v1.ConditionTrue, fakeNow),
+				newNode("node-recovering", "region1", "zone1", v1.ConditionFalse, staleTime),
+			},
+			recoverBeforeTaint: "node-recovering",
+			wantMetric:         metricHeader + "node_collector_evictions_total{zone=\"region1:\x00:zone1\"} 0\n",
+		},
+		{
+			name: "failed taint patch does not increment counter",
+			nodes: []*v1.Node{
+				newNode("node-healthy", "region1", "zone1", v1.ConditionTrue, fakeNow),
+				newNode("node-not-ready", "region1", "zone1", v1.ConditionFalse, staleTime),
+			},
+			patchErr:   errors.New("simulated patch failure"),
+			wantMetric: metricHeader + "node_collector_evictions_total{zone=\"region1:\x00:zone1\"} 0\n",
+		},
+		{
+			name: "evictions are tracked independently per zone",
+			nodes: []*v1.Node{
+				newNode("z1-healthy", "region1", "zone1", v1.ConditionTrue, fakeNow),
+				newNode("z1-not-ready", "region1", "zone1", v1.ConditionFalse, staleTime),
+				newNode("z2-healthy", "region2", "zone2", v1.ConditionTrue, fakeNow),
+			},
+			wantMetric: metricHeader +
+				"node_collector_evictions_total{zone=\"region1:\x00:zone1\"} 1\n" +
+				"node_collector_evictions_total{zone=\"region2:\x00:zone2\"} 0\n",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			evictionsTotal.Reset()
+			t.Cleanup(evictionsTotal.Reset)
+
+			objs := make([]runtime.Object, len(tc.nodes))
+			storeElems := make([]interface{}, len(tc.nodes))
+			for i, n := range tc.nodes {
+				cp := n.DeepCopy()
+				objs[i] = cp
+				storeElems[i] = cp
+			}
+			kubeClient := fake.NewSimpleClientset(objs...)
+			evictionQPS := testRateLimiterQPS
+			patchAttempts := 0
+			if tc.patchErr != nil {
+				// Bound QPS so Try() exits after one failed attempt instead of spinning on immediate retries.
+				evictionQPS = 0.1
+				kubeClient.PrependReactor("patch", "nodes", func(action testcore.Action) (bool, runtime.Object, error) {
+					patchAttempts++
+					return true, nil, tc.patchErr
+				})
+			}
+
+			nc, err := newNodeLifecycleControllerFromClient(
+				tCtx,
+				kubeClient,
+				evictionQPS,
+				evictionQPS,
+				testLargeClusterThreshold,
+				testUnhealthyThreshold,
+				testNodeMonitorGracePeriod,
+				testNodeStartupGracePeriod,
+				testNodeMonitorPeriod,
+			)
+			if err != nil {
+				t.Fatalf("newNodeLifecycleControllerFromClient() error = %v", err)
+			}
+			nc.now = func() metav1.Time { return fakeNow }
+			nc.recorder = testutil.NewFakeRecorder()
+			nc.getPodsAssignedToNode = fakeGetPodsAssignedToNode(kubeClient)
+
+			if err := nc.nodeInformer.Informer().GetStore().Replace(storeElems, "newRV"); err != nil {
+				t.Fatalf("syncing node store: %v", err)
+			}
+			if err := nc.monitorNodeHealth(tCtx); err != nil {
+				t.Fatalf("monitorNodeHealth() error = %v", err)
+			}
+
+			if tc.recoverBeforeTaint != "" {
+				recovered := make([]interface{}, len(storeElems))
+				for i, elem := range storeElems {
+					cp := elem.(*v1.Node).DeepCopy()
+					if cp.Name == tc.recoverBeforeTaint {
+						cp.Status.Conditions[0].Status = v1.ConditionTrue
+						cp.Status.Conditions[0].LastHeartbeatTime = fakeNow
+					}
+					recovered[i] = cp
+				}
+				if err := nc.nodeInformer.Informer().GetStore().Replace(recovered, "recoveredRV"); err != nil {
+					t.Fatalf("updating node store for recovery: %v", err)
+				}
+			}
+
+			nc.doNoExecuteTaintingPass(tCtx)
+
+			if tc.patchErr != nil && patchAttempts == 0 {
+				t.Fatal("expected at least one node patch attempt, got 0")
+			}
+
+			if err := metricstestutil.GatherAndCompare(
+				legacyregistry.DefaultGatherer,
+				strings.NewReader(tc.wantMetric),
+				"node_collector_evictions_total",
+			); err != nil {
+				t.Errorf("unexpected metric output for node_collector_evictions_total:\n%v", err)
 			}
 		})
 	}
