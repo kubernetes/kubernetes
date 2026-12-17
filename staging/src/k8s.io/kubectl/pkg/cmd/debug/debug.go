@@ -631,7 +631,13 @@ func (o *DebugOptions) debugByCopy(ctx context.Context, pod *corev1.Pod) (*corev
 		return nil, "", err
 	}
 	if o.Replace {
-		err := o.podClient.Pods(pod.Namespace).Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+		// Leave GracePeriodSeconds unset so the API server uses the Pod's own
+		// grace period, and only delete the Pod that was copied.
+		deleteOptions := metav1.DeleteOptions{}
+		if len(pod.UID) > 0 {
+			deleteOptions.Preconditions = metav1.NewUIDPreconditions(string(pod.UID))
+		}
+		err := o.podClient.Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOptions)
 		if err != nil {
 			return nil, "", err
 		}
