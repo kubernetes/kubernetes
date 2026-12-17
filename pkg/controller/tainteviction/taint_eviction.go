@@ -450,7 +450,10 @@ func New(ctx context.Context, c clientset.Interface, podInformer corev1informers
 		podUpdateQueue:  workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[podUpdateItem]{Name: "noexec_taint_pod"}),
 		podEvictionQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[podEvictionItem](),
-			workqueue.TypedRateLimitingQueueConfig[podEvictionItem]{Name: "noexec_taint_pod_eviction"},
+			workqueue.TypedRateLimitingQueueConfig[podEvictionItem]{
+				Logger: new(klog.LoggerWithName(logger, "noexec_taint_pod_eviction")),
+				Name:   "noexec_taint_pod_eviction",
+			},
 		),
 	}
 	tm.taintEvictionQueue = CreateWorkerQueue(tm.deletePodHandler())
