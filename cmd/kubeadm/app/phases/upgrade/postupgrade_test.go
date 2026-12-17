@@ -267,11 +267,7 @@ containerRuntimeEndpoint: unix:///var/run/existing.sock
 			kubeletDir := t.TempDir()
 			kubeConfigDir := kubeletDir
 			if tc.kubeletDirNotADir {
-				notADir := filepath.Join(t.TempDir(), "not-a-dir")
-				if err := os.WriteFile(notADir, []byte("not a directory"), 0644); err != nil {
-					t.Fatalf("failed to create %s: %v", notADir, err)
-				}
-				kubeletDir = filepath.Join(notADir, "kubelet")
+				kubeletDir = setupInvalidStatKubeletDir(t)
 			}
 			if tc.setup != nil {
 				tc.setup(t, kubeletDir)
