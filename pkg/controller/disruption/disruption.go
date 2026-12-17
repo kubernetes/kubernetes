@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -109,6 +110,11 @@ type DisruptionController struct {
 	queue        workqueue.TypedRateLimitingInterface[string]
 	recheckQueue workqueue.TypedDelayingInterface[string]
 
+	// Pod label sets waiting to be matched to PodDisruptionBudgets, and the
+	// namespaces that have any.
+	pendingPodLabels  *pendingPodLabels
+	podNamespaceQueue workqueue.TypedRateLimitingInterface[string]
+
 	// pod keys that need to be synced due to a stale DisruptionTarget condition.
 	stalePodDisruptionQueue   workqueue.TypedRateLimitingInterface[string]
 	stalePodDisruptionTimeout time.Duration
@@ -131,6 +137,81 @@ type controllerAndScale struct {
 // podControllerFinder is a function type that maps a pod to a list of
 // controllers and their scale.
 type podControllerFinder func(ctx context.Context, controllerRef *metav1.OwnerReference, namespace string) (*controllerAndScale, error)
+
+// podLabelSet is a distinct label set seen on pod events in a namespace. The
+// pod is the most recent one seen with these labels, kept only to name it in
+// logs and events.
+type podLabelSet struct {
+	labels labels.Set
+	pod    v1.ObjectReference
+	// warnOnOverlap is false when the labels only came from the old side of an
+	// update, so they are no longer on any live pod we know of.
+	warnOnOverlap bool
+}
+
+// pendingPodLabels holds, per namespace, the label sets from pod events that
+// have not yet been resolved to PDBs. Every event with the same labels in a
+// namespace collapses into one entry, so memory is bounded by the number of
+// distinct label sets no matter how far the worker falls behind.
+type pendingPodLabels struct {
+	lock        sync.Mutex
+	byNamespace map[string]map[string]podLabelSet
+}
+
+func newPendingPodLabels() *pendingPodLabels {
+	return &pendingPodLabels{byNamespace: map[string]map[string]podLabelSet{}}
+}
+
+func (p *pendingPodLabels) add(pod *v1.Pod, warnOnOverlap bool) {
+	set := labels.Set(pod.Labels)
+	key := set.String()
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	sets, ok := p.byNamespace[pod.Namespace]
+	if !ok {
+		sets = map[string]podLabelSet{}
+		p.byNamespace[pod.Namespace] = sets
+	}
+	if cur, ok := sets[key]; ok && cur.warnOnOverlap && !warnOnOverlap {
+		// Old labels from an update must not replace a live pod that should be
+		// named in the overlap warning.
+		return
+	}
+	// The label map is shared with the informer cache and never mutated, so it
+	// is safe to hold on to without copying; this retains the map, not the pod.
+	sets[key] = podLabelSet{
+		labels:        set,
+		pod:           v1.ObjectReference{Kind: "Pod", APIVersion: "v1", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID},
+		warnOnOverlap: warnOnOverlap,
+	}
+}
+
+// popNamespace removes and returns the label sets pending in namespace. Events
+// that arrive afterwards land in a fresh map and requeue the namespace.
+func (p *pendingPodLabels) popNamespace(namespace string) map[string]podLabelSet {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	sets := p.byNamespace[namespace]
+	delete(p.byNamespace, namespace)
+	return sets
+}
+
+// restore puts back label sets that could not be processed, without
+// overwriting entries that arrived in the meantime.
+func (p *pendingPodLabels) restore(namespace string, sets map[string]podLabelSet) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	cur, ok := p.byNamespace[namespace]
+	if !ok {
+		p.byNamespace[namespace] = sets
+		return
+	}
+	for k, v := range sets {
+		if _, ok := cur[k]; !ok {
+			cur[k] = v
+		}
+	}
+}
 
 func NewDisruptionController(
 	ctx context.Context,
@@ -197,6 +278,18 @@ func NewDisruptionControllerInternal(ctx context.Context,
 			Clock:  clock,
 			Name:   "disruption_recheck",
 		}),
+		pendingPodLabels: newPendingPodLabels(),
+		podNamespaceQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{
+				Logger: &logger,
+				DelayingQueue: workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{
+					Logger: &logger,
+					Clock:  clock,
+					Name:   "disruption_pod_namespace",
+				}),
+			},
+		),
 		stalePodDisruptionQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{
@@ -466,6 +559,7 @@ func (dc *DisruptionController) Run(ctx context.Context, workers int) {
 	defer func() {
 		logger.Info("Shutting down disruption controller")
 		dc.queue.ShutDown()
+		dc.podNamespaceQueue.ShutDown()
 		dc.recheckQueue.ShutDown()
 		dc.stalePodDisruptionQueue.ShutDown()
 		wg.Wait()
@@ -478,6 +572,9 @@ func (dc *DisruptionController) Run(ctx context.Context, workers int) {
 	for range workers {
 		wg.Go(func() {
 			wait.UntilWithContext(ctx, dc.worker, time.Second)
+		})
+		wg.Go(func() {
+			wait.UntilWithContext(ctx, dc.podNamespaceWorker, time.Second)
 		})
 	}
 	wg.Go(func() {
@@ -522,15 +619,7 @@ func (dc *DisruptionController) removeDB(logger klog.Logger, obj interface{}) {
 func (dc *DisruptionController) addPod(logger klog.Logger, obj interface{}) {
 	pod := obj.(*v1.Pod)
 	logger.V(4).Info("AddPod called on pod", "pod", klog.KObj(pod))
-	pdbs := dc.getPdbsForPod(logger, pod)
-	dc.warnMultiplePodDisruptionBudgets(logger, pod, pdbs)
-	if len(pdbs) == 0 {
-		logger.V(4).Info("No matching PDBs for pod", "pod", klog.KObj(pod))
-	}
-	for _, pdb := range pdbs {
-		logger.V(4).Info("addPod -> PDB", "pod", klog.KObj(pod), "podDisruptionBudget", klog.KObj(pdb))
-		dc.enqueuePdb(logger, pdb)
-	}
+	dc.enqueuePodLabels(pod, true)
 	if has, cleanAfter := dc.nonTerminatingPodHasStaleDisruptionCondition(pod); has {
 		dc.enqueueStalePodDisruptionCleanup(logger, pod, cleanAfter)
 	}
@@ -539,38 +628,14 @@ func (dc *DisruptionController) addPod(logger klog.Logger, obj interface{}) {
 func (dc *DisruptionController) updatePod(logger klog.Logger, old, cur interface{}) {
 	curPod := cur.(*v1.Pod)
 	oldPod := old.(*v1.Pod)
-	syncPdbs := map[string]*policy.PodDisruptionBudget{}
-
 	logger.V(4).Info("UpdatePod called on pod", "pod", klog.KObj(curPod))
-
+	// PDBs that matched only the old labels must still be woken, or their
+	// status stays stale. Warn only for curPod: old labels are no longer on
+	// the live pod.
 	if !reflect.DeepEqual(oldPod.Labels, curPod.Labels) {
-		for _, pdb := range dc.getPdbsForPod(logger, oldPod) {
-			key, err := controller.KeyFunc(pdb)
-			if err != nil {
-				logger.Error(err, "Couldn't get key for PodDisruptionBudget", "podDisruptionBudget", klog.KObj(pdb))
-				continue
-			}
-			syncPdbs[key] = pdb
-		}
+		dc.enqueuePodLabels(oldPod, false)
 	}
-	curPdbs := dc.getPdbsForPod(logger, curPod)
-	// Warn only for curPod. Old labels are no longer on the live pod.
-	dc.warnMultiplePodDisruptionBudgets(logger, curPod, curPdbs)
-	for _, pdb := range curPdbs {
-		key, err := controller.KeyFunc(pdb)
-		if err != nil {
-			logger.Error(err, "Couldn't get key for PodDisruptionBudget", "podDisruptionBudget", klog.KObj(pdb))
-			continue
-		}
-		syncPdbs[key] = pdb
-	}
-	if len(syncPdbs) == 0 {
-		logger.V(4).Info("No matching PDBs for pod", "pod", klog.KObj(curPod))
-	}
-	for _, pdb := range syncPdbs {
-		logger.V(4).Info("updatePod -> PDB", "pod", klog.KObj(curPod), "podDisruptionBudget", klog.KObj(pdb))
-		dc.enqueuePdb(logger, pdb)
-	}
+	dc.enqueuePodLabels(curPod, true)
 	if has, cleanAfter := dc.nonTerminatingPodHasStaleDisruptionCondition(curPod); has {
 		dc.enqueueStalePodDisruptionCleanup(logger, curPod, cleanAfter)
 	}
@@ -596,16 +661,18 @@ func (dc *DisruptionController) deletePod(logger klog.Logger, obj interface{}) {
 		}
 	}
 	logger.V(4).Info("DeletePod called on pod", "pod", klog.KObj(pod))
-	pdbs := dc.getPdbsForPod(logger, pod)
-	dc.warnMultiplePodDisruptionBudgets(logger, pod, pdbs)
-	if len(pdbs) == 0 {
-		logger.V(4).Info("No matching PDBs for pod", "pod", klog.KObj(pod))
-		return
-	}
-	for _, pdb := range pdbs {
-		logger.V(4).Info("DeletePod -> PDB", "pod", klog.KObj(pod), "podDisruptionBudget", klog.KObj(pdb))
-		dc.enqueuePdb(logger, pdb)
-	}
+	dc.enqueuePodLabels(pod, true)
+}
+
+// enqueuePodLabels defers matching the pod to its PodDisruptionBudgets to
+// podNamespaceWorker. Pod event handlers run on the informer's delivery
+// goroutine, so any slow work here backs up every pod event behind it in the
+// informer's unbounded notification buffer.
+func (dc *DisruptionController) enqueuePodLabels(pod *v1.Pod, warnOnOverlap bool) {
+	// Recording before queueing guarantees the worker that dequeues the
+	// namespace sees this label set, either in this pass or the next.
+	dc.pendingPodLabels.add(pod, warnOnOverlap)
+	dc.podNamespaceQueue.Add(pod.Namespace)
 }
 
 func (dc *DisruptionController) enqueuePdb(logger klog.Logger, pdb *policy.PodDisruptionBudget) {
@@ -636,19 +703,7 @@ func (dc *DisruptionController) enqueueStalePodDisruptionCleanup(logger klog.Log
 	logger.V(4).Info("Enqueued pod to cleanup stale DisruptionTarget condition", "pod", klog.KObj(pod))
 }
 
-func (dc *DisruptionController) getPdbsForPod(logger klog.Logger, pod *v1.Pod) []*policy.PodDisruptionBudget {
-	// GetPodPodDisruptionBudgets returns an error only if no
-	// PodDisruptionBudgets are found.  We don't return that as an error to the
-	// caller.
-	pdbs, err := dc.pdbLister.GetPodPodDisruptionBudgets(pod)
-	if err != nil {
-		logger.V(4).Info("No PodDisruptionBudgets found for pod, PodDisruptionBudget controller will avoid syncing.", "pod", klog.KObj(pod))
-		return nil
-	}
-	return pdbs
-}
-
-func (dc *DisruptionController) warnMultiplePodDisruptionBudgets(logger klog.Logger, pod *v1.Pod, pdbs []*policy.PodDisruptionBudget) {
+func (dc *DisruptionController) warnMultiplePodDisruptionBudgets(logger klog.Logger, pod *v1.ObjectReference, pdbs []*policy.PodDisruptionBudget) {
 	if len(pdbs) <= 1 {
 		return
 	}
@@ -733,6 +788,30 @@ func (dc *DisruptionController) processNextStalePodDisruptionWorkItem(ctx contex
 	}
 	utilruntime.HandleError(fmt.Errorf("error syncing Pod %v to clear DisruptionTarget condition, requeueing: %w", key, err))
 	dc.stalePodDisruptionQueue.AddRateLimited(key)
+	return true
+}
+
+func (dc *DisruptionController) podNamespaceWorker(ctx context.Context) {
+	for dc.processNextPodNamespaceWorkItem(ctx) {
+	}
+}
+
+func (dc *DisruptionController) processNextPodNamespaceWorkItem(ctx context.Context) bool {
+	namespace, quit := dc.podNamespaceQueue.Get()
+	if quit {
+		return false
+	}
+	defer dc.podNamespaceQueue.Done(namespace)
+
+	err := dc.syncPodNamespace(ctx, namespace)
+	if err == nil {
+		dc.podNamespaceQueue.Forget(namespace)
+		return true
+	}
+
+	utilruntime.HandleErrorWithContext(ctx, err, "Error matching pods to PodDisruptionBudgets, requeuing", "namespace", namespace)
+	dc.podNamespaceQueue.AddRateLimited(namespace)
+
 	return true
 }
 
@@ -850,6 +929,54 @@ func (dc *DisruptionController) syncStalePodDisruption(ctx context.Context, key 
 		return err
 	}
 	logger.V(2).Info("Reset stale DisruptionTarget condition to False", "pod", klog.KObj(pod))
+	return nil
+}
+
+// syncPodNamespace enqueues the PodDisruptionBudgets selecting each pod label
+// set pending in namespace. Selectors are converted once per call rather than
+// once per pod event, as the conversion dominates in namespaces with many PDBs.
+func (dc *DisruptionController) syncPodNamespace(ctx context.Context, namespace string) error {
+	logger := klog.FromContext(ctx)
+	pending := dc.pendingPodLabels.popNamespace(namespace)
+	if len(pending) == 0 {
+		return nil
+	}
+	pdbs, err := dc.pdbLister.PodDisruptionBudgets(namespace).List(labels.Everything())
+	if err != nil {
+		dc.pendingPodLabels.restore(namespace, pending)
+		return err
+	}
+
+	selectors := make([]labels.Selector, len(pdbs))
+	for i, pdb := range pdbs {
+		// An invalid selector matches no pods; leaving it nil skips it below.
+		if sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector); err == nil {
+			selectors[i] = sel
+		}
+	}
+
+	var matched []*policy.PodDisruptionBudget
+	for _, set := range pending {
+		matched = matched[:0]
+		for i, sel := range selectors {
+			// Unlike policy/v1beta1, an empty selector matches every pod.
+			if sel != nil && sel.Matches(set.labels) {
+				matched = append(matched, pdbs[i])
+			}
+		}
+		if len(matched) == 0 {
+			logger.V(4).Info("No matching PDBs for pod", "pod", klog.KRef(set.pod.Namespace, set.pod.Name))
+			continue
+		}
+		if set.warnOnOverlap {
+			dc.warnMultiplePodDisruptionBudgets(logger, &set.pod, matched)
+		}
+		// Every overlapping PDB is enqueued so each status stays correct.
+		for _, pdb := range matched {
+			logger.V(4).Info("Pod -> PDB", "pod", klog.KRef(set.pod.Namespace, set.pod.Name), "podDisruptionBudget", klog.KObj(pdb))
+			dc.enqueuePdb(logger, pdb)
+		}
+	}
 	return nil
 }
 
