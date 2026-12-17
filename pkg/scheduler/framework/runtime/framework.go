@@ -388,7 +388,7 @@ var _ framework.NominatedNodeNameGetter = &frameworkImpl{}
 // It may create background goroutines (for example, a default metrics.NewMetricsAsyncRecorder
 // when WithMetricsRecorder is not provided) which continue running until the context gets
 // canceled. WaitForShutdown can be used to block until they have terminated.
-func NewFramework(ctx context.Context, r Registry, profile *config.KubeSchedulerProfile, opts ...Option) (framework.Framework, error) {
+func NewFramework(ctx context.Context, r Registry, profile *config.KubeSchedulerProfile, opts ...Option) (_ framework.Framework, err error) {
 	options := defaultFrameworkOptions()
 	for _, opt := range opts {
 		opt(&options)
@@ -424,6 +424,12 @@ func NewFramework(ctx context.Context, r Registry, profile *config.KubeScheduler
 		logger:                         logger,
 		enableInPlacePodVerticalScalingSchedulerPreemption: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption),
 	}
+	// Close any plugins already initialized before an error so their resources do not leak.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}()
 
 	if options.preemptionManagerFactory != nil {
 		f.preemptionManager = options.preemptionManagerFactory(f)

@@ -33,6 +33,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	resourcelisters "k8s.io/client-go/listers/resource/v1"
+	"k8s.io/client-go/tools/cache"
 	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
 	resourceslicetracker "k8s.io/dynamic-resource-allocation/resourceslice/tracker"
@@ -56,6 +57,7 @@ type DefaultDRAManager struct {
 	extendedResourceCache *extendedresourcecache.ExtendedResourceCache
 	// preemptionTracker is only set if the DRAPreemption feature is enabled.
 	preemptionTracker *preemptionTracker
+	claimHandlerReg   cache.ResourceEventHandlerRegistration
 }
 
 func NewDRAManager(ctx context.Context, claimsCache *assumecache.AssumeCache, resourceSliceTracker *resourceslicetracker.Tracker, informerFactory informers.SharedInformerFactory) *DefaultDRAManager {
@@ -82,9 +84,36 @@ func NewDRAManager(ctx context.Context, claimsCache *assumecache.AssumeCache, re
 
 	// Reacting to events is more efficient than iterating over the list
 	// repeatedly in PreFilter.
-	manager.resourceClaimTracker.cache.AddEventHandler(manager.resourceClaimTracker.allocatedDevices.handlers())
+	manager.claimHandlerReg = manager.resourceClaimTracker.cache.AddEventHandler(manager.resourceClaimTracker.allocatedDevices.handlers())
 
 	return manager
+}
+
+// ClaimHandlerRegistration returns the event handler registration used to
+// populate the ResourceClaim assume cache and allocatedDevices tracker.
+func (s *DefaultDRAManager) ClaimHandlerRegistration() cache.ResourceEventHandlerRegistration {
+	return s.claimHandlerReg
+}
+
+// WithIsolatedInFlightAllocations returns a shallow clone of DefaultDRAManager
+// with an independent in-flight allocations map while sharing all other
+// underlying caches and trackers. It does not register any additional event
+// handlers, making it safe to call repeatedly for isolated snapshots.
+//
+// Only in-flight allocations (Reserve/Unreserve) are isolated.
+// Mutations to shared state (such as AssumeClaimAfterAPICall and
+// AssumedClaimRestore during PreBind, or cross-cycle preemption tracking)
+// affect all clones; callers simulating those mutations in isolation must
+// supply a custom SharedDRAManager.
+func (s *DefaultDRAManager) WithIsolatedInFlightAllocations() *DefaultDRAManager {
+	clone := *s
+	clone.resourceClaimTracker = &claimTracker{
+		cache:               s.resourceClaimTracker.cache,
+		inFlightAllocations: make(map[types.UID]inFlightAllocation),
+		allocatedDevices:    s.resourceClaimTracker.allocatedDevices,
+		logger:              s.resourceClaimTracker.logger,
+	}
+	return &clone
 }
 
 func (s *DefaultDRAManager) ResourceClaims() fwk.ResourceClaimTracker {

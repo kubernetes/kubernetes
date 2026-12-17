@@ -17,6 +17,7 @@ limitations under the License.
 package assumecache
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -35,7 +36,7 @@ type testInformer struct {
 
 func (i *testInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
 	i.handler = handler
-	return nil, nil
+	return &fakeRegistration{}, nil
 }
 
 func (i *testInformer) GetIndexer() cache.Indexer {
@@ -528,5 +529,139 @@ func TestAssumeWrittenExpiredOnDelete(t *testing.T) {
 	// The assumed object must not survive the delete.
 	if _, err := cache.Get(keyOf(base)); err == nil {
 		t.Fatalf("Get() returned success after delete; assumed object was resurrected")
+	}
+}
+
+// fakeRegistration is a minimal ResourceEventHandlerRegistration stub used by
+// removableTestInformer to identify the registered handler across Add and Remove.
+type fakeRegistration struct {
+	cache.ResourceEventHandlerRegistration
+}
+
+// removableTestInformer extends testInformer with RemoveEventHandler support and
+// optional AddEventHandler error injection so tests can verify AssumeCache.Close
+// unregisters handlers cleanly.
+type removableTestInformer struct {
+	testInformer
+	addErr      error
+	removeErr   error
+	activeReg   cache.ResourceEventHandlerRegistration
+	removeCalls int
+}
+
+func (i *removableTestInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
+	if i.addErr != nil {
+		return nil, i.addErr
+	}
+	i.handler = handler
+	i.activeReg = &fakeRegistration{}
+	return i.activeReg, nil
+}
+
+func (i *removableTestInformer) RemoveEventHandler(reg cache.ResourceEventHandlerRegistration) error {
+	i.removeCalls++
+	if i.removeErr != nil {
+		return i.removeErr
+	}
+	if reg == i.activeReg {
+		i.activeReg = nil
+		i.handler = nil
+	}
+	return nil
+}
+
+// TestAssumeCacheClose creates an AssumeCache backed by an informer that
+// supports RemoveEventHandler, calls Close twice, and verifies the handler is
+// removed on the first call and the second call is an idempotent no-op.
+func TestAssumeCacheClose(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	informer := &removableTestInformer{
+		testInformer: testInformer{
+			indexer: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}),
+			t:       t,
+		},
+	}
+
+	ac, err := NewAssumeCache[*testObj](logger, informer, schema.GroupResource{Resource: "tests"})
+	if err != nil {
+		t.Fatalf("NewAssumeCache() error = %v", err)
+	}
+	if informer.activeReg == nil {
+		t.Fatalf("expected active handler registration after NewAssumeCache")
+	}
+
+	if err := ac.Close(); err != nil {
+		t.Fatalf("first Close() error = %v", err)
+	}
+	if informer.activeReg != nil {
+		t.Errorf("expected handler registration to be removed after Close()")
+	}
+
+	// Second Close must be a safe no-op.
+	if err := ac.Close(); err != nil {
+		t.Fatalf("second Close() error = %v", err)
+	}
+	if informer.removeCalls != 1 {
+		t.Errorf("RemoveEventHandler called %d times, want 1", informer.removeCalls)
+	}
+}
+
+// TestAssumeCacheCloseNoOp verifies Close is a safe no-op when called on a nil
+// AssumeCache receiver or on an AssumeCache whose Informer does not implement
+// RemoveEventHandler.
+func TestAssumeCacheCloseNoOp(t *testing.T) {
+	var nilCache *AssumeCache[*testObj]
+	if err := nilCache.Close(); err != nil {
+		t.Errorf("nil Close() error = %v, want nil", err)
+	}
+
+	_, ac := newTestCache(t)
+	if err := ac.Close(); err != nil {
+		t.Errorf("Close() on minimal Informer error = %v, want nil", err)
+	}
+}
+
+// TestNewAssumeCacheAddEventHandlerError verifies NewAssumeCache returns a nil
+// cache and propagates the error when AddEventHandler fails.
+func TestNewAssumeCacheAddEventHandlerError(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	wantErr := errors.New("add handler failed")
+	informer := &removableTestInformer{
+		testInformer: testInformer{
+			indexer: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}),
+			t:       t,
+		},
+		addErr: wantErr,
+	}
+
+	ac, err := NewAssumeCache[*testObj](logger, informer, schema.GroupResource{Resource: "tests"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("NewAssumeCache() error = %v, want %v", err, wantErr)
+	}
+	if ac != nil {
+		t.Errorf("NewAssumeCache() returned non-nil cache on error")
+	}
+}
+
+// TestAssumeCacheCloseError verifies Close propagates errors returned by the
+// underlying informer's RemoveEventHandler.
+func TestAssumeCacheCloseError(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	wantErr := errors.New("remove handler failed")
+	informer := &removableTestInformer{
+		testInformer: testInformer{
+			indexer: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}),
+			t:       t,
+		},
+		removeErr: wantErr,
+	}
+
+	ac, err := NewAssumeCache[*testObj](logger, informer, schema.GroupResource{Resource: "tests"})
+	if err != nil {
+		t.Fatalf("NewAssumeCache() error = %v", err)
+	}
+
+	if err := ac.Close(); !errors.Is(err, wantErr) {
+		t.Errorf("Close() error = %v, want %v", err, wantErr)
 	}
 }
