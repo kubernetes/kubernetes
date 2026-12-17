@@ -23,6 +23,36 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
+func TestSelectString(t *testing.T) {
+	tests := []struct {
+		name string
+		s    string
+		spec string
+		want bool
+	}{
+		{name: "exact match", s: "nginx", spec: "nginx", want: true},
+		{name: "exact mismatch", s: "prom-nginx", spec: "nginx", want: false},
+		{name: "match all", s: "prom-nginx-exporter", spec: "*", want: true},
+		{name: "anchored prefix", s: "nginx", spec: "nginx*", want: true},
+		{name: "prefix does not match substring", s: "prom-nginx-exporter", spec: "nginx*", want: false},
+		{name: "anchored suffix", s: "prom-nginx", spec: "*nginx", want: true},
+		{name: "suffix does not match substring", s: "nginx-exporter", spec: "*nginx", want: false},
+		{name: "contains", s: "prom-nginx-exporter", spec: "*nginx*", want: true},
+		{name: "wildcards require separate parts", s: "app-sidecar", spec: "app-*-sidecar", want: false},
+		{name: "multiple wildcards", s: "app-extra-sidecar", spec: "app-*-sidecar", want: true},
+		{name: "middle parts are searched from the right offset", s: "abxcdyef", spec: "ab*cd*ef", want: true},
+		{name: "overlapping literals do not match", s: "ab", spec: "ab*ab", want: false},
+		{name: "adjacent literals may use one character twice only if separate", s: "aa", spec: "a*a", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := selectString(tt.s, tt.spec); got != tt.want {
+				t.Errorf("selectString(%q, %q) = %v, want %v", tt.s, tt.spec, got, tt.want)
+			}
+		})
+	}
+}
+
 func Test_updateEnv(t *testing.T) {
 	var (
 		env1 = v1.EnvVar{

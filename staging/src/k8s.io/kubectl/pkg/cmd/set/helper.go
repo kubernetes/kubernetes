@@ -40,9 +40,8 @@ func selectContainers(containers []v1.Container, spec string) ([]*v1.Container, 
 	return out, skipped
 }
 
-// selectString returns true if the provided string matches spec, where spec is a string with
-// a non-greedy '*' wildcard operator.
-// TODO: turn into a regex and handle greedy matches and backtracking.
+// selectString returns true if the provided string matches spec, where spec is
+// a string with '*' wildcard operators.
 func selectString(s, spec string) bool {
 	if spec == "*" {
 		return true
@@ -51,31 +50,30 @@ func selectString(s, spec string) bool {
 		return s == spec
 	}
 
-	pos := 0
-	match := true
 	parts := strings.Split(spec, "*")
-Loop:
-	for i, part := range parts {
-		if len(part) == 0 {
+	if prefix := parts[0]; prefix != "" {
+		if !strings.HasPrefix(s, prefix) {
+			return false
+		}
+		s = s[len(prefix):]
+	}
+	if suffix := parts[len(parts)-1]; suffix != "" {
+		if !strings.HasSuffix(s, suffix) {
+			return false
+		}
+		s = s[:len(s)-len(suffix)]
+	}
+	for _, part := range parts[1 : len(parts)-1] {
+		if part == "" {
 			continue
 		}
-		next := strings.Index(s[pos:], part)
-		switch {
-		// next part not in string
-		case next < pos:
-			fallthrough
-		// first part does not match start of string
-		case i == 0 && pos != 0:
-			fallthrough
-		// last part does not exactly match remaining part of string
-		case i == (len(parts)-1) && len(s) != (len(part)+next):
-			match = false
-			break Loop
-		default:
-			pos = next
+		next := strings.Index(s, part)
+		if next < 0 {
+			return false
 		}
+		s = s[next+len(part):]
 	}
-	return match
+	return true
 }
 
 // Patch represents the result of a mutation to an object.
