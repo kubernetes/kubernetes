@@ -1312,6 +1312,9 @@ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, 
 				status, err = p.podCache.GetNewerThan(ctx, update.Options.Pod.UID, lastSyncTime)
 
 				if err != nil {
+					if errors.Is(err, context.Canceled) {
+						return err
+					}
 					// This is the legacy event thrown by manage pod loop all other events are now dispatched
 					// from syncPodFn
 					p.recorder.Eventf(update.Options.Pod, v1.EventTypeWarning, events.FailedSync, "error determining status: %v", err)

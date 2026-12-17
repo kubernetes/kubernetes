@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -2680,6 +2681,52 @@ func Test_calculateEffectiveGracePeriod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPodWorkerCancellationWhileWaitingForCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, ctx := ktesting.NewTestContext(t)
+		workers, _, processed := createPodWorkers(logger)
+		cache := kubecontainer.NewCache()
+		workers.podCache = cache
+		recorder := record.NewFakeRecorder(10)
+		workers.recorder = recorder
+		pod := newNamedPod("1", "ns", "test-pod", false)
+		initial := workers.clock.Now()
+		cache.UpdateTime(initial)
+		defer func() {
+			cache.UpdateTime(initial.Add(time.Hour))
+			synctest.Wait()
+			for _, ch := range workers.podUpdates {
+				close(ch)
+			}
+		}()
+
+		workers.UpdatePod(ctx, UpdatePodOptions{Pod: pod, UpdateType: kubetypes.SyncPodCreate})
+		synctest.Wait()
+		require.Len(t, processed[pod.UID], 1)
+
+		workers.UpdatePod(ctx, UpdatePodOptions{Pod: pod, UpdateType: kubetypes.SyncPodSync})
+		synctest.Wait()
+		require.Len(t, processed[pod.UID], 1, "the next sync must wait for a cache refresh")
+
+		workers.clock.(*clocktesting.FakePassiveClock).SetTime(initial.Add(2 * time.Second))
+		workers.UpdatePod(ctx, UpdatePodOptions{Pod: pod, UpdateType: kubetypes.SyncPodKill})
+		synctest.Wait()
+		require.Empty(t, recorder.Events, "cancelling a cache wait must not emit FailedSync")
+
+		// A refresh newer than the last actual sync must suffice for termination,
+		// even if it predates the cancelled cache wait.
+		cache.UpdateTime(initial.Add(time.Second))
+		synctest.Wait()
+		require.Len(t, processed[pod.UID], 2)
+		require.Equal(t, kubetypes.SyncPodKill, processed[pod.UID][1].updateType)
+
+		cache.UpdateTime(initial.Add(3 * time.Second))
+		synctest.Wait()
+		require.Len(t, processed[pod.UID], 3)
+		require.True(t, processed[pod.UID][2].terminated)
+	})
 }
 
 func TestPodWorkerErrorsMetric(t *testing.T) {

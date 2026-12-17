@@ -18,6 +18,7 @@ package container
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -54,8 +55,8 @@ type Cache interface {
 // GetNewerThan() method.
 type ROCache interface {
 	Get(context.Context, types.UID) (*PodStatus, error)
-	// GetNewerThan is a blocking call that only returns the status
-	// when it is newer than the given time.
+	// GetNewerThan blocks until the status is newer than the given time
+	// or the context is cancelled.
 	GetNewerThan(context.Context, types.UID, time.Time) (*PodStatus, error)
 }
 
@@ -107,9 +108,28 @@ func (c *cache) Get(_ context.Context, id types.UID) (*PodStatus, error) {
 }
 
 func (c *cache) GetNewerThan(ctx context.Context, id types.UID, minTime time.Time) (*PodStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ch := c.subscribe(id, minTime)
-	d := <-ch
-	return d.status, d.err
+	select {
+	case d := <-ch:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return d.status, d.err
+	case <-ctx.Done():
+		// A cancelled wait may never receive a cache update, so release its subscription.
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		remaining := slices.DeleteFunc(c.subscribers[id], func(r *subRecord) bool { return r.ch == ch })
+		if len(remaining) == 0 {
+			delete(c.subscribers, id)
+		} else {
+			c.subscribers[id] = remaining
+		}
+		return nil, ctx.Err()
+	}
 }
 
 // Set sets the PodStatus for the pod only if the data is newer than the cache
