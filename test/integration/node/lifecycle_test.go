@@ -432,7 +432,7 @@ func newHandlerForTest() (*defaulttolerationseconds.Plugin, error) {
 // the real pod is deleted. successfulDeletes records when such a DELETE has
 // received its response. The test must wait for that response before returning:
 // observing a deletion timestamp alone can race the apiserver's completion of
-// the DELETE request, and test cleanup cancels testCtx.Ctx.
+// the DELETE request, and test cleanup cancels testCtx.
 //
 // Keeping GET and PATCH synthetic during the burst phase is essential for
 // Prow stability: without it, 5 × (real GET + real PATCH) can consume the
@@ -492,7 +492,17 @@ func syntheticOK(b []byte) *http.Response {
 	}
 }
 
-// roundTrip implements testutils.RoundTripWrapper.
+// failDeleteRoundTripper adapts the request wrapper to rest.Config.Wrap.
+type failDeleteRoundTripper struct {
+	inner   http.RoundTripper
+	wrapper *failDeleteWrapper
+}
+
+func (rt failDeleteRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt.wrapper.roundTrip(rt.inner, req)
+}
+
+// roundTrip injects failures for the target pod while delegating other requests.
 func (w *failDeleteWrapper) roundTrip(inner http.RoundTripper, req *http.Request) (*http.Response, error) {
 	if !strings.Contains(req.URL.Path, w.podPath) {
 		return inner.RoundTrip(req)
@@ -567,7 +577,6 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 	// Failure injection is handled client-side via the RoundTrip wrapper below,
 	// which is simpler and avoids races between admission state and the retry queue.
 	testCtx := testutils.InitTestAPIServer(t, "taint-eviction-retry", nil)
-	cs := testCtx.ClientSet
 
 	// Install a client-side transport wrapper that:
 	//   - Rejects the first 5 DELETE requests for the pod with a transient error,
@@ -582,14 +591,15 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 		podPath: "/pods/test-pod",
 		maxFail: 5,
 	}
-	fn := testutils.RoundTripWrapper(deleteWrapper.roundTrip)
-	testCtx.RoundTrip.Store(&fn)
+	config := testCtx.RESTConfig()
+	config.QPS = -1
+	config.Wrap(func(inner http.RoundTripper) http.RoundTripper {
+		return failDeleteRoundTripper{inner: inner, wrapper: deleteWrapper}
+	})
 
 	// Build informers and controller using the same clientset.
-	externalClientConfig := restclient.CopyConfig(testCtx.KubeConfig)
-	externalClientConfig.QPS = -1
-	externalClientset := clientset.NewForConfigOrDie(externalClientConfig)
-	externalInformers := informers.NewSharedInformerFactory(externalClientset, 0)
+	cs := clientset.NewForConfigOrDie(config)
+	externalInformers := informers.NewSharedInformerFactory(cs, 0)
 
 	if err := controller.AddPodNodeNameIndexer(
 		externalInformers.Core().V1().Pods().Informer(),
@@ -598,8 +608,8 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 	}
 
 	tm, err := tainteviction.New(
-		testCtx.Ctx,
-		testCtx.ClientSet,
+		testCtx,
+		cs,
 		externalInformers.Core().V1().Pods(),
 		externalInformers.Core().V1().Nodes(),
 		"taint-eviction-retry-test",
@@ -608,9 +618,9 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 		t.Fatalf("Failed to create taint eviction controller: %v", err)
 	}
 
-	externalInformers.Start(testCtx.Ctx.Done())
-	externalInformers.WaitForCacheSync(testCtx.Ctx.Done())
-	go tm.Run(testCtx.Ctx)
+	externalInformers.StartWithContext(testCtx)
+	externalInformers.WaitForCacheSync(testCtx.Done())
+	go tm.Run(testCtx)
 
 	// Create a Ready node.
 	node := &v1.Node{
@@ -634,7 +644,7 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 			},
 		},
 	}
-	if _, err := cs.CoreV1().Nodes().Create(testCtx.Ctx, node, metav1.CreateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().Create(testCtx, node, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to create node: %v", err)
 	}
 	t.Cleanup(func() { testutils.CleanupNodes(cs, t) })
@@ -643,7 +653,7 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-pod",
-			Namespace: testCtx.NS.Name,
+			Namespace: testCtx.Namespace(),
 		},
 		Spec: v1.PodSpec{
 			NodeName: node.Name,
@@ -658,7 +668,7 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 			}},
 		},
 	}
-	createdPod, err := cs.CoreV1().Pods(testCtx.NS.Name).Create(testCtx.Ctx, pod, metav1.CreateOptions{})
+	createdPod, err := cs.CoreV1().Pods(testCtx.Namespace()).Create(testCtx, pod, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("Failed to create pod: %v", err)
 	}
@@ -680,9 +690,9 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 	// set within the first 500ms.
 	observedPod := false
 	var lastGetErr error
-	err = wait.PollUntilContextTimeout(testCtx.Ctx, 50*time.Millisecond, 500*time.Millisecond, false,
+	err = wait.PollUntilContextTimeout(testCtx, 50*time.Millisecond, 500*time.Millisecond, false,
 		func(ctx context.Context) (bool, error) {
-			p, err := cs.CoreV1().Pods(testCtx.NS.Name).Get(ctx, createdPod.Name, metav1.GetOptions{})
+			p, err := cs.CoreV1().Pods(testCtx.Namespace()).Get(ctx, createdPod.Name, metav1.GetOptions{})
 			if err != nil {
 				if apierrors.IsNotFound(err) {
 					return false, fmt.Errorf("pod disappeared during its first 500ms of toleration: %w", err)
@@ -697,7 +707,7 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 			return false, nil
 		},
 	)
-	if err != nil && (!errors.Is(err, context.DeadlineExceeded) || testCtx.Ctx.Err() != nil) {
+	if err != nil && (!errors.Is(err, context.DeadlineExceeded) || testCtx.Err() != nil) {
 		t.Fatalf("Failed to verify the pod remained during its first 500ms of toleration: %v", err)
 	}
 	if !observedPod {
@@ -712,8 +722,8 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 	// deletion (the 6th attempt or later) via the durable retry queue. Wait for
 	// the real DELETE round trip to finish, not merely for DeletionTimestamp:
 	// the latter is stored before the handler returns, while test cleanup cancels
-	// testCtx.Ctx as soon as this test function returns.
-	if err := wait.PollUntilContextTimeout(testCtx.Ctx, 200*time.Millisecond, 30*time.Second, true,
+	// testCtx as soon as this test function returns.
+	if err := wait.PollUntilContextTimeout(testCtx, 200*time.Millisecond, 30*time.Second, true,
 		func(context.Context) (bool, error) {
 			return deleteWrapper.successfulDeletes.Load() > 0, nil
 		}); err != nil {
@@ -731,8 +741,8 @@ func TestTaintEvictionDurableRetryEndToEnd(t *testing.T) {
 	if completedDeletes := deleteWrapper.successfulDeletes.Load(); completedDeletes == 0 {
 		t.Error("Expected a real Delete request to complete successfully via the durable retry queue")
 	}
-	if err := wait.PollUntilContextTimeout(testCtx.Ctx, 50*time.Millisecond, 5*time.Second, true,
-		testutils.PodIsGettingEvicted(cs, testCtx.NS.Name, createdPod.Name)); err != nil {
+	if err := wait.PollUntilContextTimeout(testCtx, 50*time.Millisecond, 5*time.Second, true,
+		testutils.PodIsGettingEvicted(cs, testCtx.Namespace(), createdPod.Name)); err != nil {
 		t.Errorf("Pod did not reflect the completed durable retry deletion: %v", err)
 	}
 }
