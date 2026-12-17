@@ -21,28 +21,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html/template"
 	"maps"
 	"os"
 	"strconv"
 	"strings"
+	"text/template"
 	"time"
 
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/ktesting"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/klog/v2"
-	testutils "k8s.io/kubernetes/test/utils"
-	"k8s.io/kubernetes/test/utils/client-go/ktesting"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 )
 
 // createAny defines an op where some object gets created from a YAML file.
-// The nameset can be specified.
+// The namespace can be specified.
+// Go templating is supported with some additional methods (see getTemplateFuncs)
+// and parameters:
+// .Index: start index for counting
+// .Count: number of items to create
+// .<template param>: a member of the operation's templateParams
 type createAny struct {
 	// Must match createAnyOpcode.
 	Opcode operationCode
@@ -106,19 +112,43 @@ func (c *createAny) run(tCtx ktesting.TContext) {
 	if c.Count != nil {
 		count = *c.Count
 	}
+	var items []string
 	for index := 0; index < count; index++ {
 		env := make(map[string]any)
 		maps.Copy(env, c.TemplateParams)
 		env["Index"] = index
 		env["Count"] = count
-		c.create(tCtx, env)
+		item := c.create(tCtx, env)
+		// Keep first and last item for reporting.
+		if index == 0 {
+			items = []string{strings.TrimSpace(item)}
+			continue
+		}
+		if index == count-1 {
+			if index > 1 {
+				// We skipped some intermediate item(s).
+				items = append(items, "\n\n...\n\n")
+			}
+			items = append(items, strings.TrimSpace(item))
+		}
 	}
+
+	params := ""
+	if len(c.TemplateParams) > 0 {
+		params = fmt.Sprintf(" with params %v", c.TemplateParams)
+	}
+	namespace := " in cluster scope"
+	if c.Namespace != "" {
+		namespace = fmt.Sprintf(" in namespace %q", c.Namespace)
+	}
+	tCtx.Logf("Created %d item(s) from %s%s%s:\n%s", count, c.TemplatePath, params, namespace, strings.Join(items, ""))
 }
 
-func (c *createAny) create(tCtx ktesting.TContext, env map[string]any) {
+func (c *createAny) create(tCtx ktesting.TContext, env map[string]any) string {
 	var obj *unstructured.Unstructured
-	if err := getSpecFromTextTemplateFile(c.TemplatePath, env, &obj); err != nil {
-		tCtx.Fatalf("%s: parsing failed: %v", c.TemplatePath, err)
+	objData, err := getSpecFromTextTemplateFile(c.TemplatePath, env, &obj)
+	if err != nil {
+		tCtx.Fatalf("%s: parsing failed: %v\n%s", c.TemplatePath, err, objData)
 	}
 
 	// Not caching the discovery result isn't very efficient, but good enough when
@@ -156,31 +186,31 @@ func (c *createAny) create(tCtx ktesting.TContext, env map[string]any) {
 	for {
 		err := create()
 		if err == nil {
-			return
+			return objData
 		}
 		select {
 		case <-ctx.Done():
-			tCtx.Fatalf("%s: timed out (%q) while creating %q, last error was: %v", c.TemplatePath, context.Cause(ctx), klog.KObj(obj), err)
+			tCtx.Fatalf("%s: timed out (%q) while creating %q, last error was: %v\n\n%s", c.TemplatePath, context.Cause(ctx), klog.KObj(obj), err, objData)
 		case <-time.After(time.Second):
 		}
 	}
 }
 
-func getSpecFromTextTemplateFile(path string, env map[string]any, spec interface{}) error {
+func getSpecFromTextTemplateFile(path string, env map[string]any, spec interface{}) (string, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpl, err := template.New("object").Funcs(getTemplateFuncs()).Parse(string(content))
 	if err != nil {
-		return err
+		return "", err
 	}
 	var buffer bytes.Buffer
 	if err := tmpl.Execute(&buffer, env); err != nil {
-		return err
+		return "", err
 	}
 
-	return yaml.UnmarshalStrict(buffer.Bytes(), spec)
+	return buffer.String(), yaml.UnmarshalStrict(buffer.Bytes(), spec)
 }
 
 func restMappingFromUnstructuredObj(tCtx ktesting.TContext, obj *unstructured.Unstructured) (*meta.RESTMapping, error) {
@@ -215,9 +245,9 @@ type createNodesOp struct {
 	// At most one of the following strategies can be defined. Defaults
 	// to TrivialNodePrepareStrategy if unspecified.
 	// Optional
-	NodeAllocatableStrategy  *testutils.NodeAllocatableStrategy
-	LabelNodePrepareStrategy *testutils.LabelNodePrepareStrategy
-	UniqueNodeLabelStrategy  *testutils.UniqueNodeLabelStrategy
+	NodeAllocatableStrategy  *NodeAllocatableStrategy
+	LabelNodePrepareStrategy *LabelNodePrepareStrategy
+	UniqueNodeLabelStrategy  *UniqueNodeLabelStrategy
 	// Params to be passed to the template.
 	// Values with `$` prefix will be resolved to the workload parameters.
 	TemplateParams map[string]any
@@ -588,6 +618,9 @@ type barrierOp struct {
 }
 
 func (bo *barrierOp) isValid(allowParameterization bool) error {
+	if allowParameterization && isValidParameterizable(string(bo.StageRequirement)) {
+		return nil
+	}
 	if bo.StageRequirement != "" && bo.StageRequirement != Scheduled && bo.StageRequirement != Attempted {
 		return fmt.Errorf("invalid StageRequirement %s", bo.StageRequirement)
 	}
@@ -599,10 +632,21 @@ func (*barrierOp) collectsMetrics() bool {
 }
 
 func (bo barrierOp) patchParams(w *Workload) (realOp, error) {
+	if isValidParameterizable(string(bo.StageRequirement)) {
+		resolved, err := resolveTemplateParams(map[string]any{"stageRequirement": string(bo.StageRequirement)}, w)
+		if err != nil {
+			return nil, err
+		}
+		stage, ok := resolved["stageRequirement"].(string)
+		if !ok {
+			return nil, fmt.Errorf("parameter %s has the wrong type %T", bo.StageRequirement, resolved["stageRequirement"])
+		}
+		bo.StageRequirement = SchedulingStage(stage)
+	}
 	if bo.StageRequirement == "" {
 		bo.StageRequirement = Scheduled
 	}
-	return &bo, nil
+	return &bo, (&bo).isValid(false)
 }
 
 // sleepOp defines an op that can be used to sleep for a specified amount of time.
@@ -637,38 +681,183 @@ func (so sleepOp) patchParams(w *Workload) (realOp, error) {
 	return &so, nil
 }
 
-// waitForPodGroups defines an op that waits for a specific number of PodGroup objects to be visible in the scheduler's cache.
-type waitForPodGroups struct {
-	// Must be waitForPodGroupsOpcode.
+// createPodGroups defines an op where PodGroups get created from a YAML template
+// then waits for them to be visible in the scheduler's informer cache.
+type createPodGroups struct {
+	// Must match createPodGroupsOpcode.
 	Opcode operationCode
-	// Namespace the objects should be in.
+	// Namespace the objects should be created in.
 	Namespace string
-	// Count determines how many objects to wait for.
+	// Path to spec file describing the PodGroup to create.
+	TemplatePath string
+	// Params to be passed to the template.
+	TemplateParams map[string]any
+	// Count determines how many PodGroups get created.
 	Count int
 	// CountParam is the name of the parameter that determines the count.
 	CountParam string
 }
 
-func (w *waitForPodGroups) isValid(allowParameterization bool) error {
-	if !isValidCount(allowParameterization, w.Count, w.CountParam) {
-		return fmt.Errorf("invalid Count=%d / CountParam=%q", w.Count, w.CountParam)
+func (cpg *createPodGroups) isValid(allowParameterization bool) error {
+	if cpg.TemplatePath == "" {
+		return fmt.Errorf("templatePath must be set")
+	}
+	if cpg.Namespace == "" {
+		return fmt.Errorf("namespace must be set")
+	}
+	if !isValidCount(allowParameterization, cpg.Count, cpg.CountParam) {
+		return fmt.Errorf("invalid Count=%d / CountParam=%q", cpg.Count, cpg.CountParam)
+	}
+	if !allowParameterization && cpg.Count < 1 {
+		return fmt.Errorf("count must be greater than 0, got %d", cpg.Count)
 	}
 	return nil
 }
 
-func (w *waitForPodGroups) collectsMetrics() bool {
+func (cpg *createPodGroups) collectsMetrics() bool {
 	return false
 }
 
-func (w waitForPodGroups) patchParams(workload *Workload) (realOp, error) {
-	if w.CountParam != "" {
+func (cpg createPodGroups) patchParams(w *Workload) (realOp, error) {
+	if cpg.CountParam != "" {
+		count, err := w.Params.get(cpg.CountParam[1:])
+		if err != nil {
+			return nil, err
+		}
+		cpg.Count = count
+	}
+	if len(cpg.TemplateParams) > 0 {
 		var err error
-		w.Count, err = workload.Params.get(w.CountParam[1:])
+		cpg.TemplateParams, err = resolveTemplateParams(cpg.TemplateParams, w)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return &w, (&w).isValid(false)
+	return &cpg, cpg.isValid(false)
+}
+
+// createCompositePodGroups defines an op where CompositePodGroups get created from a YAML template
+// then waits for them to be visible in the scheduler's informer cache.
+type createCompositePodGroups struct {
+	// Must match createCompositePodGroupsOpcode.
+	Opcode operationCode
+	// Namespace the objects should be created in.
+	Namespace string
+	// Path to spec file describing the CompositePodGroup to create.
+	TemplatePath string
+	// Params to be passed to the template.
+	TemplateParams map[string]any
+	// RootCount determines how many root CompositePodGroups get created. This is also equivalent to the number of trees to be created.
+	RootCount int
+	// RootCountParam is the name of the parameter that determines RootCount.
+	RootCountParam string
+	// Depth determines the depth of the CompositePodGroups hierarchy.
+	// The first level is always the root CompositePodGroup level.
+	// The last level is always the leaf PodGroup level.
+	// The levels in-between are all CompositePodGroups levels.
+	// The minimum depth is 2, and the maximum depth is schedulingv1beta1.WorkloadMaxTreeDepth.
+	Depth int
+	// ChildrenCompositePodGroupsPerCPG is the number of child CompositePodGroups per parent.
+	// It must be set if and only if depth > 2.
+	ChildrenCompositePodGroupsPerCPG int
+	// ChildrenCompositePodGroupsPerCPGParam is the name of the parameter that determines ChildrenCompositePodGroupsPerCPG.
+	ChildrenCompositePodGroupsPerCPGParam string
+	// ChildrenPodGroupsPerCPG is the number of child PodGroups per parent.
+	ChildrenPodGroupsPerCPG int
+	// ChildrenPodGroupsPerCPGParam is the name of the parameter that determines ChildrenPodGroupsPerCPG.
+	ChildrenPodGroupsPerCPGParam string
+}
+
+func (ccpg *createCompositePodGroups) isValid(allowParameterization bool) error {
+	if ccpg.TemplatePath == "" {
+		return fmt.Errorf("templatePath must be set")
+	}
+	if ccpg.Namespace == "" {
+		return fmt.Errorf("namespace must be set")
+	}
+	if !isValidCount(allowParameterization, ccpg.RootCount, ccpg.RootCountParam) {
+		return fmt.Errorf("invalid RootCount=%d / RootCountParam=%q", ccpg.RootCount, ccpg.RootCountParam)
+	}
+	if !allowParameterization && ccpg.RootCount < 1 {
+		return fmt.Errorf("rootCount must be greater than 0, got %d", ccpg.RootCount)
+	}
+	if ccpg.Depth < 2 || ccpg.Depth > schedulingv1beta1.WorkloadMaxTreeDepth {
+		return fmt.Errorf("depth must be between 2 and %d, got %d", schedulingv1beta1.WorkloadMaxTreeDepth, ccpg.Depth)
+	}
+	if ccpg.Depth == 2 {
+		if ccpg.ChildrenCompositePodGroupsPerCPG != 0 || ccpg.ChildrenCompositePodGroupsPerCPGParam != "" {
+			return fmt.Errorf("childrenCompositePodGroupsPerCPG / childrenCompositePodGroupsPerCPGParam cannot be set when depth is 2")
+		}
+	} else {
+		if !isValidCount(allowParameterization, ccpg.ChildrenCompositePodGroupsPerCPG, ccpg.ChildrenCompositePodGroupsPerCPGParam) {
+			return fmt.Errorf("invalid ChildrenCompositePodGroupsPerCPG=%d / ChildrenCompositePodGroupsPerCPGParam=%q when Depth=%d", ccpg.ChildrenCompositePodGroupsPerCPG, ccpg.ChildrenCompositePodGroupsPerCPGParam, ccpg.Depth)
+		}
+		if !allowParameterization && ccpg.ChildrenCompositePodGroupsPerCPG < 1 {
+			return fmt.Errorf("childrenCompositePodGroupsPerCPG must be greater than 0 when depth > 2, got %d", ccpg.ChildrenCompositePodGroupsPerCPG)
+		}
+	}
+	if !isValidCount(allowParameterization, ccpg.ChildrenPodGroupsPerCPG, ccpg.ChildrenPodGroupsPerCPGParam) {
+		return fmt.Errorf("invalid ChildrenPodGroupsPerCPG=%d / ChildrenPodGroupsPerCPGParam=%q", ccpg.ChildrenPodGroupsPerCPG, ccpg.ChildrenPodGroupsPerCPGParam)
+	}
+	if !allowParameterization && ccpg.ChildrenPodGroupsPerCPG < 1 {
+		return fmt.Errorf("childrenPodGroupsPerCPG must be greater than 0, got %d", ccpg.ChildrenPodGroupsPerCPG)
+	}
+	return nil
+}
+
+func (ccpg *createCompositePodGroups) collectsMetrics() bool {
+	return false
+}
+
+func (ccpg createCompositePodGroups) patchParams(w *Workload) (realOp, error) {
+	if ccpg.RootCountParam != "" {
+		rootCount, err := w.Params.get(ccpg.RootCountParam[1:])
+		if err != nil {
+			return nil, err
+		}
+		ccpg.RootCount = rootCount
+	}
+	if ccpg.ChildrenCompositePodGroupsPerCPGParam != "" {
+		childrenPerCPG, err := w.Params.get(ccpg.ChildrenCompositePodGroupsPerCPGParam[1:])
+		if err != nil {
+			return nil, err
+		}
+		ccpg.ChildrenCompositePodGroupsPerCPG = childrenPerCPG
+	}
+	if ccpg.ChildrenPodGroupsPerCPGParam != "" {
+		childrenPodGroupsPerCPG, err := w.Params.get(ccpg.ChildrenPodGroupsPerCPGParam[1:])
+		if err != nil {
+			return nil, err
+		}
+		ccpg.ChildrenPodGroupsPerCPG = childrenPodGroupsPerCPG
+	}
+	if len(ccpg.TemplateParams) > 0 {
+		var err error
+		ccpg.TemplateParams, err = resolveTemplateParams(ccpg.TemplateParams, w)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ccpg.isValid(false); err != nil {
+		return nil, err
+	}
+
+	// calculate total leaf PodGroups count and latest cpg level in the hierarchy and store
+	// them in w.Params because they are needed by subsequent createPodGroups and createPods ops.
+	podGroupParentsCount := ccpg.RootCount
+	for level := 1; level < ccpg.Depth-1; level++ {
+		podGroupParentsCount *= ccpg.ChildrenCompositePodGroupsPerCPG
+	}
+	podGroupsCount := podGroupParentsCount * ccpg.ChildrenPodGroupsPerCPG
+
+	if err := w.Params.set("podGroupsCount", podGroupsCount); err != nil {
+		return nil, err
+	}
+	if err := w.Params.set("parentLevel", ccpg.Depth-1); err != nil {
+		return nil, err
+	}
+
+	return &ccpg, nil
 }
 
 // startCollectingMetricsOp defines an op that starts metrics collectors.
@@ -775,6 +964,9 @@ func (scp stopCollectingProfileOp) patchParams(_ *Workload) (realOp, error) {
 }
 
 // resolveTemplateParams resolves the template parameters using the workload parameters.
+// Values starting with $ are references to workload parameters.
+// The string after an optional | is the default value, using YAML encoding
+// (in particular, a plain string without quotation marks is valid).
 func resolveTemplateParams(templateParams map[string]any, w *Workload) (map[string]any, error) {
 	if len(templateParams) == 0 {
 		return templateParams, nil
@@ -783,8 +975,24 @@ func resolveTemplateParams(templateParams map[string]any, w *Workload) (map[stri
 	for k, v := range resolved {
 		if s, ok := v.(string); ok && strings.HasPrefix(s, "$") {
 			paramKey := s[1:]
+			var def *string
+			sep := strings.Index(paramKey, "|")
+			if sep > 0 {
+				def = new(paramKey[sep+1:])
+				paramKey = paramKey[:sep]
+			}
 			if val, found := w.Params.params[paramKey]; found {
 				w.Params.isUsed[paramKey] = true
+				resolved[k] = val
+				continue
+			}
+			if def != nil {
+				// Must convert string into actual value first,
+				// otherwise only string values could have defaults.
+				var val any
+				if err := yaml.Unmarshal([]byte(*def), &val); err != nil {
+					return nil, fmt.Errorf("decoding parameter %q default %q as YAML: %w", paramKey, *def, err)
+				}
 				resolved[k] = val
 				continue
 			}
@@ -800,6 +1008,8 @@ func getTemplateFuncs() template.FuncMap {
 		"AddInt":        addInt,
 		"DivideFloat":   divideFloat,
 		"DivideInt":     divideInt,
+		"Int":           toInt,
+		"JSON":          toJSON,
 		"Mod":           mod,
 		"MultiplyFloat": multiplyFloat,
 		"MultiplyInt":   multiplyInt,
@@ -833,6 +1043,43 @@ func toFloat64(val any) float64 {
 		}
 	}
 	panic(fmt.Sprintf("cannot cast %v to float64", val))
+}
+
+func toInt(val any) int {
+	switch i := val.(type) {
+	case float64:
+		return int(i)
+	case float32:
+		return int(i)
+	case int64:
+		return int(i)
+	case int32:
+		return int(i)
+	case int:
+		return i
+	case uint64:
+		return int(i)
+	case uint32:
+		return int(i)
+	case uint:
+		return int(i)
+	case string:
+		v, err := strconv.Atoi(i)
+		if err == nil {
+			return v
+		}
+	}
+	panic(fmt.Sprintf("cannot cast %v to int", val))
+}
+
+func toJSON(val any) string {
+	var buffer strings.Builder
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(val); err != nil {
+		panic(fmt.Sprintf("cannot JSON-encode %v: %v", val, err))
+	}
+	return strings.TrimSpace(buffer.String())
 }
 
 func addInt(numbers ...any) int {

@@ -24,8 +24,8 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/authenticatorfactory"
 	"k8s.io/apiserver/pkg/authentication/request/headerrequest"
@@ -44,6 +44,7 @@ type authenticationRecordMetricsFunc func(context.Context, *authenticator.Respon
 // the failed handler is used. On success, "Authorization" header is removed from the request and handler
 // is invoked to serve the request.
 func WithAuthentication(handler http.Handler, auth authenticator.Request, failed http.Handler, apiAuds authenticator.Audiences, requestHeaderConfig *authenticatorfactory.RequestHeaderConfig) http.Handler {
+	RegisterMetrics()
 	return withAuthentication(handler, auth, failed, apiAuds, requestHeaderConfig, recordAuthenticationMetrics)
 }
 
@@ -138,14 +139,13 @@ func Unauthorized(s runtime.NegotiatedSerializer) http.Handler {
 			w.Header().Set("Connection", "close")
 		}
 		ctx := req.Context()
-		requestInfo, found := genericapirequest.RequestInfoFrom(ctx)
-		if !found {
+		if _, found := genericapirequest.RequestInfoFrom(ctx); !found {
 			responsewriters.InternalError(w, req, errors.New("no RequestInfo found in the context"))
 			return
 		}
 
-		gv := schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}
-		responsewriters.ErrorNegotiated(apierrors.NewUnauthorized("Unauthorized"), s, gv, w, req)
+		// Status is unversioned: the encoder must not depend on the group and version of the request path.
+		responsewriters.ErrorNegotiated(apierrors.NewUnauthorized("Unauthorized"), s, metav1.Unversioned, w, req)
 	})
 }
 

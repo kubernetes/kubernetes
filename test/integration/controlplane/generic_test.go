@@ -24,7 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -79,6 +79,7 @@ func TestGenericControlplaneStartUp(t *testing.T) {
 		"clusterrolebindings.rbac.authorization.k8s.io",
 		"clusterroles.rbac.authorization.k8s.io",
 		"configmaps",
+		"clustertrustbundles.certificates.k8s.io",
 		"customresourcedefinitions.apiextensions.k8s.io",
 		"events",
 		"events.events.k8s.io",
@@ -97,6 +98,7 @@ func TestGenericControlplaneStartUp(t *testing.T) {
 		"selfsubjectreviews.authentication.k8s.io",
 		"selfsubjectrulesreviews.authorization.k8s.io",
 		"serviceaccounts",
+		"storageversionmigrations.storagemigration.k8s.io",
 		"storageversions.internal.apiserver.k8s.io",
 		"subjectaccessreviews.authorization.k8s.io",
 		"tokenreviews.authentication.k8s.io",

@@ -19,6 +19,7 @@ package v1_test
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
@@ -40,6 +42,26 @@ import (
 	// ensure types are installed
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 )
+
+// featureGatedPodDefaults contains defaults applied to Pods only when all feature gates are enabled.
+// These are set in SetDefaults_Pod (not SetDefaults_PodSpec) to avoid spurious workload rollouts.
+var featureGatedPodDefaults = map[string]string{
+	".Spec.Containers[0].Lifecycle.PostStart.HTTPGet.Protocol":                                           `"HTTP1"`,
+	".Spec.Containers[0].Lifecycle.PreStop.HTTPGet.Protocol":                                             `"HTTP1"`,
+	".Spec.Containers[0].LivenessProbe.ProbeHandler.HTTPGet.Protocol":                                    `"HTTP1"`,
+	".Spec.Containers[0].ReadinessProbe.ProbeHandler.HTTPGet.Protocol":                                   `"HTTP1"`,
+	".Spec.Containers[0].StartupProbe.ProbeHandler.HTTPGet.Protocol":                                     `"HTTP1"`,
+	".Spec.EphemeralContainers[0].EphemeralContainerCommon.Lifecycle.PostStart.HTTPGet.Protocol":         `"HTTP1"`,
+	".Spec.EphemeralContainers[0].EphemeralContainerCommon.Lifecycle.PreStop.HTTPGet.Protocol":           `"HTTP1"`,
+	".Spec.EphemeralContainers[0].EphemeralContainerCommon.LivenessProbe.ProbeHandler.HTTPGet.Protocol":  `"HTTP1"`,
+	".Spec.EphemeralContainers[0].EphemeralContainerCommon.ReadinessProbe.ProbeHandler.HTTPGet.Protocol": `"HTTP1"`,
+	".Spec.EphemeralContainers[0].EphemeralContainerCommon.StartupProbe.ProbeHandler.HTTPGet.Protocol":   `"HTTP1"`,
+	".Spec.InitContainers[0].Lifecycle.PostStart.HTTPGet.Protocol":                                       `"HTTP1"`,
+	".Spec.InitContainers[0].Lifecycle.PreStop.HTTPGet.Protocol":                                         `"HTTP1"`,
+	".Spec.InitContainers[0].LivenessProbe.ProbeHandler.HTTPGet.Protocol":                                `"HTTP1"`,
+	".Spec.InitContainers[0].ReadinessProbe.ProbeHandler.HTTPGet.Protocol":                               `"HTTP1"`,
+	".Spec.InitContainers[0].StartupProbe.ProbeHandler.HTTPGet.Protocol":                                 `"HTTP1"`,
+}
 
 // TestWorkloadDefaults detects changes to defaults within PodTemplateSpec.
 // Defaulting changes within this type can cause spurious rollouts of workloads on API server update.
@@ -361,6 +383,9 @@ func testPodDefaults(t *testing.T, featuresEnabled bool) {
 		".Spec.Volumes[0].VolumeSource.ScaleIO.FSType":                                                `"xfs"`,
 		".Spec.Volumes[0].VolumeSource.ScaleIO.StorageMode":                                           `"ThinProvisioned"`,
 		".Spec.Volumes[0].VolumeSource.Secret.DefaultMode":                                            `420`,
+	}
+	if featuresEnabled {
+		maps.Copy(expectedDefaults, featureGatedPodDefaults)
 	}
 	defaults := detectDefaults(t, pod, reflect.ValueOf(pod))
 	if !reflect.DeepEqual(expectedDefaults, defaults) {
@@ -1565,6 +1590,48 @@ func TestPodResourcesDefaults(t *testing.T) {
 					},
 				},
 			},
+		}, {
+			// pids is limit-only: a pod whose only pod-level entry is
+			// limits.pids must not have pod-level requests materialized from
+			// container aggregates (that would alter QOS classification).
+			name:                     "pod limits=pids only, container requests=set",
+			podLevelResourcesEnabled: true,
+			containers: []v1.Container{
+				{
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							"cpu":    resource.MustParse("2m"),
+							"memory": resource.MustParse("1Mi"),
+						},
+						Limits: v1.ResourceList{
+							"cpu":    resource.MustParse("2m"),
+							"memory": resource.MustParse("1Mi"),
+						},
+					},
+				},
+			},
+			podResources: &v1.ResourceRequirements{
+				Limits: v1.ResourceList{v1.ResourcePID: resource.MustParse("2048")},
+			},
+			expectedPodSpec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Limits: v1.ResourceList{v1.ResourcePID: resource.MustParse("2048")},
+				},
+				Containers: []v1.Container{
+					{
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								"cpu":    resource.MustParse("2m"),
+								"memory": resource.MustParse("1Mi"),
+							},
+							Limits: v1.ResourceList{
+								"cpu":    resource.MustParse("2m"),
+								"memory": resource.MustParse("1Mi"),
+							},
+						},
+					},
+				},
+			},
 		}}
 
 	for _, tc := range cases {
@@ -1775,6 +1842,39 @@ func roundTrip(t *testing.T, obj runtime.Object) runtime.Object {
 		return nil
 	}
 	return obj3
+}
+
+func TestSetDefaultServiceAccountAlias(t *testing.T) {
+	tests := []struct {
+		name                     string
+		serviceAccountName       string
+		deprecatedServiceAccount string
+		expected                 string
+	}{
+		{name: "neither set", serviceAccountName: "", deprecatedServiceAccount: "", expected: ""},
+		{name: "both set to the same value", serviceAccountName: "a", deprecatedServiceAccount: "a", expected: "a"},
+		{name: "both set, serviceAccountName wins", serviceAccountName: "a", deprecatedServiceAccount: "b", expected: "a"},
+		{name: "only serviceAccountName set", serviceAccountName: "a", deprecatedServiceAccount: "", expected: "a"},
+		{name: "only deprecated alias set", serviceAccountName: "", deprecatedServiceAccount: "a", expected: "a"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &v1.Pod{
+				Spec: v1.PodSpec{
+					ServiceAccountName:       tc.serviceAccountName,
+					DeprecatedServiceAccount: tc.deprecatedServiceAccount,
+				},
+			}
+			obj2 := roundTrip(t, runtime.Object(pod))
+			pod2 := obj2.(*v1.Pod)
+			if pod2.Spec.ServiceAccountName != tc.expected {
+				t.Errorf("expected serviceAccountName %q, got %q", tc.expected, pod2.Spec.ServiceAccountName)
+			}
+			if pod2.Spec.DeprecatedServiceAccount != tc.expected {
+				t.Errorf("expected deprecatedServiceAccount %q, got %q", tc.expected, pod2.Spec.DeprecatedServiceAccount)
+			}
+		})
+	}
 }
 
 func TestSetDefaultReplicationController(t *testing.T) {
@@ -3213,6 +3313,60 @@ func TestSetDefaultProbe(t *testing.T) {
 	}
 }
 
+func TestSetDefaultProbeGRPCMode(t *testing.T) {
+	tlsMode := v1.GRPCProbeModeTLS
+	plaintextMode := v1.GRPCProbeModePlaintext
+	tests := []struct {
+		name         string
+		grpc         *v1.GRPCAction
+		expectedMode *v1.GRPCProbeMode
+	}{
+		{
+			name: "mode TLS is preserved",
+			grpc: &v1.GRPCAction{
+				Port: 8443,
+				Mode: &tlsMode,
+			},
+			expectedMode: &tlsMode,
+		},
+		{
+			name: "mode Plaintext is preserved",
+			grpc: &v1.GRPCAction{
+				Port: 8443,
+				Mode: &plaintextMode,
+			},
+			expectedMode: &plaintextMode,
+		},
+		{
+			name: "nil mode stays nil",
+			grpc: &v1.GRPCAction{
+				Port: 8443,
+			},
+			expectedMode: nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{{
+						LivenessProbe: &v1.Probe{
+							ProbeHandler: v1.ProbeHandler{
+								GRPC: tc.grpc,
+							},
+						},
+					}},
+				},
+			}
+			output := roundTrip(t, runtime.Object(pod)).(*v1.Pod)
+			actualMode := output.Spec.Containers[0].LivenessProbe.GRPC.Mode
+			if (actualMode == nil) != (tc.expectedMode == nil) || (actualMode != nil && *actualMode != *tc.expectedMode) {
+				t.Errorf("expected Mode %v, got %v", tc.expectedMode, actualMode)
+			}
+		})
+	}
+}
+
 func TestSetDefaultSchedulerName(t *testing.T) {
 	pod := &v1.Pod{}
 
@@ -3367,4 +3521,141 @@ func setAllFeatures(t *testing.T, featuresEnabled bool) {
 		}
 	}
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, features)
+}
+
+func TestSetDefaultPodStatusPodIPs(t *testing.T) {
+	tests := []struct {
+		name      string
+		podIP     string
+		podIPs    []v1.PodIP
+		expectIP  string
+		expectIPs []v1.PodIP
+	}{
+		{name: "only podIP, podIPs synthesized", podIP: "10.0.0.1", expectIP: "10.0.0.1", expectIPs: []v1.PodIP{{IP: "10.0.0.1"}}},
+		{name: "mismatched, podIP authoritative", podIP: "10.0.0.2", podIPs: []v1.PodIP{{IP: "10.0.0.1"}, {IP: "2000::"}}, expectIP: "10.0.0.2", expectIPs: []v1.PodIP{{IP: "10.0.0.2"}}},
+		{name: "only podIPs, podIP filled", podIPs: []v1.PodIP{{IP: "10.0.0.1"}, {IP: "2000::"}}, expectIP: "10.0.0.1", expectIPs: []v1.PodIP{{IP: "10.0.0.1"}, {IP: "2000::"}}},
+		{name: "consistent dual-stack preserved", podIP: "10.0.0.1", podIPs: []v1.PodIP{{IP: "10.0.0.1"}, {IP: "2000::"}}, expectIP: "10.0.0.1", expectIPs: []v1.PodIP{{IP: "10.0.0.1"}, {IP: "2000::"}}},
+		{name: "neither set", expectIP: "", expectIPs: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &v1.Pod{Status: v1.PodStatus{PodIP: tc.podIP, PodIPs: tc.podIPs}}
+			obj2 := roundTrip(t, runtime.Object(pod))
+			pod2 := obj2.(*v1.Pod)
+			if pod2.Status.PodIP != tc.expectIP {
+				t.Errorf("expected podIP %q, got %q", tc.expectIP, pod2.Status.PodIP)
+			}
+			if !reflect.DeepEqual(pod2.Status.PodIPs, tc.expectIPs) {
+				t.Errorf("expected podIPs %#v, got %#v", tc.expectIPs, pod2.Status.PodIPs)
+			}
+		})
+	}
+}
+
+func TestSetDefaultPodTerminationGracePeriodSeconds(t *testing.T) {
+	tests := []struct {
+		name     string
+		grace    *int64
+		expected *int64
+	}{
+		{name: "negative clamped to 1", grace: ptr.To[int64](-1), expected: ptr.To[int64](1)},
+		{name: "zero preserved", grace: ptr.To[int64](0), expected: ptr.To[int64](0)},
+		{name: "positive preserved", grace: ptr.To[int64](42), expected: ptr.To[int64](42)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &v1.Pod{Spec: v1.PodSpec{TerminationGracePeriodSeconds: tc.grace}}
+			obj2 := roundTrip(t, runtime.Object(pod))
+			pod2 := obj2.(*v1.Pod)
+			if !reflect.DeepEqual(pod2.Spec.TerminationGracePeriodSeconds, tc.expected) {
+				t.Errorf("expected %v, got %v", *tc.expected, *pod2.Spec.TerminationGracePeriodSeconds)
+			}
+		})
+	}
+}
+
+func TestSetDefaultsPodLimitOnlyResources(t *testing.T) {
+	// SetDefaults_Pod only defaults pod-level requests with
+	// PodLevelResourcesFixDefaulting off, which is locked on from 1.38.
+	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourcesFixDefaulting, false)
+
+	t.Run("container with only swap limits keeps nil requests", func(t *testing.T) {
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Limits: v1.ResourceList{
+						v1.ResourceSwap: resource.MustParse("2Gi"),
+					},
+				},
+				InitContainers: []v1.Container{
+					{
+						Name: "init-c",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceSwap: resource.MustParse("512Mi"),
+							},
+						},
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name: "app",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceSwap: resource.MustParse("1Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		corev1.SetObjectDefaults_Pod(pod)
+
+		if pod.Spec.Containers[0].Resources.Requests != nil {
+			t.Errorf("expected container Requests to remain nil when only limit-only resources are in Limits, got %v", pod.Spec.Containers[0].Resources.Requests)
+		}
+		if pod.Spec.InitContainers[0].Resources.Requests != nil {
+			t.Errorf("expected initContainer Requests to remain nil when only limit-only resources are in Limits, got %v", pod.Spec.InitContainers[0].Resources.Requests)
+		}
+		if pod.Spec.Resources.Requests != nil {
+			t.Errorf("expected pod-level Requests to remain nil when only limit-only resources are in pod Limits, got %v", pod.Spec.Resources.Requests)
+		}
+	})
+
+	t.Run("container with cpu and swap limits only defaults cpu request and does not trigger pod-level request defaulting", func(t *testing.T) {
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Limits: v1.ResourceList{
+						v1.ResourceSwap: resource.MustParse("2Gi"),
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name: "app",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("500m"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								v1.ResourceSwap:   resource.MustParse("1Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		corev1.SetObjectDefaults_Pod(pod)
+
+		wantCtrReqs := v1.ResourceList{
+			v1.ResourceCPU:    resource.MustParse("500m"),
+			v1.ResourceMemory: resource.MustParse("1Gi"),
+		}
+		if !cmp.Equal(pod.Spec.Containers[0].Resources.Requests, wantCtrReqs) {
+			t.Errorf("unexpected container Requests (-want +got):\n%s", cmp.Diff(wantCtrReqs, pod.Spec.Containers[0].Resources.Requests))
+		}
+		if pod.Spec.Resources.Requests != nil {
+			t.Errorf("expected pod-level Requests to remain nil when pod.Spec.Resources only specifies swap limit, got %v", pod.Spec.Resources.Requests)
+		}
+	})
 }

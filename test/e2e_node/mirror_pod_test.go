@@ -204,7 +204,7 @@ var _ = SIGDescribe("MirrorPod", func() {
 	})
 	ginkgo.Context("when recreating a static pod", func() {
 		var ns, podPath, staticPodName, mirrorPodName string
-		f.It("it should launch successfully even if it temporarily failed termination due to volume failing to unmount", f.WithNodeConformance(), f.WithSerial(), func(ctx context.Context) {
+		f.It("it should launch successfully even if it temporarily failed termination due to volume failing to unmount", f.WithNodeConformance(), f.WithSerial(), f.WithSlow(), func(ctx context.Context) {
 			node := getNodeName(ctx, f)
 			ns = f.Namespace.Name
 			c := f.ClientSet
@@ -314,7 +314,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -337,7 +337,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -356,11 +356,11 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			uid := pod.UID
 
 			ginkgo.By("updating initContainer image")
-			framework.ExpectNoError(createStaticPodWithInitContainer(podPath, staticPodName, ns, imageutils.GetPauseImageName(), imageutils.GetPauseImageName(), v1.RestartPolicyAlways))
+			framework.ExpectNoError(createStaticPodWithInitContainer(podPath, staticPodName, ns, imageutils.GetPauseImageName(), imageutils.GetE2EImage(imageutils.BusyBox), v1.RestartPolicyAlways))
 
 			ginkgo.By("wait for the mirror pod to be updated")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
-				return checkMirrorPodRecreated(ctx, f.ClientSet, mirrorPodName, ns, uid)
+				return checkMirrorPodRecreatedAndRunning(ctx, f.ClientSet, mirrorPodName, ns, uid)
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 
 			ginkgo.By("check mirror pod generation remains at 1")
@@ -380,7 +380,7 @@ var _ = SIGDescribe("MirrorPod (Pod Generation)", func() {
 			ginkgo.By("wait for the mirror pod to disappear")
 			gomega.Eventually(ctx, func(ctx context.Context) error {
 				return checkMirrorPodDisappear(ctx, f.ClientSet, mirrorPodName, ns)
-			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
+			}, f.Timeouts.PodDelete, f.Timeouts.Poll).Should(gomega.Succeed())
 		})
 	})
 })
@@ -626,8 +626,9 @@ func createStaticPodWithActiveDeadlineSeconds(dir, name, namespace, image string
 func createStaticPodWithInitContainer(dir, name, namespace, image, initImage string, restart v1.RestartPolicy) error {
 	podSpec := v1.PodSpec{
 		InitContainers: []v1.Container{{
-			Name:  "init-test",
-			Image: initImage,
+			Name:    "init-test",
+			Image:   initImage,
+			Command: []string{"sh", "-c", "true"},
 		}},
 		Containers: []v1.Container{{
 			Name:  "test",
@@ -761,18 +762,7 @@ func validateMirrorPod(ctx context.Context, cl clientset.Interface, mirrorPod *v
 	return nil
 }
 
-func checkMirrorPodRecreated(ctx context.Context, cl clientset.Interface, name, namespace string, oUID types.UID) error {
-	pod, err := cl.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("expected the mirror pod %q to appear: %w", name, err)
-	}
-	if pod.UID == oUID {
-		return fmt.Errorf("expected the uid of mirror pod %q to be changed, got %q", name, pod.UID)
-	}
-	return nil
-}
-
-var _ = SIGDescribe("MirrorPod", framework.WithSerial(), func() {
+var _ = SIGDescribe("MirrorPod", framework.WithFeatureGate(features.ChangeContainerStatusOnKubeletRestart), framework.WithSerial(), func() {
 	f := framework.NewDefaultFramework("mirror-pod-serial")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 	ginkgo.Context("when kubelet restarts", func() {
@@ -802,11 +792,14 @@ var _ = SIGDescribe("MirrorPod", framework.WithSerial(), func() {
 						ReadinessProbe: &v1.Probe{
 							ProbeHandler: v1.ProbeHandler{
 								Exec: &v1.ExecAction{
-									Command: []string{"/bin/true"},
+									// Give kubelet time to publish its restored status before
+									// a successful probe can mask an incorrect readiness reset.
+									Command: []string{"/bin/sh", "-c", "sleep 30; /bin/true"},
 								},
 							},
 							InitialDelaySeconds: 1,
 							PeriodSeconds:       1,
+							TimeoutSeconds:      60,
 						},
 					},
 				},
@@ -832,7 +825,7 @@ var _ = SIGDescribe("MirrorPod", framework.WithSerial(), func() {
 			}, 2*time.Minute, time.Second*4).Should(gomega.Succeed())
 		})
 
-		f.It("should not change container status", f.WithNodeConformance(), func(ctx context.Context) {
+		f.It("should not change container status with a readiness probe", f.WithNodeConformance(), func(ctx context.Context) {
 			ginkgo.By("Waiting for the pod to be running and ready")
 			err := e2epod.WaitForPodCondition(ctx, f.ClientSet, ns, mirrorPodName, "PodReady", f.Timeouts.PodStart,
 				func(p *v1.Pod) (bool, error) {
@@ -922,8 +915,8 @@ var _ = SIGDescribe("MirrorPod", framework.WithSerial(), func() {
 			restartKubelet := mustStopKubelet(ctx, f)
 			restartKubelet(ctx)
 
-			// Let the goroutine run for a few more seconds to catch any delayed changes
-			time.Sleep(5 * time.Second)
+			// Allow status updates to reach the API before the delayed readiness probe succeeds.
+			time.Sleep(20 * time.Second)
 			close(stopCh)
 
 			for err := range errCh {

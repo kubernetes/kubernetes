@@ -215,6 +215,7 @@ func testDevicePlugin(f *framework.Framework, pluginSockDir string) {
 			}
 
 			restartKubelet(ctx, true)
+			waitForKubeletToStart(ctx, f)
 
 			ginkgo.By("Waiting for devices to become unavailable on the local node")
 			gomega.Eventually(ctx, func(ctx context.Context) bool {
@@ -988,6 +989,7 @@ func testDevicePluginNodeReboot(f *framework.Framework, pluginSockDir string) {
 
 			ginkgo.By("stopping the kubelet")
 			restartKubelet := mustStopKubelet(ctx, f)
+			ginkgo.DeferCleanup(restartKubelet)
 
 			ginkgo.By("stopping all the local containers - using CRI")
 			rs, _, err := getCRIClient(ctx)
@@ -1000,6 +1002,9 @@ func testDevicePluginNodeReboot(f *framework.Framework, pluginSockDir string) {
 
 				err := rs.RemovePodSandbox(ctx, sandbox.Id)
 				framework.ExpectNoError(err)
+			}
+			// Wait after the loop: a pod name can have more than one sandbox.
+			for _, sandbox := range sandboxes {
 				waitForAllContainerRemoval(ctx, sandbox.Metadata.Name, sandbox.Metadata.Namespace)
 			}
 

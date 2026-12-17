@@ -17,32 +17,44 @@ limitations under the License.
 package cpumanager
 
 import (
-	"github.com/go-logr/logr"
-
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/state"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
+	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/utils/cpuset"
 )
 
 // Policy implements logic for pod container to CPU assignment.
 type Policy interface {
 	Name() string
-	Start(logger logr.Logger, s state.State) error
-	// Allocate call is idempotent
-	Allocate(logger logr.Logger, s state.State, pod *v1.Pod, container *v1.Container) error
+	Start(logger klog.Logger, s state.State) error
+	// Allocate call is idempotent.
+	// For an update, such as a resize, s is a scratch copy of the state, which
+	// becomes effective only if the admission succeeds; until then the policy must
+	// not change anything else, such as its internal state or metrics derived from
+	// the assignments.
+	Allocate(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error
 	// RemoveContainer call is idempotent
-	RemoveContainer(logger logr.Logger, s state.State, podUID string, containerName string) error
+	RemoveContainer(logger klog.Logger, s state.State, podUID string, containerName string) error
 	// GetTopologyHints implements the topologymanager.HintProvider Interface
 	// and is consulted to achieve NUMA aware resource alignment among this
 	// and other resource controllers.
-	GetTopologyHints(logger logr.Logger, s state.State, pod *v1.Pod, container *v1.Container) map[string][]topologymanager.TopologyHint
+	GetTopologyHints(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) map[string][]topologymanager.TopologyHint
 	// GetPodTopologyHints implements the topologymanager.HintProvider Interface
 	// and is consulted to achieve NUMA aware resource alignment per Pod
 	// among this and other resource controllers.
-	GetPodTopologyHints(logger logr.Logger, s state.State, pod *v1.Pod) map[string][]topologymanager.TopologyHint
+	GetPodTopologyHints(logger klog.Logger, s state.State, pod *v1.Pod, operation lifecycle.Operation) map[string][]topologymanager.TopologyHint
 	// AllocatePod is called to trigger the allocation of CPUs to a pod.
-	AllocatePod(logger logr.Logger, s state.State, pod *v1.Pod) error
+	// For an update, the same rules as for Allocate apply.
+	AllocatePod(logger klog.Logger, s state.State, pod *v1.Pod, operation lifecycle.Operation) error
+	// ResizeCommitted is called after a resize, prepared by Allocate or
+	// AllocatePod on a scratch copy of the state, was committed to s. The policy
+	// can update there the metrics derived from the resize.
+	ResizeCommitted(logger klog.Logger, s state.State, pending state.PendingResize)
 	// GetAllocatableCPUs returns the total set of CPUs available for allocation.
 	GetAllocatableCPUs(m state.State) cpuset.CPUSet
+	// CanAllocateExclusively reports whether this policy supports exclusive CPU
+	// assignment for eligible workloads, regardless of available capacity.
+	CanAllocateExclusively() bool
 }

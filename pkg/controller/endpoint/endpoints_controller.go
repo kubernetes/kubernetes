@@ -79,6 +79,7 @@ const (
 // NewEndpointController returns a new *Controller.
 func NewEndpointController(ctx context.Context, podInformer coreinformers.PodInformer, serviceInformer coreinformers.ServiceInformer,
 	endpointsInformer coreinformers.EndpointsInformer, client clientset.Interface, endpointUpdatesBatchPeriod time.Duration) *Controller {
+	logger := klog.FromContext(ctx)
 	broadcaster := record.NewBroadcaster(record.WithContext(ctx))
 	recorder := broadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: ControllerName})
 
@@ -87,34 +88,40 @@ func NewEndpointController(ctx context.Context, podInformer coreinformers.PodInf
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "endpoint",
+				Logger: &logger,
+				Name:   "endpoint",
 			},
 		),
-		podQueue:         workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*endpointsliceutil.PodProjectionKey]()),
+		podQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[endpointsliceutil.PodProjectionKey](),
+			workqueue.TypedRateLimitingQueueConfig[endpointsliceutil.PodProjectionKey]{
+				Logger: &logger,
+			},
+		),
 		workerLoopPeriod: time.Second,
 	}
 
-	serviceInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, _ = serviceInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: e.onServiceUpdate,
 		UpdateFunc: func(old, cur interface{}) {
 			e.onServiceUpdate(cur)
 		},
 		DeleteFunc: e.onServiceDelete,
-	})
+	}, cache.HandlerOptions{Logger: &logger})
 	e.serviceLister = serviceInformer.Lister()
 	e.servicesSynced = serviceInformer.Informer().HasSynced
 
-	podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, _ = podInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(obj interface{}) { e.onPodUpdate(nil, obj) },
 		UpdateFunc: e.onPodUpdate,
 		DeleteFunc: func(obj interface{}) { e.onPodUpdate(obj, nil) },
-	})
+	}, cache.HandlerOptions{Logger: &logger})
 	e.podLister = podInformer.Lister()
 	e.podsSynced = podInformer.Informer().HasSynced
 
-	endpointsInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, _ = endpointsInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		DeleteFunc: e.onEndpointsDelete,
-	})
+	}, cache.HandlerOptions{Logger: &logger})
 	e.endpointsLister = endpointsInformer.Lister()
 	e.endpointsSynced = endpointsInformer.Informer().HasSynced
 
@@ -167,7 +174,7 @@ type Controller struct {
 	// podQueue is used to compute pod->services mapping and drive matching services into the service queue.
 	// This operation can be expensive when large number of services exist in the pod's namespace and
 	// label selection logic has to be evaluated against each service.
-	podQueue workqueue.TypedRateLimitingInterface[*endpointsliceutil.PodProjectionKey]
+	podQueue workqueue.TypedRateLimitingInterface[endpointsliceutil.PodProjectionKey]
 
 	// workerLoopPeriod is the time between worker runs. The workers process the queue of service and pod changes.
 	workerLoopPeriod time.Duration
@@ -182,7 +189,7 @@ type Controller struct {
 // Run will not return until stopCh is closed. workers determines how many
 // endpoints will be handled in parallel.
 func (e *Controller) Run(ctx context.Context, workers int) {
-	defer utilruntime.HandleCrash()
+	defer utilruntime.HandleCrashWithContext(ctx)
 
 	// Start events processing pipeline.
 	e.eventBroadcaster.StartStructuredLogging(3)
@@ -285,8 +292,7 @@ func (e *Controller) onServiceDelete(obj interface{}) {
 
 // onPodUpdate enqueues the pod's projection key on Add/Update/Delete events, to find matching services later.
 func (e *Controller) onPodUpdate(old, cur interface{}) {
-	key := endpointsliceutil.GetPodUpdateProjectionKey(old, cur)
-	if key != nil {
+	if key, ok := endpointsliceutil.GetPodUpdateProjectionKey(old, cur); ok {
 		e.podQueue.Add(key)
 	}
 }
@@ -458,8 +464,9 @@ func (e *Controller) syncService(ctx context.Context, key string) error {
 		}
 		currentEndpoints = &v1.Endpoints{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:   service.Name,
-				Labels: service.Labels,
+				Name:      service.Name,
+				Namespace: service.Namespace,
+				Labels:    service.Labels,
 			},
 		}
 	} else if e.staleEndpointsTracker.IsStale(currentEndpoints) {
@@ -574,27 +581,27 @@ func (e *Controller) processNextPodWorkItem(ctx context.Context) bool {
 	return true
 }
 
-func (e *Controller) handlePodErr(logger klog.Logger, err error, key *endpointsliceutil.PodProjectionKey) {
+func (e *Controller) handlePodErr(logger klog.Logger, err error, key endpointsliceutil.PodProjectionKey) {
 	if err == nil {
 		e.podQueue.Forget(key)
 		return
 	}
 
 	if e.podQueue.NumRequeues(key) < maxRetries {
-		logger.V(2).Info("Error syncing pod, retrying", "PodProjectionKey", *key)
+		logger.V(2).Info("Error syncing pod, retrying", "PodProjectionKey", key)
 		e.podQueue.AddRateLimited(key)
 		return
 	}
 
-	logger.Info("Dropping pod out of the queue", "PodProjectionKey", *key)
+	logger.Info("Dropping pod out of the queue", "PodProjectionKey", key)
 	e.podQueue.Forget(key)
 	utilruntime.HandleError(err)
 }
 
-func (e *Controller) syncPod(logger klog.Logger, key *endpointsliceutil.PodProjectionKey) error {
+func (e *Controller) syncPod(logger klog.Logger, key endpointsliceutil.PodProjectionKey) error {
 	startTime := time.Now()
 	defer func() {
-		logger.V(4).Info("Finished syncing pod", "PodProjectionKey", *key, "elapsedTime", time.Since(startTime))
+		logger.V(4).Info("Finished syncing pod", "PodProjectionKey", key, "elapsedTime", time.Since(startTime))
 	}()
 
 	servicesToUpdate, err := endpointsliceutil.GetServicesToUpdate(e.serviceLister, key)

@@ -20,11 +20,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 
 	"k8s.io/utils/cpuset"
 )
 
 // ContainerCPUAssignments type used in cpu manager state
+// without in-place vertical scaling.
 type ContainerCPUAssignments map[string]map[string]cpuset.CPUSet
 
 // Clone returns a copy of ContainerCPUAssignments
@@ -35,6 +38,32 @@ func (as ContainerCPUAssignments) Clone() ContainerCPUAssignments {
 		maps.Copy(ret[pod], as[pod])
 	}
 	return ret
+}
+
+// String returns a string representation of ContainerCPUAssignments.
+// Pod and container names are sorted alphabetically to ensure deterministic output.
+// The sorting overhead is acceptable since this method is used for logging and debugging only.
+func (as ContainerCPUAssignments) String() string {
+	var sb strings.Builder
+	sb.WriteString("{")
+
+	for i, pod := range slices.Sorted(maps.Keys(as)) {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		containerMap := as[pod]
+		fmt.Fprintf(&sb, "%q:{", pod)
+
+		for j, container := range slices.Sorted(maps.Keys(containerMap)) {
+			if j > 0 {
+				sb.WriteString(",")
+			}
+			fmt.Fprintf(&sb, "%q:%q", container, containerMap[container].String())
+		}
+		sb.WriteString("}")
+	}
+	sb.WriteString("}")
+	return sb.String()
 }
 
 // PodCPUAssignments contains pod-level CPU assignments.
@@ -81,6 +110,75 @@ func (a PodCPUAssignments) Clone() PodCPUAssignments {
 	return clone
 }
 
+// ContainerCPUAllocation tracks the current allocation state
+// ContainerCPUBaselines tracks the allocation state at admission time.
+// If in-place vertical scaling is enabled, the allocation state at admission
+// time is required to proper resource accounting; otherwise the field is
+// unused and only the current state is relevant.
+
+type ContainerCPUBaseline struct {
+	Baseline cpuset.CPUSet
+}
+
+type ContainerCPUBaselines map[string]map[string]ContainerCPUBaseline
+
+// Clone returns a deep copy of ContainerCPUBaselines
+func (as ContainerCPUBaselines) Clone() ContainerCPUBaselines {
+	ret := make(ContainerCPUBaselines, len(as))
+	for pod := range as {
+		ret[pod] = make(map[string]ContainerCPUBaseline, len(as[pod]))
+		for container, orig := range as[pod] {
+			ret[pod][container] = ContainerCPUBaseline{
+				Baseline: orig.Baseline.Clone(),
+			}
+		}
+	}
+	return ret
+}
+
+// PendingResize is a resize of a pod that is admitted, but not applied to the
+// state yet.
+type PendingResize struct {
+	// PodUID is the UID of the resized pod.
+	PodUID string
+	// ContainerCPUSets are the target CPU sets of the changed containers, by container name.
+	ContainerCPUSets map[string]cpuset.CPUSet
+	// PodCPUSet is the target pod-level CPU set, or nil if it does not change.
+	PodCPUSet *cpuset.CPUSet
+}
+
+func podCPUs(assignments ContainerCPUAssignments, podAssignments PodCPUAssignments, podUID string) cpuset.CPUSet {
+	cpus := podAssignments[podUID].CPUSet.Clone()
+	for _, cset := range assignments[podUID] {
+		cpus = cpus.Union(cset)
+	}
+	return cpus
+}
+
+// PendingResizeDelta compares current container and pod level assignments with
+// the pending resize of the pod and calculates which CPUs should be taken from
+// the default CPU set and which should be returned to it. It takes the
+// assignments instead of a Reader, so that the state can use it while holding
+// its lock.
+func PendingResizeDelta(assignments ContainerCPUAssignments, podAssignments PodCPUAssignments, pending PendingResize) (taken, released cpuset.CPUSet) {
+	podUID := pending.PodUID
+	before := podCPUs(assignments, podAssignments, podUID)
+	after := podAssignments[podUID].CPUSet.Clone()
+	if pending.PodCPUSet != nil {
+		after = pending.PodCPUSet.Clone()
+	}
+	for containerName, cset := range assignments[podUID] {
+		if target, ok := pending.ContainerCPUSets[containerName]; ok {
+			cset = target
+		}
+		after = after.Union(cset)
+	}
+	for _, target := range pending.ContainerCPUSets {
+		after = after.Union(target)
+	}
+	return after.Difference(before), before.Difference(after)
+}
+
 // Reader interface used to read current cpu/pod assignment state
 type Reader interface {
 	GetCPUSet(podUID string, containerName string) (cpuset.CPUSet, bool)
@@ -91,6 +189,10 @@ type Reader interface {
 	GetPodCPUSet(podUID string) (cpuset.CPUSet, bool)
 	// GetPodCPUAssignments returns all pod-level CPU assignments
 	GetPodCPUAssignments() PodCPUAssignments
+	// GetCPUBaselines returns all container-level CPU assignments recorded at admission time, prior to any resize
+	GetCPUBaselines() ContainerCPUBaselines
+	// GetBaselineCPUSet returns container-level CPU assignments recorded at admission time, prior to any resize
+	GetBaselineCPUSet(podUID string, containerName string) (cpuset.CPUSet, bool)
 }
 
 type writer interface {
@@ -105,6 +207,11 @@ type writer interface {
 	SetPodCPUAssignments(PodCPUAssignments)
 	// DeletePod deletes pod-level CPU assignments for specified pod
 	DeletePod(podUID string)
+	// SetCPUBaselines stores all container-level CPU assignments recorded at admission time, prior to any resize
+	SetCPUBaselines(ContainerCPUBaselines)
+	// CommitPendingResize applies the pending resize at once: the target CPU sets
+	// and the change of the default CPU set.
+	CommitPendingResize(PendingResize)
 }
 
 // State interface provides methods for tracking and setting cpu/pod assignment

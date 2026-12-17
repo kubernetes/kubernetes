@@ -18,7 +18,9 @@ package fuzzer
 
 import (
 	"math"
+	"strconv"
 
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	runtimeserializer "k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/kubernetes/pkg/apis/batch"
 	api "k8s.io/kubernetes/pkg/apis/core"
@@ -66,6 +68,27 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 			j.PodReplacementPolicy = &podReplacementPolicy
 			if c.Bool() {
 				c.Fill(j.ManagedBy)
+			}
+			// spec.scheduling has structural invariants the random filler can't know
+			// about: a policy is a union (one of basic or gang), and a gang
+			// minCount must be a positive integer.
+			if j.Scheduling != nil && j.Scheduling.SchedulingPolicy != nil {
+				if c.Bool() {
+					j.Scheduling.SchedulingPolicy = &schedulingv1.WorkloadPodGroupSchedulingPolicy{
+						Basic: &schedulingv1.WorkloadPodGroupBasicSchedulingPolicy{},
+					}
+				} else {
+					minCount := max(c.Int31(), 1)
+					j.Scheduling.SchedulingPolicy = &schedulingv1.WorkloadPodGroupSchedulingPolicy{
+						Gang: &schedulingv1.WorkloadPodGroupGangSchedulingPolicy{MinCount: &minCount},
+					}
+				}
+			}
+			if j.PodFailurePolicy != nil {
+				for i, rule := range j.PodFailurePolicy.Rules {
+					name := strconv.Itoa(i)
+					rule.Name = &name
+				}
 			}
 		},
 		func(sj *batch.CronJobSpec, c randfill.Continue) {

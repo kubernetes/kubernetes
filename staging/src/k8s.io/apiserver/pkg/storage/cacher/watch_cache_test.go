@@ -21,10 +21,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
@@ -42,6 +42,7 @@ import (
 	"k8s.io/apiserver/pkg/storage/cacher/metrics"
 	"k8s.io/apiserver/pkg/storage/cacher/progress"
 	"k8s.io/apiserver/pkg/storage/cacher/store"
+	cachertesting "k8s.io/apiserver/pkg/storage/cacher/testing"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/cache"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -92,13 +93,9 @@ func (w *testWatchCache) getAllEventsSince(resourceVersion uint64, opts storage.
 	}
 
 	result := []*watchCacheEvent{}
-	for {
-		event, err := cacheInterval.Next()
+	for event, err := range cacheInterval.All() {
 		if err != nil {
 			return nil, err
-		}
-		if event == nil {
-			break
 		}
 		result = append(result, event)
 	}
@@ -110,7 +107,7 @@ func (w *testWatchCache) getCacheIntervalForEvents(resourceVersion uint64, opts 
 	w.RLock()
 	defer w.RUnlock()
 
-	return w.getAllEventsSinceLocked(resourceVersion, "", opts)
+	return w.getAllEventsSinceLocked(resourceVersion, "", opts, nil)
 }
 
 // newTestWatchCache just adds a fake clock.
@@ -133,9 +130,16 @@ func newTestWatchCache(capacity int, eventFreshDuration time.Duration, indexers 
 	pr := progress.NewConditionalProgressRequester(wc.RequestWatchProgress, &immediateTickerFactory{}, nil)
 	go pr.Run(wc.stopCh)
 	getCurrentRV := func(context.Context) (uint64, error) {
+		wc.RLock()
+		defer wc.RUnlock()
 		return wc.resourceVersion, nil
 	}
-	wc.watchCache = newWatchCache(keyFunc, mockHandler, getAttrsFunc, versioner, indexers, testingclock.NewFakeClock(time.Now()), eventFreshDuration, schema.GroupResource{Resource: "pods"}, pr, getCurrentRV)
+	var err error
+	wc.watchCache, err = newWatchCache(keyFunc, mockHandler, getAttrsFunc, versioner, indexers, testingclock.NewFakeClock(time.Now()), eventFreshDuration, 0, schema.GroupResource{Resource: "pods"}, pr, getCurrentRV)
+	if err != nil {
+		panic(err)
+	}
+	go wc.freshness.Run(wc.stopCh)
 	// To preserve behavior of tests that assume a given capacity,
 	// resize it to th expected size.
 	wc.history.capacity = capacity
@@ -210,7 +214,7 @@ func TestWatchCacheBasic(t *testing.T) {
 	if err := s.Add(pod1); err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	if item, ok, _ := s.Get(pod1); !ok {
+	if item, ok, _ := s.storage.LatestSnapshot().GetByKey("/prefix/ns/pod"); !ok {
 		t.Errorf("didn't find pod")
 	} else {
 		expected := makeTestStoreElement(makeTestPod("pod", 1))
@@ -222,7 +226,7 @@ func TestWatchCacheBasic(t *testing.T) {
 	if err := s.Update(pod2); err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	if item, ok, _ := s.Get(pod2); !ok {
+	if item, ok, _ := s.storage.LatestSnapshot().GetByKey("/prefix/ns/pod"); !ok {
 		t.Errorf("didn't find pod")
 	} else {
 		expected := makeTestStoreElement(makeTestPod("pod", 2))
@@ -234,7 +238,7 @@ func TestWatchCacheBasic(t *testing.T) {
 	if err := s.Delete(pod3); err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
-	if _, ok, _ := s.Get(pod3); ok {
+	if _, ok, _ := s.storage.LatestSnapshot().GetByKey("/prefix/ns/pod"); ok {
 		t.Errorf("found pod")
 	}
 
@@ -249,8 +253,10 @@ func TestWatchCacheBasic(t *testing.T) {
 			"/prefix/ns/pod3": *makeTestStoreElement(makeTestPod("pod3", 6)),
 		}
 		items := make(map[string]store.Element)
-		for _, item := range s.List() {
-			elem := item.(*store.Element)
+		for elem, err := range s.storage.LatestSnapshot().RangePrefix("", "").All() {
+			if err != nil {
+				t.Fatal(err)
+			}
 			items[elem.Key] = *elem
 		}
 		if !apiequality.Semantic.DeepEqual(expected, items) {
@@ -269,8 +275,10 @@ func TestWatchCacheBasic(t *testing.T) {
 			"/prefix/ns/pod5": *makeTestStoreElement(makeTestPod("pod5", 8)),
 		}
 		items := make(map[string]store.Element)
-		for _, item := range s.List() {
-			elem := item.(*store.Element)
+		for elem, err := range s.storage.LatestSnapshot().RangePrefix("", "").All() {
+			if err != nil {
+				t.Fatal(err)
+			}
 			items[elem.Key] = *elem
 		}
 		if !apiequality.Semantic.DeepEqual(expected, items) {
@@ -440,9 +448,8 @@ func TestMarker(t *testing.T) {
 	}
 }
 
-func TestWaitUntilFreshAndGetList(t *testing.T) {
-	ctx := context.Background()
-	store := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{
+func testIndexers() *cache.Indexers {
+	return &cache.Indexers{
 		"l:label": func(obj interface{}) ([]string, error) {
 			pod, ok := obj.(*v1.Pod)
 			if !ok {
@@ -460,100 +467,203 @@ func TestWaitUntilFreshAndGetList(t *testing.T) {
 			}
 			return []string{pod.Spec.NodeName}, nil
 		},
-	})
-	defer store.Stop()
+	}
+}
+
+func TestWaitUntilFreshAndGetList(t *testing.T) {
+	ctx := t.Context()
+	s := newTestWatchCache(3, DefaultEventFreshDuration, testIndexers())
+	t.Cleanup(s.Stop)
+	s.config.getCurrentRV = func(context.Context) (uint64, error) {
+		return 5, nil
+	}
+
+	pod1 := makeTestPodDetails("pod1", 2, "node1", map[string]string{"label": "value1"})
+	pod2 := makeTestPodDetails("pod2", 3, "node1", map[string]string{"label": "value1"})
+	pod3 := makeTestPodDetails("pod3", 5, "node2", map[string]string{"label": "value2"})
+
+	continueNegativeRV, err := storage.EncodeContinue("/prefix/ns/pod1\x00", "/prefix/", -1)
+	require.NoError(t, err)
+	continueExactRV, err := storage.EncodeContinue("/prefix/ns/pod1\x00", "/prefix/", 5)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
 	// In background, update the store.
-	go func() {
-		store.Add(makeTestPodDetails("pod1", 2, "node1", map[string]string{"label": "value1"}))
-		store.Add(makeTestPodDetails("pod2", 3, "node1", map[string]string{"label": "value1"}))
-		store.Add(makeTestPodDetails("pod3", 5, "node2", map[string]string{"label": "value2"}))
-	}()
+	wg.Go(func() {
+		s.Add(pod1)
+		s.Add(pod2)
+		s.Add(pod3)
+	})
 
-	// list by empty MatchValues.
-	resp, indexUsed, err := store.WaitUntilFreshAndGetList(ctx, "/prefix/", storage.ListOptions{ResourceVersion: "5", Recursive: true, Predicate: storage.Everything})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.ResourceVersion != 5 {
-		t.Errorf("unexpected resourceVersion: %v, expected: 5", resp.ResourceVersion)
-	}
-	if len(resp.Items) != 3 {
-		t.Errorf("unexpected list returned: %#v", resp)
-	}
-	if indexUsed != "" {
-		t.Errorf("Used index %q but expected none to be used", indexUsed)
+	tests := []struct {
+		name        string
+		rv          string
+		rvMatch     metav1.ResourceVersionMatch
+		prefix      string
+		recursive   bool
+		pred        storage.SelectionPredicate
+		expectedOut []*v1.Pod
+		expectRV    uint64
+		expectIndex string
+	}{
+		{
+			name:        "list by empty MatchValues",
+			prefix:      "/prefix/",
+			recursive:   true,
+			rv:          "5",
+			pred:        storage.Everything,
+			expectedOut: []*v1.Pod{pod1, pod2, pod3},
+			expectRV:    5,
+		},
+		{
+			name:      "list by label index",
+			prefix:    "/prefix/",
+			recursive: true,
+			rv:        "5",
+			pred: storage.SelectionPredicate{
+				Label: labels.SelectorFromSet(map[string]string{
+					"label": "value1",
+				}),
+				Field: fields.SelectorFromSet(map[string]string{
+					"spec.nodeName": "node2",
+				}),
+				IndexLabels: []string{"label"},
+			},
+			expectedOut: []*v1.Pod{pod1, pod2},
+			expectRV:    5,
+			expectIndex: "l:label",
+		},
+		{
+			name:      "list with spec.nodeName index",
+			prefix:    "/prefix/",
+			recursive: true,
+			rv:        "5",
+			pred: storage.SelectionPredicate{
+				Label: labels.SelectorFromSet(map[string]string{
+					"not-exist-label": "whatever",
+				}),
+				Field: fields.SelectorFromSet(map[string]string{
+					"spec.nodeName": "node2",
+				}),
+				IndexFields: []string{"spec.nodeName"},
+			},
+			expectedOut: []*v1.Pod{pod3},
+			expectRV:    5,
+			expectIndex: "f:spec.nodeName",
+		},
+		{
+			name:      "list with index not exists",
+			prefix:    "/prefix/",
+			recursive: true,
+			rv:        "5",
+			pred: storage.SelectionPredicate{
+				Label: labels.SelectorFromSet(map[string]string{
+					"not-exist-label": "whatever",
+				}),
+				Field:       fields.Everything(),
+				IndexLabels: []string{"label"},
+			},
+			expectedOut: []*v1.Pod{pod1, pod2, pod3},
+			expectRV:    5,
+		},
+		{
+			name:      "list with spec.nodeName index and negative-RV continue",
+			prefix:    "/prefix/",
+			recursive: true,
+			pred: storage.SelectionPredicate{
+				Label:       labels.Everything(),
+				Field:       fields.SelectorFromSet(map[string]string{"spec.nodeName": "node1"}),
+				IndexFields: []string{"spec.nodeName"},
+				Continue:    continueNegativeRV,
+			},
+			expectedOut: []*v1.Pod{pod2},
+			expectRV:    5,
+			expectIndex: "f:spec.nodeName",
+		},
+		{
+			name:      "list with spec.nodeName index and positive-RV continue",
+			prefix:    "/prefix/",
+			recursive: true,
+			pred: storage.SelectionPredicate{
+				Label:       labels.Everything(),
+				Field:       fields.SelectorFromSet(map[string]string{"spec.nodeName": "node1"}),
+				IndexFields: []string{"spec.nodeName"},
+				Continue:    continueExactRV,
+			},
+			expectedOut: []*v1.Pod{pod2, pod3},
+			expectRV:    5,
+			expectIndex: "",
+		},
+		{
+			name:        "non-recursive consistent get by key",
+			prefix:      "/prefix/ns/pod2",
+			pred:        storage.Everything,
+			expectedOut: []*v1.Pod{pod2},
+			expectRV:    5,
+		},
+		{
+			name:        "non-recursive missing key",
+			prefix:      "/prefix/ns/missing",
+			rv:          "5",
+			pred:        storage.Everything,
+			expectedOut: []*v1.Pod{},
+			expectRV:    5,
+		},
+		{
+			name:   "non-recursive ignores continue and index",
+			prefix: "/prefix/ns/pod1",
+			rv:     "5",
+			pred: storage.SelectionPredicate{
+				Label:       labels.Everything(),
+				Field:       fields.SelectorFromSet(map[string]string{"spec.nodeName": "node1"}),
+				IndexFields: []string{"spec.nodeName"},
+				Continue:    continueExactRV,
+			},
+			expectedOut: []*v1.Pod{pod1},
+			expectRV:    5,
+			expectIndex: "",
+		},
+		{
+			name:   "non-recursive with limit uses NotOlderThan instead of legacy exact",
+			prefix: "/prefix/ns/pod3",
+			rv:     "4",
+			pred: storage.SelectionPredicate{
+				Label: labels.Everything(),
+				Field: fields.Everything(),
+				Limit: 1,
+			},
+			expectedOut: []*v1.Pod{pod3},
+			expectRV:    5,
+		},
 	}
 
-	// list by label index.
-	resp, indexUsed, err = store.WaitUntilFreshAndGetList(ctx, "/prefix/", storage.ListOptions{ResourceVersion: "5", Recursive: true, Predicate: storage.SelectionPredicate{
-		Label: labels.SelectorFromSet(map[string]string{
-			"label": "value1",
-		}),
-		Field: fields.SelectorFromSet(map[string]string{
-			"spec.nodeName": "node2",
-		}),
-		IndexLabels: []string{"label"},
-	}})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.ResourceVersion != 5 {
-		t.Errorf("unexpected resourceVersion: %v, expected: 5", resp.ResourceVersion)
-	}
-	if len(resp.Items) != 2 {
-		t.Errorf("unexpected list returned: %#v", resp)
-	}
-	if indexUsed != "l:label" {
-		t.Errorf("Used index %q but expected %q", indexUsed, "l:label")
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	// list with spec.nodeName index.
-	resp, indexUsed, err = store.WaitUntilFreshAndGetList(ctx, "/prefix/", storage.ListOptions{ResourceVersion: "5", Recursive: true, Predicate: storage.SelectionPredicate{
-		Label: labels.SelectorFromSet(map[string]string{
-			"not-exist-label": "whatever",
-		}),
-		Field: fields.SelectorFromSet(map[string]string{
-			"spec.nodeName": "node2",
-		}),
-		IndexFields: []string{"spec.nodeName"},
-	}})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.ResourceVersion != 5 {
-		t.Errorf("unexpected resourceVersion: %v, expected: 5", resp.ResourceVersion)
-	}
-	if len(resp.Items) != 1 {
-		t.Errorf("unexpected list returned: %#v", resp)
-	}
-	if indexUsed != "f:spec.nodeName" {
-		t.Errorf("Used index %q but expected %q", indexUsed, "f:spec.nodeName")
-	}
+			opts := storage.ListOptions{
+				ResourceVersion:      tt.rv,
+				ResourceVersionMatch: tt.rvMatch,
+				Predicate:            tt.pred,
+				Recursive:            tt.recursive,
+			}
+			resp, indexUsed, err := s.WaitUntilFreshAndGetList(ctx, tt.prefix, opts)
+			require.NoError(t, err)
+			require.Equal(t, tt.expectRV, resp.ResourceVersion)
+			require.Equal(t, tt.expectIndex, indexUsed)
 
-	// list with index not exists.
-	resp, indexUsed, err = store.WaitUntilFreshAndGetList(ctx, "/prefix/", storage.ListOptions{ResourceVersion: "5", Recursive: true, Predicate: storage.SelectionPredicate{
-		Label: labels.SelectorFromSet(map[string]string{
-			"not-exist-label": "whatever",
-		}),
-		Field:       fields.Everything(),
-		IndexLabels: []string{"label"},
-	}})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp.ResourceVersion != 5 {
-		t.Errorf("unexpected resourceVersion: %v, expected: 5", resp.ResourceVersion)
-	}
-	if len(resp.Items) != 3 {
-		t.Errorf("unexpected list returned: %#v", resp)
-	}
-	if indexUsed != "" {
-		t.Errorf("Used index %q but expected none to be used", indexUsed)
+			var expectedElements []*store.Element
+			for _, pod := range tt.expectedOut {
+				expectedElements = append(expectedElements, makeTestStoreElement(pod))
+			}
+			require.Equal(t, expectedElements, itemsFromListResp(t, resp))
+		})
 	}
 }
 
 func TestWaitUntilFreshAndListFromCache(t *testing.T) {
-	forceRequestWatchProgressSupport(t)
+	cachertesting.ForceRequestWatchProgressSupport(t)
 	ctx := context.Background()
 	store := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()
@@ -571,7 +681,7 @@ func TestWaitUntilFreshAndListFromCache(t *testing.T) {
 	if resp.ResourceVersion != 3 {
 		t.Errorf("unexpected resourceVersion: %v, expected: 6", resp.ResourceVersion)
 	}
-	if len(resp.Items) != 1 {
+	if len(itemsFromListResp(t, resp)) != 1 {
 		t.Errorf("unexpected list returned: %#v", resp)
 	}
 	if indexUsed != "" {
@@ -581,28 +691,35 @@ func TestWaitUntilFreshAndListFromCache(t *testing.T) {
 
 func TestWaitUntilFreshAndGet(t *testing.T) {
 	ctx := context.Background()
-	store := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{})
-	defer store.Stop()
+	for _, rv := range []string{"", "5"} {
+		t.Run(fmt.Sprintf("resourceVersion=%q", rv), func(t *testing.T) {
+			store := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{})
+			defer store.Stop()
+			store.config.getCurrentRV = func(context.Context) (uint64, error) {
+				return 5, nil
+			}
 
-	// In background, update the store.
-	go func() {
-		store.Add(makeTestPod("foo", 2))
-		store.Add(makeTestPod("bar", 5))
-	}()
+			// In background, update the store.
+			go func() {
+				store.Add(makeTestPod("foo", 2))
+				store.Add(makeTestPod("bar", 5))
+			}()
 
-	obj, exists, resourceVersion, err := store.WaitUntilFreshAndGet(ctx, 5, "/prefix/ns/bar")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resourceVersion != 5 {
-		t.Errorf("unexpected resourceVersion: %v, expected: 5", resourceVersion)
-	}
-	if !exists {
-		t.Fatalf("no results returned: %#v", obj)
-	}
-	expected := makeTestStoreElement(makeTestPod("bar", 5))
-	if !apiequality.Semantic.DeepEqual(expected, obj) {
-		t.Errorf("expected %v, got %v", expected, obj)
+			obj, exists, resourceVersion, err := store.WaitUntilFreshAndGet(ctx, rv, "/prefix/ns/bar")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resourceVersion != 5 {
+				t.Errorf("unexpected resourceVersion: %v, expected: 5", resourceVersion)
+			}
+			if !exists {
+				t.Fatalf("no results returned: %#v", obj)
+			}
+			expected := makeTestStoreElement(makeTestPod("bar", 5))
+			if !apiequality.Semantic.DeepEqual(expected, obj) {
+				t.Errorf("expected %v, got %v", expected, obj)
+			}
+		})
 	}
 }
 
@@ -610,7 +727,9 @@ func TestWaitUntilFreshAndListTimeout(t *testing.T) {
 	ctx := context.Background()
 	store := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()
-	fc := store.clock.(*testingclock.FakeClock)
+	fc := store.config.clock.(*testingclock.FakeClock)
+	done := make(chan struct{})
+	defer close(done)
 
 	// In background, step clock after the below call starts the timer.
 	go func() {
@@ -624,8 +743,12 @@ func TestWaitUntilFreshAndListTimeout(t *testing.T) {
 		// Add an object to make sure the test would
 		// eventually fail instead of just waiting
 		// forever.
-		time.Sleep(30 * time.Second)
-		store.Add(makeTestPod("bar", 4))
+		select {
+		case <-done:
+			return
+		case <-time.After(30 * time.Second):
+			store.Add(makeTestPod("bar", 4))
+		}
 	}()
 
 	_, _, err := store.WaitUntilFreshAndGetList(ctx, "", storage.ListOptions{ResourceVersion: "4", Predicate: storage.Everything})
@@ -922,8 +1045,8 @@ func TestDynamicCache(t *testing.T) {
 			store.history.lowerBoundCapacity = test.lowerBoundCapacity
 			store.history.upperBoundCapacity = test.upperBoundCapacity
 			loadEventWithDuration(store, test.eventCount, test.interval)
-			nextInterval := store.clock.Now().Add(time.Duration(test.interval.Nanoseconds() * int64(test.eventCount)))
-			store.history.resizeCacheLocked(nextInterval, store.groupResource)
+			nextInterval := store.config.clock.Now().Add(time.Duration(test.interval.Nanoseconds() * int64(test.eventCount)))
+			store.history.resizeCacheLocked(nextInterval)
 			if store.history.capacity != test.expectCapacity {
 				t.Errorf("expect capacity %d, but get %d", test.expectCapacity, store.history.capacity)
 			}
@@ -946,7 +1069,7 @@ func loadEventWithDuration(cache *testWatchCache, count int, interval time.Durat
 	for i := 0; i < count; i++ {
 		event := &watchCacheEvent{
 			Key:        fmt.Sprintf("event-%d", i+cache.history.startIndex),
-			RecordTime: cache.clock.Now().Add(time.Duration(interval.Nanoseconds() * int64(i))),
+			RecordTime: cache.config.clock.Now().Add(time.Duration(interval.Nanoseconds() * int64(i))),
 		}
 		cache.history.cache[(i+cache.history.startIndex)%cache.history.capacity] = event
 	}
@@ -967,14 +1090,14 @@ func TestCacheIncreaseDoesNotBreakWatch(t *testing.T) {
 	store := newTestWatchCache(2, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()
 
-	now := store.clock.Now()
+	now := store.config.clock.Now()
 	addEvent := func(key string, rv uint64, t time.Time) {
 		event := &watchCacheEvent{
 			Key:             key,
 			ResourceVersion: rv,
 			RecordTime:      t,
 		}
-		store.history.updateCache(event, store.groupResource)
+		store.history.updateCache(event)
 	}
 
 	// Initial LIST comes from the moment of RV=10.
@@ -1000,154 +1123,93 @@ func TestSuggestedWatchChannelSize(t *testing.T) {
 	testCases := []struct {
 		name                string
 		capacity            int
-		indexExists         bool
 		triggerUsed         bool
 		eventsFreshDuration time.Duration
 		expected            int
 	}{
 		{
-			name:                "capacity=100, indexExists, triggerUsed",
+			name:                "capacity=100, triggerUsed",
 			capacity:            100,
-			indexExists:         true,
 			triggerUsed:         true,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=100, indexExists, !triggerUsed",
+			name:                "capacity=100, !triggerUsed",
 			capacity:            100,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=100, !indexExists",
-			capacity:            100,
-			indexExists:         false,
-			triggerUsed:         false,
-			eventsFreshDuration: DefaultEventFreshDuration,
-			expected:            10,
-		},
-		{
-			name:                "capacity=750, indexExists, triggerUsed",
+			name:                "capacity=750, triggerUsed",
 			capacity:            750,
-			indexExists:         true,
 			triggerUsed:         true,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=750, indexExists, !triggerUsed",
+			name:                "capacity=750, !triggerUsed",
 			capacity:            750,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=750, !indexExists",
-			capacity:            750,
-			indexExists:         false,
-			triggerUsed:         false,
-			eventsFreshDuration: DefaultEventFreshDuration,
-			expected:            10,
-		},
-		{
-			name:                "capacity=7500, indexExists, triggerUsed",
+			name:                "capacity=7500, triggerUsed",
 			capacity:            7500,
-			indexExists:         true,
 			triggerUsed:         true,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=7500, indexExists, !triggerUsed",
+			name:                "capacity=7500, !triggerUsed",
 			capacity:            7500,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            100,
 		},
 		{
-			name:                "capacity=7500, indexExists, !triggerUsed, eventsFreshDuration=2m30s",
+			name:                "capacity=7500, !triggerUsed, eventsFreshDuration=2m30s",
 			capacity:            7500,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: 2 * DefaultEventFreshDuration,
 			expected:            50,
 		},
 		{
-			name:                "capacity=7500, !indexExists",
-			capacity:            7500,
-			indexExists:         false,
-			triggerUsed:         false,
-			eventsFreshDuration: DefaultEventFreshDuration,
-			expected:            100,
-		},
-		{
-			name:                "capacity=7500, !indexExists, eventsFreshDuration=2m30s",
-			capacity:            7500,
-			indexExists:         false,
-			triggerUsed:         false,
-			eventsFreshDuration: 2 * DefaultEventFreshDuration,
-			expected:            50,
-		},
-		{
-			name:                "capacity=75000, indexExists, triggerUsed",
+			name:                "capacity=75000, triggerUsed",
 			capacity:            75000,
-			indexExists:         true,
 			triggerUsed:         true,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=75000, indexExists, !triggerUsed",
+			name:                "capacity=75000, !triggerUsed",
 			capacity:            75000,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            1000,
 		},
 		{
-			name:                "capacity=75000, indexExists, !triggerUsed, eventsFreshDuration=2m30s",
+			name:                "capacity=75000, !triggerUsed, eventsFreshDuration=2m30s",
 			capacity:            75000,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: 2 * DefaultEventFreshDuration,
 			expected:            500,
 		},
 		{
-			name:                "capacity=75000, !indexExists",
-			capacity:            75000,
-			indexExists:         false,
-			triggerUsed:         false,
-			eventsFreshDuration: DefaultEventFreshDuration,
-			expected:            100,
-		},
-		{
-			name:                "capacity=750000, indexExists, triggerUsed",
+			name:                "capacity=750000, triggerUsed",
 			capacity:            750000,
-			indexExists:         true,
 			triggerUsed:         true,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            10,
 		},
 		{
-			name:                "capacity=750000, indexExists, !triggerUsed",
+			name:                "capacity=750000, !triggerUsed",
 			capacity:            750000,
-			indexExists:         true,
 			triggerUsed:         false,
 			eventsFreshDuration: DefaultEventFreshDuration,
 			expected:            1000,
-		},
-		{
-			name:                "capacity=750000, !indexExists",
-			capacity:            750000,
-			indexExists:         false,
-			triggerUsed:         false,
-			eventsFreshDuration: DefaultEventFreshDuration,
-			expected:            100,
 		},
 	}
 
@@ -1155,7 +1217,7 @@ func TestSuggestedWatchChannelSize(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := newTestWatchCache(test.capacity, test.eventsFreshDuration, &cache.Indexers{})
 			defer store.Stop()
-			got := store.suggestedWatchChannelSize(test.indexExists, test.triggerUsed)
+			got := store.suggestedWatchChannelSize(test.triggerUsed)
 			if got != test.expected {
 				t.Errorf("unexpected channel size got: %v, expected: %v", got, test.expected)
 			}
@@ -1206,6 +1268,268 @@ func TestCapacityUpperBound(t *testing.T) {
 	}
 }
 
+func TestNewWatchCacheHistoryMaxEvents(t *testing.T) {
+	testCases := []struct {
+		name               string
+		eventFreshDuration time.Duration
+		maxEvents          int
+		expectedUpperBound int
+		expectErr          bool
+	}{
+		{
+			name:               "zero keeps the default upper bound",
+			eventFreshDuration: DefaultEventFreshDuration,
+			maxEvents:          0,
+			expectedUpperBound: defaultUpperBoundCapacity,
+		},
+		{
+			name:               "zero keeps the upper bound derived from eventFreshDuration",
+			eventFreshDuration: 4 * DefaultEventFreshDuration,
+			maxEvents:          0,
+			expectedUpperBound: 4 * defaultUpperBoundCapacity,
+		},
+		{
+			name:               "override raises the upper bound",
+			eventFreshDuration: DefaultEventFreshDuration,
+			maxEvents:          1_000_000,
+			expectedUpperBound: 1_000_000,
+		},
+		{
+			name:               "override replaces the upper bound derived from eventFreshDuration",
+			eventFreshDuration: 4 * DefaultEventFreshDuration,
+			maxEvents:          200_000,
+			expectedUpperBound: 200_000,
+		},
+		{
+			name:               "override equal to the lower bound",
+			eventFreshDuration: DefaultEventFreshDuration,
+			maxEvents:          defaultLowerBoundCapacity,
+			expectedUpperBound: defaultLowerBoundCapacity,
+		},
+		{
+			name:               "override below the lower bound",
+			eventFreshDuration: DefaultEventFreshDuration,
+			maxEvents:          defaultLowerBoundCapacity - 1,
+			expectErr:          true,
+		},
+		{
+			name:               "negative override",
+			eventFreshDuration: DefaultEventFreshDuration,
+			maxEvents:          -1,
+			expectErr:          true,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			config := &ImmutableWatchCacheConfig{groupResource: schema.GroupResource{Resource: "pods"}}
+			h, err := newWatchCacheHistory(config, test.eventFreshDuration, test.maxEvents)
+			if test.expectErr {
+				if err == nil {
+					t.Fatalf("expected an error for maxEvents %d, got nil", test.maxEvents)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if h.upperBoundCapacity != test.expectedUpperBound {
+				t.Errorf("expected upperBoundCapacity %d, got %d", test.expectedUpperBound, h.upperBoundCapacity)
+			}
+			if h.capacity != defaultLowerBoundCapacity || len(h.cache) != defaultLowerBoundCapacity {
+				t.Errorf("expected initial capacity %d, got capacity %d with cache length %d", defaultLowerBoundCapacity, h.capacity, len(h.cache))
+			}
+		})
+	}
+}
+
+func TestOldestServableLocked(t *testing.T) {
+	testCases := []struct {
+		name     string
+		capacity int
+		// listResourceVersion, when not zero, is the resourceVersion of a
+		// ResetLocked call before the events.
+		listResourceVersion uint64
+		eventRVs            []uint64
+		// resetAfterEvents calls ResetLocked with resetResourceVersion after the events.
+		resetAfterEvents     bool
+		resetResourceVersion uint64
+		expected             uint64
+		expectedOK           bool
+	}{
+		{
+			name:                "list done, no events",
+			capacity:            3,
+			listResourceVersion: 10,
+			expected:            11,
+			expectedOK:          true,
+		},
+		{
+			name:                "list done, no event removed since",
+			capacity:            3,
+			listResourceVersion: 10,
+			eventRVs:            []uint64{15, 16},
+			expected:            11,
+			expectedOK:          true,
+		},
+		{
+			name:                "list done, events removed since",
+			capacity:            3,
+			listResourceVersion: 10,
+			eventRVs:            []uint64{15, 16, 17, 18, 19},
+			expected:            17,
+			expectedOK:          true,
+		},
+		{
+			name:                "list done, start index past the capacity",
+			capacity:            3,
+			listResourceVersion: 10,
+			eventRVs:            []uint64{15, 16, 17, 18, 19, 20, 21},
+			expected:            19,
+			expectedOK:          true,
+		},
+		{
+			name:                 "events removed, then reset and list done",
+			capacity:             3,
+			eventRVs:             []uint64{15, 16, 17, 18, 19},
+			resetAfterEvents:     true,
+			resetResourceVersion: 30,
+			expected:             31,
+			expectedOK:           true,
+		},
+		{
+			name:       "no list, events in the buffer",
+			capacity:   3,
+			eventRVs:   []uint64{15, 16},
+			expected:   15,
+			expectedOK: true,
+		},
+		{
+			name:       "no list, one event in the buffer",
+			capacity:   3,
+			eventRVs:   []uint64{15},
+			expected:   15,
+			expectedOK: true,
+		},
+		{
+			name:       "no list, no events",
+			capacity:   3,
+			expectedOK: false,
+		},
+		{
+			name:             "no list, events removed, then reset",
+			capacity:         3,
+			eventRVs:         []uint64{15, 16, 17, 18, 19},
+			resetAfterEvents: true,
+			expectedOK:       false,
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			store := newTestWatchCache(test.capacity, DefaultEventFreshDuration, &cache.Indexers{})
+			defer store.Stop()
+			// Pin the capacity so that a full buffer drops its oldest event.
+			store.history.lowerBoundCapacity = test.capacity
+			store.history.upperBoundCapacity = test.capacity
+			if test.listResourceVersion > 0 {
+				store.history.ResetLocked(test.listResourceVersion)
+			}
+			for _, rv := range test.eventRVs {
+				store.history.updateCache(&watchCacheEvent{ResourceVersion: rv, RecordTime: store.config.clock.Now()})
+			}
+			if test.resetAfterEvents {
+				store.history.ResetLocked(test.resetResourceVersion)
+			}
+
+			got, ok := store.history.oldestServableLocked()
+			if got != test.expected || ok != test.expectedOK {
+				t.Errorf("expected (%d, %v), got (%d, %v)", test.expected, test.expectedOK, got, ok)
+			}
+			// GetIntervalLocked must use the result: 5 is older than every expected value.
+			expectedErr := "watch cache isn't correctly initialized"
+			if test.expectedOK {
+				expectedErr = fmt.Sprintf("too old resource version: 5 (%d)", test.expected-1)
+			}
+			_, err := store.history.GetIntervalLocked(5, store.RLocker())
+			if err == nil || err.Error() != expectedErr {
+				t.Errorf("expected GetIntervalLocked to return the error %q, got: %v", expectedErr, err)
+			}
+			if checkErr := store.history.checkResourceVersionLocked(5); checkErr == nil || checkErr.Error() != expectedErr {
+				t.Errorf("expected checkResourceVersionLocked to return the error %q, got: %v", expectedErr, checkErr)
+			}
+			if test.expectedOK {
+				require.NoError(t, store.history.checkResourceVersionLocked(test.expected-1))
+			}
+		})
+	}
+}
+
+func TestEventsAfterLocked(t *testing.T) {
+	testCases := []struct {
+		name        string
+		eventRVs    []uint64
+		afterRV     uint64
+		stopAfter   int
+		expectedRVs []uint64
+	}{
+		{
+			name:    "empty buffer",
+			afterRV: 0,
+		},
+		{
+			name:        "all buffered events after resourceVersion",
+			eventRVs:    []uint64{15, 16},
+			afterRV:     10,
+			expectedRVs: []uint64{15, 16},
+		},
+		{
+			name:        "wrapped cyclic buffer filters older and equal resourceVersions",
+			eventRVs:    []uint64{15, 16, 17, 18, 19},
+			afterRV:     17,
+			expectedRVs: []uint64{18, 19},
+		},
+		{
+			name:     "no buffered events strictly newer than resourceVersion",
+			eventRVs: []uint64{15, 16, 17, 18, 19},
+			afterRV:  19,
+		},
+		{
+			name:        "early break stops iteration",
+			eventRVs:    []uint64{15, 16, 17, 18, 19},
+			afterRV:     10,
+			stopAfter:   2,
+			expectedRVs: []uint64{17, 18},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			testEventsAfterLocked(t, 3, tc.eventRVs, tc.afterRV, tc.stopAfter, tc.expectedRVs)
+		})
+	}
+}
+
+func testEventsAfterLocked(t *testing.T, capacity int, eventRVs []uint64, afterRV uint64, stopAfter int, expectedRVs []uint64) {
+	store := newTestWatchCache(capacity, DefaultEventFreshDuration, &cache.Indexers{})
+	defer store.Stop()
+	store.history.lowerBoundCapacity = capacity
+	store.history.upperBoundCapacity = capacity
+	for _, rv := range eventRVs {
+		store.history.updateCache(&watchCacheEvent{ResourceVersion: rv, RecordTime: store.config.clock.Now()})
+	}
+
+	var gotRVs []uint64
+	for event := range store.history.eventsAfterLocked(afterRV) {
+		gotRVs = append(gotRVs, event.ResourceVersion)
+		if stopAfter > 0 && len(gotRVs) == stopAfter {
+			break
+		}
+	}
+	require.Equal(t, expectedRVs, gotRVs)
+}
+
 func BenchmarkWatchCache_updateCache(b *testing.B) {
 	store := newTestWatchCache(defaultUpperBoundCapacity, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()
@@ -1214,11 +1538,11 @@ func BenchmarkWatchCache_updateCache(b *testing.B) {
 	loadEventWithDuration(store, defaultUpperBoundCapacity, 0)
 	add := &watchCacheEvent{
 		Key:        fmt.Sprintf("event-%d", defaultUpperBoundCapacity),
-		RecordTime: store.clock.Now(),
+		RecordTime: store.config.clock.Now(),
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		store.history.updateCache(add, store.groupResource)
+		store.history.updateCache(add)
 	}
 }
 
@@ -1231,7 +1555,7 @@ func TestHistogramCacheReadWait(t *testing.T) {
 	testedMetrics := "apiserver_watch_cache_read_wait_seconds"
 	store := newTestWatchCache(2, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()
-	fakeClock := store.clock.(*testingclock.FakeClock)
+	fakeClock := store.config.clock.(*testingclock.FakeClock)
 
 	testCases := []struct {
 		desc            string
@@ -1250,7 +1574,7 @@ func TestHistogramCacheReadWait(t *testing.T) {
 				getCompleted := make(chan struct{})
 				go func() {
 					defer close(getCompleted)
-					if _, _, _, err := store.WaitUntilFreshAndGet(ctx, 5, "prefix/ns/bar"); err != nil {
+					if _, _, _, err := store.WaitUntilFreshAndGet(ctx, "5", "prefix/ns/bar"); err != nil {
 						t.Errorf("unexpected error: %v", err)
 					}
 				}()
@@ -1290,7 +1614,7 @@ func TestHistogramCacheReadWait(t *testing.T) {
 			desc:            "resourceVersion is 0",
 			resourceVersion: 0,
 			run: func(t *testing.T) {
-				if _, _, _, err := store.WaitUntilFreshAndGet(ctx, 0, "prefix/ns/bar"); err != nil {
+				if _, _, _, err := store.WaitUntilFreshAndGet(ctx, "0", "prefix/ns/bar"); err != nil {
 					t.Errorf("unexpected error: %v", err)
 				}
 			},
@@ -1309,107 +1633,120 @@ func TestHistogramCacheReadWait(t *testing.T) {
 	}
 }
 
-func TestCacheSnapshots(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ListFromCacheSnapshot, true)
+func TestWatchCacheSnapshotConcurrency(t *testing.T) {
+	testCases := []struct {
+		name                          string
+		listFromSnapshot              bool
+		resourceVersionMatch          metav1.ResourceVersionMatch
+		expectItemRVLessOrEqualListRV bool
+		expectExactResourceVersion    bool
+	}{
+		{
+			name:                          "latest list with snapshotting disabled",
+			listFromSnapshot:              false,
+			resourceVersionMatch:          "",
+			expectItemRVLessOrEqualListRV: true,
+		},
+		{
+			name:                          "latest list with snapshotting enabled",
+			listFromSnapshot:              true,
+			resourceVersionMatch:          "",
+			expectItemRVLessOrEqualListRV: true,
+		},
+		{
+			name:                          "exact match with snapshotting enabled",
+			listFromSnapshot:              true,
+			resourceVersionMatch:          metav1.ResourceVersionMatchExact,
+			expectItemRVLessOrEqualListRV: true,
+			expectExactResourceVersion:    true,
+		},
+	}
 
-	s := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{})
-	defer s.Stop()
-	s.history.upperBoundCapacity = 3
-	s.history.lowerBoundCapacity = 1
-	clock := s.clock.(*testingclock.FakeClock)
+	for i := range testCases {
+		tc := &testCases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ListFromCacheSnapshot, tc.listFromSnapshot)
 
-	_, found := s.storage.snapshots.GetLessOrEqual(100)
-	assert.False(t, found, "Expected empty cache to not include any snapshots")
+			s := newTestWatchCache(50000, DefaultEventFreshDuration, &cache.Indexers{})
+			defer s.Stop()
 
-	t.Log("Test cache on rev 100")
-	require.NoError(t, s.Add(makeTestPod("foo", 100)))
-	require.NoError(t, s.Update(makeTestPod("foo", 200)))
-	clock.Step(time.Second)
-	require.NoError(t, s.Delete(makeTestPod("foo", 300)))
+			require.NoError(t, s.Add(makeTestPod("initial", 1)))
 
-	t.Log("Test cache on rev 100")
-	_, found = s.storage.snapshots.GetLessOrEqual(99)
-	assert.False(t, found, "Expected store to not include rev 99")
-	lister, found := s.storage.snapshots.GetLessOrEqual(100)
-	assert.True(t, found, "Expected store to not include rev 100")
-	elements, err := lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Len(t, elements, 1)
-	assert.Equal(t, makeTestPod("foo", 100), elements[0].(*store.Element).Object)
+			testWatchCacheSnapshotConcurrency(t, s, tc.resourceVersionMatch, tc.expectItemRVLessOrEqualListRV, tc.expectExactResourceVersion)
+		})
+	}
+}
 
-	t.Log("Overflow cache to remove rev 100")
-	require.NoError(t, s.Add(makeTestPod("foo", 400)))
-	_, found = s.storage.snapshots.GetLessOrEqual(100)
-	assert.False(t, found, "Expected overfilled cache to delete oldest rev 100")
+func testWatchCacheSnapshotConcurrency(t *testing.T, s *testWatchCache, resourceVersionMatch metav1.ResourceVersionMatch, expectItemRVLessOrEqualListRV, expectExactResourceVersion bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	t.Log("Test cache on rev 200")
-	lister, found = s.storage.snapshots.GetLessOrEqual(200)
-	assert.True(t, found, "Expected store to still keep rev 200")
-	elements, err = lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Len(t, elements, 1)
-	assert.Equal(t, makeTestPod("foo", 200), elements[0].(*store.Element).Object)
+	stopUpdates := make(chan struct{})
+	var wg wait.Group
+	wg.Start(func() {
+		var rv uint64 = 2
+		for {
+			select {
+			case <-stopUpdates:
+				return
+			default:
+				err := s.Update(makeTestPod("pod-test", rv))
+				if err != nil {
+					t.Errorf("failed to update: %v", err)
+					return
+				}
+				rv++
+			}
+		}
+	})
 
-	t.Log("Test cache on rev 300")
-	lister, found = s.storage.snapshots.GetLessOrEqual(300)
-	assert.True(t, found, "Expected store to still keep rev 300")
-	elements, err = lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Empty(t, elements)
+	for j := range 1000 {
+		opts := storage.ListOptions{
+			Recursive:            true,
+			ResourceVersionMatch: resourceVersionMatch,
+		}
+		var targetRV uint64
+		if resourceVersionMatch == metav1.ResourceVersionMatchExact {
+			targetRV = uint64(j + 2)
+			opts.ResourceVersion = strconv.FormatUint(targetRV, 10)
+		}
 
-	t.Log("Test cache on rev 400")
-	lister, found = s.storage.snapshots.GetLessOrEqual(400)
-	assert.True(t, found, "Expected store to still keep rev 400")
-	elements, err = lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Len(t, elements, 1)
-	assert.Equal(t, makeTestPod("foo", 400), elements[0].(*store.Element).Object)
+		resp, _, err := s.WaitUntilFreshAndGetList(ctx, "/prefix/", opts)
+		require.NoError(t, err)
 
-	t.Log("Add event outside the event fresh window to force cache capacity downsize")
-	assert.Equal(t, 3, s.history.capacity)
-	clock.Step(DefaultEventFreshDuration + 1)
-	require.NoError(t, s.Update(makeTestPod("foo", 500)))
-	assert.Equal(t, 1, s.history.capacity)
-	assert.Equal(t, 1, s.storage.snapshots.Len())
-	_, found = s.storage.snapshots.GetLessOrEqual(499)
-	assert.False(t, found, "Expected overfilled cache to delete events below 500")
+		if expectExactResourceVersion && resp.ResourceVersion != targetRV {
+			t.Errorf("Expected list ResourceVersion %d, got %d", targetRV, resp.ResourceVersion)
+		}
+		if expectItemRVLessOrEqualListRV {
+			maxItemRV := getMaxItemRV(t, s.config.versioner, itemsFromListResp(t, resp))
+			if maxItemRV > resp.ResourceVersion {
+				t.Errorf("Violated consistency: max item resource version %d is greater than list resource version %d", maxItemRV, resp.ResourceVersion)
+			}
+		}
+	}
 
-	t.Log("Test cache on rev 500")
-	lister, found = s.storage.snapshots.GetLessOrEqual(500)
-	assert.True(t, found, "Expected store to still keep rev 500")
-	elements, err = lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Len(t, elements, 1)
-	assert.Equal(t, makeTestPod("foo", 500), elements[0].(*store.Element).Object)
+	close(stopUpdates)
+	wg.Wait()
+}
 
-	t.Log("Add event to force capacity upsize")
-	require.NoError(t, s.Update(makeTestPod("foo", 600)))
-	assert.Equal(t, 2, s.history.capacity)
-	assert.Equal(t, 2, s.storage.snapshots.Len())
+func itemsFromListResp(t *testing.T, resp listResp) []*store.Element {
+	t.Helper()
+	var items []*store.Element
+	for elem, err := range resp.All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, elem)
+	}
+	return items
+}
 
-	t.Log("Test cache on rev 600")
-	lister, found = s.storage.snapshots.GetLessOrEqual(600)
-	assert.True(t, found, "Expected replace to be snapshotted")
-	elements, err = lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Len(t, elements, 1)
-	assert.Equal(t, makeTestPod("foo", 600), elements[0].(*store.Element).Object)
-
-	t.Log("Replace cache to remove history")
-	_, found = s.storage.snapshots.GetLessOrEqual(500)
-	assert.True(t, found, "Confirm that cache stores history before replace")
-	err = s.Replace([]interface{}{makeTestPod("foo", 600)}, "700")
-	require.NoError(t, err)
-	_, found = s.storage.snapshots.GetLessOrEqual(500)
-	assert.False(t, found, "Expected replace to remove history")
-	_, found = s.storage.snapshots.GetLessOrEqual(600)
-	assert.False(t, found, "Expected replace to remove history")
-
-	t.Log("Test cache on rev 700")
-	lister, found = s.storage.snapshots.GetLessOrEqual(700)
-	assert.True(t, found, "Expected replace to be snapshotted")
-	elements, err = lister.OrderedListPrefix("", "")
-	require.NoError(t, err)
-	assert.Len(t, elements, 1)
-	assert.Equal(t, makeTestPod("foo", 600), elements[0].(*store.Element).Object)
+func getMaxItemRV(t *testing.T, versioner storage.Versioner, items []*store.Element) uint64 {
+	var maxRV uint64
+	for _, elem := range items {
+		itemRV, err := versioner.ObjectResourceVersion(elem.Object)
+		require.NoError(t, err)
+		maxRV = max(maxRV, itemRV)
+	}
+	return maxRV
 }

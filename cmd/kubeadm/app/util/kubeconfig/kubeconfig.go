@@ -89,6 +89,9 @@ func ToClientSet(config *clientcmdapi.Config) (clientset.Interface, error) {
 		return nil, errors.Wrap(err, "failed to create API client configuration from kubeconfig")
 	}
 
+	// The default burst of 10 throttles requests made in the last phases of "kubeadm init".
+	clientConfig.Burst = 20
+
 	client, err := clientset.NewForConfig(clientConfig)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create API client")

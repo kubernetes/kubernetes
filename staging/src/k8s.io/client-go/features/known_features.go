@@ -38,6 +38,14 @@ const (
 	// events for items popped off the FIFO.
 	AtomicFIFO Feature = "AtomicFIFO"
 
+	// owner: @atif1996
+	// beta: v1.38
+	//
+	// If enabled, the wait before retrying a request that was rejected with a
+	// Retry-After header (the larger of Retry-After and the client's backoff) is
+	// jittered by up to 10%, so clients rejected together do not retry together.
+	ClientRetryAfterJitter Feature = "ClientRetryAfterJitter"
+
 	// owner: @yt2985
 	// beta: 1.36
 	//
@@ -54,6 +62,21 @@ const (
 	// "application/cbor" or "application/apply-patch+cbor" will instead write
 	// "application/json" or "application/apply-patch+yaml", respectively.
 	ClientsAllowCBOR Feature = "ClientsAllowCBOR"
+
+	// owner: @mborsz
+	// beta: v1.38
+	//
+	// If enabled, setting rest.Config.MinConnectionPoolSize or transport.Config.MinConnectionPoolSize
+	// greater than 1 make clients spread requests across a pool of independent transports.
+	// Disabling it restores a single shared transport per config.
+	ClientsAllowConnectionPool Feature = "ClientsAllowConnectionPool"
+
+	// owner: @mborsz
+	// beta: v1.38
+	//
+	// If enabled, a connection pool (see ClientsAllowConnectionPool) sends a request through
+	// another member when the member it picked fails to connect to the server.
+	ClientsAllowConnectionPoolFailureAvoidance Feature = "ClientsAllowConnectionPoolFailureAvoidance"
 
 	// owner: @enj
 	// beta: v1.36
@@ -90,6 +113,14 @@ const (
 	// GA: v1.35
 	InformerResourceVersion Feature = "InformerResourceVersion"
 
+	// owner: @yongruilin
+	// kep: https://kep.k8s.io/5958
+	// alpha: v1.38
+	//
+	// If enabled, clients configured with DropManagedFields opt out of receiving
+	// metadata.managedFields in responses.
+	ManagedFieldsOptOutClient Feature = "ManagedFieldsOptOutClient"
+
 	// owner: @michaelasp
 	// beta: v1.36
 	//
@@ -98,9 +129,15 @@ const (
 
 	// owner: @p0lyn0mial
 	// beta: v1.30
+	// GA: v1.38
 	//
 	// Allow the client to get a stream of individual items instead of chunking from the server.
 	WatchListClient Feature = "WatchListClient"
+
+	// beta: v1.38
+	//
+	// Decode objects in WatchList responses concurrently while preserving event order.
+	WatchListClientConcurrentDecoding Feature = "WatchListClientConcurrentDecoding"
 )
 
 // defaultVersionedKubernetesFeatureGates consists of all known Kubernetes-specific feature keys.
@@ -112,11 +149,20 @@ var defaultVersionedKubernetesFeatureGates = map[Feature]VersionedSpecs{
 	AtomicFIFO: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: Beta},
 	},
+	ClientRetryAfterJitter: {
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: Beta},
+	},
 	ClientsAllowCARotation: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: Beta},
 	},
 	ClientsAllowCBOR: {
 		{Version: version.MustParse("1.32"), Default: false, PreRelease: Alpha},
+	},
+	ClientsAllowConnectionPool: {
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: Beta},
+	},
+	ClientsAllowConnectionPoolFailureAvoidance: {
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: Beta},
 	},
 	ClientsAllowTLSCacheGC: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: Beta},
@@ -135,11 +181,18 @@ var defaultVersionedKubernetesFeatureGates = map[Feature]VersionedSpecs{
 		{Version: version.MustParse("1.30"), Default: false, PreRelease: Alpha},
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: GA},
 	},
+	ManagedFieldsOptOutClient: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: Alpha},
+	},
 	UnlockWhileProcessingFIFO: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: Beta},
 	},
 	WatchListClient: {
 		{Version: version.MustParse("1.30"), Default: false, PreRelease: Beta},
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: GA, LockToDefault: true},
+	},
+	WatchListClientConcurrentDecoding: {
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: Beta},
 	},
 }

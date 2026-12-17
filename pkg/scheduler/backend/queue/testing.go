@@ -47,7 +47,8 @@ func NewTestQueueWithObjects(
 	recorder := metrics.NewMetricsAsyncRecorder(10, 20*time.Microsecond, ctx.Done())
 	// We set it before the options that users provide, so that users can override it.
 	opts = append([]Option{WithMetricsRecorder(recorder)}, opts...)
-	return NewTestQueueWithInformerFactory(ctx, lessFn, informerFactory, opts...)
+	pq := NewTestQueueWithInformerFactory(ctx, lessFn, informerFactory, opts...)
+	return pq
 }
 
 func NewTestQueueWithInformerFactory(
@@ -57,7 +58,7 @@ func NewTestQueueWithInformerFactory(
 	opts ...Option,
 ) *PriorityQueue {
 	pq := NewPriorityQueue(lessFn, informerFactory, opts...)
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 	return pq
 }

@@ -23,20 +23,31 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	apiserveroptions "k8s.io/apiserver/pkg/server/options"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	clientfeatures "k8s.io/client-go/features"
+	clientfeaturestesting "k8s.io/client-go/features/testing"
+	clientset "k8s.io/client-go/kubernetes"
+	restclient "k8s.io/client-go/rest"
 	basecompatibility "k8s.io/component-base/compatibility"
 	componentbaseconfig "k8s.io/component-base/config"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/logs"
+	"k8s.io/component-base/metrics"
+	metricsfeatures "k8s.io/component-base/metrics/features"
 	"k8s.io/klog/v2/ktesting"
 	v1 "k8s.io/kube-scheduler/config/v1"
+	schedulerappconfig "k8s.io/kubernetes/cmd/kube-scheduler/app/config"
 	kubeschedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config/latest"
 	configtesting "k8s.io/kubernetes/pkg/scheduler/apis/config/testing"
@@ -44,6 +55,68 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/utils/ptr"
 )
+
+func TestConfigNativeHistograms(t *testing.T) {
+	// Registered before SetFeatureGateDuringTest so that it runs after the gate is restored.
+	t.Cleanup(func() { metricsfeatures.ApplyFeatureGates(utilfeature.DefaultFeatureGate) })
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, metricsfeatures.NativeHistograms, false)
+	metricsfeatures.ApplyFeatureGates(utilfeature.DefaultFeatureGate)
+	if histogramIsNative(t) {
+		t.Fatal("histogram is native before ApplyTo has run")
+	}
+
+	o := NewOptions()
+	cfg, err := latest.Default()
+	if err != nil {
+		t.Fatalf("latest.Default failed: %v", err)
+	}
+	o.ComponentConfig = cfg
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	for _, f := range o.Flags.FlagSets {
+		fs.AddFlagSet(f)
+	}
+	if err := fs.Parse([]string{
+		"--feature-gates=NativeHistograms=true",
+		"--kubeconfig=" + filepath.Join(t.TempDir(), "missing-kubeconfig"),
+	}); err != nil {
+		t.Fatalf("fs.Parse failed: %v", err)
+	}
+	if err := o.ComponentGlobalsRegistry.Set(); err != nil {
+		t.Fatalf("ComponentGlobalsRegistry.Set failed: %v", err)
+	}
+
+	// The kubeconfig does not exist, so ApplyTo fails in createKubeConfig,
+	// before SecureServing, Authentication, and Authorization initialize.
+	// ApplyFeatureGates must have already run by that point.
+	logger, _ := ktesting.NewTestContext(t)
+	if err := o.ApplyTo(logger, &schedulerappconfig.Config{}); err == nil {
+		t.Fatal("expected ApplyTo to fail with missing kubeconfig")
+	}
+
+	if !histogramIsNative(t) {
+		t.Error("histogram is not native although the NativeHistograms feature gate is enabled")
+	}
+}
+
+func histogramIsNative(t *testing.T) bool {
+	t.Helper()
+	h := metrics.NewHistogram(&metrics.HistogramOpts{Name: "test_histogram", Help: "test"})
+	registry := metrics.NewKubeRegistry()
+	registry.MustRegister(h)
+	h.Observe(0.5)
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() == "test_histogram" {
+			return mf.GetMetric()[0].GetHistogram().Schema != nil
+		}
+	}
+	t.Fatal("histogram not gathered")
+	return false
+}
 
 func TestSchedulerOptions(t *testing.T) {
 	// temp dir
@@ -597,6 +670,7 @@ profiles:
 								},
 								Disabled: []kubeschedulerconfig.Plugin{
 									{Name: names.VolumeBinding},
+									{Name: names.DefaultPreemption},
 								},
 							},
 							PreBind: kubeschedulerconfig.PluginSet{
@@ -666,6 +740,10 @@ profiles:
 								Name: "VolumeBinding",
 								Args: &kubeschedulerconfig.VolumeBindingArgs{
 									BindTimeoutSeconds: 600,
+									Shape: []kubeschedulerconfig.UtilizationShapePoint{
+										{Utilization: 0, Score: 10},
+										{Utilization: 100, Score: 0},
+									},
 								},
 							},
 						},
@@ -721,6 +799,7 @@ profiles:
 								},
 								Disabled: []kubeschedulerconfig.Plugin{
 									{Name: names.VolumeBinding},
+									{Name: names.DefaultPreemption},
 								},
 							},
 						},
@@ -730,6 +809,7 @@ profiles:
 						SchedulerName: "bar-profile",
 						Plugins: &kubeschedulerconfig.Plugins{
 							MultiPoint: defaults.PluginsV1.MultiPoint,
+							Reserve:    defaults.PluginsV1.Reserve,
 							PreBind: kubeschedulerconfig.PluginSet{
 								Disabled: []kubeschedulerconfig.Plugin{
 									{Name: names.VolumeBinding},
@@ -789,6 +869,10 @@ profiles:
 								Name: "VolumeBinding",
 								Args: &kubeschedulerconfig.VolumeBindingArgs{
 									BindTimeoutSeconds: 600,
+									Shape: []kubeschedulerconfig.UtilizationShapePoint{
+										{Utilization: 0, Score: 10},
+										{Utilization: 100, Score: 0},
+									},
 								},
 							},
 						},
@@ -930,6 +1014,10 @@ profiles:
 								Name: "VolumeBinding",
 								Args: &kubeschedulerconfig.VolumeBindingArgs{
 									BindTimeoutSeconds: 600,
+									Shape: []kubeschedulerconfig.UtilizationShapePoint{
+										{Utilization: 0, Score: 10},
+										{Utilization: 100, Score: 0},
+									},
 								},
 							},
 						},
@@ -990,6 +1078,42 @@ profiles:
 			}
 			if username != tc.expectedUsername {
 				t.Errorf("expected server call with user %q, got %q", tc.expectedUsername, username)
+			}
+		})
+	}
+}
+
+func TestCreateClients(t *testing.T) {
+	var accept string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		accept = req.Header.Get("Accept")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[]}`))
+	}))
+	defer server.Close()
+
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ManagedFieldsOptOutClient=%t", enabled), func(t *testing.T) {
+			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.ManagedFieldsOptOutClient, enabled)
+			client, informerClient, _, err := createClients(&restclient.Config{Host: server.URL})
+			if err != nil {
+				t.Fatalf("unexpected error creating clients: %v", err)
+			}
+			// Without the gate, the informers keep sharing client, including its rate limiter.
+			if !enabled && informerClient != client {
+				t.Error("expected the informers to share the scheduler's client")
+			}
+			list := func(c clientset.Interface) string {
+				if _, err := c.CoreV1().Pods("").List(context.Background(), metav1.ListOptions{}); err != nil {
+					t.Fatalf("unexpected error listing pods: %v", err)
+				}
+				return accept
+			}
+			if got := list(client); strings.Contains(got, "drop=") {
+				t.Errorf("client Accept = %q, want no drop parameter", got)
+			}
+			if got := list(informerClient); strings.Contains(got, "drop=metadata.managedFields") != enabled {
+				t.Errorf("informer client Accept = %q, want drop parameter: %t", got, enabled)
 			}
 		})
 	}

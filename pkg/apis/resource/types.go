@@ -73,9 +73,6 @@ const (
 //
 // For resources that are not local to a node, the node name is not set. Instead,
 // the driver may use a node selector to specify where the devices are available.
-//
-// This is an alpha type and requires enabling the DynamicResourceAllocation
-// feature gate.
 type ResourceSlice struct {
 	metav1.TypeMeta
 	// Standard object metadata
@@ -95,6 +92,9 @@ const (
 	// ResourceSliceSelectorDriver can be used in a [metav1.ListOptions]
 	// field selector to filter based on [ResourceSliceSpec.Driver].
 	ResourceSliceSelectorDriver = "spec.driver"
+	// ResourceSliceSelectorPoolName can be used in a [metav1.ListOptions]
+	// field selector to filter based on [ResourceSliceSpec.Pool.Name].
+	ResourceSliceSelectorPoolName = "spec.pool.name"
 )
 
 // ResourceSliceSpec contains the information published by the driver in one ResourceSlice.
@@ -186,7 +186,52 @@ type ResourceSliceSpec struct {
 	// +featureGate=DRAPartitionableDevices
 	// +zeroOrOneOf=ResourceSliceType
 	SharedCounters []CounterSet
+
+	// PartitionTypeAttribute names a string device attribute (by fully
+	// qualified name, e.g. "gpu.example.com/profile") whose value labels
+	// each device with its partition type, such as "Full" or "Half" for a
+	// MIG-style GPU.
+	//
+	// When set, every partitionable device in the slice must carry the attribute
+	// and devices sharing a value must share the same ConsumesCounters cost.
+	//
+	// +optional
+	// +featureGate=DRAPartitionableDevicesType
+	PartitionTypeAttribute *FullyQualifiedName
+
+	// SkipNodeOperations lists node-local resource operations (gRPC calls)
+	// that will be skipped for the devices in this slice when determining whether
+	// operations are necessary on the node. If all allocated devices for a driver in
+	// a claim skip an operation, that gRPC call will be skipped. Valid values are:
+	//
+	// - "NodePrepareResources": NodePrepareResources gRPC calls are skipped. This
+	//   value cannot be specified unless "NodeUnprepareResources" is also listed
+	//   (or "*" is specified).
+	// - "NodeUnprepareResources": NodeUnprepareResources gRPC calls are skipped.
+	// - "*": All node-local resource operations are skipped.
+	//
+	// Other values may be added in the future. The kubelet must ignore unknown
+	// values.
+	//
+	// +optional
+	// +listType=set
+	// +featureGate=DRAOptionalNodeOperations
+	SkipNodeOperations []SkipNodeOperation
 }
+
+// +enum
+type SkipNodeOperation string
+
+const (
+	// SkipNodeOperationNodePrepareResources indicates that NodePrepareResources gRPC calls are skipped.
+	SkipNodeOperationNodePrepareResources SkipNodeOperation = "NodePrepareResources"
+
+	// SkipNodeOperationNodeUnprepareResources indicates that NodeUnprepareResources gRPC calls are skipped.
+	SkipNodeOperationNodeUnprepareResources SkipNodeOperation = "NodeUnprepareResources"
+
+	// SkipNodeOperationAll indicates that all node-local resource operations are skipped.
+	SkipNodeOperationAll SkipNodeOperation = "*"
+)
 
 // CounterSet defines a named set of counters
 // that are available to be used by devices defined in the
@@ -220,6 +265,8 @@ const DriverNameMaxLength = 63
 type ResourcePool struct {
 	// Name is used to identify the pool. For node-local devices, this
 	// is often the node name, but this is not required.
+	// A field selector can be used to list only ResourceSlice objects
+	// belonging to a certain pool.
 	//
 	// It must not be longer than 253 characters and must consist of one or more DNS sub-domains
 	// separated by slashes. This field is immutable.
@@ -283,6 +330,10 @@ const ResourceSliceMaxDeviceCounterConsumptionsPerDevice = 2
 // Defines the maximum number of counters that can be defined
 // per device counter consumption.
 const ResourceSliceMaxCountersPerDeviceCounterConsumption = 32
+
+// Defines the maximum number of compatibility groups that can be
+// declared per device counter consumption.
+const DeviceCompatibilityGroupsMaxSize = 2
 
 // Device represents one individual hardware instance that can be selected based
 // on its attributes. Besides the name, exactly one field must be set.
@@ -374,9 +425,6 @@ type Device struct {
 	// If set to true, the scheduler will set the ResourceClaim.Status.Allocation.NodeSelector
 	// to match the node where the allocation was made.
 	//
-	// This is a beta field and requires enabling the DRADeviceBindingConditions and DRAResourceClaimDeviceStatus
-	// feature gates.
-	//
 	// +optional
 	// +featureGate=DRADeviceBindingConditions,DRAResourceClaimDeviceStatus
 	BindsToNode *bool
@@ -390,9 +438,6 @@ type Device struct {
 	// All entries are condition types, which means
 	// they must be labels.
 	//
-	// This is a beta field and requires enabling the DRADeviceBindingConditions and DRAResourceClaimDeviceStatus
-	// feature gates.
-	//
 	// +optional
 	// +listType=atomic
 	// +featureGate=DRADeviceBindingConditions,DRAResourceClaimDeviceStatus
@@ -405,9 +450,6 @@ type Device struct {
 	// The maximum number of binding conditions is 4.
 	// All entries are condition types, which means
 	// they must be labels.
-	//
-	// This is a beta field and requires enabling the DRADeviceBindingConditions and DRAResourceClaimDeviceStatus
-	// feature gates.
 	//
 	// +optional
 	// +listType=atomic
@@ -423,7 +465,7 @@ type Device struct {
 	// +featureGate=DRAConsumableCapacity
 	AllowMultipleAllocations *bool
 
-	// NodeAllocatableResourceMappings defines the mapping of node resources
+	// NodeAllocatableResources defines the mapping of node resources
 	// that are managed by the DRA driver exposing this device. This includes resources currently
 	// reported in v1.Node `status.allocatable` that are not extended resources
 	// (see https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#extended-resources).
@@ -432,49 +474,111 @@ type Device struct {
 	// can also be requested through claims and allocated by the DRA driver.
 	// For example, a CPU DRA driver might allocate exclusive CPUs or auxiliary node memory
 	// dependencies of an accelerator device.
+	// When the device is allocated for a pod's claim, the scheduler records these resources
+	// in the pod's `status.extraNodeAllocatableResources`, as described for mapping and overhead.
 	// The keys of this map are the node-allocatable resource names (e.g., "cpu", "memory").
 	// Extended resource names are not permitted as keys.
 	// +optional
 	// +featureGate=DRANodeAllocatableResources
-	NodeAllocatableResourceMappings map[v1.ResourceName]NodeAllocatableResourceMapping
+	NodeAllocatableResources map[v1.ResourceName]NodeAllocatableResource
 }
 
-// NodeAllocatableResourceMapping defines the translation of the requested DRA device/capacity
+// NodeAllocatableResource defines the translation of the requested DRA device/capacity
 // units to the corresponding quantity of the node-allocatable resource.
-type NodeAllocatableResourceMapping struct {
+// At least one of Mapping or Overhead must be specified.
+type NodeAllocatableResource struct {
+	// Mapping is used when the device directly models a node allocatable resource like standard CPU or memory
+	// (e.g., with a CPU DRA driver). The calculated quantity is accounted for exactly once per claim instance
+	// on the node. To prevent node cgroup isolation friction, the scheduler explicitly
+	// blocks sharing mapped device claims across multiple pods.
+	// +optional
+	Mapping *NodeAllocatableMapping
+
+	// Overhead contains fields for modeling auxiliary overhead incurred on node allocatable resources
+	// when allocating devices that are not themselves modeling a node allocatable resource (e.g., host memory overhead for GPUs).
+	// Sharing overhead-mapped claims across multiple pods is allowed. The node allocatable overhead is accounted
+	// for individually for each pod referencing the claim.
+	// Overhead is always subtracted from the node's allocatable capacity for the resource, even when mapping
+	// is specified for the same resource.
+	// Eg: If a device models memory capacity per socket as a consumable capacity pool via Mapping (with CapacityKey),
+	// any overhead specified for the same resource will be subtracted from the node's general allocatable capacity
+	// and not from the per-socket capacity pool in Mapping.
+	// +optional
+	Overhead *NodeAllocatableOverhead
+}
+
+// NodeAllocatableMapping defines how a DRA allocation directly translates into a node allocatable resource quantity.
+// The mapping can be derived from either the count of allocated devices (via deviceMultiplier) or the specific capacity consumed (via capacityKey and capacityMultiplier). These options are mutually exclusive.
+// The scheduler records the mapped quantity in the pod's `status.extraNodeAllocatableResources`: once in the
+// requests and limits of the pod level entry, and in the limits of the container entry of each container
+// referencing the claim, so that each of these containers can use all of it while the pod level entry caps
+// their total usage.
+type NodeAllocatableMapping struct {
 	// CapacityKey references a capacity name defined as a key in the
 	// `spec.devices[*].capacity` map. When this field is set, the value associated with
 	// this key in the `status.allocation.devices.results[*].consumedCapacity` map
 	// (for a specific claim allocation) determines the base quantity for
-	// the node allocatable resource. If `allocationMultiplier` is also set, it is
+	// the node allocatable resource. `capacityMultiplier` must also be set and is
 	// multiplied with the base quantity.
+	//
 	// For example, if `spec.devices[*].capacity` has an entry "dra.example.com/memory": "128Gi",
 	// and this field is set to "dra.example.com/memory", then for a claim allocation
 	// that consumes { "dra.example.com/memory": "4Gi" } the base quantity for the
-	// node allocatable resource mapping will be "4Gi", and `allocationMultiplier` should
-	// be omitted or set to "1".
+	// node allocatable resource mapping will be "4Gi".
+	// The final node allocatable resource amount is `consumedCapacity[capacityKey]` * `capacityMultiplier`.
+	//
+	// In this example, "dra.example.com/memory" is a fictional standardized capacity name.
+	// For driver-specific capacities the driver name can be omitted.
+	// As defined for consumedCapacity, the capacity consumption may be recorded
+	// there with or without the driver name.
+	//
 	// +optional
 	CapacityKey *QualifiedName
 
-	// AllocationMultiplier is used as a multiplier for the allocated device count or the allocated capacity in the claim.
-	// It defaults to 1 if not specified. How the field is used also depends on whether `capacityKey` is set.
-	// 1.  If `capacityKey` is NOT set: `allocationMultiplier` multiplies the device count allocated to the claim.
-	// 	   a. A DRA driver representing each CPU core as a device would have
-	//        {ResourceName: "cpu", allocationMultiplier: "2"} in its
-	//        `nodeAllocatableResourceMappings`. If 4 devices are allocated to the claim,
-	// 		  4 * 2 CPUs would be considered as allocated and subtracted from the node's capacity.
-	//     b. A GPU device that needs additional node memory per GPU allocation would
-	//        have {ResourceName: "memory", allocationMultiplier: "2Gi"}.  Each allocated
-	// 		  GPU device instance of this type will account for 2Gi of memory.
-	//
-	// 2.  If `capacityKey` IS set: `allocationMultiplier` is multiplied by the amount of that capacity consumed.
-	// 	   The final node allocatable resource amount is `consumedCapacity[capacityKey]` * `allocationMultiplier`.
-	//     For example, if a Device's capacity "dra.example.com/cores" is consumed,
-	//     and each "core" provides 2 "cpu"s, the mapping would be:
-	//     {ResourceName: "cpu", capacityKey: "dra.example.com/cores", allocationMultiplier: "2"}.
-	//     If a claim consumes 8 "dra.example.com/cores", the CPU footprint is 8 * 2 = 16.
+	// CapacityMultiplier is used as a multiplier for the allocated capacity consumed.
+	// It is only valid if `capacityKey` is set.
+	// The final node allocatable resource amount is `consumedCapacity[capacityKey]` * `capacityMultiplier`.
+	// For example, if a Device's capacity "dra.example.com/cores" is consumed,
+	// and each "core" provides 2 "cpu"s, the mapping would be:
+	// {ResourceName: "cpu", capacityKey: "dra.example.com/cores", capacityMultiplier: "2"}.
+	// If a claim consumes 8 "dra.example.com/cores", the CPU footprint is 8 * 2 = 16.
 	// +optional
-	AllocationMultiplier *resource.Quantity
+	CapacityMultiplier *resource.Quantity
+
+	// DeviceMultiplier is used as a multiplier for the allocated device count in the claim.
+	// The final node allocatable resource amount is `deviceCount` * `deviceMultiplier`.
+	// For example, a DRA driver representing each cache complex (CCX) as a device would have
+	// {ResourceName: "cpu", deviceMultiplier: "8"} in its `nodeAllocatableResources`.
+	// If 2 devices (CCX) are allocated to the claim, 2 * 8 = 16 CPUs would be considered as allocated.
+	// It is only valid when `capacityKey` and `capacityMultiplier` are not set.
+	// +optional
+	DeviceMultiplier *resource.Quantity
+}
+
+// NodeAllocatableOverhead defines auxiliary resource overheads incurred when allocating a device.
+// Overheads can be specified as a fixed cost per pod referencing the claim, a variable cost per container reference, or both.
+// The scheduler records the overhead in the pod's `status.extraNodeAllocatableResources`, as described for perContainer.
+type NodeAllocatableOverhead struct {
+	// PerPod is overhead applied once per pod referencing the claim on this node.
+	// This is a flat overhead incurred for every pod referencing the claim.
+	// +optional
+	PerPod *resource.Quantity
+
+	// PerContainer is applied per container reference to the claim.
+	// This models overhead scaling linearly with the number of containers actively using the device.
+	// When both PerPod and PerContainer are specified, the total overhead allocated for each pod referencing
+	// the claim is computed as:
+	// Quantity = PerPod + (PerContainer * NumReferences)
+	// The scheduler records this overhead in the pod's `status.extraNodeAllocatableResources`:
+	// - The pod level entry (requests and limits) gets PerPod + (PerContainer * NumReferences).
+	//   PerContainer of a non-restartable init container counts towards the pod's peak resource
+	//   calculation (see Pod `spec.initContainers`), not for the pod's entire duration.
+	// - The container entry of each referencing container gets PerContainer in its requests,
+	//   and PerPod + PerContainer in its limits.
+	// This allows any single container to use the pod level overhead, while the pod level entry caps
+	// the total usage to account for PerPod exactly once.
+	// +optional
+	PerContainer *resource.Quantity
 }
 
 // DeviceCounterConsumption defines a set of counters that
@@ -491,7 +595,32 @@ type DeviceCounterConsumption struct {
 	// The maximum number of counters is 32.
 	//
 	// +required
-	Counters map[string]Counter
+	Counters map[string]CounterRequirement
+
+	// CompatibilityGroups is a list of opaque group names for
+	// this counter set consumption.
+	//
+	// Devices that consume counters from the same counter set may only be
+	// allocated at the same time ("co-allocated") if they all share at least
+	// one common group: the intersection of the CompatibilityGroups of all
+	// co-allocated devices on that counter set must be non-empty. Devices
+	// that consume from different counter sets are never compared via this
+	// field.
+	//
+	// An unset field, an explicit nil, and an empty list are equivalent and
+	// mean "no groups": such a device is only co-allocatable with sibling
+	// devices on the same counter set that also have no groups, and is never
+	// co-allocatable with a device that declares one or more groups.
+	//
+	// Group names are opaque and meaningful only within the
+	// publishing driver's pool.
+	//
+	// The maximum number of groups is 2, and the names must be unique.
+	//
+	// +optional
+	// +listType=atomic
+	// +featureGate=DRADeviceCompatibilityGroups
+	CompatibilityGroups []string
 }
 
 // DeviceCapacity describes a quantity associated with a device.
@@ -520,18 +649,78 @@ type DeviceCapacity struct {
 	RequestPolicy *CapacityRequestPolicy
 }
 
-// Counter describes a quantity associated with a device.
+// Counter describes a quantity that is available in a counter set.
 type Counter struct {
 	// Value defines how much of a certain device counter is available.
 	//
 	// +required
 	Value resource.Quantity
+
+	// ConsumptionPolicy defines how devices consume this counter. The consumed
+	// amount is rounded up according to the policy and must satisfy its limits.
+	//
+	// If unset, devices can consume any amount up to the available counter value.
+	// If and only if the required amount is unspecified, then the policy default is used
+	// (if set) or the full counter value (if not set).
+	//
+	// Fixed consumption of already allocated devices is resolved using the
+	// current policy and counted even if it violates the policy's limits.
+	//
+	// +optional
+	// +featureGate=DRASharedConsumableCapacity
+	ConsumptionPolicy *CapacityRequestPolicy
+}
+
+// CounterRequirement describes how much of a counter a device consumes.
+type CounterRequirement struct {
+	// Value defines the statically consumed amount.
+	//
+	// Exactly one of Value or ValueFrom must be specified.
+	//
+	// +optional
+	Value *resource.Quantity
+
+	// ValueFrom looks up the requested capacity value in a ResourceClaim via
+	// the capacity name. That value is then consumed from the counter instead
+	// of using a static value defined by the driver.
+	//
+	// Exactly one of Value or ValueFrom must be specified.
+	//
+	// +optional
+	// +featureGate=DRASharedConsumableCapacity
+	ValueFrom *CounterValueFrom
+}
+
+// CounterValueFrom looks up the requested capacity value in a ResourceClaim
+// via the capacity name.
+type CounterValueFrom struct {
+	// CapacityName is the name of a capacity that can be requested in a ResourceClaim.
+	// The counter value then defines a capacity that is shared between devices,
+	// in contrast to the per-device capacity defined in the device's capacity map.
+	// Typically a capacity is either shared or per-device, but it is also
+	// valid to use the same capacity name in both places. Requests then
+	// need to be satisfied by both.
+	//
+	// If this name has no domain prefix, the driver
+	// name from the ResourceSlice is used as the domain when matching against
+	// capacity requests.
+	//
+	// +required
+	CapacityName QualifiedName
 }
 
 // CapacityRequestPolicyDiscreteMaxOptions limits the number of discrete capacity values allowed in a requestPolicy.
 const CapacityRequestPolicyDiscreteMaxOptions = 10
 
-// CapacityRequestPolicy defines how requests consume device capacity.
+// CapacityRequestPolicy defines how requests consume device capacity and
+// how devices consume counters.
+//
+// It is used by DeviceCapacity.RequestPolicy and Counter.ConsumptionPolicy.
+// For counter consumption, capacity means the available counter value,
+// and a request means the device's required counter amount.
+// Both use the same default selection, rounding and range arithmetic,
+// including the DRAFractionalCapacityRange feature gate and the rules
+// described by CapacityRequestPolicyRange.
 //
 // Must not set more than one ValidRequestValues.
 type CapacityRequestPolicy struct {
@@ -577,6 +766,13 @@ type CapacityRequestPolicy struct {
 }
 
 // CapacityRequestPolicyRange defines a valid range for consumable capacity values.
+//
+// If the DRAFractionalCapacityRange feature gate is
+// enabled and at least one of Min, Max, or Step is a fractional quantity (i.e.
+// its value is not an integer), milli-unit arithmetic is used instead,
+// supporting values with up to 3 decimal places (e.g. 100m = 0.1).
+// The largest supported value then is 1000 times smaller compared to using 64-bit integers.
+// Otherwise, all comparisons use 64-bit integer arithmetic via resource.Quantity.Value().
 //
 //   - If the requested amount is less than Min, it is rounded up to the Min value.
 //   - If Step is set and the requested amount is between Min and Max but not aligned with Step,
@@ -678,41 +874,43 @@ type DeviceAttribute struct {
 
 	// IntValues is a non-empty list of numbers.
 	//
-	// This is an alpha field and requires enabling the DRAListTypeAttributes feature gate.
+	// This is a beta field and requires enabling the DRAListTypeAttributes feature gate (enabled by default).
 	//
 	// +optional
 	// +listType=atomic
-	// +k8s:alpha(since:"1.36")=+oneOf=ValueType
+	// +oneOf=ValueType
 	// +featureGate=DRAListTypeAttributes
 	IntValues []int64
 
 	// BoolValues is a non-empty list of true/false values.
 	//
+	// This is a beta field and requires enabling the DRAListTypeAttributes feature gate (enabled by default).
+	//
 	// +optional
 	// +listType=atomic
-	// +k8s:alpha(since:"1.36")=+oneOf=ValueType
+	// +oneOf=ValueType
 	// +featureGate=DRAListTypeAttributes
 	BoolValues []bool
 
 	// StringValues is a non-empty list of strings.
 	// Each string must not be longer than 64 characters.
 	//
-	// This is an alpha field and requires enabling the DRAListTypeAttributes feature gate.
+	// This is a beta field and requires enabling the DRAListTypeAttributes feature gate (enabled by default).
 	//
 	// +optional
 	// +listType=atomic
-	// +k8s:alpha(since:"1.36")=+oneOf=ValueType
+	// +oneOf=ValueType
 	// +featureGate=DRAListTypeAttributes
 	StringValues []string
 
 	// VersionValues is a non-empty list of semantic versions according to semver.org spec 2.0.0.
 	// Each version string must not be longer than 64 characters.
 	//
-	// This is an alpha field and requires enabling the DRAListTypeAttributes feature gate.
+	// This is a beta field and requires enabling the DRAListTypeAttributes feature gate (enabled by default).
 	//
 	// +optional
 	// +listType=atomic
-	// +k8s:alpha(since:"1.36")=+oneOf=ValueType
+	// +oneOf=ValueType
 	// +featureGate=DRAListTypeAttributes
 	VersionValues []string
 }
@@ -815,9 +1013,6 @@ type ResourceSliceList struct {
 // with specific properties, this is how that request is expressed. The status
 // stanza tracks whether this claim has been satisfied and what specific
 // resources have been allocated.
-//
-// This is an alpha type and requires enabling the DynamicResourceAllocation
-// feature gate.
 type ResourceClaim struct {
 	metav1.TypeMeta
 	// Standard object metadata
@@ -878,9 +1073,13 @@ type DeviceClaim struct {
 }
 
 const (
-	DeviceRequestsMaxSize    = AllocationResultsMaxSize
-	DeviceConstraintsMaxSize = 32
-	DeviceConfigMaxSize      = 32
+	DeviceRequestsMaxSize          = AllocationResultsMaxSize
+	DeviceConstraintsMaxSize       = 32
+	DeviceConfigMaxSize            = 32
+	DeviceDerivedAttributesMaxSize = 32
+	// MaxCapacityRequirements is the maximum number of entries allowed in
+	// CapacityRequirements.Requests.
+	MaxCapacityRequirements = 32
 )
 
 // DRAAdminNamespaceLabelKey is a label key used to grant administrative access
@@ -1048,6 +1247,32 @@ type ExactDeviceRequest struct {
 	// +optional
 	// +featureGate=DRAConsumableCapacity
 	Capacity *CapacityRequirements
+
+	// DerivedAttributes defines a set of virtual attributes computed via CEL expressions
+	// for each candidate device. These virtual attributes can be referenced in
+	// `.devices.constraints` to align and match different devices (e.g., co-allocating
+	// a GPU and a NIC on the same NUMA node) even if their drivers publish different
+	// attributes. Derived attributes are not available via `device.attributes`
+	// in the CEL environment when evaluating selector expressions.
+	//
+	// Derived attributes allow you to extract, transform, or normalize topology
+	// information (such as extracting a NUMA index from a complex topology string or
+	// renaming a vendor-specific attribute) into a common virtual attribute name at
+	// scheduling time. The scheduler then evaluates these virtual attributes exactly
+	// like static attributes when matching constraints.
+	//
+	// Every derived attribute defined in this list must be referenced by at least one
+	// MatchAttribute or DistinctAttribute constraint in the `.devices.constraints` list.
+	//
+	// The maximum number of derived attributes is 32.
+	//
+	// This is an alpha field and requires enabling the DRADerivedAttributes
+	// feature gate.
+	//
+	// +optional
+	// +listType=atomic
+	// +featureGate=DRADerivedAttributes
+	DerivedAttributes []DeviceDerivedAttribute
 }
 
 // DeviceSubRequest describes a request for device provided in the
@@ -1159,17 +1384,60 @@ type DeviceSubRequest struct {
 	// +optional
 	// +featureGate=DRAConsumableCapacity
 	Capacity *CapacityRequirements
+
+	// DerivedAttributes defines a set of virtual attributes computed via CEL expressions
+	// for each candidate device. These virtual attributes can be referenced in
+	// `.devices.constraints` to align and match different devices (e.g., co-allocating
+	// a GPU and a NIC on the same NUMA node) even if their drivers publish different
+	// attributes. Derived attributes are not available via `device.attributes`
+	// in the CEL environment when evaluating selector expressions.
+	//
+	// Derived attributes allow you to extract, transform, or normalize topology
+	// information (such as extracting a NUMA index from a complex topology string or
+	// renaming a vendor-specific attribute) into a common virtual attribute name at
+	// scheduling time. The scheduler then evaluates these virtual attributes exactly
+	// like static attributes when matching constraints.
+	//
+	// Every derived attribute defined in this list must be referenced by at least one
+	// MatchAttribute or DistinctAttribute constraint in the `.devices.constraints` list.
+	//
+	// The maximum number of derived attributes is 32.
+	//
+	// This is an alpha field and requires enabling the DRADerivedAttributes
+	// feature gate.
+	//
+	// +optional
+	// +listType=atomic
+	// +featureGate=DRADerivedAttributes
+	DerivedAttributes []DeviceDerivedAttribute
 }
 
 // CapacityRequirements defines the capacity requirements for a specific device request.
 type CapacityRequirements struct {
-	// Requests represent individual device resource requests for distinct resources,
-	// all of which must be provided by the device.
+	// Requests represent individual device capacity requests for distinct resources.
+	// Each requested name must be defined as a device capacity and/or a shared
+	// capacity (referenced by a device through consumesCounters).
 	//
-	// This value is used as an additional filtering condition against the available capacity on the device.
+	// For a per-device capacity, this value is used as an additional
+	// filtering condition against the available capacity on the device.
 	// This is semantically equivalent to a CEL selector with
 	// `device.capacity[<domain>].<name>.compareTo(quantity(<request quantity>)) >= 0`.
 	// For example, device.capacity['test-driver.cdi.k8s.io'].counters.compareTo(quantity('2')) >= 0.
+	//
+	// With DRASharedConsumableCapacity enabled, a requested capacity may be
+	// provided as a shared capacity instead of a per-device capacity. If it is defined as both,
+	// the request must be satisfied by both independently.
+	//
+	// The domain prefix can be omitted, in which case it defaults to the driver of the
+	// device under evaluation. For example, "bandwidth: 1Gi" is equivalent to
+	// "<driver>/bandwidth: 1Gi" for a device published by driver "<driver>", regardless of
+	// which other, differently-domained "bandwidth" capacities that device might also have.
+	// To request one of those, the domain must be given explicitly, for example
+	// "example.com/bandwidth". Requesting the same driver capacity with and without
+	// the driver name as domain, for example "bandwidth: 1Gi" and "<driver>/bandwidth: 2Gi", is
+	// ambiguous and causes scheduling to fail with an error. For the sake of consistency
+	// there's no exception for such a conflict where the value is the same - that is still
+	// an error.
 	//
 	// When a requestPolicy is defined, the requested amount is adjusted upward
 	// to the nearest valid value based on the policy.
@@ -1184,7 +1452,9 @@ type CapacityRequirements struct {
 	// If the device allows multiple allocation,
 	// the aggregated amount across all requests must not exceed the capacity value.
 	// The consumed capacity, which may be adjusted based on the requestPolicy if defined,
-	// is recorded in the resource claim’s status.devices[*].consumedCapacity field.
+	// is recorded in the resource claim's status.devices[*].consumedCapacity field.
+	//
+	// Requests may have at most 32 entries. The values must not be negative.
 	//
 	// +optional
 	Requests map[QualifiedName]resource.Quantity
@@ -1280,6 +1550,58 @@ type CELDeviceSelector struct {
 	Expression string
 }
 
+// DeviceDerivedAttribute defines a derived attribute computed via CEL.
+type DeviceDerivedAttribute struct {
+	// Name is the identifier for this derived attribute, used in constraints.
+	//
+	// It must be a DNS subdomain followed by a slash ("/") followed by a C identifier
+	// (e.g. "example.com/numaNode" or "derived/numaNode").
+	//
+	// If the chosen name matches an existing physical attribute from a driver,
+	// the derived attribute's expression will shadow the physical attribute,
+	// and its evaluated value will be used in constraints instead. When the goal
+	// is to define a derived attribute that is only used within the ResourceClaim
+	// and not meant to shadow an existing attribute, use a domain prefix that
+	// no DRA driver should be using (e.g. "derived/myAttribute").
+	//
+	// It is not valid to define a derived attribute that isn't used in at least
+	// one constraint.
+	//
+	// +required
+	Name FullyQualifiedName
+
+	// Expression is a CEL expression evaluated against each candidate device.
+	// The expression must evaluate to a primitive scalar (string, integer,
+	// boolean, or semver) or a list of these scalars ([]string, []int64,
+	// []bool, []semver) to act as a virtual grouping key. Any other return type
+	// is an error and causes CEL evaluation for the device to fail.
+	//
+	// The expression's input is an object named "device", which carries the
+	// same properties as in a CELDeviceSelector.
+	//
+	// When pod scheduling encounters CEL runtime errors (such as looking
+	// up an attribute that isn't defined) for some devices, it will abort
+	// allocation and fail scheduling for the Pod. Surfacing evaluation
+	// errors immediately prevents silent topology matching failures that are
+	// extremely hard to detect. A robust expression should, for example, check
+	// for the existence of attributes before referencing them to avoid
+	// runtime evaluation errors.
+	//
+	// The expression gets evaluated after a device has passed the other
+	// selector expressions for the request in which this expression is used.
+	// This allows writing expressions that are tailored towards the specific
+	// devices being requested (for example, by assuming the device is from a
+	// certain vendor and skipping those checks).
+	//
+	// The length of the expression must be smaller or equal to 10 Ki. The
+	// cost of evaluating it is also limited based on the estimated number
+	// of logical steps; the combined cost of all derived attributes in a
+	// claim is capped by a shared CEL cost budget.
+	//
+	// +required
+	Expression string
+}
+
 // CELSelectorExpressionMaxCost specifies the cost limit for a single CEL selector
 // evaluation.
 //
@@ -1304,6 +1626,25 @@ type CELDeviceSelector struct {
 // this gives roughly 0.1 second for each expression evaluation.
 // However, this depends on how fast the machine is.
 const CELSelectorExpressionMaxCost = 1000000
+
+// DeviceClaimDerivedAttributeCELMaxCost is the maximum combined execution cost
+// allowed for all derived attribute CEL expressions within a single DeviceClaim.
+//
+// During validation, the API server computes the estimated execution cost of each
+// derived attribute expression. The sum of these costs across all requests in the
+// claim must not exceed this budget. If it does, the claim is rejected.
+//
+// To stay within the budget, consumers should simplify their CEL expressions,
+// avoid computationally expensive operations like deep nesting or iterations
+// (such as `.all()` or `.exists()`), and minimize the total number of derived
+// attributes in a claim.
+//
+// This shared budget prevents excessively complex claims from degrading the
+// performance of the kube-scheduler. The limit is set to 1,000,000 instruction
+// executions (roughly 0.1 seconds of evaluation time), tying the collective
+// cost of all derived attributes to the maximum cost allowed for a single
+// CEL selector.
+const DeviceClaimDerivedAttributeCELMaxCost = 1000000
 
 // CELSelectorExpressionMaxLength is the maximum length of a CEL selector expression string.
 const CELSelectorExpressionMaxLength = 10 * 1024
@@ -1587,9 +1928,6 @@ type AllocationResult struct {
 	// AllocationTimestamp stores the time when the resources were allocated.
 	// This field is not guaranteed to be set, in which case that time is unknown.
 	//
-	// This is a beta field and requires enabling the DRADeviceBindingConditions and DRAResourceClaimDeviceStatus
-	// feature gate.
-	//
 	// +optional
 	// +featureGate=DRADeviceBindingConditions,DRAResourceClaimDeviceStatus
 	AllocationTimestamp *metav1.Time
@@ -1619,6 +1957,11 @@ type DeviceAllocationResult struct {
 // AllocationResultsMaxSize represents the maximum number of
 // entries in allocation.devices.results.
 const AllocationResultsMaxSize = 32
+
+// DeviceRequestAllocationResultMaxConsumedCounterSets is the maximum number of
+// counter sets in DeviceRequestAllocationResult.ConsumedCounters. It matches
+// the maximum number of counter sets that one device may consume.
+const DeviceRequestAllocationResultMaxConsumedCounterSets = ResourceSliceMaxDeviceCounterConsumptionsPerDevice
 
 // DeviceRequestAllocationResult contains the allocation result for one request.
 type DeviceRequestAllocationResult struct {
@@ -1685,9 +2028,6 @@ type DeviceRequestAllocationResult struct {
 	// BindingConditions contains a copy of the BindingConditions
 	// from the corresponding ResourceSlice at the time of allocation.
 	//
-	// This is a beta field and requires enabling the DRADeviceBindingConditions and DRAResourceClaimDeviceStatus
-	// feature gates.
-	//
 	// +optional
 	// +listType=atomic
 	// +featureGate=DRADeviceBindingConditions,DRAResourceClaimDeviceStatus
@@ -1695,9 +2035,6 @@ type DeviceRequestAllocationResult struct {
 
 	// BindingFailureConditions contains a copy of the BindingFailureConditions
 	// from the corresponding ResourceSlice at the time of allocation.
-	//
-	// This is a beta field and requires enabling the DRADeviceBindingConditions and DRAResourceClaimDeviceStatus
-	// feature gates.
 	//
 	// +optional
 	// +listType=atomic
@@ -1721,10 +2058,106 @@ type DeviceRequestAllocationResult struct {
 	//
 	// This field is populated only for devices that allow multiple allocations.
 	// All capacity entries are included, even if the consumed amount is zero.
+	// The domain prefix in the capacity name may be omitted if it is
+	// the same as the driver name.
+	//
+	// ConsumedCapacity may have at most 32 entries. The values must not be negative.
 	//
 	// +optional
 	// +featureGate=DRAConsumableCapacity
 	ConsumedCapacity map[QualifiedName]resource.Quantity
+
+	// SkipNodeOperations lists node-local resource operations (gRPC calls)
+	// that will be skipped for this allocated device when determining whether
+	// operations are necessary on the node. If all allocated devices for a driver in
+	// a claim skip an operation, that gRPC call will be skipped. It is a copy of
+	// the ResourceSlice.spec.skipNodeOperations value at the time when the device was allocated.
+	//
+	// +optional
+	// +listType=set
+	// +featureGate=DRAOptionalNodeOperations
+	SkipNodeOperations []SkipNodeOperation
+
+	// ConsumedCounters records resolved ValueFrom consumption for the single device
+	// identified by this allocation result, grouped by counter set in that
+	// device's pool. Each result records only its own request-dependent amounts.
+	// The scheduler sums these amounts across non-admin allocation results,
+	// including multiple shares of the same device. Releasing one allocation
+	// releases its recorded amounts without changing those of other allocations.
+	//
+	// Quantities are resolved at allocation time from the matching claim capacity
+	// requests, including ConsumptionPolicy rounding. They may therefore be greater
+	// than the requested amounts. If the claim omits a mapped capacity request,
+	// consumption uses the shared counter's policy default, or its full value
+	// when no default is defined. All resolved ValueFrom counters are included,
+	// even when their quantity is zero.
+	//
+	// The recorded amounts and counter set references remain authoritative if
+	// ResourceSlice mappings, defaults, or policies change. A mapping change does
+	// not move an existing allocation's consumption to a different counter set.
+	// DRA drivers can use these amounts without access to ResourceSlices.
+	//
+	// Fixed counter consumption is not recorded here. The scheduler determines
+	// fixed consumption from current ResourceSlices, including ConsumptionPolicy
+	// rounding, and counts it once per (driver, pool, device) with at least one
+	// non-admin allocation. If the device definition is missing, its fixed
+	// consumption is not counted.
+	// Current fixed consumption is added to the recorded request-dependent
+	// consumption; changing a counter from ValueFrom to Value does not replace
+	// the recorded amounts.
+	//
+	// Current counter values still define the total budget. Reducing a
+	// counter below its recorded consumption prevents further counter consumption,
+	// existing allocation results are not changed.
+	// Recorded amounts are still counted if the allocated device is no longer
+	// present in current ResourceSlices. Amounts that refer to a missing counter
+	// set or counter are ignored.
+	//
+	// ResourceSlice updates do not resize or revoke existing allocations.
+	// Drivers must ensure that updates remain compatible with existing allocations,
+	// or arrange for affected allocations to be released first.
+	//
+	// This field is populated only for non-admin allocations when
+	// DRASharedConsumableCapacity is enabled. An absent field means that no
+	// request-dependent consumption was recorded, including for allocations
+	// made before the feature was enabled.
+	// If this field is absent, the scheduler counts this allocation's
+	// request-dependent counter consumption as zero. It does not reconstruct
+	// that consumption from the device's current ValueFrom mappings.
+	//
+	// The list contains at most 2 counter sets (the maximum a device may consume
+	// in a ResourceSlice), keyed by counter set name. Its order has no correspondence
+	// to the order of counter sets or devices in ResourceSlices.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=counterSet
+	// +featureGate=DRASharedConsumableCapacity
+	ConsumedCounters []CounterSetConsumption
+}
+
+// CounterSetConsumption records one allocation's resolved ValueFrom consumption
+// from one counter set. The containing DeviceRequestAllocationResult identifies
+// the allocated device and its pool.
+//
+// For example, two allocations sharing a device may consume 2Gi and 3Gi from a
+// "memory" counter. Each result records only its own amount; together they
+// consume 5Gi. Releasing the first allocation leaves 3Gi charged. If the device
+// also consumes one fixed "slots" counter, that charge is accounted for
+// separately from current ResourceSlices. With unchanged slice definitions,
+// the fixed charge remains until the last non-admin allocation is released.
+type CounterSetConsumption struct {
+	// CounterSet identifies a counter set in the pool named by the containing
+	// allocation result.
+	//
+	// +required
+	CounterSet string
+
+	// Counters records this allocation's resolved quantity for each counter in the set.
+	// The map contains at most 32 counters; each quantity must be non-negative.
+	//
+	// +required
+	Counters map[string]resource.Quantity
 }
 
 // DeviceAllocationConfiguration gets embedded in an AllocationResult.
@@ -1777,9 +2210,6 @@ type ResourceClaimList struct {
 // device configuration and selectors. It can be referenced in
 // the device requests of a claim to apply these presets.
 // Cluster scoped.
-//
-// This is an alpha type and requires enabling the DynamicResourceAllocation
-// feature gate.
 type DeviceClass struct {
 	metav1.TypeMeta
 	// Standard object metadata
@@ -1833,6 +2263,36 @@ type DeviceClassSpec struct {
 	// +optional
 	// +featureGate=DRAExtendedResource
 	ExtendedResourceName *string
+
+	// ExtendedResourceRequest defines how the scheduler populates the
+	// ExactDeviceRequest of each ResourceClaim it synthesizes to satisfy
+	// the extended resource of this class.
+	//
+	// +optional
+	// +featureGate=DRAExtendedResourceCapacity
+	ExtendedResourceRequest *ExtendedResourceRequest
+}
+
+// ExtendedResourceRequest defines fields which the scheduler copies onto the
+// ExactDeviceRequest it synthesizes for an extended resource.
+type ExtendedResourceRequest struct {
+	// Capacity defines the fixed capacity amounts that the scheduler
+	// requests on every ResourceClaim it synthesizes to satisfy the
+	// extended resource of this class.
+	//
+	// The value is copied, unmodified, onto the Capacity field of each
+	// ExactDeviceRequest synthesized for this class, so it has the same
+	// semantics as DeviceRequest.Capacity: it applies to each device
+	// allocation. A pod requesting more than one device through the
+	// extended resource gets that capacity once per device, not once
+	// per pod.
+	//
+	// The devices selected by this class must advertise the referenced
+	// capacities. Otherwise the extended resource requests cannot be
+	// satisfied, the same way as with a selector that matches no devices.
+	//
+	// +optional
+	Capacity *CapacityRequirements
 }
 
 // DeviceClassConfiguration is used in DeviceClass.
@@ -1856,9 +2316,6 @@ type DeviceClassList struct {
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // ResourceClaimTemplate is used to produce ResourceClaim objects.
-//
-// This is an alpha type and requires enabling the DynamicResourceAllocation
-// feature gate.
 type ResourceClaimTemplate struct {
 	metav1.TypeMeta
 	// Standard object metadata
@@ -2080,6 +2537,18 @@ type DeviceTaintSelector struct {
 	//
 	// +optional
 	Device *string
+
+	// all, if set to true, explicitly selects every device from every
+	// driver in the cluster. It must not be combined with driver, pool,
+	// or device: those must all be unset when all is true.
+	//
+	// Leaving driver, pool, and device all unset also selects every
+	// device, for historical reasons, but doing so without setting all
+	// is deprecated and may be rejected in a future release. Set all
+	// explicitly instead.
+	//
+	// +optional
+	All *bool
 }
 
 // DeviceTaintRuleStatus provides information about an on-going pod eviction.
@@ -2133,7 +2602,7 @@ type DeviceTaintRuleList struct {
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // ResourcePoolStatusRequest triggers a one-time calculation of resource pool status
-// based on the provided filters. Once status is set, the request is considered complete and will not be reprocessed.
+// based on the provided filters. Once status has a Complete or Failed condition, the request will not be reprocessed.
 // Users should delete and recreate requests to get updated information.
 type ResourcePoolStatusRequest struct {
 	metav1.TypeMeta
@@ -2171,6 +2640,15 @@ type ResourcePoolStatusRequestSpec struct {
 	//
 	// +optional
 	Limit *int32
+
+	// DefaultPartitionTypeAttribute optionally names a device attribute (by its
+	// fully qualified name) to use as the default grouping attribute for
+	// partitionable devices whose slice has not declared one themselves. A
+	// slice's own PartitionTypeAttribute always takes precedence. When neither
+	// the slice nor this default names an attribute, a partitionable pool
+	// reports no partitionSummary.
+	// +optional
+	DefaultPartitionTypeAttribute *string
 }
 
 // ResourcePoolStatusRequestLimitDefault is the default value for spec.limit.
@@ -2192,8 +2670,9 @@ type ResourcePoolStatusRequestStatus struct {
 	Pools []PoolStatus
 
 	// Conditions provide information about the state of the request.
-	// A condition with type=Complete or type=Failed will always be set
-	// when the status is populated.
+	// The final status always has a condition with type=Complete or
+	// type=Failed. A status with only a type=WaitingForPools,status=True condition means the
+	// controller is waiting for incomplete pools.
 	// +optional
 	Conditions []metav1.Condition
 }
@@ -2241,6 +2720,82 @@ type PoolStatus struct {
 	// When set, device count fields and ResourceSliceCount may be unset.
 	// +optional
 	ValidationError *string
+
+	// PartitionSummary reports allocatability per (attribute, partition type)
+	// for a partitionable pool. Each entry names the grouping attribute it was
+	// resolved from: the one declared by a device's own slice, or for devices
+	// whose slice declares none, the default named in the request.
+	// +optional
+	PartitionSummary []PartitionTypeStatus
+
+	// ShareableSummary reports aggregate capacity for a pool that contains
+	// devices with AllowMultipleAllocations.
+	// +optional
+	ShareableSummary *ShareableSummaryStatus
+}
+
+// PartitionTypeStatus reports allocatability for a single partition type,
+// identified by the value of a grouping attribute.
+type PartitionTypeStatus struct {
+	// Attribute is the fully qualified name of the device attribute whose value
+	// groups this entry. It is the PartitionTypeAttribute declared by the
+	// devices' own slice, or the default named in the request when their slice
+	// declares none.
+	// +required
+	Attribute string
+
+	// Type is the partition type value (e.g. "Full" or "Half").
+	// +required
+	Type string
+
+	// Total is the number of devices of this partition type in the pool.
+	// +required
+	Total *int32
+
+	// Allocatable is the number of additional devices of this partition type
+	// that could still be allocated given current shared-counter consumption.
+	// +required
+	Allocatable *int32
+}
+
+// ShareableSummaryStatus reports aggregate capacity for a pool that contains
+// devices with AllowMultipleAllocations.
+type ShareableSummaryStatus struct {
+	// FullyAvailableDevices is the number of shareable devices with no
+	// allocation other than for admin access.
+	// +required
+	FullyAvailableDevices *int32
+
+	// PartiallyAvailableDevices is the number of shareable devices with at
+	// least one allocation other than for admin access, regardless of
+	// remaining capacity.
+	// +required
+	PartiallyAvailableDevices *int32
+
+	// Capacity reports aggregate total, consumed, and available amounts per
+	// shareable capacity key across the pool.
+	// +optional
+	Capacity []ShareableCapacityStatus
+}
+
+// ShareableCapacityStatus reports aggregate amounts for a single shareable
+// capacity key.
+type ShareableCapacityStatus struct {
+	// Name is the capacity name.
+	// +required
+	Name string
+
+	// Total is the sum of this capacity across shareable devices in the pool.
+	// +required
+	Total *resource.Quantity
+
+	// Consumed is the amount drawn by current allocations.
+	// +required
+	Consumed *resource.Quantity
+
+	// Available is Total minus Consumed, never negative.
+	// +required
+	Available *resource.Quantity
 }
 
 // ResourcePoolStatusRequestConditionComplete is the condition type for completed requests.
@@ -2248,6 +2803,11 @@ const ResourcePoolStatusRequestConditionComplete = "Complete"
 
 // ResourcePoolStatusRequestConditionFailed is the condition type for failed requests.
 const ResourcePoolStatusRequestConditionFailed = "Failed"
+
+// ResourcePoolStatusRequestConditionWaitingForPools is the condition type for
+// requests waiting for incomplete pools to finish publishing. Its
+// lastTransitionTime marks when the wait started.
+const ResourcePoolStatusRequestConditionWaitingForPools = "WaitingForPools"
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 

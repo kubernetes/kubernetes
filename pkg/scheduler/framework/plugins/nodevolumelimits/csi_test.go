@@ -38,11 +38,11 @@ import (
 	"k8s.io/client-go/tools/cache"
 	csitrans "k8s.io/csi-translation-lib"
 	csilibplugins "k8s.io/csi-translation-lib/plugins"
+	"k8s.io/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/utils/ptr"
 )
 
@@ -651,8 +651,8 @@ func TestCSILimits(t *testing.T) {
 				t.Error(err)
 			}
 			_, ctx := ktesting.NewTestContext(t)
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 			p := &CSILimits{
 				csiManager:           NewCSIManager(getFakeCSINodeLister(csiNode)),
 				pvLister:             getFakeCSIPVLister(test.filterName, test.driverNames...),
@@ -674,6 +674,68 @@ func TestCSILimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCSILimitsUnrelatedDrivers(t *testing.T) {
+	tests := []struct {
+		name                 string
+		pod                  *v1.Pod
+		wantStatus           *fwk.Status
+		wantAttachmentLookup bool
+	}{
+		{
+			name: "only unlimited drivers",
+			pod:  st.MakePod().PVC("csi-pd.csi.storage.gke.io-1").Obj(),
+		},
+		{
+			name:                 "limited and unlimited drivers",
+			pod:                  st.MakePod().PVC("csi-pd.csi.storage.gke.io-1").PVC("csi-ebs.csi.aws.com-1").Obj(),
+			wantStatus:           fwk.NewStatus(fwk.Unschedulable, ErrReasonMaxVolumeCountExceeded),
+			wantAttachmentLookup: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// EBS is limited to two volumes; GCE is unlimited. The existing pod and
+			// VolumeAttachment fill the EBS limit, so another EBS volume must be rejected.
+			runningPod := st.MakePod().PVC("csi-ebs.csi.aws.com-3").Obj()
+			node, csiNode := getNodeWithPodAndVolumeLimits("csinode", []*v1.Pod{runningPod}, 2, ebsCSIDriverName, gceCSIDriverName)
+			csiNode.Spec.Drivers[1].Allocatable = nil
+			vaIndexer := &trackingVolumeAttachmentIndexer{
+				Indexer: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{vaIndexKey: volumeAttachmentIndexer}),
+			}
+			va := st.MakeVolumeAttachment().Name("va").NodeName(node.Node().Name).Attacher(ebsCSIDriverName).
+				Source(storagev1.VolumeAttachmentSource{PersistentVolumeName: new("csi-ebs.csi.aws.com-0")}).Obj()
+			if err := vaIndexer.Add(va); err != nil {
+				t.Fatal(err)
+			}
+			p := &CSILimits{
+				csiManager: NewCSIManager(getFakeCSINodeLister(csiNode)),
+				pvLister:   getFakeCSIPVLister("csi", ebsCSIDriverName, gceCSIDriverName),
+				pvcLister:  getFakeCSIPVCLister("csi", scName, ebsCSIDriverName, gceCSIDriverName),
+				vaIndexer:  vaIndexer,
+				translator: csitrans.New(),
+			}
+			_, ctx := ktesting.NewTestContext(t)
+			if diff := cmp.Diff(test.wantStatus, p.Filter(ctx, nil, test.pod, node), statusCmpOpts...); diff != "" {
+				t.Errorf("Filter status does not match (-want, +got):\n%s", diff)
+			}
+			if vaIndexer.lookupCalled != test.wantAttachmentLookup {
+				t.Errorf("VolumeAttachment lookup = %v, want %v", vaIndexer.lookupCalled, test.wantAttachmentLookup)
+			}
+		})
+	}
+}
+
+// Track lookups because the unlimited-driver pod succeeds with or without the guard.
+type trackingVolumeAttachmentIndexer struct {
+	cache.Indexer
+	lookupCalled bool
+}
+
+func (i *trackingVolumeAttachmentIndexer) ByIndex(indexName, indexedValue string) ([]interface{}, error) {
+	i.lookupCalled = true
+	return i.Indexer.ByIndex(indexName, indexedValue)
 }
 
 func TestCSILimitsQHint(t *testing.T) {
@@ -1370,8 +1432,8 @@ func TestVolumeLimitScalingGate(t *testing.T) {
 				t.Error(err)
 			}
 			_, ctx := ktesting.NewTestContext(t)
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			csiTranslator := csitrans.New()
 			p := &CSILimits{

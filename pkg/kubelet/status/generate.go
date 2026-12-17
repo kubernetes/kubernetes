@@ -22,10 +22,12 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	runtimeutil "k8s.io/kubernetes/pkg/kubelet/kuberuntime/util"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 )
 
 const (
@@ -47,12 +49,12 @@ const (
 
 // GenerateContainersReadyCondition returns the status of "ContainersReady" condition.
 // The status of "ContainersReady" condition is true when all containers are ready.
-func GenerateContainersReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, containerStatuses []v1.ContainerStatus, podPhase v1.PodPhase) v1.PodCondition {
+func GenerateContainersReadyCondition(pod *v1.Pod, containerStatuses []v1.ContainerStatus, podPhase v1.PodPhase) v1.PodCondition {
 	// Find if all containers are ready or not.
 	if containerStatuses == nil {
 		return v1.PodCondition{
 			Type:               v1.ContainersReady,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.ContainersReady),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionFalse,
 			Reason:             UnknownContainerStatuses,
 		}
@@ -76,6 +78,11 @@ func GenerateContainersReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, c
 
 	for _, container := range pod.Spec.Containers {
 		if containerStatus, ok := podutil.GetContainerStatus(containerStatuses, container.Name); ok {
+			if isUnallocated(&containerStatus) {
+				// A container that was added but isn't allocated yet doesn't run, and shouldn't
+				// make the pod unready until it does.
+				continue
+			}
 			if !containerStatus.Ready {
 				unreadyContainers = append(unreadyContainers, container.Name)
 			}
@@ -86,12 +93,12 @@ func GenerateContainersReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, c
 
 	// If all containers are known and succeeded, just return PodCompleted.
 	if podPhase == v1.PodSucceeded && len(unknownContainers) == 0 {
-		return generateContainersReadyConditionForTerminalPhase(pod, oldPodStatus, podPhase)
+		return generateContainersReadyConditionForTerminalPhase(pod, podPhase)
 	}
 
 	// If the pod phase is failed, explicitly set the ready condition to false for containers since they may be in progress of terminating.
 	if podPhase == v1.PodFailed {
-		return generateContainersReadyConditionForTerminalPhase(pod, oldPodStatus, podPhase)
+		return generateContainersReadyConditionForTerminalPhase(pod, podPhase)
 	}
 
 	// Generate message for containers in unknown condition.
@@ -106,7 +113,7 @@ func GenerateContainersReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, c
 	if unreadyMessage != "" {
 		return v1.PodCondition{
 			Type:               v1.ContainersReady,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.ContainersReady),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionFalse,
 			Reason:             ContainersNotReady,
 			Message:            unreadyMessage,
@@ -115,21 +122,26 @@ func GenerateContainersReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, c
 
 	return v1.PodCondition{
 		Type:               v1.ContainersReady,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.ContainersReady),
+		ObservedGeneration: pod.Generation,
 		Status:             v1.ConditionTrue,
 	}
+}
+
+func isUnallocated(status *v1.ContainerStatus) bool {
+	return utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers) &&
+		status.State.Waiting != nil && status.State.Waiting.Reason == kubecontainer.ContainerReasonUnallocated
 }
 
 // GeneratePodReadyCondition returns "Ready" condition of a pod.
 // The status of "Ready" condition is "True", if all containers in a pod are ready
 // AND all matching conditions specified in the ReadinessGates have status equal to "True".
-func GeneratePodReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, conditions []v1.PodCondition, containerStatuses []v1.ContainerStatus, podPhase v1.PodPhase) v1.PodCondition {
-	containersReady := GenerateContainersReadyCondition(pod, oldPodStatus, containerStatuses, podPhase)
+func GeneratePodReadyCondition(pod *v1.Pod, conditions []v1.PodCondition, containerStatuses []v1.ContainerStatus, podPhase v1.PodPhase) v1.PodCondition {
+	containersReady := GenerateContainersReadyCondition(pod, containerStatuses, podPhase)
 	// If the status of ContainersReady is not True, return the same status, reason and message as ContainersReady.
 	if containersReady.Status != v1.ConditionTrue {
 		return v1.PodCondition{
 			Type:               v1.PodReady,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodReady),
+			ObservedGeneration: pod.Generation,
 			Status:             containersReady.Status,
 			Reason:             containersReady.Reason,
 			Message:            containersReady.Message,
@@ -153,7 +165,7 @@ func GeneratePodReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, conditio
 		unreadyMessage := strings.Join(unreadyMessages, ", ")
 		return v1.PodCondition{
 			Type:               v1.PodReady,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodReady),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionFalse,
 			Reason:             ReadinessGatesNotReady,
 			Message:            unreadyMessage,
@@ -162,7 +174,7 @@ func GeneratePodReadyCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, conditio
 
 	return v1.PodCondition{
 		Type:               v1.PodReady,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodReady),
+		ObservedGeneration: pod.Generation,
 		Status:             v1.ConditionTrue,
 	}
 }
@@ -187,7 +199,7 @@ func GeneratePodInitializedCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, co
 	if containerStatuses == nil && len(pod.Spec.InitContainers) > 0 {
 		return v1.PodCondition{
 			Type:               v1.PodInitialized,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodInitialized),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionFalse,
 			Reason:             UnknownContainerStatuses,
 		}
@@ -210,7 +222,7 @@ func GeneratePodInitializedCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, co
 	if podPhase == v1.PodSucceeded && len(unknownContainers) == 0 {
 		return v1.PodCondition{
 			Type:               v1.PodInitialized,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodInitialized),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionTrue,
 			Reason:             PodCompleted,
 		}
@@ -223,7 +235,7 @@ func GeneratePodInitializedCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, co
 	if kubecontainer.HasAnyRegularContainerStarted(&pod.Spec, containerStatuses) {
 		return v1.PodCondition{
 			Type:               v1.PodInitialized,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodInitialized),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionTrue,
 		}
 	}
@@ -245,7 +257,7 @@ func GeneratePodInitializedCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, co
 				if cond.Type == v1.PodInitialized && cond.Status == v1.ConditionTrue {
 					return v1.PodCondition{
 						Type:               v1.PodInitialized,
-						ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodInitialized),
+						ObservedGeneration: pod.Generation,
 						Status:             v1.ConditionTrue,
 					}
 				}
@@ -253,7 +265,7 @@ func GeneratePodInitializedCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, co
 		}
 		return v1.PodCondition{
 			Type:               v1.PodInitialized,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodInitialized),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionFalse,
 			Reason:             ContainersNotInitialized,
 			Message:            unreadyMessage,
@@ -262,13 +274,13 @@ func GeneratePodInitializedCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, co
 
 	return v1.PodCondition{
 		Type:               v1.PodInitialized,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodInitialized),
+		ObservedGeneration: pod.Generation,
 		Status:             v1.ConditionTrue,
 	}
 }
 
-func GeneratePodReadyToStartContainersCondition(pod *v1.Pod, oldPodStatus *v1.PodStatus, podStatus *kubecontainer.PodStatus) v1.PodCondition {
-	newSandboxNeeded, _, _ := runtimeutil.PodSandboxChanged(pod, podStatus)
+func GeneratePodReadyToStartContainersCondition(logger klog.Logger, pod *v1.Pod, podStatus *kubecontainer.PodStatus) v1.PodCondition {
+	newSandboxNeeded, _, _, reason := runtimeutil.PodSandboxChanged(logger, pod, podStatus)
 	// if a new sandbox does not need to be created for a pod, it indicates that
 	// a sandbox for the pod with networking configured already exists.
 	// Otherwise, the kubelet needs to invoke the container runtime to create a
@@ -276,21 +288,23 @@ func GeneratePodReadyToStartContainersCondition(pod *v1.Pod, oldPodStatus *v1.Po
 	if !newSandboxNeeded {
 		return v1.PodCondition{
 			Type:               v1.PodReadyToStartContainers,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodReadyToStartContainers),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionTrue,
 		}
 	}
 	return v1.PodCondition{
 		Type:               v1.PodReadyToStartContainers,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodReadyToStartContainers),
+		ObservedGeneration: pod.Generation,
 		Status:             v1.ConditionFalse,
+		Reason:             kubetypes.PodSandboxNotReadyReason,
+		Message:            reason,
 	}
 }
 
-func generateContainersReadyConditionForTerminalPhase(pod *v1.Pod, oldPodStatus *v1.PodStatus, podPhase v1.PodPhase) v1.PodCondition {
+func generateContainersReadyConditionForTerminalPhase(pod *v1.Pod, podPhase v1.PodPhase) v1.PodCondition {
 	condition := v1.PodCondition{
 		Type:               v1.ContainersReady,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.ContainersReady),
+		ObservedGeneration: pod.Generation,
 		Status:             v1.ConditionFalse,
 	}
 
@@ -303,10 +317,10 @@ func generateContainersReadyConditionForTerminalPhase(pod *v1.Pod, oldPodStatus 
 	return condition
 }
 
-func generatePodReadyConditionForTerminalPhase(pod *v1.Pod, oldPodStatus *v1.PodStatus, podPhase v1.PodPhase) v1.PodCondition {
+func generatePodReadyConditionForTerminalPhase(pod *v1.Pod, podPhase v1.PodPhase) v1.PodCondition {
 	condition := v1.PodCondition{
 		Type:               v1.PodReady,
-		ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(oldPodStatus, pod.Generation, v1.PodReady),
+		ObservedGeneration: pod.Generation,
 		Status:             v1.ConditionFalse,
 	}
 

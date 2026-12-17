@@ -104,6 +104,9 @@ type KubeControllerManagerConfiguration struct {
 	// DeploymentControllerConfiguration holds configuration for
 	// DeploymentController related features.
 	DeploymentController DeploymentControllerConfiguration
+	// DisruptionControllerConfiguration holds configuration for
+	// DisruptionController related features.
+	DisruptionController DisruptionControllerConfiguration
 	// StatefulSetControllerConfiguration holds configuration for
 	// StatefulSetController related features.
 	StatefulSetController StatefulSetControllerConfiguration
@@ -122,11 +125,17 @@ type KubeControllerManagerConfiguration struct {
 	// EphemeralVolumeControllerConfiguration holds configuration for EphemeralVolumeController
 	// related features.
 	EphemeralVolumeController EphemeralVolumeControllerConfiguration
+	// EvictionRequestControllerConfiguration holds configuration for
+	// EvictionRequestController related features.
+	EvictionRequestController EvictionRequestControllerConfiguration
 	// GarbageCollectorControllerConfiguration holds configuration for
 	// GarbageCollectorController related features.
 	GarbageCollectorController GarbageCollectorControllerConfiguration
 	// HPAControllerConfiguration holds configuration for HPAController related features.
 	HPAController HPAControllerConfiguration
+	// ImperativeEvictionResponderControllerConfiguration holds configuration for
+	// ImperativeEvictionResponderController related features.
+	ImperativeEvictionResponderController ImperativeEvictionResponderControllerConfiguration
 	// JobControllerConfiguration holds configuration for JobController related features.
 	JobController JobControllerConfiguration
 	// CronJobControllerConfiguration holds configuration for CronJobController related features.
@@ -162,6 +171,9 @@ type KubeControllerManagerConfiguration struct {
 	// ServiceControllerConfiguration holds configuration for ServiceController
 	// related features.
 	ServiceController serviceconfigv1alpha1.ServiceControllerConfiguration
+	// ServiceServingSigner holds configuration for ServiceServingSigner related
+	// features.
+	ServiceServingSigner ServiceServingSignerConfiguration
 	// TTLAfterFinishedControllerConfiguration holds configuration for
 	// TTLAfterFinishedController related features.
 	TTLAfterFinishedController TTLAfterFinishedControllerConfiguration
@@ -238,6 +250,14 @@ type DeploymentControllerConfiguration struct {
 	ConcurrentDeploymentSyncs int32
 }
 
+// DisruptionControllerConfiguration contains elements describing DisruptionController.
+type DisruptionControllerConfiguration struct {
+	// concurrentDisruptionSyncs is the number of PodDisruptionBudget objects that
+	// are allowed to sync concurrently. Larger number = more responsive PDB
+	// updates, but more CPU (and network) load.
+	ConcurrentDisruptionSyncs int32
+}
+
 // StatefulSetControllerConfiguration contains elements describing StatefulSetController.
 type StatefulSetControllerConfiguration struct {
 	// concurrentStatefulSetSyncs is the number of statefulset objects that are
@@ -311,6 +331,13 @@ type EphemeralVolumeControllerConfiguration struct {
 	ConcurrentEphemeralVolumeSyncs int32
 }
 
+// EvictionRequestControllerConfiguration contains elements describing EvictionRequestController.
+type EvictionRequestControllerConfiguration struct {
+	// ConcurrentEvictionRequestSyncs is the number of eviction requests and evictions that are
+	// allowed to sync concurrently.
+	ConcurrentEvictionRequestSyncs int32
+}
+
 // GarbageCollectorControllerConfiguration contains elements describing GarbageCollectorController.
 type GarbageCollectorControllerConfiguration struct {
 	// enables the generic garbage collector. MUST be synced with the
@@ -346,6 +373,15 @@ type HPAControllerConfiguration struct {
 	// HPA will disregard CPU samples from unready pods that had last readiness change during that
 	// period.
 	HorizontalPodAutoscalerInitialReadinessDelay metav1.Duration
+}
+
+// ImperativeEvictionResponderControllerConfiguration contains elements configuring
+// the imperative eviction responder controller.
+type ImperativeEvictionResponderControllerConfiguration struct {
+	// ConcurrentImperativeEvictionResponderSyncs is the number of eviction object syncing and imperative
+	// eviction operations that will be done concurrently. Larger number = bigger throughput of imperative eviction
+	// calls (pods/<name>/eviction subresource) and faster Eviction status updating, but more CPU (and network) load.
+	ConcurrentImperativeEvictionResponderSyncs int32
 }
 
 // JobControllerConfiguration contains elements describing JobController.
@@ -417,6 +453,8 @@ type NodeLifecycleControllerConfiguration struct {
 	// Zone is treated as unhealthy in nodeEvictionRate and secondaryNodeEvictionRate when at least
 	// unhealthyZoneThreshold (no less than 3) of Nodes in the zone are NotReady
 	UnhealthyZoneThreshold float32
+	// NodeMonitorPeriod is the period for syncing NodeStatus in NodeLifecycleController.
+	NodeMonitorPeriod metav1.Duration
 }
 
 // PersistentVolumeBinderControllerConfiguration contains elements describing
@@ -475,6 +513,23 @@ type SAControllerConfiguration struct {
 	// rootCAFile is the root certificate authority will be included in service
 	// account's token secret. This must be a valid PEM-encoded CA bundle.
 	RootCAFile string
+}
+
+// ServiceServingSignerConfiguration contains configuration knobs for a generic PodCertsSigner
+// controller.
+type ServiceServingSignerConfiguration struct {
+	// CACertPath is the path to the signer's signing certificate file. The certificate
+	// is expected to be PEM-formatted.
+	CACertPath string
+	// CAKeyPath is the path to the signner's signing key file. The key is expected
+	// to be PEM-formatted.
+	CAKeyPath string
+	// CABundlePath is the path to the trust bundle file for the signer. Expects
+	// PEM formatted content.
+	CABundlePath string
+	// ClusterDomain is the service domain for the cluster. Required for
+	// DNS SANs of the issued certificates.
+	ClusterDomain string
 }
 
 // TTLAfterFinishedControllerConfiguration contains elements describing TTLAfterFinishedController.

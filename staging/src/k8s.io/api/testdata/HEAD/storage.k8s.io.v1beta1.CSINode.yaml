@@ -33,6 +33,9 @@ metadata:
   selfLink: selfLinkValue
   uid: uidValue
 spec:
+  driverRegistrations:
+  - name: nameValue
+    nodeID: nodeIDValue
   drivers:
   - allocatable:
       count: 1
@@ -40,3 +43,13 @@ spec:
     nodeID: nodeIDValue
     topologyKeys:
     - topologyKeysValue
+status:
+  storageHealth:
+  - healthConditions:
+    - accessMode: accessModeValue
+      lastTransitionTime: "2006-01-01T01:01:01Z"
+      message: messageValue
+      reason: reasonValue
+      status: statusValue
+      volumeMode: volumeModeValue
+    name: nameValue

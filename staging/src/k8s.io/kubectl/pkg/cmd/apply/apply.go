@@ -23,7 +23,7 @@ import (
 	"net/http"
 
 	"github.com/spf13/cobra"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -48,7 +48,6 @@ import (
 	"k8s.io/kubectl/pkg/scheme"
 	"k8s.io/kubectl/pkg/util"
 	"k8s.io/kubectl/pkg/util/i18n"
-	"k8s.io/kubectl/pkg/util/openapi"
 	"k8s.io/kubectl/pkg/util/prune"
 	"k8s.io/kubectl/pkg/util/templates"
 	"k8s.io/kubectl/pkg/validation"
@@ -105,8 +104,7 @@ type ApplyOptions struct {
 	Builder             *resource.Builder
 	Mapper              meta.RESTMapper
 	DynamicClient       dynamic.Interface
-	OpenAPIGetter       openapi.OpenAPIResourcesGetter
-	OpenAPIV3Root       openapi3.Root
+	OpenAPIV3Root       openapi3.RootAndResources
 
 	Namespace        string
 	EnforceNamespace bool
@@ -283,12 +281,12 @@ func (flags *ApplyFlags) ToOptions(f cmdutil.Factory, cmd *cobra.Command, baseNa
 		return nil, err
 	}
 
-	var openAPIV3Root openapi3.Root
+	var openAPIV3Root openapi3.RootAndResources
 	openAPIV3Client, err := f.OpenAPIV3Client()
 	if err == nil {
-		openAPIV3Root = openapi3.NewRoot(openAPIV3Client)
+		openAPIV3Root = openapi3.NewRootAndResources(openAPIV3Client)
 	} else {
-		klog.V(4).Infof("warning: OpenAPI V3 Patch is enabled but is unable to be loaded. Will fall back to OpenAPI V2")
+		klog.V(4).Infof("warning: OpenAPI V3 Patch is enabled but is unable to be loaded")
 	}
 
 	validationDirective, err := cmdutil.GetValidationDirective(cmd)
@@ -367,7 +365,6 @@ func (flags *ApplyFlags) ToOptions(f cmdutil.Factory, cmd *cobra.Command, baseNa
 		Builder:             builder,
 		Mapper:              mapper,
 		DynamicClient:       dynamicClient,
-		OpenAPIGetter:       f,
 		OpenAPIV3Root:       openAPIV3Root,
 
 		IOStreams: flags.IOStreams,

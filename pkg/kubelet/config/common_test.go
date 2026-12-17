@@ -25,9 +25,11 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -36,7 +38,9 @@ import (
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	"k8s.io/kubernetes/pkg/apis/core"
+	k8s_api_v1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/apis/core/validation"
+	schedulingapi "k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/securitycontext"
 	"k8s.io/utils/ptr"
@@ -417,5 +421,175 @@ func TestStaticPodNameGenerate(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestDecodeSinglePodTerminationGracePeriodSeconds ensures
+// a negative TerminationGracePeriodSeconds is clamped.
+func TestDecodeSinglePodTerminationGracePeriodSeconds(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	grace := int64(-1)
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", UID: "12345", Namespace: "mynamespace"},
+		Spec: v1.PodSpec{
+			RestartPolicy:                 v1.RestartPolicyAlways,
+			DNSPolicy:                     v1.DNSClusterFirst,
+			TerminationGracePeriodSeconds: &grace,
+			Containers: []v1.Container{{
+				Name:                     "image",
+				Image:                    "test/image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePath:   "/dev/termination-log",
+				TerminationMessagePolicy: v1.TerminationMessageReadFile,
+			}},
+		},
+	}
+	json, err := runtime.Encode(clientscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion), pod)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	parsed, podOut, err := tryDecodeSinglePod(logger, json, noDefault)
+	if !parsed || err != nil {
+		t.Fatalf("parsed=%v, unexpected error: %v", parsed, err)
+	}
+	if podOut.Spec.TerminationGracePeriodSeconds == nil || *podOut.Spec.TerminationGracePeriodSeconds != 1 {
+		t.Errorf("expected negative grace period clamped to 1 by decode defaulting, got %v", podOut.Spec.TerminationGracePeriodSeconds)
+	}
+}
+
+func TestGetStaticPodPriorityWarning(t *testing.T) {
+	testCases := []struct {
+		podName           string
+		priority          *int32
+		priorityClassName string
+		shouldWarn        bool
+		warning           string
+	}{
+		{
+			podName:           "static-pod-with-priorityclassname-and-nil-priority",
+			priority:          nil,
+			priorityClassName: "invalid-priority-class-name",
+			shouldWarn:        true,
+			warning:           "Static pod has priorityClassName and nil priority. Kubelet will not use priorityClassName, and mirror pod creation may fail.",
+		},
+		{
+			podName:           "static-pod-with-priority-without-priorityclassname",
+			priority:          ptr.To[int32](2000001000),
+			priorityClassName: "",
+			shouldWarn:        true,
+			warning:           "Static pod has priority without priorityClassName. Mirror pod creation may fail if the default priority class doesn't match the given priority.",
+		},
+		{
+			podName:           "static-pod-with-priority-and-priorityclassname",
+			priority:          ptr.To[int32](2000001000),
+			priorityClassName: "system-node-critical",
+			shouldWarn:        false,
+			warning:           "",
+		},
+		{
+			podName:           "static-pod-with-invalid-priority",
+			priority:          ptr.To[int32](0),
+			priorityClassName: "",
+			shouldWarn:        true,
+			warning:           "Static pod has priority without priorityClassName. Mirror pod creation may fail if the default priority class doesn't match the given priority.",
+		},
+		{
+			podName:           "static-pod-with-invalid-priorityclassname",
+			priority:          ptr.To[int32](2000001000),
+			priorityClassName: "invalid-priority-class-name",
+			shouldWarn:        true,
+			warning:           fmt.Sprintf("Static pod has a priority other than %d or a priorityClassName other than %s. Mirror pod may be attempted to be evicted from the node ineffectively.", nodeCriticalPriority, schedulingapi.SystemNodeCritical),
+		},
+	}
+
+	for _, tc := range testCases {
+		pod := &v1.Pod{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: "",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				UID:       "12345",
+				Namespace: "mynamespace",
+			},
+			Spec: v1.PodSpec{
+				RestartPolicy:     v1.RestartPolicyNever,
+				Priority:          tc.priority,
+				PriorityClassName: tc.priorityClassName,
+				Containers: []v1.Container{{
+					Name:  "image",
+					Image: "test/image",
+				}},
+			},
+		}
+		internalPod := &core.Pod{}
+		if err := k8s_api_v1.Convert_v1_Pod_To_core_Pod(pod, internalPod, nil); err != nil {
+			t.Fatalf("%s: Cannot convert pod %#v, %#v", tc.podName, pod, err)
+		}
+
+		warning := getStaticPodPriorityWarning(internalPod)
+		if tc.shouldWarn && warning != tc.warning {
+			t.Errorf("unexpected error: %v (%s)", warning, pod)
+		}
+	}
+}
+
+func TestValidateStaticPodPIDLimit(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, true)
+	logger, _ := ktesting.NewTestContext(t)
+	fldPath := field.NewPath("spec", "resources", "limits").Key("pids")
+	matcher := field.ErrorMatcher{}.ByType().ByField().ByDetailSubstring()
+	for _, tc := range []struct {
+		limit   string
+		wantErr string
+	}{
+		{limit: "64", wantErr: "pids limit must be between 128 and 16384"},
+		{limit: "128"},
+		{limit: "16384"},
+		{limit: "32768", wantErr: "pids limit must be between 128 and 16384"},
+		{limit: "128500m", wantErr: "must be an integer"},
+	} {
+		t.Run(tc.limit, func(t *testing.T) {
+			pod := podtest.MakePod("test",
+				podtest.SetPodResources(&core.ResourceRequirements{
+					Limits: core.ResourceList{core.ResourcePID: resource.MustParse(tc.limit)},
+				}),
+			)
+			var wantErrs field.ErrorList
+			if tc.wantErr != "" {
+				wantErrs = field.ErrorList{field.Invalid(fldPath, tc.limit, tc.wantErr)}
+			}
+			matcher.Test(t, wantErrs, validateStaticPod(logger, pod))
+		})
+	}
+}
+
+func TestDecodeStaticPodRunsDeclarativeValidation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EvictionRequestAPI, true)
+	logger, _ := ktesting.NewTestContext(t)
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "mynamespace"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "image", Image: "test/image"}},
+			// Only declarative validation enforces the priority bounds.
+			EvictionResponders: []v1.EvictionResponder{{Name: "acme.io/foo", Priority: new(int32(100001))}},
+		},
+	}
+	const wantErr = "spec.evictionResponders[0].priority"
+
+	single, err := runtime.Encode(clientscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion), pod)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, _, err := tryDecodeSinglePod(logger, single, noDefault); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("tryDecodeSinglePod: got error %v, want one containing %q", err, wantErr)
+	}
+
+	list, err := runtime.Encode(clientscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion), &v1.PodList{Items: []v1.Pod{*pod}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, _, err := tryDecodePodList(logger, list, noDefault); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("tryDecodePodList: got error %v, want one containing %q", err, wantErr)
 	}
 }

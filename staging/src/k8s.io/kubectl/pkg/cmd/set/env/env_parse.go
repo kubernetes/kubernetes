@@ -114,14 +114,20 @@ func readEnv(r io.Reader, envVarType string) ([]v1.EnvVar, error) {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		envSpec := scanner.Text()
-		if pos := strings.Index(envSpec, "#"); pos != -1 {
-			envSpec = envSpec[:pos]
+		// Only whole lines starting with '#' are comments, matching
+		// "kubectl create configmap --from-env-file". A '#' anywhere else
+		// is part of the value, e.g. TOKEN=ab#cd.
+		if strings.HasPrefix(strings.TrimSpace(envSpec), "#") {
+			continue
 		}
 
 		if strings.Contains(envSpec, "=") {
 			parts := strings.SplitN(envSpec, "=", 2)
 			if len(parts) != 2 {
 				return nil, fmt.Errorf("invalid %s: %v", envVarType, envSpec)
+			}
+			if errs := validation.IsEnvVarName(parts[0]); len(errs) != 0 {
+				return nil, fmt.Errorf("%q is not a valid key name: %s", parts[0], strings.Join(errs, ";"))
 			}
 			env = append(env, v1.EnvVar{
 				Name:  parts[0],

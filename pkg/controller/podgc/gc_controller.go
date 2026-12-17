@@ -74,6 +74,7 @@ func NewPodGC(ctx context.Context, kubeClient clientset.Interface, podInformer c
 // This function is only intended for integration tests
 func NewPodGCInternal(ctx context.Context, kubeClient clientset.Interface, podInformer coreinformers.PodInformer,
 	nodeInformer coreinformers.NodeInformer, terminatedPodThreshold int, gcCheckPeriod, quarantineTime time.Duration) *PodGCController {
+
 	gcc := &PodGCController{
 		kubeClient:             kubeClient,
 		terminatedPodThreshold: terminatedPodThreshold,
@@ -81,9 +82,12 @@ func NewPodGCInternal(ctx context.Context, kubeClient clientset.Interface, podIn
 		podListerSynced:        podInformer.Informer().HasSynced,
 		nodeLister:             nodeInformer.Lister(),
 		nodeListerSynced:       nodeInformer.Informer().HasSynced,
-		nodeQueue:              workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "orphaned_pods_nodes"}),
-		gcCheckPeriod:          gcCheckPeriod,
-		quarantineTime:         quarantineTime,
+		nodeQueue: workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{
+			Logger: new(klog.FromContext(ctx)),
+			Name:   "orphaned_pods_nodes",
+		}),
+		gcCheckPeriod:  gcCheckPeriod,
+		quarantineTime: quarantineTime,
 	}
 
 	// Register prometheus metrics
@@ -252,7 +256,7 @@ func (gcc *PodGCController) gcOrphaned(ctx context.Context, pods []*v1.Pod, node
 		logger.V(2).Info("Found orphaned Pod assigned to the Node, deleting", "pod", klog.KObj(pod), "node", klog.KRef("", pod.Spec.NodeName))
 		condition := &v1.PodCondition{
 			Type:               v1.DisruptionTarget,
-			ObservedGeneration: apipod.CalculatePodConditionObservedGeneration(&pod.Status, pod.Generation, v1.DisruptionTarget),
+			ObservedGeneration: pod.Generation,
 			Status:             v1.ConditionTrue,
 			Reason:             "DeletionByPodGC",
 			Message:            "PodGC: node no longer exists",
@@ -354,7 +358,7 @@ func (gcc *PodGCController) markFailedAndDeletePodWithCondition(ctx context.Cont
 	if pod.Status.Phase != v1.PodSucceeded && pod.Status.Phase != v1.PodFailed {
 		newStatus := pod.Status.DeepCopy()
 		newStatus.Phase = v1.PodFailed
-		newStatus.ObservedGeneration = apipod.CalculatePodStatusObservedGeneration(pod)
+		newStatus.ObservedGeneration = pod.Generation
 		if condition != nil {
 			apipod.UpdatePodCondition(newStatus, condition)
 		}
@@ -362,5 +366,11 @@ func (gcc *PodGCController) markFailedAndDeletePodWithCondition(ctx context.Cont
 			return err
 		}
 	}
-	return gcc.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+	// The pod comes from the informer cache and may have been replaced by a pod
+	// with the same name (for example a StatefulSet pod) before this delete,
+	// whether or not the status patch above ran. Pin the delete to the UID PodGC
+	// observed.
+	opts := metav1.NewDeleteOptions(0)
+	opts.Preconditions = metav1.NewUIDPreconditions(string(pod.UID))
+	return gcc.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, *opts)
 }

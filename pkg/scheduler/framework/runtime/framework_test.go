@@ -20,15 +20,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"go.uber.org/goleak"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +41,7 @@ import (
 	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics/testutil"
+	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
@@ -68,11 +72,17 @@ const (
 	bindPlugin                        = "bind-plugin"
 	testCloseErrorPlugin              = "test-close-error-plugin"
 	placementGeneratePlugin           = "placement-generate-plugin"
+	placementGeneratePlugin2          = "placement-generate-plugin-2"
 	defaultPreemptionPlugin           = names.DefaultPreemption
+	postFilterOnlyPlugin1             = "post-filter-only-plugin-1"
+	postFilterOnlyPlugin2             = "post-filter-only-plugin-2"
+	filterAndPostFilterPlugin         = "filter-and-post-filter-plugin"
+	bothPostFilterPlugin              = "post-filter-and-pod-group-post-filter-plugin"
 
-	testProfileName              = "test-profile"
-	testPercentageOfNodesToScore = 35
-	nodeName                     = "testNode"
+	testProfileName                   = "test-profile"
+	testPercentageOfNodesToScore      = 35
+	testPercentageOfPlacementsToScore = 10
+	nodeName                          = "testNode"
 
 	injectReason       = "injected status"
 	injectFilterReason = "injected filter status"
@@ -190,7 +200,6 @@ type PluginNotImplementingScore struct{}
 func (pl *PluginNotImplementingScore) Name() string {
 	return pluginNotImplementingScore
 }
-
 func newTestPlugin(_ context.Context, injArgs runtime.Object, f fwk.Handle) (fwk.Plugin, error) {
 	return &TestPlugin{name: testPlugin}, nil
 }
@@ -228,7 +237,7 @@ func (pl *TestPlugin) PreFilter(ctx context.Context, state fwk.CycleState, p *v1
 	return pl.inj.PreFilterResult, fwk.NewStatus(fwk.Code(pl.inj.PreFilterStatus), injectReason)
 }
 
-func (pl *TestPlugin) PlacementFeasible(ctx context.Context, state fwk.PlacementCycleState, podGroup fwk.PodGroupInfo) *fwk.Status {
+func (pl *TestPlugin) PlacementFeasible(ctx context.Context, placementCycleState fwk.PlacementCycleState, podGroup fwk.PodGroupInfo, args fwk.PlacementProgress) *fwk.Status {
 	return fwk.NewStatus(fwk.Code(pl.inj.PlacementFeasibleStatus), injectReason)
 }
 
@@ -286,8 +295,12 @@ func (pl *TestPlugin) PlacementScoreExtensions() fwk.PlacementScoreExtensions {
 	return nil
 }
 
-func (pl *TestPlugin) PodGroupPostFilter(ctx context.Context, pg *v1alpha3.PodGroup, pods []*v1.Pod, pgSchedulingFunc framework.PodGroupSchedulingFunc) (*framework.PodGroupPostFilterResult, *fwk.Status) {
-	return nil, nil
+func (pl *TestPlugin) PodGroupPostFilter(ctx context.Context, state fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+	return pl.inj.PodGroupPostFilterResult, fwk.NewStatus(fwk.Code(pl.inj.PodGroupPostFilterStatus), injectReason)
+}
+
+func (pl *TestPlugin) RankNodes(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]framework.NodeWithRank, *fwk.Status) {
+	return nil, fwk.NewStatus(fwk.Code(pl.inj.RankNodesStatus), injectReason)
 }
 
 func newTestCloseErrorPlugin(_ context.Context, injArgs runtime.Object, f fwk.Handle) (fwk.Plugin, error) {
@@ -440,8 +453,9 @@ func (t TestBindPlugin) Bind(ctx context.Context, state fwk.CycleState, p *v1.Po
 
 // TestPlacementGeneratePlugin only implements GeneratePlacements extension point.
 type TestPlacementGeneratePlugin struct {
-	name string
-	inj  injectedResult
+	name       string
+	inj        injectedResult
+	generateFn func(fwk.PodGroupCycleState, *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status)
 }
 
 func (pl *TestPlacementGeneratePlugin) Name() string {
@@ -449,6 +463,9 @@ func (pl *TestPlacementGeneratePlugin) Name() string {
 }
 
 func (pl *TestPlacementGeneratePlugin) GeneratePlacements(ctx context.Context, state fwk.PodGroupCycleState, podGroup fwk.PodGroupInfo, parentPlacement *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+	if pl.generateFn != nil {
+		return pl.generateFn(state, parentPlacement)
+	}
 	return &fwk.GeneratePlacementsResult{Placements: pl.inj.GeneratePlacementsResult}, fwk.NewStatus(fwk.Code(pl.inj.GeneratePlacementsStatus), injectReason)
 }
 
@@ -457,7 +474,15 @@ func newTestPlacementGeneratePlugin(_ context.Context, injArgs runtime.Object, _
 	if err := DecodeInto(injArgs, &inj); err != nil {
 		return nil, err
 	}
-	return &TestPlacementGeneratePlugin{placementGeneratePlugin, inj}, nil
+	return &TestPlacementGeneratePlugin{name: placementGeneratePlugin, inj: inj}, nil
+}
+
+func newTestPlacementGeneratePlugin2(_ context.Context, injArgs runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+	var inj injectedResult
+	if err := DecodeInto(injArgs, &inj); err != nil {
+		return nil, err
+	}
+	return &TestPlacementGeneratePlugin{name: placementGeneratePlugin2, inj: inj}, nil
 }
 
 // nolint:errcheck   // Ignore the error returned by Register as before
@@ -474,8 +499,13 @@ var registry = func() Registry {
 	r.Register(bindPlugin, newBindPlugin)
 	r.Register(testCloseErrorPlugin, newTestCloseErrorPlugin)
 	r.Register(placementGeneratePlugin, newTestPlacementGeneratePlugin)
+	r.Register(placementGeneratePlugin2, newTestPlacementGeneratePlugin2)
 	r.Register(placementScorePlugin1, newPlacementScorePluginFactory(placementScorePlugin1))
-	r.Register(defaultPreemptionPlugin, newTestPlugin)
+	r.Register(defaultPreemptionPlugin, newMockDefaultPreemptionPlugin)
+	r.Register(postFilterOnlyPlugin1, newPostFilterOnlyPluginFactory(postFilterOnlyPlugin1))
+	r.Register(postFilterOnlyPlugin2, newPostFilterOnlyPluginFactory(postFilterOnlyPlugin2))
+	r.Register(filterAndPostFilterPlugin, newFilterAndPostFilterPlugin)
+	r.Register(bothPostFilterPlugin, newBothPostFilterPlugin)
 	return r
 }()
 
@@ -619,34 +649,6 @@ func TestNewFrameworkErrors(t *testing.T) {
 			},
 			wantErr: "repeated config for plugin",
 		},
-		{
-			name: "more than one PlacementGeneratePlugin",
-			plugins: &config.Plugins{
-				QueueSort: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: queueSortPlugin},
-					},
-				},
-				Bind: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: bindPlugin},
-					},
-				},
-				PlacementGenerate: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: testPlugin},
-						{Name: placementGeneratePlugin},
-					},
-				},
-			},
-			pluginCfg: []config.PluginConfig{
-				{Name: queueSortPlugin},
-				{Name: bindPlugin},
-				{Name: testPlugin},
-				{Name: placementGeneratePlugin},
-			},
-			wantErr: "at most one placement generate plugin is allowed",
-		},
 	}
 
 	for _, tc := range tests {
@@ -666,245 +668,599 @@ func TestNewFrameworkErrors(t *testing.T) {
 	}
 }
 
-func TestNewFramework_PlacementFeasible(t *testing.T) {
+// TestNewFramework_MultiplePlacementGenerate verifies that registering more than one
+// PlacementGenerate plugin is allowed (it used to be rejected at construction time).
+func TestNewFramework_MultiplePlacementGenerate(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	profile := &config.KubeSchedulerProfile{
+		Plugins: &config.Plugins{
+			QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: queueSortPlugin}}},
+			Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: bindPlugin}}},
+			PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{
+				{Name: placementGeneratePlugin},
+				{Name: placementGeneratePlugin2},
+			}},
+		},
+		PluginConfig: []config.PluginConfig{
+			{Name: queueSortPlugin},
+			{Name: bindPlugin},
+			{Name: placementGeneratePlugin},
+			{Name: placementGeneratePlugin2},
+		},
+	}
+
+	fw, err := NewFramework(ctx, registry, profile)
+	if err != nil {
+		t.Fatalf("NewFramework with two PlacementGenerate plugins failed: %v", err)
+	}
+	impl, ok := fw.(*frameworkImpl)
+	if !ok {
+		t.Fatalf("expected *frameworkImpl, got %T", fw)
+	}
+	if got := len(impl.placementGeneratePlugins); got != 2 {
+		t.Errorf("expected 2 PlacementGenerate plugins, got %d", got)
+	}
+}
+
+func TestPodGroupPostFilterPlugins(t *testing.T) {
+	tests := []struct {
+		name                   string
+		plugins                *config.Plugins
+		wantPodGroupPostFilter bool
+		expectError            bool
+	}{
+		{
+			name: "should fill pod group post filter when explicitly configured with default preemption",
+			plugins: &config.Plugins{
+				QueueSort: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: queueSortPlugin},
+					},
+				},
+				Bind: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: bindPlugin},
+					},
+				},
+				PostFilter: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: defaultPreemptionPlugin},
+					},
+				},
+				PodGroupPostFilter: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: defaultPreemptionPlugin},
+					},
+				},
+			},
+			wantPodGroupPostFilter: true,
+		},
+		{
+			name: "should not fill pod group post filter when not configured",
+			plugins: &config.Plugins{
+				QueueSort: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: queueSortPlugin},
+					},
+				},
+				Bind: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: bindPlugin},
+					},
+				},
+				PostFilter: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: defaultPreemptionPlugin},
+					},
+				},
+			},
+			wantPodGroupPostFilter: false,
+		},
+		{
+			name: "should fail framework initialization when configured plugin does not implement PodGroupPostFilterPlugin interface",
+			plugins: &config.Plugins{
+				QueueSort: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: queueSortPlugin},
+					},
+				},
+				Bind: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: bindPlugin},
+					},
+				},
+				PodGroupPostFilter: config.PluginSet{
+					Enabled: []config.Plugin{
+						{Name: bindPlugin},
+					},
+				},
+			},
+			expectError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			profile := &config.KubeSchedulerProfile{
+				Plugins: tc.plugins,
+			}
+			f, err := NewFramework(ctx, registry, profile)
+			if tc.expectError {
+				if err == nil {
+					t.Errorf("Expected framework initialization to fail, but it succeeded")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected framework initialization error: %v", err)
+			}
+
+			if tc.wantPodGroupPostFilter && len(f.(*frameworkImpl).podGroupPostFilterPlugins) != 1 {
+				t.Errorf("Expected 1 pod group post filter plugin, got %d", len(f.(*frameworkImpl).podGroupPostFilterPlugins))
+			}
+			if !tc.wantPodGroupPostFilter && len(f.(*frameworkImpl).podGroupPostFilterPlugins) != 0 {
+				t.Errorf("Expected 0 pod group post filter plugin, got %d", len(f.(*frameworkImpl).podGroupPostFilterPlugins))
+			}
+		})
+	}
+}
+
+func TestPostFilterWithoutPodGroupPostFilterWarning(t *testing.T) {
+	const (
+		wantNotImplementedMsg = "PostFilter plugin does not implement PodGroupPostFilterPlugin; it will not be run for PodGroups or CompositePodGroups"
+		wantNotEnabledMsg     = "PostFilter plugin implements PodGroupPostFilterPlugin but is not enabled; it will not be run for PodGroups or CompositePodGroups"
+	)
 	tests := []struct {
 		name                       string
 		genericWorkloadEnabled     bool
-		registerGangScheduling     bool
-		placementFeasibleFulfilled bool
-		wantErr                    string
-		wantPlacementFeasible      bool
+		multiPointPlugins          []config.Plugin
+		filterPlugins              []config.Plugin
+		postFilterPlugins          []config.Plugin
+		podGroupPostFilterPlugins  []config.Plugin
+		podGroupPostFilterDisabled []config.Plugin
+		wantErrorLogs              []ktesting.LogEntry
 	}{
 		{
-			name:                       "GenericWorkload enabled, GangScheduling does not fulfill PlacementFeasiblePlugin interface",
-			genericWorkloadEnabled:     true,
-			registerGangScheduling:     true,
-			placementFeasibleFulfilled: false,
-			wantErr:                    "GenericWorkload is enabled, but GangScheduling plugin does not fulfill PlacementFeasiblePlugin interface",
-		},
-		{
-			name:                       "GenericWorkload disabled, GangScheduling does not fulfill PlacementFeasiblePlugin interface",
-			genericWorkloadEnabled:     false,
-			registerGangScheduling:     true,
-			placementFeasibleFulfilled: false,
-			wantPlacementFeasible:      false,
-		},
-		{
-			name:                   "GenericWorkload enabled, GangScheduling plugin not present",
+			name:                   "GenericWorkload enabled, PostFilter plugin is also enabled at PodGroupPostFilter",
 			genericWorkloadEnabled: true,
-			registerGangScheduling: false,
-			wantPlacementFeasible:  false,
+			postFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
+			podGroupPostFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
 		},
 		{
-			name:                       "GenericWorkload enabled, GangScheduling fulfills PlacementFeasiblePlugin interface",
-			genericWorkloadEnabled:     true,
-			registerGangScheduling:     true,
-			placementFeasibleFulfilled: true,
-			wantPlacementFeasible:      true,
+			name:                   "GenericWorkload enabled, PostFilter plugin implementing PodGroupPostFilterPlugin is enabled only at PostFilter",
+			genericWorkloadEnabled: true,
+			postFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
+			wantErrorLogs: []ktesting.LogEntry{
+				{Type: ktesting.LogError, Message: wantNotEnabledMsg, ParameterKVList: []any{"plugin", defaultPreemptionPlugin, "profile", testProfileName}},
+			},
 		},
 		{
-			name:                       "GenericWorkload disabled, GangScheduling fulfills PlacementFeasiblePlugin interface",
-			genericWorkloadEnabled:     false,
-			registerGangScheduling:     true,
-			placementFeasibleFulfilled: true,
-			wantPlacementFeasible:      false,
+			name:                   "GenericWorkload enabled, PostFilter plugin does not implement PodGroupPostFilterPlugin",
+			genericWorkloadEnabled: true,
+			postFilterPlugins: []config.Plugin{
+				{Name: postFilterOnlyPlugin1},
+			},
+			wantErrorLogs: []ktesting.LogEntry{
+				{Type: ktesting.LogError, Message: wantNotImplementedMsg, ParameterKVList: []any{"plugin", postFilterOnlyPlugin1, "profile", testProfileName}},
+			},
+		},
+		{
+			name:                   "GenericWorkload enabled, multiple PostFilter plugins with and without PodGroupPostFilterPlugin",
+			genericWorkloadEnabled: true,
+			postFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+				{Name: postFilterOnlyPlugin1},
+				{Name: postFilterOnlyPlugin2},
+			},
+			podGroupPostFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
+			wantErrorLogs: []ktesting.LogEntry{
+				{Type: ktesting.LogError, Message: wantNotImplementedMsg, ParameterKVList: []any{"plugin", postFilterOnlyPlugin1, "profile", testProfileName}},
+				{Type: ktesting.LogError, Message: wantNotImplementedMsg, ParameterKVList: []any{"plugin", postFilterOnlyPlugin2, "profile", testProfileName}},
+			},
+		},
+		{
+			name:                   "GenericWorkload disabled, PostFilter plugin is also enabled at PodGroupPostFilter",
+			genericWorkloadEnabled: false,
+			postFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
+			podGroupPostFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
+		},
+		{
+			name:                   "GenericWorkload disabled, PostFilter plugin implementing PodGroupPostFilterPlugin is enabled only at PostFilter",
+			genericWorkloadEnabled: false,
+			postFilterPlugins: []config.Plugin{
+				{Name: defaultPreemptionPlugin},
+			},
+		},
+		{
+			name:                   "GenericWorkload disabled, PostFilter plugin does not implement PodGroupPostFilterPlugin",
+			genericWorkloadEnabled: false,
+			postFilterPlugins: []config.Plugin{
+				{Name: postFilterOnlyPlugin1},
+			},
+		},
+		{
+			name:                   "GenericWorkload enabled, MultiPoint plugin does not implement PodGroupPostFilterPlugin",
+			genericWorkloadEnabled: true,
+			multiPointPlugins: []config.Plugin{
+				{Name: postFilterOnlyPlugin1},
+				{Name: bothPostFilterPlugin},
+			},
+			wantErrorLogs: []ktesting.LogEntry{
+				{Type: ktesting.LogError, Message: wantNotImplementedMsg, ParameterKVList: []any{"plugin", postFilterOnlyPlugin1, "profile", testProfileName}},
+			},
+		},
+		{
+			name:                   "GenericWorkload enabled, MultiPoint plugin disabled at PodGroupPostFilter",
+			genericWorkloadEnabled: true,
+			multiPointPlugins: []config.Plugin{
+				{Name: bothPostFilterPlugin},
+			},
+			podGroupPostFilterDisabled: []config.Plugin{
+				{Name: bothPostFilterPlugin},
+			},
+			wantErrorLogs: []ktesting.LogEntry{
+				{Type: ktesting.LogError, Message: wantNotEnabledMsg, ParameterKVList: []any{"plugin", bothPostFilterPlugin, "profile", testProfileName}},
+			},
+		},
+		{
+			name:                   "GenericWorkload enabled, plugin implementing PostFilter is enabled only at Filter",
+			genericWorkloadEnabled: true,
+			filterPlugins: []config.Plugin{
+				{Name: filterAndPostFilterPlugin},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, tc.genericWorkloadEnabled)
+
+			logger := ktesting.NewLogger(t, ktesting.NewConfig(ktesting.BufferLogs(true)))
+			ctx, cancel := context.WithCancel(klog.NewContext(context.Background(), logger))
+			defer cancel()
+
+			profile := config.KubeSchedulerProfile{
+				SchedulerName: testProfileName,
+				Plugins: &config.Plugins{
+					MultiPoint: config.PluginSet{
+						Enabled: tc.multiPointPlugins,
+					},
+					Filter: config.PluginSet{
+						Enabled: tc.filterPlugins,
+					},
+					PostFilter: config.PluginSet{
+						Enabled: tc.postFilterPlugins,
+					},
+					PodGroupPostFilter: config.PluginSet{
+						Enabled:  tc.podGroupPostFilterPlugins,
+						Disabled: tc.podGroupPostFilterDisabled,
+					},
+				},
+			}
+			if _, err := newFrameworkWithQueueSortAndBind(ctx, registry, profile); err != nil {
+				t.Fatalf("Unexpected framework initialization error: %v", err)
+			}
+			var gotErrorLogs []ktesting.LogEntry
+			for _, entry := range logger.GetSink().(ktesting.Underlier).GetBuffer().Data() {
+				if entry.Type == ktesting.LogError {
+					gotErrorLogs = append(gotErrorLogs, entry)
+				}
+			}
+			if diff := cmp.Diff(tc.wantErrorLogs, gotErrorLogs, cmpopts.IgnoreFields(ktesting.LogEntry{}, "Timestamp")); diff != "" {
+				t.Errorf("Unexpected error logs (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type testPostFilterOnlyPlugin struct {
+	name string
+}
+
+func (pl *testPostFilterOnlyPlugin) Name() string {
+	return pl.name
+}
+
+func (pl *testPostFilterOnlyPlugin) PostFilter(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ fwk.NodeToStatusReader) (*fwk.PostFilterResult, *fwk.Status) {
+	return nil, nil
+}
+
+var _ fwk.PostFilterPlugin = &testPostFilterOnlyPlugin{}
+
+func newPostFilterOnlyPluginFactory(name string) func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+	return func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+		return &testPostFilterOnlyPlugin{name: name}, nil
+	}
+}
+
+// testFilterAndPostFilterPlugin implements FilterPlugin and PostFilterPlugin, but not PodGroupPostFilterPlugin.
+type testFilterAndPostFilterPlugin struct {
+	testPostFilterOnlyPlugin
+}
+
+func (pl *testFilterAndPostFilterPlugin) Filter(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ fwk.NodeInfo) *fwk.Status {
+	return nil
+}
+
+var (
+	_ fwk.FilterPlugin     = &testFilterAndPostFilterPlugin{}
+	_ fwk.PostFilterPlugin = &testFilterAndPostFilterPlugin{}
+)
+
+func newFilterAndPostFilterPlugin(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+	return &testFilterAndPostFilterPlugin{testPostFilterOnlyPlugin: testPostFilterOnlyPlugin{name: filterAndPostFilterPlugin}}, nil
+}
+
+// testBothPostFilterPlugin implements PostFilterPlugin and PodGroupPostFilterPlugin only, so
+// MultiPoint expansion does not add it to QueueSort or Bind.
+type testBothPostFilterPlugin struct {
+	testPostFilterOnlyPlugin
+}
+
+func (pl *testBothPostFilterPlugin) PodGroupPostFilter(_ context.Context, _ fwk.PodGroupCycleState, _ fwk.PodGroupInfo, _ fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+	return nil, nil
+}
+
+var _ fwk.PodGroupPostFilterPlugin = &testBothPostFilterPlugin{}
+
+func newBothPostFilterPlugin(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+	return &testBothPostFilterPlugin{testPostFilterOnlyPlugin: testPostFilterOnlyPlugin{name: bothPostFilterPlugin}}, nil
+}
+
+// mockDefaultPreemptionPlugin is used to simulate a default preemption plugin that implements PodGroupPostFilterPlugin
+type mockDefaultPreemptionPlugin struct {
+	TestPlugin
+}
+
+func (pl *mockDefaultPreemptionPlugin) PodGroupPostFilter(ctx context.Context, state fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+	return nil, nil
+}
+
+func newMockDefaultPreemptionPlugin(_ context.Context, injArgs runtime.Object, f fwk.Handle) (fwk.Plugin, error) {
+	return &mockDefaultPreemptionPlugin{TestPlugin: TestPlugin{name: defaultPreemptionPlugin}}, nil
+}
+
+func TestRunPodGroupPostFilterPlugins(t *testing.T) {
+	pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "p1"}}
+	tests := []struct {
+		name                string
+		podGroupInfo        *framework.QueuedPodGroupInfo
+		plugins             []*TestPlugin
+		featureFlagEnabeled bool
+		expectedStatus      *fwk.Status
+		expectedResult      *fwk.PodGroupPostFilterResult
+	}{
+		{
+			name:                "no registered plugins",
+			podGroupInfo:        newQueuedPodGroupInfoForTest("default", "pg1"),
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.Unschedulable),
+		},
+		{
+			name:                "generic workload feature is disabled",
+			podGroupInfo:        newQueuedPodGroupInfoForTest("default", "pg1"),
+			featureFlagEnabeled: false,
+			expectedStatus:      fwk.NewStatus(fwk.Unschedulable, "generic workload feature is disabled, cannot perform PodGroupPostFilter"),
+		},
+		{
+			name:         "first plugin returns error",
+			podGroupInfo: newQueuedPodGroupInfoForTest("default", "pg1"),
+			plugins: []*TestPlugin{
+				{
+					name: "plugin1",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Error),
+					},
+				},
+			},
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.Error, "error in \"plugin1\" PodGroupPostFilter plugins: "+injectReason).WithPlugin("plugin1"),
+		},
+		{
+			name:         "first plugin returns non supported status: Skip",
+			podGroupInfo: newQueuedPodGroupInfoForTest("default", "pg1"),
+			plugins: []*TestPlugin{
+				{
+					name: "plugin1",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Skip),
+					},
+				},
+			},
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.Error, "error in \"plugin1\" PodGroupPostFilter plugins: "+injectReason).WithPlugin("plugin1"),
+		},
+		{
+			name:         "first plugin returns success",
+			podGroupInfo: newQueuedPodGroupInfoForTest("default", "pg1"),
+			plugins: []*TestPlugin{
+				{
+					name: "plugin1",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Success),
+						PodGroupPostFilterResult: &fwk.PodGroupPostFilterResult{
+							NominatingInfos: map[types.NamespacedName]*fwk.NominatingInfo{
+								{Namespace: pod1.Namespace, Name: pod1.Name}: {NominatedNodeName: "node1"},
+							},
+						},
+					},
+				},
+				{
+					name: "plugin2",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Unschedulable),
+					},
+				},
+			},
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.Success, injectReason),
+			expectedResult: &fwk.PodGroupPostFilterResult{
+				NominatingInfos: map[types.NamespacedName]*fwk.NominatingInfo{
+					{Namespace: pod1.Namespace, Name: pod1.Name}: {NominatedNodeName: "node1"},
+				},
+			},
+		},
+		{
+			name:         "first plugin returns UnschedulableAndUnresolvable",
+			podGroupInfo: newQueuedPodGroupInfoForTest("default", "pg1"),
+			plugins: []*TestPlugin{
+				{
+					name: "plugin1",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.UnschedulableAndUnresolvable),
+					},
+				},
+				{
+					name: "plugin2",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Success),
+					},
+				},
+			},
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.UnschedulableAndUnresolvable, injectReason).WithPlugin("plugin1"),
+		},
+		{
+			name:         "first plugin returns Unschedulable, second returns success",
+			podGroupInfo: newQueuedPodGroupInfoForTest("default", "pg1"),
+			plugins: []*TestPlugin{
+				{
+					name: "plugin1",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Unschedulable),
+					},
+				},
+				{
+					name: "plugin2",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Success),
+						PodGroupPostFilterResult: &fwk.PodGroupPostFilterResult{
+							NominatingInfos: map[types.NamespacedName]*fwk.NominatingInfo{
+								{Namespace: pod1.Namespace, Name: pod1.Name}: {NominatedNodeName: "node2"},
+							},
+						},
+					},
+				},
+			},
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.Success, injectReason),
+			expectedResult: &fwk.PodGroupPostFilterResult{
+				NominatingInfos: map[types.NamespacedName]*fwk.NominatingInfo{
+					{Namespace: pod1.Namespace, Name: pod1.Name}: {NominatedNodeName: "node2"},
+				},
+			},
+		},
+		{
+			name:         "all plugins return Unschedulable, aggregate reasons",
+			podGroupInfo: newQueuedPodGroupInfoForTest("default", "pg1"),
+			plugins: []*TestPlugin{
+				{
+					name: "plugin1",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Unschedulable),
+					},
+				},
+				{
+					name: "plugin2",
+					inj: injectedResult{
+						PodGroupPostFilterStatus: int(fwk.Unschedulable),
+					},
+				},
+			},
+			featureFlagEnabeled: true,
+			expectedStatus:      fwk.NewStatus(fwk.Unschedulable, injectReason, injectReason).WithPlugin("plugin1"),
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.GenericWorkload: tc.genericWorkloadEnabled,
+				features.GenericWorkload: tc.featureFlagEnabeled,
 			})
-
-			_, ctx := ktesting.NewTestContext(t)
-
-			registry := Registry{}
-			profile := config.KubeSchedulerProfile{
-				Plugins: &config.Plugins{},
-			}
-
-			if tc.registerGangScheduling {
-				err := registry.Register(names.GangScheduling, func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
-					if tc.placementFeasibleFulfilled {
-						return &mockGangSchedulingWithPlacementFeasible{}, nil
-					}
-					return &mockGangScheduling{}, nil
-				})
-				if err != nil {
-					t.Fatalf("Failed to register GangScheduling plugin: %v", err)
-				}
-				profile.Plugins.MultiPoint = config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: names.GangScheduling},
-					},
-				}
-			}
-
-			f, err := newFrameworkWithQueueSortAndBind(ctx, registry, profile)
-
-			if len(tc.wantErr) > 0 {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Errorf("Unexpected error, got %v, expect: %s", err, tc.wantErr)
-				}
-				return
-			}
-
-			if err != nil {
-				t.Fatalf("Failed to create framework: %v", err)
-			}
-
-			placementFeasiblePlugins := f.(*frameworkImpl).placementFeasiblePlugins
-			if tc.wantPlacementFeasible {
-				if len(placementFeasiblePlugins) != 1 || placementFeasiblePlugins[0].Name() != names.GangScheduling {
-					t.Errorf("Expected GangScheduling plugin in placementFeasiblePlugins, got: %v", placementFeasiblePlugins)
-				}
-			} else {
-				if len(placementFeasiblePlugins) != 0 {
-					t.Errorf("Expected empty placementFeasiblePlugins, got: %v", placementFeasiblePlugins)
-				}
-			}
-		})
-	}
-}
-
-type mockGangScheduling struct{}
-
-func (m *mockGangScheduling) Name() string {
-	return names.GangScheduling
-}
-
-var _ fwk.Plugin = &mockGangScheduling{}
-
-type mockGangSchedulingWithPlacementFeasible struct {
-	mockGangScheduling
-}
-
-func (p *mockGangSchedulingWithPlacementFeasible) PlacementFeasible(_ context.Context, _ fwk.PlacementCycleState, _ fwk.PodGroupInfo) *fwk.Status {
-	return nil
-}
-
-var _ framework.PlacementFeasiblePlugin = &mockGangSchedulingWithPlacementFeasible{}
-
-func TestPodGroupPostFilterPlugins(t *testing.T) {
-	tests := []struct {
-		name                   string
-		plugins                *config.Plugins
-		featureGate            bool
-		wantPodGroupPostFilter bool
-	}{
-		{
-			name: "should fill pod group post filter with feature gate and default preemption",
-			plugins: &config.Plugins{
-				QueueSort: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: queueSortPlugin},
-					},
-				},
-				Bind: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: bindPlugin},
-					},
-				},
-				PostFilter: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: defaultPreemptionPlugin},
-					},
-				},
-			},
-			featureGate:            true,
-			wantPodGroupPostFilter: true,
-		},
-		{
-			name: "should not fill pod group post filter when feature gate is disabled",
-			plugins: &config.Plugins{
-				QueueSort: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: queueSortPlugin},
-					},
-				},
-				Bind: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: bindPlugin},
-					},
-				},
-				PostFilter: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: defaultPreemptionPlugin},
-					},
-				},
-			},
-			featureGate:            false,
-			wantPodGroupPostFilter: false,
-		},
-		{
-			name: "should not fill pod group post filter when post filter plugin is not default preemption",
-			plugins: &config.Plugins{
-				QueueSort: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: queueSortPlugin},
-					},
-				},
-				Bind: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: bindPlugin},
-					},
-				},
-				PostFilter: config.PluginSet{
-					Enabled: []config.Plugin{
-						{Name: testPlugin},
-					},
-				},
-			},
-			featureGate:            false,
-			wantPodGroupPostFilter: false,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.featureGate {
-				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-					features.GenericWorkload:         true,
-					features.GangScheduling:          true,
-					features.WorkloadAwarePreemption: true,
-				})
-			}
-
 			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
-			profile := &config.KubeSchedulerProfile{
+			reg := Registry{}
+			maps.Copy(reg, registry)
+			var enabledPlugins []config.Plugin
+			for _, pl := range tc.plugins {
+				name := pl.name
+				tmpPl := pl
+				reg[name] = func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					return tmpPl, nil
+				}
+				enabledPlugins = append(enabledPlugins, config.Plugin{Name: name})
+			}
+
+			profileCfg := config.KubeSchedulerProfile{
 				Plugins: &config.Plugins{
 					QueueSort: config.PluginSet{
-						Enabled: []config.Plugin{
-							{Name: queueSortPlugin},
-						},
+						Enabled: []config.Plugin{{Name: queueSortPlugin}},
 					},
 					Bind: config.PluginSet{
-						Enabled: []config.Plugin{
-							{Name: bindPlugin},
-						},
+						Enabled: []config.Plugin{{Name: bindPlugin}},
 					},
 					PostFilter: config.PluginSet{
-						Enabled: []config.Plugin{
-							{Name: defaultPreemptionPlugin},
-						},
+						Enabled: enabledPlugins,
 					},
 				},
 			}
-			f, _ := NewFramework(ctx, registry, profile)
 
-			if tc.wantPodGroupPostFilter && len(f.PodGroupPostFilterPlugins()) != 1 {
-				t.Errorf("Expected 1 pod group post filter plugin, got %d", len(f.PodGroupPostFilterPlugins()))
+			client := clientsetfake.NewClientset()
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+
+			schedFwk, err := NewFramework(ctx, reg, &profileCfg,
+				WithInformerFactory(informerFactory),
+				WithClientSet(client),
+			)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
 			}
-			if !tc.wantPodGroupPostFilter && len(f.PodGroupPostFilterPlugins()) != 0 {
-				t.Errorf("Expected 0 pod group post filter plugin, got %d", len(f.PodGroupPostFilterPlugins()))
+
+			fwkImpl := schedFwk.(*frameworkImpl)
+			var postFilterPlugins []fwk.PodGroupPostFilterPlugin
+			for _, pl := range tc.plugins {
+				postFilterPlugins = append(postFilterPlugins, pl)
 			}
+			fwkImpl.podGroupPostFilterPlugins = postFilterPlugins
+
+			var pgSchedulingFunc fwk.PodGroupSchedulingFunc = func(_ context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+				return &fwk.PodGroupAssignments{}, nil
+			}
+
+			state := framework.NewCycleState()
+			res, status := schedFwk.RunPodGroupPostFilterPlugins(ctx, state, tc.podGroupInfo, pgSchedulingFunc)
+
+			if status.Code() != tc.expectedStatus.Code() || status.Message() != tc.expectedStatus.Message() {
+				t.Errorf("Expected status %v, got %v", tc.expectedStatus, status)
+			}
+
+			if diff := cmp.Diff(tc.expectedResult, res, cmpopts.IgnoreUnexported(v1.Pod{})); diff != "" {
+				t.Errorf("Unexpected result (-want, +got):\n%s", diff)
+			}
+
 		})
 	}
-
 }
 
 type mockPlacementFeasiblePlugin struct {
@@ -915,7 +1271,7 @@ type mockPlacementFeasiblePlugin struct {
 
 func (p *mockPlacementFeasiblePlugin) Name() string { return p.name }
 
-func (p *mockPlacementFeasiblePlugin) PlacementFeasible(ctx context.Context, state fwk.PlacementCycleState, podGroup fwk.PodGroupInfo) *fwk.Status {
+func (p *mockPlacementFeasiblePlugin) PlacementFeasible(ctx context.Context, placementCycleState fwk.PlacementCycleState, podGroup fwk.PodGroupInfo, args fwk.PlacementProgress) *fwk.Status {
 	p.called = true
 	return p.status
 }
@@ -937,39 +1293,39 @@ func TestRunPlacementFeasiblePlugins(t *testing.T) {
 			expectedCalled: []bool{true, true},
 		},
 		{
-			name: "First plugin returns Unschedulable, continues",
+			name: "First plugin returns Wait, continues",
+			plugins: []*mockPlacementFeasiblePlugin{
+				{name: "p1", status: fwk.NewStatus(fwk.Wait, "wait")},
+				{name: "p2", status: nil},
+			},
+			expectedStatus: fwk.NewStatus(fwk.Wait, "wait").WithPlugin("p1"),
+			expectedCalled: []bool{true, true},
+		},
+		{
+			name: "First plugin returns Unschedulable, breaks",
 			plugins: []*mockPlacementFeasiblePlugin{
 				{name: "p1", status: fwk.NewStatus(fwk.Unschedulable, "unschedulable")},
 				{name: "p2", status: nil},
 			},
 			expectedStatus: fwk.NewStatus(fwk.Unschedulable, "unschedulable").WithPlugin("p1"),
-			expectedCalled: []bool{true, true},
-		},
-		{
-			name: "First plugin returns UnschedulableAndUnresolvable, breaks",
-			plugins: []*mockPlacementFeasiblePlugin{
-				{name: "p1", status: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "unresolvable")},
-				{name: "p2", status: nil},
-			},
-			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "unresolvable").WithPlugin("p1"),
 			expectedCalled: []bool{true, false},
 		},
 		{
-			name: "First plugin returns Unschedulable, second returns UnschedulableAndUnresolvable, returns unresolvable",
+			name: "First plugin returns Wait, second returns Unschedulable, returns Unschedulable",
 			plugins: []*mockPlacementFeasiblePlugin{
-				{name: "p1", status: fwk.NewStatus(fwk.Unschedulable, "unschedulable")},
-				{name: "p2", status: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "unresolvable")},
+				{name: "p1", status: fwk.NewStatus(fwk.Wait, "wait")},
+				{name: "p2", status: fwk.NewStatus(fwk.Unschedulable, "unschedulable")},
 			},
-			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "unresolvable").WithPlugin("p2"),
+			expectedStatus: fwk.NewStatus(fwk.Unschedulable, "unschedulable").WithPlugin("p2"),
 			expectedCalled: []bool{true, true},
 		},
 		{
-			name: "First plugin returns Unschedulable, second returns Unschedulable, returns last unschedulable",
+			name: "First plugin returns Wait, second returns Wait, returns last Wait",
 			plugins: []*mockPlacementFeasiblePlugin{
-				{name: "p1", status: fwk.NewStatus(fwk.Unschedulable, "unschedulable1")},
-				{name: "p2", status: fwk.NewStatus(fwk.Unschedulable, "unschedulable2")},
+				{name: "p1", status: fwk.NewStatus(fwk.Wait, "wait1")},
+				{name: "p2", status: fwk.NewStatus(fwk.Wait, "wait2")},
 			},
-			expectedStatus: fwk.NewStatus(fwk.Unschedulable, "unschedulable2").WithPlugin("p2"),
+			expectedStatus: fwk.NewStatus(fwk.Wait, "wait2").WithPlugin("p2"),
 			expectedCalled: []bool{true, true},
 		},
 		{
@@ -987,7 +1343,7 @@ func TestRunPlacementFeasiblePlugins(t *testing.T) {
 				{name: "p1", status: fwk.NewStatus(fwk.Skip, "error")},
 				{name: "p2", status: nil},
 			},
-			expectedStatus: fwk.AsStatus(fmt.Errorf("unexpected status from PlacementFeasible plugin: Skip")).WithPlugin("p1"),
+			expectedStatus: fwk.AsStatus(fmt.Errorf("unexpected status code (Skip) from PlacementFeasible plugin: error")).WithPlugin("p1"),
 			expectedCalled: []bool{true, false},
 		},
 	}
@@ -996,18 +1352,276 @@ func TestRunPlacementFeasiblePlugins(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
 			f := &frameworkImpl{
-				placementFeasiblePlugins: make([]framework.PlacementFeasiblePlugin, len(tc.plugins)),
+				placementFeasiblePlugins: make([]fwk.PlacementFeasiblePlugin, len(tc.plugins)),
 			}
 			for i, p := range tc.plugins {
 				f.placementFeasiblePlugins[i] = p
 			}
 
-			status := f.RunPlacementFeasiblePlugins(ctx, framework.NewCycleState(), nil)
+			podGroupInfo := &framework.PodGroupInfo{
+				GenericPodGroup: fwk.NewGenericPodGroup(st.MakePodGroup().Name("pg").Namespace("default").Obj()),
+			}
+			status := f.RunPlacementFeasiblePlugins(ctx, framework.NewCycleState(), podGroupInfo, fwk.PlacementProgress{})
 
 			if diff := cmp.Diff(tc.expectedStatus, status, statusCmpOpts...); diff != "" {
 				t.Errorf("Unexpected status (-want, +got):\n%s", diff)
 			}
 
+			for i, p := range tc.plugins {
+				if p.called != tc.expectedCalled[i] {
+					t.Errorf("Expected plugin %s called=%v, got %v", p.name, tc.expectedCalled[i], p.called)
+				}
+			}
+		})
+	}
+}
+
+type mockPodGroupPostFilterOnlyPlugin struct {
+	name string
+}
+
+func (p *mockPodGroupPostFilterOnlyPlugin) Name() string { return p.name }
+
+func (p *mockPodGroupPostFilterOnlyPlugin) PodGroupPostFilter(ctx context.Context, state fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+	return nil, nil
+}
+
+func (p *mockPodGroupPostFilterOnlyPlugin) Reserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
+	return nil
+}
+
+func (p *mockPodGroupPostFilterOnlyPlugin) Unreserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) {
+}
+
+type mockRankNodesPlugin struct {
+	name   string
+	ranked []framework.NodeWithRank
+	status *fwk.Status
+	called bool
+}
+
+func (p *mockRankNodesPlugin) Name() string { return p.name }
+
+func (p *mockRankNodesPlugin) PostFilter(ctx context.Context, state fwk.CycleState, pod *v1.Pod, filteredNodeStatusMap fwk.NodeToStatusReader) (*fwk.PostFilterResult, *fwk.Status) {
+	return nil, nil
+}
+
+func (p *mockRankNodesPlugin) PodGroupPostFilter(ctx context.Context, state fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+	return nil, nil
+}
+
+func (p *mockRankNodesPlugin) Reserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
+	return nil
+}
+
+func (p *mockRankNodesPlugin) Unreserve(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) {
+}
+
+func (p *mockRankNodesPlugin) RankNodes(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]framework.NodeWithRank, *fwk.Status) {
+	p.called = true
+	return p.ranked, p.status
+}
+
+func TestNewFramework_RankNodes(t *testing.T) {
+	tests := []struct {
+		name                      string
+		genericWorkloadEnabled    bool
+		implementsRankNodes       bool
+		disablePodGroupPostFilter bool
+		disableReserve            bool
+		wantRankNodes             bool
+	}{
+		{
+			name:                   "GenericWorkload enabled, PodGroupPostFilter and Reserve enabled, plugin implements RankNodesPlugin",
+			genericWorkloadEnabled: true,
+			implementsRankNodes:    true,
+			wantRankNodes:          true,
+		},
+		{
+			name:                   "GenericWorkload disabled, PodGroupPostFilter and Reserve enabled, plugin implements RankNodesPlugin",
+			genericWorkloadEnabled: false,
+			implementsRankNodes:    true,
+			wantRankNodes:          false,
+		},
+		{
+			name:                   "GenericWorkload enabled, PodGroupPostFilter and Reserve enabled, plugin does not implement RankNodesPlugin",
+			genericWorkloadEnabled: true,
+			implementsRankNodes:    false,
+			wantRankNodes:          false,
+		},
+		{
+			name:                      "GenericWorkload enabled, PodGroupPostFilter disabled, Reserve enabled",
+			genericWorkloadEnabled:    true,
+			implementsRankNodes:       true,
+			disablePodGroupPostFilter: true,
+			wantRankNodes:             false,
+		},
+		{
+			name:                   "GenericWorkload enabled, PodGroupPostFilter enabled, Reserve disabled",
+			genericWorkloadEnabled: true,
+			implementsRankNodes:    true,
+			disableReserve:         true,
+			wantRankNodes:          false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload: tc.genericWorkloadEnabled,
+			})
+
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			reg := Registry{}
+			const pluginName = names.DefaultPreemption
+			if err := reg.Register(pluginName, func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				if tc.implementsRankNodes {
+					return &mockRankNodesPlugin{name: pluginName}, nil
+				}
+				return &mockPodGroupPostFilterOnlyPlugin{name: pluginName}, nil
+			}); err != nil {
+				t.Fatalf("Failed to register plugin: %v", err)
+			}
+
+			plugins := &config.Plugins{}
+			if tc.disablePodGroupPostFilter {
+				plugins.PostFilter = config.PluginSet{
+					Enabled: []config.Plugin{{Name: pluginName}},
+				}
+			} else {
+				plugins.PodGroupPostFilter = config.PluginSet{
+					Enabled: []config.Plugin{{Name: pluginName}},
+				}
+			}
+			if !tc.disableReserve {
+				plugins.Reserve = config.PluginSet{
+					Enabled: []config.Plugin{{Name: pluginName}},
+				}
+			}
+			profile := config.KubeSchedulerProfile{
+				Plugins: plugins,
+			}
+
+			f, err := newFrameworkWithQueueSortAndBind(ctx, reg, profile)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+
+			rankNodesPlugins := f.(*frameworkImpl).rankNodesPlugins
+			if tc.wantRankNodes {
+				if len(rankNodesPlugins) != 1 || rankNodesPlugins[0].Name() != pluginName {
+					t.Errorf("Expected %s in rankNodesPlugins, got: %v", pluginName, rankNodesPlugins)
+				}
+			} else if len(rankNodesPlugins) != 0 {
+				t.Errorf("Expected empty rankNodesPlugins, got: %v", rankNodesPlugins)
+			}
+		})
+	}
+}
+
+func TestRunRankNodesPlugins(t *testing.T) {
+	n1 := framework.NewNodeInfo()
+	n1.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}})
+	n2 := framework.NewNodeInfo()
+	n2.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node2"}})
+	ranked := []framework.NodeWithRank{
+		{NodeInfo: n2, Rank: 0},
+		{NodeInfo: n1, Rank: 1},
+	}
+
+	tests := []struct {
+		name           string
+		plugins        []*mockRankNodesPlugin
+		expectedRanked []framework.NodeWithRank
+		expectedStatus *fwk.Status
+		expectedCalled []bool
+	}{
+		{
+			name:           "no plugins registered",
+			plugins:        nil,
+			expectedRanked: nil,
+			expectedStatus: nil,
+		},
+		{
+			name: "first plugin returns Skip, second returns ranked nodes",
+			plugins: []*mockRankNodesPlugin{
+				{name: "p1", status: fwk.NewStatus(fwk.Skip)},
+				{name: "p2", ranked: ranked, status: nil},
+			},
+			expectedRanked: ranked,
+			expectedStatus: nil,
+			expectedCalled: []bool{true, true},
+		},
+		{
+			name: "all plugins return Skip",
+			plugins: []*mockRankNodesPlugin{
+				{name: "p1", status: fwk.NewStatus(fwk.Skip)},
+				{name: "p2", status: fwk.NewStatus(fwk.Skip)},
+			},
+			expectedRanked: nil,
+			expectedStatus: nil,
+			expectedCalled: []bool{true, true},
+		},
+		{
+			name: "first plugin succeeds, second is not called",
+			plugins: []*mockRankNodesPlugin{
+				{name: "p1", ranked: ranked, status: nil},
+				{name: "p2", status: nil},
+			},
+			expectedRanked: ranked,
+			expectedStatus: nil,
+			expectedCalled: []bool{true, false},
+		},
+		{
+			name: "plugin returns Error, stops and returns error",
+			plugins: []*mockRankNodesPlugin{
+				{name: "p1", status: fwk.NewStatus(fwk.Error, "rank failure")},
+				{name: "p2", status: nil},
+			},
+			expectedRanked: nil,
+			expectedStatus: fwk.AsStatus(fmt.Errorf("running RankNodes plugin %q: %w", "p1", errors.New("rank failure"))).WithPlugin("p1"),
+			expectedCalled: []bool{true, false},
+		},
+		{
+			name: "plugin returns unexpected status code, stops and returns error",
+			plugins: []*mockRankNodesPlugin{
+				{name: "p1", status: fwk.NewStatus(fwk.Unschedulable, "unexpected unschedulable")},
+				{name: "p2", status: nil},
+			},
+			expectedRanked: nil,
+			expectedStatus: fwk.AsStatus(fmt.Errorf("unexpected status code (%v) from RankNodes plugin %q: %v", fwk.Unschedulable, "p1", "unexpected unschedulable")).WithPlugin("p1"),
+			expectedCalled: []bool{true, false},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			f := &frameworkImpl{
+				rankNodesPlugins: make([]framework.RankNodesPlugin, len(tc.plugins)),
+			}
+			for i, p := range tc.plugins {
+				f.rankNodesPlugins[i] = p
+			}
+
+			gotRanked, status := f.RunRankNodesPlugins(ctx, framework.NewCycleState(), &v1.Pod{}, []fwk.NodeInfo{n1, n2})
+
+			if diff := cmp.Diff(tc.expectedStatus, status, statusCmpOpts...); diff != "" {
+				t.Errorf("Unexpected status (-want, +got):\n%s", diff)
+			}
+			if len(gotRanked) != len(tc.expectedRanked) {
+				t.Fatalf("len(gotRanked) = %d, want %d", len(gotRanked), len(tc.expectedRanked))
+			}
+			for i := range gotRanked {
+				if gotRanked[i].NodeInfo.Node().Name != tc.expectedRanked[i].NodeInfo.Node().Name || gotRanked[i].Rank != tc.expectedRanked[i].Rank {
+					t.Errorf("gotRanked[%d] = (%s, %d), want (%s, %d)",
+						i, gotRanked[i].NodeInfo.Node().Name, gotRanked[i].Rank,
+						tc.expectedRanked[i].NodeInfo.Node().Name, tc.expectedRanked[i].Rank)
+				}
+			}
 			for i, p := range tc.plugins {
 				if p.called != tc.expectedCalled[i] {
 					t.Errorf("Expected plugin %s called=%v, got %v", p.name, tc.expectedCalled[i], p.called)
@@ -1034,19 +1648,21 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 				},
 			},
 			wantPlugins: &config.Plugins{
-				QueueSort:         config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreFilter:         config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Filter:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostFilter:        config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreScore:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Score:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 5}}},
-				Reserve:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostBind:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementScore:    config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 5}}},
+				QueueSort:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreFilter:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Filter:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostFilter:         config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreScore:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Score:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 5}}},
+				Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Permit:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreBind:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementGenerate:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementScore:     config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 5}}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1074,16 +1690,18 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 				},
 			},
 			wantPlugins: &config.Plugins{
-				QueueSort:         config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreFilter:         config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Filter:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostFilter:        config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Reserve:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostBind:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				QueueSort:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreFilter:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Filter:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostFilter:         config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Permit:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreBind:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementGenerate:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1120,6 +1738,8 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 					{Name: testPlugin, Weight: 1},
 					{Name: placementScorePlugin1, Weight: 1},
 				}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1146,13 +1766,15 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 					{Name: testPlugin, Weight: 1},
 					{Name: scorePlugin1, Weight: 1},
 				}},
-				Reserve:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostBind:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementScore:    config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}},
+				Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Permit:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreBind:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementGenerate:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementScore:     config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1186,13 +1808,15 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 					{Name: testPlugin, Weight: 1},
 					{Name: scoreWithNormalizePlugin1, Weight: 1},
 				}},
-				Reserve:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostBind:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementScore:    config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}},
+				Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Permit:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreBind:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementGenerate:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementScore:     config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1226,13 +1850,15 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 					{Name: testPlugin, Weight: 1},
 					{Name: scoreWithNormalizePlugin1, Weight: 1},
 				}},
-				Reserve:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostBind:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementScore:    config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}},
+				Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Permit:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreBind:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementGenerate:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementScore:     config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1269,13 +1895,15 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 					{Name: scorePlugin1, Weight: 5},
 					{Name: testPlugin, Weight: 3},
 				}},
-				Reserve:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Permit:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PreBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				Bind:              config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PostBind:          config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementGenerate: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
-				PlacementScore:    config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 2}}},
+				Reserve:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Permit:             config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PreBind:            config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PostBind:           config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementGenerate:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PlacementScore:     config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 2}}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 		{
@@ -1392,6 +2020,8 @@ func TestNewFrameworkMultiPointExpansion(t *testing.T) {
 					{Name: testPlugin, Weight: 2},
 					{Name: placementScorePlugin1, Weight: 6},
 				}},
+				PlacementFeasible:  config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
+				PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin}}},
 			},
 		},
 	}
@@ -1629,12 +2259,14 @@ func TestRunScorePlugins(t *testing.T) {
 			plugins: buildScoreConfigDefaultWeights(),
 			want: []fwk.NodePluginScores{
 				{
-					Name:   "node1",
-					Scores: []fwk.PluginScore{},
+					Name:      "node1",
+					RawScores: []fwk.PluginScore{},
+					Scores:    []fwk.PluginScore{},
 				},
 				{
-					Name:   "node2",
-					Scores: []fwk.PluginScore{},
+					Name:      "node2",
+					RawScores: []fwk.PluginScore{},
+					Scores:    []fwk.PluginScore{},
 				},
 			},
 		},
@@ -1653,6 +2285,12 @@ func TestRunScorePlugins(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1663,6 +2301,12 @@ func TestRunScorePlugins(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1685,10 +2329,17 @@ func TestRunScorePlugins(t *testing.T) {
 					},
 				},
 			},
-			// scoreWithNormalizePlugin1 Score returns 10, but NormalizeScore overrides to 5, weight=1, so want=5
+			// scoreWithNormalizePlugin1 Score returns 10, NormalizeScore overrides to 5, weight=1.
+			// RawScores captures pre-NormalizeScore (10), Scores captures post-normalize post-weighting (5*1=5).
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 10,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scoreWithNormalizePlugin1,
@@ -1699,6 +2350,12 @@ func TestRunScorePlugins(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 10,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scoreWithNormalizePlugin1,
@@ -1732,12 +2389,26 @@ func TestRunScorePlugins(t *testing.T) {
 					},
 				},
 			},
-			// scorePlugin1 Score returns 1, weight =1, so want=1.
-			// scoreWithNormalizePlugin1 Score returns 3, but NormalizeScore overrides to 4, weight=1, so want=4.
-			// scoreWithNormalizePlugin2 Score returns 4, but NormalizeScore overrides to 5, weight=2, so want=10.
+			// scorePlugin1: Score=1, weight=1 → RawScores=1, Scores=1.
+			// scoreWithNormalizePlugin1: Score=3, NormalizeScore→4, weight=1 → RawScores=3, Scores=4.
+			// scoreWithNormalizePlugin2: Score=4, NormalizeScore→5, weight=2 → RawScores=4, Scores=10.
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 3,
+						},
+						{
+							Name:  scoreWithNormalizePlugin2,
+							Score: 4,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1756,6 +2427,20 @@ func TestRunScorePlugins(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 3,
+						},
+						{
+							Name:  scoreWithNormalizePlugin2,
+							Score: 4,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1874,10 +2559,16 @@ func TestRunScorePlugins(t *testing.T) {
 					},
 				},
 			},
-			// scorePlugin1 Score returns 1, weight=3, so want=3.
+			// scorePlugin1 Score returns 1, weight=3, so Scores=3, RawScores=1.
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1888,6 +2579,12 @@ func TestRunScorePlugins(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1919,6 +2616,12 @@ func TestRunScorePlugins(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1929,6 +2632,12 @@ func TestRunScorePlugins(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 1,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  scorePlugin1,
@@ -1953,12 +2662,14 @@ func TestRunScorePlugins(t *testing.T) {
 			skippedPlugins: sets.New(scorePlugin1),
 			want: []fwk.NodePluginScores{
 				{
-					Name:   "node1",
-					Scores: []fwk.PluginScore{},
+					Name:      "node1",
+					RawScores: []fwk.PluginScore{},
+					Scores:    []fwk.PluginScore{},
 				},
 				{
-					Name:   "node2",
-					Scores: []fwk.PluginScore{},
+					Name:      "node2",
+					RawScores: []fwk.PluginScore{},
+					Scores:    []fwk.PluginScore{},
 				},
 			},
 		},
@@ -1969,12 +2680,14 @@ func TestRunScorePlugins(t *testing.T) {
 			skippedPlugins: sets.New(scorePlugin1, "score-plugin-unknown"),
 			want: []fwk.NodePluginScores{
 				{
-					Name:   "node1",
-					Scores: []fwk.PluginScore{},
+					Name:      "node1",
+					RawScores: []fwk.PluginScore{},
+					Scores:    []fwk.PluginScore{},
 				},
 				{
-					Name:   "node2",
-					Scores: []fwk.PluginScore{},
+					Name:      "node2",
+					RawScores: []fwk.PluginScore{},
+					Scores:    []fwk.PluginScore{},
 				},
 			},
 		},
@@ -2014,6 +2727,491 @@ func TestRunScorePlugins(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, res); diff != "" {
 				t.Errorf("Score map after RunScorePlugin (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRunRawScorePlugins(t *testing.T) {
+	tests := []struct {
+		name          string
+		plugins       *config.Plugins
+		pluginConfigs []config.PluginConfig
+		skippedPlugin string
+		want          []fwk.PluginScore
+		err           bool
+	}{
+		{
+			name:    "no score plugins",
+			plugins: buildScoreConfigDefaultWeights(),
+			want:    nil,
+		},
+		{
+			name:    "single plugin returns raw score without weighting",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scorePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreRes": 5 }`)}},
+			},
+			want: []fwk.PluginScore{
+				{
+					Name:  scorePlugin1,
+					Score: 5,
+				},
+			},
+		},
+		{
+			name:    "NormalizeScore is not run, only raw Score is returned",
+			plugins: buildScoreConfigDefaultWeights(scoreWithNormalizePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scoreWithNormalizePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreRes": 7, "normalizeRes": 99 }`)},
+				},
+			},
+			want: []fwk.PluginScore{{Name: scoreWithNormalizePlugin1, Score: 7}},
+		},
+		{
+			name:    "multiple plugins, scores are not weighted",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1, scoreWithNormalizePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scorePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreRes": 3 }`)},
+				},
+				{
+					Name: scoreWithNormalizePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreRes": 4, "normalizeRes": 99 }`)},
+				},
+			},
+			want: []fwk.PluginScore{
+				{
+					Name:  scorePlugin1,
+					Score: 3,
+				},
+				{
+					Name:  scoreWithNormalizePlugin1,
+					Score: 4,
+				},
+			},
+		},
+		{
+			name:    "score fails",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scorePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreStatus": 1 }`)},
+				},
+			},
+			err: true,
+		},
+		{
+			name:    "skipped plugin is excluded from results",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1, scoreWithNormalizePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scorePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreRes": 2 }`)},
+				},
+				{
+					Name: scoreWithNormalizePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreStatus": 1 }`)},
+				},
+			},
+			skippedPlugin: scoreWithNormalizePlugin1,
+			want: []fwk.PluginScore{
+				{
+					Name:  scorePlugin1,
+					Score: 2,
+				},
+			},
+		},
+		{
+			name:          "all plugins skipped",
+			plugins:       buildScoreConfigDefaultWeights(scorePlugin1),
+			skippedPlugin: scorePlugin1,
+			want:          nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := config.KubeSchedulerProfile{
+				Plugins:      tt.plugins,
+				PluginConfig: tt.pluginConfigs,
+			}
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			f, err := newFrameworkWithQueueSortAndBind(ctx, registry, profile)
+			if err != nil {
+				t.Fatalf("Failed to create framework for testing: %v", err)
+			}
+			defer func() { _ = f.Close() }()
+
+			state := framework.NewCycleState()
+			if tt.skippedPlugin != "" {
+				state.SetSkipScorePlugins(sets.New(tt.skippedPlugin))
+			}
+			got, status := f.RunRawScorePlugins(ctx, state, pod, BuildNodeInfos([]*v1.Node{node})[0])
+
+			if tt.err {
+				if status.IsSuccess() {
+					t.Errorf("expected error status, got success")
+				}
+				return
+			}
+			if !status.IsSuccess() {
+				t.Errorf("unexpected error: %v", status)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("RunRawScorePlugins (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNormalizeScores(t *testing.T) {
+	tests := []struct {
+		name          string
+		plugins       *config.Plugins
+		pluginConfigs []config.PluginConfig
+		skippedPlugin string
+		inputScores   []fwk.NodePluginScores
+		want          []fwk.NodePluginScores
+		err           bool
+	}{
+		{
+			name:    "single plugin without NormalizeScore",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1),
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+				},
+			},
+			want: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+					Scores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+					TotalScore: 5,
+				},
+			},
+		},
+		{
+			name:    "NormalizeScore overrides raw score",
+			plugins: buildScoreConfigDefaultWeights(scoreWithNormalizePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scoreWithNormalizePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "scoreRes": 7, "normalizeRes": 20 }`)},
+				},
+			},
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 7,
+						},
+					},
+				},
+			},
+			want: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 7,
+						},
+					},
+					Scores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 20,
+						},
+					},
+					TotalScore: 20,
+				},
+			},
+		},
+		{
+			name:    "weight is applied to normalized score",
+			plugins: buildScoreConfigDefaultWeights(scoreWithNormalizePlugin2),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scoreWithNormalizePlugin2,
+					Args: &runtime.Unknown{Raw: []byte(`{ "normalizeRes": 10 }`)},
+				},
+			},
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin2,
+							Score: 5,
+						},
+					},
+				},
+			},
+			// scoreWithNormalizePlugin2 has weight=2, normalizeRes=10 → weighted score=20.
+			want: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin2,
+							Score: 5,
+						},
+					},
+					Scores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin2,
+							Score: 20,
+						},
+					},
+					TotalScore: 20,
+				},
+			},
+		},
+		{
+			name:    "multiple plugins across multiple nodes",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1, scoreWithNormalizePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scoreWithNormalizePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "normalizeRes": 8 }`)},
+				},
+			},
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 3,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 7,
+						},
+					},
+				},
+				{
+					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 2,
+						},
+					},
+				},
+			},
+			// scorePlugin1: no NormalizeScore, raw scores preserved per node.
+			// scoreWithNormalizePlugin1: NormalizeScore sets all nodes to 8.
+			want: []fwk.NodePluginScores{
+				{
+					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 3,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 7,
+						},
+					},
+					Scores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 3,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 8,
+						},
+					},
+					TotalScore: 11,
+				},
+				{
+					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 2,
+						},
+					},
+					Scores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 8,
+						},
+					},
+					TotalScore: 13,
+				},
+			},
+		},
+		{
+			name:          "no active plugins zeroes scores and TotalScore",
+			plugins:       buildScoreConfigDefaultWeights(scorePlugin1),
+			skippedPlugin: scorePlugin1,
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+				},
+			},
+			want: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+					Scores: []fwk.PluginScore{},
+				},
+			},
+		},
+		{
+			name:    "unknown plugin name in RawScores is ignored",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1),
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+						{
+							Name:  "unknown-plugin",
+							Score: 99,
+						},
+					},
+				},
+			},
+			want: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+						{
+							Name:  "unknown-plugin",
+							Score: 99,
+						},
+					},
+					Scores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+					TotalScore: 5,
+				},
+			},
+		},
+		{
+			name:    "normalize fails",
+			plugins: buildScoreConfigDefaultWeights(scoreWithNormalizePlugin1),
+			pluginConfigs: []config.PluginConfig{
+				{
+					Name: scoreWithNormalizePlugin1,
+					Args: &runtime.Unknown{Raw: []byte(`{ "normalizeStatus": 1 }`)},
+				},
+			},
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scoreWithNormalizePlugin1,
+							Score: 3,
+						},
+					},
+				},
+			},
+			err: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := config.KubeSchedulerProfile{
+				Plugins:      tt.plugins,
+				PluginConfig: tt.pluginConfigs,
+			}
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			f, err := newFrameworkWithQueueSortAndBind(ctx, registry, profile)
+			if err != nil {
+				t.Fatalf("Failed to create framework for testing: %v", err)
+			}
+			defer func() { _ = f.Close() }()
+
+			state := framework.NewCycleState()
+			if tt.skippedPlugin != "" {
+				state.SetSkipScorePlugins(sets.New(tt.skippedPlugin))
+			}
+
+			scores := tt.inputScores
+			status := f.NormalizeScores(ctx, state, pod, scores)
+
+			if tt.err {
+				if status.IsSuccess() {
+					t.Errorf("expected error status, got success")
+				}
+				return
+			}
+			if !status.IsSuccess() {
+				t.Errorf("unexpected error: %v", status)
+			}
+			if diff := cmp.Diff(tt.want, scores); diff != "" {
+				t.Errorf("NormalizeScores (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -2637,10 +3835,9 @@ func TestFilterPlugins(t *testing.T) {
 
 func TestPostFilterPlugins(t *testing.T) {
 	tests := []struct {
-		name        string
-		skipPlugins bool
-		plugins     []*TestPlugin
-		wantStatus  *fwk.Status
+		name       string
+		plugins    []*TestPlugin
+		wantStatus *fwk.Status
 	}{
 		{
 			name: "a single plugin makes a Pod schedulable",
@@ -2651,21 +3848,6 @@ func TestPostFilterPlugins(t *testing.T) {
 				},
 			},
 			wantStatus: fwk.NewStatus(fwk.Success, injectReason),
-		},
-		{
-			name:        "skips all post filters if state has SkipPostFilterPlugins",
-			skipPlugins: true,
-			plugins: []*TestPlugin{
-				{
-					name: "TestPlugin1",
-					inj:  injectedResult{PostFilterStatus: int(fwk.Unschedulable)},
-				},
-				{
-					name: "TestPlugin2",
-					inj:  injectedResult{PostFilterStatus: int(fwk.Success)},
-				},
-			},
-			wantStatus: fwk.NewStatus(fwk.Unschedulable, "All PostFilter plugins are skipped"),
 		},
 		{
 			name: "plugin1 failed to make a Pod schedulable, followed by plugin2 which makes the Pod schedulable",
@@ -2770,7 +3952,6 @@ func TestPostFilterPlugins(t *testing.T) {
 				_ = f.Close()
 			}()
 			state := framework.NewCycleState()
-			state.SetSkipAllPostFilterPlugins(tt.skipPlugins)
 			_, gotStatus := f.RunPostFilterPlugins(ctx, state, pod, nil)
 
 			if diff := cmp.Diff(tt.wantStatus, gotStatus, statusCmpOpts...); diff != "" {
@@ -3794,9 +4975,29 @@ func TestRecordingMetrics(t *testing.T) {
 		{
 			name: "PlacementFeasible - Success",
 			action: func(ctx context.Context, f framework.Framework) {
-				f.RunPlacementFeasiblePlugins(ctx, state, nil)
+				f.RunPlacementFeasiblePlugins(ctx, state, nil, fwk.PlacementProgress{})
 			},
 			wantExtensionPoint: "PlacementFeasible",
+			wantStatus:         fwk.Success,
+		},
+		{
+			name: "PodGroupPostFilter - Success",
+			action: func(ctx context.Context, f framework.Framework) {
+				var pgSchedulingFunc fwk.PodGroupSchedulingFunc = func(_ context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+					return &fwk.PodGroupAssignments{}, nil
+				}
+				f.RunPodGroupPostFilterPlugins(ctx, state, newQueuedPodGroupInfoForTest("", ""), pgSchedulingFunc)
+			},
+			inject:             injectedResult{PodGroupPostFilterStatus: int(fwk.Success)},
+			wantExtensionPoint: "PodGroupPostFilter",
+			wantStatus:         fwk.Success,
+		},
+		{
+			name: "RankNodes - Success",
+			action: func(ctx context.Context, f framework.Framework) {
+				f.RunRankNodesPlugins(ctx, state, pod, BuildNodeInfos(nodes))
+			},
+			wantExtensionPoint: "RankNodes",
 			wantStatus:         fwk.Success,
 		},
 
@@ -3879,16 +5080,40 @@ func TestRecordingMetrics(t *testing.T) {
 		{
 			name: "PlacementFeasible - Error",
 			action: func(ctx context.Context, f framework.Framework) {
-				f.RunPlacementFeasiblePlugins(ctx, state, nil)
+				f.RunPlacementFeasiblePlugins(ctx, state, nil, fwk.PlacementProgress{})
 			},
 			inject:             injectedResult{PlacementFeasibleStatus: int(fwk.Error)},
 			wantExtensionPoint: "PlacementFeasible",
+			wantStatus:         fwk.Error,
+		},
+		{
+			name: "PodGroupPostFilter - Error",
+			action: func(ctx context.Context, f framework.Framework) {
+				var pgSchedulingFunc fwk.PodGroupSchedulingFunc = func(_ context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+					return &fwk.PodGroupAssignments{}, nil
+				}
+				f.RunPodGroupPostFilterPlugins(ctx, state, newQueuedPodGroupInfoForTest("", ""), pgSchedulingFunc)
+			},
+			inject:             injectedResult{PodGroupPostFilterStatus: int(fwk.Error)},
+			wantExtensionPoint: "PodGroupPostFilter",
+			wantStatus:         fwk.Error,
+		},
+		{
+			name: "RankNodes - Error",
+			action: func(ctx context.Context, f framework.Framework) {
+				f.RunRankNodesPlugins(ctx, state, pod, BuildNodeInfos(nodes))
+			},
+			inject:             injectedResult{RankNodesStatus: int(fwk.Error)},
+			wantExtensionPoint: "RankNodes",
 			wantStatus:         fwk.Error,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload: true,
+			})
 			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			metrics.FrameworkExtensionPointDuration.Reset()
@@ -3902,24 +5127,26 @@ func TestRecordingMetrics(t *testing.T) {
 				})
 			pluginSet := config.PluginSet{Enabled: []config.Plugin{{Name: testPlugin, Weight: 1}}}
 			plugins := &config.Plugins{
-				Score:             pluginSet,
-				PreFilter:         pluginSet,
-				Filter:            pluginSet,
-				PreScore:          pluginSet,
-				Reserve:           pluginSet,
-				Permit:            pluginSet,
-				PreBind:           pluginSet,
-				Bind:              pluginSet,
-				PostBind:          pluginSet,
-				PlacementGenerate: pluginSet,
-				PlacementScore:    pluginSet,
+				Score:              pluginSet,
+				PreFilter:          pluginSet,
+				Filter:             pluginSet,
+				PreScore:           pluginSet,
+				Reserve:            pluginSet,
+				Permit:             pluginSet,
+				PreBind:            pluginSet,
+				Bind:               pluginSet,
+				PostBind:           pluginSet,
+				PlacementGenerate:  pluginSet,
+				PlacementScore:     pluginSet,
+				PodGroupPostFilter: pluginSet,
 			}
 
 			recorder := metrics.NewMetricsAsyncRecorder(100, time.Nanosecond, ctx.Done())
 			profile := config.KubeSchedulerProfile{
-				PercentageOfNodesToScore: ptr.To[int32](testPercentageOfNodesToScore),
-				SchedulerName:            testProfileName,
-				Plugins:                  plugins,
+				PercentageOfNodesToScore:      ptr.To[int32](testPercentageOfNodesToScore),
+				PercentageOfPlacementsToScore: ptr.To[int32](testPercentageOfPlacementsToScore),
+				SchedulerName:                 testProfileName,
+				Plugins:                       plugins,
 			}
 			f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile,
 				withMetricsRecorder(recorder),
@@ -3935,7 +5162,10 @@ func TestRecordingMetrics(t *testing.T) {
 			}()
 
 			if tt.wantExtensionPoint == "PlacementFeasible" {
-				f.(*frameworkImpl).placementFeasiblePlugins = []framework.PlacementFeasiblePlugin{plugin}
+				f.(*frameworkImpl).placementFeasiblePlugins = []fwk.PlacementFeasiblePlugin{plugin}
+			}
+			if tt.wantExtensionPoint == "RankNodes" {
+				f.(*frameworkImpl).rankNodesPlugins = []framework.RankNodesPlugin{plugin}
 			}
 
 			tt.action(ctx, f)
@@ -4040,9 +5270,10 @@ func TestRunBindPlugins(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
 			recorder := metrics.NewMetricsAsyncRecorder(100, time.Nanosecond, ctx.Done())
 			profile := config.KubeSchedulerProfile{
-				SchedulerName:            testProfileName,
-				PercentageOfNodesToScore: ptr.To[int32](testPercentageOfNodesToScore),
-				Plugins:                  plugins,
+				SchedulerName:                 testProfileName,
+				PercentageOfNodesToScore:      ptr.To[int32](testPercentageOfNodesToScore),
+				PercentageOfPlacementsToScore: ptr.To[int32](testPercentageOfPlacementsToScore),
+				Plugins:                       plugins,
 			}
 			fwk, err := newFrameworkWithQueueSortAndBind(ctx, r, profile, withMetricsRecorder(recorder))
 			if err != nil {
@@ -4309,27 +5540,30 @@ func buildScoreConfigWithWeights(weights map[string]int32, ps ...string) *config
 }
 
 type injectedResult struct {
-	ScoreRes                 int64                `json:"scoreRes,omitempty"`
-	NormalizeRes             int64                `json:"normalizeRes,omitempty"`
-	ScoreStatus              int                  `json:"scoreStatus,omitempty"`
-	NormalizeStatus          int                  `json:"normalizeStatus,omitempty"`
-	PreFilterResult          *fwk.PreFilterResult `json:"preFilterResult,omitempty"`
-	PreFilterStatus          int                  `json:"preFilterStatus,omitempty"`
-	PreFilterAddPodStatus    int                  `json:"preFilterAddPodStatus,omitempty"`
-	PreFilterRemovePodStatus int                  `json:"preFilterRemovePodStatus,omitempty"`
-	FilterStatus             int                  `json:"filterStatus,omitempty"`
-	PostFilterStatus         int                  `json:"postFilterStatus,omitempty"`
-	PreScoreStatus           int                  `json:"preScoreStatus,omitempty"`
-	ReserveStatus            int                  `json:"reserveStatus,omitempty"`
-	PreBindPreFlightStatus   int                  `json:"preBindPreFlightStatus,omitempty"`
-	PreBindStatus            int                  `json:"preBindStatus,omitempty"`
-	BindStatus               int                  `json:"bindStatus,omitempty"`
-	PermitStatus             int                  `json:"permitStatus,omitempty"`
-	PermitTimeout            time.Duration        `json:"permitTimeout,omitempty"`
-	GeneratePlacementsResult []*fwk.Placement     `json:"generatePlacementsResult,omitempty"`
-	GeneratePlacementsStatus int                  `json:"generatePlacementsStatus,omitempty"`
-	PlacementScoreStatus     int                  `json:"placementScoreStatus,omitempty"`
-	PlacementFeasibleStatus  int                  `json:"placementFeasibleStatus,omitempty"`
+	ScoreRes                 int64                         `json:"scoreRes,omitempty"`
+	NormalizeRes             int64                         `json:"normalizeRes,omitempty"`
+	ScoreStatus              int                           `json:"scoreStatus,omitempty"`
+	NormalizeStatus          int                           `json:"normalizeStatus,omitempty"`
+	PreFilterResult          *fwk.PreFilterResult          `json:"preFilterResult,omitempty"`
+	PreFilterStatus          int                           `json:"preFilterStatus,omitempty"`
+	PreFilterAddPodStatus    int                           `json:"preFilterAddPodStatus,omitempty"`
+	PreFilterRemovePodStatus int                           `json:"preFilterRemovePodStatus,omitempty"`
+	FilterStatus             int                           `json:"filterStatus,omitempty"`
+	PostFilterStatus         int                           `json:"postFilterStatus,omitempty"`
+	PreScoreStatus           int                           `json:"preScoreStatus,omitempty"`
+	ReserveStatus            int                           `json:"reserveStatus,omitempty"`
+	PreBindPreFlightStatus   int                           `json:"preBindPreFlightStatus,omitempty"`
+	PreBindStatus            int                           `json:"preBindStatus,omitempty"`
+	BindStatus               int                           `json:"bindStatus,omitempty"`
+	PermitStatus             int                           `json:"permitStatus,omitempty"`
+	PermitTimeout            time.Duration                 `json:"permitTimeout,omitempty"`
+	GeneratePlacementsResult []*fwk.Placement              `json:"generatePlacementsResult,omitempty"`
+	GeneratePlacementsStatus int                           `json:"generatePlacementsStatus,omitempty"`
+	PlacementScoreStatus     int                           `json:"placementScoreStatus,omitempty"`
+	PlacementFeasibleStatus  int                           `json:"placementFeasibleStatus,omitempty"`
+	PodGroupPostFilterStatus int                           `json:"podGroupPostFilterStatus,omitempty"`
+	PodGroupPostFilterResult *fwk.PodGroupPostFilterResult `json:"podGroupPostFilterResult,omitempty"`
+	RankNodesStatus          int                           `json:"rankNodesStatus,omitempty"`
 }
 
 func setScoreRes(inj injectedResult) (int64, *fwk.Status) {
@@ -4436,71 +5670,212 @@ func TestRunPlacementGeneratePlugins(t *testing.T) {
 		nodesInCluster[i] = framework.NewNodeInfo()
 		nodesInCluster[i].SetNode(node)
 	}
+	placement := func(name string, nodeIndices ...int) *fwk.Placement {
+		p := &fwk.Placement{Name: name}
+		for _, i := range nodeIndices {
+			p.Nodes = append(p.Nodes, nodesInCluster[i])
+		}
+		return p
+	}
+	unconstrained := func(state fwk.PodGroupCycleState, parent *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+		state.PlacementState(parent).Write("shared", &mergeData{value: "ignored"})
+		state.Write("group", &mergeData{value: "global"})
+		return &fwk.GeneratePlacementsResult{Placements: []*fwk.Placement{parent}}, nil
+	}
+	constrainedWithState := func(state fwk.PodGroupCycleState, _ *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+		p := placement("state", 0, 1)
+		state.PlacementState(p).Write("shared", &mergeData{value: "constrained"})
+		return &fwk.GeneratePlacementsResult{Placements: []*fwk.Placement{p}}, nil
+	}
+	parentAlternative := func(name string) func(fwk.PodGroupCycleState, *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+		return func(state fwk.PodGroupCycleState, parent *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+			state.PlacementState(parent).Write(fwk.StateKey(name), &mergeData{value: name})
+			return &fwk.GeneratePlacementsResult{Placements: []*fwk.Placement{parent, placement(name, 0, 1)}}, nil
+		}
+	}
 	tests := map[string]struct {
-		pluginResults  []injectedResult
-		wantPlacements []*fwk.Placement
-		wantStatusCode fwk.Code
+		plugins          []*TestPlacementGeneratePlugin
+		wantPlacements   []*fwk.Placement
+		wantStatusCode   fwk.Code
+		wantFailedPlugin string
+		wantStates       []map[fwk.StateKey]string
+		wantMissingKeys  []fwk.StateKey
+		wantGroupState   map[fwk.StateKey]string
 	}{
 		"When no plugins provided, returns a single placement with initial nodes": {
-			pluginResults: []injectedResult{},
-			wantPlacements: []*fwk.Placement{
-				{
-					Name:  "",
-					Nodes: nodesInCluster,
-				},
-			},
-			wantStatusCode: fwk.Success,
+			wantPlacements: []*fwk.Placement{placement("", 0, 1, 2)},
 		},
 		"When one plugin provided, returns placements generated by the plugin": {
-			pluginResults: []injectedResult{
-				{
-					GeneratePlacementsResult: []*fwk.Placement{
-						{
-							Name: "foo",
-							Nodes: []fwk.NodeInfo{
-								nodesInCluster[0],
-								nodesInCluster[1],
-							},
-						},
-						{
-							Name: "bar",
-							Nodes: []fwk.NodeInfo{
-								nodesInCluster[1],
-								nodesInCluster[2],
-							},
-						},
-					},
-				},
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("foo", 0, 1), placement("bar", 1, 2)}}},
 			},
-			wantPlacements: []*fwk.Placement{
-				{
-					Name: "foo",
-					Nodes: []fwk.NodeInfo{
-						nodesInCluster[0],
-						nodesInCluster[1],
-					},
-				},
-				{
-					Name: "bar",
-					Nodes: []fwk.NodeInfo{
-						nodesInCluster[1],
-						nodesInCluster[2],
-					},
-				},
-			},
-			wantStatusCode: fwk.Success,
+			wantPlacements: []*fwk.Placement{placement("foo", 0, 1), placement("bar", 1, 2)},
 		},
 		"When plugin fails, returns error status": {
-			pluginResults: []injectedResult{
-				{GeneratePlacementsStatus: int(fwk.Error)},
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsStatus: int(fwk.Error)}},
+			},
+			wantStatusCode:   fwk.Error,
+			wantFailedPlugin: "plugin[0]",
+		},
+		"When plugin returns no placements, returns unschedulable": {
+			plugins:          []*TestPlacementGeneratePlugin{{}},
+			wantStatusCode:   fwk.Unschedulable,
+			wantFailedPlugin: "plugin[0]",
+		},
+		"When plugin returns a nil result, returns unschedulable": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: func(fwk.PodGroupCycleState, *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+					return nil, nil
+				}},
+			},
+			wantStatusCode:   fwk.Unschedulable,
+			wantFailedPlugin: "plugin[0]",
+		},
+		"two single-placement plugins intersect": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a", 0, 1)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("b", 1, 2)}}},
+			},
+			wantPlacements: []*fwk.Placement{placement("a/b", 1)},
+		},
+		"cross product drops empty intersections": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a1", 0), placement("a2", 1)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("b1", 0, 1), placement("b2", 2)}}},
+			},
+			wantPlacements: []*fwk.Placement{placement("a1/b1", 0), placement("a2/b1", 1)},
+		},
+		"three plugins fold-merge": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a", 0, 1, 2)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("b", 1, 2)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("c", 2)}}},
+			},
+			wantPlacements: []*fwk.Placement{placement("a/b/c", 2)},
+		},
+		"no overlap is unschedulable": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a", 0)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("b", 1)}}},
+			},
+			wantStatusCode: fwk.Unschedulable,
+		},
+		"an unconstrained plugin before a constraining plugin has no placement state": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: unconstrained},
+				{generateFn: constrainedWithState},
+			},
+			wantPlacements:  []*fwk.Placement{placement("state", 0, 1)},
+			wantStates:      []map[fwk.StateKey]string{{"shared": "constrained"}},
+			wantMissingKeys: []fwk.StateKey{"group"},
+			wantGroupState:  map[fwk.StateKey]string{"group": "global"},
+		},
+		"an unconstrained plugin after a constraining plugin has no placement state": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: constrainedWithState},
+				{generateFn: unconstrained},
+			},
+			wantPlacements:  []*fwk.Placement{placement("state", 0, 1)},
+			wantStates:      []map[fwk.StateKey]string{{"shared": "constrained"}},
+			wantMissingKeys: []fwk.StateKey{"group"},
+			wantGroupState:  map[fwk.StateKey]string{"group": "global"},
+		},
+		"all unconstrained plugins return fresh placement without their placement state": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: unconstrained},
+				{generateFn: unconstrained},
+			},
+			wantPlacements:  []*fwk.Placement{placement("", 0, 1, 2)},
+			wantMissingKeys: []fwk.StateKey{"shared", "group"},
+			wantGroupState:  map[fwk.StateKey]string{"group": "global"},
+		},
+		"a single unconstrained plugin has no placement state": {
+			plugins:         []*TestPlacementGeneratePlugin{{generateFn: unconstrained}},
+			wantPlacements:  []*fwk.Placement{placement("", 0, 1, 2)},
+			wantMissingKeys: []fwk.StateKey{"shared", "group"},
+			wantGroupState:  map[fwk.StateKey]string{"group": "global"},
+		},
+		"unconstrained state is not copied into merged placements": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: unconstrained},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a1", 0), placement("a2", 1)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("b", 0, 1)}}},
+			},
+			wantPlacements:  []*fwk.Placement{placement("a1/b", 0), placement("a2/b", 1)},
+			wantMissingKeys: []fwk.StateKey{"shared", "group"},
+			wantGroupState:  map[fwk.StateKey]string{"group": "global"},
+		},
+		"conflicting state from constraining plugins returns an error": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: constrainedWithState},
+				{generateFn: constrainedWithState},
 			},
 			wantStatusCode: fwk.Error,
 		},
-		"When plugin returns no placements, returns unschedulable": {
-			pluginResults: []injectedResult{
-				{GeneratePlacementsResult: []*fwk.Placement{}},
+		"parent alternatives keep each plugin's parent state isolated": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: parentAlternative("a")},
+				{generateFn: parentAlternative("b")},
 			},
-			wantStatusCode: fwk.Unschedulable,
+			wantPlacements: []*fwk.Placement{
+				placement("/", 0, 1, 2), placement("/b", 0, 1), placement("a/", 0, 1), placement("a/b", 0, 1),
+			},
+			wantStates: []map[fwk.StateKey]string{{"a": "a", "b": "b"}, {"a": "a"}, {"b": "b"}, {}},
+		},
+		"a new placement with the same nodes as the parent keeps its state": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{generateFn: func(state fwk.PodGroupCycleState, parent *fwk.Placement) (*fwk.GeneratePlacementsResult, *fwk.Status) {
+					p := &fwk.Placement{Name: "full", Nodes: parent.Nodes}
+					state.PlacementState(p).Write("shared", &mergeData{value: "constrained"})
+					return &fwk.GeneratePlacementsResult{Placements: []*fwk.Placement{p}}, nil
+				}},
+			},
+			wantPlacements: []*fwk.Placement{placement("full", 0, 1, 2)},
+			wantStates:     []map[fwk.StateKey]string{{"shared": "constrained"}},
+		},
+		"same placement name from different plugins succeeds": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("dup", 0, 1)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("dup", 1, 2)}}},
+			},
+			wantPlacements: []*fwk.Placement{placement("dup/dup", 1)},
+		},
+		"empty placement name succeeds": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a", 0, 1)}}},
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("", 1, 2)}}},
+			},
+			wantPlacements: []*fwk.Placement{placement("a/", 1)},
+		},
+		"placement name containing the separator is an error": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("zone-a/rack-1", 0)}}},
+			},
+			wantStatusCode:   fwk.Error,
+			wantFailedPlugin: "plugin[0]",
+		},
+		"duplicate placement names from one plugin are an error": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("dup", 0), placement("dup", 1)}}},
+			},
+			wantStatusCode:   fwk.Error,
+			wantFailedPlugin: "plugin[0]",
+		},
+		"nil placement is an error": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{nil}}},
+			},
+			wantStatusCode:   fwk.Error,
+			wantFailedPlugin: "plugin[0]",
+		},
+		"a later plugin error is attributed to that plugin": {
+			plugins: []*TestPlacementGeneratePlugin{
+				{inj: injectedResult{GeneratePlacementsResult: []*fwk.Placement{placement("a", 0)}}},
+				{inj: injectedResult{GeneratePlacementsStatus: int(fwk.Error)}},
+			},
+			wantStatusCode:   fwk.Error,
+			wantFailedPlugin: "plugin[1]",
 		},
 	}
 
@@ -4510,19 +5885,15 @@ func TestRunPlacementGeneratePlugins(t *testing.T) {
 
 			r := make(Registry)
 			pluginSet := config.PluginSet{}
-			plugins := make([]*TestPlacementGeneratePlugin, len(tt.pluginResults))
-			for i, inj := range tt.pluginResults {
+			for i, plugin := range tt.plugins {
 				pluginName := fmt.Sprintf("plugin[%d]", i)
 				pluginSet.Enabled = append(pluginSet.Enabled, config.Plugin{Name: pluginName})
-				plugins[i] = &TestPlacementGeneratePlugin{
-					name: pluginName,
-					inj:  inj,
-				}
+				plugin.name = pluginName
 				err := r.Register(pluginName, func(ctx context.Context, _ runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
-					return plugins[i], nil
+					return plugin, nil
 				})
 				if err != nil {
-					t.Fatalf("failed to register PlacementGeneratePlugin")
+					t.Fatalf("failed to register PlacementGeneratePlugin %q: %v", pluginName, err)
 				}
 			}
 
@@ -4532,13 +5903,57 @@ func TestRunPlacementGeneratePlugins(t *testing.T) {
 				t.Fatalf("Unexpected error during calling NewFramework, got %v", err)
 			}
 
-			result, status := fw.RunPlacementGeneratePlugins(ctx, framework.NewCycleState(), nil, nodesInCluster)
+			state := framework.NewCycleState()
+			result, status := fw.RunPlacementGeneratePlugins(ctx, state, nil, nodesInCluster)
 
 			if status.Code() != tt.wantStatusCode {
-				t.Errorf("Unexpected status code, want %v, got %v", tt.wantStatusCode, status.Code())
+				t.Fatalf("Unexpected status code, want %v, got %v (%v)", tt.wantStatusCode, status.Code(), status)
+			}
+			if !status.IsSuccess() && status.Plugin() != tt.wantFailedPlugin {
+				t.Errorf("Unexpected failed plugin, want %q, got %q", tt.wantFailedPlugin, status.Plugin())
 			}
 			if diff := cmp.Diff(tt.wantPlacements, result, cmp.AllowUnexported(framework.NodeInfo{})); diff != "" {
 				t.Errorf("Unexpected placements (-want,+got):\n%s", diff)
+			}
+			if len(tt.wantStates) > 0 && len(tt.wantStates) != len(result) {
+				t.Fatalf("expected state for %d placements, got %d placements", len(tt.wantStates), len(result))
+			}
+			stateKeys := sets.New(tt.wantMissingKeys...)
+			for _, want := range tt.wantStates {
+				for key := range want {
+					stateKeys.Insert(key)
+				}
+			}
+			for i, p := range result {
+				var want map[fwk.StateKey]string
+				if len(tt.wantStates) > 0 {
+					want = tt.wantStates[i]
+				}
+				for key := range stateKeys {
+					data, err := state.PlacementState(p).Read(key)
+					value, present := want[key]
+					if !present {
+						if !errors.Is(err, fwk.ErrNotFound) {
+							t.Errorf("placement %q unexpectedly has state %q: %v, %v", p.Name, key, data, err)
+						}
+						continue
+					}
+					if err != nil {
+						t.Fatalf("placement %q missing state %q: %v", p.Name, key, err)
+					}
+					if got := data.(*mergeData).value; got != value {
+						t.Errorf("placement %q state %q = %q, want %q", p.Name, key, got, value)
+					}
+				}
+			}
+			for key, want := range tt.wantGroupState {
+				data, err := state.Read(key)
+				if err != nil {
+					t.Fatalf("group state missing key %q: %v", key, err)
+				}
+				if got := data.(*mergeData).value; got != want {
+					t.Errorf("group state %q = %q, want %q", key, got, want)
+				}
 			}
 		})
 	}
@@ -4581,10 +5996,11 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 	placements := []*fwk.Placement{{}, {}, {}}
 
 	tests := []struct {
-		name           string
-		plugins        []testPlacementScorePlugin
-		wantScore      []fwk.PlacementPluginScores
-		wantStatusCode fwk.Code
+		name            string
+		plugins         []testPlacementScorePlugin
+		canceledContext bool
+		wantScore       []fwk.PlacementPluginScores
+		wantStatusCode  fwk.Code
 	}{
 		{
 			name: "all success",
@@ -4781,6 +6197,28 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 			},
 			wantStatusCode: fwk.Error,
 		},
+		{
+			name:            "canceled context, no plugins",
+			plugins:         []testPlacementScorePlugin{},
+			canceledContext: true,
+			wantStatusCode:  fwk.Error,
+		},
+		{
+			name: "canceled context",
+			plugins: []testPlacementScorePlugin{
+				{
+					name:   "plugin1",
+					weight: 1,
+					results: map[*fwk.Placement]placementScoreResult{
+						placements[0]: {score: 0, status: nil},
+						placements[1]: {score: 50, status: nil},
+						placements[2]: {score: 100, status: nil},
+					},
+				},
+			},
+			canceledContext: true,
+			wantStatusCode:  fwk.Error,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -4806,6 +6244,11 @@ func TestRunPlacementScorePlugins(t *testing.T) {
 			for i := range placements {
 				assumedPlacements[i] = &fwk.PodGroupAssignments{Placement: placements[i]}
 				placementStates[i] = framework.NewCycleState()
+			}
+			if tt.canceledContext {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
 			}
 
 			result, status := fw.RunPlacementScorePlugins(ctx, framework.NewCycleState(), nil, assumedPlacements, placementStates)
@@ -4922,7 +6365,7 @@ func TestPluginEvaluationTotalMetric(t *testing.T) {
 		t.Fatalf("RunFilterPlugins returned unexpected status: %v", st)
 	}
 
-	want := `# HELP scheduler_plugin_evaluation_total Number of attempts to schedule pods by each plugin and the extension point (available only in PreFilter, Filter, PreScore, and Score).
+	want := `# HELP scheduler_plugin_evaluation_total Number of attempts to schedule pods by each plugin and the extension point (available only in PreFilter, Filter, PreScore, and Score), by scheduler profile.
 # TYPE scheduler_plugin_evaluation_total counter
 scheduler_plugin_evaluation_total{extension_point="Filter",plugin="plugin-eval-filter-a",profile="test-profile"} 1
 scheduler_plugin_evaluation_total{extension_point="Filter",plugin="plugin-eval-filter-b",profile="test-profile-2"} 1
@@ -4933,4 +6376,185 @@ scheduler_plugin_evaluation_total{extension_point="Score",plugin="plugin-eval-sc
 	if err := testutil.GatherAndCompare(metrics.GetGather(), strings.NewReader(want), metrics.PluginEvaluationTotal.Name); err != nil {
 		t.Fatalf("unexpected plugin_evaluation_total metric output:\n%v", err)
 	}
+}
+
+func newQueuedPodGroupInfoForTest(ns, name string) *framework.QueuedPodGroupInfo {
+	return &framework.QueuedPodGroupInfo{
+		PodGroupInfo: &framework.PodGroupInfo{
+			GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: ns,
+					Name:      name,
+				},
+			}),
+		},
+	}
+}
+
+type relevanceTestPlugin struct {
+	*TestPlugin
+	relevant bool
+}
+
+var _ fwk.RelevancePlugin = &relevanceTestPlugin{}
+
+func (p *relevanceTestPlugin) IsRelevantForPodResize() bool {
+	return p.relevant
+}
+
+func TestResizePlugins(t *testing.T) {
+	regularPod := st.MakePod().Name("regular").UID("regular").Obj()
+	deferredResizePod := st.MakePod().Name("deferred").UID("deferred").Node("node").
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+	// Both irrelevant plugins reject every node, so a filter run that doesn't skip them fails.
+	rejectAll := injectedResult{FilterStatus: int(fwk.Unschedulable)}
+	notImplementing := &TestPlugin{name: "not-implementing", inj: rejectAll}
+	optedOut := &relevanceTestPlugin{TestPlugin: &TestPlugin{name: "opted-out", inj: rejectAll}, relevant: false}
+	relevant := &relevanceTestPlugin{TestPlugin: &TestPlugin{name: "relevant"}, relevant: true}
+	allPlugins := []fwk.Plugin{notImplementing, optedOut, relevant}
+	allNames := []string{notImplementing.Name(), optedOut.Name(), relevant.Name()}
+
+	tests := []struct {
+		name              string
+		enableFeatureGate bool
+		pod               *v1.Pod
+		wantPlugins       []string
+	}{
+		{
+			name:        "feature gate disabled, deferred resize pod: all plugins run",
+			pod:         deferredResizePod,
+			wantPlugins: allNames,
+		},
+		{
+			name:              "regular pod: all plugins run",
+			enableFeatureGate: true,
+			pod:               regularPod,
+			wantPlugins:       allNames,
+		},
+		{
+			name:              "deferred resize pod: only relevant plugins run",
+			enableFeatureGate: true,
+			pod:               deferredResizePod,
+			wantPlugins:       []string{relevant.Name()},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, tt.enableFeatureGate)
+			_, ctx := ktesting.NewTestContext(t)
+
+			f := &frameworkImpl{
+				snapshotSharedLister: cache.NewEmptySnapshot(),
+				pluginsMap:           map[string]fwk.Plugin{},
+				enableInPlacePodVerticalScalingSchedulerPreemption: tt.enableFeatureGate,
+			}
+			for _, pl := range allPlugins {
+				f.pluginsMap[pl.Name()] = pl
+				f.preFilterPlugins = append(f.preFilterPlugins, pl.(fwk.PreFilterPlugin))
+				f.filterPlugins = append(f.filterPlugins, pl.(fwk.FilterPlugin))
+				f.postFilterPlugins = append(f.postFilterPlugins, pl.(fwk.PostFilterPlugin))
+				f.preScorePlugins = append(f.preScorePlugins, pl.(fwk.PreScorePlugin))
+				f.scorePlugins = append(f.scorePlugins, pl.(fwk.ScorePlugin))
+				f.reservePlugins = append(f.reservePlugins, pl.(fwk.ReservePlugin))
+				f.permitPlugins = append(f.permitPlugins, pl.(fwk.PermitPlugin))
+				f.preBindPlugins = append(f.preBindPlugins, pl.(fwk.PreBindPlugin))
+				f.bindPlugins = append(f.bindPlugins, pl.(fwk.BindPlugin))
+				f.postBindPlugins = append(f.postBindPlugins, pl.(fwk.PostBindPlugin))
+			}
+			f.setResizePlugins()
+
+			for extensionPoint, got := range map[string][]string{
+				"PreFilter":  pluginNames(pluginsForPod(f, tt.pod, f.preFilterPlugins, f.resizePreFilterPlugins)),
+				"Filter":     pluginNames(pluginsForPod(f, tt.pod, f.filterPlugins, f.resizeFilterPlugins)),
+				"PostFilter": pluginNames(pluginsForPod(f, tt.pod, f.postFilterPlugins, f.resizePostFilterPlugins)),
+				"PreScore":   pluginNames(pluginsForPod(f, tt.pod, f.preScorePlugins, f.resizePreScorePlugins)),
+				"Score":      pluginNames(pluginsForPod(f, tt.pod, f.scorePlugins, f.resizeScorePlugins)),
+				"Reserve":    pluginNames(pluginsForPod(f, tt.pod, f.reservePlugins, f.resizeReservePlugins)),
+				"Permit":     pluginNames(pluginsForPod(f, tt.pod, f.permitPlugins, f.resizePermitPlugins)),
+				"PreBind":    pluginNames(pluginsForPod(f, tt.pod, f.preBindPlugins, f.resizePreBindPlugins)),
+				"Bind":       pluginNames(pluginsForPod(f, tt.pod, f.bindPlugins, f.resizeBindPlugins)),
+				"PostBind":   pluginNames(pluginsForPod(f, tt.pod, f.postBindPlugins, f.resizePostBindPlugins)),
+			} {
+				if diff := cmp.Diff(tt.wantPlugins, got); diff != "" {
+					t.Errorf("Unexpected %s plugins (-want,+got):\n%s", extensionPoint, diff)
+				}
+			}
+
+			state := framework.NewCycleState()
+			if _, status, _ := f.RunPreFilterPlugins(ctx, state, tt.pod); !status.IsSuccess() {
+				t.Fatalf("RunPreFilterPlugins failed: %v", status)
+			}
+			if skipped := state.GetSkipFilterPlugins(); len(skipped) != 0 {
+				t.Errorf("Expected SkipFilterPlugins to be empty, got %v", skipped)
+			}
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(st.MakeNode().Name(nodeName).Obj())
+			status := f.RunFilterPlugins(ctx, state, tt.pod, nodeInfo)
+			if wantRejected := len(tt.wantPlugins) == len(allNames); status.IsRejected() != wantRejected {
+				t.Errorf("RunFilterPlugins status = %v, want rejected = %v", status, wantRejected)
+			}
+		})
+	}
+}
+
+func pluginNames[T fwk.Plugin](plugins []T) []string {
+	var names []string
+	for _, pl := range plugins {
+		names = append(names, pl.Name())
+	}
+	return names
+}
+
+func TestNewFrameworkWithMetricsRecorderNoLeak(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	customRecorder := &metrics.MetricAsyncRecorder{}
+	f, err := NewFramework(ctx, Registry{}, nil, WithMetricsRecorder(customRecorder))
+	if err != nil {
+		t.Fatalf("NewFramework failed: %v", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("framework Close failed: %v", err)
+		}
+	}()
+
+	if got := f.(*frameworkImpl).metricsRecorder; got != customRecorder {
+		t.Fatalf("metricsRecorder = %p, want custom recorder %p", got, customRecorder)
+	}
+
+	// Verify before canceling ctx that no default MetricAsyncRecorder goroutine was spawned.
+	goleak.VerifyNone(t, ignore)
+}
+
+func TestNewFrameworkDefaultMetricsRecorder(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+
+	f, err := NewFramework(ctx, Registry{}, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("NewFramework failed: %v", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("framework Close failed: %v", err)
+		}
+	}()
+
+	if f.(*frameworkImpl).metricsRecorder == nil {
+		cancel()
+		t.Fatal("expected default metricsRecorder to be initialized, got nil")
+	}
+
+	cancel()
+	WaitForShutdown(f)
+	goleak.VerifyNone(t, ignore)
 }

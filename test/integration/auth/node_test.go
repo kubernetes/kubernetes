@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
@@ -72,8 +73,6 @@ func TestNodeAuthorizer(t *testing.T) {
 		fmt.Sprintf(`%s,system:node:node2,uid4,"system:nodes"`, tokenNode2),
 	}, "\n"))
 	tokenFile.Close()
-
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicResourceAllocation, true)
 
 	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{
 		"--runtime-config=api/all=true",
@@ -217,8 +216,10 @@ func TestNodeAuthorizer(t *testing.T) {
 	}
 	removeResourceClaimReference := func(client clientset.Interface) func() error {
 		return func() error {
+			// An explicit empty slice clears the field; null would be
+			// treated as an omitted field and preserved by the apiserver.
 			_, err := client.CoreV1().Pods("ns").Patch(context.TODO(), "node2normalpod", types.MergePatchType,
-				[]byte(`{"status":{"resourceClaimStatuses":null}}`),
+				[]byte(`{"status":{"resourceClaimStatuses":[]}}`),
 				metav1.PatchOptions{}, "status")
 			return err
 		}
@@ -736,7 +737,7 @@ func expectedForbiddenMessage(t *testing.T, f func() error, expectedMessage stri
 // - forbids kubelet to request a token for a service account token when pod is not found
 // - kubelet successfully requests a token for a service account token when pod is found and uid matches
 // This test is run with the ServiceAccountNodeAudienceRestriction feature disabled
-// to validate the default behavior of the NodeRestriction admission plugin.
+// at emulation version 1.38 to validate behavior before the feature was locked on.
 func TestNodeRestrictionServiceAccount(t *testing.T) {
 	const (
 		// Define credentials
@@ -757,6 +758,7 @@ func TestNodeRestrictionServiceAccount(t *testing.T) {
 	checkNilError(t, err)
 	checkNilError(t, tokenFile.Close())
 
+	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.38"))
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, false)
 
 	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{
@@ -960,6 +962,42 @@ func TestNodeRestrictionServiceAccountAudience(t *testing.T) {
 		csiDriverVolumeSource := &corev1.CSIVolumeSource{Driver: "com.example.csi.mydriver"}
 		pod := createPod(t, superuserClient, []corev1.Volume{{Name: "foo", VolumeSource: corev1.VolumeSource{CSI: csiDriverVolumeSource}}})
 		expectedForbiddenMessage(t, createTokenRequest(node1Client, pod.UID, tokenRequestWithAudiences("csidrivernotfound-audience")), `error validating audience "csidrivernotfound-audience": csidriver.storage.k8s.io "com.example.csi.mydriver" not found`)
+		deletePod(t, superuserClient, "pod1")
+	})
+
+	t.Run("pod --> csi --> driver --> tokenrequest with audience allowed via authz bypass even when CSI driver not found", func(t *testing.T) {
+		cr := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "audience-access-for-node1"},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups:     []string{""},
+				Resources:     []string{"csidrivernotfound-bypass-audience"},
+				Verbs:         []string{"request-serviceaccounts-token-audience"},
+				ResourceNames: []string{},
+			}},
+		}
+		crb := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "audience-access-for-node1"},
+			Subjects:   []rbacv1.Subject{{Kind: "User", Name: "system:node:node1"}},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "audience-access-for-node1"},
+		}
+
+		csiDriverVolumeSource := &corev1.CSIVolumeSource{Driver: "com.example.csi.mydriver"}
+		pod := createPod(t, superuserClient, []corev1.Volume{{Name: "foo", VolumeSource: corev1.VolumeSource{CSI: csiDriverVolumeSource}}})
+
+		// Without the authz grant, the missing CSI driver makes the request fail
+		// with the underlying lookup error.
+		expectedForbiddenMessage(t, createTokenRequest(node1Client, pod.UID, tokenRequestWithAudiences("csidrivernotfound-bypass-audience")), `error validating audience "csidrivernotfound-bypass-audience": csidriver.storage.k8s.io "com.example.csi.mydriver" not found`)
+
+		createRBACClusterRole(t, cr, superuserClient)
+		createRBACClusterRoleBinding(t, crb, superuserClient)
+
+		// The authz bypass must still take effect on the error path.
+		expectAllowed(t, createTokenRequest(node1Client, pod.UID, tokenRequestWithAudiences("csidrivernotfound-bypass-audience")))
+
+		deleteRBACClusterRole(t, cr, superuserClient)
+		deleteRBACClusterRoleBinding(t, crb, superuserClient)
+		// After the delete use a expectedForbiddenMessage to wait for the RBAC authorizer to catch up.
+		expectedForbiddenMessage(t, createTokenRequest(node1Client, pod.UID, tokenRequestWithAudiences("csidrivernotfound-bypass-audience")), `error validating audience "csidrivernotfound-bypass-audience": csidriver.storage.k8s.io "com.example.csi.mydriver" not found`)
 		deletePod(t, superuserClient, "pod1")
 	})
 

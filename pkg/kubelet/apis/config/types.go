@@ -76,6 +76,30 @@ const (
 	PodTopologyManagerScope = "pod"
 )
 
+// CertificateKeyAlgorithmType defines the type of key algorithm used for certificate signing requests.
+type CertificateKeyAlgorithmType string
+
+const (
+	// CertificateKeyAlgorithmECDSAP256 defines the ECDSA key algorithm type with curve P256.
+	CertificateKeyAlgorithmECDSAP256 CertificateKeyAlgorithmType = "ECDSA-P256"
+	// CertificateKeyAlgorithmECDSAP384 defines the ECDSA key algorithm type with curve P384.
+	CertificateKeyAlgorithmECDSAP384 CertificateKeyAlgorithmType = "ECDSA-P384"
+	// CertificateKeyAlgorithmRSA2048 defines the RSA key algorithm type with key size 2048 bits.
+	CertificateKeyAlgorithmRSA2048 CertificateKeyAlgorithmType = "RSA-2048"
+	// CertificateKeyAlgorithmRSA3072 defines the RSA key algorithm type with key size 3072 bits.
+	CertificateKeyAlgorithmRSA3072 CertificateKeyAlgorithmType = "RSA-3072"
+	// CertificateKeyAlgorithmRSA4096 defines the RSA key algorithm type with key size 4096 bits.
+	CertificateKeyAlgorithmRSA4096 CertificateKeyAlgorithmType = "RSA-4096"
+	// CertificateKeyAlgorithmMLDSA44 defines the ML-DSA-44 key algorithm variant.
+	CertificateKeyAlgorithmMLDSA44 CertificateKeyAlgorithmType = "ML-DSA-44"
+	// CertificateKeyAlgorithmMLDSA65 defines the ML-DSA-65 key algorithm variant.
+	CertificateKeyAlgorithmMLDSA65 CertificateKeyAlgorithmType = "ML-DSA-65"
+	// CertificateKeyAlgorithmMLDSA87 defines the ML-DSA-87 key algorithm variant.
+	CertificateKeyAlgorithmMLDSA87 CertificateKeyAlgorithmType = "ML-DSA-87"
+	// CertificateKeyAlgorithmDefault is the default key algorithm (ECDSA P-256).
+	CertificateKeyAlgorithmDefault = CertificateKeyAlgorithmECDSAP256
+)
+
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // KubeletConfiguration contains the configuration for the Kubelet
@@ -152,6 +176,29 @@ type KubeletConfiguration struct {
 	// certificate signing requests. The RotateKubeletServerCertificate feature
 	// must be enabled.
 	ServerTLSBootstrap bool
+	// clientCertificateKeyAlgorithm specifies the key algorithm to use when generating
+	// client certificate signing requests during certificate rotation.
+	// This field only takes effect when rotateCertificates is true. It controls keys
+	// generated for initial and renewal CSRs; it does not alter supplied static
+	// credentials.
+	// Note: ML-DSA algorithms require TLS 1.3 and peers that support the selected
+	// signature algorithm. Go rejects ML-DSA certificates under TLS 1.2.
+	// Valid values are: "ECDSA-P256", "ECDSA-P384", "RSA-2048", "RSA-3072", "RSA-4096",
+	// "ML-DSA-44", "ML-DSA-65", "ML-DSA-87".
+	// When nil, defaults to "ECDSA-P256".
+	ClientCertificateKeyAlgorithm *CertificateKeyAlgorithmType
+	// serverCertificateKeyAlgorithm specifies the key algorithm to use when generating
+	// server certificate signing requests during certificate rotation.
+	// This field only takes effect when serverTLSBootstrap is true. It is not used
+	// for self-signed serving certificates.
+	// Changing this value does not immediately replace an existing certificate;
+	// the new algorithm takes effect at the next certificate renewal.
+	// Note: ML-DSA algorithms require TLS 1.3 and peers that support the selected
+	// signature algorithm. Go rejects ML-DSA certificates under TLS 1.2.
+	// Valid values are: "ECDSA-P256", "ECDSA-P384", "RSA-2048", "RSA-3072", "RSA-4096",
+	// "ML-DSA-44", "ML-DSA-65", "ML-DSA-87".
+	// When nil, defaults to "ECDSA-P256".
+	ServerCertificateKeyAlgorithm *CertificateKeyAlgorithmType
 	// authentication specifies how requests to the Kubelet's server are authenticated
 	Authentication KubeletAuthentication
 	// authorization specifies how requests to the Kubelet's server are authorized
@@ -211,17 +258,18 @@ type KubeletConfiguration struct {
 	ClusterDNS []string
 	// streamingConnectionIdleTimeout is the maximum time a streaming connection
 	// can be idle before the connection is automatically closed.
+	//
 	// Deprecated: no longer has any effect.
 	StreamingConnectionIdleTimeout metav1.Duration
 	// nodeStatusUpdateFrequency is the frequency that kubelet computes node
-	// status. If node lease feature is not enabled, it is also the frequency that
-	// kubelet posts node status to master. In that case, be cautious when
-	// changing the constant, it must work with nodeMonitorGracePeriod in nodecontroller.
+	// status and checks if an update to the API server is necessary. Status
+	// is posted to the API server either when it changes or when
+	// nodeStatusReportFrequency has elapsed since the last report.
 	NodeStatusUpdateFrequency metav1.Duration
 	// nodeStatusReportFrequency is the frequency that kubelet posts node
-	// status to master if node status does not change. Kubelet will ignore this
-	// frequency and post node status immediately if any change is detected. It is
-	// only used when node lease feature is enabled.
+	// status to the API server if node status does not change. Kubelet will
+	// ignore this frequency and post node status immediately if any change
+	// is detected.
 	NodeStatusReportFrequency metav1.Duration
 	// nodeLeaseDurationSeconds is the duration the Kubelet will set on its corresponding Lease.
 	NodeLeaseDurationSeconds int32
@@ -233,6 +281,8 @@ type KubeletConfiguration struct {
 	// ImageMaximumGCAge is the maximum age an image can be unused before it is garbage collected.
 	// The default of this field is "0s", which disables this field--meaning images won't be garbage
 	// collected based on being unused for too long.
+	// It also applies to the seccomp profiles of type OCI that the kubelet pulled (SecurityProfileOCI
+	// feature gate), which are removed once no pod has referenced them for this long.
 	ImageMaximumGCAge metav1.Duration
 	// imageGCHighThresholdPercent is the percent of disk usage after which
 	// image garbage collection is always run. The percent is calculated as
@@ -312,6 +362,7 @@ type KubeletConfiguration struct {
 	ResolverConfig string
 	// RunOnce causes the Kubelet to check the API server once for pods,
 	// run those in addition to the pods specified by static pod files, and exit.
+	//
 	// Deprecated: no longer has any effect.
 	RunOnce bool
 	// cpuCFSQuota enables CPU CFS quota enforcement for containers that
@@ -374,9 +425,11 @@ type KubeletConfiguration struct {
 	MakeIPTablesUtilChains bool
 	// iptablesMasqueradeBit formerly controlled the creation of the KUBE-MARK-MASQ
 	// chain.
+	//
 	// Deprecated: no longer has any effect.
 	IPTablesMasqueradeBit int32
 	// iptablesDropBit formerly controlled the creation of the KUBE-MARK-DROP chain.
+	//
 	// Deprecated: no longer has any effect.
 	IPTablesDropBit int32
 	// featureGates is a map of feature names to bools that enable or disable alpha/experimental
@@ -406,6 +459,12 @@ type KubeletConfiguration struct {
 	// For example: "`kernel.msg*,net.ipv4.route.min_pmtu`"
 	// +optional
 	AllowedUnsafeSysctls []string
+	// DefaultPodSysctls is a set of default sysctls that will be applied to all pods.
+	// It can be overridden by sysctls set in pod spec.securityContext.sysctls.
+	// Support namespaced groups: `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`, `net.*`, `kernel.domainname`, and `user.*`.
+	// For example: {"net.ipv4.ip_forward": "1", "kernel.shmall": "1048576"}
+	// +optional
+	DefaultPodSysctls map[string]string
 	// kernelMemcgNotification if enabled, the kubelet will integrate with the kernel memcg
 	// notification to determine if memory eviction thresholds are crossed rather than polling.
 	KernelMemcgNotification bool
@@ -496,9 +555,9 @@ type KubeletConfiguration struct {
 	// MemoryThrottlingFactor specifies the factor multiplied by the memory limit or node allocatable memory
 	// when setting the cgroupv2 memory.high value to enforce MemoryQoS.
 	// Decreasing this factor will set lower high limit for container cgroups and put heavier reclaim pressure
-	// while increasing will put less reclaim pressure.
+	// while increasing will put less reclaim pressure. If nil, memory.high is not set.
 	// See https://kep.k8s.io/2570 for more details.
-	// Default: 0.9
+	// Default: nil
 	// +featureGate=MemoryQoS
 	// +optional
 	MemoryThrottlingFactor *float64
@@ -506,9 +565,29 @@ type KubeletConfiguration struct {
 	// "None" (default): The kubelet does not set memory.min for containers and pods,
 	// ensuring no hard memory is locked by the kernel.
 	// "TieredReservation": The kubelet sets cgroup v2 memory.min for Guaranteed pods and memory.low for Burstable pods based on memory requests.
-	// Guaranteed memory is never reclaimed by the kernel; Burstable memory is preferentially retained but may be reclaimed under extreme pressure.
+	// Guaranteed memory is never reclaimed by the kernel, and Burstable memory is
+	// preferentially retained but may be reclaimed under extreme pressure.
+	// "Soft": The kubelet sets memory.low for Guaranteed and Burstable pods and containers based on memory requests. Requested memory is preferentially retained but may be reclaimed under extreme pressure.
+	// "Hard": The kubelet sets memory.min for Guaranteed and Burstable pods and containers based on memory requests. Requested memory is never reclaimed by the kernel.
+	// Soft and Hard require the NodeMemoryReservationPolicy feature gate.
+	// When reservation is enabled, unused QoS-root protection can also reduce reclaim of
+	// BestEffort page cache because cgroup v2 memory protection is hierarchical.
 	// See https://kep.k8s.io/2570 for more details.
 	// Default: None
+	// Recreate affected pods when enabling protection or switching between
+	// TieredReservation, Soft, and Hard.
+	// When switching from Soft to TieredReservation, existing Guaranteed pods retain
+	// memory.low until recreated. They share the kubepods root's soft protection
+	// with the Burstable QoS cgroup, which can reduce effective protection for Burstable pods.
+	// Disabling protection clears QoS cgroup protection at kubelet startup,
+	// but existing pod and container values may remain.
+	//
+	// Before downgrading to a kubelet version that does not support Soft or Hard,
+	// set memoryReservationPolicy to TieredReservation or None and remove
+	// NodeMemoryReservationPolicy from the kubelet configuration and --feature-gates
+	// flags, even if set to false.
+	// For Hard, restart the current kubelet and verify that the Burstable QoS
+	// cgroup's memory.min is zero before downgrading.
 	// +featureGate=MemoryQoS
 	// +optional
 	MemoryReservationPolicy MemoryReservationPolicy
@@ -563,6 +642,18 @@ type KubeletConfiguration struct {
 	// +featureGate=UserNamespacesSupport
 	// +optional
 	UserNamespaces *UserNamespaces
+}
+
+// ValidCertificateKeyAlgorithms contains all supported key algorithm types.
+var ValidCertificateKeyAlgorithms = []CertificateKeyAlgorithmType{
+	CertificateKeyAlgorithmECDSAP256,
+	CertificateKeyAlgorithmECDSAP384,
+	CertificateKeyAlgorithmRSA2048,
+	CertificateKeyAlgorithmRSA3072,
+	CertificateKeyAlgorithmRSA4096,
+	CertificateKeyAlgorithmMLDSA44,
+	CertificateKeyAlgorithmMLDSA65,
+	CertificateKeyAlgorithmMLDSA87,
 }
 
 // KubeletAuthorizationMode denotes the authorization mode for the kubelet
@@ -827,6 +918,8 @@ type MemorySwapConfiguration struct {
 	// swapBehavior configures swap memory available to container workloads. May be one of
 	// "", "NoSwap": workloads can not use swap, default option.
 	// "LimitedSwap": workload swap usage is limited. The swap limit is proportionate to the container's memory request.
+	// "WorkloadControlledSwap": workloads can use swap only up to the swap limit they set in
+	// resources.limits.swap, and not at all without one. Requires the WorkloadControlledSwap feature gate.
 	// +featureGate=NodeSwap
 	// +optional
 	SwapBehavior string
@@ -871,6 +964,10 @@ const (
 	// TieredReservationMemoryReservationPolicy enables tiered memory protection:
 	// memory.min for Guaranteed pods, memory.low for Burstable pods.
 	TieredReservationMemoryReservationPolicy MemoryReservationPolicy = "TieredReservation"
+	// SoftMemoryReservationPolicy protects memory requests of Guaranteed and Burstable pods with memory.low.
+	SoftMemoryReservationPolicy MemoryReservationPolicy = "Soft"
+	// HardMemoryReservationPolicy protects memory requests of Guaranteed and Burstable pods with memory.min.
+	HardMemoryReservationPolicy MemoryReservationPolicy = "Hard"
 )
 
 // ImagePullIntent is a record of the kubelet attempting to pull an image.

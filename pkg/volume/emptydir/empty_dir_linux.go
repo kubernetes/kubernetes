@@ -20,6 +20,8 @@ package emptydir
 
 import (
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -27,7 +29,9 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
 
-	"k8s.io/api/core/v1"
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/kubernetes/pkg/kubelet/util/swap"
+	"k8s.io/kubernetes/pkg/volume"
 )
 
 // realMountDetector implements mountDetector in terms of syscalls.
@@ -106,4 +110,47 @@ func (m *realMountDetector) GetMountMedium(path string, requestedMedium v1.Stora
 		return v1.StorageMediumHugePages, !notMnt, pageSize, nil
 	}
 	return v1.StorageMediumDefault, !notMnt, nil, nil
+}
+
+// ResizeEphemeralVolume resizes the volume on the node.
+func (plugin *emptyDirPlugin) ResizeEphemeralVolume(spec *volume.Spec, pod *v1.Pod) error {
+	desiredSize, err := plugin.EffectiveEphemeralVolumeLimit(spec, pod)
+	if err != nil {
+		return err
+	}
+
+	dir := getPath(pod.UID, spec.Name(), plugin.host)
+	mounter := plugin.host.GetMounter()
+
+	var isNotMnt bool
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		isNotMnt = true
+	} else {
+		var err error
+		isNotMnt, err = mounter.IsLikelyNotMountPoint(dir)
+		if err != nil {
+			return err
+		}
+	}
+
+	if isNotMnt {
+		return fmt.Errorf("volume %s is not yet mounted; deferring resize", spec.Name())
+	}
+
+	options := []string{"remount", fmt.Sprintf("size=%d", desiredSize.Value())}
+	// Kernels before 6.12.60 and 6.6.118 reject a remount that drops noswap,
+	// and every kernel rejects a remount that adds it.
+	mountPoints, err := mounter.List()
+	if err != nil {
+		return fmt.Errorf("error listing mount points: %w", err)
+	}
+	for _, mp := range mountPoints {
+		if mp.Path == dir && slices.Contains(mp.Opts, swap.TmpfsNoswapOption) {
+			options = append(options, swap.TmpfsNoswapOption)
+			break
+		}
+	}
+
+	klog.V(2).InfoS("Resizing emptyDir volume", "pod", klog.KObj(pod), "volume", spec.Name(), "desiredSize", desiredSize)
+	return mounter.MountSensitiveWithoutSystemd("tmpfs", dir, "tmpfs", options, nil)
 }

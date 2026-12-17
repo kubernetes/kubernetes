@@ -163,20 +163,41 @@ func ConvertSelectorToLabelsMap(selector string, opts ...field.PathOption) (Set,
 		return labelsMap, nil
 	}
 
-	labels := strings.Split(selector, ",")
-	for _, label := range labels {
-		l := strings.Split(label, "=")
-		if len(l) != 2 {
-			return labelsMap, fmt.Errorf("invalid selector: %s", l)
+	labels := strings.SplitSeq(selector, ",")
+	for label := range labels {
+		key, value, ok := strings.Cut(label, "=")
+		if !ok {
+			return labelsMap, fmt.Errorf("invalid selector: %s", label)
 		}
-		key := strings.TrimSpace(l[0])
+		key = strings.TrimSpace(key)
 		if err := validateLabelKey(key, field.ToPath(opts...)); err != nil {
 			return labelsMap, err
 		}
-		value := strings.TrimSpace(l[1])
+		value = strings.TrimSpace(value)
 		if err := validateLabelValue(key, value, field.ToPath(opts...)); err != nil {
 			return labelsMap, err
 		}
+		labelsMap[key] = value
+	}
+	return labelsMap, nil
+}
+
+// ConvertValidatedSelectorToLabelsMap converts a validated selector string to labels map
+func ConvertValidatedSelectorToLabelsMap(selector string) (Set, error) {
+	labelsMap := Set{}
+
+	if len(selector) == 0 {
+		return labelsMap, nil
+	}
+
+	labels := strings.SplitSeq(selector, ",")
+	for label := range labels {
+		key, value, ok := strings.Cut(label, "=")
+		if !ok {
+			return labelsMap, fmt.Errorf("invalid selector: %s", label)
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
 		labelsMap[key] = value
 	}
 	return labelsMap, nil

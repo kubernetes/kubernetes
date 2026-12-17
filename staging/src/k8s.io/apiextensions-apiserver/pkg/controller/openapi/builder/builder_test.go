@@ -17,7 +17,9 @@ limitations under the License.
 package builder
 
 import (
+	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -25,8 +27,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	apiextensionsinternal "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1conversion "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -44,16 +47,14 @@ func TestNewBuilder(t *testing.T) {
 		wantedSchema      string
 		wantedItemsSchema string
 
-		v2                bool // produce OpenAPIv2
-		includeSelectable bool // include selectable fields
-		version           string
+		v2      bool // produce OpenAPIv2
+		version string
 	}{
 		{
 			"nil",
 			"",
 			`{"type":"object","x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`, `{"$ref":"#/definitions/io.k8s.bar.v1.Foo"}`,
 			true,
-			false,
 			"v1",
 		},
 		{"with properties",
@@ -61,7 +62,6 @@ func TestNewBuilder(t *testing.T) {
 			`{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"$ref":"#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"},"spec":{"type":"object"},"status":{"type":"object"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`,
 			`{"$ref":"#/definitions/io.k8s.bar.v1.Foo"}`,
 			true,
-			false,
 			"v1",
 		},
 		{"type only",
@@ -69,7 +69,6 @@ func TestNewBuilder(t *testing.T) {
 			`{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"$ref":"#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`,
 			`{"$ref":"#/definitions/io.k8s.bar.v1.Foo"}`,
 			true,
-			false,
 			"v1",
 		},
 		{"preserve unknown at root v2",
@@ -77,7 +76,6 @@ func TestNewBuilder(t *testing.T) {
 			`{"type":"object","x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`,
 			`{"$ref":"#/definitions/io.k8s.bar.v1.Foo"}`,
 			true,
-			false,
 			"v1",
 		},
 		{"with extensions",
@@ -182,7 +180,6 @@ func TestNewBuilder(t *testing.T) {
 }`,
 			`{"$ref":"#/definitions/io.k8s.bar.v1.Foo"}`,
 			true,
-			false,
 			"v1",
 		},
 		{
@@ -190,7 +187,6 @@ func TestNewBuilder(t *testing.T) {
 			`{"type":"object","properties":{"spec":{"type":"object"},"status":{"type":"object"}}}`,
 			`{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"$ref":"#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"},"spec":{"type":"object"},"status":{"type":"object"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v2"}]}`,
 			`{"$ref":"#/definitions/io.k8s.bar.v2.Foo"}`,
-			true,
 			true,
 			"v2",
 		},
@@ -204,7 +200,7 @@ func TestNewBuilder(t *testing.T) {
 					t.Fatal(err)
 				}
 				internalSchema := &apiextensionsinternal.JSONSchemaProps{}
-				apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(v1beta1Schema, internalSchema, nil)
+				apiextensionsv1conversion.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(v1beta1Schema, internalSchema, nil)
 				var err error
 				schema, err = structuralschema.NewStructural(internalSchema)
 				if err != nil {
@@ -232,7 +228,7 @@ func TestNewBuilder(t *testing.T) {
 					},
 					Scope: apiextensionsv1.NamespaceScoped,
 				},
-			}, tt.version, schema, Options{V2: tt.v2, IncludeSelectableFields: tt.includeSelectable})
+			}, tt.version, schema, Options{V2: tt.v2})
 
 			var wantedSchema, wantedItemsSchema spec.Schema
 			if err := json.Unmarshal([]byte(tt.wantedSchema), &wantedSchema); err != nil {
@@ -392,6 +388,49 @@ func TestCRDRouteParameterBuilder(t *testing.T) {
 	}
 }
 
+// TestBuildKeepsNoHeapPerCRD builds the specs of CRDs that differ only in their group.
+func TestBuildKeepsNoHeapPerCRD(t *testing.T) {
+	build := func(i int) {
+		crd := &apiextensionsv1.CustomResourceDefinition{
+			Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+				Scope: apiextensionsv1.NamespaceScoped,
+				Group: fmt.Sprintf("group%d.example.com", i),
+				Names: apiextensionsv1.CustomResourceDefinitionNames{Kind: "Foo", Plural: "foos"},
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+					Name: "v1",
+					Subresources: &apiextensionsv1.CustomResourceSubresources{
+						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
+						Scale:  &apiextensionsv1.CustomResourceSubresourceScale{},
+					},
+				}},
+			},
+		}
+		_, err := BuildOpenAPIV2(crd, "v1", Options{V2: true})
+		require.NoError(t, err)
+		_, err = BuildOpenAPIV3(crd, "v1", Options{})
+		require.NoError(t, err)
+	}
+	build(0) // one-time allocations
+	const crds = 200
+
+	// HeapAlloc counts the whole test binary, so don't mark tests in this package t.Parallel().
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.GC() // the second run empties the sync.Pool victim caches
+	runtime.ReadMemStats(&before)
+	for i := 1; i <= crds; i++ {
+		build(i)
+	}
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	// A regexp kept for every route path costs about 40 KB per CRD; 4 KB leaves room for the collector's noise.
+	if kept := int64(after.HeapAlloc) - int64(before.HeapAlloc); kept > crds*4096 {
+		t.Fatalf("building the specs of %d CRDs left %d bytes on the heap; nothing may be kept per CRD", crds, kept)
+	}
+}
+
 func properties(p map[string]spec.Schema) sets.String {
 	ret := sets.NewString()
 	for k := range p {
@@ -451,16 +490,9 @@ func TestBuildOpenAPIV2(t *testing.T) {
 			opts:         Options{V2: true},
 		},
 		{
-			name:             "with selectable fields enabled",
+			name:             "with selectable fields",
 			schema:           `{"type":"object","properties":{"foo":{"type":"string"}}}`,
 			wantedSchema:     `{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"$ref":"#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"},"foo":{"type":"string"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}], "x-kubernetes-selectable-fields": [{"fieldPath":"foo"}]}`,
-			opts:             Options{V2: true, IncludeSelectableFields: true},
-			selectableFields: []apiextensionsv1.SelectableField{{JSONPath: "foo"}},
-		},
-		{
-			name:             "with selectable fields disabled",
-			schema:           `{"type":"object","properties":{"foo":{"type":"string"}}}`,
-			wantedSchema:     `{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"$ref":"#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"},"foo":{"type":"string"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`,
 			opts:             Options{V2: true},
 			selectableFields: []apiextensionsv1.SelectableField{{JSONPath: "foo"}},
 		},
@@ -562,16 +594,9 @@ func TestBuildOpenAPIV3(t *testing.T) {
 			wantedSchema: `{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"allOf":[{"$ref":"#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"}]},"spec":{"type":"object","properties":{"field":{"type":"string","default":"foo"}}},"status":{"type":"object"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`,
 		},
 		{
-			name:             "with selectable fields enabled",
+			name:             "with selectable fields",
 			schema:           `{"type":"object","properties":{"spec":{"type":"object","properties":{"field":{"type":"string","default":"foo"}}},"status":{"type":"object"}}}`,
 			wantedSchema:     `{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"allOf":[{"$ref":"#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"}]},"spec":{"type":"object","properties":{"field":{"type":"string","default":"foo"}}},"status":{"type":"object"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}], "x-kubernetes-selectable-fields": [{"fieldPath":"spec.field"}]}`,
-			opts:             Options{IncludeSelectableFields: true},
-			selectableFields: []apiextensionsv1.SelectableField{{JSONPath: "spec.field"}},
-		},
-		{
-			name:             "with selectable fields disabled",
-			schema:           `{"type":"object","properties":{"spec":{"type":"object","properties":{"field":{"type":"string","default":"foo"}}},"status":{"type":"object"}}}`,
-			wantedSchema:     `{"type":"object","properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"allOf":[{"$ref":"#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"}]},"spec":{"type":"object","properties":{"field":{"type":"string","default":"foo"}}},"status":{"type":"object"}},"x-kubernetes-group-version-kind":[{"group":"bar.k8s.io","kind":"Foo","version":"v1"}]}`,
 			selectableFields: []apiextensionsv1.SelectableField{{JSONPath: "spec.field"}},
 		},
 	}

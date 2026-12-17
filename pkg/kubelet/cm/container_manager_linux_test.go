@@ -25,13 +25,14 @@ import (
 	"testing"
 	"time"
 
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 	"github.com/opencontainers/cgroups"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2/ktesting"
@@ -39,6 +40,7 @@ import (
 	cadvisortest "k8s.io/kubernetes/pkg/kubelet/cadvisor/testing"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager"
 	cmqos "k8s.io/kubernetes/pkg/kubelet/cm/qos"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/cpuset"
 )
@@ -183,7 +185,9 @@ func TestSoftRequirementsValidationSuccess(t *testing.T) {
 	req := require.New(t)
 	tempDir, err := os.MkdirTemp("", "")
 	req.NoError(err)
-	defer os.RemoveAll(tempDir)
+	t.Cleanup(func() {
+		require.NoErrorf(t, os.RemoveAll(tempDir), "unable to remove dir %s", tempDir)
+	})
 	req.NoError(os.WriteFile(path.Join(tempDir, "cpu.cfs_period_us"), []byte("0"), os.ModePerm))
 	req.NoError(os.WriteFile(path.Join(tempDir, "cpu.cfs_quota_us"), []byte("0"), os.ModePerm))
 	mountInt := mount.NewFakeMounter(
@@ -214,13 +218,15 @@ func TestGetCapacity(t *testing.T) {
 	ephemeralStorageFromCapacity := int64(2000)
 	ephemeralStorageFromCadvisor := int64(8000)
 
+	logger, _ := ktesting.NewTestContext(t)
+
 	mockCadvisor := cadvisortest.NewMockInterface(t)
-	rootfs := cadvisorapiv2.FsInfo{
+	rootfs := cadvisorapi.FsInfo{
 		Capacity: 8000,
 	}
 	mockCadvisor.EXPECT().RootFsInfo().Return(rootfs, nil)
 	mockCadvisorError := cadvisortest.NewMockInterface(t)
-	mockCadvisorError.EXPECT().RootFsInfo().Return(cadvisorapiv2.FsInfo{}, errors.New("Unable to get rootfs data from cAdvisor interface"))
+	mockCadvisorError.EXPECT().RootFsInfo().Return(cadvisorapi.FsInfo{}, errors.New("Unable to get rootfs data from cAdvisor interface"))
 	cases := []struct {
 		name                                 string
 		cm                                   *containerManagerImpl
@@ -279,7 +285,7 @@ func TestGetCapacity(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			ret := c.cm.GetCapacity(!c.disablelocalStorageCapacityIsolation)
+			ret := c.cm.GetCapacity(logger, !c.disablelocalStorageCapacityIsolation)
 			if v, exists := ret[v1.ResourceEphemeralStorage]; !exists {
 				if !c.expectedNoEphemeralStorage {
 					t.Errorf("did not get any ephemeral storage data")
@@ -301,7 +307,8 @@ func TestNewPodContainerManager(t *testing.T) {
 		Burstable:  CgroupName{"burstable"},
 	}
 	QosEnabled := NodeConfig{
-		CgroupsPerQOS: true,
+		CgroupsPerQOS:      true,
+		MemorySwapBehavior: kubetypes.LimitedSwap,
 	}
 	QosDisabled := NodeConfig{
 		CgroupsPerQOS: false,
@@ -329,7 +336,10 @@ func TestNewPodContainerManager(t *testing.T) {
 					qosContainersInfo: info,
 					cgroupManager:     NewCgroupManager(logger, &CgroupSubsystems{}, ""),
 				},
-
+				internalCapacity: v1.ResourceList{
+					v1.ResourceMemory:        *resource.NewQuantity(40*1024*1024*1024, resource.BinarySI),
+					internalSwapResourceName: *resource.NewQuantity(5*1024*1024*1024, resource.BinarySI),
+				},
 				NodeConfig: QosEnabled,
 			},
 		},
@@ -340,7 +350,10 @@ func TestNewPodContainerManager(t *testing.T) {
 					qosContainersInfo: info,
 					cgroupManager:     NewCgroupManager(logger, &CgroupSubsystems{}, "systemd"),
 				},
-
+				internalCapacity: v1.ResourceList{
+					v1.ResourceMemory:        *resource.NewQuantity(40*1024*1024*1024, resource.BinarySI),
+					internalSwapResourceName: *resource.NewQuantity(5*1024*1024*1024, resource.BinarySI),
+				},
 				NodeConfig: QosEnabled,
 			},
 		},
@@ -369,6 +382,9 @@ func TestNewPodContainerManager(t *testing.T) {
 				assert.Equal(t, c.cm.PodPidsLimit, got.podPidsLimit)
 				assert.Equal(t, c.cm.EnforceCPULimits, got.enforceCPULimits)
 				assert.Equal(t, uint64(c.cm.CPUCFSQuotaPeriod/time.Microsecond), got.cpuCFSQuotaPeriod)
+				assert.Equal(t, c.cm.MemorySwapBehavior, got.memorySwapBehavior)
+				assert.Equal(t, c.cm.internalCapacity.Memory().Value(), got.memoryCapacity)
+				assert.Equal(t, c.cm.internalCapacity.Name(internalSwapResourceName, resource.BinarySI).Value(), got.swapCapacity)
 
 			} else {
 				assert.IsType(t, &podContainerManagerNoop{}, pcm)
@@ -380,6 +396,7 @@ func TestNewPodContainerManager(t *testing.T) {
 }
 
 func TestContainerHasExclusiveCPUs(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	guaranteedQOSResources := v1.ResourceRequirements{
 		Requests: v1.ResourceList{
 			v1.ResourceCPU:    resource.MustParse("1"),
@@ -538,6 +555,9 @@ func TestContainerHasExclusiveCPUs(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			if !tc.podLevelResourceManagersEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodLevelResources, tc.podLevelResourceManagersEnabled)
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodLevelResourceManagers, tc.podLevelResourceManagersEnabled)
 
@@ -558,13 +578,14 @@ func TestContainerHasExclusiveCPUs(t *testing.T) {
 			}
 			require.NotNil(t, targetContainer, "container %s not found in pod spec", tc.containerName)
 
-			result := cm.ContainerHasExclusiveCPUs(tc.pod, targetContainer)
+			result := cm.ContainerHasExclusiveCPUs(logger, tc.pod, targetContainer)
 			assert.Equal(t, tc.expectExclusiveCPUs, result)
 		})
 	}
 }
 
 func TestPodHasExclusiveCPUs(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	testCases := []struct {
 		name                            string
 		pod                             *v1.Pod
@@ -706,6 +727,9 @@ func TestPodHasExclusiveCPUs(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			if !tc.podLevelResourceManagersEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodLevelResources, tc.podLevelResourceManagersEnabled)
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodLevelResourceManagers, tc.podLevelResourceManagersEnabled)
 
@@ -717,7 +741,7 @@ func TestPodHasExclusiveCPUs(t *testing.T) {
 				cpuManager: mockReader,
 			}
 
-			result := cm.PodHasExclusiveCPUs(tc.pod)
+			result := cm.PodHasExclusiveCPUs(logger, tc.pod)
 			assert.Equal(t, tc.expectExclusiveCPUs, result)
 		})
 	}

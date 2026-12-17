@@ -53,7 +53,7 @@ type ExternalMetricValue struct {
 	// which these metrics were calculated, when returning rate
 	// metrics calculated from cumulative metrics (or zero for
 	// non-calculated instantaneous metrics).
-	WindowSeconds *int64 `json:"window,omitempty" protobuf:"bytes,4,opt,name=window"`
+	WindowSeconds *int64 `json:"window,omitempty" protobuf:"varint,4,opt,name=window"`
 
 	// the value of the metric
 	Value resource.Quantity `json:"value" protobuf:"bytes,5,name=value"`

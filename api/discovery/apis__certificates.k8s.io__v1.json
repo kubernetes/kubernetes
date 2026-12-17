@@ -44,6 +44,51 @@
         "patch",
         "update"
       ]
+    },
+    {
+      "kind": "ClusterTrustBundle",
+      "name": "clustertrustbundles",
+      "namespaced": false,
+      "singularName": "clustertrustbundle",
+      "storageVersionHash": "R/wbJqMRFu8=",
+      "verbs": [
+        "create",
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ]
+    },
+    {
+      "kind": "PodCertificateRequest",
+      "name": "podcertificaterequests",
+      "namespaced": true,
+      "singularName": "podcertificaterequest",
+      "storageVersionHash": "y6DwA8NQC8M=",
+      "verbs": [
+        "create",
+        "delete",
+        "deletecollection",
+        "get",
+        "list",
+        "patch",
+        "update",
+        "watch"
+      ]
+    },
+    {
+      "kind": "PodCertificateRequest",
+      "name": "podcertificaterequests/status",
+      "namespaced": true,
+      "singularName": "",
+      "verbs": [
+        "get",
+        "patch",
+        "update"
+      ]
     }
   ]
 }

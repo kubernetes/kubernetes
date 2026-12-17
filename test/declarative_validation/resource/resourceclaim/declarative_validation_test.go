@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -54,9 +55,11 @@ func TestDeclarativeValidate(t *testing.T) {
 
 func testDeclarativeValidate(t *testing.T, apiVersion string) {
 	ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
-		APIGroup:   "resource.k8s.io",
-		APIVersion: apiVersion,
-		Resource:   "resourceclaims",
+		APIGroup:          "resource.k8s.io",
+		APIVersion:        apiVersion,
+		Resource:          "resourceclaims",
+		IsResourceRequest: true,
+		Verb:              "create",
 	})
 	fakeClient := fake.NewClientset()
 	mockNSClient := fakeClient.CoreV1().Namespaces()
@@ -85,82 +88,82 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		"invalid requests, too many": {
 			input: mkValidResourceClaim(tweakDevicesRequests(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid requests, duplicate name": {
 			input: mkValidResourceClaim(tweakAddDeviceRequest(mkDeviceRequest("req-0"))),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("spec", "devices", "requests").Index(1), "req-0").MarkAlpha(),
+				field.Duplicate(field.NewPath("spec", "devices", "requests").Index(1), "req-0").MarkBeta(),
 			},
 		},
 		"invalid requests, too many AND duplicate name (short-circuit check)": {
 			input: mkValidResourceClaim(tweakDevicesRequests(33), tweakAddDeviceRequest(mkDeviceRequest("req-0"))),
 			expectedErrs: field.ErrorList{
 				// We expect ONLY TooMany, suppressing the Duplicate error because of short-circuiting
-				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid constraints, too many": {
 			input: mkValidResourceClaim(tweakDevicesConstraints(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "constraints"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "constraints"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid config, too many": {
 			input: mkValidResourceClaim(tweakDevicesConfigs(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "config"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "config"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid firstAvailable, too many": {
 			input: mkValidResourceClaim(tweakFirstAvailable(9)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable"), 9, 8).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable"), 9, 8).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid firstAvailable, duplicate name": {
 			input: mkValidResourceClaim(tweakDuplicateFirstAvailableName("sub-0")),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(1), "sub-0").MarkAlpha(),
+				field.Duplicate(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(1), "sub-0").MarkBeta(),
 			},
 		},
 		"invalid selectors, too many": {
 			input: mkValidResourceClaim(tweakExactlySelectors(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "selectors"), 33, 32).WithOrigin("maxItems").MarkCoveredByDeclarative().MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "selectors"), 33, 32).WithOrigin("maxItems").MarkCoveredByDeclarative().MarkBeta(),
 			},
 		},
 		"invalid subrequest selectors, too many": {
 			input: mkValidResourceClaim(tweakSubRequestSelectors(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("selectors"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("selectors"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid constraint requests, too many": {
 			input: mkValidResourceClaim(tweakConstraintRequests(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
-				field.TooMany(field.NewPath("spec", "devices", "constraints").Index(0).Child("requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
+				field.TooMany(field.NewPath("spec", "devices", "constraints").Index(0).Child("requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid config requests, too many": {
 			input: mkValidResourceClaim(tweakConfigRequests(33)),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
-				field.TooMany(field.NewPath("spec", "devices", "config").Index(0).Child("requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("spec", "devices", "requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
+				field.TooMany(field.NewPath("spec", "devices", "config").Index(0).Child("requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid constraint requests, duplicate name": {
 			input: mkValidResourceClaim(tweakDuplicateConstraintRequest("req-0")),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("spec", "devices", "constraints").Index(0).Child("requests").Index(1), "req-0").MarkAlpha(),
+				field.Duplicate(field.NewPath("spec", "devices", "constraints").Index(0).Child("requests").Index(1), "req-0").MarkBeta(),
 			},
 		},
 		"invalid config requests, duplicate name": {
 			input: mkValidResourceClaim(tweakDuplicateConfigRequest("req-0")),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("spec", "devices", "config").Index(0).Child("requests").Index(1), "req-0").MarkAlpha(),
+				field.Duplicate(field.NewPath("spec", "devices", "config").Index(0).Child("requests").Index(1), "req-0").MarkBeta(),
 			},
 		},
 		"valid firstAvailable, max allowed": {
@@ -190,32 +193,32 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		"invalid opaque driver, empty": {
 			input: mkValidResourceClaim(tweakDeviceConfigWithDriver("")),
 			expectedErrs: field.ErrorList{
-				field.Required(opaqueDriverPath, "").MarkAlpha(),
+				field.Required(opaqueDriverPath, "").MarkBeta(),
 			},
 		},
 		"invalid opaque driver, too long - 64 characters": {
 			input: mkValidResourceClaim(tweakDeviceConfigWithDriver(strings.Repeat("a", 64))),
 			expectedErrs: field.ErrorList{
-				field.TooLong(opaqueDriverPath, "", 63).MarkAlpha().WithOrigin("maxLength").MarkAlpha(),
+				field.TooLong(opaqueDriverPath, "", 63).MarkBeta().WithOrigin("maxLength").MarkBeta(),
 			},
 		},
 		"invalid opaque driver, too long - 255 characters": {
 			input: mkValidResourceClaim(tweakDeviceConfigWithDriver(strings.Repeat("a", 255))),
 			expectedErrs: field.ErrorList{
-				field.TooLong(opaqueDriverPath, "", 63).WithOrigin("maxLength").MarkAlpha(),
-				field.Invalid(opaqueDriverPath, "", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+				field.TooLong(opaqueDriverPath, "", 63).WithOrigin("maxLength").MarkBeta(),
+				field.Invalid(opaqueDriverPath, "", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 			},
 		},
 		"invalid opaque driver, invalid character": {
 			input: mkValidResourceClaim(tweakDeviceConfigWithDriver("dra_example.com")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(opaqueDriverPath, "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+				field.Invalid(opaqueDriverPath, "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 			},
 		},
 		"invalid opaque driver, invalid DNS name (leading dot)": {
 			input: mkValidResourceClaim(tweakDeviceConfigWithDriver(".example.com")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(opaqueDriverPath, ".example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+				field.Invalid(opaqueDriverPath, ".example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 			},
 		},
 		// spec.Devices.Requests[%d].Exactly.Tolerations.Key
@@ -234,7 +237,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				{Key: "invalid_key!", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("key"), "invalid_key!", "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("key"), "invalid_key!", "").WithOrigin("format=k8s-label-key").MarkBeta(),
 			},
 		},
 		"invalid  Exactly.Tolerations.Key - multiple slashes": {
@@ -242,7 +245,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				{Key: "a/b/c", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("key"), "a/b/c", "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("key"), "a/b/c", "").WithOrigin("format=k8s-label-key").MarkBeta(),
 			},
 		},
 		// spec.Devices.Requests[%d].FirsAvailable[%d].Tolerations.Key
@@ -261,7 +264,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				{Key: "invalid_key!", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("key"), "invalid_key!", "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("key"), "invalid_key!", "").WithOrigin("format=k8s-label-key").MarkBeta(),
 			},
 		},
 		"invalid FirstAvailable.Tolerations.Key - multiple slashes": {
@@ -269,7 +272,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				{Key: "a/b/c", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("key"), "a/b/c", "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("key"), "a/b/c", "").WithOrigin("format=k8s-label-key").MarkBeta(),
 			},
 		},
 		"valid DeviceAllocationMode - All": {
@@ -282,7 +285,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 					field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "allocationMode"),
 					resource.DeviceAllocationMode("InvalidMode"),
 					[]string{"All", "ExactCount"},
-				).MarkAlpha(),
+				).MarkBeta(),
 			},
 		},
 		"valid DeviceAllocationMode - FirstAvailable": {
@@ -295,7 +298,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 					field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("allocationMode"),
 					resource.DeviceAllocationMode("InvalidMode"),
 					[]string{"All", "ExactCount"},
-				).MarkAlpha(),
+				).MarkBeta(),
 			},
 		},
 		// spec.devices.requests[%d].firstAvailable[%d].deviceClassName
@@ -306,19 +309,19 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 		"invalid firstAvailable class name - invalid characters": {
 			input: mkValidResourceClaim(tweakFirstAvailableDeviceClassName("Class&")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("deviceClassName"), "Class&", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("deviceClassName"), "Class&", "").WithOrigin("format=k8s-long-name").MarkBeta(),
 			},
 		},
 		"invalid firstAvailable class name - long name": {
 			input: mkValidResourceClaim(tweakFirstAvailableDeviceClassName(strings.Repeat("a", 254))),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("deviceClassName"), "Class&", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("deviceClassName"), "Class&", "").WithOrigin("format=k8s-long-name").MarkBeta(),
 			},
 		},
 		"invalid firstAvailable class name - empty": {
 			input: mkValidResourceClaim(tweakFirstAvailableDeviceClassName("")),
 			expectedErrs: field.ErrorList{
-				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("deviceClassName"), "").MarkAlpha(),
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("deviceClassName"), "").MarkBeta(),
 			},
 		},
 		"valid DeviceTolerationOperator/Effect - Exactly": {
@@ -336,7 +339,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakExactlyTolerations([]resource.DeviceToleration{{Key: "key", Value: "value", Effect: resource.DeviceTaintEffectNoSchedule, Operator: ""}}),
 			),
 			expectedErrs: field.ErrorList{
-				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("operator"), "").MarkAlpha(),
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("operator"), "").MarkBeta(),
 			},
 		},
 		"invalid DeviceTolerationOperator - Exactly": {
@@ -353,7 +356,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 					field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("operator"),
 					resource.DeviceTolerationOperator("InvalidOp"),
 					[]string{"Equal", "Exists"},
-				).MarkAlpha(),
+				).MarkBeta(),
 			},
 		},
 		"invalid DeviceTaintEffect - Exactly": {
@@ -370,7 +373,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 					field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "tolerations").Index(0).Child("effect"),
 					resource.DeviceTaintEffect("InvalidEffect"),
 					[]string{"NoExecute", "NoSchedule"},
-				).MarkAlpha(),
+				).MarkBeta(),
 			},
 		},
 		"valid DeviceTolerationOperator/Effect - FirstAvailable": {
@@ -389,7 +392,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakFirstAvailableTolerations([]resource.DeviceToleration{{Key: "key", Value: "value", Effect: resource.DeviceTaintEffectNoSchedule, Operator: ""}}),
 			),
 			expectedErrs: field.ErrorList{
-				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("operator"), "").MarkAlpha(),
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("operator"), "").MarkBeta(),
 			},
 		},
 		"invalid DeviceTolerationOperator - FirstAvailable": {
@@ -406,7 +409,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 					field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("operator"),
 					resource.DeviceTolerationOperator("InvalidOp"),
 					[]string{"Equal", "Exists"},
-				).MarkAlpha(),
+				).MarkBeta(),
 			},
 		},
 		"invalid DeviceTaintEffect - FirstAvailable": {
@@ -423,7 +426,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 					field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("tolerations").Index(0).Child("effect"),
 					resource.DeviceTaintEffect("InvalidEffect"),
 					[]string{"NoExecute", "NoSchedule"},
-				).MarkAlpha(),
+				).MarkBeta(),
 			},
 		},
 		// Spec.Devices.Constraints[%d].MatchAttribute
@@ -432,7 +435,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("invalid!"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid!", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid!", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute without domain": {
@@ -440,7 +443,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("nodomain"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "nodomain", "a fully qualified name must be a domain and a name separated by a slash").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "nodomain", "a fully qualified name must be a domain and a name separated by a slash").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute empty": {
@@ -448,7 +451,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute(""),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute with empty domain": {
@@ -456,7 +459,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("/foo"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute with empty name": {
@@ -464,7 +467,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("foo/"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute with invalid domain": {
@@ -472,7 +475,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("invalid_domain/foo"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid_domain", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid_domain", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute with invalid name": {
@@ -480,7 +483,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("domain/invalid-name"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid-name", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid-name", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute with long name": {
@@ -488,7 +491,7 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute("domain/" + strings.Repeat("a", 65)),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", 64).WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", 64).WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
 			},
 		},
 		"match attribute with long domain": {
@@ -496,8 +499,133 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 				tweakMatchAttribute(strings.Repeat("a", 254) + "/name"),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", 63).WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
-				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkAlpha(),
+				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", 63).WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", "").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+		"invalid distinct attribute": {
+			input: mkValidResourceClaim(tweakDistinctAttribute("nodomain")),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("distinctAttribute"), "nodomain", "a fully qualified name must be a domain and a name separated by a slash").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+		"distinct attribute with long name": {
+			input: mkValidResourceClaim(tweakDistinctAttribute("domain/" + strings.Repeat("a", 33))),
+			expectedErrs: field.ErrorList{
+				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("distinctAttribute"), "", 32).WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+
+		"valid exactly derived attributes, valid name": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributeName("derived/attribute")),
+		},
+		"invalid exactly derived attributes, invalid name": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributeName("invalid name")),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "derivedAttributes").Index(0).Child("name"), "invalid name", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')").WithOrigin("format=k8s-resource-fully-qualified-name"),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid name", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+		"invalid exactly derived attributes, long name": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributeName("domain/" + strings.Repeat("a", 33))),
+			expectedErrs: field.ErrorList{
+				field.TooLong(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "derivedAttributes").Index(0).Child("name"), "", 32).WithOrigin("format=k8s-resource-fully-qualified-name"),
+				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", 32).WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+		"invalid exactly derived attributes, empty name": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributeName("")),
+			expectedErrs: field.ErrorList{
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "derivedAttributes").Index(0).Child("name"), ""),
+			},
+		},
+		"invalid exactly derived attributes, empty expression": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributeExpression("")),
+			expectedErrs: field.ErrorList{
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "derivedAttributes").Index(0).Child("expression"), ""),
+			},
+		},
+		"invalid exactly derived attributes, too many": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributesCount(33)),
+			expectedErrs: field.ErrorList{
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "derivedAttributes"), 33, 32).WithOrigin("maxItems"),
+				field.TooMany(field.NewPath("spec", "devices", "constraints"), 33, 32).WithOrigin("maxItems").MarkBeta(),
+			},
+		},
+		"valid exactly derived attributes, max allowed": {
+			input: mkValidResourceClaim(tweakExactlyDerivedAttributesCount(32)),
+		},
+
+		"valid firstAvailable derived attributes, valid name": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributeName("derived/attribute")),
+		},
+		"invalid firstAvailable derived attributes, invalid name": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributeName("invalid name")),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("derivedAttributes").Index(0).Child("name"), "invalid name", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')").WithOrigin("format=k8s-resource-fully-qualified-name"),
+				field.Invalid(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "invalid name", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')").WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+		"invalid firstAvailable derived attributes, long name": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributeName("domain/" + strings.Repeat("a", 33))),
+			expectedErrs: field.ErrorList{
+				field.TooLong(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("derivedAttributes").Index(0).Child("name"), "", 32).WithOrigin("format=k8s-resource-fully-qualified-name"),
+				field.TooLong(field.NewPath("spec", "devices", "constraints").Index(0).Child("matchAttribute"), "", 32).WithOrigin("format=k8s-resource-fully-qualified-name").MarkBeta(),
+			},
+		},
+		"invalid firstAvailable derived attributes, empty name": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributeName("")),
+			expectedErrs: field.ErrorList{
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("derivedAttributes").Index(0).Child("name"), ""),
+			},
+		},
+		"invalid firstAvailable derived attributes, empty expression": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributeExpression("")),
+			expectedErrs: field.ErrorList{
+				field.Required(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("derivedAttributes").Index(0).Child("expression"), ""),
+			},
+		},
+		"invalid firstAvailable derived attributes, too many": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributesCount(33)),
+			expectedErrs: field.ErrorList{
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("derivedAttributes"), 33, 32).WithOrigin("maxItems"),
+				field.TooMany(field.NewPath("spec", "devices", "constraints"), 33, 32).WithOrigin("maxItems").MarkBeta(),
+			},
+		},
+		"valid firstAvailable derived attributes, max allowed": {
+			input: mkValidResourceClaim(tweakFirstAvailableDerivedAttributesCount(32)),
+		},
+		"valid exactly capacity requests, max allowed": {
+			input: mkValidResourceClaim(tweakExactlyCapacityRequests(mkCapacityRequests(32, "1"))),
+		},
+		"valid exactly capacity requests, zero": {
+			input: mkValidResourceClaim(tweakExactlyCapacityRequests(mkCapacityRequests(1, "0"))),
+		},
+		"invalid exactly capacity requests, too many": {
+			input: mkValidResourceClaim(tweakExactlyCapacityRequests(mkCapacityRequests(33, "1"))),
+			expectedErrs: field.ErrorList{
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "capacity", "requests"), 33, 32).WithOrigin("maxProperties"),
+			},
+		},
+		"invalid exactly capacity requests, negative": {
+			input: mkValidResourceClaim(tweakExactlyCapacityRequests(mkCapacityRequests(1, "-1"))),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("exactly", "capacity", "requests").Key("dra.example.com/cap0"), "-1", "").WithOrigin("minimum"),
+			},
+		},
+		"valid firstAvailable capacity requests, max allowed": {
+			input: mkValidResourceClaim(tweakFirstAvailableCapacityRequests(mkCapacityRequests(32, "1"))),
+		},
+		"invalid firstAvailable capacity requests, too many": {
+			input: mkValidResourceClaim(tweakFirstAvailableCapacityRequests(mkCapacityRequests(33, "1"))),
+			expectedErrs: field.ErrorList{
+				field.TooMany(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("capacity", "requests"), 33, 32).WithOrigin("maxProperties"),
+			},
+		},
+		"invalid firstAvailable capacity requests, negative": {
+			input: mkValidResourceClaim(tweakFirstAvailableCapacityRequests(mkCapacityRequests(1, "-1"))),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "devices", "requests").Index(0).Child("firstAvailable").Index(0).Child("capacity", "requests").Key("dra.example.com/cap0"), "-1", "").WithOrigin("minimum"),
 			},
 		},
 		// TODO: Add more test cases
@@ -507,6 +635,9 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 			apitesting.VerifyValidationEquivalence(t, ctx, &tc.input, Strategy, tc.expectedErrs, apitesting.WithNormalizationRules(validation.ResourceNormalizationRules...))
 		})
 	}
+
+	obj := mkValidResourceClaim()
+	meta.RunObjectMetaTestCases(t, ctx, &obj, Strategy, meta.WithStringentFinalizerValidation())
 }
 
 func tweakDevicesConfigs(items int) func(*resource.ResourceClaim) {
@@ -595,7 +726,7 @@ func tweakConstraintRequests(count int) func(*resource.ResourceClaim) {
 			rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, mkDeviceConstraint())
 		}
 		rc.Spec.Devices.Constraints[0].Requests = []string{}
-		for i := 0; i < count; i++ {
+		for i := range count {
 			rc.Spec.Devices.Constraints[0].Requests = append(rc.Spec.Devices.Constraints[0].Requests, fmt.Sprintf("req-%d", i))
 		}
 	}
@@ -608,7 +739,7 @@ func tweakConfigRequests(count int) func(*resource.ResourceClaim) {
 			rc.Spec.Devices.Config = append(rc.Spec.Devices.Config, mkDeviceClaimConfiguration())
 		}
 		rc.Spec.Devices.Config[0].Requests = []string{}
-		for i := 0; i < count; i++ {
+		for i := range count {
 			rc.Spec.Devices.Config[0].Requests = append(rc.Spec.Devices.Config[0].Requests, fmt.Sprintf("req-%d", i))
 		}
 	}
@@ -644,6 +775,33 @@ func tweakFirstAvailable(items int) func(*resource.ResourceClaim) {
 				},
 			)
 		}
+	}
+}
+
+func mkCapacityRequests(count int, value string) map[resource.QualifiedName]apiresource.Quantity {
+	requests := make(map[resource.QualifiedName]apiresource.Quantity, count)
+	for i := range count {
+		requests[resource.QualifiedName(fmt.Sprintf("dra.example.com/cap%d", i))] = apiresource.MustParse(value)
+	}
+	return requests
+}
+
+func tweakExactlyCapacityRequests(requests map[resource.QualifiedName]apiresource.Quantity) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		rc.Spec.Devices.Requests[0].Exactly.Capacity = &resource.CapacityRequirements{Requests: requests}
+	}
+}
+
+func tweakFirstAvailableCapacityRequests(requests map[resource.QualifiedName]apiresource.Quantity) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		tweakFirstAvailable(1)(rc)
+		rc.Spec.Devices.Requests[0].FirstAvailable[0].Capacity = &resource.CapacityRequirements{Requests: requests}
+	}
+}
+
+func tweakLabels(labels map[string]string) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		rc.Labels = labels
 	}
 }
 
@@ -714,9 +872,11 @@ func TestDeclarativeValidateUpdate(t *testing.T) {
 
 func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 	ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
-		APIGroup:   "resource.k8s.io",
-		APIVersion: apiVersion,
-		Resource:   "resourceclaims",
+		APIGroup:          "resource.k8s.io",
+		APIVersion:        apiVersion,
+		Resource:          "resourceclaims",
+		IsResourceRequest: true,
+		Verb:              "update",
 	})
 	fakeClient := fake.NewClientset()
 	mockNSClient := fakeClient.CoreV1().Namespaces()
@@ -733,39 +893,43 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 			update: validClaim,
 			old:    validClaim,
 		},
+		"valid update with unchanged negative capacity requests": {
+			update: mkValidResourceClaim(tweakExactlyCapacityRequests(mkCapacityRequests(1, "-1")), tweakLabels(map[string]string{"foo": "bar"})),
+			old:    mkValidResourceClaim(tweakExactlyCapacityRequests(mkCapacityRequests(1, "-1"))),
+		},
 		"spec immutable: modify request class name": {
 			update: mkValidResourceClaim(tweakSpecChangeClassName("another-class")),
 			old:    validClaim,
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: add request": {
 			update: mkValidResourceClaim(tweakAddDeviceRequest(mkDeviceRequest("req-1"))),
 			old:    validClaim,
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: remove request": {
 			update: mkValidResourceClaim(tweakSpecRemoveRequest(0)),
 			old:    validClaim,
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: add constraint": {
 			update: mkValidResourceClaim(tweakSpecAddConstraint(mkDeviceConstraint())),
 			old:    validClaim,
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: short-circuits other errors (e.g. TooMany)": {
 			update: mkValidResourceClaim(tweakDevicesRequests(33)),
 			old:    mkValidResourceClaim(),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: add Exactly.Tolerations": {
@@ -774,7 +938,7 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 			})),
 			old: validClaim,
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: change Exactly.Tolerations.Key": {
@@ -785,7 +949,7 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 				{Key: "valid-key", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		// spec.Devices.Requests[%d].FirsAvailable[%d].Tolerations.Key
@@ -795,7 +959,7 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 			})),
 			old: mkValidResourceClaim(tweakFirstAvailable(1)),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: change FirstAvailable.Tolerations.Key": {
@@ -806,14 +970,14 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 				{Key: "valid-key", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		"spec immutable: short-circuits deviceClassName error": {
 			update: mkValidResourceClaim(tweakFirstAvailableDeviceClassName("Class")),
 			old:    mkValidResourceClaim(),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkAlpha(),
+				field.Invalid(field.NewPath("spec"), "field is immutable", "").WithOrigin("immutable").MarkBeta(),
 			},
 		},
 		// TODO: Add more test cases
@@ -825,6 +989,9 @@ func testDeclarativeValidateUpdate(t *testing.T, apiVersion string) {
 			apitesting.VerifyUpdateValidationEquivalence(t, ctx, &tc.update, &tc.old, Strategy, tc.expectedErrs, apitesting.WithNormalizationRules(validation.ResourceNormalizationRules...))
 		})
 	}
+
+	updateObj := mkValidResourceClaim()
+	meta.RunObjectMetaUpdateTestCases(t, ctx, &updateObj, Strategy, meta.WithStringentFinalizerValidation())
 }
 
 func TestDeclarativeValidateStatusUpdate(t *testing.T) {
@@ -842,10 +1009,12 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 	strategy := registry.NewStatusStrategy(Strategy)
 
 	ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
-		APIGroup:    "resource.k8s.io",
-		APIVersion:  apiVersion,
-		Resource:    "resourceclaims",
-		Subresource: "status",
+		APIGroup:          "resource.k8s.io",
+		APIVersion:        apiVersion,
+		Resource:          "resourceclaims",
+		Subresource:       "status",
+		IsResourceRequest: true,
+		Verb:              "update",
 	})
 	ctx = genericapirequest.WithUser(ctx, &user.DefaultInfo{Name: "test-user"})
 
@@ -854,6 +1023,8 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 	driverPath := field.NewPath("status", "allocation", "devices", "results").Index(0).Child("driver")
 	configOpaqueDriverPath := field.NewPath("status", "allocation", "devices", "config").Index(0).Child("opaque", "driver")
 	resultTolerationPath := field.NewPath("status", "allocation", "devices", "results").Index(0).Child("tolerations").Index(0)
+	consumedCountersPath := field.NewPath("status", "allocation", "devices", "results").Index(0).Child("consumedCounters")
+	skipNodeOperationsPath := field.NewPath("status", "allocation", "devices", "results").Index(0).Child("skipNodeOperations")
 
 	testCases := map[string]struct {
 		old          resource.ResourceClaim
@@ -877,28 +1048,28 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultDriver("")),
 			expectedErrs: field.ErrorList{
-				field.Required(driverPath, "").MarkAlpha(),
+				field.Required(driverPath, "").MarkBeta(),
 			},
 		},
 		"invalid driver name, too long - 64 characters": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultDriver(strings.Repeat("a", 64))),
 			expectedErrs: field.ErrorList{
-				field.TooLong(driverPath, "", 63).MarkAlpha().WithOrigin("maxLength"),
+				field.TooLong(driverPath, "", 63).MarkBeta().WithOrigin("maxLength"),
 			},
 		},
 		"invalid driver name, invalid character": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultDriver("dra_example.com")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(driverPath, "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+				field.Invalid(driverPath, "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 			},
 		},
 		"invalid driver name, invalid DNS name (leading dot)": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultDriver(".example.com")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(driverPath, ".example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+				field.Invalid(driverPath, ".example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 			},
 		},
 		// .Status.Allocation.Devices.Results[%d].Pool
@@ -914,42 +1085,42 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultPool("")),
 			expectedErrs: field.ErrorList{
-				field.Required(poolPath, "").MarkAlpha(),
+				field.Required(poolPath, "").MarkBeta(),
 			},
 		},
 		"invalid pool name, too long": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultPool(strings.Repeat("a", 253) + "/" + strings.Repeat("a", 253))),
 			expectedErrs: field.ErrorList{
-				field.TooLong(poolPath, "", 253).WithOrigin("format=k8s-resource-pool-name").MarkAlpha(),
+				field.TooLong(poolPath, "", 253).WithOrigin("format=k8s-resource-pool-name").MarkBeta(),
 			},
 		},
 		"invalid pool name, format": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultPool("a/Not_Valid")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(poolPath, "Not_Valid", "").WithOrigin("format=k8s-resource-pool-name").MarkAlpha(),
+				field.Invalid(poolPath, "Not_Valid", "").WithOrigin("format=k8s-resource-pool-name").MarkBeta(),
 			},
 		},
 		"invalid pool name, leading slash": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultPool("/a")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(poolPath, "", "").WithOrigin("format=k8s-resource-pool-name").MarkAlpha(),
+				field.Invalid(poolPath, "", "").WithOrigin("format=k8s-resource-pool-name").MarkBeta(),
 			},
 		},
 		"invalid pool name, trailing slash": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultPool("a/")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(poolPath, "", "").WithOrigin("format=k8s-resource-pool-name").MarkAlpha(),
+				field.Invalid(poolPath, "", "").WithOrigin("format=k8s-resource-pool-name").MarkBeta(),
 			},
 		},
 		"invalid pool name, double slash": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultPool("a//b")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(poolPath, "", "").WithOrigin("format=k8s-resource-pool-name").MarkAlpha(),
+				field.Invalid(poolPath, "", "").WithOrigin("format=k8s-resource-pool-name").MarkBeta(),
 			},
 		},
 		// .Status.Allocation.Devices.Results[%d].ShareID
@@ -961,14 +1132,14 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultShareID("invalid-uid")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "").WithOrigin("format=k8s-uuid").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "").WithOrigin("format=k8s-uuid").MarkBeta(),
 			},
 		},
 		"invalid uppercase status.Allocation.Devices.Results[].ShareID ": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultShareID("123e4567-E89b-12d3-A456-426614174000")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "").WithOrigin("format=k8s-uuid").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "").WithOrigin("format=k8s-uuid").MarkBeta(),
 			},
 		},
 		// .Status.Devices[%d].ShareID
@@ -988,8 +1159,8 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusAllocatedDeviceStatusShareID("invalid-uid"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkAlpha(),
-				field.Invalid(field.NewPath("status", "devices").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkBeta(),
+				field.Invalid(field.NewPath("status", "devices").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkBeta(),
 			},
 		},
 		"invalid upper case status.Devices[].ShareID": {
@@ -1000,8 +1171,8 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusAllocatedDeviceStatusShareID("123e4567-E89b-12d3-A456-426614174000"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkAlpha(),
-				field.Invalid(field.NewPath("status", "devices").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkBeta(),
+				field.Invalid(field.NewPath("status", "devices").Index(0).Child("shareID"), "invalid-uid", "must be a lowercase UUID in 8-4-4-4-12 format").WithOrigin("format=k8s-uuid").MarkBeta(),
 			},
 		},
 		// UID in status.ReservedFor
@@ -1014,7 +1185,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 					resourceClaimReference(validUUID),
 				)),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("status", "reservedFor").Index(2), "").MarkAlpha(),
+				field.Duplicate(field.NewPath("status", "reservedFor").Index(2), "").MarkBeta(),
 			},
 		},
 		"multiple- duplicate uid in status.ReservedFor": {
@@ -1028,8 +1199,8 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				resourceClaimReference(uuid.New().String()),
 			)),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("status", "reservedFor").Index(2), "").MarkAlpha(),
-				field.Duplicate(field.NewPath("status", "reservedFor").Index(4), "").MarkAlpha(),
+				field.Duplicate(field.NewPath("status", "reservedFor").Index(2), "").MarkBeta(),
+				field.Duplicate(field.NewPath("status", "reservedFor").Index(4), "").MarkBeta(),
 			},
 		},
 		"invalid status.ReservedFor, too many": {
@@ -1038,7 +1209,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusReservedFor(generateResourceClaimReferences(257)...),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "reservedFor"), 257, 256).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "reservedFor"), 257, 256).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"valid status.ReservedFor, max items": {
@@ -1065,39 +1236,65 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 			old:    mkResourceClaimWithStatus(),
 			update: mkValidResourceClaim(),
 		},
+		"valid status.allocation.devices.results[].consumedCapacity, max allowed": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusConsumedCapacity(mkCapacityRequests(32, "1"))),
+		},
+		"valid status.allocation.devices.results[].consumedCapacity, zero": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusConsumedCapacity(mkCapacityRequests(1, "0"))),
+		},
+		"valid status.allocation.devices.results[].consumedCapacity, negative but unchanged": {
+			old:    mkResourceClaimWithStatus(tweakStatusConsumedCapacity(mkCapacityRequests(1, "-1"))),
+			update: mkResourceClaimWithStatus(tweakStatusConsumedCapacity(mkCapacityRequests(1, "-1"))),
+		},
+		"invalid status.allocation.devices.results[].consumedCapacity, too many": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusConsumedCapacity(mkCapacityRequests(33, "1"))),
+			expectedErrs: field.ErrorList{
+				field.TooMany(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("consumedCapacity"), 33, 32).WithOrigin("maxProperties"),
+			},
+		},
+		"invalid status.allocation.devices.results[].consumedCapacity, negative": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusConsumedCapacity(mkCapacityRequests(1, "-1"))),
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("consumedCapacity").Key("dra.example.com/cap0"), "-1", "").WithOrigin("minimum"),
+			},
+		},
 		"invalid status.allocation changed device (NoModify)": {
 			old:    mkResourceClaimWithStatus(),
 			update: tweakStatusAllocationDevice(mkResourceClaimWithStatus(), "device-different"),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkBeta(),
 			},
 		},
 		"invalid status.allocation changed driver (NoModify)": {
 			old:    mkResourceClaimWithStatus(),
 			update: tweakStatusAllocationDriver(mkResourceClaimWithStatus(), "different.example.com"),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkBeta(),
 			},
 		},
 		"invalid status.allocation changed pool (NoModify)": {
 			old:    mkResourceClaimWithStatus(),
 			update: tweakStatusAllocationPool(mkResourceClaimWithStatus(), "different-pool"),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkBeta(),
 			},
 		},
 		"invalid status.allocation added result (NoModify)": {
 			old:    mkResourceClaimWithStatus(),
 			update: addStatusAllocationResult(mkResourceClaimWithStatus()),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkBeta(),
 			},
 		},
 		"invalid status.allocation removed result (NoModify)": {
 			old:    addStatusAllocationResult(mkResourceClaimWithStatus()),
 			update: mkResourceClaimWithStatus(),
 			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkAlpha(),
+				field.Invalid(field.NewPath("status", "allocation"), nil, "field is immutable").WithOrigin("update").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.results, too many": {
@@ -1106,7 +1303,95 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusAllocationDevicesResults(33),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "allocation", "devices", "results"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "allocation", "devices", "results"), 33, 32).WithOrigin("maxItems").MarkBeta(),
+			},
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, empty": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultConsumedCounters(0)),
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, max items": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultConsumedCounters(2)),
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, unchanged oversized list": {
+			old:    mkResourceClaimWithStatus(tweakStatusAllocationResultConsumedCounters(3)),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultConsumedCounters(3)),
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, unchanged duplicates": {
+			old:    mkResourceClaimWithStatus(tweakStatusAllocationResultDuplicateCounters()),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultDuplicateCounters()),
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, too many": {
+			old: mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(
+				tweakStatusAllocationResultConsumedCounters(3),
+			),
+			expectedErrs: field.ErrorList{
+				field.TooMany(consumedCountersPath, 3, 2).WithOrigin("maxItems"),
+			},
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, duplicate counter set": {
+			old: mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(
+				tweakStatusAllocationResultDuplicateCounters(),
+			),
+			expectedErrs: field.ErrorList{
+				field.Duplicate(consumedCountersPath.Index(1), "counterset-0"),
+			},
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, missing counter set": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet("")),
+			expectedErrs: field.ErrorList{
+				field.Required(consumedCountersPath.Index(0).Child("counterSet"), ""),
+			},
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, numeric counter set": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet("0")),
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, counter set at max length": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet(strings.Repeat("a", 63))),
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, counter set too long": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet(strings.Repeat("a", 64))),
+			expectedErrs: field.ErrorList{
+				field.Invalid(consumedCountersPath.Index(0).Child("counterSet"), strings.Repeat("a", 64), "").WithOrigin("format=k8s-short-name"),
+			},
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, uppercase counter set": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet("Set")),
+			expectedErrs: field.ErrorList{
+				field.Invalid(consumedCountersPath.Index(0).Child("counterSet"), "Set", "").WithOrigin("format=k8s-short-name"),
+			},
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, dotted counter set": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet("set.0")),
+			expectedErrs: field.ErrorList{
+				field.Invalid(consumedCountersPath.Index(0).Child("counterSet"), "set.0", "").WithOrigin("format=k8s-short-name"),
+			},
+		},
+		"valid status.allocation.devices.results[*].consumedCounters, unchanged invalid counter set": {
+			old:    mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet("INVALID")),
+			update: mkResourceClaimWithStatus(tweakStatusAllocationResultCounterSet("INVALID")),
+		},
+		"invalid status.allocation.devices.results[*].consumedCounters, too many with duplicate and invalid items (short-circuit check)": {
+			old: mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(
+				tweakStatusAllocationResultConsumedCounters(3),
+				func(rc *resource.ResourceClaim) {
+					results := rc.Status.Allocation.Devices.Results
+					results[0].ConsumedCounters[2].CounterSet = results[0].ConsumedCounters[0].CounterSet
+					results[0].ConsumedCounters[0].Counters["memory"] = apiresource.MustParse("-1")
+				},
+			),
+			expectedErrs: field.ErrorList{
+				field.TooMany(consumedCountersPath, 3, 2).WithOrigin("maxItems"),
 			},
 		},
 		"valid status.allocation.devices.config, max items": {
@@ -1121,7 +1406,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusAllocationDevicesConfig(65),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "allocation", "devices", "config"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "allocation", "devices", "config"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.config requests, duplicate": {
@@ -1130,7 +1415,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakAddStatusAllocationConfigRequest("req-0"),
 			),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("status", "allocation", "devices", "config").Index(0).Child("requests").Index(1), "req-0").MarkAlpha(),
+				field.Duplicate(field.NewPath("status", "allocation", "devices", "config").Index(0).Child("requests").Index(1), "req-0").MarkBeta(),
 			},
 		},
 		// .Status.Allocation.Devices.Config[%d].Source
@@ -1146,14 +1431,14 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusAllocationConfigSource("")),
 			expectedErrs: field.ErrorList{
-				field.Required(configSourcePath, "").MarkCoveredByDeclarative().MarkAlpha(),
+				field.Required(configSourcePath, "").MarkCoveredByDeclarative().MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.config source invalid": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusAllocationConfigSource("invalid")),
 			expectedErrs: field.ErrorList{
-				field.NotSupported(configSourcePath, resource.AllocationConfigSource("invalid"), []string{string(resource.AllocationConfigSourceClaim), string(resource.AllocationConfigSourceClass)}).MarkCoveredByDeclarative().MarkAlpha(),
+				field.NotSupported(configSourcePath, resource.AllocationConfigSource("invalid"), []string{string(resource.AllocationConfigSourceClaim), string(resource.AllocationConfigSourceClass)}).MarkCoveredByDeclarative().MarkBeta(),
 			},
 		},
 		// .Status.Allocation.Devices.Config[%d].Opaque.Driver
@@ -1169,21 +1454,21 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusAllocationConfigOpaqueDriver("")),
 			expectedErrs: field.ErrorList{
-				field.Required(configOpaqueDriverPath, "").MarkAlpha(),
+				field.Required(configOpaqueDriverPath, "").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.config opaque driver, too long": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusAllocationConfigOpaqueDriver(strings.Repeat("a", 64))),
 			expectedErrs: field.ErrorList{
-				field.TooLong(configOpaqueDriverPath, "", 63).WithOrigin("maxLength").MarkAlpha(),
+				field.TooLong(configOpaqueDriverPath, "", 63).WithOrigin("maxLength").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.config opaque driver, invalid character": {
 			old:    mkValidResourceClaim(),
 			update: mkResourceClaimWithStatus(tweakStatusAllocationConfigOpaqueDriver("dra_example.com")),
 			expectedErrs: field.ErrorList{
-				field.Invalid(configOpaqueDriverPath, "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkAlpha(),
+				field.Invalid(configOpaqueDriverPath, "dra_example.com", "").WithOrigin("format=k8s-long-name-caseless").MarkBeta(),
 			},
 		},
 		// .Status.Allocation.Devices.Results[%d].Tolerations
@@ -1199,7 +1484,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				{Key: "invalid_key!", Operator: resource.DeviceTolerationOpExists, Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Invalid(resultTolerationPath.Child("key"), "invalid_key!", "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+				field.Invalid(resultTolerationPath.Child("key"), "invalid_key!", "").WithOrigin("format=k8s-label-key").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.results toleration, empty operator": {
@@ -1208,7 +1493,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				{Key: "key", Value: "value", Effect: resource.DeviceTaintEffectNoSchedule, Operator: ""},
 			})),
 			expectedErrs: field.ErrorList{
-				field.Required(resultTolerationPath.Child("operator"), "").MarkAlpha(),
+				field.Required(resultTolerationPath.Child("operator"), "").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.results toleration, bad operator": {
@@ -1217,7 +1502,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				{Key: "key", Operator: "InvalidOp", Value: "value", Effect: resource.DeviceTaintEffectNoSchedule},
 			})),
 			expectedErrs: field.ErrorList{
-				field.NotSupported(resultTolerationPath.Child("operator"), resource.DeviceTolerationOperator("InvalidOp"), []string{"Equal", "Exists"}).MarkAlpha(),
+				field.NotSupported(resultTolerationPath.Child("operator"), resource.DeviceTolerationOperator("InvalidOp"), []string{"Equal", "Exists"}).MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.results toleration, bad effect": {
@@ -1226,7 +1511,34 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				{Key: "key", Operator: resource.DeviceTolerationOpEqual, Value: "value", Effect: "InvalidEffect"},
 			})),
 			expectedErrs: field.ErrorList{
-				field.NotSupported(resultTolerationPath.Child("effect"), resource.DeviceTaintEffect("InvalidEffect"), []string{"NoExecute", "NoSchedule"}).MarkAlpha(),
+				field.NotSupported(resultTolerationPath.Child("effect"), resource.DeviceTaintEffect("InvalidEffect"), []string{"NoExecute", "NoSchedule"}).MarkBeta(),
+			},
+		},
+		// .Status.Allocation.Devices.Results[%d].SkipNodeOperations
+		"valid status.allocation.devices.results skipNodeOperations All": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultSkipNodeOperations(resource.SkipNodeOperationAll)),
+		},
+		"valid status.allocation.devices.results skipNodeOperations NodeUnprepareResources": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultSkipNodeOperations(resource.SkipNodeOperationNodeUnprepareResources)),
+		},
+		"valid status.allocation.devices.results skipNodeOperations, old value is invalid and new value is the same": {
+			old:    mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultSkipNodeOperations("InvalidOption")),
+			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultSkipNodeOperations("InvalidOption")),
+		},
+		"invalid status.allocation.devices.results skipNodeOperations": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultSkipNodeOperations("InvalidOption")),
+			expectedErrs: field.ErrorList{
+				field.NotSupported(skipNodeOperationsPath.Index(0), resource.SkipNodeOperation("InvalidOption"), []string{"*", "NodePrepareResources", "NodeUnprepareResources"}),
+			},
+		},
+		"invalid status.allocation.devices.results skipNodeOperations duplicate": {
+			old:    mkValidResourceClaim(),
+			update: mkResourceClaimWithStatus(tweakStatusDeviceRequestAllocationResultSkipNodeOperations(resource.SkipNodeOperationAll, resource.SkipNodeOperationAll)),
+			expectedErrs: field.ErrorList{
+				field.Duplicate(skipNodeOperationsPath.Index(1), resource.SkipNodeOperationAll),
 			},
 		},
 		// .Status.Devices
@@ -1268,7 +1580,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("status", "devices").Index(1), "driver1/pool1/device1").MarkAlpha(),
+				field.Duplicate(field.NewPath("status", "devices").Index(1), "driver1/pool1/device1").MarkBeta(),
 			},
 		},
 		"invalid devices, duplicate with share ID": {
@@ -1283,7 +1595,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("status", "devices").Index(1), "driver1/pool1/device1").MarkAlpha(),
+				field.Duplicate(field.NewPath("status", "devices").Index(1), "driver1/pool1/device1").MarkBeta(),
 			},
 		},
 		// .Status.Allocation.Devices.Results[%d].BindingConditions
@@ -1301,7 +1613,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusBindingFailureConditions(1),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("bindingConditions"), resource.BindingConditionsMaxSize+1, resource.BindingConditionsMaxSize).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("bindingConditions"), resource.BindingConditionsMaxSize+1, resource.BindingConditionsMaxSize).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"valid binding failure conditions, max items": {
@@ -1318,7 +1630,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusBindingFailureConditions(resource.BindingFailureConditionsMaxSize+1),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("bindingFailureConditions"), resource.BindingFailureConditionsMaxSize+1, resource.BindingFailureConditionsMaxSize).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "allocation", "devices", "results").Index(0).Child("bindingFailureConditions"), resource.BindingFailureConditionsMaxSize+1, resource.BindingFailureConditionsMaxSize).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		// .Status.Devices[%d].NetworkData.InterfaceName
@@ -1367,7 +1679,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "interfaceName"), "", resource.NetworkDeviceDataInterfaceNameMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkAlpha(),
+				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "interfaceName"), "", resource.NetworkDeviceDataInterfaceNameMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkBeta(),
 			},
 		},
 		"invalid networkdevicedata interfacename too long with multi-byte characters repeating max bytes length times": {
@@ -1388,7 +1700,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "interfaceName"), "", resource.NetworkDeviceDataInterfaceNameMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkAlpha(),
+				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "interfaceName"), "", resource.NetworkDeviceDataInterfaceNameMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkBeta(),
 			},
 		},
 		"valid status.devices.networkData.hardwareAddress": {
@@ -1436,7 +1748,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "hardwareAddress"), "", resource.NetworkDeviceDataHardwareAddressMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkAlpha(),
+				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "hardwareAddress"), "", resource.NetworkDeviceDataHardwareAddressMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkBeta(),
 			},
 		},
 		"invalid status.devices.networkData.hardwareAddress too long with multi-byte characters repeating max bytes length times": {
@@ -1457,7 +1769,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "hardwareAddress"), "", resource.NetworkDeviceDataHardwareAddressMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkAlpha(),
+				field.TooLong(field.NewPath("status", "devices").Index(0).Child("networkData", "hardwareAddress"), "", resource.NetworkDeviceDataHardwareAddressMaxLength).MarkCoveredByDeclarative().WithOrigin("maxBytes").MarkBeta(),
 			},
 		},
 		"invalid status.devices.networkData.ips duplicate": {
@@ -1475,7 +1787,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				),
 			),
 			expectedErrs: field.ErrorList{
-				field.Duplicate(field.NewPath("status", "devices").Index(0).Child("networkData", "ips").Index(1), "1.2.3.4/32").MarkAlpha(),
+				field.Duplicate(field.NewPath("status", "devices").Index(0).Child("networkData", "ips").Index(1), "1.2.3.4/32").MarkBeta(),
 			},
 		},
 		"invalid status.allocation.devices.config.requests too many": {
@@ -1484,7 +1796,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusAllocationConfigRequests(33),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "allocation", "devices", "config").Index(0).Child("requests"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "allocation", "devices", "config").Index(0).Child("requests"), 33, 32).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"valid status.allocation.devices.config.requests, max allowed": {
@@ -1499,7 +1811,7 @@ func testDeclarativeValidateStatusUpdate(t *testing.T, apiVersion string) {
 				tweakStatusDevicesTooManyIPs(17),
 			),
 			expectedErrs: field.ErrorList{
-				field.TooMany(field.NewPath("status", "devices").Index(0).Child("networkData", "ips"), 17, 16).WithOrigin("maxItems").MarkAlpha(),
+				field.TooMany(field.NewPath("status", "devices").Index(0).Child("networkData", "ips"), 17, 16).WithOrigin("maxItems").MarkBeta(),
 			},
 		},
 		"invalid status.devices.networkData.ips, max allowed": {
@@ -1534,6 +1846,102 @@ func tweakStatusAllocation(results ...resource.DeviceRequestAllocationResult) fu
 			rc.Status.Allocation = &resource.AllocationResult{}
 		}
 		rc.Status.Allocation.Devices.Results = append(rc.Status.Allocation.Devices.Results, results...)
+	}
+}
+
+func TestDeclarativeValidateCounterMap(t *testing.T) {
+	countersPath := field.NewPath("status", "allocation", "devices", "results").Index(0).Child("consumedCounters").Index(0).Child("counters")
+	one := apiresource.MustParse("1")
+	makeCounters := func(count int) map[string]apiresource.Quantity {
+		counters := make(map[string]apiresource.Quantity, count)
+		for i := range count {
+			counters[fmt.Sprintf("counter-%d", i)] = one
+		}
+		return counters
+	}
+	oversized := makeCounters(33)
+	delete(oversized, "counter-0")
+	oversized["INVALID"] = apiresource.MustParse("-1")
+	testCases := map[string]struct {
+		counters     map[string]apiresource.Quantity
+		expectedErrs field.ErrorList
+		stored       bool
+	}{
+		"nil": {
+			expectedErrs: field.ErrorList{field.Required(countersPath, "")},
+		},
+		"empty": {
+			counters:     map[string]apiresource.Quantity{},
+			expectedErrs: field.ErrorList{field.Required(countersPath, "")},
+		},
+		"explicit zero":      {counters: map[string]apiresource.Quantity{"memory": apiresource.MustParse("0")}},
+		"implicit zero":      {counters: map[string]apiresource.Quantity{"memory": {}}},
+		"fractional":         {counters: map[string]apiresource.Quantity{"memory": apiresource.MustParse("0.001")}},
+		"max int64":          {counters: map[string]apiresource.Quantity{"memory": apiresource.MustParse("9223372036854775807")}},
+		"above int64":        {counters: map[string]apiresource.Quantity{"memory": apiresource.MustParse("10000000000000000000")}},
+		"32 entries":         {counters: makeCounters(32)},
+		"numeric key":        {counters: map[string]apiresource.Quantity{"0": one}},
+		"63-byte key":        {counters: map[string]apiresource.Quantity{strings.Repeat("a", 63): one}},
+		"stored nil":         {stored: true},
+		"stored negative":    {counters: map[string]apiresource.Quantity{"memory": apiresource.MustParse("-1")}, stored: true},
+		"stored invalid key": {counters: map[string]apiresource.Quantity{"INVALID": one}, stored: true},
+		"stored oversized":   {counters: oversized, stored: true},
+		"negative": {
+			counters:     map[string]apiresource.Quantity{"memory": apiresource.MustParse("-1")},
+			expectedErrs: field.ErrorList{field.Invalid(countersPath.Key("memory"), "-1", "").WithOrigin("minimum")},
+		},
+		"negative fractional": {
+			counters:     map[string]apiresource.Quantity{"memory": apiresource.MustParse("-0.001")},
+			expectedErrs: field.ErrorList{field.Invalid(countersPath.Key("memory"), "-1m", "").WithOrigin("minimum")},
+		},
+		"negative above int64": {
+			counters:     map[string]apiresource.Quantity{"memory": apiresource.MustParse("-10000000000000000000")},
+			expectedErrs: field.ErrorList{field.Invalid(countersPath.Key("memory"), "-10000000000000000000", "").WithOrigin("minimum")},
+		},
+		"33 entries with invalid items": {
+			counters:     oversized,
+			expectedErrs: field.ErrorList{field.TooMany(countersPath, 33, 32).WithOrigin("maxProperties")},
+		},
+		"empty key": {
+			counters:     map[string]apiresource.Quantity{"": one},
+			expectedErrs: field.ErrorList{field.Invalid(countersPath, "", "").WithOrigin("format=k8s-short-name")},
+		},
+		"uppercase key": {
+			counters:     map[string]apiresource.Quantity{"INVALID": one},
+			expectedErrs: field.ErrorList{field.Invalid(countersPath, "INVALID", "").WithOrigin("format=k8s-short-name")},
+		},
+		"dotted key": {
+			counters:     map[string]apiresource.Quantity{"counter.name": one},
+			expectedErrs: field.ErrorList{field.Invalid(countersPath, "counter.name", "").WithOrigin("format=k8s-short-name")},
+		},
+		"64-byte key with negative value": {
+			counters: map[string]apiresource.Quantity{strings.Repeat("a", 64): apiresource.MustParse("-1")},
+			expectedErrs: field.ErrorList{
+				field.Invalid(countersPath, strings.Repeat("a", 64), "").WithOrigin("format=k8s-short-name"),
+				field.Invalid(countersPath.Key(strings.Repeat("a", 64)), "-1", "").WithOrigin("minimum"),
+			},
+		},
+	}
+	strategy := registry.NewStatusStrategy(registry.NewStrategy(fake.NewClientset().CoreV1().Namespaces(), &fakeAuthorizer{true}))
+	for _, apiVersion := range apiVersions {
+		t.Run(apiVersion, func(t *testing.T) {
+			ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
+				APIGroup: "resource.k8s.io", APIVersion: apiVersion, Resource: "resourceclaims", Subresource: "status", Verb: "update", IsResourceRequest: true,
+			})
+			ctx = genericapirequest.WithUser(ctx, &user.DefaultInfo{Name: "test-user"})
+			for name, tc := range testCases {
+				t.Run(name, func(t *testing.T) {
+					old := mkValidResourceClaim()
+					update := mkResourceClaimWithStatus(tweakStatusAllocationResultConsumedCounters(1))
+					update.Status.Allocation.Devices.Results[0].ConsumedCounters[0].Counters = tc.counters
+					if tc.stored {
+						old = *update.DeepCopy()
+					}
+					old.ResourceVersion, update.ResourceVersion = "1", "1"
+					apitesting.VerifyUpdateValidationEquivalence(t, ctx, &update, &old, strategy, tc.expectedErrs, apitesting.WithSubResources("status"))
+				})
+			}
+		})
 	}
 }
 
@@ -1602,10 +2010,26 @@ func tweakStatusDeviceRequestAllocationResultDriver(driver string) func(rc *reso
 	}
 }
 
+func tweakStatusConsumedCapacity(consumed map[resource.QualifiedName]apiresource.Quantity) func(rc *resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		for i := range rc.Status.Allocation.Devices.Results {
+			rc.Status.Allocation.Devices.Results[i].ConsumedCapacity = consumed
+		}
+	}
+}
+
 func tweakStatusDeviceRequestAllocationResultShareID(shareID types.UID) func(rc *resource.ResourceClaim) {
 	return func(rc *resource.ResourceClaim) {
 		for i := range rc.Status.Allocation.Devices.Results {
 			rc.Status.Allocation.Devices.Results[i].ShareID = &shareID
+		}
+	}
+}
+
+func tweakStatusDeviceRequestAllocationResultSkipNodeOperations(skipNodeOperations ...resource.SkipNodeOperation) func(rc *resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		for i := range rc.Status.Allocation.Devices.Results {
+			rc.Status.Allocation.Devices.Results[i].SkipNodeOperations = skipNodeOperations
 		}
 	}
 }
@@ -1686,7 +2110,7 @@ func resourceClaimReference(uid string) resource.ResourceClaimConsumerReference 
 
 func generateResourceClaimReferences(count int) []resource.ResourceClaimConsumerReference {
 	refs := make([]resource.ResourceClaimConsumerReference, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		refs[i] = resource.ResourceClaimConsumerReference{
 			Resource: "pods",
 			Name:     fmt.Sprintf("pod-%d", i),
@@ -1705,7 +2129,7 @@ func tweakStatusReservedFor(refs ...resource.ResourceClaimConsumerReference) fun
 func tweakStatusAllocationDevicesResults(count int) func(rc *resource.ResourceClaim) {
 	return func(rc *resource.ResourceClaim) {
 		rc.Status.Allocation.Devices.Results = []resource.DeviceRequestAllocationResult{}
-		for i := 0; i < count; i++ {
+		for i := range count {
 			rc.Status.Allocation.Devices.Results = append(rc.Status.Allocation.Devices.Results, resource.DeviceRequestAllocationResult{
 				Request: "req-0",
 				Driver:  "dra.example.com",
@@ -1716,13 +2140,49 @@ func tweakStatusAllocationDevicesResults(count int) func(rc *resource.ResourceCl
 	}
 }
 
+func tweakStatusAllocationResultConsumedCounters(count int) func(rc *resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if rc.Status.Allocation == nil || len(rc.Status.Allocation.Devices.Results) == 0 {
+			return
+		}
+		rc.Status.Allocation.Devices.Results[0].ConsumedCounters = make([]resource.CounterSetConsumption, 0, count)
+		for i := range count {
+			rc.Status.Allocation.Devices.Results[0].ConsumedCounters = append(
+				rc.Status.Allocation.Devices.Results[0].ConsumedCounters,
+				resource.CounterSetConsumption{
+					CounterSet: fmt.Sprintf("counterset-%d", i),
+					Counters: map[string]apiresource.Quantity{
+						"memory": apiresource.MustParse("1"),
+					},
+				},
+			)
+		}
+	}
+}
+
+func tweakStatusAllocationResultCounterSet(name string) func(rc *resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		tweakStatusAllocationResultConsumedCounters(1)(rc)
+		rc.Status.Allocation.Devices.Results[0].ConsumedCounters[0].CounterSet = name
+	}
+}
+
+func tweakStatusAllocationResultDuplicateCounters() func(rc *resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		tweakStatusAllocationResultConsumedCounters(2)(rc)
+		snapshot := rc.Status.Allocation.Devices.Results[0].ConsumedCounters
+		snapshot[1].CounterSet = snapshot[0].CounterSet
+		snapshot[1].Counters["memory"] = apiresource.MustParse("2")
+	}
+}
+
 func tweakStatusAllocationDevicesConfig(count int) func(rc *resource.ResourceClaim) {
 	return func(rc *resource.ResourceClaim) {
 		if rc.Status.Allocation == nil {
 			return
 		}
 		rc.Status.Allocation.Devices.Config = []resource.DeviceAllocationConfiguration{}
-		for i := 0; i < count; i++ {
+		for i := range count {
 			rc.Status.Allocation.Devices.Config = append(rc.Status.Allocation.Devices.Config, resource.DeviceAllocationConfiguration{
 				Source:   resource.AllocationConfigSourceClaim,
 				Requests: []string{"req-0"},
@@ -1890,6 +2350,16 @@ func tweakMatchAttribute(val string) func(*resource.ResourceClaim) {
 		}
 	}
 }
+func tweakDistinctAttribute(val string) func(*resource.ResourceClaim) {
+	return func(obj *resource.ResourceClaim) {
+		fullyQualifiedName := resource.FullyQualifiedName(val)
+		obj.Spec.Devices.Constraints = []resource.DeviceConstraint{
+			{
+				DistinctAttribute: &fullyQualifiedName,
+			},
+		}
+	}
+}
 
 func tweakAddStatusAllocationConfigRequest(req string) func(rc *resource.ResourceClaim) {
 	return func(rc *resource.ResourceClaim) {
@@ -1934,7 +2404,7 @@ func tweakStatusAllocationConfigRequests(count int) func(rc *resource.ResourceCl
 				},
 			})
 		}
-		for i := 0; i < count; i++ {
+		for i := range count {
 			rc.Status.Allocation.Devices.Config[0].Requests = append(rc.Status.Allocation.Devices.Config[0].Requests, fmt.Sprintf("req-%d", i))
 		}
 	}
@@ -1949,7 +2419,7 @@ func tweakStatusDevicesTooManyIPs(count int) func(rc *resource.ResourceClaim) {
 			rc.Status.Devices[0].NetworkData = &resource.NetworkDeviceData{}
 		}
 		rc.Status.Devices[0].NetworkData.IPs = []string{}
-		for i := 0; i < count; i++ {
+		for i := range count {
 			rc.Status.Devices[0].NetworkData.IPs = append(rc.Status.Devices[0].NetworkData.IPs, fmt.Sprintf("1.2.3.%d/32", i))
 		}
 	}
@@ -1964,4 +2434,133 @@ func (f *fakeAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes)
 		return authorizer.DecisionDeny, "denied", nil
 	}
 	return authorizer.DecisionAllow, "default accept", nil
+}
+
+func tweakExactlyDerivedAttributeName(name string) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if len(rc.Spec.Devices.Requests) > 0 && rc.Spec.Devices.Requests[0].Exactly != nil {
+			attrName := resource.FullyQualifiedName(name)
+			rc.Spec.Devices.Requests[0].Exactly.DerivedAttributes = []resource.DeviceDerivedAttribute{
+				{Name: attrName, Expression: "true"},
+			}
+			if name != "" {
+				rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, resource.DeviceConstraint{
+					Requests:       []string{rc.Spec.Devices.Requests[0].Name},
+					MatchAttribute: &attrName,
+				})
+			}
+		}
+	}
+}
+
+func tweakFirstAvailableDerivedAttributeName(name string) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if len(rc.Spec.Devices.Requests) > 0 {
+			rc.Spec.Devices.Requests[0].Exactly = nil
+			attrName := resource.FullyQualifiedName(name)
+			rc.Spec.Devices.Requests[0].FirstAvailable = []resource.DeviceSubRequest{
+				{
+					Name:            "sub-0",
+					DeviceClassName: "class",
+					AllocationMode:  resource.DeviceAllocationModeAll,
+					DerivedAttributes: []resource.DeviceDerivedAttribute{
+						{Name: attrName, Expression: "true"},
+					},
+				},
+			}
+			if name != "" {
+				rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, resource.DeviceConstraint{
+					Requests:       []string{rc.Spec.Devices.Requests[0].Name},
+					MatchAttribute: &attrName,
+				})
+			}
+		}
+	}
+}
+
+func tweakExactlyDerivedAttributesCount(count int) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if len(rc.Spec.Devices.Requests) > 0 && rc.Spec.Devices.Requests[0].Exactly != nil {
+			rc.Spec.Devices.Requests[0].Exactly.DerivedAttributes = nil
+			for i := range count {
+				attrName := resource.FullyQualifiedName(fmt.Sprintf("derived/attr%d", i))
+				rc.Spec.Devices.Requests[0].Exactly.DerivedAttributes = append(rc.Spec.Devices.Requests[0].Exactly.DerivedAttributes,
+					resource.DeviceDerivedAttribute{
+						Name:       attrName,
+						Expression: "true",
+					},
+				)
+				rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, resource.DeviceConstraint{
+					Requests:       []string{rc.Spec.Devices.Requests[0].Name},
+					MatchAttribute: &attrName,
+				})
+			}
+		}
+	}
+}
+
+func tweakFirstAvailableDerivedAttributesCount(count int) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if len(rc.Spec.Devices.Requests) > 0 {
+			rc.Spec.Devices.Requests[0].Exactly = nil
+			rc.Spec.Devices.Requests[0].FirstAvailable = []resource.DeviceSubRequest{
+				{
+					Name:            "sub-0",
+					DeviceClassName: "class",
+					AllocationMode:  resource.DeviceAllocationModeAll,
+				},
+			}
+			for i := range count {
+				attrName := resource.FullyQualifiedName(fmt.Sprintf("derived/attr%d", i))
+				rc.Spec.Devices.Requests[0].FirstAvailable[0].DerivedAttributes = append(rc.Spec.Devices.Requests[0].FirstAvailable[0].DerivedAttributes,
+					resource.DeviceDerivedAttribute{
+						Name:       attrName,
+						Expression: "true",
+					},
+				)
+				rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, resource.DeviceConstraint{
+					Requests:       []string{rc.Spec.Devices.Requests[0].Name},
+					MatchAttribute: &attrName,
+				})
+			}
+		}
+	}
+}
+
+func tweakExactlyDerivedAttributeExpression(expr string) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if len(rc.Spec.Devices.Requests) > 0 && rc.Spec.Devices.Requests[0].Exactly != nil {
+			attrName := resource.FullyQualifiedName("derived/attr")
+			rc.Spec.Devices.Requests[0].Exactly.DerivedAttributes = []resource.DeviceDerivedAttribute{
+				{Name: attrName, Expression: expr},
+			}
+			rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, resource.DeviceConstraint{
+				Requests:       []string{rc.Spec.Devices.Requests[0].Name},
+				MatchAttribute: &attrName,
+			})
+		}
+	}
+}
+
+func tweakFirstAvailableDerivedAttributeExpression(expr string) func(*resource.ResourceClaim) {
+	return func(rc *resource.ResourceClaim) {
+		if len(rc.Spec.Devices.Requests) > 0 {
+			rc.Spec.Devices.Requests[0].Exactly = nil
+			attrName := resource.FullyQualifiedName("derived/attr")
+			rc.Spec.Devices.Requests[0].FirstAvailable = []resource.DeviceSubRequest{
+				{
+					Name:            "sub-0",
+					DeviceClassName: "class",
+					AllocationMode:  resource.DeviceAllocationModeAll,
+					DerivedAttributes: []resource.DeviceDerivedAttribute{
+						{Name: attrName, Expression: expr},
+					},
+				},
+			}
+			rc.Spec.Devices.Constraints = append(rc.Spec.Devices.Constraints, resource.DeviceConstraint{
+				Requests:       []string{rc.Spec.Devices.Requests[0].Name},
+				MatchAttribute: &attrName,
+			})
+		}
+	}
 }

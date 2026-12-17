@@ -165,7 +165,7 @@ func (m *podManager) killPods(ctx context.Context, activePods []*v1.Pod) error {
 					status.Reason = nodeShutdownReason
 					podutil.UpdatePodCondition(status, &v1.PodCondition{
 						Type:               v1.DisruptionTarget,
-						ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(status, pod.Generation, v1.DisruptionTarget),
+						ObservedGeneration: pod.Generation,
 						Status:             v1.ConditionTrue,
 						Reason:             v1.PodReasonTerminationByKubelet,
 						Message:            nodeShutdownMessage,

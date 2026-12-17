@@ -32,16 +32,18 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistrytest "k8s.io/apiserver/pkg/registry/generic/testing"
 	etcd3testing "k8s.io/apiserver/pkg/storage/etcd3/testing"
+	"k8s.io/apiserver/pkg/storage/storagebackend"
+	basecompatibility "k8s.io/component-base/compatibility"
 	"k8s.io/kubernetes/pkg/apis/certificates"
 	"k8s.io/kubernetes/pkg/registry/registrytest"
 	"k8s.io/utils/clock"
 	testclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 )
 
 type fakeAuthorizer struct {
@@ -54,8 +56,21 @@ func (f *fakeAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes)
 	return f.decision, f.reason, f.err
 }
 
-func newStorage(t *testing.T, authz authorizer.UnconditionalAuthorizer, clock clock.PassiveClock) (*REST, *StatusREST, *etcd3testing.EtcdTestServer) {
-	etcdStorage, server := registrytest.NewEtcdStorageForResource(t, certificates.SchemeGroupVersion.WithResource("podcertificaterequests").GroupResource())
+// newStorage creates the REST storages. Unless usePKCS10 is set, the storage
+// version is v1beta1: v1 has no PKIXPublicKey/ProofOfPossession, so those can
+// only be stored with v1beta1 (v1 was introduced in 1.37).
+func newStorage(t *testing.T, authz authorizer.UnconditionalAuthorizer, clock clock.PassiveClock, usePKCS10 bool) (*REST, *StatusREST, *etcd3testing.EtcdTestServer) {
+	resource := certificates.SchemeGroupVersion.WithResource("podcertificaterequests").GroupResource()
+	var etcdStorage *storagebackend.ConfigForResource
+	var server *etcd3testing.EtcdTestServer
+	if usePKCS10 {
+		etcdStorage, server = registrytest.NewEtcdStorageForResource(t, resource)
+	} else {
+		effectiveVersion := basecompatibility.NewEffectiveVersionFromString("1.39", "", "")
+		effectiveVersion.SetEmulationVersion(version.MajorMinor(1, 36))
+		effectiveVersion.SetMinCompatibilityVersion(version.MajorMinor(1, 36))
+		etcdStorage, server = registrytest.NewEtcdStorageForResourceEffectiveVersion(t, resource, &certificates.PodCertificateRequest{}, effectiveVersion)
+	}
 	restOptions := generic.RESTOptions{
 		StorageConfig:           etcdStorage,
 		Decorator:               generic.UndecoratedStorage,
@@ -69,12 +84,29 @@ func newStorage(t *testing.T, authz authorizer.UnconditionalAuthorizer, clock cl
 	return storage, statusStorage, server
 }
 
+// forEachSpecVariant runs fn once for a PCR with StubPKCS10Request (stored as
+// v1) and once for a PCR with the deprecated PKIXPublicKey and
+// ProofOfPossession fields (stored as v1beta1).
+func forEachSpecVariant(t *testing.T, fn func(t *testing.T, usePKCS10 bool)) {
+	for name, usePKCS10 := range map[string]bool{
+		"pkcs10":                 true,
+		"pkix-and-proof-v1beta1": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fn(t, usePKCS10)
+		})
+	}
+}
+
 func TestCreate(t *testing.T) {
+	forEachSpecVariant(t, testCreate)
+}
+
+func testCreate(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -84,58 +116,28 @@ func TestCreate(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
-	_, _, ed25519PubPKIX2, ed25519Proof2 := mustMakeEd25519KeyAndProof(t, []byte("other-value"))
 
-	test.TestCreate(
-		// Valid PCR
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:                "k8s.io/foo",
-				PodName:                   "pod-1",
-				PodUID:                    podUID1,
-				ServiceAccountName:        "sa-1",
-				ServiceAccountUID:         types.UID("sa-uid-1"),
-				NodeName:                  "node-1",
-				NodeUID:                   types.UID("node-uid-1"),
-				MaxExpirationSeconds:      ptr.To[int32](86400),
-				PKIXPublicKey:             ed25519PubPKIX1,
-				ProofOfPossession:         ed25519Proof1,
-				UnverifiedUserAnnotations: map[string]string{"test/foo": "bar"},
-			},
-		},
-		// Invalid PCR -- proof-of-possession signed wrong value
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:                "k8s.io/foo",
-				PodName:                   "pod-1",
-				PodUID:                    podUID1,
-				ServiceAccountName:        "sa-1",
-				ServiceAccountUID:         types.UID("sa-uid-1"),
-				NodeName:                  "node-1",
-				NodeUID:                   types.UID("node-uid-1"),
-				MaxExpirationSeconds:      ptr.To[int32](86400),
-				PKIXPublicKey:             ed25519PubPKIX2,
-				ProofOfPossession:         ed25519Proof2,
-				UnverifiedUserAnnotations: map[string]string{"test/foo": "bar"},
-			},
-		},
-	)
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	invalidPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	if usePKCS10 {
+		invalidPCRwithPKCS10.Spec.StubPKCS10Request = []byte("invalid-csr-bytes")
+	} else {
+		_, _, otherPKIX, otherProof := mustMakeEd25519KeyAndProof(t, []byte("other-value"))
+		invalidPCRwithPKCS10.Spec.PKIXPublicKey = otherPKIX      //nolint:staticcheck // Deprecated fields must be tested
+		invalidPCRwithPKCS10.Spec.ProofOfPossession = otherProof //nolint:staticcheck // Deprecated fields must be tested
+	}
+	test.TestCreate(validPCRwithPKCS10, invalidPCRwithPKCS10)
 }
 
 func TestUpdate(t *testing.T) {
+	forEachSpecVariant(t, testUpdate)
+}
+
+func testUpdate(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -145,52 +147,35 @@ func TestUpdate(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
-	test.TestUpdate(
-		// Valid PCR as a base
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:                "k8s.io/foo",
-				PodName:                   "pod-1",
-				PodUID:                    podUID1,
-				ServiceAccountName:        "sa-1",
-				ServiceAccountUID:         types.UID("sa-uid-1"),
-				NodeName:                  "node-1",
-				NodeUID:                   types.UID("node-uid-1"),
-				MaxExpirationSeconds:      ptr.To[int32](86400),
-				PKIXPublicKey:             ed25519PubPKIX1,
-				ProofOfPossession:         ed25519Proof1,
-				UnverifiedUserAnnotations: map[string]string{"test/foo": "bar"},
-			},
-		},
-		// Valid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			if pcr.ObjectMeta.Annotations == nil {
-				pcr.ObjectMeta.Annotations = map[string]string{}
-			}
-			pcr.ObjectMeta.Annotations["k8s.io/cool-annotation"] = "value"
-			return pcr
-		},
-		// Invalid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			pcr.Spec.SignerName = "test.k8s.io/new-signer"
-			return pcr
-		},
-	)
+	// Define update functions
+	validUpdate := func(object runtime.Object) runtime.Object {
+		pcr := object.(*certificates.PodCertificateRequest)
+		if pcr.ObjectMeta.Annotations == nil {
+			pcr.ObjectMeta.Annotations = map[string]string{}
+		}
+		pcr.ObjectMeta.Annotations["k8s.io/cool-annotation"] = "value"
+		return pcr
+	}
+	invalidUpdate := func(object runtime.Object) runtime.Object {
+		pcr := object.(*certificates.PodCertificateRequest)
+		pcr.Spec.SignerName = "test.k8s.io/new-signer"
+		return pcr
+	}
+
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	test.TestUpdate(validPCRwithPKCS10, validUpdate, invalidUpdate)
 }
 
 func TestUpdateStompsStatus(t *testing.T) {
+	forEachSpecVariant(t, testUpdateStompsStatus)
+}
+
+func testUpdateStompsStatus(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -200,45 +185,27 @@ func TestUpdateStompsStatus(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
-	test.TestUpdate(
-		// Valid PCR as a base
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:                "k8s.io/foo",
-				PodName:                   "pod-1",
-				PodUID:                    podUID1,
-				ServiceAccountName:        "sa-1",
-				ServiceAccountUID:         types.UID("sa-uid-1"),
-				NodeName:                  "node-1",
-				NodeUID:                   types.UID("node-uid-1"),
-				MaxExpirationSeconds:      ptr.To[int32](86400),
-				PKIXPublicKey:             ed25519PubPKIX1,
-				ProofOfPossession:         ed25519Proof1,
-				UnverifiedUserAnnotations: map[string]string{"test/foo": "bar"},
-			},
-		},
-		// Valid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			// The strategy should stomp status.
-			pcr.Status.NotAfter = ptr.To(metav1.NewTime(mustParseTime(t, "2025-01-01T00:00:00Z")))
-			return pcr
-		},
-	)
+	stompStatus := func(object runtime.Object) runtime.Object {
+		pcr := object.(*certificates.PodCertificateRequest)
+		// The strategy should stomp status.
+		pcr.Status.NotAfter = new(metav1.NewTime(mustParseTime(t, "2025-01-01T00:00:00Z")))
+		return pcr
+	}
 
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	test.TestUpdate(validPCRwithPKCS10, stompStatus)
 }
 
 func TestUpdateStatus(t *testing.T) {
+	forEachSpecVariant(t, testUpdateStatus)
+}
+
+func testUpdateStatus(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	_, statusStorage, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	_, statusStorage, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer statusStorage.store.DestroyFunc()
 
@@ -249,63 +216,31 @@ func TestUpdateStatus(t *testing.T) {
 
 	caCertDER, caPrivKey := mustMakeCA(t)
 	podUID1 := types.UID("pod-uid-1")
-	_, ed25519Pub1, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
-	pod1Cert1 := mustSignCertForPublicKey(t, 24*time.Hour, ed25519Pub1, caCertDER, caPrivKey)
 
+	invalidUpdate := func(object runtime.Object) runtime.Object {
+		pcr := object.(*certificates.PodCertificateRequest)
+		pcr.Spec.SignerName = "test.k8s.io/new-signer"
+		return pcr
+	}
+
+	validPCRwithPKCS10, pubKeyPKCS10 := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	pod1CertPKCS10 := mustSignCertForPublicKey(t, 24*time.Hour, pubKeyPKCS10, caCertDER, caPrivKey)
 	test.TestUpdate(
-		// Valid PCR as a base
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
-		// Valid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			pcr.Status = certificates.PodCertificateRequestStatus{
-				Conditions: []metav1.Condition{
-					{
-						Type:               certificates.PodCertificateRequestConditionTypeIssued,
-						Status:             metav1.ConditionTrue,
-						Reason:             "Whatever",
-						Message:            "Foo message",
-						LastTransitionTime: metav1.NewTime(time.Now()),
-					},
-				},
-				CertificateChain: pod1Cert1,
-				NotBefore:        ptr.To(metav1.NewTime(mustParseTime(t, "1970-01-01T00:00:00Z"))),
-				BeginRefreshAt:   ptr.To(metav1.NewTime(mustParseTime(t, "1970-01-01T12:00:00Z"))),
-				NotAfter:         ptr.To(metav1.NewTime(mustParseTime(t, "1970-01-02T00:00:00Z"))),
-			}
-			return pcr
-		},
-		// Invalid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			pcr.Spec.SignerName = "test.k8s.io/new-signer"
-			return pcr
-		},
+		validPCRwithPKCS10,
+		makeStatusUpdate(t, pod1CertPKCS10),
+		invalidUpdate,
 	)
 }
 
 func TestUpdateStatusStompsSpec(t *testing.T) {
+	forEachSpecVariant(t, testUpdateStatusStompsSpec)
+}
+
+func testUpdateStatusStompsSpec(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	_, statusStorage, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	_, statusStorage, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer statusStorage.store.DestroyFunc()
 
@@ -315,43 +250,27 @@ func TestUpdateStatusStompsSpec(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
-	test.TestUpdate(
-		// Valid PCR as a base
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
-		// Valid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			// The stategy should stomp spec.
-			pcr.Spec.SignerName = "foo.com/bar"
-			return pcr
-		},
-	)
+	stompSpec := func(object runtime.Object) runtime.Object {
+		pcr := object.(*certificates.PodCertificateRequest)
+		// The strategy should stomp spec.
+		pcr.Spec.SignerName = "foo.com/bar"
+		return pcr
+	}
+
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	test.TestUpdate(validPCRwithPKCS10, stompSpec)
 }
 
 func TestUpdateStatusFailsWhenAuthorizerDenies(t *testing.T) {
+	forEachSpecVariant(t, testUpdateStatusFailsWhenAuthorizerDenies)
+}
+
+func testUpdateStatusFailsWhenAuthorizerDenies(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionNoOpinion,
 	}
-	_, statusStorage, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	_, statusStorage, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer statusStorage.store.DestroyFunc()
 
@@ -362,64 +281,29 @@ func TestUpdateStatusFailsWhenAuthorizerDenies(t *testing.T) {
 
 	caCertDER, caPrivKey := mustMakeCA(t)
 	podUID1 := types.UID("pod-uid-1")
-	_, ed25519Pub1, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
-	pod1Cert1 := mustSignCertForPublicKey(t, 24*time.Hour, ed25519Pub1, caCertDER, caPrivKey)
 
+	noopUpdate := func(object runtime.Object) runtime.Object {
+		return object
+	}
+
+	validPCRwithPKCS10, pubKeyPKCS10 := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	pod1CertPKCS10 := mustSignCertForPublicKey(t, 24*time.Hour, pubKeyPKCS10, caCertDER, caPrivKey)
 	test.TestUpdate(
-		// Valid PCR as a base
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
-		// Valid update function
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			return pcr
-		},
-		// Invalid update function -- normally a valid update, but above we have
-		// configured the authorizer to never return DecisionAllow.
-		func(object runtime.Object) runtime.Object {
-			pcr := object.(*certificates.PodCertificateRequest)
-			pcr.Status = certificates.PodCertificateRequestStatus{
-				Conditions: []metav1.Condition{
-					{
-						Type:               certificates.PodCertificateRequestConditionTypeIssued,
-						Status:             metav1.ConditionTrue,
-						Reason:             "Whatever",
-						Message:            "Foo message",
-						LastTransitionTime: metav1.NewTime(time.Now()),
-					},
-				},
-				CertificateChain: pod1Cert1,
-				NotBefore:        ptr.To(metav1.NewTime(mustParseTime(t, "1970-01-01T00:00:00Z"))),
-				BeginRefreshAt:   ptr.To(metav1.NewTime(mustParseTime(t, "1970-01-01T12:00:00Z"))),
-				NotAfter:         ptr.To(metav1.NewTime(mustParseTime(t, "1970-01-02T00:00:00Z"))),
-			}
-			return pcr
-		},
+		validPCRwithPKCS10,
+		noopUpdate,
+		makeStatusUpdate(t, pod1CertPKCS10),
 	)
-
 }
 
 func TestDelete(t *testing.T) {
+	forEachSpecVariant(t, testDelete)
+}
+
+func testDelete(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -429,35 +313,20 @@ func TestDelete(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
-	test.TestDelete(
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
-	)
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	test.TestDelete(validPCRwithPKCS10)
 }
 
 func TestGet(t *testing.T) {
+	forEachSpecVariant(t, testGet)
+}
+
+func testGet(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -467,35 +336,20 @@ func TestGet(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
-	test.TestGet(
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
-	)
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	test.TestGet(validPCRwithPKCS10)
 }
 
 func TestList(t *testing.T) {
+	forEachSpecVariant(t, testList)
+}
+
+func testList(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -505,35 +359,20 @@ func TestList(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
-	test.TestList(
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
-	)
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
+	test.TestList(validPCRwithPKCS10)
 }
 
 func TestWatch(t *testing.T) {
+	forEachSpecVariant(t, testWatch)
+}
+
+func testWatch(t *testing.T, usePKCS10 bool) {
 	authz := &fakeAuthorizer{
 		decision: authorizer.DecisionAllow,
 	}
-	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")))
+	storage, _, server := newStorage(t, authz, testclock.NewFakePassiveClock(mustParseTime(t, "1970-01-01T00:00:00Z")), usePKCS10)
 	defer server.Terminate(t)
 	defer storage.Store.DestroyFunc()
 
@@ -543,27 +382,10 @@ func TestWatch(t *testing.T) {
 	})
 
 	podUID1 := types.UID("pod-uid-1")
-	_, _, ed25519PubPKIX1, ed25519Proof1 := mustMakeEd25519KeyAndProof(t, []byte(podUID1))
 
+	validPCRwithPKCS10, _ := makeValidPCR(t, "foo2", test.TestNamespace(), podUID1, usePKCS10)
 	test.TestWatch(
-		&certificates.PodCertificateRequest{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: test.TestNamespace(),
-				Name:      "foo",
-			},
-			Spec: certificates.PodCertificateRequestSpec{
-				SignerName:           "k8s.io/foo",
-				PodName:              "pod-1",
-				PodUID:               podUID1,
-				ServiceAccountName:   "sa-1",
-				ServiceAccountUID:    types.UID("sa-uid-1"),
-				NodeName:             "node-1",
-				NodeUID:              types.UID("node-uid-1"),
-				MaxExpirationSeconds: ptr.To[int32](86400),
-				PKIXPublicKey:        ed25519PubPKIX1,
-				ProofOfPossession:    ed25519Proof1,
-			},
-		},
+		validPCRwithPKCS10,
 		// matching labels
 		[]labels.Set{},
 		// not matching labels
@@ -574,7 +396,7 @@ func TestWatch(t *testing.T) {
 		[]fields.Set{
 			{
 				"metadata.namespace": test.TestNamespace(),
-				"metadata.name":      "foo",
+				"metadata.name":      "foo2",
 				"spec.signerName":    "k8s.io/foo",
 				"spec.nodeName":      "node-1",
 			},
@@ -583,7 +405,7 @@ func TestWatch(t *testing.T) {
 		[]fields.Set{
 			{
 				"metadata.namespace": test.TestNamespace(),
-				"metadata.name":      "foo",
+				"metadata.name":      "foo2",
 				"spec.signerName":    "k8s.io/othersigner",
 				"spec.nodeName":      "node-1",
 			},
@@ -661,4 +483,75 @@ func mustSignCertForPublicKey(t *testing.T, validity time.Duration, subjectPubli
 	})
 
 	return string(certPEM)
+}
+
+func mustMakePKCS10CSR(t *testing.T) (crypto.PublicKey, []byte) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("Error while generating ed25519 key: %v", err)
+	}
+	template := &x509.CertificateRequest{
+		Subject: pkix.Name{
+			CommonName: "foo",
+		},
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, template, priv)
+	if err != nil {
+		t.Fatalf("Error while creating certificate request: %v", err)
+	}
+	return pub, csrDER
+}
+
+func makeValidPCR(t *testing.T, name string, namespace string, podUID types.UID, usePKCS10 bool) (*certificates.PodCertificateRequest, crypto.PublicKey) {
+	pcr := &certificates.PodCertificateRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      name,
+		},
+		Spec: certificates.PodCertificateRequestSpec{
+			SignerName:                "k8s.io/foo",
+			PodName:                   "pod-1",
+			PodUID:                    podUID,
+			ServiceAccountName:        "sa-1",
+			ServiceAccountUID:         types.UID("sa-uid-1"),
+			NodeName:                  "node-1",
+			NodeUID:                   types.UID("node-uid-1"),
+			MaxExpirationSeconds:      new(int32(86400)),
+			UnverifiedUserAnnotations: map[string]string{"test/foo": "bar"},
+		},
+	}
+	var pubKey crypto.PublicKey
+	if usePKCS10 {
+		var validCSR []byte
+		pubKey, validCSR = mustMakePKCS10CSR(t)
+		pcr.Spec.StubPKCS10Request = validCSR
+	} else {
+		_, pubKeyPKIX, pubPKIX, sig := mustMakeEd25519KeyAndProof(t, []byte(podUID))
+		pcr.Spec.PKIXPublicKey = pubPKIX //nolint:staticcheck // Deprecated fields must be tested
+		pcr.Spec.ProofOfPossession = sig //nolint:staticcheck // Deprecated fields must be tested
+		pubKey = pubKeyPKIX
+	}
+	return pcr, pubKey
+}
+
+func makeStatusUpdate(t *testing.T, certChain string) func(runtime.Object) runtime.Object {
+	return func(object runtime.Object) runtime.Object {
+		pcr := object.(*certificates.PodCertificateRequest)
+		pcr.Status = certificates.PodCertificateRequestStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:               certificates.PodCertificateRequestConditionTypeIssued,
+					Status:             metav1.ConditionTrue,
+					Reason:             "Whatever",
+					Message:            "Foo message",
+					LastTransitionTime: metav1.NewTime(time.Now()),
+				},
+			},
+			CertificateChain: certChain,
+			NotBefore:        new(metav1.NewTime(mustParseTime(t, "1970-01-01T00:00:00Z"))),
+			BeginRefreshAt:   new(metav1.NewTime(mustParseTime(t, "1970-01-01T12:00:00Z"))),
+			NotAfter:         new(metav1.NewTime(mustParseTime(t, "1970-01-02T00:00:00Z"))),
+		}
+		return pcr
+	}
 }

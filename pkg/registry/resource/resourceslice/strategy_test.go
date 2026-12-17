@@ -26,10 +26,17 @@ import (
 	v1 "k8s.io/api/core/v1"
 	k8sresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apimachinery/pkg/util/version"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
+	apiserverfeatures "k8s.io/apiserver/pkg/features"
+	"k8s.io/apiserver/pkg/registry/rest"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/apis/resource"
+	_ "k8s.io/kubernetes/pkg/apis/resource/install"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
 )
@@ -113,9 +120,9 @@ var sliceWithPartitionableDevicesConsumesCounters = &resource.ResourceSlice{
 				ConsumesCounters: []resource.DeviceCounterConsumption{
 					{
 						CounterSet: "pool-1",
-						Counters: map[string]resource.Counter{
+						Counters: map[string]resource.CounterRequirement{
 							"memory": {
-								Value: k8sresource.MustParse("40Gi"),
+								Value: new(k8sresource.MustParse("40Gi")),
 							},
 						},
 					},
@@ -163,11 +170,43 @@ var sliceWithPartitionableDevicesSharedCounters = &resource.ResourceSlice{
 	},
 }
 
+var sliceWithSharedConsumableSharedCounters = func() *resource.ResourceSlice {
+	obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
+	defaultVal := k8sresource.MustParse("1Gi")
+	minVal := k8sresource.MustParse("1Gi")
+	obj.Spec.SharedCounters[0].Counters["memory"] = resource.Counter{
+		Value: k8sresource.MustParse("40Gi"),
+		ConsumptionPolicy: &resource.CapacityRequestPolicy{
+			Default: &defaultVal,
+			ValidRange: &resource.CapacityRequestPolicyRange{
+				Min: &minVal,
+			},
+		},
+	}
+	return obj
+}()
+
 var sliceWithCapacity = func() *resource.ResourceSlice {
 	obj := slice.DeepCopy()
 	obj.Spec.Devices[0].Capacity = map[resource.QualifiedName]resource.DeviceCapacity{
 		"memory": {
 			Value: k8sresource.MustParse("40Gi"),
+		},
+	}
+	return obj
+}()
+
+var sliceWithCompatibilityGroups = func() *resource.ResourceSlice {
+	obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
+	obj.Spec.Devices[0].ConsumesCounters[0].CompatibilityGroups = []string{"mig"}
+	return obj
+}()
+
+var sliceWithSharedConsumableConsumesCounters = func() *resource.ResourceSlice {
+	obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
+	obj.Spec.Devices[0].ConsumesCounters[0].Counters["memory"] = resource.CounterRequirement{
+		ValueFrom: &resource.CounterValueFrom{
+			CapacityName: "dra.example.com/memory",
 		},
 	}
 	return obj
@@ -192,9 +231,11 @@ var sliceWithConsumableCapacity = func() *resource.ResourceSlice {
 var sliceWithNodeAllocatableResources = func() *resource.ResourceSlice {
 	obj := slice.DeepCopy()
 	instanceQuantity := k8sresource.MustParse("1")
-	obj.Spec.Devices[0].NodeAllocatableResourceMappings = map[v1.ResourceName]resource.NodeAllocatableResourceMapping{
+	obj.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resource.NodeAllocatableResource{
 		v1.ResourceCPU: {
-			AllocationMultiplier: &instanceQuantity,
+			Mapping: &resource.NodeAllocatableMapping{
+				DeviceMultiplier: &instanceQuantity,
+			},
 		},
 	}
 	return obj
@@ -210,6 +251,21 @@ var sliceWithListTypeAttributes = func() *resource.ResourceSlice {
 	return obj
 }()
 
+// The attribute is only permitted on a slice whose devices consume counters,
+// and each of them must carry it as a string. The bare "version" key qualifies
+// with the driver's own domain.
+var sliceWithPartitionTypeAttribute = func() *resource.ResourceSlice {
+	obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
+	obj.Spec.PartitionTypeAttribute = ptr.To(resource.FullyQualifiedName("testdriver.example.com/version"))
+	return obj
+}()
+
+var sliceWithSkipNodeOperations = func() *resource.ResourceSlice {
+	obj := slice.DeepCopy()
+	obj.Spec.SkipNodeOperations = []resource.SkipNodeOperation{resource.SkipNodeOperationAll}
+	return obj
+}()
+
 func TestResourceSliceStrategy(t *testing.T) {
 	if Strategy.NamespaceScoped() {
 		t.Errorf("ResourceSlice must not be namespace scoped")
@@ -222,16 +278,11 @@ func TestResourceSliceStrategy(t *testing.T) {
 func TestResourceSliceStrategyCreate(t *testing.T) {
 	ctx := genericapirequest.NewDefaultContext()
 	testCases := map[string]struct {
-		obj                         *resource.ResourceSlice
-		deviceTaints                bool
-		partitionableDevices        bool
-		bindingConditions           bool
-		deviceStatus                bool
-		consumableCapacity          bool
-		draNodeAllocatableResources bool
-		listTypeAttributes          bool
-		expectedValidationError     bool
-		expectObj                   *resource.ResourceSlice
+		obj                     *resource.ResourceSlice
+		featureOverrides        featuregatetesting.FeatureOverrides
+		emulatedVersion         string
+		expectedValidationError bool
+		expectObj               *resource.ResourceSlice
 	}{
 		"simple": {
 			obj: slice,
@@ -250,8 +301,9 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			expectedValidationError: true,
 		},
 		"drop-fields-device-taints": {
-			obj:          sliceWithDeviceTaints,
-			deviceTaints: false,
+			obj:              sliceWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: false},
+			emulatedVersion:  "1.35",
 			expectObj: func() *resource.ResourceSlice {
 				obj := slice.DeepCopy()
 				obj.Generation = 1
@@ -259,8 +311,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-device-taints": {
-			obj:          sliceWithDeviceTaints,
-			deviceTaints: true,
+			obj:              sliceWithDeviceTaints,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithDeviceTaints.DeepCopy()
 				obj.ObjectMeta.Generation = 1
@@ -272,7 +324,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				obj.ObjectMeta.Generation = 1
@@ -285,7 +338,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 		// dropped.
 		"drop-fields-partitionable-devices-with-per-device-node-selection": {
 			obj:                     sliceWithPartitionableDevicesPerDeviceNodeSelection,
-			partitionableDevices:    false,
+			featureOverrides:        featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:         "1.37",
 			expectedValidationError: true,
 		},
 		"drop-fields-partitionable-devices-with-shared-counters": {
@@ -293,7 +347,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
 				obj.ObjectMeta.Generation = 1
@@ -302,8 +357,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-partitionable-devices-with-consumes-counters": {
-			obj:                  sliceWithPartitionableDevicesConsumesCounters,
-			partitionableDevices: true,
+			obj:              sliceWithPartitionableDevicesConsumesCounters,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				obj.Generation = 1
@@ -311,8 +366,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-partitionable-devices-with-per-device-node-selection": {
-			obj:                  sliceWithPartitionableDevicesPerDeviceNodeSelection,
-			partitionableDevices: true,
+			obj:              sliceWithPartitionableDevicesPerDeviceNodeSelection,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesPerDeviceNodeSelection.DeepCopy()
 				obj.Generation = 1
@@ -320,18 +375,55 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-partitionable-devices-with-shared-counters": {
-			obj:                  sliceWithPartitionableDevicesSharedCounters,
-			partitionableDevices: true,
+			obj:              sliceWithPartitionableDevicesSharedCounters,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
 				obj.Generation = 1
 				return obj
 			}(),
 		},
+		"drop-fields-shared-consumable-capacity-shared-counters": {
+			obj:              sliceWithSharedConsumableSharedCounters,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRASharedConsumableCapacity: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-shared-consumable-capacity-shared-counters": {
+			obj:              sliceWithSharedConsumableSharedCounters,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAConsumableCapacity: true, features.DRASharedConsumableCapacity: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableSharedCounters.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"drop-fields-shared-consumable-capacity-consumes-counters": {
+			obj:              sliceWithSharedConsumableConsumesCounters,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRASharedConsumableCapacity: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.Spec.Devices[0].ConsumesCounters[0].Counters["memory"] = resource.CounterRequirement{}
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-shared-consumable-capacity-consumes-counters": {
+			obj:              sliceWithSharedConsumableConsumesCounters,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAConsumableCapacity: true, features.DRASharedConsumableCapacity: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
 		"drop-fields-binding-conditions": {
-			obj:               sliceWithBindingConditions,
-			bindingConditions: false,
-			deviceStatus:      false,
+			obj:              sliceWithBindingConditions,
+			emulatedVersion:  "1.35",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: false, features.DRAResourceClaimDeviceStatus: false},
 			expectObj: func() *resource.ResourceSlice {
 				obj := slice.DeepCopy()
 				obj.Generation = 1
@@ -339,9 +431,9 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"drop-fields-binding-conditions-with-binding-conditions": {
-			obj:               sliceWithBindingConditions,
-			bindingConditions: false,
-			deviceStatus:      true,
+			obj:              sliceWithBindingConditions,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: false, features.DRAResourceClaimDeviceStatus: true},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := slice.DeepCopy()
 				obj.Generation = 1
@@ -349,9 +441,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-binding-conditions": {
-			obj:               sliceWithBindingConditions,
-			bindingConditions: true,
-			deviceStatus:      true,
+			obj:              sliceWithBindingConditions,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: true, features.DRAResourceClaimDeviceStatus: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithBindingConditions.DeepCopy()
 				obj.Generation = 1
@@ -359,8 +450,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-consumable-capacity": {
-			obj:                sliceWithConsumableCapacity,
-			consumableCapacity: true,
+			obj:              sliceWithConsumableCapacity,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAConsumableCapacity: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithConsumableCapacity.DeepCopy()
 				obj.Generation = 1
@@ -368,8 +459,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"drop-fields-consumable-capacity-disabled-feature": {
-			obj:                sliceWithConsumableCapacity,
-			consumableCapacity: false,
+			obj:              sliceWithConsumableCapacity,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAConsumableCapacity: false},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithCapacity.DeepCopy()
 				obj.Generation = 1
@@ -377,8 +468,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-node-allocatable-dra-claims": {
-			obj:                         sliceWithNodeAllocatableResources,
-			draNodeAllocatableResources: true,
+			obj:              sliceWithNodeAllocatableResources,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithNodeAllocatableResources.DeepCopy()
 				obj.Generation = 1
@@ -386,8 +477,8 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"drop-fields-node-allocatable-dra-claims-disabled-feature": {
-			obj:                         sliceWithNodeAllocatableResources,
-			draNodeAllocatableResources: false,
+			obj:              sliceWithNodeAllocatableResources,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: false},
 			expectObj: func() *resource.ResourceSlice {
 				obj := slice.DeepCopy()
 				obj.Generation = 1
@@ -395,32 +486,94 @@ func TestResourceSliceStrategyCreate(t *testing.T) {
 			}(),
 		},
 		"keep-fields-list-type-attributes": {
-			obj:                sliceWithListTypeAttributes,
-			listTypeAttributes: true,
+			obj:              sliceWithListTypeAttributes,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAListTypeAttributes: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithListTypeAttributes.DeepCopy()
 				obj.Generation = 1
 				return obj
 			}(),
 		},
+		"keep-fields-list-type-attributes-by-default": {
+			obj: sliceWithListTypeAttributes,
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithListTypeAttributes.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"drop-fields-list-type-attributes-1.37-default": {
+			obj:                     sliceWithListTypeAttributes,
+			emulatedVersion:         "1.37",
+			expectedValidationError: true,
+		},
 		"drop-fields-list-type-attributes": {
 			obj:                     sliceWithListTypeAttributes,
-			listTypeAttributes:      false,
+			featureOverrides:        featuregatetesting.FeatureOverrides{features.DRAListTypeAttributes: false},
 			expectedValidationError: true,
+		},
+		"keep-fields-partition-type-attribute": {
+			obj:              sliceWithPartitionTypeAttribute,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAResourcePoolStatus: true, features.DRAPartitionableDevicesType: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionTypeAttribute.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"drop-fields-partition-type-attribute": {
+			obj:              sliceWithPartitionTypeAttribute,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAResourcePoolStatus: true, features.DRAPartitionableDevicesType: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"drop-fields-optional-node-operations": {
+			obj:              sliceWithSkipNodeOperations,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAOptionalNodeOperations: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := slice.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-optional-node-operations": {
+			obj:              sliceWithSkipNodeOperations,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAOptionalNodeOperations: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSkipNodeOperations.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-compatibility-groups": {
+			obj:              sliceWithCompatibilityGroups,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRADeviceCompatibilityGroups: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"drop-fields-compatibility-groups-disabled-feature": {
+			obj:              sliceWithCompatibilityGroups,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRADeviceCompatibilityGroups: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
+				obj.Generation = 1
+				return obj
+			}(),
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.DRADeviceTaints:              tc.deviceTaints,
-				features.DRAPartitionableDevices:      tc.partitionableDevices,
-				features.DRADeviceBindingConditions:   tc.bindingConditions,
-				features.DRAResourceClaimDeviceStatus: tc.deviceStatus,
-				features.DRAConsumableCapacity:        tc.consumableCapacity,
-				features.DRANodeAllocatableResources:  tc.draNodeAllocatableResources,
-				features.DRAListTypeAttributes:        tc.listTypeAttributes,
-			})
+			if tc.emulatedVersion != "" {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse(tc.emulatedVersion))
+			}
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.featureOverrides)
 
 			obj := tc.obj.DeepCopy()
 
@@ -446,12 +599,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 	testcases := map[string]struct {
 		oldObj                *resource.ResourceSlice
 		newObj                *resource.ResourceSlice
-		deviceTaints          bool
-		partitionableDevices  bool
-		deviceStatus          bool
-		bindingConditions     bool
-		consumableCapacity    bool
-		listTypeAttributes    bool
+		featureOverrides      featuregatetesting.FeatureOverrides
+		emulatedVersion       string
 		expectValidationError bool
 		expectObj             *resource.ResourceSlice
 	}{
@@ -485,7 +634,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			deviceTaints: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: false},
+			emulatedVersion:  "1.35",
 			expectObj: func() *resource.ResourceSlice {
 				obj := slice.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -499,7 +649,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			deviceTaints: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithDeviceTaints.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -514,7 +664,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			deviceTaints: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithDeviceTaints.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -528,9 +678,24 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			deviceTaints: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceTaints: false},
+			emulatedVersion:  "1.35",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithDeviceTaints.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"keep-existing-fields-partition-type-attribute-disabled-feature": {
+			oldObj: sliceWithPartitionTypeAttribute,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionTypeAttribute.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAResourcePoolStatus: true, features.DRAPartitionableDevicesType: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionTypeAttribute.DeepCopy()
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
@@ -542,7 +707,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -558,7 +724,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices:  false,
+			featureOverrides:      featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:       "1.37",
 			expectValidationError: true,
 		},
 		"drop-fields-partitionable-devices-with-shared-counters": {
@@ -568,7 +735,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -584,7 +752,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -599,7 +767,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices:  true,
+			featureOverrides:      featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectValidationError: true, // Spec.NodeName is immutable.
 		},
 		"keep-fields-partitionable-devices-with-shared-counters": {
@@ -609,7 +777,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -624,7 +792,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -638,7 +806,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesPerDeviceNodeSelection.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -652,7 +820,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -666,7 +834,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -680,7 +849,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesPerDeviceNodeSelection.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -694,9 +864,99 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			partitionableDevices: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: false},
+			emulatedVersion:  "1.37",
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"drop-fields-shared-consumable-capacity-shared-counters-disabled-feature": {
+			oldObj: sliceWithPartitionableDevicesSharedCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRASharedConsumableCapacity: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-shared-consumable-capacity-shared-counters": {
+			oldObj: sliceWithPartitionableDevicesSharedCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAConsumableCapacity: true, features.DRASharedConsumableCapacity: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-existing-fields-shared-consumable-capacity-shared-counters-disabled-feature": {
+			oldObj: sliceWithSharedConsumableSharedCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRASharedConsumableCapacity: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableSharedCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"drop-fields-shared-consumable-capacity-consumes-counters-disabled-feature": {
+			oldObj: sliceWithPartitionableDevicesConsumesCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRASharedConsumableCapacity: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.Spec.Devices[0].ConsumesCounters[0].Counters["memory"] = resource.CounterRequirement{}
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-shared-consumable-capacity-consumes-counters": {
+			oldObj: sliceWithPartitionableDevicesConsumesCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRAConsumableCapacity: true, features.DRASharedConsumableCapacity: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-existing-fields-shared-consumable-capacity-consumes-counters-disabled-feature": {
+			oldObj: sliceWithSharedConsumableConsumesCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRASharedConsumableCapacity: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSharedConsumableConsumesCounters.DeepCopy()
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
@@ -714,8 +974,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.Generation = 1
 				return obj
 			}(),
-			bindingConditions: false,
-			deviceStatus:      false,
+			emulatedVersion:  "1.35",
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: false, features.DRAResourceClaimDeviceStatus: false},
 		},
 		"drop-fields-binding-conditions-with-binding-conditions": {
 			oldObj: slice,
@@ -730,8 +990,8 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.Generation = 1
 				return obj
 			}(),
-			bindingConditions: false,
-			deviceStatus:      true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: false, features.DRAResourceClaimDeviceStatus: true},
+			emulatedVersion:  "1.37",
 		},
 		"keep-fields-binding-conditions": {
 			oldObj: slice,
@@ -746,8 +1006,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.Generation = 1
 				return obj
 			}(),
-			bindingConditions: true,
-			deviceStatus:      true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: true, features.DRAResourceClaimDeviceStatus: true},
 		},
 		"keep-existing-fields-binding-conditions-without-featuregate-enabled": {
 			oldObj: sliceWithBindingConditions,
@@ -763,17 +1022,17 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.Generation = 1
 				return obj
 			}(),
-			bindingConditions: false,
-			deviceStatus:      true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRADeviceBindingConditions: false, features.DRAResourceClaimDeviceStatus: true},
+			emulatedVersion:  "1.37",
 		},
-		"keep-existing-fields-consumable-capacity": {
-			oldObj: sliceWithCapacity,
+		"keep-consumable-capacity": {
+			oldObj: slice,
 			newObj: func() *resource.ResourceSlice {
 				obj := sliceWithConsumableCapacity.DeepCopy()
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			consumableCapacity: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAConsumableCapacity: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithConsumableCapacity.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -788,7 +1047,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			consumableCapacity: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAConsumableCapacity: false},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithConsumableCapacity.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -802,7 +1061,7 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			consumableCapacity: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAConsumableCapacity: false},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithCapacity.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -811,23 +1070,52 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 			}(),
 		},
 		"drop-list-type-attributes": {
+			oldObj: slice,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithListTypeAttributes.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides:      featuregatetesting.FeatureOverrides{features.DRAListTypeAttributes: false},
+			expectValidationError: true,
+		},
+		"keep-fields-list-type-attributes": {
 			oldObj: slice.DeepCopy(),
 			newObj: func() *resource.ResourceSlice {
 				obj := sliceWithListTypeAttributes.DeepCopy()
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			listTypeAttributes:    false,
-			expectValidationError: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAListTypeAttributes: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithListTypeAttributes.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
 		},
-		"keep-list-type-attributes": {
+		"keep-new-list-type-attributes-by-default": {
+			oldObj: slice,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithListTypeAttributes.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithListTypeAttributes.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-existing-fields-list-type-attributes": {
 			oldObj: sliceWithListTypeAttributes,
 			newObj: func() *resource.ResourceSlice {
 				obj := sliceWithListTypeAttributes.DeepCopy()
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			listTypeAttributes: true,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAListTypeAttributes: true},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithListTypeAttributes.DeepCopy()
 				obj.ResourceVersion = "4"
@@ -841,9 +1129,157 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
-			listTypeAttributes: false,
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAListTypeAttributes: false},
 			expectObj: func() *resource.ResourceSlice {
 				obj := sliceWithListTypeAttributes.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"keep-existing-fields-node-allocatable-dra-claims": {
+			oldObj: sliceWithNodeAllocatableResources,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithNodeAllocatableResources.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithNodeAllocatableResources.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"drop-fields-node-allocatable-dra-claims-disabled-feature": {
+			oldObj: slice,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithNodeAllocatableResources.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := slice.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-existing-fields-node-allocatable-dra-claims-disabled-feature": {
+			oldObj: sliceWithNodeAllocatableResources,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithNodeAllocatableResources.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithNodeAllocatableResources.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"drop-fields-optional-node-operations": {
+			oldObj: slice,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSkipNodeOperations.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAOptionalNodeOperations: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := slice.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-optional-node-operations": {
+			oldObj: slice,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSkipNodeOperations.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAOptionalNodeOperations: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSkipNodeOperations.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-existing-optional-node-operations-without-featuregate-enabled": {
+			oldObj: sliceWithSkipNodeOperations,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithSkipNodeOperations.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAOptionalNodeOperations: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithSkipNodeOperations.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"drop-fields-compatibility-groups": {
+			oldObj: sliceWithPartitionableDevicesConsumesCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRADeviceCompatibilityGroups: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithPartitionableDevicesConsumesCounters.DeepCopy()
+				obj.ResourceVersion = "4"
+				// The generation is bumped for the incoming spec change even
+				// though dropping the disabled field makes the stored spec
+				// identical again, like in the partitionable drop case above.
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-fields-compatibility-groups": {
+			oldObj: sliceWithPartitionableDevicesConsumesCounters,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRADeviceCompatibilityGroups: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.ResourceVersion = "4"
+				obj.Generation = 1
+				return obj
+			}(),
+		},
+		"keep-existing-fields-compatibility-groups": {
+			oldObj: sliceWithCompatibilityGroups,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRADeviceCompatibilityGroups: true},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+		},
+		"keep-existing-fields-compatibility-groups-disabled-feature": {
+			oldObj: sliceWithCompatibilityGroups,
+			newObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
+				obj.ResourceVersion = "4"
+				return obj
+			}(),
+			featureOverrides: featuregatetesting.FeatureOverrides{features.DRAPartitionableDevices: true, features.DRADeviceCompatibilityGroups: false},
+			expectObj: func() *resource.ResourceSlice {
+				obj := sliceWithCompatibilityGroups.DeepCopy()
 				obj.ResourceVersion = "4"
 				return obj
 			}(),
@@ -852,13 +1288,10 @@ func TestResourceSliceStrategyUpdate(t *testing.T) {
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.DRADeviceTaints:              tc.deviceTaints,
-				features.DRAPartitionableDevices:      tc.partitionableDevices,
-				features.DRADeviceBindingConditions:   tc.bindingConditions,
-				features.DRAResourceClaimDeviceStatus: tc.deviceStatus,
-				features.DRAConsumableCapacity:        tc.consumableCapacity,
-			})
+			if tc.emulatedVersion != "" {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse(tc.emulatedVersion))
+			}
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.featureOverrides)
 
 			oldObj := tc.oldObj.DeepCopy()
 			newObj := tc.newObj.DeepCopy()
@@ -951,6 +1384,458 @@ func TestWarningsOnUpdate(t *testing.T) {
 				warnings = []string{}
 			}
 			require.Equal(t, tc.wantWarningMessages, warnings)
+		})
+	}
+}
+
+func TestMatch(t *testing.T) {
+	testCases := map[string]struct {
+		in            *resource.ResourceSlice
+		fieldSelector fields.Selector
+		expectMatch   bool
+	}{
+		"match-metadata-name": {
+			in: &resource.ResourceSlice{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("metadata.name=foo"),
+			expectMatch:   true,
+		},
+		"not-match-metadata-name": {
+			in: &resource.ResourceSlice{
+				ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("metadata.name=bar"),
+			expectMatch:   false,
+		},
+		"match-spec-driver": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					Driver: "foo",
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.driver=foo"),
+			expectMatch:   true,
+		},
+		"not-match-spec-driver": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					Driver: "foo",
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.driver=bar"),
+			expectMatch:   false,
+		},
+		"match-spec-node-name": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					NodeName: new("foo"),
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.nodeName=foo"),
+			expectMatch:   true,
+		},
+		"not-match-spec-node-name": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					NodeName: new("foo"),
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.nodeName=bar"),
+			expectMatch:   false,
+		},
+		"match-spec-pool-name": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					Pool: resource.ResourcePool{
+						Name: "foo",
+					},
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.pool.name=foo"),
+			expectMatch:   true,
+		},
+		"not-match-spec-pool-name": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					Pool: resource.ResourcePool{
+						Name: "foo",
+					},
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.pool.name=bar"),
+			expectMatch:   false,
+		},
+		"not-match-spec-pool-generation": {
+			in: &resource.ResourceSlice{
+				Spec: resource.ResourceSliceSpec{
+					Pool: resource.ResourcePool{
+						Generation: 1,
+					},
+				},
+			},
+			fieldSelector: fields.ParseSelectorOrDie("spec.pool.generation=1"),
+			expectMatch:   false,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			m := Match(labels.Everything(), testCase.fieldSelector)
+			result, err := m.Matches(testCase.in)
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expectMatch, result, "selector: %s, resourceSlice: %+v", testCase.fieldSelector.String(), testCase.in)
+		})
+	}
+}
+
+// TestCounterRequirementValidation checks counter validation and updates to existing invalid counters when feature gates change.
+func TestCounterRequirementValidation(t *testing.T) {
+	zero := k8sresource.MustParse("0")
+	one := k8sresource.MustParse("1")
+	negative := k8sresource.MustParse("-1")
+	none := resource.CounterRequirement{}
+	fixedZero := resource.CounterRequirement{Value: &zero}
+	fixed := resource.CounterRequirement{Value: &one}
+	from := resource.CounterRequirement{ValueFrom: &resource.CounterValueFrom{CapacityName: "driver.example.com/bandwidth"}}
+	both := resource.CounterRequirement{Value: &zero, ValueFrom: from.ValueFrom}
+	makeSlice := func(requirement resource.CounterRequirement) *resource.ResourceSlice {
+		obj := slice.DeepCopy()
+		obj.UID = "counter-validation"
+		obj.Spec.Devices[0].ConsumesCounters = []resource.DeviceCounterConsumption{{
+			CounterSet: "set", Counters: map[string]resource.CounterRequirement{"memory": requirement},
+		}}
+		return obj
+	}
+	forms := []struct {
+		name            string
+		requirement     resource.CounterRequirement
+		wantOn, wantOff bool
+	}{
+		{"neither", none, false, false},
+		{"explicit-zero", fixedZero, true, true},
+		{"positive", fixed, true, true},
+		{"negative", resource.CounterRequirement{Value: &negative}, false, false},
+		{"valueFrom", from, true, false},
+		{"unqualified-capacity-name", resource.CounterRequirement{ValueFrom: &resource.CounterValueFrom{CapacityName: "bandwidth"}}, true, false},
+		{"empty-capacity-name", resource.CounterRequirement{ValueFrom: &resource.CounterValueFrom{}}, false, false},
+		{"invalid-capacity-name", resource.CounterRequirement{ValueFrom: &resource.CounterValueFrom{CapacityName: "bad/name/extra"}}, false, false},
+		{"both", both, false, true},
+		{"both-with-negative", resource.CounterRequirement{Value: &negative, ValueFrom: from.ValueFrom}, false, false},
+	}
+	type scenario struct {
+		name     string
+		obj, old *resource.ResourceSlice
+		allowed  bool
+	}
+	for name, config := range map[string]struct {
+		apiVersion   string
+		beta, shared bool
+	}{
+		"v1-beta=false-shared=false":      {"v1", false, false},
+		"v1-beta=false-shared=true":       {"v1", false, true},
+		"v1-beta=true-shared=false":       {"v1", true, false},
+		"v1-beta=true-shared=true":        {"v1", true, true},
+		"v1beta1-beta=false-shared=false": {"v1beta1", false, false},
+		"v1beta1-beta=false-shared=true":  {"v1beta1", false, true},
+		"v1beta1-beta=true-shared=false":  {"v1beta1", true, false},
+		"v1beta1-beta=true-shared=true":   {"v1beta1", true, true},
+		"v1beta2-beta=false-shared=false": {"v1beta2", false, false},
+		"v1beta2-beta=false-shared=true":  {"v1beta2", false, true},
+		"v1beta2-beta=true-shared=false":  {"v1beta2", true, false},
+		"v1beta2-beta=true-shared=true":   {"v1beta2", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			version, beta, shared := config.apiVersion, config.beta, config.shared
+			devicePath := field.NewPath("spec", "devices").Index(0)
+			if version == "v1beta1" {
+				devicePath = devicePath.Child("basic")
+			}
+			counterPath := devicePath.Child("consumesCounters").Index(0).Child("counters").Key("memory")
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				apiserverfeatures.DeclarativeValidationBeta: beta,
+				features.DRAPartitionableDevices:            true,
+				features.DRAConsumableCapacity:              true,
+				features.DRASharedConsumableCapacity:        shared,
+			})
+			var scenarios []scenario
+			for _, form := range forms {
+				allowed := form.wantOff
+				if shared {
+					allowed = form.wantOn
+				}
+				scenarios = append(scenarios,
+					scenario{"create-" + form.name, makeSlice(form.requirement), nil, allowed},
+					scenario{"update-" + form.name, makeSlice(form.requirement), makeSlice(fixed), allowed},
+				)
+			}
+			for _, original := range []struct {
+				name        string
+				requirement resource.CounterRequirement
+			}{
+				{"neither", none}, {"both", both}, {"empty-capacity-name", resource.CounterRequirement{ValueFrom: &resource.CounterValueFrom{}}},
+			} {
+				old := makeSlice(original.requirement)
+				unchanged := old.DeepCopy()
+				unchanged.Labels = map[string]string{"test": "unchanged-devices"}
+				changed := old.DeepCopy()
+				changed.Spec.Devices[0].Name = "renamed-device"
+				repaired := makeSlice(fixedZero)
+				scenarios = append(scenarios,
+					scenario{"stored-invalid-" + original.name + "-metadata-only", unchanged, old, true},
+					scenario{"stored-invalid-" + original.name + "-changed-devices", changed, old, false},
+					scenario{"stored-invalid-" + original.name + "-repair-to-zero", repaired, old, true},
+				)
+			}
+			oldFrom := makeSlice(from)
+			changedFrom := oldFrom.DeepCopy()
+			changedFrom.Spec.Devices[0].Name = "renamed-device"
+			scenarios = append(scenarios, scenario{"existing-valueFrom-changed-device", changedFrom, oldFrom, true})
+			for _, tc := range scenarios {
+				t.Run(tc.name, func(t *testing.T) {
+					obj := tc.obj.DeepCopy()
+					var old *resource.ResourceSlice
+					verb := "create"
+					if tc.old != nil {
+						old = tc.old.DeepCopy()
+						old.ResourceVersion, obj.ResourceVersion = "1", "1"
+						verb = "update"
+					}
+					ctx := genericapirequest.WithRequestInfo(context.Background(), &genericapirequest.RequestInfo{
+						APIGroup: "resource.k8s.io", APIVersion: version, Resource: "resourceslices", Verb: verb, IsResourceRequest: true,
+					})
+					var errs field.ErrorList
+					if old == nil {
+						Strategy.PrepareForCreate(ctx, obj)
+						errs = rest.ValidateCreate(ctx, obj, Strategy)
+					} else {
+						Strategy.PrepareForUpdate(ctx, obj, old)
+						errs = rest.ValidateUpdate(ctx, obj, old, Strategy)
+					}
+					if (len(errs) == 0) != tc.allowed {
+						t.Fatalf("admission allowed=%t, want %t: %v", len(errs) == 0, tc.allowed, errs)
+					}
+					if shared && (tc.name == "create-neither" || tc.name == "create-both") {
+						if len(errs) != 1 || errs[0].Type != field.ErrorTypeInvalid || errs[0].Origin != "union" || errs[0].Field != counterPath.String() || errs[0].IsAlpha() || errs[0].IsBeta() {
+							t.Fatalf("expected one authoritative union error at %s, got %v", counterPath, errs)
+						}
+					}
+					if shared && (tc.name == "create-empty-capacity-name" || tc.name == "update-empty-capacity-name") {
+						capacityNamePath := counterPath.Child("valueFrom", "capacityName")
+						if len(errs) != 1 || errs[0].Type != field.ErrorTypeRequired || errs[0].Field != capacityNamePath.String() || errs[0].IsAlpha() || errs[0].IsBeta() {
+							t.Fatalf("expected one authoritative required error at %s, got %v", capacityNamePath, errs)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestCounterValueValidation checks quantity limits and which updates to existing negative counter values are allowed.
+func TestCounterValueValidation(t *testing.T) {
+	for name, config := range map[string]struct {
+		apiVersion   string
+		beta, shared bool
+	}{
+		"shared=false-v1-beta=false":      {"v1", false, false},
+		"shared=true-v1-beta=false":       {"v1", false, true},
+		"shared=false-v1-beta=true":       {"v1", true, false},
+		"shared=true-v1-beta=true":        {"v1", true, true},
+		"shared=false-v1beta1-beta=false": {"v1beta1", false, false},
+		"shared=true-v1beta1-beta=false":  {"v1beta1", false, true},
+		"shared=false-v1beta1-beta=true":  {"v1beta1", true, false},
+		"shared=true-v1beta1-beta=true":   {"v1beta1", true, true},
+		"shared=false-v1beta2-beta=false": {"v1beta2", false, false},
+		"shared=true-v1beta2-beta=false":  {"v1beta2", false, true},
+		"shared=false-v1beta2-beta=true":  {"v1beta2", true, false},
+		"shared=true-v1beta2-beta=true":   {"v1beta2", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			apiVersion, beta, shared := config.apiVersion, config.beta, config.shared
+			makeSlice := func(value string) *resource.ResourceSlice {
+				obj := slice.DeepCopy()
+				obj.UID = "counter-values"
+				quantity := k8sresource.MustParse(value)
+				if shared {
+					obj.Spec.Devices = nil
+					obj.Spec.SharedCounters = []resource.CounterSet{{
+						Name: "set", Counters: map[string]resource.Counter{"memory": {Value: quantity}},
+					}}
+				} else {
+					obj.Spec.Devices[0].ConsumesCounters = []resource.DeviceCounterConsumption{{
+						CounterSet: "set", Counters: map[string]resource.CounterRequirement{"memory": {Value: &quantity}},
+					}}
+				}
+				return obj
+			}
+			valuePath := field.NewPath("spec", "sharedCounters").Index(0).Child("counters").Key("memory").Child("value")
+			if !shared {
+				valuePath = field.NewPath("spec", "devices").Index(0)
+				if apiVersion == "v1beta1" {
+					valuePath = valuePath.Child("basic")
+				}
+				valuePath = valuePath.Child("consumesCounters").Index(0).Child("counters").Key("memory").Child("value")
+			}
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				apiserverfeatures.DeclarativeValidationBeta: beta,
+				features.DRAPartitionableDevices:            true,
+				features.DRAConsumableCapacity:              true,
+				features.DRASharedConsumableCapacity:        true,
+			})
+			type scenario struct {
+				name         string
+				obj, old     *resource.ResourceSlice
+				wantNegative bool
+			}
+			var scenarios []scenario
+			for _, value := range []struct {
+				quantity string
+				negative bool
+			}{
+				{"0", false}, {"1", false}, {"0.001", false},
+				{"9223372036854775807", false}, {"10000000000000000000", false},
+				{"-1", true}, {"-500m", true}, {"-10000000000000000000", true},
+			} {
+				scenarios = append(scenarios,
+					scenario{"create-" + value.quantity, makeSlice(value.quantity), nil, value.negative},
+					scenario{"update-" + value.quantity, makeSlice(value.quantity), makeSlice("1"), value.negative},
+				)
+			}
+			old := makeSlice("-1")
+			unchanged := old.DeepCopy()
+			unchanged.Labels = map[string]string{"test": "unchanged-counter"}
+			generation := old.DeepCopy()
+			generation.Spec.Pool.Generation++
+			renamed := old.DeepCopy()
+			sibling := old.DeepCopy()
+			if shared {
+				renamed.Spec.SharedCounters[0].Name = "renamed-set"
+				sibling.Spec.SharedCounters[0].Counters["other"] = resource.Counter{Value: k8sresource.MustParse("1")}
+			} else {
+				renamed.Spec.Devices[0].Name = "renamed-device"
+				sibling.Spec.Devices[0].ConsumesCounters[0].Counters["other"] = resource.CounterRequirement{Value: new(k8sresource.MustParse("1"))}
+			}
+			scenarios = append(scenarios,
+				scenario{"stored-negative-label-only", unchanged, old, false},
+				scenario{"stored-negative-pool-generation", generation, old, false},
+				scenario{"stored-negative-renamed-list-item", renamed, old, true},
+				scenario{"stored-negative-sibling-change", sibling, old, !shared},
+				scenario{"stored-negative-changed-value", makeSlice("-2"), old, true},
+				scenario{"stored-negative-repair-to-zero", makeSlice("0"), old, false},
+			)
+			for _, tc := range scenarios {
+				t.Run(tc.name, func(t *testing.T) {
+					obj := tc.obj.DeepCopy()
+					verb := "create"
+					if tc.old != nil {
+						verb = "update"
+					}
+					ctx := genericapirequest.WithRequestInfo(context.Background(), &genericapirequest.RequestInfo{
+						APIGroup: "resource.k8s.io", APIVersion: apiVersion, Resource: "resourceslices", Verb: verb, IsResourceRequest: true,
+					})
+					var errs field.ErrorList
+					if tc.old == nil {
+						Strategy.PrepareForCreate(ctx, obj)
+						errs = rest.ValidateCreate(ctx, obj, Strategy)
+					} else {
+						old := tc.old.DeepCopy()
+						old.ResourceVersion, obj.ResourceVersion = "1", "1"
+						Strategy.PrepareForUpdate(ctx, obj, old)
+						errs = rest.ValidateUpdate(ctx, obj, old, Strategy)
+					}
+					if !tc.wantNegative {
+						if len(errs) != 0 {
+							t.Fatalf("expected admission to succeed, got %v", errs)
+						}
+					} else if len(errs) != 1 || errs[0].Type != field.ErrorTypeInvalid || errs[0].Origin != "minimum" || errs[0].Field != valuePath.String() || errs[0].IsAlpha() || errs[0].IsBeta() {
+						t.Fatalf("expected one standard minimum error at %s, got %v", valuePath, errs)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestSharedCounterPolicyUpdates checks which updates to existing policies are allowed after fractional capacity support is disabled.
+func TestSharedCounterPolicyUpdates(t *testing.T) {
+	for name, config := range map[string]struct {
+		apiVersion       string
+		beta, fractional bool
+	}{
+		"v1-beta=false/fractional=false":      {"v1", false, false},
+		"v1-beta=false/fractional=true":       {"v1", false, true},
+		"v1-beta=true/fractional=false":       {"v1", true, false},
+		"v1-beta=true/fractional=true":        {"v1", true, true},
+		"v1beta1-beta=false/fractional=false": {"v1beta1", false, false},
+		"v1beta1-beta=false/fractional=true":  {"v1beta1", false, true},
+		"v1beta1-beta=true/fractional=false":  {"v1beta1", true, false},
+		"v1beta1-beta=true/fractional=true":   {"v1beta1", true, true},
+		"v1beta2-beta=false/fractional=false": {"v1beta2", false, false},
+		"v1beta2-beta=false/fractional=true":  {"v1beta2", false, true},
+		"v1beta2-beta=true/fractional=false":  {"v1beta2", true, false},
+		"v1beta2-beta=true/fractional=true":   {"v1beta2", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			apiVersion, beta, fractional := config.apiVersion, config.beta, config.fractional
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				apiserverfeatures.DeclarativeValidationBeta: beta,
+				features.DRAPartitionableDevices:            true,
+				features.DRAConsumableCapacity:              true,
+				features.DRASharedConsumableCapacity:        true,
+				features.DRAFractionalCapacityRange:         true,
+			})
+			old := sliceWithPartitionableDevicesSharedCounters.DeepCopy()
+			old.Spec.SharedCounters[0].Counters["memory"] = resource.Counter{
+				Value: k8sresource.MustParse("1"),
+				ConsumptionPolicy: &resource.CapacityRequestPolicy{
+					Default: new(k8sresource.MustParse("500m")), ValidValues: []k8sresource.Quantity{k8sresource.MustParse("500m"), k8sresource.MustParse("1")},
+				},
+			}
+			createCtx := genericapirequest.WithRequestInfo(context.Background(), &genericapirequest.RequestInfo{
+				APIGroup: "resource.k8s.io", APIVersion: apiVersion, Resource: "resourceslices", Verb: "create", IsResourceRequest: true,
+			})
+			Strategy.PrepareForCreate(createCtx, old)
+			if errs := rest.ValidateCreate(createCtx, old, Strategy); len(errs) != 0 {
+				t.Fatalf("expected fractional policy to be valid before gate change, got %v", errs)
+			}
+			old.ResourceVersion = "1"
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAFractionalCapacityRange, fractional)
+			for _, change := range []string{"label-only", "pool-generation", "sibling-counter", "policy-change", "repair-policy"} {
+				t.Run(change, func(t *testing.T) {
+					obj := old.DeepCopy()
+					counter := obj.Spec.SharedCounters[0].Counters["memory"]
+					switch change {
+					case "label-only":
+						obj.Labels = map[string]string{"test": "unchanged-policy"}
+					case "pool-generation":
+						obj.Spec.Pool.Generation++
+					case "sibling-counter":
+						obj.Spec.SharedCounters[0].Counters["other"] = resource.Counter{Value: k8sresource.MustParse("1")}
+					case "policy-change":
+						counter.ConsumptionPolicy.Default = new(k8sresource.MustParse("1"))
+					case "repair-policy":
+						counter.ConsumptionPolicy.Default = new(k8sresource.MustParse("1"))
+						counter.ConsumptionPolicy.ValidValues = []k8sresource.Quantity{k8sresource.MustParse("1")}
+					}
+					obj.Spec.SharedCounters[0].Counters["memory"] = counter
+					ctx := genericapirequest.WithRequestInfo(context.Background(), &genericapirequest.RequestInfo{
+						APIGroup: "resource.k8s.io", APIVersion: apiVersion, Resource: "resourceslices", Verb: "update", IsResourceRequest: true,
+					})
+					Strategy.PrepareForUpdate(ctx, obj, old)
+					errs := rest.ValidateUpdate(ctx, obj, old, Strategy)
+					if !fractional && (change == "sibling-counter" || change == "policy-change") {
+						if len(errs) != 1 || errs[0].Type != field.ErrorTypeDuplicate || errs[0].Field != "spec.sharedCounters[0].counters[memory].consumptionPolicy.validValues[1]" {
+							t.Fatalf("expected policy revalidation to reject rounded duplicate values, got %v", errs)
+						}
+					} else if len(errs) != 0 {
+						t.Fatalf("expected policy update to succeed, got %v", errs)
+					}
+					if !fractional && (obj.Spec.SharedCounters[0].Counters["memory"].ConsumptionPolicy == nil) {
+						t.Fatal("stored consumption policy was dropped after the fractional gate changed")
+					}
+				})
+			}
 		})
 	}
 }

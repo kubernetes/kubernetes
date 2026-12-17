@@ -32,7 +32,6 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
-	apiextensions "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -43,12 +42,12 @@ import (
 	"k8s.io/client-go/discovery"
 	cacheddiscovery "k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/ktesting"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	scaleclient "k8s.io/client-go/scale"
-	"k8s.io/kubernetes/test/utils/client-go/ktesting"
 	admissionapi "k8s.io/pod-security-admission/api"
 
 	"github.com/go-logr/logr"
@@ -115,10 +114,9 @@ type Framework struct {
 	// test multiple times in parallel.
 	UniqueName string
 
-	clientConfig                     *rest.Config
-	restMapper                       *restmapper.DeferredDiscoveryRESTMapper
-	ClientSet                        clientset.Interface
-	KubemarkExternalClusterClientSet clientset.Interface
+	clientConfig *rest.Config
+	restMapper   *restmapper.DeferredDiscoveryRESTMapper
+	ClientSet    clientset.Interface
 
 	DynamicClient dynamic.Interface
 
@@ -133,9 +131,6 @@ type Framework struct {
 	NamespacePodSecurityWarnLevel    admissionapi.Level // The pod security warn (client logging) level for namespaces to be applied.
 	NamespacePodSecurityAuditLevel   admissionapi.Level // The pod security audit (server logging) level for namespaces to be applied.
 	NamespacePodSecurityLevel        admissionapi.Level // The pod security level to be used for all of enforcement, warn and audit. Can be rewritten by more specific configuration attributes.
-
-	// Flaky operation failures in an e2e test can be captured through this.
-	flakeReport *FlakeReport
 
 	// configuration for framework's client
 	Options Options
@@ -186,7 +181,7 @@ func (f *Framework) TContext(ctx context.Context) ktesting.TContext {
 		panic("TContext may only be used while a test runs.")
 	}
 	tCtx := ktesting.InitCtx(ctx, f /* intentionally using f here and not f.TB because f overrides some methods */)
-	tCtx = tCtx.WithClients(f.clientConfig, f.restMapper, f.ClientSet, f.DynamicClient, apiextensions.NewForConfigOrDie(f.clientConfig))
+	tCtx = tCtx.WithClients(f.clientConfig, f.restMapper, f.ClientSet, f.DynamicClient)
 	if f.Namespace != nil {
 		tCtx = tCtx.WithNamespace(f.Namespace.Name)
 	}
@@ -210,7 +205,7 @@ func ContextTODO(ctx context.Context, client clientset.Interface) ktesting.TCont
 	}
 	f := NewDefaultFramework("tcontext")
 	tCtx := ktesting.InitCtx(ctx, f)
-	tCtx = tCtx.WithClients(nil, nil, client, nil, nil)
+	tCtx = tCtx.WithClients(nil, nil, client, nil)
 	tCtx = ensureLogger(tCtx)
 	return tCtx
 }
@@ -389,8 +384,6 @@ func (f *Framework) BeforeEach(ctx context.Context) {
 		// not guaranteed to be unique, but very likely
 		f.UniqueName = fmt.Sprintf("%s-%08x", f.BaseName, rand.Int31())
 	}
-
-	f.flakeReport = NewFlakeReport()
 }
 
 func (f *Framework) dumpNamespaceInfo(ctx context.Context) {
@@ -509,12 +502,6 @@ func (f *Framework) AfterEach(ctx context.Context) {
 
 	TestContext.CloudConfig.Provider.FrameworkAfterEach(f)
 
-	// Report any flakes that were observed in the e2e test and reset.
-	if f.flakeReport != nil && f.flakeReport.GetFlakeCount() > 0 {
-		f.TestSummaries = append(f.TestSummaries, f.flakeReport)
-		f.flakeReport = nil
-	}
-
 	printSummaries(f.TestSummaries, f.BaseName)
 }
 
@@ -625,12 +612,6 @@ func (f *Framework) createSecretFromDockerConfig(ctx context.Context, namespace 
 	secret, err := f.ClientSet.CoreV1().Secrets(namespace).Create(ctx, secretObject, metav1.CreateOptions{})
 
 	return secret, err
-}
-
-// RecordFlakeIfError records flakeness info if error happens.
-// NOTE: This function is not used at any places yet, but we are in progress for https://github.com/kubernetes/kubernetes/issues/66239 which requires this. Please don't remove this.
-func (f *Framework) RecordFlakeIfError(err error, optionalDescription ...interface{}) {
-	f.flakeReport.RecordFlakeIfError(err, optionalDescription...)
 }
 
 // AddNamespacesToDelete adds one or more namespaces to be deleted when the test

@@ -31,9 +31,26 @@ Currently the test suite has the following:
 
 ### Benchmark tests
 
+To make benchmark results more comparable, the number of cores gets limited to
+six in the examples below via `numactl --physcpubind=0-5`.
+This is similar to how scheduler_perf is run periodically:
+https://github.com/kubernetes/test-infra/blob/45625f266a23ad16629cd64ed77ff6a65455377f/config/jobs/kubernetes/sig-scalability/sig-scalability-periodic-jobs.yaml#L721-L780
+
+Here some explanations for parameters used below:
+- `KUBE_CACHE_MUTATION_DETECTOR=false`: prevents enabling the client-go/tools/cache sanity checking,
+  which can be expensive (uses DeepEqual) and is off in production
+- `KUBE_TIMEOUT=-timeout=1h`: benchmarks may have to run longer than the default 10 minutes
+- `FULL_LOG=y`: ensures that benchmark results are shown
+- `ARTIFACTS=/tmp`: redirects non-test log output, which is lengthy and breaks parsing by `benchstat`
+- `SHORT=-short=false`: enables running benchmarks which run sufficiently long to be meaningful
+- `-run=^$`: disables running unit tests
+- `-perf-cpuprofile`, `-perf-memprofile`, ..., `-perf-trace`: enable per-test profile or execution trace dumps
+- `-data-items-dir`: write data files and profiles into that directory instead of the current directory of each test;
+  file names are unique, so it is possible to use the same directory for multiple runs
+
 ```shell
 # In Kubernetes root path
-make test-integration WHAT=./test/integration/scheduler_perf/... KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" FULL_LOG=y ARTIFACTS=/tmp SHORT=-short=false KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling'
+numactl --physcpubind=0-5 make test-integration WHAT=./test/integration/scheduler_perf/... KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" FULL_LOG=y ARTIFACTS=/tmp SHORT=-short=false KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling'
 ```
 
 The output can used for [`benchstat`](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)
@@ -51,7 +68,7 @@ a comma-separated list of label names. Each label may have a `+` or `-` as prefi
 be set. For example, this runs all performance benchmarks except those that are labeled
 as "integration-test":
 ```shell
-make test-integration WHAT=./test/integration/scheduler_perf/... KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" SHORT=-short=false ARTIFACTS=/tmp FULL_LOG=y KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling -perf-scheduling-label-filter=performance,-integration-test'
+numactl --physcpubind=0-5 make test-integration WHAT=./test/integration/scheduler_perf/... KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" SHORT=-short=false ARTIFACTS=/tmp FULL_LOG=y KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling -perf-scheduling-label-filter=performance,-integration-test'
 ```
 
 Once the benchmark is finished, JSON files with metrics are available in the subdirectories (`test/integration/scheduler_perf/config/<topic>`). 
@@ -65,26 +82,64 @@ Otherwise, the golang benchmark framework will try to run a test more than once 
 
 ```shell
 # In Kubernetes root path
-make test-integration WHAT=./test/integration/scheduler_perf/... KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" SHORT=-short=false ARTIFACTS=/tmp FULL_LOG=y KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling/SchedulingBasic/5000Nodes/5000InitPods/1000PodsToSchedule'
+numactl --physcpubind=0-5 make test-integration WHAT=./test/integration/scheduler_perf/... KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" SHORT=-short=false ARTIFACTS=/tmp FULL_LOG=y KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling/SchedulingBasic/5000Nodes/5000InitPods/1000PodsToSchedule'
 ```
 
-To run a test with profiler you need to target a specific package directory as `go test` does not support profiling across multiple packages.
+It is possible to collect CPU and memory profiles separately for each
+profiling step of a test case. This is more useful than `go test -cpuprofile`
+or `-mem-profile` because the setup and tear down phases are not included and
+because it is possible to investigate different cases individually or
+cumulatively. `go tool pprof` automatically merges different profiles of the
+same type when it is invoked for more than one file.
 
-To produce a cpu profile:
+The "-delta-mem.prof" file for each test capture the delta between the
+allocations from the end of the test and the start of the test, i.e. they only
+show allocations which occurred during the profiling step. "-start-mem.prof"
+and "-end-mem.prof" are snapshots which include allocations since the start of
+the test binary.
+
+Block and mutex profiles and execution traces (includes garbage collection)
+are also supported.
 
 ```shell
 # In Kubernetes root path
-make test-integration WHAT=./test/integration/scheduler_perf/misc KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" FULL_LOG=y ARTIFACTS=/tmp SHORT=-short=false KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling -cpuprofile ~/cpu-profile.out'
+rm -rf /tmp/perf-data
+numactl --physcpubind=0-5 make test-integration WHAT=./test/integration/scheduler_perf/misc KUBE_CACHE_MUTATION_DETECTOR=false KUBE_TIMEOUT=-timeout=1h ETCD_LOGLEVEL=warn KUBE_TEST_VMODULE="''" FULL_LOG=y ARTIFACTS=/tmp SHORT=-short=false KUBE_TEST_ARGS='-run=^$ -benchtime=1x -bench=BenchmarkPerfScheduling -perf-cpuprofile -perf-memprofile -perf-blockprofile -perf-mutexprofile -perf-trace -data-items-dir=/tmp/perf-data'
+go tool pprof -http=:8080 /tmp/perf-data/*-cpu.prof
+go tool pprof -http=:8081 /tmp/perf-data/*-delta-mem.prof
+go tool trace -http=:8081 /tmp/perf-data/<one file>-trace.out
 ```
 
-Here some explanations for those parameters:
-- `KUBE_CACHE_MUTATION_DETECTOR=false`: prevents enabling the client-go/tools/cache sanity checking,
-  which can be expensive (uses DeepEqual) and is off in production
-- `KUBE_TIMEOUT=-timeout=1h`: benchmarks may have to run longer than the default 10 minutes
-- `FULL_LOG=y`: ensures that benchmark results are shown
-- `ARTIFACTS=/tmp`: redirects non-test log output, which is lengthy and breaks parsing by `benchstat`
-- `SHORT=-short=false`: enables running benchmarks which run sufficiently long to be meaningful
-- `-run=^$`: disables running unit tests
+Enabling all profiles and tracing reduces average scheduling throughput by
+~8-10% (observed for test/integration/dra). Be careful to only compare results
+from runs with identical parameters.
+
+To debug garbage collection, run with `GODEBUG=gctrace=1 FULL_LOG=y`, capture
+stdout+stderr, then `grep -e "metrics collection" -e '^gc'`. The garbage
+collector output between "Started metrics collection" and "Stopped metrics
+collection" is the relevant one for performance.
+
+The `traceparse` tool in `hack/tools/traceparse` summarizes GC activity from
+execution trace files. It is useful for comparing two runs and spotting
+allocation-driven regressions:
+
+```shell
+go -C hack/tools build -o /tmp/traceparse ./traceparse
+/tmp/traceparse \
+  /tmp/perf-data/before-trace.out \
+  /tmp/perf-data/after-trace.out
+```
+
+The most diagnostic output is the **GC mark assist** row: it counts goroutine
+interruptions caused by allocations outpacing background GC marking. A large
+count (or high total duration) in the hot scheduling path directly caps
+throughput. See `hack/tools/traceparse/README.md` for details.
+
+For more information, see:
+- memory profiles: https://pkg.go.dev/runtime/pprof#Profile
+- pprof tool: https://github.com/google/pprof/blob/main/doc/README.md
+- traces: https://go.dev/blog/execution-traces-2024
+- garbage collector output: https://pkg.go.dev/runtime#hdr-Environment_Variables
 
 ### How to configure benchmark tests
 
@@ -195,6 +250,97 @@ the ci-benchmark-scheduler-perf periodic job will fail with an error log such as
 This allows to analyze which workload failed. Make sure that the failure is not an outlier 
 by checking multiple runs of the job. If the failures are not related to any regression, 
 but to an incorrect threshold setting, it is reasonable to decrease it.
+
+### Updating Thresholds
+
+These steps can be followed by a human or an AI agent to (re)calculate
+thresholds for all `performance` workloads of a test case directory, using the
+DRA tests under `dra` as the example. This should be applicable to other
+directories because the "Average" "SchedulingThroughput" data point is
+typically what the threshold gets defined for.
+
+In this example, 20 runs were analyzed because the implementation changed
+recently. When it has been stable for longer, more runs could be considered -
+needs to be checked before starting.
+
+How much lower the thresholds need to be to avoid flakes depends on the
+directory and workloads. 20% respectively 40% for noisy workloads worked out
+okay for DRA.
+
+1. **Collect the last 20 runs.** The job history is at
+   `https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/ci-benchmark-scheduler-perf-master`.
+   The page embeds a JSON array (`allBuilds = [...]`, newest first) with the run
+   `ID`s. For each run, list the artifacts with
+   `https://storage.googleapis.com/storage/v1/b/kubernetes-ci-logs/o?prefix=logs/ci-benchmark-scheduler-perf-master/<ID>/artifacts/BenchmarkPerfScheduling_benchmark_dra`
+   and download the `BenchmarkPerfScheduling_benchmark_<topic>_<datetime>.json`
+   files from `https://storage.googleapis.com/kubernetes-ci-logs/<object name>`.
+   There is one file per topic, i.e. the name passed as third parameter to
+   `RunBenchmarkPerfScheduling` in the `*_test.go` file
+   (for example `dra`, `dra_experimental`, `dra_partitionabledevices`).
+   Only the main `dra` directory has two topics (`dra` and `dra_experimental`).
+   Use the file whose topic matches the directory.
+
+2. **Extract the data points.** For each workload with the `performance` label
+   in `<dir>/performance-config.yaml`, look in `dataItems` of the matching file
+   for the item with `labels.Metric == "SchedulingThroughput"` and
+   `labels.Name == "BenchmarkPerfScheduling/<test case>/<workload>/test"`
+   (`BenchmarkPerfSchedulingExperimental/...` for `dra_experimental`).
+   The value is `data.Average`. Workloads without such an item (for example
+   `PublishResourceSlices`) get no threshold. The same workload name can occur
+   in several test cases, so always match on test case *and* workload.
+
+3. **Classify workloads as stable or flaky.** Compute the median per workload
+   over all runs. Do not exclude slow runs (for example caused by a slow CI
+   node): they happen in the real job, too, and the thresholds must not flake
+   because of them. Compare the minimum against `0.8 * median`. Workloads that
+   fall below that (in the DRA tests: `empty_500nodes` in `dra`,
+   `SharedPodGroupResourceClaim`, and some of the `extendedresource` workloads)
+   are flaky and get 40% below the median instead of 20%. If a stable workload
+   is still violated by a recent run, look at the job log
+   (`<run>/build-log.txt`, the "pods/s in last interval" lines): a short stall
+   is noise, a sustained drop is a regression and must be investigated before
+   lowering the threshold. Mention such cases when reporting the result.
+
+   The `pull-kubernetes-scheduler-perf` presubmit enforces the same thresholds
+   and is configured like the periodic job (same cluster, 6 CPU / 24Gi, same
+   `make test-integration` invocation), but it only gets a handful of runs per
+   PR, so it samples the tail of the noise more often than the periodic history
+   suggests. A run that misses many unrelated thresholds by a wide margin hit a
+   slow node: retrigger instead of lowering all thresholds further. A single
+   stable-looking workload that keeps failing is a reason to use the 40% margin.
+
+4. **Set the thresholds.** Round down to an integer. In the workload, use the
+   map form so that the key matches the topic name:
+
+   ```yaml
+   - name: empty_500nodes
+     labels: [performance]
+     threshold:
+       # <perf-dash URL>
+       dra_partitionabledevices: 157 # 20% below median of last 20 runs
+   ```
+
+   Replace plain numbers (`threshold: 120`) with this form. In `dra/performance-config.yaml`
+   also set `dra_experimental` with the same value and the comment `same as dra above`.
+   Use 40% instead of 20% for flaky workloads.
+
+5. **Add the perf-dash URL** above each entry, with the test case and workload
+   substituted into this template (`BenchmarkPerfSchedulingExperimental` for
+   `dra_experimental`):
+
+   ```
+   https://perf-dash.k8s.io/#/?jobname=scheduler-perf-benchmark&metriccategoryname=Scheduler&metricname=BenchmarkPerfScheduling&Metric=SchedulingThroughput&Name=BenchmarkPerfScheduling%2F<test case>%2F<workload>%2Ftest&event=not%20applicable&extension_point=not%20applicable&plugin=not%20applicable&result=not%20applicable
+   ```
+
+6. **Validate.** Parse all `performance-config.yaml` files, check that every
+   `performance` workload with a `SchedulingThroughput` metric has a threshold
+   with the right topic key(s), that the URL contains the right
+   `<test case>/<workload>`, and run `go test ./test/integration/scheduler_perf/...`
+   (at least build) to make sure the configs still load. Count how many
+   data points would fail the new thresholds and report that together with the
+   table of medians and thresholds.
+
+Do not edit generated files and do not commit the downloaded JSON files.
 
 ### Visualization
 

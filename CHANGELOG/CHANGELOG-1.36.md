@@ -1,138 +1,983 @@
 <!-- BEGIN MUNGE: GENERATED_TOC -->
 
-- [v1.36.1](#v1361)
-  - [Downloads for v1.36.1](#downloads-for-v1361)
+- [v1.36.8](#v1368)
+  - [Downloads for v1.36.8](#downloads-for-v1368)
     - [Source Code](#source-code)
     - [Client Binaries](#client-binaries)
     - [Server Binaries](#server-binaries)
     - [Node Binaries](#node-binaries)
     - [Container Images](#container-images)
-  - [Changelog since v1.36.0](#changelog-since-v1360)
+  - [Changelog since v1.36.7](#changelog-since-v1367)
   - [Changes by Kind](#changes-by-kind)
+    - [Dependency](#dependency)
     - [Bug or Regression](#bug-or-regression)
   - [Dependencies](#dependencies)
     - [Added](#added)
     - [Changed](#changed)
     - [Removed](#removed)
-- [v1.36.0](#v1360)
-  - [Downloads for v1.36.0](#downloads-for-v1360)
+- [v1.36.7](#v1367)
+  - [Downloads for v1.36.7](#downloads-for-v1367)
     - [Source Code](#source-code-1)
     - [Client Binaries](#client-binaries-1)
     - [Server Binaries](#server-binaries-1)
     - [Node Binaries](#node-binaries-1)
     - [Container Images](#container-images-1)
-  - [Changelog since v1.35.0](#changelog-since-v1350)
+  - [Changelog since v1.36.6](#changelog-since-v1366)
   - [Urgent Upgrade Notes](#urgent-upgrade-notes)
     - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade)
   - [Changes by Kind](#changes-by-kind-1)
-    - [Dependency](#dependency)
-    - [Deprecation](#deprecation)
-    - [API Change](#api-change)
-    - [Feature](#feature)
-    - [Documentation](#documentation)
-    - [Failing Test](#failing-test)
+    - [Dependency](#dependency-1)
     - [Bug or Regression](#bug-or-regression-1)
-    - [Other (Cleanup or Flake)](#other-cleanup-or-flake)
   - [Dependencies](#dependencies-1)
     - [Added](#added-1)
     - [Changed](#changed-1)
     - [Removed](#removed-1)
-- [v1.36.0-rc.1](#v1360-rc1)
-  - [Downloads for v1.36.0-rc.1](#downloads-for-v1360-rc1)
+- [v1.36.6](#v1366)
+  - [Downloads for v1.36.6](#downloads-for-v1366)
     - [Source Code](#source-code-2)
     - [Client Binaries](#client-binaries-2)
     - [Server Binaries](#server-binaries-2)
     - [Node Binaries](#node-binaries-2)
     - [Container Images](#container-images-2)
-  - [Changelog since v1.36.0-rc.0](#changelog-since-v1360-rc0)
+  - [Changelog since v1.36.5](#changelog-since-v1365)
+  - [Changes by Kind](#changes-by-kind-2)
+    - [Dependency](#dependency-2)
+    - [Feature](#feature)
+    - [Bug or Regression](#bug-or-regression-2)
   - [Dependencies](#dependencies-2)
     - [Added](#added-2)
     - [Changed](#changed-2)
     - [Removed](#removed-2)
-- [v1.36.0-rc.0](#v1360-rc0)
-  - [Downloads for v1.36.0-rc.0](#downloads-for-v1360-rc0)
+- [v1.36.5](#v1365)
+  - [Downloads for v1.36.5](#downloads-for-v1365)
     - [Source Code](#source-code-3)
     - [Client Binaries](#client-binaries-3)
     - [Server Binaries](#server-binaries-3)
     - [Node Binaries](#node-binaries-3)
     - [Container Images](#container-images-3)
-  - [Changelog since v1.36.0-beta.0](#changelog-since-v1360-beta0)
-  - [Changes by Kind](#changes-by-kind-2)
-    - [API Change](#api-change-1)
+  - [Changelog since v1.36.4](#changelog-since-v1364)
+  - [Changes by Kind](#changes-by-kind-3)
     - [Feature](#feature-1)
-    - [Bug or Regression](#bug-or-regression-2)
-    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-1)
+    - [Failing Test](#failing-test)
+    - [Bug or Regression](#bug-or-regression-3)
   - [Dependencies](#dependencies-3)
     - [Added](#added-3)
     - [Changed](#changed-3)
     - [Removed](#removed-3)
-- [v1.36.0-beta.0](#v1360-beta0)
-  - [Downloads for v1.36.0-beta.0](#downloads-for-v1360-beta0)
+- [v1.36.4](#v1364)
+  - [Downloads for v1.36.4](#downloads-for-v1364)
     - [Source Code](#source-code-4)
     - [Client Binaries](#client-binaries-4)
     - [Server Binaries](#server-binaries-4)
     - [Node Binaries](#node-binaries-4)
     - [Container Images](#container-images-4)
-  - [Changelog since v1.36.0-alpha.2](#changelog-since-v1360-alpha2)
-  - [Urgent Upgrade Notes](#urgent-upgrade-notes-1)
-    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-1)
-  - [Changes by Kind](#changes-by-kind-3)
-    - [Deprecation](#deprecation-1)
-    - [API Change](#api-change-2)
-    - [Feature](#feature-2)
-    - [Documentation](#documentation-1)
-    - [Failing Test](#failing-test-1)
-    - [Bug or Regression](#bug-or-regression-3)
-    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-2)
+  - [Changelog since v1.36.3](#changelog-since-v1363)
+  - [Changes by Kind](#changes-by-kind-4)
+    - [Bug or Regression](#bug-or-regression-4)
   - [Dependencies](#dependencies-4)
     - [Added](#added-4)
     - [Changed](#changed-4)
     - [Removed](#removed-4)
-- [v1.36.0-alpha.2](#v1360-alpha2)
-  - [Downloads for v1.36.0-alpha.2](#downloads-for-v1360-alpha2)
+- [v1.36.3](#v1363)
+  - [Downloads for v1.36.3](#downloads-for-v1363)
     - [Source Code](#source-code-5)
     - [Client Binaries](#client-binaries-5)
     - [Server Binaries](#server-binaries-5)
     - [Node Binaries](#node-binaries-5)
     - [Container Images](#container-images-5)
-  - [Changelog since v1.36.0-alpha.1](#changelog-since-v1360-alpha1)
-  - [Urgent Upgrade Notes](#urgent-upgrade-notes-2)
-    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-2)
-  - [Changes by Kind](#changes-by-kind-4)
-    - [Dependency](#dependency-1)
-    - [Deprecation](#deprecation-2)
-    - [API Change](#api-change-3)
-    - [Feature](#feature-3)
-    - [Failing Test](#failing-test-2)
-    - [Bug or Regression](#bug-or-regression-4)
-    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-3)
+  - [Changelog since v1.36.2](#changelog-since-v1362)
+  - [Changes by Kind](#changes-by-kind-5)
+    - [Feature](#feature-2)
+    - [Failing Test](#failing-test-1)
+    - [Bug or Regression](#bug-or-regression-5)
   - [Dependencies](#dependencies-5)
     - [Added](#added-5)
     - [Changed](#changed-5)
     - [Removed](#removed-5)
-- [v1.36.0-alpha.1](#v1360-alpha1)
-  - [Downloads for v1.36.0-alpha.1](#downloads-for-v1360-alpha1)
+- [v1.36.2](#v1362)
+  - [Downloads for v1.36.2](#downloads-for-v1362)
     - [Source Code](#source-code-6)
     - [Client Binaries](#client-binaries-6)
     - [Server Binaries](#server-binaries-6)
     - [Node Binaries](#node-binaries-6)
     - [Container Images](#container-images-6)
-  - [Changelog since v1.35.0](#changelog-since-v1350-1)
-  - [Urgent Upgrade Notes](#urgent-upgrade-notes-3)
-    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-3)
-  - [Changes by Kind](#changes-by-kind-5)
-    - [Dependency](#dependency-2)
-    - [API Change](#api-change-4)
-    - [Feature](#feature-4)
-    - [Failing Test](#failing-test-3)
-    - [Bug or Regression](#bug-or-regression-5)
-    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-4)
+  - [Changelog since v1.36.1](#changelog-since-v1361)
+  - [Changes by Kind](#changes-by-kind-6)
+    - [Feature](#feature-3)
+    - [Bug or Regression](#bug-or-regression-6)
   - [Dependencies](#dependencies-6)
     - [Added](#added-6)
     - [Changed](#changed-6)
     - [Removed](#removed-6)
+- [v1.36.1](#v1361)
+  - [Downloads for v1.36.1](#downloads-for-v1361)
+    - [Source Code](#source-code-7)
+    - [Client Binaries](#client-binaries-7)
+    - [Server Binaries](#server-binaries-7)
+    - [Node Binaries](#node-binaries-7)
+    - [Container Images](#container-images-7)
+  - [Changelog since v1.36.0](#changelog-since-v1360)
+  - [Changes by Kind](#changes-by-kind-7)
+    - [Bug or Regression](#bug-or-regression-7)
+  - [Dependencies](#dependencies-7)
+    - [Added](#added-7)
+    - [Changed](#changed-7)
+    - [Removed](#removed-7)
+- [v1.36.0](#v1360)
+  - [Downloads for v1.36.0](#downloads-for-v1360)
+    - [Source Code](#source-code-8)
+    - [Client Binaries](#client-binaries-8)
+    - [Server Binaries](#server-binaries-8)
+    - [Node Binaries](#node-binaries-8)
+    - [Container Images](#container-images-8)
+  - [Changelog since v1.35.0](#changelog-since-v1350)
+  - [Urgent Upgrade Notes](#urgent-upgrade-notes-1)
+    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-1)
+  - [Changes by Kind](#changes-by-kind-8)
+    - [Dependency](#dependency-3)
+    - [Deprecation](#deprecation)
+    - [API Change](#api-change)
+    - [Feature](#feature-4)
+    - [Documentation](#documentation)
+    - [Failing Test](#failing-test-2)
+    - [Bug or Regression](#bug-or-regression-8)
+    - [Other (Cleanup or Flake)](#other-cleanup-or-flake)
+  - [Dependencies](#dependencies-8)
+    - [Added](#added-8)
+    - [Changed](#changed-8)
+    - [Removed](#removed-8)
+- [v1.36.0-rc.1](#v1360-rc1)
+  - [Downloads for v1.36.0-rc.1](#downloads-for-v1360-rc1)
+    - [Source Code](#source-code-9)
+    - [Client Binaries](#client-binaries-9)
+    - [Server Binaries](#server-binaries-9)
+    - [Node Binaries](#node-binaries-9)
+    - [Container Images](#container-images-9)
+  - [Changelog since v1.36.0-rc.0](#changelog-since-v1360-rc0)
+  - [Dependencies](#dependencies-9)
+    - [Added](#added-9)
+    - [Changed](#changed-9)
+    - [Removed](#removed-9)
+- [v1.36.0-rc.0](#v1360-rc0)
+  - [Downloads for v1.36.0-rc.0](#downloads-for-v1360-rc0)
+    - [Source Code](#source-code-10)
+    - [Client Binaries](#client-binaries-10)
+    - [Server Binaries](#server-binaries-10)
+    - [Node Binaries](#node-binaries-10)
+    - [Container Images](#container-images-10)
+  - [Changelog since v1.36.0-beta.0](#changelog-since-v1360-beta0)
+  - [Changes by Kind](#changes-by-kind-9)
+    - [API Change](#api-change-1)
+    - [Feature](#feature-5)
+    - [Bug or Regression](#bug-or-regression-9)
+    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-1)
+  - [Dependencies](#dependencies-10)
+    - [Added](#added-10)
+    - [Changed](#changed-10)
+    - [Removed](#removed-10)
+- [v1.36.0-beta.0](#v1360-beta0)
+  - [Downloads for v1.36.0-beta.0](#downloads-for-v1360-beta0)
+    - [Source Code](#source-code-11)
+    - [Client Binaries](#client-binaries-11)
+    - [Server Binaries](#server-binaries-11)
+    - [Node Binaries](#node-binaries-11)
+    - [Container Images](#container-images-11)
+  - [Changelog since v1.36.0-alpha.2](#changelog-since-v1360-alpha2)
+  - [Urgent Upgrade Notes](#urgent-upgrade-notes-2)
+    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-2)
+  - [Changes by Kind](#changes-by-kind-10)
+    - [Deprecation](#deprecation-1)
+    - [API Change](#api-change-2)
+    - [Feature](#feature-6)
+    - [Documentation](#documentation-1)
+    - [Failing Test](#failing-test-3)
+    - [Bug or Regression](#bug-or-regression-10)
+    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-2)
+  - [Dependencies](#dependencies-11)
+    - [Added](#added-11)
+    - [Changed](#changed-11)
+    - [Removed](#removed-11)
+- [v1.36.0-alpha.2](#v1360-alpha2)
+  - [Downloads for v1.36.0-alpha.2](#downloads-for-v1360-alpha2)
+    - [Source Code](#source-code-12)
+    - [Client Binaries](#client-binaries-12)
+    - [Server Binaries](#server-binaries-12)
+    - [Node Binaries](#node-binaries-12)
+    - [Container Images](#container-images-12)
+  - [Changelog since v1.36.0-alpha.1](#changelog-since-v1360-alpha1)
+  - [Urgent Upgrade Notes](#urgent-upgrade-notes-3)
+    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-3)
+  - [Changes by Kind](#changes-by-kind-11)
+    - [Dependency](#dependency-4)
+    - [Deprecation](#deprecation-2)
+    - [API Change](#api-change-3)
+    - [Feature](#feature-7)
+    - [Failing Test](#failing-test-4)
+    - [Bug or Regression](#bug-or-regression-11)
+    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-3)
+  - [Dependencies](#dependencies-12)
+    - [Added](#added-12)
+    - [Changed](#changed-12)
+    - [Removed](#removed-12)
+- [v1.36.0-alpha.1](#v1360-alpha1)
+  - [Downloads for v1.36.0-alpha.1](#downloads-for-v1360-alpha1)
+    - [Source Code](#source-code-13)
+    - [Client Binaries](#client-binaries-13)
+    - [Server Binaries](#server-binaries-13)
+    - [Node Binaries](#node-binaries-13)
+    - [Container Images](#container-images-13)
+  - [Changelog since v1.35.0](#changelog-since-v1350-1)
+  - [Urgent Upgrade Notes](#urgent-upgrade-notes-4)
+    - [(No, really, you MUST read this before you upgrade)](#no-really-you-must-read-this-before-you-upgrade-4)
+  - [Changes by Kind](#changes-by-kind-12)
+    - [Dependency](#dependency-5)
+    - [API Change](#api-change-4)
+    - [Feature](#feature-8)
+    - [Failing Test](#failing-test-5)
+    - [Bug or Regression](#bug-or-regression-12)
+    - [Other (Cleanup or Flake)](#other-cleanup-or-flake-4)
+  - [Dependencies](#dependencies-13)
+    - [Added](#added-13)
+    - [Changed](#changed-13)
+    - [Removed](#removed-13)
 
 <!-- END MUNGE: GENERATED_TOC -->
+
+# v1.36.8
+
+
+## Downloads for v1.36.8
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes.tar.gz) | cf780c4ba3b2a9411e39612c3ab2f34aa409ca3b94f933c64e07076b8abf63d88fe59c4aebca3ad21d09652a77ea35049cab362e02bc95f16f0f4fd210eb0930
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-src.tar.gz) | 154d3013d3ba806101e9612630c0308a213bfca4dd58b1116ca2835ca4970d9294844a8aa8cb4ef4578433b3e3e04172ad3255ec6939259c489b88fcf0a78eab
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-darwin-amd64.tar.gz) | 276bd1e08c6a2bb02e5fa4b662e45eaa8c33749c1a885537ea2588e1172c1e16ba9adbafa2f3223090a6ee53af822c0b1a4c197d0947ae8c1e327a6da89b0420
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-darwin-arm64.tar.gz) | 981d745e3016fe83be2a2e9cb4079485e454b63edfe44270c7aaa383f4573de4fa54161dcd3d14d6cf33637f59fd4428737c00750e3e9e6a00475723f525bc79
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-linux-386.tar.gz) | 2ea1e5d3c6279808ce9828d63b89e96030e66eafb274621bf3c1c0943e9a3965c76180bb261be7cfbbe06f5c72c2be1c418c167c59022ade8edec24a965c5259
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-linux-amd64.tar.gz) | 8c4ed7dcaba2a1722c0b4d239068b67f3c6bee46102d37982bb4eb851d2791a56dc1a46690d9c92993777b467685134bd49b5a34ce51ff0be25764143f68e242
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-linux-arm.tar.gz) | cdd90820aa0b4cf07e1afb82e333c2a54a0dff51c9bb06deb024d2d94dbd74f6d6a834970d209113e8d9dcb93daf41240da721200b979acc3d45da29000e6aa1
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-linux-arm64.tar.gz) | e0a37ff7a8f3702d0e911585d9fa8eecf007cc1a5f8152fc5cc045fbfb3e3be6d3386ea4c682ca9f081b9d025393816d7c24016b2bb3d760e8f39b8c611f0249
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-linux-ppc64le.tar.gz) | d23e9030709a38e2b7a576700b1dcd083dfd8c41300708767aa31ad3c7cf11cc6c077ae9fab6385792a8b3ba9974bf7bc0a69eb96b5012ba9fda87435b28cbbc
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-linux-s390x.tar.gz) | 32597ecb96f9bbf88c77bec05ed3b995ff8b77e1dd8ce3bc6fc6c530e67bfa15d70d3a721335a3b71cd78643f3482499f0f4ea19bf0ea634576ddd294b27ff95
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-windows-386.tar.gz) | 649845f492f8566bc7a15f718a1bcbf40942096038cf562c3dbe1f5b6ce07e8d6ac03b6474bbddd5704d184d2454efe686e095ecfef7d5d29b1c3c0f30030e18
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-windows-amd64.tar.gz) | 9ad5213448d87ef403af4445eb84eb76144860a72c71af4df02523850b7304f58e049785150b81717ef82565cedb99f864f2f8cca0915134c0f229cdb2a9c5d7
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-client-windows-arm64.tar.gz) | ca8bf06467c3ece37a0bca312e5dc45defc47d854519ef3cd7c4e0dab2399fc6ff793df8195e0b120e26b796947aa4351322392a0559f7aff2023837a3e4a62a
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-server-linux-amd64.tar.gz) | 794ef55efd15808800387463f5f4f14f274f185495e62e2dded3f96e9817b70a8d87c9ed3353c6bbd7967d50a357a684aab85e64e961d66862a6db2972429b17
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-server-linux-arm64.tar.gz) | 917a960efd2cf4392f5d3883101ff8d284535b5d4b51ba9cdd80cafda5563c5b9968deb06a04dcadf83d30b30e3d6dffc0bcc4ea5fba08704fb7babf099f3f6a
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-server-linux-ppc64le.tar.gz) | 30e4d91cb47a7f8d827196bc9f8eeaec194d7703cc8acd5c6506cb68792ef2a2565b71d60c11db6c9d383c137255d23e022a1350c0525a28afc671a06467553d
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-server-linux-s390x.tar.gz) | 949438552da4936f2ac7da72b6665ad09d74cd5529ae06790f18213e1535fd72cde19b7b2efbfc80f95ea5c925eb815feb3ff7d1eb7aad36cf476fb74f585eb8
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-node-linux-amd64.tar.gz) | 3dda83b46fd453b81afe499c39a35f229f6fae3651279864ad371a13c51569de18feaac273c05d398aabef95d1ff99ef84a5223563315a574eda7ae9a1db0784
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-node-linux-arm64.tar.gz) | 6a9aad7af0b28488709fd719f72aff696b173768235b27160b75d7451ab0b858c032b31865482ab1a9e5c74c6f6f8c90ae2cf579c2347014adf224b3c98bcdb0
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-node-linux-ppc64le.tar.gz) | 1cf54ae070ea574073da5412d8642604aa5ebed6b5767d2ccd7512d5d97fc289fed4a599b35d70fb427b9821103fa8ebbb8b34fac719b79c8b5e9053c5f44c81
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-node-linux-s390x.tar.gz) | d942c83d9ba7102b5781a84bf4338dea51b4cb25d9ed2cc5af403226bda150ea907caa80df1f2af685b3a65527506a48430fa7b7e741eca918e829e268061775
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.8/kubernetes-node-windows-amd64.tar.gz) | 923607125adebbb9ba100e15b8917b761181e24f1274af813a76ae3b36a83da2a2bb41d43c029df1690b4780e445038921a7ba6104b099b2c273c2ac3b878dbb
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.8](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.8](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.8](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.8](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.8](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.8](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.7
+
+## Changes by Kind
+
+### Dependency
+
+- Updated golang.org/x/net to v0.62.0 and golang.org/x/text to v0.43.0 to address CVE-2026-78663 and related vulnerabilities. ([#144424](https://github.com/kubernetes/kubernetes/pull/144424), [@kaihulme](https://github.com/kaihulme)) [SIG API Machinery, Architecture, Auth, CLI, Cloud Provider, Cluster Lifecycle, Instrumentation, Network, Node, Scheduling and Storage]
+
+### Bug or Regression
+
+- A parsed client-go JSONPath template is safe to evaluate from multiple goroutines, including CRD additionalPrinterColumns that use `range` in kube-apiserver. ([#144797](https://github.com/kubernetes/kubernetes/pull/144797), [@micahhausler](https://github.com/micahhausler)) [SIG API Machinery]
+- DRA admin access: fixed a bug introduced in 1.34 where a ResourceClaim with admin access blocked its device for a later ResourceClaim without admin access in the same pod, if neither claim was allocated yet. The order is that of the pod's `spec.resourceClaims`, and the claim that the scheduler creates for extended resources comes last. ([#144190](https://github.com/kubernetes/kubernetes/pull/144190), [@thc1006](https://github.com/thc1006)) [SIG Node]
+- For node registered by external controllers, kubelet will reconcile them first before Pod Admission so that there will be no false rejection of pods. ([#142894](https://github.com/kubernetes/kubernetes/pull/142894), [@siyanshen](https://github.com/siyanshen)) [SIG Node]
+- The client-go metadata client now rejects namespace and name values that are not valid path segments, matching the dynamic client. The kube-controller-manager garbage collector no longer follows redirects. ([#144794](https://github.com/kubernetes/kubernetes/pull/144794), [@micahhausler](https://github.com/micahhausler)) [SIG API Machinery]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+- golang.org/x/crypto: [v0.53.0 → v0.58.0](https://go.googlesource.com/crypto/+/45460e079737ecb64f30d79d3d6fc2914494fa66^1..8fdf07b3114278fb3b78c1cf1814e08bd851eb4c/)
+- golang.org/x/mod: [v0.37.0 → v0.41.0](https://go.googlesource.com/mod/+/deb1dfcdb7c7fd98fb5afddc3e95dd36d5880874^1..d0a27b2d4a48460806692bf5c87fc157c3c65292/)
+- golang.org/x/net: [v0.56.0 → v0.62.0](https://go.googlesource.com/net/+/9e7fdbfadb32b0cc7524100014c5cf9b6adc7729^1..3de643db506517b3e652a13cc0b56034cea6b8e6/)
+- golang.org/x/sync: [v0.21.0 → v0.24.0](https://go.googlesource.com/sync/+/5071ed6a9f1617117556b66384f765c934de3698^1..36f2d70ecde9857dc4e363242a1369c7645d6770/)
+- golang.org/x/sys: [v0.46.0 → v0.49.0](https://go.googlesource.com/sys/+/d58dcfa8a74514c0ef0fc401259156c5e2fc9ff5^1..b6b8557e8e2974925aec7a136ba0e323eedc5f43/)
+- golang.org/x/telemetry: [59b4966 → ed294f9](https://go.googlesource.com/telemetry/+/59b4966ccb57499277814ee2272936a2c01cfbcd^1..ed294f9431572147af3f0aaa3fe932a93b698664/)
+- golang.org/x/term: [v0.44.0 → v0.47.0](https://go.googlesource.com/term/+/3b43943a9e7de876a5d5e1f5e7da7cdeae0f542a^1..0851034afad912733699827b3bb94436f059797f/)
+- golang.org/x/text: [v0.39.0 → v0.43.0](https://go.googlesource.com/text/+/b326f3d3c814ab79b3c516f4ac03c2314d8df65f^1..ac40b0f06c159afb5bfca4d1860f8b4b60dbc160/)
+- golang.org/x/tools: [v0.47.0 → v0.51.0](https://go.googlesource.com/tools/+/fbf9f2e2c8124fbe1877f5ed2857111038d9fe12^1..ea2f152dc35325e4b9b639583972375972350a84/)
+
+### Removed
+_Nothing has changed._
+
+
+
+# v1.36.7
+
+
+## Downloads for v1.36.7
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes.tar.gz) | faf2d4f63afadecc2f370afd7b4fd8d199357c07e480c54f0aab2e4983f20c2f3ed4cbfa450484a854b5b5dc636d2a59036e6e18c1ad5b5abe2e0693a1680353
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-src.tar.gz) | 819153823b5aba9a5090a9e8b6b147f2b27f0363883ed083ae4ed861d4a9b9a6a391b525b3ed95188aa50a07f04ba9d719f0c9b65ea0a922be88bd1342e27e71
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-darwin-amd64.tar.gz) | 78cb006ff50f29558df47db5f76d7b39fb7db1980d7ce0b5a2f6293f2b3e653e54b9d03fd00e10a67b2836e1267a1cdde4c7de945ae9f294094f32ba4ce89364
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-darwin-arm64.tar.gz) | 5fc4d2eaa6d01f6ef19e2f2e53da0b0a8bc920ce20b3bc0c5821d220dcb1856a06a09e9fe479e325e409cc397d24811910728779d19edc2cabbabc197b77beb5
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-linux-386.tar.gz) | 7accfb6e5fc3f99c74344fac9dda5c7ce64b244c61981cd6f6d0f98b0aed7b10cfac66bdeec7f78a6695e5040e88c7cdd9dec9b53ad40aaadd8970863c0c10dd
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-linux-amd64.tar.gz) | 668f38ae96574e7c10277522a6fba1349f3356bd0b7e36790a268a6cc9683b3d8f89f0e27923b50497e932cc9343ac8ad8206f68bf0ff93c24ef9efda0e20917
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-linux-arm.tar.gz) | d9196ed9c2e6a595f7e80210f4e592a13d48abe51dad859c9e832d6ce7e6c9e7cd6e636578bc6406f80f349f751503561cddb9097fcfc7f4a49b7237f7527242
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-linux-arm64.tar.gz) | 707cdc77f35d43811d4127a985d8dd0caaa7b1fe6031647246847bc6634b5db78eee91ff29812c8d3914878068a8f8be59727a21cee127c4f752b6ec7eea7180
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-linux-ppc64le.tar.gz) | 0370223aa49a0f0d8dccb08cd6aaff855e2132dbe23a532c38f95419990904a86b476efb6f203cc2cd8617b7f4aa731573e6bb96c928981c27013376b74dae30
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-linux-s390x.tar.gz) | 36185c3c750ee9ebb5b946959839df1c09a7db2250a658f7279b74012e5d5f1c1e9d7d300340386d4b2317dffac3333823e827e3152a8fe67eddec44e08b6aae
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-windows-386.tar.gz) | faa361ef23ebcb23a65754cb0cbdd2b0581dad31b9af5f20e9bdee19958785efddc89998aaf3239f29a70f294edcfa0e9302bcf57a5dc8f3ee01c6a30844b699
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-windows-amd64.tar.gz) | 02e97cb741ff50fda0f22f74c259d711099c2936d10744fc762146d75ae209d01304af7960700649ff83b9783e25d83bcd35883e80ab77e105d5e0e1e35f14bd
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-client-windows-arm64.tar.gz) | 9d432005825f96592db263532f08493abc1db4f5256caceac4621304d3181294dbe08e6c234e0f594e96d18c2bf12e80b26b43a1ba66446d3a58e71efaa6c3cf
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-server-linux-amd64.tar.gz) | 2a7d009b70b85f7f629b87e7de583ebda5948414326159c9f29c7072dcab7d298abf8b536c780db80564d46ee7d8884c8af7069cff1191570e4d0aee166b43bc
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-server-linux-arm64.tar.gz) | ec5e9de51538a76a9b808934c82e601ff218daf9e7d4a4216ded50a4a75d6ec86c0566da42e3de0a3630ce8c1f763d0bb35f5a89c639fe5adb4bec19d8f9203b
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-server-linux-ppc64le.tar.gz) | 23b80c16a178b4ba11b251aff882b3b4fc379e81da957b8117cef6e264c6ca06142512e640a965c48eb1fb62aaa3beeef018972733c27f95545cae8ee710f03c
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-server-linux-s390x.tar.gz) | d6a1c2b8f01d8f68c5edfe2b7827a1c16502546989c0ede044eee6b5f23df01aa00414a8d92fa577d12baceb57952efbce611f1424ae6711ad3967914cdc13f0
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-node-linux-amd64.tar.gz) | 601a31f1f4e09b3bb21e880e946c0632e24bd02e54d0d6590264164ac604e4f3c122ecebb66958444e13e588aa36d24e6d551d6895ccf9d460a795dab0bc8136
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-node-linux-arm64.tar.gz) | 3ff7fec0f80d414748838ae55d39c2ae3b614334e9256e0077a8123ab01befc385783e1010b9755eada332faba11ddb6735861d32848dd3110a8ae5e4c87003e
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-node-linux-ppc64le.tar.gz) | 4518183c443afddea441cbc052a226a7c2c5d024b43df70fbd691711a5e82d5ddfcc7a2c933b415a85532eefcff2d71c30d33def91eb99d5d934abe2ef3a0305
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-node-linux-s390x.tar.gz) | 72cbc4a4f4e3c7b94653d5687d3e32fa8bd5c1f8ea18e1955ae6a741667e64a0ce6f9de833ea4f55fccb645c00d535b4e880df5084e951bb170ebe263da83ba9
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.7/kubernetes-node-windows-amd64.tar.gz) | 87f7176379c61e4453e9241fa41fbd7cda7aa273e4fda5bf864a23c444fe84da7fd68bc2776b145f2269e7d814fc095289cb5cbbf228023d3f9fb17d29f42a6a
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.7](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.7](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.7](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.7](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.7](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.7](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.6
+
+## Urgent Upgrade Notes
+
+### (No, really, you MUST read this before you upgrade)
+
+ - Kubelet: fixed several bugs in the ID range handling for pods using user namespaces
+  (`spec.hostUsers: false`).
+  
+  The kubelet no longer fails to start when the `kubelet` user exists but the `getsubids` binary
+  is not installed. It now falls back to the default ID range, as documented.
+  
+  Pods are no longer assigned the ID range ending at 4294967295 (2^32-1). The kernel treats that
+  ID as invalid and refuses to map it, so a pod assigned that range failed to start. The default
+  range now ends one `idsPerPod` block lower.
+  
+  the kubelet now refuses to start if the subordinate ID range configured for the
+  `kubelet` user in `/etc/subuid` and `/etc/subgid` ends at or past 4294967295, since such a range
+  either contains the unmappable ID or extends past the end of the 32-bit ID space. Nodes
+  configured this way, for example `kubelet:65536:4294901760`, must reduce the count by at least
+  one `idsPerPod` (65536 by default) before upgrading.
+  
+  if a pod on the node was assigned the invalid ID range by an earlier kubelet,
+  that range is still recorded in the pod's directory, and the upgraded kubelet refuses to start:
+  
+      create user namespace manager: record pod mappings for existing pod "<uid>": id 4294901760 is out of range
+  
+  Delete any pod stuck in `ContainerCreating` with a `FailedCreatePodSandBox` event, or drain the
+  node, before upgrading the kubelet. ([#143214](https://github.com/kubernetes/kubernetes/pull/143214), [@rata](https://github.com/rata)) [SIG Node]
+ 
+## Changes by Kind
+
+### Dependency
+
+- Kubernetes is now built with Go 1.26.11. ([#144359](https://github.com/kubernetes/kubernetes/pull/144359), [@jeremyrickard](https://github.com/jeremyrickard)) [SIG Release]
+- Updated the kube-cross and go-runner build images to Go 1.26.11 and distroless-iptables to v0.9.10. ([#144356](https://github.com/kubernetes/kubernetes/pull/144356), [@jeremyrickard](https://github.com/jeremyrickard)) [SIG Release and Testing]
+
+### Bug or Regression
+
+- Adds node run api path to default kubectl proxy filter ([#143190](https://github.com/kubernetes/kubernetes/pull/143190), [@mpuckett159](https://github.com/mpuckett159)) [SIG CLI]
+- Fix KCM and kubelet crash because of inline vsphere volumes ([#144313](https://github.com/kubernetes/kubernetes/pull/144313), [@gnufied](https://github.com/gnufied)) [SIG Storage]
+- Fixed a 1.35+ regression where exec readiness probes stopped executing (failing with "context canceled") once a pod began graceful termination, leaving the pod's Ready condition frozen during shutdown. ([#141006](https://github.com/kubernetes/kubernetes/pull/141006), [@karlkfi](https://github.com/karlkfi)) [SIG Node]
+- Fixed a scheduler crash when a Pod was rapidly deleted and recreated under the same name and namespace. ([#144205](https://github.com/kubernetes/kubernetes/pull/144205), [@vshkrabkov](https://github.com/vshkrabkov)) [SIG Scheduling]
+- Fixes an issue where kubelet fails to register CSINode objects when a node is quickly recreated with the same name, which previously prevented CSI volumes from attaching to the new node. ([#143772](https://github.com/kubernetes/kubernetes/pull/143772), [@hime](https://github.com/hime)) [SIG Storage]
+- Kube-proxy no longer misses the initial Node zone when an already-running informer replays its cached Node, ensuring topology-aware routing uses the configured zone without requiring a restart. ([#143812](https://github.com/kubernetes/kubernetes/pull/143812), [@aojea](https://github.com/aojea)) [SIG Network]
+- Kubeadm: `kubeadm upgrade plan` now returns an error instead of panicking when the latest kube-apiserver version cannot be determined. ([#143741](https://github.com/kubernetes/kubernetes/pull/143741), [@devreddy1015](https://github.com/devreddy1015)) [SIG Cluster Lifecycle]
+- Kubeadm: fixed a bug where the error about missing CA files is never returned. ([#143627](https://github.com/kubernetes/kubernetes/pull/143627), [@devreddy1015](https://github.com/devreddy1015)) [SIG Cluster Lifecycle]
+- Kubeadm: fixed the automatic rollback of the etcd data directory after a failed etcd upgrade, which previously copied the backup into a subdirectory of the member directory instead of restoring where it should be. The etcd backup directory now holds the member directory's contents. The etcd data backup before an upgrade is now retried for up to 30 seconds if copying fails. ([#143433](https://github.com/kubernetes/kubernetes/pull/143433), [@SEPURI-SAI-KRISHNA](https://github.com/SEPURI-SAI-KRISHNA)) [SIG Cluster Lifecycle]
+- Kubeadm: retry listing etcd members on transient errors during control plane join and reset, instead of failing on the first error. ([#143427](https://github.com/kubernetes/kubernetes/pull/143427), [@SEPURI-SAI-KRISHNA](https://github.com/SEPURI-SAI-KRISHNA)) [SIG Cluster Lifecycle]
+- Kubelet now recovers from corrupted subpath mount points (e.g. stale NFS file handle) during container restart instead of leaving the pod stuck in CreateContainerConfigError. ([#143606](https://github.com/kubernetes/kubernetes/pull/143606), [@RomanBednar](https://github.com/RomanBednar)) [SIG Storage]
+- Make pods/binding label and annotation validation consistent with pod creation and update ([#143315](https://github.com/kubernetes/kubernetes/pull/143315), [@liggitt](https://github.com/liggitt)) [SIG Apps and Node]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+_Nothing has changed._
+
+### Removed
+_Nothing has changed._
+
+
+
+# v1.36.6
+
+
+## Downloads for v1.36.6
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes.tar.gz) | aa10719e9cef00650de223e95cbd15a0220e7999da2faf43e1b35320df943e0ff2aa3dd5c13ebcf7564e0276c0678e0e929190b1ae2211d835411a2a0c350bb1
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-src.tar.gz) | cd1bcf40557410c57a117d11ae2f735fe24f5e14eb80ebfecf78cb2463b84d701e2f5463dc83b53e55783819b43a10d1055a470fe0ab67546d1c88e90d9d6cbd
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-darwin-amd64.tar.gz) | b146d8c86cac9ad6431e09689a4d4245265a8f76866b99680a1389295a1806fe155de6edd239c166e86e6b18dde5c06bae456741932d629dd52e8f22d46d3c48
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-darwin-arm64.tar.gz) | aa767575579d85c44f287c0e652c2db988436aa630cabb19c4811e8e6a6a27d9a399c660cb6688b5aabfc47830dba768d0e65ce21542b4a75d09bedbf76968a7
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-linux-386.tar.gz) | 052d3d99c8a92a5695603ad47723db2b6e99e20e22289eeff64840c45dd15d9b2204524d0c16c755d43bf92882a3f5066959373b54d0e7e70f3ccdd3f56af407
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-linux-amd64.tar.gz) | 90ba8f6676988f7913cae016e5df1a3c05ec09944a6529800c5c87e5d26df093769a5401e6413096266e16a3fd72a626cdf816e0855f558d1c81c0f6f127493f
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-linux-arm.tar.gz) | 3359423f7823943024aff924d0a85a7ac6078081b0126bc6478a6b0e66dfbe1a17f5afdb9edea7af6108f4ab79bce60b4bf74c32c4179635c1cc479c1804f32e
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-linux-arm64.tar.gz) | 8cd7eaca6af5882977d11ce1d8f2a96e71a0428451ed1c320999bcf9112e7c836c8ce6606ad27003078c91409a7ac632f23322bcb52e8c19eac6b01708f0b51b
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-linux-ppc64le.tar.gz) | eb36863e43b4ed1ff2483fb2b4995a69d101d1b12494d1477bb3bfafaac9e241a8f5f6e9569bb4b5344ecf66f3c284911f6af7059297bcde40b222126deb30a1
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-linux-s390x.tar.gz) | ab69e3bf7b865868b24b6f37d1389afe0052b025ffb3e22eae4741e979bc82752074da6fbbd5d8980d61e1e496e1c07a857747d6902f8b826701bf9067d8820e
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-windows-386.tar.gz) | 85302bf3d75aba1e252d5e3cf28a54100528c9504845bfc034ad3e76798615534d03802c43b65e42064502581b1a2a5042046be79a780053d39ac37e05b153b7
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-windows-amd64.tar.gz) | 457794f8a0513b22e0aad328745c093bd303c5bb3a7b7d0ebcac9010b50edf643f75fdacfb79a26ddae843e81fd2d3035958f9a13df4e6c2fa4e7e33aa0fa6d2
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-client-windows-arm64.tar.gz) | 6cd2941162389142f492e879b273874344a762fe5a6ae82fb6677e75efd607d32c4078fc0ff7158646ea55ce6aae741a2e97f047a4c4f51c5b72e6e8e4e528b0
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-server-linux-amd64.tar.gz) | ff6597d0557c2cd125a2b949defa839aa9d2dce16166454b6d85745016e43708543087a0e76b256996370d71b6a0199e2a8e08cbdd8ccd70a14a94c9349d48cb
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-server-linux-arm64.tar.gz) | 8c737c60b8146f222f976c589870194a0387e8960a03ff729b38e29d5bab504652183fd685e41787f63c047454d7cd946c67b649733ab79d6cc8b3f605c869e3
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-server-linux-ppc64le.tar.gz) | ff3c8e86f0bd0fa178e106810b14e7fb5115e8699291771eccc02d95faea88c8b9ed660103c74326d0159f65d9ebb14ff139dd49812c17225910a6915c536623
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-server-linux-s390x.tar.gz) | ba9b297f0f0870035d3e6429f34175d03df640fe52f1de93eb9d8f70b314dca97302a48ccb8cdcfbba154587bf3872c7a4e785dc2410bd8713cf99316b51d035
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-node-linux-amd64.tar.gz) | 8ad4e53e1dd688802e6be08985cf52548239f5f5567dc26019416703bf6a07b99529a8169e790a1d38c383cdeca70e808d1f1a69a0489c6d19b448c8295aaed2
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-node-linux-arm64.tar.gz) | ab5218892f7dd9069151111ed88eb663126377f0f44fd9b66264cb0975524acb93fd54ca49bfec0c05a7a1b55b7bdbaaf027347fb7731e9dc3ce884aae5b5f0d
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-node-linux-ppc64le.tar.gz) | 51fbb7c88ddb81ee4cc69555eeedb6dd942d530c7213f2d40948495b4c10bdfa77c9b1617e36185bff9608e3b99b5f1a674457b3c5d61acf13821a26e34af767
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-node-linux-s390x.tar.gz) | 4d96ab69b793f420327256372dd1124ae8d5ab8283e7433838e1492dec980c2eaaf43c97fd3bead978d382a9aaedde2e725851024a1cfd4b3dda73ea24ab1541
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.6/kubernetes-node-windows-amd64.tar.gz) | b085c80ae440390c05d8af3a5af179d5fc085c8a9dc812bb2c8760848bebb666945aa071dbfbfb728fd88ab3ae3dfea429f42bd6980289df65ca3bea63db23ee
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.6](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.6](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.6](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.6](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.6](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.6](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.5
+
+## Changes by Kind
+
+### Dependency
+
+- Kubernetes is now built with Go 1.26.10 ([#143203](https://github.com/kubernetes/kubernetes/pull/143203), [@dims](https://github.com/dims)) [SIG Release]
+
+### Feature
+
+- Kubernetes is now built using Go 1.26.10 ([#143342](https://github.com/kubernetes/kubernetes/pull/143342), [@palnabarun](https://github.com/palnabarun)) [SIG Release and Testing]
+- Kubernetes is now built using Go 1.26.9 ([#143118](https://github.com/kubernetes/kubernetes/pull/143118), [@xmudrii](https://github.com/xmudrii)) [SIG Release and Testing]
+
+### Bug or Regression
+
+- Fixed a bug where Pod `.status.resourceClaimStatuses` could flap between partial lists of claims, when multiple claims were used in the pod. ([#142021](https://github.com/kubernetes/kubernetes/pull/142021), [@troychiu](https://github.com/troychiu)) [SIG Apps and Node]
+- Fixed an issue where a Job recreated with the same name as a recently deleted Job could remain unreconciled because it inherited pending Pod expectations from the previous Job. ([#142391](https://github.com/kubernetes/kubernetes/pull/142391), [@6democratickim9](https://github.com/6democratickim9)) [SIG Apps and Testing]
+- Fixed kube-scheduler evaluation of pod affinity and anti-affinity namespace selectors using negative operators, so pods in excluded namespaces no longer affect node filtering or scoring. ([#141563](https://github.com/kubernetes/kubernetes/pull/141563), [@rahulbabu95](https://github.com/rahulbabu95)) [SIG Scheduling and Testing]
+- Kube-apiserver and other servers built on k8s.io/apiserver now accept up to 16384 request header values. Without this, Go 1.27's default of 500 rejects impersonated or proxied users with about 500 or more groups with HTTP 431. Releases built with Go 1.26 had no separate header-count limit. ([#142771](https://github.com/kubernetes/kubernetes/pull/142771), [@cwedgwood](https://github.com/cwedgwood)) [SIG API Machinery and Auth]
+- Kube-proxy no longer tries to set the `nf_conntrack_max` sysctl if its
+  value is already higher than the value kube-proxy wants it to be. This
+  fixes a regression in 1.36 on systems where kube-proxy does not have
+  permission to modify the sysctls, since the new maximum value for
+  `nf_conntrack_max` could cause kube-proxy to now want a different
+  (lower) value than it had before. ([#142199](https://github.com/kubernetes/kubernetes/pull/142199), [@danwinship](https://github.com/danwinship)) [SIG Network]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+_Nothing has changed._
+
+### Removed
+_Nothing has changed._
+
+
+
+# v1.36.5
+
+
+## Downloads for v1.36.5
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes.tar.gz) | decb3afcfeb5c8bd53630923cadb8e3c8ad3f5aa03a476fb980e925a5e68e3294ae2a3e5110dcc013aec366bc96d0450f9ee1169541763423139d23d76cfea96
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-src.tar.gz) | 720201f23d63a6394515f347d3674bc2c0a267309fa3b007c2f8cc941d29f55a0a45484ddb811d88aa578cc79ed827f65e8868c0bad6f7d84a8154e27e4cffd0
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-darwin-amd64.tar.gz) | 5ba1c695a71437c7cd195c355e02a2f4745c69c73bf60970714865deab1dd63c12f169db02328cac33c7475275c2d9e9565b702e3ed170ef24cd9cd49d4cad2d
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-darwin-arm64.tar.gz) | ebf5396ebaebd641c36a8d4548333b3dbabcd62d0009995d8f7c3dfba9faa81c251952abd3779ab335dec0bce392c6e8182ebab2c8ca0e28540db9ca381aa92f
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-linux-386.tar.gz) | 19355fb2441d2d1495566d25bcb38de111a449ec18323cc2ec29a5efbf73f0fef626b80f6aae0c9e7c2bb9a17df6bf25645c750564a620166417f65abab4a8ae
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-linux-amd64.tar.gz) | 952e177737c5de7942c17478ad57694f3dd8d606f66e6198ec8e671effc93d1e5b2b0149d43a32e4eb241c15ea939182718442f533a783c0c915854e87587101
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-linux-arm.tar.gz) | 57a4fc395245d9bcac678875db6f853e6027ed443a1c6e252f6060170dfe9fc7348c66393cee59301bb09febf00e4f8b32ff20b25205e00779ed9d400e39b5e2
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-linux-arm64.tar.gz) | 1227e62604f1349c8324956b28d3a86f0b7a74cb3870ba07625c4891a06449b539970b486e9069979fe93d17f1d4ea002d22ed23788e4eb9912906ce460ba87c
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-linux-ppc64le.tar.gz) | 8d94520cef5e783a630a3b04c9d72a30dc8fe50a1fd7c2da6c92d74c78dbd9c09b993cd0ef195ef15e4366c95569dfcd79a1f42ccf506e3b056ab42f630e01d9
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-linux-s390x.tar.gz) | 847e28874f7ef26eadbd0939a76c816555a619f055af6ff586bf516c186f84a50d3ef52d34dde3ba53085fd7215456e34cd2068391a6ba5d14f13864a69d8567
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-windows-386.tar.gz) | c810ed78958e585d1d41f8423316588b47e81034a2437081445d40cd4537c5e1b60a67b2e882136334c7a5a99794e4059271903ee6f57eeed0246265e77f023b
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-windows-amd64.tar.gz) | 064d632d3730081b15e5136efbebd253469a7626b475d227466e4bf1d11e9dc3deab4c0fa547e18eb8f82cf86126b93bc9fc08cb157aecda06f742b4f2a5c229
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-client-windows-arm64.tar.gz) | 3f99df3890d9a891f36364a5831a7b1b963f45bf72dd61d16e4fbee341ce16388528afca8d5c74215f3123bdb2104c7346b72984e66f781692db84609293a1e3
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-server-linux-amd64.tar.gz) | 92ee694051d06c6660c040de0a0106fa9631059c19fb71110ec538cb31e251ba6d8280b01da6abaf9c9935c6eeec37417a018b194c2e85f1a9526a4189066b06
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-server-linux-arm64.tar.gz) | bab02f8f46f0da7b5ee58e7077ba7c2ea201afc520984f344a3173c3ef458b1d9968c348d02921ef427665220b67f78ab6ae46325a2fb2f891bc9ace4c792a96
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-server-linux-ppc64le.tar.gz) | 0c7c2bc0d693d9f9717d2ca0d35d23ca15bded81a308d4330768a11a5840b89e2056332acbb8111144b73441b916eebd511b2e4d2f27c06346a104223ce6ac6d
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-server-linux-s390x.tar.gz) | 89faaf357976f11fe40b77de7ba61bcf740cccd47c5da40b78a11bf7ded564e78368d7ceb2d75e2cbab20ba9722738fe5a85773f3a9b10f45fab8085d07a5c1d
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-node-linux-amd64.tar.gz) | 092f588cb53f97b09d75c764297c2790a7612ffedd1464c04baa098faa2520af80319d0e7377493be5b52d90ba99bc257c4c2e8cdec7a09280c895c53046735f
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-node-linux-arm64.tar.gz) | 5c98c83794b3e7f15dfaf5b500fc5f707002529fead28972b02c795b6aa4d118100b83c3cc2a7667d96c10ab13ba0a2684553384ee71ffa18c7fc5f17d36fca8
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-node-linux-ppc64le.tar.gz) | 21f1158113d17b04899c2bd0b0244c2baf621a85f83114bf39e9635b500b23e56a003cf6fd5790b077819d2bbfe0bbbe7b2448c84d6047b4242f04330bfa2667
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-node-linux-s390x.tar.gz) | 143992ac23477ea90ebfce8c3c38390fc0d2f3c64965762007cedf84dc1cd09497910e9822c2efd8ea85fc0cbca6bb29a29ef5802e362158cdc7b6f469ce1766
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.5/kubernetes-node-windows-amd64.tar.gz) | d7609af55bf7619a3847bf555ac281dee9fb2ed6413edf4f39a574290cf463398cc42e6f97e58543617a60c300cd730185a361bc938c34bdd334eef393f778f4
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.5](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.5](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.5](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.5](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.5](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.5](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.4
+
+## Changes by Kind
+
+### Feature
+
+- Kubernetes is now built using Go 1.26.8 ([#142180](https://github.com/kubernetes/kubernetes/pull/142180), [@cpanato](https://github.com/cpanato)) [SIG Release and Testing]
+
+### Failing Test
+
+- Three conformance tests added in 1.35 that are not interoperable with static CPU manager are demoted to regular e2e tests ([#141603](https://github.com/kubernetes/kubernetes/pull/141603), [@natasha41575](https://github.com/natasha41575)) [SIG Architecture, Node and Testing]
+
+### Bug or Regression
+
+- Fixed a panic in the Windows kube-proxy (winkernel) that could terminate kube-proxy when an HNS load balancer without port mappings was enumerated. ([#141707](https://github.com/kubernetes/kubernetes/pull/141707), [@prince-melvin](https://github.com/prince-melvin)) [SIG Network and Windows]
+- Kube-scheduler: a ResourceClaim whose device request counts add up past the int range no longer crashes the scheduler or skips the `firstAvailable` fallback in the DRA allocator. A request over the per-claim device limit is rejected with an error naming it, and an oversized `firstAvailable` alternative falls through to a smaller one. ([#141923](https://github.com/kubernetes/kubernetes/pull/141923), [@thc1006](https://github.com/thc1006)) [SIG Node]
+- Kubeadm: no longer persists a node-specific systemd-resolved resolvConf path in the cluster-wide kubelet-config ConfigMap during init. ([#141628](https://github.com/kubernetes/kubernetes/pull/141628), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG Cluster Lifecycle]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+_Nothing has changed._
+
+### Removed
+_Nothing has changed._
+
+
+
+# v1.36.4
+
+
+## Downloads for v1.36.4
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes.tar.gz) | 12b83d1d64b12436b22504746fdb736652670741ac1569c6bd909e81c3346ff66ab4299f9d599f52fa6e2eb8d5a324a31acafd5901426eb37839afeccd96a7ad
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-src.tar.gz) | 90eaf6cc534a5ea29400d53fa5b6008eb8a116263e6f078f62ce945a883a5416c2f2e8775f880bd4d58d61ee9ced5b11282fa89329eda34a29abe0e0c2d08f63
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-darwin-amd64.tar.gz) | dd8a95ecb2ed96c735d7bb25ff3b4427e9911e58c5b75b789e3299d6404e7ac21aa8c3839f91b4ddf076390fe28a6431b30aacc16e9dfc3f79a5897a0461ae32
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-darwin-arm64.tar.gz) | 119a982dcf18a17e1622427add79b8daf9d6985f98fc4d5cb726f02a7afb67f434a5255d6900840520085e655ee99ad157f067b1085cfcc54d159152c765f063
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-linux-386.tar.gz) | 0e7e8e1189fec5a81af0cc414258736ad6239e21afeb822b8d8fe98977d24ca7ffbebe68fa68ba96dabd0fd57720e88615b25f46e8222426c42d3e2396a5dc16
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-linux-amd64.tar.gz) | 611ab5bb43640f4eb37302faddde2dbb900e0b79d3e96286acd86a6935b55ad766b7083aa1dcf0e7806da43de5055b1f7056454aaff33d6fabf11cf5c7b41f7d
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-linux-arm.tar.gz) | 9d2ac3765b8efa99551633e107995ed5aa23685adccfb5fe3c33ce71fe2d63403dc7b6e919ac9d1e0c8c1ec218552ba35c9915a79ba7462d853dfadde18d0b3c
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-linux-arm64.tar.gz) | 583f43c85ab8fb884dad26c1650085b073148c390f618dbe89f9d0780a0cf503374c42a8281d377fb13c1b9c9ad677ede6e4e924b09cea2b5482ecf3af300467
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-linux-ppc64le.tar.gz) | e63eb42789bb8f4ac896b795f60fb1b9c43637d350aa07693ef58dad16323a192b72a25049760c6b89b2f3013f99af0763ea8c301f9dc849a047da3eaf7d45cd
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-linux-s390x.tar.gz) | ccb6b5b2960e8c4ed1f84566546b1b5777892e793191a9c815a157e247e44971ac06b63668bad2b2d145b7d99756e28f2f3022f56747fe80f8e080051cc7208f
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-windows-386.tar.gz) | 006f858ba1dd10b92ec4ee427977b730c27b195ebe8264a7189036886e3ae79af247fc655fee93894e77bcd0aabd5fd9f1a6e8cdf3a9ec2f9a9231e9b28539d2
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-windows-amd64.tar.gz) | aa91b5f34e724ea51214911e1001566126e9982334d60a9365abbc83e29413f97c115d374df2c9b781ff94975ba03ea2a3a837ea8e40c48c9374355d8c59e155
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-client-windows-arm64.tar.gz) | 784da35c222144693400b17fa72b4250319fb2d3764e5c32f2125954e337d62b0c916c5f04bc195d9a1bfde2683d820a0bc8b6fb9710236129b2e08bc13e46ab
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-server-linux-amd64.tar.gz) | 8f6e609a6aa2d33e87f321ab7528c590749d7c190724dfcf4b0b754b4dba140b7dc503b83ec4658fe37b190f2bdda730db79d14af54a146e34cd428de38bff3c
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-server-linux-arm64.tar.gz) | 5551e99b78f049668215e2a3f48901cfa170313a03255d45bd801c8d3d00a19c89d6e17858d9f9bbbe4017772cb97b3abd00a10683e97959bda8f972fd8b3bde
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-server-linux-ppc64le.tar.gz) | 7f603bce736f389424cce01238293b182bc8edf2eefb48a9ec5430b56e110c2c63fa93ec95aa6b376b67d0f1cf6f3ef4cbdc54d5128aa8f4be6be0e3a8dd796d
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-server-linux-s390x.tar.gz) | 056f4336947cb0185deec761a28f2dabfde96f7264a2a277832b0320483c0ab8f83eebb39d92be8593ddfb87f640b343ccc167c1c96f8aa3eb1a592edd78565b
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-node-linux-amd64.tar.gz) | d23e03c1ff4ba88b3e09ab6761fdcfd100936f529a9c0493064090736bd6b1fa4c04a023b30fc196aea52ce5cd067dc9511016b128e3f121936b5c3ce2fb4163
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-node-linux-arm64.tar.gz) | 649ec8ab0cc28186f0fa8ef6cfc1bd31d66600ccba112d5d1c015ccd782a0ed317d3974bf695432ad1afc91ef138bfd110d490312cfefde7ba7ef9f82a17b36d
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-node-linux-ppc64le.tar.gz) | 4b052833857f4334f60728679c1aeba903020de5a5b70bd923ae246b31f5b2fa0dbe14fc04775ff149f859c1b398a25ad68bbe40d0e6268f1a964d228a41dc44
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-node-linux-s390x.tar.gz) | dc737a8298e29a579a9b06c2b0917d612baea72270163c5621e4d5411abb9b4ecaa1a03834c724b4a06abe08f78fd24cd62a513dba19b1244cb2bcd2fcb521b0
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.4/kubernetes-node-windows-amd64.tar.gz) | dd7bc39fb370f259bb27ad1de670dc9284220611d17678ce7b4f8f8faadc6047980be72b6466b52618b2808754c25bc74ca3dd4f889d6c49e88537b6816fbad9
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.4](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.4](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.4](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.4](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.4](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.4](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.3
+
+## Changes by Kind
+
+### Bug or Regression
+
+- Client-go: FakeCustomStore implements the Bookmark and LastStoreSyncResourceVersion methods added to the cache.Store interface in v0.36, so it satisfies cache.Store again ([#141001](https://github.com/kubernetes/kubernetes/pull/141001), [@alancaldelas](https://github.com/alancaldelas)) [SIG API Machinery]
+- Fixed a DRA scheduling bug where the structured allocator keyed its shared-counter caches by pool name alone, so two drivers publishing a pool with the same name on a node could use each other's counter definitions and incorrectly accept or reject device allocations in the second driver's pool. ([#140504](https://github.com/kubernetes/kubernetes/pull/140504), [@thc1006](https://github.com/thc1006)) [SIG Node]
+- Fixed a race condition in preemption, where a preemptor pod could get stuck in unschedulable state.
+  NONE
+  NONE ([#140685](https://github.com/kubernetes/kubernetes/pull/140685), [@iomarsayed](https://github.com/iomarsayed)) [SIG Scheduling and Testing]
+- Kubelet/DRA: fixed a bug where retrying a partially-failed PrepareResources caused duplicate CDI device IDs to be passed to the CRI runtime, which could cause container start to fail. ([#140955](https://github.com/kubernetes/kubernetes/pull/140955), [@bart0sh](https://github.com/bart0sh)) [SIG Node]
+- Update golang.org/x/text and golang.org/x/net dependencies to include security updates ([#141226](https://github.com/kubernetes/kubernetes/pull/141226), [@liggitt](https://github.com/liggitt)) [SIG API Machinery, Architecture, Auth, CLI, Cloud Provider, Cluster Lifecycle, Instrumentation, Network, Node, Scheduling, Security and Storage]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+- golang.org/x/crypto: [v0.47.0 → v0.53.0](https://go.googlesource.com/crypto/+/506e022208b864bc3c9c4a416fe56be75d10ad24^1..45460e079737ecb64f30d79d3d6fc2914494fa66/)
+- golang.org/x/mod: [v0.32.0 → v0.37.0](https://go.googlesource.com/mod/+/4c04067938546e62fc0572259a68a6912726bcdd^1..deb1dfcdb7c7fd98fb5afddc3e95dd36d5880874/)
+- golang.org/x/net: [v0.49.0 → v0.56.0](https://go.googlesource.com/net/+/d977772e17ccaa1903b2af736f6405ab3a9f05cc^1..9e7fdbfadb32b0cc7524100014c5cf9b6adc7729/)
+- golang.org/x/sync: [v0.19.0 → v0.21.0](https://go.googlesource.com/sync/+/2a180e22fddcc336475e72aa950be958c1b68d33^1..5071ed6a9f1617117556b66384f765c934de3698/)
+- golang.org/x/sys: [v0.40.0 → v0.46.0](https://go.googlesource.com/sys/+/2f442297556c884f9b52fc6ef7280083f4d65023^1..d58dcfa8a74514c0ef0fc401259156c5e2fc9ff5/)
+- golang.org/x/telemetry: [bd525da → 59b4966](https://go.googlesource.com/telemetry/+/bd525da824e2505db9e8ac44025316bf6f43a6f6^1..59b4966ccb57499277814ee2272936a2c01cfbcd/)
+- golang.org/x/term: [v0.39.0 → v0.44.0](https://go.googlesource.com/term/+/a7e5b0437ffa3159709172efbe396bc546550e23^1..3b43943a9e7de876a5d5e1f5e7da7cdeae0f542a/)
+- golang.org/x/text: [v0.33.0 → v0.39.0](https://go.googlesource.com/text/+/536231a9abc69feaab8d726b5ec75ee8d3620829^1..b326f3d3c814ab79b3c516f4ac03c2314d8df65f/)
+- golang.org/x/tools: [v0.41.0 → v0.47.0](https://go.googlesource.com/tools/+/2ad2b30edf98d0e3b67a7b3e8f6d1d6e41c963c3^1..fbf9f2e2c8124fbe1877f5ed2857111038d9fe12/)
+
+### Removed
+_Nothing has changed._
+
+
+
+# v1.36.3
+
+
+## Downloads for v1.36.3
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes.tar.gz) | 648f6c705288a4e393eb400c113719cc710dc43db5f7daccade46c63dcda0ef68e993c443474ca98c4f89a4449c481efe45c781b26aed3295fa8e52ce301e584
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-src.tar.gz) | c3ea6328aaa970cc6ce9b097a42e7d8e999eff1cbdf2e62759f07332f66115d6a2c5eb2e5973b3891c9ee36ea75fe0be6450b84f6c430ab31b62e0eb53092f9d
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-darwin-amd64.tar.gz) | 9fc54378a68239fe7ba29d4ccdc2d6aa50bbe0baa75eea6ad75ef7fe8922dca11040556d98db61afbf6e09d343b37ca945deda09c8a510bbcb9ef02d867e7d49
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-darwin-arm64.tar.gz) | d5ba89f27161a94972f753f84171f2a1188f072ec541ac350aabe4e8ca013a61ee23faa7a2bbce3fcb6d1931ac6372a4c0d31b524b7d26837d93f64749d17d41
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-linux-386.tar.gz) | 2f5897dcbd0a5923d84e670beb4ddad2ed3a06727d1418e7108c781dd7718d0c49e74f8ad46e3a9750d3762401e767109664057a16087a19f3639cb250470e52
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-linux-amd64.tar.gz) | f68e81568b0356e81d27073876356f5516b84f3bc55ddfd7ebab199045b82a720e2adbac7124e800b8b705d1647721b1a529ba524b982d4ff433f62f26f5cdc9
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-linux-arm.tar.gz) | 6a8f786d93ac8dc0acb997031fa50f7080bf4cfa4696ea42555800992ddae251de54169003384f113234fb7ef4d2aebe432cdb489a0a7c70993f0d4a02e61938
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-linux-arm64.tar.gz) | 81c427328605de156d45c0378ef6949c74255b34a22c370f11d16ded14202be463968e17be5334327df600fa40c1f42d6d27766968d8a57f85c0d25f240695b5
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-linux-ppc64le.tar.gz) | 3d7b12b463cb64a4e0296db2f6b3310fd814ce9232c2e93ed4f3282d5d71a632533ce1688ccd574470c04e8e21b836abef32c342d3ae37e16c9cd6fd3e9fa121
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-linux-s390x.tar.gz) | d5df2fd00dfd29d4e5a81500e329179a871c69fccf5cf1c4fa11f4984423855dbfedb576f8251aebf169cadda97ae9530bb7ef5c0d674395d880795ae279183d
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-windows-386.tar.gz) | c34945d2c26b035398cd050ea38184f074a03a97c5a9d24693ec46279459f773cbffb3acea9d2402482138354fb33b15449bea2412571d3e70fd2b402d737106
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-windows-amd64.tar.gz) | 00454f0973ba4affd15d4af9924222c3333772e1209319742e8aa3d58f372040d56179c9405aed5171901423a4a004bd3b2cc6cfab90cd36838e75b8ee2a9ba9
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-client-windows-arm64.tar.gz) | 107870aa040b50ca1d7a3d12e86b7602c774255f247649cfd8485aa0b6ba89cfbe64d2a6e27601f64c54d2b963ad7f596edf770ce889242cb869b8ad534355b1
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-server-linux-amd64.tar.gz) | b0fc15554233d9dcf7284bca259bc238aa89003dc2d821f7074f385f3825dead854ae175482ccb5632a0930ffc1d3c0eff1cda2ada972fba9a5d46033a8b1e52
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-server-linux-arm64.tar.gz) | 65c78d6893d683fc5e7f232f8638243886c8b1b7dbe055746ae7d38fdf8016456b1710ce4fc1133127880a65aed9492f737995694462baad13495a7f3d9ef0c5
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-server-linux-ppc64le.tar.gz) | 53022f12baf49ba5ec8256f126b8d0692c5a93300517faffea43ff19a7386fc315301d95ad01de56bec1527ec8ae6e426f72e06208f86ffa3262d614139f02d0
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-server-linux-s390x.tar.gz) | c846238f96bf9a6817a1ab2363f0d25db744c3c8e5ea487ddc91e68036612983f1701e0275e1d555944d97d86432faffc609170a7bfc71992cf4eee0173f2f71
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-node-linux-amd64.tar.gz) | b5add334d47bd6a13b4d69b282776bb3308e463b134b39ddde78ca23c38ca1a1eb0f32a0eedba58fbbc75b7a9ba164167cc3564b954db13e065891f7fa000b80
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-node-linux-arm64.tar.gz) | 3f1ada831460d716026bcfcd83e117e751cf1e493372ae42323682b02b8c2a9b5f69ee2b42e243bc74695b890399869a46da0cd8230dea2852999295e1fc78d4
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-node-linux-ppc64le.tar.gz) | 4f9208c7831f9cba55677448c30a6a273fd920bfae78bdafe5a6b55068b0cf3ab98cd509fd4464816b006528809833b3bdb41f3fb692d032e0e00e88474afb1c
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-node-linux-s390x.tar.gz) | 5241bc39d1d2ad71f35c020768f06654353d525a6d630861b081bc5524e01247f377d7428caf5bae4a438a853d99cd932c75c16430f97b463ac202b4dee3d434
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.3/kubernetes-node-windows-amd64.tar.gz) | afe777347e4a7867dac4dd96987976ae9338f31ec78f93740c21ecf40d87672a455482a5b98b853a677514570e7f8e5038491bd23028461339ecf0f074e13cd0
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.3](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.3](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.3](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.3](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.3](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.3](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.2
+
+## Changes by Kind
+
+### Feature
+
+- Kubernetes is now built with Go 1.26.5 ([#140581](https://github.com/kubernetes/kubernetes/pull/140581), [@palnabarun](https://github.com/palnabarun)) [SIG Release and Testing]
+
+### Failing Test
+
+- Fixed a bug when the DRADeviceTaintRules feature is enabled that caused kube-scheduler to panic when DeviceTaintRules exist and ResourceSlices are changed or to ignore new changes to DeviceTaintRules. ([#139681](https://github.com/kubernetes/kubernetes/pull/139681), [@nojnhuh](https://github.com/nojnhuh)) [SIG Node and Testing]
+
+### Bug or Regression
+
+- Cri-api: Reverts to pre-1.34 JSON encoding of the KeyValue value field ([#139965](https://github.com/kubernetes/kubernetes/pull/139965), [@liggitt](https://github.com/liggitt)) [SIG Node]
+- Fixed DRA scheduling bugs where the structured allocator mis-counted a device's shared counters while exploring candidates: it could keep a counter reserved after rejecting or backtracking a candidate, or drop a shared device's in-use marker so a later share was charged the counter twice. Either way the allocator could treat a counter set as exhausted and leave a pod pending on a node that could satisfy it. This affected the allocator used by the default feature configuration. ([#140663](https://github.com/kubernetes/kubernetes/pull/140663), [@thc1006](https://github.com/thc1006)) [SIG Node]
+- Fixed a kubelet memory leak regression in 1.36 caused by leaked contexts on every Pod sync. ([#140066](https://github.com/kubernetes/kubernetes/pull/140066), [@compumike](https://github.com/compumike)) [SIG Node]
+- Fixes a 1.36 regression in server side apply where patching a container type (list or map) could result in `422 required` errors for apply requests that previously succeeded. ([#140296](https://github.com/kubernetes/kubernetes/pull/140296), [@jpbetz](https://github.com/jpbetz)) [SIG API Machinery, Architecture, Auth, CLI, Cloud Provider, Cluster Lifecycle, Network, Node, Scheduling and Storage]
+- Kubeadm: Improved resilience of kubeadm etcd learner promotion. kubeadm now correctly handles cases where learner promotion succeeds on the etcd side but a transient client-side error is returned, preventing unnecessary etcd-join failures. ([#139910](https://github.com/kubernetes/kubernetes/pull/139910), [@jihyun-huh](https://github.com/jihyun-huh)) [SIG Cluster Lifecycle]
+- Kubeadm: during "kubeadm join", use the KubernetesAPICall timeout
+  (default 1 minute) when fetching the kubeadm-config ConfigMap, instead
+  of the short 350ms retry used for optional component configs. A new
+  shortConfigMapGet parameter is added to FetchInitConfigurationFromCluster
+  so that callers like "kubeadm reset" can still use the short retry. ([#139808](https://github.com/kubernetes/kubernetes/pull/139808), [@damdo](https://github.com/damdo)) [SIG Cluster Lifecycle]
+- Kubeadm: fix MemberPromote to skip the etcd promote API call when the member is already a voting member, avoiding unnecessary retries and timeout. ([#138493](https://github.com/kubernetes/kubernetes/pull/138493), [@wgkingk](https://github.com/wgkingk)) [SIG Cluster Lifecycle]
+- Kubelet no longer emits V(4) "Label not found" logs for missing optional container annotations. ([#140322](https://github.com/kubernetes/kubernetes/pull/140322), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG Node]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+- sigs.k8s.io/structured-merge-diff/v6: [v6.3.2 → v6.3.3](https://github.com/kubernetes-sigs/structured-merge-diff/compare/v6.3.2...v6.3.3)
+
+### Removed
+_Nothing has changed._
+
+
+
+# v1.36.2
+
+
+## Downloads for v1.36.2
+
+
+
+### Source Code
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes.tar.gz) | aef47a1cdd9a8aad387ee3aaeb3d681affe6af1231b72c67d73264d177bb63a5bbcf050fc0562a8310e6ed64be5fb0672e638e104dc630e6b6a82e15acc5ff66
+[kubernetes-src.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-src.tar.gz) | fad7f78605f87a93199316f7fb3f586e4531c41476c53fedee92fdd5bd641a9128c5cde45b6859e07eb2ab254873f1845236c0a33934cba918ff5b97d0cf571d
+
+### Client Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-client-darwin-amd64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-darwin-amd64.tar.gz) | 71ad2179e6cfbfc85b162da58b3ad7143ed94eba62185b23f4b02445b664b155db590aae4c56c5be04d9b9a1d460db2b5779536d9a1f0ff00b00b285fe141259
+[kubernetes-client-darwin-arm64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-darwin-arm64.tar.gz) | 9cdf5cb41032a632ec9434f5b1ce11be71c4648860d658dc78e55837956f7df080f8d47b81f5c901eb4599722c2f5f967ef04922aad51e3a027a76731604b5d5
+[kubernetes-client-linux-386.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-linux-386.tar.gz) | 7b18df02a37ab4ae8a5fbc363baa1032204c3d532cc8f0be1f762f0e9f950ba2b7be99f1ec197b1ce28a89c09c5e77f088107b588d25eed61ad33ad1a24b0198
+[kubernetes-client-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-linux-amd64.tar.gz) | bf3fa2fe065af663b944acdef42ab61a0062e01d325d60d756aaab22bb412addc2ffa77fdcb39de47560c5613a9bcd68e67ea83417626aefbe52db9cc76fde7d
+[kubernetes-client-linux-arm.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-linux-arm.tar.gz) | c4fe54b27ab0cb342967d0911e0f695cc1226ed3f4f0fc84080d547fa8c92b343d75054cbc1e51e9af5c066f475b5b4463f029a7e883c83d986e5142cc2464df
+[kubernetes-client-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-linux-arm64.tar.gz) | ef798cdab3538164ecd6b3c1987c69e4094c14d3e88a31811964cd0b57536a4b488b0b9f37a4ad7139d25f1b73c019d2791f9e58017cce929bc0e8262484496d
+[kubernetes-client-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-linux-ppc64le.tar.gz) | 9f0474cbce05b41674a1e49fe5dc7c4f88cfe7db18c6c60d6b93a1ccff4ec1ee6c23633b45ea1b1715f2c00191eee0a2dbec6fbba3297e80279b1b648c8b7fd7
+[kubernetes-client-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-linux-s390x.tar.gz) | 4e39e5c5160cd2a1379749f055a0555ba682fec6a924a271a5b45a185995a95093ca6e76bc1ad9ba2863b7ae0ea38368e9b15aa1282775263d0ccecf735052f5
+[kubernetes-client-windows-386.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-windows-386.tar.gz) | 23218ac82fcb2ec98e3af1e1a11cee6b20eb7bc610366dfb7aafbb82e9ab2c890a71256f7f52d3c68f8d4e8abf21672ef142735a3463fc89498ecdd6973b1a4d
+[kubernetes-client-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-windows-amd64.tar.gz) | 853ee9d8783f16236285fc4b37bbf972719c8061ff99a4b61c2a7c680441ac98886885723b31a9b418b3236ee0d5876268efb42de1e4b5355facd5305bfd7802
+[kubernetes-client-windows-arm64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-client-windows-arm64.tar.gz) | a036865e990eb797dd2eef91983fb518712c76c640c66d3c5b80a41a89c283feb61a16b0869209229be0d38392b9d0c316c45836790f4934ba3dcaf065e6910f
+
+### Server Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-server-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-server-linux-amd64.tar.gz) | 0c617cb74f6a8ddc142afd453b3ece4b39268d78febdbe9df91faf3a01031d364e9347bf8dfdc336e9ed0fe64ad82ce0209ef9fc0340e7d2f784d37bfa7e0d18
+[kubernetes-server-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-server-linux-arm64.tar.gz) | 7226d91204980892f593307f06acefd5579337ec5758c8615a0e46541a990083c6be9809b01fb9e06da7e9b6d7208a673fd5129b7145436c3fe6e726d1fa469d
+[kubernetes-server-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-server-linux-ppc64le.tar.gz) | 791c496395c6834554d05a0bbba11e5ab99dc8a2639f1adb53ccbc91919b6760339378a02d05bbc9543e3d018440f258426ed5c2625ddc56cc613e5c952c2c2f
+[kubernetes-server-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-server-linux-s390x.tar.gz) | b2f24c710a4e1124a0b352c85f2d3316cac9d711e879cd081ad3ea1d646c034ceecc7f892364646516fafec61efe20621bfb0eb3f5c94052cf2d6c92da091c1d
+
+### Node Binaries
+
+filename | sha512 hash
+-------- | -----------
+[kubernetes-node-linux-amd64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-node-linux-amd64.tar.gz) | 24b95198259d96990d1aa4a625c15017348affe2ef7964225968e58b30d622c6dabfaf1c7abe12d1103b3879f0e887bf956259ee160eab3bcb24d7d3f5a72dab
+[kubernetes-node-linux-arm64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-node-linux-arm64.tar.gz) | 2dc8926b5f5d08e7f3133e7ca9a50365e6f424f40a6c6931c57b64e0f93440430bf628ac31579d3b9a9d8dbf519e5b7d76e044b7198011e519eeb96e8545e6c2
+[kubernetes-node-linux-ppc64le.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-node-linux-ppc64le.tar.gz) | f69d6b1e29bd978085376f014023a792e2571865950794bf6cbde9dc65440ce3a3c0a47f1ffc2a8a8bfa0bc546d32980954d4b7adb71589fbeaeec8081cbe284
+[kubernetes-node-linux-s390x.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-node-linux-s390x.tar.gz) | cc0d4198955e55cca46de24548ccbd398f96e9e6b3dcc381d3b68706847b1e39e6992757a8927a4fce968399d9459cd26465e02d9be0f3e707507459c1e5aad9
+[kubernetes-node-windows-amd64.tar.gz](https://dl.k8s.io/v1.36.2/kubernetes-node-windows-amd64.tar.gz) | aaa965f855ef9eede65b3101b6885555661d355a1805ebf351cfb66c6e9219489f982f63d40c1aa241df827d5646fb8f06bab398deadac9724a85b791f7ecedb
+
+### Container Images
+
+All container images are available as manifest lists and support the described
+architectures. It is also possible to pull a specific architecture directly by
+adding the "-$ARCH" suffix  to the container image name.
+
+name | architectures
+---- | -------------
+[registry.k8s.io/conformance:v1.36.2](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/conformance-s390x)
+[registry.k8s.io/kube-apiserver:v1.36.2](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-apiserver-s390x)
+[registry.k8s.io/kube-controller-manager:v1.36.2](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-controller-manager-s390x)
+[registry.k8s.io/kube-proxy:v1.36.2](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-proxy-s390x)
+[registry.k8s.io/kube-scheduler:v1.36.2](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kube-scheduler-s390x)
+[registry.k8s.io/kubectl:v1.36.2](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl) | [amd64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-amd64), [arm64](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-arm64), [ppc64le](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-ppc64le), [s390x](https://console.cloud.google.com/artifacts/docker/k8s-artifacts-prod/southamerica-east1/images/kubectl-s390x)
+
+## Changelog since v1.36.1
+
+## Changes by Kind
+
+### Feature
+
+- Kubernetes is now built using Go 1.26.4 ([#139585](https://github.com/kubernetes/kubernetes/pull/139585), [@cpanato](https://github.com/cpanato)) [SIG Release and Testing]
+- Kubernetes is now built with Go 1.26.4 ([#138871](https://github.com/kubernetes/kubernetes/pull/138871), [@BenTheElder](https://github.com/BenTheElder)) [SIG Release]
+
+### Bug or Regression
+
+- Avoid costly comparisons during selinux metric emission. ([#139136](https://github.com/kubernetes/kubernetes/pull/139136), [@gnufied](https://github.com/gnufied)) [SIG Apps and Storage]
+- Fixed a Dynamic Resource Allocation scheduler bug that could assign mutually exclusive
+  device partitions to multiple Pods. This affected DRA drivers using `SharedCounters`
+  (`DRAPartitionableDevices`) together with multi-allocatable devices (`DRAConsumableCapacity`).
+  Depending on the device and driver, the incorrect double-allocation could cause workload failures,
+  device conflicts, crashes, or data loss. ([#139211](https://github.com/kubernetes/kubernetes/pull/139211), [@ashvindeodhar](https://github.com/ashvindeodhar)) [SIG Node]
+- Fixed a bug where Pods that share multi-node claims and also have per-node claims can get stuck in Pending. ([#139363](https://github.com/kubernetes/kubernetes/pull/139363), [@nojnhuh](https://github.com/nojnhuh)) [SIG Node and Scheduling]
+- Fixed a kube-scheduler panic when a DRA ResourceClaim using `allocationMode: All` selects a device that consumes shared counters. ([#138988](https://github.com/kubernetes/kubernetes/pull/138988), [@pohly](https://github.com/pohly)) [SIG Node]
+- Fixed a panic in the endpoint controller when processing services with empty IPFamilies field (pre-dual-stack services that were never spec-updated). ([#139233](https://github.com/kubernetes/kubernetes/pull/139233), [@rahulbabu95](https://github.com/rahulbabu95)) [SIG Apps and Network]
+- Fixed a regression in 1.36 where modifications to scheduling directives (nodeSelector, tolerations, node affinity) on suspended Jobs were rejected if the JobSuspended condition had not yet been set by the job controller. ([#139329](https://github.com/kubernetes/kubernetes/pull/139329), [@kannon92](https://github.com/kannon92)) [SIG Apps and Testing]
+- Fixed an issue where kubelet would delete the CSI mount directory when
+  a periodic NodePublishVolume call (triggered by
+  CSIDriver.spec.requiresRepublish=true) returned an error, leaving the
+  pod with stale volume contents that subsequent successful republishes
+  could not repair. ([#139228](https://github.com/kubernetes/kubernetes/pull/139228), [@aramase](https://github.com/aramase)) [SIG Storage]
+- Fixes a 1.34+ regression handling containers with environment values set from Secret API objects containing binary non-utf8 data. ([#139192](https://github.com/kubernetes/kubernetes/pull/139192), [@liggitt](https://github.com/liggitt)) [SIG Node]
+- Kubeadm: fixed kubeadm init phase certs --dry-run to correctly copy existing CA files. ([#139445](https://github.com/kubernetes/kubernetes/pull/139445), [@HirazawaUi](https://github.com/HirazawaUi)) [SIG Cluster Lifecycle]
+
+## Dependencies
+
+### Added
+_Nothing has changed._
+
+### Changed
+_Nothing has changed._
+
+### Removed
+_Nothing has changed._
+
+
 
 # v1.36.1
 

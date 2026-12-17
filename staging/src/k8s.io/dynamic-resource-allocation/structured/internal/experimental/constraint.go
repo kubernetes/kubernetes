@@ -19,11 +19,21 @@ package experimental
 import (
 	"fmt"
 
-	resourceapi "k8s.io/api/resource/v1"
+	"github.com/blang/semver/v4"
+
 	"k8s.io/apimachinery/pkg/util/sets"
 	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/klog/v2"
 )
+
+// attributeProvider defines how constraints retrieve device attributes.
+type attributeProvider interface {
+	// lookupAttribute returns the attribute's value, or nil if the device
+	// doesn't have it. It returns an error if the attribute is set but has
+	// a value that cannot be represented (for example, a value type added
+	// in a newer API version) or if evaluating a derived attribute fails.
+	lookupAttribute(request *requestData, device *draapi.Device, deviceID DeviceID, attribute draapi.FullyQualifiedName) (value any, err error)
+}
 
 // distinctAttributeConstraint compares an attribute value across devices.
 // All devices must share the same value. When the set of devices is
@@ -33,128 +43,187 @@ import (
 // We don't need to track *which* devices are part of the set, only
 // how many.
 type distinctAttributeConstraint struct {
-	logger        klog.Logger // Includes name and attribute name, so no need to repeat in log messages.
-	requestNames  sets.Set[string]
-	attributeName resourceapi.FullyQualifiedName
-	features      Features
+	logger            klog.Logger  // Includes name and attribute name, so no need to repeat in log messages.
+	loggerV7          *klog.Logger // Non-nil only if V(7) is enabled, to avoid the cost of building log arguments otherwise.
+	requestNames      sets.Set[string]
+	attributeName     draapi.FullyQualifiedName
+	features          Features
+	attributeProvider attributeProvider
 
-	attributes map[string]resourceapi.DeviceAttribute
-	numDevices int
+	attributes []any
 }
 
-func (m *distinctAttributeConstraint) add(requestName, subRequestName string, device *draapi.Device, deviceID DeviceID) bool {
-	if m.requestNames.Len() > 0 && !m.matches(requestName, subRequestName) {
+func (m *distinctAttributeConstraint) add(request *requestData, device *draapi.Device, deviceID DeviceID) (bool, error) {
+	if m.requestNames.Len() > 0 && !m.matches(request) {
 		// Device not affected by constraint.
-		return true
+		return true, nil
 	}
 
-	attribute := lookupAttribute(device, deviceID, m.attributeName)
+	attribute, err := m.attributeProvider.lookupAttribute(request, device, deviceID, m.attributeName)
+	if err != nil {
+		return false, err
+	}
 	if attribute == nil {
 		// Doesn't have the attribute.
-		m.logger.V(7).Info("Constraint not satisfied, attribute not set")
-		return false
+		if m.loggerV7 != nil {
+			m.loggerV7.Info("Constraint not satisfied, attribute not set")
+		}
+		return false, nil
 	}
 
-	if m.numDevices == 0 {
-		// The first device can always get picked.
-		m.attributes[requestName] = *attribute
-		m.numDevices = 1
-		m.logger.V(7).Info("First attribute added")
-		return true
+	// Check the value.
+	if m.features.ListTypeAttributes {
+		if !comparableAttributeValue(attribute) {
+			// Internal error: attribute was already validated above (non-nil),
+			// so its type must be one we know. This should never be reached.
+			return false, fmt.Errorf("internal error: unexpected attribute type %T", attribute)
+		}
+	} else {
+		switch attribute.(type) {
+		case string:
+		case int64:
+		case bool:
+		case semver.Version:
+		default:
+			// Unknown value type, cannot match. Better stop instead of
+			// silently ignoring the device.
+			//
+			// This can be reached for list values.
+			return false, fmt.Errorf("device %s: unsupported attribute value for %s", deviceID, m.attributeName)
+		}
 	}
 
-	if !m.matchesAttribute(*attribute) {
-		m.logger.V(7).Info("Constraint not satisfied, has some duplicated attributes")
-		return false
+	if !m.matchesAttribute(attribute) {
+		if m.loggerV7 != nil {
+			m.loggerV7.Info("Constraint not satisfied, has some duplicated attributes")
+		}
+		return false, nil
 	}
-	m.attributes[requestName] = *attribute
-	m.numDevices++
-	m.logger.V(7).Info("Constraint satisfied by device", "device", deviceID, "numDevices", m.numDevices)
-	return true
-
+	m.attributes = append(m.attributes, attribute)
+	if m.loggerV7 != nil {
+		m.loggerV7.Info("Constraint satisfied by device", "device", deviceID, "numDevices", len(m.attributes))
+	}
+	return true, nil
 }
 
-func (m *distinctAttributeConstraint) remove(requestName, subRequestName string, device *draapi.Device, deviceID DeviceID) {
-	if m.requestNames.Len() > 0 && !m.matches(requestName, subRequestName) {
+func (m *distinctAttributeConstraint) remove(request *requestData, device *draapi.Device, deviceID DeviceID) {
+	if m.requestNames.Len() > 0 && !m.matches(request) {
 		// Device not affected by constraint.
 		return
 	}
-	delete(m.attributes, requestName)
-	m.numDevices--
-	m.logger.V(7).Info("Device removed from constraint set", "device", deviceID, "numDevices", m.numDevices)
-}
 
-func (m *distinctAttributeConstraint) matches(requestName, subRequestName string) bool {
-	if subRequestName == "" {
-		return m.requestNames.Has(requestName)
-	} else {
-		fullSubRequestName := fmt.Sprintf("%s/%s", requestName, subRequestName)
-		return m.requestNames.Has(requestName) || m.requestNames.Has(fullSubRequestName)
+	m.attributes = m.attributes[:len(m.attributes)-1]
+	if m.loggerV7 != nil {
+		m.loggerV7.Info("Device removed from constraint set", "device", deviceID, "numDevices", len(m.attributes))
 	}
 }
 
-func (m *distinctAttributeConstraint) matchesAttribute(attribute resourceapi.DeviceAttribute) bool {
-	if m.features.ListTypeAttributes {
-		// Set-based comparison for ListAttributes feature:
-		// Check that the new device's attribute set is disjoint from all existing devices.
-		// This implements "Pairwise Disjoint" semantics for distinct attributes.
-		newSet := attributeAsSet(&attribute)
-		if newSet == nil {
-			m.logger.V(7).Info("Unknown attribute type")
-			return false
-		}
+func (m *distinctAttributeConstraint) matches(request *requestData) bool {
+	if request.parentRequest != nil {
+		requestName := request.parentRequest.name()
+		subRequestName := request.request.name()
+		fullSubRequestName := fmt.Sprintf("%s/%s", requestName, subRequestName)
+		return m.requestNames.Has(requestName) || m.requestNames.Has(fullSubRequestName)
+	} else {
+		return m.requestNames.Has(request.request.name())
+	}
+}
 
+func (m *distinctAttributeConstraint) matchesAttribute(attribute any) bool {
+	if m.features.ListTypeAttributes {
 		// Check that the new device is disjoint from each existing device
 		for _, attr := range m.attributes {
-			existingSet := attributeAsSet(&attr)
-			if existingSet == nil {
-				continue
-			}
-			if newSet.hasIntersection(existingSet) {
+			if overlaps(attr, attribute) {
 				// New device has common elements with an existing device.
 				// This violates the distinct constraint.
-				m.logger.V(7).Info("Constraint not satisfied, devices have common elements")
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Constraint not satisfied, devices have common elements")
+				}
 				return false
 			}
 		}
 
 		// New device is disjoint from all existing devices.
 		// The constraint is satisfied.
-		m.logger.V(7).Info("Constraint satisfied, new device is disjoint from all existing devices")
+		if m.loggerV7 != nil {
+			m.loggerV7.Info("Constraint satisfied, new device is disjoint from all existing devices")
+		}
 		return true
 	}
 
 	// Scalar comparison (existing behavior)
 	for _, attr := range m.attributes {
-		switch {
-		case attribute.StringValue != nil:
-			if attr.StringValue != nil && *attribute.StringValue == *attr.StringValue {
-				m.logger.V(7).Info("String values duplicated")
+		switch existing := attr.(type) {
+		case string:
+			candidate, ok := attribute.(string)
+			if !ok {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Attribute types don't match", "existing", attr, "candidate", attribute)
+				}
+				continue
+			}
+			if existing == candidate {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("String values duplicated")
+				}
 				return false
 			}
-		case attribute.IntValue != nil:
-			if attr.IntValue != nil && *attribute.IntValue == *attr.IntValue {
-				m.logger.V(7).Info("Int values duplicated")
+			if m.loggerV7 != nil {
+				m.loggerV7.Info("Attribute values don't match", "existing", attr, "candidate", attribute)
+			}
+		case int64:
+			candidate, ok := attribute.(int64)
+			if !ok {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Attribute types don't match", "existing", attr, "candidate", attribute)
+				}
+				continue
+			}
+			if existing == candidate {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Int values duplicated")
+				}
 				return false
 			}
-		case attribute.BoolValue != nil:
-			if attr.BoolValue != nil && *attribute.BoolValue == *attr.BoolValue {
-				m.logger.V(7).Info("Bool values duplicated")
+			if m.loggerV7 != nil {
+				m.loggerV7.Info("Attribute values don't match", "existing", attr, "candidate", attribute)
+			}
+		case bool:
+			candidate, ok := attribute.(bool)
+			if !ok {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Attribute types don't match", "existing", attr, "candidate", attribute)
+				}
+				continue
+			}
+			if existing == candidate {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Bool values duplicated")
+				}
 				return false
 			}
-		case attribute.VersionValue != nil:
-			// semver 2.0.0 requires that version strings are in their
-			// minimal form (in particular, no leading zeros). Therefore a
-			// strict "exact equal" check can do a string comparison.
-			if attr.VersionValue != nil && *attribute.VersionValue == *attr.VersionValue {
-				m.logger.V(7).Info("Version values duplicated")
+			if m.loggerV7 != nil {
+				m.loggerV7.Info("Attribute values don't match", "existing", attr, "candidate", attribute)
+			}
+		case semver.Version:
+			candidate, ok := attribute.(semver.Version)
+			if !ok {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Attribute types don't match", "existing", attr, "candidate", attribute)
+				}
+				continue
+			}
+			if existing.Equals(candidate) {
+				if m.loggerV7 != nil {
+					m.loggerV7.Info("Version values duplicated")
+				}
 				return false
+			}
+			if m.loggerV7 != nil {
+				m.loggerV7.Info("Attribute values don't match", "existing", attr, "candidate", attribute)
 			}
 		default:
-			// Unknown value type, cannot match.
-			// This condition should not be reached
-			// as the unknown value type should be failed on CEL compile (getAttributeValue).
-			m.logger.V(7).Info("Distinct attribute type unknown")
+			// Dead code, existing values were checked already.
 			return false
 		}
 	}

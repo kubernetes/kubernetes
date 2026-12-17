@@ -42,6 +42,12 @@ const (
 	// UnschedulableTimeout is the event when a pod is moved from unschedulableEntities
 	// due to the timeout specified at pod-max-in-unschedulable-pods-duration.
 	UnschedulableTimeout = "UnschedulableTimeout"
+	// AssignedPodResize is the event when an assigned pod with a deferred resize is added to the scheduling queue.
+	AssignedPodResize = "AssignedPodResize"
+	// ResourceClaimHoldReleased is the event emitted when devices held by the
+	// DynamicResources plugin for a nominated pod are released without a
+	// ResourceClaim API update.
+	ResourceClaimHoldReleased = "ResourceClaimHoldReleased"
 )
 
 var (
@@ -63,6 +69,9 @@ var (
 	EventUnschedulableTimeout = fwk.ClusterEvent{Resource: fwk.WildCard, ActionType: fwk.All, CustomLabel: UnschedulableTimeout}
 	// EventForceActivate is the event when a pod is moved from unschedulableEntities/backoffQ to activeQ.
 	EventForceActivate = fwk.ClusterEvent{Resource: fwk.WildCard, ActionType: fwk.All, CustomLabel: ForceActivate}
+	// EventResourceClaimHoldReleased uses ResourceClaim/Update so existing
+	// ResourceClaim queueing hints treat released holds like claim deallocations.
+	EventResourceClaimHoldReleased = fwk.ClusterEvent{Resource: fwk.ResourceClaim, ActionType: fwk.Update, CustomLabel: ResourceClaimHoldReleased}
 )
 
 // PodSchedulingPropertiesChange interprets the update of a pod and returns corresponding UpdatePodXYZ event(s).
@@ -70,10 +79,10 @@ var (
 // isTargetPod indicates whether the pod is the direct subject of this update event.
 func PodSchedulingPropertiesChange(newPod *v1.Pod, oldPod *v1.Pod, isTargetPod bool) (events []fwk.ClusterEvent) {
 	var r fwk.EventResource
-	if newPod.Spec.NodeName != "" {
-		r = fwk.AssignedPod
-	} else if isTargetPod {
+	if isTargetPod {
 		r = fwk.TargetPod
+	} else if newPod.Spec.NodeName != "" {
+		r = fwk.AssignedPod
 	} else {
 		r = fwk.UnscheduledPod
 	}
@@ -83,9 +92,7 @@ func PodSchedulingPropertiesChange(newPod *v1.Pod, oldPod *v1.Pod, isTargetPod b
 		extractPodScaleDown,
 		extractPodSchedulingGateEliminatedChange,
 		extractPodTolerationChange,
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) {
-		podChangeExtractors = append(podChangeExtractors, extractPodGeneratedResourceClaimChange)
+		extractPodGeneratedResourceClaimChange,
 	}
 
 	for _, fn := range podChangeExtractors {
@@ -108,8 +115,9 @@ type podChangeExtractor func(newPod *v1.Pod, oldPod *v1.Pod) fwk.ActionType
 // extractPodScaleDown interprets the update of a pod and returns PodRequestScaledDown event if any pod's resource request(s) is scaled down.
 func extractPodScaleDown(newPod, oldPod *v1.Pod) fwk.ActionType {
 	opt := resource.PodResourcesOptions{
-		UseStatusResources: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling),
+		UseStatusResources: true,
 		InPlacePodLevelResourcesVerticalScalingEnabled: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling),
+		UseExtraNodeAllocatableResources:               utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources),
 	}
 	newPodRequests := resource.PodRequests(newPod, opt)
 	oldPodRequests := resource.PodRequests(oldPod, opt)
@@ -121,7 +129,7 @@ func extractPodScaleDown(newPod, oldPod *v1.Pod) fwk.ActionType {
 			return fwk.UpdatePodScaleDown
 		}
 
-		if oldReq.MilliValue() > newReq.MilliValue() {
+		if oldReq.Cmp(newReq) > 0 {
 			// The resource request of rName is scaled down.
 			return fwk.UpdatePodScaleDown
 		}
@@ -176,6 +184,7 @@ func NodeSchedulingPropertiesChange(newNode *v1.Node, oldNode *v1.Node) (events 
 		extractNodeTaintsChange,
 		extractNodeConditionsChange,
 		extractNodeAnnotationsChange,
+		extractNodePreemptionPolicyChange,
 	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) {
@@ -191,6 +200,13 @@ func NodeSchedulingPropertiesChange(newNode *v1.Node, oldNode *v1.Node) (events 
 }
 
 type nodeChangeExtractor func(newNode *v1.Node, oldNode *v1.Node) fwk.ActionType
+
+func extractNodePreemptionPolicyChange(newNode *v1.Node, oldNode *v1.Node) fwk.ActionType {
+	if !equality.Semantic.DeepEqual(oldNode.Spec.PodPreemptionPolicy, newNode.Spec.PodPreemptionPolicy) {
+		return fwk.UpdateNodePreemptionPolicy
+	}
+	return fwk.None
+}
 
 func extractNodeAllocatableChange(newNode *v1.Node, oldNode *v1.Node) fwk.ActionType {
 	if !equality.Semantic.DeepEqual(oldNode.Status.Allocatable, newNode.Status.Allocatable) {

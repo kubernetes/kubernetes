@@ -379,6 +379,7 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 		name             string
 		opts             *DebugOptions
 		havePod, wantPod *corev1.Pod
+		wantErr          string
 	}{
 		{
 			name: "basic",
@@ -1410,6 +1411,21 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "unknown set-image container",
+			opts: &DebugOptions{
+				CopyTo:    "myapp-copy",
+				SetImages: map[string]string{"nope": "busybox"},
+				Profile:   ProfileLegacy,
+			},
+			havePod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "myapp"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "appimage"}},
+				},
+			},
+			wantErr: `unable to find container named "nope"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
@@ -1431,7 +1447,19 @@ func TestGeneratePodCopyWithDebugContainer(t *testing.T) {
 			if tc.havePod == nil {
 				tc.havePod = &corev1.Pod{}
 			}
-			gotPod, _, _ := tc.opts.generatePodCopyWithDebugContainer(tc.havePod)
+			gotPod, _, err := tc.opts.generatePodCopyWithDebugContainer(tc.havePod)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("expected error %q, got %v", tc.wantErr, err)
+				}
+				if gotPod != nil {
+					t.Errorf("expected no pod on error, got %v", gotPod)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if diff := cmp.Diff(tc.wantPod, gotPod); diff != "" {
 				t.Error("TestGeneratePodCopyWithDebugContainer: diff in generated object: (-want +got):\n", diff)
 			}
@@ -2110,6 +2138,67 @@ func TestGenerateNodeDebugPodCustomProfile(t *testing.T) {
 									Path: "/",
 								},
 							},
+						},
+					},
+					Tolerations: []corev1.Toleration{
+						{
+							Operator: corev1.TolerationOpExists,
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "sysadmin profile windows run as user override",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "node-WIN",
+					Labels: map[string]string{
+						corev1.LabelOSStable: "windows",
+					},
+				},
+			},
+			opts: &DebugOptions{
+				Image:      "busybox",
+				PullPolicy: corev1.PullIfNotPresent,
+				Profile:    ProfileSysadmin,
+				CustomProfile: &corev1.Container{
+					SecurityContext: &corev1.SecurityContext{
+						WindowsOptions: &corev1.WindowsSecurityContextOptions{
+							RunAsUserName: new("NT AUTHORITY\\NetworkService"),
+						},
+					},
+				},
+			},
+			expected: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "node-debugger-node-WIN-1",
+					Labels: map[string]string{
+						"app.kubernetes.io/managed-by": "kubectl-debug",
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name:                     "debugger",
+							Image:                    "busybox",
+							ImagePullPolicy:          corev1.PullIfNotPresent,
+							TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+							SecurityContext: &corev1.SecurityContext{
+								WindowsOptions: &corev1.WindowsSecurityContextOptions{
+									RunAsUserName: new("NT AUTHORITY\\NetworkService"),
+								},
+							},
+						},
+					},
+					HostNetwork:   true,
+					NodeName:      "node-WIN",
+					OS:            &corev1.PodOS{Name: corev1.Windows},
+					RestartPolicy: corev1.RestartPolicyNever,
+					SecurityContext: &corev1.PodSecurityContext{
+						WindowsOptions: &corev1.WindowsSecurityContextOptions{
+							HostProcess:   new(true),
+							RunAsUserName: new("NT AUTHORITY\\SYSTEM"),
 						},
 					},
 					Tolerations: []corev1.Toleration{
@@ -2975,6 +3064,66 @@ func TestCompleteAndValidate(t *testing.T) {
 			if diff := cmp.Diff(tc.wantOpts, opts, cmpFilter, cmpopts.IgnoreFields(DebugOptions{},
 				"attachChanged", "shareProcessedChanged", "podClient", "WarningPrinter", "Applier", "explicitNamespace", "Builder", "AttachFunc")); diff != "" {
 				t.Error("CompleteAndValidate unexpected diff in generated object: (-want +got):\n", diff)
+			}
+		})
+	}
+}
+
+func TestDisplayWarning(t *testing.T) {
+	tests := []struct {
+		name               string
+		podSecurityContext *corev1.PodSecurityContext
+		container          *corev1.Container
+		expectWarning      bool
+	}{
+		{
+			// A manifest passed with -f is decoded locally, so a manifest that
+			// does not set spec.securityContext leaves the pointer nil.
+			name:               "pod without securityContext",
+			podSecurityContext: nil,
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "pod securityContext without runAsUser",
+			podSecurityContext: &corev1.PodSecurityContext{},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "pod runs as root",
+			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      false,
+		},
+		{
+			name:               "non-root pod, privileged debug container",
+			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{Privileged: new(true)}},
+			expectWarning:      true,
+		},
+		{
+			name:               "non-root pod, plain debug container",
+			podSecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
+			container:          &corev1.Container{SecurityContext: &corev1.SecurityContext{}},
+			expectWarning:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ioStreams, _, _, errOut := genericiooptions.NewTestIOStreams()
+			o := &DebugOptions{IOStreams: ioStreams}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+				Spec:       corev1.PodSpec{SecurityContext: tc.podSecurityContext},
+			}
+
+			o.displayWarning(tc.container, pod)
+
+			gotWarning := strings.Contains(errOut.String(), "capabilities granted by debug profile may not work")
+			if gotWarning != tc.expectWarning {
+				t.Errorf("displayWarning() warning = %v, want %v, stderr: %q", gotWarning, tc.expectWarning, errOut.String())
 			}
 		})
 	}

@@ -18,9 +18,11 @@ package request
 
 import (
 	"context"
+	"errors"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
 )
 
 // The key type is unexported to prevent collisions
@@ -32,16 +34,33 @@ const (
 
 	// userKey is the context key for the request user.
 	userKey
+
+	// used for propagating a conditional authorization decision between authorization and admission
+	conditionallyAuthorizedDecisionKey
 )
 
 // NewContext instantiates a base context object for request flows.
+//
+//logcheck:context // Use the parent context or context.TODO()/context.Background() instead.
 func NewContext() context.Context {
-	return context.TODO()
+	return context.Background()
 }
 
 // NewDefaultContext instantiates a base context object for request flows in the default namespace
+//
+//logcheck:context // WithDefaultNamespace with a suitable parent context should be used instead of NewDefaultContext. Use context.WithoutCancel(ctx) as parent context if unsure about propagation of cancellation.
 func NewDefaultContext() context.Context {
 	return WithNamespace(NewContext(), metav1.NamespaceDefault)
+}
+
+// WithDefaultNamespace returns a copy of parent with the default namespace.
+//
+// Context cancellation is inherited from that parent context.
+// When that is not desired, context.WithoutCancel can be used:
+//
+//	requestCtx := WithDefaultNamespace(context.WithoutCancel(ctx))
+func WithDefaultNamespace(parent context.Context) context.Context {
+	return WithNamespace(parent, metav1.NamespaceDefault)
 }
 
 // WithValue returns a copy of parent in which the value associated with key is val.
@@ -75,4 +94,27 @@ func WithUser(parent context.Context, user user.Info) context.Context {
 func UserFrom(ctx context.Context) (user.Info, bool) {
 	user, ok := ctx.Value(userKey).(user.Info)
 	return user, ok
+}
+
+type authorizerDecisionTuple struct {
+	authorizer authorizer.Authorizer
+	decision   authorizer.ConditionsAwareDecision
+}
+
+// WithConditionallyAuthorizedDecision returns a copy of parent in which a conditionally authorized decision is stored, along with the authorizer that produced it.
+// An error is returned if a decision already exists in the parent context.
+func WithConditionallyAuthorizedDecision(parent context.Context, authorizer authorizer.Authorizer, decision authorizer.ConditionsAwareDecision) (context.Context, error) {
+	if _, _, ok := ConditionallyAuthorizedDecisionFrom(parent); ok {
+		return parent, errors.New("a conditionally authorized decision is already set in the request context")
+	}
+	return WithValue(parent, conditionallyAuthorizedDecisionKey, authorizerDecisionTuple{
+		authorizer: authorizer,
+		decision:   decision,
+	}), nil
+}
+
+// ConditionallyAuthorizedDecisionsFrom returns the decision to be enforced, along with the authorizer that produced it (and should be called back)
+func ConditionallyAuthorizedDecisionFrom(ctx context.Context) (authorizer.Authorizer, authorizer.ConditionsAwareDecision, bool) {
+	tuple, ok := ctx.Value(conditionallyAuthorizedDecisionKey).(authorizerDecisionTuple)
+	return tuple.authorizer, tuple.decision, ok
 }

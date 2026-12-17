@@ -196,37 +196,33 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 		cgroupDriver = oldCfg.CgroupDriver
 	})
 
-	// configureMemoryQoS restarts kubelet with MemoryQoS enabled and specified settings.
-	configureMemoryQoS := func(ctx context.Context, throttlingFactor float64) {
+	newMemoryQoSConfig := func(policy kubeletconfig.MemoryReservationPolicy) *kubeletconfig.KubeletConfiguration {
 		newCfg := oldCfg.DeepCopy()
 		if newCfg.FeatureGates == nil {
 			newCfg.FeatureGates = make(map[string]bool)
 		}
 		newCfg.FeatureGates["MemoryQoS"] = true
-		newCfg.MemoryThrottlingFactor = &throttlingFactor
+		if policy == kubeletconfig.SoftMemoryReservationPolicy || policy == kubeletconfig.HardMemoryReservationPolicy {
+			newCfg.FeatureGates["NodeMemoryReservationPolicy"] = true
+		}
+		newCfg.MemoryReservationPolicy = policy
 		newCfg.CgroupsPerQOS = true
 		newCfg.EnforceNodeAllocatable = []string{"pods"}
+		return newCfg
+	}
 
+	// configureMemoryQoSWithPolicy restarts kubelet with MemoryQoS and a specific memoryReservationPolicy.
+	configureMemoryQoSWithPolicy := func(ctx context.Context, throttlingFactor float64, policy kubeletconfig.MemoryReservationPolicy) {
+		newCfg := newMemoryQoSConfig(policy)
+		newCfg.MemoryThrottlingFactor = &throttlingFactor
 		framework.ExpectNoError(e2enodekubelet.WriteKubeletConfigFile(newCfg))
 		restartKubelet(ctx, true)
 		waitForKubeletToStart(ctx, f)
 	}
 
-	// configureMemoryQoSWithPolicy restarts kubelet with MemoryQoS and a specific memoryReservationPolicy.
-	configureMemoryQoSWithPolicy := func(ctx context.Context, throttlingFactor float64, policy kubeletconfig.MemoryReservationPolicy) {
-		newCfg := oldCfg.DeepCopy()
-		if newCfg.FeatureGates == nil {
-			newCfg.FeatureGates = make(map[string]bool)
-		}
-		newCfg.FeatureGates["MemoryQoS"] = true
-		newCfg.MemoryThrottlingFactor = &throttlingFactor
-		newCfg.MemoryReservationPolicy = policy
-		newCfg.CgroupsPerQOS = true
-		newCfg.EnforceNodeAllocatable = []string{"pods"}
-
-		framework.ExpectNoError(e2enodekubelet.WriteKubeletConfigFile(newCfg))
-		restartKubelet(ctx, true)
-		waitForKubeletToStart(ctx, f)
+	// configureMemoryQoS restarts kubelet with MemoryQoS enabled and specified settings.
+	configureMemoryQoS := func(ctx context.Context, throttlingFactor float64) {
+		configureMemoryQoSWithPolicy(ctx, throttlingFactor, oldCfg.MemoryReservationPolicy)
 	}
 
 	restoreConfig := func(ctx context.Context) {
@@ -408,16 +404,76 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 			gomega.Expect(kubepodsMemMin).To(gomega.BeNumerically(">", 0),
 				"kubepods cgroup must have memory.min > 0 for hierarchy protection to work")
 
-			burstableMemMin, err := memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
+			kubepodsMemLow, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryLow)
+			framework.ExpectNoError(err, "reading kubepods memory.low")
+			framework.Logf("kubepods memory.low: %d", kubepodsMemLow)
+			gomega.Expect(kubepodsMemLow).To(gomega.BeNumerically(">", 0),
+				"kubepods cgroup must have memory.low > 0 for burstable effective_low to propagate")
+
+			burstableMemLow, err := memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
 			framework.ExpectNoError(err, "reading burstable QoS memory.low")
-			framework.Logf("burstable QoS memory.low: %d", burstableMemMin)
-			gomega.Expect(burstableMemMin).To(gomega.BeNumerically(">", 0),
+			framework.Logf("burstable QoS memory.low: %d", burstableMemLow)
+			gomega.Expect(burstableMemLow).To(gomega.BeNumerically(">", 0),
 				"burstable QoS cgroup must have memory.low > 0")
 		})
 	})
 
 	f.Describe("memory.high throttling", func() {
 		ginkgo.AfterEach(func(ctx context.Context) { restoreConfig(ctx) })
+
+		ginkgo.It("should realize the effective controls derived from the admitted Pod", func(ctx context.Context) {
+			throttlingFactor := 0.9
+			configureMemoryQoSWithPolicy(ctx, throttlingFactor, kubeletconfig.TieredReservationMemoryReservationPolicy)
+
+			pod := memqosMakePod("memqos-effective-state", f.Namespace.Name,
+				v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+				v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			)
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+			gomega.Expect(pod.Status.QOSClass).To(gomega.Equal(v1.PodQOSBurstable))
+
+			container := pod.Spec.Containers[0]
+			requestBytes := container.Resources.Requests.Memory().Value()
+			limitBytes := container.Resources.Limits.Memory().Value()
+			expectedHigh := memqosExpectedMemoryHigh(requestBytes, limitBytes, throttlingFactor)
+
+			expectedPod := map[string]string{
+				cgroupMemoryMin:  "0",
+				cgroupMemoryLow:  strconv.FormatInt(requestBytes, 10),
+				cgroupMemoryHigh: "max",
+				cgroupMemoryMax:  strconv.FormatInt(limitBytes, 10),
+			}
+			expectedContainer := map[string]string{
+				cgroupMemoryMin:  "0",
+				cgroupMemoryLow:  strconv.FormatInt(requestBytes, 10),
+				cgroupMemoryHigh: strconv.FormatInt(expectedHigh, 10),
+				cgroupMemoryMax:  strconv.FormatInt(limitBytes, 10),
+			}
+
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+			containerCgroupPath := memqosGetContainerCgroupPath(
+				podCgroupPath,
+				pod.Status.ContainerStatuses[0].ContainerID,
+				cgroupDriver,
+			)
+
+			for _, target := range []struct {
+				name     string
+				path     string
+				expected map[string]string
+			}{
+				{name: "Pod", path: podCgroupPath, expected: expectedPod},
+				{name: "container", path: containerCgroupPath, expected: expectedContainer},
+			} {
+				for _, control := range []string{cgroupMemoryMin, cgroupMemoryLow, cgroupMemoryHigh, cgroupMemoryMax} {
+					observed, err := memqosReadCgroupFile(target.path, control)
+					framework.ExpectNoError(err, "reading %s %s", target.name, control)
+					framework.Logf("%s %s: got=%q, expected=%q", target.name, control, observed, target.expected[control])
+					gomega.Expect(observed).To(gomega.Equal(target.expected[control]),
+						"%s %s should match the value derived from the admitted Pod", target.name, control)
+				}
+			}
+		})
 
 		ginkgo.It("should set memory.high for Burstable pod using formula", func(ctx context.Context) {
 			throttlingFactor := 0.9
@@ -437,13 +493,14 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 			for _, cs := range pod.Status.ContainerStatuses {
 				containerCgroupPath := memqosGetContainerCgroupPath(podCgroupPath, cs.ContainerID, cgroupDriver)
 
-				containerMemHigh, err := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryHigh)
+				containerMemHigh, err := memqosReadCgroupFile(containerCgroupPath, cgroupMemoryHigh)
 				framework.ExpectNoError(err, "reading container memory.high")
 
 				expected := memqosExpectedMemoryHigh(requestsMem.Value(), limitsMem.Value(), throttlingFactor)
-				framework.Logf("Container %s memory.high: got=%d, expected=%d", cs.Name, containerMemHigh, expected)
-				gomega.Expect(containerMemHigh).To(gomega.Equal(expected),
-					"memory.high should match formula: floor[(req + factor * (limit - req)) / pageSize] * pageSize")
+				expectedMemHigh := strconv.FormatInt(expected, 10)
+				framework.Logf("Container %s memory.high: got=%q, expected=%q", cs.Name, containerMemHigh, expectedMemHigh)
+				gomega.Expect(containerMemHigh).To(gomega.Equal(expectedMemHigh),
+					"effective memory.high should match the value derived from the admitted resources")
 			}
 		})
 
@@ -549,6 +606,43 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 					"memory.high should not be max when MemoryQoS is enabled for Burstable")
 			}
 		})
+
+		ginkgo.It("should NOT set memory.high when memoryThrottlingFactor is nil (default)", func(ctx context.Context) {
+			newCfg := oldCfg.DeepCopy()
+			if newCfg.FeatureGates == nil {
+				newCfg.FeatureGates = make(map[string]bool)
+			}
+			newCfg.FeatureGates["MemoryQoS"] = true
+			newCfg.MemoryThrottlingFactor = nil
+			newCfg.CgroupsPerQOS = true
+			newCfg.EnforceNodeAllocatable = []string{"pods"}
+
+			framework.ExpectNoError(e2enodekubelet.WriteKubeletConfigFile(newCfg))
+			restartKubelet(ctx, true)
+			waitForKubeletToStart(ctx, f)
+
+			requestsMem := resource.MustParse("256Mi")
+			limitsMem := resource.MustParse("512Mi")
+
+			pod := memqosMakePod("memqos-nil-factor", f.Namespace.Name,
+				v1.ResourceList{v1.ResourceMemory: requestsMem},
+				v1.ResourceList{v1.ResourceMemory: limitsMem},
+			)
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+
+			for _, cs := range pod.Status.ContainerStatuses {
+				containerCgroupPath := memqosGetContainerCgroupPath(podCgroupPath, cs.ContainerID, cgroupDriver)
+
+				containerMemHigh, err := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryHigh)
+				framework.ExpectNoError(err, "reading container memory.high")
+
+				framework.Logf("Container %s memory.high with nil factor: got=%d (expect max/-1)", cs.Name, containerMemHigh)
+				gomega.Expect(containerMemHigh).To(gomega.Equal(int64(-1)),
+					"memory.high should be max when memoryThrottlingFactor is nil")
+			}
+		})
 	})
 
 	f.Describe("memory.events observability", func() {
@@ -612,6 +706,7 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				newCfg.FeatureGates = make(map[string]bool)
 			}
 			newCfg.FeatureGates["MemoryQoS"] = false
+			newCfg.FeatureGates["NodeMemoryReservationPolicy"] = false
 			newCfg.MemoryReservationPolicy = kubeletconfig.NoneMemoryReservationPolicy
 			updateKubeletConfig(ctx, f, newCfg, true)
 
@@ -630,6 +725,121 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 
 			// Pod and container memory.low values persist but have no effect
 			// since cgroup v2 memory protection is hierarchical (parent=0 wins).
+		})
+
+		ginkgo.It("should clear stale Burstable memory.min when switching from Hard to TieredReservation", func(ctx context.Context) {
+			hardCfg := newMemoryQoSConfig(kubeletconfig.HardMemoryReservationPolicy)
+			updateKubeletConfig(ctx, f, hardCfg, true)
+
+			requestsMem := resource.MustParse("128Mi")
+			pod := memqosMakePod("memqos-hard-to-tiered", f.Namespace.Name,
+				v1.ResourceList{v1.ResourceMemory: requestsMem},
+				v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			)
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+			containerCgroupPath := memqosGetContainerCgroupPath(podCgroupPath, pod.Status.ContainerStatuses[0].ContainerID, cgroupDriver)
+
+			var burstableCgroupPath string
+			if cgroupDriver == "systemd" {
+				burstableCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice", "kubepods-burstable.slice")
+			} else {
+				burstableCgroupPath = filepath.Join(cgroupRoot, "kubepods", "burstable")
+			}
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.BeNumerically(">", 0),
+				"Hard should set Burstable QoS memory.min")
+			podMemoryMinBeforeRestart, err := memqosReadCgroupInt64(podCgroupPath, cgroupMemoryMin)
+			framework.ExpectNoError(err)
+			gomega.Expect(podMemoryMinBeforeRestart).To(gomega.Equal(requestsMem.Value()))
+			containerMemoryMinBeforeRestart, err := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryMin)
+			framework.ExpectNoError(err)
+			gomega.Expect(containerMemoryMinBeforeRestart).To(gomega.Equal(requestsMem.Value()))
+
+			ginkgo.By("Disabling NodeMemoryReservationPolicy and switching to TieredReservation")
+			tieredCfg := hardCfg.DeepCopy()
+			tieredCfg.FeatureGates["NodeMemoryReservationPolicy"] = false
+			tieredCfg.MemoryReservationPolicy = kubeletconfig.TieredReservationMemoryReservationPolicy
+			updateKubeletConfig(ctx, f, tieredCfg, true)
+
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(int64(0)),
+				"TieredReservation should clear stale Burstable QoS memory.min")
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.BeNumerically(">", 0),
+				"TieredReservation should set Burstable QoS memory.low")
+
+			// Existing pod and container cgroups are not reconciled after a policy change.
+			// Their Hard policy memory.min values remain until the pods are recreated.
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(podCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(podMemoryMinBeforeRestart),
+				"pod memory.min should remain unchanged after switching to TieredReservation")
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(containerMemoryMinBeforeRestart),
+				"container memory.min should remain unchanged after switching to TieredReservation")
+		})
+
+		ginkgo.It("should reset Hard memory protection at QoS level when switching to None", func(ctx context.Context) {
+			hardCfg := newMemoryQoSConfig(kubeletconfig.HardMemoryReservationPolicy)
+			updateKubeletConfig(ctx, f, hardCfg, true)
+
+			requestsMem := resource.MustParse("128Mi")
+			pod := memqosMakePod("memqos-hard-to-none", f.Namespace.Name,
+				v1.ResourceList{v1.ResourceMemory: requestsMem},
+				v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")},
+			)
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+			containerCgroupPath := memqosGetContainerCgroupPath(podCgroupPath, pod.Status.ContainerStatuses[0].ContainerID, cgroupDriver)
+
+			kubepodsCgroupPath := filepath.Join(cgroupRoot, "kubepods")
+			burstableCgroupPath := filepath.Join(cgroupRoot, "kubepods", "burstable")
+			if cgroupDriver == "systemd" {
+				kubepodsCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice")
+				burstableCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice", "kubepods-burstable.slice")
+			}
+
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.BeNumerically(">", 0),
+				"Hard should set kubepods memory.min")
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.BeNumerically(">", 0),
+				"Hard should set Burstable QoS memory.min")
+
+			ginkgo.By("Switching to None")
+			noneCfg := hardCfg.DeepCopy()
+			noneCfg.FeatureGates["NodeMemoryReservationPolicy"] = false
+			noneCfg.MemoryReservationPolicy = kubeletconfig.NoneMemoryReservationPolicy
+			updateKubeletConfig(ctx, f, noneCfg, true)
+
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(int64(0)),
+				"None should reset kubepods memory.min")
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryMin)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(int64(0)),
+				"None should reset Burstable QoS memory.min")
+			gomega.Eventually(ctx, func() (int64, error) {
+				return memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(int64(0)),
+				"None should reset Burstable QoS memory.low")
+
+			// Existing pod and container cgroups are not reconciled, but their stale
+			// memory.min values are neutralized by the zeroed QoS parent cgroups.
+			podMemoryMin, err := memqosReadCgroupInt64(podCgroupPath, cgroupMemoryMin)
+			framework.ExpectNoError(err)
+			gomega.Expect(podMemoryMin).To(gomega.Equal(requestsMem.Value()))
+			containerMemoryMin, err := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryMin)
+			framework.ExpectNoError(err)
+			gomega.Expect(containerMemoryMin).To(gomega.Equal(requestsMem.Value()))
 		})
 
 		ginkgo.It("should clear stale memory.high when MemoryQoS is disabled and container is resized", func(ctx context.Context) {
@@ -666,6 +876,7 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				newCfg.FeatureGates = make(map[string]bool)
 			}
 			newCfg.FeatureGates["MemoryQoS"] = false
+			newCfg.FeatureGates["NodeMemoryReservationPolicy"] = false
 			newCfg.MemoryReservationPolicy = kubeletconfig.NoneMemoryReservationPolicy
 			updateKubeletConfig(ctx, f, newCfg, true)
 
@@ -689,6 +900,78 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				return val
 			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal("max"),
 				"memory.high should be 'max' after resize with MemoryQoS disabled")
+		})
+
+		ginkgo.It("should set memory.high after updating memoryThrottlingFactor from nil to 0.9 and resizing", func(ctx context.Context) {
+			ginkgo.By("Starting kubelet with MemoryQoS enabled but memoryThrottlingFactor=nil (default)")
+			newCfg := oldCfg.DeepCopy()
+			if newCfg.FeatureGates == nil {
+				newCfg.FeatureGates = make(map[string]bool)
+			}
+			newCfg.FeatureGates["MemoryQoS"] = true
+			newCfg.MemoryThrottlingFactor = nil
+			newCfg.CgroupsPerQOS = true
+			newCfg.EnforceNodeAllocatable = []string{"pods"}
+
+			framework.ExpectNoError(e2enodekubelet.WriteKubeletConfigFile(newCfg))
+			restartKubelet(ctx, true)
+			waitForKubeletToStart(ctx, f)
+
+			requestsMem := resource.MustParse("128Mi")
+			limitsMem := resource.MustParse("256Mi")
+
+			pod := memqosMakePod("memqos-factor-update", f.Namespace.Name,
+				v1.ResourceList{
+					v1.ResourceMemory: requestsMem,
+					v1.ResourceCPU:    resource.MustParse("50m"),
+				},
+				v1.ResourceList{
+					v1.ResourceMemory: limitsMem,
+					v1.ResourceCPU:    resource.MustParse("100m"),
+				},
+			)
+			pod.Spec.Containers[0].ResizePolicy = []v1.ContainerResizePolicy{
+				{ResourceName: v1.ResourceMemory, RestartPolicy: v1.NotRequired},
+				{ResourceName: v1.ResourceCPU, RestartPolicy: v1.NotRequired},
+			}
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+			containerCgroupPath := memqosGetContainerCgroupPath(podCgroupPath, pod.Status.ContainerStatuses[0].ContainerID, cgroupDriver)
+
+			memHigh, err := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryHigh)
+			framework.ExpectNoError(err)
+			framework.Logf("memory.high with nil factor: %d (expect max/-1)", memHigh)
+			gomega.Expect(memHigh).To(gomega.Equal(int64(-1)),
+				"memory.high should be max when memoryThrottlingFactor is nil")
+
+			ginkgo.By("Restarting kubelet with memoryThrottlingFactor=0.9")
+			throttlingFactor := 0.9
+			configureMemoryQoS(ctx, throttlingFactor)
+
+			memHighStale, err := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryHigh)
+			framework.ExpectNoError(err)
+			framework.Logf("memory.high after setting factor=0.9 (stale): %d (expect max/-1)", memHighStale)
+			gomega.Expect(memHighStale).To(gomega.Equal(int64(-1)),
+				"memory.high should still be max before resize (no reconciliation for config-only changes)")
+
+			ginkgo.By("Resizing the container to trigger updateContainerResources")
+			pod, err = f.ClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			framework.ExpectNoError(err)
+
+			newRequestsMem := resource.MustParse("160Mi")
+			newLimitsMem := resource.MustParse("320Mi")
+			pod.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = newRequestsMem
+			pod.Spec.Containers[0].Resources.Limits[v1.ResourceMemory] = newLimitsMem
+			_, err = f.ClientSet.CoreV1().Pods(pod.Namespace).UpdateResize(ctx, pod.Name, pod, metav1.UpdateOptions{})
+			framework.ExpectNoError(err)
+
+			expected := memqosExpectedMemoryHigh(newRequestsMem.Value(), newLimitsMem.Value(), throttlingFactor)
+			gomega.Eventually(ctx, func() int64 {
+				val, _ := memqosReadCgroupInt64(containerCgroupPath, cgroupMemoryHigh)
+				return val
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(gomega.Equal(expected),
+				"memory.high should be set using formula after resize with memoryThrottlingFactor=0.9")
 		})
 
 		ginkgo.It("should not clobber other cgroup values when clearing stale memory protection at startup", func(ctx context.Context) {
@@ -734,6 +1017,7 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				newCfg.FeatureGates = make(map[string]bool)
 			}
 			newCfg.FeatureGates["MemoryQoS"] = false
+			newCfg.FeatureGates["NodeMemoryReservationPolicy"] = false
 			newCfg.MemoryReservationPolicy = kubeletconfig.NoneMemoryReservationPolicy
 			updateKubeletConfig(ctx, f, newCfg, true)
 
@@ -893,6 +1177,95 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 			framework.Logf("Policy=TieredReservation: pod memory.low=%d, expected=%d", podMemMin, requestsMem.Value())
 			gomega.Expect(podMemMin).To(gomega.Equal(requestsMem.Value()))
 		})
+
+		ginkgo.DescribeTable("should reconcile QoS memory protection when switching", func(ctx context.Context, policy kubeletconfig.MemoryReservationPolicy, wantPodMemoryLow int64) {
+			cfg := newMemoryQoSConfig(policy)
+			cfg.FeatureGates["NodeMemoryReservationPolicy"] = true
+			updateKubeletConfig(ctx, f, cfg, true)
+
+			requestsMem := resource.MustParse("128Mi")
+			resources := v1.ResourceList{
+				v1.ResourceMemory: requestsMem,
+				v1.ResourceCPU:    resource.MustParse("100m"),
+			}
+			pod := memqosMakePod("memqos-"+strings.ToLower(string(policy))+"-to-tiered", f.Namespace.Name, resources, resources)
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+			gomega.Expect(pod.Status.QOSClass).To(gomega.Equal(v1.PodQOSGuaranteed))
+
+			burstableRequestsMem := resource.MustParse("64Mi")
+			burstablePod := memqosMakePod(pod.Name+"-burstable", f.Namespace.Name,
+				v1.ResourceList{v1.ResourceMemory: burstableRequestsMem},
+				v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+			)
+			burstablePod = e2epod.NewPodClient(f).CreateSync(ctx, burstablePod)
+			gomega.Expect(burstablePod.Status.QOSClass).To(gomega.Equal(v1.PodQOSBurstable))
+
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+			containerCgroupPath := memqosGetContainerCgroupPath(podCgroupPath, pod.Status.ContainerStatuses[0].ContainerID, cgroupDriver)
+			kubepodsCgroupPath := filepath.Join(cgroupRoot, "kubepods")
+			burstableCgroupPath := filepath.Join(kubepodsCgroupPath, "burstable")
+			if cgroupDriver == "systemd" {
+				kubepodsCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice")
+				burstableCgroupPath = filepath.Join(kubepodsCgroupPath, "kubepods-burstable.slice")
+			}
+
+			ginkgo.By("Verifying memory protection under the initial policy")
+			gomega.Eventually(ctx, func(g gomega.Gomega) {
+				memoryLow, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryLow)
+				g.Expect(err).To(gomega.Succeed())
+				if policy == kubeletconfig.SoftMemoryReservationPolicy {
+					g.Expect(memoryLow).To(gomega.BeNumerically(">=", requestsMem.Value()+burstableRequestsMem.Value()),
+						"Soft should cover both test pods in kubepods memory.low")
+				} else {
+					g.Expect(memoryLow).To(gomega.Equal(int64(0)), "None should clear kubepods memory.low")
+				}
+				for _, path := range []string{kubepodsCgroupPath, podCgroupPath, containerCgroupPath} {
+					memoryMin, err := memqosReadCgroupInt64(path, cgroupMemoryMin)
+					g.Expect(err).To(gomega.Succeed())
+					g.Expect(memoryMin).To(gomega.Equal(int64(0)), "memory.min at %s under %s", path, policy)
+				}
+				for _, path := range []string{podCgroupPath, containerCgroupPath} {
+					memoryLow, err := memqosReadCgroupInt64(path, cgroupMemoryLow)
+					g.Expect(err).To(gomega.Succeed())
+					g.Expect(memoryLow).To(gomega.Equal(wantPodMemoryLow), "memory.low at %s under %s", path, policy)
+				}
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(gomega.Succeed())
+
+			ginkgo.By("Switching to TieredReservation")
+			cfg.MemoryReservationPolicy = kubeletconfig.TieredReservationMemoryReservationPolicy
+			updateKubeletConfig(ctx, f, cfg, true)
+
+			ginkgo.By("Verifying QoS-level memory protection follows TieredReservation")
+			gomega.Eventually(ctx, func(g gomega.Gomega) {
+				memoryMin, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
+				g.Expect(err).To(gomega.Succeed())
+
+				g.Expect(memoryMin).To(gomega.BeNumerically(">=", requestsMem.Value()),
+					"TieredReservation should cover the test Guaranteed request in kubepods memory.min")
+				memoryLow, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryLow)
+				g.Expect(err).To(gomega.Succeed())
+				burstableMemoryLow, err := memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
+				g.Expect(err).To(gomega.Succeed())
+				g.Expect(burstableMemoryLow).To(gomega.BeNumerically(">=", burstableRequestsMem.Value()),
+					"TieredReservation should cover the test Burstable request in Burstable QoS memory.low")
+				g.Expect(memoryLow).To(gomega.Equal(burstableMemoryLow),
+					"TieredReservation should set the same memory.low on kubepods and Burstable QoS cgroups")
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(gomega.Succeed())
+
+			ginkgo.By("Verifying existing Guaranteed pod cgroups are not reconciled")
+			// Pod and container cgroups retain their creation-time protection until the pod is recreated.
+			for _, path := range []string{podCgroupPath, containerCgroupPath} {
+				memoryMin, err := memqosReadCgroupInt64(path, cgroupMemoryMin)
+				framework.ExpectNoError(err)
+				memoryLow, err := memqosReadCgroupInt64(path, cgroupMemoryLow)
+				framework.ExpectNoError(err)
+				gomega.Expect(memoryMin).To(gomega.Equal(int64(0)), "memory.min at %s after switching from %s", path, policy)
+				gomega.Expect(memoryLow).To(gomega.Equal(wantPodMemoryLow), "memory.low at %s after switching from %s", path, policy)
+			}
+		},
+			ginkgo.Entry("from Soft to TieredReservation", kubeletconfig.SoftMemoryReservationPolicy, int64(128*1024*1024)),
+			ginkgo.Entry("from None to TieredReservation", kubeletconfig.NoneMemoryReservationPolicy, int64(0)),
+		)
 
 		ginkgo.It("should clear memory protection at QoS level when switching from TieredReservation to None", func(ctx context.Context) {
 			configureMemoryQoSWithPolicy(ctx, 0.9, kubeletconfig.TieredReservationMemoryReservationPolicy)
@@ -1178,6 +1551,7 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				newCfg.FeatureGates = make(map[string]bool)
 			}
 			newCfg.FeatureGates["MemoryQoS"] = false
+			newCfg.FeatureGates["NodeMemoryReservationPolicy"] = false
 			newCfg.MemoryReservationPolicy = kubeletconfig.NoneMemoryReservationPolicy
 			framework.ExpectNoError(e2enodekubelet.WriteKubeletConfigFile(newCfg))
 			restartKubelet(ctx, true)
@@ -1189,6 +1563,62 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(
 				gomega.Equal(memLowBefore),
 				"container-level memory.low persists after rollback (CRI limitation)")
+		})
+	})
+
+	f.Describe("IPPR resize with memory protection", func() {
+		ginkgo.AfterEach(func(ctx context.Context) { restoreConfig(ctx) })
+
+		ginkgo.It("should update pod-level memory.low after Burstable pod resize", func(ctx context.Context) {
+			configureMemoryQoSWithPolicy(ctx, 0.9, kubeletconfig.TieredReservationMemoryReservationPolicy)
+
+			initialRequest := resource.MustParse("128Mi")
+			initialLimit := resource.MustParse("256Mi")
+			pod := memqosMakePod("memqos-resize-protection", f.Namespace.Name,
+				v1.ResourceList{
+					v1.ResourceMemory: initialRequest,
+					v1.ResourceCPU:    resource.MustParse("50m"),
+				},
+				v1.ResourceList{
+					v1.ResourceMemory: initialLimit,
+					v1.ResourceCPU:    resource.MustParse("100m"),
+				},
+			)
+			pod.Spec.Containers[0].ResizePolicy = []v1.ContainerResizePolicy{
+				{ResourceName: v1.ResourceMemory, RestartPolicy: v1.NotRequired},
+				{ResourceName: v1.ResourceCPU, RestartPolicy: v1.NotRequired},
+			}
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, pod)
+
+			podCgroupPath := memqosGetPodCgroupPath(pod, cgroupDriver)
+			gomega.Expect(podCgroupPath).NotTo(gomega.BeEmpty())
+
+			ginkgo.By("Verifying initial memory.low matches request")
+			podMemLow, err := memqosReadCgroupInt64(podCgroupPath, cgroupMemoryLow)
+			framework.ExpectNoError(err)
+			framework.Logf("Pod memory.low before resize: got=%d, expected=%d", podMemLow, initialRequest.Value())
+			gomega.Expect(podMemLow).To(gomega.Equal(initialRequest.Value()),
+				"pod memory.low should equal initial request before resize")
+
+			ginkgo.By("Resizing memory request and limit via IPPR")
+			pod, err = f.ClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			framework.ExpectNoError(err)
+
+			newRequest := resource.MustParse("192Mi")
+			newLimit := resource.MustParse("384Mi")
+			pod.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = newRequest
+			pod.Spec.Containers[0].Resources.Limits[v1.ResourceMemory] = newLimit
+			_, err = f.ClientSet.CoreV1().Pods(pod.Namespace).UpdateResize(ctx, pod.Name, pod, metav1.UpdateOptions{})
+			framework.ExpectNoError(err)
+
+			ginkgo.By("Verifying pod-level memory.low updated to new request")
+			gomega.Eventually(ctx, func() int64 {
+				val, _ := memqosReadCgroupInt64(podCgroupPath, cgroupMemoryLow)
+				framework.Logf("Pod memory.low after resize: got=%d, expected=%d", val, newRequest.Value())
+				return val
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(
+				gomega.Equal(newRequest.Value()),
+				"pod memory.low should update to new request after IPPR resize")
 		})
 	})
 })

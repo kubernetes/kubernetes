@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package otelhttp // import "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+package otelhttp
 
 import (
 	"context"
@@ -18,8 +18,8 @@ import (
 // ScopeName is the instrumentation scope name.
 const ScopeName = "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
-// config represents the configuration options available for the http.Handler
-// and http.Transport types.
+// config represents the configuration options available for HTTP handlers
+// and the transport returned by NewTransport.
 type config struct {
 	ServerName        string
 	Tracer            trace.Tracer
@@ -29,6 +29,7 @@ type config struct {
 	PublicEndpointFn  func(*http.Request) bool
 	ReadEvent         bool
 	WriteEvent        bool
+	RouteTracking     bool
 	Filters           []Filter
 	SpanNameFormatter func(string, *http.Request) string
 	ClientTrace       func(context.Context) *httptrace.ClientTrace
@@ -113,19 +114,18 @@ func WithPropagators(ps propagation.TextMapPropagator) Option {
 }
 
 // WithSpanOptions configures an additional set of
-// trace.SpanOptions, which are applied to each new span.
+// [trace.SpanStartOption] values, which are applied to each new span.
 func WithSpanOptions(opts ...trace.SpanStartOption) Option {
 	return optionFunc(func(c *config) {
 		c.SpanStartOptions = append(c.SpanStartOptions, opts...)
 	})
 }
 
-// WithFilter adds a filter to the list of filters used by the handler.
-// If any filter indicates to exclude a request then the request will not be
-// traced. All filters must allow a request to be traced for a Span to be created.
-// If no filters are provided then all requests are traced.
-// Filters will be invoked for each processed request, it is advised to make them
-// simple and fast.
+// WithFilter adds a filter to the list of filters used by the handler and transport.
+// If any filter rejects a request, the request will not be instrumented.
+// All filters must accept a request for telemetry to be recorded.
+// If no filters are provided, all requests are instrumented.
+// Filters are invoked for each processed request, so they should be simple and fast.
 func WithFilter(f Filter) Option {
 	return optionFunc(func(c *config) {
 		c.Filters = append(c.Filters, f)
@@ -143,14 +143,15 @@ const (
 )
 
 // WithMessageEvents configures the Handler to record the specified events
-// (span.AddEvent) on spans. By default only summary attributes are added at the
-// end of the request.
+// (span.AddEvent) on spans. By default, no read or write events are recorded.
 //
 // Valid events are:
-//   - ReadEvents: Record the number of bytes read after every http.Request.Body.Read
-//     using the ReadBytesKey
-//   - WriteEvents: Record the number of bytes written after every http.ResponeWriter.Write
-//     using the WriteBytesKey
+//   - ReadEvents: Record a "read" span event after every http.Request.Body.Read.
+//   - WriteEvents: Record a "write" span event after every http.ResponseWriter.Write.
+//
+// The events do not include per-call byte-count attributes. Total request and
+// response body sizes are recorded on the span according to HTTP semantic
+// conventions.
 func WithMessageEvents(events ...Event) Option {
 	return optionFunc(func(c *config) {
 		for _, e := range events {
@@ -177,7 +178,7 @@ func WithSpanNameFormatter(f func(operation string, r *http.Request) string) Opt
 }
 
 // WithClientTrace takes a function that returns client trace instance that will be
-// applied to the requests sent through the otelhttp Transport.
+// applied to the requests sent through the transport returned by NewTransport.
 func WithClientTrace(f func(context.Context) *httptrace.ClientTrace) Option {
 	return optionFunc(func(c *config) {
 		c.ClientTrace = f
@@ -186,6 +187,9 @@ func WithClientTrace(f func(context.Context) *httptrace.ClientTrace) Option {
 
 // WithServerName returns an Option that sets the name of the (virtual) server
 // handling requests.
+//
+// It is the only source of the server.address and server.port attributes on
+// server metrics. The client-supplied Host header is never used for them.
 func WithServerName(server string) Option {
 	return optionFunc(func(c *config) {
 		c.ServerName = server
@@ -200,5 +204,14 @@ func WithServerName(server string) Option {
 func WithMetricAttributesFn(metricAttributesFn func(r *http.Request) []attribute.KeyValue) Option {
 	return optionFunc(func(c *config) {
 		c.MetricAttributesFn = metricAttributesFn
+	})
+}
+
+// WithRouteTracking enables [RouteMiddleware] to record matched routes on the
+// server span and metrics created by [NewHandler] or [NewMiddleware] when
+// intervening middleware copies the request.
+func WithRouteTracking() Option {
+	return optionFunc(func(c *config) {
+		c.RouteTracking = true
 	})
 }

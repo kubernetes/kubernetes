@@ -19,16 +19,16 @@ package pod
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/component-base/featuregate"
 
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
@@ -936,12 +936,40 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 			},
 		},
 		Status: api.PodStatus{
-			NodeAllocatableResourceClaimStatuses: []api.NodeAllocatableResourceClaimStatus{
+			ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
 				{
-					ResourceClaimName: "node-allocatable-claim",
-					Resources: map[api.ResourceName]resource.Quantity{
-						api.ResourceMemory: resource.MustParse("100Mi"),
+					ContainerName: "",
+					Requests:      api.ResourceList{api.ResourceMemory: resource.MustParse("100Mi")},
+					Limits:        api.ResourceList{api.ResourceMemory: resource.MustParse("100Mi")},
+				},
+			},
+		},
+	}
+
+	podWithDRANodeAllocatableResourceStatusOverhead := &api.Pod{
+		Spec: api.PodSpec{
+			Containers: []api.Container{
+				{
+					Resources: api.ResourceRequirements{
+						Claims: []api.ResourceClaim{{Name: "my-claim"}},
 					},
+				},
+			},
+			InitContainers:      []api.Container{{}},
+			EphemeralContainers: []api.EphemeralContainer{{}},
+			ResourceClaims: []api.PodResourceClaim{
+				{
+					Name:              "my-claim",
+					ResourceClaimName: &resourceClaimName,
+				},
+			},
+		},
+		Status: api.PodStatus{
+			ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      api.ResourceList{api.ResourceMemory: resource.MustParse("100Mi")},
+					Limits:        api.ResourceList{api.ResourceMemory: resource.MustParse("100Mi")},
 				},
 			},
 		},
@@ -971,7 +999,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 
 	testcases := []struct {
 		description                      string
-		enabled                          bool
 		extendedEnabled                  bool
 		enableDRANodeAllocatableResouces bool
 		oldPod                           *api.Pod
@@ -979,105 +1006,44 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		wantPod                          *api.Pod
 	}{
 		{
-			description: "old with claims / new with claims / disabled",
+			description: "old with claims / new with claims",
 			oldPod:      podWithClaims,
 			newPod:      podWithClaims,
 			wantPod:     podWithClaims,
 		},
 		{
-			description: "old without claims / new with claims / disabled",
-			oldPod:      podWithoutClaims,
-			newPod:      podWithClaims,
-			wantPod:     podWithoutClaims,
-		},
-		{
-			description: "no old pod/ new with claims / disabled",
-			oldPod:      noPod,
-			newPod:      podWithClaims,
-			wantPod:     podWithoutClaims,
-		},
-
-		{
-			description: "old with claims / new without claims / disabled",
-			oldPod:      podWithClaims,
-			newPod:      podWithoutClaims,
-			wantPod:     podWithoutClaims,
-		},
-		{
-			description: "old without claims / new without claims / disabled",
-			oldPod:      podWithoutClaims,
-			newPod:      podWithoutClaims,
-			wantPod:     podWithoutClaims,
-		},
-		{
-			description: "no old pod/ new without claims / disabled",
-			oldPod:      noPod,
-			newPod:      podWithoutClaims,
-			wantPod:     podWithoutClaims,
-		},
-
-		{
-			description: "old with claims / new with claims / enabled",
-			enabled:     true,
-			oldPod:      podWithClaims,
-			newPod:      podWithClaims,
-			wantPod:     podWithClaims,
-		},
-		{
-			description: "old without claims / new with claims / enabled",
-			enabled:     true,
+			description: "old without claims / new with claims",
 			oldPod:      podWithoutClaims,
 			newPod:      podWithClaims,
 			wantPod:     podWithClaims,
 		},
 		{
-			description: "no old pod/ new with claims / enabled",
-			enabled:     true,
+			description: "no old pod / new with claims",
 			oldPod:      noPod,
 			newPod:      podWithClaims,
 			wantPod:     podWithClaims,
 		},
 
 		{
-			description: "old with claims / new without claims / enabled",
-			enabled:     true,
+			description: "old with claims / new without claims",
 			oldPod:      podWithClaims,
 			newPod:      podWithoutClaims,
 			wantPod:     podWithoutClaims,
 		},
 		{
-			description: "old without claims / new without claims / enabled",
-			enabled:     true,
+			description: "old without claims / new without claims",
 			oldPod:      podWithoutClaims,
 			newPod:      podWithoutClaims,
 			wantPod:     podWithoutClaims,
 		},
 		{
-			description: "no old pod/ new without claims / enabled",
-			enabled:     true,
+			description: "no old pod / new without claims",
 			oldPod:      noPod,
 			newPod:      podWithoutClaims,
 			wantPod:     podWithoutClaims,
-		},
-		{
-			description:     "extended resource / no old pod/ new with extended resource / disabled",
-			enabled:         false,
-			extendedEnabled: false,
-			oldPod:          noPod,
-			newPod:          podWithExtendedResource,
-			wantPod:         podWithoutClaims,
-		},
-		{
-			description:     "extended resource / old without claim / new with extended resource / disabled",
-			enabled:         false,
-			extendedEnabled: false,
-			oldPod:          podWithoutClaims,
-			newPod:          podWithExtendedResource,
-			wantPod:         podWithoutClaims,
 		},
 		{
 			description:     "extended resource / no old pod/ new with extended resource / extended disabled only",
-			enabled:         true,
 			extendedEnabled: false,
 			oldPod:          noPod,
 			newPod:          podWithExtendedResource,
@@ -1085,7 +1051,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:     "extended resource / old without claim / new with extended resource / extended disabled only",
-			enabled:         true,
 			extendedEnabled: false,
 			oldPod:          podWithoutClaims,
 			newPod:          podWithExtendedResource,
@@ -1093,7 +1058,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:     "extended resource / no old pod/ new with extended resource / enabled",
-			enabled:         true,
 			extendedEnabled: true,
 			oldPod:          noPod,
 			newPod:          podWithExtendedResource,
@@ -1101,7 +1065,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:     "extended resource / old without claim / new with extended resource / enabled",
-			enabled:         true,
 			extendedEnabled: true,
 			oldPod:          podWithoutClaims,
 			newPod:          podWithExtendedResource,
@@ -1109,7 +1072,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:                      "DRA node allocatable resources / no old pod / new with DRA node allocatable resource / disabled",
-			enabled:                          true,
 			enableDRANodeAllocatableResouces: false,
 			oldPod:                           noPod,
 			newPod:                           podWithDRANodeAllocatableResourceStatus,
@@ -1117,7 +1079,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:                      "DRA node allocatable resources / no old pod / new with DRA node allocatable resource / enabled",
-			enabled:                          true,
 			enableDRANodeAllocatableResouces: true,
 			oldPod:                           noPod,
 			newPod:                           podWithDRANodeAllocatableResourceStatus,
@@ -1125,7 +1086,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:                      "DRA node allocatable resources / old without node allocatable resource status / new with node allocatable resource status / disabled",
-			enabled:                          true,
 			enableDRANodeAllocatableResouces: false,
 			oldPod:                           podWithoutDRANodeAllocatableResourceStatus,
 			newPod:                           podWithDRANodeAllocatableResourceStatus,
@@ -1133,24 +1093,48 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 		},
 		{
 			description:                      "DRA node allocatable resources / old without node allocatable resource status / new with node allocatable resource status / enabled",
-			enabled:                          true,
 			enableDRANodeAllocatableResouces: true,
 			oldPod:                           podWithoutDRANodeAllocatableResourceStatus,
 			newPod:                           podWithDRANodeAllocatableResourceStatus,
 			wantPod:                          podWithDRANodeAllocatableResourceStatus,
 		},
+		{
+			description:                      "DRA node allocatable resources (overhead) / no old pod / new with DRA node allocatable resource (overhead) / disabled",
+			enableDRANodeAllocatableResouces: false,
+			oldPod:                           noPod,
+			newPod:                           podWithDRANodeAllocatableResourceStatusOverhead,
+			wantPod:                          podWithoutDRANodeAllocatableResourceStatus,
+		},
+		{
+			description:                      "DRA node allocatable resources (overhead) / no old pod / new with DRA node allocatable resource (overhead) / enabled",
+			enableDRANodeAllocatableResouces: true,
+			oldPod:                           noPod,
+			newPod:                           podWithDRANodeAllocatableResourceStatusOverhead,
+			wantPod:                          podWithDRANodeAllocatableResourceStatusOverhead,
+		},
+		{
+			description:                      "DRA node allocatable resources (overhead) / old without node allocatable resource status / new with node allocatable resource (overhead) status / disabled",
+			enableDRANodeAllocatableResouces: false,
+			oldPod:                           podWithoutDRANodeAllocatableResourceStatus,
+			newPod:                           podWithDRANodeAllocatableResourceStatusOverhead,
+			wantPod:                          podWithoutDRANodeAllocatableResourceStatus,
+		},
+		{
+			description:                      "DRA node allocatable resources (overhead) / old without node allocatable resource status / new with node allocatable resource (overhead) status / enabled",
+			enableDRANodeAllocatableResouces: true,
+			oldPod:                           podWithoutDRANodeAllocatableResourceStatus,
+			newPod:                           podWithDRANodeAllocatableResourceStatusOverhead,
+			wantPod:                          podWithDRANodeAllocatableResourceStatusOverhead,
+		},
 	}
 
 	for _, tc := range testcases {
 		t.Run(tc.description, func(t *testing.T) {
-			if !tc.enabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-			} else if !tc.extendedEnabled {
+			if !tc.extendedEnabled {
 				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
 			}
 			overrides := featuregatetesting.FeatureOverrides{
-				features.DynamicResourceAllocation: tc.enabled,
-				features.DRAExtendedResource:       tc.extendedEnabled,
+				features.DRAExtendedResource: tc.extendedEnabled,
 			}
 			if tc.enableDRANodeAllocatableResouces {
 				overrides[features.DRANodeAllocatableResources] = true
@@ -1169,55 +1153,6 @@ func TestDropDynamicResourceAllocation(t *testing.T) {
 
 			if diff := cmp.Diff(wantPod, newPod); diff != "" {
 				t.Errorf("new pod changed (- want, + got): %s", diff)
-			}
-		})
-	}
-}
-
-func TestValidatePodDeletionCostOption(t *testing.T) {
-	testCases := []struct {
-		name                            string
-		oldPodMeta                      *metav1.ObjectMeta
-		featureEnabled                  bool
-		wantAllowInvalidPodDeletionCost bool
-	}{
-		{
-			name:                            "CreateFeatureEnabled",
-			featureEnabled:                  true,
-			wantAllowInvalidPodDeletionCost: false,
-		},
-		{
-			name:                            "CreateFeatureDisabled",
-			featureEnabled:                  false,
-			wantAllowInvalidPodDeletionCost: true,
-		},
-		{
-			name:                            "UpdateFeatureDisabled",
-			oldPodMeta:                      &metav1.ObjectMeta{Annotations: map[string]string{api.PodDeletionCost: "100"}},
-			featureEnabled:                  false,
-			wantAllowInvalidPodDeletionCost: true,
-		},
-		{
-			name:                            "UpdateFeatureEnabledValidOldValue",
-			oldPodMeta:                      &metav1.ObjectMeta{Annotations: map[string]string{api.PodDeletionCost: "100"}},
-			featureEnabled:                  true,
-			wantAllowInvalidPodDeletionCost: false,
-		},
-		{
-			name:                            "UpdateFeatureEnabledValidOldValue",
-			oldPodMeta:                      &metav1.ObjectMeta{Annotations: map[string]string{api.PodDeletionCost: "invalid-value"}},
-			featureEnabled:                  true,
-			wantAllowInvalidPodDeletionCost: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodDeletionCost, tc.featureEnabled)
-			// The new pod doesn't impact the outcome.
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(nil, nil, nil, tc.oldPodMeta)
-			if tc.wantAllowInvalidPodDeletionCost != gotOptions.AllowInvalidPodDeletionCost {
-				t.Errorf("unexpected diff, want: %v, got: %v", tc.wantAllowInvalidPodDeletionCost, gotOptions.AllowInvalidPodDeletionCost)
 			}
 		})
 	}
@@ -1288,90 +1223,6 @@ func makeHostIPs(ips ...string) []api.HostIP {
 		ret = append(ret, api.HostIP{IP: ip})
 	}
 	return ret
-}
-
-func TestDropDisabledPodStatusFields_ObservedGeneration(t *testing.T) {
-	now := metav1.NewTime(time.Now())
-
-	podWithObservedGen := func() *api.PodStatus {
-		return &api.PodStatus{
-			ObservedGeneration: 1,
-			Conditions: []api.PodCondition{{
-				LastProbeTime:      now,
-				LastTransitionTime: now,
-			}},
-		}
-	}
-	podWithObservedGenInConditions := func() *api.PodStatus {
-		return &api.PodStatus{
-			Conditions: []api.PodCondition{{
-				LastProbeTime:      now,
-				LastTransitionTime: now,
-				ObservedGeneration: 1,
-			}},
-		}
-	}
-
-	podWithoutObservedGen := func() *api.PodStatus {
-		return &api.PodStatus{
-			Conditions: []api.PodCondition{{
-				LastProbeTime:      now,
-				LastTransitionTime: now,
-			}},
-		}
-	}
-
-	tests := []struct {
-		name          string
-		podStatus     *api.PodStatus
-		oldPodStatus  *api.PodStatus
-		wantPodStatus *api.PodStatus
-	}{
-		{
-			name:          "old=without, new=without / feature gate on",
-			oldPodStatus:  podWithoutObservedGen(),
-			podStatus:     podWithoutObservedGen(),
-			wantPodStatus: podWithoutObservedGen(),
-		},
-		{
-			name:          "old=with, new=without / feature gate on",
-			oldPodStatus:  podWithObservedGen(),
-			podStatus:     podWithoutObservedGen(),
-			wantPodStatus: podWithoutObservedGen(),
-		},
-		{
-			name:          "old=with, new=with / feature gate on",
-			oldPodStatus:  podWithObservedGen(),
-			podStatus:     podWithObservedGen(),
-			wantPodStatus: podWithObservedGen(),
-		},
-		{
-			name:          "old=without, new=withInConditions / feature gate on",
-			oldPodStatus:  podWithoutObservedGen(),
-			podStatus:     podWithObservedGenInConditions(),
-			wantPodStatus: podWithObservedGenInConditions(),
-		},
-		{
-			name:          "old=withInConditions, new=without / feature gate on",
-			oldPodStatus:  podWithObservedGenInConditions(),
-			podStatus:     podWithoutObservedGen(),
-			wantPodStatus: podWithoutObservedGen(),
-		},
-		{
-			name:          "old=withInConditions, new=withInCondtions / feature gate on",
-			oldPodStatus:  podWithObservedGenInConditions(),
-			podStatus:     podWithObservedGenInConditions(),
-			wantPodStatus: podWithObservedGenInConditions(),
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dropDisabledPodStatusFields(tt.podStatus, tt.oldPodStatus, &api.PodSpec{}, &api.PodSpec{})
-			if !reflect.DeepEqual(tt.podStatus, tt.wantPodStatus) {
-				t.Errorf("dropDisabledStatusFields() = %v, want %v", tt.podStatus, tt.wantPodStatus)
-			}
-		})
-	}
 }
 
 func TestDropNodeInclusionPolicyFields(t *testing.T) {
@@ -1622,864 +1473,6 @@ func TestDropNodeInclusionPolicyFields(t *testing.T) {
 	}
 }
 
-func Test_dropDisabledMatchLabelKeysFieldInPodAffinity(t *testing.T) {
-	tests := []struct {
-		name        string
-		enabled     bool
-		podSpec     *api.PodSpec
-		oldPodSpec  *api.PodSpec
-		wantPodSpec *api.PodSpec
-	}{
-		{
-			name:    "[PodAffinity/required] feature disabled, both pods don't use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/required] feature disabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/required] feature disabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{{}},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/required] feature disabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/required] feature enabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/required] feature enabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/required] feature enabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature disabled, both pods don't use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature disabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature disabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{{}},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature disabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature enabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature enabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAffinity/preferred] feature enabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAffinity: &api.PodAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature disabled, both pods don't use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature disabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature disabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{{}},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature disabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature enabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature enabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/required] feature enabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-							{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-						},
-					},
-				},
-			},
-		},
-
-		{
-			name:    "[PodAntiAffinity/preferred] feature disabled, both pods don't use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/preferred] feature disabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/preferred] feature disabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{{}},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/preferred] feature disabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/preferred] feature enabled, only old pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/preferred] feature enabled, only current pod uses MatchLabelKeys/MismatchLabelKeys field",
-			enabled: true,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:    "[PodAntiAffinity/preferred] feature enabled, both pods use MatchLabelKeys/MismatchLabelKeys fields",
-			enabled: false,
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			podSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-			wantPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					PodAntiAffinity: &api.PodAntiAffinity{
-						PreferredDuringSchedulingIgnoredDuringExecution: []api.WeightedPodAffinityTerm{
-							{
-								PodAffinityTerm: api.PodAffinityTerm{MatchLabelKeys: []string{"foo"}, MismatchLabelKeys: []string{"foo"}},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if !test.enabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.32"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MatchLabelKeysInPodAffinity, false)
-			}
-
-			dropDisabledFields(test.podSpec, nil, test.oldPodSpec, nil)
-			if diff := cmp.Diff(test.wantPodSpec, test.podSpec); diff != "" {
-				t.Errorf("unexpected pod spec (-want, +got):\n%s", diff)
-			}
-		})
-	}
-}
-
 func Test_dropDisabledMatchLabelKeysFieldInTopologySpread(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -2621,25 +1614,20 @@ func TestDropHostUsers(t *testing.T) {
 
 	podWithoutHostUsers := func() *api.Pod {
 		return &api.Pod{
-			Spec: api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{}},
+			Spec: api.PodSpec{},
 		}
 	}
 	podWithHostUsersFalse := func() *api.Pod {
 		return &api.Pod{
 			Spec: api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &falseVar,
-				},
+				HostUsers: &falseVar,
 			},
 		}
 	}
 	podWithHostUsersTrue := func() *api.Pod {
 		return &api.Pod{
 			Spec: api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &trueVar,
-				},
+				HostUsers: &trueVar,
 			},
 		}
 	}
@@ -2716,340 +1704,90 @@ func TestDropHostUsers(t *testing.T) {
 
 }
 
-func TestValidateTopologySpreadConstraintLabelSelectorOption(t *testing.T) {
-	testCases := []struct {
-		name       string
-		oldPodSpec *api.PodSpec
-		wantOption bool
-	}{
-		{
-			name:       "Create",
-			wantOption: false,
-		},
-		{
-			name: "UpdateInvalidLabelSelector",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{
-					{
-						LabelSelector: &metav1.LabelSelector{
-							MatchLabels: map[string]string{"NoUppercaseOrSpecialCharsLike=Equals": "foo"},
-						},
-					},
-				},
-			},
-			wantOption: true,
-		},
-		{
-			name: "UpdateValidLabelSelector",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{
-					{
-						LabelSelector: &metav1.LabelSelector{
-							MatchLabels: map[string]string{"foo": "foo"},
-						},
-					},
-				},
-			},
-			wantOption: false,
-		},
-		{
-			name: "UpdateEmptyLabelSelector",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{
-					{
-						LabelSelector: nil,
-					},
-				},
-			},
-			wantOption: false,
-		},
+func TestDropGRPCContainerProbeTLS(t *testing.T) {
+	grpcProbeModeTLS := func() *api.GRPCProbeMode {
+		mode := api.GRPCProbeModeTLS
+		return &mode
 	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Pod meta doesn't impact the outcome.
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.AllowInvalidTopologySpreadConstraintLabelSelector {
-				t.Errorf("Got AllowInvalidLabelValueInSelector=%t, want %t", gotOptions.AllowInvalidTopologySpreadConstraintLabelSelector, tc.wantOption)
-			}
-		})
-	}
-}
-
-func TestOldPodViolatesMatchLabelKeysValidationOption(t *testing.T) {
-	testCases := []struct {
-		name                               string
-		oldPodSpec                         *api.PodSpec
-		matchLabelKeysEnabled              bool
-		matchLabelKeysSelectorMergeEnabled bool
-		wantOption                         bool
-	}{
-		{
-			name:                               "Create",
-			oldPodSpec:                         &api.PodSpec{},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: true,
-			wantOption:                         false,
-		},
-		{
-			name: "UpdateInvalidMatchLabelKeys",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value1"},
-							},
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value2", "value3"},
-							},
-						},
-					},
-				}},
+	grpcTLSProbe := func() *api.Probe {
+		return &api.Probe{
+			ProbeHandler: api.ProbeHandler{
+				GRPC: &api.GRPCAction{Port: 8443, Mode: grpcProbeModeTLS()},
 			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: true,
-			wantOption:                         true,
-		},
-		{
-			name: "UpdateValidMatchLabelKeys",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value1"},
-							},
-						},
-					},
-				}},
-			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: true,
-			wantOption:                         false,
-		},
+		}
 	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.MatchLabelKeysInPodTopologySpread:              tc.matchLabelKeysEnabled,
-				features.MatchLabelKeysInPodTopologySpreadSelectorMerge: tc.matchLabelKeysSelectorMergeEnabled,
-			})
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.OldPodViolatesMatchLabelKeysValidation {
-				t.Errorf("Got OldPodViolatesMatchLabelKeysValidation=%t, want %t", gotOptions.OldPodViolatesMatchLabelKeysValidation, tc.wantOption)
-			}
-		})
-	}
-}
-
-func TestOldPodViolatesLegacyMatchLabelKeysValidationOption(t *testing.T) {
-	testCases := []struct {
-		name                               string
-		oldPodSpec                         *api.PodSpec
-		matchLabelKeysEnabled              bool
-		matchLabelKeysSelectorMergeEnabled bool
-		wantOption                         bool
-	}{
-		{
-			name:                               "Create",
-			oldPodSpec:                         &api.PodSpec{},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: false,
-			wantOption:                         false,
-		},
-		{
-			name: "UpdateInvalidMatchLabelKeys",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector: &metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "foo",
-								Operator: metav1.LabelSelectorOpNotIn,
-								Values:   []string{"value1"},
-							},
-						},
-					},
-				}},
+	grpcNoTLSProbe := func() *api.Probe {
+		return &api.Probe{
+			ProbeHandler: api.ProbeHandler{
+				GRPC: &api.GRPCAction{Port: 8443},
 			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: false,
-			wantOption:                         true,
-		},
-		{
-			name: "UpdateValidMatchLabelKeys",
-			oldPodSpec: &api.PodSpec{
-				TopologySpreadConstraints: []api.TopologySpreadConstraint{{
-					MatchLabelKeys: []string{"foo"},
-					LabelSelector:  &metav1.LabelSelector{},
-				}},
-			},
-			matchLabelKeysEnabled:              true,
-			matchLabelKeysSelectorMergeEnabled: false,
-			wantOption:                         false,
-		},
+		}
 	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.MatchLabelKeysInPodTopologySpread:              tc.matchLabelKeysEnabled,
-				features.MatchLabelKeysInPodTopologySpreadSelectorMerge: tc.matchLabelKeysSelectorMergeEnabled,
-			})
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.OldPodViolatesLegacyMatchLabelKeysValidation {
-				t.Errorf("Got OldPodViolatesLegacyMatchLabelKeysValidation=%t, want %t", gotOptions.OldPodViolatesLegacyMatchLabelKeysValidation, tc.wantOption)
-			}
-		})
-	}
-}
-func TestValidateAllowNonLocalProjectedTokenPathOption(t *testing.T) {
-	testCases := []struct {
-		name       string
-		oldPodSpec *api.PodSpec
-		wantOption bool
-	}{
-		{
-			name:       "Create",
-			wantOption: false,
-		},
-		{
-			name: "UpdateInvalidProjectedTokenPath",
-			oldPodSpec: &api.PodSpec{
-				Volumes: []api.Volume{
-					{
-						Name: "foo",
-						VolumeSource: api.VolumeSource{
-							Projected: &api.ProjectedVolumeSource{
-								Sources: []api.VolumeProjection{
-									{
-										ServiceAccountToken: &api.ServiceAccountTokenProjection{
-											Path: "../foo",
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			wantOption: true,
-		},
-		{
-			name: "UpdateValidProjectedTokenPath",
-			oldPodSpec: &api.PodSpec{
-				Volumes: []api.Volume{
-					{
-						Name: "foo",
-						VolumeSource: api.VolumeSource{
-							Projected: &api.ProjectedVolumeSource{
-								Sources: []api.VolumeProjection{
-									{
-										ServiceAccountToken: &api.ServiceAccountTokenProjection{
-											Path: "foo",
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			wantOption: false,
-		},
-		{
-			name: "UpdateEmptyProjectedTokenPath",
-			oldPodSpec: &api.PodSpec{
-				Volumes: []api.Volume{
-					{
-						Name: "foo",
-						VolumeSource: api.VolumeSource{
-							Projected: nil,
-							HostPath:  &api.HostPathVolumeSource{Path: "foo"},
-						},
-					},
-				},
-			},
-			wantOption: false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Pod meta doesn't impact the outcome.
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.AllowNonLocalProjectedTokenPath {
-				t.Errorf("Got AllowNonLocalProjectedTokenPath=%t, want %t", gotOptions.AllowNonLocalProjectedTokenPath, tc.wantOption)
-			}
-		})
-	}
-}
-
-func TestDropInPlacePodVerticalScaling(t *testing.T) {
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-	podWithInPlaceVerticalScaling := func() *api.Pod {
+	podWithGRPCTLS := func() *api.Pod {
 		return &api.Pod{
 			Spec: api.PodSpec{
 				Containers: []api.Container{
 					{
-						Name:  "c1",
-						Image: "image",
-						Resources: api.ResourceRequirements{
-							Requests: api.ResourceList{api.ResourceCPU: resource.MustParse("100m")},
-							Limits:   api.ResourceList{api.ResourceCPU: resource.MustParse("200m")},
-						},
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-							{ResourceName: api.ResourceMemory, RestartPolicy: api.RestartContainer},
-						},
+						Name:           "container1",
+						Image:          "image",
+						LivenessProbe:  grpcTLSProbe(),
+						ReadinessProbe: grpcTLSProbe(),
+						StartupProbe:   grpcTLSProbe(),
 					},
 				},
-			},
-			Status: api.PodStatus{
-				ContainerStatuses: []api.ContainerStatus{
+				InitContainers: []api.Container{
 					{
-						Name:               "c1",
-						Image:              "image",
-						AllocatedResources: api.ResourceList{api.ResourceCPU: resource.MustParse("100m")},
-						Resources: &api.ResourceRequirements{
-							Requests: api.ResourceList{api.ResourceCPU: resource.MustParse("200m")},
-							Limits:   api.ResourceList{api.ResourceCPU: resource.MustParse("300m")},
+						Name:           "initcontainer1",
+						Image:          "image",
+						LivenessProbe:  grpcTLSProbe(),
+						ReadinessProbe: grpcTLSProbe(),
+						StartupProbe:   grpcTLSProbe(),
+					},
+				},
+				EphemeralContainers: []api.EphemeralContainer{
+					{
+						EphemeralContainerCommon: api.EphemeralContainerCommon{
+							Name:           "ephemeral1",
+							Image:          "image",
+							LivenessProbe:  grpcTLSProbe(),
+							ReadinessProbe: grpcTLSProbe(),
+							StartupProbe:   grpcTLSProbe(),
 						},
 					},
 				},
 			},
 		}
 	}
-	podWithoutInPlaceVerticalScaling := func() *api.Pod {
+	podWithGRPCNoTLS := func() *api.Pod {
 		return &api.Pod{
 			Spec: api.PodSpec{
 				Containers: []api.Container{
 					{
-						Name:  "c1",
-						Image: "image",
-						Resources: api.ResourceRequirements{
-							Requests: api.ResourceList{api.ResourceCPU: resource.MustParse("100m")},
-							Limits:   api.ResourceList{api.ResourceCPU: resource.MustParse("200m")},
-						},
+						Name:           "container1",
+						Image:          "image",
+						LivenessProbe:  grpcNoTLSProbe(),
+						ReadinessProbe: grpcNoTLSProbe(),
+						StartupProbe:   grpcNoTLSProbe(),
 					},
 				},
-			},
-			Status: api.PodStatus{
-				ContainerStatuses: []api.ContainerStatus{
+				InitContainers: []api.Container{
 					{
-						Name:  "c1",
-						Image: "image",
+						Name:           "initcontainer1",
+						Image:          "image",
+						LivenessProbe:  grpcNoTLSProbe(),
+						ReadinessProbe: grpcNoTLSProbe(),
+						StartupProbe:   grpcNoTLSProbe(),
+					},
+				},
+				EphemeralContainers: []api.EphemeralContainer{
+					{
+						EphemeralContainerCommon: api.EphemeralContainerCommon{
+							Name:           "ephemeral1",
+							Image:          "image",
+							LivenessProbe:  grpcNoTLSProbe(),
+							ReadinessProbe: grpcNoTLSProbe(),
+							StartupProbe:   grpcNoTLSProbe(),
+						},
 					},
 				},
 			},
@@ -3057,80 +1795,350 @@ func TestDropInPlacePodVerticalScaling(t *testing.T) {
 	}
 
 	podInfo := []struct {
-		description               string
-		hasInPlaceVerticalScaling bool
-		pod                       func() *api.Pod
+		description string
+		hasTLS      bool
+		pod         func() *api.Pod
 	}{
 		{
-			description:               "has in-place vertical scaling enabled with resources",
-			hasInPlaceVerticalScaling: true,
-			pod:                       podWithInPlaceVerticalScaling,
+			description: "with gRPC TLS",
+			hasTLS:      true,
+			pod:         podWithGRPCTLS,
 		},
 		{
-			description:               "has in-place vertical scaling disabled",
-			hasInPlaceVerticalScaling: false,
-			pod:                       podWithoutInPlaceVerticalScaling,
+			description: "without gRPC TLS",
+			hasTLS:      false,
+			pod:         podWithGRPCNoTLS,
 		},
 		{
-			description:               "is nil",
-			hasInPlaceVerticalScaling: false,
-			pod:                       func() *api.Pod { return nil },
+			description: "nil pod",
+			hasTLS:      false,
+			pod:         func() *api.Pod { return nil },
 		},
 	}
 
-	for _, ippvsEnabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("InPlacePodVerticalScaling=%t", ippvsEnabled), func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, ippvsEnabled)
+	for _, enabled := range []bool{true, false} {
+		for _, oldPodInfo := range podInfo {
+			for _, newPodInfo := range podInfo {
+				oldPodHasTLS, oldPod := oldPodInfo.hasTLS, oldPodInfo.pod()
+				newPodHasTLS, newPod := newPodInfo.hasTLS, newPodInfo.pod()
+				if newPod == nil {
+					continue
+				}
 
-			for _, oldPodInfo := range podInfo {
-				for _, newPodInfo := range podInfo {
-					oldPodHasInPlaceVerticalScaling, oldPod := oldPodInfo.hasInPlaceVerticalScaling, oldPodInfo.pod()
-					newPodHasInPlaceVerticalScaling, newPod := newPodInfo.hasInPlaceVerticalScaling, newPodInfo.pod()
-					if newPod == nil {
-						continue
+				t.Run(fmt.Sprintf("feature enabled=%v, old pod %v, new pod %v", enabled, oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GRPCContainerProbeTLS, enabled)
+
+					DropDisabledPodFields(newPod, oldPod)
+
+					// old pod should never be changed
+					if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
+						t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
 					}
 
-					t.Run(fmt.Sprintf("old pod %v, new pod %v", oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
-						var oldPodSpec *api.PodSpec
-						var oldPodStatus *api.PodStatus
-						if oldPod != nil {
-							oldPodSpec = &oldPod.Spec
-							oldPodStatus = &oldPod.Status
+					switch {
+					case enabled || oldPodHasTLS:
+						// new pod should not be changed if the feature is enabled, or if the old pod had TLS
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
 						}
-						dropDisabledFields(&newPod.Spec, nil, oldPodSpec, nil)
-						dropDisabledPodStatusFields(&newPod.Status, oldPodStatus, &newPod.Spec, oldPodSpec)
-
-						// old pod should never be changed
-						if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
-							t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
+					case newPodHasTLS:
+						// new pod should be changed
+						if reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod was not changed")
 						}
-
-						switch {
-						case ippvsEnabled || oldPodHasInPlaceVerticalScaling:
-							// new pod shouldn't change if feature enabled or if old pod has ResizePolicy set
-							expected := newPodInfo.pod()
-							if !reflect.DeepEqual(newPod, expected) {
-								t.Errorf("new pod changed: %v", cmp.Diff(newPod, expected))
-							}
-						case newPodHasInPlaceVerticalScaling:
-							// new pod should be changed
-							if reflect.DeepEqual(newPod, newPodInfo.pod()) {
-								t.Errorf("new pod was not changed")
-							}
-							// new pod should not have ResizePolicy
-							if !reflect.DeepEqual(newPod, podWithoutInPlaceVerticalScaling()) {
-								t.Errorf("new pod has ResizePolicy: %v", cmp.Diff(newPod, podWithoutInPlaceVerticalScaling()))
-							}
-						default:
-							// new pod should not need to be changed
-							if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
-								t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
-							}
+						// new pod should not have TLS
+						if exp := podWithGRPCNoTLS(); !reflect.DeepEqual(newPod, exp) {
+							t.Errorf("new pod had TLS: %v", cmp.Diff(newPod, exp))
 						}
-					})
-				}
+					default:
+						// new pod should not need to be changed
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					}
+				})
 			}
+		}
+	}
+}
 
+func TestDropAtomicWriteVolumeUserFields(t *testing.T) {
+	volumesWithUserFields := func() *[]api.Volume {
+		return &[]api.Volume{
+			{
+				Name: "secret",
+				VolumeSource: api.VolumeSource{
+					Secret: &api.SecretVolumeSource{
+						DefaultUser: ptr.To[int64](1000),
+						Items: []api.KeyToPath{
+							{
+								Key:  "key",
+								Path: "filename",
+								User: ptr.To[int64](1001),
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: "downwardapi",
+				VolumeSource: api.VolumeSource{
+					DownwardAPI: &api.DownwardAPIVolumeSource{
+						DefaultUser: ptr.To[int64](1000),
+						Items: []api.DownwardAPIVolumeFile{
+							{
+								FieldRef: &api.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"},
+								Path:     "filename",
+								User:     ptr.To[int64](1001),
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: "configmap",
+				VolumeSource: api.VolumeSource{
+					ConfigMap: &api.ConfigMapVolumeSource{
+						DefaultUser: ptr.To[int64](1000),
+						Items: []api.KeyToPath{
+							{
+								Key:  "key",
+								Path: "filename",
+								User: ptr.To[int64](1001),
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: "projected",
+				VolumeSource: api.VolumeSource{
+					Projected: &api.ProjectedVolumeSource{
+						DefaultUser: ptr.To[int64](1000),
+						Sources: []api.VolumeProjection{
+							{
+								Secret: &api.SecretProjection{
+									Items: []api.KeyToPath{
+										{
+											Key:  "key",
+											Path: "filename",
+											User: ptr.To[int64](1001),
+										},
+									},
+								},
+							},
+							{
+								DownwardAPI: &api.DownwardAPIProjection{
+									Items: []api.DownwardAPIVolumeFile{
+										{
+											FieldRef: &api.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"},
+											Path:     "filename",
+											User:     ptr.To[int64](1001),
+										},
+									},
+								},
+							},
+							{
+								ConfigMap: &api.ConfigMapProjection{
+									Items: []api.KeyToPath{
+										{
+											Key:  "key",
+											Path: "filename",
+											User: ptr.To[int64](1001),
+										},
+									},
+								},
+							},
+							{
+								ServiceAccountToken: &api.ServiceAccountTokenProjection{
+									Path: "foo",
+									User: ptr.To[int64](1001),
+								},
+							},
+							{
+								ClusterTrustBundle: &api.ClusterTrustBundleProjection{
+									Name: new("foo"),
+									User: ptr.To[int64](1001),
+								},
+							},
+							{
+								PodCertificate: &api.PodCertificateProjection{
+									SignerName: "foo.example.com/bar",
+									User:       ptr.To[int64](1001),
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	volumesWithoutUserFields := func() *[]api.Volume {
+		return &[]api.Volume{
+			{
+				Name: "secret",
+				VolumeSource: api.VolumeSource{
+					Secret: &api.SecretVolumeSource{
+						Items: []api.KeyToPath{
+							{
+								Key:  "key",
+								Path: "filename",
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: "downwardapi",
+				VolumeSource: api.VolumeSource{
+					DownwardAPI: &api.DownwardAPIVolumeSource{
+						Items: []api.DownwardAPIVolumeFile{
+							{
+								FieldRef: &api.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"},
+								Path:     "filename",
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: "configmap",
+				VolumeSource: api.VolumeSource{
+					ConfigMap: &api.ConfigMapVolumeSource{
+						Items: []api.KeyToPath{
+							{
+								Key:  "key",
+								Path: "filename",
+							},
+						},
+					},
+				},
+			},
+			{
+				Name: "projected",
+				VolumeSource: api.VolumeSource{
+					Projected: &api.ProjectedVolumeSource{
+						Sources: []api.VolumeProjection{
+							{
+								Secret: &api.SecretProjection{
+									Items: []api.KeyToPath{
+										{
+											Key:  "key",
+											Path: "filename",
+										},
+									},
+								},
+							},
+							{
+								DownwardAPI: &api.DownwardAPIProjection{
+									Items: []api.DownwardAPIVolumeFile{
+										{
+											FieldRef: &api.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"},
+											Path:     "filename",
+										},
+									},
+								},
+							},
+							{
+								ConfigMap: &api.ConfigMapProjection{
+									Items: []api.KeyToPath{
+										{
+											Key:  "key",
+											Path: "filename",
+										},
+									},
+								},
+							},
+							{
+								ServiceAccountToken: &api.ServiceAccountTokenProjection{
+									Path: "foo",
+								},
+							},
+							{
+								ClusterTrustBundle: &api.ClusterTrustBundleProjection{
+									Name: new("foo"),
+								},
+							},
+							{
+								PodCertificate: &api.PodCertificateProjection{
+									SignerName: "foo.example.com/bar",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	testCases := []struct {
+		description    string
+		featureEnabled bool
+		oldPod         *api.PodSpec
+		newPod         *api.PodSpec
+		wantPod        *api.PodSpec
+	}{
+		{
+			description: "feature gate disabled, can keep user fields on volumes",
+			oldPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+			newPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+			wantPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+		},
+		{
+			description: "feature gate disabled, cannot add user fields to volumes",
+			oldPod: &api.PodSpec{
+				Volumes: []api.Volume{},
+			},
+			newPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+			wantPod: &api.PodSpec{
+				Volumes: *volumesWithoutUserFields(),
+			},
+		},
+		{
+			description:    "feature gate enabled, can keep user fields on volumes",
+			featureEnabled: true,
+			oldPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+			newPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+			wantPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+		},
+		{
+			description:    "feature gate enabled, can add user fields to volumes",
+			featureEnabled: true,
+			oldPod: &api.PodSpec{
+				Volumes: []api.Volume{},
+			},
+			newPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+			wantPod: &api.PodSpec{
+				Volumes: *volumesWithUserFields(),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.AtomicWriteVolumeUserFields, tc.featureEnabled)
+
+			dropDisabledAtomicWriteVolumeUserFields(tc.newPod, tc.oldPod)
+			if diff := cmp.Diff(tc.newPod, tc.wantPod); diff != "" {
+				t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
+			}
 		})
 	}
 }
@@ -3237,6 +2245,9 @@ func TestDropPodLevelResources(t *testing.T) {
 				}
 
 				t.Run(fmt.Sprintf("feature enabled=%v, old pod %v, new pod %v", enabled, oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
+					if !enabled {
+						featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+					}
 					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, enabled)
 
 					var oldPodSpec *api.PodSpec
@@ -3576,245 +2587,14 @@ func TestDropPodCertificateProjectedVolumes(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodCertificateRequest, tc.podCertificateProjectionEnabled)
+			if !tc.podCertificateProjectionEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MajorMinor(1, 37))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodCertificateRequest, tc.podCertificateProjectionEnabled)
+			}
 
 			dropDisabledPodCertificateProjection(tc.newPod, tc.oldPod)
 			if diff := cmp.Diff(tc.newPod, tc.wantPod); diff != "" {
 				t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestDropPodLifecycleSleepAction(t *testing.T) {
-	makeSleepHandler := func() *api.LifecycleHandler {
-		return &api.LifecycleHandler{
-			Sleep: &api.SleepAction{Seconds: 1},
-		}
-	}
-
-	makeExecHandler := func() *api.LifecycleHandler {
-		return &api.LifecycleHandler{
-			Exec: &api.ExecAction{Command: []string{"foo"}},
-		}
-	}
-
-	makeHTTPGetHandler := func() *api.LifecycleHandler {
-		return &api.LifecycleHandler{
-			HTTPGet: &api.HTTPGetAction{Host: "foo"},
-		}
-	}
-
-	makeContainer := func(preStop, postStart *api.LifecycleHandler) api.Container {
-		container := api.Container{Name: "foo"}
-		if preStop != nil || postStart != nil {
-			container.Lifecycle = &api.Lifecycle{
-				PostStart: postStart,
-				PreStop:   preStop,
-			}
-		}
-		return container
-	}
-
-	makeEphemeralContainer := func(preStop, postStart *api.LifecycleHandler) api.EphemeralContainer {
-		container := api.EphemeralContainer{
-			EphemeralContainerCommon: api.EphemeralContainerCommon{Name: "foo"},
-		}
-		if preStop != nil || postStart != nil {
-			container.Lifecycle = &api.Lifecycle{
-				PostStart: postStart,
-				PreStop:   preStop,
-			}
-		}
-		return container
-	}
-
-	makePod := func(containers []api.Container, initContainers []api.Container, ephemeralContainers []api.EphemeralContainer) *api.PodSpec {
-		return &api.PodSpec{
-			Containers:          containers,
-			InitContainers:      initContainers,
-			EphemeralContainers: ephemeralContainers,
-		}
-	}
-
-	testCases := []struct {
-		gateEnabled            bool
-		oldLifecycleHandler    *api.LifecycleHandler
-		newLifecycleHandler    *api.LifecycleHandler
-		expectLifecycleHandler *api.LifecycleHandler
-	}{
-		// nil -> nil
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    nil,
-			newLifecycleHandler:    nil,
-			expectLifecycleHandler: nil,
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    nil,
-			newLifecycleHandler:    nil,
-			expectLifecycleHandler: nil,
-		},
-		// nil -> exec
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    nil,
-			newLifecycleHandler:    makeExecHandler(),
-			expectLifecycleHandler: makeExecHandler(),
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    nil,
-			newLifecycleHandler:    makeExecHandler(),
-			expectLifecycleHandler: makeExecHandler(),
-		},
-		// nil -> sleep
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    nil,
-			newLifecycleHandler:    makeSleepHandler(),
-			expectLifecycleHandler: nil,
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    nil,
-			newLifecycleHandler:    makeSleepHandler(),
-			expectLifecycleHandler: makeSleepHandler(),
-		},
-		// exec -> exec
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    makeExecHandler(),
-			newLifecycleHandler:    makeExecHandler(),
-			expectLifecycleHandler: makeExecHandler(),
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    makeExecHandler(),
-			newLifecycleHandler:    makeExecHandler(),
-			expectLifecycleHandler: makeExecHandler(),
-		},
-		// exec -> http
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    makeExecHandler(),
-			newLifecycleHandler:    makeHTTPGetHandler(),
-			expectLifecycleHandler: makeHTTPGetHandler(),
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    makeExecHandler(),
-			newLifecycleHandler:    makeHTTPGetHandler(),
-			expectLifecycleHandler: makeHTTPGetHandler(),
-		},
-		// exec -> sleep
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    makeExecHandler(),
-			newLifecycleHandler:    makeSleepHandler(),
-			expectLifecycleHandler: nil,
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    makeExecHandler(),
-			newLifecycleHandler:    makeSleepHandler(),
-			expectLifecycleHandler: makeSleepHandler(),
-		},
-		// sleep -> exec
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    makeSleepHandler(),
-			newLifecycleHandler:    makeExecHandler(),
-			expectLifecycleHandler: makeExecHandler(),
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    makeSleepHandler(),
-			newLifecycleHandler:    makeExecHandler(),
-			expectLifecycleHandler: makeExecHandler(),
-		},
-		// sleep -> sleep
-		{
-			gateEnabled:            false,
-			oldLifecycleHandler:    makeSleepHandler(),
-			newLifecycleHandler:    makeSleepHandler(),
-			expectLifecycleHandler: makeSleepHandler(),
-		},
-		{
-			gateEnabled:            true,
-			oldLifecycleHandler:    makeSleepHandler(),
-			newLifecycleHandler:    makeSleepHandler(),
-			expectLifecycleHandler: makeSleepHandler(),
-		},
-	}
-
-	for i, tc := range testCases {
-		t.Run(fmt.Sprintf("test_%d", i), func(t *testing.T) {
-			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLifecycleSleepAction, tc.gateEnabled)
-
-			// preStop
-			// container
-			{
-				oldPod := makePod([]api.Container{makeContainer(tc.oldLifecycleHandler.DeepCopy(), nil)}, nil, nil)
-				newPod := makePod([]api.Container{makeContainer(tc.newLifecycleHandler.DeepCopy(), nil)}, nil, nil)
-				expectPod := makePod([]api.Container{makeContainer(tc.expectLifecycleHandler.DeepCopy(), nil)}, nil, nil)
-				dropDisabledFields(newPod, nil, oldPod, nil)
-				if diff := cmp.Diff(expectPod, newPod); diff != "" {
-					t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-				}
-			}
-			// InitContainer
-			{
-				oldPod := makePod(nil, []api.Container{makeContainer(tc.oldLifecycleHandler.DeepCopy(), nil)}, nil)
-				newPod := makePod(nil, []api.Container{makeContainer(tc.newLifecycleHandler.DeepCopy(), nil)}, nil)
-				expectPod := makePod(nil, []api.Container{makeContainer(tc.expectLifecycleHandler.DeepCopy(), nil)}, nil)
-				dropDisabledFields(newPod, nil, oldPod, nil)
-				if diff := cmp.Diff(expectPod, newPod); diff != "" {
-					t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-				}
-			}
-			// EphemeralContainer
-			{
-				oldPod := makePod(nil, nil, []api.EphemeralContainer{makeEphemeralContainer(tc.oldLifecycleHandler.DeepCopy(), nil)})
-				newPod := makePod(nil, nil, []api.EphemeralContainer{makeEphemeralContainer(tc.newLifecycleHandler.DeepCopy(), nil)})
-				expectPod := makePod(nil, nil, []api.EphemeralContainer{makeEphemeralContainer(tc.expectLifecycleHandler.DeepCopy(), nil)})
-				dropDisabledFields(newPod, nil, oldPod, nil)
-				if diff := cmp.Diff(expectPod, newPod); diff != "" {
-					t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-				}
-			}
-			// postStart
-			// container
-			{
-				oldPod := makePod([]api.Container{makeContainer(nil, tc.oldLifecycleHandler.DeepCopy())}, nil, nil)
-				newPod := makePod([]api.Container{makeContainer(nil, tc.newLifecycleHandler.DeepCopy())}, nil, nil)
-				expectPod := makePod([]api.Container{makeContainer(nil, tc.expectLifecycleHandler.DeepCopy())}, nil, nil)
-				dropDisabledFields(newPod, nil, oldPod, nil)
-				if diff := cmp.Diff(expectPod, newPod); diff != "" {
-					t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-				}
-			}
-			// InitContainer
-			{
-				oldPod := makePod(nil, []api.Container{makeContainer(nil, tc.oldLifecycleHandler.DeepCopy())}, nil)
-				newPod := makePod(nil, []api.Container{makeContainer(nil, tc.newLifecycleHandler.DeepCopy())}, nil)
-				expectPod := makePod(nil, []api.Container{makeContainer(nil, tc.expectLifecycleHandler.DeepCopy())}, nil)
-				dropDisabledFields(newPod, nil, oldPod, nil)
-				if diff := cmp.Diff(expectPod, newPod); diff != "" {
-					t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-				}
-			}
-			// EphemeralContainer
-			{
-				oldPod := makePod(nil, nil, []api.EphemeralContainer{makeEphemeralContainer(nil, tc.oldLifecycleHandler.DeepCopy())})
-				newPod := makePod(nil, nil, []api.EphemeralContainer{makeEphemeralContainer(nil, tc.newLifecycleHandler.DeepCopy())})
-				expectPod := makePod(nil, nil, []api.EphemeralContainer{makeEphemeralContainer(nil, tc.expectLifecycleHandler.DeepCopy())})
-				dropDisabledFields(newPod, nil, oldPod, nil)
-				if diff := cmp.Diff(expectPod, newPod); diff != "" {
-					t.Fatalf("Unexpected modification to new pod; diff (-got +want)\n%s", diff)
-				}
 			}
 		})
 	}
@@ -3962,7 +2742,81 @@ func TestDropContainerStopSignals(t *testing.T) {
 	}
 }
 
-func TestDropSupplementalGroupsPolicy(t *testing.T) {
+func TestDropHTTPProbeProtocol(t *testing.T) {
+	h2c := api.HTTPProtocolHTTP2
+
+	makePodSpec := func(proto *api.HTTPProtocol) *api.PodSpec {
+		return &api.PodSpec{
+			Containers: []api.Container{{
+				Name: "test",
+				LivenessProbe: &api.Probe{
+					ProbeHandler: api.ProbeHandler{
+						HTTPGet: &api.HTTPGetAction{
+							Path:     "/",
+							Port:     intstr.FromInt32(80),
+							Scheme:   api.URISchemeHTTP,
+							Protocol: proto,
+						},
+					},
+				},
+			}},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		gate     bool
+		oldProto *api.HTTPProtocol
+		newProto *api.HTTPProtocol
+		wantDrop bool
+	}{
+		{
+			name:     "gate on, protocol set - keep",
+			gate:     true,
+			newProto: &h2c,
+		},
+		{
+			name:     "gate off, old had protocol - keep (in use)",
+			gate:     false,
+			oldProto: &h2c,
+			newProto: &h2c,
+		},
+		{
+			name:     "gate off, old did not have protocol - drop protocol field only",
+			gate:     false,
+			newProto: &h2c,
+			wantDrop: true,
+		},
+		{
+			name: "gate off, both nil - no change",
+			gate: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.H2CContainerProbe, tc.gate)
+
+			oldPodSpec := makePodSpec(tc.oldProto)
+			newPodSpec := makePodSpec(tc.newProto)
+
+			var expectedPodSpec *api.PodSpec
+			if tc.wantDrop {
+				expectedPodSpec = makePodSpec(nil)
+			} else {
+				expectedPodSpec = makePodSpec(tc.newProto)
+			}
+
+			dropDisabledFields(newPodSpec, nil, oldPodSpec, nil)
+
+			if diff := cmp.Diff(expectedPodSpec, newPodSpec); diff != "" {
+				t.Fatalf("unexpected result (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSupplementalGroupsPolicyNotDropped(t *testing.T) {
 	supplementalGroupsPolicyMerge := api.SupplementalGroupsPolicyMerge
 	podWithSupplementalGroupsPolicy := func() *api.Pod {
 		return &api.Pod{
@@ -4017,83 +2871,187 @@ func TestDropSupplementalGroupsPolicy(t *testing.T) {
 	}
 
 	podInfo := []struct {
-		description                 string
-		hasSupplementalGroupsPolicy bool
-		pod                         func() *api.Pod
+		description string
+		pod         func() *api.Pod
 	}{
 		{
-			description:                 "with SupplementalGroupsPolicy and User",
-			hasSupplementalGroupsPolicy: true,
-			pod:                         podWithSupplementalGroupsPolicy,
+			description: "with SupplementalGroupsPolicy and User",
+			pod:         podWithSupplementalGroupsPolicy,
 		},
 		{
-			description:                 "without SupplementalGroupsPolicy and User",
-			hasSupplementalGroupsPolicy: false,
-			pod:                         podWithoutSupplementalGroupsPolicy,
+			description: "without SupplementalGroupsPolicy and User",
+			pod:         podWithoutSupplementalGroupsPolicy,
 		},
 		{
-			description:                 "is nil",
-			hasSupplementalGroupsPolicy: false,
-			pod:                         func() *api.Pod { return nil },
+			description: "is nil",
+			pod:         func() *api.Pod { return nil },
 		},
 	}
 
-	for _, enabled := range []bool{true, false} {
-		for _, oldPodInfo := range podInfo {
-			for _, newPodInfo := range podInfo {
-				oldPodHasSupplementalGroupsPolicy, oldPod := oldPodInfo.hasSupplementalGroupsPolicy, oldPodInfo.pod()
-				newPodHasSupplementalGroupsPolicy, newPod := newPodInfo.hasSupplementalGroupsPolicy, newPodInfo.pod()
-				if newPod == nil {
-					continue
-				}
-
-				t.Run(
-					fmt.Sprintf(
-						"feature enabled=%v, old pod %v, new pod %v", enabled, oldPodInfo.description, newPodInfo.description,
-					),
-					func(t *testing.T) {
-						// Set emulation version so that the feature gate can be disabled in the test
-						featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-						featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SupplementalGroupsPolicy, enabled)
-
-						var oldPodSpec *api.PodSpec
-						var oldPodStatus *api.PodStatus
-						if oldPod != nil {
-							oldPodSpec = &oldPod.Spec
-							oldPodStatus = &oldPod.Status
-						}
-						dropDisabledFields(&newPod.Spec, nil, oldPodSpec, nil)
-						dropDisabledPodStatusFields(&newPod.Status, oldPodStatus, &newPod.Spec, oldPodSpec)
-
-						// old pod should never be changed
-						if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
-							t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
-						}
-						switch {
-						case enabled || oldPodHasSupplementalGroupsPolicy:
-							// new pod shouldn't change if feature enabled or if old pod has SupplementalGroupsPolicy and User set
-							if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
-								t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
-							}
-						case newPodHasSupplementalGroupsPolicy:
-							// new pod should be changed
-							if reflect.DeepEqual(newPod, newPodInfo.pod()) {
-								t.Errorf("new pod was not changed")
-							}
-							// new pod should not have SupplementalGroupsPolicy and User fields
-							if !reflect.DeepEqual(newPod, podWithoutSupplementalGroupsPolicy()) {
-								t.Errorf("new pod has SupplementalGroups and User: %v", cmp.Diff(newPod, podWithoutSupplementalGroupsPolicy()))
-							}
-						default:
-							// new pod should not need to be changed
-							if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
-								t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
-							}
-						}
-					},
-				)
+	for _, oldPodInfo := range podInfo {
+		for _, newPodInfo := range podInfo {
+			oldPod := oldPodInfo.pod()
+			newPod := newPodInfo.pod()
+			if newPod == nil {
+				continue
 			}
+
+			t.Run(
+				fmt.Sprintf("old pod %v, new pod %v", oldPodInfo.description, newPodInfo.description),
+				func(t *testing.T) {
+					var oldPodSpec *api.PodSpec
+					var oldPodStatus *api.PodStatus
+					if oldPod != nil {
+						oldPodSpec = &oldPod.Spec
+						oldPodStatus = &oldPod.Status
+					}
+					dropDisabledFields(&newPod.Spec, nil, oldPodSpec, nil)
+					dropDisabledPodStatusFields(&newPod.Status, oldPodStatus, &newPod.Spec, oldPodSpec)
+
+					// SupplementalGroupsPolicy is GA and its feature gate has been
+					// removed, so neither PodSpec.SecurityContext.SupplementalGroupsPolicy
+					// nor ContainerStatus.User must ever be dropped.
+
+					// old pod should never be changed
+					if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
+						t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
+					}
+					// new pod should never be changed
+					if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+						t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+					}
+				},
+			)
 		}
+	}
+}
+
+func TestDropCgroupOptions(t *testing.T) {
+	emptyCgroupOptions := &api.SecurityContext{CgroupOptions: &api.CgroupOptions{}}
+	readOnlyCgroups := &api.SecurityContext{
+		CgroupOptions: &api.CgroupOptions{MountMode: ptr.To(api.CgroupMountModeReadOnly)},
+	}
+	readWriteCgroups := &api.SecurityContext{
+		CgroupOptions: &api.CgroupOptions{MountMode: ptr.To(api.CgroupMountModeReadWrite)},
+	}
+	makePod := func(initSC, containerSC, ephemeralSC *api.SecurityContext) *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				InitContainers: []api.Container{{Name: "i1", Image: "image", SecurityContext: initSC}},
+				Containers:     []api.Container{{Name: "c1", Image: "image", SecurityContext: containerSC}},
+				EphemeralContainers: []api.EphemeralContainer{{
+					EphemeralContainerCommon: api.EphemeralContainerCommon{Name: "e1", Image: "image", SecurityContext: ephemeralSC},
+				}},
+			},
+		}
+	}
+	podWithEmptyCgroupOptions := makePod(emptyCgroupOptions, emptyCgroupOptions, emptyCgroupOptions)
+	podWithReadOnlyCgroups := makePod(readOnlyCgroups, readOnlyCgroups, readOnlyCgroups)
+	podWithCgroupOptions := makePod(readWriteCgroups, readWriteCgroups, readWriteCgroups)
+	podWithEphemeralCgroupOptions := makePod(&api.SecurityContext{}, &api.SecurityContext{}, readWriteCgroups)
+	podWithoutCgroupOptions := makePod(&api.SecurityContext{}, &api.SecurityContext{}, &api.SecurityContext{})
+
+	testcases := []struct {
+		description string
+		enabled     bool
+		oldPod      *api.Pod
+		newPod      *api.Pod
+		wantPod     *api.Pod
+	}{
+		{
+			description: "old with cgroupOptions / new with cgroupOptions / disabled",
+			oldPod:      podWithCgroupOptions,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithCgroupOptions,
+		},
+		{
+			description: "old with empty cgroupOptions / new with cgroupOptions / disabled",
+			oldPod:      podWithEmptyCgroupOptions,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithCgroupOptions,
+		},
+		{
+			description: "old with read-only cgroupOptions / new with cgroupOptions / disabled",
+			oldPod:      podWithReadOnlyCgroups,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithCgroupOptions,
+		},
+		{
+			description: "old with cgroupOptions on the ephemeral container only / new with cgroupOptions / disabled",
+			oldPod:      podWithEphemeralCgroupOptions,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithCgroupOptions,
+		},
+		{
+			description: "old without cgroupOptions / new with cgroupOptions / disabled",
+			oldPod:      podWithoutCgroupOptions,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithoutCgroupOptions,
+		},
+		{
+			description: "nil old pod / new with cgroupOptions / disabled",
+			oldPod:      nil,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithoutCgroupOptions,
+		},
+		{
+			description: "old without cgroupOptions / new with cgroupOptions on the ephemeral container only / disabled",
+			oldPod:      podWithoutCgroupOptions,
+			newPod:      podWithEphemeralCgroupOptions,
+			wantPod:     podWithoutCgroupOptions,
+		},
+		{
+			description: "old with cgroupOptions / new without cgroupOptions / disabled",
+			oldPod:      podWithCgroupOptions,
+			newPod:      podWithoutCgroupOptions,
+			wantPod:     podWithoutCgroupOptions,
+		},
+		{
+			description: "old without cgroupOptions / new without cgroupOptions / disabled",
+			oldPod:      podWithoutCgroupOptions,
+			newPod:      podWithoutCgroupOptions,
+			wantPod:     podWithoutCgroupOptions,
+		},
+
+		{
+			description: "old without cgroupOptions / new with cgroupOptions / enabled",
+			enabled:     true,
+			oldPod:      podWithoutCgroupOptions,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithCgroupOptions,
+		},
+		{
+			description: "nil old pod / new with cgroupOptions / enabled",
+			enabled:     true,
+			oldPod:      nil,
+			newPod:      podWithCgroupOptions,
+			wantPod:     podWithCgroupOptions,
+		},
+		{
+			description: "old with cgroupOptions / new without cgroupOptions / enabled",
+			enabled:     true,
+			oldPod:      podWithCgroupOptions,
+			newPod:      podWithoutCgroupOptions,
+			wantPod:     podWithoutCgroupOptions,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.description, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CgroupOptions, tc.enabled)
+
+			oldPod := tc.oldPod.DeepCopy()
+			newPod := tc.newPod.DeepCopy()
+			DropDisabledPodFields(newPod, oldPod)
+
+			if diff := cmp.Diff(oldPod, tc.oldPod); diff != "" {
+				t.Errorf("old pod changed: %s", diff)
+			}
+
+			if diff := cmp.Diff(tc.wantPod, newPod); diff != "" {
+				t.Errorf("new pod changed (- want, + got): %s", diff)
+			}
+		})
 	}
 }
 
@@ -4373,7 +3331,7 @@ func TestDropSELinuxChangePolicy(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// un-lock locked feature gates, if necessary
-			if !sets.New(tc.gates...).Has(features.SELinuxChangePolicy) {
+			if !slices.Contains(tc.gates, features.SELinuxChangePolicy) {
 				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
 			}
 			// Set feature gates for the test. *Disable* those that are not in tc.gates.
@@ -4400,424 +3358,97 @@ func TestDropSELinuxChangePolicy(t *testing.T) {
 	}
 }
 
-func TestValidateAllowSidecarResizePolicy(t *testing.T) {
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-	restartPolicyAlways := api.ContainerRestartPolicyAlways
-	testCases := []struct {
-		name       string
-		oldPodSpec *api.PodSpec
-		wantOption bool
-	}{
+func TestDefaultPodLevelResourcesLimitOnly(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+
+	containersWithResources := []api.Container{
 		{
-			name:       "old pod spec is nil",
-			wantOption: false,
-		},
-		{
-			name: "one sidecar container + one regular init container, no resize policy set on any of them",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "c1-restartable-init",
-						Image:         "image",
-						RestartPolicy: &restartPolicyAlways,
-					},
-					{
-						Name:  "c1-init",
-						Image: "image",
-					},
+			Name: "c1",
+			Resources: api.ResourceRequirements{
+				Requests: api.ResourceList{
+					api.ResourceCPU:    resource.MustParse("100m"),
+					api.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				Limits: api.ResourceList{
+					api.ResourceCPU:    resource.MustParse("100m"),
+					api.ResourceMemory: resource.MustParse("100Mi"),
 				},
 			},
-			wantOption: false,
 		},
+	}
+	containersWithHugePages := []api.Container{
 		{
-			name: "one sidecar container + one regular init container, resize policy set on regular init container",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "c1-restartable-init",
-						Image:         "image",
-						RestartPolicy: &restartPolicyAlways,
-					},
-					{
-						Name:  "c1-init",
-						Image: "image",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
+			Name: "c1",
+			Resources: api.ResourceRequirements{
+				Requests: api.ResourceList{
+					api.ResourceCPU:                   resource.MustParse("100m"),
+					api.ResourceName("hugepages-2Mi"): resource.MustParse("4Mi"),
+					api.ResourceMemory:                resource.MustParse("100Mi"),
+				},
+				Limits: api.ResourceList{
+					api.ResourceCPU:                   resource.MustParse("100m"),
+					api.ResourceName("hugepages-2Mi"): resource.MustParse("4Mi"),
+					api.ResourceMemory:                resource.MustParse("100Mi"),
 				},
 			},
-			wantOption: false,
-		},
-		{
-			name: "one sidecar container + one regular init container, resize policy set on sidecar container",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "c1-restartable-init",
-						Image:         "image",
-						RestartPolicy: &restartPolicyAlways,
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-					{
-						Name:  "c1-init",
-						Image: "image",
-					},
-				},
-			},
-			wantOption: true,
-		},
-		{
-			name: "one sidecar container + one regular init container, resize policy set on both of them",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "c1-restartable-init",
-						Image:         "image",
-						RestartPolicy: &restartPolicyAlways,
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-					{
-						Name:  "c1-init",
-						Image: "image",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-				},
-			},
-			wantOption: true,
-		},
-		{
-			name: "two sidecar containers, resize policy set on one of them",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "c1-restartable-init",
-						Image:         "image",
-						RestartPolicy: &restartPolicyAlways,
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-					{
-						Name:          "c2-restartable-init",
-						Image:         "image",
-						RestartPolicy: &restartPolicyAlways,
-					},
-				},
-			},
-			wantOption: true,
-		},
-		{
-			name: "two regular init containers, resize policy set on both of them",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:  "c1-init",
-						Image: "image",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-					{
-						Name:  "c2-init",
-						Image: "image",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-				},
-			},
-			wantOption: false,
-		},
-		{
-			name: "two non-init containers, resize policy set on both of them",
-			oldPodSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Name:  "c1",
-						Image: "image",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-					{
-						Name:  "c2",
-						Image: "image",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-				},
-			},
-			wantOption: false,
 		},
 	}
 
-	for _, tc := range testCases {
-		for _, ippvsEnabled := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/%t", tc.name, ippvsEnabled), func(t *testing.T) {
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, ippvsEnabled)
-
-				gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.oldPodSpec, nil, nil)
-				expected := tc.wantOption || ippvsEnabled
-				assert.Equal(t, expected, gotOptions.AllowSidecarResizePolicy, "AllowSidecarResizePolicy")
-			})
-		}
-	}
-}
-
-func TestValidateInvalidLabelValueInNodeSelectorOption(t *testing.T) {
 	testCases := []struct {
-		name       string
-		oldPodSpec *api.PodSpec
-		wantOption bool
+		name              string
+		containers        []api.Container
+		podResources      *api.ResourceRequirements
+		expectedResources *api.ResourceRequirements
 	}{
 		{
-			name:       "Create",
-			wantOption: false,
+			// A pod whose only pod-level entry is limits.pids must come out of
+			// defaulting untouched: no requests materialized from container
+			// aggregates, no hugepage limits added.
+			name:         "pids-only pod-level limits are not expanded",
+			containers:   containersWithResources,
+			podResources: &api.ResourceRequirements{Limits: api.ResourceList{api.ResourcePID: resource.MustParse("2048")}},
+			expectedResources: &api.ResourceRequirements{
+				Limits: api.ResourceList{api.ResourcePID: resource.MustParse("2048")},
+			},
 		},
 		{
-			name: "UpdateInvalidLabelSelector",
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					NodeAffinity: &api.NodeAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: &api.NodeSelector{
-							NodeSelectorTerms: []api.NodeSelectorTerm{{
-								MatchExpressions: []api.NodeSelectorRequirement{{
-									Key:      "foo",
-									Operator: api.NodeSelectorOpIn,
-									Values:   []string{"-1"},
-								}},
-							}},
-						},
-					},
-				},
+			name:         "pids-only pod-level limits with hugepage containers are not expanded",
+			containers:   containersWithHugePages,
+			podResources: &api.ResourceRequirements{Limits: api.ResourceList{api.ResourcePID: resource.MustParse("2048")}},
+			expectedResources: &api.ResourceRequirements{
+				Limits: api.ResourceList{api.ResourcePID: resource.MustParse("2048")},
 			},
-			wantOption: true,
 		},
 		{
-			name: "UpdateValidLabelSelector",
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					NodeAffinity: &api.NodeAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: &api.NodeSelector{
-							NodeSelectorTerms: []api.NodeSelectorTerm{{
-								MatchExpressions: []api.NodeSelectorRequirement{{
-									Key:      "foo",
-									Operator: api.NodeSelectorOpIn,
-									Values:   []string{"bar"},
-								}},
-							}},
-						},
-					},
+			// Control: a pod-level cpu limit still triggers normal defaulting
+			// (requests from container aggregates, then the memory limit from
+			// aggregated container limits).
+			name:         "pod-level cpu limit still defaults requests",
+			containers:   containersWithResources,
+			podResources: &api.ResourceRequirements{Limits: api.ResourceList{api.ResourceCPU: resource.MustParse("200m")}},
+			expectedResources: &api.ResourceRequirements{
+				Requests: api.ResourceList{
+					api.ResourceCPU:    resource.MustParse("100m"),
+					api.ResourceMemory: resource.MustParse("100Mi"),
+				},
+				Limits: api.ResourceList{
+					api.ResourceCPU:    resource.MustParse("200m"),
+					api.ResourceMemory: resource.MustParse("100Mi"),
 				},
 			},
-			wantOption: false,
-		},
-		{
-			name: "UpdateEmptyLabelSelector",
-			oldPodSpec: &api.PodSpec{
-				Affinity: &api.Affinity{
-					NodeAffinity: &api.NodeAffinity{
-						RequiredDuringSchedulingIgnoredDuringExecution: &api.NodeSelector{
-							NodeSelectorTerms: []api.NodeSelectorTerm{},
-						},
-					},
-				},
-			},
-			wantOption: false,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Pod meta doesn't impact the outcome.
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.oldPodSpec, nil, nil)
-			if tc.wantOption != gotOptions.AllowInvalidLabelValueInRequiredNodeAffinity {
-				t.Errorf("Got AllowInvalidLabelValueInRequiredNodeAffinity=%t, want %t", gotOptions.AllowInvalidLabelValueInRequiredNodeAffinity, tc.wantOption)
+			pod := &api.Pod{
+				Spec: api.PodSpec{
+					Containers: tc.containers,
+					Resources:  tc.podResources,
+				},
 			}
-		})
-	}
-}
-
-func TestValidateAllowPodLifecycleSleepActionZeroValue(t *testing.T) {
-	testCases := []struct {
-		name                                        string
-		podSpec                                     *api.PodSpec
-		featureEnabled                              bool
-		expectAllowPodLifecycleSleepActionZeroValue bool
-	}{
-		{
-			name:           "no lifecycle hooks",
-			podSpec:        &api.PodSpec{},
-			featureEnabled: true,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-		{
-			name: "Prestop with non-zero second duration",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PreStop: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 1,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: true,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-		{
-			name: "PostStart with non-zero second duration",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PostStart: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 1,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: true,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-		{
-			name: "PreStop with zero seconds",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PreStop: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 0,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: true,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-		{
-			name: "PostStart with zero seconds",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PostStart: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 0,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: true,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-		{
-			name:           "no lifecycle hooks with feature gate disabled",
-			podSpec:        &api.PodSpec{},
-			featureEnabled: false,
-			expectAllowPodLifecycleSleepActionZeroValue: false,
-		},
-		{
-			name: "Prestop with non-zero second duration with feature gate disabled",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PreStop: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 1,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: false,
-			expectAllowPodLifecycleSleepActionZeroValue: false,
-		},
-		{
-			name: "PostStart with non-zero second duration with feature gate disabled",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PostStart: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 1,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: false,
-			expectAllowPodLifecycleSleepActionZeroValue: false,
-		},
-		{
-			name: "PreStop with zero seconds with feature gate disabled",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PreStop: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 0,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: false,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-		{
-			name: "PostStart with zero seconds with feature gate disabled",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{
-					{
-						Lifecycle: &api.Lifecycle{
-							PostStart: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{
-									Seconds: 0,
-								},
-							},
-						},
-					},
-				},
-			},
-			featureEnabled: false,
-			expectAllowPodLifecycleSleepActionZeroValue: true,
-		},
-	}
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLifecycleSleepActionAllowZero, tc.featureEnabled)
-
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(&api.PodSpec{}, tc.podSpec, nil, nil)
-			assert.Equal(t, tc.expectAllowPodLifecycleSleepActionZeroValue, gotOptions.AllowPodLifecycleSleepActionZeroValue, "AllowPodLifecycleSleepActionZeroValue")
+			DefaultPodLevelResources(pod)
+			assert.Equal(t, tc.expectedResources, pod.Spec.Resources)
 		})
 	}
 }
@@ -5284,6 +3915,9 @@ func TestDropHostnameOverride(t *testing.T) {
 				newPodHasHostnameOverride, newPod := newPodInfo.hasHostnameOverride, newPodInfo.pod()
 
 				t.Run(fmt.Sprintf("feature enabled=%v, old pod %v, new pod %v", enabled, oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
+					if !enabled {
+						featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
+					}
 					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HostnameOverride, enabled)
 
 					DropDisabledPodFields(newPod, oldPod)
@@ -5300,6 +3934,393 @@ func TestDropHostnameOverride(t *testing.T) {
 					case newPodHasHostnameOverride:
 						if exp := podWithoutHostnameOverride(); !reflect.DeepEqual(newPod, exp) {
 							t.Errorf("new pod had HostnameOverride: %v", cmp.Diff(newPod, exp))
+						}
+					default:
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDropPodNetworkDefault(t *testing.T) {
+	def := new(api.PodNetworkDefault)
+	isolated := new(api.PodNetworkIsolated)
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		in, old *api.PodNetwork
+		want    *api.PodNetwork
+	}{
+		{name: "gate enabled, Default kept", enabled: true, in: def, want: def},
+		{name: "gate enabled, Isolated kept", enabled: true, in: isolated, want: isolated},
+		{name: "gate disabled, Default dropped", enabled: false, in: def, want: nil},
+		{name: "gate disabled, Default kept on update of a Default object", enabled: false, in: def, old: def, want: def},
+		{name: "gate disabled, Default kept on update of an Isolated object", enabled: false, in: def, old: isolated, want: def},
+		{name: "gate disabled, Isolated kept for validation", enabled: false, in: isolated, want: isolated},
+		{name: "gate disabled, unset", enabled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NetworkIsolatedPods, tc.enabled)
+			pod := &api.Pod{Spec: api.PodSpec{PodNetwork: tc.in}}
+			var oldPod *api.Pod
+			if tc.old != nil {
+				oldPod = &api.Pod{Spec: api.PodSpec{PodNetwork: tc.old}}
+			}
+			DropDisabledPodFields(pod, oldPod)
+			if diff := cmp.Diff(tc.want, pod.Spec.PodNetwork); diff != "" {
+				t.Errorf("unexpected podNetwork (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSyncPodNetworkOnUpdate(t *testing.T) {
+	spec := func(podNetwork *api.PodNetwork, hostNetwork bool) *api.PodSpec {
+		return &api.PodSpec{PodNetwork: podNetwork, HostNetwork: hostNetwork}
+	}
+	def := new(api.PodNetworkDefault)
+	isolated := new(api.PodNetworkIsolated)
+
+	for _, tc := range []struct {
+		name     string
+		old, new *api.PodSpec
+		want     *api.PodSpec
+	}{
+		// Nothing changed.
+		{name: "unchanged unset", old: spec(nil, false), new: spec(nil, false), want: spec(nil, false)},
+		{name: "unchanged Default", old: spec(def, false), new: spec(def, false), want: spec(def, false)},
+		{name: "unchanged Isolated", old: spec(isolated, false), new: spec(isolated, false), want: spec(isolated, false)},
+		{name: "unset to Isolated", old: spec(nil, false), new: spec(isolated, false), want: spec(isolated, false)},
+
+		// A client that does not know the field sends the object back
+		// without it: the stored value is kept.
+		{name: "Isolated cleared by old client is kept", old: spec(isolated, false), new: spec(nil, false), want: spec(isolated, false)},
+		{name: "Default cleared by old client is kept", old: spec(def, false), new: spec(nil, false), want: spec(def, false)},
+
+		// The same kind of client turns hostNetwork on: the stored value gives
+		// way, whether the request omitted the field (PUT) or carried the
+		// stored value through (PATCH).
+		{name: "old client PUT turns hostNetwork on, Isolated", old: spec(isolated, false), new: spec(nil, true), want: spec(nil, true)},
+		{name: "old client PATCH turns hostNetwork on, Isolated", old: spec(isolated, false), new: spec(isolated, true), want: spec(nil, true)},
+		{name: "old client PUT turns hostNetwork on, Default", old: spec(def, false), new: spec(nil, true), want: spec(nil, true)},
+		{name: "old client PATCH turns hostNetwork on, Default", old: spec(def, false), new: spec(def, true), want: spec(nil, true)},
+
+		// A value set in the same request as hostNetwork: true, on an object
+		// that did not have that value: left for validation.
+		{name: "Isolated set while turning hostNetwork on", old: spec(nil, false), new: spec(isolated, true), want: spec(isolated, true)},
+		{name: "Isolated set on a hostNetwork object", old: spec(nil, true), new: spec(isolated, true), want: spec(isolated, true)},
+		{name: "Default to Isolated while turning hostNetwork on", old: spec(def, false), new: spec(isolated, true), want: spec(isolated, true)},
+		{name: "Isolated to Default while turning hostNetwork on", old: spec(isolated, false), new: spec(def, true), want: spec(def, true)},
+
+		// hostNetwork already on, or turned off: nothing to reconcile.
+		{name: "hostNetwork stays on, field omitted", old: spec(isolated, true), new: spec(nil, true), want: spec(isolated, true)},
+		{name: "hostNetwork turned off, field omitted", old: spec(isolated, true), new: spec(nil, false), want: spec(isolated, false)},
+
+		// Isolation is turned off with "Default".
+		{name: "Isolated to Default", old: spec(isolated, false), new: spec(def, false), want: spec(def, false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldCopy := tc.old.DeepCopy()
+			got := tc.new.DeepCopy()
+			SyncPodNetworkOnUpdate(got, tc.old)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("unexpected spec (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(oldCopy, tc.old); diff != "" {
+				t.Errorf("old spec changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("nil specs", func(t *testing.T) {
+		SyncPodNetworkOnUpdate(nil, spec(isolated, false))
+		SyncPodNetworkOnUpdate(spec(isolated, false), nil)
+		SyncPodNetworkOnTemplateUpdate(nil, nil)
+	})
+
+	t.Run("template", func(t *testing.T) {
+		newTemplate := &api.PodTemplateSpec{Spec: *spec(nil, true)}
+		SyncPodNetworkOnTemplateUpdate(newTemplate, &api.PodTemplateSpec{Spec: *spec(isolated, false)})
+		if diff := cmp.Diff(spec(nil, true), &newTemplate.Spec); diff != "" {
+			t.Errorf("unexpected template spec (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestDropEmptyDirVolumeMode(t *testing.T) {
+	mode := int32(0o755)
+
+	podWithMode := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				Volumes: []api.Volume{
+					{
+						Name: "vol",
+						VolumeSource: api.VolumeSource{
+							EmptyDir: &api.EmptyDirVolumeSource{Mode: &mode},
+						},
+					},
+				},
+			},
+		}
+	}
+	podWithoutMode := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				Volumes: []api.Volume{
+					{
+						Name: "vol",
+						VolumeSource: api.VolumeSource{
+							EmptyDir: &api.EmptyDirVolumeSource{},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	oldPodInfo := []struct {
+		description string
+		hasMode     bool
+		pod         func() *api.Pod
+	}{
+		{
+			description: "old pod with mode",
+			hasMode:     true,
+			pod:         podWithMode,
+		},
+		{
+			description: "old pod without mode",
+			hasMode:     false,
+			pod:         podWithoutMode,
+		},
+	}
+
+	newPodInfo := []struct {
+		description string
+		hasMode     bool
+		pod         func() *api.Pod
+	}{
+		{
+			description: "new pod with mode",
+			hasMode:     true,
+			pod:         podWithMode,
+		},
+		{
+			description: "new pod without mode",
+			hasMode:     false,
+			pod:         podWithoutMode,
+		},
+	}
+
+	for _, enabled := range []bool{true, false} {
+		for _, oldPodInfo := range oldPodInfo {
+			for _, newPodInfo := range newPodInfo {
+				oldPodHasMode, oldPod := oldPodInfo.hasMode, oldPodInfo.pod()
+				newPodHasMode, newPod := newPodInfo.hasMode, newPodInfo.pod()
+
+				t.Run(fmt.Sprintf("feature enabled=%v, old pod %v, new pod %v", enabled, oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EmptyDirVolumeMode, enabled)
+
+					DropDisabledPodFields(newPod, oldPod)
+
+					if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
+						t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
+					}
+
+					switch {
+					case enabled || oldPodHasMode:
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					case newPodHasMode:
+						if exp := podWithoutMode(); !reflect.DeepEqual(newPod, exp) {
+							t.Errorf("new pod had EmptyDir Mode but should have been stripped: %v", cmp.Diff(newPod, exp))
+						}
+					default:
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDropHostCgroupNamespace(t *testing.T) {
+	podWithHostCgroupNamespace := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				InitContainers:      []api.Container{{Name: "init", HostCgroupNamespace: new(false)}},
+				Containers:          []api.Container{{Name: "ctr", HostCgroupNamespace: new(true)}},
+				EphemeralContainers: []api.EphemeralContainer{{EphemeralContainerCommon: api.EphemeralContainerCommon{Name: "eph", HostCgroupNamespace: new(true)}}},
+			},
+		}
+	}
+	podWithoutHostCgroupNamespace := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				InitContainers:      []api.Container{{Name: "init"}},
+				Containers:          []api.Container{{Name: "ctr"}},
+				EphemeralContainers: []api.EphemeralContainer{{EphemeralContainerCommon: api.EphemeralContainerCommon{Name: "eph"}}},
+			},
+		}
+	}
+
+	podInfo := []struct {
+		description string
+		hasField    bool
+		pod         func() *api.Pod
+	}{
+		{
+			description: "pod with hostCgroupNamespace",
+			hasField:    true,
+			pod:         podWithHostCgroupNamespace,
+		},
+		{
+			description: "pod without hostCgroupNamespace",
+			hasField:    false,
+			pod:         podWithoutHostCgroupNamespace,
+		},
+		{
+			description: "is nil",
+			hasField:    false,
+			pod:         func() *api.Pod { return nil },
+		},
+	}
+
+	for _, enabled := range []bool{true, false} {
+		for _, oldPodInfo := range podInfo {
+			for _, newPodInfo := range podInfo {
+				oldPodHasField, oldPod := oldPodInfo.hasField, oldPodInfo.pod()
+				newPodHasField, newPod := newPodInfo.hasField, newPodInfo.pod()
+				if newPod == nil {
+					continue
+				}
+
+				t.Run(fmt.Sprintf("feature enabled=%v, old pod %v, new pod %v", enabled, oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CgroupNamespacesSupport, enabled)
+
+					var oldPodSpec *api.PodSpec
+					if oldPod != nil {
+						oldPodSpec = &oldPod.Spec
+					}
+					dropDisabledFields(&newPod.Spec, nil, oldPodSpec, nil)
+
+					if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
+						t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
+					}
+
+					switch {
+					case enabled || oldPodHasField:
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					case newPodHasField:
+						if exp := podWithoutHostCgroupNamespace(); !reflect.DeepEqual(newPod, exp) {
+							t.Errorf("new pod had hostCgroupNamespace but should have been stripped: %v", cmp.Diff(newPod, exp))
+						}
+					default:
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDropVolumeBindMountOptions(t *testing.T) {
+	podWithBindMountOptions := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				Containers: []api.Container{
+					{
+						VolumeMounts: []api.VolumeMount{
+							{Name: "vol", MountPath: "/mnt", BindMountOptions: []string{"noexec"}},
+						},
+					},
+				},
+			},
+		}
+	}
+	podWithoutBindMountOptions := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				Containers: []api.Container{
+					{
+						VolumeMounts: []api.VolumeMount{
+							{Name: "vol", MountPath: "/mnt"},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	oldPodInfo := []struct {
+		description         string
+		hasBindMountOptions bool
+		pod                 func() *api.Pod
+	}{
+		{
+			description:         "old pod with bindMountOptions",
+			hasBindMountOptions: true,
+			pod:                 podWithBindMountOptions,
+		},
+		{
+			description:         "old pod without bindMountOptions",
+			hasBindMountOptions: false,
+			pod:                 podWithoutBindMountOptions,
+		},
+	}
+
+	newPodInfo := []struct {
+		description         string
+		hasBindMountOptions bool
+		pod                 func() *api.Pod
+	}{
+		{
+			description:         "new pod with bindMountOptions",
+			hasBindMountOptions: true,
+			pod:                 podWithBindMountOptions,
+		},
+		{
+			description:         "new pod without bindMountOptions",
+			hasBindMountOptions: false,
+			pod:                 podWithoutBindMountOptions,
+		},
+	}
+
+	for _, enabled := range []bool{true, false} {
+		for _, oldPodInfo := range oldPodInfo {
+			for _, newPodInfo := range newPodInfo {
+				oldPodHasBindMountOptions, oldPod := oldPodInfo.hasBindMountOptions, oldPodInfo.pod()
+				newPodHasBindMountOptions, newPod := newPodInfo.hasBindMountOptions, newPodInfo.pod()
+
+				t.Run(fmt.Sprintf("feature enabled=%v, %v, %v", enabled, oldPodInfo.description, newPodInfo.description), func(t *testing.T) {
+					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeBindMountOptions, enabled)
+
+					DropDisabledPodFields(newPod, oldPod)
+
+					if !reflect.DeepEqual(oldPod, oldPodInfo.pod()) {
+						t.Errorf("old pod changed: %v", cmp.Diff(oldPod, oldPodInfo.pod()))
+					}
+
+					switch {
+					case enabled || oldPodHasBindMountOptions:
+						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
+							t.Errorf("new pod changed: %v", cmp.Diff(newPod, newPodInfo.pod()))
+						}
+					case newPodHasBindMountOptions:
+						if exp := podWithoutBindMountOptions(); !reflect.DeepEqual(newPod, exp) {
+							t.Errorf("new pod had bindMountOptions but should have been stripped: %v", cmp.Diff(newPod, exp))
 						}
 					default:
 						if !reflect.DeepEqual(newPod, newPodInfo.pod()) {
@@ -5916,92 +4937,6 @@ func TestPodFileKeyRefInUse(t *testing.T) {
 	}
 }
 
-func TestValidateContainerRestartRulesOption(t *testing.T) {
-	policyNever := api.ContainerRestartPolicyNever
-	testCases := []struct {
-		name           string
-		oldPodSpec     *api.PodSpec
-		featureEnabled bool
-		want           bool
-	}{
-		{
-			name:           "feature enabled",
-			featureEnabled: true,
-			want:           true,
-		},
-		{
-			name:           "feature disabled",
-			featureEnabled: false,
-			want:           false,
-		},
-		{
-			name: "old pod spec has regular containers with restart policy",
-			oldPodSpec: &api.PodSpec{
-				Containers: []api.Container{{
-					RestartPolicy: &policyNever,
-				}},
-			},
-			featureEnabled: false,
-			want:           true,
-		},
-		{
-			name: "old pod spec has regular containers with restart policy rules",
-			oldPodSpec: &api.PodSpec{
-				Containers: []api.Container{{
-					RestartPolicy: &policyNever,
-					RestartPolicyRules: []api.ContainerRestartRule{{
-						Action: api.ContainerRestartRuleActionRestart,
-						ExitCodes: &api.ContainerRestartRuleOnExitCodes{
-							Operator: api.ContainerRestartRuleOnExitCodesOpIn,
-							Values:   []int32{42},
-						},
-					}},
-				}},
-			},
-			featureEnabled: false,
-			want:           true,
-		},
-		{
-			name: "old pod spec has init containers with restart policy",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{{
-					RestartPolicy: &policyNever,
-				}},
-			},
-			featureEnabled: false,
-			want:           true,
-		},
-		{
-			name: "old pod spec has regular containers with restart policy rules",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{{
-					RestartPolicy: &policyNever,
-					RestartPolicyRules: []api.ContainerRestartRule{{
-						Action: api.ContainerRestartRuleActionRestart,
-						ExitCodes: &api.ContainerRestartRuleOnExitCodes{
-							Operator: api.ContainerRestartRuleOnExitCodesOpIn,
-							Values:   []int32{42},
-						},
-					}},
-				}},
-			},
-			featureEnabled: false,
-			want:           true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ContainerRestartRules, tc.featureEnabled)
-			// The new pod doesn't impact the outcome.
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(nil, tc.oldPodSpec, nil, nil)
-			if tc.want != gotOptions.AllowContainerRestartPolicyRules {
-				t.Errorf("unexpected diff, want: %v, got: %v", tc.want, gotOptions.AllowInvalidPodDeletionCost)
-			}
-		})
-	}
-}
-
 func Test_dropContainerRestartRules(t *testing.T) {
 	var (
 		always = api.ContainerRestartPolicyAlways
@@ -6121,297 +5056,6 @@ func Test_dropContainerRestartRules(t *testing.T) {
 	}
 }
 
-func TestHasUserNamespacesWithVolumeDevices(t *testing.T) {
-	falseVar := false
-	trueVar := true
-
-	tests := []struct {
-		name     string
-		spec     *api.PodSpec
-		expected bool
-	}{
-		{
-			name: "hostUsers=nil",
-			spec: &api.PodSpec{},
-		}, {
-			name: "hostUsers=false & no volume devices",
-			spec: &api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &falseVar,
-				},
-			},
-		}, {
-			name: "hostUsers=true & container volumeDevice",
-			spec: &api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &trueVar,
-				},
-				Containers: []api.Container{{
-					Name: "test-container",
-					VolumeDevices: []api.VolumeDevice{{
-						Name:       "test-volume",
-						DevicePath: "/dev/test-device",
-					}},
-				}},
-			},
-		}, {
-			name:     "hostUsers=false & container volumeDevice",
-			expected: true,
-			spec: &api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &falseVar,
-				},
-				Containers: []api.Container{{
-					Name: "test-container",
-					VolumeDevices: []api.VolumeDevice{{
-						Name:       "test-volume",
-						DevicePath: "/dev/test-device",
-					}},
-				}},
-			},
-		}, {
-
-			name:     "hostUsers=false & initContainer volumeDevice",
-			expected: true,
-			spec: &api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &falseVar,
-				},
-				InitContainers: []api.Container{{
-					Name: "test-container",
-					VolumeDevices: []api.VolumeDevice{{
-						Name:       "test-volume",
-						DevicePath: "/dev/test-device",
-					}},
-				}},
-			},
-		}, {
-			name:     "hostUsers=false & ephemeralContainer volumeDevice",
-			expected: true,
-			spec: &api.PodSpec{
-				SecurityContext: &api.PodSecurityContext{
-					HostUsers: &falseVar,
-				},
-				EphemeralContainers: []api.EphemeralContainer{{
-					EphemeralContainerCommon: api.EphemeralContainerCommon{
-						Name: "test-container",
-						VolumeDevices: []api.VolumeDevice{{
-							Name:       "test-volume",
-							DevicePath: "/dev/test-device",
-						}}},
-				}},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			actual := hasUserNamespacesWithVolumeDevices(test.spec)
-			if test.expected != actual {
-				t.Errorf("expected %v, got %v", test.expected, actual)
-			}
-		})
-	}
-}
-
-func TestTaintTolerationComparisonOperatorsInUse(t *testing.T) {
-	tests := []struct {
-		name     string
-		podSpec  *api.PodSpec
-		expected bool
-	}{
-		{
-			name:     "nil pod spec",
-			podSpec:  nil,
-			expected: false,
-		},
-		{
-			name: "no tolerations",
-			podSpec: &api.PodSpec{
-				Containers: []api.Container{{Name: "test"}},
-			},
-			expected: false,
-		},
-		{
-			name: "only Equal operator",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpEqual, Value: "value1"},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "only Exists operator",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpExists},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "Lt operator present",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpLt, Value: "100"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "Gt operator present",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpGt, Value: "50"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "mixed operators with Lt",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpEqual, Value: "value1"},
-					{Key: "key2", Operator: api.TolerationOpLt, Value: "100"},
-					{Key: "key3", Operator: api.TolerationOpExists},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "mixed operators with Gt",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpExists},
-					{Key: "key2", Operator: api.TolerationOpGt, Value: "200"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "both Lt and Gt operators",
-			podSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpLt, Value: "100"},
-					{Key: "key2", Operator: api.TolerationOpGt, Value: "50"},
-				},
-			},
-			expected: true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			actual := taintTolerationComparisonOperatorsInUse(test.podSpec)
-			if test.expected != actual {
-				t.Errorf("expected %v, got %v", test.expected, actual)
-			}
-		})
-	}
-}
-
-func TestAllowTaintTolerationComparisonOperators(t *testing.T) {
-	tests := []struct {
-		name           string
-		featureEnabled bool
-		oldPodSpec     *api.PodSpec
-		expected       bool
-	}{
-		{
-			name:           "feature gate enabled, nil old pod spec",
-			featureEnabled: true,
-			oldPodSpec:     nil,
-			expected:       true,
-		},
-		{
-			name:           "feature gate enabled, old pod spec without comparison operators",
-			featureEnabled: true,
-			oldPodSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpEqual, Value: "value1"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name:           "feature gate enabled, old pod spec with Lt operator",
-			featureEnabled: true,
-			oldPodSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpLt, Value: "100"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name:           "feature gate disabled, nil old pod spec",
-			featureEnabled: false,
-			oldPodSpec:     nil,
-			expected:       false,
-		},
-		{
-			name:           "feature gate disabled, old pod spec without comparison operators",
-			featureEnabled: false,
-			oldPodSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpEqual, Value: "value1"},
-					{Key: "key2", Operator: api.TolerationOpExists},
-				},
-			},
-			expected: false,
-		},
-		{
-			name:           "feature gate disabled, old pod spec with Lt operator",
-			featureEnabled: false,
-			oldPodSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpLt, Value: "100"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name:           "feature gate disabled, old pod spec with Gt operator",
-			featureEnabled: false,
-			oldPodSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpGt, Value: "50"},
-				},
-			},
-			expected: true,
-		},
-		{
-			name:           "feature gate disabled, old pod spec with mixed operators including Lt",
-			featureEnabled: false,
-			oldPodSpec: &api.PodSpec{
-				Tolerations: []api.Toleration{
-					{Key: "key1", Operator: api.TolerationOpEqual, Value: "value1"},
-					{Key: "key2", Operator: api.TolerationOpLt, Value: "100"},
-					{Key: "key3", Operator: api.TolerationOpExists},
-				},
-			},
-			expected: true,
-		},
-		{
-			name:           "feature gate disabled, empty old pod spec",
-			featureEnabled: false,
-			oldPodSpec:     &api.PodSpec{},
-			expected:       false,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.TaintTolerationComparisonOperators, test.featureEnabled)
-			actual := allowTaintTolerationComparisonOperators(test.oldPodSpec)
-			if test.expected != actual {
-				t.Errorf("expected %v, got %v", test.expected, actual)
-			}
-		})
-	}
-}
-
 func TestDisabledSchedulingGroup(t *testing.T) {
 	podWithSchedulingGroup := &api.Pod{
 		Spec: api.PodSpec{
@@ -6501,86 +5145,6 @@ func TestDisabledSchedulingGroup(t *testing.T) {
 
 			if diff := cmp.Diff(wantPod, newPod); diff != "" {
 				t.Errorf("New pod changed (-want,+got): %s", diff)
-			}
-		})
-	}
-}
-
-func TestValidateRestartAllContainersOption(t *testing.T) {
-	policyAlways := api.ContainerRestartPolicyAlways
-	testCases := []struct {
-		name           string
-		oldPodSpec     *api.PodSpec
-		featureEnabled bool
-		want           bool
-	}{
-		{
-			name:           "feature enabled",
-			featureEnabled: true,
-			want:           true,
-		},
-		{
-			name:           "feature disabled",
-			featureEnabled: false,
-			want:           false,
-		},
-		{
-			name: "old pod spec has container without action",
-			oldPodSpec: &api.PodSpec{
-				Containers: []api.Container{{
-					Name: "container",
-				}},
-			},
-			featureEnabled: false,
-			want:           false,
-		},
-		{
-			name: "old pod spec has container with action",
-			oldPodSpec: &api.PodSpec{
-				Containers: []api.Container{{
-					Name: "container",
-					RestartPolicyRules: []api.ContainerRestartRule{{
-						Action: api.ContainerRestartRuleActionRestartAllContainers,
-						ExitCodes: &api.ContainerRestartRuleOnExitCodes{
-							Operator: api.ContainerRestartRuleOnExitCodesOpIn,
-							Values:   []int32{42},
-						},
-					}},
-				}},
-			},
-			featureEnabled: false,
-			want:           true,
-		},
-		{
-			name: "old pod spec has sidecar containers with rules",
-			oldPodSpec: &api.PodSpec{
-				InitContainers: []api.Container{{
-					RestartPolicy: &policyAlways,
-					RestartPolicyRules: []api.ContainerRestartRule{{
-						Action: api.ContainerRestartRuleActionRestartAllContainers,
-						ExitCodes: &api.ContainerRestartRuleOnExitCodes{
-							Operator: api.ContainerRestartRuleOnExitCodesOpIn,
-							Values:   []int32{42},
-						},
-					}},
-				}},
-			},
-			featureEnabled: false,
-			want:           true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.ContainerRestartRules:                tc.featureEnabled,
-				features.NodeDeclaredFeatures:                 tc.featureEnabled,
-				features.RestartAllContainersOnContainerExits: tc.featureEnabled,
-			})
-			// The new pod doesn't impact the outcome.
-			gotOptions := GetValidationOptionsFromPodSpecAndMeta(nil, tc.oldPodSpec, nil, nil)
-			if tc.want != gotOptions.AllowRestartAllContainers {
-				t.Errorf("unexpected diff, want: %v, got: %v", tc.want, gotOptions.AllowRestartAllContainers)
 			}
 		})
 	}
@@ -6682,6 +5246,9 @@ func TestDropDisabledPodStatusFields_InPlacePodLevelResourcesVerticalScaling(t *
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, true)
 	for _, ippvsEnabled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("InPlacePodLevelResourcesVerticalScaling=%t", ippvsEnabled), func(t *testing.T) {
+			if !ippvsEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, ippvsEnabled)
 			for _, oldPodInfo := range testCases {
 				for _, newPodInfo := range testCases {
@@ -7359,102 +5926,623 @@ func TestDropDisabledPodStatusFields_ResourceHealthStatusMessage(t *testing.T) {
 	}
 }
 
-func TestHasRestartContainerForNonSidecarInitContainer(t *testing.T) {
+func TestDropDisabledPodStatusFields_VolumeHealth(t *testing.T) {
+	podStatusWithVolumeHealth := func() *api.PodStatus {
+		return &api.PodStatus{
+			VolumeStatuses: []api.PodVolumeStatus{
+				{
+					Name: "vol1",
+					HealthStatus: &api.VolumeHealthStatus{HealthConditions: []api.VolumeHealthCondition{
+						{
+							Status: api.VolumeHealthDegraded,
+							Reason: "DiskSlow",
+						},
+					}},
+				},
+			},
+		}
+	}
+	podStatusWithoutVolumeHealth := func() *api.PodStatus {
+		return &api.PodStatus{}
+	}
+
 	tests := []struct {
-		name     string
-		podSpec  *api.PodSpec
-		expected bool
+		name          string
+		featureGate   bool
+		podStatus     *api.PodStatus
+		oldPodStatus  *api.PodStatus
+		wantPodStatus *api.PodStatus
 	}{
 		{
-			name:     "nil pod spec",
-			podSpec:  nil,
-			expected: false,
+			name:          "gate=off, old=nil, new=with; should drop",
+			featureGate:   false,
+			podStatus:     podStatusWithVolumeHealth(),
+			oldPodStatus:  nil,
+			wantPodStatus: podStatusWithoutVolumeHealth(),
 		},
 		{
-			name:     "no init containers",
-			podSpec:  &api.PodSpec{InitContainers: []api.Container{}},
-			expected: false,
+			name:          "gate=off, old=without, new=with; should drop",
+			featureGate:   false,
+			podStatus:     podStatusWithVolumeHealth(),
+			oldPodStatus:  podStatusWithoutVolumeHealth(),
+			wantPodStatus: podStatusWithoutVolumeHealth(),
 		},
 		{
-			name: "regular init container without resize policy",
-			podSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{Name: "init-1"},
-				},
+			name:          "gate=off, old=volume without health, new=with; should drop",
+			featureGate:   false,
+			podStatus:     podStatusWithVolumeHealth(),
+			oldPodStatus:  &api.PodStatus{VolumeStatuses: []api.PodVolumeStatus{{Name: "vol1"}}},
+			wantPodStatus: podStatusWithoutVolumeHealth(),
+		},
+		{
+			name:          "gate=off, old=nil, new=volume without health; should drop",
+			featureGate:   false,
+			podStatus:     &api.PodStatus{VolumeStatuses: []api.PodVolumeStatus{{Name: "vol1"}}},
+			oldPodStatus:  nil,
+			wantPodStatus: podStatusWithoutVolumeHealth(),
+		},
+		{
+			name:          "gate=off, old=with, new=with; should keep (backward compat)",
+			featureGate:   false,
+			podStatus:     podStatusWithVolumeHealth(),
+			oldPodStatus:  podStatusWithVolumeHealth(),
+			wantPodStatus: podStatusWithVolumeHealth(),
+		},
+		{
+			name:          "gate=on, old=nil, new=with; should keep",
+			featureGate:   true,
+			podStatus:     podStatusWithVolumeHealth(),
+			oldPodStatus:  nil,
+			wantPodStatus: podStatusWithVolumeHealth(),
+		},
+		{
+			name:          "gate=on, old=without, new=with; should keep",
+			featureGate:   true,
+			podStatus:     podStatusWithVolumeHealth(),
+			oldPodStatus:  podStatusWithoutVolumeHealth(),
+			wantPodStatus: podStatusWithVolumeHealth(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.CSIVolumeHealth: tt.featureGate,
+			})
+			dropDisabledPodStatusFields(tt.podStatus, tt.oldPodStatus, &api.PodSpec{}, &api.PodSpec{})
+			if !reflect.DeepEqual(tt.podStatus, tt.wantPodStatus) {
+				t.Errorf("dropDisabledPodStatusFields() = %v, want %v", tt.podStatus, tt.wantPodStatus)
+			}
+		})
+	}
+}
+
+func TestDisableEvictionResponders(t *testing.T) {
+	podWithResponders := &api.Pod{
+		Spec: api.PodSpec{
+			EvictionResponders: []api.EvictionResponder{
+				{Name: "graceful-eviction.raspberry.io"},
 			},
-			expected: false,
+		},
+	}
+	podWithoutResponders := &api.Pod{
+		Spec: api.PodSpec{},
+	}
+
+	tests := []struct {
+		name    string
+		enabled bool
+		oldPod  *api.Pod
+		newPod  *api.Pod
+		wantPod *api.Pod
+	}{
+		{
+			name:    "old with responders / new with responders / disabled",
+			oldPod:  podWithResponders,
+			newPod:  podWithResponders,
+			wantPod: podWithResponders,
 		},
 		{
-			name: "sidecar (restartable) init container with RestartContainer policy",
-			podSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "sidecar",
-						RestartPolicy: ptr.To(api.ContainerRestartPolicyAlways),
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.RestartContainer},
-						},
-					},
-				},
-			},
-			expected: false, // Should be false because it's a sidecar
+			name:    "old without responders / new with responders / disabled",
+			oldPod:  podWithoutResponders,
+			newPod:  podWithResponders,
+			wantPod: podWithoutResponders,
 		},
 		{
-			name: "non-sidecar init container with NotRequired policy",
-			podSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name: "init-1",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.NotRequired},
-						},
-					},
-				},
-			},
-			expected: false,
+			name:    "old with responders / new without responders / disabled",
+			oldPod:  podWithResponders,
+			newPod:  podWithoutResponders,
+			wantPod: podWithoutResponders,
 		},
 		{
-			name: "non-sidecar init container with RestartContainer policy",
-			podSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name: "init-1",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceMemory, RestartPolicy: api.RestartContainer},
-						},
-					},
-				},
-			},
-			expected: true,
+			name:    "old without responders / new without responders / disabled",
+			oldPod:  podWithoutResponders,
+			newPod:  podWithoutResponders,
+			wantPod: podWithoutResponders,
 		},
 		{
-			name: "mix of sidecar and non-sidecar with RestartContainer policy",
-			podSpec: &api.PodSpec{
-				InitContainers: []api.Container{
-					{
-						Name:          "sidecar",
-						RestartPolicy: ptr.To(api.ContainerRestartPolicyAlways),
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.RestartContainer},
-						},
-					},
-					{
-						Name: "init-2",
-						ResizePolicy: []api.ContainerResizePolicy{
-							{ResourceName: api.ResourceCPU, RestartPolicy: api.RestartContainer},
-						},
-					},
-				},
-			},
-			expected: true,
+			name:    "old with responders / new with responders / enabled",
+			enabled: true,
+			oldPod:  podWithResponders,
+			newPod:  podWithResponders,
+			wantPod: podWithResponders,
+		},
+		{
+			name:    "old without responders / new with responders / enabled",
+			enabled: true,
+			oldPod:  podWithoutResponders,
+			newPod:  podWithResponders,
+			wantPod: podWithResponders,
+		},
+		{
+			name:    "old with responders / new without responders / enabled",
+			enabled: true,
+			oldPod:  podWithResponders,
+			newPod:  podWithoutResponders,
+			wantPod: podWithoutResponders,
+		},
+		{
+			name:    "old without responders / new without responders / enabled",
+			enabled: true,
+			oldPod:  podWithoutResponders,
+			newPod:  podWithoutResponders,
+			wantPod: podWithoutResponders,
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := hasRestartContainerForNonSidecarInitContainer(tt.podSpec)
-			if result != tt.expected {
-				t.Errorf("expected %v, got %v", tt.expected, result)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EvictionRequestAPI, tc.enabled)
+
+			oldPod := tc.oldPod.DeepCopy()
+			newPod := tc.newPod.DeepCopy()
+			wantPod := tc.wantPod
+			DropDisabledPodFields(newPod, oldPod)
+
+			// Old pod should be never changed
+			if diff := cmp.Diff(oldPod, tc.oldPod); diff != "" {
+				t.Errorf("Old pod changed (-want,+got): %s", diff)
+			}
+
+			if diff := cmp.Diff(wantPod, newPod); diff != "" {
+				t.Errorf("New pod changed (-want,+got): %s", diff)
+			}
+		})
+	}
+}
+
+func TestContainerPairs(t *testing.T) {
+	containers := func(names ...string) []api.Container {
+		var containers []api.Container
+		for _, name := range names {
+			containers = append(containers, api.Container{Name: name})
+		}
+		return containers
+	}
+	ephemeralContainers := func(names ...string) []api.EphemeralContainer {
+		var containers []api.EphemeralContainer
+		for _, name := range names {
+			containers = append(containers, api.EphemeralContainer{EphemeralContainerCommon: api.EphemeralContainerCommon{Name: name}})
+		}
+		return containers
+	}
+	// pairs returns each pair as "type:new/old", with "-" for a missing container.
+	pairs := func(spec, oldSpec *api.PodSpec, mask ContainerType) []string {
+		name := func(c *api.Container) string {
+			if c == nil {
+				return "-"
+			}
+			return c.Name
+		}
+		typeNames := map[ContainerType]string{InitContainers: "init", Containers: "main", EphemeralContainers: "ephemeral"}
+		var pairs []string
+		for pair, containerType := range ContainerPairs(&api.Pod{Spec: *spec}, &api.Pod{Spec: *oldSpec}, mask) {
+			pairs = append(pairs, typeNames[containerType]+":"+name(pair.New)+"/"+name(pair.Old))
+		}
+		return pairs
+	}
+
+	t.Run("main containers", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			names, old    []string
+			expectedPairs []string
+		}{
+			{name: "no containers"},
+			{name: "unchanged", names: []string{"a", "b"}, old: []string{"a", "b"}, expectedPairs: []string{"a/a", "b/b"}},
+			{name: "added to an empty list", names: []string{"a"}, expectedPairs: []string{"a/-"}},
+			{name: "all removed", old: []string{"a", "b"}, expectedPairs: []string{"-/a", "-/b"}},
+			{name: "added first", names: []string{"x", "a", "b"}, old: []string{"a", "b"}, expectedPairs: []string{"x/-", "a/a", "b/b"}},
+			{name: "added in the middle", names: []string{"a", "x", "b"}, old: []string{"a", "b"}, expectedPairs: []string{"a/a", "x/-", "b/b"}},
+			{name: "added last", names: []string{"a", "b", "x"}, old: []string{"a", "b"}, expectedPairs: []string{"a/a", "b/b", "x/-"}},
+			{name: "removed first", names: []string{"b", "c"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"b/b", "c/c", "-/a"}},
+			{name: "removed in the middle", names: []string{"a", "c"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"a/a", "c/c", "-/b"}},
+			{name: "removed last", names: []string{"a", "b"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"a/a", "b/b", "-/c"}},
+			{name: "replaced", names: []string{"a", "x", "c"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"a/a", "x/-", "c/c", "-/b"}},
+			{
+				name:          "added and removed in several places",
+				names:         []string{"x", "b", "y", "d", "z"},
+				old:           []string{"a", "b", "c", "d", "e"},
+				expectedPairs: []string{"x/-", "b/b", "y/-", "d/d", "z/-", "-/a", "-/c", "-/e"},
+			},
+			{name: "reordered", names: []string{"c", "a", "b"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"c/c", "a/a", "b/b"}},
+			{name: "reordered with added", names: []string{"b", "x", "a"}, old: []string{"a", "b"}, expectedPairs: []string{"b/b", "x/-", "a/a"}},
+			{name: "reordered with removed", names: []string{"c", "a"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"c/c", "a/a", "-/b"}},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				var expected []string
+				for _, pair := range tc.expectedPairs {
+					expected = append(expected, "main:"+pair)
+				}
+				assert.Equal(t, expected, pairs(&api.PodSpec{Containers: containers(tc.names...)}, &api.PodSpec{Containers: containers(tc.old...)}, Containers))
+			})
+		}
+	})
+
+	t.Run("mask", func(t *testing.T) {
+		spec := &api.PodSpec{
+			InitContainers:      containers("init"),
+			Containers:          containers("a", "x"),
+			EphemeralContainers: ephemeralContainers("debug", "debug2"),
+		}
+		oldSpec := &api.PodSpec{
+			InitContainers:      containers("init"),
+			Containers:          containers("a", "b"),
+			EphemeralContainers: ephemeralContainers("debug"),
+		}
+		initPairs := []string{"init:init/init"}
+		mainPairs := []string{"main:a/a", "main:x/-", "main:-/b"}
+		ephemeralPairs := []string{"ephemeral:debug/debug", "ephemeral:debug2/-"}
+		assert.Equal(t, initPairs, pairs(spec, oldSpec, InitContainers))
+		assert.Equal(t, ephemeralPairs, pairs(spec, oldSpec, EphemeralContainers))
+		assert.Equal(t, slices.Concat(initPairs, mainPairs, ephemeralPairs), pairs(spec, oldSpec, AllContainers))
+	})
+
+	t.Run("pairs point into the specs", func(t *testing.T) {
+		pod := &api.Pod{Spec: api.PodSpec{
+			InitContainers:      containers("init"),
+			Containers:          containers("a"),
+			EphemeralContainers: ephemeralContainers("debug"),
+		}}
+		oldPod := pod.DeepCopy()
+		for pair, containerType := range ContainerPairs(pod, oldPod, AllContainers) {
+			if containerType == Containers {
+				assert.Same(t, &pod.Spec.Containers[0], pair.New)
+				assert.Same(t, &oldPod.Spec.Containers[0], pair.Old)
+			}
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			for range ContainerPairs(pod, oldPod, AllContainers) {
+			}
+		})
+		assert.Zero(t, allocs)
+	})
+}
+
+func TestVolumePairs(t *testing.T) {
+	volumes := func(names ...string) []api.Volume {
+		var vols []api.Volume
+		for _, name := range names {
+			vols = append(vols, api.Volume{Name: name})
+		}
+		return vols
+	}
+	// pairs returns each pair as "new/old", with "-" for a missing volume.
+	pairs := func(pod, oldPod *api.Pod) []string {
+		name := func(v *api.Volume) string {
+			if v == nil {
+				return "-"
+			}
+			return v.Name
+		}
+		var out []string
+		for pair := range VolumePairs(pod, oldPod) {
+			out = append(out, name(pair.New)+"/"+name(pair.Old))
+		}
+		return out
+	}
+
+	tests := []struct {
+		name          string
+		names, old    []string
+		expectedPairs []string
+	}{
+		{name: "no volumes"},
+		{name: "unchanged", names: []string{"a", "b"}, old: []string{"a", "b"}, expectedPairs: []string{"a/a", "b/b"}},
+		{name: "added to an empty list", names: []string{"a"}, expectedPairs: []string{"a/-"}},
+		{name: "all removed", old: []string{"a", "b"}, expectedPairs: []string{"-/a", "-/b"}},
+		{name: "added first", names: []string{"x", "a", "b"}, old: []string{"a", "b"}, expectedPairs: []string{"x/-", "a/a", "b/b"}},
+		{name: "added in the middle", names: []string{"a", "x", "b"}, old: []string{"a", "b"}, expectedPairs: []string{"a/a", "x/-", "b/b"}},
+		{name: "added last", names: []string{"a", "b", "x"}, old: []string{"a", "b"}, expectedPairs: []string{"a/a", "b/b", "x/-"}},
+		{name: "removed first", names: []string{"b", "c"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"b/b", "c/c", "-/a"}},
+		{name: "removed in the middle", names: []string{"a", "c"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"a/a", "c/c", "-/b"}},
+		{name: "removed last", names: []string{"a", "b"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"a/a", "b/b", "-/c"}},
+		{name: "replaced", names: []string{"a", "x", "c"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"a/a", "x/-", "c/c", "-/b"}},
+		{
+			name:          "added and removed in several places",
+			names:         []string{"x", "b", "y", "d", "z"},
+			old:           []string{"a", "b", "c", "d", "e"},
+			expectedPairs: []string{"x/-", "b/b", "y/-", "d/d", "z/-", "-/a", "-/c", "-/e"},
+		},
+		{name: "reordered", names: []string{"c", "a", "b"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"c/c", "a/a", "b/b"}},
+		{name: "reordered with added", names: []string{"b", "x", "a"}, old: []string{"a", "b"}, expectedPairs: []string{"b/b", "x/-", "a/a"}},
+		{name: "reordered with removed", names: []string{"c", "a"}, old: []string{"a", "b", "c"}, expectedPairs: []string{"c/c", "a/a", "-/b"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &api.Pod{Spec: api.PodSpec{Volumes: volumes(tc.names...)}}
+			oldPod := &api.Pod{Spec: api.PodSpec{Volumes: volumes(tc.old...)}}
+			assert.Equal(t, tc.expectedPairs, pairs(pod, oldPod))
+		})
+	}
+
+	t.Run("nil oldPod yields all volumes as added", func(t *testing.T) {
+		pod := &api.Pod{Spec: api.PodSpec{Volumes: volumes("a", "b")}}
+		assert.Equal(t, []string{"a/-", "b/-"}, pairs(pod, nil))
+	})
+
+	t.Run("pairs point into the specs and do not allocate", func(t *testing.T) {
+		pod := &api.Pod{Spec: api.PodSpec{Volumes: volumes("a", "x", "c")}}
+		oldPod := &api.Pod{Spec: api.PodSpec{Volumes: volumes("a", "b", "c")}}
+		first := true
+		for pair := range VolumePairs(pod, oldPod) {
+			if first {
+				assert.Same(t, &pod.Spec.Volumes[0], pair.New)
+				assert.Same(t, &oldPod.Spec.Volumes[0], pair.Old)
+				first = false
+			}
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			for range VolumePairs(pod, oldPod) {
+			}
+		})
+		assert.Zero(t, allocs)
+	})
+
+	t.Run("early break", func(t *testing.T) {
+		pod := &api.Pod{Spec: api.PodSpec{Volumes: volumes("x", "b", "z")}}
+		oldPod := &api.Pod{Spec: api.PodSpec{Volumes: volumes("a", "b", "c")}}
+		for stopAfter := 1; stopAfter <= 5; stopAfter++ {
+			count := 0
+			for range VolumePairs(pod, oldPod) {
+				count++
+				if count == stopAfter {
+					break
+				}
+			}
+			assert.Equal(t, stopAfter, count)
+		}
+	})
+}
+
+func TestGetContainerStatus(t *testing.T) {
+	statuses := []api.ContainerStatus{{Name: "c1", Image: "image1"}, {Name: "c2", Image: "image2"}}
+	status, ok := GetContainerStatus(statuses, "c2")
+	assert.True(t, ok)
+	assert.Equal(t, statuses[1], status)
+	status, ok = GetContainerStatus(statuses, "c3")
+	assert.False(t, ok)
+	assert.Equal(t, api.ContainerStatus{}, status)
+}
+
+func TestDropDisabledDynamicNodeLocalEphemeralVolumesFields(t *testing.T) {
+	volStatuses := []api.PodVolumeStatus{{Name: "v1", HostPhase: api.PodVolumeHostPending}}
+
+	withStatusFields := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				Containers: []api.Container{{Name: "c1"}},
+			},
+			Status: api.PodStatus{
+				VolumeStatuses: []api.PodVolumeStatus{{Name: "v1", HostPhase: api.PodVolumeHostPending}},
+			},
+		}
+	}
+	withoutFields := func() *api.Pod {
+		return &api.Pod{
+			Spec: api.PodSpec{
+				Containers: []api.Container{{Name: "c1"}},
+			},
+		}
+	}
+
+	t.Run("disabled and not in use drops HostPhase in status", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, false)
+		pod := withStatusFields()
+		DropDisabledPodFields(pod, nil)
+		if diff := cmp.Diff(withoutFields(), pod); diff != "" {
+			t.Errorf("unexpected pod (-want, +got):\n%s", diff)
+		}
+	})
+
+	t.Run("disabled but already in use in oldPod preserves fields", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, false)
+		oldPod := &api.Pod{
+			Spec:   api.PodSpec{Containers: []api.Container{{Name: "c1"}}},
+			Status: api.PodStatus{VolumeStatuses: volStatuses},
+		}
+		pod := withStatusFields()
+		DropDisabledPodFields(pod, oldPod)
+		if diff := cmp.Diff(withStatusFields(), pod); diff != "" {
+			t.Errorf("unexpected pod (-want, +got):\n%s", diff)
+		}
+	})
+
+	t.Run("enabled preserves fields", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+		pod := withStatusFields()
+		DropDisabledPodFields(pod, nil)
+		if diff := cmp.Diff(withStatusFields(), pod); diff != "" {
+			t.Errorf("unexpected pod (-want, +got):\n%s", diff)
+		}
+	})
+
+	t.Run("selective subfield dropping across CSIVolumeHealth and DynamicNodeLocalEphemeralVolumes", func(t *testing.T) {
+		health := &api.VolumeHealthStatus{
+			HealthConditions: []api.VolumeHealthCondition{{Status: api.VolumeHealthHealthy, Reason: "VolumeHealthy"}},
+		}
+		combined := func() *api.Pod {
+			return &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{{Name: "c1"}},
+				},
+				Status: api.PodStatus{
+					VolumeStatuses: []api.PodVolumeStatus{
+						{Name: "csi-only", HealthStatus: health.DeepCopy()},
+						{Name: "dyn-only", HostPhase: api.PodVolumeHostMounted},
+						{Name: "both", HealthStatus: health.DeepCopy(), HostPhase: api.PodVolumeHostMounted},
+						{Name: "empty-only"},
+					},
+				},
+			}
+		}
+
+		cases := []struct {
+			name        string
+			csiGate     bool
+			dynGate     bool
+			oldStatus   *api.PodStatus
+			wantEntries []api.PodVolumeStatus
+		}{
+			{
+				name:        "both disabled and unused drops VolumeStatuses entirely",
+				csiGate:     false,
+				dynGate:     false,
+				wantEntries: nil,
+			},
+			{
+				name:    "CSIVolumeHealth=true, DynamicNodeLocalEphemeralVolumes=false keeps HealthStatus and name-only entries while pruning HostPhase-only",
+				csiGate: true,
+				dynGate: false,
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "csi-only", HealthStatus: health.DeepCopy()},
+					{Name: "both", HealthStatus: health.DeepCopy()},
+					{Name: "empty-only"},
+				},
+			},
+			{
+				name:    "CSIVolumeHealth=false, DynamicNodeLocalEphemeralVolumes=true keeps HostPhase and name-only entries while pruning HealthStatus-only",
+				csiGate: false,
+				dynGate: true,
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "dyn-only", HostPhase: api.PodVolumeHostMounted},
+					{Name: "both", HostPhase: api.PodVolumeHostMounted},
+					{Name: "empty-only"},
+				},
+			},
+			{
+				name:    "both enabled keeps all entries",
+				csiGate: true,
+				dynGate: true,
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "csi-only", HealthStatus: health.DeepCopy()},
+					{Name: "dyn-only", HostPhase: api.PodVolumeHostMounted},
+					{Name: "both", HealthStatus: health.DeepCopy(), HostPhase: api.PodVolumeHostMounted},
+					{Name: "empty-only"},
+				},
+			},
+			{
+				name:    "both disabled but oldStatus uses HostPhase preserves HostPhase and name-only entries",
+				csiGate: false,
+				dynGate: false,
+				oldStatus: &api.PodStatus{
+					VolumeStatuses: []api.PodVolumeStatus{{Name: "dyn-only", HostPhase: api.PodVolumeHostPending}},
+				},
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "dyn-only", HostPhase: api.PodVolumeHostMounted},
+					{Name: "both", HostPhase: api.PodVolumeHostMounted},
+					{Name: "empty-only"},
+				},
+			},
+			{
+				name:    "both disabled but oldStatus uses HealthStatus preserves HealthStatus and name-only entries",
+				csiGate: false,
+				dynGate: false,
+				oldStatus: &api.PodStatus{
+					VolumeStatuses: []api.PodVolumeStatus{{Name: "csi-only", HealthStatus: health.DeepCopy()}},
+				},
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "csi-only", HealthStatus: health.DeepCopy()},
+					{Name: "both", HealthStatus: health.DeepCopy()},
+					{Name: "empty-only"},
+				},
+			},
+			{
+				name:    "CSIVolumeHealth=true, DynamicNodeLocalEphemeralVolumes=false with oldStatus using HostPhase preserves both",
+				csiGate: true,
+				dynGate: false,
+				oldStatus: &api.PodStatus{
+					VolumeStatuses: []api.PodVolumeStatus{{Name: "dyn-only", HostPhase: api.PodVolumeHostPending}},
+				},
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "csi-only", HealthStatus: health.DeepCopy()},
+					{Name: "dyn-only", HostPhase: api.PodVolumeHostMounted},
+					{Name: "both", HealthStatus: health.DeepCopy(), HostPhase: api.PodVolumeHostMounted},
+					{Name: "empty-only"},
+				},
+			},
+			{
+				name:    "CSIVolumeHealth=false, DynamicNodeLocalEphemeralVolumes=true with oldStatus using HealthStatus preserves both",
+				csiGate: false,
+				dynGate: true,
+				oldStatus: &api.PodStatus{
+					VolumeStatuses: []api.PodVolumeStatus{{Name: "csi-only", HealthStatus: health.DeepCopy()}},
+				},
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "csi-only", HealthStatus: health.DeepCopy()},
+					{Name: "dyn-only", HostPhase: api.PodVolumeHostMounted},
+					{Name: "both", HealthStatus: health.DeepCopy(), HostPhase: api.PodVolumeHostMounted},
+					{Name: "empty-only"},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.CSIVolumeHealth:                  tc.csiGate,
+					features.DynamicNodeLocalEphemeralVolumes: tc.dynGate,
+				})
+				got := combined()
+				var oldPod *api.Pod
+				if tc.oldStatus != nil {
+					oldPod = &api.Pod{
+						Spec:   api.PodSpec{Containers: []api.Container{{Name: "c1"}}},
+						Status: *tc.oldStatus,
+					}
+				}
+				DropDisabledPodFields(got, oldPod)
+				want := combined()
+				want.Status.VolumeStatuses = tc.wantEntries
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("unexpected pod (-want, +got):\n%s", diff)
+				}
+			})
+		}
+	})
+}
+
+func TestIsSupportedDynamicVolumeSource(t *testing.T) {
+	tests := []struct {
+		name     string
+		source   *api.VolumeSource
+		expected bool
+	}{
+		{name: "nil", source: nil, expected: false},
+		{name: "empty", source: &api.VolumeSource{}, expected: false},
+		{name: "configMap", source: &api.VolumeSource{ConfigMap: &api.ConfigMapVolumeSource{}}, expected: true},
+		{name: "secret", source: &api.VolumeSource{Secret: &api.SecretVolumeSource{}}, expected: true},
+		{name: "projected", source: &api.VolumeSource{Projected: &api.ProjectedVolumeSource{}}, expected: true},
+		{name: "emptyDir", source: &api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{}}, expected: true},
+		{name: "image", source: &api.VolumeSource{Image: &api.ImageVolumeSource{}}, expected: true},
+		{name: "hostPath", source: &api.VolumeSource{HostPath: &api.HostPathVolumeSource{}}, expected: false},
+		{name: "pvc", source: &api.VolumeSource{PersistentVolumeClaim: &api.PersistentVolumeClaimVolumeSource{}}, expected: false},
+		{name: "downwardAPI", source: &api.VolumeSource{DownwardAPI: &api.DownwardAPIVolumeSource{}}, expected: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsSupportedDynamicVolumeSource(tc.source); got != tc.expected {
+				t.Errorf("IsSupportedDynamicVolumeSource() = %v, want %v", got, tc.expected)
 			}
 		})
 	}

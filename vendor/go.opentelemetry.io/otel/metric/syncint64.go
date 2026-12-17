@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package metric // import "go.opentelemetry.io/otel/metric"
+package metric
 
 import (
 	"context"
@@ -158,6 +158,8 @@ type Int64Histogram interface {
 
 	// Record adds an additional value to the distribution.
 	//
+	// The incr value is expected to be non-negative.
+	//
 	// Use the WithAttributeSet (or, if performance is not a concern,
 	// the WithAttributes) option to include measurement attributes.
 	//
@@ -207,6 +209,8 @@ func (c Int64HistogramConfig) Unit() string {
 }
 
 // ExplicitBucketBoundaries returns the configured explicit bucket boundaries.
+// It returns nil if [WithExplicitBucketBoundaries] was not provided.
+// A non-nil empty slice advises a single unbounded bucket.
 func (c Int64HistogramConfig) ExplicitBucketBoundaries() []float64 {
 	return c.explicitBucketBoundaries
 }

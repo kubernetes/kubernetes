@@ -17,6 +17,7 @@ limitations under the License.
 package framework
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -40,7 +41,7 @@ var key fwk.StateKey = "fakedata_key"
 
 // createCycleStateWithFakeData creates *CycleState with fakeData.
 // The given data is used in stored fakeData.
-func createCycleStateWithFakeData(data string, recordPluginMetrics bool, skipAllPostFilterPlugins bool, skipPlugins ...[]string) *CycleState {
+func createCycleStateWithFakeData(data string, recordPluginMetrics bool, skipPlugins ...[]string) *CycleState {
 	c := NewCycleState()
 	c.Write(key, &fakeData{
 		data: data,
@@ -52,7 +53,6 @@ func createCycleStateWithFakeData(data string, recordPluginMetrics bool, skipAll
 	if len(skipPlugins) > 1 {
 		c.SetSkipScorePlugins(sets.New(skipPlugins[1]...))
 	}
-	c.SetSkipAllPostFilterPlugins(skipAllPostFilterPlugins)
 	return c
 }
 
@@ -74,9 +74,6 @@ func isCycleStateEqual(a, b *CycleState) (bool, string) {
 	}
 	if diff := cmp.Diff(a.skipScorePlugins, b.skipScorePlugins); diff != "" {
 		return false, fmt.Sprintf("CycleState A and B have different SkipScorePlugins sets. -wanted,+got:\n%s", diff)
-	}
-	if diff := cmp.Diff(a.skipAllPostFilterPlugins, b.skipAllPostFilterPlugins); diff != "" {
-		return false, fmt.Sprintf("CycleState A and B have different SkipAllPostFilterPlugins sets. -wanted,+got:\n%s", diff)
 	}
 
 	var msg string
@@ -133,33 +130,28 @@ func TestCycleStateClone(t *testing.T) {
 	}{
 		{
 			name:            "clone with recordPluginMetrics true",
-			state:           createCycleStateWithFakeData("data", true, false),
-			wantClonedState: createCycleStateWithFakeData("data", true, false),
+			state:           createCycleStateWithFakeData("data", true),
+			wantClonedState: createCycleStateWithFakeData("data", true),
 		},
 		{
 			name:            "clone with recordPluginMetrics false",
-			state:           createCycleStateWithFakeData("data", false, false),
-			wantClonedState: createCycleStateWithFakeData("data", false, false),
+			state:           createCycleStateWithFakeData("data", false),
+			wantClonedState: createCycleStateWithFakeData("data", false),
 		},
 		{
 			name:            "clone with SkipFilterPlugins",
-			state:           createCycleStateWithFakeData("data", true, false, []string{"p1", "p2", "p3"}),
-			wantClonedState: createCycleStateWithFakeData("data", true, false, []string{"p1", "p2", "p3"}),
+			state:           createCycleStateWithFakeData("data", true, []string{"p1", "p2", "p3"}),
+			wantClonedState: createCycleStateWithFakeData("data", true, []string{"p1", "p2", "p3"}),
 		},
 		{
 			name:            "clone with SkipScorePlugins",
-			state:           createCycleStateWithFakeData("data", false, false, []string{}, []string{"p1", "p2", "p3"}),
-			wantClonedState: createCycleStateWithFakeData("data", false, false, []string{}, []string{"p1", "p2", "p3"}),
+			state:           createCycleStateWithFakeData("data", false, []string{}, []string{"p1", "p2", "p3"}),
+			wantClonedState: createCycleStateWithFakeData("data", false, []string{}, []string{"p1", "p2", "p3"}),
 		},
 		{
 			name:            "clone with SkipScorePlugins and SkipFilterPlugins",
-			state:           createCycleStateWithFakeData("data", true, false, []string{"p0"}, []string{"p1", "p2", "p3"}),
-			wantClonedState: createCycleStateWithFakeData("data", true, false, []string{"p0"}, []string{"p1", "p2", "p3"}),
-		},
-		{
-			name:            "clone with SkipAllPostFilterPlugins",
-			state:           createCycleStateWithFakeData("data", true, true, []string{"p0"}, []string{"p1", "p2", "p3"}),
-			wantClonedState: createCycleStateWithFakeData("data", true, true, []string{"p0"}, []string{"p1", "p2", "p3"}),
+			state:           createCycleStateWithFakeData("data", true, []string{"p0"}, []string{"p1", "p2", "p3"}),
+			wantClonedState: createCycleStateWithFakeData("data", true, []string{"p0"}, []string{"p1", "p2", "p3"}),
 		},
 		{
 			name:            "clone with nil CycleState",
@@ -206,7 +198,7 @@ func TestPlacementCycleState(t *testing.T) {
 		state := NewCycleState()
 		podGroupState := NewCycleState()
 		placementState := NewCycleState()
-		placementState.SetPodGroupSchedulingCycle(podGroupState)
+		placementState.SetPodGroupCycleState(podGroupState)
 		placementState.Write("testkey", &fakeData{data: "placementdata"})
 
 		state.SetPlacementCycleState(placementState)
@@ -223,7 +215,7 @@ func TestPlacementCycleState(t *testing.T) {
 		if data.(*fakeData).data != "placementdata" {
 			t.Errorf("expected 'placementdata', got %q", data.(*fakeData).data)
 		}
-		if got.GetPodGroupSchedulingCycle() != podGroupState {
+		if got.GetPodGroupCycleState() != podGroupState {
 			t.Errorf("expected PlacementCycleState to expose its PodGroupCycleState")
 		}
 	})
@@ -283,4 +275,173 @@ func TestPlacementCycleState(t *testing.T) {
 			t.Errorf("cloned state should have nil PlacementCycleState when original has nil")
 		}
 	})
+}
+
+func TestPlacementState(t *testing.T) {
+	var nilState *CycleState
+	if got := nilState.PlacementState(&fwk.Placement{Name: "p1"}); got != nil {
+		t.Errorf("expected nil PlacementState on nil CycleState, got %v", got)
+	}
+
+	c := NewCycleState()
+	if got := c.PlacementState(nil); got != nil {
+		t.Errorf("expected nil for nil placement pointer, got %v", got)
+	}
+
+	// Two distinct Placement pointers with the exact same Name have independent states.
+	p1 := &fwk.Placement{Name: "same"}
+	p2 := &fwk.Placement{Name: "same"}
+
+	s1 := c.PlacementState(p1)
+	if s1 == nil {
+		t.Fatal("expected non-nil PlacementCycleState for p1")
+	}
+	s1.Write(key, &fakeData{data: "v1"})
+
+	if got := c.PlacementState(p1); got != s1 {
+		t.Errorf("expected PlacementState(p1) to return the same instance, got %v", got)
+	}
+
+	s2 := c.PlacementState(p2)
+	if s2 == nil || s2 == s1 {
+		t.Fatalf("expected distinct PlacementCycleState for p2, got %v", s2)
+	}
+	if _, err := s2.Read(key); !errors.Is(err, fwk.ErrNotFound) {
+		t.Errorf("expected p2 state to be isolated from p1, got err=%v", err)
+	}
+	s2.Write(key, &fakeData{data: "v2"})
+
+	c.DeletePlacementStates(p1)
+	if _, err := c.PlacementState(p1).Read(key); !errors.Is(err, fwk.ErrNotFound) {
+		t.Errorf("expected p1 state to be empty after DeletePlacementStates, got err=%v", err)
+	}
+	got2, err := c.PlacementState(p2).Read(key)
+	if err != nil || got2.(*fakeData).data != "v2" {
+		t.Errorf("expected p2 state to remain intact after deleting p1, got %v, err=%v", got2, err)
+	}
+}
+
+func TestMergePlacementStatesInto(t *testing.T) {
+	tests := map[string]struct {
+		sources   []map[fwk.StateKey]string
+		wantData  map[fwk.StateKey]string
+		wantError bool
+	}{
+		"disjoint keys are combined": {
+			sources:  []map[fwk.StateKey]string{{"a": "va"}, {"b": "vb", "c": "vc"}},
+			wantData: map[fwk.StateKey]string{"a": "va", "b": "vb", "c": "vc"},
+		},
+		"conflicting keys return an error without registering the destination": {
+			sources:   []map[fwk.StateKey]string{{"a": "va"}, {"a": "vb"}},
+			wantError: true,
+		},
+		"single source is cloned": {
+			sources:  []map[fwk.StateKey]string{{"a": "va", "b": "vb"}},
+			wantData: map[fwk.StateKey]string{"a": "va", "b": "vb"},
+		},
+		"missing and empty sources are skipped": {
+			sources:  []map[fwk.StateKey]string{nil, {"a": "va"}, {}, {"b": "vb"}},
+			wantData: map[fwk.StateKey]string{"a": "va", "b": "vb"},
+		},
+		"sources without state leave destination unregistered": {
+			sources: []map[fwk.StateKey]string{nil, {}},
+		},
+		"no sources leave destination unregistered": {},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := NewCycleState()
+			dst := &fwk.Placement{Name: "dst"}
+			sources := make([]*fwk.Placement, 0, len(tt.sources)+1)
+			var originals []*fakeData
+			for i, data := range tt.sources {
+				source := &fwk.Placement{Name: fmt.Sprintf("source-%d", i)}
+				sources = append(sources, source)
+				if data == nil {
+					continue
+				}
+				state := c.PlacementState(source)
+				for key, value := range data {
+					original := &fakeData{data: value}
+					originals = append(originals, original)
+					state.Write(key, original)
+				}
+			}
+			if len(sources) > 0 {
+				sources = append(sources, nil)
+			}
+
+			err := c.MergePlacementStatesInto(dst, sources...)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("MergePlacementStatesInto() error = %v, want error: %v", err, tt.wantError)
+			}
+			for _, original := range originals {
+				original.data = "mutated"
+			}
+
+			merged := c.placementStates[dst]
+			if len(tt.wantData) == 0 {
+				if merged != nil {
+					t.Errorf("expected destination to remain unregistered, got %v", merged)
+				}
+				return
+			}
+			if merged == nil {
+				t.Fatal("expected destination state to be registered")
+			}
+			gotData := make(map[fwk.StateKey]string)
+			merged.storage.Range(func(key, value interface{}) bool {
+				gotData[key.(fwk.StateKey)] = value.(*fakeData).data
+				return true
+			})
+			if diff := cmp.Diff(tt.wantData, gotData); diff != "" {
+				t.Errorf("unexpected merged state (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCopyPlacementDataInto(t *testing.T) {
+	c := NewCycleState()
+	p := &fwk.Placement{Name: "p1"}
+	original := &fakeData{data: "v"}
+	c.PlacementState(p).Write(key, original)
+
+	dst := NewCycleState()
+	c.CopyPlacementDataInto(p, dst)
+
+	original.data = "mutated"
+	got, err := dst.Read(key)
+	if err != nil {
+		t.Fatalf("dst missing copied key: %v", err)
+	}
+	if got.(*fakeData).data != "v" {
+		t.Errorf("copied data shares mutable state with source: got %q", got.(*fakeData).data)
+	}
+
+	// No-op checks for nil or unregistered inputs.
+	c.CopyPlacementDataInto(nil, dst)
+	c.CopyPlacementDataInto(&fwk.Placement{Name: "unregistered"}, dst)
+	c.CopyPlacementDataInto(p, nil)
+}
+
+func TestCloneCopiesPlacementStates(t *testing.T) {
+	c := NewCycleState()
+	p := &fwk.Placement{Name: "p1"}
+	original := &fakeData{data: "v"}
+	c.PlacementState(p).Write(key, original)
+
+	cloned := c.Clone().(*CycleState)
+	original.data = "mutated"
+
+	dst := NewCycleState()
+	cloned.CopyPlacementDataInto(p, dst)
+	data, err := dst.Read(key)
+	if err != nil {
+		t.Fatalf("cloned placement state missing key: %v", err)
+	}
+	if data.(*fakeData).data != "v" {
+		t.Errorf("cloned placement state shares mutable data with source: got %q", data.(*fakeData).data)
+	}
 }

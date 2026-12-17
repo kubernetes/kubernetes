@@ -30,9 +30,9 @@ import (
 )
 
 // checks for api-server metrics that indicate an internal bug has occurred
-const invariantMetricsLeafText = "should enable checking invariant metrics"
+const invariantMetricsLeafText = "enable checking invariant metrics"
 
-var _ = framework.SIGDescribe("testing")("Invariant Metrics", func() {
+var _ = framework.SIGDescribe("testing")(framework.WithLabel("Invariant"), "Metrics", func() {
 	// this test is a sentinel for selecting the report after suite logic
 	//
 	// this allows us to run it by default in most jobs, but it can be opted-out,
@@ -41,7 +41,7 @@ var _ = framework.SIGDescribe("testing")("Invariant Metrics", func() {
 	ginkgo.It(invariantMetricsLeafText, func() {})
 })
 
-var _ = ginkgo.ReportAfterSuite("Invariant Metrics", func(ctx ginkgo.SpecContext, report ginkgo.Report) {
+var _ = ginkgo.ReportAfterSuite("[Invariant] Metrics", func(ctx ginkgo.SpecContext, report ginkgo.Report) {
 	// skip early if we are in dry-run mode and didn't really run any tests
 	if report.SuiteConfig.DryRun {
 		return
@@ -56,6 +56,7 @@ var _ = ginkgo.ReportAfterSuite("Invariant Metrics", func(ctx ginkgo.SpecContext
 	}
 	// skip if the associated "test" was skipped
 	if !invariantsSelected {
+		ginkgo.Skip("sentinel tests were skipped -> checking is disabled")
 		return
 	}
 	// otherwise actually check invariants now

@@ -41,16 +41,17 @@ var podGroup = &scheduling.PodGroup{
 		Namespace: metav1.NamespaceDefault,
 	},
 	Spec: scheduling.PodGroupSpec{
-		PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-			Workload: &scheduling.WorkloadPodGroupTemplateReference{
-				WorkloadName:         "w",
-				PodGroupTemplateName: "t",
-			},
+		WorkloadRef: &scheduling.WorkloadReference{
+			WorkloadName: "w",
+			TemplateName: "t",
 		},
 		SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
 			Gang: &scheduling.GangSchedulingPolicy{
 				MinCount: 5,
 			},
+		},
+		DisruptionMode: &scheduling.DisruptionMode{
+			Single: &scheduling.SingleDisruptionMode{},
 		},
 	},
 }
@@ -63,14 +64,6 @@ func podGroupWithSchedulingConstraints(keys ...string) *scheduling.PodGroup {
 	for _, key := range keys {
 		constraint := scheduling.TopologyConstraint{Key: key}
 		pg.Spec.SchedulingConstraints.Topology = append(pg.Spec.SchedulingConstraints.Topology, constraint)
-	}
-	return pg
-}
-
-func podGroupWithDisruptionModeSingle() *scheduling.PodGroup {
-	pg := podGroup.DeepCopy()
-	pg.Spec.DisruptionMode = &scheduling.DisruptionMode{
-		Single: &scheduling.SingleDisruptionMode{},
 	}
 	return pg
 }
@@ -92,15 +85,28 @@ func podGroupWithDisruptionModeBoth() *scheduling.PodGroup {
 	return pg
 }
 
+func podGroupWithPreemptionPolicy(policy scheduling.PreemptionPolicy) *scheduling.PodGroup {
+	pg := podGroup.DeepCopy()
+	pg.Spec.PreemptionPolicy = &policy
+	return pg
+}
+
+func podGroupWithParentCompositePodGroupName(name *string) *scheduling.PodGroup {
+	pg := podGroup.DeepCopy()
+	pg.Spec.ParentCompositePodGroupName = name
+	return pg
+}
+
 var (
 	fieldImmutableError    = "field is immutable"
 	minCountError          = "must be greater than or equal to 1"
 	oneOfError             = "must specify one of: `basic`, `gang`"
 	multipleFieldsSetError = "must specify exactly one of: `basic`, `gang`"
 	tooManyItemsError      = "must have at most 1 item"
-	maximumError           = "must be less than or equal to 1000000000"
 	subdomainNameError     = "lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters"
 	forbiddenError         = "Forbidden"
+	notAllowedToUnsetError = "field cannot be cleared once set"
+	supportedPoliciesError = `supported values: "Never", "PreemptLowerPriority"`
 )
 
 func TestStrategy(t *testing.T) {
@@ -116,7 +122,7 @@ func TestStrategy(t *testing.T) {
 func ctxWithRequestInfo() context.Context {
 	return genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
 		APIGroup:          "scheduling.k8s.io",
-		APIVersion:        "v1alpha3",
+		APIVersion:        "v1beta1",
 		Resource:          "podgroups",
 		IsResourceRequest: true,
 	})
@@ -129,7 +135,6 @@ func TestStrategyCreate(t *testing.T) {
 		obj                           *scheduling.PodGroup
 		expectObj                     *scheduling.PodGroup
 		enableTopologyAwareScheduling bool
-		enableWorkloadAwarePreemption bool
 		expectValidationError         string
 	}{
 		"simple": {
@@ -165,7 +170,7 @@ func TestStrategyCreate(t *testing.T) {
 				newPodGroup := podGroup.DeepCopy()
 				newPodGroup.Status.Conditions = []metav1.Condition{
 					{
-						Type:               scheduling.PodGroupScheduled,
+						Type:               scheduling.PodGroupInitiallyScheduled,
 						Status:             metav1.ConditionFalse,
 						Reason:             scheduling.PodGroupReasonUnschedulable,
 						Message:            "Test status condition message",
@@ -198,84 +203,69 @@ func TestStrategyCreate(t *testing.T) {
 			obj:       podGroupWithSchedulingConstraints("foo-"),
 			expectObj: podGroup,
 		},
-		"workload aware preemption disabled - drop disruption mode": {
-			obj:       podGroupWithDisruptionModeSingle(),
-			expectObj: podGroup,
+		"disruption mode all": {
+			obj:       podGroupWithDisruptionModeAll(),
+			expectObj: podGroupWithDisruptionModeAll(),
 		},
-		"workload aware preemption enabled - preserve disruption mode (pod)": {
-			obj:                           podGroupWithDisruptionModeSingle(),
-			expectObj:                     podGroupWithDisruptionModeSingle(),
-			enableWorkloadAwarePreemption: true,
+		"both disruption modes set": {
+			obj:                   podGroupWithDisruptionModeBoth(),
+			expectValidationError: "must specify exactly one of",
 		},
-		"workload aware preemption enabled - preserve disruption mode (pod group)": {
-			obj:                           podGroupWithDisruptionModeAll(),
-			expectObj:                     podGroupWithDisruptionModeAll(),
-			enableWorkloadAwarePreemption: true,
-		},
-		"workload aware preemption enabled - both disruption modes set": {
-			obj:                           podGroupWithDisruptionModeBoth(),
-			enableWorkloadAwarePreemption: true,
-			expectValidationError:         "must specify exactly one of",
-		},
-		"workload aware preemption disabled - drop priorityClassName": {
+		"invalid priorityClassName": {
 			obj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.PriorityClassName = "high-priority"
-				return pg
-			}(),
-			expectObj: podGroup,
-		},
-		"workload aware preemption enabled - invalid priorityClassName": {
-			obj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.PriorityClassName = "invalid/priority/class/name"
 				return pg
 			}(),
-			enableWorkloadAwarePreemption: true,
-			expectValidationError:         subdomainNameError,
+			expectValidationError: subdomainNameError,
 		},
-		"workload aware preemption enabled - preserve priorityClassName": {
+		"priorityClassName set": {
 			obj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.PriorityClassName = "high-priority"
 				return pg
 			}(),
 			expectObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.PriorityClassName = "high-priority"
 				return pg
 			}(),
-			enableWorkloadAwarePreemption: true,
 		},
-		"workload aware preemption disabled - drop priority": {
+		"priority set": {
 			obj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.Priority = new(int32(1000))
-				return pg
-			}(),
-			expectObj: podGroup,
-		},
-		"workload aware preemption enabled - preserve priority": {
-			obj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.Priority = new(int32(1000))
 				return pg
 			}(),
 			expectObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.Priority = new(int32(1000))
 				return pg
 			}(),
-			enableWorkloadAwarePreemption: true,
 		},
-		"workload aware preemption enabled - too high priority": {
+		"system-node-critical priority": {
 			obj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.Priority = new(int32(scheduling.HighestUserDefinablePriority + 1))
+				pg := podGroup.DeepCopy()
+				pg.Spec.Priority = new(int32(scheduling.SystemCriticalPriority + 1000))
 				return pg
 			}(),
-			enableWorkloadAwarePreemption: true,
-			expectValidationError:         maximumError,
+			expectObj: func() *scheduling.PodGroup {
+				pg := podGroup.DeepCopy()
+				pg.Spec.Priority = new(int32(scheduling.SystemCriticalPriority + 1000))
+				return pg
+			}(),
+		},
+		"preserve preemptionPolicy (Never)": {
+			obj:       podGroupWithPreemptionPolicy(scheduling.PreemptNever),
+			expectObj: podGroupWithPreemptionPolicy(scheduling.PreemptNever),
+		},
+		"preserve preemptionPolicy (PreemptLowerPriority)": {
+			obj:       podGroupWithPreemptionPolicy(scheduling.PreemptLowerPriority),
+			expectObj: podGroupWithPreemptionPolicy(scheduling.PreemptLowerPriority),
+		},
+		"invalid preemptionPolicy": {
+			obj:                   podGroupWithPreemptionPolicy(scheduling.PreemptionPolicy("Invalid")),
+			expectValidationError: supportedPoliciesError,
 		},
 	}
 
@@ -284,8 +274,6 @@ func TestStrategyCreate(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 				features.GenericWorkload:                 true,
 				features.TopologyAwareWorkloadScheduling: tc.enableTopologyAwareScheduling,
-				features.GangScheduling:                  tc.enableWorkloadAwarePreemption,
-				features.WorkloadAwarePreemption:         tc.enableWorkloadAwarePreemption,
 			})
 			podGroup := tc.obj.DeepCopy()
 
@@ -327,8 +315,7 @@ func TestStrategyUpdate(t *testing.T) {
 		oldObj                        *scheduling.PodGroup
 		newObj                        *scheduling.PodGroup
 		enableTopologyAwareScheduling bool
-		enableWorkloadAwarePreemption bool
-		expectValidationError         string
+		expectValidationErrors        []string
 	}{
 		"no changes": {
 			oldObj: podGroup,
@@ -341,30 +328,27 @@ func TestStrategyUpdate(t *testing.T) {
 				newPodGroup.Name += "bar"
 				return newPodGroup
 			}(),
-			expectValidationError: fieldImmutableError,
+			expectValidationErrors: []string{fieldImmutableError},
 		},
-		"updating pod group template ref not allowed": {
+		"updating pod group workload ref not allowed": {
 			oldObj: podGroup,
 			newObj: func() *scheduling.PodGroup {
 				newPodGroup := podGroup.DeepCopy()
-				newPodGroup.Spec.PodGroupTemplateRef = &scheduling.PodGroupTemplateReference{
-					Workload: &scheduling.WorkloadPodGroupTemplateReference{
-						WorkloadName:         "foo",
-						PodGroupTemplateName: "baz",
-					},
+				newPodGroup.Spec.WorkloadRef = &scheduling.WorkloadReference{
+					WorkloadName: "foo",
+					TemplateName: "baz",
 				}
 				return newPodGroup
 			}(),
-			expectValidationError: fieldImmutableError,
+			expectValidationErrors: []string{fieldImmutableError},
 		},
-		"changing min count in gang scheduling policy not allowed": {
+		"changing min count in gang scheduling is allowed": {
 			oldObj: podGroup,
 			newObj: func() *scheduling.PodGroup {
 				newPodGroup := podGroup.DeepCopy()
 				newPodGroup.Spec.SchedulingPolicy.Gang.MinCount = 4
 				return newPodGroup
 			}(),
-			expectValidationError: fieldImmutableError,
 		},
 		"changing scheduling policy not allowed": {
 			oldObj: podGroup,
@@ -375,97 +359,68 @@ func TestStrategyUpdate(t *testing.T) {
 				}
 				return newPodGroup
 			}(),
-			expectValidationError: fieldImmutableError,
+			expectValidationErrors: []string{fieldImmutableError, notAllowedToUnsetError},
 		},
 		"changing scheduling constraints not allowed": {
 			oldObj:                        podGroupWithSchedulingConstraints("foo"),
 			newObj:                        podGroupWithSchedulingConstraints(),
 			enableTopologyAwareScheduling: true,
-			expectValidationError:         fieldImmutableError,
+			expectValidationErrors:        []string{fieldImmutableError},
 		},
 		"changing topology constraints not allowed": {
 			oldObj:                        podGroupWithSchedulingConstraints("foo"),
 			newObj:                        podGroupWithSchedulingConstraints(),
 			enableTopologyAwareScheduling: true,
-			expectValidationError:         fieldImmutableError,
+			expectValidationErrors:        []string{fieldImmutableError},
 		},
 		"changing topology key not allowed": {
 			oldObj:                        podGroupWithSchedulingConstraints("foo"),
 			newObj:                        podGroupWithSchedulingConstraints("foobar"),
 			enableTopologyAwareScheduling: true,
-			expectValidationError:         fieldImmutableError,
+			expectValidationErrors:        []string{fieldImmutableError},
 		},
 		"changing scheduling constraints not allowed with TAS disabled": {
-			oldObj:                podGroupWithSchedulingConstraints("foo"),
-			newObj:                podGroupWithSchedulingConstraints(),
-			expectValidationError: forbiddenError,
+			oldObj:                 podGroupWithSchedulingConstraints("foo"),
+			newObj:                 podGroupWithSchedulingConstraints(),
+			expectValidationErrors: []string{forbiddenError},
 		},
 		"changing topology constraints not allowed with TAS disabled": {
-			oldObj:                podGroupWithSchedulingConstraints("foo"),
-			newObj:                podGroupWithSchedulingConstraints(),
-			expectValidationError: forbiddenError,
+			oldObj:                 podGroupWithSchedulingConstraints("foo"),
+			newObj:                 podGroupWithSchedulingConstraints(),
+			expectValidationErrors: []string{forbiddenError},
 		},
 		"changing topology key not allowed with TAS disabled": {
-			oldObj:                podGroupWithSchedulingConstraints("foo"),
-			newObj:                podGroupWithSchedulingConstraints("foobar"),
-			expectValidationError: forbiddenError,
+			oldObj:                 podGroupWithSchedulingConstraints("foo"),
+			newObj:                 podGroupWithSchedulingConstraints("foobar"),
+			expectValidationErrors: []string{forbiddenError},
 		},
-		"disruption mode update, workload aware preemption disabled": {
-			oldObj:                podGroupWithDisruptionModeSingle(),
-			newObj:                podGroupWithDisruptionModeAll(),
-			expectValidationError: forbiddenError,
+		"changing disruption mode not allowed": {
+			oldObj:                 podGroup,
+			newObj:                 podGroupWithDisruptionModeAll(),
+			expectValidationErrors: []string{fieldImmutableError},
 		},
-		"disruption mode update, workload aware preemption enabled": {
-			oldObj:                        podGroupWithDisruptionModeSingle(),
-			newObj:                        podGroupWithDisruptionModeAll(),
-			enableWorkloadAwarePreemption: true,
-			expectValidationError:         fieldImmutableError,
-		},
-		"priority class name update, workload aware preemption disabled": {
-			oldObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.PriorityClassName = "low-priority"
-				return pg
-			}(),
+		"changing priority class name not allowed": {
+			oldObj: podGroup,
 			newObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.PriorityClassName = "high-priority"
 				return pg
 			}(),
-			expectValidationError: forbiddenError,
+			expectValidationErrors: []string{fieldImmutableError},
 		},
-		"priority class name update, workload aware preemption enabled": {
-			oldObj: podGroupWithDisruptionModeSingle(),
+		"changing priority not allowed": {
+			oldObj: podGroup,
 			newObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.PriorityClassName = "high-priority"
-				return pg
-			}(),
-			enableWorkloadAwarePreemption: true,
-			expectValidationError:         fieldImmutableError,
-		},
-		"priority update, workload aware preemption disabled": {
-			oldObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.Priority = new(int32(1000))
-				return pg
-			}(),
-			newObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
+				pg := podGroup.DeepCopy()
 				pg.Spec.Priority = new(int32(2000))
 				return pg
 			}(),
-			expectValidationError: forbiddenError,
+			expectValidationErrors: []string{fieldImmutableError},
 		},
-		"priority update, workload aware preemption enabled": {
-			oldObj: podGroupWithDisruptionModeSingle(),
-			newObj: func() *scheduling.PodGroup {
-				pg := podGroupWithDisruptionModeSingle()
-				pg.Spec.Priority = new(int32(2000))
-				return pg
-			}(),
-			enableWorkloadAwarePreemption: true,
-			expectValidationError:         fieldImmutableError,
+		"changing preemptionPolicy not allowed": {
+			oldObj:                 podGroupWithPreemptionPolicy(scheduling.PreemptNever),
+			newObj:                 podGroupWithPreemptionPolicy(scheduling.PreemptLowerPriority),
+			expectValidationErrors: []string{fieldImmutableError},
 		},
 	}
 
@@ -474,8 +429,6 @@ func TestStrategyUpdate(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 				features.GenericWorkload:                 true,
 				features.TopologyAwareWorkloadScheduling: tc.enableTopologyAwareScheduling,
-				features.GangScheduling:                  tc.enableWorkloadAwarePreemption,
-				features.WorkloadAwarePreemption:         tc.enableWorkloadAwarePreemption,
 			})
 			podGroup := tc.oldObj.DeepCopy()
 			newPodGroup := tc.newObj.DeepCopy()
@@ -486,18 +439,20 @@ func TestStrategyUpdate(t *testing.T) {
 			errs := strategy.ValidateUpdate(ctx, newPodGroup, podGroup)
 			errs = strategy.ValidateDeclaratively(ctx, newPodGroup, podGroup, errs, operation.Update, strategy.DeclarativeValidationConfig(ctx, newPodGroup, podGroup))
 			if len(errs) != 0 {
-				if tc.expectValidationError == "" {
+				if len(tc.expectValidationErrors) == 0 {
 					t.Fatalf("unexpected error(s): %v", errs)
 				}
-				if len(errs) != 1 {
-					t.Fatalf("exactly one error expected")
+				if len(errs) != len(tc.expectValidationErrors) {
+					t.Fatalf("expected %d errors, got %d", len(tc.expectValidationErrors), len(errs))
 				}
-				if errMsg := errs[0].Error(); !strings.Contains(errMsg, tc.expectValidationError) {
-					t.Fatalf("error %#v does not contain the expected message %q", errMsg, tc.expectValidationError)
+				for i, err := range errs {
+					if !strings.Contains(err.Error(), tc.expectValidationErrors[i]) {
+						t.Fatalf("error %#v does not contain the expected message %q", err.Error(), tc.expectValidationErrors[i])
+					}
 				}
 				return
 			}
-			if tc.expectValidationError != "" {
+			if len(tc.expectValidationErrors) != 0 {
 				t.Fatal("expected validation error(s), got none")
 			}
 		})
@@ -507,7 +462,7 @@ func TestStrategyUpdate(t *testing.T) {
 func TestStatusStrategyUpdate(t *testing.T) {
 	ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
 		APIGroup:    "scheduling.k8s.io",
-		APIVersion:  "v1alpha3",
+		APIVersion:  "v1beta1",
 		Resource:    "podgroups",
 		Subresource: "status",
 	})
@@ -528,7 +483,7 @@ func TestStatusStrategyUpdate(t *testing.T) {
 			newObj: func() *scheduling.PodGroup {
 				podGroup := podGroup.DeepCopy()
 				podGroup.Status.Conditions = append(podGroup.Status.Conditions, metav1.Condition{
-					Type:               scheduling.PodGroupScheduled,
+					Type:               scheduling.PodGroupInitiallyScheduled,
 					Status:             metav1.ConditionFalse,
 					Reason:             scheduling.PodGroupReasonUnschedulable,
 					Message:            "Test status condition message",
@@ -539,7 +494,7 @@ func TestStatusStrategyUpdate(t *testing.T) {
 			expectObj: func() *scheduling.PodGroup {
 				podGroup := podGroup.DeepCopy()
 				podGroup.Status.Conditions = append(podGroup.Status.Conditions, metav1.Condition{
-					Type:               scheduling.PodGroupScheduled,
+					Type:               scheduling.PodGroupInitiallyScheduled,
 					Status:             metav1.ConditionFalse,
 					Reason:             scheduling.PodGroupReasonUnschedulable,
 					Message:            "Test status condition message",
@@ -871,4 +826,164 @@ func TestDropPodGroupTemplateResourceClaims(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestDropPodGroupParentCompositePodGroupNameField(t *testing.T) {
+	var noPodGroup *scheduling.PodGroup
+	podGroupWithoutParent := podGroup
+	podGroupWithParent := podGroupWithParentCompositePodGroupName(new("parent1"))
+	podGroupWithParentDropped := podGroupWithParentCompositePodGroupName(nil)
+
+	tests := []struct {
+		description  string
+		enabled      bool
+		oldPodGroup  *scheduling.PodGroup
+		newPodGroup  *scheduling.PodGroup
+		wantPodGroup *scheduling.PodGroup
+	}{
+		{
+			description:  "old with parent / new with parent / disabled",
+			enabled:      false,
+			oldPodGroup:  podGroupWithParent,
+			newPodGroup:  podGroupWithParent,
+			wantPodGroup: podGroupWithParent,
+		},
+		{
+			description:  "old with parent / new with parent / enabled",
+			enabled:      true,
+			oldPodGroup:  podGroupWithParent,
+			newPodGroup:  podGroupWithParent,
+			wantPodGroup: podGroupWithParent,
+		},
+		{
+			description:  "old without parent / new with parent / disabled",
+			enabled:      false,
+			oldPodGroup:  podGroupWithoutParent,
+			newPodGroup:  podGroupWithParent,
+			wantPodGroup: podGroupWithParentDropped,
+		},
+		{
+			description:  "old without parent / new with parent / enabled",
+			enabled:      true,
+			oldPodGroup:  podGroupWithoutParent,
+			newPodGroup:  podGroupWithParent,
+			wantPodGroup: podGroupWithParent,
+		},
+		{
+			description:  "old without parent / new without parent / disabled",
+			enabled:      false,
+			oldPodGroup:  podGroupWithoutParent,
+			newPodGroup:  podGroupWithoutParent,
+			wantPodGroup: podGroupWithoutParent,
+		},
+		{
+			description:  "old without parent / new without parent / enabled",
+			enabled:      true,
+			oldPodGroup:  podGroupWithoutParent,
+			newPodGroup:  podGroupWithoutParent,
+			wantPodGroup: podGroupWithoutParent,
+		},
+		{
+			description:  "nil old / new with parent / disabled",
+			enabled:      false,
+			oldPodGroup:  noPodGroup,
+			newPodGroup:  podGroupWithParent,
+			wantPodGroup: podGroupWithParentDropped,
+		},
+		{
+			description:  "nil old / new with parent / enabled",
+			enabled:      true,
+			oldPodGroup:  noPodGroup,
+			newPodGroup:  podGroupWithParent,
+			wantPodGroup: podGroupWithParent,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 true,
+				features.TopologyAwareWorkloadScheduling: true,
+				features.CompositePodGroup:               tc.enabled,
+			})
+
+			// Each case gets its own copy of newPodGroup because dropDisabledPodGroupSpecFields
+			// mutates it in place. Sharing it would leak changes into subsequent test cases.
+			newPodGroup := tc.newPodGroup.DeepCopy()
+
+			var oldSpec *scheduling.PodGroupSpec
+			if tc.oldPodGroup != nil {
+				oldSpec = &tc.oldPodGroup.Spec
+			}
+			dropDisabledPodGroupSpecFields(&newPodGroup.Spec, oldSpec)
+			if diff := cmp.Diff(tc.wantPodGroup, newPodGroup); diff != "" {
+				t.Errorf("new PodGroup changed (- want, + got): %s", diff)
+			}
+		})
+	}
+}
+
+func TestParentCompositePodGroupNameEnablement(t *testing.T) {
+	var (
+		ctx        = ctxWithRequestInfo()
+		strategy   = NewStrategy()
+		parentName = "parent-cpg"
+		pg         = podGroupWithParentCompositePodGroupName(new(parentName))
+	)
+
+	// Enable the CompositePodGroup feature gate during PodGroup creation.
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.GenericWorkload:                 true,
+		features.TopologyAwareWorkloadScheduling: true,
+		features.CompositePodGroup:               true,
+	})
+
+	createdPG := pg.DeepCopy()
+	strategy.PrepareForCreate(ctx, createdPG)
+
+	errs := strategy.Validate(ctx, createdPG)
+	errs = strategy.ValidateDeclaratively(ctx, createdPG, nil, errs, operation.Create, strategy.DeclarativeValidationConfig(ctx, createdPG, nil))
+	if len(errs) != 0 {
+		t.Fatalf("create with CompositePodGroup enabled: unexpected validation errors: %v", errs.ToAggregate())
+	}
+
+	if diff := cmp.Diff(pg.Spec.ParentCompositePodGroupName, createdPG.Spec.ParentCompositePodGroupName); diff != "" {
+		t.Fatalf("create with CompositePodGroup enabled: spec.parentCompositePodGroupName mismatch (-want +got):\n%s", diff)
+	}
+
+	// Disable the CompositePodGroup feature gate and check that the ParentCompositePodGroupName field still exists after the update.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CompositePodGroup, false)
+
+	updatedPG := createdPG.DeepCopy()
+	updatedPG.Labels = map[string]string{"foo": "bar"}
+	updatedPG.ResourceVersion = "2"
+	strategy.PrepareForUpdate(ctx, updatedPG, createdPG)
+
+	errs = strategy.ValidateUpdate(ctx, updatedPG, createdPG)
+	errs = strategy.ValidateDeclaratively(ctx, updatedPG, createdPG, errs, operation.Update, strategy.DeclarativeValidationConfig(ctx, updatedPG, createdPG))
+	if len(errs) != 0 {
+		t.Fatalf("update with CompositePodGroup disabled: unexpected validation errors: %v", errs.ToAggregate())
+	}
+
+	if diff := cmp.Diff(pg.Spec.ParentCompositePodGroupName, updatedPG.Spec.ParentCompositePodGroupName); diff != "" {
+		t.Fatalf("update with CompositePodGroup disabled: spec.parentCompositePodGroupName mismatch (-want +got):\n%s", diff)
+	}
+
+	// Re-enable the CompositePodGroup feature gate to verify that the ParentCompositePodGroupName field still exists after the update.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CompositePodGroup, true)
+
+	updatedPG2 := updatedPG.DeepCopy()
+	updatedPG2.Labels = map[string]string{"foo": "baz"}
+	updatedPG2.ResourceVersion = "3"
+	strategy.PrepareForUpdate(ctx, updatedPG2, updatedPG)
+
+	errs = strategy.ValidateUpdate(ctx, updatedPG2, updatedPG)
+	errs = strategy.ValidateDeclaratively(ctx, updatedPG2, updatedPG, errs, operation.Update, strategy.DeclarativeValidationConfig(ctx, updatedPG2, updatedPG))
+	if len(errs) != 0 {
+		t.Fatalf("update after re-enabling CompositePodGroup: unexpected validation errors: %v", errs.ToAggregate())
+	}
+
+	if diff := cmp.Diff(pg.Spec.ParentCompositePodGroupName, updatedPG2.Spec.ParentCompositePodGroupName); diff != "" {
+		t.Fatalf("update after re-enabling CompositePodGroup: spec.parentCompositePodGroupName mismatch (-want +got):\n%s", diff)
+	}
 }

@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -269,6 +270,12 @@ func (a *admitTestCase) run(t *testing.T) {
 		}
 		if len(a.err) > 0 && !strings.Contains(err.Error(), a.err) {
 			t.Errorf("nodePlugin.Admit() error = %v, expected %v", err, a.err)
+		}
+
+		if fakeAuthz, ok := a.authz.(*fakeAuthorizer); ok {
+			if !fakeAuthz.alreadyCalled {
+				t.Errorf("fake authorizer did not receive a call during the test case")
+			}
 		}
 	})
 }
@@ -601,6 +608,19 @@ func Test_nodePlugin_Admit(t *testing.T) {
 	extendedResourceClaimPod, _ := makeTestPod("ns", "myclaimpod", "mynode", true)
 	extendedResourceClaimPod.Status.ExtendedResourceClaimStatus = &api.PodExtendedResourceClaimStatus{ResourceClaimName: "myclaim"}
 
+	nodeAllocatableResourceClaimPod, _ := makeTestPod("ns", "myclaimpod", "mynode", true)
+	nodeAllocatableResourceClaimPod.Status.ExtraNodeAllocatableResources = []api.ExtraNodeAllocatableResource{
+		{
+			ContainerName: "",
+			Requests:      api.ResourceList{api.ResourceCPU: resource.MustParse("1")},
+			Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1")},
+		},
+		{
+			ContainerName: "mycontainer",
+			Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1")},
+		},
+	}
+
 	pcrServiceAccountIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
 	pcrServiceAccounts := corev1lister.NewServiceAccountLister(pcrServiceAccountIndex)
 
@@ -633,7 +653,39 @@ func Test_nodePlugin_Admit(t *testing.T) {
 
 	_, v1PodRequestingPCR := makeTestPod("ns", "pcrpod", pcrNode1.ObjectMeta.Name, false)
 	v1PodRequestingPCR.Spec.ServiceAccountName = pcrSA.Name
+	v1PodRequestingPCR.Spec.Volumes = []corev1.Volume{{
+		Name: "pod-cert",
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{{
+					PodCertificate: &corev1.PodCertificateProjection{
+						SignerName: "example.com/foo",
+					},
+				}},
+			},
+		},
+	}}
 	checkNilError(t, pcrPodIndex.Add(v1PodRequestingPCR))
+
+	_, v1PodNoPCRVolume := makeTestPod("ns", "pcrpod-novolume", pcrNode1.ObjectMeta.Name, false)
+	v1PodNoPCRVolume.Spec.ServiceAccountName = pcrSA.Name
+	checkNilError(t, pcrPodIndex.Add(v1PodNoPCRVolume))
+
+	_, v1PodWrongSignerPCRVolume := makeTestPod("ns", "pcrpod-wrongsigner", pcrNode1.ObjectMeta.Name, false)
+	v1PodWrongSignerPCRVolume.Spec.ServiceAccountName = pcrSA.Name
+	v1PodWrongSignerPCRVolume.Spec.Volumes = []corev1.Volume{{
+		Name: "pod-cert",
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{{
+					PodCertificate: &corev1.PodCertificateProjection{
+						SignerName: "example.com/other",
+					},
+				}},
+			},
+		},
+	}}
+	checkNilError(t, pcrPodIndex.Add(v1PodWrongSignerPCRVolume))
 
 	tests := []admitTestCase{
 		// Mirror pods bound to us
@@ -1128,6 +1180,12 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			attributes: admission.NewAttributesRecord(extendedResourceClaimPod, claimpod, podKind, extendedResourceClaimPod.Namespace, extendedResourceClaimPod.Name, podResource, "status", admission.Update, &metav1.UpdateOptions{}, false, mynode),
 			err:        "annot update extended resource claim status",
 		},
+		{
+			name:       "allow update of pod's extra node allocatable resources",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(nodeAllocatableResourceClaimPod, claimpod, podKind, nodeAllocatableResourceClaimPod.Namespace, nodeAllocatableResourceClaimPod.Name, podResource, "status", admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			err:        "",
+		},
 
 		// My node object
 		{
@@ -1409,13 +1467,13 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypod.Name, coremypod.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `serviceaccounts "mysa" is forbidden: system:node:mynode is not authorized to request tokens for audience "foo"`,
-			authz: fakeAuthorizer{
+			authz: saAuthorizerBuilder{
 				t:                  t,
 				serviceAccountName: "mysa",
 				namespace:          coremypod.Namespace,
 				requestAudience:    "foo",
 				decision:           authorizer.DecisionDeny,
-			},
+			}.build(),
 		},
 		{
 			name:            "allow create of token when audience in pod --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled",
@@ -1439,16 +1497,16 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithCSI.Name, v1mypodWithCSI.UID, []string{"bar"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `system:node:mynode is not authorized to request tokens for audience "bar"`,
-			authz: fakeAuthorizer{
+			authz: saAuthorizerBuilder{
 				t:                  t,
 				serviceAccountName: "mysa",
 				namespace:          coremypod.Namespace,
 				requestAudience:    "bar",
 				decision:           authorizer.DecisionDeny,
-			},
+			}.build(),
 		},
 		{
-			name:            "forbid create of token when audience in pod --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, csidriver not found",
+			name:            "forbid create of token when audience in pod --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, csidriver not found, authorizer denies",
 			podsGetter:      existingPods,
 			csiDriverGetter: noexistingCSIDriverLister,
 			features:        feature.DefaultFeatureGate,
@@ -1458,7 +1516,31 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithCSI.Name, v1mypodWithCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `error validating audience "foo": csidriver.storage.k8s.io "com.example.csi.mydriver" not found`,
-			authz:      fakeAuthorizer{},
+			authz: saAuthorizerBuilder{
+				t:                  t,
+				serviceAccountName: "mysa",
+				namespace:          coremypod.Namespace,
+				requestAudience:    "foo",
+				decision:           authorizer.DecisionDeny,
+			}.build(),
+		},
+		{
+			name:            "allow create of token when audience in pod --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, csidriver not found, authorizer allows",
+			podsGetter:      existingPods,
+			csiDriverGetter: noexistingCSIDriverLister,
+			features:        feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, true)
+			},
+			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithCSI.Name, v1mypodWithCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
+			authz: saAuthorizerBuilder{
+				t:                  t,
+				serviceAccountName: "mysa",
+				namespace:          coremypod.Namespace,
+				requestAudience:    "foo",
+				decision:           authorizer.DecisionAllow,
+			}.build(),
 		},
 		{
 			name:            "allow create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled",
@@ -1486,16 +1568,16 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCRefCSI.Name, v1mypodWithPVCRefCSI.UID, []string{"bar"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `system:node:mynode is not authorized to request tokens for audience "bar"`,
-			authz: fakeAuthorizer{
+			authz: saAuthorizerBuilder{
 				t:                  t,
 				serviceAccountName: "mysa",
 				namespace:          coremypod.Namespace,
 				requestAudience:    "bar",
 				decision:           authorizer.DecisionDeny,
-			},
+			}.build(),
 		},
 		{
-			name:            "forbid create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, pvc not found",
+			name:            "forbid create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, pvc not found, authorizer denies",
 			podsGetter:      existingPods,
 			csiDriverGetter: csiDriverLister,
 			pvcGetter:       noexistingPVCLister,
@@ -1507,10 +1589,36 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCRefCSI.Name, v1mypodWithPVCRefCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `error validating audience "foo": persistentvolumeclaim "pvclaim" not found`,
-			authz:      fakeAuthorizer{},
+			authz: saAuthorizerBuilder{
+				t:                  t,
+				serviceAccountName: "mysa",
+				namespace:          coremypod.Namespace,
+				requestAudience:    "foo",
+				decision:           authorizer.DecisionDeny,
+			}.build(),
 		},
 		{
-			name:            "forbid create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, pv not found",
+			name:            "allow create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, pvc not found, authorizer allows",
+			podsGetter:      existingPods,
+			csiDriverGetter: csiDriverLister,
+			pvcGetter:       noexistingPVCLister,
+			pvGetter:        pvLister,
+			features:        feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, true)
+			},
+			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCRefCSI.Name, v1mypodWithPVCRefCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
+			authz: saAuthorizerBuilder{
+				t:                  t,
+				serviceAccountName: "mysa",
+				namespace:          coremypod.Namespace,
+				requestAudience:    "foo",
+				decision:           authorizer.DecisionAllow,
+			}.build(),
+		},
+		{
+			name:            "forbid create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, pv not found, authorizer denies",
 			podsGetter:      existingPods,
 			csiDriverGetter: csiDriverLister,
 			pvcGetter:       pvcLister,
@@ -1522,7 +1630,33 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCRefCSI.Name, v1mypodWithPVCRefCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `error validating audience "foo": persistentvolume "pvname" not found`,
-			authz:      fakeAuthorizer{},
+			authz: saAuthorizerBuilder{
+				t:                  t,
+				serviceAccountName: "mysa",
+				namespace:          coremypod.Namespace,
+				requestAudience:    "foo",
+				decision:           authorizer.DecisionDeny,
+			}.build(),
+		},
+		{
+			name:            "allow create of token when audience in pod --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled, pv not found, authorizer allows",
+			podsGetter:      existingPods,
+			csiDriverGetter: csiDriverLister,
+			pvcGetter:       pvcLister,
+			pvGetter:        noexistingPVLister,
+			features:        feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, true)
+			},
+			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCRefCSI.Name, v1mypodWithPVCRefCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
+			authz: saAuthorizerBuilder{
+				t:                  t,
+				serviceAccountName: "mysa",
+				namespace:          coremypod.Namespace,
+				requestAudience:    "foo",
+				decision:           authorizer.DecisionAllow,
+			}.build(),
 		},
 		{
 			name:            "allow create of token when audience in pod --> ephemeral --> pvc --> pv --> csi --> driver --> tokenrequest with audience and ServiceAccountNodeAudienceRestriction is enabled",
@@ -1550,13 +1684,13 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithEphemeralVolume.Name, v1mypodWithEphemeralVolume.UID, []string{"bar"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 			err:        `system:node:mynode is not authorized to request tokens for audience "bar"`,
-			authz: fakeAuthorizer{
+			authz: saAuthorizerBuilder{
 				t:                  t,
 				serviceAccountName: "mysa",
 				namespace:          coremypod.Namespace,
 				requestAudience:    "bar",
 				decision:           authorizer.DecisionDeny,
-			},
+			}.build(),
 		},
 		{
 			name:            "allow create of token when ServiceAccountNodeAudienceRestriction is disabled, pvc not found should not be checked",
@@ -1566,7 +1700,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			features:        feature.DefaultFeatureGate,
 			setupFunc: func(t *testing.T) {
 				t.Helper()
-				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, true)
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, version.MustParse("1.38"))
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, false)
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCAndCSI.Name, v1mypodWithPVCAndCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
 		},
@@ -1592,6 +1727,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			features:        feature.DefaultFeatureGate,
 			setupFunc: func(t *testing.T) {
 				t.Helper()
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, version.MustParse("1.38"))
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, false)
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithPVCAndCSI.Name, v1mypodWithPVCAndCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
@@ -1603,6 +1739,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			features:        feature.DefaultFeatureGate,
 			setupFunc: func(t *testing.T) {
 				t.Helper()
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, version.MustParse("1.38"))
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, false)
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypodWithCSI.Name, v1mypodWithCSI.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
@@ -1643,13 +1780,13 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, true)
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypod.Name, v1mypod.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
-			authz: fakeAuthorizer{
+			authz: saAuthorizerBuilder{
 				t:                  t,
 				serviceAccountName: "mysa",
 				namespace:          coremypod.Namespace,
 				requestAudience:    "foo",
 				decision:           authorizer.DecisionAllow,
-			},
+			}.build(),
 		},
 		{
 			name:            "forbid create of token when ServiceAccountNodeAudienceRestriction is enabled, clusterrole and clusterrolebinding for audience not configured",
@@ -1663,13 +1800,13 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.ServiceAccountNodeAudienceRestriction, true)
 			},
 			attributes: admission.NewAttributesRecord(makeTokenRequest(coremypod.Name, v1mypod.UID, []string{"foo"}), nil, tokenrequestKind, coremypod.Namespace, "mysa", svcacctResource, "token", admission.Create, &metav1.CreateOptions{}, false, mynode),
-			authz: fakeAuthorizer{
+			authz: saAuthorizerBuilder{
 				t:                  t,
 				serviceAccountName: "mysa",
 				namespace:          coremypod.Namespace,
 				requestAudience:    "foo",
 				decision:           authorizer.DecisionDeny,
-			},
+			}.build(),
 			err: `serviceaccounts "mysa" is forbidden: system:node:mynode is not authorized to request tokens for audience "foo"`,
 		},
 
@@ -1807,6 +1944,88 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			attributes: admission.NewAttributesRecord(nil, nil, csiNodeKind, nodeInfo.Namespace, nodeInfo.Name, csiNodeResource, "", admission.Delete, &metav1.UpdateOptions{}, false, mynode),
 			err:        "",
 		},
+		{
+			name: "disallowed update CSINode status - feature disabled",
+			attributes: admission.NewAttributesRecord(
+				&storage.CSINode{
+					ObjectMeta: metav1.ObjectMeta{Name: "mynode"},
+					Spec:       nodeInfo.Spec,
+					Status: storage.CSINodeStatus{
+						StorageHealth: []storage.StorageHealth{
+							{Name: "com.example.csi/mydriver", HealthConditions: []storage.StorageHealthCondition{{Status: storage.StorageDegraded, Reason: "DiskSlow"}}},
+						},
+					},
+				},
+				nodeInfo,
+				csiNodeKind, nodeInfo.Namespace, nodeInfo.Name, csiNodeResource, "status",
+				admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			err: "CSIVolumeHealth feature gate is disabled",
+		},
+		{
+			name: "allowed update own CSINode status",
+			attributes: admission.NewAttributesRecord(
+				&storage.CSINode{
+					ObjectMeta: metav1.ObjectMeta{Name: "mynode"},
+					Spec:       nodeInfo.Spec,
+					Status: storage.CSINodeStatus{
+						StorageHealth: []storage.StorageHealth{
+							{Name: "com.example.csi/mydriver", HealthConditions: []storage.StorageHealthCondition{{Status: storage.StorageDegraded, Reason: "DiskSlow"}}},
+						},
+					},
+				},
+				nodeInfo,
+				csiNodeKind, nodeInfo.Namespace, nodeInfo.Name, csiNodeResource, "status",
+				admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			features: feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.CSIVolumeHealth, true)
+			},
+			err: "",
+		},
+		{
+			name: "disallowed update another node's CSINode status",
+			attributes: admission.NewAttributesRecord(
+				nodeInfoWrongName, nodeInfoWrongName,
+				csiNodeKind, nodeInfoWrongName.Namespace, nodeInfoWrongName.Name, csiNodeResource, "status",
+				admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			features: feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.CSIVolumeHealth, true)
+			},
+			err: "forbidden: ",
+		},
+		{
+			name: "disallowed modify CSINode Spec via status",
+			attributes: admission.NewAttributesRecord(
+				&storage.CSINode{
+					ObjectMeta: metav1.ObjectMeta{Name: "mynode"},
+					Spec: storage.CSINodeSpec{
+						Drivers: []storage.CSINodeDriver{
+							{
+								Name:         "com.example.csi/evil",
+								NodeID:       "evil",
+								TopologyKeys: []string{"evil"},
+							},
+						},
+					},
+					Status: storage.CSINodeStatus{
+						StorageHealth: []storage.StorageHealth{
+							{Name: "com.example.csi/mydriver", HealthConditions: []storage.StorageHealthCondition{{Status: storage.StorageDegraded, Reason: "DiskSlow"}}},
+						},
+					},
+				},
+				nodeInfo,
+				csiNodeKind, nodeInfo.Namespace, nodeInfo.Name, csiNodeResource, "status",
+				admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			features: feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.CSIVolumeHealth, true)
+			},
+			err: "forbidden: ",
+		},
 		// CSR
 		{
 			name:       "allowed CSR create correct node serving",
@@ -1852,6 +2071,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			nodesGetter:          pcrNodes,
 			attributes:           createPCRAttributes(v1PodRequestingPCR.ObjectMeta.Namespace, v1PodRequestingPCR.ObjectMeta.Name, v1PodRequestingPCR.ObjectMeta.UID, v1PodRequestingPCR.Spec.ServiceAccountName, "", pcrNode1.ObjectMeta.Name, pcrNode1.ObjectMeta.UID, pcrNode1UserInfo),
 			err:                  "PodCertificateRequest feature gate is disabled",
+			authz:                &uncallableAuthorizer{},
 		},
 		{
 			name:                 "allow node1 create PCR that references pod on node1",
@@ -1864,6 +2084,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
+			authz: &uncallableAuthorizer{},
 		},
 		{
 			name:                 "deny create node2 create PCR that references pod on node1",
@@ -1876,7 +2097,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `PodCertificateRequest.Spec.NodeName="pcr-node-1", which is not the requesting node "pcr-node-2"`,
+			authz: &uncallableAuthorizer{},
+			err:   `PodCertificateRequest.Spec.NodeName="pcr-node-1", which is not the requesting node "pcr-node-2"`,
 		},
 		{
 			name:                 "deny node1 create PCR that references nonexistent pod",
@@ -1889,7 +2111,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `pod "nonexistent-pod" not found`,
+			authz: &uncallableAuthorizer{},
+			err:   `pod "nonexistent-pod" not found`,
 		},
 		{
 			name:                 "deny node1 create PCR that references nonexistent sa",
@@ -1902,7 +2125,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `PodCertificateRequest for pod "ns/pcrpod" contains serviceAccountName ("nonexistent-sa") that differs from running pod ("pcr-sa")`,
+			authz: &uncallableAuthorizer{},
+			err:   `PodCertificateRequest for pod "ns/pcrpod" contains serviceAccountName ("nonexistent-sa") that differs from running pod ("pcr-sa")`,
 		},
 		{
 			name:                 "deny node1 create PCR that references nonexistent node",
@@ -1915,7 +2139,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `PodCertificateRequest.Spec.NodeName="nonexistent-node", which is not the requesting node "pcr-node-1"`,
+			authz: &uncallableAuthorizer{},
+			err:   `PodCertificateRequest.Spec.NodeName="nonexistent-node", which is not the requesting node "pcr-node-1"`,
 		},
 		{
 			name:                 "deny node1 create PCR with mismatched pod UID",
@@ -1928,7 +2153,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `PodCertificateRequest for pod "ns/pcrpod" contains pod UID ("wrong-uid") which differs from running pod "pod-uid"`,
+			authz: &uncallableAuthorizer{},
+			err:   `PodCertificateRequest for pod "ns/pcrpod" contains pod UID ("wrong-uid") which differs from running pod "pod-uid"`,
 		},
 		{
 			name:                 "deny node1 create PCR with mismatched SA UID",
@@ -1950,7 +2176,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `PodCertificateRequest for pod "ns/pcrpod" names service account UID "wrong-uid", which differs from the running service account ("pcr-sa-uid")`,
+			authz: &uncallableAuthorizer{},
+			err:   `PodCertificateRequest for pod "ns/pcrpod" names service account UID "wrong-uid", which differs from the running service account ("pcr-sa-uid")`,
 		},
 		{
 			name:                 "deny node1 create PCR with mismatched node UID",
@@ -1972,7 +2199,107 @@ func Test_nodePlugin_Admit(t *testing.T) {
 				t.Helper()
 				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
 			},
-			err: `PodCertificateRequest for pod "ns/pcrpod" names node UID "wrong-uid", inconsistent with the running node ("pcr-node-1-uid")`,
+			authz: &uncallableAuthorizer{},
+			err:   `PodCertificateRequest for pod "ns/pcrpod" names node UID "wrong-uid", inconsistent with the running node ("pcr-node-1-uid")`,
+		},
+		{
+			name:                 "deny node1 create PCR for pod without podCertificate volume",
+			podsGetter:           pcrPods,
+			serviceAccountGetter: pcrServiceAccounts,
+			nodesGetter:          pcrNodes,
+			attributes:           createPCRAttributes(v1PodNoPCRVolume.ObjectMeta.Namespace, v1PodNoPCRVolume.ObjectMeta.Name, v1PodNoPCRVolume.ObjectMeta.UID, pcrSA.ObjectMeta.Name, pcrSA.ObjectMeta.UID, pcrNode1.ObjectMeta.Name, pcrNode1.ObjectMeta.UID, pcrNode1UserInfo),
+			features:             feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
+			},
+			authz: &fakeAuthorizer{
+				t:          t,
+				userName:   "system:node:" + pcrNode1.ObjectMeta.Name,
+				groups:     []string{"system:nodes"},
+				verb:       "request-serviceaccounts-podcertificate-signer",
+				apiGroup:   "certificates.k8s.io",
+				apiVersion: "v1beta1",
+				resource:   "example.com:foo",
+				namespace:  v1PodNoPCRVolume.ObjectMeta.Namespace,
+				name:       pcrSA.ObjectMeta.Name,
+				decision:   authorizer.DecisionDeny,
+			},
+			err: `pod "ns/pcrpod-novolume" does not mount a podCertificate projected volume for signer "example.com/foo"`,
+		},
+		{
+			name:                 "deny node1 create PCR for pod without podCertificate volume",
+			podsGetter:           pcrPods,
+			serviceAccountGetter: pcrServiceAccounts,
+			nodesGetter:          pcrNodes,
+			attributes:           createPCRAttributes(v1PodNoPCRVolume.ObjectMeta.Namespace, v1PodNoPCRVolume.ObjectMeta.Name, v1PodNoPCRVolume.ObjectMeta.UID, pcrSA.ObjectMeta.Name, pcrSA.ObjectMeta.UID, pcrNode1.ObjectMeta.Name, pcrNode1.ObjectMeta.UID, pcrNode1UserInfo),
+			features:             feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
+			},
+			authz: &fakeAuthorizer{
+				t:          t,
+				userName:   "system:node:" + pcrNode1.ObjectMeta.Name,
+				groups:     []string{"system:nodes"},
+				verb:       "request-serviceaccounts-podcertificate-signer",
+				apiGroup:   "certificates.k8s.io",
+				apiVersion: "v1beta1",
+				resource:   "example.com:foo",
+				namespace:  v1PodNoPCRVolume.ObjectMeta.Namespace,
+				name:       pcrSA.ObjectMeta.Name,
+				decision:   authorizer.DecisionNoOpinion,
+			},
+			err: `pod "ns/pcrpod-novolume" does not mount a podCertificate projected volume for signer "example.com/foo"`,
+		},
+		{
+			name:                 "deny node1 create PCR for pod with podCertificate volume for wrong signer",
+			podsGetter:           pcrPods,
+			serviceAccountGetter: pcrServiceAccounts,
+			nodesGetter:          pcrNodes,
+			attributes:           createPCRAttributes(v1PodWrongSignerPCRVolume.ObjectMeta.Namespace, v1PodWrongSignerPCRVolume.ObjectMeta.Name, v1PodWrongSignerPCRVolume.ObjectMeta.UID, pcrSA.ObjectMeta.Name, pcrSA.ObjectMeta.UID, pcrNode1.ObjectMeta.Name, pcrNode1.ObjectMeta.UID, pcrNode1UserInfo),
+			features:             feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
+			},
+			authz: &fakeAuthorizer{
+				t:          t,
+				userName:   "system:node:" + pcrNode1.ObjectMeta.Name,
+				groups:     []string{"system:nodes"},
+				verb:       "request-serviceaccounts-podcertificate-signer",
+				apiGroup:   "certificates.k8s.io",
+				apiVersion: "v1beta1",
+				resource:   "example.com:foo",
+				namespace:  v1PodWrongSignerPCRVolume.ObjectMeta.Namespace,
+				name:       pcrSA.ObjectMeta.Name,
+				decision:   authorizer.DecisionDeny,
+			},
+			err: `pod "ns/pcrpod-wrongsigner" does not mount a podCertificate projected volume for signer "example.com/foo"`,
+		},
+		{
+			name:                 "allow node1 create PCR for pod without podCertificate volume when bypass is granted",
+			podsGetter:           pcrPods,
+			serviceAccountGetter: pcrServiceAccounts,
+			nodesGetter:          pcrNodes,
+			attributes:           createPCRAttributes(v1PodNoPCRVolume.ObjectMeta.Namespace, v1PodNoPCRVolume.ObjectMeta.Name, v1PodNoPCRVolume.ObjectMeta.UID, pcrSA.ObjectMeta.Name, pcrSA.ObjectMeta.UID, pcrNode1.ObjectMeta.Name, pcrNode1.ObjectMeta.UID, pcrNode1UserInfo),
+			features:             feature.DefaultFeatureGate,
+			setupFunc: func(t *testing.T) {
+				t.Helper()
+				featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodCertificateRequest, true)
+			},
+			authz: &fakeAuthorizer{
+				t:          t,
+				userName:   "system:node:" + pcrNode1.ObjectMeta.Name,
+				groups:     []string{"system:nodes"},
+				verb:       "request-serviceaccounts-podcertificate-signer",
+				apiGroup:   "certificates.k8s.io",
+				apiVersion: "v1beta1",
+				resource:   "example.com:foo",
+				namespace:  v1PodNoPCRVolume.ObjectMeta.Namespace,
+				name:       pcrSA.ObjectMeta.Name,
+				decision:   authorizer.DecisionAllow,
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -2188,17 +2515,14 @@ func TestAdmitPVCStatus(t *testing.T) {
 	mynode := &user.DefaultInfo{Name: "system:node:mynode", Groups: []string{"system:nodes"}}
 
 	nodeExpansionFailed := api.PersistentVolumeClaimNodeResizeInfeasible
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, version.MustParse("1.33"))
 
 	tests := []struct {
-		name                    string
-		resource                schema.GroupVersionResource
-		subresource             string
-		newObj                  runtime.Object
-		oldObj                  runtime.Object
-		expansionFeatureEnabled bool
-		recoveryFeatureEnabled  bool
-		expectError             string
+		name        string
+		resource    schema.GroupVersionResource
+		subresource string
+		newObj      runtime.Object
+		oldObj      runtime.Object
+		expectError string
 	}{
 		{
 			name: "should not allow full pvc update from nodes",
@@ -2213,13 +2537,12 @@ func TestAdmitPVCStatus(t *testing.T) {
 			expectError: "is forbidden: may only update PVC status",
 		},
 		{
-			name: "should allow capacity and condition updates, if expansion is enabled",
+			name: "should allow capacity and condition updates",
 			oldObj: makeTestPVC(
 				api.PersistentVolumeClaimResizing,
 				"10G", nil,
 			),
-			expansionFeatureEnabled: true,
-			subresource:             "status",
+			subresource: "status",
 			newObj: makeTestPVC(
 				api.PersistentVolumeClaimFileSystemResizePending,
 				"10G", nil,
@@ -2227,28 +2550,12 @@ func TestAdmitPVCStatus(t *testing.T) {
 			expectError: "",
 		},
 		{
-			name: "should not allow updates to allocatedResources with just expansion enabled",
+			name: "should allow updates to allocatedResources",
 			oldObj: makeTestPVC(
 				api.PersistentVolumeClaimResizing,
 				"10G", nil,
 			),
-			subresource:             "status",
-			expansionFeatureEnabled: true,
-			newObj: makeTestPVC(
-				api.PersistentVolumeClaimFileSystemResizePending,
-				"15G", nil,
-			),
-			expectError: "is not allowed to update fields other than",
-		},
-		{
-			name: "should allow updates to allocatedResources with expansion and recovery enabled",
-			oldObj: makeTestPVC(
-				api.PersistentVolumeClaimResizing,
-				"10G", nil,
-			),
-			subresource:             "status",
-			expansionFeatureEnabled: true,
-			recoveryFeatureEnabled:  true,
+			subresource: "status",
 			newObj: makeTestPVC(
 				api.PersistentVolumeClaimFileSystemResizePending,
 				"15G", nil,
@@ -2256,14 +2563,12 @@ func TestAdmitPVCStatus(t *testing.T) {
 			expectError: "",
 		},
 		{
-			name: "should allow updates to resizeStatus with expansion and recovery enabled",
+			name: "should allow updates to resizeStatus",
 			oldObj: makeTestPVC(
 				api.PersistentVolumeClaimResizing,
 				"10G", nil,
 			),
-			subresource:             "status",
-			expansionFeatureEnabled: true,
-			recoveryFeatureEnabled:  true,
+			subresource: "status",
 			newObj: makeTestPVC(
 				api.PersistentVolumeClaimResizing,
 				"10G", &nodeExpansionFailed,
@@ -2280,7 +2585,6 @@ func TestAdmitPVCStatus(t *testing.T) {
 			attributes := admission.NewAttributesRecord(
 				test.newObj, test.oldObj, schema.GroupVersionKind{},
 				metav1.NamespaceDefault, "foo", apiResource, test.subresource, operation, &metav1.CreateOptions{}, false, mynode)
-			featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.RecoverVolumeExpansionFailure, test.recoveryFeatureEnabled)
 			a := &admitTestCase{
 				name:        test.name,
 				podsGetter:  noExistingPods,
@@ -2368,8 +2672,8 @@ func createCSRAttributes(cn, signer string, validCsr bool, key any, user user.In
 }
 
 func createPCRAttributes(namespace string, podName string, podUID types.UID, serviceAccountName string, serviceAccountUID types.UID, nodeName string, nodeUID types.UID, user user.Info) admission.Attributes {
-	pcrResource := certificatesapi.Resource("podcertificaterequests").WithVersion("v1alpha1")
-	pcrKind := certificatesapi.Kind("PodCertificateRequest").WithVersion("v1alpha1")
+	pcrResource := certificatesapi.Resource("podcertificaterequests").WithVersion("v1beta1")
+	pcrKind := certificatesapi.Kind("PodCertificateRequest").WithVersion("v1beta1")
 
 	pcr := &certificatesapi.PodCertificateRequest{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2437,116 +2741,64 @@ func TestAdmitResourceSlice(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		operation      admission.Operation
-		options        runtime.Object
-		obj, oldObj    runtime.Object
-		featureEnabled bool
-		expectError    string
+		operation   admission.Operation
+		options     runtime.Object
+		obj, oldObj runtime.Object
+		expectError string
 	}{
-		"create allowed, enabled": {
-			operation:      admission.Create,
-			options:        &metav1.CreateOptions{},
-			obj:            sliceNode,
-			featureEnabled: true,
-			expectError:    "",
+		"create allowed": {
+			operation:   admission.Create,
+			options:     &metav1.CreateOptions{},
+			obj:         sliceNode,
+			expectError: "",
 		},
-		"create disallowed, enabled": {
-			operation:      admission.Create,
-			options:        &metav1.CreateOptions{},
-			obj:            sliceOtherNode,
-			featureEnabled: true,
-			expectError:    createErr,
+		"create disallowed": {
+			operation:   admission.Create,
+			options:     &metav1.CreateOptions{},
+			obj:         sliceOtherNode,
+			expectError: createErr,
 		},
-		"create disallowed, no node name, enabled": {
-			operation:      admission.Create,
-			options:        &metav1.CreateOptions{},
-			obj:            sliceNoNode,
-			featureEnabled: true,
-			expectError:    createErr,
-		},
-		"create allowed, disabled": {
-			operation:      admission.Create,
-			options:        &metav1.CreateOptions{},
-			obj:            sliceNode,
-			featureEnabled: false,
-			expectError:    "",
-		},
-		"create disallowed, disabled": {
-			operation:      admission.Create,
-			options:        &metav1.CreateOptions{},
-			obj:            sliceOtherNode,
-			featureEnabled: false,
-			expectError:    createErr,
-		},
-		"create disallowed, no node name, disabled": {
-			operation:      admission.Create,
-			options:        &metav1.CreateOptions{},
-			obj:            sliceNoNode,
-			featureEnabled: false,
-			expectError:    createErr,
+		"create disallowed, no node name": {
+			operation:   admission.Create,
+			options:     &metav1.CreateOptions{},
+			obj:         sliceNoNode,
+			expectError: createErr,
 		},
 		"update allowed, same node": {
-			operation:      admission.Update,
-			options:        &metav1.UpdateOptions{},
-			obj:            sliceNode,
-			featureEnabled: true,
-			expectError:    "",
+			operation:   admission.Update,
+			options:     &metav1.UpdateOptions{},
+			obj:         sliceNode,
+			expectError: "",
 		},
 		"update allowed, other node": {
-			operation:      admission.Update,
-			options:        &metav1.UpdateOptions{},
-			obj:            sliceOtherNode,
-			featureEnabled: true,
-			expectError:    "",
+			operation:   admission.Update,
+			options:     &metav1.UpdateOptions{},
+			obj:         sliceOtherNode,
+			expectError: "",
 		},
 		"update allowed, no node": {
-			operation:      admission.Update,
-			options:        &metav1.UpdateOptions{},
-			obj:            sliceNoNode,
-			featureEnabled: true,
-			expectError:    "",
+			operation:   admission.Update,
+			options:     &metav1.UpdateOptions{},
+			obj:         sliceNoNode,
+			expectError: "",
 		},
-		"delete allowed, enabled": {
-			operation:      admission.Delete,
-			options:        &metav1.DeleteOptions{},
-			oldObj:         sliceNode,
-			featureEnabled: true,
-			expectError:    "",
+		"delete allowed": {
+			operation:   admission.Delete,
+			options:     &metav1.DeleteOptions{},
+			oldObj:      sliceNode,
+			expectError: "",
 		},
-		"delete disallowed, enabled": {
-			operation:      admission.Delete,
-			options:        &metav1.DeleteOptions{},
-			oldObj:         sliceOtherNode,
-			featureEnabled: true,
-			expectError:    deleteErr,
+		"delete disallowed": {
+			operation:   admission.Delete,
+			options:     &metav1.DeleteOptions{},
+			oldObj:      sliceOtherNode,
+			expectError: deleteErr,
 		},
-		"delete disallowed, no node name, enabled": {
-			operation:      admission.Delete,
-			options:        &metav1.DeleteOptions{},
-			oldObj:         sliceNoNode,
-			featureEnabled: true,
-			expectError:    deleteErr,
-		},
-		"delete allowed, disabled": {
-			operation:      admission.Delete,
-			options:        &metav1.DeleteOptions{},
-			oldObj:         sliceNode,
-			featureEnabled: false,
-			expectError:    "",
-		},
-		"delete disallowed, disabled": {
-			operation:      admission.Delete,
-			options:        &metav1.DeleteOptions{},
-			oldObj:         sliceOtherNode,
-			featureEnabled: false,
-			expectError:    deleteErr,
-		},
-		"delete disallowed, no node name, disabled": {
-			operation:      admission.Delete,
-			options:        &metav1.DeleteOptions{},
-			oldObj:         sliceNoNode,
-			featureEnabled: false,
-			expectError:    deleteErr,
+		"delete disallowed, no node name": {
+			operation:   admission.Delete,
+			options:     &metav1.DeleteOptions{},
+			oldObj:      sliceNoNode,
+			expectError: deleteErr,
 		},
 	}
 
@@ -2555,10 +2807,6 @@ func TestAdmitResourceSlice(t *testing.T) {
 			attributes := admission.NewAttributesRecord(
 				test.obj, test.oldObj, schema.GroupVersionKind{},
 				"", "foo", apiResource, "", test.operation, test.options, false, mynode)
-			if !test.featureEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, version.MustParse("1.34"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.DynamicResourceAllocation, test.featureEnabled)
 			a := &admitTestCase{
 				name:       name,
 				attributes: attributes,
@@ -2578,7 +2826,73 @@ func checkNilError(t *testing.T, err error) {
 	}
 }
 
+// An authorizer that fails the test if it is called.  Some flows through the
+// noderestriction admission plugin are expected not to make authorization
+// checks, use this implementation to enforce that.
+type uncallableAuthorizer struct {
+	t *testing.T
+}
+
+var _ authorizer.UnconditionalAuthorizer = (*uncallableAuthorizer)(nil)
+
+func (f *uncallableAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
+	f.t.Errorf("the admission logic called the authorizer when it was not supposed to")
+	return authorizer.DecisionNoOpinion, "", nil
+}
+
 type fakeAuthorizer struct {
+	t        *testing.T
+	userName string
+	groups   []string
+
+	verb string
+
+	apiGroup   string
+	apiVersion string
+
+	resource  string
+	namespace string
+	name      string
+
+	decision authorizer.Decision
+	err      error
+
+	alreadyCalled bool
+}
+
+var _ authorizer.UnconditionalAuthorizer = (*fakeAuthorizer)(nil)
+
+func (f *fakeAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
+	if f.alreadyCalled {
+		f.t.Errorf("authorizer called more than once; the admission logic should call the authorizer at most once")
+		return authorizer.DecisionNoOpinion, "", nil
+	}
+	f.alreadyCalled = true
+
+	if f.err != nil {
+		return f.decision, "forced error", f.err
+	}
+
+	expectedAttrs := authorizer.AttributesRecord{
+		User:       &user.DefaultInfo{Name: f.userName, Groups: f.groups},
+		Verb:       f.verb,
+		Namespace:  f.namespace,
+		APIGroup:   f.apiGroup,
+		APIVersion: f.apiVersion,
+		Resource:   f.resource,
+		Name:       f.name,
+
+		ResourceRequest: true,
+	}
+
+	if diff := cmp.Diff(expectedAttrs, a); diff != "" {
+		f.t.Errorf("unexpected authorizer attributes; diff (-got +want)\n%s", diff)
+	}
+
+	return f.decision, "", nil
+}
+
+type saAuthorizerBuilder struct {
 	t                  *testing.T
 	serviceAccountName string
 	namespace          string
@@ -2587,25 +2901,23 @@ type fakeAuthorizer struct {
 	err                error
 }
 
-func (f fakeAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
-	if f.err != nil {
-		return f.decision, "forced error", f.err
-	}
+func (s saAuthorizerBuilder) build() *fakeAuthorizer {
+	return &fakeAuthorizer{
+		t: s.t,
 
-	expectedAttrs := authorizer.AttributesRecord{
-		User:            &user.DefaultInfo{Name: "system:node:mynode", Groups: []string{"system:nodes"}},
-		Verb:            "request-serviceaccounts-token-audience",
-		Namespace:       f.namespace,
-		APIGroup:        "",
-		APIVersion:      "v1",
-		Resource:        f.requestAudience,
-		Name:            f.serviceAccountName,
-		ResourceRequest: true,
-	}
+		userName: "system:node:mynode",
+		groups:   []string{"system:nodes"},
 
-	if !reflect.DeepEqual(a, expectedAttrs) {
-		f.t.Errorf("expected attributes: %v, got: %v", expectedAttrs, a)
-	}
+		verb: "request-serviceaccounts-token-audience",
 
-	return f.decision, "", nil
+		apiGroup:   "",
+		apiVersion: "v1",
+
+		resource:  s.requestAudience,
+		namespace: s.namespace,
+		name:      s.serviceAccountName,
+
+		decision: s.decision,
+		err:      s.err,
+	}
 }

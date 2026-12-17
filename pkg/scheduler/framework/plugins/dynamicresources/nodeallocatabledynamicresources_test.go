@@ -18,6 +18,7 @@ package dynamicresources
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,6 +35,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -53,7 +55,19 @@ var (
 type mockDRAManager struct {
 	fwk.SharedDRAManager
 	claims         []*resourceapi.ResourceClaim
-	resourceSlices []*resourceapi.ResourceSlice
+	resourceSlices []*draapi.ResourceSlice
+}
+
+func apiSlices(in ...*resourceapi.ResourceSlice) []*draapi.ResourceSlice {
+	out := make([]*draapi.ResourceSlice, len(in))
+	for i := range in {
+		var slice draapi.ResourceSlice
+		if err := draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(in[i], &slice, nil); err != nil {
+			panic(fmt.Sprintf("convert slice: %v", err))
+		}
+		out[i] = &slice
+	}
+	return out
 }
 
 func (m *mockDRAManager) ResourceClaims() fwk.ResourceClaimTracker {
@@ -103,88 +117,260 @@ func (m *mockDRAManager) ResourceSlices() fwk.ResourceSliceLister {
 	return m
 }
 
-func (m *mockDRAManager) ListWithDeviceTaintRules() ([]*resourceapi.ResourceSlice, error) {
+func (m *mockDRAManager) ListWithDeviceTaintRules() ([]*draapi.ResourceSlice, error) {
 	return m.resourceSlices, nil
 }
 
 func TestValidateNodeAllocatableDRAClaimSharing(t *testing.T) {
 	claimName := "node-allocatable-claim"
 	claimNameSpace := "test-ns"
-	claim1Key := types.NamespacedName{Namespace: claimNameSpace, Name: claimName}
+
+	mappedMultiplier := resource.MustParse("1")
+	cpuDevice := resourceapi.Device{
+		Name: "cpu0",
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+			v1.ResourceCPU: {
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					DeviceMultiplier: &mappedMultiplier,
+				},
+			},
+		},
+	}
+
+	gpuOverheadDevice := resourceapi.Device{
+		Name: "gpu0",
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+			v1.ResourceMemory: {
+				Overhead: &resourceapi.NodeAllocatableOverhead{
+					PerContainer: resource.NewQuantity(100, resource.DecimalSI),
+				},
+			},
+		},
+	}
+
+	sliceMapped := &resourceapi.ResourceSlice{
+		Spec: resourceapi.ResourceSliceSpec{
+			Pool: resourceapi.ResourcePool{
+				Name: "pool-1",
+			},
+			Devices: []resourceapi.Device{cpuDevice},
+		},
+	}
+
+	sliceOverhead := &resourceapi.ResourceSlice{
+		Spec: resourceapi.ResourceSliceSpec{
+			Pool: resourceapi.ResourcePool{
+				Name: "pool-2",
+			},
+			Devices: []resourceapi.Device{gpuOverheadDevice},
+		},
+	}
+
+	claimMapped := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      claimName,
+			Namespace: claimNameSpace,
+			UID:       "claim-uid",
+		},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{
+							Pool:   "pool-1",
+							Device: "cpu0",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	claimOverhead := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      claimName,
+			Namespace: claimNameSpace,
+			UID:       "claim-uid",
+		},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{
+							Pool:   "pool-2",
+							Device: "gpu0",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	combinedMappingAndOverheadDevice := resourceapi.Device{
+		Name: "combined",
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+			v1.ResourceCPU: {
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					DeviceMultiplier: &mappedMultiplier,
+				},
+				Overhead: &resourceapi.NodeAllocatableOverhead{
+					PerContainer: resource.NewQuantity(100, resource.DecimalSI),
+				},
+			},
+		},
+	}
+
+	sliceCombinedOverheadAndMapped := &resourceapi.ResourceSlice{
+		Spec: resourceapi.ResourceSliceSpec{
+			Pool: resourceapi.ResourcePool{
+				Name: "pool-combined",
+			},
+			Devices: []resourceapi.Device{combinedMappingAndOverheadDevice},
+		},
+	}
+
+	claimCombinedOverheadAndMappedDevice := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      claimName,
+			Namespace: claimNameSpace,
+			UID:       "claim-uid",
+		},
+		Status: resourceapi.ResourceClaimStatus{
+			Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{
+					Results: []resourceapi.DeviceRequestAllocationResult{
+						{
+							Pool:   "pool-combined",
+							Device: "combined",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	claimMappedReserved := claimMapped.DeepCopy()
+	claimMappedReserved.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{
+		{UID: "other-pod-uid"},
+	}
+
+	claimCombinedReserved := claimCombinedOverheadAndMappedDevice.DeepCopy()
+	claimCombinedReserved.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{
+		{UID: "other-pod-uid"},
+	}
 
 	tests := []struct {
-		name       string
-		pod        *v1.Pod
-		claim      *resourceapi.ResourceClaim
-		nodeInfo   *framework.NodeInfo
-		wantStatus *fwk.Status
+		name          string
+		pod           *v1.Pod
+		claim         *resourceapi.ResourceClaim
+		nodeInfo      *framework.NodeInfo
+		draManager    fwk.SharedDRAManager
+		podGroupState *podGroupStateData
+		features      feature.Features
+		wantStatus    *fwk.Status
 	}{
 		{
 			name:  "empty claim",
 			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").Obj(),
 			claim: nil,
-			nodeInfo: &framework.NodeInfo{
-				NodeAllocatableDRAClaimStates: map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState{},
+			nodeInfo: func() *framework.NodeInfo {
+				return framework.NewNodeInfo()
+			}(),
+			draManager: &mockDRAManager{},
+			wantStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name: "claim not allocated yet",
+			pod:  st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      claimName,
+					Namespace: claimNameSpace,
+				},
+			},
+			nodeInfo: func() *framework.NodeInfo {
+				return framework.NewNodeInfo()
+			}(),
+			draManager: &mockDRAManager{},
+			wantStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name:  "mapped claim, not shared (no other pods on node)",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimMapped,
+			nodeInfo: func() *framework.NodeInfo {
+				return framework.NewNodeInfo()
+			}(),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
 			},
 			wantStatus: fwk.NewStatus(fwk.Success),
 		},
 		{
-			name: "claim not in node info",
-			pod:  st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
-			claim: &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      claimName,
-					Namespace: claimNameSpace,
-					UID:       "claim-uid",
-				},
+			name:  "mapped claim, shared (other pod using it)",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimMappedReserved,
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
 			},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
+		},
+		{
+			name:  "overhead-only mapped claim, shared (other pod using it)",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimOverhead,
 			nodeInfo: func() *framework.NodeInfo {
 				ni := framework.NewNodeInfo()
-				ni.NodeAllocatableDRAClaimStates = map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState{}
+				otherPod := st.MakePod().Name("other-pod").Namespace(claimNameSpace).UID("other-pod-uid").Obj()
+				otherPod.Spec.ResourceClaims = []v1.PodResourceClaim{
+					{
+						Name:              "my-claim-ref",
+						ResourceClaimName: new(claimName),
+					},
+				}
+				otherPod.Status = v1.PodStatus{
+					ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{},
+				}
+				ni.AddPod(otherPod)
 				return ni
 			}(),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceOverhead}...),
+			},
 			wantStatus: fwk.NewStatus(fwk.Success),
 		},
 		{
-			name: "claim shared, current pod not in consumers",
-			pod:  st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
-			claim: &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      claimName,
-					Namespace: claimNameSpace,
-					UID:       "claim-uid",
-				},
-			},
+			name:  "mapped claim, same name but different namespace (sharing allowed)",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimMapped,
 			nodeInfo: func() *framework.NodeInfo {
 				ni := framework.NewNodeInfo()
-				ni.NodeAllocatableDRAClaimStates = map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState{
-					claim1Key: {ConsumerPods: sets.New[types.UID]("other-pod-uid", "another-pod-uid")},
+				otherPod := st.MakePod().Name("other-pod").Namespace("other-namespace").UID("other-pod-uid").Obj()
+				otherPod.Spec.ResourceClaims = []v1.PodResourceClaim{
+					{
+						Name:              "my-claim-ref",
+						ResourceClaimName: new(claimName),
+					},
 				}
+				ni.AddPod(otherPod)
 				return ni
 			}(),
-			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim shared by multiple pods"),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			wantStatus: fwk.NewStatus(fwk.Success),
 		},
 		{
-			name: "claim shared, current pod in consumers",
-			pod:  st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
-			claim: &resourceapi.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      claimName,
-					Namespace: claimNameSpace,
-					UID:       "claim-uid",
-				},
+			name:  "mapped claim, shared (other pod using it via template)",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimMappedReserved,
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
 			},
-			nodeInfo: func() *framework.NodeInfo {
-				ni := framework.NewNodeInfo()
-				ni.NodeAllocatableDRAClaimStates = map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState{
-					claim1Key: {ConsumerPods: sets.New[types.UID]("pod-uid", "another-pod-uid")},
-				}
-				return ni
-			}(),
-			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim shared by multiple pods"),
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
 		},
 		{
-			name: "claim only used by other pod",
+			name: "mapped claim, already reserved for another pod - early exit",
 			pod:  st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
 			claim: &resourceapi.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -192,22 +378,211 @@ func TestValidateNodeAllocatableDRAClaimSharing(t *testing.T) {
 					Namespace: claimNameSpace,
 					UID:       "claim-uid",
 				},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{{Pool: "pool-1", Device: "cpu0"}},
+						},
+					},
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
+						{UID: "other-pod-uid"},
+					},
+				},
 			},
 			nodeInfo: func() *framework.NodeInfo {
-				ni := framework.NewNodeInfo()
-				ni.NodeAllocatableDRAClaimStates = map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState{
-					claim1Key: {ConsumerPods: sets.New[types.UID]("other-pod-uid")},
-				}
-				return ni
+				return framework.NewNodeInfo() // no pods on node, early exit triggers purely on reservation
 			}(),
-			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim is already used by another pod"),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
+		},
+		{
+			name: "mapped claim, reserved for same pod group, workload claims enabled - allowed since no pods on node",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").
+				PodGroupName("my-pod-group").Obj(),
+			claim: &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      claimName,
+					Namespace: claimNameSpace,
+					UID:       "claim-uid",
+				},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{{Pool: "pool-1", Device: "cpu0"}},
+						},
+					},
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
+						{
+							APIGroup: "scheduling.k8s.io",
+							Resource: "podgroups",
+							Name:     "my-pod-group",
+						},
+					},
+				},
+			},
+			nodeInfo: func() *framework.NodeInfo {
+				return framework.NewNodeInfo()
+			}(),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			features:   feature.Features{EnableDRAWorkloadResourceClaims: true},
+			wantStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name: "mapped claim, reserved for same pod group, 2 pods cannot get the same mapped claim",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").
+				PodGroupName("my-pod-group").Obj(),
+			claim: &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      claimName,
+					Namespace: claimNameSpace,
+					UID:       "claim-uid",
+				},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{{Pool: "pool-1", Device: "cpu0"}},
+						},
+					},
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
+						{
+							APIGroup: "scheduling.k8s.io",
+							Resource: "podgroups",
+							Name:     "my-pod-group",
+						},
+					},
+				},
+			},
+			nodeInfo: framework.NewNodeInfo(st.MakePod().Name("other-member").Namespace(claimNameSpace).UID("other-pod-uid").
+				PodGroupName("my-pod-group").PodResourceClaims(v1.PodResourceClaim{Name: "cpu", ResourceClaimName: &claimName}).Obj()),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			features:   feature.Features{EnableDRAWorkloadResourceClaims: true},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
+		},
+		{
+			name: "mapped claim, reserved for different pod group, workload claims enabled - exit early",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").
+				PodGroupName("my-pod-group").Obj(),
+			claim: &resourceapi.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      claimName,
+					Namespace: claimNameSpace,
+					UID:       "claim-uid",
+				},
+				Status: resourceapi.ResourceClaimStatus{
+					Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{{Pool: "pool-1", Device: "cpu0"}},
+						},
+					},
+					ReservedFor: []resourceapi.ResourceClaimConsumerReference{
+						{
+							APIGroup: "scheduling.k8s.io",
+							Resource: "podgroups",
+							Name:     "other-pod-group", // reserved for a different group
+						},
+					},
+				},
+			},
+			nodeInfo: func() *framework.NodeInfo {
+				return framework.NewNodeInfo() // no pods on node, early exit triggers purely on reservation mismatch
+			}(),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			features:   feature.Features{EnableDRAWorkloadResourceClaims: true},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
+		},
+		{
+			name:  "mapping and overhead in same device, shared (other pod using it)",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimCombinedReserved,
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceCombinedOverheadAndMapped}...),
+			},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
+		},
+		{
+			name:  "mapped claim, pending allocation by another pod in same group",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimMapped,
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			podGroupState: &podGroupStateData{
+				pendingAllocations: map[types.UID]sets.Set[types.UID]{
+					"claim-uid": sets.New[types.UID]("other-pod-uid"),
+				},
+			},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node allocatable resource claim node-allocatable-claim has a mapped device and cannot be shared across pods"),
+		},
+		{
+			name:  "mapped claim, pending allocation by same pod in same group",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimMapped,
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			podGroupState: &podGroupStateData{
+				pendingAllocations: map[types.UID]sets.Set[types.UID]{
+					"claim-uid": sets.New[types.UID]("pod-uid"),
+				},
+			},
+			wantStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name:  "overhead-only claim, pending allocation by another pod in same group",
+			pod:   st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: claimOverhead,
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceOverhead}...),
+			},
+			podGroupState: &podGroupStateData{
+				pendingAllocations: map[types.UID]sets.Set[types.UID]{
+					"claim-uid": sets.New[types.UID]("other-pod-uid"),
+				},
+			},
+			wantStatus: fwk.NewStatus(fwk.Success),
+		},
+		{
+			name: "mapped claim with AdminAccess=true can be shared across pods",
+			pod:  st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("pod-uid").Obj(),
+			claim: func() *resourceapi.ResourceClaim {
+				c := claimMappedReserved.DeepCopy()
+				c.Status.Allocation.Devices.Results[0].AdminAccess = new(true)
+				return c
+			}(),
+			draManager: &mockDRAManager{
+				resourceSlices: apiSlices([]*resourceapi.ResourceSlice{sliceMapped}...),
+			},
+			wantStatus: fwk.NewStatus(fwk.Success),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pl := &DynamicResources{}
-			gotStatus := pl.validateNodeAllocatableDRAClaimSharing(tt.pod, tt.nodeInfo, tt.claim)
+			pl := &DynamicResources{
+				draManager: tt.draManager,
+				fts:        tt.features,
+			}
+			state := &stateData{
+				claimHasNodeAllocatableMappedDevice: make(map[types.UID]bool),
+			}
+			// Same as PreFilter.
+			if tt.claim != nil && tt.claim.Status.Allocation != nil {
+				slices, _ := tt.draManager.ResourceSlices().ListWithDeviceTaintRules()
+				state.claimHasNodeAllocatableMappedDevice[tt.claim.UID] = allocationHasNodeAllocatableMapping(tt.claim.Status.Allocation, nodeAllocatableSlicesByPool(slices))
+			}
+			nodeInfo := tt.nodeInfo
+			if nodeInfo == nil {
+				nodeInfo = framework.NewNodeInfo()
+			}
+			gotStatus := pl.validateNodeAllocatableDRAClaimSharing(tt.pod, tt.claim, state, tt.podGroupState, nodeInfo)
 			if diff := cmp.Diff(tt.wantStatus, gotStatus); diff != "" {
 				t.Errorf("validateDRAClaimShareState() returned diff (-want +got):\n%s", diff)
 			}
@@ -218,44 +593,84 @@ func TestValidateNodeAllocatableDRAClaimSharing(t *testing.T) {
 func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 	cpuDevicePerInstance := resourceapi.Device{
 		Name: "cpu0",
-		NodeAllocatableResourceMappings: map[v1.ResourceName]resourceapi.NodeAllocatableResourceMapping{
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 			v1.ResourceCPU: {
-				AllocationMultiplier: ptr.To(resource.MustParse("1")),
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					DeviceMultiplier: new(resource.MustParse("1")),
+				},
 			},
 		},
 	}
 
 	cpuDeviceCapacity := resourceapi.Device{
 		Name: "cpu0",
-		NodeAllocatableResourceMappings: map[v1.ResourceName]resourceapi.NodeAllocatableResourceMapping{
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 			v1.ResourceCPU: {
-				CapacityKey: ptr.To(resourceapi.QualifiedName("dra.example.com/cpu")),
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					CapacityKey: ptr.To(resourceapi.QualifiedName("dra.example.com/cpu")),
+				},
 			},
 		},
 	}
 
 	cpuMemDeviceCapacity := resourceapi.Device{
 		Name: "device1",
-		NodeAllocatableResourceMappings: map[v1.ResourceName]resourceapi.NodeAllocatableResourceMapping{
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 			v1.ResourceCPU: {
-				CapacityKey: ptr.To(resourceapi.QualifiedName("dra.example.com/cpu")),
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					CapacityKey: ptr.To(resourceapi.QualifiedName("dra.example.com/cpu")),
+				},
 			},
 			v1.ResourceMemory: {
-				CapacityKey: ptr.To(resourceapi.QualifiedName("dra.example.com/memory")),
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					CapacityKey: ptr.To(resourceapi.QualifiedName("dra.example.com/memory")),
+				},
 			},
 		},
 	}
 
 	gpuDeviceAux := resourceapi.Device{
 		Name: "gpu0",
-		NodeAllocatableResourceMappings: map[v1.ResourceName]resourceapi.NodeAllocatableResourceMapping{
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 			v1.ResourceCPU: {
-				AllocationMultiplier: ptr.To(resource.MustParse("2")),
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					DeviceMultiplier: new(resource.MustParse("2")),
+				},
 			},
 			v1.ResourceMemory: {
-				AllocationMultiplier: ptr.To(resource.MustParse("4Gi")),
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					DeviceMultiplier: new(resource.MustParse("4Gi")),
+				},
 			},
 		},
+	}
+
+	combinedDevice := resourceapi.Device{
+		Name: "combined-device",
+		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+			v1.ResourceCPU: {
+				Mapping: &resourceapi.NodeAllocatableMapping{
+					DeviceMultiplier: new(resource.MustParse("2")),
+				},
+				Overhead: &resourceapi.NodeAllocatableOverhead{
+					PerPod:       new(resource.MustParse("1")),
+					PerContainer: new(resource.MustParse("500m")),
+				},
+			},
+		},
+	}
+
+	gpuDevicePerContainerMemory := func(name string) resourceapi.Device {
+		return resourceapi.Device{
+			Name: name,
+			NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+				v1.ResourceMemory: {
+					Overhead: &resourceapi.NodeAllocatableOverhead{
+						PerContainer: new(resource.MustParse("1Gi")),
+					},
+				},
+			},
+		}
 	}
 
 	makeSlice := func(name string, devices ...resourceapi.Device) *resourceapi.ResourceSlice {
@@ -278,6 +693,7 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 
 	allocResult := func(pool, device string, consumed ...map[resourceapi.QualifiedName]resource.Quantity) *resourceapi.AllocationResult {
 		res := resourceapi.DeviceRequestAllocationResult{
+			Driver: "dra.example.com",
 			Pool:   pool,
 			Device: device,
 		}
@@ -291,21 +707,29 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 		}
 	}
 
+	requestResult := func(request, device string) resourceapi.DeviceRequestAllocationResult {
+		return resourceapi.DeviceRequestAllocationResult{Request: request, Driver: "dra.example.com", Pool: "pool1", Device: device}
+	}
+	allocResults := func(results ...resourceapi.DeviceRequestAllocationResult) *resourceapi.AllocationResult {
+		return &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: results}}
+	}
+
 	claimNameSpace := "test-ns"
 
 	tests := []struct {
 		name                            string
 		pod                             *v1.Pod
 		claims                          []*resourceapi.ResourceClaim
-		resourceSlices                  []*resourceapi.ResourceSlice
+		resourceSlices                  []*draapi.ResourceSlice
 		nodeAllocatableClaimAllocations map[v1.ObjectReference]*resourceapi.AllocationResult
-		want                            []v1.NodeAllocatableResourceClaimStatus
+		extendedResourceRequestMappings []v1.ContainerExtendedResourceRequest
+		want                            []v1.ExtraNodeAllocatableResource
 		wantErr                         bool
 	}{
 		{
 			name: "empty",
 			pod:  &v1.Pod{},
-			want: []v1.NodeAllocatableResourceClaimStatus{},
+			want: []v1.ExtraNodeAllocatableResource{},
 		},
 		{
 			name: "one container, one claim, per instance quantity",
@@ -318,18 +742,21 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				}}).
 				Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("node-allocatable-claim", "claim-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("slice1", cpuDevicePerInstance)},
+			resourceSlices: apiSlices(makeSlice("slice1", cpuDevicePerInstance)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "node-allocatable-claim", UID: "claim-uid"}: allocResult("pool1", "cpu0"),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "node-allocatable-claim",
-
-				Containers: []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("1"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
 				},
-			}},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+				},
+			},
 		},
 		{
 			name: "Pod with Standard and DRA CPU and Memory Request",
@@ -346,21 +773,24 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				}}).
 				Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("node-allocatable-claim", "claim-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("slice1", cpuMemDeviceCapacity)},
+			resourceSlices: apiSlices(makeSlice("slice1", cpuMemDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "node-allocatable-claim", UID: "claim-uid"}: allocResult("pool1", "device1", map[resourceapi.QualifiedName]resource.Quantity{
 					"dra.example.com/cpu":    resource.MustParse("4"),
 					"dra.example.com/memory": resource.MustParse("8Gi"),
 				}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "node-allocatable-claim",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("4"),
-					v1.ResourceMemory: resource.MustParse("8Gi"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")},
 				},
-			}},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")},
+				},
+			},
 		},
 		{
 			name: "Fungible GPU/CPU claim - GPU selected",
@@ -374,11 +804,11 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				}}).
 				Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("fungible-claim", "claim-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("gpu-slice", resourceapi.Device{Name: "gpu0"})},
+			resourceSlices: apiSlices(makeSlice("gpu-slice", resourceapi.Device{Name: "gpu0"})),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "fungible-claim", UID: "claim-uid"}: allocResult("pool1", "gpu0"),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{},
+			want: []v1.ExtraNodeAllocatableResource{},
 		},
 		{
 			name: "Fungible GPU/CPU claim - CPU selected",
@@ -392,19 +822,23 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				}}).
 				Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("fungible-claim", "claim-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("cpu-slice", cpuDeviceCapacity)},
+			resourceSlices: apiSlices(makeSlice("cpu-slice", cpuDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "fungible-claim", UID: "claim-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{
 					"dra.example.com/cpu": resource.MustParse("30"),
 				}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "fungible-claim",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("30"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("30")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("30")},
 				},
-			}},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("30")},
+				},
+			},
 		},
 		{
 			name: "Combined CPU request and Auxiliary Request",
@@ -421,30 +855,27 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				makeClaim("cpu-claim", "cpu-claim-uid"),
 				makeClaim("gpu-claim", "gpu-claim-uid"),
 			},
-			resourceSlices: []*resourceapi.ResourceSlice{
+			resourceSlices: apiSlices(
 				makeSlice("cpu-slice", cpuDeviceCapacity),
 				makeSlice("gpu-slice", gpuDeviceAux),
-			},
+			),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "cpu-claim", UID: "cpu-claim-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{
 					"dra.example.com/cpu": resource.MustParse("10"),
 				}),
 				{Name: "gpu-claim", UID: "gpu-claim-uid"}: allocResult("pool1", "gpu0"),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "cpu-claim",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("10"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("12"), v1.ResourceMemory: resource.MustParse("4Gi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("12"), v1.ResourceMemory: resource.MustParse("4Gi")},
 				},
-			}, {
-				ResourceClaimName: "gpu-claim",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("2"),
-					v1.ResourceMemory: resource.MustParse("4Gi"),
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("12"), v1.ResourceMemory: resource.MustParse("4Gi")},
 				},
-			}},
+			},
 		},
 		{
 			name: "Pod Level Resources with shared CPU claim and sidecar containers",
@@ -463,19 +894,27 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				}).
 				Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("cpu-claim", "cpu-claim-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("cpu-slice", cpuDeviceCapacity)},
+			resourceSlices: apiSlices(makeSlice("cpu-slice", cpuDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "cpu-claim", UID: "cpu-claim-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{
 					"dra.example.com/cpu": resource.MustParse("10"),
 				}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "cpu-claim",
-				Containers:        []string{"c1", "c2"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("10"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("10")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("10")},
 				},
-			}},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("10")},
+				},
+				{
+					ContainerName: "c2",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("10")},
+				},
+			},
 		},
 		{
 			name: "Multiple Claims per Container",
@@ -492,7 +931,7 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				makeClaim("claim1", "claim1-uid"),
 				makeClaim("claim2", "claim2-uid"),
 			},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("slice1", cpuDeviceCapacity), makeSlice("slice2", cpuMemDeviceCapacity)},
+			resourceSlices: apiSlices(makeSlice("slice1", cpuDeviceCapacity), makeSlice("slice2", cpuMemDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{
 					"dra.example.com/cpu": resource.MustParse("4"),
@@ -501,19 +940,17 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 					"dra.example.com/memory": resource.MustParse("8Gi"),
 				}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "claim1",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("4"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")},
 				},
-			}, {
-				ResourceClaimName: "claim2",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceMemory: resource.MustParse("8Gi"),
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")},
 				},
-			}},
+			},
 		},
 		{
 			name: "Unreferenced Claims",
@@ -521,19 +958,72 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				Containers([]v1.Container{{Name: "c1"}}).
 				Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("unref-claim", "unref-claim-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("slice1", cpuDeviceCapacity)},
+			resourceSlices: apiSlices(makeSlice("slice1", cpuDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "unref-claim", UID: "unref-claim-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{
 					"dra.example.com/cpu": resource.MustParse("4"),
 				}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "unref-claim",
-				Containers:        []string{},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("4"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("4")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("4")},
 				},
-			}},
+			},
+		},
+		{
+			name: "Unreferenced Claims with Overhead",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{Name: "c1"}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("unref-claim", "unref-claim-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerPod:       new(resource.MustParse("1Gi")),
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "unref-claim", UID: "unref-claim-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			name: "Unreferenced Claims with Overhead Per Container Only",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{Name: "c1"}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("unref-claim", "unref-claim-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "unref-claim", UID: "unref-claim-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{},
 		},
 		{
 			name: "Combined Capacity and PerAllocatedUnitQuantity",
@@ -544,45 +1034,781 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				}}).
 				Obj(),
 			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{
+			resourceSlices: apiSlices(
 				makeSlice("slice1", resourceapi.Device{
 					Name: "device1",
-					NodeAllocatableResourceMappings: map[v1.ResourceName]resourceapi.NodeAllocatableResourceMapping{
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 						v1.ResourceCPU: {
-							CapacityKey:          ptr.To(resourceapi.QualifiedName("dra.example.com/cores")),
-							AllocationMultiplier: ptr.To(resource.MustParse("2")),
+							Mapping: &resourceapi.NodeAllocatableMapping{
+								CapacityKey:        ptr.To(resourceapi.QualifiedName("dra.example.com/cores")),
+								CapacityMultiplier: new(resource.MustParse("2")),
+							},
 						},
 					},
 				}),
-			},
+			),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "device1", map[resourceapi.QualifiedName]resource.Quantity{"dra.example.com/cores": resource.MustParse("4")}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "claim1",
-				Containers:        []string{"c1"},
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU: resource.MustParse("8"),
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")},
 				},
-			}},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")},
+				},
+			},
 		},
 		{
 			name:           "Capacity Key Missing in Allocation - Should be Ignored",
 			pod:            st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").Containers([]v1.Container{{Name: "c1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}}}}).Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("slice1", cpuDeviceCapacity)},
+			resourceSlices: apiSlices(makeSlice("slice1", cpuDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
 				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{"dra.example.com/wrong": resource.MustParse("4")}),
 			},
-			want: []v1.NodeAllocatableResourceClaimStatus{},
+			want: []v1.ExtraNodeAllocatableResource{},
 		},
 		{
-			name:           "Invalid -  Device Not Found",
+			name: "Overhead Mappings",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name:      "c1",
+					Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+				}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerPod:       new(resource.MustParse("1Gi")),
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1524Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1524Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1524Mi")},
+				},
+			},
+		},
+		{
+			name: "Overhead Mappings - Only PerPod",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name:      "c1",
+					Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+				}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerPod: new(resource.MustParse("1Gi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			name: "Overhead Mappings - Only PerContainer",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name:      "c1",
+					Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+				}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+				},
+			},
+		},
+		{
+			name: "Overhead Mappings - Multiple Containers",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{
+					{
+						Name:      "c1",
+						Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+					},
+					{
+						Name:      "c2",
+						Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+					},
+				}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerPod:       new(resource.MustParse("1Gi")),
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2024Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2024Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1524Mi")},
+				},
+				{
+					ContainerName: "c2",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1524Mi")},
+				},
+			},
+		},
+		{
+			// Each container gets only the device of the request it references.
+			name: "Containers using different requests of a claim",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{
+					{Name: "c1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1", Request: "req-1"}}}},
+					{Name: "c2", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1", Request: "req-2"}}}},
+				}).
+				Obj(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"), gpuDevicePerContainerMemory("gpu1"))),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResults(requestResult("req-1", "gpu0"), requestResult("req-2", "gpu1")),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c2",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			// c1 references the whole claim and gets both devices. c2 references req-2, which matches
+			// the device allocated for its subrequest.
+			name: "Container using the whole claim and container using a request with an allocated subrequest",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{
+					{Name: "c1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}}},
+					{Name: "c2", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1", Request: "req-2"}}}},
+				}).
+				Obj(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"), gpuDevicePerContainerMemory("gpu1"))),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResults(requestResult("req-1", "gpu0"), requestResult("req-2/large", "gpu1")),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("3Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("3Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "c2",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			// No container references req-2, so the per-container overhead of its device is not used.
+			name: "Request that no container references",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{
+					{Name: "c1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1", Request: "req-1"}}}},
+				}).
+				Obj(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"), gpuDevicePerContainerMemory("gpu1"))),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResults(requestResult("req-1", "gpu0"), requestResult("req-2", "gpu1")),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			// c1 references the whole claim, so it gets all devices of both requests.
+			name: "Container using the whole claim with several requests",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{
+					{Name: "c1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}}},
+				}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", cpuDevicePerInstance, gpuDeviceAux, gpuDevicePerContainerMemory("gpu1"), gpuDevicePerContainerMemory("gpu2")),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResults(
+					requestResult("req-1", "cpu0"),
+					requestResult("req-1", "gpu1"),
+					requestResult("req-2", "gpu0"),
+					requestResult("req-2", "gpu2"),
+				),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("6Gi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("6Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3"), v1.ResourceMemory: resource.MustParse("6Gi")},
+				},
+			},
+		},
+		{
+			name: "Combined direct mapped and overhead mappings for the same resource",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name:      "c1",
+					Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+				}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "device1",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceMemory: {
+							Mapping: &resourceapi.NodeAllocatableMapping{
+								DeviceMultiplier: new(resource.MustParse("2Gi")),
+							},
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerPod:       new(resource.MustParse("1Gi")),
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "device1"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("3572Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("3572Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("3572Mi")},
+				},
+			},
+		},
+		{
+			name: "device with both mapped and overhead",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name:      "c1",
+					Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}},
+				}}).
+				Obj(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", combinedDevice)),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "combined-device"),
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("3500m")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3500m")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("3500m")},
+				},
+			},
+		},
+		{
+			name: "Driver name collision with same pool and device name",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Claims: []v1.ResourceClaim{{Name: "claim1"}},
+					},
+				}}).
+				Obj(),
+			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices([]*resourceapi.ResourceSlice{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "slice-a", Namespace: "test-ns"},
+					Spec: resourceapi.ResourceSliceSpec{
+						Pool:     resourceapi.ResourcePool{Name: "pool1"},
+						NodeName: new("test-node"),
+						Driver:   "driver-a.example.com",
+						Devices: []resourceapi.Device{{
+							Name: "cpu0",
+							NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+								v1.ResourceCPU: {
+									Mapping: &resourceapi.NodeAllocatableMapping{
+										DeviceMultiplier: new(resource.MustParse("1")),
+									},
+								},
+							},
+						}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "slice-b", Namespace: "test-ns"},
+					Spec: resourceapi.ResourceSliceSpec{
+						Pool:     resourceapi.ResourcePool{Name: "pool1"},
+						NodeName: new("test-node"),
+						Driver:   "driver-b.example.com",
+						Devices: []resourceapi.Device{{
+							Name: "cpu0",
+							NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+								v1.ResourceCPU: {
+									Mapping: &resourceapi.NodeAllocatableMapping{
+										DeviceMultiplier: new(resource.MustParse("8")),
+									},
+								},
+							},
+						}},
+					},
+				},
+			}...),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: {
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{{
+							Driver: "driver-b.example.com",
+							Pool:   "pool1",
+							Device: "cpu0",
+						}},
+					},
+				},
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					// Extract quantity correctly from "driver-b.example.com",
+					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")},
+					Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")},
+				},
+			},
+		},
+		{
+			name: "Extended resource claim - DRA GPU with CPU and memory overhead",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							"example.com/gpu": resource.MustParse("1"),
+						},
+					},
+				}}).
+				Obj(),
+			resourceSlices: apiSlices(
+				makeSlice("slice1", resourceapi.Device{
+					Name: "gpu0",
+					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+						v1.ResourceCPU: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerContainer: new(resource.MustParse("500m")),
+							},
+						},
+						v1.ResourceMemory: {
+							Overhead: &resourceapi.NodeAllocatableOverhead{
+								PerPod:       new(resource.MustParse("1Gi")),
+								PerContainer: new(resource.MustParse("500Mi")),
+							},
+						},
+					},
+				}),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: specialClaimInMemName, UID: "ext-claim-uid"}: {
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{{
+							Request: "container-0-request-0",
+							Driver:  "dra.example.com",
+							Pool:    "pool1",
+							Device:  "gpu0",
+						}},
+					},
+				},
+			},
+			extendedResourceRequestMappings: []v1.ContainerExtendedResourceRequest{
+				{ContainerName: "c1", ResourceName: "example.com/gpu", RequestName: "container-0-request-0"},
+			},
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("1524Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("1524Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("500Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("1524Mi")},
+				},
+			},
+		},
+		{
+			name: "AdminAccess result contributes no footprint and no status entry",
+			pod: st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Claims: []v1.ResourceClaim{{Name: "admin-claim"}},
+					},
+				}}).
+				Obj(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("admin-claim", "admin-claim-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", combinedDevice)),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "admin-claim", UID: "admin-claim-uid"}: {
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{{
+							Driver:      "dra.example.com",
+							Pool:        "pool1",
+							Device:      "combined-device",
+							AdminAccess: new(true),
+						}},
+					},
+				},
+			},
+			want: []v1.ExtraNodeAllocatableResource{},
+		},
+		{
+			// c1 and c2 each get their own GPU, and the init container reuses c1's GPU before c1 starts.
+			// Each container gets the overhead only of the GPU it uses.
+			name: "Extended resource claim - per-container overhead with devices of different containers",
+			pod: func() *v1.Pod {
+				pod := st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+					Containers([]v1.Container{
+						{Name: "c1", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{"example.com/gpu": resource.MustParse("1")}}},
+						{Name: "c2", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{"example.com/gpu": resource.MustParse("1")}}},
+					}).
+					Obj()
+				pod.Spec.InitContainers = []v1.Container{
+					{Name: "init", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{"example.com/gpu": resource.MustParse("1")}}},
+				}
+				return pod
+			}(),
+			resourceSlices: apiSlices(
+				makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"), gpuDevicePerContainerMemory("gpu1")),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: specialClaimInMemName, UID: "ext-claim-uid"}: {
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{
+							{Request: "container-1-request-0", Driver: "dra.example.com", Pool: "pool1", Device: "gpu0"},
+							{Request: "container-2-request-0", Driver: "dra.example.com", Pool: "pool1", Device: "gpu1"},
+						},
+					},
+				},
+			},
+			extendedResourceRequestMappings: []v1.ContainerExtendedResourceRequest{
+				{ContainerName: "c1", ResourceName: "example.com/gpu", RequestName: "container-1-request-0"},
+				{ContainerName: "c2", ResourceName: "example.com/gpu", RequestName: "container-2-request-0"},
+				{ContainerName: "init", ResourceName: "example.com/gpu", RequestName: "container-1-request-0"},
+			},
+			// The init container runs before c1 and c2, so the pod needs 2Gi at most.
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "init",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c2",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			// c1 uses an FPGA and a GPU. init1 reuses c1's GPU and needs one more GPU. init2 reuses c1's GPU.
+			name: "Extended resource claim - multiple resources and init containers sharing requests",
+			pod: func() *v1.Pod {
+				pod := st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+					Containers([]v1.Container{
+						{Name: "c1", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{"example.com/fpga": resource.MustParse("1"), "example.com/gpu": resource.MustParse("1")}}},
+					}).
+					Obj()
+				pod.Spec.InitContainers = []v1.Container{
+					{Name: "init1", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{"example.com/gpu": resource.MustParse("2")}}},
+					{Name: "init2", Resources: v1.ResourceRequirements{Requests: v1.ResourceList{"example.com/gpu": resource.MustParse("1")}}},
+				}
+				return pod
+			}(),
+			resourceSlices: apiSlices(
+				makeSlice("slice1", gpuDevicePerContainerMemory("fpga0"), gpuDevicePerContainerMemory("gpu0"), gpuDevicePerContainerMemory("gpu1")),
+			),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: specialClaimInMemName, UID: "ext-claim-uid"}: allocResults(
+					requestResult("container-0-request-0", "gpu1"),
+					requestResult("container-2-request-0", "fpga0"),
+					requestResult("container-2-request-1", "gpu0"),
+				),
+			},
+			extendedResourceRequestMappings: []v1.ContainerExtendedResourceRequest{
+				{ContainerName: "c1", ResourceName: "example.com/fpga", RequestName: "container-2-request-0"},
+				{ContainerName: "c1", ResourceName: "example.com/gpu", RequestName: "container-2-request-1"},
+				{ContainerName: "init1", ResourceName: "example.com/gpu", RequestName: "container-2-request-1"},
+				{ContainerName: "init1", ResourceName: "example.com/gpu", RequestName: "container-0-request-0"},
+				{ContainerName: "init2", ResourceName: "example.com/gpu", RequestName: "container-2-request-1"},
+			},
+			// init1, init2 and c1 run one after another, so the pod needs 2Gi at most.
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "init1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "init2",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+			},
+		},
+		{
+			name: "Init container overhead within the peak of the spec",
+			pod: func() *v1.Pod {
+				pod := st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+					Containers([]v1.Container{{Name: "c1", Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					}}}).
+					Obj()
+				pod.Spec.InitContainers = []v1.Container{{Name: "init", Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Claims:   []v1.ResourceClaim{{Name: "claim1"}},
+				}}}
+				return pod
+			}(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"))),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "gpu0"),
+			},
+			// init needs 1Gi + 1Gi and c1 needs 2Gi, so the init container's overhead does not raise the
+			// peak of the spec and the pod level entry is zero.
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("0")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("0")},
+				},
+				{
+					ContainerName: "init",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			name: "Init container overhead above the peak of the spec requests and limits",
+			pod: func() *v1.Pod {
+				pod := st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+					Containers([]v1.Container{{Name: "c1", Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					}}}).
+					Obj()
+				pod.Spec.InitContainers = []v1.Container{{Name: "init", Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Claims:   []v1.ResourceClaim{{Name: "claim1"}},
+				}}}
+				return pod
+			}(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"))),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "gpu0"),
+			},
+			// The spec requests peak at c1 (1Gi) and the spec limits at init (2Gi). The overhead raises
+			// the peak of the requests by 512Mi (512Mi + 1Gi) and of the limits by 1Gi (2Gi + 1Gi).
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "init",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			name: "Regular container overhead within the peak of the init container spec",
+			pod: func() *v1.Pod {
+				pod := st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").
+					Containers([]v1.Container{{Name: "c1", Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+						Claims:   []v1.ResourceClaim{{Name: "claim1"}},
+					}}}).
+					Obj()
+				pod.Spec.InitContainers = []v1.Container{{Name: "init", Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+				}}}
+				return pod
+			}(),
+			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
+			resourceSlices: apiSlices(makeSlice("slice1", gpuDevicePerContainerMemory("gpu0"))),
+			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "gpu0"),
+			},
+			// The init container's spec (4Gi) already covers c1 with its overhead (2Gi), but the pod
+			// level entry must still cover the entry of the regular container.
+			want: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+		},
+		{
+			name:           "Invalid - Negative ConsumedCapacity",
 			pod:            st.MakePod().Name("test-pod").Namespace(claimNameSpace).UID("test-uid").Containers([]v1.Container{{Name: "c1", Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim1"}}}}}).Obj(),
 			claims:         []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
-			resourceSlices: []*resourceapi.ResourceSlice{makeSlice("slice1", resourceapi.Device{Name: "device1"})},
+			resourceSlices: apiSlices(makeSlice("slice1", cpuDeviceCapacity)),
 			nodeAllocatableClaimAllocations: map[v1.ObjectReference]*resourceapi.AllocationResult{
-				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "nonexistent-device"),
+				{Name: "claim1", UID: "claim1-uid"}: allocResult("pool1", "cpu0", map[resourceapi.QualifiedName]resource.Quantity{"dra.example.com/cpu": resource.MustParse("-8")}),
 			},
 			wantErr: true,
 		},
@@ -603,7 +1829,8 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 				claimNametoUID[claim.Name] = claim.UID
 			}
 
-			got, err := pl.buildNodeAllocatableDRAInfo(tt.pod, tt.nodeAllocatableClaimAllocations, claimNametoUID)
+			slices, _ := draManager.ResourceSlices().ListWithDeviceTaintRules()
+			got, err := pl.buildNodeAllocatableDRAInfo(tt.pod, tt.nodeAllocatableClaimAllocations, claimNametoUID, tt.extendedResourceRequestMappings, nodeAllocatableSlicesByPool(slices))
 			if (err != nil) != tt.wantErr {
 				t.Errorf("buildNodeAllocatableDRAInfo() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -619,97 +1846,135 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 	}
 }
 
-func TestPatchNodeAllocatableResourceClaimStatus(t *testing.T) {
+func TestPatchPodStatus(t *testing.T) {
 	pod := st.MakePod().Name("test-pod").Namespace("test-ns").UID("pod-uid").Obj()
+	cpu := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}
+	memory := v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")}
+	cpuAndMemory := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")}
+	extendedClaim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "real-claim-name"}}
+	extendedStatus := &v1.PodExtendedResourceClaimStatus{
+		RequestMappings: []v1.ContainerExtendedResourceRequest{
+			{ContainerName: "c1", ResourceName: "example.com/gpu", RequestName: "container-0-request-0"},
+		},
+		ResourceClaimName: "real-claim-name",
+	}
+	ownEntries := []v1.ExtraNodeAllocatableResource{
+		{ContainerName: "", Requests: cpu, Limits: cpu},
+		{ContainerName: "c1", Limits: cpu},
+	}
+	otherEntries := []v1.ExtraNodeAllocatableResource{
+		{ContainerName: "", Requests: memory, Limits: memory},
+		{ContainerName: "c2", Limits: memory},
+	}
+	// What Get returns for both plugins: DynamicResources sorts before OtherPlugin.
+	allEntries := []v1.ExtraNodeAllocatableResource{
+		{ContainerName: "", Requests: cpuAndMemory, Limits: cpuAndMemory},
+		{ContainerName: "c1", Limits: cpu},
+		{ContainerName: "c2", Limits: memory},
+	}
 
 	tests := []struct {
 		name                               string
 		assumedPodStatus                   v1.PodStatus
-		finalPodNodeAllocatableClaimStatus []v1.NodeAllocatableResourceClaimStatus
+		finalExtraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
+		extendedClaim                      *resourceapi.ResourceClaim
+		extendedClaimStatus                *v1.PodExtendedResourceClaimStatus
+		otherPluginEntries                 []v1.ExtraNodeAllocatableResource
+		otherPluginPersisted               bool
 		wantPatch                          bool
+		wantPatchedEntries                 []v1.ExtraNodeAllocatableResource
+		wantExtendedStatusInPatch          bool
+		wantPersisted                      []v1.ExtraNodeAllocatableResource
 		setPatchError                      error
 		wantStatus                         *fwk.Status
 	}{
 		{
-			name:       "no node allocatable resource claims for this pod",
+			name:       "no node allocatable or extended resource claims for this pod",
 			wantPatch:  false,
 			wantStatus: nil,
 		},
 		{
-			name: "assumed pod status same as new status",
-			assumedPodStatus: v1.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []v1.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "claim1",
-						Containers:        []string{"c1"},
-						Resources: map[v1.ResourceName]resource.Quantity{
-							v1.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
-			},
-			finalPodNodeAllocatableClaimStatus: []v1.NodeAllocatableResourceClaimStatus{
-				{
-					ResourceClaimName: "claim1",
-					Containers:        []string{"c1"},
-					Resources: map[v1.ResourceName]resource.Quantity{
-						v1.ResourceCPU: resource.MustParse("1"),
-					},
-				},
-			},
-			wantPatch:  true,
-			wantStatus: nil,
+			name:                      "extended resource claim status only",
+			extendedClaim:             extendedClaim,
+			extendedClaimStatus:       extendedStatus,
+			wantPatch:                 true,
+			wantExtendedStatusInPatch: true,
+			wantStatus:                nil,
 		},
 		{
-			name: "assumed pod status different from new status",
-			assumedPodStatus: v1.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []v1.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "claim1",
-						Containers:        []string{"c1"},
-						Resources: map[v1.ResourceName]resource.Quantity{
-							v1.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
-			},
-			finalPodNodeAllocatableClaimStatus: []v1.NodeAllocatableResourceClaimStatus{
-				{
-					ResourceClaimName: "claim1",
-					Containers:        []string{"c1"},
-					Resources: map[v1.ResourceName]resource.Quantity{
-						v1.ResourceCPU: resource.MustParse("2"),
-					},
-				},
+			name:                               "assumed pod status same as new status",
+			assumedPodStatus:                   v1.PodStatus{ExtraNodeAllocatableResources: ownEntries},
+			finalExtraNodeAllocatableResources: ownEntries,
+			wantPatch:                          true,
+			wantPatchedEntries:                 ownEntries,
+			wantPersisted:                      ownEntries,
+			wantStatus:                         nil,
+		},
+		{
+			name:             "assumed pod status different from new status",
+			assumedPodStatus: v1.PodStatus{ExtraNodeAllocatableResources: ownEntries},
+			finalExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{ContainerName: "", Requests: cpuAndMemory, Limits: cpuAndMemory},
+				{ContainerName: "c1", Limits: cpuAndMemory},
 			},
 			wantPatch:  false,
 			wantStatus: statusError(klog.TODO(), errors.New("assumed pod status does not match calculated status to be patched")),
 		},
 		{
-			name: "pod status patch error",
-			assumedPodStatus: v1.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []v1.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "claim1",
-						Containers:        []string{"c1"},
-						Resources: map[v1.ResourceName]resource.Quantity{
-							v1.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
+			name:                               "pod status patch error",
+			assumedPodStatus:                   v1.PodStatus{ExtraNodeAllocatableResources: ownEntries},
+			finalExtraNodeAllocatableResources: ownEntries,
+			wantPatch:                          true,
+			setPatchError:                      errors.New("inject patch error"),
+			wantStatus:                         statusError(klog.TODO(), fmt.Errorf("updating pod test-ns/test-pod status: %w", errors.New("inject patch error"))),
+		},
+		{
+			name:                               "extra node allocatable resources and extended resource claim status in a single patch",
+			assumedPodStatus:                   v1.PodStatus{ExtraNodeAllocatableResources: ownEntries},
+			finalExtraNodeAllocatableResources: ownEntries,
+			extendedClaim:                      extendedClaim,
+			extendedClaimStatus:                extendedStatus,
+			wantPatch:                          true,
+			wantPatchedEntries:                 ownEntries,
+			wantExtendedStatusInPatch:          true,
+			wantPersisted:                      ownEntries,
+			wantStatus:                         nil,
+		},
+		{
+			name:             "mismatch still fails when an extended resource claim exists",
+			assumedPodStatus: v1.PodStatus{ExtraNodeAllocatableResources: ownEntries},
+			finalExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{ContainerName: "", Requests: cpuAndMemory, Limits: cpuAndMemory},
+				{ContainerName: "c1", Limits: cpuAndMemory},
 			},
-			finalPodNodeAllocatableClaimStatus: []v1.NodeAllocatableResourceClaimStatus{
-				{
-					ResourceClaimName: "claim1",
-					Containers:        []string{"c1"},
-					Resources: map[v1.ResourceName]resource.Quantity{
-						v1.ResourceCPU: resource.MustParse("1"),
-					},
-				},
+			extendedClaim:       extendedClaim,
+			extendedClaimStatus: extendedStatus,
+			wantPatch:           false,
+			wantStatus:          statusError(klog.TODO(), errors.New("assumed pod status does not match calculated status to be patched")),
+		},
+		{
+			name:                               "entries that another plugin persisted are kept",
+			assumedPodStatus:                   v1.PodStatus{ExtraNodeAllocatableResources: allEntries},
+			finalExtraNodeAllocatableResources: ownEntries,
+			otherPluginEntries:                 otherEntries,
+			otherPluginPersisted:               true,
+			wantPatch:                          true,
+			// The pod level entries of both plugins are added up.
+			wantPatchedEntries: []v1.ExtraNodeAllocatableResource{
+				{ContainerName: "", Requests: cpuAndMemory, Limits: cpuAndMemory},
+				{ContainerName: "c2", Limits: memory},
+				{ContainerName: "c1", Limits: cpu},
 			},
-			wantPatch:     true,
-			setPatchError: errors.New("inject patch error"),
-			wantStatus:    statusError(klog.TODO(), fmt.Errorf("updating pod test-ns/test-pod NodeAllocatableResourceClaimStatuses: %w", errors.New("inject patch error"))),
+			wantPersisted: allEntries,
+		},
+		{
+			name:                               "entries that another plugin only recorded are left out",
+			assumedPodStatus:                   v1.PodStatus{ExtraNodeAllocatableResources: allEntries},
+			finalExtraNodeAllocatableResources: ownEntries,
+			otherPluginEntries:                 otherEntries,
+			wantPatch:                          true,
+			wantPatchedEntries:                 ownEntries,
+			wantPersisted:                      ownEntries,
 		},
 	}
 
@@ -721,39 +1986,84 @@ func TestPatchNodeAllocatableResourceClaimStatus(t *testing.T) {
 			podToUpdate.Status = *tt.assumedPodStatus.DeepCopy()
 
 			fakeClient := fake.NewSimpleClientset(podToUpdate)
+			fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+			fts.EnableDRANodeAllocatableResources = true
 			pl := &DynamicResources{
 				clientset: fakeClient,
-				fts:       feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate),
+				fts:       fts,
 			}
 			if tt.setPatchError != nil {
 				fakeClient.PrependReactor("patch", "pods", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
 					return true, nil, tt.setPatchError
 				})
 			}
-			status := pl.patchNodeAllocatableResourceClaimStatus(ctx, podToUpdate, tt.finalPodNodeAllocatableClaimStatus)
+			state := &stateData{
+				claims:                        newClaimStore(nil, tt.extendedClaim, nil),
+				nodeAllocations:               make(map[string]nodeAllocation),
+				extraNodeAllocatableResources: framework.NewExtraNodeAllocatableResourcesState(),
+			}
+			if tt.extendedClaimStatus != nil {
+				state.nodeAllocations["node1"] = nodeAllocation{
+					containerResourceRequestMappings: tt.extendedClaimStatus.RequestMappings,
+				}
+			}
+			if len(tt.finalExtraNodeAllocatableResources) > 0 {
+				state.extraNodeAllocatableResources.Set("node1", Name, tt.finalExtraNodeAllocatableResources)
+			}
+			if len(tt.otherPluginEntries) > 0 {
+				state.extraNodeAllocatableResources.Set("node1", "OtherPlugin", tt.otherPluginEntries)
+				if tt.otherPluginPersisted {
+					if err := state.extraNodeAllocatableResources.UpdatePersisted("node1", "OtherPlugin", func([]v1.ExtraNodeAllocatableResource) error { return nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			status := pl.patchPodStatus(ctx, podToUpdate, "node1", state)
 
 			if tt.wantStatus != nil && status != nil {
 				if tt.wantStatus.Code() != status.Code() {
-					t.Errorf("patchNodeAllocatableResourceClaimStatus() status code = %v, want %v", status.Code(), tt.wantStatus.Code())
+					t.Errorf("patchPodStatus() status code = %v, want %v", status.Code(), tt.wantStatus.Code())
 				}
 				if tt.wantStatus.AsError().Error() != status.AsError().Error() {
-					t.Errorf("patchNodeAllocatableResourceClaimStatus() status error = %v, want %v", status.AsError().Error(), tt.wantStatus.AsError().Error())
+					t.Errorf("patchPodStatus() status error = %v, want %v", status.AsError().Error(), tt.wantStatus.AsError().Error())
 				}
 			} else if tt.wantStatus != status {
-				t.Errorf("patchNodeAllocatableResourceClaimStatus() status = %v, want %v", status, tt.wantStatus)
+				t.Errorf("patchPodStatus() status = %v, want %v", status, tt.wantStatus)
 			}
 
 			actions := fakeClient.Actions()
-			gotPatch := false
+			patchCount := 0
+			var patchBody []byte
 			for _, action := range actions {
 				if action.Matches("patch", "pods") && action.GetSubresource() == "status" {
-					gotPatch = true
-					break
+					patchCount++
+					patchBody = action.(clienttesting.PatchAction).GetPatch()
 				}
 			}
+			gotPatch := patchCount > 0
 
 			if gotPatch != tt.wantPatch {
-				t.Errorf("patchNodeAllocatableResourceClaimStatus() gotPatch = %v, want %v", gotPatch, tt.wantPatch)
+				t.Errorf("patchPodStatus() gotPatch = %v (count=%d), want %v", gotPatch, patchCount, tt.wantPatch)
+			}
+			if tt.wantPatch && patchCount != 1 {
+				t.Errorf("patchPodStatus() patchCount = %d, want 1", patchCount)
+			}
+			if tt.wantPatch && tt.setPatchError == nil {
+				var patch struct {
+					Status v1.PodStatus `json:"status"`
+				}
+				if err := json.Unmarshal(patchBody, &patch); err != nil {
+					t.Fatalf("decode patch %s: %v", patchBody, err)
+				}
+				if diff := cmp.Diff(tt.wantPatchedEntries, patch.Status.ExtraNodeAllocatableResources); diff != "" {
+					t.Errorf("patched extraNodeAllocatableResources mismatch (-want +got):\n%s", diff)
+				}
+				if got := patch.Status.ExtendedResourceClaimStatus != nil; got != tt.wantExtendedStatusInPatch {
+					t.Errorf("patch %s has extendedResourceClaimStatus = %v, want %v", patchBody, got, tt.wantExtendedStatusInPatch)
+				}
+			}
+			if diff := cmp.Diff(tt.wantPersisted, state.extraNodeAllocatableResources.GetPersisted("node1")); diff != "" {
+				t.Errorf("GetPersisted() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -761,62 +2071,45 @@ func TestPatchNodeAllocatableResourceClaimStatus(t *testing.T) {
 
 func TestClearNodeAllocatableResourceClaimStatus(t *testing.T) {
 	pod := st.MakePod().Name("test-pod").Namespace("test-ns").UID("pod-uid").Obj()
-
-	tests := []struct {
-		name             string
-		initialPodStatus v1.PodStatus
-		wantPatch        bool
-	}{
+	pod.Status.ExtraNodeAllocatableResources = []v1.ExtraNodeAllocatableResource{
 		{
-			name:             "no status to clear",
-			initialPodStatus: v1.PodStatus{},
-			wantPatch:        false,
+			ContainerName: "",
+			Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
+			Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
 		},
 		{
-			name: "status cleared",
-			initialPodStatus: v1.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []v1.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "claim1",
-						Containers:        []string{"c1"},
-						Resources: map[v1.ResourceName]resource.Quantity{
-							v1.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
-			},
-			wantPatch: true,
+			ContainerName: "c1",
+			Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")},
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+	fakeClient := fake.NewSimpleClientset(pod)
+	pl := &DynamicResources{
+		clientset: fakeClient,
+		fts:       feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate),
+	}
 
-			podToUpdate := pod.DeepCopy()
-			podToUpdate.Status = *tt.initialPodStatus.DeepCopy()
+	if err := pl.clearExtraNodeAllocatableResources(context.Background(), pod); err != nil {
+		t.Fatalf("clearExtraNodeAllocatableResources() error: %v", err)
+	}
 
-			fakeClient := fake.NewSimpleClientset(podToUpdate)
-			pl := &DynamicResources{
-				clientset: fakeClient,
-				fts:       feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate),
+	gotPatch := false
+	for _, action := range fakeClient.Actions() {
+		if action.Matches("patch", "pods") && action.GetSubresource() == "status" {
+			gotPatch = true
+			patchAction := action.(clienttesting.PatchAction)
+			if patchAction.GetPatchType() != types.MergePatchType {
+				t.Errorf("patch type = %q, want %q", patchAction.GetPatchType(), types.MergePatchType)
 			}
-
-			pl.clearNodeAllocatableResourceClaimStatus(ctx, podToUpdate)
-
-			actions := fakeClient.Actions()
-			gotPatch := false
-			for _, action := range actions {
-				if action.Matches("patch", "pods") && action.GetSubresource() == "status" {
-					gotPatch = true
-					break
-				}
+			wantPatch := `{"metadata":{"uid":"pod-uid"},"status":{"extraNodeAllocatableResources":[]}}`
+			if diff := cmp.Diff(wantPatch, string(patchAction.GetPatch())); diff != "" {
+				t.Errorf("clear patch mismatch (-want +got):\n%s", diff)
 			}
-
-			if gotPatch != tt.wantPatch {
-				t.Errorf("patchNodeAllocatableResourceClaimStatus() gotPatch = %v, want %v", gotPatch, tt.wantPatch)
-			}
-		})
+			break
+		}
+	}
+	if !gotPatch {
+		t.Error("clearExtraNodeAllocatableResources() sent no pod status patch")
 	}
 }
 
@@ -989,14 +2282,15 @@ func TestNodeFitsNativeResources(t *testing.T) {
 	}
 }
 
-func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
+func TestValidatePodLevelResourcesCoverDRA(t *testing.T) {
 	tests := []struct {
-		name                  string
-		pod                   *v1.Pod
-		nodeAllocatableStatus []v1.NodeAllocatableResourceClaimStatus
-		requestWithPodLevel   v1.ResourceList
-		wantStatusCode        fwk.Code
-		wantErrorMessage      string
+		name                          string
+		pod                           *v1.Pod
+		extraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
+		disableFixInitContainerLimits bool
+
+		wantStatusCode   fwk.Code
+		wantErrorMessage string
 	}{
 		{
 			name: "PodLevelResources enabled, no pod resources set",
@@ -1011,15 +2305,14 @@ func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
 					},
 				}}).
 				Obj(),
-			nodeAllocatableStatus: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "dra-claim",
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("500m"),
-					v1.ResourceMemory: resource.MustParse("512Mi"),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("512Mi")},
 				},
-			}},
-			requestWithPodLevel: v1.ResourceList{},
-			wantStatusCode:      fwk.Success,
+			},
+			wantStatusCode: fwk.Success,
 		},
 		{
 			name: "PodLevel resources sufficient",
@@ -1040,16 +2333,12 @@ func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
 					},
 				}}).
 				Obj(),
-			nodeAllocatableStatus: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "dra-claim",
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("500m"),
-					v1.ResourceMemory: resource.MustParse("512Mi"),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m"), v1.ResourceMemory: resource.MustParse("512Mi")},
 				},
-			}},
-			requestWithPodLevel: v1.ResourceList{
-				v1.ResourceCPU:    resource.MustParse("2"),
-				v1.ResourceMemory: resource.MustParse("2Gi"),
 			},
 			wantStatusCode: fwk.Success,
 		},
@@ -1072,16 +2361,12 @@ func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
 					},
 				}}).
 				Obj(),
-			nodeAllocatableStatus: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "dra-claim",
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("300m"), // 800 + 300 = 1100 > 1000
-					v1.ResourceMemory: resource.MustParse("512Mi"),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("300m"), v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("300m"), v1.ResourceMemory: resource.MustParse("512Mi")},
 				},
-			}},
-			requestWithPodLevel: v1.ResourceList{
-				v1.ResourceCPU:    resource.MustParse("1"),
-				v1.ResourceMemory: resource.MustParse("2Gi"),
 			},
 			wantStatusCode:   fwk.UnschedulableAndUnresolvable,
 			wantErrorMessage: "pod level request for cpu is insufficient to cover the aggregated container and node-allocatable DRA requests",
@@ -1105,16 +2390,12 @@ func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
 					},
 				}}).
 				Obj(),
-			nodeAllocatableStatus: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "dra-claim",
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("100m"),
-					v1.ResourceMemory: resource.MustParse("100Mi"),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m"), v1.ResourceMemory: resource.MustParse("100Mi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m"), v1.ResourceMemory: resource.MustParse("100Mi")},
 				},
-			}},
-			requestWithPodLevel: v1.ResourceList{
-				v1.ResourceCPU:    resource.MustParse("1"),
-				v1.ResourceMemory: resource.MustParse("1Gi"),
 			},
 			wantStatusCode:   fwk.UnschedulableAndUnresolvable,
 			wantErrorMessage: "insufficient to cover the aggregated container and node-allocatable DRA requests",
@@ -1147,16 +2428,289 @@ func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
 					},
 				},
 			},
-			nodeAllocatableStatus: []v1.NodeAllocatableResourceClaimStatus{{
-				ResourceClaimName: "dra-claim",
-				Resources: map[v1.ResourceName]resource.Quantity{
-					v1.ResourceCPU:    resource.MustParse("1"),
-					v1.ResourceMemory: resource.MustParse("1Gi"),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("1"), v1.ResourceMemory: resource.MustParse("1Gi")},
 				},
-			}},
-			requestWithPodLevel: v1.ResourceList{
-				v1.ResourceCPU:    resource.MustParse("4"),
-				v1.ResourceMemory: resource.MustParse("3Gi"),
+			},
+			wantStatusCode: fwk.Success,
+		},
+		{
+			name: "PodLevel resources sufficient with DRA Overhead",
+			pod: st.MakePod().Name("test-pod").
+				Resources(v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("3Gi"), // Container (1Gi) + DRA flat pod overhead (1Gi) + DRA container overhead (1Gi) = 3Gi
+					},
+				}).
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1"),
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Claims: []v1.ResourceClaim{{Name: "dra-claim"}},
+					},
+				}}).
+				Obj(),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+			},
+			wantStatusCode: fwk.Success,
+		},
+		{
+			name: "PodLevel resources insufficient with DRA Overhead",
+			pod: st.MakePod().Name("test-pod").
+				Resources(v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"), // Container (1Gi) + DRA flat pod overhead (1Gi) + DRA container overhead (1Gi) = 3Gi > 2Gi
+					},
+				}).
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("1"),
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Claims: []v1.ResourceClaim{{Name: "dra-claim"}},
+					},
+				}}).
+				Obj(),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+			},
+			wantStatusCode:   fwk.UnschedulableAndUnresolvable,
+			wantErrorMessage: "pod level request for memory is insufficient to cover the aggregated container and node-allocatable DRA requests",
+		},
+		{
+			name: "PodLevel limits cover DRA",
+			pod: st.MakePod().Name("test-pod").
+				Resources(v1.ResourceRequirements{
+					Limits: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				}).
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+						Claims: []v1.ResourceClaim{{Name: "dra-claim"}},
+					},
+				}}).
+				Obj(),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+				},
+			},
+			wantStatusCode: fwk.Success,
+		},
+		{
+			name: "PodLevel limits does not cover DRA",
+			pod: st.MakePod().Name("test-pod").
+				Resources(v1.ResourceRequirements{
+					Limits: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				}).
+				Containers([]v1.Container{{
+					Name: "c1",
+					Resources: v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("1.5Gi"),
+						},
+						Claims: []v1.ResourceClaim{{Name: "dra-claim"}},
+					},
+				}}).
+				Obj(),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+			wantStatusCode:   fwk.UnschedulableAndUnresolvable,
+			wantErrorMessage: "pod level limit for memory is insufficient to cover the limit and DRA overhead for container c1",
+		},
+		{
+			name: "PodLevel limits overcommitted but individual container limits with DRA covered by pod level limits",
+			pod: st.MakePod().Name("test-pod").
+				Resources(v1.ResourceRequirements{
+					Limits: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse("4Gi"),
+					},
+				}).
+				Containers([]v1.Container{
+					{
+						Name: "c1",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("3Gi"),
+							},
+						},
+					},
+					{
+						Name: "c2",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("3Gi"),
+							},
+						},
+					},
+				}).
+				Obj(),
+			wantStatusCode: fwk.Success,
+		},
+		{
+			// c1 and c2 each use their own device of the same claim. Each container's limit plus its own 1Gi
+			// fits the pod-level limit. Giving each container both devices would charge each of them 2Gi.
+			name: "PodLevel limits cover container limits with devices of one claim for different containers",
+			pod: st.MakePod().Name("test-pod").
+				Resources(v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")}}).
+				Containers([]v1.Container{
+					{Name: "c1", Resources: v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("3Gi")}}},
+					{Name: "c2", Resources: v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("3Gi")}}},
+				}).
+				Obj(),
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "c2",
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+			wantStatusCode: fwk.Success,
+		},
+		{
+			name: "PodLevel limits does not cover init container limit and DRA overhead",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					InitContainers: []v1.Container{{
+						Name: "init-1",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("1.5Gi"),
+							},
+							Claims: []v1.ResourceClaim{{Name: "dra-claim"}},
+						},
+					}},
+					Containers: []v1.Container{{
+						Name: "c1",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+						},
+					}},
+				},
+			},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "init-1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+			},
+			wantStatusCode:   fwk.UnschedulableAndUnresolvable,
+			wantErrorMessage: "pod level limit for memory is insufficient to cover the limit and DRA overhead for container init-1",
+		},
+		{
+			name:                          "PodLevel limits does not cover init container limit and DRA overhead when PodLevelResourcesFixInitContainerLimits is disabled",
+			disableFixInitContainerLimits: true,
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					InitContainers: []v1.Container{{
+						Name: "init-1",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("1.5Gi"),
+							},
+							Claims: []v1.ResourceClaim{{Name: "dra-claim"}},
+						},
+					}},
+					Containers: []v1.Container{{
+						Name: "c1",
+						Resources: v1.ResourceRequirements{
+							Limits: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+						},
+					}},
+				},
+			},
+			extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+				{
+					ContainerName: "",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
+				{
+					ContainerName: "init-1",
+					Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+				},
 			},
 			wantStatusCode: fwk.Success,
 		},
@@ -1165,16 +2719,19 @@ func TestValidatePodLevelRequestsCoverDRA(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pl := &DynamicResources{
-				fts: feature.Features{EnablePodLevelResources: true},
+				fts: feature.Features{
+					EnablePodLevelResources:                       true,
+					EnablePodLevelResourcesFixInitContainerLimits: !tt.disableFixInitContainerLimits,
+				},
 			}
-			tt.pod.Status.NodeAllocatableResourceClaimStatuses = tt.nodeAllocatableStatus
-			gotStatus := pl.validatePodLevelRequestsCoverDRA(klog.TODO(), tt.pod, tt.requestWithPodLevel)
+			tt.pod.Status.ExtraNodeAllocatableResources = tt.extraNodeAllocatableResources
+			gotStatus := pl.validatePodLevelResourcesCoverDRA(tt.pod)
 			if diff := cmp.Diff(tt.wantStatusCode, gotStatus.Code()); diff != "" {
-				t.Errorf("validatePodLevelRequestsCoverDRA() returned diff (-want +got):\n%s", diff)
+				t.Errorf("validatePodLevelResourcesCoverDRA() returned diff (-want +got):\n%s", diff)
 			}
 			if tt.wantStatusCode != fwk.Success && tt.wantErrorMessage != "" {
 				if !strings.Contains(gotStatus.Message(), tt.wantErrorMessage) {
-					t.Errorf("validatePodLevelRequestsCoverDRA() returned error %q, want it to contain %q", gotStatus.Message(), tt.wantErrorMessage)
+					t.Errorf("validatePodLevelResourcesCoverDRA() returned error %q, want it to contain %q", gotStatus.Message(), tt.wantErrorMessage)
 				}
 			}
 		})

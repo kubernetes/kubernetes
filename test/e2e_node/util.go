@@ -19,6 +19,7 @@ package e2enode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -36,12 +37,14 @@ import (
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/component-base/metrics/testutil"
 	internalapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	remote "k8s.io/cri-client/pkg"
@@ -55,6 +58,7 @@ import (
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/apis/podresources"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
+	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/util"
 
@@ -131,7 +135,7 @@ func getV1alpha1NodeDevices(ctx context.Context) (*kubeletpodresourcesv1alpha1.L
 	if err != nil {
 		return nil, fmt.Errorf("Error getting local endpoint: %w", err)
 	}
-	client, conn, err := podresources.GetV1alpha1Client(endpoint, defaultPodResourcesTimeout, defaultPodResourcesMaxSize)
+	client, conn, err := podresources.GetV1alpha1Client(ctx, endpoint, defaultPodResourcesTimeout, defaultPodResourcesMaxSize)
 	if err != nil {
 		return nil, fmt.Errorf("Error getting grpc client: %w", err)
 	}
@@ -150,7 +154,7 @@ func getV1NodeDevices(ctx context.Context) (*kubeletpodresourcesv1.ListPodResour
 	if err != nil {
 		return nil, fmt.Errorf("Error getting local endpoint: %w", err)
 	}
-	client, conn, err := podresources.GetV1Client(endpoint, defaultPodResourcesTimeout, defaultPodResourcesMaxSize)
+	client, conn, err := podresources.GetV1Client(ctx, endpoint, defaultPodResourcesTimeout, defaultPodResourcesMaxSize)
 	if err != nil {
 		return nil, fmt.Errorf("Error getting gRPC client: %w", err)
 	}
@@ -246,6 +250,31 @@ func getLocalNode(ctx context.Context, f *framework.Framework) *v1.Node {
 	return &nodeList.Items[0]
 }
 
+// expectPodRejectedForMissingFeature creates a pod that requires a node
+// declared feature that the local node does not declare, and expects the pod
+// to be rejected. Pods in node e2e are created with spec.nodeName set: the
+// kube-apiserver rejects such a pod once it has observed the declared
+// features of the node, and the kubelet rejects it otherwise. It returns the
+// pod that the kubelet rejected, or nil when the kube-apiserver rejected it.
+func expectPodRejectedForMissingFeature(ctx context.Context, f *framework.Framework, podClient *e2epod.PodClient, pod *v1.Pod, featureName string) *v1.Pod {
+	ginkgo.GinkgoHelper()
+
+	created, err := podClient.TryCreate(ctx, pod)
+	if apierrors.IsForbidden(err) {
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring(featureName), "the kube-apiserver must name the missing feature")
+		return nil
+	}
+	framework.ExpectNoError(err)
+
+	err = e2epod.WaitForPodFailedReason(ctx, f.ClientSet, created, lifecycle.PodFeatureUnsupported, framework.PodStartShortTimeout)
+	framework.ExpectNoError(err, "expected the pod to be rejected with reason %s", lifecycle.PodFeatureUnsupported)
+
+	created, err = podClient.Get(ctx, created.Name, metav1.GetOptions{})
+	framework.ExpectNoError(err)
+	gomega.Expect(created.Status.Message).To(gomega.ContainSubstring(featureName), "the kubelet must name the missing feature")
+	return created
+}
+
 // getLocalTestNode fetches the node object describing the local worker node set up by the e2e_node infra, alongside with its ready state.
 // getLocalTestNode is a variant of `getLocalNode` which reports but does not set any requirement about the node readiness state, letting
 // the caller decide. The check is intentionally done like `getLocalNode` does.
@@ -336,7 +365,7 @@ func findKubeletServiceName(running bool) string {
 	framework.ExpectNoError(err)
 	regex := regexp.MustCompile("(kubelet-\\w+)")
 	matches := regex.FindStringSubmatch(string(stdout))
-	gomega.Expect(matches).ToNot(gomega.BeEmpty(), "Found more than one kubelet service running: %q", stdout)
+	gomega.Expect(matches).ToNot(gomega.BeEmpty(), "No kubelet service found: %q", stdout)
 	kubeletServiceName := matches[0]
 	framework.Logf("Get running kubelet with systemctl: %v, %v", string(stdout), kubeletServiceName)
 	return kubeletServiceName
@@ -646,4 +675,34 @@ func deletePodSyncAndWait(ctx context.Context, f *framework.Framework, podNS, po
 	deletePodSyncByName(ctx, f, podName)
 	waitForAllContainerRemoval(ctx, podName, podNS)
 	framework.Logf("deleted pod: %s/%s", podNS, podName)
+}
+
+func getKubeletMetrics(ctx context.Context) (e2emetrics.KubeletMetrics, error) {
+	ginkgo.By("Getting Kubelet metrics from the metrics API")
+	return e2emetrics.GrabKubeletMetricsWithoutProxy(ctx, nodeNameOrIP()+":10255", "/metrics")
+}
+
+// ErrMetricNotFound indicates that a metric family or matching sample was not found in scraped metrics.
+var ErrMetricNotFound = errors.New("metric or sample not found in kubelet metrics")
+
+// getCounterMetricValue extracts the counter metric value matching metricName and labels.
+// It returns ErrMetricNotFound if metricName or the matching label sample is not found in metrics.
+func getCounterMetricValue(metrics e2emetrics.KubeletMetrics, metricName string, labels map[string]string) (float64, error) {
+	samples, ok := metrics[metricName]
+	if !ok {
+		return 0, fmt.Errorf("%w: metric %q not found in kubelet metrics", ErrMetricNotFound, metricName)
+	}
+	for _, sample := range samples {
+		match := true
+		for k, v := range labels {
+			if val, ok := sample.Metric[testutil.LabelName(k)]; !ok || string(val) != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			return float64(sample.Value), nil
+		}
+	}
+	return 0, fmt.Errorf("%w: metric %q with labels %v not found in kubelet metrics", ErrMetricNotFound, metricName, labels)
 }

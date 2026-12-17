@@ -24,11 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/randfill"
 
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apiextensionsv1beta1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1beta1"
 	apiextensionsfuzzer "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/fuzzer"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/install"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
+	apiextensionsv1conversion "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1beta1conversion "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
+	"k8s.io/apimachinery/pkg/api/apitesting/protobuf"
 	"k8s.io/apimachinery/pkg/api/apitesting/roundtrip"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -37,8 +40,8 @@ import (
 )
 
 var groups = []runtime.SchemeBuilder{
-	apiextensionsv1.SchemeBuilder,
-	apiextensionsv1beta1.SchemeBuilder,
+	apiextensionsv1conversion.SchemeBuilder,
+	apiextensionsv1beta1conversion.SchemeBuilder,
 }
 
 func TestCompatibility(t *testing.T) {
@@ -127,4 +130,14 @@ func TestRoundtripToUnstructured(t *testing.T) {
 			apiextensionsv1beta1.SchemeGroupVersion.WithKind("ConversionReview"),
 		),
 	)
+}
+
+func TestProtobufStructTagWireTypes(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, builder := range groups {
+		require.NoError(t, builder.AddToScheme(scheme))
+	}
+	for _, err := range protobuf.VerifyStructTagWireTypes(scheme) {
+		t.Error(err)
+	}
 }

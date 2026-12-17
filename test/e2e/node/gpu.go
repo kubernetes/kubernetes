@@ -38,7 +38,6 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2eresource "k8s.io/kubernetes/test/e2e/framework/resource"
-	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	e2etestfiles "k8s.io/kubernetes/test/e2e/framework/testfiles"
 	admissionapi "k8s.io/pod-security-admission/api"
 
@@ -50,20 +49,19 @@ import (
 // the CI job definitions to see how many GPU(s) are available in the environment
 // Currently the CI jobs have 2 nodes each with 4 Nvidia T4's across both GCE and AWS harness(es).
 
-var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Sanity test using nvidia-smi", func() {
+var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Sanity test using nvidia-smi", framework.WithProvider("aws", "gce"), func() {
 
 	f := framework.NewDefaultFramework("nvidia-gpu1")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 	var podClient *e2epod.PodClient
 
 	ginkgo.BeforeEach(func() {
-		e2eskipper.SkipUnlessProviderIs("aws", "gce")
 		podClient = e2epod.NewPodClient(f)
 	})
 
 	f.It("should run nvidia-smi and cuda-demo-suite", func(ctx context.Context) {
 		SetupEnvironmentAndSkipIfNeeded(ctx, f, f.ClientSet)
-		pod := testNvidiaCLIPod()
+		pod := testNvidiaCLIPod(gpuNodeArchitecture(ctx, f.ClientSet))
 
 		ginkgo.By("Creating a pod that runs nvidia-smi")
 		createAndValidatePod(ctx, f, podClient, pod)
@@ -79,14 +77,13 @@ var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Sanity tes
 	})
 })
 
-var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Pod", func() {
+var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Pod", framework.WithProvider("aws", "gce"), func() {
 
 	f := framework.NewDefaultFramework("nvidia-gpu2")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 	var podClient *e2epod.PodClient
 
 	ginkgo.BeforeEach(func() {
-		e2eskipper.SkipUnlessProviderIs("aws", "gce")
 		podClient = e2epod.NewPodClient(f)
 	})
 
@@ -110,14 +107,10 @@ var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using
 	})
 })
 
-var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Job", func() {
+var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Job", framework.WithProvider("aws", "gce"), func() {
 
 	f := framework.NewDefaultFramework("nvidia-gpu2")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
-
-	ginkgo.BeforeEach(func() {
-		e2eskipper.SkipUnlessProviderIs("aws", "gce")
-	})
 
 	f.It("should run gpu based jobs", func(ctx context.Context) {
 		SetupEnvironmentAndSkipIfNeeded(ctx, f, f.ClientSet)
@@ -174,7 +167,37 @@ func createAndValidatePod(ctx context.Context, f *framework.Framework, podClient
 	gomega.Expect(pod.Status.Phase).To(gomega.Equal(v1.PodSucceeded))
 }
 
-func testNvidiaCLIPod() *v1.Pod {
+const (
+	// The devel image is ~3.9GB with a ~2.5GB layer. Unpacking it can outlast
+	// containerd's image_pull_progress_timeout, which then cancels the pull and
+	// throws away the downloaded layers (containerd/containerd#13909), so it is
+	// only used where nvcc is needed to build cuda-samples.
+	cudaBaseImage  = "nvidia/cuda:12.5.0-base-ubuntu22.04"
+	cudaDevelImage = "nvidia/cuda:12.5.0-devel-ubuntu22.04"
+)
+
+// gpuNodeArchitecture returns the CPU architecture of a ready, schedulable
+// node with allocatable NVIDIA GPUs.
+func gpuNodeArchitecture(ctx context.Context, clientSet clientset.Interface) string {
+	nodes, err := e2enode.GetReadySchedulableNodes(ctx, clientSet)
+	framework.ExpectNoError(err)
+	for _, node := range nodes.Items {
+		if val, ok := node.Status.Allocatable[e2egpu.NVIDIAGPUResourceName]; ok && val.Value() > 0 {
+			return node.Status.NodeInfo.Architecture
+		}
+	}
+	framework.Failf("%d ready nodes do not have any allocatable Nvidia GPU(s)", len(nodes.Items))
+	return ""
+}
+
+func testNvidiaCLIPod(arch string) *v1.Pod {
+	// cuda-demo-suite binaries link cudart statically and libcuda comes from
+	// the driver, so the base image (which has the CUDA apt repo) is enough
+	// on amd64.
+	image := cudaDevelImage
+	if arch == "amd64" {
+		image = cudaBaseImage
+	}
 	podName := "gpu-cli-" + string(uuid.NewUUID())
 	pod := v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -182,10 +205,12 @@ func testNvidiaCLIPod() *v1.Pod {
 			Annotations: map[string]string{},
 		},
 		Spec: v1.PodSpec{
+			// The image and the in-container uname branch must agree.
+			NodeSelector: map[string]string{v1.LabelArchStable: arch},
 			Containers: []v1.Container{
 				{
 					Name:  "nvidia-smi",
-					Image: "nvidia/cuda:12.5.0-devel-ubuntu22.04",
+					Image: image,
 					Command: []string{
 						"bash",
 						"-c",
@@ -222,7 +247,7 @@ else
 	# skipped on non-x86_64.
 	#
 	# cuda-samples is pinned to v12.5 to match the CUDA 12.5 toolkit in the
-	# nvidia/cuda:12.5.0-devel-ubuntu22.04 base image above and the
+	# nvidia/cuda:12.5.0-devel-ubuntu22.04 image used on this branch and the
 	# cuda-demo-suite-12-5 apt package used on the x86_64 branch; NVIDIA
 	# tags cuda-samples 1:1 with a toolkit version (v12.5 -> CUDA 12.5,
 	# v13.x -> CUDA 13.x), and v13+ also switched the build system from

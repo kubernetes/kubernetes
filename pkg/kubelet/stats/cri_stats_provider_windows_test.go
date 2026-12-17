@@ -22,17 +22,17 @@ import (
 	"time"
 
 	"github.com/Microsoft/hnslib"
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/api/resource"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/ktesting"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	kubecontainertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/kuberuntime"
 	"k8s.io/kubernetes/pkg/volume"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 )
@@ -519,7 +519,7 @@ func Test_criStatsProvider_makeWinContainerStats(t *testing.T) {
 		},
 	}
 
-	inputRootFsInfo := &cadvisorapiv2.FsInfo{}
+	inputRootFsInfo := &cadvisorapi.FsInfo{}
 
 	// Used by the getPodContainerLogStats() call in makeWinContainerStats()
 	inputPodSandboxMetadata := &runtimeapi.PodSandboxMetadata{
@@ -529,7 +529,7 @@ func Test_criStatsProvider_makeWinContainerStats(t *testing.T) {
 	}
 
 	logger, _ := ktesting.NewTestContext(t)
-	got, err := p.makeWinContainerStats(logger, inputStats, inputContainer, inputRootFsInfo, make(map[string]*cadvisorapiv2.FsInfo), inputPodSandboxMetadata)
+	got, err := p.makeWinContainerStats(logger, inputStats, inputContainer, inputRootFsInfo, make(map[string]*cadvisorapi.FsInfo), inputPodSandboxMetadata)
 
 	expected := &statsapi.ContainerStats{
 		Name:      "c0",
@@ -573,4 +573,176 @@ func Test_criStatsProvider_makeWinContainerStats(t *testing.T) {
 	// Log stats contain pointers to calculated resource values so we cannot use DeepEqual here
 	assert.Equal(t, *got.Logs.UsedBytes, logStatsUsed, "Logs.UsedBytes does not match expected value")
 	assert.Equal(t, *got.Logs.InodesUsed, logStatsInodesUsed, "Logs.InodesUsed does not match expected value")
+}
+
+func TestMakeWinContainerStatsCommittedMemory(t *testing.T) {
+	tests := []struct {
+		name           string
+		memory         *runtimeapi.WindowsMemoryUsage
+		wantUsageBytes *uint64
+	}{
+		{
+			name: "committed memory differs from working set",
+			memory: &runtimeapi.WindowsMemoryUsage{
+				CommitMemoryBytes: &runtimeapi.UInt64Value{Value: 200},
+				WorkingSetBytes:   &runtimeapi.UInt64Value{Value: 100},
+			},
+			wantUsageBytes: ptr.To[uint64](200),
+		},
+		{
+			name: "missing committed memory",
+			memory: &runtimeapi.WindowsMemoryUsage{
+				WorkingSetBytes: &runtimeapi.UInt64Value{Value: 100},
+			},
+		},
+		{
+			name: "zero committed memory",
+			memory: &runtimeapi.WindowsMemoryUsage{
+				CommitMemoryBytes: &runtimeapi.UInt64Value{Value: 0},
+				WorkingSetBytes:   &runtimeapi.UInt64Value{Value: 100},
+			},
+			wantUsageBytes: ptr.To[uint64](0),
+		},
+		{
+			name: "missing memory stats",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logStats := map[string]*volume.Metrics{
+				kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "namespace", "pod", types.UID("uid"), "container"): {
+					Used:       resource.NewQuantity(0, resource.BinarySI),
+					InodesUsed: resource.NewQuantity(0, resource.BinarySI),
+				},
+			}
+			p := &criStatsProvider{
+				hostStatsProvider: NewFakeHostStatsProviderWithData(logStats, &kubecontainertest.FakeOS{}),
+			}
+			stats := &runtimeapi.WindowsContainerStats{
+				Attributes: &runtimeapi.ContainerAttributes{
+					Metadata: &runtimeapi.ContainerMetadata{Name: "container"},
+				},
+				Memory: tc.memory,
+			}
+			t.Run("CPU and memory stats", func(t *testing.T) {
+				got := p.makeWinContainerCPUAndMemoryStats(stats, time.Unix(123, 0))
+				assert.Equal(t, tc.wantUsageBytes, got.Memory.UsageBytes)
+			})
+			t.Run("full stats", func(t *testing.T) {
+				logger, _ := ktesting.NewTestContext(t)
+				got, err := p.makeWinContainerStats(logger, stats,
+					&runtimeapi.Container{Metadata: &runtimeapi.ContainerMetadata{Name: "container"}},
+					&cadvisorapi.FsInfo{}, map[string]*cadvisorapi.FsInfo{},
+					&runtimeapi.PodSandboxMetadata{Namespace: "namespace", Name: "pod", Uid: "uid"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				assert.Equal(t, tc.wantUsageBytes, got.Memory.UsageBytes)
+			})
+		})
+	}
+}
+
+func TestAddCRIPodNetworkStatsWindows(t *testing.T) {
+	ts := time.Unix(1234, 0).UnixNano()
+	eth0CRI := &runtimeapi.WindowsNetworkInterfaceUsage{
+		Name:    "eth0",
+		RxBytes: &runtimeapi.UInt64Value{Value: 100},
+		TxBytes: &runtimeapi.UInt64Value{Value: 200},
+	}
+	eth0Summary := statsapi.InterfaceStats{
+		Name:    "eth0",
+		RxBytes: new(uint64(100)),
+		TxBytes: new(uint64(200)),
+	}
+	net1CRI := &runtimeapi.WindowsNetworkInterfaceUsage{
+		Name:    "net1",
+		RxBytes: &runtimeapi.UInt64Value{Value: 300},
+		TxBytes: &runtimeapi.UInt64Value{Value: 400},
+	}
+	net1Summary := statsapi.InterfaceStats{
+		Name:    "net1",
+		RxBytes: new(uint64(300)),
+		TxBytes: new(uint64(400)),
+	}
+
+	assert.Equal(t, statsapi.InterfaceStats{}, criInterfaceToWinSummary(nil))
+
+	tests := []struct {
+		name  string
+		stats *runtimeapi.PodSandboxStats
+		want  *statsapi.NetworkStats
+	}{
+		{
+			name:  "nil pod sandbox stats",
+			stats: nil,
+			want:  nil,
+		},
+		{
+			name:  "nil windows stats",
+			stats: &runtimeapi.PodSandboxStats{},
+			want:  nil,
+		},
+		{
+			name: "nil network stats",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{},
+			},
+			want: nil,
+		},
+		{
+			name: "nil default interface and empty interfaces",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{
+					Network: &runtimeapi.WindowsNetworkUsage{
+						Timestamp: ts,
+					},
+				},
+			},
+			want: &statsapi.NetworkStats{
+				Time:       v1.NewTime(time.Unix(0, ts)),
+				Interfaces: []statsapi.InterfaceStats{},
+			},
+		},
+		{
+			name: "nil default interface with nil and populated interfaces",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{
+					Network: &runtimeapi.WindowsNetworkUsage{
+						Timestamp:  ts,
+						Interfaces: []*runtimeapi.WindowsNetworkInterfaceUsage{nil, net1CRI},
+					},
+				},
+			},
+			want: &statsapi.NetworkStats{
+				Time:       v1.NewTime(time.Unix(0, ts)),
+				Interfaces: []statsapi.InterfaceStats{net1Summary},
+			},
+		},
+		{
+			name: "populated default interface with nil and populated interfaces",
+			stats: &runtimeapi.PodSandboxStats{
+				Windows: &runtimeapi.WindowsPodSandboxStats{
+					Network: &runtimeapi.WindowsNetworkUsage{
+						Timestamp:        ts,
+						DefaultInterface: eth0CRI,
+						Interfaces:       []*runtimeapi.WindowsNetworkInterfaceUsage{eth0CRI, nil, net1CRI},
+					},
+				},
+			},
+			want: &statsapi.NetworkStats{
+				Time:           v1.NewTime(time.Unix(0, ts)),
+				InterfaceStats: eth0Summary,
+				Interfaces:     []statsapi.InterfaceStats{eth0Summary, net1Summary},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := &statsapi.PodStats{}
+			addCRIPodNetworkStats(ps, tc.stats)
+			assert.Equal(t, tc.want, ps.Network)
+		})
+	}
 }

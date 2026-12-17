@@ -22,6 +22,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -650,13 +651,86 @@ type lowHighOOMScoreAdjTest struct {
 	highOOMScoreAdj int
 }
 type oomTest struct {
-	pod                             *v1.Pod
-	memoryCapacity                  int64
-	lowHighOOMScoreAdj              map[string]lowHighOOMScoreAdjTest // [container-name] : min and max oom_score_adj score the container should be assigned.
-	podLevelResourcesFeatureEnabled bool
+	pod                               *v1.Pod
+	memoryCapacity                    int64
+	lowHighOOMScoreAdj                map[string]lowHighOOMScoreAdjTest // [container-name] : min and max oom_score_adj score the container should be assigned.
+	podLevelResourcesFeatureEnabled   bool
+	enableDRANodeAllocatableResources bool
+}
+
+type podParams struct {
+	c1Mem                         string
+	c2Mem                         string
+	initMem                       string
+	sidecarMem                    string
+	podLevelMem                   string
+	extraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
 }
 
 func TestGetContainerOOMScoreAdjust(t *testing.T) {
+	makeTestPodForDRA := func(p podParams) *v1.Pod {
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{
+						Name: "c1",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceMemory: resource.MustParse(p.c1Mem),
+							},
+						},
+					},
+				},
+			},
+		}
+
+		if p.c2Mem != "" {
+			pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{
+				Name: "c2",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse(p.c2Mem),
+					},
+				},
+			})
+		}
+
+		if p.initMem != "" {
+			pod.Spec.InitContainers = append(pod.Spec.InitContainers, v1.Container{
+				Name: "i1",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse(p.initMem),
+					},
+				},
+			})
+		}
+
+		if p.sidecarMem != "" {
+			pod.Spec.InitContainers = append(pod.Spec.InitContainers, v1.Container{
+				Name: "s1",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceMemory: resource.MustParse(p.sidecarMem),
+					},
+				},
+				RestartPolicy: &restartPolicyAlways,
+			})
+		}
+
+		if p.podLevelMem != "" {
+			pod.Spec.Resources = &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse(p.podLevelMem),
+				},
+			}
+		}
+
+		pod.Status.ExtraNodeAllocatableResources = p.extraNodeAllocatableResources
+
+		return pod
+	}
+
 	oomTests := map[string]oomTest{
 		"cpu-limit": {
 			pod:            &cpuLimit,
@@ -845,10 +919,371 @@ func TestGetContainerOOMScoreAdjust(t *testing.T) {
 			memoryCapacity:                  4000000000,
 			podLevelResourcesFeatureEnabled: true,
 		},
+		"burstable-pod-with-dra-disabled": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * 500Mi Spec / 4GB) = 869
+				"c1": {lowOOMScoreAdj: 869, highOOMScoreAdj: 869},
+			},
+			enableDRANodeAllocatableResources: false,
+		},
+		"burstable-pod-with-dra-enabled": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 500Mi DRA) / 4GB) = 738
+				"c1": {lowOOMScoreAdj: 738, highOOMScoreAdj: 738},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-shared-dra-claim": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				c2Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+					},
+					{
+						ContainerName: "c2",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 1000Mi DRA / 2 references) / 4GB) = 738
+				"c1": {lowOOMScoreAdj: 738, highOOMScoreAdj: 738},
+				"c2": {lowOOMScoreAdj: 738, highOOMScoreAdj: 738},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-plr-and-dra-claim": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem:       "1Gi",
+				podLevelMem: "5Gi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+				},
+			}),
+			memoryCapacity: 8000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// PLR Remaining Request = (5Gi Pod - 1Gi c1 Spec - 2Gi c1 DRA) = 2Gi
+				// OOMScoreAdj = 1000 - (1000 * (1Gi Spec + 2Gi DRA + 2Gi PLR remaining) / 8GB) = 329
+				"c1": {lowOOMScoreAdj: 329, highOOMScoreAdj: 329},
+			},
+			podLevelResourcesFeatureEnabled:   true,
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-plr-and-shared-dra-claim": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem:       "1Gi",
+				c2Mem:       "1Gi",
+				podLevelMem: "6Gi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					{
+						ContainerName: "c1",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					{
+						ContainerName: "c2",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+				},
+			}),
+			memoryCapacity: 8000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// c1, c2 effective request = 1Gi Spec + 2Gi DRA / 2 refs = 2Gi
+				// PLR Remaining Request = (6Gi Pod - 4Gi sum of effective requests) = 2Gi
+				// Per-container PLR share = 2Gi / 2 containers = 1Gi
+				// OOMScoreAdj = 1000 - (1000 * (2Gi effective + 1Gi PLR share) / 8GB) = 598
+				"c1": {lowOOMScoreAdj: 598, highOOMScoreAdj: 598},
+				"c2": {lowOOMScoreAdj: 598, highOOMScoreAdj: 598},
+			},
+			podLevelResourcesFeatureEnabled:   true,
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-dra-direct-device": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 500Mi direct DRA) / 4GB) = 738
+				"c1": {lowOOMScoreAdj: 738, highOOMScoreAdj: 738},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-combined-dra-direct-and-overhead-device": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("300Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1000Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 500Mi mapping + 300Mi container + 200Mi pod) / 4GB) = 607
+				"c1": {lowOOMScoreAdj: 607, highOOMScoreAdj: 607},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-sidecar-and-dra-enabled": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem:      "500Mi",
+				sidecarMem: "200Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("500Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// c1 OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 500Mi DRA) / 4GB) = 738
+				"c1": {lowOOMScoreAdj: 738, highOOMScoreAdj: 738},
+				// s1 OOMScoreAdj = 1000 - (1000 * 200Mi Spec / 4GB) = 948 capped to min regular container score (738)
+				"s1": {lowOOMScoreAdj: 738, highOOMScoreAdj: 738},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-shared-dra-claim-and-per-container-overhead": {
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				c2Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1224Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1224Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1124Mi")},
+					},
+					{
+						ContainerName: "c2",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1124Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 1Gi DRA / 2 references + 100Mi DRA) / 4GB) = 709
+				"c1": {lowOOMScoreAdj: 709, highOOMScoreAdj: 709},
+				"c2": {lowOOMScoreAdj: 709, highOOMScoreAdj: 709},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-dra-claims-in-different-containers": {
+			// c1 references a claim with 2Gi of mapped memory, and c2 a claim with 100Mi perContainer overhead.
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				c2Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2148Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2148Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					{
+						ContainerName: "c2",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 2Gi DRA) / 4GB) = 333
+				"c1": {lowOOMScoreAdj: 333, highOOMScoreAdj: 333},
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 100Mi DRA) / 4GB) = 843
+				"c2": {lowOOMScoreAdj: 843, highOOMScoreAdj: 843},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-unreferenced-dra-claim": {
+			// c1 references a claim with 1Gi of mapped memory. No container references the other claim,
+			// which also has 1Gi of mapped memory.
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				c2Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					{
+						ContainerName: "c1",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 1Gi DRA) / 4GB) = 601
+				"c1": {lowOOMScoreAdj: 601, highOOMScoreAdj: 601},
+				// OOMScoreAdj = 1000 - (1000 * 500Mi Spec / 4GB) = 869
+				"c2": {lowOOMScoreAdj: 869, highOOMScoreAdj: 869},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-shared-and-own-dra-claims": {
+			// c1 and c2 share a claim with 1Gi of mapped memory, and c2 also references a claim with 1Gi of
+			// mapped memory. The status does not say which claim the memory comes from, so the 2Gi of pod
+			// level memory is split in proportion to the 1Gi c1 and the 2Gi c2 can use.
+			pod: makeTestPodForDRA(podParams{
+				c1Mem: "500Mi",
+				c2Mem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+					{
+						ContainerName: "c1",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1Gi")},
+					},
+					{
+						ContainerName: "c2",
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 2Gi DRA * 1/3) / 4GB) = 690
+				"c1": {lowOOMScoreAdj: 690, highOOMScoreAdj: 690},
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 2Gi DRA * 2/3) / 4GB) = 512
+				"c2": {lowOOMScoreAdj: 512, highOOMScoreAdj: 512},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
+		"burstable-pod-with-init-container-sharing-dra-claim": {
+			// i1 and c1 share a claim with 1Gi perPod and 100Mi perContainer overhead. The pod entry
+			// counts the perContainer overhead once, and each container gets all of the perPod overhead,
+			// because i1 finishes before c1 starts.
+			pod: makeTestPodForDRA(podParams{
+				c1Mem:   "500Mi",
+				initMem: "500Mi",
+				extraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
+					{
+						ContainerName: "",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("1124Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1124Mi")},
+					},
+					{
+						ContainerName: "i1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1124Mi")},
+					},
+					{
+						ContainerName: "c1",
+						Requests:      v1.ResourceList{v1.ResourceMemory: resource.MustParse("100Mi")},
+						Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("1124Mi")},
+					},
+				},
+			}),
+			memoryCapacity: 4000000000,
+			lowHighOOMScoreAdj: map[string]lowHighOOMScoreAdjTest{
+				// OOMScoreAdj = 1000 - (1000 * (500Mi Spec + 1Gi DRA + 100Mi DRA) / 4GB) = 575
+				"i1": {lowOOMScoreAdj: 575, highOOMScoreAdj: 575},
+				"c1": {lowOOMScoreAdj: 575, highOOMScoreAdj: 575},
+			},
+			enableDRANodeAllocatableResources: true,
+		},
 	}
 	for name, test := range oomTests {
 		t.Run(name, func(t *testing.T) {
+			if !test.podLevelResourcesFeatureEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, test.podLevelResourcesFeatureEnabled)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, test.enableDRANodeAllocatableResources)
 			listContainers := test.pod.Spec.InitContainers
 			listContainers = append(listContainers, test.pod.Spec.Containers...)
 			for _, container := range listContainers {

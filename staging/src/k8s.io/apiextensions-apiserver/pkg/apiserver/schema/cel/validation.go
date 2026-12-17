@@ -23,24 +23,23 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	celgo "github.com/google/cel-go/cel"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
-	"github.com/google/cel-go/interpreter"
+	celgo "cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/interpreter"
 
-	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensions "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel/model"
-	"k8s.io/apiextensions-apiserver/pkg/features"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/cel"
 	"k8s.io/apiserver/pkg/cel/common"
 	"k8s.io/apiserver/pkg/cel/environment"
 	"k8s.io/apiserver/pkg/cel/metrics"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/warning"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -69,6 +68,9 @@ type Validator struct {
 	// isResourceRoot is true if this validator node is for the root of a resource. Either the root of the
 	// custom resource being validated, or the root of an XEmbeddedResource object.
 	isResourceRoot bool
+
+	// sortedPropertyKeys contains the sorted keys of Properties for deterministic validation order.
+	sortedPropertyKeys []string
 
 	// celActivationFactory produces a Activations, which resolve identifiers
 	// (e.g. self and oldSelf) to CEL values. One activation must be produced
@@ -169,6 +171,15 @@ func validator(validationSchema, nodeSchema *schema.Structural, isResourceRoot b
 			}
 		}
 
+		var sortedPropertyKeys []string
+		if len(propertiesValidators) > 0 {
+			sortedPropertyKeys = make([]string, 0, len(propertiesValidators))
+			for k := range propertiesValidators {
+				sortedPropertyKeys = append(sortedPropertyKeys, k)
+			}
+			slices.Sort(sortedPropertyKeys)
+		}
+
 		return &Validator{
 			compiledRules:        compiledRules,
 			uncompiledRules:      validationSchema.XValidations,
@@ -177,6 +188,7 @@ func validator(validationSchema, nodeSchema *schema.Structural, isResourceRoot b
 			Items:                itemsValidator,
 			AdditionalProperties: additionalPropertiesValidator,
 			Properties:           propertiesValidators,
+			sortedPropertyKeys:   sortedPropertyKeys,
 			AllOfValidators:      allOfValidators,
 			celActivationFactory: activationFactory,
 			Schema:               nodeSchema,
@@ -396,17 +408,11 @@ func (s *Validator) validateExpressions(ctx context.Context, fldPath *field.Path
 			continue
 		}
 
-		// If ratcheting is enabled, allow rule with oldSelf to evaluate
-		// when `optionalOldSelf` is set to true
+		// Rules with oldSelf are allowed to evaluate when `optionalOldSelf` is set to true
 		optionalOldSelfRule := ptr.Deref(rule.OptionalOldSelf, false)
 		if compiled.UsesOldSelf && oldObj == nil {
-			// transition rules are evaluated only if there is a comparable existing value
-			// But if the rule uses optional oldSelf and gate is enabled we allow
-			// the rule to be evaluated
-			if !utilfeature.DefaultFeatureGate.Enabled(features.CRDValidationRatcheting) {
-				continue
-			}
-
+			// transition rules are evaluated only if there is a comparable existing
+			// value, unless the rule uses optional oldSelf
 			if !optionalOldSelfRule {
 				continue
 			}
@@ -827,7 +833,14 @@ func (s *Validator) validateMap(ctx context.Context, fldPath *field.Path, obj, o
 	correlatable := MapIsCorrelatable(s.Schema.XMapType)
 
 	if s.AdditionalProperties != nil {
-		for k, v := range obj {
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		for _, k := range keys {
+			v := obj[k]
 			var oldV interface{}
 			if correlatable {
 				oldV = oldObj[k] // +k8s:verify-mutation:reason=clone
@@ -842,20 +855,22 @@ func (s *Validator) validateMap(ctx context.Context, fldPath *field.Path, obj, o
 		}
 	}
 	if s.Properties != nil {
-		for k, v := range obj {
-			sub, ok := s.Properties[k]
-			if ok {
-				var oldV interface{}
-				if correlatable {
-					oldV = oldObj[k] // +k8s:verify-mutation:reason=clone
-				}
+		for _, k := range s.sortedPropertyKeys {
+			v, ok := obj[k]
+			if !ok {
+				continue
+			}
+			sub := s.Properties[k]
+			var oldV interface{}
+			if correlatable {
+				oldV = oldObj[k] // +k8s:verify-mutation:reason=clone
+			}
 
-				var err field.ErrorList
-				err, remainingBudget = sub.validate(ctx, fldPath.Child(k), v, oldV, correlation.key(k), remainingBudget)
-				errs = append(errs, err...)
-				if remainingBudget < 0 {
-					return errs, remainingBudget
-				}
+			var err field.ErrorList
+			err, remainingBudget = sub.validate(ctx, fldPath.Child(k), v, oldV, correlation.key(k), remainingBudget)
+			errs = append(errs, err...)
+			if remainingBudget < 0 {
+				return errs, remainingBudget
 			}
 		}
 	}

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -286,7 +287,31 @@ func SelfCert(lg *zap.Logger, dirpath string, hosts []string, selfSignedCertVali
 	)
 
 	for _, host := range hosts {
-		h, _, _ := net.SplitHostPort(host)
+		h := host
+		if strings.Contains(h, "://") {
+			u, parseErr := url.Parse(h)
+			if parseErr != nil {
+				info.Logger.Warn("ignoring invalid host URL", zap.String("host", host), zap.Error(parseErr))
+				continue
+			}
+			h = u.Hostname()
+		} else if strings.Contains(h, ":") {
+			splitHost, _, splitErr := net.SplitHostPort(h)
+			if splitErr != nil {
+				// Bare IPv6 addresses (e.g. "::1") contain ':' and fail SplitHostPort.
+				if ip := net.ParseIP(h); ip != nil {
+					tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+					continue
+				}
+				info.Logger.Warn("ignoring invalid host:port", zap.String("host", host), zap.Error(splitErr))
+				continue
+			}
+			h = splitHost
+		}
+		if h == "" {
+			info.Logger.Warn("ignoring empty host", zap.String("host", host))
+			continue
+		}
 		if ip := net.ParseIP(h); ip != nil {
 			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
 		} else {

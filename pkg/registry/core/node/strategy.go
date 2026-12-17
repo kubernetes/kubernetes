@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"net/url"
 
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
+
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -42,7 +44,6 @@ import (
 	"k8s.io/kubernetes/pkg/apis/core/validation"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/client"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 )
 
 // nodeStrategy implements behavior for nodes
@@ -105,17 +106,38 @@ func dropDisabledFields(node *api.Node, oldNode *api.Node) {
 		node.Spec.ConfigSource = nil
 	}
 
-	if !utilfeature.DefaultFeatureGate.Enabled(features.RecursiveReadOnlyMounts) && !utilfeature.DefaultFeatureGate.Enabled(features.UserNamespacesSupport) {
-		node.Status.RuntimeHandlers = nil
-	}
-
-	if !utilfeature.DefaultFeatureGate.Enabled(features.SupplementalGroupsPolicy) && !supplementalGroupsPolicyInUse(oldNode) {
-		node.Status.Features = nil
-	}
+	dropDisabledRuntimeHandlerFeatures(node, oldNode)
 
 	if !utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) && !nodeDeclaredFeaturesInUse(oldNode) {
 		node.Status.DeclaredFeatures = nil
 	}
+
+	if !utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) && !nodePodPreemptionPolicyInUse(oldNode) {
+		node.Spec.PodPreemptionPolicy = nil
+	}
+}
+
+func dropDisabledRuntimeHandlerFeatures(node *api.Node, oldNode *api.Node) {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.CgroupNamespacesSupport) && !nodeCgroupNamespacesInUse(oldNode) {
+		for i := range node.Status.RuntimeHandlers {
+			if node.Status.RuntimeHandlers[i].Features != nil {
+				node.Status.RuntimeHandlers[i].Features.CgroupNamespaces = nil
+			}
+		}
+	}
+}
+
+// nodeCgroupNamespacesInUse returns true if any of node's Status RuntimeHandlers has CgroupNamespaces set
+func nodeCgroupNamespacesInUse(node *api.Node) bool {
+	if node == nil {
+		return false
+	}
+	for _, h := range node.Status.RuntimeHandlers {
+		if h.Features != nil && h.Features.CgroupNamespaces != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // nodeConfigSourceInUse returns true if node's Spec ConfigSource is set(used)
@@ -133,6 +155,14 @@ func nodeConfigSourceInUse(node *api.Node) bool {
 func (nodeStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
 	node := obj.(*api.Node)
 	return validation.ValidateNode(node)
+}
+
+// DeclarativeValidationConfig declares the options referenced by this type's tags,
+// mapped to whether each is enabled.
+func (nodeStrategy) DeclarativeValidationConfig(ctx context.Context, obj, oldObj runtime.Object) rest.DeclarativeValidationConfig {
+	return rest.DeclarativeValidationConfig{Options: map[string]bool{
+		string(features.InPlacePodVerticalScalingSchedulerPreemption): utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption),
+	}}
 }
 
 // WarningsOnCreate returns warnings for the creation of the given object.
@@ -185,6 +215,12 @@ func (nodeStatusStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime
 	if !nodeStatusConfigInUse(oldNode) {
 		newNode.Status.Config = nil
 	}
+
+	if !utilfeature.DefaultFeatureGate.Enabled(features.KubeletInUserNamespace) && oldNode.Status.NodeInfo.RunningInUserNamespace == nil {
+		newNode.Status.NodeInfo.RunningInUserNamespace = nil
+	}
+
+	dropDisabledRuntimeHandlerFeatures(newNode, oldNode)
 }
 
 // nodeStatusConfigInUse returns true if node's Status Config is set(used)
@@ -314,15 +350,12 @@ func nodeWarnings(obj runtime.Object) []string {
 	return warnings
 }
 
-// supplementalGroupsPolicyInUse returns true if the node.status has NodeFeature
-func supplementalGroupsPolicyInUse(node *api.Node) bool {
-	if node == nil {
-		return false
-	}
-	return node.Status.Features != nil
-}
-
 // nodeDeclaredFeaturesInUse returns true if the node.status has DeclaredFeatures
 func nodeDeclaredFeaturesInUse(node *api.Node) bool {
 	return node != nil && node.Status.DeclaredFeatures != nil
+}
+
+// nodePodPreemptionPolicyInUse returns true if the node.spec has PodPreemptionPolicy
+func nodePodPreemptionPolicyInUse(node *api.Node) bool {
+	return node != nil && node.Spec.PodPreemptionPolicy != nil
 }

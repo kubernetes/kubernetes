@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"reflect"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,18 +49,21 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/apis/example"
 	examplev1 "k8s.io/apiserver/pkg/apis/example/v1"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/cacher/delegator"
 	"k8s.io/apiserver/pkg/storage/cacher/metrics"
-	"k8s.io/apiserver/pkg/storage/cacher/store"
+	cachertesting "k8s.io/apiserver/pkg/storage/cacher/testing"
 	etcd3testing "k8s.io/apiserver/pkg/storage/etcd3/testing"
 	etcdfeature "k8s.io/apiserver/pkg/storage/feature"
 	storagemetrics "k8s.io/apiserver/pkg/storage/metrics"
 	storagetesting "k8s.io/apiserver/pkg/storage/testing"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	utilflowcontrol "k8s.io/apiserver/pkg/util/flowcontrol"
 	clientfeatures "k8s.io/client-go/features"
 	clientfeaturestesting "k8s.io/client-go/features/testing"
+	"k8s.io/client-go/tools/cache"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	k8smetrics "k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
@@ -66,13 +71,15 @@ import (
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
-
-	cachertesting "k8s.io/apiserver/pkg/storage/cacher/testing"
 )
 
 func newTestCacherWithoutSyncing(s storage.Interface, c clock.WithTicker) (*Cacher, storage.Versioner, error) {
+	return newTestCacherWithoutSyncingAndIndexers(s, c, nil)
+}
+
+func newTestCacherConfig(s storage.Interface) Config {
 	prefix := "/pods/"
-	config := Config{
+	return Config{
 		Storage:             s,
 		Versioner:           storage.APIObjectVersioner{},
 		GroupResource:       schema.GroupResource{Resource: "pods"},
@@ -93,16 +100,26 @@ func newTestCacherWithoutSyncing(s storage.Interface, c clock.WithTicker) (*Cach
 		},
 		NewFunc:     func() runtime.Object { return &example.Pod{} },
 		NewListFunc: func() runtime.Object { return &example.PodList{} },
-		Codec:       codecs.LegacyCodec(examplev1.SchemeGroupVersion),
-		Clock:       c,
+		Codec:       cachertesting.Codecs.LegacyCodec(examplev1.SchemeGroupVersion),
+		Clock:       clock.RealClock{},
 	}
+}
+
+func newTestCacherWithoutSyncingAndIndexers(s storage.Interface, c clock.WithTicker, indexers *cache.Indexers) (*Cacher, storage.Versioner, error) {
+	config := newTestCacherConfig(s)
+	config.Indexers = indexers
+	config.Clock = c
 	cacher, err := NewCacherFromConfig(config)
 
 	return cacher, storage.APIObjectVersioner{}, err
 }
 
 func newTestCacher(s storage.Interface) (*Cacher, storage.Versioner, error) {
-	cacher, versioner, err := newTestCacherWithoutSyncing(s, clock.RealClock{})
+	return newTestCacherWithIndexers(s, nil)
+}
+
+func newTestCacherWithIndexers(s storage.Interface, indexers *cache.Indexers) (*Cacher, storage.Versioner, error) {
+	cacher, versioner, err := newTestCacherWithoutSyncingAndIndexers(s, clock.RealClock{}, indexers)
 	if err != nil {
 		return nil, versioner, err
 	}
@@ -114,6 +131,44 @@ func newTestCacher(s storage.Interface) (*Cacher, storage.Versioner, error) {
 		return nil, storage.APIObjectVersioner{}, err
 	}
 	return cacher, versioner, nil
+}
+
+func podIndexers() *cache.Indexers {
+	return &cache.Indexers{
+		"f:spec.nodeName": func(obj interface{}) ([]string, error) {
+			pod := obj.(*example.Pod)
+			return []string{pod.Spec.NodeName}, nil
+		},
+		"f:metadata.namespace": func(obj interface{}) ([]string, error) {
+			pod := obj.(*example.Pod)
+			return []string{pod.ObjectMeta.Namespace}, nil
+		},
+	}
+}
+
+func TestNewCacherFromConfigRejectsInvalidWatchCacheMaxEvents(t *testing.T) {
+	for _, maxEvents := range []int{-1, MinWatchCacheMaxEvents - 1} {
+		t.Run(fmt.Sprintf("maxEvents=%d", maxEvents), func(t *testing.T) {
+			config := Config{
+				Versioner:           storage.APIObjectVersioner{},
+				GroupResource:       schema.GroupResource{Resource: "pods"},
+				EventsHistoryWindow: DefaultEventFreshDuration,
+				WatchCacheMaxEvents: maxEvents,
+				ResourcePrefix:      "/pods/",
+				NewFunc:             func() runtime.Object { return &example.Pod{} },
+				NewListFunc:         func() runtime.Object { return &example.PodList{} },
+				Codec:               cachertesting.Codecs.LegacyCodec(examplev1.SchemeGroupVersion),
+			}
+
+			_, err := NewCacherFromConfig(config)
+			if err == nil {
+				t.Fatalf("expected an error for WatchCacheMaxEvents=%d, got nil", maxEvents)
+			}
+			if !strings.Contains(err.Error(), "WatchCacheMaxEvents") {
+				t.Errorf("expected error about WatchCacheMaxEvents, got: %v", err)
+			}
+		})
+	}
 }
 
 func TestShouldDelegateList(t *testing.T) {
@@ -262,8 +317,31 @@ func TestShouldDelegateList(t *testing.T) {
 				t.Fatalf("Couldn't create cacher: %v", err)
 			}
 			defer cacher.Stop()
+			oldPod := &example.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "ns",
+					Name:            "pod1",
+					ResourceVersion: oldRV,
+				},
+			}
+			latestPod := &example.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:       "ns",
+					Name:            "pod1",
+					ResourceVersion: cacheRV,
+				},
+			}
 			if snapshotAvailable {
-				cacher.watchCache.storage.snapshots.Add(uint64(mustAtoi(oldRV)), fakeIndexer{})
+				if err := cacher.watchCache.Add(oldPod); err != nil {
+					t.Fatal(err)
+				}
+				if err := cacher.watchCache.Update(latestPod); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := cacher.watchCache.Add(latestPod); err != nil {
+					t.Fatal(err)
+				}
 			}
 			result, err := delegator.ShouldDelegateList(toStorageOpts(opt), cacher)
 			if err != nil {
@@ -301,7 +379,7 @@ func TestShouldDelegateList(t *testing.T) {
 	// If you were to run only TestGetListCacheBypass you would see that the test fail.
 	// However in CI all test are run and there must be a test(s) that properly
 	// initialize the storage layer so that the mentioned method evaluates to true
-	forceRequestWatchProgressSupport(t)
+	cachertesting.ForceRequestWatchProgressSupport(t)
 
 	consistentListFromCacheOverrides := map[opts]bool{}
 	for _, recursive := range []bool{true, false} {
@@ -350,12 +428,16 @@ func mustAtoi(s string) int {
 func TestConsistentReadFallback(t *testing.T) {
 	tcs := []struct {
 		name                string
+		getOnly             bool
+		notFound            bool
+		withoutRequestInfo  bool
 		skipStorageFallback bool
 		watchCacheRV        string
 		storageRV           string
 		fallbackError       bool
 
 		expectError             bool
+		expectNotFound          bool
 		expectTooManyRequests   bool
 		expectRV                string
 		expectBlock             bool
@@ -371,7 +453,35 @@ func TestConsistentReadFallback(t *testing.T) {
 			expectMetric: `
 # HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
 # TYPE apiserver_watch_cache_consistent_read_total counter
-apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true"} 1
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="%s"} 1
+`,
+		},
+		{
+			name:                    "Success without RequestInfo",
+			withoutRequestInfo:      true,
+			watchCacheRV:            "42",
+			storageRV:               "42",
+			expectRV:                "42",
+			expectRequestsToStorage: 1,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="%s"} 1
+`,
+		},
+		{
+			name:                    "Success NotFound",
+			getOnly:                 true,
+			notFound:                true,
+			watchCacheRV:            "42",
+			storageRV:               "42",
+			expectError:             true,
+			expectNotFound:          true,
+			expectRequestsToStorage: 1,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="%s"} 1
 `,
 		},
 		{
@@ -384,7 +494,23 @@ apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource
 			expectMetric: `
 # HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
 # TYPE apiserver_watch_cache_consistent_read_total counter
-apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="true"} 1
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="true", verb="%s"} 1
+`,
+		},
+		{
+			name:                    "Fallback NotFound",
+			getOnly:                 true,
+			notFound:                true,
+			watchCacheRV:            "2",
+			storageRV:               "42",
+			expectError:             true,
+			expectNotFound:          true,
+			expectBlock:             true,
+			expectRequestsToStorage: 2,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="true", verb="%s"} 1
 `,
 		},
 		{
@@ -398,7 +524,7 @@ apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource=
 			expectMetric: `
 # HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
 # TYPE apiserver_watch_cache_consistent_read_total counter
-apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="false"} 1
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="false", verb="%s"} 1
 `,
 		},
 		{
@@ -413,142 +539,610 @@ apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource=
 			expectMetric: `
 # HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
 # TYPE apiserver_watch_cache_consistent_read_total counter
-apiserver_watch_cache_consistent_read_total{fallback="skipped", group="", resource="pods", success="false"} 1
+apiserver_watch_cache_consistent_read_total{fallback="skipped", group="", resource="pods", success="false", verb="%s"} 1
 `,
 		},
 	}
+
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
-			forceRequestWatchProgressSupport(t)
+			if !tc.getOnly {
+				t.Run("GetList", func(t *testing.T) {
+					delegator, fakeClock, requestToStorageCount, registry := setupConsistentReadFallback(t, tc.watchCacheRV, tc.storageRV, tc.fallbackError, tc.skipStorageFallback)
+					testConsistentListFallback(t, delegator, fakeClock, requestToStorageCount, registry, tc.withoutRequestInfo, tc.expectRV, tc.expectBlock, tc.expectError, tc.expectTooManyRequests, tc.expectRequestsToStorage, tc.expectMetric)
+				})
+			}
+			t.Run("Get", func(t *testing.T) {
+				delegator, fakeClock, requestToStorageCount, registry := setupConsistentReadFallback(t, tc.watchCacheRV, tc.storageRV, tc.fallbackError, tc.skipStorageFallback)
+				testConsistentGetFallback(t, delegator, fakeClock, requestToStorageCount, registry, tc.notFound, tc.withoutRequestInfo, tc.expectRV, tc.expectBlock, tc.expectError, tc.expectNotFound, tc.expectTooManyRequests, tc.expectRequestsToStorage, tc.expectMetric)
+			})
+		})
+	}
+}
+
+func setupConsistentReadFallback(t *testing.T, watchCacheRV, storageRV string, fallbackError, skipStorageFallback bool) (*CacheDelegator, *testingclock.FakeClock, *int, k8smetrics.KubeRegistry) {
+	t.Helper()
+	cachertesting.ForceRequestWatchProgressSupport(t)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConsistentGetFromCache, true)
+	if skipStorageFallback {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConsistentListFromCacheSkipTimeoutFallback, true)
+	}
+
+	registry := k8smetrics.NewKubeRegistry()
+	metrics.ConsistentReadTotal.Reset()
+	t.Cleanup(metrics.ConsistentReadTotal.Reset)
+	if err := registry.Register(metrics.ConsistentReadTotal); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	backingStorage := &cachertesting.MockStorage{}
+	backingStorage.GetListFn = func(_ context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
+		podList := listObj.(*example.PodList)
+		podList.ResourceVersion = watchCacheRV
+		podList.Items = []example.Pod{{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod1",
+				Namespace:       "ns",
+				ResourceVersion: watchCacheRV,
+			},
+		}}
+		return nil
+	}
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	cacher, _, err := newTestCacherWithoutSyncing(backingStorage, fakeClock)
+	if err != nil {
+		t.Fatalf("Couldn't create cacher: %v", err)
+	}
+	t.Cleanup(cacher.Stop)
+	delegator := NewCacheDelegator(cacher, backingStorage)
+	t.Cleanup(delegator.Stop)
+	if err := cacher.ready.wait(context.Background()); err != nil {
+		t.Fatalf("unexpected error waiting for the cache to be ready")
+	}
+
+	if fmt.Sprintf("%d", cacher.watchCache.resourceVersion) != watchCacheRV {
+		t.Fatalf("Expected watch cache RV to equal watchCacheRV, got: %d, want: %s", cacher.watchCache.resourceVersion, watchCacheRV)
+	}
+	requestToStorageCount := 0
+	backingStorage.GetListFn = func(_ context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
+		requestToStorageCount += 1
+		podList := listObj.(*example.PodList)
+		if key == cacher.resourcePrefix {
+			podList.ResourceVersion = storageRV
+			return nil
+		}
+		if fallbackError {
+			return errDummy
+		}
+		podList.ResourceVersion = storageRV
+		return nil
+	}
+	backingStorage.GetFn = func(_ context.Context, key string, opts storage.GetOptions, objPtr runtime.Object) error {
+		requestToStorageCount += 1
+		if fallbackError {
+			return errDummy
+		}
+		if key != "/pods/ns/pod1" {
+			return storage.NewKeyNotFoundError(key, int64(mustAtoi(storageRV)))
+		}
+		pod := objPtr.(*example.Pod)
+		*pod = example.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod1",
+				Namespace:       "ns",
+				ResourceVersion: storageRV,
+			},
+		}
+		return nil
+	}
+	backingStorage.GetRVFn = func(_ context.Context) (uint64, error) {
+		requestToStorageCount += 1
+		rv, err := strconv.Atoi(storageRV)
+		if err != nil {
+			t.Fatalf("failed to parse RV: %s", err)
+		}
+		return uint64(rv), nil
+	}
+	return delegator, fakeClock, &requestToStorageCount, registry
+}
+
+func testConsistentListFallback(t *testing.T, delegator *CacheDelegator, fakeClock *testingclock.FakeClock, requestToStorageCount *int, registry k8smetrics.KubeRegistry, withoutRequestInfo bool, expectRV string, expectBlock, expectError, expectTooManyRequests bool, expectRequestsToStorage int, expectMetric string) {
+	t.Helper()
+	ctx := context.TODO()
+	expectVerb := ""
+	if !withoutRequestInfo {
+		ctx = request.WithRequestInfo(ctx, &request.RequestInfo{Verb: "list"})
+		expectVerb = "LIST"
+	}
+	testConsistentReadFallback(t, fakeClock, requestToStorageCount, registry, func() (string, error) {
+		result := &example.PodList{}
+		err := delegator.GetList(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "", Recursive: true}, result)
+		return result.ResourceVersion, err
+	}, expectRV, expectBlock, expectError, false, expectTooManyRequests, expectRequestsToStorage, fmt.Sprintf(expectMetric, expectVerb))
+}
+
+func testConsistentGetFallback(t *testing.T, delegator *CacheDelegator, fakeClock *testingclock.FakeClock, requestToStorageCount *int, registry k8smetrics.KubeRegistry, notFound, withoutRequestInfo bool, expectRV string, expectBlock, expectError, expectNotFound, expectTooManyRequests bool, expectRequestsToStorage int, expectMetric string) {
+	t.Helper()
+	key := "/pods/ns/pod1"
+	if notFound {
+		key = "/pods/ns/missing"
+	}
+	ctx := context.TODO()
+	expectVerb := ""
+	if !withoutRequestInfo {
+		ctx = request.WithRequestInfo(ctx, &request.RequestInfo{Verb: "get"})
+		expectVerb = "GET"
+	}
+	testConsistentReadFallback(t, fakeClock, requestToStorageCount, registry, func() (string, error) {
+		result := &example.Pod{}
+		err := delegator.Get(ctx, key, storage.GetOptions{ResourceVersion: ""}, result)
+		return result.ResourceVersion, err
+	}, expectRV, expectBlock, expectError, expectNotFound, expectTooManyRequests, expectRequestsToStorage, fmt.Sprintf(expectMetric, expectVerb))
+}
+
+func testConsistentReadFallback(t *testing.T, fakeClock *testingclock.FakeClock, requestToStorageCount *int, registry k8smetrics.KubeRegistry, readFn func() (string, error), expectRV string, expectBlock, expectError, expectNotFound, expectTooManyRequests bool, expectRequestsToStorage int, expectMetric string) {
+	t.Helper()
+	ctx, clockStepCancelFn := context.WithTimeout(context.TODO(), time.Minute)
+	defer clockStepCancelFn()
+	if expectBlock {
+		go func(ctx context.Context) {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					if fakeClock.HasWaiters() {
+						fakeClock.Step(blockTimeout)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}(ctx)
+	}
+
+	start := fakeClock.Now()
+	gotRV, err := readFn()
+	clockStepCancelFn()
+	duration := fakeClock.Since(start)
+	if (err != nil) != expectError {
+		t.Fatalf("Unexpected error err: %v", err)
+	}
+	if expectNotFound && !storage.IsNotFound(err) {
+		t.Fatalf("Unexpected error, got: %v, want NotFound", err)
+	}
+	if expectTooManyRequests && !apierrors.IsTooManyRequests(err) {
+		t.Fatalf("Unexpected error, got: %v, want TooManyRequests", err)
+	}
+	if gotRV != expectRV {
+		t.Fatalf("Unexpected response RV, got: %q, want: %q", gotRV, expectRV)
+	}
+	if *requestToStorageCount != expectRequestsToStorage {
+		t.Fatalf("Unexpected number of requests to storage, got: %d, want: %d", *requestToStorageCount, expectRequestsToStorage)
+	}
+	blocked := duration >= blockTimeout
+	if blocked != expectBlock {
+		t.Fatalf("Unexpected block, got: %v, want: %v", blocked, expectBlock)
+	}
+
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(expectMetric), "apiserver_watch_cache_consistent_read_total"); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestConsistentReadTxnMetrics(t *testing.T) {
+	noopUpdate := storage.SimpleUpdate(func(in runtime.Object) (runtime.Object, error) {
+		return in, nil
+	})
+
+	tcs := []struct {
+		name                string
+		verb                string
+		skipStorageFallback bool
+		expectBlock         bool
+		run                 func(t *testing.T, ctx context.Context, delegator *CacheDelegator, cacher *Cacher, backingStorage *cachertesting.MockStorage) error
+		expectError         bool
+		expectNotFound      bool
+		expectTooMany       bool
+		expectMetric        string
+	}{
+		{
+			name: "Delete fast path skips metric",
+			verb: "delete",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.DeleteOnceFn = func(_ context.Context, _ string, _ *storage.ObjState, _ runtime.Object) error {
+					return nil
+				}
+				return delegator.Delete(ctx, "/pods/ns/pod1", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectMetric: "",
+		},
+		{
+			name: "GuaranteedUpdate fast path skips metric",
+			verb: "update",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.UpdateOnceFn = func(_ context.Context, _ string, origState *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					return origState, nil
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/pod1", &example.Pod{}, false, nil, noopUpdate, nil)
+			},
+			expectMetric: "",
+		},
+		{
+			name: "Delete cache miss NotFound",
+			verb: "delete",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, _ *cachertesting.MockStorage) error {
+				return delegator.Delete(ctx, "/pods/ns/missing", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectError:    true,
+			expectNotFound: true,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="DELETE"} 1
+`,
+		},
+		{
+			name: "GuaranteedUpdate cache miss ignoreNotFound",
+			verb: "update",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.UpdateOnceFn = func(_ context.Context, _ string, origState *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					return origState, nil
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/missing", &example.Pod{}, true, nil, noopUpdate, nil)
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="UPDATE"} 1
+`,
+		},
+		{
+			name: "GuaranteedUpdate cache miss without RequestInfo",
+			verb: "",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.UpdateOnceFn = func(_ context.Context, _ string, origState *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					return origState, nil
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/missing", &example.Pod{}, true, nil, noopUpdate, nil)
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb=""} 1
+`,
+		},
+		{
+			name: "Delete refreshOnError",
+			verb: "delete",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, cacher *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.GetRVFn = func(_ context.Context) (uint64, error) { return 42, nil }
+				backingStorage.DeleteOnceFn = func(_ context.Context, _ string, _ *storage.ObjState, _ runtime.Object) error {
+					return nil
+				}
+				validate := func(_ context.Context, obj runtime.Object) error {
+					if obj.(*example.Pod).ResourceVersion == "10" {
+						require.NoError(t, cacher.watchCache.Update(&example.Pod{
+							ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns", ResourceVersion: "42"},
+						}))
+						return errDummy
+					}
+					return nil
+				}
+				return delegator.Delete(ctx, "/pods/ns/pod1", &example.Pod{}, nil, validate, nil, storage.DeleteOptions{})
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="DELETE"} 1
+`,
+		},
+		{
+			name: "GuaranteedUpdate refreshOnError",
+			verb: "patch",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, cacher *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.GetRVFn = func(_ context.Context) (uint64, error) { return 42, nil }
+				backingStorage.UpdateOnceFn = func(_ context.Context, _ string, origState *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					return origState, nil
+				}
+				tryUpdate := storage.SimpleUpdate(func(in runtime.Object) (runtime.Object, error) {
+					if in.(*example.Pod).ResourceVersion == "10" {
+						require.NoError(t, cacher.watchCache.Update(&example.Pod{
+							ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns", ResourceVersion: "42"},
+						}))
+						return nil, errDummy
+					}
+					return in, nil
+				})
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/pod1", &example.Pod{}, false, nil, tryUpdate, nil)
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="PATCH"} 1
+`,
+		},
+		{
+			name: "Delete conflict",
+			verb: "delete",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, cacher *Cacher, backingStorage *cachertesting.MockStorage) error {
+				calls := 0
+				backingStorage.DeleteOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object) error {
+					calls++
+					if calls == 1 {
+						require.NoError(t, cacher.watchCache.Update(&example.Pod{
+							ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns", ResourceVersion: "42"},
+						}))
+						return storage.NewResourceVersionConflictsError(key, 42)
+					}
+					return nil
+				}
+				return delegator.Delete(ctx, "/pods/ns/pod1", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="DELETE"} 1
+`,
+		},
+		{
+			name: "GuaranteedUpdate multiple conflicts increments per consistent read",
+			verb: "update",
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, cacher *Cacher, backingStorage *cachertesting.MockStorage) error {
+				calls := 0
+				backingStorage.UpdateOnceFn = func(_ context.Context, key string, origState *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					calls++
+					switch calls {
+					case 1:
+						require.NoError(t, cacher.watchCache.Update(&example.Pod{
+							ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns", ResourceVersion: "41"},
+						}))
+						return nil, storage.NewResourceVersionConflictsError(key, 41)
+					case 2:
+						require.NoError(t, cacher.watchCache.Update(&example.Pod{
+							ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns", ResourceVersion: "42"},
+						}))
+						return nil, storage.NewResourceVersionConflictsError(key, 42)
+					default:
+						return origState, nil
+					}
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/pod1", &example.Pod{}, false, nil, noopUpdate, nil)
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="UPDATE"} 2
+`,
+		},
+		{
+			name:        "Delete timeout fallback",
+			verb:        "delete",
+			expectBlock: true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.DeleteOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object) error {
+					return storage.NewResourceVersionConflictsError(key, 42)
+				}
+				backingStorage.DeleteFn = func(_ context.Context, _ string, _ runtime.Object, _ *storage.Preconditions, _ storage.ValidateObjectFunc, _ runtime.Object, _ storage.DeleteOptions) error {
+					return nil
+				}
+				return delegator.Delete(ctx, "/pods/ns/pod1", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="true", verb="DELETE"} 1
+`,
+		},
+		{
+			name:        "Delete timeout fallback NotFound",
+			verb:        "delete",
+			expectBlock: true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.GetRVFn = func(_ context.Context) (uint64, error) { return 42, nil }
+				backingStorage.DeleteFn = func(_ context.Context, key string, _ runtime.Object, _ *storage.Preconditions, _ storage.ValidateObjectFunc, _ runtime.Object, _ storage.DeleteOptions) error {
+					return storage.NewKeyNotFoundError(key, 42)
+				}
+				return delegator.Delete(ctx, "/pods/ns/missing", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectError:    true,
+			expectNotFound: true,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="true", verb="DELETE"} 1
+`,
+		},
+		{
+			name:        "Delete timeout fallback failure",
+			verb:        "delete",
+			expectBlock: true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.DeleteOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object) error {
+					return storage.NewResourceVersionConflictsError(key, 42)
+				}
+				backingStorage.DeleteFn = func(_ context.Context, _ string, _ runtime.Object, _ *storage.Preconditions, _ storage.ValidateObjectFunc, _ runtime.Object, _ storage.DeleteOptions) error {
+					return errDummy
+				}
+				return delegator.Delete(ctx, "/pods/ns/pod1", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectError: true,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="false", verb="DELETE"} 1
+`,
+		},
+		{
+			name:                "Delete skip storage fallback",
+			verb:                "delete",
+			skipStorageFallback: true,
+			expectBlock:         true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.DeleteOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object) error {
+					return storage.NewResourceVersionConflictsError(key, 42)
+				}
+				return delegator.Delete(ctx, "/pods/ns/pod1", &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			},
+			expectError:   true,
+			expectTooMany: true,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="skipped", group="", resource="pods", success="false", verb="DELETE"} 1
+`,
+		},
+		{
+			name:        "GuaranteedUpdate conflict then timeout fallback",
+			verb:        "update",
+			expectBlock: true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, cacher *Cacher, backingStorage *cachertesting.MockStorage) error {
+				calls := 0
+				backingStorage.UpdateOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					calls++
+					if calls == 1 {
+						require.NoError(t, cacher.watchCache.Update(&example.Pod{
+							ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns", ResourceVersion: "41"},
+						}))
+						return nil, storage.NewResourceVersionConflictsError(key, 41)
+					}
+					return nil, storage.NewResourceVersionConflictsError(key, 42)
+				}
+				backingStorage.GuaranteedUpdateFn = func(_ context.Context, _ string, _ runtime.Object, _ bool, _ *storage.Preconditions, _ storage.UpdateFunc, _ runtime.Object) error {
+					return nil
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/pod1", &example.Pod{}, false, nil, noopUpdate, nil)
+			},
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="false", group="", resource="pods", success="true", verb="UPDATE"} 1
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="true", verb="UPDATE"} 1
+`,
+		},
+		{
+			name:        "GuaranteedUpdate timeout fallback failure",
+			verb:        "update",
+			expectBlock: true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.UpdateOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					return nil, storage.NewResourceVersionConflictsError(key, 42)
+				}
+				backingStorage.GuaranteedUpdateFn = func(_ context.Context, _ string, _ runtime.Object, _ bool, _ *storage.Preconditions, _ storage.UpdateFunc, _ runtime.Object) error {
+					return errDummy
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/pod1", &example.Pod{}, false, nil, noopUpdate, nil)
+			},
+			expectError: true,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="true", group="", resource="pods", success="false", verb="UPDATE"} 1
+`,
+		},
+		{
+			name:                "GuaranteedUpdate skip storage fallback",
+			verb:                "update",
+			skipStorageFallback: true,
+			expectBlock:         true,
+			run: func(t *testing.T, ctx context.Context, delegator *CacheDelegator, _ *Cacher, backingStorage *cachertesting.MockStorage) error {
+				backingStorage.UpdateOnceFn = func(_ context.Context, key string, _ *storage.ObjState, _ runtime.Object, _ uint64, _ runtime.Object, _ bool) (*storage.ObjState, error) {
+					return nil, storage.NewResourceVersionConflictsError(key, 42)
+				}
+				return delegator.GuaranteedUpdate(ctx, "/pods/ns/pod1", &example.Pod{}, false, nil, noopUpdate, nil)
+			},
+			expectError:   true,
+			expectTooMany: true,
+			expectMetric: `
+# HELP apiserver_watch_cache_consistent_read_total [ALPHA] Counter for consistent reads from cache.
+# TYPE apiserver_watch_cache_consistent_read_total counter
+apiserver_watch_cache_consistent_read_total{fallback="skipped", group="", resource="pods", success="false", verb="UPDATE"} 1
+`,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			cachertesting.ForceRequestWatchProgressSupport(t)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConsistentGetFromCache, true)
 			if tc.skipStorageFallback {
 				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConsistentListFromCacheSkipTimeoutFallback, true)
 			}
 
 			registry := k8smetrics.NewKubeRegistry()
 			metrics.ConsistentReadTotal.Reset()
-			if err := registry.Register(metrics.ConsistentReadTotal); err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-			backingStorage := &cachertesting.MockStorage{}
-			backingStorage.GetListFn = func(_ context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
-				podList := listObj.(*example.PodList)
-				podList.ResourceVersion = tc.watchCacheRV
-				return nil
-			}
-			c := testingclock.NewFakeClock(time.Now())
-			cacher, _, err := newTestCacherWithoutSyncing(backingStorage, c)
-			if err != nil {
-				t.Fatalf("Couldn't create cacher: %v", err)
-			}
-			defer cacher.Stop()
-			delegator := NewCacheDelegator(cacher, backingStorage)
-			defer delegator.Stop()
-			if err := cacher.ready.wait(context.Background()); err != nil {
-				t.Fatalf("unexpected error waiting for the cache to be ready")
-			}
+			t.Cleanup(metrics.ConsistentReadTotal.Reset)
+			require.NoError(t, registry.Register(metrics.ConsistentReadTotal))
 
-			if fmt.Sprintf("%d", cacher.watchCache.resourceVersion) != tc.watchCacheRV {
-				t.Fatalf("Expected watch cache RV to equal watchCacheRV, got: %d, want: %s", cacher.watchCache.resourceVersion, tc.watchCacheRV)
-			}
-			requestToStorageCount := 0
-			backingStorage.GetListFn = func(_ context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
-				requestToStorageCount += 1
-				podList := listObj.(*example.PodList)
-				if key == cacher.resourcePrefix {
-					podList.ResourceVersion = tc.storageRV
+			backingStorage := &cachertesting.MockStorage{
+				GetListFn: func(_ context.Context, _ string, _ storage.ListOptions, listObj runtime.Object) error {
+					podList := listObj.(*example.PodList)
+					podList.ResourceVersion = "10"
+					podList.Items = []example.Pod{{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:            "pod1",
+							Namespace:       "ns",
+							ResourceVersion: "10",
+						},
+					}}
 					return nil
-				}
-				if tc.fallbackError {
-					return errDummy
-				}
-				podList.ResourceVersion = tc.storageRV
-				return nil
+				},
+				GetRVFn: func(_ context.Context) (uint64, error) {
+					return 10, nil
+				},
 			}
-			backingStorage.GetRVFn = func(_ context.Context) (uint64, error) {
-				requestToStorageCount += 1
-				rv, err := strconv.Atoi(tc.storageRV)
-				if err != nil {
-					t.Fatalf("failed to parse RV: %s", err)
-				}
-				return uint64(rv), nil
-			}
-			result := &example.PodList{}
 
-			ctx, clockStepCancelFn := context.WithTimeout(context.TODO(), time.Minute)
-			defer clockStepCancelFn()
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			cacher, _, err := newTestCacherWithoutSyncing(backingStorage, fakeClock)
+			require.NoError(t, err)
+			t.Cleanup(cacher.Stop)
+			delegator := NewCacheDelegator(cacher, backingStorage)
+			t.Cleanup(delegator.Stop)
+			require.NoError(t, cacher.ready.wait(context.Background()))
+
+			stepCtx, cancelStep := context.WithTimeout(context.Background(), time.Minute)
+			defer cancelStep()
 			if tc.expectBlock {
-				go func(ctx context.Context) {
+				go func() {
 					for {
 						select {
-						case <-ctx.Done():
+						case <-stepCtx.Done():
 							return
 						default:
-							if c.HasWaiters() {
-								c.Step(blockTimeout)
+							if fakeClock.HasWaiters() {
+								fakeClock.Step(blockTimeout)
 							}
 							time.Sleep(time.Millisecond)
 						}
 					}
-				}(ctx)
+				}()
 			}
 
-			start := cacher.clock.Now()
-			err = delegator.GetList(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "", Recursive: true}, result)
-			clockStepCancelFn()
-			duration := cacher.clock.Since(start)
-			if (err != nil) != tc.expectError {
-				t.Fatalf("Unexpected error err: %v", err)
-			}
-			if tc.expectTooManyRequests && !apierrors.IsTooManyRequests(err) {
-				t.Fatalf("Unexpected error, got: %v, want TooManyRequests", err)
-			}
-			if result.ResourceVersion != tc.expectRV {
-				t.Fatalf("Unexpected List response RV, got: %q, want: %q", result.ResourceVersion, tc.expectRV)
-			}
-			if requestToStorageCount != tc.expectRequestsToStorage {
-				t.Fatalf("Unexpected number of requests to storage, got: %d, want: %d", requestToStorageCount, tc.expectRequestsToStorage)
-			}
-			blocked := duration >= blockTimeout
-			if blocked != tc.expectBlock {
-				t.Fatalf("Unexpected block, got: %v, want: %v", blocked, tc.expectBlock)
+			reqCtx := context.Background()
+			if tc.verb != "" {
+				reqCtx = request.WithRequestInfo(reqCtx, &request.RequestInfo{Verb: tc.verb})
 			}
 
-			if err := testutil.GatherAndCompare(registry, strings.NewReader(tc.expectMetric), "apiserver_watch_cache_consistent_read_total"); err != nil {
-				t.Errorf("unexpected error: %v", err)
+			err = tc.run(t, reqCtx, delegator, cacher, backingStorage)
+			cancelStep()
+			if tc.expectError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
 			}
+			if tc.expectNotFound {
+				require.True(t, storage.IsNotFound(err), "expected NotFound error, got %v", err)
+			}
+			if tc.expectTooMany {
+				require.True(t, apierrors.IsTooManyRequests(err), "expected TooManyRequests error, got %v", err)
+			}
+
+			require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(tc.expectMetric), "apiserver_watch_cache_consistent_read_total"))
 		})
 	}
 }
 
 func TestMatchExactResourceVersionFallback(t *testing.T) {
-	tcs := []struct {
-		name               string
-		snapshotsAvailable []bool
-
-		expectStoreRequests    int
-		expectSnapshotRequests int
-	}{
-		{
-			name:                   "Disabled",
-			snapshotsAvailable:     []bool{false, false},
-			expectStoreRequests:    2,
-			expectSnapshotRequests: 1,
-		},
-		{
-			name:                   "Enabled",
-			snapshotsAvailable:     []bool{true, true},
-			expectStoreRequests:    1,
-			expectSnapshotRequests: 2,
-		},
-		{
-			name:                   "Fallback",
-			snapshotsAvailable:     []bool{true, false},
-			expectSnapshotRequests: 2,
-			expectStoreRequests:    2,
-		},
-	}
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, snapshotAvailable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SnapshotAvailable=%t", snapshotAvailable), func(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ListFromCacheSnapshot, true)
 			backingStorage := &cachertesting.MockStorage{}
 			expectStoreRequests := 0
@@ -563,45 +1157,47 @@ func TestMatchExactResourceVersionFallback(t *testing.T) {
 				}
 				return nil
 			}
+
 			cacher, _, err := newTestCacherWithoutSyncing(backingStorage, clock.RealClock{})
 			if err != nil {
 				t.Fatalf("Couldn't create cacher: %v", err)
 			}
 			defer cacher.Stop()
-			snapshotRequestCount := 0
-			cacher.watchCache.RWMutex.Lock()
-			cacher.watchCache.storage.snapshots = &fakeSnapshotter{
-				getLessOrEqual: func(rv uint64) (store.Snapshot, bool) {
-					snapshotAvailable := tc.snapshotsAvailable[snapshotRequestCount]
-					snapshotRequestCount++
-					if snapshotAvailable {
-						return fakeIndexer{}, true
-					} else {
-						return nil, false
-					}
-				},
-			}
-			cacher.watchCache.RWMutex.Unlock()
+
 			if err := cacher.ready.wait(context.Background()); err != nil {
 				t.Fatalf("unexpected error waiting for the cache to be ready")
 			}
 			delegator := NewCacheDelegator(cacher, backingStorage)
+			defer delegator.Stop()
+
+			if snapshotAvailable {
+				oldPod := &example.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace:       "ns",
+						Name:            "pod1",
+						ResourceVersion: "20",
+					},
+				}
+				if err := cacher.watchCache.Add(oldPod); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			result := &example.PodList{}
-			err = delegator.GetList(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "20", ResourceVersionMatch: metav1.ResourceVersionMatchExact, Recursive: true}, result)
+			err = delegator.GetList(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "20", ResourceVersionMatch: metav1.ResourceVersionMatchExact, Recursive: true, Predicate: storage.Everything}, result)
 			if err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
 			if result.ResourceVersion != "20" {
 				t.Fatalf("Unexpected List response RV, got: %q, want: %d", result.ResourceVersion, 20)
 			}
-			if expectStoreRequests != tc.expectStoreRequests {
-				t.Fatalf("Unexpected number of requests to storage, got: %d, want: %d", expectStoreRequests, tc.expectStoreRequests)
+			expectStoreRequestsVal := 2
+			if snapshotAvailable {
+				expectStoreRequestsVal = 1
 			}
-			if snapshotRequestCount != tc.expectSnapshotRequests {
-				t.Fatalf("Unexpected number of requests to snapshots, got: %d, want: %d", snapshotRequestCount, tc.expectSnapshotRequests)
+			if expectStoreRequests != expectStoreRequestsVal {
+				t.Fatalf("Unexpected number of requests to storage, got: %d, want: %d", expectStoreRequests, expectStoreRequestsVal)
 			}
-
 		})
 	}
 }
@@ -611,7 +1207,7 @@ func TestGetListNonRecursiveCacheWithConsistentListFromCache(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.ListFromCacheSnapshot: false,
 	})
-	forceRequestWatchProgressSupport(t)
+	cachertesting.ForceRequestWatchProgressSupport(t)
 
 	tests := []struct {
 		name                    string
@@ -728,39 +1324,125 @@ func TestGetListNonRecursiveCacheWithConsistentListFromCache(t *testing.T) {
 }
 
 func TestGetCacheBypass(t *testing.T) {
+	scenarios := []struct {
+		name                          string
+		consistentGetFromCache        bool
+		watchProgressSupported        bool
+		disableConsistentGetFromCache bool
+		expectConsistentBypass        bool
+	}{
+		{
+			name:                   "ConsistentGetFromCache=true,RequestWatchProgress=true",
+			consistentGetFromCache: true,
+			watchProgressSupported: true,
+			expectConsistentBypass: false,
+		},
+		{
+			name:                   "ConsistentGetFromCache=true,RequestWatchProgress=false",
+			consistentGetFromCache: true,
+			watchProgressSupported: false,
+			expectConsistentBypass: true,
+		},
+		{
+			name:                   "ConsistentGetFromCache=false,RequestWatchProgress=true",
+			consistentGetFromCache: false,
+			watchProgressSupported: true,
+			expectConsistentBypass: true,
+		},
+		{
+			name:                          "ConsistentGetFromCache=true,RequestWatchProgress=true,DisableConsistentGetFromCache=true",
+			consistentGetFromCache:        true,
+			watchProgressSupported:        true,
+			disableConsistentGetFromCache: true,
+			expectConsistentBypass:        true,
+		},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConsistentGetFromCache, scenario.consistentGetFromCache)
+			if scenario.watchProgressSupported {
+				cachertesting.ForceRequestWatchProgressSupport(t)
+			} else {
+				origChecker := etcdfeature.DefaultFeatureSupportChecker
+				etcdfeature.DefaultFeatureSupportChecker = etcdfeature.NewDefaultFeatureSupportChecker()
+				t.Cleanup(func() {
+					etcdfeature.DefaultFeatureSupportChecker = origChecker
+				})
+			}
+
+			backingStorage := &cachertesting.MockStorage{
+				DeleteFn: func(_ context.Context, _ string, _ runtime.Object, _ *storage.Preconditions, _ storage.ValidateObjectFunc, _ runtime.Object, _ storage.DeleteOptions) error {
+					return errDummy
+				},
+				GuaranteedUpdateFn: func(_ context.Context, _ string, _ runtime.Object, _ bool, _ *storage.Preconditions, _ storage.UpdateFunc, _ runtime.Object) error {
+					return errDummy
+				},
+			}
+			config := newTestCacherConfig(backingStorage)
+			config.DisableConsistentGetFromCache = scenario.disableConsistentGetFromCache
+			cacher, err := NewCacherFromConfig(config)
+			if err != nil {
+				t.Fatalf("Couldn't create cacher: %v", err)
+			}
+			defer cacher.Stop()
+			if err := cacher.Wait(context.Background()); err != nil {
+				t.Fatalf("Couldn't initialize cacher: %v", err)
+			}
+			delegator := NewCacheDelegator(cacher, backingStorage)
+			defer delegator.Stop()
+
+			result := &example.Pod{}
+
+			backingStorage.InjectGetListError(errDummy)
+			tcs := []struct {
+				resourceVersion string
+				expectBypass    bool
+			}{
+				{resourceVersion: "", expectBypass: scenario.expectConsistentBypass},
+				{resourceVersion: "0", expectBypass: false},
+				{resourceVersion: "100", expectBypass: false},
+			}
+			for _, tc := range tcs {
+				t.Run(fmt.Sprintf("RV=%s", tc.resourceVersion), func(t *testing.T) {
+					newTestGetCacheBypass(t, delegator, result, tc.resourceVersion, tc.expectBypass)
+				})
+			}
+			t.Run("Delete", func(t *testing.T) {
+				err := delegator.Delete(context.TODO(), "/pods/ns/pod-0", result, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+				if errors.Is(err, errDummy) != scenario.expectConsistentBypass {
+					t.Errorf("Unexpected bypass result for Delete, expectBypass=%v, err=%v", scenario.expectConsistentBypass, err)
+				}
+			})
+			t.Run("GuaranteedUpdate", func(t *testing.T) {
+				err := delegator.GuaranteedUpdate(context.TODO(), "/pods/ns/pod-0", result, false, nil, storage.SimpleUpdate(func(in runtime.Object) (runtime.Object, error) {
+					return in, nil
+				}), nil)
+				if errors.Is(err, errDummy) != scenario.expectConsistentBypass {
+					t.Errorf("Unexpected bypass result for GuaranteedUpdate, expectBypass=%v, err=%v", scenario.expectConsistentBypass, err)
+				}
+			})
+		})
+	}
+}
+func newTestGetCacheBypass(t *testing.T, delegator *CacheDelegator, result *example.Pod, resourceVersion string, expectBypass bool) {
+	err := delegator.Get(context.TODO(), "/pods/ns/pod-0", storage.GetOptions{
+		IgnoreNotFound:  true,
+		ResourceVersion: resourceVersion,
+	}, result)
+	if errors.Is(err, errDummy) != expectBypass {
+		t.Errorf("Unexpected bypass result for Get with RV=%q, expectBypass=%v, err=%v", resourceVersion, expectBypass, err)
+	}
+}
+
+func TestListMetrics(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
-	cacher, _, err := newTestCacher(backingStorage)
+	cacher, _, err := newTestCacherWithIndexers(backingStorage, podIndexers())
 	if err != nil {
 		t.Fatalf("Couldn't create cacher: %v", err)
 	}
 	defer cacher.Stop()
 	delegator := NewCacheDelegator(cacher, backingStorage)
 	defer delegator.Stop()
-
-	result := &example.Pod{}
-
-	// Inject error to underlying layer and check if cacher is not bypassed.
-	backingStorage.InjectGetListError(errDummy)
-	err = delegator.Get(context.TODO(), "/pods/ns/pod-0", storage.GetOptions{
-		IgnoreNotFound:  true,
-		ResourceVersion: "0",
-	}, result)
-	if err != nil {
-		t.Errorf("Get with RV=0 should be served from cache: %v", err)
-	}
-
-	err = delegator.Get(context.TODO(), "/pods/ns/pod-0", storage.GetOptions{
-		IgnoreNotFound:  true,
-		ResourceVersion: "",
-	}, result)
-	if !errors.Is(err, errDummy) {
-		t.Errorf("Get without RV=0 should bypass cacher: %v", err)
-	}
-}
-
-func TestListMetrics(t *testing.T) {
-	ctx, delegator, terminate := testSetup(t, withNodeNameAndNamespaceIndex)
-	t.Cleanup(terminate)
 
 	storagemetrics.Register()
 	legacyregistry.Reset()
@@ -773,13 +1455,13 @@ func TestListMetrics(t *testing.T) {
 	if err := (storage.APIObjectVersioner{}).UpdateObject(pod, 100); err != nil {
 		t.Fatal(err)
 	}
-	if err := delegator.cacher.watchCache.Add(pod); err != nil {
+	if err := cacher.watchCache.Add(pod); err != nil {
 		t.Fatal(err)
 	}
 
 	pred := storagetesting.CreatePodPredicate(fields.ParseSelectorOrDie("spec.nodeName=node"), true, []string{"spec.nodeName"})
 	result := &example.PodList{}
-	if err := delegator.GetList(ctx, "/pods/ns", storage.ListOptions{
+	if err := delegator.GetList(context.Background(), "/pods/ns", storage.ListOptions{
 		ResourceVersion: "0",
 		Predicate:       pred,
 		Recursive:       true,
@@ -823,6 +1505,7 @@ func TestWatchCacheBypass(t *testing.T) {
 	_, err = delegator.Watch(context.TODO(), "/pods/ns", storage.ListOptions{
 		ResourceVersion: "0",
 		Predicate:       storage.Everything,
+		Recursive:       true,
 	})
 	if err != nil {
 		t.Errorf("Watch with RV=0 should be served from cache: %v", err)
@@ -831,6 +1514,7 @@ func TestWatchCacheBypass(t *testing.T) {
 	_, err = delegator.Watch(context.TODO(), "/pods/ns", storage.ListOptions{
 		ResourceVersion: "",
 		Predicate:       storage.Everything,
+		Recursive:       true,
 	})
 	if err != nil {
 		t.Errorf("Watch without RV=0 should be served from cache: %v", err)
@@ -838,7 +1522,16 @@ func TestWatchCacheBypass(t *testing.T) {
 }
 
 func TestEmptyWatchEventCache(t *testing.T) {
-	server, etcdStorage := newEtcdTestStorage(t, etcd3testing.PathPrefix())
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testEmptyWatchEventCache(t)
+		})
+	}
+}
+
+func testEmptyWatchEventCache(t *testing.T) {
+	server, etcdStorage := cachertesting.NewEtcdTestStorage(t, etcd3testing.PathPrefix())
 	defer server.Terminate(t)
 
 	// add a few objects
@@ -847,7 +1540,7 @@ func TestEmptyWatchEventCache(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("foo-%d", i), Namespace: "test-ns"}}
 		out := &example.Pod{}
-		key := computePodKey(pod)
+		key := cachertesting.ComputePodKey(pod)
 		if err := etcdStorage.Create(context.Background(), key, pod, out, 0); err != nil {
 			t.Fatalf("Create failed: %v", err)
 		}
@@ -893,7 +1586,9 @@ func TestEmptyWatchEventCache(t *testing.T) {
 			opts := storage.ListOptions{
 				ResourceVersion: strconv.Itoa(int(tt.resourceVersion)),
 				Predicate:       storage.Everything,
+				Recursive:       true,
 			}
+			opts.Predicate.AllowWatchBookmarks = true
 			watcher, err := cacher.Watch(context.Background(), "/pods/test-ns", opts)
 			if err != nil {
 				t.Fatalf("Failed to create watch: %v", err)
@@ -911,6 +1606,19 @@ func TestEmptyWatchEventCache(t *testing.T) {
 				if e, a := tt.expectedEvent.Object, event.Object; !apiequality.Semantic.DeepDerivative(e, a) {
 					t.Errorf("Expected: %#v, got: %#v", e, a)
 				}
+				select {
+				case event, ok := <-watcher.ResultChan():
+					if ok {
+						t.Errorf("Expected ResultChan() to be closed after error event, got: %#v", event)
+					}
+				case <-time.After(wait.ForeverTestTimeout):
+					t.Errorf("Timed out waiting for ResultChan() to close")
+				}
+				cacher.Lock()
+				if len(cacher.watchers.scopeWatchers) != 0 || len(cacher.watchers.indexWatchers) != 0 || len(cacher.bookmarkWatchers.watchersBuckets) != 0 {
+					t.Errorf("Expected no watchers registered in cacher, got: %#v, %#v", cacher.watchers, cacher.bookmarkWatchers)
+				}
+				cacher.Unlock()
 			case <-time.After(1 * time.Second):
 				// the watch was established otherwise
 				// we would be blocking on cache.Watch(...)
@@ -950,13 +1658,14 @@ func TestWatchNotHangingOnStartupFailure(t *testing.T) {
 	// Watch hangs waiting on watchcache being initialized.
 	// Ensure that it terminates when its context is cancelled
 	// (e.g. the request is terminated for whatever reason).
-	_, err = cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "0"})
+	_, err = cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "0", Recursive: true})
 	if err == nil || !strings.Contains(err.Error(), "storage is (re)initializing") {
 		t.Errorf("Unexpected error: %#v", err)
 	}
 }
 
 func TestWatcherNotGoingBackInTime(t *testing.T) {
+	t.Parallel()
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, v, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -986,6 +1695,7 @@ func TestWatcherNotGoingBackInTime(t *testing.T) {
 	w1, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{
 		ResourceVersion: "999",
 		Predicate:       storage.Everything,
+		Recursive:       true,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
@@ -1008,7 +1718,7 @@ func TestWatcherNotGoingBackInTime(t *testing.T) {
 	}
 
 	// Create fast watcher and ensure it will get each object exactly once.
-	w2, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: storage.Everything})
+	w2, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: storage.Everything, Recursive: true})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
 	}
@@ -1039,6 +1749,8 @@ func TestWatcherNotGoingBackInTime(t *testing.T) {
 }
 
 func TestCacherDontAcceptRequestsStopped(t *testing.T) {
+	cachertesting.ForceRequestWatchProgressSupport(t)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConsistentGetFromCache, true)
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1047,7 +1759,7 @@ func TestCacherDontAcceptRequestsStopped(t *testing.T) {
 	delegator := NewCacheDelegator(cacher, backingStorage)
 	defer delegator.Stop()
 
-	w, err := delegator.Watch(context.Background(), "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: storage.Everything})
+	w, err := delegator.Watch(context.Background(), "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: storage.Everything, Recursive: true})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
 	}
@@ -1067,18 +1779,20 @@ func TestCacherDontAcceptRequestsStopped(t *testing.T) {
 
 	cacher.Stop()
 
-	_, err = delegator.Watch(context.Background(), "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: storage.Everything})
+	_, err = delegator.Watch(context.Background(), "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: storage.Everything, Recursive: true})
 	if err == nil {
 		t.Fatalf("Success to create Watch: %v", err)
 	}
 
-	result := &example.Pod{}
-	err = delegator.Get(context.TODO(), "/pods/ns/pod-0", storage.GetOptions{
-		IgnoreNotFound:  true,
-		ResourceVersion: "1",
-	}, result)
-	if err != nil {
-		t.Fatalf("Failed to get object: %v:", err)
+	for _, rv := range []string{"", "1"} {
+		result := &example.Pod{}
+		err = delegator.Get(context.TODO(), "/pods/ns/pod-0", storage.GetOptions{
+			IgnoreNotFound:  true,
+			ResourceVersion: rv,
+		}, result)
+		if err != nil {
+			t.Fatalf("Failed to get object with RV=%q: %v", rv, err)
+		}
 	}
 
 	listResult := &example.PodList{}
@@ -1100,7 +1814,30 @@ func TestCacherDontAcceptRequestsStopped(t *testing.T) {
 	}
 }
 
+func TestCacherStopImmediately(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			backingStorage := &cachertesting.MockStorage{}
+			for range 100 {
+				cacher, _, err := newTestCacherWithoutSyncing(backingStorage, clock.RealClock{})
+				require.NoError(t, err)
+				cacher.Stop()
+			}
+		})
+	}
+}
+
 func TestCacherDontMissEventsOnReinitialization(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testCacherDontMissEventsOnReinitialization(t)
+		})
+	}
+}
+
+func testCacherDontMissEventsOnReinitialization(t *testing.T) {
 	makePod := func(i int) *example.Pod {
 		return &example.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1174,7 +1911,7 @@ func TestCacherDontMissEventsOnReinitialization(t *testing.T) {
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer wg.Done()
-			w, err := cacher.Watch(ctx, "/pods/", storage.ListOptions{ResourceVersion: "1", Predicate: storage.Everything})
+			w, err := cacher.Watch(ctx, "/pods/", storage.ListOptions{ResourceVersion: "1", Predicate: storage.Everything, Recursive: true})
 			if err != nil {
 				// Watch failed to initialize (this most probably means that cacher
 				// already moved back to Pending state before watch initialized.
@@ -1210,6 +1947,7 @@ func TestCacherDontMissEventsOnReinitialization(t *testing.T) {
 }
 
 func TestCacherNoLeakWithMultipleWatchers(t *testing.T) {
+	t.Parallel()
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1237,7 +1975,7 @@ func TestCacherNoLeakWithMultipleWatchers(t *testing.T) {
 			default:
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: pred})
+				w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: pred, Recursive: true})
 				if err != nil {
 					watchErr = fmt.Errorf("Failed to create watch: %v", err)
 					return
@@ -1297,7 +2035,7 @@ func testCacherSendBookmarkEvents(t *testing.T, allowWatchBookmarks, expectedBoo
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: pred})
+	w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "0", Predicate: pred, Recursive: true})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
 	}
@@ -1357,6 +2095,7 @@ func testCacherSendBookmarkEvents(t *testing.T, allowWatchBookmarks, expectedBoo
 }
 
 func TestCacherSendBookmarkEvents(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		allowWatchBookmarks bool
 		expectedBookmarks   bool
@@ -1377,100 +2116,123 @@ func TestCacherSendBookmarkEvents(t *testing.T) {
 }
 
 func TestInitialEventsEndBookmark(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchList, true)
-	forceRequestWatchProgressSupport(t)
-
-	backingStorage := &cachertesting.MockStorage{}
-	cacher, _, err := newTestCacher(backingStorage)
-	if err != nil {
-		t.Fatalf("Couldn't create cacher: %v", err)
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testInitialEventsEndBookmark(t)
+		})
 	}
-	defer cacher.Stop()
+}
 
-	makePod := func(index uint64) *example.Pod {
-		return &example.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            fmt.Sprintf("pod-%d", index),
-				Namespace:       "ns",
-				ResourceVersion: fmt.Sprintf("%v", 100+index),
-			},
-		}
-	}
+func testInitialEventsEndBookmark(t *testing.T) {
+	for _, listFromCacheSnapshot := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ListFromCacheSnapshot=%v", listFromCacheSnapshot), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchList, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ListFromCacheSnapshot, listFromCacheSnapshot)
+			cachertesting.ForceRequestWatchProgressSupport(t)
 
-	numberOfPods := 3
-	var expectedPodEvents []watch.Event
-	for i := 1; i <= numberOfPods; i++ {
-		pod := makePod(uint64(i))
-		if err := cacher.watchCache.Add(pod); err != nil {
-			t.Fatalf("failed to add a pod: %v", err)
-		}
-		expectedPodEvents = append(expectedPodEvents, watch.Event{Type: watch.Added, Object: pod})
-	}
-	var currentResourceVersion uint64 = 100 + 3
+			backingStorage := &cachertesting.MockStorage{}
+			cacher, _, err := newTestCacher(backingStorage)
+			if err != nil {
+				t.Fatalf("Couldn't create cacher: %v", err)
+			}
+			defer cacher.Stop()
 
-	trueVal, falseVal := true, false
-
-	scenarios := []struct {
-		name                string
-		allowWatchBookmarks bool
-		sendInitialEvents   *bool
-	}{
-		{
-			name:                "allowWatchBookmarks=false, sendInitialEvents=false",
-			allowWatchBookmarks: false,
-			sendInitialEvents:   &falseVal,
-		},
-		{
-			name:                "allowWatchBookmarks=false, sendInitialEvents=true",
-			allowWatchBookmarks: false,
-			sendInitialEvents:   &trueVal,
-		},
-		{
-			name:                "allowWatchBookmarks=true, sendInitialEvents=true",
-			allowWatchBookmarks: true,
-			sendInitialEvents:   &trueVal,
-		},
-		{
-			name:                "allowWatchBookmarks=true, sendInitialEvents=false",
-			allowWatchBookmarks: true,
-			sendInitialEvents:   &falseVal,
-		},
-		{
-			name:                "allowWatchBookmarks=false, sendInitialEvents=nil",
-			allowWatchBookmarks: true,
-		},
-	}
-
-	for _, scenario := range scenarios {
-		t.Run(scenario.name, func(t *testing.T) {
-			expectedWatchEvents := expectedPodEvents
-			if scenario.allowWatchBookmarks && scenario.sendInitialEvents != nil && *scenario.sendInitialEvents {
-				expectedWatchEvents = append(expectedWatchEvents, watch.Event{
-					Type: watch.Bookmark,
-					Object: &example.Pod{
-						ObjectMeta: metav1.ObjectMeta{
-							ResourceVersion: strconv.FormatUint(currentResourceVersion, 10),
-							Annotations:     map[string]string{metav1.InitialEventsAnnotationKey: "true"},
-						},
+			makePod := func(index uint64) *example.Pod {
+				return &example.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            fmt.Sprintf("pod-%d", index),
+						Namespace:       "ns",
+						ResourceVersion: fmt.Sprintf("%v", 100+index),
 					},
+				}
+			}
+
+			numberOfPods := 3
+			var expectedPodEvents []watch.Event
+			for i := 1; i <= numberOfPods; i++ {
+				pod := makePod(uint64(i))
+				if err := cacher.watchCache.Add(pod); err != nil {
+					t.Fatalf("failed to add a pod: %v", err)
+				}
+				expectedPodEvents = append(expectedPodEvents, watch.Event{Type: watch.Added, Object: pod})
+			}
+			var currentResourceVersion uint64 = 100 + 3
+
+			trueVal, falseVal := true, false
+
+			scenarios := []struct {
+				name                string
+				allowWatchBookmarks bool
+				sendInitialEvents   *bool
+			}{
+				{
+					name:                "allowWatchBookmarks=false, sendInitialEvents=false",
+					allowWatchBookmarks: false,
+					sendInitialEvents:   &falseVal,
+				},
+				{
+					name:                "allowWatchBookmarks=false, sendInitialEvents=true",
+					allowWatchBookmarks: false,
+					sendInitialEvents:   &trueVal,
+				},
+				{
+					name:                "allowWatchBookmarks=true, sendInitialEvents=true",
+					allowWatchBookmarks: true,
+					sendInitialEvents:   &trueVal,
+				},
+				{
+					name:                "allowWatchBookmarks=true, sendInitialEvents=false",
+					allowWatchBookmarks: true,
+					sendInitialEvents:   &falseVal,
+				},
+				{
+					name:                "allowWatchBookmarks=false, sendInitialEvents=nil",
+					allowWatchBookmarks: true,
+				},
+			}
+
+			for _, scenario := range scenarios {
+				t.Run(scenario.name, func(t *testing.T) {
+					expectedWatchEvents := expectedPodEvents
+					if scenario.allowWatchBookmarks && scenario.sendInitialEvents != nil && *scenario.sendInitialEvents {
+						expectedWatchEvents = append(expectedWatchEvents, watch.Event{
+							Type: watch.Bookmark,
+							Object: &example.Pod{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: strconv.FormatUint(currentResourceVersion, 10),
+									Annotations:     map[string]string{metav1.InitialEventsAnnotationKey: "true"},
+								},
+							},
+						})
+					}
+
+					pred := storage.Everything
+					pred.AllowWatchBookmarks = scenario.allowWatchBookmarks
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+					defer cancel()
+					w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "100", SendInitialEvents: scenario.sendInitialEvents, Predicate: pred, Recursive: true})
+					if err != nil {
+						t.Fatalf("Failed to create watch: %v", err)
+					}
+					storagetesting.ExpectWatchEventsExact(expectedWatchEvents).Check(t, w)
+					storagetesting.TestCheckNoMoreResultsWithIgnoreFunc(t, w, nil)
 				})
 			}
-
-			pred := storage.Everything
-			pred.AllowWatchBookmarks = scenario.allowWatchBookmarks
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-			defer cancel()
-			w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "100", SendInitialEvents: scenario.sendInitialEvents, Predicate: pred})
-			if err != nil {
-				t.Fatalf("Failed to create watch: %v", err)
-			}
-			storagetesting.TestCheckResultsInStrictOrder(t, w, expectedWatchEvents)
-			storagetesting.TestCheckNoMoreResultsWithIgnoreFunc(t, w, nil)
 		})
 	}
 }
 
 func TestCacherSendsMultipleWatchBookmarks(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testCacherSendsMultipleWatchBookmarks(t)
+		})
+	}
+}
+
+func testCacherSendsMultipleWatchBookmarks(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1502,7 +2264,7 @@ func TestCacherSendsMultipleWatchBookmarks(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "100", Predicate: pred})
+	w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "100", Predicate: pred, Recursive: true})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
 	}
@@ -1541,6 +2303,15 @@ func TestCacherSendsMultipleWatchBookmarks(t *testing.T) {
 }
 
 func TestDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testDispatchingBookmarkEventsWithConcurrentStop(t)
+		})
+	}
+}
+
+func testDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1561,16 +2332,21 @@ func TestDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to add a pod: %v", err)
 	}
+	readyGeneration, _, err := cacher.ready.checkAndReadGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for i := 0; i < 1000; i++ {
 		pred := storage.Everything
 		pred.AllowWatchBookmarks = true
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: pred})
+		w, err := cacher.watch(ctx, "/pods/ns", 999, readyGeneration, storage.ListOptions{ResourceVersion: "999", Predicate: pred, Recursive: true})
 		if err != nil {
 			t.Fatalf("Failed to create watch: %v", err)
 		}
+		go w.process(ctx)
 		bookmark := &watchCacheEvent{
 			Type:            watch.Bookmark,
 			ResourceVersion: uint64(i),
@@ -1611,6 +2387,15 @@ func TestDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
 }
 
 func TestBookmarksOnResourceVersionUpdates(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testBookmarksOnResourceVersionUpdates(t)
+		})
+	}
+}
+
+func testBookmarksOnResourceVersionUpdates(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1640,6 +2425,7 @@ func TestBookmarksOnResourceVersionUpdates(t *testing.T) {
 	w, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{
 		ResourceVersion: "1000",
 		Predicate:       pred,
+		Recursive:       true,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
@@ -1762,6 +2548,15 @@ func TestStartingResourceVersion(t *testing.T) {
 }
 
 func TestDispatchEventWillNotBeBlockedByTimedOutWatcher(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testDispatchEventWillNotBeBlockedByTimedOutWatcher(t)
+		})
+	}
+}
+
+func testDispatchEventWillNotBeBlockedByTimedOutWatcher(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1799,18 +2594,23 @@ func TestDispatchEventWillNotBeBlockedByTimedOutWatcher(t *testing.T) {
 
 	totalPods := 50
 
-	// Create watcher that will be blocked.
-	w1, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: storage.Everything})
-	if err != nil {
-		t.Fatalf("Failed to create watch: %v", err)
+	createWatch := func() watch.Interface {
+		initSignal := utilflowcontrol.NewInitializationSignal()
+		ctx := utilflowcontrol.WithInitializationSignal(context.Background(), initSignal)
+		w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: storage.Everything, Recursive: true})
+		if err != nil {
+			t.Fatalf("Failed to create watch: %v", err)
+		}
+		initSignal.Wait()
+		return w
 	}
+
+	// Create watcher that will be blocked.
+	w1 := createWatch()
 	defer w1.Stop()
 
 	// Create fast watcher and ensure it will get all objects.
-	w2, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: storage.Everything})
-	if err != nil {
-		t.Fatalf("Failed to create watch: %v", err)
-	}
+	w2 := createWatch()
 	defer w2.Stop()
 
 	// Now push a ton of object to cache.
@@ -1899,6 +2699,15 @@ func verifyEvents(t *testing.T, w watch.Interface, events []watch.Event, strictO
 }
 
 func TestCachingDeleteEvents(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testCachingDeleteEvents(t)
+		})
+	}
+}
+
+func testCachingDeleteEvents(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1916,10 +2725,13 @@ func TestCachingDeleteEvents(t *testing.T) {
 	}
 
 	createWatch := func(pred storage.SelectionPredicate) watch.Interface {
-		w, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: pred})
+		initSignal := utilflowcontrol.NewInitializationSignal()
+		ctx := utilflowcontrol.WithInitializationSignal(context.Background(), initSignal)
+		w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: pred, Recursive: true})
 		if err != nil {
 			t.Fatalf("Failed to create watch: %v", err)
 		}
+		initSignal.Wait()
 		return w
 	}
 
@@ -1984,18 +2796,21 @@ func testCachingObjects(t *testing.T, watchersCount int) {
 	defer cacher.Stop()
 
 	dispatchedEvents := []*watchCacheEvent{}
-	cacher.watchCache.eventHandler = func(event *watchCacheEvent) {
+	cacher.watchCache.config.eventHandler = func(event *watchCacheEvent) {
 		dispatchedEvents = append(dispatchedEvents, event)
 		cacher.processEvent(event)
 	}
 
 	watchers := make([]watch.Interface, 0, watchersCount)
 	for i := 0; i < watchersCount; i++ {
-		w, err := cacher.Watch(context.TODO(), "/pods/ns", storage.ListOptions{ResourceVersion: "1000", Predicate: storage.Everything})
+		initSignal := utilflowcontrol.NewInitializationSignal()
+		ctx := utilflowcontrol.WithInitializationSignal(context.Background(), initSignal)
+		w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "1000", Predicate: storage.Everything, Recursive: true})
 		if err != nil {
 			t.Fatalf("Failed to create watch: %v", err)
 		}
 		defer w.Stop()
+		initSignal.Wait()
 		watchers = append(watchers, w)
 	}
 
@@ -2062,8 +2877,13 @@ func testCachingObjects(t *testing.T, watchersCount int) {
 }
 
 func TestCachingObjects(t *testing.T) {
-	t.Run("single watcher", func(t *testing.T) { testCachingObjects(t, 1) })
-	t.Run("many watcher", func(t *testing.T) { testCachingObjects(t, 3) })
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			t.Run("single watcher", func(t *testing.T) { testCachingObjects(t, 1) })
+			t.Run("many watcher", func(t *testing.T) { testCachingObjects(t, 3) })
+		})
+	}
 }
 
 func TestCacheIntervalInvalidationStopsWatch(t *testing.T) {
@@ -2096,7 +2916,7 @@ func TestCacheIntervalInvalidationStopsWatch(t *testing.T) {
 		once.Do(invalidateCacheInterval)
 		return isValid
 	}
-	cacher.watchCache.indexValidator = indexValidator
+	cacher.watchCache.config.indexValidator = indexValidator
 
 	makePod := func(i int) *examplev1.Pod {
 		return &examplev1.Pod{
@@ -2124,6 +2944,7 @@ func TestCacheIntervalInvalidationStopsWatch(t *testing.T) {
 	w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{
 		ResourceVersion: "999",
 		Predicate:       storage.Everything,
+		Recursive:       true,
 	})
 	if err != nil {
 		t.Fatalf("Failed to create watch: %v", err)
@@ -2150,7 +2971,7 @@ func TestWaitUntilWatchCacheFreshAndForceAllEvents(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.WatchList: true,
 	})
-	forceRequestWatchProgressSupport(t)
+	cachertesting.ForceRequestWatchProgressSupport(t)
 
 	scenarios := []struct {
 		name               string
@@ -2168,6 +2989,7 @@ func TestWaitUntilWatchCacheFreshAndForceAllEvents(t *testing.T) {
 				}(),
 				SendInitialEvents: ptr.To(true),
 				ResourceVersion:   "105",
+				Recursive:         true,
 			},
 			verifyBackingStore: func(t *testing.T, s *cachertesting.MockStorage) {
 				require.NotEqual(t, 0, s.GetRequestWatchProgressCounter(), "expected store.RequestWatchProgressCounter to be > 0. It looks like watch progress wasn't requested!")
@@ -2183,6 +3005,7 @@ func TestWaitUntilWatchCacheFreshAndForceAllEvents(t *testing.T) {
 					return p
 				}(),
 				SendInitialEvents: ptr.To(true),
+				Recursive:         true,
 			},
 			backingStorage: func() *cachertesting.MockStorage {
 				hasBeenPrimed := false
@@ -2227,6 +3050,7 @@ func TestWaitUntilWatchCacheFreshAndForceAllEvents(t *testing.T) {
 					return p
 				}(),
 				SendInitialEvents: ptr.To(true),
+				Recursive:         true,
 			},
 			backingStorage: func() *cachertesting.MockStorage {
 				hasBeenPrimed := false
@@ -2320,27 +3144,6 @@ func TestWaitUntilWatchCacheFreshAndForceAllEvents(t *testing.T) {
 	}
 }
 
-type fakeStorage struct {
-	pods []example.Pod
-	storage.Interface
-}
-
-func newObjectStorage(fakePods []example.Pod) *fakeStorage {
-	return &fakeStorage{
-		pods: fakePods,
-	}
-}
-
-func (m fakeStorage) GetList(ctx context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
-	podList := listObj.(*example.PodList)
-	podList.ListMeta = metav1.ListMeta{ResourceVersion: "12345"}
-	podList.Items = m.pods
-	return nil
-}
-func (m fakeStorage) Watch(_ context.Context, _ string, _ storage.ListOptions) (watch.Interface, error) {
-	return cachertesting.NewMockWatch(), nil
-}
-
 func BenchmarkCacher_GetList(b *testing.B) {
 	testCases := []struct {
 		totalObjectNum  int
@@ -2388,14 +3191,7 @@ func BenchmarkCacher_GetList(b *testing.B) {
 				}
 
 				// build test cacher
-				store := newObjectStorage(fakePods)
-				cacher, _, err := newTestCacher(store)
-				if err != nil {
-					b.Fatalf("new cacher: %v", err)
-				}
-				defer cacher.Stop()
-				delegator := NewCacheDelegator(cacher, store)
-				defer delegator.Stop()
+				delegator := newDelegatorWithPods(b, fakePods)
 
 				// prepare result and pred
 				parsedField, err := fields.ParseSelector("spec.nodeName=node-0")
@@ -2427,6 +3223,64 @@ func BenchmarkCacher_GetList(b *testing.B) {
 	}
 }
 
+func benchmarkPods(n int) []example.Pod {
+	pods := make([]example.Pod, n)
+	for i := range pods {
+		pods[i].Namespace = "default"
+		pods[i].Name = fmt.Sprintf("pod-%d", i)
+		pods[i].ResourceVersion = strconv.Itoa(i)
+		// Give each pod ~2KB of unique payload so the benchmark operates on
+		// realistically sized objects.
+		data := make([]byte, 1024*2)
+		rand.Read(data)
+		pods[i].Spec.NodeSelector = map[string]string{
+			"key": string(data),
+		}
+	}
+	return pods
+}
+
+func newDelegatorWithPods(tb testing.TB, pods []example.Pod) *CacheDelegator {
+	store := &cachertesting.MockStorage{
+		GetListFn: func(_ context.Context, _ string, _ storage.ListOptions, listObj runtime.Object) error {
+			podList := listObj.(*example.PodList)
+			podList.ListMeta = metav1.ListMeta{ResourceVersion: "12345"}
+			podList.Items = pods
+			return nil
+		},
+		GetRVFn: func(_ context.Context) (uint64, error) { return 12345, nil },
+	}
+	cacher, _, err := newTestCacher(store)
+	if err != nil {
+		tb.Fatalf("new cacher: %v", err)
+	}
+	tb.Cleanup(cacher.Stop)
+	delegator := NewCacheDelegator(cacher, store)
+	tb.Cleanup(delegator.Stop)
+	return delegator
+}
+
+func BenchmarkCacher_GetList_AllPods(b *testing.B) {
+	totalObjectNum := 10_000
+	delegator := newDelegatorWithPods(b, benchmarkPods(totalObjectNum))
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result := &example.PodList{}
+		err := delegator.GetList(context.TODO(), "/pods/", storage.ListOptions{
+			Predicate:       storage.Everything,
+			Recursive:       true,
+			ResourceVersion: "12345",
+		}, result)
+		if err != nil {
+			b.Fatalf("GetList cache: %v", err)
+		}
+		if len(result.Items) != totalObjectNum {
+			b.Fatalf("expect %d but got %d", totalObjectNum, len(result.Items))
+		}
+	}
+}
+
 // TestWatchListIsSynchronisedWhenNoEventsFromStoreReceived makes sure that
 // a bookmark event will be delivered even if the cacher has not received an event.
 func TestWatchListIsSynchronisedWhenNoEventsFromStoreReceived(t *testing.T) {
@@ -2441,6 +3295,7 @@ func TestWatchListIsSynchronisedWhenNoEventsFromStoreReceived(t *testing.T) {
 	opts := storage.ListOptions{
 		Predicate:         pred,
 		SendInitialEvents: ptr.To(true),
+		Recursive:         true,
 	}
 	w, err := cacher.Watch(context.Background(), "/pods/ns", opts)
 	require.NoError(t, err, "failed to create watch: %v")
@@ -2456,6 +3311,185 @@ func TestWatchListIsSynchronisedWhenNoEventsFromStoreReceived(t *testing.T) {
 	}, true)
 }
 
+func TestStartDispatchingSelectsWatchers(t *testing.T) {
+	nodeNameTrigger := &indexedTriggerFunc{
+		indexName:   "spec.nodeName",
+		indexerFunc: func(obj runtime.Object) string { return obj.(*example.Pod).Spec.NodeName },
+	}
+	podOnNode := func(nodeName string) *example.Pod {
+		return &example.Pod{Spec: example.PodSpec{NodeName: nodeName}}
+	}
+
+	scenarios := []struct {
+		name           string
+		indexedTrigger *indexedTriggerFunc
+		event          *watchCacheEvent
+		expected       []string
+	}{
+		{
+			name:           "namespaced object, trigger value unchanged",
+			indexedTrigger: nodeNameTrigger,
+			event: &watchCacheEvent{
+				Type:       watch.Modified,
+				Object:     podOnNode("node-a"),
+				PrevObject: podOnNode("node-a"),
+				ObjFields:  fields.Set{"metadata.namespace": "ns", "metadata.name": "pod"},
+			},
+			expected: []string{"ns/pod", "ns/", "/pod", "/", "node-a"},
+		},
+		{
+			name:           "namespaced object, trigger value changed",
+			indexedTrigger: nodeNameTrigger,
+			event: &watchCacheEvent{
+				Type:       watch.Modified,
+				Object:     podOnNode("node-a"),
+				PrevObject: podOnNode("node-b"),
+				ObjFields:  fields.Set{"metadata.namespace": "ns", "metadata.name": "pod"},
+			},
+			expected: []string{"ns/pod", "ns/", "/pod", "/", "node-a", "node-b"},
+		},
+		{
+			name:           "cluster-scoped object",
+			indexedTrigger: nodeNameTrigger,
+			event: &watchCacheEvent{
+				Type:      watch.Added,
+				Object:    podOnNode("node-c"),
+				ObjFields: fields.Set{"metadata.name": "pod"},
+			},
+			expected: []string{"/pod", "/", "node-c"},
+		},
+		{
+			name:           "no name field",
+			indexedTrigger: nodeNameTrigger,
+			event: &watchCacheEvent{
+				Type:      watch.Added,
+				Object:    podOnNode("node-without-watcher"),
+				ObjFields: fields.Set{"metadata.namespace": "ns"},
+			},
+			expected: []string{"ns/", "/"},
+		},
+		{
+			name: "trigger not supported",
+			event: &watchCacheEvent{
+				Type:      watch.Added,
+				Object:    podOnNode("node-a"),
+				ObjFields: fields.Set{"metadata.namespace": "ns", "metadata.name": "pod"},
+			},
+			expected: []string{"ns/pod", "ns/", "/pod", "/", "node-a", "node-b", "node-c"},
+		},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			cacher := &Cacher{
+				indexedTrigger: scenario.indexedTrigger,
+				watchers: indexedWatchers{
+					scopeWatchers: map[namespacedName]watchersMap{},
+					indexWatchers: map[string]watchersMap{},
+				},
+			}
+			// Two watchers per key, so the test catches a key that yields only one of its watchers.
+			number := 0
+			for _, scope := range []namespacedName{
+				{namespace: "ns", name: "pod"}, {namespace: "ns"}, {name: "pod"}, {},
+				{namespace: "other-ns", name: "pod"}, {namespace: "ns", name: "other-pod"}, {namespace: "other-ns"}, {name: "other-pod"},
+			} {
+				for range 2 {
+					cacher.watchers.addWatcher(&cacheWatcher{id: number, identifier: scope.namespace + "/" + scope.name, selector: watchSelector{scope: scope}})
+					number++
+				}
+			}
+			for _, value := range []string{"node-a", "node-b", "node-c"} {
+				for range 2 {
+					cacher.watchers.addWatcher(&cacheWatcher{id: number, identifier: value, selector: watchSelector{indexValue: &value}})
+					number++
+				}
+			}
+
+			cacher.startDispatching(scenario.event)
+			defer cacher.finishDispatching()
+
+			var selected []string
+			for _, w := range cacher.watchersBuffer {
+				selected = append(selected, w.identifier)
+			}
+			require.ElementsMatch(t, slices.Concat(scenario.expected, scenario.expected), selected)
+
+			triggerValues, triggerSupported := cacher.triggerValuesThreadUnsafe(scenario.event)
+			count := 0
+			for range cacher.watchers.allMatchingWatchers(scenario.event.ObjFields["metadata.namespace"], scenario.event.ObjFields["metadata.name"], triggerValues, triggerSupported) {
+				count++
+				break
+			}
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
+func TestForEachSelectionKey(t *testing.T) {
+	scenarios := []struct {
+		name             string
+		namespace        string
+		objName          string
+		triggerValues    []string
+		triggerSupported bool
+		expected         []string
+	}{
+		{
+			name:             "namespace and name",
+			namespace:        "ns",
+			objName:          "pod",
+			triggerValues:    []string{"node-a"},
+			triggerSupported: true,
+			expected:         []string{"scope ns/pod", "scope ns/", "scope /pod", "scope /", "index value node-a"},
+		},
+		{
+			name:             "namespace only",
+			namespace:        "ns",
+			triggerValues:    []string{"node-a"},
+			triggerSupported: true,
+			expected:         []string{"scope ns/", "scope /", "index value node-a"},
+		},
+		{
+			name:             "name only",
+			objName:          "pod",
+			triggerValues:    []string{"node-a"},
+			triggerSupported: true,
+			expected:         []string{"scope /pod", "scope /", "index value node-a"},
+		},
+		{
+			name:             "neither namespace nor name",
+			triggerSupported: true,
+			expected:         []string{"scope /"},
+		},
+		{
+			name:             "trigger value changed",
+			namespace:        "ns",
+			objName:          "pod",
+			triggerValues:    []string{"node-a", "node-b"},
+			triggerSupported: true,
+			expected:         []string{"scope ns/pod", "scope ns/", "scope /pod", "scope /", "index value node-a", "index value node-b"},
+		},
+		{
+			// The fan-out ignores trigger values, if any.
+			name:          "trigger not supported",
+			namespace:     "ns",
+			objName:       "pod",
+			triggerValues: []string{"node-a"},
+			expected:      []string{"scope ns/pod", "scope ns/", "scope /pod", "scope /", "all index values"},
+		},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			var calls []string
+			forEachSelectionKey(scenario.namespace, scenario.objName, scenario.triggerValues, scenario.triggerSupported,
+				func(scope namespacedName) { calls = append(calls, "scope "+scope.namespace+"/"+scope.name) },
+				func(indexValue string) { calls = append(calls, "index value "+indexValue) },
+				func() { calls = append(calls, "all index values") })
+			require.Equal(t, scenario.expected, calls)
+		})
+	}
+}
+
 func TestForgetWatcher(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
@@ -2466,8 +3500,8 @@ func TestForgetWatcher(t *testing.T) {
 		cacher.Lock()
 		defer cacher.Unlock()
 
-		require.Len(t, cacher.watchers.allWatchers, expectedWatchersCounter)
-		require.Len(t, cacher.watchers.valueWatchers, expectedValueWatchersCounter)
+		require.Len(t, cacher.watchers.scopeWatchers, expectedWatchersCounter)
+		require.Len(t, cacher.watchers.indexWatchers, expectedValueWatchersCounter)
 	}
 	assertCacherInternalState(0, 0)
 
@@ -2479,20 +3513,25 @@ func TestForgetWatcher(t *testing.T) {
 	}
 	w := newCacheWatcher(
 		0,
-		func(_ string, _ labels.Set, _ fields.Set, _ runtime.Object) bool { return true },
+		filterAny,
 		nil,
 		storage.APIObjectVersioner{},
 		testingclock.NewFakeClock(time.Now()).Now().Add(2*time.Minute),
 		true,
 		schema.GroupResource{Resource: "pods"},
+		metrics.NewNoopWatcherMetricsObservers(),
+		testingclock.NewFakeClock(time.Now()),
 		"1",
+		watchSelector{},
+		0,
+		nil,
 	)
-	forgetWatcherFn = forgetWatcher(cacher, w, 0, namespacedName{}, "", false)
+	forgetWatcherFn = forgetWatcher(cacher, w)
 	addWatcher := func(w *cacheWatcher) {
 		cacher.Lock()
 		defer cacher.Unlock()
 
-		cacher.watchers.addWatcher(w, 0, namespacedName{}, "", false)
+		cacher.watchers.addWatcher(w)
 	}
 
 	addWatcher(w)
@@ -2505,6 +3544,144 @@ func TestForgetWatcher(t *testing.T) {
 	forgetWatcherWrapped(false)
 	assertCacherInternalState(0, 0)
 	require.Equal(t, 2, forgetCounter)
+}
+
+// stopDuringDispatchBudget calls stop when dispatchEvent takes its time budget:
+// the dispatch has started and a watcher is blocked on a full input channel.
+// It grants no time, so the dispatch closes the blocked watcher right after
+// stop. It closes done when the dispatch returns the budget, which is after
+// that close. It serves one blocked dispatch.
+type stopDuringDispatchBudget struct {
+	stop func()
+	done chan struct{}
+}
+
+func (b *stopDuringDispatchBudget) takeAvailable() time.Duration {
+	b.stop()
+	return 0
+}
+
+func (b *stopDuringDispatchBudget) returnUnused(_ time.Duration) {
+	close(b.done)
+}
+
+// TestWatchListStopDuringDispatch verifies that the watcher goroutine ends.
+// A watch-list watcher has received its initial-events-end bookmark but not
+// sent it, because the client does not read. A dispatch blocks on the
+// watcher, the watcher may be stopped, and the dispatch then closes the watcher
+// for unresponsiveness in draining mode. A stop must stay final. After a client
+// Stop, a draining close would leave the watcher goroutine waiting forever to
+// send to a client that is gone.
+func TestWatchListStopDuringDispatch(t *testing.T) {
+	// Exercises dispatchTimeoutBudget, which is unused when WatchCacheStallResume is enabled.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, false)
+	cachertesting.ForceRequestWatchProgressSupport(t)
+	// Only this goroutine counts. Etcd clients of earlier tests can start
+	// goroutines at any time, so goleak may report those as well.
+	const watcherGoroutine = "cacher.(*cacheWatcher).process"
+
+	scenarios := []struct {
+		name   string
+		stop   func(cacher *Cacher, w watch.Interface)
+		drains bool
+	}{
+		{
+			name: "client Stop",
+			stop: func(_ *Cacher, w watch.Interface) { w.Stop() },
+		},
+		{
+			// It asks for an immediate stop, which must not become a drain.
+			name: "terminateAllWatchers",
+			stop: func(cacher *Cacher, _ watch.Interface) { cacher.terminateAllWatchers() },
+		},
+		{
+			// Nothing stops the watcher, so the dispatch closes it in draining
+			// mode and the client still gets the bookmark.
+			name:   "no stop",
+			stop:   func(_ *Cacher, _ watch.Interface) {},
+			drains: true,
+		},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			ignoreRunning := goleak.IgnoreCurrent()
+
+			makePod := func(rv int) *example.Pod {
+				return &example.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name:            fmt.Sprintf("pod-%d", rv),
+					Namespace:       "ns",
+					ResourceVersion: strconv.Itoa(rv),
+				}}
+			}
+			// More initial events than the result channel holds block the
+			// watcher goroutine before it reads its input channel.
+			const initialEvents = minWatchChanSize + 2
+			backingStorage := &cachertesting.MockStorage{
+				GetListFn: func(_ context.Context, _ string, _ storage.ListOptions, listObj runtime.Object) error {
+					podList := listObj.(*example.PodList)
+					podList.ListMeta = metav1.ListMeta{ResourceVersion: "100"}
+					for rv := 1; rv <= initialEvents; rv++ {
+						podList.Items = append(podList.Items, *makePod(rv))
+					}
+					return nil
+				},
+			}
+			// On a fake clock the cacher sends bookmarks only when the test steps it.
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			cacher, _, err := newTestCacherWithoutSyncing(backingStorage, fakeClock)
+			require.NoError(t, err)
+			require.NoError(t, cacher.Wait(context.Background()))
+
+			pred := storage.Everything
+			pred.AllowWatchBookmarks = true
+			// The client never reads from this watcher.
+			w, err := cacher.Watch(context.Background(), "/pods/ns", storage.ListOptions{
+				ResourceVersion:   "100",
+				SendInitialEvents: new(true),
+				Predicate:         pred,
+				Recursive:         true,
+			})
+			require.NoError(t, err)
+			// A bookmark that is received but not sent makes the dispatch close
+			// the watcher in draining mode.
+			require.NoError(t, wait.PollUntilContextTimeout(context.Background(), 10*time.Millisecond, wait.ForeverTestTimeout, true, func(_ context.Context) (bool, error) {
+				fakeClock.Step(2 * time.Second)
+				return w.(*cacheWatcher).wasBookmarkAfterRvReceived(), nil
+			}))
+			require.False(t, w.(*cacheWatcher).wasBookmarkAfterRvSent())
+
+			budget := &stopDuringDispatchBudget{stop: func() { scenario.stop(cacher, w) }, done: make(chan struct{})}
+			cacher.dispatchTimeoutBudget = budget
+			// Events fill the input channel of w until a dispatch blocks on it.
+			timeout := time.After(wait.ForeverTestTimeout)
+		fill:
+			for rv := 101; ; rv++ {
+				select {
+				case <-budget.done:
+					break fill
+				case <-timeout:
+					t.Fatal("no dispatch blocked on the watcher")
+				default:
+					require.NoError(t, cacher.watchCache.Add(makePod(rv)))
+				}
+			}
+
+			cacher.Stop()
+			if scenario.drains {
+				bookmarks := 0
+				for event := range w.ResultChan() {
+					if event.Type == watch.Bookmark {
+						bookmarks++
+					}
+				}
+				require.Positive(t, bookmarks, "the watcher did not drain")
+				return
+			}
+			if err := goleak.Find(ignoreRunning); err != nil {
+				require.NotContains(t, err.Error(), watcherGoroutine)
+			}
+		})
+	}
 }
 
 // TestGetWatchCacheResourceVersion test the following cases:
@@ -2668,205 +3845,6 @@ func TestGetWatchCacheResourceVersion(t *testing.T) {
 	}
 }
 
-// TestGetBookmarkAfterResourceVersionLockedFunc test the following cases:
-//
-// +-----------------+---------------------+-----------------------+
-// | ResourceVersion | AllowWatchBookmarks | SendInitialEvents     |
-// +=================+=====================+=======================+
-// | Unset           | true/false          | nil/true/false        |
-// | 0               | true/false          | nil/true/false        |
-// | 95             | true/false          | nil/true/false         |
-// +-----------------+---------------------+-----------------------+
-// where:
-// - false indicates the value of the param was set to "false" by a test case
-// - true  indicates the value of the param was set to "true" by a test case
-func TestGetBookmarkAfterResourceVersionLockedFunc(t *testing.T) {
-	listOptions := func(allowBookmarks bool, sendInitialEvents *bool, rv string) storage.ListOptions {
-		p := storage.Everything
-		p.AllowWatchBookmarks = allowBookmarks
-
-		opts := storage.ListOptions{}
-		opts.Predicate = p
-		opts.SendInitialEvents = sendInitialEvents
-		opts.ResourceVersion = rv
-		return opts
-	}
-
-	scenarios := []struct {
-		name                      string
-		opts                      storage.ListOptions
-		requiredResourceVersion   int
-		watchCacheResourceVersion int
-
-		expectedBookmarkResourceVersion int
-	}{
-		// +-----------------+---------------------+-----------------------+
-		// | ResourceVersion | AllowWatchBookmarks | SendInitialEvents     |
-		// +=================+=====================+=======================+
-		// | Unset           | true/false          | nil/true/false        |
-		// +-----------------+---------------------+-----------------------+
-		{
-			name:                            "RV=unset, allowWatchBookmarks=true, sendInitialEvents=nil",
-			opts:                            listOptions(true, nil, ""),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=unset, allowWatchBookmarks=true, sendInitialEvents=true",
-			opts:                            listOptions(true, ptr.To(true), ""),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 100,
-		},
-		{
-			name:                            "RV=unset, allowWatchBookmarks=true, sendInitialEvents=false",
-			opts:                            listOptions(true, ptr.To(false), ""),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=unset, allowWatchBookmarks=false, sendInitialEvents=nil",
-			opts:                            listOptions(false, nil, ""),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=unset, allowWatchBookmarks=false, sendInitialEvents=true",
-			opts:                            listOptions(false, ptr.To(true), ""),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=unset, allowWatchBookmarks=false, sendInitialEvents=false",
-			opts:                            listOptions(false, ptr.To(false), ""),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		// +-----------------+---------------------+-----------------------+
-		// | ResourceVersion | AllowWatchBookmarks | SendInitialEvents     |
-		// +=================+=====================+=======================+
-		// | 0               | true/false          | nil/true/false        |
-		// +-----------------+---------------------+-----------------------+
-		{
-			name:                            "RV=0, allowWatchBookmarks=true, sendInitialEvents=nil",
-			opts:                            listOptions(true, nil, "0"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=0, allowWatchBookmarks=true, sendInitialEvents=true",
-			opts:                            listOptions(true, ptr.To(true), "0"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 99,
-		},
-		{
-			name:                            "RV=0, allowWatchBookmarks=true, sendInitialEvents=false",
-			opts:                            listOptions(true, ptr.To(false), "0"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=0, allowWatchBookmarks=false, sendInitialEvents=nil",
-			opts:                            listOptions(false, nil, "0"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=0, allowWatchBookmarks=false, sendInitialEvents=true",
-			opts:                            listOptions(false, ptr.To(true), "0"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=0, allowWatchBookmarks=false, sendInitialEvents=false",
-			opts:                            listOptions(false, ptr.To(false), "0"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		// +-----------------+---------------------+-----------------------+
-		// | ResourceVersion | AllowWatchBookmarks | SendInitialEvents     |
-		// +=================+=====================+=======================+
-		// | 95             | true/false          | nil/true/false         |
-		// +-----------------+---------------------+-----------------------+
-		{
-			name:                            "RV=95, allowWatchBookmarks=true, sendInitialEvents=nil",
-			opts:                            listOptions(true, nil, "95"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=95, allowWatchBookmarks=true, sendInitialEvents=true",
-			opts:                            listOptions(true, ptr.To(true), "95"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 95,
-		},
-		{
-			name:                            "RV=95, allowWatchBookmarks=true, sendInitialEvents=false",
-			opts:                            listOptions(true, ptr.To(false), "95"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=95, allowWatchBookmarks=false, sendInitialEvents=nil",
-			opts:                            listOptions(false, nil, "95"),
-			requiredResourceVersion:         100,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=95, allowWatchBookmarks=false, sendInitialEvents=true",
-			opts:                            listOptions(false, ptr.To(true), "95"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-		{
-			name:                            "RV=95, allowWatchBookmarks=false, sendInitialEvents=false",
-			opts:                            listOptions(false, ptr.To(false), "95"),
-			requiredResourceVersion:         0,
-			watchCacheResourceVersion:       99,
-			expectedBookmarkResourceVersion: 0,
-		},
-	}
-	for _, scenario := range scenarios {
-		t.Run(scenario.name, func(t *testing.T) {
-			backingStorage := &cachertesting.MockStorage{}
-			cacher, _, err := newTestCacher(backingStorage)
-			require.NoError(t, err, "couldn't create cacher")
-
-			defer cacher.Stop()
-
-			cacher.watchCache.UpdateResourceVersion(fmt.Sprintf("%d", scenario.watchCacheResourceVersion))
-			parsedResourceVersion := 0
-			if len(scenario.opts.ResourceVersion) > 0 {
-				parsedResourceVersion, err = strconv.Atoi(scenario.opts.ResourceVersion)
-				require.NoError(t, err)
-			}
-
-			getBookMarkFn, err := cacher.getBookmarkAfterResourceVersionLockedFunc(uint64(parsedResourceVersion), uint64(scenario.requiredResourceVersion), scenario.opts)
-			require.NoError(t, err)
-			cacher.watchCache.RLock()
-			defer cacher.watchCache.RUnlock()
-			getBookMarkResourceVersion := getBookMarkFn()
-			require.Equal(t, uint64(scenario.expectedBookmarkResourceVersion), getBookMarkResourceVersion, "received unexpected ResourceVersion")
-		})
-	}
-}
-
 func TestComputeListLimit(t *testing.T) {
 	scenarios := []struct {
 		name          string
@@ -2924,30 +3902,16 @@ func TestComputeListLimit(t *testing.T) {
 	}
 }
 
-// TODO(p0lyn0mial): forceRequestWatchProgressSupport inits the storage layer
-// so that tests that require storage.RequestWatchProgress pass
-//
-// In the future we could have a function that would allow for setting the feature
-// only for duration of a test.
-func forceRequestWatchProgressSupport(t *testing.T) {
-	if etcdfeature.DefaultFeatureSupportChecker.Supports(storage.RequestWatchProgress) {
-		return
-	}
-
-	server, _ := newEtcdTestStorage(t, etcd3testing.PathPrefix())
-	defer server.Terminate(t)
-	if err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, wait.ForeverTestTimeout, true, func(_ context.Context) (bool, error) {
-		return etcdfeature.DefaultFeatureSupportChecker.Supports(storage.RequestWatchProgress), nil
-	}); err != nil {
-		t.Fatalf("failed to wait for required %v storage feature to initialize", storage.RequestWatchProgress)
-	}
-}
-
 func TestListIndexer(t *testing.T) {
-	ctx, cacher, terminate := testSetup(t, withNodeNameAndNamespaceIndex)
-	t.Cleanup(terminate)
+	backingStorage := &cachertesting.MockStorage{}
+	cacher, _, err := newTestCacherWithIndexers(backingStorage, podIndexers())
+	if err != nil {
+		t.Fatalf("Couldn't create cacher: %v", err)
+	}
+	defer cacher.Stop()
 	tests := []struct {
 		name               string
+		requestedName      string
 		requestedNamespace string
 		recursive          bool
 		fieldSelector      fields.Selector
@@ -2993,7 +3957,7 @@ func TestListIndexer(t *testing.T) {
 			name:               "request with namespace, field selector with non-matched metadata.namespace",
 			requestedNamespace: "namespace",
 			recursive:          true,
-			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=namespace"),
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=other"),
 		},
 		{
 			name:               "request with namespace, field selector with spec.nodename",
@@ -3045,19 +4009,129 @@ func TestListIndexer(t *testing.T) {
 		{
 			name:               "request with namespace, with field selector metadata.name",
 			requestedNamespace: "namespace",
+			recursive:          true,
 			fieldSelector:      fields.ParseSelectorOrDie("metadata.name=name"),
 		},
 		{
 			name:               "request with namespace, with field selector metadata.name and metadata.namespace",
 			requestedNamespace: "namespace",
+			recursive:          true,
 			fieldSelector: fields.SelectorFromSet(fields.Set{
 				"metadata.name":      "name",
 				"metadata.namespace": "namespace",
 			}),
 		},
 		{
+			name:               "request with namespace, with field selector metadata.name and non-matched metadata.namespace",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "other",
+			}),
+		},
+		{
 			name:               "request with namespace, with field selector metadata.name, metadata.namespace and spec.nodename",
 			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "namespace",
+				"spec.nodeName":      "node",
+			}),
+			indexFields: []string{"spec.nodeName"},
+			expectIndex: "f:spec.nodeName",
+		},
+		{
+			name:               "request with namespace, with field selector metadata.name, metadata.namespace, and with spec.nodename to filter out",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.AndSelectors(
+				fields.ParseSelectorOrDie("spec.nodeName!=node"),
+				fields.SelectorFromSet(fields.Set{"metadata.name": "name", "metadata.namespace": "namespace"}),
+			),
+			indexFields: []string{"spec.nodeName"},
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, without field selector",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.Everything(),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, field selector with matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=namespace"),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, field selector with non-matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=other"),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector matched metadata.name",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.name=name"),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector matched metadata.name and matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "namespace",
+			}),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector matched metadata.name and non-matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "other",
+			}),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector non-matched metadata.name",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.name=other"),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector non-matched metadata.name and matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "other",
+				"metadata.namespace": "namespace",
+			}),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector non-matched metadata.name and non-matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "other",
+				"metadata.namespace": "other",
+			}),
+		},
+		{
+			name:               "non-recursive, request with name, request with namespace, with field selector metadata.name, metadata.namespace and spec.nodename",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          false,
 			fieldSelector: fields.SelectorFromSet(fields.Set{
 				"metadata.name":      "name",
 				"metadata.namespace": "namespace",
@@ -3066,19 +4140,168 @@ func TestListIndexer(t *testing.T) {
 			indexFields: []string{"spec.nodeName"},
 		},
 		{
-			name:               "request with namespace, with field selector metadata.name, metadata.namespace, and with spec.nodename to filter out",
+			name:               "non-recursive, request with name, request with namespace, with field selector metadata.name, metadata.namespace, and with spec.nodename to filter out",
+			requestedName:      "name",
 			requestedNamespace: "namespace",
+			recursive:          false,
 			fieldSelector: fields.AndSelectors(
 				fields.ParseSelectorOrDie("spec.nodeName!=node"),
 				fields.SelectorFromSet(fields.Set{"metadata.name": "name", "metadata.namespace": "namespace"}),
 			),
 			indexFields: []string{"spec.nodeName"},
 		},
+		{
+			name:               "recursive, request with name, request with namespace, without field selector",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector:      fields.Everything(),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, field selector with matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=namespace"),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, field selector with non-matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=other"),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, with field selector matched metadata.name",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.name=name"),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, with field selector matched metadata.name and matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "namespace",
+			}),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, with field selector matched metadata.name and non-matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "other",
+			}),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, with field selector non-matched metadata.name",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.name=other"),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, with field selector non-matched metadata.name and matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "other",
+				"metadata.namespace": "namespace",
+			}),
+		},
+		{
+			name:               "recursive, request with name, request with namespace, with field selector non-matched metadata.name and non-matched metadata.namespace",
+			requestedName:      "name",
+			requestedNamespace: "namespace",
+			recursive:          true,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "other",
+				"metadata.namespace": "other",
+			}),
+		},
+		{
+			name:          "non-recursive, request without namespace, without field selector",
+			recursive:     false,
+			fieldSelector: fields.Everything(),
+		},
+		{
+			name:          "non-recursive, request without namespace, field selector with metadata.namespace",
+			recursive:     false,
+			fieldSelector: fields.ParseSelectorOrDie("metadata.namespace=namespace"),
+		},
+		{
+			name:          "non-recursive, request without namespace, field selector with metadata.name",
+			recursive:     false,
+			fieldSelector: fields.ParseSelectorOrDie("metadata.name=name"),
+		},
+		{
+			name:      "non-recursive, request without namespace, field selector with metadata.name and metadata.namespace",
+			recursive: false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "namespace",
+			}),
+		},
+		{
+			name:               "non-recursive, request with namespace, without field selector",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.Everything(),
+		},
+		{
+			name:               "non-recursive, request with namespace, field selector with matched metadata.namespace",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=namespace"),
+		},
+		{
+			name:               "non-recursive, request with namespace, field selector with non-matched metadata.namespace",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.namespace=other"),
+		},
+		{
+			name:               "non-recursive, request with namespace, with field selector metadata.name",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector:      fields.ParseSelectorOrDie("metadata.name=name"),
+		},
+		{
+			name:               "non-recursive, request with namespace, with field selector metadata.name and matched metadata.namespace",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "namespace",
+			}),
+		},
+		{
+			name:               "non-recursive, request with namespace, with field selector metadata.name and non-matched metadata.namespace",
+			requestedNamespace: "namespace",
+			recursive:          false,
+			fieldSelector: fields.SelectorFromSet(fields.Set{
+				"metadata.name":      "name",
+				"metadata.namespace": "other",
+			}),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pred := storagetesting.CreatePodPredicate(tt.fieldSelector, true, tt.indexFields)
-			_, usedIndex, err := cacher.cacher.watchCache.WaitUntilFreshAndGetList(ctx, "/pods/"+tt.requestedNamespace, storage.ListOptions{Predicate: pred, Recursive: tt.recursive})
+			path := "/pods/"
+			if tt.requestedNamespace != "" {
+				path += tt.requestedNamespace
+				if tt.requestedName != "" {
+					path += "/" + tt.requestedName
+				}
+			}
+			_, usedIndex, err := cacher.watchCache.WaitUntilFreshAndGetList(context.Background(), path, storage.ListOptions{Predicate: pred, Recursive: tt.recursive})
 			if err != nil {
 				t.Errorf("Unexpected error: %v", err)
 			}
@@ -3148,65 +4371,6 @@ func TestWatchListSemanticsSimple(t *testing.T) {
 	}
 }
 
-type fakeIndexer struct {
-}
-
-func (f fakeIndexer) Add(obj interface{}) error    { return nil }
-func (f fakeIndexer) Update(obj interface{}) error { return nil }
-func (f fakeIndexer) Delete(obj interface{}) error { return nil }
-func (f fakeIndexer) Clone() store.Snapshot        { return f }
-func (f fakeIndexer) ByIndex(indexName string, indexedValue string) ([]interface{}, error) {
-	return nil, nil
-}
-
-func (f fakeIndexer) Get(obj interface{}) (item interface{}, exists bool, err error) {
-	return nil, false, nil
-}
-
-func (f fakeIndexer) GetByKey(key string) (item interface{}, exists bool, err error) {
-	return nil, false, nil
-}
-
-func (f fakeIndexer) List() []interface{} {
-	return nil
-}
-
-func (f fakeIndexer) ListKeys() []string {
-	return nil
-}
-
-func (f fakeIndexer) Replace([]interface{}, string) error {
-	return nil
-}
-func (f fakeIndexer) OrderedListPrefix(prefixKey, continueKey string) ([]interface{}, error) {
-	return nil, nil
-}
-func (f fakeIndexer) Count(prefixKey, continueKey string) int { return 0 }
-
-type fakeSnapshotter struct {
-	getLessOrEqual func(rv uint64) (store.Snapshot, bool)
-}
-
-var _ store.Snapshotter = (*fakeSnapshotter)(nil)
-
-func (f *fakeSnapshotter) Reset() {}
-func (f *fakeSnapshotter) GetLessOrEqual(rv uint64) (store.Snapshot, bool) {
-	if f.getLessOrEqual == nil {
-		return nil, false
-	}
-	return f.getLessOrEqual(rv)
-}
-func (f *fakeSnapshotter) Add(rv uint64, indexer store.Indexer) {}
-func (f *fakeSnapshotter) RemoveLess(rv uint64)                 {}
-func (f *fakeSnapshotter) Len() int {
-	return 0
-}
-func (f *fakeSnapshotter) Latest() (store.Snapshot, bool) {
-	return nil, false
-}
-
-// --- Sharding unit tests for filterWithAttrsAndPrefixFunction ---
-
 // selectorIncludingUID builds a shard selector whose range contains the hash of uid.
 func selectorIncludingUID(uid string) sharding.Selector {
 	hash := "0x" + sharding.HashField(uid)
@@ -3268,9 +4432,9 @@ func TestFilterWithAttrsAndPrefixFunction_ShardMatchAndLabels(t *testing.T) {
 		ShardSelector: selectorIncludingUID(uid),
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if !filter("/pods/default/pod1", labels.Set{"app": "web"}, fields.Set{"metadata.name": "pod1", "metadata.namespace": "default"}, pod) {
+	if !filter.filterWithAttrsAndPrefix("/pods/default/pod1", labels.Set{"app": "web"}, fields.Set{"metadata.name": "pod1", "metadata.namespace": "default"}, pod) {
 		t.Error("expected filter to match: shard matches and labels match")
 	}
 }
@@ -3287,29 +4451,48 @@ func TestFilterWithAttrsAndPrefixFunction_ShardMatchButLabelMismatch(t *testing.
 		ShardSelector: selectorIncludingUID(uid),
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if filter("/pods/default/pod2", labels.Set{"app": "api"}, fields.Set{"metadata.name": "pod2", "metadata.namespace": "default"}, pod) {
+	if filter.filterWithAttrsAndPrefix("/pods/default/pod2", labels.Set{"app": "api"}, fields.Set{"metadata.name": "pod2", "metadata.namespace": "default"}, pod) {
 		t.Error("expected filter to reject: shard matches but labels don't")
 	}
 }
 
 func TestFilterWithAttrsAndPrefixFunction_ShardMismatch(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ShardedListAndWatch, true)
+	registry := k8smetrics.NewKubeRegistry()
+	metrics.WatchFilteredEventsTotal.Reset()
+	require.NoError(t, registry.Register(metrics.WatchFilteredEventsTotal))
+
 	uid := "test-uid-3"
 	pod := makeExamplePod("pod3", "default", uid, map[string]string{"app": "web"})
 	gr := schema.GroupResource{Resource: "pods"}
 
 	pred := storage.SelectionPredicate{
-		Label:         labels.Everything(),
+		Label:         labels.SelectorFromSet(labels.Set{"app": "web"}),
 		Field:         fields.Everything(),
 		ShardSelector: selectorExcludingUID(uid),
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if filter("/pods/default/pod3", labels.Set{"app": "web"}, fields.Set{"metadata.name": "pod3", "metadata.namespace": "default"}, pod) {
+	if filter.filterWithAttrsAndPrefix("/pods/default/pod3", labels.Set{"app": "api"}, fields.Set{"metadata.name": "pod3", "metadata.namespace": "default"}, pod) {
+		t.Error("expected filter to reject: neither labels nor shard match")
+	}
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(""), "apiserver_watch_filtered_events_total"); err != nil {
+		t.Errorf("expected no shard-filtered metric when label selector rejects first: %v", err)
+	}
+
+	if filter.filterWithAttrsAndPrefix("/pods/default/pod3", labels.Set{"app": "web"}, fields.Set{"metadata.name": "pod3", "metadata.namespace": "default"}, pod) {
 		t.Error("expected filter to reject: shard does not match")
+	}
+	expectedMetric := `
+# HELP apiserver_watch_filtered_events_total [ALPHA] Counter of events filtered out by shard selector during watch dispatch, broken by resource type.
+# TYPE apiserver_watch_filtered_events_total counter
+apiserver_watch_filtered_events_total{group="",resource="pods"} 1
+`
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(expectedMetric), "apiserver_watch_filtered_events_total"); err != nil {
+		t.Errorf("unexpected metric error: %v", err)
 	}
 }
 
@@ -3323,9 +4506,9 @@ func TestFilterWithAttrsAndPrefixFunction_NilShardSelector(t *testing.T) {
 		Field:    fields.Everything(),
 		GetAttrs: storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if !filter("/pods/default/pod4", labels.Set{"app": "web"}, fields.Set{"metadata.name": "pod4", "metadata.namespace": "default"}, pod) {
+	if !filter.filterWithAttrsAndPrefix("/pods/default/pod4", labels.Set{"app": "web"}, fields.Set{"metadata.name": "pod4", "metadata.namespace": "default"}, pod) {
 		t.Error("expected filter to match: nil ShardSelector should pass everything through")
 	}
 }
@@ -3340,9 +4523,9 @@ func TestFilterWithAttrsAndPrefixFunction_EverythingSelector(t *testing.T) {
 		ShardSelector: sharding.Everything(),
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if !filter("/pods/default/pod5", labels.Set{}, fields.Set{"metadata.name": "pod5", "metadata.namespace": "default"}, pod) {
+	if !filter.filterWithAttrsAndPrefix("/pods/default/pod5", labels.Set{}, fields.Set{"metadata.name": "pod5", "metadata.namespace": "default"}, pod) {
 		t.Error("expected filter to match: Everything() selector should pass all objects")
 	}
 }
@@ -3358,9 +4541,9 @@ func TestFilterWithAttrsAndPrefixFunction_WrongPrefix(t *testing.T) {
 		ShardSelector: selectorIncludingUID(uid),
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if filter("/configmaps/default/cm1", nil, nil, pod) {
+	if filter.filterWithAttrsAndPrefix("/configmaps/default/cm1", nil, nil, pod) {
 		t.Error("expected filter to reject: key prefix doesn't match")
 	}
 }
@@ -3380,9 +4563,9 @@ func TestFilterWithAttrsAndPrefixFunction_ShardErrorDropsEvent(t *testing.T) {
 		}),
 		GetAttrs: storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if filter("/pods/default/pod-err", nil, nil, obj) {
+	if filter.filterWithAttrsAndPrefix("/pods/default/pod-err", nil, nil, obj) {
 		t.Error("expected filter to reject: shard matching should fail on unstructured object")
 	}
 }
@@ -3406,9 +4589,9 @@ func TestFilterWithAttrsAndPrefixFunction_NamespaceSharding(t *testing.T) {
 		ShardSelector: sel,
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if !filter("/pods/my-namespace/pod-ns", labels.Set{}, fields.Set{"metadata.name": "pod-ns", "metadata.namespace": ns}, pod) {
+	if !filter.filterWithAttrsAndPrefix("/pods/my-namespace/pod-ns", labels.Set{}, fields.Set{"metadata.name": "pod-ns", "metadata.namespace": ns}, pod) {
 		t.Error("expected filter to match: namespace-based shard selector should match")
 	}
 }
@@ -3432,9 +4615,176 @@ func TestFilterWithAttrsAndPrefixFunction_NamespaceShardingMismatch(t *testing.T
 		ShardSelector: sel,
 		GetAttrs:      storage.DefaultNamespaceScopedAttr,
 	}
-	filter := filterWithAttrsAndPrefixFunction("/pods/", pred, gr)
+	filter := newWatchEventFilter("/pods/", storage.ListOptions{Predicate: pred, Recursive: true}, gr)
 
-	if filter("/pods/other-namespace/pod-ns2", labels.Set{}, fields.Set{"metadata.name": "pod-ns2", "metadata.namespace": ns}, pod) {
+	if filter.filterWithAttrsAndPrefix("/pods/other-namespace/pod-ns2", labels.Set{}, fields.Set{"metadata.name": "pod-ns2", "metadata.namespace": ns}, pod) {
 		t.Error("expected filter to reject: namespace hash doesn't fall in shard range")
+	}
+}
+
+// --- Sharding unit tests for Cacher.GetList ---
+
+// selectorExcludingOnlyUID builds a shard selector covering the entire hash
+// space except the hash of uid, so it matches every object but that one.
+func selectorExcludingOnlyUID(uid string) sharding.Selector {
+	hash := "0x" + sharding.HashField(uid)
+	return sharding.NewSelector(
+		sharding.ShardRangeRequirement{
+			Key:   "object.metadata.uid",
+			Start: "0x0000000000000000",
+			End:   hash,
+		},
+		sharding.ShardRangeRequirement{
+			Key:   "object.metadata.uid",
+			Start: incrementHex(hash),
+			End:   "0x10000000000000000",
+		},
+	)
+}
+
+func shardTestPods(n int) []example.Pod {
+	pods := make([]example.Pod, n)
+	for i := range pods {
+		pods[i].Namespace = "default"
+		pods[i].Name = fmt.Sprintf("pod-%d", i)
+		pods[i].UID = types.UID(fmt.Sprintf("uid-%d", i))
+		pods[i].ResourceVersion = strconv.Itoa(i + 1)
+	}
+	return pods
+}
+
+func TestGetListWithShardedListAndWatch(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ShardedListAndWatch, true)
+	delegator := newDelegatorWithPods(t, shardTestPods(3))
+
+	testCases := map[string]struct {
+		shardSelector   sharding.Selector
+		expectPodNames  []string
+		expectShardInfo bool
+	}{
+		"nil shard selector returns all items": {
+			shardSelector:  nil,
+			expectPodNames: []string{"pod-0", "pod-1", "pod-2"},
+		},
+		"empty shard selector returns all items": {
+			shardSelector:  sharding.Everything(),
+			expectPodNames: []string{"pod-0", "pod-1", "pod-2"},
+		},
+		"shard selector returns only the matching shard": {
+			shardSelector:   selectorIncludingUID("uid-1"),
+			expectPodNames:  []string{"pod-1"},
+			expectShardInfo: true,
+		},
+		"shard selector excludes items outside the shard": {
+			shardSelector:   selectorExcludingOnlyUID("uid-1"),
+			expectPodNames:  []string{"pod-0", "pod-2"},
+			expectShardInfo: true,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			result := &example.PodList{}
+			err := delegator.GetList(context.TODO(), "/pods/", storage.ListOptions{
+				Predicate: storage.SelectionPredicate{
+					Label:         labels.Everything(),
+					Field:         fields.Everything(),
+					ShardSelector: tc.shardSelector,
+				},
+				Recursive:       true,
+				ResourceVersion: "12345",
+			}, result)
+			if err != nil {
+				t.Fatalf("GetList failed: %v", err)
+			}
+			gotNames := make([]string, 0, len(result.Items))
+			for _, pod := range result.Items {
+				gotNames = append(gotNames, pod.Name)
+			}
+			if !reflect.DeepEqual(tc.expectPodNames, gotNames) {
+				t.Errorf("expected pods %v, got %v", tc.expectPodNames, gotNames)
+			}
+			if tc.expectShardInfo {
+				if result.ShardInfo == nil {
+					t.Error("expected ShardInfo to be set on the list")
+				} else if want := tc.shardSelector.String(); result.ShardInfo.Selector != want {
+					t.Errorf("expected ShardInfo selector %q, got %q", want, result.ShardInfo.Selector)
+				}
+			} else if result.ShardInfo != nil {
+				t.Errorf("expected no ShardInfo on the list, got %+v", result.ShardInfo)
+			}
+		})
+	}
+}
+
+func TestCacherWatchChannelSize(t *testing.T) {
+	backingStorage := &cachertesting.MockStorage{}
+	cacher, _, err := newTestCacher(backingStorage)
+	require.NoError(t, err)
+	defer cacher.Stop()
+
+	cacher.watchCache.Lock()
+	cacher.watchCache.history.doCacheResizeLocked(75000)
+	cacher.watchCache.Unlock()
+
+	nodeNameTrigger := &indexedTriggerFunc{
+		indexName:   "spec.nodeName",
+		indexerFunc: func(obj runtime.Object) string { return obj.(*example.Pod).Spec.NodeName },
+	}
+	testCases := []struct {
+		name           string
+		indexedTrigger *indexedTriggerFunc
+		predicate      storage.SelectionPredicate
+		expectedSize   int
+	}{
+		{
+			name:         "unscoped watch without custom indexed trigger",
+			predicate:    storage.Everything,
+			expectedSize: 1000,
+		},
+		{
+			name: "metadata.name watch without custom indexed trigger",
+			predicate: storage.SelectionPredicate{
+				Label: labels.Everything(),
+				Field: fields.OneTermEqualSelector("metadata.name", "pod-1"),
+			},
+			expectedSize: 10,
+		},
+		{
+			name:           "metadata.name watch with custom indexed trigger",
+			indexedTrigger: nodeNameTrigger,
+			predicate: storage.SelectionPredicate{
+				Label:       labels.Everything(),
+				Field:       fields.OneTermEqualSelector("metadata.name", "pod-1"),
+				IndexFields: []string{"spec.nodeName"},
+			},
+			expectedSize: 10,
+		},
+		{
+			name:           "indexed-field watch with custom indexed trigger",
+			indexedTrigger: nodeNameTrigger,
+			predicate: storage.SelectionPredicate{
+				Label:       labels.Everything(),
+				Field:       fields.OneTermEqualSelector("spec.nodeName", "node-1"),
+				IndexFields: []string{"spec.nodeName"},
+			},
+			expectedSize: 10,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			cacher.indexedTrigger = testCase.indexedTrigger
+			watcher, err := cacher.Watch(context.Background(), "/pods/ns", storage.ListOptions{
+				ResourceVersion: "0",
+				Predicate:       testCase.predicate,
+				Recursive:       true,
+			})
+			require.NoError(t, err)
+			defer watcher.Stop()
+
+			cachedWatcher := watcher.(*cacheWatcher)
+			require.Equal(t, testCase.expectedSize, cap(cachedWatcher.input))
+			require.Equal(t, testCase.expectedSize, cap(cachedWatcher.result))
+		})
 	}
 }

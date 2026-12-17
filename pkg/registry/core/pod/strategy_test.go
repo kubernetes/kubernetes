@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/version"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
+	"k8s.io/apiserver/pkg/registry/rest"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/warning"
 	"k8s.io/client-go/tools/cache"
@@ -45,6 +46,7 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	ptr "k8s.io/utils/ptr"
 
+	podutil "k8s.io/kubernetes/pkg/api/pod"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	apitesting "k8s.io/kubernetes/pkg/api/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
@@ -192,9 +194,7 @@ func TestMatchPod(t *testing.T) {
 		{
 			in: &api.Pod{
 				Spec: api.PodSpec{
-					SecurityContext: &api.PodSecurityContext{
-						HostNetwork: true,
-					},
+					HostNetwork: true,
 				},
 			},
 			fieldSelector: fields.ParseSelectorOrDie("spec.hostNetwork=true"),
@@ -203,9 +203,7 @@ func TestMatchPod(t *testing.T) {
 		{
 			in: &api.Pod{
 				Spec: api.PodSpec{
-					SecurityContext: &api.PodSecurityContext{
-						HostNetwork: true,
-					},
+					HostNetwork: true,
 				},
 			},
 			fieldSelector: fields.ParseSelectorOrDie("spec.hostNetwork=false"),
@@ -214,9 +212,7 @@ func TestMatchPod(t *testing.T) {
 		{
 			in: &api.Pod{
 				Spec: api.PodSpec{
-					SecurityContext: &api.PodSecurityContext{
-						HostNetwork: false,
-					},
+					HostNetwork: false,
 				},
 			},
 			fieldSelector: fields.ParseSelectorOrDie("spec.hostNetwork=false"),
@@ -274,6 +270,15 @@ func newContainer(name string, requests api.ResourceList, limits api.ResourceLis
 	}
 }
 
+func newSidecarContainer(name string, requests api.ResourceList, limits api.ResourceList) api.Container {
+	restartAlways := api.ContainerRestartPolicyAlways
+	return api.Container{
+		Name:          name,
+		Resources:     getResourceRequirements(requests, limits),
+		RestartPolicy: &restartAlways,
+	}
+}
+
 func newPod(name string, containers []api.Container) *api.Pod {
 	return &api.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -315,6 +320,766 @@ func TestGetPodQOS(t *testing.T) {
 		if actual != testCase.expected {
 			t.Errorf("[%d]: invalid qos pod %s, expected: %s, actual: %s", id, testCase.pod.Name, testCase.expected, actual)
 		}
+	}
+}
+
+// TestApplyPodLevelResourceDefaults tests all pod-level resource defaulting logic during creation.
+func TestApplyPodLevelResourceDefaults(t *testing.T) {
+	tests := []struct {
+		name                string
+		plrEnabled          bool
+		plrFixUpdateEnabled bool
+		pod                 *api.Pod
+		wantRequests        api.ResourceList
+		wantLimits          api.ResourceList
+	}{
+		{
+			name:                "nil resources struct",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: nil,
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:                "empty resources struct",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{},
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:                "empty requests map",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: api.ResourceList{}},
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:                "empty limits map",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Limits: api.ResourceList{}},
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:                "empty requests and limits maps",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: api.ResourceList{}, Limits: api.ResourceList{}},
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:                "memory request set, container limits set for CPU",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "")),
+						newContainer("c2", getResourceList("200m", "128Mi"), getResourceList("200m", "")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("", "256Mi")},
+				},
+			},
+			wantRequests: getResourceList("300m", "256Mi"),
+			wantLimits:   getResourceList("300m", ""),
+		},
+		{
+			name:                "memory request set, container limits set for memory",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("", "128Mi"), getResourceList("", "128Mi")),
+						newContainer("c2", getResourceList("", "128Mi"), getResourceList("", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("", "256Mi")},
+				},
+			},
+			wantRequests: getResourceList("", "256Mi"),
+			wantLimits:   getResourceList("", "256Mi"),
+		},
+		{
+			name:                "memory request set, containers have CPU reqs (5m, 6m) and limits (9m, 10m)",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("5m", ""), getResourceList("9m", "")),
+						newContainer("c2", getResourceList("6m", ""), getResourceList("10m", "")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("", "256Mi")},
+				},
+			},
+			wantRequests: getResourceList("11m", "256Mi"),
+			wantLimits:   getResourceList("19m", ""),
+		},
+		{
+			name:                "pod-level CPU request set, containers have memory requests (128Mi, 128Mi) and limits (256Mi, 256Mi)",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("", "128Mi"), getResourceList("", "256Mi")),
+						newContainer("c2", getResourceList("", "128Mi"), getResourceList("", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", ""),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("", "512Mi"),
+		},
+		{
+			name:                "limits defaulted from container limits when requests set",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("", ""), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("", ""), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:                "limits not defaulted when container missing limits",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("50m", "64Mi"), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("50m", "64Mi"), getResourceList("", "")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:                "limits not defaulted when container explicitly sets limit to 0",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("50m", "64Mi"), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("0", "0"), getResourceList("0", "0")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:                "partial limit defaulting - cpu set, memory not",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", "256Mi"),
+						Limits:   getResourceList("200m", ""),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:                "pod memory limit set, CPU limit defaulted from containers",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("80m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("", "256Mi"),
+						Limits:   getResourceList("", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("180m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:                "both limits already set - no defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("100m", "128Mi"),
+						Limits:   getResourceList("500m", "512Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("100m", "128Mi"),
+			wantLimits:   getResourceList("500m", "512Mi"),
+		},
+		{
+			name:                "CPU limit defaulted, memory limit skipped when container missing memory limit",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("100m", "128Mi"), getResourceList("100m", "")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", ""),
+		},
+		{
+			name:                "CPU limit defaulted when all containers set CPU limit and none set memory limit",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "")),
+						newContainer("c2", getResourceList("100m", "128Mi"), getResourceList("100m", "")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", ""),
+		},
+		{
+			name:                "memory limit defaulted, CPU limit skipped when container missing CPU limit",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+						newContainer("c2", getResourceList("100m", "128Mi"), getResourceList("", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("200m", "256Mi"),
+					},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("", "256Mi"),
+		},
+		{
+			name:                "init container with limits included in defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					InitContainers: []api.Container{
+						newContainer("init1", getResourceList("200m", "256Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:                "init container missing limits - no limit defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					InitContainers: []api.Container{
+						newContainer("init1", getResourceList("200m", "256Mi"), getResourceList("", "")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+				},
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:                "sidecar container with limits included in defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					InitContainers: []api.Container{
+						newSidecarContainer("sidecar", getResourceList("50m", "64Mi"), getResourceList("50m", "64Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("150m", "192Mi")},
+				},
+			},
+			wantRequests: getResourceList("150m", "192Mi"),
+			wantLimits:   getResourceList("150m", "192Mi"),
+		},
+		{
+			name:                "sidecar container missing limits - no limit defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					InitContainers: []api.Container{
+						newSidecarContainer("sidecar", getResourceList("50m", "64Mi"), getResourceList("", "")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("150m", "192Mi")},
+				},
+			},
+			wantRequests: getResourceList("150m", "192Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:                "limit raised to pod request when aggr limit less than request",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("500m", "512Mi")},
+				},
+			},
+			wantRequests: getResourceList("500m", "512Mi"),
+			wantLimits:   getResourceList("500m", "512Mi"),
+		},
+		{
+			name:                "single container limit defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("100m", "128Mi")},
+				},
+			},
+			wantRequests: getResourceList("100m", "128Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:                "pod requests defaulted from container requests when limits set",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Limits: getResourceList("500m", "512Mi")},
+				},
+			},
+			wantRequests: getResourceList("100m", "128Mi"),
+			wantLimits:   getResourceList("500m", "512Mi"),
+		},
+		{
+			name:                "pod requests not defaulted from containers when gate off",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: false,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+					},
+					Resources: &api.ResourceRequirements{Limits: getResourceList("500m", "512Mi")},
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   getResourceList("500m", "512Mi"),
+		},
+		{
+			name:                "feature gate PodLevelResourcesFixDefaulting off - no limit defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: false,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("100m", "128Mi")},
+				},
+			},
+			wantRequests: getResourceList("100m", "128Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:                "main feature gate PodLevelResources off - no limit defaulting",
+			plrEnabled:          false,
+			plrFixUpdateEnabled: false,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+					Resources: &api.ResourceRequirements{Requests: getResourceList("100m", "128Mi")},
+				},
+			},
+			wantRequests: getResourceList("100m", "128Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:                "spec.resources is nil - noop",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+					},
+				},
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:                "unsupported resources ignored in limit defaulting",
+			plrEnabled:          true,
+			plrFixUpdateEnabled: true,
+			pod: &api.Pod{
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						{
+							Name: "c1",
+							Resources: api.ResourceRequirements{
+								Requests: api.ResourceList{api.ResourceName("example.com/gpu"): resource.MustParse("1")},
+								Limits:   api.ResourceList{api.ResourceName("example.com/gpu"): resource.MustParse("1")},
+							},
+						},
+					},
+					Resources: &api.ResourceRequirements{
+						Requests: api.ResourceList{api.ResourceName("example.com/gpu"): resource.MustParse("1")},
+					},
+				},
+			},
+			wantRequests: api.ResourceList{api.ResourceName("example.com/gpu"): resource.MustParse("1")},
+			wantLimits:   nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.plrEnabled || !tc.plrFixUpdateEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.plrEnabled)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourcesFixDefaulting, tc.plrFixUpdateEnabled)
+
+			podutil.DefaultPodLevelResources(tc.pod)
+
+			if len(tc.wantRequests) == 0 {
+				if tc.pod.Spec.Resources != nil && len(tc.pod.Spec.Resources.Requests) > 0 {
+					t.Errorf("expected no requests, got %v", tc.pod.Spec.Resources.Requests)
+				}
+			} else {
+				if tc.pod.Spec.Resources == nil || tc.pod.Spec.Resources.Requests == nil {
+					t.Fatalf("expected non-nil requests")
+				}
+				if diff := cmp.Diff(tc.wantRequests, tc.pod.Spec.Resources.Requests); diff != "" {
+					t.Errorf("unexpected requests (-want, +got):\n%s", diff)
+				}
+			}
+
+			if len(tc.wantLimits) == 0 {
+				if tc.pod.Spec.Resources != nil && len(tc.pod.Spec.Resources.Limits) > 0 {
+					t.Errorf("expected no limits, got %v", tc.pod.Spec.Resources.Limits)
+				}
+			} else {
+				if tc.pod.Spec.Resources == nil || tc.pod.Spec.Resources.Limits == nil {
+					t.Fatalf("expected non-nil limits")
+				}
+				if diff := cmp.Diff(tc.wantLimits, tc.pod.Spec.Resources.Limits); diff != "" {
+					t.Errorf("unexpected limits (-want, +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+// TestPrepareForUpdatePodLevelResources tests update and resize strategy PrepareForUpdate behaviors.
+func TestPrepareForUpdatePodLevelResources(t *testing.T) {
+	tests := []struct {
+		name          string
+		useResize     bool
+		oldResources  *api.ResourceRequirements
+		newResources  *api.ResourceRequirements
+		oldContainers []api.Container
+		newContainers []api.Container
+		wantNil       bool
+		wantRequests  api.ResourceList
+		wantLimits    api.ResourceList
+	}{
+		{
+			name:         "client omits spec.resources on update (nil) for non-resize strategy - preserves old PLR",
+			useResize:    false,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi"), Limits: getResourceList("200m", "256Mi")},
+			newResources: nil,
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "client omits spec.resources on resize update (nil) - preserves old PLR",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi"), Limits: getResourceList("200m", "256Mi")},
+			newResources: nil,
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "PLR-aware client explicitly updates spec.resources",
+			useResize:    false,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi"), Limits: getResourceList("200m", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("300m", "512Mi"), Limits: getResourceList("300m", "512Mi")},
+			wantRequests: getResourceList("300m", "512Mi"),
+			wantLimits:   getResourceList("300m", "512Mi"),
+		},
+		{
+			name:         "scenario 1: old pod didn't have resources set, new pod has resources set",
+			useResize:    true,
+			oldResources: nil,
+			newResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "scenario 2: old pod has request set, and container requests; new pod sets limits for containers",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			oldContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), nil),
+			},
+			newContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "scenario 3: old pod has memory set, new pod sets cpu (no merging old memory, defaults from container)",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("100m", "")},
+			wantRequests: getResourceList("100m", "128Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "scenario 4: new pod specifies empty resources - no PLR defaulted",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("", "256Mi")},
+			newResources: &api.ResourceRequirements{},
+			oldContainers: []api.Container{
+				newContainer("c1", getResourceList("", "128Mi"), getResourceList("", "256Mi")),
+			},
+			newContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+			},
+			wantRequests: nil,
+			wantLimits:   nil,
+		},
+		{
+			name:         "resize: old pod already has pod-level resources - new resources defaulted",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi"), Limits: getResourceList("200m", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("300m", "300Mi")},
+			wantRequests: getResourceList("300m", "300Mi"),
+			wantLimits:   getResourceList("300m", "300Mi"),
+		},
+		{
+			name:         "resize: old pod had pod-level CPU only, container memory present - defaults missing pod-level memory",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("200m", "")},
+			wantRequests: getResourceList("200m", "128Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "edge case: multi-container pod where c2 lacks limits - limit defaulting skipped",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			oldContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+				newContainer("c2", getResourceList("100m", "128Mi"), nil),
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   nil,
+		},
+		{
+			name:         "edge case: c2 updated to set limits so all containers now have limits - pod limits defaulted",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			oldContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+				newContainer("c2", getResourceList("100m", "128Mi"), nil),
+			},
+			newContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+				newContainer("c2", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", "256Mi"),
+		},
+		{
+			name:         "edge case: c2 updated to set CPU limit only - only pod CPU limit defaulted",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("200m", "256Mi")},
+			oldContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+				newContainer("c2", getResourceList("100m", "128Mi"), nil),
+			},
+			newContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("100m", "128Mi")),
+				newContainer("c2", getResourceList("100m", "128Mi"), getResourceList("100m", "")),
+			},
+			wantRequests: getResourceList("200m", "256Mi"),
+			wantLimits:   getResourceList("200m", ""),
+		},
+		{
+			name:         "edge case: pod-level request exceeds aggregated container limit - pod limit raised to match pod request",
+			useResize:    true,
+			oldResources: &api.ResourceRequirements{Requests: getResourceList("500m", "512Mi")},
+			newResources: &api.ResourceRequirements{Requests: getResourceList("500m", "512Mi")},
+			oldContainers: []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+			},
+			wantRequests: getResourceList("500m", "512Mi"),
+			wantLimits:   getResourceList("500m", "512Mi"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourcesFixDefaulting, true)
+
+			defaultContainers := []api.Container{
+				newContainer("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")),
+			}
+			oldCtrs := tc.oldContainers
+			if oldCtrs == nil {
+				oldCtrs = defaultContainers
+			}
+			newCtrs := tc.newContainers
+			if newCtrs == nil {
+				newCtrs = oldCtrs
+			}
+
+			oldPod := newPod("plr-update", oldCtrs)
+			oldPod.Spec.Resources = tc.oldResources
+
+			newPod := newPod("plr-update", newCtrs)
+			newPod.Spec.Resources = tc.newResources
+
+			if tc.useResize {
+				ResizeStrategy.PrepareForUpdate(genericapirequest.NewContext(), newPod, oldPod)
+			} else {
+				Strategy.PrepareForUpdate(genericapirequest.NewContext(), newPod, oldPod)
+			}
+
+			if tc.wantNil {
+				if newPod.Spec.Resources != nil {
+					t.Errorf("expected pod-level resources to remain nil, got %v", newPod.Spec.Resources)
+				}
+				return
+			}
+
+			if newPod.Spec.Resources == nil {
+				t.Fatalf("expected non-nil pod-level resources")
+			}
+
+			if diff := cmp.Diff(tc.wantRequests, newPod.Spec.Resources.Requests); diff != "" {
+				t.Errorf("unexpected requests (-want, +got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(tc.wantLimits, newPod.Spec.Resources.Limits); diff != "" {
+				t.Errorf("unexpected limits (-want, +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -465,6 +1230,7 @@ func TestCheckLogLocation(t *testing.T) {
 		opts              *api.PodLogOptions
 		expectedErr       error
 		expectedTransport http.RoundTripper
+		dynamicContainers bool
 	}{
 		{
 			name: "simple",
@@ -604,9 +1370,75 @@ func TestCheckLogLocation(t *testing.T) {
 			expectedErr:       nil,
 			expectedTransport: fakeSecureRoundTripper,
 		},
+		{
+			name: "removed container with a status",
+			in: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: fakePodName},
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						{Name: "container1"},
+					},
+					NodeName: "foo",
+				},
+				Status: api.PodStatus{
+					ContainerStatuses: []api.ContainerStatus{
+						{Name: "container1"},
+						{Name: "removed"},
+					},
+				},
+			},
+			opts:              &api.PodLogOptions{Container: "removed"},
+			dynamicContainers: true,
+			expectedErr:       nil,
+			expectedTransport: fakeSecureRoundTripper,
+		},
+		{
+			name: "removed container with a status, DynamicContainers disabled",
+			in: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: fakePodName},
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						{Name: "container1"},
+					},
+					NodeName: "foo",
+				},
+				Status: api.PodStatus{
+					ContainerStatuses: []api.ContainerStatus{
+						{Name: "container1"},
+						{Name: "removed"},
+					},
+				},
+			},
+			opts:              &api.PodLogOptions{Container: "removed"},
+			expectedErr:       errors.NewBadRequest("container removed is not valid for pod test"),
+			expectedTransport: nil,
+		},
+		{
+			name: "unknown container without a status",
+			in: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: fakePodName},
+				Spec: api.PodSpec{
+					Containers: []api.Container{
+						{Name: "container1"},
+					},
+					NodeName: "foo",
+				},
+				Status: api.PodStatus{
+					ContainerStatuses: []api.ContainerStatus{
+						{Name: "container1"},
+						{Name: "removed"},
+					},
+				},
+			},
+			opts:              &api.PodLogOptions{Container: "unknown"},
+			dynamicContainers: true,
+			expectedErr:       errors.NewBadRequest("container unknown is not valid for pod test"),
+			expectedTransport: nil,
+		},
 	}
 	for _, tc := range tcs {
 		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, tc.dynamicContainers)
 			getter := &mockPodGetter{tc.in}
 			connectionGetter := &mockConnectionInfoGetter{&client.ConnectionInfo{
 				Transport:                      fakeSecureRoundTripper,
@@ -732,6 +1564,7 @@ func TestPortForwardLocation(t *testing.T) {
 }
 
 func TestExecLocation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, true)
 	ctx := genericapirequest.NewDefaultContext()
 	tcs := []struct {
 		name             string
@@ -770,6 +1603,22 @@ func TestExecLocation(t *testing.T) {
 			info:        &client.ConnectionInfo{},
 			opts:        &api.PodExecOptions{Container: "unknown"},
 			expectedErr: errors.NewBadRequest("container unknown is not valid for pod pod1"),
+		},
+		{
+			name: "removed container with a status returns error",
+			in: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod1"},
+				Spec: api.PodSpec{
+					NodeName:   "node1",
+					Containers: []api.Container{{Name: "c1"}},
+				},
+				Status: api.PodStatus{
+					ContainerStatuses: []api.ContainerStatus{{Name: "c1"}, {Name: "removed"}},
+				},
+			},
+			info:        &client.ConnectionInfo{},
+			opts:        &api.PodExecOptions{Container: "removed"},
+			expectedErr: errors.NewBadRequest("container removed is not valid for pod pod1"),
 		},
 		{
 			name: "valid exec location with node features propagated",
@@ -1627,14 +2476,12 @@ func TestNodeInclusionPolicyEnablementInUpdating(t *testing.T) {
 
 func Test_mutatePodAffinity(t *testing.T) {
 	tests := []struct {
-		name               string
-		pod                *api.Pod
-		wantPod            *api.Pod
-		featureGateEnabled bool
+		name    string
+		pod     *api.Pod
+		wantPod *api.Pod
 	}{
 		{
-			name:               "matchLabelKeys are merged into labelSelector with In and mismatchLabelKeys are merged with NotIn",
-			featureGateEnabled: true,
+			name: "matchLabelKeys are merged into labelSelector with In and mismatchLabelKeys are merged with NotIn",
 			pod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -1813,8 +2660,7 @@ func Test_mutatePodAffinity(t *testing.T) {
 			},
 		},
 		{
-			name:               "keys, which are not found in Pod labels, are ignored",
-			featureGateEnabled: true,
+			name: "keys, which are not found in Pod labels, are ignored",
 			pod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -1873,8 +2719,7 @@ func Test_mutatePodAffinity(t *testing.T) {
 			},
 		},
 		{
-			name:               "matchLabelKeys is ignored if the labelSelector is nil",
-			featureGateEnabled: true,
+			name: "matchLabelKeys is ignored if the labelSelector is nil",
 			pod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -1907,59 +2752,6 @@ func Test_mutatePodAffinity(t *testing.T) {
 						PodAffinity: &api.PodAffinity{
 							RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
 								{
-									MatchLabelKeys:    []string{"country"},
-									MismatchLabelKeys: []string{"city"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name: "the feature gate is disabled and matchLabelKeys is ignored",
-			pod: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						"country": "Japan",
-						"city":    "Kyoto",
-					},
-				},
-				Spec: api.PodSpec{
-					Affinity: &api.Affinity{
-						PodAffinity: &api.PodAffinity{
-							RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-								{
-									LabelSelector: &metav1.LabelSelector{
-										MatchLabels: map[string]string{
-											"region": "Asia",
-										},
-									},
-									MatchLabelKeys:    []string{"country"},
-									MismatchLabelKeys: []string{"city"},
-								},
-							},
-						},
-					},
-				},
-			},
-			wantPod: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						"country": "Japan",
-						"city":    "Kyoto",
-					},
-				},
-				Spec: api.PodSpec{
-					Affinity: &api.Affinity{
-						PodAffinity: &api.PodAffinity{
-							RequiredDuringSchedulingIgnoredDuringExecution: []api.PodAffinityTerm{
-								{
-									LabelSelector: &metav1.LabelSelector{
-										MatchLabels: map[string]string{
-											"region": "Asia",
-										},
-									},
 									MatchLabelKeys:    []string{"country"},
 									MismatchLabelKeys: []string{"city"},
 								},
@@ -1973,11 +2765,6 @@ func Test_mutatePodAffinity(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.featureGateEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.32"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MatchLabelKeysInPodAffinity, false)
-			}
-
 			pod := tc.pod
 			mutatePodAffinity(pod)
 			if diff := cmp.Diff(tc.wantPod.Spec.Affinity, pod.Spec.Affinity); diff != "" {
@@ -2399,103 +3186,6 @@ func TestUpdateLabelOnPodWithTopologySpreadConstraintsEnabled(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPod.Spec.TopologySpreadConstraints, updatedPod.Spec.TopologySpreadConstraints); diff != "" {
 				t.Errorf("unexpected modification to TopologySpreadConstraints (-want, +got): %s\n", diff)
-			}
-		})
-	}
-}
-
-func TestPodLifecycleSleepActionEnablement(t *testing.T) {
-	getLifecycle := func(pod *api.Pod) *api.Lifecycle {
-		return pod.Spec.Containers[0].Lifecycle
-	}
-
-	defaultTerminationGracePeriodSeconds := int64(30)
-
-	podWithHandler := func() *api.Pod {
-		return &api.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       "default",
-				Name:            "foo",
-				ResourceVersion: "1",
-			},
-			Spec: api.PodSpec{
-				RestartPolicy: api.RestartPolicyAlways,
-				DNSPolicy:     api.DNSDefault,
-				Containers: []api.Container{
-					{
-						Name:                     "container",
-						Image:                    "image",
-						ImagePullPolicy:          "IfNotPresent",
-						TerminationMessagePolicy: "File",
-						Lifecycle: &api.Lifecycle{
-							PreStop: &api.LifecycleHandler{
-								Sleep: &api.SleepAction{Seconds: 1},
-							},
-						},
-					},
-				},
-				TerminationGracePeriodSeconds: &defaultTerminationGracePeriodSeconds,
-			},
-		}
-	}
-
-	podWithoutHandler := func() *api.Pod {
-		return &api.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       "default",
-				Name:            "foo",
-				ResourceVersion: "1",
-			},
-			Spec: api.PodSpec{
-				RestartPolicy: api.RestartPolicyAlways,
-				DNSPolicy:     api.DNSDefault,
-				Containers: []api.Container{
-					{
-						Name:                     "container",
-						Image:                    "image",
-						ImagePullPolicy:          "IfNotPresent",
-						TerminationMessagePolicy: "File",
-					},
-				},
-				TerminationGracePeriodSeconds: &defaultTerminationGracePeriodSeconds,
-			},
-		}
-	}
-
-	testCases := []struct {
-		description string
-		gateEnabled bool
-		newPod      *api.Pod
-		wantPod     *api.Pod
-	}{
-		{
-			description: "gate enabled, creating pods with sleep action",
-			gateEnabled: true,
-			newPod:      podWithHandler(),
-			wantPod:     podWithHandler(),
-		},
-		{
-			description: "gate disabled, creating pods with sleep action",
-			gateEnabled: false,
-			newPod:      podWithHandler(),
-			wantPod:     podWithoutHandler(),
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.description, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLifecycleSleepAction, tc.gateEnabled)
-
-			newPod := tc.newPod
-
-			Strategy.PrepareForCreate(genericapirequest.NewContext(), newPod)
-			if errs := Strategy.Validate(genericapirequest.NewContext(), newPod); len(errs) != 0 {
-				t.Errorf("Unexpected error: %v", errs.ToAggregate())
-			}
-
-			if diff := cmp.Diff(getLifecycle(newPod), getLifecycle(tc.wantPod)); diff != "" {
-				t.Fatalf("Unexpected modification to life cycle; diff (-got +want)\n%s", diff)
 			}
 		})
 	}
@@ -3032,10 +3722,11 @@ func (w *warningRecorder) AddWarning(_, text string) {
 func TestPodResizePrepareForUpdate(t *testing.T) {
 	containerRestartPolicyAlways := api.ContainerRestartPolicyAlways
 	tests := []struct {
-		name     string
-		oldPod   *api.Pod
-		newPod   *api.Pod
-		expected *api.Pod
+		name         string
+		oldPod       *api.Pod
+		newPod       *api.Pod
+		expected     *api.Pod
+		featureGates map[featuregate.Feature]bool
 	}{
 		{
 			name: "no resize",
@@ -3659,13 +4350,331 @@ func TestPodResizePrepareForUpdate(t *testing.T) {
 				)),
 			),
 		},
+		{
+			name: "InPlacePodVerticalScalingMemoryBackedVolumes disabled: sizeLimit updates are dropped/reverted",
+			featureGates: map[featuregate.Feature]bool{
+				features.InPlacePodVerticalScalingMemoryBackedVolumes: false,
+			},
+			oldPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("1"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			newPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			expected: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+				podtest.SetGeneration(1),
+			),
+		},
+		{
+			name: "InPlacePodVerticalScalingMemoryBackedVolumes enabled: valid sizeLimit updates are preserved",
+			featureGates: map[featuregate.Feature]bool{
+				features.InPlacePodVerticalScalingMemoryBackedVolumes: true,
+			},
+			oldPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("1"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			newPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			expected: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+				podtest.SetGeneration(2),
+			),
+		},
+		{
+			name: "InPlacePodVerticalScalingMemoryBackedVolumes enabled: other volume changes are not dropped",
+			featureGates: map[featuregate.Feature]bool{
+				features.InPlacePodVerticalScalingMemoryBackedVolumes: true,
+			},
+			oldPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("1"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			newPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumDefault,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			expected: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumDefault,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+				podtest.SetGeneration(2),
+			),
+		},
+		{
+			name: "InPlacePodVerticalScalingMemoryBackedVolumes enabled: count mismatch (add/remove) is not dropped",
+			featureGates: map[featuregate.Feature]bool{
+				features.InPlacePodVerticalScalingMemoryBackedVolumes: true,
+			},
+			oldPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("1"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			newPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+						{
+							Name: "vol-2",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			expected: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+						{
+							Name: "vol-2",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+				podtest.SetGeneration(2),
+			),
+		},
+		{
+			name: "InPlacePodVerticalScalingMemoryBackedVolumes enabled: name mismatch (rename) is not dropped",
+			featureGates: map[featuregate.Feature]bool{
+				features.InPlacePodVerticalScalingMemoryBackedVolumes: true,
+			},
+			oldPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("1"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-1",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(100*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			newPod: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetGeneration(1),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-2",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+			),
+			expected: podtest.MakePod("test-pod",
+				podtest.SetResourceVersion("2"),
+				podtest.SetContainers(podtest.MakeContainer("container1")),
+				func(pod *api.Pod) {
+					pod.Spec.Volumes = []api.Volume{
+						{
+							Name: "vol-2",
+							VolumeSource: api.VolumeSource{
+								EmptyDir: &api.EmptyDirVolumeSource{
+									Medium:    api.StorageMediumMemory,
+									SizeLimit: resource.NewQuantity(200*1024*1024, resource.BinarySI),
+								},
+							},
+						},
+					}
+				},
+				podtest.SetGeneration(2),
+			),
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.InPlacePodVerticalScaling: true,
-			})
+			for gate, val := range tc.featureGates {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, map[featuregate.Feature]bool{gate: val})
+			}
 			ctx := context.Background()
 			ResizeStrategy.PrepareForUpdate(ctx, tc.newPod, tc.oldPod)
 			if !cmp.Equal(tc.expected, tc.newPod) {
@@ -4011,11 +5020,7 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 			},
 		},
 		{
-			description: "drop disabled status fields/InPlacePodVerticalScaling=false",
-			features: map[featuregate.Feature]bool{
-				features.InPlacePodVerticalScaling: false,
-				features.DynamicResourceAllocation: false,
-			},
+			description: "preserve container status resources",
 			oldPod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status:     api.PodStatus{},
@@ -4023,37 +5028,6 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 			newPod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status: api.PodStatus{
-					ResourceClaimStatuses: []api.PodResourceClaimStatus{
-						{Name: "my-claim", ResourceClaimName: ptr.To("pod-my-claim")},
-					},
-					ContainerStatuses: []api.ContainerStatus{
-						{Resources: &api.ResourceRequirements{}},
-					},
-				},
-			},
-			expected: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
-				Status: api.PodStatus{
-					ContainerStatuses: []api.ContainerStatus{{}},
-				},
-			},
-		},
-		{
-			description: "drop disabled status fields/InPlacePodVerticalScaling=true",
-			features: map[featuregate.Feature]bool{
-				features.InPlacePodVerticalScaling: true,
-				features.DynamicResourceAllocation: false,
-			},
-			oldPod: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
-				Status:     api.PodStatus{},
-			},
-			newPod: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
-				Status: api.PodStatus{
-					ResourceClaimStatuses: []api.PodResourceClaimStatus{
-						{Name: "my-claim", ResourceClaimName: ptr.To("pod-my-claim")},
-					},
 					ContainerStatuses: []api.ContainerStatus{
 						{Resources: &api.ResourceRequirements{}},
 					},
@@ -4069,7 +5043,7 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 			},
 		},
 		{
-			description: "preserve old status.observedGeneration if empty/PodObservedGenerationTracking=false",
+			description: "preserve old status.observedGeneration if empty",
 			oldPod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status: api.PodStatus{
@@ -4087,28 +5061,7 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 			},
 		},
 		{
-			description: "preserve old status.observedGeneration if empty/PodObservedGenerationTracking=true",
-			features: map[featuregate.Feature]bool{
-				features.PodObservedGenerationTracking: true,
-			},
-			oldPod: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
-				Status: api.PodStatus{
-					ObservedGeneration: 20,
-				},
-			},
-			newPod: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
-			},
-			expected: &api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
-				Status: api.PodStatus{
-					ObservedGeneration: 20,
-				},
-			},
-		},
-		{
-			description: "preserve old conditions.observedGeneration if empty/PodObservedGenerationTracking=false",
+			description: "preserve old conditions.observedGeneration if empty",
 			oldPod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status: api.PodStatus{
@@ -4245,50 +5198,197 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 			},
 		},
 		{
-			description: "preserve old conditions.observedGeneration if empty/PodObservedGenerationTracking=true",
+			description: "preserve old ResourceClaimStatuses when misbehaving client clears them on terminating pod",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod", DeletionTimestamp: &metav1.Time{}},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{
+						{Name: "my-claim", ResourceClaimName: new("pod-my-claim")},
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status:     api.PodStatus{},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{
+						{Name: "my-claim", ResourceClaimName: new("pod-my-claim")},
+					},
+				},
+			},
+		},
+		{
+			description: "preserve old ResourceClaimStatuses when omitted on non-terminating pod",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{
+						{Name: "my-claim", ResourceClaimName: new("pod-my-claim")},
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status:     api.PodStatus{},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{
+						{Name: "my-claim", ResourceClaimName: new("pod-my-claim")},
+					},
+				},
+			},
+		},
+		{
+			description: "allow explicit empty-slice removal of ResourceClaimStatuses on non-terminating pod",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{
+						{Name: "my-claim", ResourceClaimName: new("pod-my-claim")},
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{},
+				},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ResourceClaimStatuses: []api.PodResourceClaimStatus{},
+				},
+			},
+		},
+		{
+			description: "preserve old ExtendedResourceClaimStatus when misbehaving client clears it on terminating pod",
 			features: map[featuregate.Feature]bool{
-				features.PodObservedGenerationTracking: true,
+				features.DRAExtendedResource: true,
+			},
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod", DeletionTimestamp: &metav1.Time{}},
+				Status: api.PodStatus{
+					ExtendedResourceClaimStatus: &api.PodExtendedResourceClaimStatus{
+						ResourceClaimName: "pod-ext-claim",
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status:     api.PodStatus{},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ExtendedResourceClaimStatus: &api.PodExtendedResourceClaimStatus{
+						ResourceClaimName: "pod-ext-claim",
+					},
+				},
+			},
+		},
+		{
+			description: "preserve old ExtendedResourceClaimStatus when omitted on non-terminating pod",
+			features: map[featuregate.Feature]bool{
+				features.DRAExtendedResource: true,
 			},
 			oldPod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status: api.PodStatus{
-					Conditions: []api.PodCondition{
+					ExtendedResourceClaimStatus: &api.PodExtendedResourceClaimStatus{
+						ResourceClaimName: "pod-ext-claim",
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status:     api.PodStatus{},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ExtendedResourceClaimStatus: &api.PodExtendedResourceClaimStatus{
+						ResourceClaimName: "pod-ext-claim",
+					},
+				},
+			},
+		},
+		{
+			description: "preserve old ExtraNodeAllocatableResources when misbehaving client clears them on terminating pod",
+			features: map[featuregate.Feature]bool{
+				features.DRANodeAllocatableResources: true,
+			},
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod", DeletionTimestamp: &metav1.Time{}},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
 						{
-							Type:   "old=without,new=without",
-							Status: api.ConditionTrue,
+							ContainerName: "",
 						},
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status:     api.PodStatus{},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
 						{
-							Type:               "old=with,new=without",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
+							ContainerName: "",
 						},
+					},
+				},
+			},
+		},
+		{
+			description: "preserve old ExtraNodeAllocatableResources when omitted on non-terminating pod",
+			features: map[featuregate.Feature]bool{
+				features.DRANodeAllocatableResources: true,
+			},
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
 						{
-							Type:   "old=without,new=with",
-							Status: api.ConditionTrue,
+							ContainerName: "",
 						},
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status:     api.PodStatus{},
+			},
+			expected: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
 						{
-							Type:               "old=with,new=with",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
+							ContainerName: "",
 						},
+					},
+				},
+			},
+		},
+		{
+			description: "allow explicit empty-slice removal of ExtraNodeAllocatableResources on non-terminating pod",
+			features: map[featuregate.Feature]bool{
+				features.DRANodeAllocatableResources: true,
+			},
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
 						{
-							Type:               "removed-condition",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:   "duplicate type",
-							Status: api.ConditionTrue,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 2,
+							ContainerName: "",
 						},
 					},
 				},
@@ -4296,91 +5396,13 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 			newPod: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status: api.PodStatus{
-					Conditions: []api.PodCondition{
-						{
-							Type:   "old=without,new=without",
-							Status: api.ConditionTrue,
-						},
-						{
-							Type:   "old=with,new=without",
-							Status: api.ConditionTrue,
-						},
-						{
-							Type:               "old=without,new=with",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
-						},
-						{
-							Type:               "old=with,new=with",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
-						},
-						{
-							Type:               "new-condition",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:   "duplicate type",
-							Status: api.ConditionTrue,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 2,
-						},
-					},
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{},
 				},
 			},
 			expected: &api.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod"},
 				Status: api.PodStatus{
-					Conditions: []api.PodCondition{
-						{
-							Type:   "old=without,new=without",
-							Status: api.ConditionTrue,
-						},
-						{
-							Type:               "old=with,new=without",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
-						},
-						{
-							Type:               "old=without,new=with",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
-						},
-						{
-							Type:               "old=with,new=with",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 20,
-						},
-						{
-							Type:               "new-condition",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 1,
-						},
-						{
-							Type:               "duplicate type",
-							Status:             api.ConditionTrue,
-							ObservedGeneration: 2,
-						},
-					},
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{},
 				},
 			},
 		},
@@ -4388,9 +5410,6 @@ func TestStatusPrepareForUpdate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-			if draEnabled, draExists := tc.features[features.DynamicResourceAllocation]; draExists && !draEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-			}
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.features)
 			StatusStrategy.PrepareForUpdate(genericapirequest.NewContext(), tc.newPod, tc.oldPod)
 			if !cmp.Equal(tc.expected, tc.newPod) {
@@ -4463,4 +5482,586 @@ func TestWarningsOnUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPodDynamicStrategy(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, true)
+	ctx := genericapirequest.NewDefaultContext()
+	mkPod := func(ctrs ...string) *api.Pod {
+		var containers []api.Container
+		var statuses []api.ContainerStatus
+		for _, name := range ctrs {
+			containers = append(containers, podtest.MakeContainer(name,
+				podtest.SetContainerResources(podtest.MakeResourceRequirements(map[string]string{"cpu": "100m"}, nil))))
+			statuses = append(statuses, api.ContainerStatus{Name: name, State: api.ContainerState{Running: &api.ContainerStateRunning{}}})
+		}
+		return podtest.MakePod("pod",
+			podtest.SetResourceVersion("1"),
+			podtest.SetGeneration(1),
+			podtest.SetContainers(containers...),
+			podtest.SetNodeName("node"),
+			podtest.SetStatus(api.PodStatus{
+				Phase:             api.PodRunning,
+				QOSClass:          api.PodQOSBurstable,
+				Conditions:        []api.PodCondition{{Type: api.PodInitialized, Status: api.ConditionTrue}},
+				ContainerStatuses: statuses,
+			}),
+		)
+	}
+
+	tests := []struct {
+		name    string
+		oldCtrs []string
+		newCtrs []string
+	}{
+		{name: "add container", oldCtrs: []string{"c1"}, newCtrs: []string{"c1", "c2"}},
+		{name: "remove container", oldCtrs: []string{"c1", "c2"}, newCtrs: []string{"c2"}},
+		{name: "replace container", oldCtrs: []string{"c1"}, newCtrs: []string{"c2"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := mkPod(tc.oldCtrs...)
+
+			for name, strategy := range map[string]rest.RESTUpdateStrategy{"pods": Strategy, "pods/resize": ResizeStrategy} {
+				newPod := mkPod(tc.newCtrs...)
+				strategy.PrepareForUpdate(ctx, newPod, oldPod)
+				if errs := strategy.ValidateUpdate(ctx, newPod, oldPod); len(errs) == 0 {
+					t.Errorf("%s: expected container change to be rejected", name)
+				}
+			}
+
+			newPod := mkPod(tc.newCtrs...)
+			newPod.Status = api.PodStatus{}
+			DynamicStrategy.PrepareForUpdate(ctx, newPod, oldPod)
+			if errs := DynamicStrategy.ValidateUpdate(ctx, newPod, oldPod); len(errs) != 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			var gotCtrs []string
+			for _, c := range newPod.Spec.Containers {
+				gotCtrs = append(gotCtrs, c.Name)
+			}
+			if diff := cmp.Diff(tc.newCtrs, gotCtrs); diff != "" {
+				t.Errorf("unexpected containers (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(oldPod.Status, newPod.Status); diff != "" {
+				t.Errorf("status should not be modified (-want, +got):\n%s", diff)
+			}
+			if newPod.Generation != oldPod.Generation+1 {
+				t.Errorf("expected generation %d, got %d", oldPod.Generation+1, newPod.Generation)
+			}
+		})
+	}
+}
+
+func TestPodDynamicStrategyPodLevelResourcesDefaulting(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourcesFixDefaulting, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
+	ctx := genericapirequest.NewDefaultContext()
+
+	ctr := func(name string, requests, limits api.ResourceList) api.Container {
+		return podtest.MakeContainer(name, podtest.SetContainerResources(getResourceRequirements(requests, limits)))
+	}
+	mkPod := func(resources *api.ResourceRequirements, ctrs ...api.Container) *api.Pod {
+		var statuses []api.ContainerStatus
+		for _, c := range ctrs {
+			statuses = append(statuses, api.ContainerStatus{Name: c.Name, State: api.ContainerState{Running: &api.ContainerStateRunning{}}})
+		}
+		return podtest.MakePod("pod",
+			podtest.SetResourceVersion("1"),
+			podtest.SetContainers(ctrs...),
+			podtest.SetPodResources(resources),
+			podtest.SetNodeName("node"),
+			podtest.SetStatus(api.PodStatus{
+				Phase:             api.PodRunning,
+				Conditions:        []api.PodCondition{{Type: api.PodInitialized, Status: api.ConditionTrue}},
+				ContainerStatuses: statuses,
+			}),
+		)
+	}
+	unbounded := ctr("c2", getResourceList("100m", "128Mi"), nil)
+
+	tests := []struct {
+		name       string
+		oldPod     *api.Pod
+		newPod     *api.Pod
+		wantLimits api.ResourceList
+		wantErr    string
+	}{{
+		// Pod-level limits are defaulted to the pod-level requests, making the pod Guaranteed.
+		name: "removing the last unbounded container changes QoS",
+		oldPod: mkPod(&api.ResourceRequirements{Requests: getResourceList("500m", "512Mi")},
+			ctr("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi")), unbounded),
+		newPod: mkPod(&api.ResourceRequirements{Requests: getResourceList("500m", "512Mi")},
+			ctr("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi"))),
+		wantLimits: getResourceList("500m", "512Mi"),
+		wantErr:    "Pod QOS Class may not change",
+	}, {
+		name: "removing the last unbounded container keeps QoS",
+		oldPod: mkPod(&api.ResourceRequirements{Requests: getResourceList("300m", "300Mi")},
+			ctr("c1", getResourceList("100m", "128Mi"), getResourceList("400m", "512Mi")), unbounded),
+		newPod: mkPod(&api.ResourceRequirements{Requests: getResourceList("300m", "300Mi")},
+			ctr("c1", getResourceList("100m", "128Mi"), getResourceList("400m", "512Mi"))),
+		wantLimits: getResourceList("400m", "512Mi"),
+	}, {
+		name: "pod-level resize",
+		oldPod: mkPod(&api.ResourceRequirements{Requests: getResourceList("500m", "512Mi"), Limits: getResourceList("500m", "512Mi")},
+			ctr("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi"))),
+		newPod: mkPod(&api.ResourceRequirements{Requests: getResourceList("600m", "512Mi")},
+			ctr("c1", getResourceList("100m", "128Mi"), getResourceList("200m", "256Mi"))),
+		wantLimits: getResourceList("600m", "512Mi"),
+	}}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resized := tc.newPod.DeepCopy()
+			ResizeStrategy.PrepareForUpdate(ctx, resized, tc.oldPod)
+			DynamicStrategy.PrepareForUpdate(ctx, tc.newPod, tc.oldPod)
+			if diff := cmp.Diff(resized.Spec.Resources, tc.newPod.Spec.Resources); diff != "" {
+				t.Errorf("pod-level resources differ from a resize (-resize, +dynamic):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantLimits, tc.newPod.Spec.Resources.Limits); diff != "" {
+				t.Errorf("unexpected pod-level limits (-want, +got):\n%s", diff)
+			}
+
+			errs := DynamicStrategy.ValidateUpdate(ctx, tc.newPod, tc.oldPod)
+			if tc.wantErr == "" {
+				if len(errs) != 0 {
+					t.Errorf("unexpected errors: %v", errs)
+				}
+			} else if len(errs) != 1 || !strings.Contains(errs.ToAggregate().Error(), tc.wantErr) {
+				t.Errorf("expected error containing %q, got: %v", tc.wantErr, errs)
+			}
+		})
+	}
+}
+
+func TestWorkloadControlledSwapFeatureGateLifecycle(t *testing.T) {
+	ctx := genericapirequest.NewDefaultContext()
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+
+	makeSwapPod := func() *api.Pod {
+		p := podtest.MakePod("swap-pod",
+			podtest.SetResourceVersion("1"),
+			podtest.SetGeneration(1),
+			podtest.SetContainers(podtest.MakeContainer("app",
+				podtest.SetContainerResources(api.ResourceRequirements{
+					Requests: api.ResourceList{
+						api.ResourceCPU:    resource.MustParse("100m"),
+						api.ResourceMemory: resource.MustParse("128Mi"),
+					},
+					Limits: api.ResourceList{
+						api.ResourceCPU:    resource.MustParse("100m"),
+						api.ResourceMemory: resource.MustParse("128Mi"),
+						api.ResourceSwap:   resource.MustParse("256Mi"),
+					},
+				}),
+			)),
+			podtest.SetPodResources(&api.ResourceRequirements{
+				Limits: api.ResourceList{
+					api.ResourceSwap: resource.MustParse("512Mi"),
+				},
+			}),
+		)
+		return p
+	}
+
+	// 1. Enable WorkloadControlledSwap and validate create.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, true)
+	createdPod := makeSwapPod()
+	Strategy.PrepareForCreate(ctx, createdPod)
+	if errs := Strategy.Validate(ctx, createdPod); len(errs) != 0 {
+		t.Fatalf("expected create with WorkloadControlledSwap=true to succeed, got: %v", errs)
+	}
+
+	// 2. Disable WorkloadControlledSwap: creating a new pod with limits.swap fails,
+	// but updating the existing pod (e.g., adding an annotation) succeeds via ratcheting.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, false)
+	newPodWhileDisabled := makeSwapPod()
+	Strategy.PrepareForCreate(ctx, newPodWhileDisabled)
+	if errs := Strategy.Validate(ctx, newPodWhileDisabled); len(errs) == 0 {
+		t.Fatalf("expected create with WorkloadControlledSwap=false to fail, got no errors")
+	}
+
+	updatedPodWhileDisabled := createdPod.DeepCopy()
+	updatedPodWhileDisabled.ResourceVersion = "2"
+	updatedPodWhileDisabled.Annotations = map[string]string{"updated": "true"}
+	Strategy.PrepareForUpdate(ctx, updatedPodWhileDisabled, createdPod)
+	if errs := Strategy.ValidateUpdate(ctx, updatedPodWhileDisabled, createdPod); len(errs) != 0 {
+		t.Fatalf("expected metadata update on existing swap pod with WorkloadControlledSwap=false to succeed, got: %v", errs)
+	}
+
+	// Ratcheting keeps existing swap limits valid but must not allow resizing them.
+	resizeSwap := func(old *api.Pod, mutate func(*api.Pod)) error {
+		p := old.DeepCopy()
+		p.ResourceVersion = "99"
+		mutate(p)
+		ResizeStrategy.PrepareForUpdate(ctx, p, old)
+		return ResizeStrategy.ValidateUpdate(ctx, p, old).ToAggregate()
+	}
+	if err := resizeSwap(updatedPodWhileDisabled, func(p *api.Pod) {
+		p.Spec.Containers[0].Resources.Limits[api.ResourceSwap] = resource.MustParse("512Mi")
+	}); err == nil {
+		t.Fatalf("expected container swap resize with WorkloadControlledSwap=false to fail, got no errors")
+	}
+	if err := resizeSwap(updatedPodWhileDisabled, func(p *api.Pod) {
+		p.Spec.Resources.Limits[api.ResourceSwap] = resource.MustParse("1Gi")
+	}); err == nil {
+		t.Fatalf("expected pod-level swap resize with WorkloadControlledSwap=false to fail, got no errors")
+	}
+	twoContainerPod := updatedPodWhileDisabled.DeepCopy()
+	twoContainerPod.Spec.Containers = append(twoContainerPod.Spec.Containers, podtest.MakeContainer("sidecar",
+		podtest.SetContainerResources(api.ResourceRequirements{
+			Requests: api.ResourceList{api.ResourceMemory: resource.MustParse("64Mi")},
+			Limits:   api.ResourceList{api.ResourceMemory: resource.MustParse("64Mi")},
+		})))
+	if err := resizeSwap(twoContainerPod, func(p *api.Pod) {
+		p.Spec.Containers[1].Resources.Limits[api.ResourceSwap] = resource.MustParse("64Mi")
+	}); err == nil {
+		t.Fatalf("expected adding swap to another container with WorkloadControlledSwap=false to fail, got no errors")
+	}
+
+	// 3. Re-enable WorkloadControlledSwap: updating the pod succeeds.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, true)
+	updatedPodReEnabled := updatedPodWhileDisabled.DeepCopy()
+	updatedPodReEnabled.ResourceVersion = "3"
+	updatedPodReEnabled.Annotations["reenabled"] = "true"
+	Strategy.PrepareForUpdate(ctx, updatedPodReEnabled, updatedPodWhileDisabled)
+	if errs := Strategy.ValidateUpdate(ctx, updatedPodReEnabled, updatedPodWhileDisabled); len(errs) != 0 {
+		t.Fatalf("expected update on existing swap pod with WorkloadControlledSwap re-enabled to succeed, got: %v", errs)
+	}
+	if err := resizeSwap(updatedPodReEnabled, func(p *api.Pod) {
+		p.Spec.Containers[0].Resources.Limits[api.ResourceSwap] = resource.MustParse("384Mi")
+	}); err != nil {
+		t.Fatalf("expected container swap resize with WorkloadControlledSwap re-enabled to succeed, got: %v", err)
+	}
+}
+
+func TestPodVolumeStatusesOwnership(t *testing.T) {
+	ctx := genericapirequest.NewContext()
+
+	t.Run("PrepareForCreate leaves VolumeStatuses empty for kubelet to populate", func(t *testing.T) {
+		mkPodWithVols := func() *api.Pod {
+			p := newPod("pod-vols", []api.Container{newContainer("c1", nil, nil)})
+			p.Spec.Volumes = []api.Volume{
+				{Name: "z-secret", VolumeSource: api.VolumeSource{Secret: &api.SecretVolumeSource{SecretName: "s1"}}},
+				{Name: "a-empty", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{}}},
+				{Name: "m-hostpath", VolumeSource: api.VolumeSource{HostPath: &api.HostPathVolumeSource{Path: "/tmp"}}},
+			}
+			p.Spec.Containers[0].VolumeMounts = []api.VolumeMount{
+				{Name: "z-secret", MountPath: "/mnt/sec"},
+				{Name: "a-empty", MountPath: "/mnt/emp"},
+			}
+			return p
+		}
+
+		for _, enabled := range []bool{false, true} {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, enabled)
+			pod := mkPodWithVols()
+			Strategy.PrepareForCreate(ctx, pod)
+			if pod.Status.VolumeStatuses != nil {
+				t.Fatalf("expected nil VolumeStatuses on create (enabled=%v), got %v", enabled, pod.Status.VolumeStatuses)
+			}
+		}
+	})
+
+	t.Run("DynamicStrategy leaves VolumeStatuses to kubelet and blocks premature removal or name reuse", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, true)
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+
+		ctr := podtest.MakeContainer("c1")
+		ctr.VolumeMounts = []api.VolumeMount{{Name: "vol-init", MountPath: "/mnt/init"}}
+		oldPod := podtest.MakePod("pod-dyn",
+			podtest.SetResourceVersion("1"),
+			podtest.SetGeneration(1),
+			podtest.SetContainers(ctr),
+			podtest.SetNodeName("node-1"),
+			podtest.SetVolumes(api.Volume{
+				Name:         "vol-init",
+				VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{}},
+			}),
+			podtest.SetStatus(api.PodStatus{
+				Phase:              api.PodRunning,
+				QOSClass:           api.PodQOSBestEffort,
+				ObservedGeneration: 1,
+				Conditions:         []api.PodCondition{{Type: api.PodInitialized, Status: api.ConditionTrue}},
+				VolumeStatuses: []api.PodVolumeStatus{
+					{Name: "vol-init", HostPhase: api.PodVolumeHostMounted},
+				},
+			}),
+		)
+		oldSnapshot := oldPod.DeepCopy()
+
+		// Step 1: Add vol-cm (cm-a) and dynamic container c-dyn mounting it via /dynamic -> VolumeStatuses is left unchanged for kubelet to report.
+		afterAdd := oldPod.DeepCopy()
+		afterAdd.Spec.Volumes = append(afterAdd.Spec.Volumes, api.Volume{
+			Name:         "vol-cm",
+			VolumeSource: api.VolumeSource{ConfigMap: &api.ConfigMapVolumeSource{LocalObjectReference: api.LocalObjectReference{Name: "cm-a"}}},
+		})
+		dynCtr := podtest.MakeContainer("c-dyn")
+		dynCtr.VolumeMounts = []api.VolumeMount{{Name: "vol-cm", MountPath: "/mnt/cm"}}
+		afterAdd.Spec.Containers = append(afterAdd.Spec.Containers, dynCtr)
+		DynamicStrategy.PrepareForUpdate(ctx, afterAdd, oldPod)
+		if diff := cmp.Diff(oldSnapshot, oldPod); diff != "" {
+			t.Fatalf("PrepareForUpdate mutated oldPod (-want, +got):\n%s", diff)
+		}
+		if errs := DynamicStrategy.ValidateUpdate(ctx, afterAdd, oldPod); len(errs) != 0 {
+			t.Fatalf("unexpected errors adding vol-cm and c-dyn: %v", errs)
+		}
+		if diff := cmp.Diff(oldPod.Status.VolumeStatuses, afterAdd.Status.VolumeStatuses); diff != "" {
+			t.Fatalf("expected DynamicStrategy not to synthesize VolumeStatuses (-want, +got):\n%s", diff)
+		}
+
+		// Step 2: Removing c-dyn and vol-cm before kubelet reports status is rejected.
+		prematureRemove := afterAdd.DeepCopy()
+		prematureRemove.Spec.Volumes = prematureRemove.Spec.Volumes[:1]
+		prematureRemove.Spec.Containers = prematureRemove.Spec.Containers[:1]
+		DynamicStrategy.PrepareForUpdate(ctx, prematureRemove, afterAdd)
+		if errs := DynamicStrategy.ValidateUpdate(ctx, prematureRemove, afterAdd); len(errs) == 0 {
+			t.Fatal("expected premature removal before kubelet reports status to be rejected")
+		}
+
+		// Step 3: Kubelet reports c-dyn and vol-cm in status -> joint removal succeeds, and status stays until kubelet clears it.
+		kubeletObserved := afterAdd.DeepCopy()
+		kubeletObserved.Status.ObservedGeneration = afterAdd.Generation
+		kubeletObserved.Status.ContainerStatuses = []api.ContainerStatus{{Name: "c-dyn"}}
+		kubeletObserved.Status.VolumeStatuses = []api.PodVolumeStatus{
+			{Name: "vol-cm", HostPhase: api.PodVolumeHostPending},
+			{Name: "vol-init", HostPhase: api.PodVolumeHostMounted},
+		}
+		StatusStrategy.PrepareForUpdate(ctx, kubeletObserved, afterAdd)
+		if errs := StatusStrategy.ValidateUpdate(ctx, kubeletObserved, afterAdd); len(errs) != 0 {
+			t.Fatalf("unexpected status validation errors: %v", errs)
+		}
+
+		afterRemove := kubeletObserved.DeepCopy()
+		afterRemove.Spec.Volumes = afterRemove.Spec.Volumes[:1]
+		afterRemove.Spec.Containers = afterRemove.Spec.Containers[:1]
+		DynamicStrategy.PrepareForUpdate(ctx, afterRemove, kubeletObserved)
+		if errs := DynamicStrategy.ValidateUpdate(ctx, afterRemove, kubeletObserved); len(errs) != 0 {
+			t.Fatalf("unexpected errors removing c-dyn and vol-cm after kubelet reported status: %v", errs)
+		}
+
+		// Step 4: Re-adding vol-cm with different parameters (cm-b) is rejected while kubelet status still reports vol-cm.
+		for _, activePhase := range []api.PodVolumeHostPhase{api.PodVolumeHostPending, api.PodVolumeHostMounted, api.PodVolumeHostUnmounting} {
+			removedActive := afterRemove.DeepCopy()
+			removedActive.Status.ContainerStatuses = nil
+			removedActive.Status.VolumeStatuses = []api.PodVolumeStatus{
+				{Name: "vol-cm", HostPhase: activePhase},
+				{Name: "vol-init", HostPhase: api.PodVolumeHostMounted},
+			}
+			reAddActive := removedActive.DeepCopy()
+			reAddActive.Spec.Volumes = append(reAddActive.Spec.Volumes, api.Volume{
+				Name:         "vol-cm",
+				VolumeSource: api.VolumeSource{ConfigMap: &api.ConfigMapVolumeSource{LocalObjectReference: api.LocalObjectReference{Name: "cm-b"}}},
+			})
+			reAddCtr := podtest.MakeContainer("c-dyn-2")
+			reAddCtr.VolumeMounts = []api.VolumeMount{{Name: "vol-cm", MountPath: "/mnt/cm"}}
+			reAddActive.Spec.Containers = append(reAddActive.Spec.Containers, reAddCtr)
+			DynamicStrategy.PrepareForUpdate(ctx, reAddActive, removedActive)
+			errs := DynamicStrategy.ValidateUpdate(ctx, reAddActive, removedActive)
+			if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), "cannot be re-added while previous volume with the same name is still pending, mounted, or unmounting") {
+				t.Fatalf("expected re-add rejection when removed volume is %s in VolumeStatuses, got: %v", activePhase, errs)
+			}
+		}
+
+		// Step 5: Once kubelet clears vol-cm from VolumeStatuses, re-adding vol-cm succeeds.
+		currentStatus := afterRemove.DeepCopy()
+		currentStatus.Status.ObservedGeneration = afterRemove.Generation
+		currentStatus.Status.ContainerStatuses = nil
+		currentStatus.Status.VolumeStatuses = []api.PodVolumeStatus{
+			{Name: "vol-init", HostPhase: api.PodVolumeHostMounted},
+		}
+		StatusStrategy.PrepareForUpdate(ctx, currentStatus, afterRemove)
+		if errs := StatusStrategy.ValidateUpdate(ctx, currentStatus, afterRemove); len(errs) != 0 {
+			t.Fatalf("unexpected status validation errors clearing vol-cm: %v", errs)
+		}
+
+		reAddAfterClear := currentStatus.DeepCopy()
+		reAddAfterClear.Spec.Volumes = append(reAddAfterClear.Spec.Volumes, api.Volume{
+			Name:         "vol-cm",
+			VolumeSource: api.VolumeSource{ConfigMap: &api.ConfigMapVolumeSource{LocalObjectReference: api.LocalObjectReference{Name: "cm-b"}}},
+		})
+		reAddCtr := podtest.MakeContainer("c-dyn-2")
+		reAddCtr.VolumeMounts = []api.VolumeMount{{Name: "vol-cm", MountPath: "/mnt/cm"}}
+		reAddAfterClear.Spec.Containers = append(reAddAfterClear.Spec.Containers, reAddCtr)
+		DynamicStrategy.PrepareForUpdate(ctx, reAddAfterClear, currentStatus)
+		if errs := DynamicStrategy.ValidateUpdate(ctx, reAddAfterClear, currentStatus); len(errs) != 0 {
+			t.Fatalf("expected re-add to succeed once kubelet cleared status, got: %v", errs)
+		}
+	})
+
+	t.Run("DynamicStrategy rejects container add/remove when DynamicContainers is disabled and DynamicNodeLocalEphemeralVolumes is enabled", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, false)
+
+		oldPod := podtest.MakePod("pod",
+			podtest.SetResourceVersion("1"),
+			podtest.SetNodeName("node-1"),
+			podtest.SetContainers(podtest.MakeContainer("c1")),
+			podtest.SetVolumes(podtest.MakeEmptyVolume("vol-init")),
+			podtest.SetStatus(api.PodStatus{
+				Phase:      api.PodRunning,
+				Conditions: []api.PodCondition{{Type: api.PodInitialized, Status: api.ConditionTrue}},
+			}),
+		)
+		withAddedCtr := oldPod.DeepCopy()
+		withAddedCtr.Spec.Containers = append(withAddedCtr.Spec.Containers, podtest.MakeContainer("c2"))
+		DynamicStrategy.PrepareForUpdate(ctx, withAddedCtr, oldPod)
+		if errs := DynamicStrategy.ValidateUpdate(ctx, withAddedCtr, oldPod); len(errs) == 0 {
+			t.Fatal("expected container addition to be rejected when DynamicContainers is disabled")
+		}
+	})
+
+	t.Run("StatusStrategy PrepareForUpdate and ValidateUpdate across CSIVolumeHealth and DynamicNodeLocalEphemeralVolumes", func(t *testing.T) {
+		health := &api.VolumeHealthStatus{
+			HealthConditions: []api.VolumeHealthCondition{{Status: api.VolumeHealthHealthy, Reason: "VolumeHealthy"}},
+		}
+		cases := []struct {
+			name        string
+			csiGate     bool
+			dynGate     bool
+			wantEntries []api.PodVolumeStatus
+		}{
+			{
+				name:        "both disabled drops all VolumeStatuses and passes validation",
+				csiGate:     false,
+				dynGate:     false,
+				wantEntries: nil,
+			},
+			{
+				name:    "CSIVolumeHealth=true, DynamicNodeLocalEphemeralVolumes=false drops removed HostPhase entry and keeps spec HealthStatus",
+				csiGate: true,
+				dynGate: false,
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "vol-init", HealthStatus: health.DeepCopy()},
+				},
+			},
+			{
+				name:    "CSIVolumeHealth=false, DynamicNodeLocalEphemeralVolumes=true drops HealthStatus and keeps HostPhase including removed volume",
+				csiGate: false,
+				dynGate: true,
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "vol-init", HostPhase: api.PodVolumeHostMounted},
+					{Name: "vol-removed", HostPhase: api.PodVolumeHostUnmounting},
+				},
+			},
+			{
+				name:    "both enabled keeps spec HealthStatus+HostPhase and removed HostPhase",
+				csiGate: true,
+				dynGate: true,
+				wantEntries: []api.PodVolumeStatus{
+					{Name: "vol-init", HealthStatus: health.DeepCopy(), HostPhase: api.PodVolumeHostMounted},
+					{Name: "vol-removed", HostPhase: api.PodVolumeHostUnmounting},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.CSIVolumeHealth:                  tc.csiGate,
+					features.DynamicNodeLocalEphemeralVolumes: tc.dynGate,
+				})
+				oldPod := podtest.MakePod("pod",
+					podtest.SetResourceVersion("1"),
+					podtest.SetGeneration(1),
+					podtest.SetNodeName("node-1"),
+					podtest.SetContainers(podtest.MakeContainer("c1")),
+					podtest.SetVolumes(podtest.MakeEmptyVolume("vol-init")),
+					podtest.SetStatus(api.PodStatus{
+						Phase:      api.PodRunning,
+						QOSClass:   api.PodQOSBestEffort,
+						Conditions: []api.PodCondition{{Type: api.PodInitialized, Status: api.ConditionTrue}},
+					}),
+				)
+				newPod := oldPod.DeepCopy()
+				newPod.Status.ObservedGeneration = 1
+				newPod.Status.VolumeStatuses = []api.PodVolumeStatus{
+					{Name: "vol-init", HealthStatus: health.DeepCopy(), HostPhase: api.PodVolumeHostMounted},
+					{Name: "vol-removed", HostPhase: api.PodVolumeHostUnmounting},
+				}
+
+				StatusStrategy.PrepareForUpdate(ctx, newPod, oldPod)
+				if diff := cmp.Diff(tc.wantEntries, newPod.Status.VolumeStatuses); diff != "" {
+					t.Fatalf("unexpected VolumeStatuses after StatusStrategy.PrepareForUpdate (-want, +got):\n%s", diff)
+				}
+				if errs := StatusStrategy.ValidateUpdate(ctx, newPod, oldPod); len(errs) != 0 {
+					t.Fatalf("unexpected StatusStrategy.ValidateUpdate errors: %v", errs.ToAggregate())
+				}
+			})
+		}
+
+		// With CSIVolumeHealth=true and DynamicNodeLocalEphemeralVolumes=false, name-only entries
+		// must not be dropped by PrepareForUpdate: valid name-only entries are preserved and invalid
+		// name-only entries reach validation rather than being silently stripped.
+		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+			features.CSIVolumeHealth:                  true,
+			features.DynamicNodeLocalEphemeralVolumes: false,
+		})
+		basePod := podtest.MakePod("pod",
+			podtest.SetResourceVersion("1"),
+			podtest.SetGeneration(1),
+			podtest.SetNodeName("node-1"),
+			podtest.SetContainers(podtest.MakeContainer("c1")),
+			podtest.SetVolumes(podtest.MakeEmptyVolume("vol-init")),
+			podtest.SetStatus(api.PodStatus{
+				Phase:      api.PodRunning,
+				QOSClass:   api.PodQOSBestEffort,
+				Conditions: []api.PodCondition{{Type: api.PodInitialized, Status: api.ConditionTrue}},
+			}),
+		)
+		validNameOnly := basePod.DeepCopy()
+		validNameOnly.Status.ObservedGeneration = 1
+		validNameOnly.Status.VolumeStatuses = []api.PodVolumeStatus{{Name: "vol-init"}}
+		StatusStrategy.PrepareForUpdate(ctx, validNameOnly, basePod)
+		if diff := cmp.Diff([]api.PodVolumeStatus{{Name: "vol-init"}}, validNameOnly.Status.VolumeStatuses); diff != "" {
+			t.Fatalf("expected valid name-only entry to be preserved (-want, +got):\n%s", diff)
+		}
+		if errs := StatusStrategy.ValidateUpdate(ctx, validNameOnly, basePod); len(errs) != 0 {
+			t.Fatalf("expected valid name-only entry to pass validation, got: %v", errs.ToAggregate())
+		}
+
+		// Handwritten validatePodVolumeStatuses (called by StatusStrategy.ValidateUpdate) only checks
+		// len(vh.Name) > 0 && !volumeNames.Has(vh.Name). Empty Name (+k8s:required) and duplicate
+		// Name (+k8s:listType=map, +k8s:listMapKey=name) are enforced by Declarative Validation in
+		// rest.BeforeUpdate rather than StatusStrategy.ValidateUpdate, so PrepareForUpdate must
+		// preserve all three inputs intact.
+		for _, badCase := range []struct {
+			name                    string
+			statuses                []api.PodVolumeStatus
+			expectValidateUpdateErr bool
+		}{
+			{
+				name:                    "empty name",
+				statuses:                []api.PodVolumeStatus{{Name: ""}},
+				expectValidateUpdateErr: false,
+			},
+			{
+				name:                    "nonexistent volume",
+				statuses:                []api.PodVolumeStatus{{Name: "does-not-exist"}},
+				expectValidateUpdateErr: true,
+			},
+			{
+				name:                    "duplicate volume",
+				statuses:                []api.PodVolumeStatus{{Name: "vol-init"}, {Name: "vol-init"}},
+				expectValidateUpdateErr: false,
+			},
+		} {
+			badPod := basePod.DeepCopy()
+			badPod.Status.ObservedGeneration = 1
+			badPod.Status.VolumeStatuses = append([]api.PodVolumeStatus(nil), badCase.statuses...)
+			StatusStrategy.PrepareForUpdate(ctx, badPod, basePod)
+			if diff := cmp.Diff(badCase.statuses, badPod.Status.VolumeStatuses); diff != "" {
+				t.Fatalf("expected PrepareForUpdate to preserve %s for validation (-want, +got):\n%s", badCase.name, diff)
+			}
+			errs := StatusStrategy.ValidateUpdate(ctx, badPod, basePod)
+			if badCase.expectValidateUpdateErr && len(errs) == 0 {
+				t.Fatalf("expected %s to fail StatusStrategy.ValidateUpdate when CSIVolumeHealth=true, got no errors", badCase.name)
+			}
+			if !badCase.expectValidateUpdateErr && len(errs) != 0 {
+				t.Fatalf("expected %s to pass handwritten StatusStrategy.ValidateUpdate (enforced by Declarative Validation), got: %v", badCase.name, errs.ToAggregate())
+			}
+		}
+	})
 }

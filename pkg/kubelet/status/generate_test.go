@@ -27,8 +27,10 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/utils/ptr"
 )
 
@@ -91,6 +93,21 @@ func TestGenerateContainersReadyCondition(t *testing.T) {
 			},
 			podPhase:    v1.PodRunning,
 			expectReady: getPodCondition(v1.ContainersReady, v1.ConditionFalse, ContainersNotReady, "containers with unknown status: [5678]"),
+		},
+		{
+			spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{Name: "1234"},
+				},
+			},
+			containerStatuses: []v1.ContainerStatus{
+				getReadyStatus("1234"),
+				// A container removed from the spec is unready while it is killed, but doesn't
+				// make the pod unready.
+				getNotReadyStatus("removed"),
+			},
+			podPhase:    v1.PodRunning,
+			expectReady: getPodCondition(v1.ContainersReady, v1.ConditionTrue, "", ""),
 		},
 		{
 			spec: v1.PodSpec{
@@ -190,10 +207,74 @@ func TestGenerateContainersReadyCondition(t *testing.T) {
 
 	for i, test := range tests {
 		pod := &v1.Pod{Spec: test.spec}
-		ready := GenerateContainersReadyCondition(pod, &v1.PodStatus{}, test.containerStatuses, test.podPhase)
+		ready := GenerateContainersReadyCondition(pod, test.containerStatuses, test.podPhase)
 		if !reflect.DeepEqual(ready, test.expectReady) {
 			t.Errorf("On test case %v, expectReady:\n%+v\ngot\n%+v\n", i, test.expectReady, ready)
 		}
+	}
+}
+
+func TestGeneratePodReadyConditionUnallocatedContainers(t *testing.T) {
+	unallocated := func(name string) v1.ContainerStatus {
+		return v1.ContainerStatus{
+			Name:  name,
+			State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: kubecontainer.ContainerReasonUnallocated}},
+		}
+	}
+	waiting := func(name string) v1.ContainerStatus {
+		return v1.ContainerStatus{
+			Name:  name,
+			State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+		}
+	}
+	// The spec is the one from the API, which has the containers that aren't allocated yet.
+	spec := v1.PodSpec{Containers: []v1.Container{{Name: "c1"}, {Name: "c2"}}}
+
+	tests := []struct {
+		name              string
+		dynamicContainers bool
+		statuses          []v1.ContainerStatus
+		expectReady       v1.ConditionStatus
+		expectMessage     string
+	}{{
+		name:              "unallocated container is ignored",
+		dynamicContainers: true,
+		statuses:          []v1.ContainerStatus{getReadyStatus("c1"), unallocated("c2")},
+		expectReady:       v1.ConditionTrue,
+	}, {
+		name:              "unallocated container counts with the gate disabled",
+		dynamicContainers: false,
+		statuses:          []v1.ContainerStatus{getReadyStatus("c1"), unallocated("c2")},
+		expectReady:       v1.ConditionFalse,
+		expectMessage:     "containers with unready status: [c2]",
+	}, {
+		name:              "allocated container that is waiting counts",
+		dynamicContainers: true,
+		statuses:          []v1.ContainerStatus{getReadyStatus("c1"), waiting("c2")},
+		expectReady:       v1.ConditionFalse,
+		expectMessage:     "containers with unready status: [c2]",
+	}, {
+		name:              "other containers still count",
+		dynamicContainers: true,
+		statuses:          []v1.ContainerStatus{getNotReadyStatus("c1"), unallocated("c2")},
+		expectReady:       v1.ConditionFalse,
+		expectMessage:     "containers with unready status: [c1]",
+	}}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.dynamicContainers {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, true)
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, test.dynamicContainers)
+			pod := &v1.Pod{Spec: spec}
+
+			containersReady := GenerateContainersReadyCondition(pod, test.statuses, v1.PodRunning)
+			assert.Equal(t, test.expectReady, containersReady.Status, "ContainersReady")
+			assert.Equal(t, test.expectMessage, containersReady.Message, "ContainersReady message")
+
+			ready := GeneratePodReadyCondition(pod, nil, test.statuses, v1.PodRunning)
+			assert.Equal(t, test.expectReady, ready.Status, "Ready")
+		})
 	}
 }
 
@@ -388,7 +469,7 @@ func TestGeneratePodReadyCondition(t *testing.T) {
 
 	for i, test := range tests {
 		pod := &v1.Pod{Spec: test.spec}
-		ready := GeneratePodReadyCondition(pod, &v1.PodStatus{}, test.conditions, test.containerStatuses, test.podPhase)
+		ready := GeneratePodReadyCondition(pod, test.conditions, test.containerStatuses, test.podPhase)
 		if !reflect.DeepEqual(ready, test.expectReady) {
 			t.Errorf("On test case %v, expectReady:\n%+v\ngot\n%+v\n", i, test.expectReady, ready)
 		}
@@ -580,6 +661,7 @@ func TestGeneratePodInitializedCondition(t *testing.T) {
 }
 
 func TestGeneratePodReadyToStartContainersCondition(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	for desc, test := range map[string]struct {
 		pod      *v1.Pod
 		status   *kubecontainer.PodStatus
@@ -589,7 +671,9 @@ func TestGeneratePodReadyToStartContainersCondition(t *testing.T) {
 			pod:    &v1.Pod{},
 			status: &kubecontainer.PodStatus{},
 			expected: v1.PodCondition{
-				Status: v1.ConditionFalse,
+				Status:  v1.ConditionFalse,
+				Reason:  kubetypes.PodSandboxNotReadyReason,
+				Message: kubetypes.PodSandboxNotReadyMsgNoPodSandbox,
 			},
 		},
 		"Pod sandbox status not ready": {
@@ -603,7 +687,65 @@ func TestGeneratePodReadyToStartContainersCondition(t *testing.T) {
 				},
 			},
 			expected: v1.PodCondition{
-				Status: v1.ConditionFalse,
+				Status:  v1.ConditionFalse,
+				Reason:  kubetypes.PodSandboxNotReadyReason,
+				Message: kubetypes.PodSandboxNotReadyMsgSandboxNotReady,
+			},
+		},
+		"Pod with multiple ready sandboxes": {
+			pod: &v1.Pod{},
+			status: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{
+					{
+						Network: &runtimeapi.PodSandboxNetworkStatus{
+							Ip: "10.0.0.10",
+						},
+						Metadata: &runtimeapi.PodSandboxMetadata{Attempt: uint32(1)},
+						State:    runtimeapi.PodSandboxState_SANDBOX_READY,
+					},
+					{
+						Network: &runtimeapi.PodSandboxNetworkStatus{
+							Ip: "10.0.0.11",
+						},
+						Metadata: &runtimeapi.PodSandboxMetadata{Attempt: uint32(0)},
+						State:    runtimeapi.PodSandboxState_SANDBOX_READY,
+					},
+				},
+			},
+			expected: v1.PodCondition{
+				Status:  v1.ConditionFalse,
+				Reason:  kubetypes.PodSandboxNotReadyReason,
+				Message: kubetypes.PodSandboxNotReadyMsgMultipleSandboxes,
+			},
+		},
+		"Pod sandbox status ready but network namespace mode changed": {
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					HostNetwork: true,
+				},
+			},
+			status: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{
+					{
+						Network: &runtimeapi.PodSandboxNetworkStatus{
+							Ip: "10.0.0.10",
+						},
+						Metadata: &runtimeapi.PodSandboxMetadata{Attempt: uint32(0)},
+						State:    runtimeapi.PodSandboxState_SANDBOX_READY,
+						Linux: &runtimeapi.LinuxPodSandboxStatus{
+							Namespaces: &runtimeapi.Namespace{
+								Options: &runtimeapi.NamespaceOption{
+									Network: runtimeapi.NamespaceMode_POD,
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: v1.PodCondition{
+				Status:  v1.ConditionFalse,
+				Reason:  kubetypes.PodSandboxNotReadyReason,
+				Message: kubetypes.PodSandboxNotReadyMsgNetworkNamespaceMode,
 			},
 		},
 		"Pod sandbox status ready but no IP configured": {
@@ -620,7 +762,9 @@ func TestGeneratePodReadyToStartContainersCondition(t *testing.T) {
 				},
 			},
 			expected: v1.PodCondition{
-				Status: v1.ConditionFalse,
+				Status:  v1.ConditionFalse,
+				Reason:  kubetypes.PodSandboxNotReadyReason,
+				Message: kubetypes.PodSandboxNotReadyMsgNoIPAddress,
 			},
 		},
 		"Pod sandbox status ready and IP configured": {
@@ -640,12 +784,35 @@ func TestGeneratePodReadyToStartContainersCondition(t *testing.T) {
 				Status: v1.ConditionTrue,
 			},
 		},
+		"Network isolated pod sandbox status ready without IP": {
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					PodNetwork: new(v1.PodNetworkIsolated),
+				},
+			},
+			status: &kubecontainer.PodStatus{
+				SandboxStatuses: []*runtimeapi.PodSandboxStatus{
+					{
+						Network: &runtimeapi.PodSandboxNetworkStatus{
+							Ip: "",
+						},
+						Metadata: &runtimeapi.PodSandboxMetadata{Attempt: uint32(0)},
+						State:    runtimeapi.PodSandboxState_SANDBOX_READY,
+					},
+				},
+			},
+			expected: v1.PodCondition{
+				Status: v1.ConditionTrue,
+			},
+		},
 	} {
 		t.Run(desc, func(t *testing.T) {
 			test.expected.Type = v1.PodReadyToStartContainers
-			condition := GeneratePodReadyToStartContainersCondition(test.pod, &v1.PodStatus{}, test.status)
+			condition := GeneratePodReadyToStartContainersCondition(logger, test.pod, test.status)
 			require.Equal(t, test.expected.Type, condition.Type)
 			require.Equal(t, test.expected.Status, condition.Status)
+			require.Equal(t, test.expected.Reason, condition.Reason)
+			require.Equal(t, test.expected.Message, condition.Message)
 		})
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,6 @@ import (
 const (
 	dnsLabelErrMsg                    = "a lowercase RFC 1123 label must consist of"
 	dnsSubdomainLabelErrMsg           = "a lowercase RFC 1123 subdomain"
-	envVarNameErrMsg                  = "a valid environment variable name must consist of"
 	relaxedEnvVarNameFmtErrMsg string = "a valid environment variable name must consist only of printable ASCII characters other than '='"
 	noUserNamespace                   = false
 )
@@ -2373,6 +2373,9 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 		},
 	}, core.PersistentVolumeClaimStatus{
 		Phase: core.ClaimBound,
+		Capacity: core.ResourceList{
+			core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
+		},
 	})
 
 	validClaimStorageClass := testVolumeClaimStorageClass("foo", "ns", "fast", core.PersistentVolumeClaimSpec{
@@ -2826,7 +2829,6 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 		isExpectedFailure           bool
 		oldClaim                    *core.PersistentVolumeClaim
 		newClaim                    *core.PersistentVolumeClaim
-		enableRecoverFromExpansion  bool
 		enableVolumeAttributesClass bool
 	}{
 		"valid-update-volumeName-only": {
@@ -2999,33 +3001,23 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 			newClaim:          validClaimRWOPAccessModeAddAnnotation,
 		},
 		"valid-expand-shrink-resize-enabled": {
-			oldClaim:                   validClaimShrinkInitial,
-			newClaim:                   validClaimShrink,
-			enableRecoverFromExpansion: true,
+			oldClaim: validClaimShrinkInitial,
+			newClaim: validClaimShrink,
 		},
 		"invalid-expand-shrink-resize-enabled": {
-			oldClaim:                   validClaimShrinkInitial,
-			newClaim:                   invalidClaimShrink,
-			enableRecoverFromExpansion: true,
-			isExpectedFailure:          true,
+			oldClaim:          validClaimShrinkInitial,
+			newClaim:          invalidClaimShrink,
+			isExpectedFailure: true,
 		},
 		"invalid-expand-shrink-to-status-resize-enabled": {
-			oldClaim:                   validClaimShrinkInitial,
-			newClaim:                   invalidShrinkToStatus,
-			enableRecoverFromExpansion: true,
-			isExpectedFailure:          true,
-		},
-		"invalid-expand-shrink-recover-disabled": {
-			oldClaim:                   validClaimShrinkInitial,
-			newClaim:                   validClaimShrink,
-			enableRecoverFromExpansion: false,
-			isExpectedFailure:          true,
+			oldClaim:          validClaimShrinkInitial,
+			newClaim:          invalidShrinkToStatus,
+			isExpectedFailure: true,
 		},
 		"unbound-size-shrink-resize-enabled": {
-			oldClaim:                   validClaimShrinkInitial,
-			newClaim:                   unboundShrink,
-			enableRecoverFromExpansion: true,
-			isExpectedFailure:          true,
+			oldClaim:          validClaimShrinkInitial,
+			newClaim:          unboundShrink,
+			isExpectedFailure: true,
 		},
 		"allow-update-pvc-when-data-source-used": {
 			oldClaim:          invalidClaimDataSourceAPIGroup,
@@ -3128,8 +3120,7 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 	for name, scenario := range scenarios {
 		t.Run(name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.RecoverVolumeExpansionFailure: scenario.enableRecoverFromExpansion,
-				features.VolumeAttributesClass:         scenario.enableVolumeAttributesClass,
+				features.VolumeAttributesClass: scenario.enableVolumeAttributesClass,
 			})
 
 			scenario.oldClaim.ResourceVersion = "1"
@@ -3157,21 +3148,18 @@ func TestValidationOptionsForPersistentVolumeClaim(t *testing.T) {
 		"nil pv": {
 			oldPvc: nil,
 			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableRecoverFromExpansionFailure: true,
-				EnableVolumeAttributesClass:       false,
+				EnableVolumeAttributesClass: false,
 			},
 		},
 		"invalid apiGroup in dataSource allowed because the old pvc is used": {
 			oldPvc: pvcWithDataSource(&core.TypedLocalObjectReference{APIGroup: &invalidAPIGroup}),
 			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableRecoverFromExpansionFailure:     true,
 				AllowInvalidAPIGroupInDataSourceOrRef: true,
 			},
 		},
 		"invalid apiGroup in dataSourceRef allowed because the old pvc is used": {
 			oldPvc: pvcWithDataSourceRef(&core.TypedObjectReference{APIGroup: &invalidAPIGroup}),
 			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableRecoverFromExpansionFailure:     true,
 				AllowInvalidAPIGroupInDataSourceOrRef: true,
 			},
 		},
@@ -3179,16 +3167,14 @@ func TestValidationOptionsForPersistentVolumeClaim(t *testing.T) {
 			oldPvc:                      pvcWithVolumeAttributesClassName(ptr.To("foo")),
 			enableVolumeAttributesClass: true,
 			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableRecoverFromExpansionFailure: true,
-				EnableVolumeAttributesClass:       true,
+				EnableVolumeAttributesClass: true,
 			},
 		},
 		"volume attributes class validated because used and feature disabled": {
 			oldPvc:                      pvcWithVolumeAttributesClassName(ptr.To("foo")),
 			enableVolumeAttributesClass: false,
 			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableRecoverFromExpansionFailure: true,
-				EnableVolumeAttributesClass:       true,
+				EnableVolumeAttributesClass: true,
 			},
 		},
 	}
@@ -4250,6 +4236,17 @@ func TestValidateVolumes(t *testing.T) {
 				},
 			},
 		}, {
+			name: "valid Secret with defaultUser",
+			vol: core.Volume{
+				Name: "secret",
+				VolumeSource: core.VolumeSource{
+					Secret: &core.SecretVolumeSource{
+						SecretName:  "my-secret",
+						DefaultUser: ptr.To[int64](1001),
+					},
+				},
+			},
+		}, {
 			name: "valid Secret with projection and mode",
 			vol: core.Volume{
 				Name: "secret",
@@ -4260,6 +4257,21 @@ func TestValidateVolumes(t *testing.T) {
 							Key:  "key",
 							Path: "filename",
 							Mode: ptr.To[int32](0644),
+						}},
+					},
+				},
+			},
+		}, {
+			name: "valid Secret with projection and user",
+			vol: core.Volume{
+				Name: "secret",
+				VolumeSource: core.VolumeSource{
+					Secret: &core.SecretVolumeSource{
+						SecretName: "my-secret",
+						Items: []core.KeyToPath{{
+							Key:  "key",
+							Path: "filename",
+							User: ptr.To[int64](1001),
 						}},
 					},
 				},
@@ -4353,6 +4365,74 @@ func TestValidateVolumes(t *testing.T) {
 				etype: field.ErrorTypeInvalid,
 				field: "secret.defaultMode",
 			}},
+		}, {
+			name: "secret with invalid positive defaultUser",
+			vol: core.Volume{
+				Name: "secret",
+				VolumeSource: core.VolumeSource{
+					Secret: &core.SecretVolumeSource{
+						SecretName:  "s",
+						DefaultUser: ptr.To[int64](2147483648),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "secret.defaultUser",
+			}},
+		}, {
+			name: "secret with invalid negative defaultUser",
+			vol: core.Volume{
+				Name: "secret",
+				VolumeSource: core.VolumeSource{
+					Secret: &core.SecretVolumeSource{
+						SecretName:  "s",
+						DefaultUser: ptr.To[int64](-1),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "secret.defaultUser",
+			}},
+		}, {
+			name: "secret with projection and invalid positive user",
+			vol: core.Volume{
+				Name: "secret",
+				VolumeSource: core.VolumeSource{
+					Secret: &core.SecretVolumeSource{
+						SecretName: "my-secret",
+						Items: []core.KeyToPath{{
+							Key:  "key",
+							Path: "filename",
+							User: ptr.To[int64](2147483648),
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "secret.items[0].user",
+			}},
+		}, {
+			name: "secret with projection and invalid negative user",
+			vol: core.Volume{
+				Name: "secret",
+				VolumeSource: core.VolumeSource{
+					Secret: &core.SecretVolumeSource{
+						SecretName: "my-secret",
+						Items: []core.KeyToPath{{
+							Key:  "key",
+							Path: "filename",
+							User: ptr.To[int64](-1),
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "secret.items[0].user",
+			}},
 		},
 		// ConfigMap
 		{
@@ -4381,6 +4461,19 @@ func TestValidateVolumes(t *testing.T) {
 				},
 			},
 		}, {
+			name: "valid ConfigMap with defaultUser",
+			vol: core.Volume{
+				Name: "cfgmap",
+				VolumeSource: core.VolumeSource{
+					ConfigMap: &core.ConfigMapVolumeSource{
+						LocalObjectReference: core.LocalObjectReference{
+							Name: "my-cfgmap",
+						},
+						DefaultUser: ptr.To[int64](1001),
+					},
+				},
+			},
+		}, {
 			name: "valid ConfigMap with projection and mode",
 			vol: core.Volume{
 				Name: "cfgmap",
@@ -4392,6 +4485,22 @@ func TestValidateVolumes(t *testing.T) {
 							Key:  "key",
 							Path: "filename",
 							Mode: ptr.To[int32](0644),
+						}},
+					},
+				},
+			},
+		}, {
+			name: "valid ConfigMap with projection and user",
+			vol: core.Volume{
+				Name: "cfgmap",
+				VolumeSource: core.VolumeSource{
+					ConfigMap: &core.ConfigMapVolumeSource{
+						LocalObjectReference: core.LocalObjectReference{
+							Name: "my-cfgmap"},
+						Items: []core.KeyToPath{{
+							Key:  "key",
+							Path: "filename",
+							User: ptr.To[int64](1001),
 						}},
 					},
 				},
@@ -4485,6 +4594,76 @@ func TestValidateVolumes(t *testing.T) {
 			errs: []verr{{
 				etype: field.ErrorTypeInvalid,
 				field: "configMap.defaultMode",
+			}},
+		}, {
+			name: "configmap with invalid positive defaultUser",
+			vol: core.Volume{
+				Name: "cfgmap",
+				VolumeSource: core.VolumeSource{
+					ConfigMap: &core.ConfigMapVolumeSource{
+						LocalObjectReference: core.LocalObjectReference{Name: "c"},
+						DefaultUser:          ptr.To[int64](2147483648),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "configMap.defaultUser",
+			}},
+		}, {
+			name: "configmap with invalid negative defaultUser",
+			vol: core.Volume{
+				Name: "cfgmap",
+				VolumeSource: core.VolumeSource{
+					ConfigMap: &core.ConfigMapVolumeSource{
+						LocalObjectReference: core.LocalObjectReference{Name: "c"},
+						DefaultUser:          ptr.To[int64](-1),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "configMap.defaultUser",
+			}},
+		}, {
+			name: "configMap with projection and invalid positive user",
+			vol: core.Volume{
+				Name: "cfgmap",
+				VolumeSource: core.VolumeSource{
+					ConfigMap: &core.ConfigMapVolumeSource{
+						LocalObjectReference: core.LocalObjectReference{
+							Name: "my-cfgmap"},
+						Items: []core.KeyToPath{{
+							Key:  "key",
+							Path: "filename",
+							User: ptr.To[int64](2147483648),
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "configMap.items[0].user",
+			}},
+		}, {
+			name: "configMap with projection and invalid negative user",
+			vol: core.Volume{
+				Name: "cfgmap",
+				VolumeSource: core.VolumeSource{
+					ConfigMap: &core.ConfigMapVolumeSource{
+						LocalObjectReference: core.LocalObjectReference{
+							Name: "my-cfgmap"},
+						Items: []core.KeyToPath{{
+							Key:  "key",
+							Path: "filename",
+							User: ptr.To[int64](-1),
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "configMap.items[0].user",
 			}},
 		},
 		// Glusterfs
@@ -4884,6 +5063,75 @@ func TestValidateVolumes(t *testing.T) {
 				field: "downwardAPI.mode",
 			}},
 		}, {
+			name: "downapi valid defaultUser",
+			vol: core.Volume{
+				Name: "downapi",
+				VolumeSource: core.VolumeSource{
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						DefaultUser: ptr.To[int64](1001),
+					},
+				},
+			},
+		}, {
+			name: "downapi valid item user",
+			vol: core.Volume{
+				Name: "downapi",
+				VolumeSource: core.VolumeSource{
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						Items: []core.DownwardAPIVolumeFile{{
+							User: ptr.To[int64](1001),
+							Path: "path",
+							FieldRef: &core.ObjectFieldSelector{
+								APIVersion: "v1",
+								FieldPath:  "metadata.labels",
+							},
+						}},
+					},
+				},
+			},
+		}, {
+			name: "downapi invalid positive item user",
+			vol: core.Volume{
+				Name: "downapi",
+				VolumeSource: core.VolumeSource{
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						Items: []core.DownwardAPIVolumeFile{{
+							User: ptr.To[int64](2147483648),
+							Path: "path",
+							FieldRef: &core.ObjectFieldSelector{
+								APIVersion: "v1",
+								FieldPath:  "metadata.labels",
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "downwardAPI.user",
+			}},
+		}, {
+			name: "downapi invalid negative item user",
+			vol: core.Volume{
+				Name: "downapi",
+				VolumeSource: core.VolumeSource{
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						Items: []core.DownwardAPIVolumeFile{{
+							User: ptr.To[int64](-1),
+							Path: "path",
+							FieldRef: &core.ObjectFieldSelector{
+								APIVersion: "v1",
+								FieldPath:  "metadata.labels",
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "downwardAPI.user",
+			}},
+		}, {
 			name: "downapi empty metatada path",
 			vol: core.Volume{
 				Name: "downapi",
@@ -5038,6 +5286,34 @@ func TestValidateVolumes(t *testing.T) {
 			errs: []verr{{
 				etype: field.ErrorTypeInvalid,
 				field: "downwardAPI.defaultMode",
+			}},
+		}, {
+			name: "downapi invalid positive defaultUser",
+			vol: core.Volume{
+				Name: "downapi",
+				VolumeSource: core.VolumeSource{
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						DefaultUser: ptr.To[int64](2147483648),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "downwardAPI.defaultUser",
+			}},
+		}, {
+			name: "downapi invalid negative defaultUser",
+			vol: core.Volume{
+				Name: "downapi",
+				VolumeSource: core.VolumeSource{
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						DefaultUser: ptr.To[int64](-1),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "downwardAPI.defaultUser",
 			}},
 		},
 		// FC
@@ -5465,6 +5741,298 @@ func TestValidateVolumes(t *testing.T) {
 				etype: field.ErrorTypeForbidden,
 				field: "projected.sources[1]",
 			}},
+		}, {
+			name: "ProjectedVolumeSource valid defaultMode",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							Secret: &core.SecretProjection{
+								LocalObjectReference: core.LocalObjectReference{
+									Name: "foo",
+								},
+							},
+						}},
+						DefaultMode: ptr.To[int32](0644),
+					},
+				},
+			},
+		}, {
+			name: "ProjectedVolumeSource invalid positive defaultMode",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							Secret: &core.SecretProjection{
+								LocalObjectReference: core.LocalObjectReference{
+									Name: "foo",
+								},
+							},
+						}},
+						DefaultMode: ptr.To[int32](01000),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.defaultMode",
+			}},
+		}, {
+			name: "ProjectedVolumeSource invalid negative defaultMode",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							Secret: &core.SecretProjection{
+								LocalObjectReference: core.LocalObjectReference{
+									Name: "foo",
+								},
+							},
+						}},
+						DefaultMode: ptr.To[int32](-1),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.defaultMode",
+			}},
+		}, {
+			name: "ProjectedVolumeSource valid defaultUser",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							Secret: &core.SecretProjection{
+								LocalObjectReference: core.LocalObjectReference{
+									Name: "foo",
+								},
+							},
+						}},
+						DefaultUser: ptr.To[int64](1001),
+					},
+				},
+			},
+		}, {
+			name: "ProjectedVolumeSource invalid positive defaultUser",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							Secret: &core.SecretProjection{
+								LocalObjectReference: core.LocalObjectReference{
+									Name: "foo",
+								},
+							},
+						}},
+						DefaultUser: ptr.To[int64](2147483648),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.defaultUser",
+			}},
+		}, {
+			name: "ProjectedVolumeSource invalid negative defaultUser",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							Secret: &core.SecretProjection{
+								LocalObjectReference: core.LocalObjectReference{
+									Name: "foo",
+								},
+							},
+						}},
+						DefaultUser: ptr.To[int64](-1),
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.defaultUser",
+			}},
+		}, {
+			name: "ProjectedVolumeSource ServiceAccountToken valid user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							ServiceAccountToken: &core.ServiceAccountTokenProjection{
+								Audience:          "foo-audience",
+								ExpirationSeconds: ptr.To[int64](6000),
+								Path:              "foo-path",
+								User:              ptr.To[int64](1001),
+							},
+						}},
+					},
+				},
+			},
+		}, {
+			name: "ProjectedVolumeSource ServiceAccountToken invalid positive user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							ServiceAccountToken: &core.ServiceAccountTokenProjection{
+								Audience:          "foo-audience",
+								ExpirationSeconds: ptr.To[int64](6000),
+								Path:              "foo-path",
+								User:              ptr.To[int64](2147483648),
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.sources[0].serviceAccountToken.user",
+			}},
+		}, {
+			name: "ProjectedVolumeSource ServiceAccountToken invalid negative user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							ServiceAccountToken: &core.ServiceAccountTokenProjection{
+								Audience:          "foo-audience",
+								ExpirationSeconds: ptr.To[int64](6000),
+								Path:              "foo-path",
+								User:              ptr.To[int64](-1),
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.sources[0].serviceAccountToken.user",
+			}},
+		}, {
+			name: "ProjectedVolumeSource ClusterTrustBundle valid user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							ClusterTrustBundle: &core.ClusterTrustBundleProjection{
+								Path: "foo-path",
+								Name: new("foo"),
+								User: ptr.To[int64](1001),
+							},
+						}},
+					},
+				},
+			},
+		}, {
+			name: "ProjectedVolumeSource ClusterTrustBundle invalid positive user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							ClusterTrustBundle: &core.ClusterTrustBundleProjection{
+								Path: "foo-path",
+								Name: new("foo"),
+								User: ptr.To[int64](2147483648),
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.sources[0].clusterTrustBundle.user",
+			}},
+		}, {
+			name: "ProjectedVolumeSource ServiceAccountToken invalid negative user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							ClusterTrustBundle: &core.ClusterTrustBundleProjection{
+								Path: "foo-path",
+								Name: new("foo"),
+								User: ptr.To[int64](-1),
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.sources[0].clusterTrustBundle.user",
+			}},
+		}, {
+			name: "ProjectedVolumeSource PodCertificate valid user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							PodCertificate: &core.PodCertificateProjection{
+								SignerName:           "example.com/foo",
+								KeyType:              "ED25519",
+								CredentialBundlePath: "credbundle.pem",
+								User:                 ptr.To[int64](1001),
+							},
+						}},
+					},
+				},
+			},
+		}, {
+			name: "ProjectedVolumeSource PodCertificate invalid positive user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							PodCertificate: &core.PodCertificateProjection{
+								SignerName:           "example.com/foo",
+								KeyType:              "ED25519",
+								CredentialBundlePath: "credbundle.pem",
+								User:                 ptr.To[int64](2147483648),
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.sources[0].podCertificate.user",
+			}},
+		}, {
+			name: "ProjectedVolumeSource ServiceAccountToken invalid negative user",
+			vol: core.Volume{
+				Name: "projected-volume",
+				VolumeSource: core.VolumeSource{
+					Projected: &core.ProjectedVolumeSource{
+						Sources: []core.VolumeProjection{{
+							PodCertificate: &core.PodCertificateProjection{
+								SignerName:           "example.com/foo",
+								KeyType:              "ED25519",
+								CredentialBundlePath: "credbundle.pem",
+								User:                 ptr.To[int64](-1),
+							},
+						}},
+					},
+				},
+			},
+			errs: []verr{{
+				etype: field.ErrorTypeInvalid,
+				field: "projected.sources[0].podCertificate.user",
+			}},
 		},
 		// ImageVolumeSource
 		{
@@ -5599,6 +6167,72 @@ func TestValidateVolumes(t *testing.T) {
 		t.Errorf("Unexpected error when HugePages feature is enabled.")
 	}
 
+}
+
+func TestValidateEmptyDirVolumeMode(t *testing.T) {
+	testCases := []struct {
+		name      string
+		mode      *int32
+		expectErr bool
+	}{
+		{
+			name:      "nil mode (unset)",
+			mode:      nil,
+			expectErr: false,
+		},
+		{
+			name:      "valid mode 0",
+			mode:      ptr.To[int32](0),
+			expectErr: false,
+		},
+		{
+			name:      "valid mode 0750",
+			mode:      ptr.To[int32](0o750),
+			expectErr: false,
+		},
+		{
+			name:      "valid mode 0777",
+			mode:      ptr.To[int32](0o777),
+			expectErr: false,
+		},
+		{
+			name:      "valid mode 01000 (sticky only)",
+			mode:      ptr.To[int32](0o1000),
+			expectErr: false,
+		},
+		{
+			name:      "valid mode 01777 (max)",
+			mode:      ptr.To[int32](0o1777),
+			expectErr: false,
+		},
+		{
+			name:      "invalid mode negative",
+			mode:      ptr.To[int32](-1),
+			expectErr: true,
+		},
+		{
+			name:      "invalid mode 02000",
+			mode:      ptr.To[int32](0o2000),
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			source := core.VolumeSource{
+				EmptyDir: &core.EmptyDirVolumeSource{
+					Mode: tc.mode,
+				},
+			}
+			errs := validateVolumeSource(&source, field.NewPath("field").Index(0), "test-vol", nil, PodValidationOptions{})
+			if tc.expectErr && len(errs) == 0 {
+				t.Errorf("expected error but got none")
+			}
+			if !tc.expectErr && len(errs) != 0 {
+				t.Errorf("unexpected error: %v", errs)
+			}
+		})
+	}
 }
 
 func TestHugePagesIsolation(t *testing.T) {
@@ -6158,7 +6792,7 @@ func TestRelaxedValidateEnv(t *testing.T) {
 			},
 		},
 	}
-	if errs := ValidateEnv(successCase, field.NewPath("field"), PodValidationOptions{AllowRelaxedEnvironmentVariableValidation: true}); len(errs) != 0 {
+	if errs := ValidateEnv(successCase, field.NewPath("field"), PodValidationOptions{}); len(errs) != 0 {
 		t.Errorf("expected success, got: %v", errs)
 	}
 
@@ -6389,7 +7023,7 @@ func TestRelaxedValidateEnv(t *testing.T) {
 	},
 	}
 	for _, tc := range errorCases {
-		if errs := ValidateEnv(tc.envs, field.NewPath("field"), PodValidationOptions{AllowRelaxedEnvironmentVariableValidation: true}); len(errs) == 0 {
+		if errs := ValidateEnv(tc.envs, field.NewPath("field"), PodValidationOptions{}); len(errs) == 0 {
 			t.Errorf("expected failure for %s", tc.name)
 		} else {
 			for i := range errs {
@@ -6524,56 +7158,8 @@ func TestValidateEnv(t *testing.T) {
 		{Name: "[\\]^_`{}|~", Value: "value"},
 	}
 
-	if errs := ValidateEnv(updateSuccessCase, field.NewPath("field"), PodValidationOptions{AllowRelaxedEnvironmentVariableValidation: true}); len(errs) != 0 {
+	if errs := ValidateEnv(updateSuccessCase, field.NewPath("field"), PodValidationOptions{}); len(errs) != 0 {
 		t.Errorf("expected success, got: %v", errs)
-	}
-
-	updateErrorCase := []struct {
-		name          string
-		envs          []core.EnvVar
-		expectedError string
-	}{
-		{
-			name: "invalid name a",
-			envs: []core.EnvVar{
-				{Name: "!\"#$%&'()", Value: "value"},
-			},
-			expectedError: `field[0].name: Invalid value: ` + "\"!\\\"#$%&'()\": " + envVarNameErrMsg,
-		},
-		{
-			name: "invalid name b",
-			envs: []core.EnvVar{
-				{Name: "* +,-./0123456789", Value: "value"},
-			},
-			expectedError: `field[0].name: Invalid value: ` + "\"* +,-./0123456789\": " + envVarNameErrMsg,
-		},
-		{
-			name: "invalid name c",
-			envs: []core.EnvVar{
-				{Name: ":;<>?@", Value: "value"},
-			},
-			expectedError: `field[0].name: Invalid value: ` + "\":;<>?@\": " + envVarNameErrMsg,
-		},
-		{
-			name: "invalid name d",
-			envs: []core.EnvVar{
-				{Name: "[\\]^_{}|~", Value: "value"},
-			},
-			expectedError: `field[0].name: Invalid value: ` + "\"[\\\\]^_{}|~\": " + envVarNameErrMsg,
-		},
-	}
-
-	for _, tc := range updateErrorCase {
-		if errs := ValidateEnv(tc.envs, field.NewPath("field"), PodValidationOptions{}); len(errs) == 0 {
-			t.Errorf("expected failure for %s", tc.name)
-		} else {
-			for i := range errs {
-				str := errs[i].Error()
-				if str != "" && !strings.Contains(str, tc.expectedError) {
-					t.Errorf("%s: expected error detail either empty or %q, got %q", tc.name, tc.expectedError, str)
-				}
-			}
-		}
 	}
 
 	errorCases := []struct {
@@ -6877,76 +7463,8 @@ func TestValidateEnvFrom(t *testing.T) {
 		},
 	}}
 
-	if errs := ValidateEnvFrom(updateSuccessCase, field.NewPath("field"), PodValidationOptions{AllowRelaxedEnvironmentVariableValidation: true}); len(errs) != 0 {
+	if errs := ValidateEnvFrom(updateSuccessCase, field.NewPath("field"), PodValidationOptions{}); len(errs) != 0 {
 		t.Errorf("expected success, got: %v", errs)
-	}
-
-	updateErrorCase := []struct {
-		name          string
-		envs          []core.EnvFromSource
-		expectedError string
-	}{
-		{
-			name: "invalid name a",
-			envs: []core.EnvFromSource{
-				{
-					Prefix: "!\"#$%&'()",
-					SecretRef: &core.SecretEnvSource{
-						LocalObjectReference: core.LocalObjectReference{Name: "abc"},
-					},
-				},
-			},
-			expectedError: `field[0].prefix: Invalid value: ` + "\"!\\\"#$%&'()\": " + envVarNameErrMsg,
-		},
-		{
-			name: "invalid name b",
-			envs: []core.EnvFromSource{
-				{
-					Prefix: "* +,-./0123456789",
-					SecretRef: &core.SecretEnvSource{
-						LocalObjectReference: core.LocalObjectReference{Name: "abc"},
-					},
-				},
-			},
-			expectedError: `field[0].prefix: Invalid value: ` + "\"* +,-./0123456789\": " + envVarNameErrMsg,
-		},
-		{
-			name: "invalid name c",
-			envs: []core.EnvFromSource{
-				{
-					Prefix: ":;<>?@",
-					SecretRef: &core.SecretEnvSource{
-						LocalObjectReference: core.LocalObjectReference{Name: "abc"},
-					},
-				},
-			},
-			expectedError: `field[0].prefix: Invalid value: ` + "\":;<>?@\": " + envVarNameErrMsg,
-		},
-		{
-			name: "invalid name d",
-			envs: []core.EnvFromSource{
-				{
-					Prefix: "[\\]^_{}|~",
-					SecretRef: &core.SecretEnvSource{
-						LocalObjectReference: core.LocalObjectReference{Name: "abc"},
-					},
-				},
-			},
-			expectedError: `field[0].prefix: Invalid value: ` + "\"[\\\\]^_{}|~\": " + envVarNameErrMsg,
-		},
-	}
-
-	for _, tc := range updateErrorCase {
-		if errs := ValidateEnvFrom(tc.envs, field.NewPath("field"), PodValidationOptions{}); len(errs) == 0 {
-			t.Errorf("expected failure for %s", tc.name)
-		} else {
-			for i := range errs {
-				str := errs[i].Error()
-				if str != "" && !strings.Contains(str, tc.expectedError) {
-					t.Errorf("%s: expected error detail either empty or %q, got %q", tc.name, tc.expectedError, str)
-				}
-			}
-		}
 	}
 
 	errorCases := []struct {
@@ -7247,7 +7765,7 @@ func TestRelaxedValidateEnvFrom(t *testing.T) {
 		},
 	},
 	}
-	if errs := ValidateEnvFrom(successCase, field.NewPath("field"), PodValidationOptions{AllowRelaxedEnvironmentVariableValidation: true}); len(errs) != 0 {
+	if errs := ValidateEnvFrom(successCase, field.NewPath("field"), PodValidationOptions{}); len(errs) != 0 {
 		t.Errorf("expected success: %v", errs)
 	}
 
@@ -7319,7 +7837,7 @@ func TestRelaxedValidateEnvFrom(t *testing.T) {
 		},
 	}
 	for _, tc := range errorCases {
-		if errs := ValidateEnvFrom(tc.envs, field.NewPath("field"), PodValidationOptions{AllowRelaxedEnvironmentVariableValidation: true}); len(errs) == 0 {
+		if errs := ValidateEnvFrom(tc.envs, field.NewPath("field"), PodValidationOptions{}); len(errs) == 0 {
 			t.Errorf("expected failure for %s", tc.name)
 		} else {
 			for i := range errs {
@@ -7546,6 +8064,78 @@ func TestValidateDisabledSubpathExpr(t *testing.T) {
 		if len(errs) == 0 && test.expectError {
 			t.Errorf("test %v failed, expected error", name)
 		}
+	}
+}
+
+func TestValidateBindMountOptions(t *testing.T) {
+	volDevices := GetVolumeDeviceMap(nil)
+	volumes := map[string]core.VolumeSource{
+		"foo":   {EmptyDir: &core.EmptyDirVolumeSource{}},
+		"image": {Image: &core.ImageVolumeSource{Reference: "busybox:latest"}},
+	}
+
+	tests := []struct {
+		name        string
+		mount       core.VolumeMount
+		expectError bool
+	}{
+		{
+			name:        "valid single option",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{"noexec"}},
+			expectError: false,
+		},
+		{
+			name:        "valid multiple options",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{"noexec", "nodev", "nosuid"}},
+			expectError: false,
+		},
+		{
+			name:        "empty options",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{}},
+			expectError: false,
+		},
+		{
+			name:        "nil options",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo"},
+			expectError: false,
+		},
+		{
+			name:        "invalid option",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{"rw"}},
+			expectError: true,
+		},
+		{
+			name:        "mix of valid and invalid",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{"noexec", "sync"}},
+			expectError: true,
+		},
+		{
+			name:        "duplicate option",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{"noexec", "noexec"}},
+			expectError: true,
+		},
+		{
+			name:        "duplicate invalid option",
+			mount:       core.VolumeMount{Name: "foo", MountPath: "/foo", BindMountOptions: []string{"rw", "rw"}},
+			expectError: true,
+		},
+		{
+			name:        "bind mount options with image volume",
+			mount:       core.VolumeMount{Name: "image", MountPath: "/img", BindMountOptions: []string{"noexec"}},
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			errs := ValidateVolumeMounts([]core.VolumeMount{test.mount}, volDevices, volumes, nil, field.NewPath("field"), PodValidationOptions{})
+			if len(errs) > 0 && !test.expectError {
+				t.Errorf("unexpected error: %v", errs)
+			}
+			if len(errs) == 0 && test.expectError {
+				t.Errorf("expected error but got none")
+			}
+		})
 	}
 }
 
@@ -7878,7 +8468,7 @@ func TestValidateHandler(t *testing.T) {
 		{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromString("port"), Host: "", Scheme: "HTTP", HTTPHeaders: []core.HTTPHeader{{Name: "X-Forwarded-For", Value: "1.2.3.4"}, {Name: "X-Forwarded-For", Value: "5.6.7.8"}}}},
 	}
 	for _, h := range successCases {
-		if errs := validateHandler(handlerFromProbe(&h), defaultGracePeriod, field.NewPath("field"), PodValidationOptions{}); len(errs) != 0 {
+		if errs := validateHandler(handlerFromProbe(&h), defaultGracePeriod, field.NewPath("field")); len(errs) != 0 {
 			t.Errorf("expected success: %v", errs)
 		}
 	}
@@ -7893,9 +8483,98 @@ func TestValidateHandler(t *testing.T) {
 		{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromString("port"), Host: "", Scheme: "HTTP", HTTPHeaders: []core.HTTPHeader{{Name: "X_Forwarded_For", Value: "foo.example.com"}}}},
 	}
 	for _, h := range errorCases {
-		if errs := validateHandler(handlerFromProbe(&h), defaultGracePeriod, field.NewPath("field"), PodValidationOptions{}); len(errs) == 0 {
+		if errs := validateHandler(handlerFromProbe(&h), defaultGracePeriod, field.NewPath("field")); len(errs) == 0 {
 			t.Errorf("expected failure for %#v", h)
 		}
+	}
+}
+
+func TestValidateHTTPGetActionProtocol(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.H2CContainerProbe, true)
+
+	http1 := core.HTTPProtocolHTTP1
+	http2 := core.HTTPProtocolHTTP2
+
+	successCases := []core.ProbeHandler{
+		{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromInt32(80), Scheme: "HTTP", Protocol: &http1}},
+		{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromInt32(80), Scheme: "HTTP", Protocol: &http2}},
+		{HTTPGet: &core.HTTPGetAction{Path: "/health", Port: intstr.FromInt32(8080), Scheme: "HTTPS", Protocol: &http1}},
+		{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromInt32(80), Scheme: "HTTP"}},
+	}
+	for _, h := range successCases {
+		if errs := validateHandler(handlerFromProbe(&h), defaultGracePeriod, field.NewPath("field")); len(errs) != 0 {
+			t.Errorf("expected success for %#v, got: %v", h, errs)
+		}
+	}
+
+	badProto := core.HTTPProtocol("SPDY")
+	errorCases := []struct {
+		name    string
+		handler core.ProbeHandler
+	}{
+		{
+			name:    "unsupported protocol value",
+			handler: core.ProbeHandler{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromInt32(80), Scheme: "HTTP", Protocol: &badProto}},
+		},
+		{
+			name:    "HTTPS combined with HTTP2 is not supported",
+			handler: core.ProbeHandler{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromInt32(443), Scheme: "HTTPS", Protocol: &http2}},
+		},
+		{
+			name:    "HTTP2 with host set is rejected",
+			handler: core.ProbeHandler{HTTPGet: &core.HTTPGetAction{Path: "/", Port: intstr.FromInt32(80), Scheme: "HTTP", Host: "example.com", Protocol: &http2}},
+		},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if errs := validateHandler(handlerFromProbe(&tc.handler), defaultGracePeriod, field.NewPath("field")); len(errs) == 0 {
+				t.Errorf("expected failure for %#v", tc.handler)
+			}
+		})
+	}
+}
+
+func TestValidateGRPCAction(t *testing.T) {
+	fldPath := field.NewPath("probe")
+
+	testCases := []struct {
+		name      string
+		grpc      *core.GRPCAction
+		expectErr field.ErrorList
+	}{
+		{
+			name: "mode TLS allowed",
+			grpc: &core.GRPCAction{Port: 8443, Mode: ptr.To(core.GRPCProbeModeTLS)},
+		},
+		{
+			name: "mode Plaintext allowed",
+			grpc: &core.GRPCAction{Port: 8443, Mode: ptr.To(core.GRPCProbeModePlaintext)},
+		},
+		{
+			name: "nil mode passes",
+			grpc: &core.GRPCAction{Port: 8443},
+		},
+		{
+			name:      "unsupported mode rejected",
+			grpc:      &core.GRPCAction{Port: 8443, Mode: ptr.To(core.GRPCProbeMode("Verify"))},
+			expectErr: field.ErrorList{field.NotSupported(fldPath.Child("grpc").Child("mode"), core.GRPCProbeMode("Verify"), []string{string(core.GRPCProbeModePlaintext), string(core.GRPCProbeModeTLS)})},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := commonHandler{GRPC: tc.grpc}
+			errs := validateHandler(handler, nil, fldPath)
+			if len(tc.expectErr) > 0 && len(errs) == 0 {
+				t.Errorf("Unexpected success")
+			} else if len(tc.expectErr) == 0 && len(errs) != 0 {
+				t.Errorf("Unexpected error(s): %v", errs)
+			} else if len(tc.expectErr) > 0 {
+				if tc.expectErr[0].Error() != errs[0].Error() {
+					t.Errorf("Expected error %v, got %v", tc.expectErr[0], errs[0])
+				}
+			}
+		})
 	}
 }
 
@@ -7943,7 +8622,6 @@ func TestValidatePullPolicy(t *testing.T) {
 }
 
 func TestValidateResizePolicy(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
 	tSupportedResizeResources := sets.NewString(string(core.ResourceCPU), string(core.ResourceMemory))
 	tSupportedResizePolicies := sets.NewString(string(core.NotRequired), string(core.RestartContainer))
 	type T struct {
@@ -8116,6 +8794,9 @@ func TestValidateEphemeralContainers(t *testing.T) {
 		"Single Container": {
 			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
 		},
+		"Empty SecurityContext": {
+			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File", SecurityContext: &core.SecurityContext{}}},
+		},
 		"Multiple Containers": {
 			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug1", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
 			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug2", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
@@ -8184,6 +8865,39 @@ func TestValidateEphemeralContainers(t *testing.T) {
 		ephemeralContainers []core.EphemeralContainer
 		expectedErrors      field.ErrorList
 	}{{
+		"Forbidden CgroupOptions",
+		line(),
+		[]core.EphemeralContainer{{
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "empty",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				SecurityContext:          &core.SecurityContext{CgroupOptions: &core.CgroupOptions{}},
+			},
+		}, {
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "readonly",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				SecurityContext:          &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadOnly)}},
+			},
+		}, {
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "readwrite",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				SecurityContext:          &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}},
+			},
+		}},
+		field.ErrorList{
+			{Type: field.ErrorTypeForbidden, Field: "ephemeralContainers[0].securityContext.cgroupOptions"},
+			{Type: field.ErrorTypeForbidden, Field: "ephemeralContainers[1].securityContext.cgroupOptions"},
+			{Type: field.ErrorTypeForbidden, Field: "ephemeralContainers[2].securityContext.cgroupOptions"},
+		},
+	}, {
 		"Name Collision with Container.Containers",
 		line(),
 		[]core.EphemeralContainer{
@@ -8308,6 +9022,19 @@ func TestValidateEphemeralContainers(t *testing.T) {
 			},
 		}},
 		field.ErrorList{{Type: field.ErrorTypeForbidden, Field: "ephemeralContainers[0].ports"}},
+	}, {
+		"Container uses disallowed field: HostCgroupNamespace",
+		line(),
+		[]core.EphemeralContainer{{
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "debug",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				HostCgroupNamespace:      new(true),
+			},
+		}},
+		field.ErrorList{{Type: field.ErrorTypeForbidden, Field: "ephemeralContainers[0].hostCgroupNamespace"}},
 	}, {
 		"Container uses disallowed field: ReadinessProbe",
 		line(),
@@ -8887,7 +9614,7 @@ func TestValidateContainers(t *testing.T) {
 		"invalid env var name",
 		line(),
 		[]core.Container{
-			{Name: "abc", Image: "image", Env: []core.EnvVar{{Name: "ev!1"}}, ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"},
+			{Name: "abc", Image: "image", Env: []core.EnvVar{{Name: "ev=1"}}, ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"},
 		},
 		field.ErrorList{{Type: field.ErrorTypeInvalid, Field: "containers[0].env[0].name"}},
 	}, {
@@ -9558,7 +10285,7 @@ func TestValidateInitContainers(t *testing.T) {
 	}}
 
 	var PodRestartPolicy core.RestartPolicy = "Always"
-	if errs := validateInitContainers(successCase, podOS, containers, volumeDevices, nil, defaultGracePeriod, field.NewPath("field"), PodValidationOptions{AllowSidecarResizePolicy: true, AllowExistingRestartContainerForNonSidecarInitContainer: true}, &PodRestartPolicy, noUserNamespace); len(errs) != 0 {
+	if errs := validateInitContainers(successCase, podOS, containers, volumeDevices, nil, defaultGracePeriod, field.NewPath("field"), PodValidationOptions{AllowExistingRestartContainerForNonSidecarInitContainer: true}, &PodRestartPolicy, noUserNamespace); len(errs) != 0 {
 		t.Errorf("expected success: %v", errs)
 	}
 
@@ -9934,19 +10661,6 @@ func TestValidateInitContainers(t *testing.T) {
 		}},
 		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "initContainers[0].lifecycle.preStop", BadValue: ""}},
 	}, {
-		"Not supported ResizePolicy: invalid",
-		line(),
-		[]core.Container{{
-			Name:                     "init",
-			Image:                    "image",
-			ImagePullPolicy:          "IfNotPresent",
-			TerminationMessagePolicy: "File",
-			ResizePolicy: []core.ContainerResizePolicy{
-				{ResourceName: "cpu", RestartPolicy: "NotRequired"},
-			},
-		}},
-		field.ErrorList{{Type: field.ErrorTypeInvalid, Field: "initContainers[0].resizePolicy", BadValue: []core.ContainerResizePolicy{{ResourceName: "cpu", RestartPolicy: "NotRequired"}}}},
-	}, {
 		"RestartContainer policy forbidden for non-sidecar init container",
 		line(),
 		[]core.Container{{
@@ -9959,10 +10673,6 @@ func TestValidateInitContainers(t *testing.T) {
 			},
 		}},
 		field.ErrorList{{
-			Type:     field.ErrorTypeInvalid,
-			Field:    "initContainers[0].resizePolicy",
-			BadValue: []core.ContainerResizePolicy{{ResourceName: core.ResourceCPU, RestartPolicy: core.RestartContainer}},
-		}, {
 			Type:     field.ErrorTypeInvalid,
 			Field:    "initContainers[0].resizePolicy[0].restartPolicy",
 			BadValue: core.RestartContainer,
@@ -10266,7 +10976,10 @@ func TestValidatePodDNSConfig(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run("", func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, !tc.legacyIPs)
+			if tc.legacyIPs {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
+			}
 
 			if tc.dnsPolicy == nil {
 				tc.dnsPolicy = &testDNSClusterFirst
@@ -10416,7 +11129,7 @@ func TestValidatePodSpec(t *testing.T) {
 		"populate HostNetwork": podtest.MakePod("",
 			podtest.SetContainers(podtest.MakeContainer("ctr",
 				podtest.SetContainerPorts(core.ContainerPort{HostPort: 8080, ContainerPort: 8080, Protocol: "TCP"}))),
-			podtest.SetSecurityContext(&core.PodSecurityContext{HostNetwork: true}),
+			podtest.SetHostNetwork(true),
 		),
 		"populate RunAsUser SupplementalGroups FSGroup with minID 0": podtest.MakePod("",
 			podtest.SetSecurityContext(&core.PodSecurityContext{
@@ -10433,14 +11146,10 @@ func TestValidatePodSpec(t *testing.T) {
 			}),
 		),
 		"populate HostIPC": podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostIPC: true,
-			}),
+			podtest.SetHostIPC(true),
 		),
 		"populate HostPID": podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostPID: true,
-			}),
+			podtest.SetHostPID(true),
 		),
 		"populate Affinity": podtest.MakePod("",
 			podtest.SetAffinity(&core.Affinity{
@@ -10480,17 +11189,17 @@ func TestValidatePodSpec(t *testing.T) {
 		),
 		"populate HostAliases with HostNetwork": podtest.MakePod("",
 			podtest.SetHostAliases(core.HostAlias{IP: "12.34.56.78", Hostnames: []string{"host1.foo", "host2.bar"}}),
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: true,
-			}),
+			podtest.SetHostNetwork(true),
 		),
 		"populate PriorityClassName": podtest.MakePod("",
 			podtest.SetPriorityClassName("valid-name"),
 		),
 		"populate ShareProcessNamespace": podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				ShareProcessNamespace: &[]bool{true}[0],
-			}),
+			podtest.SetShareProcessNamespace(&[]bool{true}[0]),
+		),
+		"HostPID with ShareProcessNamespace disabled": podtest.MakePod("",
+			podtest.SetHostPID(true),
+			podtest.SetShareProcessNamespace(&[]bool{false}[0]),
 		),
 		"populate RuntimeClassName": podtest.MakePod("",
 			podtest.SetRuntimeClassName("valid-sandbox"),
@@ -10525,7 +11234,6 @@ func TestValidatePodSpec(t *testing.T) {
 	}
 	for k, v := range successCases {
 		t.Run(k, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
 			opts := PodValidationOptions{
 				ResourceIsPod:            true,
 				PodLevelResourcesEnabled: true,
@@ -10552,6 +11260,7 @@ func TestValidatePodSpec(t *testing.T) {
 	}
 	for k, v := range legacyValidationCases {
 		t.Run(k, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
 			opts := PodValidationOptions{
 				ResourceIsPod:            true,
@@ -10575,43 +11284,34 @@ func TestValidatePodSpec(t *testing.T) {
 		pod            core.Pod
 		expectedErrors field.ErrorList
 	}{
-		"bad volume":               {pod: *podtest.MakePod("", podtest.SetVolumes(core.Volume{}))},
-		"no containers":            {pod: *podtest.MakePod("", podtest.SetContainers())},
-		"bad container":            {pod: *podtest.MakePod("", podtest.SetContainers(core.Container{}))},
-		"bad init container":       {pod: *podtest.MakePod("", podtest.SetInitContainers(core.Container{}))},
-		"bad DNS policy":           {pod: *podtest.MakePod("", podtest.SetDNSPolicy(core.DNSPolicy("invalid")))},
-		"bad service account name": {pod: *podtest.MakePod("", podtest.SetServiceAccountName("invalidName"))},
-		"bad restart policy":       {pod: *podtest.MakePod("", podtest.SetRestartPolicy("UnknowPolicy"))},
+		"bad volume":                      {pod: *podtest.MakePod("", podtest.SetVolumes(core.Volume{}))},
+		"no containers":                   {pod: *podtest.MakePod("", podtest.SetContainers())},
+		"bad container":                   {pod: *podtest.MakePod("", podtest.SetContainers(core.Container{}))},
+		"bad init container":              {pod: *podtest.MakePod("", podtest.SetInitContainers(core.Container{}))},
+		"bad DNS policy":                  {pod: *podtest.MakePod("", podtest.SetDNSPolicy(core.DNSPolicy("invalid")))},
+		"bad service account name":        {pod: *podtest.MakePod("", podtest.SetServiceAccountName("invalidName"))},
+		"bad derprecated service account": {pod: *podtest.MakePod("", podtest.SetServiceAccountName("validName"), podtest.SetDeprecatedServiceAccount("invalidName"))},
+		"bad restart policy":              {pod: *podtest.MakePod("", podtest.SetRestartPolicy("UnknowPolicy"))},
 		"with hostNetwork hostPort unspecified": {pod: *podtest.MakePod("",
 			podtest.SetContainers(podtest.MakeContainer("ctr",
 				podtest.SetContainerPorts(core.ContainerPort{HostPort: 0, ContainerPort: 2600, Protocol: "TCP"}))),
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: true,
-			}),
+			podtest.SetHostNetwork(true),
 		)},
 		"with hostNetwork hostPort not equal to containerPort": {pod: *podtest.MakePod("",
 			podtest.SetContainers(podtest.MakeContainer("ctr",
 				podtest.SetContainerPorts(core.ContainerPort{HostPort: 8080, ContainerPort: 2600, Protocol: "TCP"}))),
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: true,
-			}),
+			podtest.SetHostNetwork(true),
 		)},
 		"with hostAliases with invalid IP": {pod: *podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: false,
-			}),
+			podtest.SetHostNetwork(false),
 			podtest.SetHostAliases(core.HostAlias{IP: "999.999.999.999", Hostnames: []string{"host1", "host2"}}),
 		)},
 		"with hostAliases with invalid legacy IP with strict IP validation": {pod: *podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: false,
-			}),
+			podtest.SetHostNetwork(false),
 			podtest.SetHostAliases(core.HostAlias{IP: "001.002.003.004", Hostnames: []string{"host1", "host2"}}),
 		)},
 		"with hostAliases with invalid hostname": {pod: *podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: false,
-			}),
+			podtest.SetHostNetwork(false),
 			podtest.SetHostAliases(core.HostAlias{IP: "12.34.56.78", Hostnames: []string{"@#$^#@#$"}}),
 		)},
 		"bad supplementalGroups large than math.MaxInt32": {pod: *podtest.MakePod("",
@@ -10657,11 +11357,11 @@ func TestValidatePodSpec(t *testing.T) {
 			podtest.SetPriorityClassName("InvalidName"),
 		)},
 		"ShareProcessNamespace and HostPID both set": {pod: *podtest.MakePod("",
-			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostPID:               true,
-				ShareProcessNamespace: &[]bool{true}[0],
-			}),
-		)},
+			podtest.SetHostPID(true),
+			podtest.SetShareProcessNamespace(&[]bool{true}[0]),
+		), expectedErrors: field.ErrorList{
+			field.Invalid(field.NewPath("field").Child("shareProcessNamespace"), true, "ShareProcessNamespace and HostPID cannot both be enabled"),
+		}},
 		"bad RuntimeClassName": {pod: *podtest.MakePod("",
 			podtest.SetRuntimeClassName("invalid/sandbox"),
 		)},
@@ -10701,7 +11401,6 @@ func TestValidatePodSpec(t *testing.T) {
 	}
 	for k, tc := range failureCases {
 		t.Run(k, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
 			opts := PodValidationOptions{
 				ResourceIsPod:            true,
 				PodLevelResourcesEnabled: true,
@@ -10712,6 +11411,226 @@ func TestValidatePodSpec(t *testing.T) {
 				matcher.Test(t, tc.expectedErrors, errs)
 			}
 		})
+	}
+}
+
+func TestValidatePodNetwork(t *testing.T) {
+	httpProbe := core.Probe{
+		SuccessThreshold: 1,
+		ProbeHandler:     core.ProbeHandler{HTTPGet: &core.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(80), Scheme: core.URISchemeHTTP}},
+	}
+	tcpProbe := core.Probe{
+		SuccessThreshold: 1,
+		ProbeHandler:     core.ProbeHandler{TCPSocket: &core.TCPSocketAction{Port: intstr.FromInt32(80)}},
+	}
+	grpcProbe := core.Probe{
+		SuccessThreshold: 1,
+		ProbeHandler:     core.ProbeHandler{GRPC: &core.GRPCAction{Port: 80}},
+	}
+	execProbe := core.Probe{
+		SuccessThreshold: 1,
+		ProbeHandler:     core.ProbeHandler{Exec: &core.ExecAction{Command: []string{"true"}}},
+	}
+	forbidden := `may not be set when podNetwork is "Isolated"`
+
+	testCases := map[string]struct {
+		pod            core.Pod
+		gateDisabled   bool
+		expectedErrors field.ErrorList
+	}{
+		"gate disabled, unset": {
+			pod:          *podtest.MakePod("", podtest.SetHostNetwork(true)),
+			gateDisabled: true,
+		},
+		"gate disabled, Isolated": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+			),
+			gateDisabled: true,
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.podNetwork"), "the NetworkIsolatedPods feature gate is disabled"),
+			},
+		},
+		"gate disabled, Default": {
+			pod:          *podtest.MakePod("", podtest.SetPodNetwork(core.PodNetworkDefault)),
+			gateDisabled: true,
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.podNetwork"), "the NetworkIsolatedPods feature gate is disabled"),
+			},
+		},
+		"Default with network features": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkDefault),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerPorts(core.ContainerPort{HostPort: 80, ContainerPort: 80, Protocol: "TCP"}),
+					podtest.SetContainerLivenessProbe(httpProbe),
+				)),
+			),
+		},
+		"Default with hostNetwork": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkDefault),
+				podtest.SetHostNetwork(true),
+			),
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.podNetwork"), "may not be set when hostNetwork is true"),
+			},
+		},
+		"unset with hostNetwork and network features": {
+			pod: *podtest.MakePod("",
+				podtest.SetHostNetwork(true),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerPorts(core.ContainerPort{HostPort: 80, ContainerPort: 80, Protocol: "TCP"}),
+					podtest.SetContainerLivenessProbe(httpProbe),
+				)),
+			),
+		},
+		"Isolated minimal": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+			),
+		},
+		"Isolated with dnsPolicy None and no nameservers": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetDNSPolicy(core.DNSNone),
+				podtest.SetDNSConfig(&core.PodDNSConfig{Searches: []string{"example.com"}}),
+			),
+			expectedErrors: field.ErrorList{
+				field.Required(field.NewPath("spec.dnsConfig.nameservers"), "must provide at least one DNS nameserver when `dnsPolicy` is None"),
+			},
+		},
+		"Isolated with dnsPolicy None and loopback nameserver": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetDNSPolicy(core.DNSNone),
+				podtest.SetDNSConfig(&core.PodDNSConfig{Nameservers: []string{"127.0.0.53"}}),
+			),
+		},
+		"Isolated with exec probes and exec/sleep lifecycle handlers": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerLivenessProbe(execProbe),
+					podtest.SetContainerReadinessProbe(execProbe),
+					podtest.SetContainerStartupProbe(execProbe),
+					podtest.SetContainerLifecycle(core.Lifecycle{
+						PostStart: &core.LifecycleHandler{Exec: &core.ExecAction{Command: []string{"true"}}},
+						PreStop:   &core.LifecycleHandler{Sleep: &core.SleepAction{Seconds: 5}},
+					}),
+				)),
+			),
+		},
+		"Isolated with container ports without hostPort": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerPorts(core.ContainerPort{ContainerPort: 8080, Protocol: "TCP"}),
+				)),
+			),
+		},
+		"Isolated with hostNetwork": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetHostNetwork(true),
+			),
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.podNetwork"), "may not be set when hostNetwork is true"),
+			},
+		},
+		"Isolated with network probes": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerLivenessProbe(httpProbe),
+					podtest.SetContainerReadinessProbe(tcpProbe),
+					podtest.SetContainerStartupProbe(grpcProbe),
+				)),
+			),
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.containers[0].livenessProbe.httpGet"), forbidden),
+				field.Forbidden(field.NewPath("spec.containers[0].readinessProbe.tcpSocket"), forbidden),
+				field.Forbidden(field.NewPath("spec.containers[0].startupProbe.grpc"), forbidden),
+			},
+		},
+		"Isolated with network probe in init container": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetInitContainers(podtest.MakeContainer("init",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerLivenessProbe(httpProbe),
+				)),
+			),
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.initContainers[0].livenessProbe.httpGet"), forbidden),
+			},
+		},
+		"Isolated with network lifecycle handlers": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerLifecycle(core.Lifecycle{
+						PostStart: &core.LifecycleHandler{HTTPGet: &core.HTTPGetAction{Path: "/init", Port: intstr.FromInt32(80), Scheme: core.URISchemeHTTP}},
+						PreStop:   &core.LifecycleHandler{TCPSocket: &core.TCPSocketAction{Port: intstr.FromInt32(80)}},
+					}),
+				)),
+			),
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.containers[0].lifecycle.postStart.httpGet"), forbidden),
+				field.Forbidden(field.NewPath("spec.containers[0].lifecycle.preStop.tcpSocket"), forbidden),
+			},
+		},
+		"Isolated with hostPort": {
+			pod: *podtest.MakePod("",
+				podtest.SetPodNetwork(core.PodNetworkIsolated),
+				podtest.SetContainers(podtest.MakeContainer("c",
+					podtest.SetContainerPorts(core.ContainerPort{HostPort: 8080, ContainerPort: 8080, Protocol: "TCP"}),
+				)),
+			),
+			expectedErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec.containers[0].ports[0].hostPort"), forbidden),
+			},
+		},
+	}
+
+	for k, tc := range testCases {
+		t.Run(k, func(t *testing.T) {
+			opts := PodValidationOptions{ResourceIsPod: true, AllowPodNetwork: !tc.gateDisabled}
+			errs := ValidatePodSpec(&tc.pod.Spec, nil, field.NewPath("spec"), opts)
+			if len(tc.expectedErrors) != 0 {
+				matcher := field.ErrorMatcher{}.ByType().ByField().ByOrigin().ByDetailSubstring()
+				matcher.Test(t, tc.expectedErrors, errs)
+			} else if len(errs) != 0 {
+				t.Errorf("expected success but got errors: %v", errs)
+			}
+		})
+	}
+}
+
+// TestIsolatedPodHandlerCoverage fails when a field is added to ProbeHandler
+// or LifecycleHandler without deciding whether it works for podNetwork "Isolated"
+// pods. Handlers that the kubelet performs against the pod IP must be rejected
+// in validateIsolatedPodSpec; handlers that run inside the container are
+// allowed. The behavior of each handler is covered by TestValidatePodNetwork.
+func TestIsolatedPodHandlerCoverage(t *testing.T) {
+	// When a handler is added: decide whether it needs a pod IP, add it to
+	// validateIsolatedPodSpec if it does, add a case to TestValidatePodNetwork,
+	// and list it here.
+	decided := map[reflect.Type]sets.Set[string]{
+		reflect.TypeFor[core.ProbeHandler]():     sets.New("Exec", "HTTPGet", "TCPSocket", "GRPC"),
+		reflect.TypeFor[core.LifecycleHandler](): sets.New("Exec", "HTTPGet", "TCPSocket", "Sleep"),
+	}
+	for typ, names := range decided {
+		for sf := range typ.Fields() {
+			if !names.Has(sf.Name) {
+				t.Errorf("%s.%s has no decision for podNetwork \"Isolated\" pods; see the comment in this test", typ.Name(), sf.Name)
+			}
+		}
+		for name := range names {
+			if _, ok := typ.FieldByName(name); !ok {
+				t.Errorf("%s.%s is listed in this test but does not exist", typ.Name(), name)
+			}
+		}
 	}
 }
 
@@ -10734,6 +11653,9 @@ func TestValidatePod(t *testing.T) {
 
 	successCases := map[string]core.Pod{
 		"basic fields": *podtest.MakePod("123"),
+		"zero terminationGracePeriodSeconds": *podtest.MakePod("123",
+			podtest.SetTerminationGracePeriodSeconds(0),
+		),
 		"just about everything": *podtest.MakePod("abc.123.do-re-mi",
 			podtest.SetInitContainers(podtest.MakeContainer("ictr")),
 			podtest.SetVolumes(podtest.MakeEmptyVolume(("vol"))),
@@ -11155,7 +12077,7 @@ func TestValidatePod(t *testing.T) {
 						Sources: []core.VolumeProjection{{
 							ServiceAccountToken: &core.ServiceAccountTokenProjection{
 								Audience:          "foo-audience",
-								ExpirationSeconds: 6000,
+								ExpirationSeconds: ptr.To[int64](6000),
 								Path:              "foo-path",
 							},
 						}},
@@ -11513,6 +12435,10 @@ func TestValidatePod(t *testing.T) {
 		"bad spec": {
 			expectedError: "spec.containers[0].name",
 			spec:          *podtest.MakePod("123", podtest.SetContainers(core.Container{})),
+		},
+		"negative terminationGracePeriodSeconds": {
+			expectedError: "spec.terminationGracePeriodSeconds: Invalid value: -1: must be greater than or equal to 0",
+			spec:          *podtest.MakePod("123", podtest.SetTerminationGracePeriodSeconds(-1)),
 		},
 		"bad label": {
 			expectedError: "NoUppercaseOrSpecialCharsLike=Equals",
@@ -12674,8 +13600,67 @@ func TestValidatePod(t *testing.T) {
 							Sources: []core.VolumeProjection{{
 								ServiceAccountToken: &core.ServiceAccountTokenProjection{
 									Audience:          "foo-audience",
-									ExpirationSeconds: 6000,
+									ExpirationSeconds: ptr.To[int64](6000),
 									Path:              "foo-path",
+								},
+							}},
+						},
+					},
+				}),
+			),
+		},
+		"serviceaccount token projected volume with expiration too short": {
+			expectedError: "may not specify a duration less than 10 minutes",
+			spec: *podtest.MakePod("123",
+				podtest.SetServiceAccountName("default"),
+				podtest.SetVolumes(core.Volume{
+					Name: "projected-volume",
+					VolumeSource: core.VolumeSource{
+						Projected: &core.ProjectedVolumeSource{
+							Sources: []core.VolumeProjection{{
+								ServiceAccountToken: &core.ServiceAccountTokenProjection{
+									Audience:          "foo-audience",
+									ExpirationSeconds: ptr.To[int64](300),
+									Path:              "foo-path",
+								},
+							}},
+						},
+					},
+				}),
+			),
+		},
+		"serviceaccount token projected volume with expiration too long": {
+			expectedError: "may not specify a duration larger than 2^32 seconds",
+			spec: *podtest.MakePod("123",
+				podtest.SetServiceAccountName("default"),
+				podtest.SetVolumes(core.Volume{
+					Name: "projected-volume",
+					VolumeSource: core.VolumeSource{
+						Projected: &core.ProjectedVolumeSource{
+							Sources: []core.VolumeProjection{{
+								ServiceAccountToken: &core.ServiceAccountTokenProjection{
+									Audience:          "foo-audience",
+									ExpirationSeconds: ptr.To[int64](1 << 33),
+									Path:              "foo-path",
+								},
+							}},
+						},
+					},
+				}),
+			),
+		},
+		"serviceaccount token projected volume with no expiration specified": {
+			expectedError: "Required value",
+			spec: *podtest.MakePod("123",
+				podtest.SetServiceAccountName("default"),
+				podtest.SetVolumes(core.Volume{
+					Name: "projected-volume",
+					VolumeSource: core.VolumeSource{
+						Projected: &core.ProjectedVolumeSource{
+							Sources: []core.VolumeProjection{{
+								ServiceAccountToken: &core.ServiceAccountTokenProjection{
+									Audience: "foo-audience",
+									Path:     "foo-path",
 								},
 							}},
 						},
@@ -13160,6 +14145,16 @@ func TestValidatePodUpdate(t *testing.T) {
 		opts PodValidationOptions
 	}{
 		{new: *podtest.MakePod(""), old: *podtest.MakePod(""), err: "", test: "nothing"}, {
+			new:  *podtest.MakePod("foo", podtest.SetPodNetwork(core.PodNetworkIsolated)),
+			old:  *podtest.MakePod("foo", podtest.SetPodNetwork(core.PodNetworkDefault)),
+			err:  "spec: Forbidden: pod updates may not change fields other than",
+			test: "podNetwork is immutable",
+		}, {
+			new:  *podtest.MakePod("foo", podtest.SetPodNetwork(core.PodNetworkDefault)),
+			old:  *podtest.MakePod("foo"),
+			err:  "spec: Forbidden: pod updates may not change fields other than",
+			test: "podNetwork may not be set on update",
+		}, {
 			new:  *podtest.MakePod("foo"),
 			old:  *podtest.MakePod("bar"),
 			err:  "metadata.name",
@@ -13409,6 +14404,38 @@ func TestValidatePodUpdate(t *testing.T) {
 			),
 			err:  "Forbidden: pod updates may not change fields other than",
 			test: "storage request change",
+		}, {
+			// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+			new: *podtest.MakePod("pod",
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+					}))),
+			),
+			old: *podtest.MakePod("pod",
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+					}))),
+			),
+			err:  "must be an integer",
+			test: "unchanged fractional extended resource limit",
+		}, {
+			// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+			new: *podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+					}))),
+			),
+			old: *podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+					}))),
+			),
+			err:  "must be an integer",
+			test: "unchanged fractional extended resource limit in init container",
 		}, {
 			new: *podtest.MakePod("pod",
 				podtest.SetContainers(podtest.MakeContainer("container",
@@ -13769,7 +14796,7 @@ func TestValidatePodUpdate(t *testing.T) {
 			),
 			err:  "spec.initContainers[0].resizePolicy[0].restartPolicy: Invalid value: \"RestartContainer\": must not be set to 'RestartContainer' for non-sidecar initContainers",
 			test: "adding RestartContainer resize policy to non-sidecar init container should fail",
-			opts: PodValidationOptions{AllowSidecarResizePolicy: true, AllowExistingRestartContainerForNonSidecarInitContainer: false},
+			opts: PodValidationOptions{AllowExistingRestartContainerForNonSidecarInitContainer: false},
 		}, {
 			new: *podtest.MakePod("foo",
 				podtest.SetInitContainers(core.Container{
@@ -13785,7 +14812,7 @@ func TestValidatePodUpdate(t *testing.T) {
 			),
 			err:  "",
 			test: "existing RestartContainer resize policy on non-sidecar init container should be allowed on update",
-			opts: PodValidationOptions{AllowSidecarResizePolicy: true, AllowExistingRestartContainerForNonSidecarInitContainer: true},
+			opts: PodValidationOptions{AllowExistingRestartContainerForNonSidecarInitContainer: true},
 		}, {
 			new: *podtest.MakePod("foo",
 				podtest.SetOS(core.Windows),
@@ -14681,6 +15708,25 @@ func TestValidatePodUpdate(t *testing.T) {
 			),
 			err:  "pod updates may not change fields other than",
 			test: "updated restartPolicyRules",
+		}, {
+			new: *podtest.MakePod("pod",
+				podtest.SetEvictionResponders(
+					core.EvictionResponder{
+						Name: "foo.example.com",
+					}, core.EvictionResponder{
+						Name: "bar.example.com",
+					}),
+			),
+			old: *podtest.MakePod("pod",
+				podtest.SetEvictionResponders(
+					core.EvictionResponder{
+						Name: "foo.example.com",
+					}, core.EvictionResponder{
+						Name: "new.example.com",
+					}),
+			),
+			err:  "pod updates may not change fields other than",
+			test: "updated eviction interceptors",
 		},
 	}
 
@@ -14725,7 +15771,72 @@ func TestValidatePodUpdate(t *testing.T) {
 	}
 }
 
+func TestValidatePodTemplateUpdate(t *testing.T) {
+	makeTemplate := func(labels map[string]string, tweaks ...podtest.Tweak) core.PodTemplate {
+		return core.PodTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "template", Namespace: "ns", ResourceVersion: "1", Labels: labels},
+			Template:   core.PodTemplateSpec{Spec: podtest.MakePodSpec(tweaks...)},
+		}
+	}
+	fractionalGPULimit := podtest.SetContainerResources(core.ResourceRequirements{
+		Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+	})
+
+	tests := []struct {
+		test string
+		old  core.PodTemplate
+		new  core.PodTemplate
+		err  string
+	}{{
+		test: "nothing",
+		old:  makeTemplate(nil),
+		new:  makeTemplate(nil),
+	}, {
+		test: "labels",
+		old:  makeTemplate(map[string]string{"foo": "bar"}),
+		new:  makeTemplate(map[string]string{"bar": "foo"}),
+	}, {
+		test: "image change",
+		old:  makeTemplate(nil, podtest.SetContainers(podtest.MakeContainer("ctr", podtest.SetContainerImage("image:v1")))),
+		new:  makeTemplate(nil, podtest.SetContainers(podtest.MakeContainer("ctr", podtest.SetContainerImage("image:v2")))),
+	}, {
+		test: "duplicate container names",
+		old:  makeTemplate(nil),
+		new:  makeTemplate(nil, podtest.SetContainers(podtest.MakeContainer("ctr"), podtest.MakeContainer("ctr"))),
+		err:  "template.spec.containers[1].name",
+	}, {
+		// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+		test: "unchanged fractional extended resource limit",
+		old:  makeTemplate(nil, podtest.SetContainers(podtest.MakeContainer("ctr", fractionalGPULimit))),
+		new:  makeTemplate(nil, podtest.SetContainers(podtest.MakeContainer("ctr", fractionalGPULimit))),
+		err:  "must be an integer",
+	}, {
+		// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+		test: "unchanged fractional extended resource limit in init container",
+		old:  makeTemplate(nil, podtest.SetInitContainers(podtest.MakeContainer("init", fractionalGPULimit))),
+		new:  makeTemplate(nil, podtest.SetInitContainers(podtest.MakeContainer("init", fractionalGPULimit))),
+		err:  "must be an integer",
+	}}
+	for _, tc := range tests {
+		t.Run(tc.test, func(t *testing.T) {
+			errs := ValidatePodTemplateUpdate(&tc.new, &tc.old, PodValidationOptions{})
+			if tc.err == "" {
+				if len(errs) != 0 {
+					t.Errorf("unexpected invalid: %v", errs)
+				}
+			} else if len(errs) == 0 {
+				t.Errorf("unexpected valid")
+			} else if actualErr := errs.ToAggregate().Error(); !strings.Contains(actualErr, tc.err) {
+				t.Errorf("unexpected error message:\nExpected error: %s\nActual error: %s", tc.err, actualErr)
+			}
+		})
+	}
+}
+
 func TestValidatePodStatusUpdate(t *testing.T) {
+	linuxContainerUserMaxUID := int64(math.MaxUint32)
+	linuxContainerUserInvalidUID := linuxContainerUserMaxUID + 1
+
 	tests := []struct {
 		test                                        string
 		new                                         core.Pod
@@ -14775,6 +15886,27 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 		old:  *podtest.MakePod("foo"),
 		err:  "status.conditions[0].observedGeneration: Invalid value: -1: must be a non-negative integer",
 		test: "set invalid condition.observedGeneration",
+	}, {
+		new: *podtest.MakePod("foo",
+			podtest.SetPodNetwork(core.PodNetworkIsolated),
+			podtest.SetStatus(core.PodStatus{
+				PodIP:  "10.0.0.1",
+				PodIPs: []core.PodIP{{IP: "10.0.0.1"}},
+			}),
+		),
+		old:  *podtest.MakePod("foo", podtest.SetPodNetwork(core.PodNetworkIsolated)),
+		err:  `status.podIP: Forbidden: must be unset when spec.podNetwork is "Isolated"`,
+		test: "pod IP reported for a podNetwork Isolated pod",
+	}, {
+		new: *podtest.MakePod("foo",
+			podtest.SetPodNetwork(core.PodNetworkIsolated),
+			podtest.SetStatus(core.PodStatus{
+				HostIP:  "192.168.0.1",
+				HostIPs: []core.HostIP{{IP: "192.168.0.1"}},
+			}),
+		),
+		old:  *podtest.MakePod("foo", podtest.SetPodNetwork(core.PodNetworkIsolated)),
+		test: "host IP reported for a podNetwork Isolated pod",
 	}, {
 		new: *podtest.MakePod("foo",
 			podtest.SetNodeName("node1"),
@@ -15907,7 +17039,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 					podtest.SetContainerStatuses(core.ContainerStatus{
 						User: &core.ContainerUser{
 							Linux: &core.LinuxContainerUser{
-								UID:                0,
+								UID:                linuxContainerUserMaxUID,
 								GID:                0,
 								SupplementalGroups: []int64{0, 100},
 							},
@@ -15925,6 +17057,24 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 					podtest.SetContainerStatuses(core.ContainerStatus{
 						User: &core.ContainerUser{
 							Linux: &core.LinuxContainerUser{
+								UID: linuxContainerUserInvalidUID,
+								GID: 0,
+							},
+						},
+					}),
+				),
+			),
+		),
+		old:  *podtest.MakePod("foo"),
+		err:  `status.containerStatuses[0].user.linux.uid: Invalid value: 4294967296: must be between 0 and 4294967295, inclusive`,
+		test: "containerUser with uid above linux range in containerStatuses",
+	}, {
+		new: *podtest.MakePod("foo",
+			podtest.SetStatus(
+				podtest.MakePodStatus(
+					podtest.SetContainerStatuses(core.ContainerStatus{
+						User: &core.ContainerUser{
+							Linux: &core.LinuxContainerUser{
 								UID:                -1,
 								GID:                -1,
 								SupplementalGroups: []int64{-1},
@@ -15935,7 +17085,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 			),
 		),
 		old: *podtest.MakePod("foo"),
-		err: `status.containerStatuses[0].user.linux.uid: Invalid value: -1: must be between 0 and 2147483647, inclusive` +
+		err: `status.containerStatuses[0].user.linux.uid: Invalid value: -1: must be between 0 and 4294967295, inclusive` +
 			`, status.containerStatuses[0].user.linux.gid: Invalid value: -1: must be between 0 and 2147483647, inclusive` +
 			`, status.containerStatuses[0].user.linux.supplementalGroups[0]: Invalid value: -1: must be between 0 and 2147483647, inclusive`,
 		test: "containerUser with invalid uids/gids/supplementalGroups in containerStatuses",
@@ -15986,7 +17136,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 					podtest.SetInitContainerStatuses(core.ContainerStatus{
 						User: &core.ContainerUser{
 							Linux: &core.LinuxContainerUser{
-								UID:                0,
+								UID:                linuxContainerUserMaxUID,
 								GID:                0,
 								SupplementalGroups: []int64{0, 100},
 							},
@@ -16014,7 +17164,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 			),
 		),
 		old: *podtest.MakePod("foo"),
-		err: `status.initContainerStatuses[0].user.linux.uid: Invalid value: -1: must be between 0 and 2147483647, inclusive` +
+		err: `status.initContainerStatuses[0].user.linux.uid: Invalid value: -1: must be between 0 and 4294967295, inclusive` +
 			`, status.initContainerStatuses[0].user.linux.gid: Invalid value: -1: must be between 0 and 2147483647, inclusive` +
 			`, status.initContainerStatuses[0].user.linux.supplementalGroups[0]: Invalid value: -1: must be between 0 and 2147483647, inclusive`,
 		test: "containerUser with invalid uids/gids/supplementalGroups in initContainerStatuses",
@@ -16065,7 +17215,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 					podtest.SetEphemeralContainerStatuses(core.ContainerStatus{
 						User: &core.ContainerUser{
 							Linux: &core.LinuxContainerUser{
-								UID:                0,
+								UID:                linuxContainerUserMaxUID,
 								GID:                0,
 								SupplementalGroups: []int64{0, 100},
 							},
@@ -16093,7 +17243,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 			),
 		),
 		old: *podtest.MakePod("foo"),
-		err: `status.ephemeralContainerStatuses[0].user.linux.uid: Invalid value: -1: must be between 0 and 2147483647, inclusive` +
+		err: `status.ephemeralContainerStatuses[0].user.linux.uid: Invalid value: -1: must be between 0 and 4294967295, inclusive` +
 			`, status.ephemeralContainerStatuses[0].user.linux.gid: Invalid value: -1: must be between 0 and 2147483647, inclusive` +
 			`, status.ephemeralContainerStatuses[0].user.linux.supplementalGroups[0]: Invalid value: -1: must be between 0 and 2147483647, inclusive`,
 		test: "containerUser with invalid uids/gids/supplementalGroups in ephemeralContainerStatuses",
@@ -16259,300 +17409,186 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 	}
 }
 
-func TestValidateNodeAllocatableResourceClaimStatus(t *testing.T) {
-	validPodSpec1 := core.PodSpec{
-		Containers: []core.Container{
-			{
-				Name:  "c1",
-				Image: "image",
-				Resources: core.ResourceRequirements{
-					Claims: []core.ResourceClaim{
-						{Name: "claim1"},
-					},
-				},
-			},
+func TestValidateExtraNodeAllocatableResources(t *testing.T) {
+	restartAlways := core.ContainerRestartPolicyAlways
+	spec := core.PodSpec{
+		InitContainers: []core.Container{
+			{Name: "sidecar", Image: "image", RestartPolicy: &restartAlways},
+			{Name: "init", Image: "image"},
 		},
-		ResourceClaims: []core.PodResourceClaim{
-			{Name: "claim1", ResourceClaimName: ptr.To("my-claim1")},
+		Containers: []core.Container{
+			{Name: "c1", Image: "image"},
+			{Name: "c2", Image: "image"},
+		},
+		EphemeralContainers: []core.EphemeralContainer{
+			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug", Image: "image"}},
 		},
 	}
-	validPodSpec2 := core.PodSpec{
-		Containers: []core.Container{
-			{
-				Name:  "c1",
-				Image: "image",
-				Resources: core.ResourceRequirements{
-					Claims: []core.ResourceClaim{
-						{Name: "claim1"},
-						{Name: "claim2"},
-					},
-				},
-			},
-		},
-		ResourceClaims: []core.PodResourceClaim{
-			{Name: "claim1", ResourceClaimName: ptr.To("my-claim1")},
-			{Name: "claim2", ResourceClaimName: ptr.To("my-claim2")},
-		},
+	resources := func(namesAndQuantities ...string) core.ResourceList {
+		list := core.ResourceList{}
+		for i := 0; i < len(namesAndQuantities); i += 2 {
+			list[core.ResourceName(namesAndQuantities[i])] = resource.MustParse(namesAndQuantities[i+1])
+		}
+		return list
 	}
+	fldPath := field.NewPath("status", "extraNodeAllocatableResources")
 
-	testCases := []struct {
-		name        string
-		podStatus   core.PodStatus
-		spec        core.PodSpec
-		expectError bool
-		errorType   field.ErrorType
-		errorField  string
-		errorMsg    string
+	testCases := map[string]struct {
+		entries  []core.ExtraNodeAllocatableResource
+		wantErrs field.ErrorList
 	}{
-		{
-			name: "Valid NodeAllocatableResourceClaimStatus",
-			spec: validPodSpec1,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU:    resource.MustParse("1"),
-							core.ResourceMemory: resource.MustParse("1Gi"),
-						},
-					},
-				},
+		"no entries": {},
+		"pod level entry only": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "8", "memory", "2Gi"), Limits: resources("cpu", "8", "memory", "2Gi")},
 			},
-			expectError: false,
 		},
-		{
-			name: "Valid Multiple NodeAllocatableResourceClaimStatus",
-			spec: validPodSpec2,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-					{
-						ResourceClaimName: "my-claim2",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceMemory: resource.MustParse("2Gi"),
-						},
-					},
+		"all node allocatable resource names": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{
+					Requests: resources("cpu", "1", "memory", "1Gi", "ephemeral-storage", "1Gi", "hugepages-2Mi", "4Mi"),
+					Limits:   resources("cpu", "1", "memory", "1Gi", "ephemeral-storage", "1Gi", "hugepages-2Mi", "4Mi"),
 				},
 			},
-			expectError: false,
 		},
-		{
-			name: "Invalid Resource Name",
-			spec: validPodSpec1,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							"example.com/foo": resource.MustParse("1"),
-						},
-					},
-				},
+		"container entries of a device shared by two containers": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "8", "memory", "2Gi"), Limits: resources("cpu", "8", "memory", "2Gi")},
+				{ContainerName: "c1", Requests: resources("memory", "512Mi"), Limits: resources("cpu", "8", "memory", "1536Mi")},
+				{ContainerName: "c2", Requests: resources("memory", "512Mi"), Limits: resources("cpu", "8", "memory", "1536Mi")},
 			},
-			expectError: true,
-			errorType:   field.ErrorTypeInvalid,
-			errorField:  "status.nodeAllocatableResourceClaimStatuses[0].resources[example.com/foo]",
-			errorMsg:    "must be a node allocatable resource name",
 		},
-		{
-			name: "Negative Quantity",
-			spec: validPodSpec1,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("-1"),
-						},
-					},
-				},
+		"pod level entry does not have to cover the init container entry": {
+			// The init container finishes before c1 starts, so the spec of c1 may already cover it.
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
+				{ContainerName: "init", Requests: resources("memory", "2Gi"), Limits: resources("memory", "2Gi")},
+				{ContainerName: "c1", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
 			},
-			expectError: true,
-			errorType:   field.ErrorTypeInvalid,
-			errorField:  "status.nodeAllocatableResourceClaimStatuses[0].resources[cpu]",
-			errorMsg:    "must be non-negative",
 		},
-		{
-			name: "Empty containers list",
-			spec: validPodSpec1,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
+		"sidecar requests add to the regular container requests": {
+			// sidecar + c1 = 2Gi. The init container entry does not count.
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "2Gi"), Limits: resources("memory", "2Gi")},
+				{ContainerName: "sidecar", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
+				{ContainerName: "init", Requests: resources("memory", "2Gi"), Limits: resources("memory", "2Gi")},
+				{ContainerName: "c1", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
 			},
-			expectError: true,
-			errorType:   field.ErrorTypeRequired,
-			errorField:  "status.nodeAllocatableResourceClaimStatuses[0].containers",
-			errorMsg:    "must not be empty",
 		},
-		{
-			name: "Missing ResourceClaimName",
-			spec: validPodSpec1,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						Containers: []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
+		"aggregate container requests with a sidecar exceed the pod level requests": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "1Gi"), Limits: resources("memory", "3Gi")},
+				{ContainerName: "sidecar", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
+				{ContainerName: "init", Requests: resources("memory", "2Gi"), Limits: resources("memory", "2Gi")},
+				{ContainerName: "c1", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
 			},
-			expectError: true,
-			errorType:   field.ErrorTypeRequired,
-			errorField:  "status.nodeAllocatableResourceClaimStatuses[0].resourceClaimName",
-			errorMsg:    "must not be empty",
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("requests").Key("memory"), "1Gi", "must be greater than or equal to the aggregate requests of the container entries (2Gi)"),
+			},
 		},
-		{
-			name: "Empty Resources",
-			spec: validPodSpec1,
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Containers:        []string{"c1"},
-						Resources:         map[core.ResourceName]resource.Quantity{},
-					},
-				},
+		"aggregate requests of regular containers exceed the pod level requests": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
+				{ContainerName: "c1", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
+				{ContainerName: "c2", Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi")},
 			},
-			expectError: true,
-			errorType:   field.ErrorTypeRequired,
-			errorField:  "status.nodeAllocatableResourceClaimStatuses[0].resources",
-			errorMsg:    "must not be empty",
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("requests").Key("memory"), "1Gi", "must be greater than or equal to the aggregate requests of the container entries (2Gi)"),
+			},
 		},
-		{
-			name: "Valid ResourceClaimName from PodSpec",
-			spec: core.PodSpec{
-				Containers: []core.Container{
-					{
-						Name:  "c1",
-						Image: "image",
-					},
-				},
-				ResourceClaims: []core.PodResourceClaim{
-					{Name: "claim1", ResourceClaimName: ptr.To("my-claim1")},
-				},
+		"container requests for a resource that the pod level entry does not request": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "1Gi"), Limits: resources("memory", "1Gi", "cpu", "1")},
+				{ContainerName: "c1", Requests: resources("cpu", "1"), Limits: resources("cpu", "1")},
 			},
-			podStatus: core.PodStatus{
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "my-claim1",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("requests").Key("cpu"), "0", "must be greater than or equal to the aggregate requests of the container entries (1)"),
 			},
-			expectError: false,
 		},
-		{
-			name: "Valid ResourceClaimName from PodStatus",
-			spec: core.PodSpec{
-				Containers: []core.Container{
-					{
-						Name:  "c1",
-						Image: "image",
-					},
-				},
+		"container limit exceeds the pod level limit": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "8"), Limits: resources("cpu", "8")},
+				{ContainerName: "c1", Limits: resources("cpu", "9")},
 			},
-			podStatus: core.PodStatus{
-				ResourceClaimStatuses: []core.PodResourceClaimStatus{
-					{Name: "claim1", ResourceClaimName: ptr.To("generated-claim1")},
-				},
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "generated-claim1",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(1).Child("limits").Key("cpu"), "9", "must be less than or equal to the limit of the entry with an empty containerName (8)"),
 			},
-			expectError: false,
 		},
-		{
-			name: "Invalid ResourceClaimName not found",
-			spec: core.PodSpec{
-				Containers: []core.Container{
-					{
-						Name:  "c1",
-						Image: "image",
-					},
-				},
-				ResourceClaims: []core.PodResourceClaim{
-					{Name: "claim1", ResourceClaimName: ptr.To("my-claim1")},
-				},
+		"container limit for a resource that the pod level entry does not limit": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "8"), Limits: resources("cpu", "8")},
+				{ContainerName: "c1", Limits: resources("memory", "1Gi")},
 			},
-			podStatus: core.PodStatus{
-				ResourceClaimStatuses: []core.PodResourceClaimStatus{
-					{Name: "claim2", ResourceClaimName: ptr.To("generated-claim2")},
-				},
-				NodeAllocatableResourceClaimStatuses: []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "non-existent-claim",
-						Containers:        []string{"c1"},
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("1"),
-						},
-					},
-				},
+		},
+		"container request exceeds its limit": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "2Gi"), Limits: resources("memory", "2Gi")},
+				{ContainerName: "c1", Requests: resources("memory", "2Gi"), Limits: resources("memory", "1Gi")},
 			},
-			expectError: true,
-			errorType:   field.ErrorTypeInvalid,
-			errorField:  "status.nodeAllocatableResourceClaimStatuses[0].resourceClaimName",
-			errorMsg:    "not found in PodSpec.ResourceClaims or PodStatus.ResourceClaimStatuses",
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(1).Child("requests").Key("memory"), "2Gi", "must be less than or equal to memory limit of 1Gi"),
+			},
+		},
+		"request for a resource that has no limit": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "1", "memory", "1Gi"), Limits: resources("cpu", "1")},
+			},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("requests").Key("memory"), "1Gi", "must be less than or equal to memory limit of 0"),
+			},
+		},
+		"container entries without a pod level entry": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{ContainerName: "c1", Requests: resources("cpu", "1"), Limits: resources("cpu", "1")},
+			},
+			wantErrs: field.ErrorList{
+				field.Required(fldPath, "must have an entry with an empty containerName"),
+			},
+		},
+		"unknown container": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "1"), Limits: resources("cpu", "1")},
+				{ContainerName: "unknown", Requests: resources("cpu", "1"), Limits: resources("cpu", "1")},
+			},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(1).Child("containerName"), "unknown", "must be empty or match the name of an entry in `spec.initContainers` or `spec.containers`"),
+			},
+		},
+		"ephemeral container": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("cpu", "1"), Limits: resources("cpu", "1")},
+				{ContainerName: "debug", Requests: resources("cpu", "1"), Limits: resources("cpu", "1")},
+			},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(1).Child("containerName"), "debug", "must be empty or match the name of an entry in `spec.initContainers` or `spec.containers`"),
+			},
+		},
+		"resource that is not node allocatable": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("example.com/gpu", "1")},
+			},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("requests").Key("example.com/gpu"), "example.com/gpu", "must be a node allocatable resource name"),
+				field.Invalid(fldPath.Index(0).Child("requests").Key("example.com/gpu"), "1", "must be less than or equal to example.com/gpu limit of 0"),
+			},
+		},
+		"negative quantity": {
+			entries: []core.ExtraNodeAllocatableResource{
+				{Requests: resources("memory", "1Gi"), Limits: resources("memory", "-1Gi")},
+			},
+			wantErrs: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("limits").Key("memory"), "-1Gi", isNegativeErrorMsg),
+				field.Invalid(fldPath.Index(0).Child("requests").Key("memory"), "1Gi", "must be less than or equal to memory limit of -1Gi"),
+			},
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			errs := validateNodeAllocatableResourceClaimStatus(tc.podStatus, &tc.spec, field.NewPath("status", "nodeAllocatableResourceClaimStatuses"))
-
-			if !tc.expectError {
-				if len(errs) != 0 {
-					t.Errorf("Unexpected errors: %v", errs)
-				}
-				return
-			}
-
-			if len(errs) == 0 {
-				t.Errorf("Expected errors, but got none")
-				return
-			}
-
-			found := false
-			for _, err := range errs {
-				if err.Type == tc.errorType && err.Field == tc.errorField {
-					found = true
-					break
-				}
-			}
-			if !found {
-				if tc.errorMsg != "" {
-					t.Errorf("Expected error [Type: %v, Field: %s, Message containing: %q], but got %v",
-						tc.errorType, tc.errorField, tc.errorMsg, errs)
-				} else {
-					t.Errorf("Expected error [Type: %v, Field: %s], but got %v",
-						tc.errorType, tc.errorField, errs)
-				}
-			}
+	matcher := field.ErrorMatcher{}.ByType().ByField().ByDetailSubstring()
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			status := core.PodStatus{ExtraNodeAllocatableResources: tc.entries}
+			errs := validateExtraNodeAllocatableResources(status, &spec, fldPath)
+			matcher.Test(t, tc.wantErrs, errs)
 		})
 	}
 }
@@ -16615,8 +17651,8 @@ func TestValidatePodEphemeralContainersUpdate(t *testing.T) {
 			)),
 			podtest.SetEphemeralContainers(ephemeralContainers...),
 			podtest.SetRestartPolicy(core.RestartPolicyOnFailure),
+			podtest.SetHostNetwork(true),
 			podtest.SetSecurityContext(&core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: proto.Bool(true),
 				},
@@ -16921,6 +17957,119 @@ func TestValidatePodEphemeralContainersUpdate(t *testing.T) {
 			return p
 		}(),
 		"Forbidden: static pods do not support ephemeral containers",
+	}, {
+		// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+		"Add an Ephemeral Container next to an unchanged fractional extended resource limit",
+		func() *core.Pod {
+			p := makePod([]core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{
+					Name:                     "debugger",
+					Image:                    "busybox",
+					ImagePullPolicy:          "IfNotPresent",
+					TerminationMessagePolicy: "File",
+				},
+			}})
+			p.Spec.Containers = []core.Container{{
+				Name:                     "ctr",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				Resources: core.ResourceRequirements{
+					Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+				},
+			}}
+			return p
+		}(),
+		func() *core.Pod {
+			p := makePod(nil)
+			p.Spec.Containers = []core.Container{{
+				Name:                     "ctr",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				Resources: core.ResourceRequirements{
+					Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+				},
+			}}
+			return p
+		}(),
+		"must be an integer",
+	}, {
+		// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+		"Add an Ephemeral Container next to an unchanged fractional extended resource limit in an init container",
+		func() *core.Pod {
+			p := makePod([]core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{
+					Name:                     "debugger",
+					Image:                    "busybox",
+					ImagePullPolicy:          "IfNotPresent",
+					TerminationMessagePolicy: "File",
+				},
+			}})
+			p.Spec.InitContainers = []core.Container{{
+				Name:                     "init",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				Resources: core.ResourceRequirements{
+					Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+				},
+			}}
+			return p
+		}(),
+		func() *core.Pod {
+			p := makePod(nil)
+			p.Spec.InitContainers = []core.Container{{
+				Name:                     "init",
+				Image:                    "image",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				Resources: core.ResourceRequirements{
+					Limits: core.ResourceList{core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+				},
+			}}
+			return p
+		}(),
+		"must be an integer",
+	}, {
+		"Add an Ephemeral Container with the name of a removed container that still has a status",
+		makePod([]core.EphemeralContainer{{
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "removed",
+				Image:                    "busybox",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+			},
+		}}),
+		func() *core.Pod {
+			p := makePod(nil)
+			p.Status.ContainerStatuses = []core.ContainerStatus{{Name: "removed"}}
+			return p
+		}(),
+		`spec.ephemeralContainers[0].name: Forbidden: a status for container "removed" is still present`,
+	}, {
+		"Existing Ephemeral Container with a status",
+		makePod([]core.EphemeralContainer{{
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "debugger",
+				Image:                    "busybox",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+			},
+		}}),
+		func() *core.Pod {
+			p := makePod([]core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{
+					Name:                     "debugger",
+					Image:                    "busybox",
+					ImagePullPolicy:          "IfNotPresent",
+					TerminationMessagePolicy: "File",
+				},
+			}})
+			p.Status.EphemeralContainerStatuses = []core.ContainerStatus{{Name: "debugger"}}
+			return p
+		}(),
+		"",
 	},
 	}
 
@@ -16946,12 +18095,11 @@ func TestValidateServiceCreate(t *testing.T) {
 	preferDualStack := core.IPFamilyPolicyPreferDualStack
 
 	testCases := []struct {
-		name                string
-		tweakSvc            func(svc *core.Service) // given a basic valid service, each test case can customize it
-		numErrs             int
-		legacyIPs           bool
-		newTrafficDist      bool
-		relaxedServiceNames bool
+		name                       string
+		tweakSvc                   func(svc *core.Service) // given a basic valid service, each test case can customize it
+		numErrs                    int
+		legacyIPs                  bool
+		disableRelaxedServiceNames bool
 	}{{
 		name:     "default",
 		tweakSvc: func(s *core.Service) {},
@@ -18210,15 +19358,13 @@ func TestValidateServiceCreate(t *testing.T) {
 			tweakSvc: func(s *core.Service) {
 				s.Spec.TrafficDistribution = ptr.To("PreferSameZone")
 			},
-			newTrafficDist: true,
-			numErrs:        0,
+			numErrs: 0,
 		}, {
 			name: "valid: trafficDistribution field set to PreferSameNode with feature gate",
 			tweakSvc: func(s *core.Service) {
 				s.Spec.TrafficDistribution = ptr.To("PreferSameNode")
 			},
-			newTrafficDist: true,
-			numErrs:        0,
+			numErrs: 0,
 		}, {
 			name: "invalid: trafficDistribution field set to Random",
 			tweakSvc: func(s *core.Service) {
@@ -18226,28 +19372,15 @@ func TestValidateServiceCreate(t *testing.T) {
 			},
 			numErrs: 1,
 		}, {
-			name: "invalid: trafficDistribution field set to PreferSameZone without feature gate",
-			tweakSvc: func(s *core.Service) {
-				s.Spec.TrafficDistribution = ptr.To("PreferSameZone")
-			},
-			numErrs: 1,
-		}, {
-			name: "invalid: trafficDistribution field set to PreferSameNode without feature gate",
-			tweakSvc: func(s *core.Service) {
-				s.Spec.TrafficDistribution = ptr.To("PreferSameNode")
-			},
-			numErrs: 1,
-		}, {
 
-			name:                "valid: service name begins with a digit feature gate enabled",
-			relaxedServiceNames: true,
+			name: "valid: service name begins with a digit feature gate enabled",
 			tweakSvc: func(s *core.Service) {
 				s.Name = "1-test-service"
 			},
 			numErrs: 0,
 		}, {
-			name:                "invalid: service name begins with a digit feature gate disabled",
-			relaxedServiceNames: false,
+			name:                       "invalid: service name begins with a digit feature gate disabled",
+			disableRelaxedServiceNames: true,
 			tweakSvc: func(s *core.Service) {
 				s.Name = "1-test-service"
 			},
@@ -18257,14 +19390,14 @@ func TestValidateServiceCreate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.newTrafficDist {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
+			if tc.disableRelaxedServiceNames || tc.legacyIPs {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.RelaxedServiceNameValidation: !tc.disableRelaxedServiceNames,
+					features.StrictIPCIDRValidation:       !tc.legacyIPs,
+				})
 			}
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.PreferSameTrafficDistribution: tc.newTrafficDist,
-				features.RelaxedServiceNameValidation:  tc.relaxedServiceNames,
-				features.StrictIPCIDRValidation:        !tc.legacyIPs,
-			})
+
 			svc := makeValidService()
 			tc.tweakSvc(&svc)
 			errs := ValidateServiceCreate(&svc)
@@ -18660,33 +19793,6 @@ func TestValidateReplicationControllerUpdate(t *testing.T) {
 				field.Required(field.NewPath("spec.template"), ""),
 			},
 		},
-		"negative replicas": {
-			old: mkValidReplicationController(func(rc *core.ReplicationController) {}),
-			update: mkValidReplicationController(func(rc *core.ReplicationController) {
-				rc.Spec.Replicas = ptr.To[int32](-1)
-			}),
-			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec.replicas"), nil, "").WithOrigin("minimum"),
-			},
-		},
-		"nil replicas": {
-			old: mkValidReplicationController(func(rc *core.ReplicationController) {}),
-			update: mkValidReplicationController(func(rc *core.ReplicationController) {
-				rc.Spec.Replicas = nil
-			}),
-			expectedErrs: field.ErrorList{
-				field.Required(field.NewPath("spec.replicas"), ""),
-			},
-		},
-		"negative minReadySeconds": {
-			old: mkValidReplicationController(func(rc *core.ReplicationController) {}),
-			update: mkValidReplicationController(func(rc *core.ReplicationController) {
-				rc.Spec.MinReadySeconds = -1
-			}),
-			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec.minReadySeconds"), nil, "").WithOrigin("minimum"),
-			},
-		},
 	}
 	for k, tc := range errorCases {
 		t.Run(k, func(t *testing.T) {
@@ -18718,7 +19824,7 @@ func TestValidateReplicationController(t *testing.T) {
 		}),
 		mkValidReplicationController(func(rc *core.ReplicationController) {
 			rc.Spec.Template.Spec = podtest.MakePodSpec(
-				podtest.SetSecurityContext(&core.PodSecurityContext{HostNetwork: true}),
+				podtest.SetHostNetwork(true),
 				podtest.SetContainers(podtest.MakeContainer("abc",
 					podtest.SetContainerPorts(core.ContainerPort{
 						ContainerPort: 12345, Protocol: core.ProtocolTCP,
@@ -18770,24 +19876,6 @@ func TestValidateReplicationController(t *testing.T) {
 			input: mkValidReplicationController(func(rc *core.ReplicationController) { rc.Spec.Template = nil }),
 			expectedErrs: field.ErrorList{
 				field.Required(field.NewPath("spec.template"), ""),
-			},
-		},
-		"negative replicas": {
-			input: mkValidReplicationController(func(rc *core.ReplicationController) { rc.Spec.Replicas = ptr.To[int32](-1) }),
-			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec.replicas"), nil, "").WithOrigin("minimum"),
-			},
-		},
-		"negative minReadySeconds": {
-			input: mkValidReplicationController(func(rc *core.ReplicationController) { rc.Spec.MinReadySeconds = -1 }),
-			expectedErrs: field.ErrorList{
-				field.Invalid(field.NewPath("spec.minReadySeconds"), nil, "").WithOrigin("minimum"),
-			},
-		},
-		"nil replicas": {
-			input: mkValidReplicationController(func(rc *core.ReplicationController) { rc.Spec.Replicas = nil }),
-			expectedErrs: field.ErrorList{
-				field.Required(field.NewPath("spec.replicas"), ""),
 			},
 		},
 		"invalid label": {
@@ -18984,7 +20072,6 @@ func TestValidateNode(t *testing.T) {
 	}
 	for _, successCase := range successCases {
 		t.Run("", func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
 			if errs := ValidateNode(&successCase); len(errs) != 0 {
 				t.Errorf("expected success: %v", errs)
 			}
@@ -19012,6 +20099,7 @@ func TestValidateNode(t *testing.T) {
 	}
 	for name, legacyCase := range legacyValidationCases {
 		t.Run(name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
 			if errs := ValidateNode(&legacyCase); len(errs) != 0 {
 				t.Errorf("expected success: %v", errs)
@@ -19238,8 +20326,6 @@ func TestValidateNode(t *testing.T) {
 	}
 	for k, v := range errorCases {
 		t.Run(k, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
-
 			errs := ValidateNode(&v)
 			if len(errs) == 0 {
 				t.Errorf("expected failure")
@@ -19601,6 +20687,40 @@ func TestValidateNodeUpdate(t *testing.T) {
 				},
 			},
 		}, false},
+		// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+		{core.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "unchanged-fractional-extended-capacity-and-allocatable",
+			},
+			Status: core.NodeStatus{
+				Capacity: core.ResourceList{
+					core.ResourceName(core.ResourceCPU):    resource.MustParse("10"),
+					core.ResourceName(core.ResourceMemory): resource.MustParse("10G"),
+					core.ResourceName("example.com/a"):     resource.MustParse("18446744073709551616m"),
+				},
+				Allocatable: core.ResourceList{
+					core.ResourceName(core.ResourceCPU):    resource.MustParse("10"),
+					core.ResourceName(core.ResourceMemory): resource.MustParse("10G"),
+					core.ResourceName("example.com/a"):     resource.MustParse("18446744073709551616m"),
+				},
+			},
+		}, core.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "unchanged-fractional-extended-capacity-and-allocatable",
+			},
+			Status: core.NodeStatus{
+				Capacity: core.ResourceList{
+					core.ResourceName(core.ResourceCPU):    resource.MustParse("10"),
+					core.ResourceName(core.ResourceMemory): resource.MustParse("10G"),
+					core.ResourceName("example.com/a"):     resource.MustParse("18446744073709551616m"),
+				},
+				Allocatable: core.ResourceList{
+					core.ResourceName(core.ResourceCPU):    resource.MustParse("10"),
+					core.ResourceName(core.ResourceMemory): resource.MustParse("10G"),
+					core.ResourceName("example.com/a"):     resource.MustParse("18446744073709551616m"),
+				},
+			},
+		}, false},
 		{core.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "update-provider-id-when-not-set",
@@ -19708,10 +20828,10 @@ func TestValidateServiceUpdate(t *testing.T) {
 	preferDualStack := core.IPFamilyPolicyPreferDualStack
 	singleStack := core.IPFamilyPolicySingleStack
 	testCases := []struct {
-		name                string
-		tweakSvc            func(oldSvc, newSvc *core.Service) // given basic valid services, each test case can customize them
-		numErrs             int
-		relaxedServiceNames bool
+		name                       string
+		tweakSvc                   func(oldSvc, newSvc *core.Service) // given basic valid services, each test case can customize them
+		numErrs                    int
+		disableRelaxedServiceNames bool
 	}{{
 		name: "no change",
 		tweakSvc: func(oldSvc, newSvc *core.Service) {
@@ -20979,16 +22099,19 @@ func TestValidateServiceUpdate(t *testing.T) {
 				newSvc.Name = "1-test-service"
 				newSvc.Labels["foo"] = "bar"
 			},
-			relaxedServiceNames: false,
-			numErrs:             0,
+			disableRelaxedServiceNames: true,
+			numErrs:                    0,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+
+			if tc.disableRelaxedServiceNames {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
+			}
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.StrictIPCIDRValidation:       true,
-				features.RelaxedServiceNameValidation: tc.relaxedServiceNames,
+				features.RelaxedServiceNameValidation: !tc.disableRelaxedServiceNames,
 			})
 
 			oldSvc := makeValidService()
@@ -21087,11 +22210,13 @@ func TestValidatePodResources(t *testing.T) {
 }
 
 func TestValidatePodResourceConsistency(t *testing.T) {
-	path := field.NewPath("resources")
+	path := field.NewPath("spec")
 	tests := []struct {
 		name           string
 		podResources   core.ResourceRequirements
+		initContainers []core.Container
 		containers     []core.Container
+		opts           PodValidationOptions
 		expectedErrors []string
 	}{{
 		name: "aggregate container requests less than pod requests",
@@ -21306,6 +22431,31 @@ func TestValidatePodResourceConsistency(t *testing.T) {
 			"must be greater than or equal to aggregate container limits",
 		},
 	}, {
+		name: "aggregate container requests of a binary value and a large exponent greater than pod requests",
+		podResources: core.ResourceRequirements{
+			Requests: core.ResourceList{
+				core.ResourceMemory: resource.MustParse("1Gi"),
+			},
+		},
+		containers: []core.Container{
+			{
+				Resources: core.ResourceRequirements{
+					Requests: core.ResourceList{
+						core.ResourceMemory: resource.MustParse("1Gi"),
+					},
+				},
+			}, {
+				Resources: core.ResourceRequirements{
+					Requests: core.ResourceList{
+						core.ResourceMemory: resource.MustParse("1e2147483646"),
+					},
+				},
+			},
+		},
+		expectedErrors: []string{
+			"must be greater than or equal to aggregate container requests of 1000000000000000000000000000010e2147483616",
+		},
+	}, {
 		name: "individual container limits greater than pod limits",
 		podResources: core.ResourceRequirements{
 			Limits: core.ResourceList{
@@ -21331,16 +22481,60 @@ func TestValidatePodResourceConsistency(t *testing.T) {
 			"must be less than or equal to pod limits",
 			"must be less than or equal to pod limits",
 		},
+	}, {
+		name: "individual init container limits greater than pod limits",
+		podResources: core.ResourceRequirements{
+			Limits: core.ResourceList{
+				core.ResourceCPU:    resource.MustParse("10"),
+				core.ResourceMemory: resource.MustParse("10Mi"),
+			},
+		},
+		initContainers: []core.Container{
+			{
+				Resources: core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceCPU:    resource.MustParse("11"),
+						core.ResourceMemory: resource.MustParse("12Mi"),
+					},
+				},
+			},
+		},
+		expectedErrors: []string{
+			"spec.initContainers[0].resources.limits[cpu]: Invalid value: \"11\": must be less than or equal to pod limits of 10",
+			"spec.initContainers[0].resources.limits[memory]: Invalid value: \"12Mi\": must be less than or equal to pod limits of 10Mi",
+		},
+	}, {
+		name: "individual init container limits greater than pod limits allowed when ratcheted on update",
+		podResources: core.ResourceRequirements{
+			Limits: core.ResourceList{
+				core.ResourceCPU:    resource.MustParse("10"),
+				core.ResourceMemory: resource.MustParse("10Mi"),
+			},
+		},
+		initContainers: []core.Container{
+			{
+				Resources: core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceCPU:    resource.MustParse("11"),
+						core.ResourceMemory: resource.MustParse("12Mi"),
+					},
+				},
+			},
+		},
+		opts: PodValidationOptions{
+			AllowInitContainerLimitsExceedingPodLimits: true,
+		},
 	},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := core.PodSpec{
-				Resources:  &tc.podResources,
-				Containers: tc.containers,
+				Resources:      &tc.podResources,
+				InitContainers: tc.initContainers,
+				Containers:     tc.containers,
 			}
-			errs := validatePodResourceConsistency(&spec, path)
+			errs := validatePodResourceConsistency(&spec, path, tc.opts)
 			if len(errs) != len(tc.expectedErrors) {
 				t.Errorf("expected %d errors, got %d errors, got errors: %v", len(tc.expectedErrors), len(errs), errs)
 			}
@@ -21396,7 +22590,7 @@ func TestValidatePodResourceNames(t *testing.T) {
 		{"kubernetes.io/will/not/work/", true},
 	}
 	for _, item := range table {
-		errs := validatePodResourceName(item.input, field.NewPath("field"))
+		errs := validatePodResourceName(item.input, field.NewPath("field"), PodValidationOptions{})
 		if len(errs) != 0 && !item.expectedFailure {
 			t.Errorf("expected no failure for input %q, got: %v", item.input, errs)
 		}
@@ -21404,6 +22598,23 @@ func TestValidatePodResourceNames(t *testing.T) {
 		if len(errs) == 0 && item.expectedFailure {
 			t.Errorf("expected failure for input %q", item.input)
 		}
+	}
+}
+
+func TestValidateResourceNameSwap(t *testing.T) {
+	fldPath := field.NewPath("field")
+	for _, allowed := range []bool{true, false} {
+		opts := PodValidationOptions{AllowWorkloadControlledSwap: allowed}
+		if errs := validateContainerResourceName(core.ResourceSwap, fldPath, opts); (len(errs) == 0) != allowed {
+			t.Errorf("validateContainerResourceName with AllowWorkloadControlledSwap=%v: got %v", allowed, errs)
+		}
+		if errs := validatePodResourceName(core.ResourceSwap, fldPath, opts); (len(errs) == 0) != allowed {
+			t.Errorf("validatePodResourceName with AllowWorkloadControlledSwap=%v: got %v", allowed, errs)
+		}
+	}
+	// Callers outside of a pod spec (LimitRange, HPA) must keep rejecting swap.
+	if errs := ValidateContainerResourceName(core.ResourceSwap, fldPath); len(errs) == 0 {
+		t.Errorf("expected ValidateContainerResourceName to reject swap")
 	}
 }
 
@@ -21451,6 +22662,151 @@ func TestValidateResourceNames(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestValidateContainerResourceName_PID(t *testing.T) {
+	fldPath := field.NewPath("resources")
+
+	// ValidateContainerResourceName does not consult the PerPodPIDLimit
+	// feature gate: pids is rejected at the container level unconditionally.
+	tests := []struct {
+		name      string
+		resource  core.ResourceName
+		expectErr field.ErrorList
+	}{
+		{
+			name:      "pids rejected at container level",
+			resource:  core.ResourcePID,
+			expectErr: field.ErrorList{field.Invalid(fldPath, core.ResourcePID, "must be a standard resource type or fully qualified")},
+		},
+		{
+			name:     "cpu still works",
+			resource: core.ResourceCPU,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidateContainerResourceName(tc.resource, fldPath)
+			if len(tc.expectErr) > 0 && len(errs) == 0 {
+				t.Errorf("expected error, got none")
+			} else if len(tc.expectErr) == 0 && len(errs) != 0 {
+				t.Errorf("unexpected error(s): %v", errs)
+			} else if len(tc.expectErr) > 0 {
+				if tc.expectErr[0].Error() != errs[0].Error() {
+					t.Errorf("expected error %q, got %q", tc.expectErr[0], errs[0])
+				}
+			}
+		})
+	}
+}
+
+func TestValidateLimitRangeResourceName_PID(t *testing.T) {
+	fldPath := field.NewPath("spec", "limits").Index(0).Child("max")
+
+	for _, limitType := range []core.LimitType{core.LimitTypePod, core.LimitTypeContainer, core.LimitTypePersistentVolumeClaim} {
+		t.Run(string(limitType), func(t *testing.T) {
+			errs := validateLimitRangeResourceName(limitType, core.ResourcePID, fldPath)
+			if len(errs) == 0 {
+				t.Errorf("expected pids to be rejected for LimitRange type %q", limitType)
+			}
+		})
+	}
+}
+
+func TestValidatePodResourceRequirements_PID(t *testing.T) {
+	fldPath := field.NewPath("spec", "resources")
+	limPath := fldPath.Child("limits")
+	reqPath := fldPath.Child("requests")
+
+	tests := []struct {
+		name         string
+		requirements core.ResourceRequirements
+		expectErr    field.ErrorList
+	}{
+		{
+			name: "valid pid limit only",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("2048")},
+			},
+		},
+		{
+			name: "requests.pid is forbidden even when equal to limits",
+			requirements: core.ResourceRequirements{
+				Limits:   core.ResourceList{core.ResourcePID: resource.MustParse("2048")},
+				Requests: core.ResourceList{core.ResourcePID: resource.MustParse("2048")},
+			},
+			expectErr: field.ErrorList{field.Forbidden(reqPath.Key("pids"), "pids may only be specified in limits, not requests")},
+		},
+		{
+			name: "requests.pid alone is forbidden",
+			requirements: core.ResourceRequirements{
+				Requests: core.ResourceList{core.ResourcePID: resource.MustParse("2048")},
+			},
+			expectErr: field.ErrorList{field.Forbidden(reqPath.Key("pids"), "pids may only be specified in limits, not requests")},
+		},
+		{
+			name: "pid below minimum (128) rejected",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("64")},
+			},
+			expectErr: field.ErrorList{field.Invalid(limPath.Key("pids"), "64", fmt.Sprintf("pids limit must be between %d and %d", 128, 16384))},
+		},
+		{
+			name: "pid above maximum (16384) rejected",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("32768")},
+			},
+			expectErr: field.ErrorList{field.Invalid(limPath.Key("pids"), "32768", fmt.Sprintf("pids limit must be between %d and %d", 128, 16384))},
+		},
+		{
+			name: "pid at minimum boundary (128) valid",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("128")},
+			},
+		},
+		{
+			name: "pid at maximum boundary (16384) valid",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("16384")},
+			},
+		},
+		{
+			name: "zero pid value rejected",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("0")},
+			},
+			expectErr: field.ErrorList{field.Invalid(limPath.Key("pids"), "0", fmt.Sprintf("pids limit must be between %d and %d", 128, 16384))},
+		},
+		{
+			name: "negative pid value rejected",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("-1")},
+			},
+			expectErr: field.ErrorList{field.Invalid(limPath.Key("pids"), "-1", "must be greater than or equal to 0")},
+		},
+		{
+			name: "fractional pid value rejected as non-integer",
+			requirements: core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse("2500m")},
+			},
+			expectErr: field.ErrorList{field.Invalid(limPath.Key("pids"), "2500m", "must be an integer")},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := tc.requirements
+			errs := validatePodResourceRequirements(&reqs, nil, fldPath, PodValidationOptions{AllowPodPIDLimit: true})
+			if len(tc.expectErr) > 0 && len(errs) == 0 {
+				t.Errorf("Unexpected success")
+			} else if len(tc.expectErr) == 0 && len(errs) != 0 {
+				t.Errorf("Unexpected error(s): %v", errs)
+			} else if len(tc.expectErr) > 0 {
+				if tc.expectErr[0].Error() != errs[0].Error() {
+					t.Errorf("Expected error %q, got %q", tc.expectErr[0], errs[0])
+				}
+			}
+		})
 	}
 }
 
@@ -21692,6 +23048,29 @@ func TestValidateLimitRange(t *testing.T) {
 			}},
 			"ratio 10 is greater than max/min = 4.000000",
 		},
+		// TODO(#141166): The true max/min is 2, so this must be accepted.
+		"maxLimitRequestRatio equal to max/min past int64": {
+			core.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: "foo"}, Spec: core.LimitRangeSpec{
+				Limits: []core.LimitRangeItem{{
+					Type:                 core.LimitTypeContainer,
+					Max:                  getResources("", "18446744073709551616", "", ""),
+					Min:                  getResources("", "9223372036854775808", "", ""),
+					MaxLimitRequestRatio: getResources("", "2", "", ""),
+				}},
+			}},
+			"ratio 2 is greater than max/min = 1.000000",
+		},
+		"invalid spec maxLimitRequestRatio greater than max/min past int64": {
+			core.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: "foo"}, Spec: core.LimitRangeSpec{
+				Limits: []core.LimitRangeItem{{
+					Type:                 core.LimitTypeContainer,
+					Max:                  getResources("", "18446744073709551616", "", ""),
+					Min:                  getResources("", "9223372036854775808", "", ""),
+					MaxLimitRequestRatio: getResources("", "3", "", ""),
+				}},
+			}},
+			"ratio 3 is greater than max/min",
+		},
 		"invalid non standard limit type": {
 			core.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: "foo"}, Spec: core.LimitRangeSpec{
 				Limits: []core.LimitRangeItem{{
@@ -21741,7 +23120,6 @@ func TestValidateLimitRange(t *testing.T) {
 }
 
 func TestValidatePersistentVolumeClaimStatusUpdate(t *testing.T) {
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
 	validClaim := testVolumeClaim("foo", "ns", core.PersistentVolumeClaimSpec{
 		AccessModes: []core.PersistentVolumeAccessMode{
 			core.ReadWriteOnce,
@@ -21806,6 +23184,80 @@ func TestValidatePersistentVolumeClaimStatusUpdate(t *testing.T) {
 		},
 		AllocatedResources: core.ResourceList{
 			core.ResourceName(core.ResourceStorage): resource.MustParse("-10G"),
+		},
+	})
+
+	negativeCapacity := testVolumeClaimWithStatus("foo", "ns", core.PersistentVolumeClaimSpec{
+		AccessModes: []core.PersistentVolumeAccessMode{
+			core.ReadWriteOnce,
+			core.ReadOnlyMany,
+		},
+		Resources: core.VolumeResourceRequirements{
+			Requests: core.ResourceList{
+				core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
+			},
+		},
+	}, core.PersistentVolumeClaimStatus{
+		Phase: core.ClaimBound,
+		Capacity: core.ResourceList{
+			core.ResourceName(core.ResourceStorage): resource.MustParse("-9.5Gi"),
+		},
+	})
+
+	negativeCapacityConditionUpdate := testVolumeClaimWithStatus("foo", "ns", core.PersistentVolumeClaimSpec{
+		AccessModes: []core.PersistentVolumeAccessMode{
+			core.ReadWriteOnce,
+			core.ReadOnlyMany,
+		},
+		Resources: core.VolumeResourceRequirements{
+			Requests: core.ResourceList{
+				core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
+			},
+		},
+	}, core.PersistentVolumeClaimStatus{
+		Phase: core.ClaimBound,
+		Conditions: []core.PersistentVolumeClaimCondition{
+			{Type: core.PersistentVolumeClaimResizing, Status: core.ConditionTrue},
+		},
+		Capacity: core.ResourceList{
+			core.ResourceName(core.ResourceStorage): resource.MustParse("-9.5Gi"),
+		},
+	})
+
+	hugeNegativeCapacity := testVolumeClaimWithStatus("foo", "ns", core.PersistentVolumeClaimSpec{
+		AccessModes: []core.PersistentVolumeAccessMode{
+			core.ReadWriteOnce,
+			core.ReadOnlyMany,
+		},
+		Resources: core.VolumeResourceRequirements{
+			Requests: core.ResourceList{
+				core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
+			},
+		},
+	}, core.PersistentVolumeClaimStatus{
+		Phase: core.ClaimBound,
+		Capacity: core.ResourceList{
+			core.ResourceName(core.ResourceStorage): resource.MustParse("-1e30"),
+		},
+	})
+
+	hugeNegativeCapacityConditionUpdate := testVolumeClaimWithStatus("foo", "ns", core.PersistentVolumeClaimSpec{
+		AccessModes: []core.PersistentVolumeAccessMode{
+			core.ReadWriteOnce,
+			core.ReadOnlyMany,
+		},
+		Resources: core.VolumeResourceRequirements{
+			Requests: core.ResourceList{
+				core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
+			},
+		},
+	}, core.PersistentVolumeClaimStatus{
+		Phase: core.ClaimBound,
+		Conditions: []core.PersistentVolumeClaimCondition{
+			{Type: core.PersistentVolumeClaimResizing, Status: core.ConditionTrue},
+		},
+		Capacity: core.ResourceList{
+			core.ResourceName(core.ResourceStorage): resource.MustParse("-1e30"),
 		},
 	})
 
@@ -21966,10 +23418,9 @@ func TestValidatePersistentVolumeClaimStatusUpdate(t *testing.T) {
 	})
 
 	scenarios := map[string]struct {
-		isExpectedFailure          bool
-		oldClaim                   *core.PersistentVolumeClaim
-		newClaim                   *core.PersistentVolumeClaim
-		enableRecoverFromExpansion bool
+		isExpectedFailure bool
+		oldClaim          *core.PersistentVolumeClaim
+		newClaim          *core.PersistentVolumeClaim
 	}{
 		"condition-update-with-enabled-feature-gate": {
 			isExpectedFailure: false,
@@ -21977,107 +23428,111 @@ func TestValidatePersistentVolumeClaimStatusUpdate(t *testing.T) {
 			newClaim:          validConditionUpdate,
 		},
 		"status-update-with-valid-allocatedResources-feature-enabled": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validAllocatedResources,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validAllocatedResources,
 		},
 		"status-update-with-invalid-allocatedResources-native-key-feature-enabled": {
-			isExpectedFailure:          true,
-			oldClaim:                   validClaim,
-			newClaim:                   invalidNativeResourceAllocatedKey,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          invalidNativeResourceAllocatedKey,
 		},
 		"status-update-with-valid-allocatedResources-external-key-feature-enabled": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validExternalAllocatedResource,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validExternalAllocatedResource,
 		},
 
 		"status-update-with-invalid-allocatedResources-feature-enabled": {
-			isExpectedFailure:          true,
-			oldClaim:                   validClaim,
-			newClaim:                   invalidAllocatedResources,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          invalidAllocatedResources,
+		},
+		"status-update-with-negative-capacity": {
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          negativeCapacity,
+		},
+		// TODO(#141166): An unchanged stored capacity must pass a status update that does not change it. Expect no errors.
+		"condition-update-with-unchanged-negative-capacity": {
+			isExpectedFailure: true,
+			oldClaim:          negativeCapacity,
+			newClaim:          negativeCapacityConditionUpdate,
+		},
+		"status-update-with-negative-capacity-past-int64": {
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          hugeNegativeCapacity,
+		},
+		// TODO(#141166): An unchanged stored capacity must pass a status update that does not change it. Expect no errors.
+		"condition-update-with-unchanged-negative-capacity-past-int64": {
+			isExpectedFailure: true,
+			oldClaim:          hugeNegativeCapacity,
+			newClaim:          hugeNegativeCapacityConditionUpdate,
 		},
 		"status-update-with-no-storage-update": {
-			isExpectedFailure:          true,
-			oldClaim:                   validClaim,
-			newClaim:                   noStoraegeClaimStatus,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          noStoraegeClaimStatus,
 		},
 		"staus-update-with-controller-resize-failed": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validResizeStatusControllerResizeFailed,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validResizeStatusControllerResizeFailed,
 		},
 		"staus-update-with-node-resize-pending": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validNodeResizePending,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validNodeResizePending,
 		},
 		"staus-update-with-node-resize-inprogress": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validNodeResizeInProgress,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validNodeResizeInProgress,
 		},
 		"staus-update-with-node-resize-failed": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validNodeResizeFailed,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validNodeResizeFailed,
 		},
 		"staus-update-with-invalid-native-resource-status-key": {
-			isExpectedFailure:          true,
-			oldClaim:                   validClaim,
-			newClaim:                   invalidNativeResizeStatusPVC,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          invalidNativeResizeStatusPVC,
 		},
 		"staus-update-with-valid-external-resource-status-key": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validExternalResizeStatusPVC,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validExternalResizeStatusPVC,
 		},
 		"status-update-with-multiple-resources-key": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   multipleResourceStatusPVC,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          multipleResourceStatusPVC,
 		},
 		"status-update-with-valid-pvc-resize-status": {
-			isExpectedFailure:          false,
-			oldClaim:                   validClaim,
-			newClaim:                   validResizeStatusPVC,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: false,
+			oldClaim:          validClaim,
+			newClaim:          validResizeStatusPVC,
 		},
 		"status-update-with-invalid-pvc-resize-status": {
-			isExpectedFailure:          true,
-			oldClaim:                   validClaim,
-			newClaim:                   invalidResizeStatusPVC,
-			enableRecoverFromExpansion: true,
+			isExpectedFailure: true,
+			oldClaim:          validClaim,
+			newClaim:          invalidResizeStatusPVC,
 		},
-		"status-update-with-old-pvc-valid-resourcestatus-newpvc-invalid-recovery-disabled": {
-			isExpectedFailure:          true,
-			oldClaim:                   validResizeStatusPVC,
-			newClaim:                   invalidResizeStatusPVC,
-			enableRecoverFromExpansion: false,
+		"status-update-with-old-pvc-valid-resourcestatus-newpvc-invalid": {
+			isExpectedFailure: true,
+			oldClaim:          validResizeStatusPVC,
+			newClaim:          invalidResizeStatusPVC,
 		},
-		"status-update-with-old-pvc-valid-allocatedResource-newpvc-invalid-recovery-disabled": {
-			isExpectedFailure:          true,
-			oldClaim:                   validExternalAllocatedResource,
-			newClaim:                   invalidNativeResourceAllocatedKey,
-			enableRecoverFromExpansion: false,
+		"status-update-with-old-pvc-valid-allocatedResource-newpvc-invalid": {
+			isExpectedFailure: true,
+			oldClaim:          validExternalAllocatedResource,
+			newClaim:          invalidNativeResourceAllocatedKey,
 		},
 	}
 	for name, scenario := range scenarios {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RecoverVolumeExpansionFailure, scenario.enableRecoverFromExpansion)
-
 			validateOpts := ValidationOptionsForPersistentVolumeClaim(scenario.newClaim, scenario.oldClaim)
 
 			// ensure we have a resource version specified for updates
@@ -22089,6 +23544,89 @@ func TestValidatePersistentVolumeClaimStatusUpdate(t *testing.T) {
 			}
 			if len(errs) > 0 && !scenario.isExpectedFailure {
 				t.Errorf("Unexpected failure for scenario: %s - %+v", name, errs)
+			}
+		})
+	}
+}
+
+func TestValidatePodVolumeStatus(t *testing.T) {
+	podSpec := &core.PodSpec{
+		Volumes: []core.Volume{
+			{Name: "vol1"},
+			{Name: "vol2"},
+		},
+	}
+	tests := []struct {
+		name         string
+		volumeHealth []core.PodVolumeStatus
+		isErr        bool
+		expectedErr  string
+	}{
+		{
+			name: "valid volume health",
+			volumeHealth: []core.PodVolumeStatus{
+				{
+					Name: "vol1",
+					HealthStatus: &core.VolumeHealthStatus{HealthConditions: []core.VolumeHealthCondition{
+						{Status: core.VolumeHealthDegraded, Reason: "DiskSlow"},
+					}},
+				},
+			},
+		},
+		{
+			name: "volume name not in spec",
+			volumeHealth: []core.PodVolumeStatus{
+				{
+					Name: "nonexistent",
+					HealthStatus: &core.VolumeHealthStatus{HealthConditions: []core.VolumeHealthCondition{
+						{Status: core.VolumeHealthDegraded, Reason: "DiskSlow"},
+					}},
+				},
+			},
+			isErr:       true,
+			expectedErr: "status.volumeStatuses[0].name",
+		},
+		{
+			name: "invalid reason format",
+			volumeHealth: []core.PodVolumeStatus{
+				{
+					Name: "vol1",
+					HealthStatus: &core.VolumeHealthStatus{HealthConditions: []core.VolumeHealthCondition{
+						{Status: core.VolumeHealthDegraded, Reason: "invalid;val"},
+					}},
+				},
+			},
+			isErr:       true,
+			expectedErr: "status.volumeStatuses[0].healthStatus.healthConditions[0].reason",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldPod := &core.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default", ResourceVersion: "1"},
+				Spec:       *podSpec,
+			}
+			newPod := oldPod.DeepCopy()
+			newPod.Status.VolumeStatuses = tt.volumeHealth
+			errs := ValidatePodStatusUpdate(newPod, oldPod, PodValidationOptions{})
+			if tt.isErr && len(errs) == 0 {
+				t.Errorf("expected error but got none")
+			}
+			if !tt.isErr && len(errs) > 0 {
+				t.Errorf("unexpected errors: %v", errs)
+			}
+			if tt.isErr && len(errs) > 0 && tt.expectedErr != "" {
+				found := false
+				for _, err := range errs {
+					if strings.Contains(err.Field, tt.expectedErr) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("expected error containing %q but got: %v", tt.expectedErr, errs)
+				}
 			}
 		})
 	}
@@ -22698,20 +24236,25 @@ func TestValidateSecret(t *testing.T) {
 		secret core.Secret
 		valid  bool
 	}{
-		"valid":                                     {validSecret(), true},
-		"empty name":                                {emptyName, false},
-		"invalid name":                              {invalidName, false},
-		"empty namespace":                           {emptyNs, false},
-		"invalid namespace":                         {invalidNs, false},
-		"over max size":                             {overMaxSize, false},
-		"invalid key":                               {invalidKey, false},
-		"valid service-account-token secret":        {validServiceAccountTokenSecret(), true},
-		"empty service-account-token annotation":    {emptyTokenAnnotation, false},
-		"missing service-account-token annotation":  {missingTokenAnnotation, false},
+		"valid":             {validSecret(), true},
+		"empty name":        {emptyName, false},
+		"invalid name":      {invalidName, false},
+		"empty namespace":   {emptyNs, false},
+		"invalid namespace": {invalidNs, false},
+		"over max size":     {overMaxSize, false},
+		"invalid key":       {invalidKey, false},
+
+		"valid service-account-token secret": {validServiceAccountTokenSecret(), true},
+
+		"empty service-account-token annotation": {emptyTokenAnnotation, false},
+
+		"missing service-account-token annotation": {missingTokenAnnotation, false},
+
 		"missing service-account-token annotations": {missingTokenAnnotations, false},
-		"leading dot key":                           {leadingDotKey, true},
-		"dot key":                                   {dotKey, false},
-		"double dot key":                            {doubleDotKey, false},
+
+		"leading dot key": {leadingDotKey, true},
+		"dot key":         {dotKey, false},
+		"double dot key":  {doubleDotKey, false},
 	}
 
 	for name, tc := range tests {
@@ -22999,7 +24542,6 @@ func TestValidateEndpointsCreate(t *testing.T) {
 	}
 	for name, tc := range successCases {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
 			errs := ValidateEndpointsCreate(&tc.endpoints)
 			if len(errs) != 0 {
 				t.Errorf("Expected no validation errors, got %v", errs)
@@ -23026,6 +24568,7 @@ func TestValidateEndpointsCreate(t *testing.T) {
 	}
 	for name, tc := range legacyValidationCases {
 		t.Run(name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
 			errs := ValidateEndpointsCreate(&tc.endpoints)
 			if len(errs) != 0 {
@@ -23222,7 +24765,6 @@ func TestValidateEndpointsCreate(t *testing.T) {
 
 	for k, v := range errorCases {
 		t.Run(k, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
 			errs := ValidateEndpointsCreate(&v.endpoints)
 			// TODO: set .RequireOriginWhenInvalid() once metadata is done
 			matcher := field.ErrorMatcher{}.ByType().ByField().ByOrigin()
@@ -23306,6 +24848,12 @@ func TestValidateWindowsSecurityContext(t *testing.T) {
 		errorMsg:    "cannot be set for a windows pod",
 		errorType:   "FieldValueForbidden",
 	}, {
+		name:        "pod with CgroupOptions",
+		sc:          &core.PodSpec{Containers: []core.Container{{SecurityContext: &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}}}}},
+		expectError: true,
+		errorMsg:    "cannot be set for a windows pod",
+		errorType:   "FieldValueForbidden",
+	}, {
 		name:        "pod with WindowsOptions, no error",
 		sc:          &core.PodSpec{Containers: []core.Container{{SecurityContext: &core.SecurityContext{WindowsOptions: &core.WindowsSecurityContextOptions{RunAsUserName: ptr.To("dummy")}}}}},
 		expectError: false,
@@ -23339,8 +24887,10 @@ func TestValidateOSFields(t *testing.T) {
 	// - Add documentation to the os field in the api
 	// - Add validation logic validateLinux, validateWindows functions to make sure the field is only set for eligible OSes
 	osSpecificFields := sets.NewString(
+		"Containers[*].HostCgroupNamespace",
 		"Containers[*].SecurityContext.AppArmorProfile",
 		"Containers[*].SecurityContext.AllowPrivilegeEscalation",
+		"Containers[*].SecurityContext.CgroupOptions",
 		"Containers[*].SecurityContext.Capabilities",
 		"Containers[*].SecurityContext.Privileged",
 		"Containers[*].SecurityContext.ProcMount",
@@ -23350,8 +24900,10 @@ func TestValidateOSFields(t *testing.T) {
 		"Containers[*].SecurityContext.SELinuxOptions",
 		"Containers[*].SecurityContext.SeccompProfile",
 		"Containers[*].SecurityContext.WindowsOptions",
+		"InitContainers[*].HostCgroupNamespace",
 		"InitContainers[*].SecurityContext.AppArmorProfile",
 		"InitContainers[*].SecurityContext.AllowPrivilegeEscalation",
+		"InitContainers[*].SecurityContext.CgroupOptions",
 		"InitContainers[*].SecurityContext.Capabilities",
 		"InitContainers[*].SecurityContext.Privileged",
 		"InitContainers[*].SecurityContext.ProcMount",
@@ -23361,8 +24913,10 @@ func TestValidateOSFields(t *testing.T) {
 		"InitContainers[*].SecurityContext.SELinuxOptions",
 		"InitContainers[*].SecurityContext.SeccompProfile",
 		"InitContainers[*].SecurityContext.WindowsOptions",
+		"EphemeralContainers[*].EphemeralContainerCommon.HostCgroupNamespace",
 		"EphemeralContainers[*].EphemeralContainerCommon.SecurityContext.AppArmorProfile",
 		"EphemeralContainers[*].EphemeralContainerCommon.SecurityContext.AllowPrivilegeEscalation",
+		"EphemeralContainers[*].EphemeralContainerCommon.SecurityContext.CgroupOptions",
 		"EphemeralContainers[*].EphemeralContainerCommon.SecurityContext.Capabilities",
 		"EphemeralContainers[*].EphemeralContainerCommon.SecurityContext.Privileged",
 		"EphemeralContainers[*].EphemeralContainerCommon.SecurityContext.ProcMount",
@@ -23376,16 +24930,16 @@ func TestValidateOSFields(t *testing.T) {
 		"SecurityContext.AppArmorProfile",
 		"SecurityContext.FSGroup",
 		"SecurityContext.FSGroupChangePolicy",
-		"SecurityContext.HostIPC",
-		"SecurityContext.HostNetwork",
-		"SecurityContext.HostPID",
-		"SecurityContext.HostUsers",
+		"HostIPC",
+		"HostNetwork",
+		"HostPID",
+		"HostUsers",
 		"SecurityContext.RunAsGroup",
 		"SecurityContext.RunAsUser",
 		"SecurityContext.SELinuxOptions",
 		"SecurityContext.SELinuxChangePolicy",
 		"SecurityContext.SeccompProfile",
-		"SecurityContext.ShareProcessNamespace",
+		"ShareProcessNamespace",
 		"SecurityContext.SupplementalGroups",
 		"SecurityContext.SupplementalGroupsPolicy",
 		"SecurityContext.Sysctls",
@@ -23423,6 +24977,7 @@ func TestValidateOSFields(t *testing.T) {
 		"Containers[*].TerminationMessagePath",
 		"Containers[*].TerminationMessagePolicy",
 		"Containers[*].WorkingDir",
+		"DeprecatedServiceAccount",
 		"DNSPolicy",
 		"EnableServiceLinks",
 		"EphemeralContainers[*].EphemeralContainerCommon.Args",
@@ -23454,6 +25009,8 @@ func TestValidateOSFields(t *testing.T) {
 		"EphemeralContainers[*].EphemeralContainerCommon.StartupProbe",
 		"EphemeralContainers[*].EphemeralContainerCommon.VolumeDevices[*]",
 		"EphemeralContainers[*].EphemeralContainerCommon.VolumeMounts[*]",
+		"EvictionResponders[*].Name",
+		"EvictionResponders[*].Priority",
 		"HostAliases",
 		"Hostname",
 		"HostnameOverride",
@@ -23488,6 +25045,7 @@ func TestValidateOSFields(t *testing.T) {
 		"InitContainers[*].VolumeMounts[*]",
 		"NodeName",
 		"NodeSelector",
+		"PodNetwork",
 		"PreemptionPolicy",
 		"Priority",
 		"PriorityClassName",
@@ -23733,6 +25291,14 @@ func TestValidateLinuxSecurityContext(t *testing.T) {
 }
 
 func TestValidateSecurityContext(t *testing.T) {
+	originalCapabilities := capabilities.Get()
+	capabilities.ResetForTest()
+	capabilities.Initialize(capabilities.Capabilities{AllowPrivileged: true})
+	t.Cleanup(func() {
+		capabilities.ResetForTest()
+		capabilities.Initialize(originalCapabilities)
+	})
+
 	runAsUser := int64(1)
 	fullValidSC := func() *core.SecurityContext {
 		return &core.SecurityContext{
@@ -23773,20 +25339,58 @@ func TestValidateSecurityContext(t *testing.T) {
 	procMountUnmasked := fullValidSC()
 	procMountUnmasked.ProcMount = &umPmt
 
+	sysAdminPriv := fullValidSC()
+	sysAdminPriv.Capabilities = &core.Capabilities{
+		Add: []core.Capability{"CAP_SYS_ADMIN"},
+	}
+
+	cgroupOptionsEmpty := fullValidSC()
+	cgroupOptionsEmpty.CgroupOptions = &core.CgroupOptions{}
+
+	cgroupMountModeReadOnly := fullValidSC()
+	cgroupMountModeReadOnly.CgroupOptions = &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadOnly)}
+
+	cgroupMountModeReadWrite := fullValidSC()
+	cgroupMountModeReadWrite.CgroupOptions = &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}
+
+	cgroupMountModeReadOnlyNoPrivRequest := fullValidSC()
+	cgroupMountModeReadOnlyNoPrivRequest.Privileged = nil
+	cgroupMountModeReadOnlyNoPrivRequest.CgroupOptions = &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadOnly)}
+
+	privWithCgroupMountModeReadWrite := fullValidSC()
+	privWithCgroupMountModeReadWrite.Privileged = new(true)
+	privWithCgroupMountModeReadWrite.CgroupOptions = &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}
+
+	privWithoutCgroupOptions := fullValidSC()
+	privWithoutCgroupOptions.Privileged = new(true)
+
+	privWithCgroupOptionsEmpty := fullValidSC()
+	privWithCgroupOptionsEmpty.Privileged = new(true)
+	privWithCgroupOptionsEmpty.CgroupOptions = &core.CgroupOptions{}
+
 	successCases := map[string]struct {
-		sc        *core.SecurityContext
-		hostUsers bool
+		sc            *core.SecurityContext
+		hostUsers     bool
+		allowSysAdmin bool
 	}{
-		"all settings":        {allSettings, false},
-		"no capabilities":     {noCaps, false},
-		"no selinux":          {noSELinux, false},
-		"no priv request":     {noPrivRequest, false},
-		"no run as user":      {noRunAsUser, false},
-		"proc mount set":      {procMountSet, true},
-		"proc mount unmasked": {procMountUnmasked, false},
+		"all settings":                                     {allSettings, false, false},
+		"no capabilities":                                  {noCaps, false, false},
+		"no selinux":                                       {noSELinux, false, false},
+		"no priv request":                                  {noPrivRequest, false, false},
+		"no run as user":                                   {noRunAsUser, false, false},
+		"proc mount set":                                   {procMountSet, true, false},
+		"proc mount unmasked":                              {procMountUnmasked, false, false},
+		"sys admin without privilege escalation":           {sysAdminPriv, false, true},
+		"cgroup options empty":                             {cgroupOptionsEmpty, false, false},
+		"cgroup mount mode read-only":                      {cgroupMountModeReadOnly, false, false},
+		"cgroup mount mode read-write":                     {cgroupMountModeReadWrite, false, false},
+		"cgroup mount mode read-only with no priv request": {cgroupMountModeReadOnlyNoPrivRequest, false, false},
+		"privileged with read-write cgroup mount mode":     {privWithCgroupMountModeReadWrite, false, false},
+		"privileged without cgroup options":                {privWithoutCgroupOptions, false, false},
+		"privileged with empty cgroup options":             {privWithCgroupOptionsEmpty, false, false},
 	}
 	for k, v := range successCases {
-		if errs := ValidateSecurityContext(v.sc, field.NewPath("field"), v.hostUsers); len(errs) != 0 {
+		if errs := ValidateSecurityContext(v.sc, field.NewPath("field"), v.hostUsers, v.allowSysAdmin, false); len(errs) != 0 {
 			t.Errorf("[%s] Expected success, got %v", k, errs)
 		}
 	}
@@ -23806,10 +25410,15 @@ func TestValidateSecurityContext(t *testing.T) {
 	capSysAdminWithoutEscalation.Capabilities.Add = []core.Capability{"CAP_SYS_ADMIN"}
 	capSysAdminWithoutEscalation.AllowPrivilegeEscalation = ptr.To(false)
 
+	privWithCgroupMountModeReadOnly := fullValidSC()
+	privWithCgroupMountModeReadOnly.Privileged = new(true)
+	privWithCgroupMountModeReadOnly.CgroupOptions = &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadOnly)}
+
 	errorCases := map[string]struct {
 		sc           *core.SecurityContext
 		errorType    field.ErrorType
 		errorDetail  string
+		errorField   string
 		capAllowPriv bool
 	}{
 		"request privileged when capabilities forbids": {
@@ -23838,6 +25447,13 @@ func TestValidateSecurityContext(t *testing.T) {
 			errorType:   "FieldValueInvalid",
 			errorDetail: "`hostUsers` must be false to use `Unmasked`",
 		},
+		"with privileged and read-only cgroup mount mode": {
+			sc:           privWithCgroupMountModeReadOnly,
+			errorType:    "FieldValueInvalid",
+			errorDetail:  "cannot be set to ReadOnly when `privileged` is true",
+			errorField:   "field.cgroupOptions.mountMode",
+			capAllowPriv: true,
+		},
 	}
 	for k, v := range errorCases {
 		capabilities.ResetForTest()
@@ -23846,8 +25462,12 @@ func TestValidateSecurityContext(t *testing.T) {
 		})
 		// note the unconditional `true` here for hostUsers. The failure case to test for ProcMount only includes it being true,
 		// and the field is ignored if ProcMount isn't set. Thus, we can unconditionally set to `true` and simplify the test matrix setup.
-		if errs := ValidateSecurityContext(v.sc, field.NewPath("field"), true); len(errs) == 0 || errs[0].Type != v.errorType || !strings.Contains(errs[0].Detail, v.errorDetail) {
+		errs := ValidateSecurityContext(v.sc, field.NewPath("field"), true, false, false)
+		if len(errs) == 0 || errs[0].Type != v.errorType || !strings.Contains(errs[0].Detail, v.errorDetail) {
 			t.Errorf("[%s] Expected error type %q with detail %q, got %v", k, v.errorType, v.errorDetail, errs)
+		}
+		if v.errorField != "" && (len(errs) != 1 || errs[0].Field != v.errorField) {
+			t.Errorf("[%s] Expected one error on field %q, got %v", k, v.errorField, errs)
 		}
 	}
 }
@@ -24249,7 +25869,7 @@ func TestValidateSysctls(t *testing.T) {
 	for i, sysctl := range valid {
 		sysctls[i].Name = sysctl
 	}
-	errs := validateSysctls(validSecurityContext, field.NewPath("foo"), opts)
+	errs := validateSysctls(validSecurityContext, &core.PodSpec{}, field.NewPath("foo"), opts)
 	if len(errs) != 0 {
 		t.Errorf("unexpected validation errors: %v", errs)
 	}
@@ -24261,7 +25881,7 @@ func TestValidateSysctls(t *testing.T) {
 	inValidSecurityContext := &core.PodSecurityContext{
 		Sysctls: sysctls,
 	}
-	errs = validateSysctls(inValidSecurityContext, field.NewPath("foo"), opts)
+	errs = validateSysctls(inValidSecurityContext, &core.PodSpec{}, field.NewPath("foo"), opts)
 	if len(errs) != 2 {
 		t.Errorf("expected 2 validation errors. Got: %v", errs)
 	} else {
@@ -24280,7 +25900,7 @@ func TestValidateSysctls(t *testing.T) {
 	securityContextWithDup := &core.PodSecurityContext{
 		Sysctls: sysctls,
 	}
-	errs = validateSysctls(securityContextWithDup, field.NewPath("foo"), opts)
+	errs = validateSysctls(securityContextWithDup, &core.PodSpec{}, field.NewPath("foo"), opts)
 	if len(errs) != 1 {
 		t.Errorf("unexpected validation errors: %v", errs)
 	} else if errs[0].Type != field.ErrorTypeDuplicate {
@@ -24292,16 +25912,15 @@ func TestValidateSysctls(t *testing.T) {
 		sysctls[i].Name = sysctl
 	}
 	invalidSecurityContextWithHostNet := &core.PodSecurityContext{
-		Sysctls:     sysctls,
-		HostIPC:     false,
-		HostNetwork: true,
+		Sysctls: sysctls,
 	}
-	errs = validateSysctls(invalidSecurityContextWithHostNet, field.NewPath("foo"), opts)
+	specWithHostNet := &core.PodSpec{HostNetwork: true}
+	errs = validateSysctls(invalidSecurityContextWithHostNet, specWithHostNet, field.NewPath("foo"), opts)
 	if len(errs) != 2 {
 		t.Errorf("unexpected validation errors: %v", errs)
 	}
 	opts.AllowNamespacedSysctlsForHostNetAndHostIPC = true
-	errs = validateSysctls(invalidSecurityContextWithHostNet, field.NewPath("foo"), opts)
+	errs = validateSysctls(invalidSecurityContextWithHostNet, specWithHostNet, field.NewPath("foo"), opts)
 	if len(errs) != 0 {
 		t.Errorf("unexpected validation errors: %v", errs)
 	}
@@ -24311,17 +25930,16 @@ func TestValidateSysctls(t *testing.T) {
 		sysctls[i].Name = sysctl
 	}
 	invalidSecurityContextWithHostIPC := &core.PodSecurityContext{
-		Sysctls:     sysctls,
-		HostIPC:     true,
-		HostNetwork: false,
+		Sysctls: sysctls,
 	}
+	specWithHostIPC := &core.PodSpec{HostIPC: true}
 	opts.AllowNamespacedSysctlsForHostNetAndHostIPC = false
-	errs = validateSysctls(invalidSecurityContextWithHostIPC, field.NewPath("foo"), opts)
+	errs = validateSysctls(invalidSecurityContextWithHostIPC, specWithHostIPC, field.NewPath("foo"), opts)
 	if len(errs) != 2 {
 		t.Errorf("unexpected validation errors: %v", errs)
 	}
 	opts.AllowNamespacedSysctlsForHostNetAndHostIPC = true
-	errs = validateSysctls(invalidSecurityContextWithHostIPC, field.NewPath("foo"), opts)
+	errs = validateSysctls(invalidSecurityContextWithHostIPC, specWithHostIPC, field.NewPath("foo"), opts)
 	if len(errs) != 0 {
 		t.Errorf("unexpected validation errors: %v", errs)
 	}
@@ -25530,8 +27148,8 @@ func TestValidateOverhead(t *testing.T) {
 	}
 }
 
-// helper creates a pod with name, namespace and IPs
-func makePod(podName string, podNamespace string, podIPs []core.PodIP) core.Pod {
+// helper creates a pod with name, namespace, the singular podIP and the podIPs list.
+func makePod(podName string, podNamespace string, podIP string, podIPs []core.PodIP) core.Pod {
 	return core.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: podNamespace},
 		Spec: core.PodSpec{
@@ -25542,6 +27160,7 @@ func makePod(podName string, podNamespace string, podIPs []core.PodIP) core.Pod 
 			DNSPolicy:     core.DNSClusterFirst,
 		},
 		Status: core.PodStatus{
+			PodIP:  podIP,
 			PodIPs: podIPs,
 		},
 	}
@@ -25559,62 +27178,73 @@ func TestPodIPsValidation(t *testing.T) {
 	}{
 		{
 			expectError: false,
-			pod:         makePod("nil-ips", "ns", nil),
+			pod:         makePod("nil-ips", "ns", "", nil),
 		}, {
 			expectError: false,
-			pod:         makePod("empty-podips-list", "ns", []core.PodIP{}),
+			pod:         makePod("empty-podips-list", "ns", "", []core.PodIP{}),
 		}, {
 			expectError: false,
-			pod:         makePod("single-ip-family-6", "ns", []core.PodIP{{IP: "::1"}}),
+			pod:         makePod("single-ip-family-6", "ns", "::1", []core.PodIP{{IP: "::1"}}),
 		}, {
 			expectError: false,
-			pod:         makePod("single-ip-family-4", "ns", []core.PodIP{{IP: "1.1.1.1"}}),
+			pod:         makePod("single-ip-family-4", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}}),
 		}, {
 			expectError: false,
-			pod:         makePod("dual-stack-4-6", "ns", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}}),
+			pod:         makePod("dual-stack-4-6", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}}),
 		}, {
 			expectError: false,
-			pod:         makePod("dual-stack-6-4", "ns", []core.PodIP{{IP: "::1"}, {IP: "1.1.1.1"}}),
+			pod:         makePod("dual-stack-6-4", "ns", "::1", []core.PodIP{{IP: "::1"}, {IP: "1.1.1.1"}}),
 		}, {
 			expectError: false,
 			legacyIPs:   true,
-			pod:         makePod("legacy-pod-ip-with-legacy-validation", "ns", []core.PodIP{{IP: "001.002.003.004"}}),
+			pod:         makePod("legacy-pod-ip-with-legacy-validation", "ns", "001.002.003.004", []core.PodIP{{IP: "001.002.003.004"}}),
 		},
 		/* failure cases start here */
 		{
 			expectError:     true,
 			allowNoOpUpdate: true,
-			pod:             makePod("invalid-pod-ip", "ns", []core.PodIP{{IP: "1.1.1.01"}}),
+			pod:             makePod("invalid-pod-ip", "ns", "1.1.1.01", []core.PodIP{{IP: "1.1.1.01"}}),
 		}, {
 			expectError:     true,
 			allowNoOpUpdate: true,
-			pod:             makePod("legacy-pod-ip-with-strict-validation", "ns", []core.PodIP{{IP: "001.002.003.004"}}),
+			pod:             makePod("legacy-pod-ip-with-strict-validation", "ns", "001.002.003.004", []core.PodIP{{IP: "001.002.003.004"}}),
 		}, {
 			expectError: true,
-			pod:         makePod("dualstack-same-ip-family-6", "ns", []core.PodIP{{IP: "::1"}, {IP: "::2"}}),
+			pod:         makePod("dualstack-same-ip-family-6", "ns", "::1", []core.PodIP{{IP: "::1"}, {IP: "::2"}}),
 		}, {
 			expectError: true,
-			pod:         makePod("dualstack-same-ip-family-4", "ns", []core.PodIP{{IP: "1.1.1.1"}, {IP: "2.2.2.2"}}),
+			pod:         makePod("dualstack-same-ip-family-4", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}, {IP: "2.2.2.2"}}),
 		}, {
 			expectError: true,
-			pod:         makePod("dualstack-repeated-ip-family-6", "ns", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}, {IP: "::2"}}),
+			pod:         makePod("dualstack-repeated-ip-family-6", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}, {IP: "::2"}}),
 		}, {
 			expectError: true,
-			pod:         makePod("dualstack-repeated-ip-family-4", "ns", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}, {IP: "2.2.2.2"}}),
+			pod:         makePod("dualstack-repeated-ip-family-4", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}, {IP: "2.2.2.2"}}),
+		}, {
+			expectError: true,
+			pod:         makePod("dualstack-duplicate-ip-family-4", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}, {IP: "1.1.1.1"}, {IP: "::1"}}),
+		}, {
+			expectError: true,
+			pod:         makePod("dualstack-duplicate-ip-family-6", "ns", "1.1.1.1", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}, {IP: "::1"}}),
 		},
-
 		{
 			expectError: true,
-			pod:         makePod("dualstack-duplicate-ip-family-4", "ns", []core.PodIP{{IP: "1.1.1.1"}, {IP: "1.1.1.1"}, {IP: "::1"}}),
+			pod:         makePod("podip-without-podips", "ns", "1.1.1.1", nil),
 		}, {
 			expectError: true,
-			pod:         makePod("dualstack-duplicate-ip-family-6", "ns", []core.PodIP{{IP: "1.1.1.1"}, {IP: "::1"}, {IP: "::1"}}),
+			pod:         makePod("podips-without-podip", "ns", "", []core.PodIP{{IP: "1.1.1.1"}}),
+		}, {
+			expectError: true,
+			pod:         makePod("podip-podips-mismatch", "ns", "2.2.2.2", []core.PodIP{{IP: "1.1.1.1"}}),
 		},
 	}
 
 	for i, testCase := range testCases {
 		t.Run(testCase.pod.Name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, !testCase.legacyIPs)
+			if testCase.legacyIPs {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
+			}
 			for j, oldTestCase := range testCases {
 				if oldTestCase.legacyIPs && !testCase.legacyIPs {
 					continue
@@ -25747,7 +27377,10 @@ func TestHostIPsValidation(t *testing.T) {
 
 	for i, testCase := range testCases {
 		t.Run(testCase.pod.Name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, !testCase.legacyIPs)
+			if testCase.legacyIPs {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
+			}
 			for j, oldTestCase := range testCases {
 				if oldTestCase.legacyIPs && !testCase.legacyIPs {
 					continue
@@ -26155,6 +27788,12 @@ func TestValidateSeccompAnnotationsAndFieldsMatch(t *testing.T) {
 		seccompField:    &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault},
 		fldPath:         rootFld,
 		expectedErr:     field.Forbidden(rootFld.Child("type"), "seccomp type in annotation and field must match"),
+	}, {
+		description:     "runtime/default annotation and SeccompProfileTypeOCI should error",
+		annotationValue: "runtime/default",
+		seccompField:    &core.SeccompProfile{Type: core.SeccompProfileTypeOCI, OCI: &core.SecurityProfileOCI{Ref: validOCIProfileReference}},
+		fldPath:         rootFld,
+		expectedErr:     field.Forbidden(rootFld.Child("type"), "seccomp type in annotation and field must match"),
 	},
 	}
 
@@ -26545,25 +28184,19 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "hostUsers=false",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 		},
 	}, {
 		name:    "hostUsers=true",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &trueVar,
-			},
+			HostUsers: &trueVar,
 		},
 	}, {
 		name:    "hostUsers=false & volumes",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			Volumes: []core.Volume{{
 				Name: "configmap",
 				VolumeSource: core.VolumeSource{
@@ -26599,9 +28232,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "hostUsers=false - stateful volume",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			Volumes: []core.Volume{{
 				Name: "host-path",
 				VolumeSource: core.VolumeSource{
@@ -26613,9 +28244,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "hostUsers=true - stateful volume",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &trueVar,
-			},
+			HostUsers: &trueVar,
 			Volumes: []core.Volume{{
 				Name: "host-path",
 				VolumeSource: core.VolumeSource{
@@ -26627,36 +28256,87 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "hostUsers=false & HostNetwork",
 		success: false,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers:   &falseVar,
-				HostNetwork: true,
-			},
+			HostUsers:   &falseVar,
+			HostNetwork: true,
 		},
+	}, {
+		name:    "hostUsers=false & HostNetwork & container cgroupOptions ReadWrite",
+		success: false,
+		spec: &core.PodSpec{
+			HostUsers:   &falseVar,
+			HostNetwork: true,
+			Containers: []core.Container{{
+				Name:            "test-container",
+				SecurityContext: &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}},
+			}},
+		},
+		opts: PodValidationOptions{AllowUserNamespacesHostNetworkSupport: true},
+	}, {
+		name:    "hostUsers=false & HostNetwork & initContainer cgroupOptions ReadWrite",
+		success: false,
+		spec: &core.PodSpec{
+			HostUsers:   &falseVar,
+			HostNetwork: true,
+			InitContainers: []core.Container{{
+				Name:            "test-container",
+				SecurityContext: &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}},
+			}},
+		},
+		opts: PodValidationOptions{AllowUserNamespacesHostNetworkSupport: true},
+	}, {
+		name:    "hostUsers=false & HostNetwork & container cgroupOptions ReadOnly",
+		success: true,
+		spec: &core.PodSpec{
+			HostUsers:   &falseVar,
+			HostNetwork: true,
+			Containers: []core.Container{{
+				Name:            "test-container",
+				SecurityContext: &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadOnly)}},
+			}},
+		},
+		opts: PodValidationOptions{AllowUserNamespacesHostNetworkSupport: true},
+	}, {
+		name:    "hostUsers=false & container cgroupOptions ReadWrite without HostNetwork",
+		success: true,
+		spec: &core.PodSpec{
+			HostUsers: &falseVar,
+			Containers: []core.Container{{
+				Name:            "test-container",
+				SecurityContext: &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}},
+			}},
+		},
+		opts: PodValidationOptions{AllowUserNamespacesHostNetworkSupport: true},
+	}, {
+		name:    "hostUsers=true & HostNetwork & container cgroupOptions ReadWrite",
+		success: true,
+		spec: &core.PodSpec{
+			HostUsers:   &trueVar,
+			HostNetwork: true,
+			Containers: []core.Container{{
+				Name:            "test-container",
+				SecurityContext: &core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: ptr.To(core.CgroupMountModeReadWrite)}},
+			}},
+		},
+		opts: PodValidationOptions{AllowUserNamespacesHostNetworkSupport: true},
 	}, {
 		name:    "hostUsers=false & HostPID",
 		success: false,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-				HostPID:   true,
-			},
+			HostUsers: &falseVar,
+			HostPID:   true,
 		},
 	}, {
 		name:    "hostUsers=false & HostIPC",
 		success: false,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-				HostIPC:   true,
-			},
+			HostUsers: &falseVar,
+			HostIPC:   true,
 		},
 	}, {
 		name:    "hostUsers=false & container volumeDevice",
 		success: false,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			Containers: []core.Container{{
 				Name: "test-container",
 				VolumeDevices: []core.VolumeDevice{{
@@ -26669,9 +28349,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "hostUsers=false & initContainer volumeDevice",
 		success: false,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			InitContainers: []core.Container{{
 				Name: "test-container",
 				VolumeDevices: []core.VolumeDevice{{
@@ -26684,9 +28362,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "hostUsers=false & ephemeralContainer volumeDevice",
 		success: false,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			EphemeralContainers: []core.EphemeralContainer{{
 				EphemeralContainerCommon: core.EphemeralContainerCommon{
 					Name: "test-container",
@@ -26700,9 +28376,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "opts: Allow... & hostUsers=false & container volumeDevice",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			Containers: []core.Container{{
 				Name: "test-container",
 				VolumeDevices: []core.VolumeDevice{{
@@ -26718,9 +28392,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "opts: Allow... & hostUsers=false & initContainer volumeDevice",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			InitContainers: []core.Container{{
 				Name: "test-container",
 				VolumeDevices: []core.VolumeDevice{{
@@ -26736,9 +28408,7 @@ func TestValidateHostUsers(t *testing.T) {
 		name:    "opts: Allow... & hostUsers=false & ephemeralContainer volumeDevice",
 		success: true,
 		spec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostUsers: &falseVar,
-			},
+			HostUsers: &falseVar,
 			EphemeralContainers: []core.EphemeralContainer{{
 				EphemeralContainerCommon: core.EphemeralContainerCommon{
 					Name: "test-container",
@@ -26750,6 +28420,43 @@ func TestValidateHostUsers(t *testing.T) {
 		},
 		opts: PodValidationOptions{
 			AllowUserNamespacesWithVolumeDevices: true,
+		},
+	}, {
+		name:    "hostUsers=false & hostCgroupNamespace=false",
+		success: true,
+		spec: &core.PodSpec{
+			HostUsers:  &falseVar,
+			Containers: []core.Container{{Name: "test-container", HostCgroupNamespace: &falseVar}},
+		},
+	}, {
+		name:    "hostUsers=true & hostCgroupNamespace=true",
+		success: true,
+		spec: &core.PodSpec{
+			HostUsers:  &trueVar,
+			Containers: []core.Container{{Name: "test-container", HostCgroupNamespace: &trueVar}},
+		},
+	}, {
+		name:    "hostUsers=false & container hostCgroupNamespace=true",
+		success: false,
+		spec: &core.PodSpec{
+			HostUsers:  &falseVar,
+			Containers: []core.Container{{Name: "test-container", HostCgroupNamespace: &trueVar}},
+		},
+	}, {
+		name:    "hostUsers=false & initContainer hostCgroupNamespace=true",
+		success: false,
+		spec: &core.PodSpec{
+			HostUsers:      &falseVar,
+			InitContainers: []core.Container{{Name: "test-container", HostCgroupNamespace: &trueVar}},
+		},
+	}, {
+		name:    "hostUsers=false & ephemeralContainer hostCgroupNamespace=true",
+		success: false,
+		spec: &core.PodSpec{
+			HostUsers: &falseVar,
+			EphemeralContainers: []core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "test-container", HostCgroupNamespace: &trueVar},
+			}},
 		},
 	},
 	}
@@ -26764,6 +28471,32 @@ func TestValidateHostUsers(t *testing.T) {
 			}
 			if tc.success && len(allErrs) != 0 {
 				t.Errorf("Unexpected error(s): %v", allErrs)
+			}
+		})
+	}
+}
+
+func TestValidateHostCgroupNamespaceOS(t *testing.T) {
+	fldPath := field.NewPath("spec")
+	for _, hostCgroupNamespace := range []bool{true, false} {
+		spec := &core.PodSpec{
+			InitContainers: []core.Container{{Name: "init", HostCgroupNamespace: new(hostCgroupNamespace)}},
+			Containers:     []core.Container{{Name: "ctr", HostCgroupNamespace: new(hostCgroupNamespace)}},
+			EphemeralContainers: []core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "eph", HostCgroupNamespace: new(hostCgroupNamespace)},
+			}},
+		}
+		t.Run(fmt.Sprintf("hostCgroupNamespace=%v", hostCgroupNamespace), func(t *testing.T) {
+			if errs := validateLinux(spec, fldPath); len(errs) != 0 {
+				t.Errorf("unexpected errors for a linux pod: %v", errs)
+			}
+			expected := field.ErrorList{
+				field.Forbidden(fldPath.Child("initContainers").Index(0).Child("hostCgroupNamespace"), "cannot be set for a windows pod"),
+				field.Forbidden(fldPath.Child("containers").Index(0).Child("hostCgroupNamespace"), "cannot be set for a windows pod"),
+				field.Forbidden(fldPath.Child("ephemeralContainers").Index(0).Child("hostCgroupNamespace"), "cannot be set for a windows pod"),
+			}
+			if errs := validateWindows(spec, fldPath); !reflect.DeepEqual(errs, expected) {
+				t.Errorf("unexpected errors for a windows pod: %v", cmp.Diff(expected, errs))
 			}
 		})
 	}
@@ -26845,9 +28578,7 @@ func TestValidatePodHostName(t *testing.T) {
 			name: "HostNetwork=true and HostnameOverride is set should error",
 			spec: core.PodSpec{
 				HostnameOverride: ptr.To("custom-host"),
-				SecurityContext: &core.PodSecurityContext{
-					HostNetwork: true,
-				},
+				HostNetwork:      true,
 			},
 			expectedErrs: field.ErrorList{
 				field.Forbidden(field.NewPath("spec.hostnameOverride"), "hostNetwork"),
@@ -26857,9 +28588,7 @@ func TestValidatePodHostName(t *testing.T) {
 			name: "HostNetwork=false and HostnameOverride is set should not error",
 			spec: core.PodSpec{
 				HostnameOverride: ptr.To("custom-host"),
-				SecurityContext: &core.PodSecurityContext{
-					HostNetwork: false,
-				},
+				HostNetwork:      false,
 			},
 			expectedErrs: nil,
 		},
@@ -26903,8 +28632,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     false,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -26918,8 +28647,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     false,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -26946,9 +28675,7 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     false,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
-			},
+			HostNetwork: true,
 			Containers: []core.Container{{
 				Name: containerName,
 				SecurityContext: &core.SecurityContext{
@@ -26971,9 +28698,7 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
-			},
+			HostNetwork: true,
 			Containers: []core.Container{{
 				Name: containerName,
 				SecurityContext: &core.SecurityContext{
@@ -26996,9 +28721,7 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
-			},
+			HostNetwork: true,
 			Containers: []core.Container{{
 				Name: containerName,
 				SecurityContext: &core.SecurityContext{
@@ -27016,8 +28739,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -27044,8 +28767,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -27071,8 +28794,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     false,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -27094,8 +28817,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &falseVar,
 				},
@@ -27117,8 +28840,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -27137,9 +28860,7 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: false,
 		podSpec: &core.PodSpec{
-			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
-			},
+			HostNetwork: true,
 			Containers: []core.Container{{
 				Name: containerName,
 				SecurityContext: &core.SecurityContext{
@@ -27154,8 +28875,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     true,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -27178,8 +28899,8 @@ func TestValidateWindowsHostProcessPod(t *testing.T) {
 		expectError:     false,
 		allowPrivileged: true,
 		podSpec: &core.PodSpec{
+			HostNetwork: true,
 			SecurityContext: &core.PodSecurityContext{
-				HostNetwork: true,
 				WindowsOptions: &core.WindowsSecurityContextOptions{
 					HostProcess: &trueVar,
 				},
@@ -27731,7 +29452,10 @@ func TestValidateLoadBalancerStatus(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, !tc.legacyIPs)
+			if tc.legacyIPs {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
+			}
 			oldStatus := core.LoadBalancerStatus{}
 			if tc.tweakOldLBStatus != nil {
 				tc.tweakOldLBStatus(&oldStatus)
@@ -27752,110 +29476,66 @@ func TestValidateLoadBalancerStatus(t *testing.T) {
 
 func TestValidateSleepAction(t *testing.T) {
 	fldPath := field.NewPath("root")
-	getInvalidStr := func(gracePeriod int64) string {
-		return fmt.Sprintf("must be greater than 0 and less than terminationGracePeriodSeconds (%d). Enable AllowPodLifecycleSleepActionZeroValue feature gate for zero sleep.", gracePeriod)
-	}
 
-	getInvalidStrWithZeroValueEnabled := func(gracePeriod int64) string {
+	getInvalidStr := func(gracePeriod int64) string {
 		return fmt.Sprintf("must be non-negative and less than terminationGracePeriodSeconds (%d)", gracePeriod)
 	}
 
 	testCases := []struct {
-		name             string
-		action           *core.SleepAction
-		gracePeriod      int64
-		zeroValueEnabled bool
-		expectErr        field.ErrorList
+		name        string
+		action      *core.SleepAction
+		gracePeriod int64
+		expectErr   field.ErrorList
 	}{
 		{
 			name: "valid setting",
 			action: &core.SleepAction{
 				Seconds: 5,
 			},
-			gracePeriod:      30,
-			zeroValueEnabled: false,
+			gracePeriod: 30,
 		},
 		{
 			name: "negative seconds",
 			action: &core.SleepAction{
 				Seconds: -1,
 			},
-			gracePeriod:      30,
-			zeroValueEnabled: false,
-			expectErr:        field.ErrorList{field.Invalid(fldPath, -1, getInvalidStr(30))},
+			gracePeriod: 30,
+			expectErr:   field.ErrorList{field.Invalid(fldPath, -1, getInvalidStr(30))},
 		},
 		{
 			name: "longer than gracePeriod",
 			action: &core.SleepAction{
 				Seconds: 5,
 			},
-			gracePeriod:      3,
-			zeroValueEnabled: false,
-			expectErr:        field.ErrorList{field.Invalid(fldPath, 5, getInvalidStr(3))},
+			gracePeriod: 3,
+			expectErr:   field.ErrorList{field.Invalid(fldPath, 5, getInvalidStr(3))},
 		},
 		{
-			name: "sleep duration of zero with zero value feature gate disabled",
+			name: "sleep duration of zero",
 			action: &core.SleepAction{
 				Seconds: 0,
 			},
-			gracePeriod:      30,
-			zeroValueEnabled: false,
-			expectErr:        field.ErrorList{field.Invalid(fldPath, 0, getInvalidStr(30))},
+			gracePeriod: 30,
 		},
 		{
-			name: "sleep duration of zero with zero value feature gate enabled",
+			name: "zero grace period duration",
 			action: &core.SleepAction{
 				Seconds: 0,
 			},
-			gracePeriod:      30,
-			zeroValueEnabled: true,
+			gracePeriod: 0,
 		},
 		{
-			name: "invalid sleep duration (negative value) with zero value disabled",
-			action: &core.SleepAction{
-				Seconds: -1,
-			},
-			gracePeriod:      30,
-			zeroValueEnabled: false,
-			expectErr:        field.ErrorList{field.Invalid(fldPath, -1, getInvalidStr(30))},
-		},
-		{
-			name: "invalid sleep duration (negative value) with zero value enabled",
-			action: &core.SleepAction{
-				Seconds: -1,
-			},
-			gracePeriod:      30,
-			zeroValueEnabled: true,
-			expectErr:        field.ErrorList{field.Invalid(fldPath, -1, getInvalidStrWithZeroValueEnabled(30))},
-		},
-		{
-			name: "zero grace period duration with zero value enabled",
-			action: &core.SleepAction{
-				Seconds: 0,
-			},
-			gracePeriod:      0,
-			zeroValueEnabled: true,
-		},
-		{
-			name: "nil grace period with zero value disabled",
+			name: "nil grace period",
 			action: &core.SleepAction{
 				Seconds: 5,
 			},
-			zeroValueEnabled: false,
-			expectErr:        field.ErrorList{field.Invalid(fldPath, 5, getInvalidStr(0))},
-		},
-		{
-			name: "nil grace period with zero value enabled",
-			action: &core.SleepAction{
-				Seconds: 0,
-			},
-			zeroValueEnabled: true,
+			expectErr: field.ErrorList{field.Invalid(fldPath, 5, getInvalidStr(0))},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			errs := validateSleepAction(tc.action, &tc.gracePeriod, fldPath, PodValidationOptions{AllowPodLifecycleSleepActionZeroValue: tc.zeroValueEnabled})
+			errs := validateSleepAction(tc.action, &tc.gracePeriod, fldPath)
 
 			if len(tc.expectErr) > 0 && len(errs) == 0 {
 				t.Errorf("Unexpected success")
@@ -27991,12 +29671,125 @@ func TestValidateContainerStatusNoAllocatedResourcesStatus(t *testing.T) {
 	assert.Equal(t, "must not be specified in container status", errs[1].Detail)
 }
 
+func TestResourceStatusName(t *testing.T) {
+	testCases := []struct {
+		name        string
+		claimName   string
+		requestName string
+		want        core.ResourceName
+	}{
+		{
+			name:      "claim without request",
+			claimName: "claim-name",
+			want:      "claim:claim-name",
+		},
+		{
+			name:        "claim with request",
+			claimName:   "claim-name",
+			requestName: "request-name",
+			want:        "claim:claim-name/request-name",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resourceStatusName(tc.claimName, tc.requestName)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestParseResourceStatusName(t *testing.T) {
+	testCases := []struct {
+		name            string
+		resourceName    string
+		wantClaimName   string
+		wantRequestName string
+		wantOK          bool
+	}{
+		{
+			name:          "claim without request",
+			resourceName:  "claim:claim-name",
+			wantClaimName: "claim-name",
+			wantOK:        true,
+		},
+		{
+			name:            "claim with request",
+			resourceName:    "claim:claim-name/request-name",
+			wantClaimName:   "claim-name",
+			wantRequestName: "request-name",
+			wantOK:          true,
+		},
+		{
+			name:         "resource name",
+			resourceName: "example.com/gpu",
+			wantOK:       false,
+		},
+		{
+			name:         "empty claim name",
+			resourceName: "claim:",
+			wantOK:       false,
+		},
+		{
+			name:         "empty request name",
+			resourceName: "claim:claim-name/",
+			wantOK:       false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotClaimName, gotRequestName, gotOK := parseResourceStatusName(tc.resourceName)
+			assert.Equal(t, tc.wantClaimName, gotClaimName)
+			assert.Equal(t, tc.wantRequestName, gotRequestName)
+			assert.Equal(t, tc.wantOK, gotOK)
+		})
+	}
+}
+
 func TestValidateContainerStatusAllocatedResourcesStatus(t *testing.T) {
 	fldPath := field.NewPath("spec", "containers")
+	extendedResourceContainer := core.Container{
+		Name: "container-1",
+		Resources: core.ResourceRequirements{
+			Requests: core.ResourceList{
+				"example.com/gpu": resource.MustParse("1"),
+			},
+		},
+	}
+	extendedResourceClaimStatus := &core.PodExtendedResourceClaimStatus{
+		ResourceClaimName: "generated-claim",
+		RequestMappings: []core.ContainerExtendedResourceRequest{
+			{
+				ContainerName: "container-1",
+				ResourceName:  "example.com/gpu",
+				RequestName:   "request-0",
+			},
+		},
+	}
+	newExtendedResourceContainerStatuses := func(name core.ResourceName) []core.ContainerStatus {
+		return []core.ContainerStatus{
+			{
+				Name: "container-1",
+				AllocatedResourcesStatus: []core.ResourceStatus{
+					{
+						Name: name,
+						Resources: []core.ResourceHealth{
+							{
+								ResourceID: "driver/pool/device-name",
+								Health:     core.ResourceHealthStatusHealthy,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
 
 	testCases := map[string]struct {
 		containers        []core.Container
 		containerStatuses []core.ContainerStatus
+		podStatus         core.PodStatus
 		wantFieldErrors   field.ErrorList
 	}{
 		"basic correct status": {
@@ -28212,6 +30005,59 @@ func TestValidateContainerStatusAllocatedResourcesStatus(t *testing.T) {
 			wantFieldErrors: field.ErrorList{},
 		},
 
+		"allow DRA-backed extended resource claim status": {
+			containers:        []core.Container{extendedResourceContainer},
+			containerStatuses: newExtendedResourceContainerStatuses("claim:generated-claim/request-0"),
+			podStatus: core.PodStatus{
+				ExtendedResourceClaimStatus: extendedResourceClaimStatus,
+			},
+			wantFieldErrors: field.ErrorList{},
+		},
+
+		"don't allow DRA-backed extended resource claim status with mismatched request": {
+			containers:        []core.Container{extendedResourceContainer},
+			containerStatuses: newExtendedResourceContainerStatuses("claim:generated-claim/other-request"),
+			podStatus: core.PodStatus{
+				ExtendedResourceClaimStatus: extendedResourceClaimStatus,
+			},
+			wantFieldErrors: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("allocatedResourcesStatus").Index(0).Child("name"), core.ResourceName("claim:generated-claim/other-request"), "must match one of the container's resource claims as 'claim:<claimName>/<requestName>' when container.resources.claims[*].request is set or 'claim:<claimName>' when it is empty"),
+			},
+		},
+
+		"don't allow DRA-backed extended resource claim status without claim prefix": {
+			containers:        []core.Container{extendedResourceContainer},
+			containerStatuses: newExtendedResourceContainerStatuses("generated-claim/request-0"),
+			podStatus: core.PodStatus{
+				ExtendedResourceClaimStatus: extendedResourceClaimStatus,
+			},
+			wantFieldErrors: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("allocatedResourcesStatus").Index(0).Child("name"), core.ResourceName("generated-claim/request-0"), "must match one of the container's resource requests"),
+			},
+		},
+
+		"don't allow DRA-backed extended resource claim status without request name": {
+			containers:        []core.Container{extendedResourceContainer},
+			containerStatuses: newExtendedResourceContainerStatuses("claim:generated-claim/"),
+			podStatus: core.PodStatus{
+				ExtendedResourceClaimStatus: extendedResourceClaimStatus,
+			},
+			wantFieldErrors: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("allocatedResourcesStatus").Index(0).Child("name"), core.ResourceName("claim:generated-claim/"), "must match one of the container's resource claims as 'claim:<claimName>/<requestName>' when container.resources.claims[*].request is set or 'claim:<claimName>' when it is empty"),
+			},
+		},
+
+		"don't allow DRA-backed extended resource claim status with mismatched claim name": {
+			containers:        []core.Container{extendedResourceContainer},
+			containerStatuses: newExtendedResourceContainerStatuses("claim:other-claim/request-0"),
+			podStatus: core.PodStatus{
+				ExtendedResourceClaimStatus: extendedResourceClaimStatus,
+			},
+			wantFieldErrors: field.ErrorList{
+				field.Invalid(fldPath.Index(0).Child("allocatedResourcesStatus").Index(0).Child("name"), core.ResourceName("claim:other-claim/request-0"), "must match one of the container's resource claims as 'claim:<claimName>/<requestName>' when container.resources.claims[*].request is set or 'claim:<claimName>' when it is empty"),
+			},
+		},
+
 		"don't allow claims that are not in spec": {
 			containers: []core.Container{
 				{
@@ -28245,7 +30091,7 @@ func TestValidateContainerStatusAllocatedResourcesStatus(t *testing.T) {
 				},
 			},
 			wantFieldErrors: field.ErrorList{
-				field.Invalid(fldPath.Index(0).Child("allocatedResourcesStatus").Index(0).Child("name"), core.ResourceName("claim:claim.name"), "must match one of the container's resource claims in a format 'claim:<claimName>/<request>' or 'claim:<claimName>' if request is empty"),
+				field.Invalid(fldPath.Index(0).Child("allocatedResourcesStatus").Index(0).Child("name"), core.ResourceName("claim:claim.name"), "must match one of the container's resource claims as 'claim:<claimName>/<requestName>' when container.resources.claims[*].request is set or 'claim:<claimName>' when it is empty"),
 			},
 		},
 
@@ -28380,7 +30226,7 @@ func TestValidateContainerStatusAllocatedResourcesStatus(t *testing.T) {
 	}
 	for name, tt := range testCases {
 		t.Run(name, func(t *testing.T) {
-			errs := validateContainerStatusAllocatedResourcesStatus(tt.containerStatuses, fldPath, tt.containers)
+			errs := validateContainerStatusAllocatedResourcesStatus(tt.containerStatuses, fldPath, tt.containers, &tt.podStatus)
 			if diff := cmp.Diff(tt.wantFieldErrors, errs); diff != "" {
 				t.Errorf("unexpected field errors (-want, +got):\n%s", diff)
 			}
@@ -28511,12 +30357,20 @@ func TestValidatePodResize(t *testing.T) {
 			}))
 	}
 
+	quantityPtr := func(val string) *resource.Quantity {
+		q := resource.MustParse(val)
+		return &q
+	}
+
 	tests := []struct {
-		test                 string
-		old                  *core.Pod
-		new                  *core.Pod
-		disableInitCtrResize bool
-		err                  string
+		test                              string
+		old                               *core.Pod
+		new                               *core.Pod
+		disableInitCtrResize              bool
+		enableMemoryBackedVolumesResize   bool
+		enableDRANodeAllocatableResources bool
+		disableWorkloadControlledSwap     bool
+		err                               string
 	}{
 		{
 			test: "pod-level resources resize with nil resources in old pod",
@@ -28977,74 +30831,6 @@ func TestValidatePodResize(t *testing.T) {
 				))),
 			disableInitCtrResize: true,
 			err:                  "Forbidden: resources for non-sidecar init containers are immutable",
-		},
-		{
-			test: "Pod with nil Resource field in Status",
-			old: mkPod(core.ResourceList{}, getResources("100m", "0", "1Gi", ""), podtest.SetStatus(core.PodStatus{
-				ContainerStatuses: []core.ContainerStatus{{
-					ContainerID: "docker://numbers",
-					Image:       "nginx:alpine",
-					Name:        "main",
-					Ready:       true,
-					Started:     proto.Bool(true),
-					Resources:   nil,
-					State: core.ContainerState{
-						Running: &core.ContainerStateRunning{
-							StartedAt: metav1.NewTime(time.Now()),
-						},
-					},
-				}},
-			})),
-			new: mkPod(core.ResourceList{}, getResources("200m", "0", "1Gi", "")),
-			err: "Forbidden: Pod running on node without support for resize",
-		},
-		{
-			test: "Pod with non-nil Resources field in Status",
-			old: mkPod(core.ResourceList{}, getResources("100m", "0", "1Gi", ""), podtest.SetStatus(core.PodStatus{
-				ContainerStatuses: []core.ContainerStatus{{
-					ContainerID: "docker://numbers",
-					Image:       "nginx:alpine",
-					Name:        "main",
-					Ready:       true,
-					Started:     proto.Bool(true),
-					Resources:   &core.ResourceRequirements{},
-					State: core.ContainerState{
-						Running: &core.ContainerStateRunning{
-							StartedAt: metav1.NewTime(time.Now()),
-						},
-					},
-				}},
-			})),
-			new: mkPod(core.ResourceList{}, getResources("200m", "0", "1Gi", "")),
-			err: "",
-		},
-		{
-			test: "Pod without running containers",
-			old: mkPod(core.ResourceList{}, getResources("100m", "0", "1Gi", ""), podtest.SetStatus(core.PodStatus{
-				ContainerStatuses: []core.ContainerStatus{},
-			})),
-			new: mkPod(core.ResourceList{}, getResources("200m", "0", "1Gi", "")),
-			err: "",
-		},
-		{
-			test: "Pod with containers which are not running yet",
-			old: mkPod(core.ResourceList{}, getResources("100m", "0", "1Gi", ""), podtest.SetStatus(core.PodStatus{
-				ContainerStatuses: []core.ContainerStatus{{
-					ContainerID: "docker://numbers",
-					Image:       "nginx:alpine",
-					Name:        "main",
-					Ready:       true,
-					Started:     proto.Bool(true),
-					Resources:   &core.ResourceRequirements{},
-					State: core.ContainerState{
-						Waiting: &core.ContainerStateWaiting{
-							Reason: "PodInitializing",
-						},
-					},
-				}},
-			})),
-			new: mkPod(core.ResourceList{}, getResources("200m", "0", "1Gi", "")),
-			err: "",
 		}, {
 			test: "cpu limit change for sidecar containers",
 			old:  mkPodWithInitContainers(core.ResourceList{}, getResources("100m", "0", "1Gi", ""), core.ContainerRestartPolicyAlways),
@@ -29189,76 +30975,1120 @@ func TestValidatePodResize(t *testing.T) {
 			err: "spec: Forbidden: only cpu and memory resources are mutable",
 		},
 		{
-			test: "Resize pod with NodeAllocatableResourceClaimStatuses",
+			test: "Resize allowed for pod with ExtraNodeAllocatableResources",
 			old: func() *core.Pod {
 				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
 					podtest.SetContainers(podtest.MakeContainer("container",
 						podtest.SetContainerResources(core.ResourceRequirements{
 							Requests: getResources("100m", "200Mi", "", ""),
+							Claims:   []core.ResourceClaim{{Name: "claim-1"}},
 						}))),
 					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("100m", "200Mi", "", "")}),
 				)
-				p.Status.NodeAllocatableResourceClaimStatuses = []core.NodeAllocatableResourceClaimStatus{{ResourceClaimName: "node-allocatable-claim"}}
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
 				return p
 			}(),
 			new: func() *core.Pod {
 				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
 					podtest.SetContainers(podtest.MakeContainer("container",
 						podtest.SetContainerResources(core.ResourceRequirements{
 							Requests: getResources("200m", "200Mi", "", ""),
+							Claims:   []core.ResourceClaim{{Name: "claim-1"}},
 						}))),
 					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
 				)
-				p.Status.NodeAllocatableResourceClaimStatuses = []core.NodeAllocatableResourceClaimStatus{{ResourceClaimName: "node-allocatable-claim"}}
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
 				return p
 			}(),
-			err: "spec: Forbidden: pods with node allocatable resource claims cannot be resized",
 		},
 		{
-			test: "Resize pod with NodeAllocatableResourceClaimStatuses",
+			test: "volumes immutable on resize when FG disabled",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("200Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: false,
+			err:                             "spec.volumes: Forbidden: volumes are immutable on resize when InPlacePodVerticalScalingMemoryBackedVolumes feature gate is disabled",
+		},
+		{
+			test: "valid emptyDir memory-backed sizeLimit mutation when FG enabled",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("200Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "",
+		},
+		{
+			test: "invalid emptyDir default-medium sizeLimit mutation",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("200Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0].emptyDir.sizeLimit: Forbidden: sizeLimit is only mutable for memory-backed emptyDir volumes",
+		},
+		{
+			test: "invalid volume addition on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+					{
+						Name: "vol-2",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes: Forbidden: volumes may not be added or removed on resize",
+		},
+		{
+			test: "invalid volume removal on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes: Forbidden: volumes may not be added or removed on resize",
+		},
+		{
+			test: "invalid volume rename on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-2",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0].name: Forbidden: volumes may not be renamed or reordered on resize",
+		},
+		{
+			test: "invalid field mutation other than sizeLimit",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0]: Forbidden: only sizeLimit of memory-backed emptyDir volumes is mutable on resize",
+		},
+		{
+			test: "valid addition of sizeLimit on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+		},
+		{
+			test: "valid removal of sizeLimit on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+		},
+		{
+			test: "valid transition from non-zero to zero limit on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("0"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+		},
+		{
+			test: "valid transition from zero to non-zero limit on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("0"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+		},
+		{
+			test: "valid transition from zero to nil limit on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("0"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+		},
+		{
+			test: "valid transition from nil to zero limit on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumMemory,
+								SizeLimit: quantityPtr("0"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+		},
+		{
+			test: "invalid addition of sizeLimit on non-memory emptyDir volume on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0].emptyDir.sizeLimit: Forbidden: sizeLimit is only mutable for memory-backed emptyDir volumes",
+		},
+		{
+			test: "invalid removal of sizeLimit on non-memory emptyDir volume on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("100Mi"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0].emptyDir.sizeLimit: Forbidden: sizeLimit is only mutable for memory-backed emptyDir volumes",
+		},
+		{
+			test: "invalid transition from zero to nil limit on non-memory emptyDir volume on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("0"),
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0].emptyDir.sizeLimit: Forbidden: sizeLimit is only mutable for memory-backed emptyDir volumes",
+		},
+		{
+			test: "invalid transition from nil to zero limit on non-memory emptyDir volume on resize",
+			old: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: nil,
+							},
+						},
+					},
+				}
+			}),
+			new: mkPod(core.ResourceList{}, core.ResourceList{}, func(pod *core.Pod) {
+				pod.Spec.Volumes = []core.Volume{
+					{
+						Name: "vol-1",
+						VolumeSource: core.VolumeSource{
+							EmptyDir: &core.EmptyDirVolumeSource{
+								Medium:    core.StorageMediumDefault,
+								SizeLimit: quantityPtr("0"),
+							},
+						},
+					},
+				}
+			}),
+			enableMemoryBackedVolumesResize: true,
+			err:                             "spec.volumes[0].emptyDir.sizeLimit: Forbidden: sizeLimit is only mutable for memory-backed emptyDir volumes",
+		},
+		{
+			test: "pod with container resources claims is valid after resize",
+			old: podtest.MakePod("pod",
+				podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("claim-1-claim")}),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Requests: getResources("500m", "500Mi", "", ""),
+						Limits:   getResources("1000m", "1000Mi", "", ""),
+						Claims:   []core.ResourceClaim{{Name: "claim-1"}},
+					}))),
+			),
+			new: podtest.MakePod("pod",
+				podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("claim-1-claim")}),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Requests: getResources("500m", "500Mi", "", ""),
+						Limits:   getResources("1500m", "1000Mi", "", ""),
+						Claims:   []core.ResourceClaim{{Name: "claim-1"}},
+					}))),
+			),
+			err: "",
+		},
+		{
+			test: "pod with container resources claims fails if claims are mutated",
+			old: podtest.MakePod("pod",
+				podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("claim-1-claim")}),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Requests: getResources("500m", "500Mi", "", ""),
+						Limits:   getResources("1000m", "1000Mi", "", ""),
+						Claims:   []core.ResourceClaim{{Name: "claim-1"}},
+					}))),
+			),
+			new: podtest.MakePod("pod",
+				podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-2", ResourceClaimName: new("claim-2-claim")}),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Requests: getResources("500m", "500Mi", "", ""),
+						Limits:   getResources("1000m", "1000Mi", "", ""),
+						Claims:   []core.ResourceClaim{{Name: "claim-2"}},
+					}))),
+			),
+			err: "only cpu and memory resources are mutable",
+		},
+		{
+			test:                              "pod level requests insufficient to cover container requests and DRA",
+			enableDRANodeAllocatableResources: true,
 			old: func() *core.Pod {
 				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
 					podtest.SetContainers(podtest.MakeContainer("container",
 						podtest.SetContainerResources(core.ResourceRequirements{
 							Requests: getResources("100m", "200Mi", "", ""),
+							Claims:   []core.ResourceClaim{{Name: "claim-1"}},
 						}))),
-					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("100m", "200Mi", "", "")}),
+					podtest.SetPodResources(&core.ResourceRequirements{Requests: getResources("200m", "200Mi", "", "")}),
 				)
-				p.Status.NodeAllocatableResourceClaimStatuses = []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "node-allocatable-claim-1",
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("100m"),
-						},
-					},
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
 				}
 				return p
 			}(),
 			new: func() *core.Pod {
 				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
 					podtest.SetContainers(podtest.MakeContainer("container",
 						podtest.SetContainerResources(core.ResourceRequirements{
-							Requests: getResources("200m", "200Mi", "", ""),
+							Requests: getResources("100m", "200Mi", "", ""),
+							Claims:   []core.ResourceClaim{{Name: "claim-1"}},
 						}))),
-					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+					podtest.SetPodResources(&core.ResourceRequirements{Requests: getResources("150m", "200Mi", "", "")}),
 				)
-				p.Status.NodeAllocatableResourceClaimStatuses = []core.NodeAllocatableResourceClaimStatus{
-					{
-						ResourceClaimName: "node-allocatable-claim-1",
-						Resources: map[core.ResourceName]resource.Quantity{
-							core.ResourceCPU: resource.MustParse("100m"),
-						},
-					},
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
 				}
 				return p
 			}(),
-			err: "spec: Forbidden: pods with node allocatable resource claims cannot be resized",
+			err: "pod level request for cpu is insufficient to cover the aggregated container and node-allocatable DRA requests",
+		},
+		{
+			test:                              "pod level limits insufficient to cover container limit and DRA",
+			enableDRANodeAllocatableResources: true,
+			old: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+							Claims: []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("300m", "200Mi", "", "")}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+			new: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+							Claims: []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("250m", "200Mi", "", "")}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+			err: "pod level limit for cpu is insufficient to cover the limit and DRA overhead for container container",
+		},
+		{
+			test:                              "pod level limit insufficient to cover init container limit and DRA resources",
+			enableDRANodeAllocatableResources: true,
+			old: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetInitContainers(podtest.MakeContainer("init-container",
+						podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+							Claims: []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("400m", "400Mi", "", "")}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "init-container", Requests: getResources("50m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+			new: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetInitContainers(podtest.MakeContainer("init-container",
+						podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("250m", "200Mi", "", ""),
+							Claims: []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("250m", "200Mi", "", "")}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "init-container", Requests: getResources("50m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+			err: "pod level limit for cpu is insufficient to cover the limit and DRA overhead for container init-container",
+		},
+		{
+			test:                              "ratcheted on resize when existing pod has init container limit + DRA exceeding pod limit",
+			enableDRANodeAllocatableResources: true,
+			old: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetInitContainers(podtest.MakeContainer("init-container",
+						podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+							Claims: []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("100m", "100Mi", "", ""),
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "init-container", Requests: getResources("50m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+			new: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetInitContainers(podtest.MakeContainer("init-container",
+						podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("200m", "200Mi", "", ""),
+							Claims: []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Limits: getResources("150m", "100Mi", "", ""),
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "init-container", Requests: getResources("50m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+		},
+		{
+			test: "resizing sidecar init container limit above pod limit fails",
+			old: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+			new: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("300m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+			err: "spec.initContainers[0].resources.limits[cpu]: Invalid value: \"300m\": must be less than or equal to pod limits of 200m",
+		},
+		{
+			test: "shrinking pod limit below init container limit fails",
+			old: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("200m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+			new: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("200m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("150m", "200Mi", "", "")}),
+			),
+			err: "spec.initContainers[0].resources.limits[cpu]: Invalid value: \"200m\": must be less than or equal to pod limits of 150m",
+		},
+		{
+			test: "ratcheted on resize when existing pod has init container limit > pod limit (still invalid)",
+			old: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("400m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+			new: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("300m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("150m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+		},
+		{
+			test: "ratcheted on resize when existing pod has init container limit > pod limit (becomes valid)",
+			old: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("300m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+			new: podtest.MakePod("pod",
+				podtest.SetInitContainers(podtest.MakeContainer("init-container",
+					podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("200m", "100Mi", "", ""),
+					}))),
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Limits: getResources("100m", "100Mi", "", ""),
+					}))),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: getResources("200m", "200Mi", "", "")}),
+			),
+		},
+		{
+			test:                              "pod level requests and limits cover container and DRA resources",
+			enableDRANodeAllocatableResources: true,
+			old: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Requests: getResources("100m", "200Mi", "", ""),
+							Limits:   getResources("200m", "400Mi", "", ""),
+							Claims:   []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{
+						Requests: getResources("200m", "200Mi", "", ""),
+						Limits:   getResources("300m", "400Mi", "", ""),
+					}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+			new: func() *core.Pod {
+				p := podtest.MakePod("pod",
+					podtest.SetResourceClaims(core.PodResourceClaim{Name: "claim-1", ResourceClaimName: new("node-allocatable-claim-1")}),
+					podtest.SetContainers(podtest.MakeContainer("container",
+						podtest.SetContainerResources(core.ResourceRequirements{
+							Requests: getResources("200m", "200Mi", "", ""),
+							Limits:   getResources("300m", "400Mi", "", ""),
+							Claims:   []core.ResourceClaim{{Name: "claim-1"}},
+						}))),
+					podtest.SetPodResources(&core.ResourceRequirements{
+						Requests: getResources("300m", "200Mi", "", ""),
+						Limits:   getResources("400m", "400Mi", "", ""),
+					}),
+				)
+				p.Status.ExtraNodeAllocatableResources = []core.ExtraNodeAllocatableResource{
+					{Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+					{ContainerName: "container", Requests: getResources("100m", "", "", ""), Limits: getResources("100m", "", "", "")},
+				}
+				return p
+			}(),
+		},
+		// KEP-5359: swap is resizable when WorkloadControlledSwap is enabled.
+		{
+			test: "swap limit increase",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("300Mi")},
+			),
+			err: "",
+		},
+		{
+			test: "swap limit decrease to zero",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("0")},
+			),
+			err: "",
+		},
+		{
+			test: "swap limit added on resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+			),
+			err: "",
+		},
+		{
+			test: "swap limit removed on resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+			),
+			err: "resource limits cannot be removed",
+		},
+		{
+			test: "swap limit change rejected when WorkloadControlledSwap is disabled",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("300Mi")},
+			),
+			disableWorkloadControlledSwap: true,
+			err:                           "must be a standard resource for containers",
+		},
+		{
+			test: "pod-level swap limit resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi"), core.ResourceSwap: resource.MustParse("100Mi")}}),
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi"), core.ResourceSwap: resource.MustParse("200Mi")}}),
+			),
+			err: "",
+		},
+		{
+			test: "container swap limit may not exceed pod swap limit after resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi"), core.ResourceSwap: resource.MustParse("200Mi")}}),
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("300Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi"), core.ResourceSwap: resource.MustParse("200Mi")}}),
+			),
+			err: "must be less than or equal to pod limits",
+		},
+		{
+			test: "sidecar initContainer swap limit resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				func(pod *core.Pod) {
+					pod.Spec.InitContainers = []core.Container{
+						podtest.MakeContainer("sidecar",
+							podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+							podtest.SetContainerResources(core.ResourceRequirements{
+								Requests: core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+								Limits:   core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("64Mi")},
+							}),
+						),
+					}
+				},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				func(pod *core.Pod) {
+					pod.Spec.InitContainers = []core.Container{
+						podtest.MakeContainer("sidecar",
+							podtest.SetContainerRestartPolicy(core.ContainerRestartPolicyAlways),
+							podtest.SetContainerResources(core.ResourceRequirements{
+								Requests: core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+								Limits:   core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi"), core.ResourceSwap: resource.MustParse("128Mi")},
+							}),
+						),
+					}
+				},
+			),
+			err: "",
+		},
+		{
+			test: "pod-level swap limit added on resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi")}}),
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi"), core.ResourceSwap: resource.MustParse("200Mi")}}),
+			),
+			err: "",
+		},
+		{
+			test: "pod-level swap limit cannot be removed on resize",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi"), core.ResourceSwap: resource.MustParse("200Mi")}}),
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: core.ResourceList{core.ResourceMemory: resource.MustParse("400Mi")}}),
+			),
+			err: "resource limits cannot be removed",
+		},
+		{
+			test: "swap request added on resize rejected",
+			old: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceMemory: resource.MustParse("100Mi"), core.ResourceSwap: resource.MustParse("100Mi")},
+				core.ResourceList{core.ResourceMemory: resource.MustParse("200Mi")},
+			),
+			err: "swap may only be specified in limits, not requests",
+		},
+		// TODO(#141166): An unchanged stored value must pass on update. Expect no error.
+		{
+			test: "cpu resize next to an unchanged fractional extended resource",
+			old: mkPod(
+				core.ResourceList{core.ResourceCPU: resource.MustParse("100m"), core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+				core.ResourceList{core.ResourceCPU: resource.MustParse("100m"), core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+			),
+			new: mkPod(
+				core.ResourceList{core.ResourceCPU: resource.MustParse("200m"), core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+				core.ResourceList{core.ResourceCPU: resource.MustParse("200m"), core.ResourceName("example.com/gpu"): resource.MustParse("18446744073709551616m")},
+			),
+			err: "must be an integer",
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.test, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingInitContainers, !test.disableInitCtrResize)
+			if test.disableInitCtrResize {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingInitContainers, false)
+			} else {
+				// This is in an else block because we cannot set the InPlacePodVerticalScalingMemoryBackedVolumes feature gate
+				// when we are emulating v1.36 (which does not have it)
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, test.enableMemoryBackedVolumesResize)
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, test.enableDRANodeAllocatableResources)
+			if !test.disableInitCtrResize {
+				// WorkloadControlledSwap does not exist in the emulated 1.36 gate set.
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, !test.disableWorkloadControlledSwap)
+			}
 
 			test.new.ObjectMeta.ResourceVersion = "1"
 			test.old.ObjectMeta.ResourceVersion = "1"
@@ -29285,7 +32115,13 @@ func TestValidatePodResize(t *testing.T) {
 				test.old.Spec.RestartPolicy = "Always"
 			}
 
-			errs := ValidatePodResize(test.new, test.old, PodValidationOptions{AllowSidecarResizePolicy: true, InPlacePodLevelResourcesVerticalScalingEnabled: true, PodLevelResourcesEnabled: true})
+			errs := ValidatePodResize(test.new, test.old, PodValidationOptions{
+				InPlacePodLevelResourcesVerticalScalingEnabled:      true,
+				PodLevelResourcesEnabled:                            true,
+				InPlacePodVerticalScalingMemoryBackedVolumesEnabled: test.enableMemoryBackedVolumesResize,
+				AllowInitContainerLimitsExceedingPodLimits:          hasInitContainerLimitsExceedingPodLimits(&test.old.Spec),
+				AllowWorkloadControlledSwap:                         !test.disableWorkloadControlledSwap,
+			})
 
 			if test.err == "" {
 				if len(errs) != 0 {
@@ -29299,6 +32135,217 @@ func TestValidatePodResize(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidatePodLevelSwapResize(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, true)
+
+	for _, tc := range []struct {
+		name   string
+		limits core.ResourceList
+	}{
+		{name: "swap only", limits: core.ResourceList{core.ResourceSwap: resource.MustParse("100Mi")}},
+		{name: "swap and pids", limits: core.ResourceList{core.ResourceSwap: resource.MustParse("100Mi"), core.ResourcePID: resource.MustParse("256")}},
+		{name: "swap and memory", limits: core.ResourceList{core.ResourceSwap: resource.MustParse("100Mi"), core.ResourceMemory: resource.MustParse("400Mi")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := podtest.MakePod("pod",
+				podtest.SetContainers(podtest.MakeContainer("container",
+					podtest.SetContainerResources(core.ResourceRequirements{
+						Requests: getResources("100m", "100Mi", "", ""),
+						Limits:   getResources("200m", "200Mi", "", ""),
+					}),
+				)),
+				podtest.SetPodResources(&core.ResourceRequirements{Limits: tc.limits}),
+			)
+			oldPod.Namespace = "ns"
+			oldPod.ResourceVersion = "1"
+			oldPod.Spec.DNSPolicy = core.DNSClusterFirst
+			oldPod.Spec.RestartPolicy = core.RestartPolicyAlways
+			newPod := oldPod.DeepCopy()
+			newPod.ResourceVersion = "2"
+			newPod.Spec.Resources.Limits[core.ResourceSwap] = resource.MustParse("200Mi")
+
+			for name, validator := range map[string]struct {
+				validate            func(*core.Pod, *core.Pod, PodValidationOptions) field.ErrorList
+				resizeDisabledError *field.Error
+			}{
+				"resize": {
+					validate:            ValidatePodResize,
+					resizeDisabledError: field.Forbidden(field.NewPath(""), "resize of pods with pod-level resources is forbidden when InPlacePodLevelResourcesVerticalScalingEnabled feature gate is disabled"),
+				},
+				"dynamic": {
+					validate:            ValidatePodDynamicUpdate,
+					resizeDisabledError: field.Forbidden(field.NewPath("spec"), "pod updates may not change fields other than"),
+				},
+			} {
+				t.Run(name, func(t *testing.T) {
+					opts := PodValidationOptions{
+						InPlacePodLevelResourcesVerticalScalingEnabled: true,
+						PodLevelResourcesEnabled:                       true,
+						AllowWorkloadControlledSwap:                    true,
+						AllowPodPIDLimit:                               true,
+					}
+					if errs := validator.validate(newPod, oldPod, opts); len(errs) != 0 {
+						t.Errorf("pod-level swap resize should be allowed, got: %v", errs)
+					}
+
+					matcher := field.ErrorMatcher{}.ByType().ByField().ByDetailSubstring()
+					opts.InPlacePodLevelResourcesVerticalScalingEnabled = false
+					matcher.Test(t, field.ErrorList{validator.resizeDisabledError}, validator.validate(newPod, oldPod, opts))
+
+					if _, hasPIDLimit := tc.limits[core.ResourcePID]; hasPIDLimit {
+						opts.InPlacePodLevelResourcesVerticalScalingEnabled = true
+						pidResize := newPod.DeepCopy()
+						pidResize.Spec.Resources.Limits[core.ResourcePID] = resource.MustParse("512")
+						matcher.Test(t, field.ErrorList{
+							field.Forbidden(field.NewPath("spec"), "only cpu and memory resources are mutable at pod-level"),
+						}, validator.validate(pidResize, oldPod, opts))
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestValidatePodResize_PIDOnlyPodDoesNotBlockContainerResize verifies that a
+// pod whose only pod-level resource is limits.pids is NOT treated as having
+// pod-level resources for resize purposes.  pids is a limit-only resource that
+// does not participate in QOS, scheduling, or cgroup cpu/memory accounting, so
+// its presence must not gate container-level resize behind the
+// InPlacePodLevelResourcesVerticalScaling feature gate.
+func TestValidatePodResize_PIDOnlyPodDoesNotBlockContainerResize(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, true)
+
+	oldPod := podtest.MakePod("pod",
+		podtest.SetContainers(podtest.MakeContainer("container",
+			podtest.SetContainerResources(core.ResourceRequirements{
+				Requests: getResources("100m", "100Mi", "", ""),
+				Limits:   getResources("200m", "200Mi", "", ""),
+			}),
+			podtest.SetContainerResizePolicy(
+				core.ContainerResizePolicy{ResourceName: core.ResourceCPU, RestartPolicy: core.NotRequired},
+				core.ContainerResizePolicy{ResourceName: core.ResourceMemory, RestartPolicy: core.NotRequired},
+			),
+		)),
+		podtest.SetPodResources(&core.ResourceRequirements{
+			Limits: core.ResourceList{
+				core.ResourcePID: resource.MustParse("256"),
+			},
+		}),
+	)
+	oldPod.ObjectMeta.Name = "pod"
+	oldPod.ObjectMeta.Namespace = "ns"
+	oldPod.ObjectMeta.ResourceVersion = "1"
+	oldPod.Spec.DNSPolicy = core.DNSClusterFirst
+	oldPod.Spec.RestartPolicy = core.RestartPolicyAlways
+
+	newPod := oldPod.DeepCopy()
+	newPod.ObjectMeta.ResourceVersion = "2"
+	// Resize container CPU from 200m -> 300m.
+	newPod.Spec.Containers[0].Resources.Limits[core.ResourceCPU] = resource.MustParse("300m")
+
+	errs := ValidatePodResize(newPod, oldPod, PodValidationOptions{
+		// Deliberately OFF — the bug was that pids-only pods hit this gate.
+		InPlacePodLevelResourcesVerticalScalingEnabled: false,
+		PodLevelResourcesEnabled:                       true,
+		AllowPodPIDLimit:                               true,
+	})
+	if len(errs) != 0 {
+		t.Errorf("container resize on a pids-only pod should be allowed when InPlacePodLevelResourcesVerticalScaling is off, got: %v", errs)
+	}
+}
+
+// TestValidatePodResize_PIDLimitIsImmutableOnResize verifies that changing
+// spec.resources.limits.pids via a resize request is rejected, even for a
+// pids-only pod that does not trigger the InPlacePodLevelResourcesVerticalScaling
+// gate (since IsPodLevelResourcesSet excludes pids). Such a pod skips
+// validatePodLevelResourcesResize, so the change is caught by the final
+// spec-equality check in ValidatePodResize.
+func TestValidatePodResize_PIDLimitIsImmutableOnResize(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, true)
+
+	oldPod := podtest.MakePod("pod",
+		podtest.SetContainers(podtest.MakeContainer("container",
+			podtest.SetContainerResources(core.ResourceRequirements{
+				Requests: getResources("100m", "100Mi", "", ""),
+				Limits:   getResources("200m", "200Mi", "", ""),
+			}),
+		)),
+		podtest.SetPodResources(&core.ResourceRequirements{
+			Limits: core.ResourceList{
+				core.ResourcePID: resource.MustParse("256"),
+			},
+		}),
+	)
+	oldPod.ObjectMeta.Name = "pod"
+	oldPod.ObjectMeta.Namespace = "ns"
+	oldPod.ObjectMeta.ResourceVersion = "1"
+	oldPod.Spec.DNSPolicy = core.DNSClusterFirst
+	oldPod.Spec.RestartPolicy = core.RestartPolicyAlways
+
+	newPod := oldPod.DeepCopy()
+	newPod.ObjectMeta.ResourceVersion = "2"
+	// Attempt to resize the pod-level pids limit from 256 -> 512.
+	newPod.Spec.Resources.Limits[core.ResourcePID] = resource.MustParse("512")
+
+	errs := ValidatePodResize(newPod, oldPod, PodValidationOptions{
+		InPlacePodLevelResourcesVerticalScalingEnabled: false,
+		PodLevelResourcesEnabled:                       true,
+		AllowPodPIDLimit:                               true,
+	})
+	if len(errs) == 0 {
+		t.Fatal("expected an error rejecting the pids limit change on resize, got none")
+	}
+	if !strings.Contains(errs.ToAggregate().Error(), "only cpu and memory resources are mutable") {
+		t.Errorf("unexpected error message: %v", errs)
+	}
+}
+
+// TestValidatePodResize_PIDLimitIsImmutableWithPodLevelCPU verifies that a pids
+// change is rejected for a pod that also sets pod-level cpu/memory, which goes
+// through validatePodLevelResourcesResize.
+func TestValidatePodResize_PIDLimitIsImmutableWithPodLevelCPU(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, true)
+
+	oldPod := podtest.MakePod("pod",
+		podtest.SetContainers(podtest.MakeContainer("container",
+			podtest.SetContainerResources(core.ResourceRequirements{
+				Requests: getResources("100m", "100Mi", "", ""),
+				Limits:   getResources("200m", "200Mi", "", ""),
+			}),
+		)),
+		podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: getResources("200m", "200Mi", "", ""),
+			Limits: core.ResourceList{
+				core.ResourceCPU:    resource.MustParse("400m"),
+				core.ResourceMemory: resource.MustParse("400Mi"),
+				core.ResourcePID:    resource.MustParse("256"),
+			},
+		}),
+	)
+	oldPod.ObjectMeta.Name = "pod"
+	oldPod.ObjectMeta.Namespace = "ns"
+	oldPod.ObjectMeta.ResourceVersion = "1"
+	oldPod.Spec.DNSPolicy = core.DNSClusterFirst
+	oldPod.Spec.RestartPolicy = core.RestartPolicyAlways
+
+	newPod := oldPod.DeepCopy()
+	newPod.ObjectMeta.ResourceVersion = "2"
+	newPod.Spec.Resources.Limits[core.ResourcePID] = resource.MustParse("512")
+
+	errs := ValidatePodResize(newPod, oldPod, PodValidationOptions{
+		InPlacePodLevelResourcesVerticalScalingEnabled: true,
+		PodLevelResourcesEnabled:                       true,
+		AllowPodPIDLimit:                               true,
+	})
+	if len(errs) == 0 {
+		t.Fatal("expected an error rejecting the pids limit change on resize, got none")
+	}
+	if !strings.Contains(errs.ToAggregate().Error(), "only cpu and memory resources are mutable at pod-level") {
+		t.Errorf("unexpected error message: %v", errs)
 	}
 }
 
@@ -31025,5 +34072,2116 @@ func TestValidatePodSchedulingGroup(t *testing.T) {
 		if len(errs) == 0 {
 			t.Errorf("Expected failure for %q", name)
 		}
+	}
+}
+
+func TestValidatePodBinding(t *testing.T) {
+	testCases := []struct {
+		name        string
+		binding     core.Binding
+		expectError bool
+		errContains string
+	}{
+		{
+			name: "valid binding with lowercase node name",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Kind: "Node",
+					Name: "valid-node-name",
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "valid binding with empty kind (defaults to Node)",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Name: "valid-node-name",
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "invalid binding with uppercase node name",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Kind: "Node",
+					Name: "INVALID-NODE-NAME",
+				},
+			},
+			expectError: true,
+			errContains: "a lowercase RFC 1123 subdomain",
+		},
+		{
+			name: "invalid binding with empty node name",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Kind: "Node",
+					Name: "",
+				},
+			},
+			expectError: true,
+			errContains: "Required value",
+		},
+		{
+			name: "invalid binding with node name containing invalid characters",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Kind: "Node",
+					Name: "node_with_underscore",
+				},
+			},
+			expectError: true,
+			errContains: "a lowercase RFC 1123 subdomain",
+		},
+		{
+			name: "invalid binding with unsupported target kind",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Kind: "Pod",
+					Name: "some-pod",
+				},
+			},
+			expectError: true,
+			errContains: "Unsupported value",
+		},
+		{
+			name: "valid binding with node name containing dots",
+			binding: core.Binding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+				},
+				Target: core.ObjectReference{
+					Kind: "Node",
+					Name: "node.example.com",
+				},
+			},
+			expectError: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidatePodBinding(&tc.binding)
+			if tc.expectError {
+				if len(errs) == 0 {
+					t.Errorf("Expected error but got none")
+				} else if tc.errContains != "" {
+					found := false
+					for _, err := range errs {
+						if strings.Contains(err.Error(), tc.errContains) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						t.Errorf("Expected error containing %q but got %v", tc.errContains, errs)
+					}
+				}
+			} else {
+				if len(errs) != 0 {
+					t.Errorf("Expected no error but got %v", errs)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateBasicResource(t *testing.T) {
+	// Value() is not a reliable way to ask for the sign of a quantity: it overflows
+	// to a positive number for some negative values and falls back to zero for
+	// others. Every negative case below passes a "Value() < 0" check.
+	cases := []struct {
+		name     string
+		quantity string
+		wantErr  bool
+	}{
+		{name: "zero", quantity: "0"},
+		{name: "positive", quantity: "1Gi"},
+		{name: "positive, above MaxInt64", quantity: "1000E"},
+		{name: "positive, far above MaxInt64", quantity: "1e30"},
+		{name: "positive, Value() wraps negative", quantity: "9223372036854775808"},
+
+		{name: "negative", quantity: "-1Gi", wantErr: true},
+		{name: "negative, Value() overflows positive", quantity: "-9.5Gi", wantErr: true},
+		{name: "negative, Value() overflows positive with more digits", quantity: "-9.5000000001Gi", wantErr: true},
+		{name: "negative, Value() falls back to zero", quantity: "-1e30", wantErr: true},
+		{name: "negative, suffixed, Value() falls back to zero", quantity: "-100E", wantErr: true},
+		{name: "negative, at the int64 boundary", quantity: "-9223372036854775808", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := resource.MustParse(tc.quantity)
+			errs := validateBasicResource(q, field.NewPath("resources").Key("storage"))
+
+			if tc.wantErr && len(errs) == 0 {
+				t.Errorf("%s: expected an error, got none (Value() reports %d)", tc.quantity, q.Value())
+			}
+			if !tc.wantErr && len(errs) != 0 {
+				t.Errorf("%s: expected no error, got %v", tc.quantity, errs)
+			}
+			// The quantity belongs in the error, not the overflowed integer. String()
+			// canonicalizes, so compare by value rather than by spelling.
+			if tc.wantErr && len(errs) == 1 {
+				reported, ok := errs[0].BadValue.(string)
+				if !ok {
+					t.Fatalf("%s: error reports %T, want the quantity as a string", tc.quantity, errs[0].BadValue)
+				}
+				got, err := resource.ParseQuantity(reported)
+				if err != nil {
+					t.Fatalf("%s: error reports %q, which is not a quantity: %v", tc.quantity, reported, err)
+				}
+				if got.Cmp(q) != 0 {
+					t.Errorf("%s: error reports %q, want a quantity equal to the one submitted", tc.quantity, reported)
+				}
+			}
+		})
+	}
+}
+
+const validOCIProfileReference = "registry.example.com/profiles/seccomp@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// TestValidateSeccompProfileFieldOCI covers the handwritten part; the oci
+// field is validated declaratively (test/declarative_validation/core/pod).
+func TestValidateSeccompProfileFieldOCI(t *testing.T) {
+	fldPath := field.NewPath("seccompProfile")
+	oci := &core.SeccompProfile{Type: core.SeccompProfileTypeOCI, OCI: &core.SecurityProfileOCI{Ref: validOCIProfileReference}}
+	tests := []struct {
+		name         string
+		profile      *core.SeccompProfile
+		disallowOCI  bool
+		expectedErrs field.ErrorList
+	}{{
+		name:    "type OCI",
+		profile: oci,
+	}, {
+		name: "type OCI with a Localhost base profile",
+		profile: &core.SeccompProfile{
+			Type: core.SeccompProfileTypeOCI,
+			OCI: &core.SecurityProfileOCI{
+				Ref:         validOCIProfileReference,
+				BaseProfile: &core.SecurityProfileOCIBase{Type: core.SecurityProfileOCIBaseTypeLocalhost, LocalhostProfile: new("profiles/base.json")},
+			},
+		},
+	}, {
+		name:         "type OCI with the feature disabled",
+		profile:      oci,
+		disallowOCI:  true,
+		expectedErrs: field.ErrorList{field.NotSupported(fldPath.Child("type"), core.SeccompProfileTypeOCI, []core.SeccompProfileType{core.SeccompProfileTypeLocalhost, core.SeccompProfileTypeRuntimeDefault, core.SeccompProfileTypeUnconfined})},
+	}, {
+		name: "type OCI with localhostProfile",
+		profile: &core.SeccompProfile{
+			Type:             core.SeccompProfileTypeOCI,
+			LocalhostProfile: new("profile.json"),
+			OCI:              &core.SecurityProfileOCI{Ref: validOCIProfileReference},
+		},
+		expectedErrs: field.ErrorList{field.Invalid(fldPath.Child("localhostProfile"), nil, "")},
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := validateSeccompProfileField(tc.profile, fldPath, !tc.disallowOCI)
+			matcher := field.ErrorMatcher{}.ByType().ByField()
+			matcher.Test(t, tc.expectedErrs, errs)
+		})
+	}
+}
+
+func TestValidatePrivilegedContainersSeccompOCI(t *testing.T) {
+	specPath := field.NewPath("spec")
+	oci := &core.SeccompProfile{Type: core.SeccompProfileTypeOCI, OCI: &core.SecurityProfileOCI{Ref: validOCIProfileReference}}
+	runtimeDefault := &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault}
+	container := func(name string, privileged bool, profile *core.SeccompProfile) core.Container {
+		return core.Container{Name: name, SecurityContext: &core.SecurityContext{Privileged: new(privileged), SeccompProfile: profile}}
+	}
+	tests := []struct {
+		name         string
+		spec         *core.PodSpec
+		expectedErrs field.ErrorList
+	}{{
+		name: "unprivileged container with OCI profile",
+		spec: &core.PodSpec{Containers: []core.Container{container("c", false, oci)}},
+	}, {
+		name: "privileged container with RuntimeDefault profile and pod-level OCI profile",
+		spec: &core.PodSpec{
+			SecurityContext: &core.PodSecurityContext{SeccompProfile: oci},
+			Containers:      []core.Container{container("c", true, runtimeDefault)},
+		},
+	}, {
+		name:         "privileged container with OCI profile",
+		spec:         &core.PodSpec{Containers: []core.Container{container("c", true, oci)}},
+		expectedErrs: field.ErrorList{field.Forbidden(specPath.Child("containers").Index(0).Child("securityContext", "privileged"), "")},
+	}, {
+		name: "privileged containers inheriting a pod-level OCI profile",
+		spec: &core.PodSpec{
+			SecurityContext: &core.PodSecurityContext{SeccompProfile: oci},
+			InitContainers:  []core.Container{container("init", true, nil)},
+			Containers:      []core.Container{container("c", false, nil)},
+			EphemeralContainers: []core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug", SecurityContext: &core.SecurityContext{Privileged: new(true)}},
+			}},
+		},
+		expectedErrs: field.ErrorList{
+			field.Forbidden(specPath.Child("initContainers").Index(0).Child("securityContext", "privileged"), ""),
+			field.Forbidden(specPath.Child("ephemeralContainers").Index(0).Child("securityContext", "privileged"), ""),
+		},
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := validatePrivilegedContainersSeccompOCI(tc.spec, specPath)
+			matcher := field.ErrorMatcher{}.ByType().ByField()
+			matcher.Test(t, tc.expectedErrs, errs)
+		})
+	}
+}
+
+// TestValidatePodSecurityProfileOCI runs pods with OCI seccomp profiles through
+// the pod validation entry points, so that the feature gate option and the
+// privileged container rule are covered where they are wired in.
+func TestValidatePodSecurityProfileOCI(t *testing.T) {
+	capabilities.ResetForTest()
+	capabilities.Initialize(capabilities.Capabilities{AllowPrivileged: true})
+	t.Cleanup(capabilities.ResetForTest)
+
+	oci := &core.SeccompProfile{Type: core.SeccompProfileTypeOCI, OCI: &core.SecurityProfileOCI{Ref: validOCIProfileReference}}
+	specPath := field.NewPath("spec")
+
+	createTests := []struct {
+		name         string
+		pod          *core.Pod
+		allowOCI     bool
+		expectedErrs field.ErrorList
+	}{{
+		name:     "container-level OCI profile",
+		pod:      podtest.MakePod("pod", podtest.SetContainers(podtest.MakeContainer("ctr", podtest.SetContainerSecurityContext(core.SecurityContext{SeccompProfile: oci})))),
+		allowOCI: true,
+	}, {
+		name:         "container-level OCI profile with the feature disabled",
+		pod:          podtest.MakePod("pod", podtest.SetContainers(podtest.MakeContainer("ctr", podtest.SetContainerSecurityContext(core.SecurityContext{SeccompProfile: oci})))),
+		expectedErrs: field.ErrorList{field.NotSupported(specPath.Child("containers").Index(0).Child("securityContext", "seccompProfile", "type"), core.SeccompProfileTypeOCI, []core.SeccompProfileType(nil))},
+	}, {
+		name:         "pod-level OCI profile with the feature disabled",
+		pod:          podtest.MakePod("pod", podtest.SetSecurityContext(&core.PodSecurityContext{SeccompProfile: oci})),
+		expectedErrs: field.ErrorList{field.NotSupported(specPath.Child("securityContext", "seccompProfile", "type"), core.SeccompProfileTypeOCI, []core.SeccompProfileType(nil))},
+	}, {
+		name: "privileged container with a pod-level OCI profile and the feature disabled",
+		pod: podtest.MakePod("pod",
+			podtest.SetSecurityContext(&core.PodSecurityContext{SeccompProfile: oci}),
+			podtest.SetContainers(podtest.MakeContainer("ctr", podtest.SetContainerSecurityContext(core.SecurityContext{Privileged: new(true)})))),
+		expectedErrs: field.ErrorList{field.NotSupported(specPath.Child("securityContext", "seccompProfile", "type"), core.SeccompProfileTypeOCI, []core.SeccompProfileType(nil))},
+	}, {
+		name: "privileged container inheriting a pod-level OCI profile",
+		pod: podtest.MakePod("pod",
+			podtest.SetSecurityContext(&core.PodSecurityContext{SeccompProfile: oci}),
+			podtest.SetContainers(podtest.MakeContainer("ctr", podtest.SetContainerSecurityContext(core.SecurityContext{Privileged: new(true)})))),
+		allowOCI:     true,
+		expectedErrs: field.ErrorList{field.Forbidden(specPath.Child("containers").Index(0).Child("securityContext", "privileged"), "")},
+	}}
+	for _, tc := range createTests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidatePodCreate(tc.pod, PodValidationOptions{AllowSecurityProfileOCI: tc.allowOCI})
+			field.ErrorMatcher{}.ByType().ByField().Test(t, tc.expectedErrs, errs)
+		})
+	}
+
+	t.Run("privileged ephemeral container inheriting a pod-level OCI profile", func(t *testing.T) {
+		oldPod := podtest.MakePod("pod",
+			podtest.SetObjectMeta(metav1.ObjectMeta{Name: "pod", Namespace: "ns", ResourceVersion: "1"}),
+			podtest.SetSecurityContext(&core.PodSecurityContext{SeccompProfile: oci}))
+		newPod := oldPod.DeepCopy()
+		newPod.Spec.EphemeralContainers = []core.EphemeralContainer{{
+			EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name:                     "debugger",
+				Image:                    "busybox",
+				ImagePullPolicy:          "IfNotPresent",
+				TerminationMessagePolicy: "File",
+				SecurityContext:          &core.SecurityContext{Privileged: new(true)},
+			},
+		}}
+		errs := ValidatePodEphemeralContainersUpdate(newPod, oldPod, PodValidationOptions{AllowSecurityProfileOCI: true})
+		field.ErrorMatcher{}.ByType().ByField().Test(t, field.ErrorList{
+			field.Forbidden(specPath.Child("ephemeralContainers").Index(0).Child("securityContext", "privileged"), ""),
+		}, errs)
+	})
+}
+
+func TestValidatePodDynamicUpdate(t *testing.T) {
+	runningStatus := func(name string) core.ContainerStatus {
+		return core.ContainerStatus{
+			Name:      name,
+			State:     core.ContainerState{Running: &core.ContainerStateRunning{}},
+			Resources: &core.ResourceRequirements{},
+		}
+	}
+	terminatedStatus := func(name string) core.ContainerStatus {
+		return core.ContainerStatus{
+			Name:  name,
+			State: core.ContainerState{Terminated: &core.ContainerStateTerminated{}},
+		}
+	}
+	cpuReq := func(cpu string) podtest.TweakContainer {
+		return podtest.SetContainerResources(podtest.MakeResourceRequirements(map[string]string{"cpu": cpu}, nil))
+	}
+	mkCtr := func(name string, tweaks ...podtest.TweakContainer) core.Container {
+		return podtest.MakeContainer(name, append([]podtest.TweakContainer{cpuReq("100m")}, tweaks...)...)
+	}
+	basePod := func() *core.Pod {
+		return podtest.MakePod("pod",
+			podtest.SetResourceVersion("1"),
+			podtest.SetInitContainers(podtest.MakeContainer("init")),
+			podtest.SetContainers(mkCtr("c1"), mkCtr("c2")),
+			podtest.SetVolumes(podtest.MakeEmptyVolume("vol")),
+			podtest.SetNodeName("node"),
+			podtest.SetStatus(core.PodStatus{
+				Phase:                 core.PodRunning,
+				Conditions:            []core.PodCondition{{Type: core.PodInitialized, Status: core.ConditionTrue}},
+				InitContainerStatuses: []core.ContainerStatus{terminatedStatus("init")},
+				ContainerStatuses:     []core.ContainerStatus{runningStatus("c1"), runningStatus("c2")},
+			}),
+		)
+	}
+	addCtr := func(ctrs ...core.Container) func(*core.Pod) {
+		return func(p *core.Pod) { p.Spec.Containers = append(p.Spec.Containers, ctrs...) }
+	}
+	addStatus := func(statuses ...core.ContainerStatus) func(*core.Pod) {
+		return func(p *core.Pod) { p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, statuses...) }
+	}
+	removeCtr := func(name string) func(*core.Pod) {
+		return func(p *core.Pod) {
+			p.Spec.Containers = slices.DeleteFunc(p.Spec.Containers, func(c core.Container) bool { return c.Name == name })
+		}
+	}
+	combine := func(fns ...func(*core.Pod)) func(*core.Pod) {
+		return func(p *core.Pod) {
+			for _, fn := range fns {
+				fn(p)
+			}
+		}
+	}
+	editCtr := func(name string, fn func(*core.Container)) func(*core.Pod) {
+		return func(p *core.Pod) {
+			for i := range p.Spec.Containers {
+				if p.Spec.Containers[i].Name == name {
+					fn(&p.Spec.Containers[i])
+				}
+			}
+		}
+	}
+	bestEffort := func(p *core.Pod) {
+		for i := range p.Spec.Containers {
+			p.Spec.Containers[i].Resources = core.ResourceRequirements{}
+		}
+	}
+
+	tests := []struct {
+		name                     string
+		old                      func(*core.Pod)
+		new                      func(*core.Pod)
+		disablePodLevelResizeOpt bool
+		err                      string
+		// notErr must not be in the errors.
+		notErr string
+	}{{
+		name: "no-op",
+	}, {
+		name: "add container",
+		new:  addCtr(mkCtr("c3")),
+	}, {
+		name: "add multiple containers",
+		new:  addCtr(mkCtr("c3"), mkCtr("c4")),
+	}, {
+		name: "add container before existing containers",
+		new: func(p *core.Pod) {
+			p.Spec.Containers = append([]core.Container{mkCtr("c0")}, p.Spec.Containers...)
+		},
+	}, {
+		name: "remove container",
+		new:  removeCtr("c2"),
+	}, {
+		name: "remove container without a status",
+		old:  addCtr(mkCtr("c3")),
+		new:  removeCtr("c3"),
+		err:  `container "c3" may not be removed until its status is reported`,
+	}, {
+		name: "remove unallocated container",
+		old: combine(addCtr(mkCtr("c3")), addStatus(core.ContainerStatus{
+			Name:  "c3",
+			State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "Unallocated"}},
+		})),
+		new: removeCtr("c3"),
+	}, {
+		name: "add and remove containers",
+		new:  combine(removeCtr("c1"), addCtr(mkCtr("c3"))),
+	}, {
+		name: "insert container between existing containers",
+		new: func(p *core.Pod) {
+			p.Spec.Containers = slices.Insert(p.Spec.Containers, 1, mkCtr("c1a"))
+		},
+	}, {
+		name: "replace container in the middle",
+		old: func(p *core.Pod) {
+			p.Spec.Containers = append(p.Spec.Containers, mkCtr("c3"))
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, runningStatus("c3"))
+		},
+		new: func(p *core.Pod) {
+			p.Spec.Containers[1] = mkCtr("c2a")
+		},
+	}, {
+		name: "reorder existing containers",
+		new: func(p *core.Pod) {
+			p.Spec.Containers[0], p.Spec.Containers[1] = p.Spec.Containers[1], p.Spec.Containers[0]
+		},
+	}, {
+		name: "reorder containers while resizing",
+		new: func(p *core.Pod) {
+			p.Spec.Containers[0], p.Spec.Containers[1] = p.Spec.Containers[1], p.Spec.Containers[0]
+			p.Spec.Containers[0].Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "200m"}, nil)
+		},
+	}, {
+		name: "add container while reordering existing containers",
+		new: func(p *core.Pod) {
+			p.Spec.Containers = []core.Container{p.Spec.Containers[1], mkCtr("c3"), p.Spec.Containers[0]}
+		},
+	}, {
+		name: "remove container while reordering remaining containers",
+		old: func(p *core.Pod) {
+			p.Spec.Containers = append(p.Spec.Containers, mkCtr("c3"))
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, runningStatus("c3"))
+		},
+		new: func(p *core.Pod) {
+			p.Spec.Containers = []core.Container{p.Spec.Containers[2], p.Spec.Containers[1]}
+		},
+	}, {
+		name: "add container while updating image and resizing",
+		new: combine(
+			editCtr("c1", func(c *core.Container) { c.Image = "new-image" }),
+			editCtr("c2", func(c *core.Container) {
+				c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "200m"}, nil)
+			}),
+			addCtr(mkCtr("c3")),
+		),
+	}, {
+		name: "update image",
+		new:  editCtr("c1", func(c *core.Container) { c.Image = "new-image" }),
+	}, {
+		name: "resize",
+		new: editCtr("c1", func(c *core.Container) {
+			c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "200m", "memory": "100Mi"}, nil)
+		}),
+	}, {
+		name: "update tolerations",
+		new: func(p *core.Pod) {
+			p.Spec.Tolerations = append(p.Spec.Tolerations, core.Toleration{Key: "foo", Operator: core.TolerationOpExists, Effect: core.TaintEffectNoSchedule})
+		},
+	}, {
+		name: "add container with existing volume",
+		new: addCtr(mkCtr("c3", func(c *core.Container) {
+			c.VolumeMounts = []core.VolumeMount{{Name: "vol", MountPath: "/vol"}}
+		})),
+	}, {
+		name: "add container with memory and claims",
+		old: func(p *core.Pod) {
+			p.Spec.ResourceClaims = []core.PodResourceClaim{{Name: "claim", ResourceClaimName: new("claim")}}
+		},
+		new: addCtr(mkCtr("c3", func(c *core.Container) {
+			c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "100m", "memory": "10Mi"}, map[string]string{"memory": "20Mi"})
+			c.Resources.Claims = []core.ResourceClaim{{Name: "claim"}}
+		})),
+	}, {
+		name: "reuse name of garbage collected container",
+		old:  removeCtr("c2"),
+		new:  addCtr(mkCtr("c3")),
+	}, {
+		name: "image update on a windows pod",
+		old:  func(p *core.Pod) { p.Spec.OS = &core.PodOS{Name: core.Windows} },
+		new:  editCtr("c1", func(c *core.Container) { c.Image = "new-image" }),
+	}, {
+		name: "image update on terminating pod",
+		old:  func(p *core.Pod) { p.DeletionTimestamp = &metav1.Time{} },
+		new:  editCtr("c1", func(c *core.Container) { c.Image = "new-image" }),
+	}, {
+		name: "image update on pending pod",
+		old:  func(p *core.Pod) { p.Status.Phase = core.PodPending },
+		new:  editCtr("c1", func(c *core.Container) { c.Image = "new-image" }),
+	}, {
+		name: "remove container targeted by an ephemeral container",
+		old: func(p *core.Pod) {
+			p.Spec.EphemeralContainers = []core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{
+					Name: "debug", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File",
+				},
+				TargetContainerName: "c2",
+			}}
+		},
+		new: removeCtr("c2"),
+		err: `spec.ephemeralContainers[0].targetContainerName: Not found: "c2"`,
+	}, {
+		name: "remove container not targeted by an ephemeral container",
+		old: func(p *core.Pod) {
+			p.Spec.EphemeralContainers = []core.EphemeralContainer{{
+				EphemeralContainerCommon: core.EphemeralContainerCommon{
+					Name: "debug", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File",
+				},
+				TargetContainerName: "c1",
+			}, {
+				EphemeralContainerCommon: core.EphemeralContainerCommon{
+					Name: "debug-untargeted", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File",
+				},
+			}}
+		},
+		new: removeCtr("c2"),
+	}, {
+		name: "add container with port to host network pod",
+		old:  podtest.SetHostNetwork(true),
+		// Defaulting sets hostPort to containerPort for host network pods.
+		new: addCtr(mkCtr("c3", podtest.SetContainerPorts(core.ContainerPort{ContainerPort: 80, HostPort: 80, Protocol: core.ProtocolTCP}))),
+		err: "spec.containers[2].ports[0].hostPort: Forbidden",
+	}, {
+		name: "add init container",
+		new: func(p *core.Pod) {
+			p.Spec.InitContainers = append(p.Spec.InitContainers, podtest.MakeContainer("init2"))
+		},
+		err: "spec.initContainers: Forbidden: init containers may not be added or removed",
+	}, {
+		name: "remove init container",
+		new:  func(p *core.Pod) { p.Spec.InitContainers = nil },
+		err:  "spec.initContainers: Forbidden: init containers may not be added or removed",
+	}, {
+		name: "replace init container",
+		new:  func(p *core.Pod) { p.Spec.InitContainers[0].Name = "init2" },
+		err:  "spec.initContainers[0].name: Forbidden",
+	}, {
+		name: "add ephemeral container",
+		new: func(p *core.Pod) {
+			p.Spec.EphemeralContainers = []core.EphemeralContainer{{EphemeralContainerCommon: core.EphemeralContainerCommon{
+				Name: "debug", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File",
+			}}}
+		},
+		err: "pod updates may not change fields",
+	}, {
+		name: "add container to pending pod",
+		old:  func(p *core.Pod) { p.Status.Phase = core.PodPending },
+		new:  addCtr(mkCtr("c3")),
+		err:  "containers may only be added or removed while the pod is Running",
+	}, {
+		name: "remove container from succeeded pod",
+		old:  func(p *core.Pod) { p.Status.Phase = core.PodSucceeded },
+		new:  removeCtr("c2"),
+		err:  "containers may only be added or removed while the pod is Running",
+	}, {
+		name: "add container before initialized",
+		old: func(p *core.Pod) {
+			p.Status.Conditions[0].Status = core.ConditionFalse
+		},
+		new: addCtr(mkCtr("c3")),
+		err: "containers may only be added or removed after all init containers have completed",
+	}, {
+		name: "add container without initialized condition",
+		old:  func(p *core.Pod) { p.Status.Conditions = nil },
+		new:  addCtr(mkCtr("c3")),
+		err:  "containers may only be added or removed after all init containers have completed",
+	}, {
+		name: "add container to terminating pod",
+		old:  func(p *core.Pod) { p.DeletionTimestamp = &metav1.Time{} },
+		new:  addCtr(mkCtr("c3")),
+		err:  "containers may not be added or removed once the pod is terminating",
+	}, {
+		name: "remove container from terminating pod",
+		old:  func(p *core.Pod) { p.DeletionTimestamp = &metav1.Time{} },
+		new:  removeCtr("c2"),
+		err:  "containers may not be added or removed once the pod is terminating",
+	}, {
+		name: "add container with name of removed container status",
+		old: func(p *core.Pod) {
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, terminatedStatus("removed"))
+		},
+		new: addCtr(mkCtr("removed")),
+		err: `spec.containers[2].name: Forbidden: a status for container "removed" is still present`,
+	}, {
+		name: "remove and re-add container",
+		old:  removeCtr("c2"),
+		new:  addCtr(mkCtr("c2")),
+		err:  `spec.containers[1].name: Forbidden: a status for container "c2" is still present`,
+	}, {
+		name: "add container with name of init container status",
+		old: func(p *core.Pod) {
+			p.Status.InitContainerStatuses = append(p.Status.InitContainerStatuses, terminatedStatus("old-init"))
+		},
+		new: addCtr(mkCtr("old-init")),
+		err: `a status for container "old-init" is still present`,
+	}, {
+		name: "add container with name of ephemeral container status",
+		old: func(p *core.Pod) {
+			p.Status.EphemeralContainerStatuses = []core.ContainerStatus{terminatedStatus("debug")}
+		},
+		new: addCtr(mkCtr("debug")),
+		err: `a status for container "debug" is still present`,
+	}, {
+		name:   "add container with name of init container",
+		new:    addCtr(mkCtr("init")),
+		err:    `Duplicate value: "init"`,
+		notErr: "is still present",
+	}, {
+		name:   "add container with name of existing container",
+		new:    addCtr(mkCtr("c1")),
+		err:    `Duplicate value: "c1"`,
+		notErr: "is still present",
+	}, {
+		name: "remove all containers",
+		new:  func(p *core.Pod) { p.Spec.Containers = nil },
+		err:  "spec.containers: Required value",
+	}, {
+		name: "add container changing QoS class",
+		old:  bestEffort,
+		new:  addCtr(mkCtr("c3")),
+		err:  "Pod QOS Class may not change",
+	}, {
+		name: "remove container changing QoS class",
+		old: combine(bestEffort, editCtr("c2", func(c *core.Container) {
+			c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "100m"}, nil)
+		})),
+		new: removeCtr("c2"),
+		err: "Pod QOS Class may not change",
+	}, {
+		name: "add container to best-effort pod",
+		old:  bestEffort,
+		new:  addCtr(podtest.MakeContainer("c3")),
+	}, {
+		name: "add container with unknown volume",
+		new: addCtr(mkCtr("c3", func(c *core.Container) {
+			c.VolumeMounts = []core.VolumeMount{{Name: "other", MountPath: "/vol"}}
+		})),
+		err: "spec.containers[2].volumeMounts[0].name: Not found",
+	}, {
+		name: "add volume with container",
+		new: combine(
+			func(p *core.Pod) { p.Spec.Volumes = append(p.Spec.Volumes, podtest.MakeEmptyVolume("other")) },
+			addCtr(mkCtr("c3", func(c *core.Container) {
+				c.VolumeMounts = []core.VolumeMount{{Name: "other", MountPath: "/vol"}}
+			})),
+		),
+		err: "pod updates may not change fields",
+	}, {
+		name: "add container with unknown claim",
+		new: addCtr(mkCtr("c3", func(c *core.Container) {
+			c.Resources.Claims = []core.ResourceClaim{{Name: "claim"}}
+		})),
+		err: "spec.containers[2].resources.claims[0]: Not found",
+	}, {
+		name: "add privileged container",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerSecurityContext(core.SecurityContext{Privileged: new(true)}))),
+		err:  "spec.containers[2].securityContext.privileged: Forbidden",
+	}, {
+		name: "add explicitly unprivileged container",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerSecurityContext(core.SecurityContext{Privileged: new(false)}))),
+	}, {
+		name: "remove privileged container",
+		old:  combine(addCtr(mkCtr("c3", podtest.SetContainerSecurityContext(core.SecurityContext{Privileged: new(true)}))), addStatus(runningStatus("c3"))),
+		new:  removeCtr("c3"),
+	}, {
+		name: "add container with cgroupOptions",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerSecurityContext(core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: new(core.CgroupMountModeReadOnly)}}))),
+		err:  "spec.containers[2].securityContext.cgroupOptions: Forbidden",
+	}, {
+		name: "remove container with cgroupOptions",
+		old:  combine(addCtr(mkCtr("c3", podtest.SetContainerSecurityContext(core.SecurityContext{CgroupOptions: &core.CgroupOptions{MountMode: new(core.CgroupMountModeReadWrite)}}))), addStatus(runningStatus("c3"))),
+		new:  removeCtr("c3"),
+	}, {
+		name: "add container with host port",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerPorts(core.ContainerPort{ContainerPort: 80, HostPort: 8080, Protocol: core.ProtocolTCP}))),
+		err:  "spec.containers[2].ports[0].hostPort: Forbidden",
+	}, {
+		name: "add container with container port",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerPorts(core.ContainerPort{ContainerPort: 80, Protocol: core.ProtocolTCP}))),
+	}, {
+		name: "remove container with host port",
+		old:  combine(addCtr(mkCtr("c3", podtest.SetContainerPorts(core.ContainerPort{ContainerPort: 80, HostPort: 8080, Protocol: core.ProtocolTCP}))), addStatus(runningStatus("c3"))),
+		new:  removeCtr("c3"),
+	}, {
+		name: "add container with ephemeral-storage",
+		new: addCtr(mkCtr("c3", podtest.SetContainerResources(podtest.MakeResourceRequirements(
+			map[string]string{"cpu": "100m", "ephemeral-storage": "1Gi"}, nil)))),
+		err: `spec.containers[2].resources.requests[ephemeral-storage]: Unsupported value`,
+	}, {
+		name: "add container with extended resource",
+		new: addCtr(mkCtr("c3", podtest.SetContainerResources(podtest.MakeResourceRequirements(
+			map[string]string{"example.com/foo": "1"}, map[string]string{"example.com/foo": "1"})))),
+		err: `spec.containers[2].resources.limits[example.com/foo]: Unsupported value`,
+	}, {
+		name: "remove container with ephemeral-storage",
+		old: addCtr(mkCtr("c3", podtest.SetContainerResources(podtest.MakeResourceRequirements(
+			map[string]string{"cpu": "100m", "ephemeral-storage": "1Gi"}, nil)))),
+		new: removeCtr("c3"),
+		err: `container "c3" may not be removed`,
+	}, {
+		name: "add container to windows pod",
+		old:  func(p *core.Pod) { p.Spec.OS = &core.PodOS{Name: core.Windows} },
+		new:  addCtr(mkCtr("c3")),
+		err:  "windows pods cannot be resized or have containers added or removed",
+	}, {
+		name: "add container to static pod",
+		old: func(p *core.Pod) {
+			p.Annotations = map[string]string{core.MirrorPodAnnotationKey: "mirror"}
+		},
+		new: addCtr(mkCtr("c3")),
+		err: "static pods cannot be resized or have containers added or removed",
+	}, {
+		name: "add container without image",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerImage(""))),
+		err:  "spec.containers[2].image: Required value",
+	}, {
+		name: "add container with image whitespace",
+		new:  addCtr(mkCtr("c3", podtest.SetContainerImage(" image"))),
+		err:  "spec.containers[2].image: Invalid value",
+	}, {
+		name: "change immutable field of existing container",
+		new:  combine(addCtr(mkCtr("c3")), editCtr("c1", func(c *core.Container) { c.Command = []string{"foo"} })),
+		err:  "pod updates may not change fields",
+	}, {
+		name: "resize non-cpu/memory resource of existing container",
+		new: editCtr("c1", func(c *core.Container) {
+			c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "100m", "ephemeral-storage": "1Gi"}, nil)
+		}),
+		err: "pod updates may not change fields",
+	}, {
+		name: "remove resource requests from existing container",
+		new:  editCtr("c1", func(c *core.Container) { c.Resources = core.ResourceRequirements{} }),
+		err:  "resource requests cannot be removed",
+	}, {
+		name: "add container to pod with pod-level resources",
+		old: podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("1")},
+		}),
+		new: addCtr(mkCtr("c3")),
+	}, {
+		name: "add container to pod with pod-level resources without pod-level resize",
+		old: podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("1")},
+		}),
+		new:                      addCtr(mkCtr("c3")),
+		disablePodLevelResizeOpt: true,
+		err:                      "resize of pods with pod-level resources is forbidden",
+	}, {
+		name: "add container without resources to pod with pod-level resources without pod-level resize",
+		old: podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("1")},
+		}),
+		new:                      addCtr(podtest.MakeContainer("c3")),
+		disablePodLevelResizeOpt: true,
+	}, {
+		name: "insert container while making an invalid change to a later container",
+		new: combine(
+			func(p *core.Pod) { p.Spec.Containers = append([]core.Container{mkCtr("c0")}, p.Spec.Containers...) },
+			editCtr("c2", func(c *core.Container) { c.Resources = core.ResourceRequirements{} }),
+		),
+		err: "spec.containers[2].resources",
+	}, {
+		name: "reorder containers while making an invalid change to a reordered container",
+		new: combine(
+			func(p *core.Pod) {
+				p.Spec.Containers[0], p.Spec.Containers[1] = p.Spec.Containers[1], p.Spec.Containers[0]
+			},
+			editCtr("c1", func(c *core.Container) { c.Resources = core.ResourceRequirements{} }),
+		),
+		err: "spec.containers[1].resources",
+	}, {
+		name: "image update on pod with pod-level resources without pod-level resize",
+		old: podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("1")},
+		}),
+		new:                      editCtr("c1", func(c *core.Container) { c.Image = "new-image" }),
+		disablePodLevelResizeOpt: true,
+	}, {
+		name: "pod-level resize",
+		old: podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("1")},
+		}),
+		new: podtest.SetPodResources(&core.ResourceRequirements{
+			Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("2")},
+		}),
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := basePod()
+			if tc.old != nil {
+				tc.old(oldPod)
+			}
+			newPod := oldPod.DeepCopy()
+			if tc.new != nil {
+				tc.new(newPod)
+			}
+
+			errs := ValidatePodDynamicUpdate(newPod, oldPod, PodValidationOptions{
+				ResourceIsPod:                                  true,
+				PodLevelResourcesEnabled:                       true,
+				DynamicContainersEnabled:                       true,
+				InPlacePodLevelResourcesVerticalScalingEnabled: !tc.disablePodLevelResizeOpt,
+			})
+			if tc.err == "" {
+				if len(errs) != 0 {
+					t.Errorf("unexpected errors: %v", errs)
+				}
+				return
+			}
+			if len(errs) == 0 {
+				t.Fatalf("expected error containing %q, got none", tc.err)
+			}
+			actual := errs.ToAggregate().Error()
+			if !strings.Contains(actual, tc.err) {
+				t.Errorf("expected error containing %q, got: %s", tc.err, actual)
+			}
+			if tc.notErr != "" && strings.Contains(actual, tc.notErr) {
+				t.Errorf("expected no error containing %q, got: %s", tc.notErr, actual)
+			}
+		})
+	}
+}
+
+func TestValidatePIDResource(t *testing.T) {
+	fldPath := field.NewPath("spec", "resources", "limits").Key("pids")
+
+	tests := []struct {
+		name      string
+		gateOn    bool
+		pidValue  string
+		expectErr field.ErrorList
+	}{
+		{
+			name:     "pid allowed when gate is on, valid value",
+			gateOn:   true,
+			pidValue: "2048",
+		},
+		{
+			name:      "pid rejected when gate is off",
+			gateOn:    false,
+			pidValue:  "2048",
+			expectErr: field.ErrorList{field.Forbidden(fldPath, "requires the PerPodPIDLimit feature gate")},
+		},
+		{
+			name:     "pid at minimum boundary (128)",
+			gateOn:   true,
+			pidValue: "128",
+		},
+		{
+			name:     "pid at maximum boundary (16384)",
+			gateOn:   true,
+			pidValue: "16384",
+		},
+		{
+			name:      "pid below minimum rejected",
+			gateOn:    true,
+			pidValue:  "64",
+			expectErr: field.ErrorList{field.Invalid(fldPath, "64", fmt.Sprintf("pids limit must be between %d and %d", 128, 16384))},
+		},
+		{
+			name:      "pid above maximum rejected",
+			gateOn:    true,
+			pidValue:  "32768",
+			expectErr: field.ErrorList{field.Invalid(fldPath, "32768", fmt.Sprintf("pids limit must be between %d and %d", 128, 16384))},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirements := &core.ResourceRequirements{
+				Limits: core.ResourceList{core.ResourcePID: resource.MustParse(tt.pidValue)},
+			}
+			errs := validatePodResourceRequirements(requirements, nil, field.NewPath("spec", "resources"), PodValidationOptions{AllowPodPIDLimit: tt.gateOn})
+
+			if len(tt.expectErr) > 0 && len(errs) == 0 {
+				t.Errorf("Unexpected success")
+			} else if len(tt.expectErr) == 0 && len(errs) != 0 {
+				t.Errorf("Unexpected error(s): %v", errs)
+			} else if len(tt.expectErr) > 0 {
+				if tt.expectErr[0].Error() != errs[0].Error() {
+					t.Errorf("Expected error %q, got %q", tt.expectErr[0], errs[0])
+				}
+			}
+		})
+	}
+}
+
+// Container add/remove must remain exclusive to the pods/dynamic subresource.
+func TestPodUpdateAndResizeForbidContainerAddRemove(t *testing.T) {
+	oldPod := podtest.MakePod("pod",
+		podtest.SetResourceVersion("1"),
+		podtest.SetContainers(podtest.MakeContainer("c1"), podtest.MakeContainer("c2")),
+		podtest.SetStatus(core.PodStatus{
+			Phase:      core.PodRunning,
+			Conditions: []core.PodCondition{{Type: core.PodInitialized, Status: core.ConditionTrue}},
+			ContainerStatuses: []core.ContainerStatus{
+				{Name: "c1", State: core.ContainerState{Running: &core.ContainerStateRunning{}}},
+				{Name: "c2", State: core.ContainerState{Running: &core.ContainerStateRunning{}}},
+			},
+		}),
+	)
+	added := oldPod.DeepCopy()
+	added.Spec.Containers = append(added.Spec.Containers, podtest.MakeContainer("c3"))
+	removed := oldPod.DeepCopy()
+	removed.Spec.Containers = removed.Spec.Containers[:1]
+	reordered := oldPod.DeepCopy()
+	reordered.Spec.Containers[0], reordered.Spec.Containers[1] = reordered.Spec.Containers[1], reordered.Spec.Containers[0]
+
+	opts := PodValidationOptions{ResourceIsPod: true, DynamicContainersEnabled: true}
+	for name, newPod := range map[string]*core.Pod{"add": added, "remove": removed, "reorder": reordered} {
+		t.Run(name, func(t *testing.T) {
+			if errs := ValidatePodUpdate(newPod, oldPod, opts); len(errs) == 0 {
+				t.Error("expected pod update to reject the container change")
+			}
+			if errs := ValidatePodResize(newPod, oldPod, opts); len(errs) == 0 {
+				t.Error("expected pod resize to reject the container change")
+			}
+			if errs := ValidatePodDynamicUpdate(newPod, oldPod, opts); len(errs) != 0 {
+				t.Errorf("unexpected dynamic update errors: %v", errs)
+			}
+		})
+	}
+}
+
+// TestValidatePodDynamicUpdateDRACoverage checks that the pod-level resources must cover the
+// containers that a dynamic update adds, along with the node-allocatable DRA resources.
+func TestValidatePodDynamicUpdateDRACoverage(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, true)
+	ctr := func(name, cpu string) core.Container {
+		return podtest.MakeContainer(name, podtest.SetContainerResources(podtest.MakeResourceRequirements(map[string]string{"cpu": cpu}, nil)))
+	}
+	oldPod := podtest.MakePod("pod",
+		podtest.SetResourceVersion("1"),
+		podtest.SetContainers(ctr("c1", "100m")),
+		podtest.SetNodeName("node"),
+		podtest.SetPodResources(&core.ResourceRequirements{Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("1")}}),
+		podtest.SetStatus(core.PodStatus{
+			Phase:             core.PodRunning,
+			Conditions:        []core.PodCondition{{Type: core.PodInitialized, Status: core.ConditionTrue}},
+			ContainerStatuses: []core.ContainerStatus{{Name: "c1", State: core.ContainerState{Running: &core.ContainerStateRunning{}}, Resources: &core.ResourceRequirements{}}},
+			ExtraNodeAllocatableResources: []core.ExtraNodeAllocatableResource{
+				{Requests: core.ResourceList{core.ResourceCPU: resource.MustParse("800m")}, Limits: core.ResourceList{core.ResourceCPU: resource.MustParse("800m")}},
+				{ContainerName: "c1", Limits: core.ResourceList{core.ResourceCPU: resource.MustParse("800m")}},
+			},
+		}),
+	)
+	oldPod.Spec.ResourceClaims = []core.PodResourceClaim{{Name: "claim", ResourceClaimName: new("claim")}}
+	opts := PodValidationOptions{ResourceIsPod: true, PodLevelResourcesEnabled: true, DynamicContainersEnabled: true, InPlacePodLevelResourcesVerticalScalingEnabled: true}
+
+	fits := oldPod.DeepCopy()
+	fits.Spec.Containers = append(fits.Spec.Containers, ctr("c2", "100m"))
+	if errs := ValidatePodDynamicUpdate(fits, oldPod, opts); len(errs) != 0 {
+		t.Errorf("unexpected errors: %v", errs)
+	}
+
+	exceeds := oldPod.DeepCopy()
+	exceeds.Spec.Containers = append(exceeds.Spec.Containers, ctr("c2", "200m"))
+	errs := ValidatePodDynamicUpdate(exceeds, oldPod, opts)
+	if want := "insufficient to cover the aggregated container and node-allocatable DRA requests"; !strings.Contains(errs.ToAggregate().Error(), want) {
+		t.Errorf("expected error containing %q, got: %v", want, errs)
+	}
+}
+
+func TestValidateSwapResourceRequirements(t *testing.T) {
+	gracePeriod := int64(30)
+	basePodSpec := func() core.PodSpec {
+		return core.PodSpec{
+			TerminationGracePeriodSeconds: &gracePeriod,
+			RestartPolicy:                 core.RestartPolicyAlways,
+			DNSPolicy:                     core.DNSClusterFirst,
+			Containers: []core.Container{
+				{
+					Name:                     "c1",
+					Image:                    "pause",
+					ImagePullPolicy:          core.PullIfNotPresent,
+					TerminationMessagePolicy: core.TerminationMessageReadFile,
+				},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name        string
+		mutate      func(spec *core.PodSpec)
+		opts        PodValidationOptions
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name: "container swap limit allowed when AllowWorkloadControlledSwap is true",
+			mutate: func(spec *core.PodSpec) {
+				spec.Containers[0].Resources.Limits = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("1Gi"),
+				}
+			},
+			opts:    PodValidationOptions{AllowWorkloadControlledSwap: true},
+			wantErr: false,
+		},
+		{
+			name: "container swap limit rejected when AllowWorkloadControlledSwap is false",
+			mutate: func(spec *core.PodSpec) {
+				spec.Containers[0].Resources.Limits = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("1Gi"),
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: false},
+			wantErr:     true,
+			errContains: "must be a standard resource",
+		},
+		{
+			name: "container swap request forbidden when AllowWorkloadControlledSwap is true",
+			mutate: func(spec *core.PodSpec) {
+				spec.Containers[0].Resources.Requests = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("1Gi"),
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true},
+			wantErr:     true,
+			errContains: "swap may only be specified in limits, not requests",
+		},
+		{
+			name: "pod-level swap limit allowed when AllowWorkloadControlledSwap and PodLevelResourcesEnabled are true",
+			mutate: func(spec *core.PodSpec) {
+				spec.Resources = &core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceSwap: resource.MustParse("2Gi"),
+					},
+				}
+				spec.Containers[0].Resources.Limits = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("1Gi"),
+				}
+			},
+			opts:    PodValidationOptions{AllowWorkloadControlledSwap: true, PodLevelResourcesEnabled: true},
+			wantErr: false,
+		},
+		{
+			name: "pod-level swap request forbidden when AllowWorkloadControlledSwap and PodLevelResourcesEnabled are true",
+			mutate: func(spec *core.PodSpec) {
+				spec.Resources = &core.ResourceRequirements{
+					Requests: core.ResourceList{
+						core.ResourceSwap: resource.MustParse("2Gi"),
+					},
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true, PodLevelResourcesEnabled: true},
+			wantErr:     true,
+			errContains: "swap may only be specified in limits, not requests",
+		},
+		{
+			name: "container swap limit exceeding pod swap limit rejected",
+			mutate: func(spec *core.PodSpec) {
+				spec.Resources = &core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceSwap: resource.MustParse("1Gi"),
+					},
+				}
+				spec.Containers[0].Resources.Limits = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("2Gi"),
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true, PodLevelResourcesEnabled: true},
+			wantErr:     true,
+			errContains: "must be less than or equal to pod limits",
+		},
+		{
+			name: "initContainer swap limit exceeding pod swap limit rejected",
+			mutate: func(spec *core.PodSpec) {
+				spec.Resources = &core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceSwap: resource.MustParse("1Gi"),
+					},
+				}
+				spec.InitContainers = []core.Container{
+					{
+						Name:                     "init-1",
+						Image:                    "pause",
+						ImagePullPolicy:          core.PullIfNotPresent,
+						TerminationMessagePolicy: core.TerminationMessageReadFile,
+						Resources: core.ResourceRequirements{
+							Limits: core.ResourceList{
+								core.ResourceSwap: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true, PodLevelResourcesEnabled: true},
+			wantErr:     true,
+			errContains: "spec.initContainers[0].resources.limits[swap]: Invalid value: \"2Gi\": must be less than or equal to pod limits",
+		},
+		{
+			// Swap is checked even where older init container limits may exceed the pod-level ones.
+			name: "initContainer swap limit exceeding pod swap limit rejected when other init container limits may exceed pod limits",
+			mutate: func(spec *core.PodSpec) {
+				spec.Resources = &core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceSwap: resource.MustParse("1Gi"),
+					},
+				}
+				spec.InitContainers = []core.Container{
+					{
+						Name:                     "init-1",
+						Image:                    "pause",
+						ImagePullPolicy:          core.PullIfNotPresent,
+						TerminationMessagePolicy: core.TerminationMessageReadFile,
+						Resources: core.ResourceRequirements{
+							Limits: core.ResourceList{
+								core.ResourceSwap: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true, PodLevelResourcesEnabled: true, AllowInitContainerLimitsExceedingPodLimits: true},
+			wantErr:     true,
+			errContains: "spec.initContainers[0].resources.limits[swap]: Invalid value: \"2Gi\": must be less than or equal to pod limits",
+		},
+		{
+			name: "windows pod with container swap limit rejected",
+			mutate: func(spec *core.PodSpec) {
+				spec.OS = &core.PodOS{Name: core.Windows}
+				spec.Containers[0].Resources.Limits = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("1Gi"),
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true},
+			wantErr:     true,
+			errContains: "cannot be set for a windows pod",
+		},
+		{
+			name: "windows pod with pod-level swap limit rejected",
+			mutate: func(spec *core.PodSpec) {
+				spec.OS = &core.PodOS{Name: core.Windows}
+				spec.Resources = &core.ResourceRequirements{
+					Limits: core.ResourceList{
+						core.ResourceSwap: resource.MustParse("1Gi"),
+					},
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true, PodLevelResourcesEnabled: true},
+			wantErr:     true,
+			errContains: "cannot be set for a windows pod",
+		},
+		{
+			name: "pod overhead swap forbidden when AllowWorkloadControlledSwap is true",
+			mutate: func(spec *core.PodSpec) {
+				spec.Overhead = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("256Mi"),
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: true},
+			wantErr:     true,
+			errContains: "swap may not be specified in overhead",
+		},
+		{
+			name: "pod overhead swap rejected when AllowWorkloadControlledSwap is false",
+			mutate: func(spec *core.PodSpec) {
+				spec.Overhead = core.ResourceList{
+					core.ResourceSwap: resource.MustParse("256Mi"),
+				}
+			},
+			opts:        PodValidationOptions{AllowWorkloadControlledSwap: false},
+			wantErr:     true,
+			errContains: "must be a standard resource",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := basePodSpec()
+			tc.mutate(&spec)
+			errs := ValidatePodSpec(&spec, nil, field.NewPath("spec"), tc.opts)
+			if tc.wantErr {
+				if len(errs) == 0 {
+					t.Fatalf("expected error containing %q, got none", tc.errContains)
+				}
+				found := false
+				for _, err := range errs {
+					if strings.Contains(err.Error(), tc.errContains) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("expected error containing %q, got %v", tc.errContains, errs)
+				}
+			} else if len(errs) != 0 {
+				t.Errorf("expected no errors, got %v", errs)
+			}
+		})
+	}
+
+	t.Run("swap rejected in LimitRange and ResourceQuota", func(t *testing.T) {
+		limitItems := []core.LimitRangeItem{
+			{Type: core.LimitTypeContainer, Max: core.ResourceList{core.ResourceSwap: resource.MustParse("1Gi")}},
+			{Type: core.LimitTypeContainer, Min: core.ResourceList{core.ResourceSwap: resource.MustParse("64Mi")}},
+			{Type: core.LimitTypeContainer, Default: core.ResourceList{core.ResourceSwap: resource.MustParse("512Mi")}},
+			{Type: core.LimitTypeContainer, DefaultRequest: core.ResourceList{core.ResourceSwap: resource.MustParse("256Mi")}},
+			{Type: core.LimitTypeContainer, MaxLimitRequestRatio: core.ResourceList{core.ResourceSwap: resource.MustParse("2")}},
+			{Type: core.LimitTypePod, Max: core.ResourceList{core.ResourceSwap: resource.MustParse("2Gi")}},
+			{Type: core.LimitTypePersistentVolumeClaim, Max: core.ResourceList{core.ResourceSwap: resource.MustParse("1Gi")}},
+		}
+		for i, item := range limitItems {
+			lr := &core.LimitRange{
+				ObjectMeta: metav1.ObjectMeta{Name: "lr", Namespace: "default"},
+				Spec: core.LimitRangeSpec{
+					Limits: []core.LimitRangeItem{item},
+				},
+			}
+			errs := ValidateLimitRange(lr)
+			if len(errs) == 0 {
+				t.Errorf("case %d: expected ValidateLimitRange to reject swap, got no errors", i)
+				continue
+			}
+			wantDetail := "swap may only be specified in pod and container limits, not in a LimitRange"
+			if errs[0].Type != field.ErrorTypeForbidden || errs[0].Detail != wantDetail {
+				t.Errorf("case %d: expected Forbidden error %q, got %v", i, wantDetail, errs)
+			}
+		}
+
+		rq := &core.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "rq", Namespace: "default"},
+			Spec: core.ResourceQuotaSpec{
+				Hard: core.ResourceList{
+					core.ResourceSwap: resource.MustParse("10Gi"),
+				},
+			},
+		}
+		if errs := ValidateResourceQuota(rq); len(errs) == 0 {
+			t.Errorf("expected ValidateResourceQuota to reject swap, got no errors")
+		}
+	})
+}
+
+func TestValidateHostCgroupNamespaceCgroupMountMode(t *testing.T) {
+	path := field.NewPath("spec", "containers").Index(0)
+	mountModePath := path.Child("securityContext", "cgroupOptions", "mountMode")
+	readWrite, readOnly := core.CgroupMountModeReadWrite, core.CgroupMountModeReadOnly
+	for _, tc := range []struct {
+		name                string
+		hostCgroupNamespace *bool
+		privileged          *bool
+		mountMode           *core.CgroupMountMode
+		expectErr           bool
+	}{
+		{name: "hostCgroupNamespace unset, ReadWrite", mountMode: &readWrite},
+		{name: "hostCgroupNamespace false, ReadWrite", hostCgroupNamespace: new(false), mountMode: &readWrite},
+		{name: "hostCgroupNamespace true, no cgroupOptions", hostCgroupNamespace: new(true)},
+		{name: "hostCgroupNamespace true, ReadOnly", hostCgroupNamespace: new(true), mountMode: &readOnly},
+		{name: "hostCgroupNamespace true, ReadWrite, privileged", hostCgroupNamespace: new(true), privileged: new(true), mountMode: &readWrite},
+		{name: "hostCgroupNamespace true, ReadWrite, privileged false", hostCgroupNamespace: new(true), privileged: new(false), mountMode: &readWrite, expectErr: true},
+		{name: "hostCgroupNamespace true, ReadWrite, privileged unset", hostCgroupNamespace: new(true), mountMode: &readWrite, expectErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctr := &core.Container{Name: "ctr", HostCgroupNamespace: tc.hostCgroupNamespace}
+			if tc.privileged != nil || tc.mountMode != nil {
+				ctr.SecurityContext = &core.SecurityContext{Privileged: tc.privileged}
+				if tc.mountMode != nil {
+					ctr.SecurityContext.CgroupOptions = &core.CgroupOptions{MountMode: tc.mountMode}
+				}
+			}
+			var expected field.ErrorList
+			if tc.expectErr {
+				expected = field.ErrorList{field.Invalid(mountModePath, readWrite, "cannot be set to ReadWrite when `hostCgroupNamespace` is true, unless `privileged` is true")}
+			}
+			errs := validateHostCgroupNamespaceCgroupMountMode(ctr, path)
+			if diff := cmp.Diff(expected, errs, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected errors (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateDynamicNodeLocalEphemeralVolumes(t *testing.T) {
+	defaultMode := new(int32(0644))
+	mkContainer := func(name string, mounts ...core.VolumeMount) core.Container {
+		return core.Container{
+			Name:                     name,
+			Image:                    "busybox",
+			ImagePullPolicy:          core.PullIfNotPresent,
+			TerminationMessagePath:   core.TerminationMessagePathDefault,
+			TerminationMessagePolicy: core.TerminationMessageReadFile,
+			VolumeMounts:             mounts,
+		}
+	}
+	mkRunningPod := func() *core.Pod {
+		return &core.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod",
+				Namespace:       "default",
+				ResourceVersion: "1",
+			},
+			Spec: core.PodSpec{
+				NodeName:                      "node-1",
+				RestartPolicy:                 core.RestartPolicyAlways,
+				DNSPolicy:                     core.DNSClusterFirst,
+				TerminationGracePeriodSeconds: new(int64(30)),
+				Volumes: []core.Volume{
+					{
+						Name:         "vol-init",
+						VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}},
+					},
+					{
+						Name:         "vol-pvc",
+						VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-1"}},
+					},
+				},
+				InitContainers: []core.Container{
+					mkContainer("ic1", core.VolumeMount{Name: "vol-init", MountPath: "/init"}),
+				},
+				Containers: []core.Container{
+					mkContainer("c1",
+						core.VolumeMount{Name: "vol-init", MountPath: "/mnt/init"},
+						core.VolumeMount{Name: "vol-pvc", MountPath: "/mnt/pvc"},
+					),
+				},
+				EphemeralContainers: []core.EphemeralContainer{
+					{
+						EphemeralContainerCommon: core.EphemeralContainerCommon{
+							Name:                     "ec1",
+							Image:                    "busybox",
+							ImagePullPolicy:          core.PullIfNotPresent,
+							TerminationMessagePath:   core.TerminationMessagePathDefault,
+							TerminationMessagePolicy: core.TerminationMessageReadFile,
+							VolumeMounts: []core.VolumeMount{
+								{Name: "vol-init", MountPath: "/dbg"},
+							},
+						},
+					},
+				},
+			},
+			Status: core.PodStatus{
+				Phase:      core.PodRunning,
+				QOSClass:   core.PodQOSBestEffort,
+				Conditions: []core.PodCondition{{Type: core.PodInitialized, Status: core.ConditionTrue}},
+				VolumeStatuses: []core.PodVolumeStatus{
+					{Name: "vol-init", HostPhase: core.PodVolumeHostMounted},
+				},
+			},
+		}
+	}
+
+	dynOpts := PodValidationOptions{
+		ResourceIsPod:                                       true,
+		DynamicNodeLocalEphemeralVolumesEnabled:             true,
+		InPlacePodVerticalScalingMemoryBackedVolumesEnabled: true,
+	}
+	dynCtrAndVolOpts := PodValidationOptions{
+		ResourceIsPod:                                       true,
+		DynamicContainersEnabled:                            true,
+		DynamicNodeLocalEphemeralVolumesEnabled:             true,
+		InPlacePodVerticalScalingMemoryBackedVolumesEnabled: true,
+	}
+
+	tests := []struct {
+		name    string
+		opts    PodValidationOptions
+		mutate  func(newPod, oldPod *core.Pod)
+		wantErr string
+	}{
+		{
+			name: "allows adding all 5 supported volume types mounted by a newly added dynamic container",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+					core.Volume{Name: "v-cm", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "cm1"}, DefaultMode: defaultMode}}},
+					core.Volume{Name: "v-sec", VolumeSource: core.VolumeSource{Secret: &core.SecretVolumeSource{SecretName: "sec1", DefaultMode: defaultMode}}},
+					core.Volume{Name: "v-proj", VolumeSource: core.VolumeSource{Projected: &core.ProjectedVolumeSource{DefaultMode: defaultMode, Sources: []core.VolumeProjection{{ConfigMap: &core.ConfigMapProjection{LocalObjectReference: core.LocalObjectReference{Name: "cm1"}}}}}}},
+					core.Volume{Name: "v-img", VolumeSource: core.VolumeSource{Image: &core.ImageVolumeSource{Reference: "registry.k8s.io/vol:v1", PullPolicy: core.PullIfNotPresent}}},
+				)
+				newPod.Spec.Containers = append(slices.Clone(newPod.Spec.Containers),
+					mkContainer("c-dyn",
+						core.VolumeMount{Name: "v-empty", MountPath: "/mnt/empty"},
+						core.VolumeMount{Name: "v-cm", MountPath: "/mnt/cm"},
+						core.VolumeMount{Name: "v-sec", MountPath: "/mnt/sec"},
+						core.VolumeMount{Name: "v-proj", MountPath: "/mnt/proj"},
+						core.VolumeMount{Name: "v-img", MountPath: "/mnt/img"},
+					),
+				)
+			},
+		},
+		{
+			name: "allows removing unreferenced supported volume",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				extra := core.Volume{Name: "v-temp", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}}
+				oldPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes), extra)
+			},
+		},
+		{
+			name: "allows removing dynamic container and its mounted volume in the same transaction once status is reported",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes),
+					core.Volume{Name: "v-dyn", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+				oldPod.Spec.Containers = append(slices.Clone(oldPod.Spec.Containers),
+					mkContainer("c-dyn", core.VolumeMount{Name: "v-dyn", MountPath: "/mnt/dyn"}),
+				)
+				oldPod.Status.ContainerStatuses = append(slices.Clone(oldPod.Status.ContainerStatuses),
+					core.ContainerStatus{Name: "c-dyn"},
+				)
+				oldPod.Status.VolumeStatuses = append(slices.Clone(oldPod.Status.VolumeStatuses),
+					core.PodVolumeStatus{Name: "v-dyn", HostPhase: core.PodVolumeHostMounted},
+				)
+			},
+		},
+		{
+			name: "rejects removing mounted volume while a remaining container still references it",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				dynVol := core.Volume{Name: "v-shared", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}}
+				oldPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes), dynVol)
+				oldPod.Spec.Containers = append(slices.Clone(oldPod.Spec.Containers),
+					mkContainer("c-keep", core.VolumeMount{Name: "v-shared", MountPath: "/mnt/keep"}),
+					mkContainer("c-rm", core.VolumeMount{Name: "v-shared", MountPath: "/mnt/rm"}),
+				)
+				oldPod.Status.ContainerStatuses = append(slices.Clone(oldPod.Status.ContainerStatuses),
+					core.ContainerStatus{Name: "c-keep"},
+					core.ContainerStatus{Name: "c-rm"},
+				)
+				oldPod.Status.VolumeStatuses = append(slices.Clone(oldPod.Status.VolumeStatuses),
+					core.PodVolumeStatus{Name: "v-shared", HostPhase: core.PodVolumeHostMounted},
+				)
+				// Remove c-rm and v-shared while c-keep remains in newPod.Spec.Containers referencing v-shared.
+				newPod.Spec.Containers = append(slices.Clone(newPod.Spec.Containers),
+					mkContainer("c-keep", core.VolumeMount{Name: "v-shared", MountPath: "/mnt/keep"}),
+				)
+			},
+			wantErr: "Not found: \"v-shared\"",
+		},
+		{
+			name: "rejects removing dynamic container and mounted volume before volume status is reported",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes),
+					core.Volume{Name: "v-dyn", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+				oldPod.Spec.Containers = append(slices.Clone(oldPod.Spec.Containers),
+					mkContainer("c-dyn", core.VolumeMount{Name: "v-dyn", MountPath: "/mnt/dyn"}),
+				)
+				oldPod.Status.ContainerStatuses = append(slices.Clone(oldPod.Status.ContainerStatuses),
+					core.ContainerStatus{Name: "c-dyn"},
+				)
+			},
+			wantErr: "volume \"v-dyn\" may not be removed until its status is reported",
+		},
+		{
+			name: "rejects adding volumeMount to an existing container",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+				newPod.Spec.Containers[0].VolumeMounts = append(slices.Clone(newPod.Spec.Containers[0].VolumeMounts),
+					core.VolumeMount{Name: "v-empty", MountPath: "/mnt/empty"},
+				)
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects removing volumeMount from an existing container",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Containers[0].VolumeMounts = newPod.Spec.Containers[0].VolumeMounts[:1]
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects mutating existing container volumeMounts",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Containers[0].VolumeMounts = []core.VolumeMount{
+					{Name: "vol-init", MountPath: "/mnt/init"},
+					{Name: "vol-pvc", MountPath: "/mnt/pvc-changed"},
+				}
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "allows volume reordering",
+			opts: dynOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					newPod.Spec.Volumes[0],
+				}
+			},
+		},
+		{
+			name: "allows volume reordering when interleaved with volume addition",
+			opts: dynOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					{Name: "v-new", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+					newPod.Spec.Volumes[0],
+				}
+			},
+		},
+		{
+			name: "allows volume reordering while resizing memory-backed emptyDir",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				q64 := resource.MustParse("64Mi")
+				q128 := resource.MustParse("128Mi")
+				oldPod.Spec.Volumes[0] = core.Volume{
+					Name:         "vol-init",
+					VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{Medium: core.StorageMediumMemory, SizeLimit: &q64}},
+				}
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					{
+						Name:         "vol-init",
+						VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{Medium: core.StorageMediumMemory, SizeLimit: &q128}},
+					},
+				}
+			},
+		},
+		{
+			name: "rejects volume reordering while mutating existing volume",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes),
+					core.Volume{Name: "v-cm", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "cm-a"}, DefaultMode: defaultMode}}},
+				)
+				newPod.Spec.Volumes = []core.Volume{
+					{Name: "v-cm", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "cm-b"}, DefaultMode: defaultMode}}},
+					newPod.Spec.Volumes[1],
+					newPod.Spec.Volumes[0],
+				}
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects volume reordering when DynamicNodeLocalEphemeralVolumes is disabled",
+			opts: PodValidationOptions{ResourceIsPod: true, DynamicContainersEnabled: true, DynamicNodeLocalEphemeralVolumesEnabled: false},
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					newPod.Spec.Volumes[0],
+				}
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects volume reordering on Pending pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Status.Phase = core.PodPending
+				newPod.Status.Phase = core.PodPending
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					newPod.Spec.Volumes[0],
+				}
+			},
+			wantErr: "volumes may only be added or removed while the pod is Running",
+		},
+		{
+			name: "rejects volume reordering on static pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Annotations = map[string]string{core.MirrorPodAnnotationKey: "hash"}
+				newPod.Annotations = map[string]string{core.MirrorPodAnnotationKey: "hash"}
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					newPod.Spec.Volumes[0],
+				}
+			},
+			wantErr: "static pods cannot be resized or have containers added or removed or volumes modified",
+		},
+		{
+			name: "rejects volume reordering on windows pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.OS = &core.PodOS{Name: core.Windows}
+				newPod.Spec.OS = &core.PodOS{Name: core.Windows}
+				newPod.Spec.Volumes = []core.Volume{
+					newPod.Spec.Volumes[1],
+					newPod.Spec.Volumes[0],
+				}
+			},
+			wantErr: "windows pods cannot be resized or have containers added or removed or volumes modified",
+		},
+		{
+			name: "rejects container reordering when DynamicContainers is disabled",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				c2 := oldPod.Spec.Containers[0]
+				c2.Name = "c2"
+				oldPod.Spec.Containers = append(slices.Clone(oldPod.Spec.Containers), c2)
+				newPod.Spec.Containers = []core.Container{c2, newPod.Spec.Containers[0]}
+			},
+			wantErr: "containers may not be added, removed, or reordered when DynamicContainers feature gate is disabled",
+		},
+		{
+			name: "rejects dynamic volume addition when feature gate is disabled",
+			opts: PodValidationOptions{ResourceIsPod: true, DynamicNodeLocalEphemeralVolumesEnabled: false},
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects adding unsupported volume type (PVC)",
+			opts: dynOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-pvc2", VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-2"}}},
+				)
+			},
+			wantErr: "only configMap, secret, projected, emptyDir, and image volumes may be dynamically added",
+		},
+		{
+			name: "rejects removing unsupported volume type (PVC)",
+			opts: dynCtrAndVolOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.Containers[0].VolumeMounts = []core.VolumeMount{{Name: "vol-init", MountPath: "/mnt/init"}}
+				newPod.Spec.Containers[0].VolumeMounts = []core.VolumeMount{{Name: "vol-init", MountPath: "/mnt/init"}}
+				newPod.Spec.Volumes = []core.Volume{newPod.Spec.Volumes[0]}
+			},
+			wantErr: "of unsupported type may not be dynamically removed",
+		},
+		{
+			name: "rejects in-place mutation of existing volume",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes),
+					core.Volume{Name: "v-cm", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "cm-a"}, DefaultMode: defaultMode}}},
+				)
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-cm", VolumeSource: core.VolumeSource{ConfigMap: &core.ConfigMapVolumeSource{LocalObjectReference: core.LocalObjectReference{Name: "cm-b"}, DefaultMode: defaultMode}}},
+				)
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects mutating initContainer volumeMounts",
+			opts: dynOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.InitContainers[0].VolumeMounts = []core.VolumeMount{
+					{Name: "vol-init", MountPath: "/init-changed"},
+				}
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects mutating ephemeralContainer volumeMounts",
+			opts: dynOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.EphemeralContainers[0].VolumeMounts = []core.VolumeMount{
+					{Name: "vol-init", MountPath: "/dbg-changed"},
+				}
+			},
+			wantErr: "pod updates may not change fields",
+		},
+		{
+			name: "rejects re-adding volume while still present in status.volumeStatuses",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Status.VolumeStatuses = []core.PodVolumeStatus{
+					{Name: "v-reused", HostPhase: core.PodVolumeHostUnmounting},
+				}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-reused", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "cannot be re-added while previous volume with the same name is still pending, mounted, or unmounting in pod status",
+		},
+		{
+			name: "rejects re-adding volume while still present in status.containerStatuses[*].volumeMounts",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Status.ContainerStatuses = []core.ContainerStatus{
+					{
+						Name:         "c1",
+						VolumeMounts: []core.VolumeMountStatus{{Name: "v-reused", MountPath: "/mnt/old"}},
+					},
+				}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-reused", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "cannot be re-added while previous volume with the same name is still pending, mounted, or unmounting in pod status",
+		},
+		{
+			name: "allows re-adding volume when only present on a Terminated containerStatus",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Status.ContainerStatuses = []core.ContainerStatus{
+					{
+						Name:         "c2-exited",
+						State:        core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}},
+						VolumeMounts: []core.VolumeMountStatus{{Name: "v-reused", MountPath: "/mnt/old"}},
+					},
+				}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-reused", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+		},
+		{
+			name: "rejects dynamic volume update on static pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Annotations = map[string]string{core.MirrorPodAnnotationKey: "hash"}
+				newPod.Annotations = map[string]string{core.MirrorPodAnnotationKey: "hash"}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "static pods cannot be resized or have containers added or removed or volumes modified",
+		},
+		{
+			name: "rejects dynamic volume update on windows pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.OS = &core.PodOS{Name: core.Windows}
+				newPod.Spec.OS = &core.PodOS{Name: core.Windows}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "windows pods cannot be resized or have containers added or removed or volumes modified",
+		},
+		{
+			name: "rejects dynamic volume update on terminating pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				now := metav1.Now()
+				oldPod.DeletionTimestamp = &now
+				newPod.DeletionTimestamp = &now
+				newPod.DeletionGracePeriodSeconds = new(int64(30))
+				oldPod.DeletionGracePeriodSeconds = new(int64(30))
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "volumes may not be added or removed once the pod is terminating",
+		},
+		{
+			name: "rejects dynamic volume update on Pending pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Status.Phase = core.PodPending
+				newPod.Status.Phase = core.PodPending
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "volumes may only be added or removed while the pod is Running",
+		},
+		{
+			name: "rejects dynamic volume update before initContainers complete",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Status.Conditions = []core.PodCondition{{Type: core.PodInitialized, Status: core.ConditionFalse}}
+				newPod.Status.Conditions = []core.PodCondition{{Type: core.PodInitialized, Status: core.ConditionFalse}}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "volumes may only be added or removed after all init containers have completed",
+		},
+		{
+			name: "rejects container addition on /dynamic when DynamicContainers is disabled",
+			opts: dynOpts,
+			mutate: func(newPod, _ *core.Pod) {
+				newPod.Spec.Containers = append(slices.Clone(newPod.Spec.Containers),
+					mkContainer("c2"),
+				)
+			},
+			wantErr: "containers may not be added, removed, or reordered when DynamicContainers feature gate is disabled",
+		},
+		{
+			name: "allows joint dynamic volume addition and memory-backed emptyDir sizeLimit resize",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				q64 := resource.MustParse("64Mi")
+				q128 := resource.MustParse("128Mi")
+				oldPod.Spec.Volumes[0] = core.Volume{
+					Name:         "vol-init",
+					VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{Medium: core.StorageMediumMemory, SizeLimit: &q64}},
+				}
+				newPod.Spec.Volumes = append(slices.Clone(oldPod.Spec.Volumes),
+					core.Volume{Name: "v-dyn", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+				newPod.Spec.Volumes[0] = core.Volume{
+					Name:         "vol-init",
+					VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{Medium: core.StorageMediumMemory, SizeLimit: &q128}},
+				}
+			},
+		},
+		{
+			name: "allows standalone memory-backed emptyDir sizeLimit resize on Pending pod",
+			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				q64 := resource.MustParse("64Mi")
+				q128 := resource.MustParse("128Mi")
+				oldPod.Status.Phase = core.PodPending
+				newPod.Status.Phase = core.PodPending
+				oldPod.Spec.Volumes[0] = core.Volume{
+					Name:         "vol-init",
+					VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{Medium: core.StorageMediumMemory, SizeLimit: &q64}},
+				}
+				newPod.Spec.Volumes[0] = core.Volume{
+					Name:         "vol-init",
+					VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{Medium: core.StorageMediumMemory, SizeLimit: &q128}},
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := mkRunningPod()
+			newPod := mkRunningPod()
+			tc.mutate(newPod, oldPod)
+			errs := ValidatePodDynamicUpdate(newPod, oldPod, tc.opts)
+			if tc.wantErr == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs.ToAggregate())
+				}
+				return
+			}
+			if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, errs)
+			}
+		})
+	}
+
+	t.Run("status validation allows post-removal HostPhase lifecycle entries without HealthStatus", func(t *testing.T) {
+		oldPod := mkRunningPod()
+		oldPod.Status.VolumeStatuses = []core.PodVolumeStatus{
+			{Name: "vol-removed", HostPhase: core.PodVolumeHostMounted},
+		}
+		for _, phase := range []core.PodVolumeHostPhase{
+			core.PodVolumeHostPending,
+			core.PodVolumeHostMounted,
+			core.PodVolumeHostUnmounting,
+		} {
+			newPod := oldPod.DeepCopy()
+			newPod.Status.VolumeStatuses = []core.PodVolumeStatus{
+				{Name: "vol-removed", HostPhase: phase},
+			}
+			if errs := ValidatePodStatusUpdate(newPod, oldPod, dynOpts); len(errs) != 0 {
+				t.Errorf("unexpected status validation error for removed volume in phase %q: %v", phase, errs)
+			}
+		}
+
+		// HealthStatus on a removed volume is still rejected.
+		newPodWithHealth := oldPod.DeepCopy()
+		newPodWithHealth.Status.VolumeStatuses = []core.PodVolumeStatus{
+			{
+				Name:      "vol-removed",
+				HostPhase: core.PodVolumeHostUnmounting,
+				HealthStatus: &core.VolumeHealthStatus{
+					HealthConditions: []core.VolumeHealthCondition{{Status: core.VolumeHealthDegraded, Reason: "SlowIO"}},
+				},
+			},
+		}
+		if errs := ValidatePodStatusUpdate(newPodWithHealth, oldPod, dynOpts); len(errs) == 0 {
+			t.Errorf("expected NotFound error when removed volume carries HealthStatus, got none")
+		}
+	})
+}
+
+func TestValidatePodVolumeStatusesFeatureGateInteraction(t *testing.T) {
+	validHealth := &core.VolumeHealthStatus{
+		HealthConditions: []core.VolumeHealthCondition{{Status: core.VolumeHealthHealthy, Reason: "VolumeHealthy"}},
+	}
+	invalidHealth := &core.VolumeHealthStatus{
+		HealthConditions: []core.VolumeHealthCondition{{Status: core.VolumeHealthDegraded, Reason: "bad;reason"}},
+	}
+	mkBasePod := func() *core.Pod {
+		return &core.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod",
+				Namespace:       "default",
+				ResourceVersion: "1",
+			},
+			Spec: core.PodSpec{
+				Volumes: []core.Volume{
+					{Name: "vol-spec", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name              string
+		csiGate           bool
+		dynGate           bool
+		oldVolumeStatuses []core.PodVolumeStatus
+		newVolumeStatuses []core.PodVolumeStatus
+		wantErr           string
+	}{
+		{
+			name:    "both gates off rejects removed volume with HostPhase",
+			csiGate: false,
+			dynGate: false,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting},
+			},
+			wantErr: "status.volumeStatuses[0].name",
+		},
+		{
+			name:    "both gates off allows removed volume with HostPhase when oldPod already has HostPhase in use",
+			csiGate: false,
+			dynGate: false,
+			oldVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostMounted},
+			},
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting},
+			},
+		},
+		{
+			name:    "CSIVolumeHealth=true, DynamicNodeLocalEphemeralVolumes=false allows HealthStatus on spec volume and rejects removed HostPhase volume",
+			csiGate: true,
+			dynGate: false,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-spec", HealthStatus: validHealth},
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting},
+			},
+			wantErr: "status.volumeStatuses[1].name",
+		},
+		{
+			name:    "CSIVolumeHealth=true, DynamicNodeLocalEphemeralVolumes=false allows HealthStatus on spec volume",
+			csiGate: true,
+			dynGate: false,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-spec", HealthStatus: validHealth},
+			},
+		},
+		{
+			name:    "CSIVolumeHealth=true, DynamicNodeLocalEphemeralVolumes=false with oldPod HostPhase in use allows removed HostPhase volume alongside HealthStatus",
+			csiGate: true,
+			dynGate: false,
+			oldVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostMounted},
+			},
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-spec", HealthStatus: validHealth},
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting},
+			},
+		},
+		{
+			name:    "CSIVolumeHealth=false, DynamicNodeLocalEphemeralVolumes=true allows removed HostPhase volume",
+			csiGate: false,
+			dynGate: true,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-spec", HostPhase: core.PodVolumeHostMounted},
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting},
+			},
+		},
+		{
+			name:    "CSIVolumeHealth=false, DynamicNodeLocalEphemeralVolumes=true still validates HealthStatus reason format",
+			csiGate: false,
+			dynGate: true,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-spec", HostPhase: core.PodVolumeHostMounted, HealthStatus: invalidHealth},
+			},
+			wantErr: "status.volumeStatuses[0].healthStatus.healthConditions[0].reason",
+		},
+		{
+			name:    "CSIVolumeHealth=false, DynamicNodeLocalEphemeralVolumes=true rejects removed volume carrying HealthStatus",
+			csiGate: false,
+			dynGate: true,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting, HealthStatus: validHealth},
+			},
+			wantErr: "status.volumeStatuses[0].name",
+		},
+		{
+			name:    "both gates on allows spec volume with HealthStatus+HostPhase and removed volume with HostPhase only",
+			csiGate: true,
+			dynGate: true,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-spec", HealthStatus: validHealth, HostPhase: core.PodVolumeHostMounted},
+				{Name: "vol-removed", HostPhase: core.PodVolumeHostUnmounting},
+			},
+		},
+		{
+			name:    "both gates on rejects removed volume carrying HealthStatus",
+			csiGate: true,
+			dynGate: true,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "vol-removed", HealthStatus: validHealth, HostPhase: core.PodVolumeHostUnmounting},
+			},
+			wantErr: "status.volumeStatuses[0].name",
+		},
+		{
+			name:    "DynamicNodeLocalEphemeralVolumes=true rejects removed volume with non-DNS1123 name",
+			csiGate: false,
+			dynGate: true,
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "../Invalid_Name", HostPhase: core.PodVolumeHostUnmounting},
+			},
+			wantErr: "status.volumeStatuses[0].name",
+		},
+		{
+			name:    "DynamicNodeLocalEphemeralVolumes=true ratchets pre-existing non-DNS1123 name in oldVolumeStatuses",
+			csiGate: false,
+			dynGate: true,
+			oldVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "../Invalid_Name", HostPhase: core.PodVolumeHostUnmounting},
+			},
+			newVolumeStatuses: []core.PodVolumeStatus{
+				{Name: "../Invalid_Name", HostPhase: core.PodVolumeHostUnmounting},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.CSIVolumeHealth:                  tc.csiGate,
+				features.DynamicNodeLocalEphemeralVolumes: tc.dynGate,
+			})
+			oldPod := mkBasePod()
+			oldPod.Status.VolumeStatuses = tc.oldVolumeStatuses
+			newPod := oldPod.DeepCopy()
+			newPod.Status.VolumeStatuses = tc.newVolumeStatuses
+
+			opts := GetValidationOptionsFromPodSpecAndMeta(&newPod.Spec, &oldPod.Spec, &newPod.ObjectMeta, &oldPod.ObjectMeta)
+			opts.ResourceIsPod = true
+			errs := ValidatePodStatusUpdate(newPod, oldPod, opts)
+			if tc.wantErr == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs.ToAggregate())
+				}
+				return
+			}
+			if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, errs)
+			}
+		})
 	}
 }

@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"time"
 
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -36,10 +36,10 @@ func (p *criStatsProvider) addCRIPodContainerStats(
 	logger klog.Logger,
 	criSandboxStat *runtimeapi.PodSandboxStats,
 	ps *statsapi.PodStats,
-	fsIDtoInfo map[string]*cadvisorapiv2.FsInfo,
+	fsIDtoInfo map[string]*cadvisorapi.FsInfo,
 	containerMap map[string]*runtimeapi.Container,
 	podSandbox *runtimeapi.PodSandbox,
-	rootFsInfo *cadvisorapiv2.FsInfo, updateCPUNanoCoreUsage bool) error {
+	rootFsInfo *cadvisorapi.FsInfo, updateCPUNanoCoreUsage bool) error {
 	for _, criContainerStat := range criSandboxStat.Linux.Containers {
 		container, found := containerMap[criContainerStat.Attributes.Id]
 		if !found {
@@ -83,11 +83,16 @@ func addCRIPodNetworkStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSand
 	}
 	criNetwork := criPodStat.Linux.Network
 	iStats := statsapi.NetworkStats{
-		Time:           metav1.NewTime(time.Unix(0, criNetwork.Timestamp)),
-		InterfaceStats: criInterfaceToSummary(criNetwork.DefaultInterface),
-		Interfaces:     make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
+		Time:       metav1.NewTime(time.Unix(0, criNetwork.Timestamp)),
+		Interfaces: make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
+	}
+	if criNetwork.DefaultInterface != nil {
+		iStats.InterfaceStats = criInterfaceToSummary(criNetwork.DefaultInterface)
 	}
 	for _, iface := range criNetwork.Interfaces {
+		if iface == nil {
+			continue
+		}
 		iStats.Interfaces = append(iStats.Interfaces, criInterfaceToSummary(iface))
 	}
 	ps.Network = &iStats

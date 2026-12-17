@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/metrics/testutil"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/proxy"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
@@ -51,11 +52,10 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/runner"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	proxyutiltest "k8s.io/kubernetes/pkg/proxy/util/testing"
-	utiliptables "k8s.io/kubernetes/pkg/util/iptables"
-	iptablestest "k8s.io/kubernetes/pkg/util/iptables/testing"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	netutils "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
+	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
+	iptablestest "sigs.k8s.io/iptables-wrappers/pkg/iptables/testing"
 )
 
 const testNodeName = "test-node"
@@ -1560,41 +1560,6 @@ func TestIPv6Proxier(t *testing.T) {
 				t.Errorf("unexpected IPVS state")
 			}
 		})
-	}
-}
-
-func TestMasqueradeRule(t *testing.T) {
-	for _, testcase := range []bool{false, true} {
-		_, ctx := ktesting.NewTestContext(t)
-		ipt := iptablestest.NewFake().SetHasRandomFully(testcase)
-		ipvs := ipvstest.NewFake()
-		ipset := ipsettest.NewFake(testIPSetVersion)
-		fp := NewFakeProxier(ctx, ipt, ipvs, ipset, nil, nil, v1.IPv4Protocol)
-		makeServiceMap(fp)
-		fp.syncProxyRules()
-
-		buf := bytes.NewBuffer(nil)
-		_ = ipt.SaveInto(utiliptables.TableNAT, buf)
-		natRules := strings.Split(buf.String(), "\n")
-		var hasMasqueradeJump, hasMasqRandomFully bool
-		for _, line := range natRules {
-			rule, _ := iptablestest.ParseRule(line, false)
-			if rule != nil && rule.Chain == kubePostroutingChain && rule.Jump != nil && rule.Jump.Value == "MASQUERADE" {
-				hasMasqueradeJump = true
-				if rule.RandomFully != nil {
-					hasMasqRandomFully = true
-				}
-				break
-			}
-		}
-
-		if !hasMasqueradeJump {
-			t.Errorf("Failed to find -j MASQUERADE in %s chain", kubePostroutingChain)
-		}
-		if hasMasqRandomFully != testcase {
-			probs := map[bool]string{false: "found", true: "did not find"}
-			t.Errorf("%s --random-fully in -j MASQUERADE rule in %s chain for HasRandomFully()=%v", probs[testcase], kubePostroutingChain, testcase)
-		}
 	}
 }
 
@@ -3624,12 +3589,12 @@ func buildFakeProxier(t *testing.T) (*iptablestest.FakeIPTables, *Proxier) {
 	return ipt, NewFakeProxier(ctx, ipt, ipvs, ipset, nil, nil, v1.IPv4Protocol)
 }
 
-func getRules(ipt *iptablestest.FakeIPTables, chain utiliptables.Chain) []*iptablestest.Rule {
+func getRules(ctx context.Context, ipt *iptablestest.FakeIPTables, chain utiliptables.Chain) []*iptablestest.Rule {
 	var rules []*iptablestest.Rule
 
 	buf := bytes.NewBuffer(nil)
-	_ = ipt.SaveInto(utiliptables.TableNAT, buf)
-	_ = ipt.SaveInto(utiliptables.TableFilter, buf)
+	_ = ipt.SaveInto(ctx, utiliptables.TableNAT, buf)
+	_ = ipt.SaveInto(ctx, utiliptables.TableFilter, buf)
 	lines := strings.Split(buf.String(), "\n")
 	for _, l := range lines {
 		if !strings.HasPrefix(l, "-A ") {
@@ -3647,7 +3612,7 @@ func getRules(ipt *iptablestest.FakeIPTables, chain utiliptables.Chain) []*iptab
 // expected rules.
 func checkIptables(t *testing.T, ipt *iptablestest.FakeIPTables, epIpt netlinktest.ExpectedIptablesChain) {
 	for epChain, epRules := range epIpt {
-		rules := getRules(ipt, utiliptables.Chain(epChain))
+		rules := getRules(t.Context(), ipt, utiliptables.Chain(epChain))
 		if len(rules) != len(epRules) {
 			t.Errorf("Expected %d iptables rule in chain %s, got %d", len(epRules), epChain, len(rules))
 			continue
@@ -5557,7 +5522,7 @@ func TestDismissLocalhostRuleExist(t *testing.T) {
 
 			fp.syncProxyRules()
 
-			rules := getRules(ipt, kubeServicesChain)
+			rules := getRules(ctx, ipt, kubeServicesChain)
 			if len(rules) <= 0 {
 				t.Errorf("skip loop back ip in kubeservice chain not exist")
 				return

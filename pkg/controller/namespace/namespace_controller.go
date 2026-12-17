@@ -57,7 +57,7 @@ type NamespaceController struct {
 	// returns true when the namespace cache is ready
 	listerSynced cache.InformerSynced
 	// namespaces that have been queued up for processing by workers
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue pausableQueue[string]
 	// helper to delete all resources in the namespace when the namespace is deleted.
 	namespacedResourcesDeleter deletion.NamespacedResourcesDeleterInterface
 }
@@ -71,20 +71,22 @@ func NewNamespaceController(
 	namespaceInformer coreinformers.NamespaceInformer,
 	resyncPeriod time.Duration,
 	finalizerToken v1.FinalizerName) *NamespaceController {
+	logger := klog.FromContext(ctx)
 
 	// create the controller so we can inject the enqueue function
 	namespaceController := &NamespaceController{
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			nsControllerRateLimiter(),
 			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "namespace",
+				Logger: &logger,
+				Name:   "namespace",
 			},
-		),
+		).(pausableQueue[string]),
 		namespacedResourcesDeleter: deletion.NewNamespacedResourcesDeleter(ctx, kubeClient.CoreV1().Namespaces(), metadataClient, kubeClient.CoreV1(), discoverResourcesFn, finalizerToken),
 	}
 
 	// configure the namespace informer event handlers
-	namespaceInformer.Informer().AddEventHandlerWithResyncPeriod(
+	_, _ = namespaceInformer.Informer().AddEventHandlerWithOptions(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
 				namespace := obj.(*v1.Namespace)
@@ -95,7 +97,7 @@ func NewNamespaceController(
 				namespaceController.enqueueNamespace(ctx, namespace)
 			},
 		},
-		resyncPeriod,
+		cache.HandlerOptions{Logger: &logger, ResyncPeriod: &resyncPeriod},
 	)
 	namespaceController.lister = namespaceInformer.Lister()
 	namespaceController.listerSynced = namespaceInformer.Informer().HasSynced
@@ -220,4 +222,23 @@ func (nm *NamespaceController) Run(ctx context.Context, workers int) {
 		})
 	}
 	<-ctx.Done()
+}
+
+// pausableQueue is a rate limiting workqueue that can be paused, which the
+// default one is; see Pause.
+type pausableQueue[T comparable] interface {
+	workqueue.TypedRateLimitingInterface[T]
+	workqueue.Pausable
+}
+
+// Pause blocks the controller workqueue from dequeuing items while the leader
+// election write gate is closed.
+func (nm *NamespaceController) Pause() {
+	nm.queue.Pause()
+}
+
+// Resume unblocks the controller workqueue after the leader election write gate
+// reopens.
+func (nm *NamespaceController) Resume() {
+	nm.queue.Resume()
 }
