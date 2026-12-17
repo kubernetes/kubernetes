@@ -27,7 +27,6 @@ import (
 	"time"
 
 	restful "github.com/emicklei/go-restful/v3"
-	"github.com/stretchr/testify/require"
 
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	"k8s.io/apimachinery/pkg/fields"
@@ -562,10 +561,18 @@ func TestInstrumentRouteRequestDuration(t *testing.T) {
 				}
 				const name = "apiserver_request_duration_seconds"
 				vec, err := testutil.GetHistogramVecFromGatherer(legacyregistry.DefaultGatherer, name, labels)
-				require.NoError(t, err)
-				require.Len(t, vec, 1, "%s labels %v", name, labels)
-				require.Equal(t, uint64(1), vec[0].GetSampleCount(), "%s sample count", name)
-				require.InDelta(t, 1.5, vec[0].GetSampleSum(), 1e-9, "%s seconds", name)
+				if err != nil {
+					t.Fatalf("gather %s with labels %v: %v", name, labels, err)
+				}
+				if len(vec) != 1 {
+					t.Fatalf("%s with labels %v: got %d matching histograms, want 1", name, labels, len(vec))
+				}
+				if got := vec[0].GetSampleCount(); got != 1 {
+					t.Errorf("%s sample count = %d, want 1", name, got)
+				}
+				if got := vec[0].GetSampleSum(); got != 1.5 {
+					t.Errorf("%s sample sum = %g seconds, want 1.5", name, got)
+				}
 			})
 		})
 	}
