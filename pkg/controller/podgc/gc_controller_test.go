@@ -647,6 +647,7 @@ func TestGCInspectingPatchedPodBeforeDeletion(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default",
 					Name:      "testPod",
+					UID:       "test-uid",
 				},
 				Spec: v1.PodSpec{
 					NodeName: "deletedNode",
@@ -665,6 +666,7 @@ func TestGCInspectingPatchedPodBeforeDeletion(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default",
 					Name:      "testPod",
+					UID:       "test-uid",
 				},
 				Spec: v1.PodSpec{
 					NodeName: "deletedNode",
@@ -686,8 +688,11 @@ func TestGCInspectingPatchedPodBeforeDeletion(t *testing.T) {
 				},
 			},
 			expectedDeleteAction: &clienttesting.DeleteActionImpl{
-				Name:          "testPod",
-				DeleteOptions: metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)},
+				Name: "testPod",
+				DeleteOptions: metav1.DeleteOptions{
+					GracePeriodSeconds: ptr.To[int64](0),
+					Preconditions:      metav1.NewUIDPreconditions("test-uid"),
+				},
 			},
 		},
 	}
