@@ -2459,6 +2459,59 @@ func TestStatefulSetControlRecreateUpdatePreservesPVC(t *testing.T) {
 		})
 }
 
+func TestStatefulSetControlSwitchFromRecreate(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, true)
+	for _, strategy := range []apps.StatefulSetUpdateStrategyType{apps.RollingUpdateStatefulSetStrategyType, apps.OnDeleteStatefulSetStrategyType} {
+		t.Run(string(strategy), func(t *testing.T) {
+			set := newStatefulSet(1)
+			nextStrategy := set.Spec.UpdateStrategy
+			if strategy == apps.OnDeleteStatefulSetStrategyType {
+				nextStrategy = apps.StatefulSetUpdateStrategy{Type: strategy}
+			}
+			set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{Type: apps.RecreateStatefulSetStrategyType}
+			other := apps.StatefulSetCondition{Type: "Other", Status: v1.ConditionTrue}
+			set.Status.Conditions = []apps.StatefulSetCondition{other}
+			om, _, control := setupController(fake.NewSimpleClientset(set))
+			currentSet := func() *apps.StatefulSet {
+				t.Helper()
+				current, err := om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return current.DeepCopy()
+			}
+			if err := scaleUpStatefulSetControl(set, control, om, assertMonotonicInvariants, nil); err != nil {
+				t.Fatal(err)
+			}
+			set = currentSet()
+			set.Spec.Template.Spec.Containers[0].Image = "new-image"
+			pods, err := om.podsLister.Pods(set.Namespace).List(labels.Everything())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := control.UpdateStatefulSet(t.Context(), set, pods, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			set = currentSet()
+			if c := getStatefulSetCondition(set.Status, apps.StatefulSetProgressing); c == nil || c.Status != v1.ConditionTrue || c.Reason != RecreateInProgressReason {
+				t.Fatalf("expected an active Recreate rollout, got conditions %v", set.Status.Conditions)
+			}
+
+			set.Spec.UpdateStrategy = nextStrategy
+			if err := updateStatefulSetControl(set, control, om, assertUpdateInvariants); err != nil {
+				t.Fatal(err)
+			}
+			set = currentSet()
+			if set.Status.ReadyReplicas != 1 || set.Status.UpdatedReplicas != 1 || set.Status.CurrentRevision != set.Status.UpdateRevision {
+				t.Fatalf("rollout did not converge: %+v", set.Status)
+			}
+			if !reflect.DeepEqual(set.Status.Conditions, []apps.StatefulSetCondition{other}) {
+				t.Errorf("expected only the unrelated condition after switching to %s, got %v", strategy, set.Status.Conditions)
+			}
+		})
+	}
+}
+
 func TestStatefulSetControlRecreateUpdate(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, true)
 	type testcase struct {
