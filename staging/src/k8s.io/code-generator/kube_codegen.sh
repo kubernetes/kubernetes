@@ -221,7 +221,8 @@ function kube::codegen::gen_helpers() {
             "${in_dir}" \
             -type f \
             \( -name zz_generated.validations.go \
-               -o -name zz_generated.featuregate.go \) \
+               -o -name zz_generated.featuregate.go \
+               -o -name zz_generated.dropfields.go \) \
             | xargs -0 rm -f
 
         local readonly_args=()
@@ -232,6 +233,7 @@ function kube::codegen::gen_helpers() {
             -v "${v}" \
             --output-file zz_generated.validations.go \
             --featuregate-output-file zz_generated.featuregate.go \
+            --dropfields-output-file zz_generated.dropfields.go \
             "${readonly_args[@]}" \
             --go-header-file "${boilerplate}" \
             "${lint_args[@]:+"${lint_args[@]}"}" \

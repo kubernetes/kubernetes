@@ -77,8 +77,9 @@ func (fgtv *featureGateTagValidator) Docs() TagDoc {
 			"+k8s:ifEnabled and +k8s:ifDisabled reflect the raw feature gate state (also inferring the gate name when " +
 			"omitted on a field with a single +k8s:featureGate tag). A field with " +
 			"this tag must also carry +k8s:unlessInUse=+k8s:forbidden (or +k8s:unlessInUse(<gate>)=+k8s:forbidden " +
-			"when declaring multiple gates); the linter enforces this. The tag cannot " +
-			"be nested in another tag, and the field must be a pointer, slice, map or builtin.",
+			"when declaring multiple gates) or +k8s:unlessInUse=+k8s:dropField (when declaring a single gate); " +
+			"the linter enforces this. The tag cannot be nested in another tag, and the field must be a pointer, " +
+			"slice, map or builtin.",
 		Payloads: []TagPayloadDoc{{
 			Description: "<gate-name>",
 			Docs:        "The name of the feature gate. Multiple +k8s:featureGate tags may be specified on a field.",

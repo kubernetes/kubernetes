@@ -355,6 +355,13 @@ type Validations struct {
 
 	// FeatureGates lists the feature gates declared on a field for in-use detection.
 	FeatureGates []string
+
+	// DropField is true when +k8s:dropField is declared on a field.
+	DropField bool
+
+	// DropFieldGate is the feature gate from the enclosing +k8s:unlessInUse tag
+	// for a field tagged with +k8s:dropField.
+	DropFieldGate string
 }
 
 func (v *Validations) Empty() bool {
@@ -362,7 +369,9 @@ func (v *Validations) Empty() bool {
 		!v.OpaqueType &&
 		!v.OpaqueKeyType &&
 		!v.OpaqueValType &&
-		len(v.FeatureGates) == 0
+		len(v.FeatureGates) == 0 &&
+		!v.DropField &&
+		v.DropFieldGate == ""
 }
 
 func (v *Validations) HasEmitable() bool {
@@ -397,6 +406,10 @@ func (v *Validations) Add(o Validations) {
 		if !slices.Contains(v.FeatureGates, gate) {
 			v.FeatureGates = append(v.FeatureGates, gate)
 		}
+	}
+	v.DropField = v.DropField || o.DropField
+	if o.DropFieldGate != "" {
+		v.DropFieldGate = o.DropFieldGate
 	}
 }
 

@@ -141,6 +141,12 @@ func (reg *registry) ExtractValidations(context Context, tags ...codetags.Tag) (
 		return Validations{}, err
 	}
 
+	if validations.DropField {
+		if err := reg.validateDropFieldTags(tags, validations); err != nil {
+			return Validations{}, err
+		}
+	}
+
 	return validations, nil
 }
 
@@ -234,13 +240,56 @@ func (reg *registry) fillInferredFeatureGate(tag codetags.Tag, gates []string) (
 	return tag, nil
 }
 
-// checkNestedDeclarations rejects +k8s:featureGate inside wrapper tags.
+func (reg *registry) validateDropFieldTags(tags []codetags.Tag, validations Validations) error {
+	dropTag := reg.prefix + dropFieldTagName
+	gateTag := reg.prefix + featureGateTagName
+	unlessTag := reg.prefix + unlessInUseTag
+	if validations.DropFieldGate == "" {
+		return fmt.Errorf("+%s must be nested directly under +%s", dropTag, unlessTag)
+	}
+	switch len(validations.FeatureGates) {
+	case 0:
+		return fmt.Errorf("+%s requires +%s=%s on the same field", dropTag, gateTag, validations.DropFieldGate)
+	case 1:
+		want := validations.FeatureGates[0]
+		for _, tag := range tags {
+			if tag.Name == dropTag {
+				return fmt.Errorf("+%s must be nested directly under +%s", dropTag, unlessTag)
+			}
+			if tag.Name == unlessTag && tag.ValueTag != nil && tag.ValueTag.Name == dropTag {
+				if arg, ok := tag.PositionalArg(); ok && arg.Value != want {
+					return fmt.Errorf("+%s(%s)=+%s does not match +%s=%s on the same field", unlessTag, arg.Value, dropTag, gateTag, want)
+				}
+			}
+		}
+		return nil
+	default:
+		gates := slices.Sorted(slices.Values(validations.FeatureGates))
+		return fmt.Errorf("+%s cannot be used with multiple +%s tags on the same field (%s); gate the field with a single feature gate and express relationships via feature gate dependencies", dropTag, gateTag, strings.Join(gates, ", "))
+	}
+}
+
+// checkNestedDeclarations rejects +k8s:featureGate inside any wrapper tag, and
+// +k8s:dropField anywhere other than directly under a single top-level
+// +k8s:unlessInUse tag.
 func (reg *registry) checkNestedDeclarations(tag codetags.Tag) error {
 	featureGate := reg.prefix + featureGateTagName
+	dropField := reg.prefix + dropFieldTagName
+	unlessInUse := reg.prefix + unlessInUseTag
+	depth := 0
 	for outer := tag; outer.ValueType == codetags.ValueTypeTag && outer.ValueTag != nil; outer = *outer.ValueTag {
-		if outer.ValueTag.Name == featureGate {
+		switch outer.ValueTag.Name {
+		case featureGate:
 			return fmt.Errorf("+%s cannot be nested under +%s", featureGate, outer.Name)
+		case dropField:
+			if depth != 0 || outer.Name != unlessInUse {
+				if outer.Name != unlessInUse {
+					return fmt.Errorf("+%s can only be nested directly under +%s, not under +%s", dropField, unlessInUse, outer.Name)
+				}
+				return fmt.Errorf("+%s can only be nested directly under a single top-level +%s, not under +%s", dropField, unlessInUse, tag.Name)
+			}
 		}
+		depth++
 	}
 	return nil
 }

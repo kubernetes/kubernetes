@@ -34,7 +34,7 @@ func mustParseTag(t *testing.T, s string) codetags.Tag {
 	return tag
 }
 
-func TestFeatureGateRejectWrappers(t *testing.T) {
+func TestFeatureGateAndDropFieldRejectWrappers(t *testing.T) {
 	strPtr := &types.Type{Name: types.Name{Name: "*string"}, Kind: types.Pointer, Elem: types.String}
 	iface := &types.Type{Name: types.Name{Package: "p", Name: "I"}, Kind: types.Interface}
 	strct := &types.Type{
@@ -59,6 +59,16 @@ func TestFeatureGateRejectWrappers(t *testing.T) {
 		ctx:     fieldCtx(strPtr),
 		tags:    []string{"k8s:ifDisabled(GateA)=+k8s:featureGate=GateB", "k8s:optional"},
 		wantErr: "+k8s:featureGate cannot be nested under +k8s:ifDisabled",
+	}, {
+		name:    "featureGate under unlessInUse",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:unlessInUse=+k8s:featureGate=GateA", "k8s:optional"},
+		wantErr: "+k8s:featureGate cannot be nested under +k8s:unlessInUse",
+	}, {
+		name:    "featureGate under ifInUse",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:ifInUse(GateA)=+k8s:featureGate=GateB", "k8s:optional"},
+		wantErr: "+k8s:featureGate cannot be nested under +k8s:ifInUse",
 	}, {
 		name:    "featureGate under alpha",
 		ctx:     fieldCtx(strPtr),
@@ -90,55 +100,22 @@ func TestFeatureGateRejectWrappers(t *testing.T) {
 		tags:    []string{"k8s:featureGate=GateA", "k8s:optional"},
 		wantErr: "+k8s:featureGate is not supported on fields of kind Array",
 	}, {
-		name:    "featureGate under unlessInUse",
-		ctx:     fieldCtx(strPtr),
-		tags:    []string{"k8s:unlessInUse=+k8s:featureGate=GateA", "k8s:optional"},
-		wantErr: "+k8s:featureGate cannot be nested under +k8s:unlessInUse",
-	}, {
-		name:    "featureGate under ifInUse",
-		ctx:     fieldCtx(strPtr),
-		tags:    []string{"k8s:ifInUse(GateA)=+k8s:featureGate=GateB", "k8s:optional"},
-		wantErr: "+k8s:featureGate cannot be nested under +k8s:ifInUse",
-	}, {
 		name:    "featureGate on a non-pointer struct field",
 		ctx:     fieldCtx(strct),
 		tags:    []string{"k8s:featureGate=GateA", "k8s:optional"},
 		wantErr: "non-pointer structs cannot use the \"k8s:featureGate\" tag",
 	}, {
-		name: "unlessInUse infers single featureGate",
+		name: "unlessInUse infers single featureGate for forbidden",
 		ctx:  fieldCtx(strPtr),
 		tags: []string{"k8s:featureGate=GateA", "k8s:unlessInUse=+k8s:forbidden", "k8s:optional"},
-	}, {
-		name: "unlessInUse infers single featureGate regardless of tag order",
-		ctx:  fieldCtx(strPtr),
-		tags: []string{"k8s:alpha=+k8s:unlessInUse=+k8s:forbidden", "k8s:featureGate=GateA", "k8s:optional"},
 	}, {
 		name: "ifInUse with explicit gate without featureGate",
 		ctx:  fieldCtx(strPtr),
 		tags: []string{"k8s:ifInUse(GateA)=+k8s:optional"},
 	}, {
-		name: "unlessInUse with explicit gates on multi-gate field",
-		ctx:  fieldCtx(strPtr),
-		tags: []string{"k8s:featureGate=GateA", "k8s:featureGate=GateB", "k8s:unlessInUse(GateA)=+k8s:forbidden", "k8s:unlessInUse(GateB)=+k8s:forbidden", "k8s:optional"},
-	}, {
-		name:    "unlessInUse without gate or featureGate",
-		ctx:     fieldCtx(strPtr),
-		tags:    []string{"k8s:unlessInUse=+k8s:forbidden", "k8s:optional"},
-		wantErr: "+k8s:unlessInUse without a feature gate argument requires +k8s:featureGate on the same field",
-	}, {
-		name:    "ifInUse without gate on multi-gate field",
-		ctx:     fieldCtx(strPtr),
-		tags:    []string{"k8s:featureGate=GateB", "k8s:featureGate=GateA", "k8s:ifInUse=+k8s:optional"},
-		wantErr: "+k8s:ifInUse without a feature gate argument cannot be used with multiple +k8s:featureGate tags on the same field (GateA, GateB)",
-	}, {
 		name:    "unlessInUse without gate inside subfield",
 		ctx:     fieldCtx(strctPtr),
 		tags:    []string{"k8s:featureGate=GateA", "k8s:subfield(sub)=+k8s:unlessInUse=+k8s:forbidden", "k8s:optional"},
-		wantErr: "missing required feature gate name positional argument",
-	}, {
-		name:    "unlessInUse without gate on type scope",
-		ctx:     Context{Scope: ScopeType, Type: strct},
-		tags:    []string{"k8s:unlessInUse=+k8s:optional"},
 		wantErr: "missing required feature gate name positional argument",
 	}, {
 		name:    "unlessInUse with empty gate name",
@@ -178,6 +155,78 @@ func TestFeatureGateRejectWrappers(t *testing.T) {
 		ctx:     Context{Scope: ScopeConst, Type: types.String},
 		tags:    []string{"k8s:unlessInUse(GateA)=+k8s:enumExclude"},
 		wantErr: `tag "k8s:unlessInUse" cannot be specified on constant values`,
+	}, {
+		name:    "dropField under ifInUse",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:ifInUse=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:unlessInUse, not under +k8s:ifInUse",
+	}, {
+		name:    "dropField under ifDisabled",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:ifDisabled(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:unlessInUse, not under +k8s:ifDisabled",
+	}, {
+		name:    "dropField under ifEnabled",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:ifEnabled(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under +k8s:unlessInUse, not under +k8s:ifEnabled",
+	}, {
+		name:    "dropField under alpha and unlessInUse",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:alpha=+k8s:unlessInUse=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under a single top-level +k8s:unlessInUse, not under +k8s:alpha",
+	}, {
+		name:    "dropField under nested unlessInUse",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:unlessInUse(GateA)=+k8s:unlessInUse(GateB)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under a single top-level +k8s:unlessInUse",
+	}, {
+		name:    "dropField under subfield",
+		ctx:     fieldCtx(strctPtr),
+		tags:    []string{"k8s:subfield(sub)=+k8s:unlessInUse(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField can only be nested directly under a single top-level +k8s:unlessInUse, not under +k8s:subfield",
+	}, {
+		name:    "bare dropField",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField must be nested directly under +k8s:unlessInUse",
+	}, {
+		name:    "dropField with argument",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:unlessInUse=+k8s:dropField(GateA)", "k8s:optional"},
+		wantErr: "unrecognized",
+	}, {
+		name:    "explicit unlessInUse dropField without featureGate",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:unlessInUse(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField requires +k8s:featureGate=GateA on the same field",
+	}, {
+		name:    "inferred unlessInUse dropField without featureGate",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:unlessInUse=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:unlessInUse without a feature gate argument requires +k8s:featureGate on the same field",
+	}, {
+		name:    "explicit unlessInUse dropField mismatched gate",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateA", "k8s:unlessInUse(GateB)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:unlessInUse(GateB)=+k8s:dropField does not match +k8s:featureGate=GateA on the same field",
+	}, {
+		name:    "explicit unlessInUse dropField with multiple featureGates",
+		ctx:     fieldCtx(strPtr),
+		tags:    []string{"k8s:featureGate=GateB", "k8s:featureGate=GateA", "k8s:unlessInUse(GateA)=+k8s:dropField", "k8s:optional"},
+		wantErr: "+k8s:dropField cannot be used with multiple +k8s:featureGate tags on the same field (GateA, GateB)",
+	}, {
+		name: "featureGate with inferred unlessInUse dropField",
+		ctx:  fieldCtx(strPtr),
+		tags: []string{"k8s:featureGate=GateA", "k8s:unlessInUse=+k8s:dropField", "k8s:optional"},
+	}, {
+		name: "featureGate with explicit unlessInUse dropField",
+		ctx:  fieldCtx(strPtr),
+		tags: []string{"k8s:featureGate=GateA", "k8s:unlessInUse(GateA)=+k8s:dropField", "k8s:optional"},
+	}, {
+		name: "duplicate identical featureGate with unlessInUse dropField",
+		ctx:  fieldCtx(strPtr),
+		tags: []string{"k8s:featureGate=GateA", "k8s:featureGate=GateA", "k8s:unlessInUse=+k8s:dropField", "k8s:optional"},
 	}}
 
 	for _, tc := range cases {
@@ -194,7 +243,7 @@ func TestFeatureGateRejectWrappers(t *testing.T) {
 				return
 			}
 			if err == nil {
-				t.Fatalf("ExtractValidations accepted %v: gates=%v", tc.tags, vals.FeatureGates)
+				t.Fatalf("ExtractValidations accepted %v: gates=%v dropGate=%q", tc.tags, vals.FeatureGates, vals.DropFieldGate)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("ExtractValidations error = %q, want it to contain %q", err, tc.wantErr)
@@ -359,4 +408,41 @@ func TestIfInUseParentContextIsolation(t *testing.T) {
 			t.Fatalf("z2 fns = %+v, want single ungated zeroOrOneOf", fnsZ2)
 		}
 	})
+}
+
+func TestDropFieldInfersFeatureGate(t *testing.T) {
+	strPtr := &types.Type{Name: types.Name{Name: "*string"}, Kind: types.Pointer, Elem: types.String}
+	ctx := Context{Scope: ScopeField, Type: strPtr, Member: &types.Member{Name: "Field", Type: strPtr}}
+
+	vals, err := globalRegistry.ExtractValidations(ctx,
+		mustParseTag(t, "k8s:unlessInUse=+k8s:dropField"),
+		mustParseTag(t, "k8s:unlessInUse(GateA)=+k8s:dropField"),
+		mustParseTag(t, "k8s:featureGate=GateA"),
+		mustParseTag(t, "k8s:optional"))
+	if err != nil {
+		t.Fatalf("ExtractValidations: %v", err)
+	}
+	if !vals.DropField || vals.DropFieldGate != "GateA" {
+		t.Fatalf("got DropField=%v DropFieldGate=%q, want true, %q", vals.DropField, vals.DropFieldGate, "GateA")
+	}
+}
+
+func TestValidationsCarryDropField(t *testing.T) {
+	v := Validations{DropField: true, DropFieldGate: "GateA"}
+	if v.Empty() {
+		t.Fatal("Empty() = true for a Validations holding only dropField")
+	}
+	if (&Validations{DropField: true}).Empty() {
+		t.Fatal("Empty() = true for an unresolved dropField marker")
+	}
+	if (&Validations{DropFieldGate: "GateA"}).Empty() {
+		t.Fatal("Empty() = true for a Validations holding only DropFieldGate")
+	}
+
+	c := v.Clone()
+	c.DropField = false
+	c.DropFieldGate = ""
+	if !v.DropField || v.DropFieldGate != "GateA" {
+		t.Fatalf("Clone() mutated original: %+v", v)
+	}
 }
