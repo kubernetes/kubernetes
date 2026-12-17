@@ -17,6 +17,7 @@ limitations under the License.
 package noderesources
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -40,6 +41,7 @@ import (
 	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/dynamic-resource-allocation/structured"
+	"k8s.io/dynamic-resource-allocation/structured/schedulerapi"
 	"k8s.io/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
@@ -316,6 +318,69 @@ func TestResourceAllocationScorerCalculateRequests(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type retryTestClaimTracker struct {
+	fwk.ResourceClaimTracker
+	calls int
+}
+
+func (t *retryTestClaimTracker) GatherAllocatedState() (*schedulerapi.AllocatedState, error) {
+	t.calls++
+	if t.calls == 1 {
+		return nil, fwk.ErrClaimTrackerConcurrentModification
+	}
+	return &schedulerapi.AllocatedState{}, nil
+}
+
+type retryTestDRAManager struct {
+	claims fwk.ResourceClaimTracker
+}
+
+func (m retryTestDRAManager) ResourceClaims() fwk.ResourceClaimTracker {
+	return m.claims
+}
+
+func (m retryTestDRAManager) ResourceSlices() fwk.ResourceSliceLister {
+	return retryTestResourceSliceLister{}
+}
+
+func (m retryTestDRAManager) DeviceClasses() fwk.DeviceClassLister {
+	return nil
+}
+
+func (m retryTestDRAManager) DeviceClassResolver() fwk.DeviceClassResolver {
+	return retryTestDeviceClassResolver{}
+}
+
+type retryTestResourceSliceLister struct{}
+
+func (retryTestResourceSliceLister) ListWithDeviceTaintRules() ([]*draapi.ResourceSlice, error) {
+	return nil, nil
+}
+
+type retryTestDeviceClassResolver struct{}
+
+func (retryTestDeviceClassResolver) GetDeviceClass(v1.ResourceName) *resourceapi.DeviceClass {
+	return &resourceapi.DeviceClass{}
+}
+
+func TestGetDRAPreScoredParamsRetriesConcurrentModification(t *testing.T) {
+	tracker := &retryTestClaimTracker{}
+	state, status := getDRAPreScoredParams(
+		context.Background(),
+		retryTestDRAManager{claims: tracker},
+		[]config.ResourceSpec{{Name: extendedResourceName}},
+	)
+	if status != nil {
+		t.Fatalf("getDRAPreScoredParams() status = %v, want nil", status)
+	}
+	if state == nil {
+		t.Fatal("getDRAPreScoredParams() state = nil, want non-nil")
+	}
+	if tracker.calls != 2 {
+		t.Errorf("GatherAllocatedState() calls = %d, want 2", tracker.calls)
 	}
 }
 
@@ -626,7 +691,7 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 			var draPreScoreState *draPreScoreState
 			if tc.enableDRAExtendedResource {
 				var status *fwk.Status
-				draPreScoreState, status = getDRAPreScoredParams(draManager, []config.ResourceSpec{{Name: string(tc.extendedResource)}})
+				draPreScoreState, status = getDRAPreScoredParams(tCtx, draManager, []config.ResourceSpec{{Name: string(tc.extendedResource)}})
 				if status != nil {
 					tCtx.Fatalf("getting DRA pre-scored params failed: %v", status)
 				}
