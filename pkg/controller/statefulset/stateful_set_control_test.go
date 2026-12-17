@@ -2461,12 +2461,20 @@ func TestStatefulSetControlRecreateUpdatePreservesPVC(t *testing.T) {
 
 func TestStatefulSetControlSwitchFromRecreate(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, true)
-	for _, strategy := range []apps.StatefulSetUpdateStrategyType{apps.RollingUpdateStatefulSetStrategyType, apps.OnDeleteStatefulSetStrategyType} {
-		t.Run(string(strategy), func(t *testing.T) {
+	for _, tc := range []struct {
+		strategy               apps.StatefulSetUpdateStrategyType
+		gateEnabledAfterSwitch bool
+	}{
+		{apps.RollingUpdateStatefulSetStrategyType, true},
+		{apps.RollingUpdateStatefulSetStrategyType, false},
+		{apps.OnDeleteStatefulSetStrategyType, true},
+		{apps.OnDeleteStatefulSetStrategyType, false},
+	} {
+		t.Run(fmt.Sprintf("%s/gateEnabledAfterSwitch=%t", tc.strategy, tc.gateEnabledAfterSwitch), func(t *testing.T) {
 			set := newStatefulSet(1)
 			nextStrategy := set.Spec.UpdateStrategy
-			if strategy == apps.OnDeleteStatefulSetStrategyType {
-				nextStrategy = apps.StatefulSetUpdateStrategy{Type: strategy}
+			if tc.strategy == apps.OnDeleteStatefulSetStrategyType {
+				nextStrategy = apps.StatefulSetUpdateStrategy{Type: tc.strategy}
 			}
 			set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{Type: apps.RecreateStatefulSetStrategyType}
 			other := apps.StatefulSetCondition{Type: "Other", Status: v1.ConditionTrue}
@@ -2497,6 +2505,7 @@ func TestStatefulSetControlSwitchFromRecreate(t *testing.T) {
 				t.Fatalf("expected an active Recreate rollout, got conditions %v", set.Status.Conditions)
 			}
 
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, tc.gateEnabledAfterSwitch)
 			set.Spec.UpdateStrategy = nextStrategy
 			if err := updateStatefulSetControl(set, control, om, assertUpdateInvariants); err != nil {
 				t.Fatal(err)
@@ -2506,7 +2515,7 @@ func TestStatefulSetControlSwitchFromRecreate(t *testing.T) {
 				t.Fatalf("rollout did not converge: %+v", set.Status)
 			}
 			if !reflect.DeepEqual(set.Status.Conditions, []apps.StatefulSetCondition{other}) {
-				t.Errorf("expected only the unrelated condition after switching to %s, got %v", strategy, set.Status.Conditions)
+				t.Errorf("expected only the unrelated condition after switching to %s, got %v", tc.strategy, set.Status.Conditions)
 			}
 		})
 	}
