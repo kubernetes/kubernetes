@@ -38,3 +38,19 @@ func IfOption[T any](ctx context.Context, op operation.Operation, fldPath *field
 	}
 	return nil
 }
+
+// IfInUse conditionally evaluates validator using op.InUse. It calls validator
+// when the in-use state of gateName matches inUse, and returns an internal
+// error if gateName is undefined.
+func IfInUse[T any](ctx context.Context, op operation.Operation, fldPath *field.Path, value, oldValue T,
+	gateName string, inUse bool, validator func(context.Context, operation.Operation, *field.Path, T, T) field.ErrorList,
+) field.ErrorList {
+	active, defined := op.HasInUse(gateName)
+	if !defined {
+		return field.ErrorList{field.InternalError(fldPath, fmt.Errorf("undefined in-use feature gate %q", gateName))}
+	}
+	if active == inUse {
+		return validator(ctx, op, fldPath, value, oldValue)
+	}
+	return nil
+}
