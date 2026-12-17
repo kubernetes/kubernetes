@@ -40,3 +40,12 @@ source code instead.
 
 For more information about the API rules being checked, please refer to
 https://github.com/kubernetes/kube-openapi/tree/master/pkg/generators/rules
+
+## Selector field documentation
+
+`hack/verify-selector-docs.py` checks a convention that the OpenAPI generator
+rules do not cover: every selector field in the versioned API types explicitly
+mentions both a null and an empty selector condition in its comment. The
+convention, the canonical wording and the list of fields that still need it are
+documented in [docs/devel/selector-semantics.md](../../docs/devel/selector-semantics.md)
+and `hack/.selector_docs_failures`.
