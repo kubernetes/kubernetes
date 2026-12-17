@@ -19,6 +19,7 @@ package describe
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"maps"
 	"reflect"
 	"strings"
@@ -2207,7 +2208,7 @@ func TestGetPodsTotalRequests(t *testing.T) {
 	testCases := []struct {
 		name         string
 		pods         *corev1.PodList
-		expectedReqs map[corev1.ResourceName]resource.Quantity
+		expectedReqs corev1.ResourceList
 	}{
 		{
 			name: "test1",
@@ -2273,7 +2274,7 @@ func TestGetPodsTotalRequests(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			reqs, _ := getPodsTotalRequestsAndLimits(testCase.pods)
+			reqs, _ := describeNodePods(testCase.pods.Items, nil, NewPrefixWriter(io.Discard))
 			if !apiequality.Semantic.DeepEqual(reqs, testCase.expectedReqs) {
 				t.Errorf("Expected %v, got %v", testCase.expectedReqs, reqs)
 			}
@@ -6943,6 +6944,27 @@ func TestDescribeNodeWithPodLevelResources(t *testing.T) {
 		if !strings.Contains(out, expected) {
 			t.Errorf("expected to find %q in output: %q", expected, out)
 		}
+	}
+}
+
+func BenchmarkDescribeNodeResource(b *testing.B) {
+	node := &corev1.Node{}
+	node.Status.Allocatable = getResourceList("32", "128Gi")
+	pods := &corev1.PodList{Items: make([]corev1.Pod, 110)}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		pod.Namespace = "default"
+		pod.Name = fmt.Sprintf("worker-%d", i)
+		pod.Spec.Containers = []corev1.Container{{Name: "worker", Resources: corev1.ResourceRequirements{
+			Requests: getResourceList("100m", "128Mi"),
+			Limits:   getResourceList("500m", "512Mi"),
+		}}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "worker", Resources: pod.Spec.Containers[0].Resources.DeepCopy()}}
+	}
+	w := NewPrefixWriter(io.Discard)
+	b.ReportAllocs()
+	for b.Loop() {
+		describeNodeResource(pods, node, w)
 	}
 }
 
