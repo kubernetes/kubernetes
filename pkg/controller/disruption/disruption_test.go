@@ -1909,6 +1909,43 @@ func TestPodEventDuringNamespaceSyncIsNotLost(t *testing.T) {
 	}
 }
 
+// Converted PDB selectors are reused until the PDB's generation changes, which
+// the apiserver does on every spec change, and dropped once the PDB is gone.
+func TestPodEventsUseUpdatedPDBSelector(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	dc, _ := newFakeDisruptionController(ctx)
+
+	pdb, pdbName := newMinAvailablePodDisruptionBudget(t, intstr.FromInt32(1))
+	add(t, dc.pdbStore, pdb)
+
+	pod, _ := newPod(t, "pod")
+	pod.Labels = map[string]string{"foo": "baz"}
+	dc.addPod(logger, pod)
+	drainPodEvents(ctx, dc)
+	if got := getQueuedPDBKeys(t, dc); len(got) != 0 {
+		t.Fatalf("Expected no PDBs to select the pod before the selector change, got %v", got)
+	}
+
+	pdb = pdb.DeepCopy()
+	pdb.Spec.Selector = newSel(map[string]string{"foo": "baz"})
+	pdb.Generation++
+	update(t, dc.pdbStore, pdb)
+	dc.updatePod(logger, pod, pod)
+	drainPodEvents(ctx, dc)
+	if diff := cmp.Diff([]string{pdbName}, getQueuedPDBKeys(t, dc)); diff != "" {
+		t.Fatalf("enqueued PDB keys mismatch (-want,+got):\n%s", diff)
+	}
+
+	if err := dc.pdbStore.Delete(pdb); err != nil {
+		t.Fatalf("Failed to delete PDB: %v", err)
+	}
+	dc.updatePod(logger, pod, pod)
+	drainPodEvents(ctx, dc)
+	if _, ok := dc.pdbSelectors.byNamespace[metav1.NamespaceDefault]; ok {
+		t.Errorf("Expected cached selectors for namespace %q to be dropped once it has no PDBs", metav1.NamespaceDefault)
+	}
+}
+
 // Old labels from a pod update must not displace a live pod with the same
 // labels, or the MultiplePodDisruptionBudgets warning would be skipped for it.
 func TestPendingPodLabelsKeepsLivePodOverOldLabels(t *testing.T) {

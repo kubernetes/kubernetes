@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	appsv1informers "k8s.io/client-go/informers/apps/v1"
@@ -110,10 +111,11 @@ type DisruptionController struct {
 	queue        workqueue.TypedRateLimitingInterface[string]
 	recheckQueue workqueue.TypedDelayingInterface[string]
 
-	// Pod label sets waiting to be matched to PodDisruptionBudgets, and the
-	// namespaces that have any.
+	// Pod label sets waiting to be matched to PodDisruptionBudgets, the
+	// namespaces that have any, and the PDB selectors to match them with.
 	pendingPodLabels  *pendingPodLabels
 	podNamespaceQueue workqueue.TypedRateLimitingInterface[string]
+	pdbSelectors      *pdbSelectorCache
 
 	// pod keys that need to be synced due to a stale DisruptionTarget condition.
 	stalePodDisruptionQueue   workqueue.TypedRateLimitingInterface[string]
@@ -213,6 +215,74 @@ func (p *pendingPodLabels) restore(namespace string, sets map[string]podLabelSet
 	}
 }
 
+// pdbSelector is a PodDisruptionBudget's converted selector. It stays valid
+// while the PDB's generation is unchanged: the apiserver increments the
+// generation on every spec change, but not on status updates.
+type pdbSelector struct {
+	generation int64
+	// selector is nil if the PDB's selector is invalid, so it matches no pods.
+	selector labels.Selector
+}
+
+// pdbSelectorCache holds, per namespace, the converted selectors of the
+// PodDisruptionBudgets in it, so that matching pods to PDBs only converts the
+// selectors of PDBs created or changed since the namespace was last matched.
+type pdbSelectorCache struct {
+	lock        sync.Mutex
+	byNamespace map[string]map[types.UID]pdbSelector
+}
+
+func newPdbSelectorCache() *pdbSelectorCache {
+	return &pdbSelectorCache{byNamespace: map[string]map[types.UID]pdbSelector{}}
+}
+
+// selectors returns the converted selector of each of pdbs, the namespace's
+// current PodDisruptionBudgets, in the same order. It must not be called
+// concurrently for the same namespace.
+func (c *pdbSelectorCache) selectors(namespace string, pdbs []*policy.PodDisruptionBudget) []labels.Selector {
+	c.lock.Lock()
+	cached, ok := c.byNamespace[namespace]
+	if !ok {
+		cached = map[types.UID]pdbSelector{}
+		c.byNamespace[namespace] = cached
+	}
+	c.lock.Unlock()
+
+	// Only the caller for this namespace touches cached, so it is used
+	// without holding the lock.
+	selectors := make([]labels.Selector, len(pdbs))
+	for i, pdb := range pdbs {
+		s, ok := cached[pdb.UID]
+		if !ok || s.generation != pdb.Generation {
+			s = pdbSelector{generation: pdb.Generation}
+			if sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector); err == nil {
+				s.selector = sel
+			}
+			cached[pdb.UID] = s
+		}
+		selectors[i] = s.selector
+	}
+
+	// UIDs are unique, so extra entries can only belong to deleted PDBs.
+	if len(cached) > len(pdbs) {
+		current := sets.New[types.UID]()
+		for _, pdb := range pdbs {
+			current.Insert(pdb.UID)
+		}
+		for uid := range cached {
+			if !current.Has(uid) {
+				delete(cached, uid)
+			}
+		}
+	}
+	if len(cached) == 0 {
+		c.lock.Lock()
+		delete(c.byNamespace, namespace)
+		c.lock.Unlock()
+	}
+	return selectors
+}
+
 func NewDisruptionController(
 	ctx context.Context,
 	podInformer coreinformers.PodInformer,
@@ -279,6 +349,7 @@ func NewDisruptionControllerInternal(ctx context.Context,
 			Name:   "disruption_recheck",
 		}),
 		pendingPodLabels: newPendingPodLabels(),
+		pdbSelectors:     newPdbSelectorCache(),
 		podNamespaceQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{
@@ -933,8 +1004,9 @@ func (dc *DisruptionController) syncStalePodDisruption(ctx context.Context, key 
 }
 
 // syncPodNamespace enqueues the PodDisruptionBudgets selecting each pod label
-// set pending in namespace. Selectors are converted once per call rather than
-// once per pod event, as the conversion dominates in namespaces with many PDBs.
+// set pending in namespace. Selectors come from dc.pdbSelectors rather than
+// being converted per pod event, as the conversion dominates in namespaces
+// with many PDBs.
 func (dc *DisruptionController) syncPodNamespace(ctx context.Context, namespace string) error {
 	logger := klog.FromContext(ctx)
 	pending := dc.pendingPodLabels.popNamespace(namespace)
@@ -947,13 +1019,7 @@ func (dc *DisruptionController) syncPodNamespace(ctx context.Context, namespace 
 		return err
 	}
 
-	selectors := make([]labels.Selector, len(pdbs))
-	for i, pdb := range pdbs {
-		// An invalid selector matches no pods; leaving it nil skips it below.
-		if sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector); err == nil {
-			selectors[i] = sel
-		}
-	}
+	selectors := dc.pdbSelectors.selectors(namespace, pdbs)
 
 	var matched []*policy.PodDisruptionBudget
 	for _, set := range pending {
