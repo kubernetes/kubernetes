@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	workloadbuilder "k8s.io/component-helpers/scheduling/schedulingv1/workloadbuilder"
 	apischeduling "k8s.io/kubernetes/pkg/apis/scheduling"
+	schedulingutil "k8s.io/kubernetes/pkg/controller/util/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 )
 
@@ -117,15 +118,6 @@ func (rsc *ReplicaSetController) getPodGroup(namespace, name string) (*schedulin
 		return nil, nil
 	}
 	return pg, err
-}
-
-func getPodGroupTemplateByName(workload *schedulingv1beta1.Workload, name string) *schedulingv1beta1.PodGroupTemplate {
-	for i := range workload.Spec.PodGroupTemplates {
-		if workload.Spec.PodGroupTemplates[i].Name == name {
-			return &workload.Spec.PodGroupTemplates[i]
-		}
-	}
-	return nil
 }
 
 func podGroupMatchesTemplate(pg *schedulingv1beta1.PodGroup, workloadName, templateName string) bool {
@@ -249,7 +241,7 @@ func (rsc *ReplicaSetController) ensurePodGroupForReplicaSet(ctx context.Context
 	if workload == nil {
 		return nil, fmt.Errorf("workload %s/%s not found yet for replicaset %s", rs.Namespace, workloadName, rs.Name)
 	}
-	template := getPodGroupTemplateByName(workload, templateName)
+	template := schedulingutil.GetPodGroupTemplateByName(workload, templateName)
 	if template == nil {
 		return nil, fmt.Errorf("podgrouptemplate %q not found in workload %s/%s", templateName, rs.Namespace, workloadName)
 	}

@@ -91,54 +91,151 @@ func newPodGroup(name, namespace string, minCount int32, owners ...metav1.OwnerR
 }
 
 func TestEnsurePodGroupForReplicaSet(t *testing.T) {
-	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.GenericWorkload:        true,
-		features.WorkloadWithDeployment: true,
-	})
 	ctx := context.Background()
 
 	rs := newReplicaSet(2, map[string]string{"name": "foo"})
 	rs.Name = "inference-abc123"
-	workload := newWorkload("inference", rs.Namespace, 3)
-	templateName := workload.Spec.PodGroupTemplates[0].Name
-	rs.Annotations = map[string]string{
-		apischeduling.WorkloadNameAnnotation:      workload.Name,
-		apischeduling.GroupTemplateNameAnnotation: templateName,
-	}
-	pgName := workloadbuilder.GeneratePodGroupName(workload.Name, templateName, rs.UID)
+	defaultWorkload := newWorkload("inference", rs.Namespace, 3)
+	defaultTemplate := defaultWorkload.Spec.PodGroupTemplates[0].Name
 
-	ownedPodGroup := func(minCount int32) *schedulingv1beta1.PodGroup {
+	compositeWorkload := func(minCount int32) *schedulingv1beta1.Workload {
+		return &schedulingv1beta1.Workload{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "parent-workload",
+				Namespace: rs.Namespace,
+				UID:       types.UID("parent-wl-uid"),
+			},
+			Spec: schedulingv1beta1.WorkloadSpec{
+				CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+					{
+						Name: "root",
+						CompositePodGroupTemplates: []schedulingv1beta1.CompositePodGroupTemplate{
+							{
+								Name: "sub-group",
+								PodGroupTemplates: []schedulingv1beta1.PodGroupTemplate{{
+									Name: "workers",
+									SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+										Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: minCount},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	ownedPodGroup := func(workloadName, templateName string, minCount int32) *schedulingv1beta1.PodGroup {
+		pgName := workloadbuilder.GeneratePodGroupName(workloadName, templateName, rs.UID)
 		pg := newPodGroup(pgName, rs.Namespace, minCount, *metav1.NewControllerRef(rs, apps.SchemeGroupVersion.WithKind("ReplicaSet")))
-		pg.Spec.WorkloadRef = &schedulingv1beta1.WorkloadReference{WorkloadName: workload.Name, TemplateName: templateName}
+		pg.Spec.WorkloadRef = &schedulingv1beta1.WorkloadReference{WorkloadName: workloadName, TemplateName: templateName}
 		return pg
 	}
 	terminatingPodGroup := func() *schedulingv1beta1.PodGroup {
-		pg := ownedPodGroup(3)
+		pg := ownedPodGroup(defaultWorkload.Name, defaultTemplate, 3)
 		pg.DeletionTimestamp = new(metav1.NewTime(time.Now()))
 		return pg
 	}
 	mismatchedPodGroup := func() *schedulingv1beta1.PodGroup {
+		pgName := workloadbuilder.GeneratePodGroupName(defaultWorkload.Name, defaultTemplate, rs.UID)
 		pg := newPodGroup(pgName, rs.Namespace, 3, *metav1.NewControllerRef(rs, apps.SchemeGroupVersion.WithKind("ReplicaSet")))
 		pg.Spec.WorkloadRef = &schedulingv1beta1.WorkloadReference{WorkloadName: "other", TemplateName: "other"}
 		return pg
 	}
 
 	for _, tc := range []struct {
-		name             string
-		podGroup         *schedulingv1beta1.PodGroup
-		inCache          bool
-		inAPI            bool
-		wantPodGroup     bool
-		wantGangMinCount int32
-		wantErrContains  string
+		name              string
+		workload          *schedulingv1beta1.Workload
+		templateName      string
+		compositePodGroup bool
+		podGroup          *schedulingv1beta1.PodGroup
+		inCache           bool
+		inAPI             bool
+		wantGangMinCount  int32
+		wantErrContains   string
 	}{
-		{name: "creates the PodGroup when none exists", wantPodGroup: true, wantGangMinCount: 3},
-		{name: "returns the cached PodGroup and patches minCount to the template", podGroup: ownedPodGroup(1), inCache: true, inAPI: true, wantPodGroup: true, wantGangMinCount: 3},
-		{name: "surfaces AlreadyExists when the PodGroup is in the API but not the cache", podGroup: ownedPodGroup(3), inAPI: true, wantErrContains: "already exists"},
-		{name: "rejects a terminating PodGroup", podGroup: terminatingPodGroup(), inCache: true, wantErrContains: "is being deleted"},
-		{name: "rejects a PodGroup that references a different workload", podGroup: mismatchedPodGroup(), inCache: true, wantErrContains: "does not reference workload"},
+		{
+			name:             "creates the PodGroup when none exists",
+			wantGangMinCount: 3,
+		},
+		{
+			name:             "returns the cached PodGroup and patches minCount to the template",
+			podGroup:         ownedPodGroup(defaultWorkload.Name, defaultTemplate, 1),
+			inCache:          true,
+			inAPI:            true,
+			wantGangMinCount: 3,
+		},
+		{
+			name:            "surfaces AlreadyExists when the PodGroup is in the API but not the cache",
+			podGroup:        ownedPodGroup(defaultWorkload.Name, defaultTemplate, 3),
+			inAPI:           true,
+			wantErrContains: "already exists",
+		},
+		{
+			name:            "rejects a terminating PodGroup",
+			podGroup:        terminatingPodGroup(),
+			inCache:         true,
+			wantErrContains: "is being deleted",
+		},
+		{
+			name:            "rejects a PodGroup that references a different workload",
+			podGroup:        mismatchedPodGroup(),
+			inCache:         true,
+			wantErrContains: "does not reference workload",
+		},
+		{
+			name:              "creates PodGroup from nested template in composite Workload",
+			workload:          compositeWorkload(4),
+			templateName:      "workers",
+			compositePodGroup: true,
+			wantGangMinCount:  4,
+		},
+		{
+			name:              "patches PodGroup minCount from nested template in composite Workload",
+			workload:          compositeWorkload(7),
+			templateName:      "workers",
+			compositePodGroup: true,
+			podGroup:          ownedPodGroup("parent-workload", "workers", 4),
+			inCache:           true,
+			inAPI:             true,
+			wantGangMinCount:  7,
+		},
+		{
+			name:              "rejects nested template when CompositePodGroup is disabled",
+			workload:          compositeWorkload(4),
+			templateName:      "workers",
+			compositePodGroup: false,
+			wantErrContains:   "not found in workload",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			overrides := featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:        true,
+				features.WorkloadWithDeployment: true,
+				features.CompositePodGroup:      tc.compositePodGroup,
+			}
+			if tc.compositePodGroup {
+				overrides[features.TopologyAwareWorkloadScheduling] = true
+			}
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, overrides)
+
+			workload := tc.workload
+			if workload == nil {
+				workload = defaultWorkload
+			}
+			templateName := tc.templateName
+			if templateName == "" {
+				templateName = defaultTemplate
+			}
+			pgName := workloadbuilder.GeneratePodGroupName(workload.Name, templateName, rs.UID)
+
+			rsCopy := rs.DeepCopy()
+			rsCopy.Annotations = map[string]string{
+				apischeduling.WorkloadNameAnnotation:      workload.Name,
+				apischeduling.GroupTemplateNameAnnotation: templateName,
+			}
+
 			var objs []runtime.Object
 			if tc.podGroup != nil && tc.inAPI {
 				objs = append(objs, tc.podGroup)
@@ -154,7 +251,7 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 				}
 			}
 
-			got, err := rsc.ensurePodGroupForReplicaSet(ctx, rs)
+			got, err := rsc.ensurePodGroupForReplicaSet(ctx, rsCopy)
 			if tc.wantErrContains != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrContains) {
 					t.Fatalf("ensurePodGroupForReplicaSet() error = %v, want error containing %q", err, tc.wantErrContains)
@@ -170,15 +267,15 @@ func TestEnsurePodGroupForReplicaSet(t *testing.T) {
 			if got == nil {
 				t.Fatal("ensurePodGroupForReplicaSet() = nil, want a PodGroup")
 			}
-			stored, err := client.SchedulingV1beta1().PodGroups(rs.Namespace).Get(ctx, pgName, metav1.GetOptions{})
+			stored, err := client.SchedulingV1beta1().PodGroups(rsCopy.Namespace).Get(ctx, pgName, metav1.GetOptions{})
 			if err != nil {
 				t.Fatalf("getting PodGroup %q after ensure: %v", pgName, err)
 			}
-			if !metav1.IsControlledBy(stored, rs) || len(stored.OwnerReferences) != 1 {
-				t.Fatalf("PodGroup ownerReferences = %#v, want a single controller ref to ReplicaSet %q", stored.OwnerReferences, rs.Name)
+			if !metav1.IsControlledBy(stored, rsCopy) || len(stored.OwnerReferences) != 1 {
+				t.Fatalf("PodGroup ownerReferences = %#v, want a single controller ref to ReplicaSet %q", stored.OwnerReferences, rsCopy.Name)
 			}
-			if stored.Spec.WorkloadRef == nil || stored.Spec.WorkloadRef.WorkloadName != workload.Name {
-				t.Fatalf("PodGroup WorkloadRef = %#v, want it to reference Workload %q", stored.Spec.WorkloadRef, workload.Name)
+			if stored.Spec.WorkloadRef == nil || stored.Spec.WorkloadRef.WorkloadName != workload.Name || stored.Spec.WorkloadRef.TemplateName != templateName {
+				t.Fatalf("PodGroup WorkloadRef = %#v, want workload %q template %q", stored.Spec.WorkloadRef, workload.Name, templateName)
 			}
 			if stored.Spec.SchedulingPolicy.Gang == nil || stored.Spec.SchedulingPolicy.Gang.MinCount != tc.wantGangMinCount {
 				t.Fatalf("PodGroup gang policy = %#v, want minCount %d from the Workload template", stored.Spec.SchedulingPolicy.Gang, tc.wantGangMinCount)
