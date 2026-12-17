@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -37,6 +38,235 @@ import (
 	testexec "k8s.io/utils/exec/testing"
 	"k8s.io/utils/ptr"
 )
+
+func fakeBlkid(source string, confirm bool, action testexec.FakeAction) testexec.FakeCommandAction {
+	cmd := &testexec.FakeCmd{RunScript: []testexec.FakeAction{action}}
+	if confirm {
+		return makeFakeCmd(cmd, "blkid", "-p", "-D", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "--", source)
+	}
+	return makeFakeCmd(cmd, "blkid", "-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", source)
+}
+
+func TestFormatConfirmationRefusals(t *testing.T) {
+	noSignature := testexec.FakeExitError{Status: 2}
+	blank := makeFakeOutput("", noSignature)
+	for _, tc := range []struct {
+		name          string
+		first, second testexec.FakeAction
+	}{
+		{"output on exit 2", makeFakeOutput("unavailable", noSignature), nil},
+		{"empty type", makeFakeOutput("TYPE=\n", nil), nil},
+		{"conflicting types", makeFakeOutput("TYPE=ext4\nTYPE=xfs\n", nil), nil},
+		{"conflicting device names", makeFakeOutput("DEVNAME=/dev/a\nDEVNAME=/dev/b\n", nil), nil},
+		{"conflicting partition entries", makeFakeOutput("PART_ENTRY_TYPE=0x83\nPART_ENTRY_TYPE=0x82\n", nil), nil},
+		{"first exit 8", makeFakeOutput("", testexec.FakeExitError{Status: 8}), nil},
+		{"missing blkid", makeFakeOutput("", utilexec.ErrExecutableNotFound), nil},
+		{"second stdout on exit 2", blank, makeFakeOutput("unavailable", noSignature)},
+		{"second empty success", blank, makeFakeOutput("", nil)},
+		{"second probe failed", blank, makeFakeOutput("", unix.EIO)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "disk")
+			if err := os.WriteFile(path, make([]byte, 4096), 0600); err != nil {
+				t.Fatal(err)
+			}
+			exec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
+				fakeBlkid(path, false, tc.first),
+			}}
+			if tc.second != nil {
+				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, true, tc.second))
+			}
+			checkFormatRefused(t, path, exec)
+		})
+	}
+}
+
+func TestFormatProbeStderr(t *testing.T) {
+	const denied = "blkid: error: /dev/foo: Permission denied"
+	for _, tc := range []struct {
+		name    string
+		confirm bool
+		stderr  string
+		err     error
+	}{
+		{"tag on stderr", false, "TYPE=ext4", nil},
+		{"first probe denied", false, denied, testexec.FakeExitError{Status: 2}},
+		{"second probe denied", true, denied, testexec.FakeExitError{Status: 2}},
+		{"unsupported D", true, "unknown option -D", testexec.FakeExitError{Status: 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "disk")
+			if err := os.WriteFile(path, make([]byte, 4096), 0600); err != nil {
+				t.Fatal(err)
+			}
+			exec := &testexec.FakeExec{ExactOrder: true}
+			if tc.confirm {
+				blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
+				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, false, blank))
+			}
+			exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, tc.confirm, func() ([]byte, []byte, error) {
+				return nil, []byte(tc.stderr + "\n"), tc.err
+			}))
+			err := checkFormatRefused(t, path, exec)
+			assert.ErrorContains(t, err, tc.stderr)
+			if tc.err != nil {
+				assert.ErrorContains(t, err, tc.err.Error())
+			}
+		})
+	}
+}
+
+func TestFormatDeviceChangesDuringProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		initialSize int
+		change      func(string) error
+	}{
+		{"zero capacity", 0, nil},
+		{"path replaced", 4096, func(path string) error {
+			if err := os.Rename(path, path+".old"); err != nil {
+				return err
+			}
+			return os.WriteFile(path, make([]byte, 4096), 0600)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "disk")
+			if err := os.WriteFile(path, make([]byte, tc.initialSize), 0600); err != nil {
+				t.Fatal(err)
+			}
+			blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
+			exec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
+				fakeBlkid(path, false, blank),
+			}}
+			if tc.change != nil {
+				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, true, func() ([]byte, []byte, error) {
+					if err := tc.change(path); err != nil {
+						t.Fatal(err)
+					}
+					return blank()
+				}))
+			}
+			checkFormatRefused(t, path, exec)
+		})
+	}
+}
+
+func checkFormatRefused(t *testing.T, path string, exec *testexec.FakeExec) error {
+	t.Helper()
+	fakeMount := NewFakeMounter(nil)
+	mounter := NewSafeFormatAndMount(fakeMount, exec)
+	err := mounter.FormatAndMount(path, t.TempDir(), "ext4", nil)
+	if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+		t.Fatalf("got %v, want GetDiskFormatFailed", err)
+	}
+	if len(fakeMount.MountPoints) != 0 || exec.CommandCalls != len(exec.CommandScript) {
+		t.Fatalf("got %d mounts and %d commands, want no mounts and %d commands", len(fakeMount.MountPoints), exec.CommandCalls, len(exec.CommandScript))
+	}
+	return err
+}
+
+func TestFormatMissingPathRetry(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "disk")
+	fakeMount := NewFakeMounter(nil)
+	fakeExec := &testexec.FakeExec{ExactOrder: true}
+	mounter := &SafeFormatAndMount{Interface: fakeMount, Exec: fakeExec}
+	err := mounter.FormatAndMount(source, t.TempDir(), "ext4", nil)
+	if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+		t.Fatalf("missing path returned %v, want GetDiskFormatFailed", err)
+	}
+	if fakeExec.CommandCalls != 0 {
+		t.Fatalf("ran %d commands for a missing path", fakeExec.CommandCalls)
+	}
+	if err := os.WriteFile(source, make([]byte, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fsck := &testexec.FakeCmd{CombinedOutputScript: []testexec.FakeAction{makeFakeOutput("", nil)}}
+	fakeExec.CommandScript = append(fakeExec.CommandScript,
+		fakeBlkid(source, false, makeFakeOutput("TYPE=ext4\n", nil)),
+		makeFakeCmd(fsck, "fsck", "-a", source),
+	)
+	if err := mounter.FormatAndMount(source, t.TempDir(), "ext4", nil); err != nil {
+		t.Fatalf("retry did not mount recovered filesystem: %v", err)
+	}
+	if len(fakeMount.MountPoints) != 1 || fakeMount.MountPoints[0].Device != source || fakeExec.CommandCalls != len(fakeExec.CommandScript) {
+		t.Fatalf("retry: mounts %v, %d commands", fakeMount.MountPoints, fakeExec.CommandCalls)
+	}
+}
+
+func TestFormatReadOnlyDoesNotConfirm(t *testing.T) {
+	for _, sensitive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sensitive=%t", sensitive), func(t *testing.T) {
+			source := filepath.Join(t.TempDir(), "absent")
+			fakeExec := &testexec.FakeExec{ExactOrder: true}
+			fakeExec.CommandScript = []testexec.FakeCommandAction{fakeBlkid(source, false, makeFakeOutput("", testexec.FakeExitError{Status: 2}))}
+			mounter := NewSafeFormatAndMount(NewFakeMounter(nil), fakeExec)
+			var err error
+			if sensitive {
+				err = mounter.FormatAndMountSensitive(source, t.TempDir(), "ext4", nil, []string{"ro"})
+			} else {
+				err = mounter.FormatAndMount(source, t.TempDir(), "ext4", []string{"ro"})
+			}
+			if mountErr, ok := err.(MountError); !ok || mountErr.Type != UnformattedReadOnly {
+				t.Fatalf("got %v, want UnformattedReadOnly", err)
+			}
+			if fakeExec.CommandCalls != 1 {
+				t.Fatalf("read-only attempt ran %d commands", fakeExec.CommandCalls)
+			}
+		})
+	}
+}
+
+func TestFormatIdentityAfterSlotWait(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first")
+	second := filepath.Join(dir, "second")
+	link := filepath.Join(dir, "disk")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, make([]byte, 4096), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(first, link); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	cmd := &testexec.FakeCmd{}
+	cmd.RunScript = []testexec.FakeAction{func() ([]byte, []byte, error) {
+		close(entered)
+		return nil, nil, &testexec.FakeExitError{Status: 2}
+	}}
+	fakeExec := &testexec.FakeExec{ExactOrder: true}
+	fakeExec.CommandScript = []testexec.FakeCommandAction{makeFakeCmd(cmd, "blkid", "-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", link)}
+	fakeMount := NewFakeMounter(nil)
+	mounter := NewSafeFormatAndMount(fakeMount, fakeExec, WithMaxConcurrentFormat(1, time.Minute))
+	mounter.formatSem <- struct{}{}
+	result := make(chan error, 1)
+	target := t.TempDir()
+	go func() { result <- mounter.FormatAndMount(link, target, "ext4", nil) }()
+	<-entered
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(second, link); err != nil {
+		t.Fatal(err)
+	}
+	<-mounter.formatSem
+	err := <-result
+	if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+		t.Fatalf("retargeted path returned %v, want GetDiskFormatFailed", err)
+	}
+	if fakeExec.CommandCalls != 1 || len(fakeMount.MountPoints) != 0 {
+		t.Fatalf("retargeted path ran %d commands, mounted %d times", fakeExec.CommandCalls, len(fakeMount.MountPoints))
+	}
+	// The refused attempt must not keep the slot indefinitely.
+	select {
+	case mounter.formatSem <- struct{}{}:
+		<-mounter.formatSem
+	case <-time.After(time.Second):
+		t.Fatal("format slot not released")
+	}
+}
 
 func TestReadProcMountsFrom(t *testing.T) {
 	successCase := `/dev/0 /path/to/0 type0 flags 0 0
@@ -685,166 +915,145 @@ func TestCheckUmountError(t *testing.T) {
 	}
 }
 
-// TODO https://github.com/kubernetes/kubernetes/pull/117539#discussion_r1181873355
 func TestFormatConcurrency(t *testing.T) {
-	const (
-		formatCount    = 5
-		fstype         = "ext4"
-		output         = "complete"
-		defaultTimeout = 1 * time.Minute
-	)
-
-	tests := []struct {
-		desc    string
-		max     int
-		timeout time.Duration
-	}{
-		{
-			max: 2,
-		},
-		{
-			max: 3,
-		},
-		{
-			max: 4,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(fmt.Sprintf("max=%d,timeout=%s", tc.max, tc.timeout.String()), func(t *testing.T) {
-			if tc.timeout == 0 {
-				tc.timeout = defaultTimeout
-			}
-
-			var concurrent int
-			var mu sync.Mutex
-			witness := make(chan struct{})
-
-			exec := &testexec.FakeExec{}
-			for i := 0; i < formatCount; i++ {
-				exec.CommandScript = append(exec.CommandScript, makeFakeCommandAction(output, nil, func() {
-					mu.Lock()
-					concurrent++
-					mu.Unlock()
-
-					<-witness
-
-					mu.Lock()
-					concurrent--
-					mu.Unlock()
-				}))
-			}
-			mounter := NewSafeFormatAndMount(nil, exec, WithMaxConcurrentFormat(tc.max, tc.timeout))
-
-			// we run max+1 goroutines and block the command execution
-			// only max goroutine should be running and the additional one should wait
-			// for one to be released
-			for i := 0; i < tc.max+1; i++ {
-				go func() {
-					_, err := mounter.format(fstype, nil)
-					if err != nil {
-						t.Errorf("format(%q): %v", fstype, err)
-					}
-				}()
-			}
-
-			// wait for all goorutines to be scheduled
-			time.Sleep(100 * time.Millisecond)
-
-			mu.Lock()
-			if concurrent != tc.max {
-				t.Errorf("SafeFormatAndMount.format() got concurrency: %d, want: %d", concurrent, tc.max)
-			}
-			mu.Unlock()
-
-			// signal the commands to finish the goroutines, this will allow the command
-			// that is pending to be executed
-			for i := 0; i < tc.max; i++ {
-				witness <- struct{}{}
-			}
-
-			// wait for all goroutines to acquire the lock and decrement the counter
-			time.Sleep(100 * time.Millisecond)
-
-			mu.Lock()
-			if concurrent != 1 {
-				t.Errorf("SafeFormatAndMount.format() got concurrency: %d, want: 1", concurrent)
-			}
-			mu.Unlock()
-
-			// signal the pending command to finish, no more command should be running
-			close(witness)
-
-			// wait a few for the last goroutine to acquire the lock and decrements the counter down to zero
-			time.Sleep(10 * time.Millisecond)
-
-			mu.Lock()
-			if concurrent != 0 {
-				t.Errorf("SafeFormatAndMount.format() got concurrency: %d, want: 0", concurrent)
-			}
-			mu.Unlock()
+	for _, max := range []int{2, 3, 4} {
+		t.Run(fmt.Sprintf("max=%d", max), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testFormatSlots(t, max, false)
+			})
 		})
 	}
 }
 
-// TODO https://github.com/kubernetes/kubernetes/pull/117539#discussion_r1181873355
 func TestFormatTimeout(t *testing.T) {
-	const (
-		formatCount    = 5
-		fstype         = "ext4"
-		output         = "complete"
-		maxConcurrency = 4
-		timeout        = 200 * time.Millisecond
-	)
+	synctest.Test(t, func(t *testing.T) {
+		testFormatSlots(t, 1, true)
+	})
+}
 
-	var concurrent int
-	var mu sync.Mutex
-	witness := make(chan struct{})
+func testFormatSlots(t *testing.T, max int, expire bool) {
+	const timeout = time.Minute
+	fakeExec := &testexec.FakeExec{ExactOrder: true}
+	fakeMount := NewFakeMounter(nil)
+	mounter := NewSafeFormatAndMount(fakeMount, fakeExec, WithMaxConcurrentFormat(max, timeout))
+	started := make(chan struct{}, max+1)
+	release := make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	defer releaseAll()
+	blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
 
-	exec := &testexec.FakeExec{}
-	for i := 0; i < formatCount; i++ {
-		exec.CommandScript = append(exec.CommandScript, makeFakeCommandAction(output, nil, func() {
-			mu.Lock()
-			concurrent++
-			mu.Unlock()
-
-			<-witness
-
-			mu.Lock()
-			concurrent--
-			mu.Unlock()
-		}))
+	// Start each mount only once the preceding call has blocked in mkfs.
+	start := func() <-chan error {
+		dir := t.TempDir()
+		source := filepath.Join(dir, "disk")
+		if err := os.WriteFile(source, make([]byte, 4096), 0600); err != nil {
+			t.Fatal(err)
+		}
+		mkfs := &testexec.FakeCmd{CombinedOutputScript: []testexec.FakeAction{
+			func() ([]byte, []byte, error) {
+				started <- struct{}{}
+				<-release
+				return nil, nil, nil
+			},
+		}}
+		fakeExec.CommandScript = append(fakeExec.CommandScript,
+			fakeBlkid(source, false, blank),
+			fakeBlkid(source, true, blank),
+			makeFakeCmd(mkfs, "mkfs.ext4", "-F", "-m0", source),
+		)
+		done := make(chan error, 1)
+		go func() { done <- mounter.FormatAndMount(source, dir, "ext4", nil) }()
+		synctest.Wait()
+		return done
 	}
-	mounter := NewSafeFormatAndMount(nil, exec, WithMaxConcurrentFormat(maxConcurrency, timeout))
 
-	for i := 0; i < maxConcurrency+1; i++ {
-		go func() {
-			_, err := mounter.format(fstype, nil)
-			if err != nil {
-				t.Errorf("format(%q): %v", fstype, err)
-			}
-		}()
+	var pending []<-chan error
+	for range max {
+		pending = append(pending, start())
 	}
-
-	// wait a bit more than the configured timeout
-	time.Sleep(timeout + 100*time.Millisecond)
-
-	mu.Lock()
-	if concurrent != maxConcurrency+1 {
-		t.Errorf("SafeFormatAndMount.format() got concurrency: %d, want: %d", concurrent, maxConcurrency+1)
+	if len(started) != max {
+		t.Fatalf("got %d formatters, want %d", len(started), max)
 	}
-	mu.Unlock()
-
-	// signal the pending commands to finish
-	close(witness)
-	// wait for all goroutines to acquire the lock and decrement the counter
-	time.Sleep(100 * time.Millisecond)
-
-	mu.Lock()
-	if concurrent != 0 {
-		t.Errorf("SafeFormatAndMount.format() got concurrency: %d, want: 0", concurrent)
+	waiting := start()
+	if len(started) != max {
+		t.Fatalf("queued mount exceeded the limit of %d formatters", max)
 	}
-	mu.Unlock()
+	if expire {
+		time.Sleep(timeout)
+	} else {
+		release <- struct{}{}
+	}
+	synctest.Wait()
+	if len(started) != max+1 {
+		t.Fatalf("queued mount did not reach mkfs after slot release, got %d formatters", len(started))
+	}
+	if expire && len(fakeMount.MountPoints) != 0 {
+		t.Fatal("formatter completed before being released")
+	}
+	releaseAll()
+	for _, done := range append(pending, waiting) {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fakeMount.MountPoints) != max+1 {
+		t.Fatalf("got %d mounts, want %d", len(fakeMount.MountPoints), max+1)
+	}
+}
+
+func TestFormatSignatureAfterSlotWait(t *testing.T) {
+	for _, signature := range []string{"TYPE=ext4", "PTTYPE=gpt"} {
+		t.Run(signature, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				source := filepath.Join(t.TempDir(), "disk")
+				if err := os.WriteFile(source, make([]byte, 4096), 0600); err != nil {
+					t.Fatal(err)
+				}
+				blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
+				fakeExec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
+					fakeBlkid(source, false, blank),
+					fakeBlkid(source, true, makeFakeOutput(signature+"\n", nil)),
+				}}
+				fakeMount := NewFakeMounter(nil)
+				mounter := NewSafeFormatAndMount(fakeMount, fakeExec, WithMaxConcurrentFormat(1, time.Minute))
+				mounter.formatSem <- struct{}{}
+				done := make(chan error, 1)
+				target := t.TempDir()
+				go func() { done <- mounter.FormatAndMount(source, target, "ext4", nil) }()
+				synctest.Wait()
+				if fakeExec.CommandCalls != 1 {
+					t.Errorf("expected one probe while queued, got %d commands", fakeExec.CommandCalls)
+				}
+				<-mounter.formatSem
+				err := <-done
+				if mountErr, ok := err.(MountError); !ok || mountErr.Type != GetDiskFormatFailed {
+					t.Fatalf("new signature returned %v, want GetDiskFormatFailed", err)
+				}
+				synctest.Wait()
+				if fakeExec.CommandCalls != 2 || len(fakeMount.MountPoints) != 0 {
+					t.Fatalf("after refusal: %d commands, %d mounts", fakeExec.CommandCalls, len(fakeMount.MountPoints))
+				}
+
+				next := filepath.Join(t.TempDir(), "blank")
+				if err := os.WriteFile(next, make([]byte, 4096), 0600); err != nil {
+					t.Fatal(err)
+				}
+				mkfs := &testexec.FakeCmd{CombinedOutputScript: []testexec.FakeAction{makeFakeOutput("", nil)}}
+				fakeExec.CommandScript = append(fakeExec.CommandScript,
+					fakeBlkid(next, false, blank),
+					fakeBlkid(next, true, blank),
+					makeFakeCmd(mkfs, "mkfs.ext4", "-F", "-m0", next),
+				)
+				start := time.Now()
+				if err := mounter.FormatAndMount(next, target, "ext4", nil); err != nil {
+					t.Fatal(err)
+				}
+				if time.Since(start) != 0 || mkfs.CombinedOutputCalls != 1 {
+					t.Fatal("next mount should format immediately after refusal")
+				}
+			})
+		})
+	}
 }
 
 // Replicate some types found in "golang.org/x/exp/constraints"

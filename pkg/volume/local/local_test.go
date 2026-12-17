@@ -34,6 +34,7 @@ import (
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
 	"k8s.io/mount-utils"
+	utilexec "k8s.io/utils/exec"
 	testingexec "k8s.io/utils/exec/testing"
 )
 
@@ -258,7 +259,29 @@ func TestBlockDeviceGlobalPathAndMountDevice(t *testing.T) {
 	tmpBlockDir, plug := getDeviceMountablePluginWithBlockPath(t, true)
 	defer os.RemoveAll(tmpBlockDir)
 
-	dm, err := plug.newDeviceMounterInternal(plug.host.(volume.KubeletVolumeHost), plug.host.GetMounter(), &testingexec.FakeExec{DisableScripts: true})
+	// The fake block device is a directory; report an existing filesystem so
+	// this path test does not attempt to format it.
+	blkid := &testingexec.FakeCmd{}
+	blkid.RunScript = []testingexec.FakeAction{func() ([]byte, []byte, error) {
+		return []byte("TYPE=ext4\n"), nil, nil
+	}}
+	fsck := &testingexec.FakeCmd{}
+	fsck.CombinedOutputScript = []testingexec.FakeAction{func() ([]byte, []byte, error) {
+		return nil, nil, nil
+	}}
+	fakeExec := &testingexec.FakeExec{ExactOrder: true}
+	fakeExec.CommandScript = []testingexec.FakeCommandAction{
+		func(string, ...string) utilexec.Cmd {
+			return testingexec.InitFakeCmd(blkid, "blkid", "-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", tmpBlockDir)
+		},
+		func(string, ...string) utilexec.Cmd {
+			return testingexec.InitFakeCmd(fsck, "fsck", "-a", tmpBlockDir)
+		},
+	}
+	if runtime.GOOS != "linux" {
+		fakeExec.DisableScripts = true
+	}
+	dm, err := plug.newDeviceMounterInternal(plug.host.(volume.KubeletVolumeHost), plug.host.GetMounter(), fakeExec)
 	if err != nil {
 		t.Errorf("Failed to make a new device mounter: %v", err)
 	}
