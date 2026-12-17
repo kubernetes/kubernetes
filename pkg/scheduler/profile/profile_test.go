@@ -23,6 +23,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+
 	v1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -356,6 +359,8 @@ func TestFrameworkForPod(t *testing.T) {
 
 func TestFrameworkForPodGroup(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cfgs := []config.KubeSchedulerProfile{
 		{
 			SchedulerName: v1.DefaultSchedulerName,
@@ -385,6 +390,14 @@ func TestFrameworkForPodGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMap() error = %v", err)
 	}
+	defer func() {
+		if m != nil {
+			err := m.Close()
+			if err != nil {
+				t.Errorf("error closing map: %v", err)
+			}
+		}
+	}()
 
 	successTests := []struct {
 		name            string
@@ -460,16 +473,19 @@ func TestFrameworkForPodGroup(t *testing.T) {
 	errorTests := []struct {
 		name         string
 		podGroupInfo fwk.PodGroupInfo
+		wantErr      string
 	}{
 		{
 			name:         "nil pod group returns error",
 			podGroupInfo: nil,
+			wantErr:      "pod group is nil",
 		},
 		{
 			name: "empty pod group returns error",
 			podGroupInfo: &framework.PodGroupInfo{
 				GenericPodGroup: fwk.NewGenericPodGroup(&schedulingv1beta1.PodGroup{}),
 			},
+			wantErr: "no unscheduled pods in pod group",
 		},
 		{
 			name: "unknown scheduler name returns error",
@@ -479,14 +495,15 @@ func TestFrameworkForPodGroup(t *testing.T) {
 					{Spec: v1.PodSpec{SchedulerName: "non-existent"}},
 				},
 			},
+			wantErr: `profile not found for scheduler name "non-existent"`,
 		},
 	}
 
 	for _, tt := range errorTests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := m.FrameworkForPodGroup(tt.podGroupInfo)
-			if err == nil {
-				t.Fatalf("FrameworkForPodGroup() = %v, want error", got)
+			if err := checkErr(err, tt.wantErr); err != nil {
+				t.Fatalf("FrameworkForPodGroup() %v", err)
 			}
 			if got != nil {
 				t.Errorf("FrameworkForPodGroup() returned non-nil framework %v on error", got)
@@ -553,6 +570,7 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 		name        string
 		cfgs        []config.KubeSchedulerProfile
 		wantCreated int
+		wantErr     error
 	}{
 		{
 			name: "later profile fails during plugin init",
@@ -573,6 +591,7 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 				},
 			},
 			wantCreated: 1,
+			wantErr:     errInit,
 		},
 		{
 			name: "duplicate profile name fails during validation",
@@ -593,6 +612,7 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 				},
 			},
 			wantCreated: 2,
+			wantErr:     cmpopts.AnyError,
 		},
 	}
 
@@ -616,8 +636,8 @@ func TestNewMapClosesProfilesOnInitError(t *testing.T) {
 			}
 
 			m, err := NewMap(ctx, tc.cfgs, reg, nilRecorderFactory)
-			if err == nil {
-				t.Fatalf("NewMap() succeeded, want error")
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("NewMap() error mismatch (-want +got):\n%s", diff)
 			}
 			if m != nil {
 				t.Errorf("NewMap() returned non-nil map on error")

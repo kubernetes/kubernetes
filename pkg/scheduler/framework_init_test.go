@@ -19,9 +19,11 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"go.uber.org/goleak"
 
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -92,10 +94,13 @@ func TestFrameworkComponentsWaitForHandlersSync(t *testing.T) {
 
 			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
-			defer cancel()
 
 			client := fake.NewClientset(deviceClass, claim, slice)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			t.Cleanup(func() {
+				cancel()
+				informerFactory.Shutdown()
+			})
 
 			comps, err := NewFrameworkComponents(ctx, client, informerFactory)
 			if err != nil {
@@ -145,7 +150,6 @@ func TestFrameworkComponentsWaitForHandlersSync(t *testing.T) {
 func TestNewFrameworkMapDRAIsolation(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	claimUID := types.UID("claim-uid-1")
 	claim := st.MakeResourceClaim().
@@ -157,6 +161,10 @@ func TestNewFrameworkMapDRAIsolation(t *testing.T) {
 
 	client := fake.NewClientset(claim)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	t.Cleanup(func() {
+		cancel()
+		informerFactory.Shutdown()
+	})
 
 	const secondSchedulerName = "second-scheduler"
 	comps, err := NewFrameworkComponents(
@@ -298,7 +306,6 @@ func TestNewFrameworkMapCustomDRAManagerOverride(t *testing.T) {
 func TestNewFrameworkMapPostStartMultiSnapshot(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	claimUID := types.UID("claim-uid-post-start")
 	claim := st.MakeResourceClaim().
@@ -310,6 +317,10 @@ func TestNewFrameworkMapPostStartMultiSnapshot(t *testing.T) {
 
 	client := fake.NewClientset(claim)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	t.Cleanup(func() {
+		cancel()
+		informerFactory.Shutdown()
+	})
 
 	// Use default profiles (including DynamicResources and NodeVolumeLimits) so
 	// plugin informer and indexer registration is exercised across pre- and post-Start calls.
@@ -500,11 +511,24 @@ func TestNewFrameworkComponentsDeviceClassHandlerError(t *testing.T) {
 	informerFactory.StartWithContext(stoppedCtx)
 	informerFactory.Shutdown()
 
+	ignoreCurrent := goleak.IgnoreCurrent()
+
 	comps, err := NewFrameworkComponents(ctx, client, informerFactory)
-	if err == nil {
-		t.Fatalf("NewFrameworkComponents() succeeded, want DeviceClasses handler error")
+	if err == nil || !strings.Contains(err.Error(), "DeviceClass extendedResourceCache") {
+		t.Fatalf("NewFrameworkComponents() error = %v, want error containing %q", err, "DeviceClass extendedResourceCache")
 	}
 	if comps != nil {
 		t.Errorf("NewFrameworkComponents() returned non-nil components on error")
+	}
+
+	// Verify resourceSliceTracker goroutines were stopped before ctx is canceled;
+	// ignore only the goroutines that are intentionally tied to ctx
+	// (MetricAsyncRecorder and scheduler cache metrics loop).
+	if err := goleak.Find(
+		ignoreCurrent,
+		goleak.IgnoreAnyFunction("k8s.io/kubernetes/pkg/scheduler/metrics.(*MetricAsyncRecorder).run"),
+		goleak.IgnoreAnyFunction("k8s.io/apimachinery/pkg/util/wait.JitterUntil"),
+	); err != nil {
+		t.Errorf("unexpected goroutine leak after NewFrameworkComponents error (resourceSliceTracker not stopped?): %v", err)
 	}
 }

@@ -105,6 +105,8 @@ func (m Map) FrameworkForPod(pod *v1.Pod) (framework.Framework, error) {
 // FrameworkForPodGroup returns the framework registered for the pod group's
 // scheduler name, determined from its first unscheduled pod. An empty
 // scheduler name falls back to the default scheduler, matching FrameworkForPod.
+//
+// Note that FrameworkForPodGroup does not validate the pod group's hierarchy.
 func (m Map) FrameworkForPodGroup(podGroupInfo fwk.PodGroupInfo) (framework.Framework, error) {
 	if podGroupInfo == nil {
 		return nil, errors.New("pod group is nil")
