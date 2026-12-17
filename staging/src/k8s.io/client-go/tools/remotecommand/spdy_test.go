@@ -184,6 +184,35 @@ func TestSPDYExecutorStream(t *testing.T) {
 	}
 }
 
+func TestSPDYStreamWithContextWaitsForStdoutWrite(t *testing.T) {
+	stop := make(chan struct{})
+	server := newTestHTTPServer(func(stdin io.Reader, stdout, stderr io.WriteCloser, tty bool, resize <-chan TerminalSize) error {
+		for {
+			select {
+			case <-stop:
+				return nil
+			default:
+			}
+			if _, err := stdout.Write([]byte("x")); err != nil {
+				return nil
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}, &StreamOptions{Stdout: &bytes.Buffer{}})
+	defer server.Close()
+	defer close(stop)
+
+	uri, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec, err := NewSPDYExecutor(&rest.Config{Host: uri.Host}, "POST", uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStreamWithContextWaitsForStdoutWrite(t, exec)
+}
+
 // TestSPDYExecutorNonZeroExitCode verifies SPDY v4 status-stream non-zero exit
 // code handling remains compatible with CRI streaming servers.
 func TestSPDYExecutorNonZeroExitCode(t *testing.T) {

@@ -46,8 +46,19 @@ type Executor interface {
 	// transport any non-nil stream to a remote system, and return an error if a problem
 	// occurs. If tty is set, the stderr stream is not used (raw TTY manages stdout and
 	// stderr over the stdout stream).
-	// The context controls the entire lifetime of stream execution.
+	//
+	// When the context ends, the connection is closed and the call returns ctx.Err()
+	// without waiting for a plain io.Writer. Waiting for that Write would hang the
+	// call if it blocks. Stdout and Stderr that implement ContextWriter are not used
+	// after the call returns.
 	StreamWithContext(ctx context.Context, options StreamOptions) error
+}
+
+// ContextWriter is an optional interface for StreamOptions.Stdout and Stderr.
+// StreamWithContext passes its context to WriteContext and does not return until
+// that call returns. WriteContext must return when the context ends.
+type ContextWriter interface {
+	WriteContext(ctx context.Context, p []byte) (int, error)
 }
 
 type streamCreator interface {

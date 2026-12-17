@@ -144,6 +144,15 @@ func (e *spdyStreamExecutor) newConnectionAndStream(ctx context.Context, options
 // StreamWithContext opens a protocol streamer to the server and streams until a client closes
 // the connection or the server disconnects or the context is done.
 func (e *spdyStreamExecutor) StreamWithContext(ctx context.Context, options StreamOptions) error {
+	if ctx == nil {
+		return fmt.Errorf("error creating request: net/http: nil Context")
+	}
+	cancelWrites, waitWrites := prepareContextWriters(ctx, &options)
+	defer func() {
+		cancelWrites()
+		waitWrites()
+	}()
+
 	conn, streamer, err := e.newConnectionAndStream(ctx, options)
 	if err != nil {
 		return err
