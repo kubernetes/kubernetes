@@ -66,7 +66,7 @@ func TestDefaultBinder(t *testing.T) {
 			}
 			for name, tc := range tests {
 				t.Run(name, func(t *testing.T) {
-					pod, err := schedulerutils.CreatePausePodWithResource(testCtx.Client(), "fixed-name", testCtx.Namespace(), nil)
+					pod, err := schedulerutils.CreatePausePodWithResource(testCtx, "fixed-name", nil, false)
 					if err != nil {
 						t.Fatalf("Failed to create pod: %v", err)
 					}

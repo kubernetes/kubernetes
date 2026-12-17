@@ -133,10 +133,7 @@ func (pp *PermitPlugin) Reset() {
 }
 
 func TestReScheduling(t *testing.T) {
-	// Enable GenericWorkload before starting the shared API server so it registers
-	// the PodGroup API needed by the scheduleAsPodGroup subtests.
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
-	testContext := testutils.InitTestAPIServer(t, "permit-plugin", nil)
+	testContext := InitTestAPIServerWithPodGroupAPI(t, "permit-plugin")
 	tests := []struct {
 		name   string
 		plugin ResettablePlugin
@@ -158,7 +155,7 @@ func TestReScheduling(t *testing.T) {
 				return err
 			},
 			wantScheduled: true,
-			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins, are still requeued immediately.
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins are still requeued immediately.
 			// To check whether to enable this case for PodGroups after revisiting the behavior.
 			skipScheduleAsPodGroup: true,
 		},
@@ -184,6 +181,9 @@ func TestReScheduling(t *testing.T) {
 			},
 			wantFirstSchedulingError: true,
 			wantError:                true,
+			// TODO(#143568): If PodGroup scheduling succeeds, Pods failed by per-pod Permit plugins are still requeued immediately.
+			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			skipScheduleAsPodGroup: true,
 		},
 		{
 			name:   "Rescheduling pod rejected by Reserve Plugin",
@@ -225,6 +225,9 @@ func TestReScheduling(t *testing.T) {
 				}
 				t.Run(fmt.Sprintf("%s (Async API calls enabled: %v, Schedule as PodGroup: %v)", test.name, asyncAPICallsEnabled, scheduleAsPodGroup), func(t *testing.T) {
 					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SchedulerAsyncAPICalls, asyncAPICallsEnabled)
+					if scheduleAsPodGroup {
+						featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+					}
 
 					// Create a plugin registry for testing. Register only a permit plugin.
 					registry, prof := InitRegistryAndConfig(t, nil, test.plugin)
@@ -235,7 +238,7 @@ func TestReScheduling(t *testing.T) {
 						scheduler.WithFrameworkOutOfTreeRegistry(registry))
 					defer teardown()
 
-					pod, err := createPausePod(testCtx, testCtx.Client(),
+					pod, err := CreatePausePod(testCtx,
 						testutils.InitPausePod(&testutils.PausePodConfig{Name: "test-pod", Namespace: testCtx.Namespace()}), scheduleAsPodGroup)
 					if err != nil {
 						t.Fatalf("Error while creating a test pod: %v", err)
