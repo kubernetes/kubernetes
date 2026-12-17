@@ -1130,6 +1130,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "1.35"
+- name: KubeletEphemeralStorageResourceMetrics
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "1.39"
 - name: KubeletFineGrainedAuthz
   versionedSpecs:
   - default: false

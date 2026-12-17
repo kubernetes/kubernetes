@@ -25,8 +25,11 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics/testutil"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
+	"k8s.io/kubernetes/pkg/features"
 	summaryprovidertest "k8s.io/kubernetes/pkg/kubelet/server/stats/testing"
 	"k8s.io/utils/ptr"
 )
@@ -47,17 +50,20 @@ func TestCollectResourceMetrics(t *testing.T) {
 		"container_memory_working_set_bytes",
 		"container_swap_usage_bytes",
 		"container_swap_limit_bytes",
+		"container_ephemeral_storage_usage_bytes",
 		"container_start_time_seconds",
 		"pod_cpu_usage_seconds_total",
 		"pod_memory_working_set_bytes",
 		"pod_swap_usage_bytes",
+		"pod_ephemeral_storage_usage_bytes",
 	}
 
 	tests := []struct {
-		name            string
-		summary         *statsapi.Summary
-		summaryErr      error
-		expectedMetrics string
+		name                    string
+		summary                 *statsapi.Summary
+		summaryErr              error
+		ephemeralStorageEnabled bool
+		expectedMetrics         string
 	}{
 		{
 			name:       "error getting summary",
@@ -453,14 +459,220 @@ func TestCollectResourceMetrics(t *testing.T) {
 				resource_scrape_error 0
 			`,
 		},
+		{
+			name:                    "ephemeral storage pod and container metrics",
+			ephemeralStorageEnabled: true,
+			summary: &statsapi.Summary{
+				Pods: []statsapi.PodStats{
+					{
+						PodRef: statsapi.PodReference{Name: "pod_a", Namespace: "namespace_a"},
+						EphemeralStorage: &statsapi.FsStats{
+							Time:      testTime,
+							UsedBytes: ptr.To[uint64](4096),
+						},
+						Containers: []statsapi.ContainerStats{
+							{
+								Name: "container_a",
+								Rootfs: &statsapi.FsStats{
+									Time:      testTime,
+									UsedBytes: ptr.To[uint64](1024),
+								},
+								Logs: &statsapi.FsStats{
+									Time:      swapTestTime,
+									UsedBytes: ptr.To[uint64](512),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedMetrics: `
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 0
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 0
+				# HELP container_ephemeral_storage_usage_bytes [ALPHA] Current ephemeral-storage usage of the container in bytes: rootfs and logs
+				# TYPE container_ephemeral_storage_usage_bytes gauge
+				container_ephemeral_storage_usage_bytes{container="container_a",namespace="namespace_a",pod="pod_a"} 1536 1624396288302
+				# HELP pod_ephemeral_storage_usage_bytes [ALPHA] Current ephemeral-storage usage of the pod in bytes: container rootfs and logs, emptyDir-backed volumes, pod logs and etc-hosts
+				# TYPE pod_ephemeral_storage_usage_bytes gauge
+				pod_ephemeral_storage_usage_bytes{namespace="namespace_a",pod="pod_a"} 4096 1624396278302
+			`,
+		},
+		{
+			name:                    "ephemeral storage without container logs",
+			ephemeralStorageEnabled: true,
+			summary: &statsapi.Summary{
+				Pods: []statsapi.PodStats{
+					{
+						PodRef: statsapi.PodReference{Name: "pod_a", Namespace: "namespace_a"},
+						Containers: []statsapi.ContainerStats{
+							{
+								Name:   "container_a",
+								Rootfs: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](1024)},
+							},
+						},
+					},
+				},
+			},
+			expectedMetrics: `
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 0
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 0
+				# HELP container_ephemeral_storage_usage_bytes [ALPHA] Current ephemeral-storage usage of the container in bytes: rootfs and logs
+				# TYPE container_ephemeral_storage_usage_bytes gauge
+				container_ephemeral_storage_usage_bytes{container="container_a",namespace="namespace_a",pod="pod_a"} 1024 1624396278302
+			`,
+		},
+		{
+			name:                    "zero ephemeral storage usage",
+			ephemeralStorageEnabled: true,
+			summary: &statsapi.Summary{
+				Pods: []statsapi.PodStats{
+					{
+						PodRef:           statsapi.PodReference{Name: "pod_a", Namespace: "namespace_a"},
+						EphemeralStorage: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](0)},
+						Containers: []statsapi.ContainerStats{
+							{
+								Name:   "container_a",
+								Rootfs: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](0)},
+							},
+						},
+					},
+				},
+			},
+			expectedMetrics: `
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 0
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 0
+				# HELP container_ephemeral_storage_usage_bytes [ALPHA] Current ephemeral-storage usage of the container in bytes: rootfs and logs
+				# TYPE container_ephemeral_storage_usage_bytes gauge
+				container_ephemeral_storage_usage_bytes{container="container_a",namespace="namespace_a",pod="pod_a"} 0 1624396278302
+				# HELP pod_ephemeral_storage_usage_bytes [ALPHA] Current ephemeral-storage usage of the pod in bytes: container rootfs and logs, emptyDir-backed volumes, pod logs and etc-hosts
+				# TYPE pod_ephemeral_storage_usage_bytes gauge
+				pod_ephemeral_storage_usage_bytes{namespace="namespace_a",pod="pod_a"} 0 1624396278302
+			`,
+		},
+		{
+			name:                    "nil ephemeral storage stats",
+			ephemeralStorageEnabled: true,
+			summary: &statsapi.Summary{
+				Pods: []statsapi.PodStats{
+					{
+						PodRef: statsapi.PodReference{Name: "pod_a", Namespace: "namespace_a"},
+						Containers: []statsapi.ContainerStats{
+							{Name: "container_a", Rootfs: &statsapi.FsStats{Time: testTime}},
+						},
+					},
+				},
+			},
+			expectedMetrics: `
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 0
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 0
+			`,
+		},
+		{
+			name:                    "wrapped ephemeral storage sum is omitted",
+			ephemeralStorageEnabled: true,
+			summary: &statsapi.Summary{
+				Pods: []statsapi.PodStats{
+					{
+						PodRef:           statsapi.PodReference{Name: "pod_a", Namespace: "namespace_a"},
+						EphemeralStorage: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](100)},
+						Containers: []statsapi.ContainerStats{
+							{
+								Name:   "container_a",
+								Rootfs: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](^uint64(0))},
+								Logs:   &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](1)},
+							},
+						},
+					},
+				},
+			},
+			expectedMetrics: `
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 0
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 0
+				# HELP pod_ephemeral_storage_usage_bytes [ALPHA] Current ephemeral-storage usage of the pod in bytes: container rootfs and logs, emptyDir-backed volumes, pod logs and etc-hosts
+				# TYPE pod_ephemeral_storage_usage_bytes gauge
+				pod_ephemeral_storage_usage_bytes{namespace="namespace_a",pod="pod_a"} 100 1624396278302
+			`,
+		},
+		{
+			name:                    "error getting ephemeral storage summary",
+			ephemeralStorageEnabled: true,
+			summaryErr:              fmt.Errorf("failed to get summary"),
+			expectedMetrics: `
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 1
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 1
+			`,
+		},
+		{
+			name: "feature disabled keeps cpu and memory stats only",
+			summary: &statsapi.Summary{
+				Node: statsapi.NodeStats{
+					CPU: &statsapi.CPUStats{
+						Time:                 testTime,
+						UsageCoreNanoSeconds: ptr.To[uint64](10000000000),
+					},
+				},
+				Pods: []statsapi.PodStats{
+					{
+						PodRef:           statsapi.PodReference{Name: "pod_a", Namespace: "namespace_a"},
+						EphemeralStorage: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](4096)},
+						Containers: []statsapi.ContainerStats{
+							{
+								Name:   "container_a",
+								Rootfs: &statsapi.FsStats{Time: testTime, UsedBytes: ptr.To[uint64](1024)},
+							},
+						},
+					},
+				},
+			},
+			expectedMetrics: `
+				# HELP node_cpu_usage_seconds_total [STABLE] Cumulative cpu time consumed by the node in core-seconds
+				# TYPE node_cpu_usage_seconds_total counter
+				node_cpu_usage_seconds_total 10 1624396278302
+				# HELP scrape_error [ALPHA] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE scrape_error gauge
+				scrape_error 0
+				# HELP resource_scrape_error [STABLE] 1 if there was an error while getting container metrics, 0 otherwise
+				# TYPE resource_scrape_error gauge
+				resource_scrape_error 0
+			`,
+		},
 	}
 
 	for _, test := range tests {
 		tc := test
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.TODO()
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeletEphemeralStorageResourceMetrics, tc.ephemeralStorageEnabled)
 			provider := summaryprovidertest.NewMockSummaryProvider(t)
-			provider.EXPECT().GetCPUAndMemoryStats(ctx).Return(tc.summary, tc.summaryErr).Maybe()
+			if tc.ephemeralStorageEnabled {
+				provider.EXPECT().Get(ctx, false).Return(tc.summary, tc.summaryErr).Maybe()
+			} else {
+				provider.EXPECT().GetCPUAndMemoryStats(ctx).Return(tc.summary, tc.summaryErr).Maybe()
+			}
 			collector := NewResourceMetricsCollector(provider)
 
 			if err := testutil.CustomCollectAndCompare(collector, strings.NewReader(tc.expectedMetrics), interestedMetrics...); err != nil {

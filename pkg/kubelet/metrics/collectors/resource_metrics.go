@@ -20,9 +20,11 @@ import (
 	"context"
 	"time"
 
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/metrics"
 	"k8s.io/klog/v2"
 	summary "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/server/stats"
 )
 
@@ -76,6 +78,13 @@ var (
 		metrics.ALPHA,
 		"")
 
+	containerEphemeralStorageUsageDesc = metrics.NewDesc("container_ephemeral_storage_usage_bytes",
+		"Current ephemeral-storage usage of the container in bytes: rootfs and logs",
+		[]string{"container", "pod", "namespace"},
+		nil,
+		metrics.ALPHA,
+		"")
+
 	podCPUUsageDesc = metrics.NewDesc("pod_cpu_usage_seconds_total",
 		"Cumulative cpu time consumed by the pod in core-seconds",
 		[]string{"pod", "namespace"},
@@ -92,6 +101,13 @@ var (
 
 	podSwapUsageDesc = metrics.NewDesc("pod_swap_usage_bytes",
 		"Current amount of the pod swap usage in bytes. Reported only on non-windows systems",
+		[]string{"pod", "namespace"},
+		nil,
+		metrics.ALPHA,
+		"")
+
+	podEphemeralStorageUsageDesc = metrics.NewDesc("pod_ephemeral_storage_usage_bytes",
+		"Current ephemeral-storage usage of the pod in bytes: container rootfs and logs, emptyDir-backed volumes, pod logs and etc-hosts",
 		[]string{"pod", "namespace"},
 		nil,
 		metrics.ALPHA,
@@ -145,9 +161,11 @@ func (rc *resourceMetricsCollector) DescribeWithStability(ch chan<- *metrics.Des
 	ch <- containerMemoryUsageDesc
 	ch <- containerSwapUsageDesc
 	ch <- containerSwapLimitDesc
+	ch <- containerEphemeralStorageUsageDesc
 	ch <- podCPUUsageDesc
 	ch <- podMemoryUsageDesc
 	ch <- podSwapUsageDesc
+	ch <- podEphemeralStorageUsageDesc
 	ch <- resourceScrapeResultDesc
 	ch <- resourceScrapeErrorResultDesc
 }
@@ -165,7 +183,16 @@ func (rc *resourceMetricsCollector) CollectWithStability(ch chan<- metrics.Metri
 		ch <- metrics.NewLazyConstMetric(resourceScrapeResultDesc, metrics.GaugeValue, errorCount)
 		ch <- metrics.NewLazyConstMetric(resourceScrapeErrorResultDesc, metrics.GaugeValue, errorCount)
 	}()
-	statsSummary, err := rc.provider.GetCPUAndMemoryStats(ctx)
+	// Only the full summary carries filesystem stats, so the more expensive path is
+	// reserved for the feature that actually needs ephemeral-storage usage.
+	ephemeralStorageEnabled := utilfeature.DefaultFeatureGate.Enabled(features.KubeletEphemeralStorageResourceMetrics)
+	var statsSummary *summary.Summary
+	var err error
+	if ephemeralStorageEnabled {
+		statsSummary, err = rc.provider.Get(ctx, false)
+	} else {
+		statsSummary, err = rc.provider.GetCPUAndMemoryStats(ctx)
+	}
 	if err != nil {
 		logger := klog.FromContext(ctx)
 		errorCount = 1
@@ -183,10 +210,16 @@ func (rc *resourceMetricsCollector) CollectWithStability(ch chan<- metrics.Metri
 			rc.collectContainerCPUMetrics(ch, pod, container)
 			rc.collectContainerMemoryMetrics(ch, pod, container)
 			rc.collectContainerSwapMetrics(ch, pod, container)
+			if ephemeralStorageEnabled {
+				rc.collectContainerEphemeralStorageMetrics(ch, pod, container)
+			}
 		}
 		rc.collectPodCPUMetrics(ch, pod)
 		rc.collectPodMemoryMetrics(ch, pod)
 		rc.collectPodSwapMetrics(ch, pod)
+		if ephemeralStorageEnabled {
+			rc.collectPodEphemeralStorageMetrics(ch, pod)
+		}
 	}
 }
 
@@ -267,6 +300,31 @@ func (rc *resourceMetricsCollector) collectContainerSwapMetrics(ch chan<- metric
 	}
 }
 
+// collectContainerEphemeralStorageMetrics mirrors the container contribution to
+// PodStats.EphemeralStorage in pkg/kubelet/stats/helper.go: rootfs plus logs.
+func (rc *resourceMetricsCollector) collectContainerEphemeralStorageMetrics(ch chan<- metrics.Metric, pod summary.PodStats, s summary.ContainerStats) {
+	if s.Rootfs == nil || s.Rootfs.UsedBytes == nil {
+		return
+	}
+
+	usedBytes := *s.Rootfs.UsedBytes
+	timestamp := s.Rootfs.Time.Time
+	if s.Logs != nil && s.Logs.UsedBytes != nil {
+		// A wrapped sum is not a usable sample, so omit it instead of reporting a smaller value.
+		if usedBytes+*s.Logs.UsedBytes < usedBytes {
+			return
+		}
+		usedBytes += *s.Logs.UsedBytes
+		if s.Logs.Time.Time.After(timestamp) {
+			timestamp = s.Logs.Time.Time
+		}
+	}
+
+	ch <- metrics.NewLazyMetricWithTimestamp(timestamp,
+		metrics.NewLazyConstMetric(containerEphemeralStorageUsageDesc, metrics.GaugeValue,
+			float64(usedBytes), s.Name, pod.PodRef.Name, pod.PodRef.Namespace))
+}
+
 func (rc *resourceMetricsCollector) collectPodCPUMetrics(ch chan<- metrics.Metric, pod summary.PodStats) {
 	if pod.CPU == nil || pod.CPU.UsageCoreNanoSeconds == nil {
 		return
@@ -296,4 +354,14 @@ func (rc *resourceMetricsCollector) collectPodSwapMetrics(ch chan<- metrics.Metr
 	ch <- metrics.NewLazyMetricWithTimestamp(pod.Swap.Time.Time,
 		metrics.NewLazyConstMetric(podSwapUsageDesc, metrics.GaugeValue,
 			float64(*pod.Swap.SwapUsageBytes), pod.PodRef.Name, pod.PodRef.Namespace))
+}
+
+func (rc *resourceMetricsCollector) collectPodEphemeralStorageMetrics(ch chan<- metrics.Metric, pod summary.PodStats) {
+	if pod.EphemeralStorage == nil || pod.EphemeralStorage.UsedBytes == nil {
+		return
+	}
+
+	ch <- metrics.NewLazyMetricWithTimestamp(pod.EphemeralStorage.Time.Time,
+		metrics.NewLazyConstMetric(podEphemeralStorageUsageDesc, metrics.GaugeValue,
+			float64(*pod.EphemeralStorage.UsedBytes), pod.PodRef.Name, pod.PodRef.Namespace))
 }

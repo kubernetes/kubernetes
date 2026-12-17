@@ -691,6 +691,12 @@ const (
 	// access for different tenants.
 	KubeletEnsureSecretPulledImages featuregate.Feature = "KubeletEnsureSecretPulledImages"
 
+	// owner: @dywongcloud
+	//
+	// Exposes pod and container ephemeral-storage usage on the kubelet
+	// /metrics/resource endpoint from the Summary API filesystem stats.
+	KubeletEphemeralStorageResourceMetrics featuregate.Feature = "KubeletEphemeralStorageResourceMetrics"
+
 	// owner: @vinayakankugoyal
 	// kep: http://kep.k8s.io/2862
 	//
@@ -1802,6 +1808,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
 	},
 
+	KubeletEphemeralStorageResourceMetrics: {
+		{Version: version.MustParse("1.39"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	KubeletFineGrainedAuthz: {
 		{Version: version.MustParse("1.32"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.33"), Default: true, PreRelease: featuregate.Beta},
@@ -2710,6 +2720,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	KubeletCrashLoopBackOffMax: {},
 
 	KubeletEnsureSecretPulledImages: {},
+
+	KubeletEphemeralStorageResourceMetrics: {},
 
 	KubeletFineGrainedAuthz: {},
 

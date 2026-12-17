@@ -2566,6 +2566,17 @@
   componentEndpoints:
   - component: kube-controller-manager
     endpoint: /metrics
+- name: container_ephemeral_storage_usage_bytes
+  help: 'Current ephemeral-storage usage of the container in bytes: rootfs and logs'
+  type: Custom
+  stabilityLevel: ALPHA
+  labels:
+  - container
+  - pod
+  - namespace
+  componentEndpoints:
+  - component: kubelet
+    endpoint: /metrics/resource
 - name: container_swap_limit_bytes
   help: Current amount of the container swap limit in bytes. Reported only on non-windows
     systems
@@ -5854,6 +5865,17 @@
   componentEndpoints:
   - component: kubelet
     endpoint: /metrics
+- name: pod_ephemeral_storage_usage_bytes
+  help: 'Current ephemeral-storage usage of the pod in bytes: container rootfs and
+    logs, emptyDir-backed volumes, pod logs and etc-hosts'
+  type: Custom
+  stabilityLevel: ALPHA
+  labels:
+  - pod
+  - namespace
+  componentEndpoints:
+  - component: kubelet
+    endpoint: /metrics/resource
 - name: force_delete_pod_errors_total
   subsystem: pod_gc_collector
   help: Number of errors encountered when forcefully deleting the pods since the Pod
