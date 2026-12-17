@@ -28,6 +28,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	appsv1client "k8s.io/client-go/kubernetes/typed/apps/v1"
@@ -245,6 +247,7 @@ func (o *CreateDeploymentOptions) createDeployment() *appsv1.Deployment {
 // of a PodSpec. This is all you need to create the PodSpec for a deployment.
 func (o *CreateDeploymentOptions) buildPodSpec() corev1.PodSpec {
 	podSpec := corev1.PodSpec{Containers: []corev1.Container{}}
+	reservedNames := sets.New[string]()
 	for _, imageString := range o.Images {
 		// Retain just the image name
 		imageSplit := strings.Split(imageString, "/")
@@ -257,11 +260,36 @@ func (o *CreateDeploymentOptions) buildPodSpec() corev1.PodSpec {
 			name = strings.Split(name, "@")[0]
 		}
 		name = sanitizeAndUniquify(name)
+		reservedNames.Insert(name)
 		podSpec.Containers = append(podSpec.Containers, corev1.Container{
 			Name:    name,
 			Image:   imageString,
 			Command: o.Command,
 		})
+	}
+
+	// Reserve all original names before assigning suffixes to duplicates.
+	nextSuffix := make(map[string]int)
+	for i := range podSpec.Containers {
+		container := &podSpec.Containers[i]
+		base := container.Name
+		number, seen := nextSuffix[base]
+		if !seen {
+			nextSuffix[base] = 2
+			continue
+		}
+		for ; ; number++ {
+			suffix := fmt.Sprintf("-%d", number)
+			prefixLength := min(len(base), validation.DNS1123LabelMaxLength-len(suffix))
+			name := base[:prefixLength] + suffix
+			if reservedNames.Has(name) {
+				continue
+			}
+			container.Name = name
+			reservedNames.Insert(name)
+			nextSuffix[base] = number + 1
+			break
+		}
 	}
 	return podSpec
 }
