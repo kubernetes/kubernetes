@@ -343,15 +343,21 @@ func (p *Parser) parseFilter(cur *ListNode) error {
 	p.consumeText()
 	begin := false
 	end := false
+	escaped := false
 	var pair rune
 
 Loop:
 	for {
 		r := p.next()
-		switch r {
-		case eof, '\n':
+		switch {
+		case r == eof || r == '\n':
 			return fmt.Errorf("unterminated filter")
-		case '"', '\'':
+		case escaped:
+			// the previous backslash inside quotes escapes this rune
+			escaped = false
+		case r == '\\':
+			escaped = begin && !end
+		case r == '"' || r == '\'':
 			if begin == false {
 				//save the paired rune
 				begin = true
@@ -359,10 +365,10 @@ Loop:
 				continue
 			}
 			//only add when met paired rune
-			if p.input[p.pos-2] != '\\' && r == pair {
+			if r == pair {
 				end = true
 			}
-		case ')':
+		case r == ')':
 			//in rightParser below quotes only appear zero or once
 			//and must be paired at the beginning and end
 			if begin == end {
@@ -399,16 +405,20 @@ Loop:
 
 // parseQuote unquotes string inside double or single quote
 func (p *Parser) parseQuote(cur *ListNode, end rune) error {
+	escaped := false
 Loop:
 	for {
-		switch p.next() {
-		case eof, '\n':
+		r := p.next()
+		switch {
+		case r == eof || r == '\n':
 			return fmt.Errorf("unterminated quoted string")
-		case end:
-			//if it's not escape break the Loop
-			if p.input[p.pos-2] != '\\' {
-				break Loop
-			}
+		case escaped:
+			// the previous backslash escapes this rune
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == end:
+			break Loop
 		}
 	}
 	value := p.consumeText()
