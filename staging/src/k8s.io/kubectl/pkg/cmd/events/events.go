@@ -389,6 +389,10 @@ func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupV
 		return
 	}
 	resource, name := seg[0], seg[1]
+	if resource == "" || name == "" {
+		err = fmt.Errorf("arguments in resource/name form must have a single resource and name")
+		return
+	}
 
 	fullySpecifiedGVR, groupResource := schema.ParseResourceArg(strings.ToLower(resource))
 	gvr := schema.GroupVersionResource{}

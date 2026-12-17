@@ -106,6 +106,23 @@ func getFakeEvents() *corev1.EventList {
 	}
 }
 
+func TestDecodeResourceTypeNameRejectsEmptyResourceOrName(t *testing.T) {
+	for _, input := range []string{"pod/", "/pod"} {
+		t.Run(input, func(t *testing.T) {
+			_, _, found, err := decodeResourceTypeName(nil, input)
+			if err == nil {
+				t.Fatalf("decodeResourceTypeName(%q) error = nil, want error", input)
+			}
+			if got, want := err.Error(), "arguments in resource/name form must have a single resource and name"; got != want {
+				t.Errorf("decodeResourceTypeName(%q) error = %q, want %q", input, got, want)
+			}
+			if found {
+				t.Errorf("decodeResourceTypeName(%q) found = true, want false", input)
+			}
+		})
+	}
+}
+
 func TestEventIsSorted(t *testing.T) {
 	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
 	streams, _, buf, _ := genericiooptions.NewTestIOStreams()
