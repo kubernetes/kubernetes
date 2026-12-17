@@ -49,6 +49,11 @@ func TestDeclaredFeatureGatesAreRegistered(t *testing.T) {
 				t.Errorf("%s: +k8s:featureGate=%s names a feature gate that is not registered", gvk, gate)
 			}
 		}
+		for gate := range scheme.DropFieldOptions(gvk) {
+			if _, ok := known[featuregate.Feature(gate)]; !ok {
+				t.Errorf("%s: +k8s:dropField option %s names a feature gate that is not registered", gvk, gate)
+			}
+		}
 	}
 }
 
@@ -91,6 +96,7 @@ func TestFeatureGateRegistrationsAgreeAcrossVersions(t *testing.T) {
 				t.Fatalf("instantiate %s: %v", gvk, err)
 			}
 			s := sets.New(slices.Collect(scheme.FeatureGates(obj))...)
+			s.Insert(slices.Collect(scheme.DropFieldOptions(gvk))...)
 			perVersion[v] = s
 			union.Insert(sets.List(s)...)
 		}
