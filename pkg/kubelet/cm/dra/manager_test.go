@@ -1398,6 +1398,165 @@ func TestPrepareResourcesWithPreparedAndNewClaim(t *testing.T) {
 	}
 }
 
+type countingCheckpointer struct {
+	state.Checkpointer
+	stores   int
+	storeErr error
+}
+
+func (c *countingCheckpointer) Store(checkpoint *state.Checkpoint) error {
+	c.stores++
+	if c.storeErr != nil {
+		return c.storeErr
+	}
+	return c.Checkpointer.Store(checkpoint)
+}
+
+type checkpointTest struct {
+	ctx          context.Context
+	client       *fake.Clientset
+	manager      *Manager
+	checkpointer *countingCheckpointer
+	driver       *fakeDRADriverGRPCServer
+}
+
+// newCheckpointTest returns a manager with a registered fake driver
+// which answers NodePrepareResources with prepareResponse.
+func newCheckpointTest(t *testing.T, prepareResponse *drapb.NodePrepareResourcesResponse) *checkpointTest {
+	t.Helper()
+	tCtx := ktesting.Init(t)
+	client := fake.NewClientset()
+	manager, err := NewManager(tCtx.Logger(), client, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(manager.Stop)
+	manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+	checkpointer := &countingCheckpointer{Checkpointer: manager.cache.checkpointer}
+	manager.cache.checkpointer = checkpointer
+	draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, prepareResponse, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(draServerInfo.teardownFn)
+	require.NoError(t, manager.GetWatcherHandler().RegisterPlugin(tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+	return &checkpointTest{ctx: tCtx, client: client, manager: manager, checkpointer: checkpointer, driver: draServerInfo.server}
+}
+
+// createClaims creates a claim with a device of the fake driver for each name.
+func (c *checkpointTest) createClaims(t *testing.T, pod *v1.Pod, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		_, err := c.client.ResourceV1().ResourceClaims(namespace).Create(c.ctx, genTestClaim(name, driverName, deviceName, string(pod.UID)), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+}
+
+// checkpointedPods returns the pod UIDs in the checkpoint by claim name.
+func (c *checkpointTest) checkpointedPods(t *testing.T) map[string][]string {
+	t.Helper()
+	checkpoint, err := c.checkpointer.GetOrCreate()
+	require.NoError(t, err)
+	claimInfos, err := checkpoint.GetClaimInfoStateList()
+	require.NoError(t, err)
+	pods := make(map[string][]string)
+	for _, info := range claimInfos {
+		pods[info.ClaimName] = sets.List(info.PodUIDs)
+	}
+	return pods
+}
+
+func TestPrepareResourcesCheckpointWrites(t *testing.T) {
+	for _, tc := range []struct {
+		claims int
+		writes int // Includes the write after NodePrepareResources.
+	}{
+		{claims: 0, writes: 1},
+		{claims: 1, writes: 2},
+		{claims: 20, writes: 2},
+	} {
+		t.Run(fmt.Sprintf("claims=%d", tc.claims), func(t *testing.T) {
+			names := make([]string, tc.claims)
+			response := &drapb.NodePrepareResourcesResponse{Claims: map[string]*drapb.NodePrepareResourceResponse{}}
+			for i := range names {
+				names[i] = fmt.Sprintf("%s-%d", claimName, i)
+				response.Claims[names[i]+"-uid"] = &drapb.NodePrepareResourceResponse{}
+			}
+			c := newCheckpointTest(t, response)
+			pod := genTestPodWithClaims(names...)
+			c.createClaims(t, pod, names...)
+			require.NoError(t, c.manager.PrepareResources(c.ctx, pod))
+			assert.Len(t, c.checkpointedPods(t), tc.claims, "checkpointed claims")
+			assert.Equal(t, tc.writes, c.checkpointer.stores, "checkpoint writes")
+		})
+	}
+}
+
+// TestPrepareResourcesCheckpointOnFailure checks that the pod is in the
+// checkpoint before NodePrepareResources and when prepare fails.
+func TestPrepareResourcesCheckpointOnFailure(t *testing.T) {
+	failure := &drapb.NodePrepareResourcesResponse{Claims: map[string]*drapb.NodePrepareResourceResponse{
+		"claim-a-uid": {Error: "boom"},
+	}}
+	for name, tc := range map[string]struct {
+		claims      []string
+		writeFailed bool // An earlier PrepareResources call could not write the checkpoint.
+		staleClaim  bool
+		expectErr   string
+	}{
+		"NodePrepareResources fails":         {claims: []string{"claim-a"}, expectErr: "boom"},
+		"retry after a failed write":         {claims: []string{"claim-a"}, writeFailed: true, expectErr: "boom"},
+		"error for second claim before RPCs": {claims: []string{"claim-a", claimName}, staleClaim: true, expectErr: "old ResourceClaim with same name " + claimName},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCheckpointTest(t, failure)
+			pod := genTestPodWithClaims(tc.claims...)
+			c.createClaims(t, pod, tc.claims...)
+			if tc.writeFailed {
+				c.checkpointer.storeErr = errors.New("disk full")
+				require.ErrorContains(t, c.manager.PrepareResources(c.ctx, pod), "disk full")
+				c.checkpointer.storeErr = nil
+			}
+			if tc.staleClaim {
+				c.manager.cache.add(genTestClaimInfo("another-claim-uid", []string{"another-pod-uid"}, false, nil))
+			}
+			require.ErrorContains(t, c.manager.PrepareResources(c.ctx, pod), tc.expectErr)
+			assert.Equal(t, []string{string(pod.UID)}, c.checkpointedPods(t)["claim-a"], "pods of claim-a in the checkpoint")
+		})
+	}
+}
+
+// TestPrepareResourcesCheckpointWriteFailure checks that a failed checkpoint
+// write is reported and stops prepare before NodePrepareResources.
+func TestPrepareResourcesCheckpointWriteFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		claims     []string
+		staleClaim bool
+		expectErrs []string
+	}{
+		"write fails": {
+			claims:     []string{"claim-a"},
+			expectErrs: []string{"checkpoint ResourceClaim cache: disk full"},
+		},
+		"write fails after another error": {
+			claims:     []string{"claim-a", claimName},
+			staleClaim: true,
+			expectErrs: []string{"old ResourceClaim with same name " + claimName, "checkpoint ResourceClaim cache: disk full"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCheckpointTest(t, nil)
+			c.checkpointer.storeErr = errors.New("disk full")
+			pod := genTestPodWithClaims(tc.claims...)
+			c.createClaims(t, pod, tc.claims...)
+			if tc.staleClaim {
+				c.manager.cache.add(genTestClaimInfo("another-claim-uid", []string{"another-pod-uid"}, false, nil))
+			}
+			err := c.manager.PrepareResources(c.ctx, pod)
+			for _, expectErr := range tc.expectErrs {
+				require.ErrorContains(t, err, expectErr)
+			}
+			assert.Zero(t, c.driver.prepareResourceCalls.Load(), "NodePrepareResources calls")
+		})
+	}
+}
+
 // TestPrepareResourcesAfterRestartIsIdempotent is a regression test for
 // https://github.com/kubernetes/kubernetes/issues/140471: re-preparing an
 // already-prepared claim after a kubelet restart used to append the
