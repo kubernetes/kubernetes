@@ -494,12 +494,6 @@ const (
 	// if the kubelet has advertised that it supports them.
 	ExtendWebSocketsToKubelet featuregate.Feature = "ExtendWebSocketsToKubelet"
 
-	// owner: @HarshalNeelkamal
-	//
-	// Enables external service account JWT signing and key management.
-	// If enabled, it allows passing --service-account-signing-endpoint flag to configure external signer.
-	ExternalServiceAccountTokenSigner featuregate.Feature = "ExternalServiceAccountTokenSigner"
-
 	// owner: @amritansh1502
 	// kep: https://kep.k8s.io/4939
 	//
@@ -1643,12 +1637,6 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
 	},
 
-	ExternalServiceAccountTokenSigner: {
-		{Version: version.MustParse("1.32"), Default: false, PreRelease: featuregate.Alpha},
-		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
-	},
-
 	GRPCContainerProbeTLS: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
@@ -2646,8 +2634,6 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	EvictionRequestAPI: {},
 
 	ExtendWebSocketsToKubelet: {NodeDeclaredFeatures},
-
-	ExternalServiceAccountTokenSigner: {},
 
 	GRPCContainerProbeTLS: {},
 

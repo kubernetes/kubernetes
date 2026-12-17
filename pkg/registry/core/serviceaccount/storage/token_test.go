@@ -45,7 +45,6 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	authenticationapi "k8s.io/kubernetes/pkg/apis/authentication"
 	api "k8s.io/kubernetes/pkg/apis/core"
-	"k8s.io/kubernetes/pkg/features"
 	token "k8s.io/kubernetes/pkg/serviceaccount"
 )
 
@@ -128,9 +127,6 @@ func TestCreate_Token_WithExpiryCap(t *testing.T) {
 			defer storage.Store.DestroyFunc()
 
 			ctx := genericregistrytest.NewNamespaceScopeContext(storage.Store, serviceAccount.Namespace)
-
-			// Enable ExternalServiceAccountTokenSigner feature
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ExternalServiceAccountTokenSigner, true)
 
 			// record namespace in the store.
 			_, err := storage.Store.Create(ctx, serviceAccount, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
