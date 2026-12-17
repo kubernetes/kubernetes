@@ -540,6 +540,11 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 					generators = []generator.Generator{
 						NewGenValidations(args.OutputFile, pkg.Path, typesPkg.Path, rootTypes, td, inputToOutputPkgs, schemeRegistry, registerThisPkg, deepEqualFunc, prefix),
 					}
+					if args.FeatureGateOutputFile != "" {
+						if gg := NewGenFeatureGateInUse(args.FeatureGateOutputFile, pkg.Path, typesPkg.Path, rootTypes, td, inputToOutputPkgs, schemeRegistry, registerThisPkg); gg.hasFeatureGates(typesPkg) {
+							generators = append(generators, gg)
+						}
+					}
 					testFixtureTags := testFixtureTag(prefix, pkg)
 					if testFixtureTags.Len() > 0 {
 						if !strings.HasSuffix(args.OutputFile, ".go") {
