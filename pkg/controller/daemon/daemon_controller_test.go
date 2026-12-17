@@ -868,6 +868,63 @@ func TestDaemonSetPodCreateExpectationsError(t *testing.T) {
 	}
 }
 
+func TestDaemonSetRequeuesWhenExpectationsUnsatisfied(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ds := newDaemonSet("foo")
+	manager, _, _, err := newTestController(ctx, ds)
+	if err != nil {
+		t.Fatalf("error creating DaemonSets controller: %v", err)
+	}
+	if err := manager.dsStore.Add(ds); err != nil {
+		t.Fatal(err)
+	}
+	addNodes(manager.nodeStore, 0, 1, nil)
+
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	manager.queue = workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Clock: fakeClock,
+			Name:  "daemon-expectations-test",
+		},
+	)
+	defer manager.queue.ShutDown()
+
+	dsKey, err := controller.KeyFunc(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.expectations.ExpectCreations(logger, dsKey, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.syncDaemonSet(ctx, dsKey); err != nil {
+		t.Fatalf("syncDaemonSet() error = %v", err)
+	}
+	if got := manager.queue.Len(); got != 0 {
+		t.Fatalf("queue length = %d immediately after sync, want 0", got)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, time.Second, true, func(context.Context) (bool, error) {
+		return fakeClock.HasWaiters(), nil
+	}); err != nil {
+		t.Fatalf("waiting for delayed requeue: %v", err)
+	}
+
+	fakeClock.Step(controller.ExpectationsTimeout + time.Second)
+	if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, time.Second, true, func(context.Context) (bool, error) {
+		return manager.queue.Len() == 1, nil
+	}); err != nil {
+		t.Fatalf("waiting for DaemonSet requeue: %v", err)
+	}
+	key, shutdown := manager.queue.Get()
+	if shutdown {
+		t.Fatal("queue shut down unexpectedly")
+	}
+	defer manager.queue.Done(key)
+	if key != dsKey {
+		t.Errorf("queued key = %q, want %q", key, dsKey)
+	}
+}
+
 func TestSimpleDaemonSetUpdatesStatusAfterLaunchingPods(t *testing.T) {
 	for _, strategy := range updateStrategies() {
 		ds := newDaemonSet("foo")

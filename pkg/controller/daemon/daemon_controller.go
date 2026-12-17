@@ -1361,7 +1361,13 @@ func (dsc *DaemonSetsController) syncDaemonSet(ctx context.Context, key string) 
 
 	if !dsc.expectations.SatisfiedExpectations(logger, dsKey) {
 		// Only update status. Don't raise observedGeneration since controller didn't process object of that generation.
-		return dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, false)
+		if err := dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, false); err != nil {
+			return err
+		}
+		// Expectations can miss watch events during an informer relist. Recheck after
+		// the expectation timeout instead of waiting for the long periodic resync.
+		dsc.enqueueDaemonSetAfter(ds, controller.ExpectationsTimeout)
+		return nil
 	}
 
 	err = dsc.updateDaemonSet(ctx, ds, nodeList, hash, dsKey, old)
