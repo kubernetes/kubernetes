@@ -57,8 +57,8 @@ $GCE_METADATA_SERVER = "169.254.169.254"
 # exist until an initial HNS network has been created on the Windows node - see
 # Add_InitialHnsNetwork().
 $MGMT_ADAPTER_NAME = "vEthernet (Ethernet*"
-$CRICTL_VERSION = 'v1.37.0'
-$CRICTL_SHA512 = '64705490d00780d117f469931e74206460b36737f88c40db5f222c985c63d9edc2b00bed72020a402da2da4a4762f7e0a0ddba5ef219dd529dee21fc14e2fd8e'
+$CRICTL_VERSION = 'v1.38.0'
+$CRICTL_SHA512 = '795c44e60d60ff8fcde30efda3399c8cf8cfcc4ff116ee08d3021289d3bd16f3aa5f321f9b54c0b263899459b5e0380157de8db84d7e8ce24166967b6f37ad7e'
 
 Import-Module -Force C:\common.psm1
 
