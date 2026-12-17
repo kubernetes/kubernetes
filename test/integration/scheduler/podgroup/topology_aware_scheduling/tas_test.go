@@ -1791,10 +1791,12 @@ func runTestScenarios(t *testing.T, tests []scenario, cpgEnabled bool, opts ...s
 	}
 }
 
-func runTestScenario(t *testing.T, sharedAPICtx ktesting.TContext, tt scenario, opts ...scheduler.Option) {
-	// Attribute scheduler logs to the test case rather than the feature-gate combination.
+// startTestScheduler creates a new namespace on the shared apiserver and starts a scheduler for one test case.
+// When the test case ends, the scheduler is stopped and the resources that the test case created are deleted.
+func startTestScheduler(t *testing.T, sharedAPICtx ktesting.TContext, nsPrefix string, opts ...scheduler.Option) *schedulerutils.TestContext {
+	// Attribute scheduler logs to the test case rather than the test that owns the apiserver.
 	tCtx := ktesting.Init(t)
-	nsCtx := schedulerutils.WithNewNamespace(t, sharedAPICtx, "tas").WithLogger(tCtx.Logger())
+	nsCtx := schedulerutils.WithNewNamespace(t, sharedAPICtx, nsPrefix).WithLogger(tCtx.Logger())
 	opts = append([]scheduler.Option{
 		scheduler.WithPodMaxBackoffSeconds(0),
 		scheduler.WithPodInitialBackoffSeconds(0),
@@ -1807,7 +1809,6 @@ func runTestScenario(t *testing.T, sharedAPICtx ktesting.TContext, tt scenario, 
 		close(done)
 	}()
 
-	ns := testCtx.Namespace()
 	tCtx.CleanupCtx(func(cleanupCtx ktesting.TContext) {
 		testCtx.SchedulerCloseFn()
 		<-done
@@ -1815,8 +1816,14 @@ func runTestScenario(t *testing.T, sharedAPICtx ktesting.TContext, tt scenario, 
 		if testCtx.DynInformerFactory != nil {
 			testCtx.DynInformerFactory.Shutdown()
 		}
-		schedulerutils.CleanupPodGroupTestResources(cleanupCtx, testCtx.Client(), t, ns)
+		schedulerutils.CleanupPodGroupTestResources(cleanupCtx, testCtx.Client(), t, testCtx.Namespace())
 	})
+	return testCtx
+}
+
+func runTestScenario(t *testing.T, sharedAPICtx ktesting.TContext, tt scenario, opts ...scheduler.Option) {
+	testCtx := startTestScheduler(t, sharedAPICtx, "tas", opts...)
+	ns := testCtx.Namespace()
 
 	workload := st.MakeWorkload().Name("workload").Namespace(ns).
 		PodGroupTemplate(st.MakePodGroupTemplate().Name("t1").MinCount(1).Obj()).
