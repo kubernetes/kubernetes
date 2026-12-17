@@ -19,15 +19,11 @@ package instrumentation
 import (
 	"bytes"
 	"context"
-	"errors"
-	"io"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	dto "github.com/prometheus/client_model/go"
-	"github.com/prometheus/common/expfmt"
-	clientset "k8s.io/client-go/kubernetes"
 	metricsfeatures "k8s.io/component-base/metrics/features"
+	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/instrumentation/common"
 	admissionapi "k8s.io/pod-security-admission/api"
@@ -36,11 +32,6 @@ import (
 var _ = common.SIGDescribe("NativeHistograms", framework.WithFeatureGate(metricsfeatures.NativeHistograms), func() {
 	f := framework.NewDefaultFramework("native-histograms")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
-	var c clientset.Interface
-
-	ginkgo.BeforeEach(func(ctx context.Context) {
-		c = f.ClientSet
-	})
 
 	/*
 	   Release: v1.37
@@ -50,84 +41,44 @@ var _ = common.SIGDescribe("NativeHistograms", framework.WithFeatureGate(metrics
 	*/
 	ginkgo.It("should export both classic and native histograms (in protobuf format) from apiserver /metrics", func(ctx context.Context) {
 		ginkgo.By("Grabbing metrics in Protobuf format from APIServer")
-		body, err := c.CoreV1().RESTClient().Get().
+		body, err := f.ClientSet.CoreV1().RESTClient().Get().
 			RequestURI("/metrics").
-			SetHeader("Accept", "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited").
+			SetHeader("Accept", testutil.MetricsProtoContentType).
 			DoRaw(ctx)
 		framework.ExpectNoError(err)
 		gomega.Expect(body).NotTo(gomega.BeEmpty())
 
-		ginkgo.By("Parsing Protobuf payload and asserting native histogram schema")
-		reader := bytes.NewReader(body)
-		dec := expfmt.NewDecoder(reader, expfmt.NewFormat(expfmt.TypeProtoDelim))
-
-		var targetMetricFamily *dto.MetricFamily
-
-		for {
-			var mf dto.MetricFamily
-			err := dec.Decode(&mf)
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			framework.ExpectNoError(err)
-
-			if mf.GetName() == "apiserver_request_duration_seconds" {
-				targetMetricFamily = &mf
-				break
-			}
-		}
-
-		if !foundNativeHistogram(targetMetricFamily) {
-			ginkgo.Fail("Expected to find a native histogram inside apiserver_request_duration_seconds")
-		}
-		if !foundClassicHistogram(targetMetricFamily) {
-			ginkgo.Fail("Expected to find classic buckets inside apiserver_request_duration_seconds for backward compatibility")
-		}
+		ginkgo.By("Checking the native histogram data and classic buckets")
+		families, err := testutil.ProtoToMetricFamilies(bytes.NewReader(body))
+		framework.ExpectNoError(err)
+		const metricName = "apiserver_request_duration_seconds"
+		mf := families[metricName]
+		gomega.Expect(mf).NotTo(gomega.BeNil(), "expected metric %q", metricName)
+		gomega.Expect(foundNativeHistogram(mf)).To(gomega.BeTrueBecause("expected metric %q to have native histogram data with positive observations", metricName))
+		gomega.Expect(foundClassicHistogram(mf)).To(gomega.BeTrueBecause("expected metric %q to have classic histogram buckets", metricName))
 	})
 })
 
-func foundNativeHistogram(mf *dto.MetricFamily) bool {
-	if mf == nil {
+func foundNativeHistogram(mf *testutil.MetricFamily) bool {
+	if mf.GetType().String() != "HISTOGRAM" {
 		return false
 	}
-	if mf.GetType() != dto.MetricType_HISTOGRAM {
-		return false
-	}
-
-	for _, m := range mf.Metric {
+	for _, m := range mf.GetMetric() {
 		h := m.GetHistogram()
-		if h == nil {
-			continue
-		}
-
-		// Native Histograms are characterized by having a non-zero/non-nil Schema value.
-		if h.Schema != nil && *h.Schema != 0 {
-			// Assert that if observations exist, the dynamic positive spans
-			// are populated (since API request latencies are positive durations).
-			if h.GetSampleCount() > 0 && len(h.GetPositiveSpan()) > 0 {
-				return true
-			}
+		// Schema zero is valid, and request durations should populate positive spans.
+		if h != nil && h.Schema != nil && h.GetSampleCount() > 0 && len(h.GetPositiveSpan()) > 0 {
+			return true
 		}
 	}
 	return false
 }
 
-func foundClassicHistogram(mf *dto.MetricFamily) bool {
-	if mf == nil {
+func foundClassicHistogram(mf *testutil.MetricFamily) bool {
+	if mf.GetType().String() != "HISTOGRAM" {
 		return false
 	}
-	if mf.GetType() != dto.MetricType_HISTOGRAM {
-		return false
-	}
-
-	for _, m := range mf.Metric {
-		h := m.GetHistogram()
-		if h == nil {
-			continue
-		}
-
-		// Classic histograms define bucket bounds and cumulative counts.
-		if len(h.Bucket) > 0 {
+	for _, m := range mf.GetMetric() {
+		if len(m.GetHistogram().GetBucket()) > 0 {
 			return true
 		}
 	}

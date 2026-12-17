@@ -17,6 +17,7 @@ limitations under the License.
 package testutil
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	promclient "github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"k8s.io/component-base/metrics"
 	"k8s.io/utils/ptr"
 )
@@ -76,6 +78,58 @@ func samples2Histogram(samples []float64, upperBounds []float64) Histogram {
 	}
 	return Histogram{
 		&histogram,
+	}
+}
+
+func TestProtoToMetricFamilies(t *testing.T) {
+	classic := samples2Histogram([]float64{0.5}, []float64{1})
+	dual := samples2NativeHistogram([]float64{0.5})
+	dual.Bucket = classic.Bucket
+	want := []*MetricFamily{
+		{
+			Name:   new("classic"),
+			Type:   dto.MetricType_HISTOGRAM.Enum(),
+			Metric: []*dto.Metric{{Histogram: classic.Histogram}},
+		},
+		{
+			Name:   new("dual"),
+			Type:   dto.MetricType_HISTOGRAM.Enum(),
+			Metric: []*dto.Metric{{Histogram: dual.Histogram}},
+		},
+	}
+
+	var payload bytes.Buffer
+	encoder := expfmt.NewEncoder(&payload, expfmt.NewFormat(expfmt.TypeProtoDelim))
+	for _, mf := range want {
+		if err := encoder.Encode(mf); err != nil {
+			t.Fatalf("encode metric %q: %v", mf.GetName(), err)
+		}
+	}
+
+	families, err := ProtoToMetricFamilies(bytes.NewReader(payload.Bytes()))
+	if err != nil {
+		t.Fatalf("decode metrics: %v", err)
+	}
+	if len(families) != len(want) {
+		t.Errorf("decoded %d metric families, want %d", len(families), len(want))
+	}
+	for _, mf := range want {
+		got := families[mf.GetName()]
+		if got.GetType() != dto.MetricType_HISTOGRAM || len(got.GetMetric()) != 1 {
+			t.Fatalf("expected one histogram for metric family %q, got %v", mf.GetName(), got)
+		}
+		gotHistogram := got.GetMetric()[0].GetHistogram()
+		wantHistogram := mf.GetMetric()[0].GetHistogram()
+		if gotHistogram.GetSampleCount() != wantHistogram.GetSampleCount() ||
+			len(gotHistogram.GetBucket()) != len(wantHistogram.GetBucket()) ||
+			len(gotHistogram.GetPositiveSpan()) != len(wantHistogram.GetPositiveSpan()) {
+			t.Errorf("decoded histogram %q = %v, want %v", mf.GetName(), gotHistogram, wantHistogram)
+		}
+	}
+
+	truncated := payload.Bytes()[:payload.Len()-1]
+	if _, err := ProtoToMetricFamilies(bytes.NewReader(truncated)); err == nil {
+		t.Error("expected a decode error for the truncated final metric family")
 	}
 }
 

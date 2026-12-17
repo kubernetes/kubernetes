@@ -42,6 +42,9 @@ type TB interface {
 // without importing prometheus directly (https://github.com/kubernetes/kubernetes/issues/99876).
 type MetricFamily = dto.MetricFamily
 
+// MetricsProtoContentType is the media type for delimited protobuf metrics.
+const MetricsProtoContentType = string(expfmt.FmtProtoDelim)
+
 // GathererFunc is a type alias which enables writing gatherers as a function in tests
 // without importing prometheus directly (https://github.com/kubernetes/kubernetes/issues/99876).
 type GathererFunc = prometheus.GathererFunc
@@ -213,7 +216,7 @@ func ScrapeMetricsProto(url string, client *http.Client) (map[string]*dto.Metric
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 	// Request protobuf format to get native histogram data
-	req.Header.Set("Accept", string(expfmt.NewFormat(expfmt.TypeProtoDelim)))
+	req.Header.Set("Accept", MetricsProtoContentType)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -225,11 +228,19 @@ func ScrapeMetricsProto(url string, client *http.Client) (map[string]*dto.Metric
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	// Parse protobuf format
-	decoder := expfmt.NewDecoder(resp.Body, expfmt.ResponseFormat(resp.Header))
-	result := make(map[string]*dto.MetricFamily)
+	return decodeMetricFamilies(expfmt.NewDecoder(resp.Body, expfmt.ResponseFormat(resp.Header)))
+}
+
+// ProtoToMetricFamilies decodes a stream of delimited protobuf metrics and
+// returns the metric families keyed by name.
+func ProtoToMetricFamilies(in io.Reader) (map[string]*MetricFamily, error) {
+	return decodeMetricFamilies(expfmt.NewDecoder(in, expfmt.NewFormat(expfmt.TypeProtoDelim)))
+}
+
+func decodeMetricFamilies(decoder expfmt.Decoder) (map[string]*MetricFamily, error) {
+	result := make(map[string]*MetricFamily)
 	for {
-		var mf dto.MetricFamily
+		var mf MetricFamily
 		if err := decoder.Decode(&mf); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
