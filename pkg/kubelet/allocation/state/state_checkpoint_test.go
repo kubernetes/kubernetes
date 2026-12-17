@@ -558,6 +558,7 @@ func Test_stateCheckpoint_v1PodLevelResources(t *testing.T) {
 			sc, err := tc.newState(logger, testDir, testCheckpoint, nil)
 			require.NoError(t, err)
 			require.NoError(t, sc.SetPodLevelResources(logger, "pod-1", &podResources))
+			require.NoError(t, sc.Flush(logger))
 
 			restored, err := tc.newState(logger, testDir, testCheckpoint, nil)
 			require.NoError(t, err)
@@ -568,5 +569,154 @@ func Test_stateCheckpoint_v1PodLevelResources(t *testing.T) {
 			require.NoError(t, err)
 			requireNoDiff(t, tc.wantV1, readLegacyFile(t, file)["pod-1"].PodLevelResources, "pod-level resources in the V1 entries")
 		})
+	}
+}
+
+type countingCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	mu          sync.Mutex
+	createCount int
+	createErr   error
+}
+
+func (c *countingCheckpointManager) CreateCheckpoint(key string, checkpoint checkpointmanager.Checkpoint) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.createErr != nil {
+		return c.createErr
+	}
+	c.createCount++
+	return c.CheckpointManager.CreateCheckpoint(key, checkpoint)
+}
+
+func (c *countingCheckpointManager) writes() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.createCount
+}
+
+func (c *countingCheckpointManager) setCreateErr(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.createErr = err
+}
+
+func Test_actuatedStateCheckpoint_deferredFlush(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	testDir := getTestDir(t)
+
+	rawState, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, func(p *v1.Pod) {
+		// Mirror KeepOnlyResourceValues stripping Spec.Volumes so volumes recorded
+		// by SetPodVolume prior to SetPod are preserved.
+		p.Spec.Volumes = nil
+	})
+	require.NoError(t, err)
+	sc := rawState.(*stateCheckpoint)
+	countingCM := &countingCheckpointManager{CheckpointManager: sc.checkpointManager}
+	sc.checkpointManager = countingCM
+
+	podUID := types.UID("pod-1")
+	initialPodRes := requirements("100m", "128Mi")
+	c1 := v1.Container{Name: "c1", Image: "busybox:1", Resources: requirements("50m", "64Mi")}
+	c2 := v1.Container{Name: "c2", Image: "busybox:2", Resources: requirements("50m", "64Mi")}
+	vol := v1.Volume{Name: "vol", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}
+
+	// Pod start sequence: SetPodLevelResources -> SetPodVolume -> SetPod -> SetContainer x2.
+	require.NoError(t, sc.SetPodLevelResources(logger, podUID, &initialPodRes))
+	require.NoError(t, sc.SetPodVolume(logger, podUID, vol))
+	pod := newTestPod(podUID, "100m", true, false)
+	pod.Name = "test-pod"
+	pod.Namespace = "default"
+	pod.Spec.Resources = &initialPodRes
+	pod.Spec.Containers = []v1.Container{c1, c2}
+	require.NoError(t, sc.SetPod(logger, pod))
+	require.NoError(t, sc.SetContainer(logger, podUID, podutil.Containers, c1))
+	require.NoError(t, sc.SetContainer(logger, podUID, podutil.Containers, c2))
+
+	// In-memory state is immediately readable, while disk writes are deferred until Flush.
+	assert.Equal(t, 0, countingCM.writes(), "mutations must not write checkpoint before Flush")
+	_, err = os.Stat(filepath.Join(testDir, testCheckpoint))
+	assert.True(t, os.IsNotExist(err), "checkpoint file must not exist before Flush")
+
+	require.NoError(t, sc.Flush(logger))
+	assert.Equal(t, 1, countingCM.writes(), "Flush should persist all pod-start updates in one write")
+
+	// Repeated Flush with no changes must be a no-op.
+	require.NoError(t, sc.Flush(logger))
+	assert.Equal(t, 1, countingCM.writes())
+
+	// Resize sequence: pod-level upsize + container update + pod-level downsize.
+	resizedPodRes := requirements("200m", "256Mi")
+	resizedC1Res := requirements("150m", "192Mi")
+	require.NoError(t, sc.SetPodLevelResources(logger, podUID, &resizedPodRes))
+	require.NoError(t, sc.SetContainerResources(logger, podUID, "c1", podutil.Containers, resizedC1Res))
+	require.NoError(t, sc.SetPodLevelResources(logger, podUID, &resizedPodRes))
+	assert.Equal(t, 1, countingCM.writes(), "resize mutations must not write before Flush")
+
+	// A failed Flush preserves dirty state so the next Flush retries.
+	countingCM.setCreateErr(fmt.Errorf("disk full"))
+	require.Error(t, sc.Flush(logger))
+	assert.Equal(t, 1, countingCM.writes())
+
+	countingCM.setCreateErr(nil)
+	require.NoError(t, sc.Flush(logger))
+	assert.Equal(t, 2, countingCM.writes(), "retried Flush should persist resize in one write")
+
+	// Verify restored state after simulated kubelet restart.
+	restored, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+	require.NoError(t, err)
+	gotPodRes, ok := restored.GetPodLevelResources(podUID)
+	require.True(t, ok)
+	requireNoDiff(t, &resizedPodRes, gotPodRes, "pod-level resources after restore")
+	gotC1Res, ok := restored.GetContainerResources(podUID, "c1")
+	require.True(t, ok)
+	requireNoDiff(t, &resizedC1Res, &gotC1Res, "container c1 resources after restore")
+	gotC2, ok := restored.GetContainer(podUID, "c2", podutil.Containers)
+	require.True(t, ok)
+	assert.Equal(t, c2.Image, gotC2.Image)
+	gotVols, ok := restored.GetPodVolumes(podUID)
+	require.True(t, ok)
+	require.Len(t, gotVols, 1)
+	assert.Equal(t, "vol", gotVols[0].Name)
+}
+
+func Test_actuatedStateCheckpoint_concurrentFlush(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	testDir := getTestDir(t)
+
+	sc, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+	require.NoError(t, err)
+
+	const numPods = 12
+	var wg sync.WaitGroup
+	for i := range numPods {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			uid := types.UID(fmt.Sprintf("pod-%d", idx))
+			pod := newTestPod(uid, "100m", true, false)
+			pod.Name = fmt.Sprintf("pod-%d", idx)
+			pod.Namespace = "default"
+			require.NoError(t, sc.SetPod(logger, pod))
+			res := requirements("200m", "256Mi")
+			require.NoError(t, sc.SetPodLevelResources(logger, uid, &res))
+			require.NoError(t, sc.SetContainerResources(logger, uid, "container1", podutil.Containers, res))
+			require.NoError(t, sc.Flush(logger))
+		}(i)
+	}
+	wg.Wait()
+	require.NoError(t, sc.Flush(logger))
+
+	restored, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+	require.NoError(t, err)
+	want := requirements("200m", "256Mi")
+	for i := range numPods {
+		uid := types.UID(fmt.Sprintf("pod-%d", i))
+		gotPodRes, ok := restored.GetPodLevelResources(uid)
+		require.True(t, ok, "missing pod %s after concurrent flush", uid)
+		requireNoDiff(t, &want, gotPodRes, fmt.Sprintf("pod-level resources for %s", uid))
+		gotCtrRes, ok := restored.GetContainerResources(uid, "container1")
+		require.True(t, ok, "missing container resources for %s", uid)
+		requireNoDiff(t, &want, &gotCtrRes, fmt.Sprintf("container resources for %s", uid))
 	}
 }
