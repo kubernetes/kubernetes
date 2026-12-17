@@ -17,12 +17,16 @@ limitations under the License.
 package storageversion
 
 import (
+	"context"
+	"fmt"
 	"reflect"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"k8s.io/api/apiserverinternal/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 var (
@@ -256,6 +260,47 @@ func TestSetCommonEncodingVersion(t *testing.T) {
 			sv.Status.Conditions[0].LastTransitionTime = metav1.Time{}
 			if e, a := tc.expected, sv.Status; !reflect.DeepEqual(e, a) {
 				t.Errorf("unexpected: %v", cmp.Diff(e, a))
+			}
+		})
+	}
+}
+
+type retryClient struct {
+	creates int
+	err     error
+}
+
+func (c *retryClient) Create(context.Context, *v1alpha1.StorageVersion, metav1.CreateOptions) (*v1alpha1.StorageVersion, error) {
+	c.creates++
+	return nil, c.err
+}
+
+func (c *retryClient) UpdateStatus(context.Context, *v1alpha1.StorageVersion, metav1.UpdateOptions) (*v1alpha1.StorageVersion, error) {
+	return nil, fmt.Errorf("unexpected UpdateStatus")
+}
+
+func (c *retryClient) Get(context.Context, string, metav1.GetOptions) (*v1alpha1.StorageVersion, error) {
+	return nil, apierrors.NewNotFound(schema.GroupResource{Group: "internal.apiserver.k8s.io", Resource: "storageversions"}, "widgets.example.com")
+}
+
+func TestUpdateStorageVersionForStopsOnRetryableErrors(t *testing.T) {
+	gr := schema.GroupResource{Group: "example.com", Resource: "widgets"}
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "conflict", err: apierrors.NewConflict(gr, "widgets.example.com", fmt.Errorf("conflict"))},
+		{name: "already-exists", err: apierrors.NewAlreadyExists(gr, "widgets.example.com")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &retryClient{err: tc.err}
+			err := updateStorageVersionFor(c, "1", gr, "v1", []string{"v1"}, []string{"v1"})
+			if !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
+				t.Fatalf("updateStorageVersionFor() = %v, want the retryable error", err)
+			}
+			if c.creates != 3 {
+				t.Fatalf("Create calls = %d, want 3", c.creates)
 			}
 		})
 	}
