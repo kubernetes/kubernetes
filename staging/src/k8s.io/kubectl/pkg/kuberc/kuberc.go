@@ -98,6 +98,10 @@ func (p *Preferences) Apply(rootCmd *cobra.Command, kubeConfigFlags *genericclio
 		return args, nil
 	}
 
+	if cmd, _, err := rootCmd.Find(args[1:]); err == nil && cmd != nil && (cmd.Name() == "kuberc" || (cmd.Parent() != nil && cmd.Parent().Name() == "kuberc")) {
+		return args, nil
+	}
+
 	kubercPath, err := getExplicitKuberc(args)
 	if err != nil {
 		return args, err
