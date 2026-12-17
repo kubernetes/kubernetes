@@ -17,6 +17,7 @@ limitations under the License.
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -64,6 +65,10 @@ func (h *DefaultPluginHandler) Lookup(filename string) (string, bool) {
 		return path, true
 	}
 	return "", false
+}
+
+func shouldSkipOnLookPathErr(err error) bool {
+	return err != nil && !errors.Is(err, exec.ErrDot)
 }
 
 // Execute implements PluginHandler
