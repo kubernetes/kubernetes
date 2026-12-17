@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	compbasemetrics "k8s.io/component-base/metrics"
@@ -923,6 +924,58 @@ func TestBatchRescoreChain(t *testing.T) {
 	profile := testFwk.ProfileName()
 	assertBatchCounters(t, profile, map[string]int{metrics.BatchAttemptHintUsed: 1}, nil, 2)
 	assertHistogramCount(t, metrics.BatchRescoreDuration.Name, metrics.BatchRescoreDuration.WithLabelValues(profile), 2)
+}
+
+func TestBatchRescoreTieBreak(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	const tiedScore = 50
+	scorePl := &configurableScorePlugin{score: tiedScore}
+	testFwk, lister, err := newBatchTestFramework(ctx, scorePl, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+
+	sig := fwk.PodSignature("sig")
+	batch := newOpportunisticBatch(testFwk, false, time.Minute)
+
+	// Seed cached nodes with Randomizer=1 so this catches both leaving the
+	// rescored node at 0 (n3 is starved after n1 and n2 are popped) and
+	// re-rolling only the rescored or zero-valued nodes (n3 always wins).
+	otherNodes := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
+		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}, Randomizer: 1},
+		{Name: "n2", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}, Randomizer: 1},
+	})
+	batch.StoreScheduleResults(ctx, sig, "", "n3", otherNodes, 1)
+
+	for _, name := range []string{"n1", "n2", "n3"} {
+		ni := framework.NewNodeInfo()
+		ni.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name)}})
+		lister.nodes = append(lister.nodes, ni)
+	}
+
+	seen := sets.New[string]()
+	// Probability of missing any of 3 equally likely nodes in 100 cycles is at most 3*(2/3)^100.
+	for cycle := int64(2); cycle <= 101; cycle++ {
+		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("pod%d", cycle),
+			UID:  types.UID(nonBlockingPodID(fmt.Sprintf("%d", cycle))),
+		}}
+		hint := batch.GetNodeHint(ctx, pod, sig, framework.NewCycleState(), cycle)
+		if hint == "" {
+			t.Fatalf("cycle %d: expected non-empty hint", cycle)
+		}
+		seen.Insert(hint)
+		batch.StoreScheduleResults(ctx, sig, hint, hint, nil, cycle)
+		if seen.Len() == 3 {
+			break
+		}
+	}
+	if seen.Len() != 3 {
+		t.Errorf("expected all 3 tied nodes to be hinted across rescores, got %v", sets.List(seen))
+	}
 }
 
 // TestBatchMetricsOtherPaths covers the batch_attempts_total, batch_cache_flushed_total and
