@@ -219,9 +219,18 @@ func (p *PodGroupSchedulingAlgorithm) RunRootSchedulingAlgorithm(ctx context.Con
 func (p *PodGroupSchedulingAlgorithm) podGroupSchedulingDefaultAlgorithm(ctx context.Context, schedFwk framework.Framework, placementCycleState *framework.CycleState, podGroupInfo *framework.PodGroupInfo, queuedPodGroupInfo *framework.QueuedPodGroupInfo) (result *PodGroupScheduledResult) {
 	var revertFns revertFns
 	defer func() {
+		reverted := len(revertFns) > 0
 		revertFns.revert()
 		if !result.status.IsSuccess() {
 			result.anyScheduled = false
+			if reverted {
+				// Drop cached results only if tentative reservations were reverted:
+				// uncommitted hint pops from failed pods are flushed by
+				// OpportunisticBatch, while rejections before any pod is assumed
+				// (such as initial PlacementFeasible or PreFilter failures) leave
+				// a sibling's warm batch intact.
+				schedFwk.FlushBatch()
+			}
 		}
 	}()
 
@@ -467,10 +476,11 @@ func (p *PodGroupSchedulingAlgorithm) podGroupSchedulingPlacementAlgorithm(ctx c
 	// Try the placement that contains the pods' NominatedNodeName first, as pod-by-pod scheduling
 	// tries a pod's nominated node first. Preemption sets NominatedNodeName on individual pods in a
 	// previous cycle, so the placement containing all nominated nodes is where preemption cleared space.
+	multiplePlacements := len(placements) > 1
 	nominatedFeasible := false
 	nominated := nominatedPlacement(ctx, placements, podGroupInfo)
 	if nominated != nil {
-		result := p.evaluatePlacement(ctx, schedFwk, podGroupCycleState, podGroupInfo, queuedPodGroupInfo, nominated)
+		result := p.evaluatePlacement(ctx, schedFwk, podGroupCycleState, podGroupInfo, queuedPodGroupInfo, nominated, len(allNodes), multiplePlacements)
 		if result.status.IsError() {
 			return result
 		}
@@ -494,7 +504,7 @@ func (p *PodGroupSchedulingAlgorithm) podGroupSchedulingPlacementAlgorithm(ctx c
 			if placement == nominated {
 				continue
 			}
-			result := p.evaluatePlacement(ctx, schedFwk, podGroupCycleState, podGroupInfo, queuedPodGroupInfo, placement)
+			result := p.evaluatePlacement(ctx, schedFwk, podGroupCycleState, podGroupInfo, queuedPodGroupInfo, placement, len(allNodes), multiplePlacements)
 			if result.status.IsError() {
 				return result
 			}
@@ -587,10 +597,11 @@ func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingPlacementAlgori
 
 	// Try the placement that contains all nominated nodes in this group's subtree first, matching
 	// podGroupSchedulingPlacementAlgorithm.
+	multiplePlacements := len(placements) > 1
 	nominatedFeasible := false
 	nominated := nominatedPlacement(ctx, placements, podGroupInfo)
 	if nominated != nil {
-		result, subtreeResult := p.evaluateCompositePlacement(ctx, schedFwk, podGroupCycleState, root, podGroupInfo, nominated)
+		result, subtreeResult := p.evaluateCompositePlacement(ctx, schedFwk, podGroupCycleState, root, podGroupInfo, nominated, len(allNodes), multiplePlacements)
 		if result.status.IsError() {
 			// It is critical to copy the entire subtreeResult into results.
 			// If omitted, the pod results are reconstructed later using the generic parent error
@@ -615,7 +626,7 @@ func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingPlacementAlgori
 			if placement == nominated {
 				continue
 			}
-			result, subtreeResult := p.evaluateCompositePlacement(ctx, schedFwk, podGroupCycleState, root, podGroupInfo, placement)
+			result, subtreeResult := p.evaluateCompositePlacement(ctx, schedFwk, podGroupCycleState, root, podGroupInfo, placement, len(allNodes), multiplePlacements)
 			if result.status.IsError() {
 				// It is critical to copy the entire subtreeResult into results.
 				// If omitted, the pod results are reconstructed later using the generic parent error
@@ -669,13 +680,36 @@ func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingPlacementAlgori
 	return results[podGroupInfo.GetKey()]
 }
 
+// assumePlacementForEvaluation assumes placement in the snapshot and flushes the
+// opportunistic batch when placement narrows the enclosing parent placement.
+// It returns whether the caller must flush the batch on exit (when placement
+// narrowed the parent or is one of multiple candidate placements).
+func (p *PodGroupSchedulingAlgorithm) assumePlacementForEvaluation(ctx context.Context, schedFwk framework.Framework, placement *fwk.Placement, parentNodeCount int, multiplePlacements bool) (bool, error) {
+	klog.FromContext(ctx).V(4).Info("Assuming placement in snapshot", "placement", placement.Name)
+	if err := p.nodeInfoSnapshot.AssumePlacement(placement); err != nil {
+		return false, fmt.Errorf("failed to assume pod group placement: %w", err)
+	}
+	narrowed := len(placement.Nodes) != parentNodeCount
+	if narrowed {
+		// The placement narrows down the parent's nodes, and opportunistic batching only
+		// holds for the nodes it cached results from: nothing is carried into this evaluation.
+		schedFwk.FlushBatch()
+	}
+	// Drop cached results on exit when the placement narrowed the nodes or is one of
+	// several candidates whose reverted reservations could otherwise leak out.
+	return narrowed || multiplePlacements, nil
+}
+
 // evaluateCompositePlacement simulates one placement so the caller can compare it
 // with other candidates and select the best one.
-func (p *PodGroupSchedulingAlgorithm) evaluateCompositePlacement(ctx context.Context, schedFwk framework.Framework, podGroupCycleState *framework.CycleState, root *framework.QueuedPodGroupInfo, podGroupInfo *framework.PodGroupInfo, placement *fwk.Placement) (*PodGroupScheduledResult, map[fwk.EntityKey]*PodGroupScheduledResult) {
-	klog.FromContext(ctx).V(4).Info("Assuming placement in snapshot", "placement", placement.Name)
+func (p *PodGroupSchedulingAlgorithm) evaluateCompositePlacement(ctx context.Context, schedFwk framework.Framework, podGroupCycleState *framework.CycleState, root *framework.QueuedPodGroupInfo, podGroupInfo *framework.PodGroupInfo, placement *fwk.Placement, parentNodeCount int, multiplePlacements bool) (*PodGroupScheduledResult, map[fwk.EntityKey]*PodGroupScheduledResult) {
 	evaluationStart := time.Now()
-	if err := p.nodeInfoSnapshot.AssumePlacement(placement); err != nil {
-		return &PodGroupScheduledResult{podGroupInfo: podGroupInfo, status: fwk.AsStatus(fmt.Errorf("failed to assume pod group placement: %w", err))}, nil
+	flushOnExit, err := p.assumePlacementForEvaluation(ctx, schedFwk, placement, parentNodeCount, multiplePlacements)
+	if err != nil {
+		return &PodGroupScheduledResult{podGroupInfo: podGroupInfo, status: fwk.AsStatus(err)}, nil
+	}
+	if flushOnExit {
+		defer schedFwk.FlushBatch()
 	}
 	placementCycleState := newPlacementCycleState(podGroupCycleState, placement)
 	subtreeResult := map[fwk.EntityKey]*PodGroupScheduledResult{}
@@ -778,14 +812,17 @@ func (p *PodGroupSchedulingAlgorithm) findBestCompositePodGroupPlacement(ctx con
 
 // evaluatePlacement runs the pod group scheduling algorithm within a single placement,
 // assuming the placement in the snapshot for the duration of the simulation.
-func (p *PodGroupSchedulingAlgorithm) evaluatePlacement(ctx context.Context, schedFwk framework.Framework, podGroupCycleState *framework.CycleState, podGroupInfo *framework.PodGroupInfo, queuedPodGroupInfo *framework.QueuedPodGroupInfo, placement *fwk.Placement) *PodGroupScheduledResult {
-	klog.FromContext(ctx).V(4).Info("Assuming placement in snapshot", "placement", placement.Name)
+func (p *PodGroupSchedulingAlgorithm) evaluatePlacement(ctx context.Context, schedFwk framework.Framework, podGroupCycleState *framework.CycleState, podGroupInfo *framework.PodGroupInfo, queuedPodGroupInfo *framework.QueuedPodGroupInfo, placement *fwk.Placement, parentNodeCount int, multiplePlacements bool) *PodGroupScheduledResult {
 	evaluationStart := time.Now()
-	if err := p.nodeInfoSnapshot.AssumePlacement(placement); err != nil {
+	flushOnExit, err := p.assumePlacementForEvaluation(ctx, schedFwk, placement, parentNodeCount, multiplePlacements)
+	if err != nil {
 		return &PodGroupScheduledResult{
 			podGroupInfo: podGroupInfo,
-			status:       fwk.AsStatus(fmt.Errorf("failed to assume pod group placement: %w", err)),
+			status:       fwk.AsStatus(err),
 		}
+	}
+	if flushOnExit {
+		defer schedFwk.FlushBatch()
 	}
 	placementCycleState := newPlacementCycleState(podGroupCycleState, placement)
 	result := p.podGroupSchedulingDefaultAlgorithm(ctx, schedFwk, placementCycleState, podGroupInfo, queuedPodGroupInfo)
@@ -997,6 +1034,7 @@ func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingAlgorithm(ctx c
 func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingDefaultAlgorithm(ctx context.Context, schedFwk framework.Framework, placementCycleState *framework.CycleState, root *framework.QueuedPodGroupInfo, podGroupInfo *framework.PodGroupInfo, results map[fwk.EntityKey]*PodGroupScheduledResult) (result *PodGroupScheduledResult) {
 	logger := klog.FromContext(ctx)
 	var revertFns revertFns
+	anyScheduled := false
 	defer func() {
 		revertFns.revert()
 		results[podGroupInfo.GetKey()] = result
@@ -1005,6 +1043,12 @@ func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingDefaultAlgorith
 		} else {
 			logger.V(5).Info("Composite podgroup scheduling algorithm failed", "compositePodGroup", klog.KObj(podGroupInfo), "status", result.status)
 			result.anyScheduled = false
+			if anyScheduled {
+				// Drop cached results only if a child scheduled pods: reverted child
+				// reservations cannot leak, while groups rejected without scheduling
+				// any child leave a sibling's warm batch intact.
+				schedFwk.FlushBatch()
+			}
 		}
 	}()
 
@@ -1024,7 +1068,6 @@ func (p *PodGroupSchedulingAlgorithm) compositePodGroupSchedulingDefaultAlgorith
 		}
 	}
 
-	anyScheduled := false
 	for i, childPGInfo := range podGroupInfo.Children() {
 		childPodGroupState := framework.NewCycleState()
 		childPodGroupState.SetPlacementCycleState(placementCycleState)
