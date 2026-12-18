@@ -200,6 +200,10 @@ type Proxier struct {
 
 	// nfAcctCounters can be used to determine if a counter exist in the nfacct subsystem.
 	nfAcctCounters map[string]bool
+	// Creating an nfacct counter does not guarantee that iptables supports the
+	// corresponding match extension.
+	nfacctMatchChecked   bool
+	nfacctMatchSupported bool
 }
 
 // Proxier implements proxy.Provider
@@ -619,8 +623,56 @@ func (proxier *Proxier) forceSyncProxyRules() {
 	proxier.syncProxyRules()
 }
 
-// This is where all of the iptables-save/restore calls happen.
-// The only other iptables rules are those that are setup in iptablesInit()
+func (proxier *Proxier) ensureNFAcctCounters(ctx context.Context) {
+	if proxier.nfacct == nil || (proxier.nfacctMatchChecked && !proxier.nfacctMatchSupported) {
+		return
+	}
+
+	for name := range proxier.nfAcctCounters {
+		if err := proxier.nfacct.Ensure(name); err != nil {
+			proxier.nfAcctCounters[name] = false
+			proxier.logger.Error(err, "Failed to create nfacct counter; the corresponding metric will not be updated", "counter", name)
+		} else {
+			proxier.nfAcctCounters[name] = true
+		}
+	}
+	if proxier.nfacctMatchChecked {
+		return
+	}
+
+	for name, ensured := range proxier.nfAcctCounters {
+		if !ensured {
+			continue
+		}
+		proxier.nfacctMatchChecked = true
+		if err := proxier.probeNFAcctMatch(ctx, name); err != nil {
+			proxier.logger.Error(err, "Failed to probe iptables nfacct match; nfacct based metrics won't be available")
+			for counter := range proxier.nfAcctCounters {
+				proxier.nfAcctCounters[counter] = false
+			}
+			return
+		}
+		proxier.nfacctMatchSupported = true
+		return
+	}
+}
+
+func (proxier *Proxier) probeNFAcctMatch(ctx context.Context, counter string) error {
+	if _, err := proxier.iptables.EnsureChain(ctx, utiliptables.TableFilter, kubeProxyCanaryChain); err != nil {
+		return fmt.Errorf("ensure canary chain: %w", err)
+	}
+	args := []string{"-m", "nfacct", "--nfacct-name", counter, "-j", "RETURN"}
+	if _, err := proxier.iptables.EnsureRule(ctx, utiliptables.Append, utiliptables.TableFilter, kubeProxyCanaryChain, args...); err != nil {
+		return fmt.Errorf("ensure probe rule: %w", err)
+	}
+	if err := proxier.iptables.DeleteRule(ctx, utiliptables.TableFilter, kubeProxyCanaryChain, args...); err != nil {
+		return fmt.Errorf("delete probe rule: %w", err)
+	}
+	return nil
+}
+
+// This is where the bulk of the iptables-save/restore calls happen.
+// Jump chain rules and the one-time nfacct probe are handled separately.
 // This assumes proxier.mu is NOT held
 func (proxier *Proxier) syncProxyRules() (retryError error) {
 	proxier.mu.Lock()
@@ -701,17 +753,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 		}
 
-		// ensure the nfacct counters
-		if proxier.nfacct != nil {
-			for name := range proxier.nfAcctCounters {
-				if err := proxier.nfacct.Ensure(name); err != nil {
-					proxier.nfAcctCounters[name] = false
-					proxier.logger.Error(err, "Failed to create nfacct counter; the corresponding metric will not be updated", "counter", name)
-				} else {
-					proxier.nfAcctCounters[name] = true
-				}
-			}
-		}
+		proxier.ensureNFAcctCounters(ctx)
 	}
 
 	//
