@@ -21,6 +21,7 @@ package e2enodewindows
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,10 +63,14 @@ var _ = SIGWindowsDescribe(feature.PodResourcesAPI, feature.Windows, framework.W
 
 		systemDrive := os.Getenv("SYSTEMDRIVE")
 		kubeletSocket := systemDrive + kubeletdevicepluginv1beta1.KubeletSocketWindows
-		gomega.Eventually(ctx, func() error {
-			_, err := os.Stat(kubeletSocket)
-			return err
-		}, 30*time.Second, 1*time.Second).Should(gomega.Succeed(), "kubelet device plugin socket %q should exist", kubeletSocket)
+		// After a restart, kubelet cleans up stale plugin sockets before it starts listening.
+		gomega.Eventually(ctx, func(ctx context.Context) error {
+			conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", kubeletSocket)
+			if err != nil {
+				return err
+			}
+			return conn.Close()
+		}, 30*time.Second, 1*time.Second).Should(gomega.Succeed(), "kubelet device plugin socket %q should accept connections", kubeletSocket)
 
 		endpoint, err := util.LocalEndpoint(filepath.Join(services.KubeletRootDirectory, kubeletconfig.DefaultKubeletPodResourcesDirName), podresources.Socket)
 		framework.ExpectNoError(err, "failed to resolve podresources endpoint")
