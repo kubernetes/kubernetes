@@ -1992,6 +1992,22 @@ func TestIsSchedulableAfterCSIStorageCapacityChange(t *testing.T) {
 }
 
 func TestIsSchedulableAfterCSIDriverChange(t *testing.T) {
+	disabled := driverWithStorageCapacity.DeepCopy()
+	disabled.Spec.StorageCapacity = new(false)
+	immediateClass := immediateSC.DeepCopy()
+	immediateClass.Provisioner = driverWithStorageCapacity.Name
+	pl := &VolumeBinding{
+		PVCLister: tf.PersistentVolumeClaimLister{
+			*makePVC("data", waitSCWithStorageCapacity.Name).PersistentVolumeClaim,
+			*makePVC("pod-a-scratch", waitSCWithStorageCapacity.Name).PersistentVolumeClaim,
+			*makePVC("other", waitSC.Name).PersistentVolumeClaim,
+			*makePVC("immediate", immediateClass.Name).PersistentVolumeClaim,
+			*makePVC("unknown", "missing-class").PersistentVolumeClaim,
+			*makePVC("bound", waitSCWithStorageCapacity.Name).withBoundPV("pv-a").PersistentVolumeClaim,
+		},
+		classLister: tf.StorageClassLister{*waitSCWithStorageCapacity, *waitSC, *immediateClass},
+	}
+
 	table := []struct {
 		name   string
 		pod    *v1.Pod
@@ -2000,6 +2016,48 @@ func TestIsSchedulableAfterCSIDriverChange(t *testing.T) {
 		err    bool
 		expect fwk.QueueingHint
 	}{
+		{
+			name:   "PVC uses the updated driver through its storage class",
+			pod:    makePod("pod-a").withPVCVolume("other", "").withPVCVolume("data", "").Pod,
+			oldObj: driverWithStorageCapacity,
+			newObj: disabled,
+			expect: fwk.Queue,
+		},
+		{
+			name:   "generic ephemeral volume uses the updated driver",
+			pod:    makePod("pod-a").withGenericEphemeralVolume("scratch").Pod,
+			oldObj: driverWithStorageCapacity,
+			newObj: disabled,
+			expect: fwk.Queue,
+		},
+		{
+			name:   "PVC uses a different provisioner",
+			pod:    makePod("pod-a").withPVCVolume("other", "").Pod,
+			oldObj: driverWithStorageCapacity,
+			newObj: disabled,
+			expect: fwk.QueueSkip,
+		},
+		{
+			name:   "PVC is already bound",
+			pod:    makePod("pod-a").withPVCVolume("bound", "").Pod,
+			oldObj: driverWithStorageCapacity,
+			newObj: disabled,
+			expect: fwk.QueueSkip,
+		},
+		{
+			name:   "immediate binding does not depend on scheduler capacity checks",
+			pod:    makePod("pod-a").withPVCVolume("immediate", "").Pod,
+			oldObj: driverWithStorageCapacity,
+			newObj: disabled,
+			expect: fwk.QueueSkip,
+		},
+		{
+			name:   "missing PVC or storage class waits for its own add event",
+			pod:    makePod("pod-a").withPVCVolume("missing", "").withPVCVolume("unknown", "").Pod,
+			oldObj: driverWithStorageCapacity,
+			newObj: disabled,
+			expect: fwk.QueueSkip,
+		},
 		{
 			name: "pod has no CSIDriver",
 			pod:  makePod("pod-a").Pod,
@@ -2163,7 +2221,6 @@ func TestIsSchedulableAfterCSIDriverChange(t *testing.T) {
 	}
 	for _, item := range table {
 		t.Run(item.name, func(t *testing.T) {
-			pl := &VolumeBinding{}
 			logger, _ := ktesting.NewTestContext(t)
 			qhint, err := pl.isSchedulableAfterCSIDriverChange(logger, item.pod, item.oldObj, item.newObj)
 			if (err != nil) != item.err {
