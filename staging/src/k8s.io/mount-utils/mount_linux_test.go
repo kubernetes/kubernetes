@@ -40,11 +40,8 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func fakeBlkid(source string, confirm bool, action testexec.FakeAction) testexec.FakeCommandAction {
+func fakeBlkid(source string, action testexec.FakeAction) testexec.FakeCommandAction {
 	cmd := &testexec.FakeCmd{RunScript: []testexec.FakeAction{action}}
-	if confirm {
-		return makeFakeCmd(cmd, "blkid", "-p", "-D", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "--", source)
-	}
 	return makeFakeCmd(cmd, "blkid", "-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", source)
 }
 
@@ -63,7 +60,7 @@ func TestFormatConfirmationRefusals(t *testing.T) {
 		{"first exit 8", makeFakeOutput("", testexec.FakeExitError{Status: 8}), nil},
 		{"missing blkid", makeFakeOutput("", utilexec.ErrExecutableNotFound), nil},
 		{"second stdout on exit 2", blank, makeFakeOutput("unavailable", noSignature)},
-		{"second empty success", blank, makeFakeOutput("", nil)},
+		{"second empty type", blank, makeFakeOutput("TYPE=\n", nil)},
 		{"second probe failed", blank, makeFakeOutput("", unix.EIO)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,10 +69,10 @@ func TestFormatConfirmationRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 			exec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
-				fakeBlkid(path, false, tc.first),
+				fakeBlkid(path, tc.first),
 			}}
 			if tc.second != nil {
-				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, true, tc.second))
+				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, tc.second))
 			}
 			require.Error(t, checkFormatRefused(t, path, exec))
 		})
@@ -93,7 +90,7 @@ func TestFormatProbeStderr(t *testing.T) {
 		{"tag on stderr", false, "TYPE=ext4", nil},
 		{"first probe denied", false, denied, testexec.FakeExitError{Status: 2}},
 		{"second probe denied", true, denied, testexec.FakeExitError{Status: 2}},
-		{"unsupported D", true, "unknown option -D", testexec.FakeExitError{Status: 4}},
+		{"second usage error", true, "blkid: invalid argument", testexec.FakeExitError{Status: 4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "disk")
@@ -103,9 +100,9 @@ func TestFormatProbeStderr(t *testing.T) {
 			exec := &testexec.FakeExec{ExactOrder: true}
 			if tc.confirm {
 				blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
-				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, false, blank))
+				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, blank))
 			}
-			exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, tc.confirm, func() ([]byte, []byte, error) {
+			exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, func() ([]byte, []byte, error) {
 				return nil, []byte(tc.stderr + "\n"), tc.err
 			}))
 			err := checkFormatRefused(t, path, exec)
@@ -138,10 +135,10 @@ func TestFormatDeviceChangesDuringProbe(t *testing.T) {
 			}
 			blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
 			exec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
-				fakeBlkid(path, false, blank),
+				fakeBlkid(path, blank),
 			}}
 			if tc.change != nil {
-				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, true, func() ([]byte, []byte, error) {
+				exec.CommandScript = append(exec.CommandScript, fakeBlkid(path, func() ([]byte, []byte, error) {
 					if err := tc.change(path); err != nil {
 						t.Fatal(err)
 					}
@@ -186,7 +183,7 @@ func TestFormatMissingPathRetry(t *testing.T) {
 	}
 	fsck := &testexec.FakeCmd{CombinedOutputScript: []testexec.FakeAction{makeFakeOutput("", nil)}}
 	fakeExec.CommandScript = append(fakeExec.CommandScript,
-		fakeBlkid(source, false, makeFakeOutput("TYPE=ext4\n", nil)),
+		fakeBlkid(source, makeFakeOutput("TYPE=ext4\n", nil)),
 		makeFakeCmd(fsck, "fsck", "-a", source),
 	)
 	if err := mounter.FormatAndMount(source, t.TempDir(), "ext4", nil); err != nil {
@@ -202,7 +199,7 @@ func TestFormatReadOnlyDoesNotConfirm(t *testing.T) {
 		t.Run(fmt.Sprintf("sensitive=%t", sensitive), func(t *testing.T) {
 			source := filepath.Join(t.TempDir(), "absent")
 			fakeExec := &testexec.FakeExec{ExactOrder: true}
-			fakeExec.CommandScript = []testexec.FakeCommandAction{fakeBlkid(source, false, makeFakeOutput("", testexec.FakeExitError{Status: 2}))}
+			fakeExec.CommandScript = []testexec.FakeCommandAction{fakeBlkid(source, makeFakeOutput("", testexec.FakeExitError{Status: 2}))}
 			mounter := NewSafeFormatAndMount(NewFakeMounter(nil), fakeExec)
 			var err error
 			if sensitive {
@@ -962,8 +959,8 @@ func testFormatSlots(t *testing.T, max int, expire bool) {
 			},
 		}}
 		fakeExec.CommandScript = append(fakeExec.CommandScript,
-			fakeBlkid(source, false, blank),
-			fakeBlkid(source, true, blank),
+			fakeBlkid(source, blank),
+			fakeBlkid(source, blank),
 			makeFakeCmd(mkfs, "mkfs.ext4", "-F", "-m0", source),
 		)
 		done := make(chan error, 1)
@@ -1016,8 +1013,8 @@ func TestFormatSignatureAfterSlotWait(t *testing.T) {
 				}
 				blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
 				fakeExec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
-					fakeBlkid(source, false, blank),
-					fakeBlkid(source, true, makeFakeOutput(signature+"\n", nil)),
+					fakeBlkid(source, blank),
+					fakeBlkid(source, makeFakeOutput(signature+"\n", nil)),
 				}}
 				fakeMount := NewFakeMounter(nil)
 				mounter := NewSafeFormatAndMount(fakeMount, fakeExec, WithMaxConcurrentFormat(1, time.Minute))
@@ -1046,8 +1043,8 @@ func TestFormatSignatureAfterSlotWait(t *testing.T) {
 				}
 				mkfs := &testexec.FakeCmd{CombinedOutputScript: []testexec.FakeAction{makeFakeOutput("", nil)}}
 				fakeExec.CommandScript = append(fakeExec.CommandScript,
-					fakeBlkid(next, false, blank),
-					fakeBlkid(next, true, blank),
+					fakeBlkid(next, blank),
+					fakeBlkid(next, blank),
 					makeFakeCmd(mkfs, "mkfs.ext4", "-F", "-m0", next),
 				)
 				start := time.Now()

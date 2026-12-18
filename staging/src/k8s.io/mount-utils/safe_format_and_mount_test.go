@@ -58,6 +58,7 @@ func TestSafeFormatAndMount(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("not supported on GOOS=%s", runtime.GOOS)
 	}
+	blankProbe := ExecArgs{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", testingexec.FakeExitError{Status: 2}}
 	tests := []struct {
 		description           string
 		deviceContents        string
@@ -90,7 +91,7 @@ func TestSafeFormatAndMount(t *testing.T) {
 			fstype:       "ext4",
 			mountOptions: []string{"ro"},
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
 			},
 			expErrorType: UnformattedReadOnly,
 		},
@@ -98,7 +99,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			description: "Test a normal mount of unformatted device",
 			fstype:      "ext4",
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext4", []string{"-F", "-m0", "/dev/foo"}, "", nil},
 			},
 		},
@@ -107,6 +109,7 @@ func TestSafeFormatAndMount(t *testing.T) {
 			fstype:      "ext4",
 			execScripts: []ExecArgs{
 				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "DEVNAME=/dev/foo\nPART_ENTRY_TYPE=0x83\n", nil},
+				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", nil},
 				{"mkfs.ext4", []string{"-F", "-m0", "/dev/foo"}, "", nil},
 			},
 		},
@@ -150,7 +153,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			fstype:      "ext4",
 			mountErrs:   []error{fmt.Errorf("unknown filesystem type '(null)'")},
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext4", []string{"-F", "-m0", "/dev/foo"}, "", fmt.Errorf("formatting failed")},
 			},
 			expErrorType: FormatFailed,
@@ -160,7 +164,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			fstype:      "ext4",
 			mountErrs:   []error{fmt.Errorf("unknown filesystem type '(null)'")},
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext4", []string{"-F", "-m0", "/dev/foo"}, "", nil},
 			},
 			expErrorType: UnknownMountError,
@@ -170,7 +175,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			deviceContents: "residual data",
 			fstype:         "ext4",
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext4", []string{"-F", "-m0", "/dev/foo"}, "", nil},
 			},
 		},
@@ -178,7 +184,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			description: "Test that 'blkid' is called and confirms unformatted disk, format passes, mount passes with ext3",
 			fstype:      "ext3",
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext3", []string{"-F", "-m0", "/dev/foo"}, "", nil},
 			},
 		},
@@ -186,7 +193,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			description: "test that none ext4 fs does not get called with ext4 options.",
 			fstype:      "xfs",
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.xfs", []string{"-f", "/dev/foo"}, "", nil},
 			},
 		},
@@ -212,7 +220,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			sensitiveMountOptions: []string{"mySecret"},
 			mountErrs:             []error{fmt.Errorf("unknown filesystem type '(null)'")},
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext4", []string{"-F", "-m0", "/dev/foo"}, "", fmt.Errorf("formatting failed")},
 			},
 			expErrorType: FormatFailed,
@@ -222,7 +231,8 @@ func TestSafeFormatAndMount(t *testing.T) {
 			fstype:        "ext4",
 			formatOptions: []string{"-b", "1024"},
 			execScripts: []ExecArgs{
-				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "/dev/foo"}, "", &testingexec.FakeExitError{Status: 2}},
+				blankProbe,
+				blankProbe,
 				{"mkfs.ext4", []string{"-b", "1024", "-F", "-m0", "/dev/foo"}, "", nil},
 			},
 		},
@@ -238,11 +248,6 @@ func TestSafeFormatAndMount(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, script := range test.execScripts {
-			if strings.HasPrefix(script.command, "mkfs.") {
-				confirmation := &testingexec.FakeCmd{}
-				confirmation.RunScript = []testingexec.FakeAction{makeFakeOutput("", testingexec.FakeExitError{Status: 2})}
-				fakeExec.CommandScript = append(fakeExec.CommandScript, makeFakeCmd(confirmation, "blkid", "-p", "-D", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "--", device))
-			}
 			fakeCmd := &testingexec.FakeCmd{}
 			args := append([]string(nil), script.args...)
 			for i := range args {
