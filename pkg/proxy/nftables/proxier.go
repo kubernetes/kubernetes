@@ -52,7 +52,6 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/runner"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	netutils "k8s.io/utils/net"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/knftables"
 )
 
@@ -469,7 +468,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	}
 
 	tx.Add(&knftables.Table{
-		Comment: ptr.To("rules for kube-proxy"),
+		Comment: new("rules for kube-proxy"),
 	})
 
 	// Do an extra "add+delete" once to ensure all previous base chains in the table
@@ -490,9 +489,9 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	for _, bc := range nftablesBaseChains {
 		chain := &knftables.Chain{
 			Name:     bc.name,
-			Type:     ptr.To(bc.chainType),
-			Hook:     ptr.To(bc.hook),
-			Priority: ptr.To(bc.priority),
+			Type:     new(bc.chainType),
+			Hook:     new(bc.hook),
+			Priority: new(bc.priority),
 		}
 		tx.Add(chain)
 		tx.Flush(chain)
@@ -520,7 +519,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Set{
 		Name:    hairpinConnectionsSet,
 		Type:    ipvX_addr + " . " + ipvX_addr + " . inet_proto . inet_service",
-		Comment: ptr.To("service hairpin connections"),
+		Comment: new("service hairpin connections"),
 	})
 
 	// Add the rules in the masquerading chain
@@ -545,7 +544,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Set{
 		Name:    clusterIPsSet,
 		Type:    ipvX_addr,
-		Comment: ptr.To("Active ClusterIPs"),
+		Comment: new("Active ClusterIPs"),
 	})
 
 	// reject traffic to invalid ports of ClusterIPs.
@@ -554,7 +553,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Rule: knftables.Concat(
 			ipX, "daddr", "@", clusterIPsSet, "reject",
 		),
-		Comment: ptr.To("Reject traffic to invalid ports of ClusterIPs"),
+		Comment: new("Reject traffic to invalid ports of ClusterIPs"),
 	})
 
 	// drop traffic to unallocated ClusterIPs.
@@ -565,7 +564,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 				ipX, "daddr", "{", proxier.serviceCIDRs, "}",
 				"drop",
 			),
-			Comment: ptr.To("Drop traffic to unallocated ClusterIPs"),
+			Comment: new("Drop traffic to unallocated ClusterIPs"),
 		})
 	}
 
@@ -575,7 +574,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Set{
 		Name:    nodePortIPsSet,
 		Type:    ipvX_addr,
-		Comment: ptr.To("IPs that accept NodePort traffic"),
+		Comment: new("IPs that accept NodePort traffic"),
 	})
 	if proxier.nodePortAddresses.MatchAll() {
 		tx.Delete(&knftables.Set{
@@ -606,17 +605,17 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Map{
 		Name:    noEndpointServicesMap,
 		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
-		Comment: ptr.To("vmap to drop or reject packets to services with no endpoints"),
+		Comment: new("vmap to drop or reject packets to services with no endpoints"),
 	})
 	tx.Add(&knftables.Map{
 		Name:    noEndpointNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
-		Comment: ptr.To("vmap to drop or reject packets to service nodeports with no endpoints"),
+		Comment: new("vmap to drop or reject packets to service nodeports with no endpoints"),
 	})
 
 	tx.Add(&knftables.Chain{
 		Name:    rejectChain,
-		Comment: ptr.To("helper for @no-endpoint-services / @no-endpoint-nodeports"),
+		Comment: new("helper for @no-endpoint-services / @no-endpoint-nodeports"),
 	})
 	tx.Flush(&knftables.Chain{
 		Name: rejectChain,
@@ -683,7 +682,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Map{
 		Name:    firewallIPsMap,
 		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
-		Comment: ptr.To("destinations that are subject to LoadBalancerSourceRanges"),
+		Comment: new("destinations that are subject to LoadBalancerSourceRanges"),
 	})
 
 	ensureChain(firewallCheckChain, tx, createdChains, false)
@@ -699,12 +698,12 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Map{
 		Name:    serviceIPsMap,
 		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
-		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP traffic"),
+		Comment: new("ClusterIP, ExternalIP and LoadBalancer IP traffic"),
 	})
 	tx.Add(&knftables.Map{
 		Name:    serviceNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
-		Comment: ptr.To("NodePort traffic"),
+		Comment: new("NodePort traffic"),
 	})
 
 	if proxier.masqueradeAll {
@@ -714,7 +713,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 				ipX, "daddr", "@", clusterIPsSet,
 				proxier.masqueradeRule,
 			),
-			Comment: ptr.To("masquerade all clusterIP traffic"),
+			Comment: new("masquerade all clusterIP traffic"),
 		})
 	} else if proxier.localDetector.IsImplemented() {
 		// This masquerades off-cluster traffic to a service VIP. The
@@ -729,7 +728,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 				proxier.localDetector.IfNotLocalNFT(),
 				proxier.masqueradeRule,
 			),
-			Comment: ptr.To("masquerade clusterIP traffic from outside cluster"),
+			Comment: new("masquerade clusterIP traffic from outside cluster"),
 		})
 	}
 
@@ -1620,7 +1619,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 					Rule: knftables.Concat(
 						proxier.masqueradeRule,
 					),
-					Comment: ptr.To("masquerade"),
+					Comment: new("masquerade"),
 				})
 			} else {
 				// If we are only using same-node endpoints, we can retain the
@@ -1637,7 +1636,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 							proxier.localDetector.IfLocalNFT(),
 							"goto", clusterPolicyChain,
 						),
-						Comment: ptr.To("short-circuit pod traffic"),
+						Comment: new("short-circuit pod traffic"),
 					})
 				}
 
@@ -1650,7 +1649,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						"fib", "saddr", "type", "local",
 						proxier.masqueradeRule,
 					),
-					Comment: ptr.To("masquerade local traffic"),
+					Comment: new("masquerade local traffic"),
 				})
 
 				// Redirect all src-type=LOCAL -> external destination to the
@@ -1662,7 +1661,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						"fib", "saddr", "type", "local",
 						"goto", clusterPolicyChain,
 					),
-					Comment: ptr.To("short-circuit local traffic"),
+					Comment: new("short-circuit local traffic"),
 				})
 			}
 
@@ -1739,7 +1738,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						knftables.DynamicFlag,
 						knftables.TimeoutFlag,
 					},
-					Timeout: ptr.To(time.Duration(svcInfo.StickyMaxAgeSeconds()) * time.Second),
+					Timeout: new(time.Duration(svcInfo.StickyMaxAgeSeconds()) * time.Second),
 				})
 			}
 		}
