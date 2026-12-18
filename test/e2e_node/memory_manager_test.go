@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -1630,10 +1631,15 @@ var _ = SIGDescribe("Memory Manager Pod Level Resources", ginkgo.Ordered, ginkgo
 			})
 
 			// This test verifies that resource accounting is performed at the pod level for memory.
-			// It creates two pods, each requesting half of the node's allocatable memory at the pod level
-			// but containing three non-guaranteed containers. If accounting were incorrect
+			// It creates two pods, each requesting half of the free memory of the smallest NUMA node
+			// at the pod level but containing three non-guaranteed containers. If accounting were incorrect
 			// (e.g., summing container resources), the pods might be rejected.
 			// The test ensures both pods are admitted and run concurrently.
+			//
+			// The request is calculated from one NUMA node, not from the whole node.
+			// NUMA nodes can have different amounts of free memory, because the reserved
+			// memory is taken only from some of them. Half of the whole node memory
+			// may not fit in the smaller NUMA node, and then the second pod is rejected.
 			ginkgo.It("should admit multiple pods with pod-level resources and many non-guaranteed containers", ginkgo.Label("pod-scope"), func(ctx context.Context) {
 				currentCfg, err := getCurrentKubeletConfig(ctx)
 				framework.ExpectNoError(err)
@@ -1645,11 +1651,28 @@ var _ = SIGDescribe("Memory Manager Pod Level Resources", ginkgo.Ordered, ginkgo
 					enablePodLevelResourceManagers: true,
 				}))
 
-				node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, framework.TestContext.NodeName, metav1.GetOptions{})
+				stateData, err := getMemoryManagerState()
 				framework.ExpectNoError(err)
-				allocatableMem := node.Status.Allocatable.Memory().Value()
-				memRequestPerPodVal := allocatableMem / 2
-				framework.Logf("Node has %d allocatable memory. Requesting %d for each of the 2 pods.", allocatableMem, memRequestPerPodVal)
+
+				// Find the NUMA node with the least free memory. Two pods that request half of it each
+				// fit on any single NUMA node, together or apart.
+				minFreeMem := uint64(math.MaxUint64)
+				for _, numaState := range stateData.MachineState {
+					memoryTable := numaState.MemoryMap[v1.ResourceMemory]
+					// Skip the NUMA nodes without memory, no pod can be placed there.
+					if memoryTable == nil || memoryTable.Allocatable == 0 {
+						continue
+					}
+					if memoryTable.Free < minFreeMem {
+						minFreeMem = memoryTable.Free
+					}
+				}
+				// minFreeMem keeps its initial value when no NUMA node has memory.
+				if minFreeMem == math.MaxUint64 || minFreeMem < 256*1024*1024 {
+					ginkgo.Skip("Skipping test: no NUMA node found with sufficient free memory")
+				}
+				memRequestPerPodVal := int64(minFreeMem / 2)
+				framework.Logf("The smallest NUMA node has %d free memory. Requesting %d for each of the 2 pods.", minFreeMem, memRequestPerPodVal)
 
 				memRequestPerPod := fmt.Sprintf("%d", memRequestPerPodVal)
 
