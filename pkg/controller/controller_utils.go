@@ -89,9 +89,15 @@ const (
 	// PodNodeNameKeyIndex is the name of the index used by PodInformer to index pods by their node name.
 	PodNodeNameKeyIndex = "spec.nodeName"
 
+	// ControllerIndex is the name for the store's index function,
+	// which indexes by the key returned from ControllerIndexKey.
+	ControllerIndex = "controller"
+
 	// PodControllerIndex is the name for the Pod store's index function,
 	// which indexes by the key returned from PodControllerIndexKey.
-	PodControllerIndex = "podController"
+	//
+	// Deprecated: use ControllerIndex
+	PodControllerIndex = ControllerIndex
 )
 
 var UpdateTaintBackoff = wait.Backoff{
@@ -1155,37 +1161,74 @@ func AddPodNodeNameIndexer(podInformer cache.SharedIndexInformer) error {
 
 // PodControllerIndexKey returns the index key to locate pods with the specified controller ownerReference.
 // If ownerReference is nil, the returned key locates pods in the namespace without a controller ownerReference.
+//
+// Deprecated: use ControllerIndexKey
 func PodControllerIndexKey(namespace string, ownerReference *metav1.OwnerReference) string {
+	return ControllerIndexKey(namespace, ownerReference)
+}
+
+// ControllerIndexKey returns the index key to locate objects with the specified controller ownerReference.
+// If ownerReference is nil, the returned key locates objects in the namespace without a controller ownerReference.
+func ControllerIndexKey(namespace string, ownerReference *metav1.OwnerReference) string {
 	if ownerReference == nil {
 		return namespace
 	}
 	return namespace + "/" + ownerReference.Kind + "/" + ownerReference.Name + "/" + string(ownerReference.UID)
 }
 
+// controllerIndexLookup holds controller index keys to read together in one Index call.
+type controllerIndexLookup struct {
+	keys []string
+}
+
 // AddPodControllerIndexer adds an indexer for Pod's controllerRef.UID to the given PodInformer.
 // This indexer is used to efficiently look up pods by their ControllerRef.UID
+//
+// Deprecated: use AddControllerIndexer
 func AddPodControllerIndexer(podInformer cache.SharedIndexInformer) error {
-	if _, exists := podInformer.GetIndexer().GetIndexers()[PodControllerIndex]; exists {
+	return AddControllerIndexer(podInformer)
+}
+
+// AddControllerIndexer adds an indexer for an object's controllerRef to the given informer.
+// It is used to look up the objects an owner controls, and the orphans in its namespace, without listing the namespace.
+func AddControllerIndexer(informer cache.SharedIndexInformer) error {
+	if _, exists := informer.GetIndexer().GetIndexers()[ControllerIndex]; exists {
 		// indexer already exists, do nothing
 		return nil
 	}
-	return podInformer.AddIndexers(cache.Indexers{
-		PodControllerIndex: func(obj interface{}) ([]string, error) {
-			pod, ok := obj.(*v1.Pod)
+	err := informer.AddIndexers(cache.Indexers{
+		ControllerIndex: func(obj interface{}) ([]string, error) {
+			if lookup, ok := obj.(controllerIndexLookup); ok {
+				return lookup.keys, nil
+			}
+			metaobj, ok := obj.(metav1.Object)
 			if !ok {
 				return nil, nil
 			}
-			// Get the ControllerRef of the Pod to check if it's managed by a controller.
-			// Index with a non-nil controller (indicating an owned pod) or a nil controller (indicating an orphan pod).
-			return []string{PodControllerIndexKey(pod.Namespace, metav1.GetControllerOf(pod))}, nil
+			// Get the ControllerRef of the object to check if it's managed by a controller.
+			// Index with a non-nil controller (indicating an owned object) or a nil controller (indicating an orphan object).
+			return []string{ControllerIndexKey(metaobj.GetNamespace(), metav1.GetControllerOfNoCopy(metaobj))}, nil
 		},
 	})
+	if err != nil {
+		// Another controller may have added the indexer between the check and the AddIndexers call.
+		if _, exists := informer.GetIndexer().GetIndexers()[ControllerIndex]; exists {
+			return nil
+		}
+	}
+	return err
 }
 
 // FilterPodsByOwner gets the Pods managed by an owner or orphan Pods in the owner's namespace
+//
+// Deprecated: use FilterObjectsByOwner[*v1.Pod]
 func FilterPodsByOwner(podIndexer cache.Indexer, owner *metav1.ObjectMeta, ownerKind string, includeOrphanedPods bool) ([]*v1.Pod, error) {
-	result := []*v1.Pod{}
+	return FilterObjectsByOwner[*v1.Pod](podIndexer, owner, ownerKind, includeOrphanedPods)
+}
 
+// FilterObjectsByOwner gets the objects managed by an owner, and optionally the orphan objects in the owner's namespace.
+// All keys are read from one consistent snapshot of the indexer, without duplicates.
+func FilterObjectsByOwner[T metav1.Object](indexer cache.Indexer, owner *metav1.ObjectMeta, ownerKind string, includeOrphanedObjects bool) ([]T, error) {
 	if len(owner.Namespace) == 0 {
 		return nil, fmt.Errorf("no owner namespace provided")
 	}
@@ -1198,25 +1241,24 @@ func FilterPodsByOwner(podIndexer cache.Indexer, owner *metav1.ObjectMeta, owner
 	if len(ownerKind) == 0 {
 		return nil, fmt.Errorf("no owner kind provided")
 	}
-	// Always include the owner key, which identifies Pods that are controlled by the owner
-	keys := []string{PodControllerIndexKey(owner.Namespace, &metav1.OwnerReference{Name: owner.Name, Kind: ownerKind, UID: owner.UID})}
-	if includeOrphanedPods {
-		// Optionally include the unowned key, which identifies orphaned Pods in the owner's namespace and might be adopted by the owner later
-		keys = append(keys, PodControllerIndexKey(owner.Namespace, nil))
+	// Always include the owner key, which identifies objects that are controlled by the owner
+	keys := []string{ControllerIndexKey(owner.Namespace, &metav1.OwnerReference{Name: owner.Name, Kind: ownerKind, UID: owner.UID})}
+	if includeOrphanedObjects {
+		// Optionally include the unowned key, which identifies orphaned objects in the owner's namespace and might be adopted by the owner later
+		keys = append(keys, ControllerIndexKey(owner.Namespace, nil))
 	}
-	for _, key := range keys {
-		pods, err := podIndexer.ByIndex(PodControllerIndex, key)
-		if err != nil {
-			return nil, err
+	objs, err := indexer.Index(ControllerIndex, controllerIndexLookup{keys: keys})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]T, 0, len(objs))
+	for _, obj := range objs {
+		typed, ok := obj.(T)
+		if !ok {
+			utilruntime.HandleError(fmt.Errorf("unexpected object type in indexer: %v", obj))
+			continue
 		}
-		for _, obj := range pods {
-			pod, ok := obj.(*v1.Pod)
-			if !ok {
-				utilruntime.HandleError(fmt.Errorf("unexpected object type in pod indexer: %v", obj))
-				continue
-			}
-			result = append(result, pod)
-		}
+		result = append(result, typed)
 	}
 	return result, nil
 }
