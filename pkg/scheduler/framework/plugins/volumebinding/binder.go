@@ -45,7 +45,6 @@ import (
 	csiplugins "k8s.io/csi-translation-lib/plugins"
 	"k8s.io/klog/v2"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding/metrics"
 )
 
@@ -218,8 +217,7 @@ type PodVolumeClaims struct {
 }
 
 type volumeBinder struct {
-	kubeClient                  clientset.Interface
-	enableVolumeAttributesClass bool
+	kubeClient clientset.Interface
 
 	classLister   storagelisters.StorageClassLister
 	podLister     corelisters.PodLister
@@ -255,7 +253,6 @@ type CapacityCheck struct {
 func NewVolumeBinder(
 	logger klog.Logger,
 	kubeClient clientset.Interface,
-	fts feature.Features,
 	podInformer coreinformers.PodInformer,
 	nodeInformer coreinformers.NodeInformer,
 	csiNodeInformer storageinformers.CSINodeInformer,
@@ -271,16 +268,15 @@ func NewVolumeBinder(
 		return nil, errors.Join(err, pvcCache.Close(), pvCache.Close())
 	}
 	b := &volumeBinder{
-		kubeClient:                  kubeClient,
-		enableVolumeAttributesClass: fts.EnableVolumeAttributesClass,
-		podLister:                   podInformer.Lister(),
-		classLister:                 storageClassInformer.Lister(),
-		nodeLister:                  nodeInformer.Lister(),
-		csiNodeLister:               csiNodeInformer.Lister(),
-		pvcCache:                    pvcCache,
-		pvCache:                     pvCache,
-		bindTimeout:                 bindTimeout,
-		translator:                  csitrans.New(),
+		kubeClient:    kubeClient,
+		podLister:     podInformer.Lister(),
+		classLister:   storageClassInformer.Lister(),
+		nodeLister:    nodeInformer.Lister(),
+		csiNodeLister: csiNodeInformer.Lister(),
+		pvcCache:      pvcCache,
+		pvCache:       pvCache,
+		bindTimeout:   bindTimeout,
+		translator:    csitrans.New(),
 	}
 
 	b.csiDriverLister = capacityCheck.CSIDriverInformer.Lister()
@@ -901,7 +897,7 @@ func (b *volumeBinder) findMatchingVolumes(logger klog.Logger, pod *v1.Pod, clai
 		pvs := unboundVolumesDelayBinding[storageClassName]
 
 		// Find a matching PV
-		pv, err := volume.FindMatchingVolume(pvc, pvs, node, chosenPVs, true, b.enableVolumeAttributesClass)
+		pv, err := volume.FindMatchingVolume(pvc, pvs, node, chosenPVs, true)
 		if err != nil {
 			return false, nil, nil, err
 		}

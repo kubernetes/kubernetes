@@ -4136,8 +4136,8 @@
   release: v1.30
   file: test/e2e/storage/volume_attachment.go
 - testname: VolumeAttributesClass, lifecycle
-  codename: '[sig-storage] VolumeAttributesClass [FeatureGate:VolumeAttributesClass]
-    should run through the lifecycle of a VolumeAttributesClass [Conformance]'
+  codename: '[sig-storage] VolumeAttributesClass should run through the lifecycle
+    of a VolumeAttributesClass [Conformance]'
   description: Creating a VolumeAttributesClass MUST succeed. Reading the VolumeAttributesClass
     MUST succeed. Patching the VolumeAttributesClass MUST succeed with its new label
     found. Deleting the VolumeAttributesClass MUST succeed and it MUST be confirmed.
