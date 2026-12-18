@@ -582,7 +582,7 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 		}
 	}
 
-	probe := probeDiskFormat(mounter.Exec, source, false)
+	probe := probeDiskFormat(mounter.Exec, source)
 	if err := probe.validateForMount(); err != nil {
 		return NewMountError(GetDiskFormatFailed, "failed to get disk format of disk %s: %v", source, err)
 	}
@@ -714,11 +714,8 @@ func (probe diskProbe) validateForMount() error {
 	return nil
 }
 
-func probeDiskFormat(exec utilexec.Interface, disk string, ignorePartitionEntry bool) diskProbe {
+func probeDiskFormat(exec utilexec.Interface, disk string) diskProbe {
 	args := []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", disk}
-	if ignorePartitionEntry {
-		args = []string{"-p", "-D", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", "--", disk}
-	}
 	klog.V(4).Infof("Attempting to determine if disk %q is formatted using blkid with args: (%v)", disk, args)
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("blkid", args...)
@@ -765,7 +762,7 @@ func probeDiskFormat(exec utilexec.Interface, disk string, ignorePartitionEntry 
 }
 
 func getDiskFormat(exec utilexec.Interface, disk string) (string, error) {
-	probe := probeDiskFormat(exec, disk, false)
+	probe := probeDiskFormat(exec, disk)
 	if probe.status == 2 {
 		return "", nil
 	}

@@ -314,7 +314,7 @@ func TestEmptyDiskFormat(t *testing.T) {
 				ro := &fakeexec.FakeCmd{CombinedOutputScript: []fakeexec.FakeAction{makeFakeOutput("0", nil)}}
 				fexec.CommandScript = append(fexec.CommandScript, makeFakeCmd(ro, "blockdev", "--getro", source))
 			}
-			fexec.CommandScript = append(fexec.CommandScript, fakeBlkid(source, false, makeFakeOutput("", fakeexec.FakeExitError{Status: 2})))
+			fexec.CommandScript = append(fexec.CommandScript, fakeBlkid(source, makeFakeOutput("", fakeexec.FakeExitError{Status: 2})))
 			switch operation {
 			case "GetDiskFormat":
 				format, err := NewSafeFormatAndMount(nil, fexec).GetDiskFormat(source)
