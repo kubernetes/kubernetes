@@ -1166,6 +1166,10 @@ func (cm *containerManagerImpl) Updates() <-chan resourceupdates.Update {
 	return cm.resourceUpdates
 }
 
+func (cm *containerManagerImpl) NodeStatusUpdates() <-chan struct{} {
+	return cm.deviceManager.CapacityUpdates()
+}
+
 func (cm *containerManagerImpl) AllocationMode(res v1.ResourceName) ResourceAllocationMode {
 	// run from the cheapest to the most expensive
 	if cm.cpuManager.CanAllocateExclusively(res) || cm.memoryManager.CanAllocateExclusively(res) || cm.deviceManager.CanAllocateExclusively(res) {
