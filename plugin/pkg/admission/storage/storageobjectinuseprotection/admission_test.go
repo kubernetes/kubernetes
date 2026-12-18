@@ -24,13 +24,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/admission"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	storageapi "k8s.io/kubernetes/pkg/apis/storage"
-	"k8s.io/kubernetes/pkg/features"
 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/utils/dump"
 )
@@ -74,12 +70,11 @@ func TestAdmit(t *testing.T) {
 	vacWithFinalizer.Finalizers = []string{volumeutil.VACProtectionFinalizer}
 
 	tests := []struct {
-		name                 string
-		resource             schema.GroupVersionResource
-		object               runtime.Object
-		expectedObject       runtime.Object
-		namespace            string
-		enableVacFeatureGate bool
+		name           string
+		resource       schema.GroupVersionResource
+		object         runtime.Object
+		expectedObject runtime.Object
+		namespace      string
 	}{
 		{
 			"persistentvolumeclaims: create -> add finalizer",
@@ -87,7 +82,6 @@ func TestAdmit(t *testing.T) {
 			claim,
 			claimWithFinalizer,
 			claim.Namespace,
-			false,
 		},
 		{
 			"persistentvolumeclaims: finalizer already exists -> no new finalizer",
@@ -95,7 +89,6 @@ func TestAdmit(t *testing.T) {
 			claimWithFinalizer,
 			claimWithFinalizer,
 			claimWithFinalizer.Namespace,
-			false,
 		},
 		{
 			"persistentvolumes: create -> add finalizer",
@@ -103,7 +96,6 @@ func TestAdmit(t *testing.T) {
 			pv,
 			pvWithFinalizer,
 			pv.Namespace,
-			false,
 		},
 		{
 			"persistentvolumes: finalizer already exists -> no new finalizer",
@@ -111,50 +103,26 @@ func TestAdmit(t *testing.T) {
 			pvWithFinalizer,
 			pvWithFinalizer,
 			pvWithFinalizer.Namespace,
-			false,
 		},
 		{
-			"volumeattributesclasses VacFeatureGate disabled: create -> no finalizer added",
-			storageapi.SchemeGroupVersion.WithResource("volumeattributesclasses"),
-			vac,
-			vac,
-			vac.Namespace,
-			false,
-		},
-		{
-			"volumeattributesclasses VacFeatureGate disabled: finalizer already exists -> no new finalizer",
-			storageapi.SchemeGroupVersion.WithResource("volumeattributesclasses"),
-			vacWithFinalizer,
-			vacWithFinalizer,
-			vac.Namespace,
-			false,
-		},
-		{
-			"volumeattributesclasses VacFeatureGate enabled: create -> add finalizer",
+			"volumeattributesclasses: create -> add finalizer",
 			storageapi.SchemeGroupVersion.WithResource("volumeattributesclasses"),
 			vac,
 			vacWithFinalizer,
 			vac.Namespace,
-			true,
 		},
 		{
-			"volumeattributesclasses VacFeatureGate enabled: finalizer already exists -> no new finalizer",
+			"volumeattributesclasses: finalizer already exists -> no new finalizer",
 			storageapi.SchemeGroupVersion.WithResource("volumeattributesclasses"),
 			vacWithFinalizer,
 			vacWithFinalizer,
 			vac.Namespace,
-			true,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := newPlugin()
-
-			if !test.enableVacFeatureGate {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, test.enableVacFeatureGate)
 
 			obj := test.object.DeepCopyObject()
 			attrs := admission.NewAttributesRecord(
