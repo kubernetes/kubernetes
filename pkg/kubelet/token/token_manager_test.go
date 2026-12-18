@@ -30,6 +30,7 @@ import (
 )
 
 func TestTokenCachingAndExpiration(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	type suite struct {
 		clock *testingclock.FakeClock
 		tg    *fakeTokenGetter
@@ -177,7 +178,7 @@ func TestTokenCachingAndExpiration(t *testing.T) {
 			expSecs := int64(c.exp.Seconds())
 			s := &suite{
 				clock: clock,
-				mgr:   NewManager(nil),
+				mgr:   NewManager(tCtx, nil),
 				tg: &fakeTokenGetter{
 					tr: &authenticationv1.TokenRequest{
 						Spec: authenticationv1.TokenRequestSpec{
@@ -267,10 +268,10 @@ func TestRequiresRefresh(t *testing.T) {
 				c.requestTweaks(tr)
 			}
 
-			mgr := NewManager(nil)
+			mgr := NewManager(tCtx, nil)
 			mgr.clock = clock
 
-			rr := mgr.requiresRefresh(tCtx, tr)
+			rr := mgr.requiresRefresh(tr)
 			if rr != c.expectRefresh {
 				t.Fatalf("unexpected requiresRefresh result, got: %v, want: %v", rr, c.expectRefresh)
 			}
@@ -279,6 +280,7 @@ func TestRequiresRefresh(t *testing.T) {
 }
 
 func TestDeleteServiceAccountToken(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	type request struct {
 		name, namespace string
 		tr              authenticationv1.TokenRequest
@@ -421,7 +423,7 @@ func TestDeleteServiceAccountToken(t *testing.T) {
 					shouldFail: false,
 				},
 			}
-			testMgr := NewManager(nil)
+			testMgr := NewManager(tCtx, nil)
 			testMgr.clock = testingclock.NewFakeClock(time.Time{}.Add(30 * 24 * time.Hour))
 
 			successGetToken := func(_, _ string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
@@ -473,6 +475,7 @@ func (ftg *fakeTokenGetter) getToken(name, namespace string, tr *authenticationv
 }
 
 func TestCleanup(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	cases := []struct {
 		name              string
 		relativeExp       time.Duration
@@ -492,7 +495,7 @@ func TestCleanup(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			clock := testingclock.NewFakeClock(time.Time{}.Add(24 * time.Hour))
-			mgr := NewManager(nil)
+			mgr := NewManager(tCtx, nil)
 			mgr.clock = clock
 
 			mgr.set("key", &authenticationv1.TokenRequest{
@@ -509,6 +512,7 @@ func TestCleanup(t *testing.T) {
 }
 
 func TestKeyFunc(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	type tokenRequestUnit struct {
 		name      string
 		namespace string
@@ -816,7 +820,7 @@ func TestKeyFunc(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			mgr := NewManager(nil)
+			mgr := NewManager(tCtx, nil)
 			mgr.clock = testingclock.NewFakeClock(time.Time{}.Add(30 * 24 * time.Hour))
 			for _, tru := range c.trus {
 				mgr.set(getKeyFunc(tru), &authenticationv1.TokenRequest{
@@ -836,7 +840,8 @@ func TestKeyFunc(t *testing.T) {
 }
 
 func TestServiceAccountRecreationCacheInvalidation(t *testing.T) {
-	mgr := NewManager(nil)
+	tCtx := ktesting.Init(t)
+	mgr := NewManager(tCtx, nil)
 	mgr.clock = testingclock.NewFakeClock(time.Time{}.Add(30 * 24 * time.Hour))
 
 	callCount := 0
