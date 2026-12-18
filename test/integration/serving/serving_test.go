@@ -30,9 +30,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	apiserverfeat "k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/server"
 	flagzv1alpha1 "k8s.io/apiserver/pkg/server/flagz/api/v1alpha1"
@@ -847,47 +849,50 @@ users:
 		t.Fatal(err)
 	}
 	req.Header.Add("Authorization", fmt.Sprintf("Token %s", token))
-	r, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("failed to GET /metrics: %v", err)
-	}
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		t.Fatalf("failed to read response body: %v", err)
-	}
-	if err = r.Body.Close(); err != nil {
-		t.Fatalf("failed to close response body: %v", err)
-	}
-
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("want status %d, got %d: %s", http.StatusOK, r.StatusCode, string(body))
-	}
-
-	// Parse metrics using testutil
-	metrics := testutil.NewMetrics()
-	if err := testutil.ParseMetrics(string(body), &metrics); err != nil {
-		t.Fatalf("failed to parse metrics: %v", err)
-	}
-
-	// Verify that informer_queued_items metric exists
-	wantMetricName := "informer_queued_items"
-	samples, found := metrics[wantMetricName]
-	if !found {
-		t.Fatalf("expected metrics to contain %q, but it was not found", wantMetricName)
-	}
-
-	// Verify that at least one sample has the kube-controller-manager name label
-	wantLabelValue := testutil.LabelValue("kube-controller-manager")
-	foundKCM := false
-	for _, sample := range samples {
-		if nameLabel, ok := sample.Metric["name"]; ok && nameLabel == wantLabelValue {
-			foundKCM = true
-			t.Logf("Found expected metric: %s", sample.String())
-			break
+	// /healthz can be ok before the informers start, so poll for the metric.
+	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+		r, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("failed to GET /metrics: %v", err)
 		}
-	}
-	if !foundKCM {
+
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("failed to read response body: %v", err)
+		}
+		if err = r.Body.Close(); err != nil {
+			t.Fatalf("failed to close response body: %v", err)
+		}
+
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("want status %d, got %d: %s", http.StatusOK, r.StatusCode, string(body))
+		}
+
+		// Parse metrics using testutil
+		metrics := testutil.NewMetrics()
+		if err := testutil.ParseMetrics(string(body), &metrics); err != nil {
+			t.Fatalf("failed to parse metrics: %v", err)
+		}
+
+		// Verify that informer_queued_items metric exists
+		wantMetricName := "informer_queued_items"
+		samples, found := metrics[wantMetricName]
+		if !found {
+			return false, nil
+		}
+
+		// Verify that at least one sample has the kube-controller-manager name label
+		wantLabelValue := testutil.LabelValue("kube-controller-manager")
+		foundKCM := false
+		for _, sample := range samples {
+			if nameLabel, ok := sample.Metric["name"]; ok && nameLabel == wantLabelValue {
+				foundKCM = true
+				t.Logf("Found expected metric: %s", sample.String())
+				break
+			}
+		}
+		return foundKCM, nil
+	}); err != nil {
 		t.Errorf("expected to find informer_queued_items metric with name=\"kube-controller-manager\" label")
 	}
 }
