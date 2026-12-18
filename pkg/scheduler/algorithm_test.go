@@ -1428,7 +1428,7 @@ func TestSchedulePodWithRankNodes(t *testing.T) {
 			},
 			scoresByNode: map[string]int64{
 				"node1": 50,
-				"node2": 50,
+				"node2": 60,
 				"node3": 10,
 			},
 			wantSuggestedHost:    "node2",

@@ -5600,6 +5600,162 @@ func Test_prioritizeNodes(t *testing.T) {
 	}
 }
 
+type fakeMapScorePlugin struct {
+	name   string
+	scores map[string]int64
+}
+
+func (pl *fakeMapScorePlugin) Name() string {
+	return pl.name
+}
+
+func (pl *fakeMapScorePlugin) Score(_ context.Context, _ fwk.CycleState, _ *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
+	return pl.scores[nodeInfo.Node().Name], nil
+}
+
+func (pl *fakeMapScorePlugin) ScoreExtensions() fwk.ScoreExtensions {
+	return nil
+}
+
+// Verify that scores with identical TotalScore receive unique Randomizer tiebreaker
+// values across successive scheduling cycles so that node selection is non-deterministic.
+func Test_prioritizeNodes_TieBreaker(t *testing.T) {
+	nodes := []*v1.Node{
+		makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node2", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node3", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node4", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node5", 1000, schedutil.DefaultMemoryRequest*10),
+	}
+
+	tests := []struct {
+		name           string
+		pluginScores   map[string]int64
+		extenderScores map[string]int64
+	}{
+		{
+			name:           "no score plugins or extenders",
+			pluginScores:   nil,
+			extenderScores: nil,
+		},
+		{
+			name:         "score plugins only",
+			pluginScores: map[string]int64{"node1": 10, "node2": 10, "node3": 10, "node4": 10, "node5": 10},
+		},
+		{
+			name:           "extenders only",
+			extenderScores: map[string]int64{"node1": 10, "node2": 10, "node3": 10, "node4": 10, "node5": 10},
+		},
+		{
+			name: "tiebreaker between plugin and extender with complementary scores",
+			pluginScores: map[string]int64{
+				"node1": fwk.MaxScore,
+				"node2": fwk.MaxScore * 4 / 5,
+				"node3": fwk.MaxScore * 3 / 5,
+				"node4": fwk.MaxScore * 1 / 5,
+				"node5": 0,
+			},
+			extenderScores: map[string]int64{
+				"node1": 0,
+				"node2": extenderv1.MaxExtenderPriority * 1 / 5,
+				"node3": extenderv1.MaxExtenderPriority * 2 / 5,
+				"node4": extenderv1.MaxExtenderPriority * 4 / 5,
+				"node5": extenderv1.MaxExtenderPriority,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := clientsetfake.NewClientset()
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cache := internalcache.New(ctx, nil, false, false)
+			for _, node := range nodes {
+				cache.AddNode(klog.FromContext(ctx), node)
+			}
+			snapshot := internalcache.NewEmptySnapshot()
+			if err := cache.UpdateSnapshot(klog.FromContext(ctx), snapshot); err != nil {
+				t.Fatal(err)
+			}
+
+			pluginRegistrations := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+			if test.pluginScores != nil {
+				const pluginName = "FakeScorePlugin"
+				pluginRegistrations = append(pluginRegistrations, tf.RegisterScorePlugin(
+					pluginName,
+					func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+						return &fakeMapScorePlugin{name: pluginName, scores: test.pluginScores}, nil
+					},
+					1,
+				))
+			}
+			var extenders []fwk.Extender
+			if test.extenderScores != nil {
+				extenders = append(extenders, &tf.FakeExtender{
+					ExtenderName: "FakeExtender",
+					Weight:       1,
+					Prioritizers: []tf.PriorityConfig{
+						{
+							Weight: 1,
+							Function: func(_ *v1.Pod, nodes []fwk.NodeInfo) (*fwk.NodeScoreList, error) {
+								result := fwk.NodeScoreList{}
+								for _, node := range nodes {
+									result = append(result, fwk.NodeScore{Name: node.Node().Name, Score: test.extenderScores[node.Node().Name]})
+								}
+								return &result, nil
+							},
+						},
+					},
+				})
+			}
+
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				pluginRegistrations, "",
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithExtenders(extenders),
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+			)
+			if err != nil {
+				t.Fatalf("error creating framework: %+v", err)
+			}
+
+			nodeInfos, err := snapshot.NodeInfos().List()
+			if err != nil {
+				t.Fatalf("failed to list node from snapshot: %v", err)
+			}
+			rankedNodes := make([]framework.NodeWithRank, len(nodeInfos))
+			for i, n := range nodeInfos {
+				rankedNodes[i] = framework.NodeWithRank{NodeInfo: n}
+			}
+			selectedNodes := sets.New[string]()
+			// Up to 100 iterations reduces the chance of coincidental tiebreaker repetition across 5 nodes to under (1/5)^99.
+			for range 100 {
+				scores, err := prioritizeNodes(ctx, schedFramework, framework.NewCycleState(), &v1.Pod{}, rankedNodes)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				h := framework.NewSortedScoredNodes(scores)
+				selectedNodes.Insert(h.Pop().Name)
+				if selectedNodes.Len() > 1 {
+					break
+				}
+			}
+			if selectedNodes.Len() <= 1 {
+				t.Errorf("expected randomizer to select different nodes across iterations due to tiebreaking, but only selected: %v", selectedNodes)
+			}
+		})
+	}
+}
+
 var lowPriority, midPriority, highPriority = int32(0), int32(100), int32(1000)
 
 func TestNumFeasibleNodesToFind(t *testing.T) {
