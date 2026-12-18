@@ -337,12 +337,12 @@ func getDRAPreScoredParams(ctx context.Context, draManager fwk.SharedDRAManager,
 			}
 			return false, err
 		}
-		return allocatedState != nil, nil
+		if allocatedState == nil {
+			return false, errors.New("nil allocated state")
+		}
+		return true, nil
 	}); err != nil {
 		return nil, fwk.AsStatus(err)
-	}
-	if allocatedState == nil {
-		return nil, fwk.AsStatus(errors.New("nil allocated state"))
 	}
 	resourceSlices, err := draManager.ResourceSlices().ListWithDeviceTaintRules()
 	if err != nil {
