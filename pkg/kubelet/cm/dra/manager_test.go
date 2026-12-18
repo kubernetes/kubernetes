@@ -1703,6 +1703,22 @@ dra_operations_duration_seconds_count{is_error="false",operation_name="Unprepare
 `,
 		},
 		{
+			// Pod references a claim via a template with empty
+			// Status.ResourceClaimStatuses and nothing cached for it (e.g.
+			// claim not created yet or never prepared). UnprepareResources
+			// must succeed rather than failing on resourceclaim.Name.
+			description:            "should succeed when claim template has no status and nothing is cached",
+			driverName:             driverName,
+			pod:                    genTestPodWithClaimTemplateNoStatus(),
+			expectedUnprepareCalls: 0,
+			expectedMetric: `# HELP dra_operations_duration_seconds [ALPHA] Latency histogram in seconds for the duration of handling all ResourceClaims referenced by a pod when the pod starts or stops. Identified by the name of the operation (PrepareResources or UnprepareResources) and separated by the success of the operation. The number of failed operations is provided through the histogram's overall count.
+# TYPE dra_operations_duration_seconds histogram
+dra_operations_duration_seconds_bucket{is_error="false",operation_name="UnprepareResources",le="+Inf"} 1
+dra_operations_duration_seconds_sum{is_error="false",operation_name="UnprepareResources"} 0
+dra_operations_duration_seconds_count{is_error="false",operation_name="UnprepareResources"} 1
+`,
+		},
+		{
 			// Regression test for the pod reference guard in unprepareResources:
 			// if the claimInfo does not reference this pod, NodeUnprepareResources
 			// must not be called.
@@ -1830,6 +1846,102 @@ dra_operations_duration_seconds_count{is_error="false",operation_name="Unprepare
 				podClaimName = &claimName
 			}
 			assert.False(t, manager.cache.contains(*podClaimName, test.pod.Namespace), "claimInfo should not be found after successful unprepare")
+		})
+	}
+}
+
+func TestUnprepareResourcesIdempotent(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		pod                func() *v1.Pod
+		claim              func(pod *v1.Pod) *resourceapi.ResourceClaim
+		clearClaimStatuses bool
+	}{
+		{
+			name: "direct ResourceClaim",
+			pod:  genTestPod,
+			claim: func(pod *v1.Pod) *resourceapi.ResourceClaim {
+				return genTestClaim(claimName, driverName, deviceName, string(pod.UID))
+			},
+		},
+		{
+			name: "ResourceClaimTemplate with status",
+			pod: func() *v1.Pod {
+				pod := genTestPodWithClaimTemplateNoStatus()
+				pod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{
+					{
+						Name:              claimName,
+						ResourceClaimName: new(claimName),
+					},
+				}
+				return pod
+			},
+			claim: func(pod *v1.Pod) *resourceapi.ResourceClaim {
+				claim := genTestClaim(claimName, driverName, deviceName, string(pod.UID))
+				claim.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(pod, v1.SchemeGroupVersion.WithKind("Pod")),
+				}
+				return claim
+			},
+		},
+		{
+			name: "ResourceClaimTemplate with missing status",
+			pod: func() *v1.Pod {
+				pod := genTestPodWithClaimTemplateNoStatus()
+				pod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{
+					{
+						Name:              claimName,
+						ResourceClaimName: new(claimName),
+					},
+				}
+				return pod
+			},
+			claim: func(pod *v1.Pod) *resourceapi.ResourceClaim {
+				claim := genTestClaim(claimName, driverName, deviceName, string(pod.UID))
+				claim.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(pod, v1.SchemeGroupVersion.WithKind("Pod")),
+				}
+				return claim
+			},
+			clearClaimStatuses: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			fakeKubeClient := fake.NewClientset()
+
+			draServerInfo, err := setupFakeDRADriverGRPCServer(tCtx, false, nil, nil, nil, nil)
+			require.NoError(t, err)
+			defer draServerInfo.teardownFn()
+
+			manager, err := NewManager(tCtx.Logger(), fakeKubeClient, t.TempDir())
+			require.NoError(t, err, "create DRA manager")
+			defer manager.Stop()
+			manager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+
+			plg := manager.GetWatcherHandler()
+			require.NoError(t, plg.RegisterPlugin(tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+
+			pod := tc.pod()
+			claim := tc.claim(pod)
+			_, err = fakeKubeClient.ResourceV1().ResourceClaims(pod.Namespace).Create(tCtx, claim, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			require.NoError(t, manager.PrepareResources(tCtx, pod))
+			assert.Equal(t, uint32(1), draServerInfo.server.prepareResourceCalls.Load())
+			assert.True(t, manager.cache.contains(claim.Name, pod.Namespace))
+
+			if tc.clearClaimStatuses {
+				pod.Status.ResourceClaimStatuses = nil
+			}
+
+			require.NoError(t, manager.UnprepareResources(tCtx, pod))
+			assert.Equal(t, uint32(1), draServerInfo.server.unprepareResourceCalls.Load())
+			assert.False(t, manager.cache.contains(claim.Name, pod.Namespace))
+
+			// Calling UnprepareResources a second time must be a no-op and succeed.
+			require.NoError(t, manager.UnprepareResources(tCtx, pod))
+			assert.Equal(t, uint32(1), draServerInfo.server.unprepareResourceCalls.Load())
 		})
 	}
 }
