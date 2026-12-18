@@ -122,6 +122,10 @@ type Manager interface {
 	// PodAdmitTransactionalHandler is implemented by Manager, so that hint providers
 	// can take part in the transaction of an admission.
 	lifecycle.PodAdmitTransactionalHandler
+	// Start initializes the metrics of the manager. It must be called after
+	// the kubelet metrics are registered, because a metric which is not
+	// registered yet silently drops the values it is given.
+	Start()
 	// AddHintProvider adds a hint provider to manager to indicate the hint provider
 	// wants to be consulted with when making topology hints
 	AddHintProvider(logger klog.Logger, h HintProvider)
@@ -297,9 +301,15 @@ func NewManager(logger klog.Logger, topology []cadvisorapi.Node, topologyPolicyN
 		scope: scope,
 	}
 
-	manager.initializeMetrics()
-
 	return manager, nil
+}
+
+func (m *manager) Start() {
+	// When policy is none, the manager does not align any resources.
+	if m.GetPolicy().Name() == PolicyNone {
+		return
+	}
+	m.initializeMetrics()
 }
 
 func (m *manager) initializeMetrics() {
