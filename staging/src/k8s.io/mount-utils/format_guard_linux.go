@@ -79,12 +79,13 @@ func (mounter *SafeFormatAndMount) confirmUnformatted(devicePath string, origina
 		return fmt.Errorf("device capacity is zero")
 	}
 
-	probe := probeDiskFormat(mounter.Exec, devicePath, true)
+	probe := probeDiskFormat(mounter.Exec, devicePath)
 	if err := probe.validateForMount(); err != nil {
 		return fmt.Errorf("second blkid probe failed: %w", err)
 	}
-	if probe.status != 2 {
-		return fmt.Errorf("second blkid probe returned status %d, expected 2", probe.status)
+	// On an empty partition, blkid can exit successfully without reporting TYPE or PTTYPE.
+	if probe.format != "" {
+		return fmt.Errorf("second blkid probe detected %q", probe.format)
 	}
 
 	// post probe check to prevent we are still formatting same device.
