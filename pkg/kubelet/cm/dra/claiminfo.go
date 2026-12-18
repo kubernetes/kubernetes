@@ -78,10 +78,11 @@ func newClaimInfoFromClaim(claim *resourceapi.ResourceClaim) (*ClaimInfo, error)
 			Namespace:   claim.Namespace,
 			PodUIDs:     sets.New[string](),
 			DriverState: driverState,
+
+			AllocationTimestamp: claim.Status.Allocation.AllocationTimestamp.DeepCopy(),
 		},
 		prepared: false,
 	}
-	info.AllocationTimestamp = claim.Status.Allocation.AllocationTimestamp.DeepCopy()
 	return info, nil
 }
 
