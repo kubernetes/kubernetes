@@ -26,20 +26,39 @@ import (
 const shellsError = "Unexpected empty completion shells list"
 
 func TestNewCmdCompletion(t *testing.T) {
-	var out bytes.Buffer
-	shells := GetSupportedShells()
-	if len(shells) == 0 {
-		t.Error(shellsError)
-	}
-	// test newCmdCompletion with a valid shell.
-	// use a dummy parent command as newCmdCompletion needs it.
-	parentCmd := &cobra.Command{}
-	args := []string{"completion", shells[0]}
-	parentCmd.SetArgs(args)
-	cmd := newCmdCompletion(&out, "")
-	parentCmd.AddCommand(cmd)
-	if err := parentCmd.Execute(); err != nil {
-		t.Errorf("Cannot execute newCmdCompletion: %v", err)
+	const header = "# custom header\n"
+	for _, tc := range []struct {
+		shell        string
+		wantPrefix   string
+		wantContains string
+	}{
+		{
+			shell:        "bash",
+			wantPrefix:   header,
+			wantContains: "-F __start_kubeadm kubeadm",
+		},
+		{
+			// compinit only reads the first line of each file in fpath.
+			shell:        "zsh",
+			wantPrefix:   "#compdef kubeadm\n",
+			wantContains: header,
+		},
+	} {
+		t.Run(tc.shell, func(t *testing.T) {
+			var out bytes.Buffer
+			parent := &cobra.Command{Use: "kubeadm"}
+			parent.AddCommand(newCmdCompletion(&out, header))
+			parent.SetArgs([]string{"completion", tc.shell})
+			if err := parent.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(out.Bytes(), []byte(tc.wantPrefix)) {
+				t.Errorf("expected completion script to start with %q", tc.wantPrefix)
+			}
+			if !bytes.Contains(out.Bytes(), []byte(tc.wantContains)) {
+				t.Errorf("expected completion script to contain %q", tc.wantContains)
+			}
+		})
 	}
 }
 
