@@ -1781,12 +1781,9 @@ func TestIsKMSv2ProviderHealthyError(t *testing.T) {
 	}
 }
 
-// TestKMSv2UnhealthyStatusDoesNotExtendDEKExpiration is the regression test
-// for kubernetes/kubernetes#138950: while the KMS plugin reports
-// Healthz != "ok" with a still-valid KeyID, the write DEK expiration must
-// NOT be extended on every 10s retry — otherwise writes keep succeeding
-// indefinitely under a disabled key instead of failing after the 3-minute
-// kmsv2PluginWriteDEKSourceMaxTTL.
+// TestKMSv2UnhealthyStatusDoesNotExtendDEKExpiration verifies that an unhealthy
+// KMSv2 Status response neither extends the write DEK expiration nor rotates
+// the DEK on a keyID change.
 func TestKMSv2UnhealthyStatusDoesNotExtendDEKExpiration(t *testing.T) {
 	kmsName := "test-kmsv2-unhealthy-dek"
 	defer SetKDFForTests(kmsName, false)()

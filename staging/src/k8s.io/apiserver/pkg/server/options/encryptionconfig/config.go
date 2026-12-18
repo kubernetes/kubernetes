@@ -503,16 +503,13 @@ func (h *kmsv2PluginProbe) isKMSv2ProviderHealthyAndMaybeRotateDEK(ctx context.C
 	if errCode, err := envelopekmsv2.ValidateKeyID(response.KeyID); err != nil {
 		envelopemetrics.RecordInvalidKeyIDFromStatus(h.name, string(errCode))
 		errs = append(errs, fmt.Errorf("got invalid KMSv2 KeyID hash %q: %w", envelopekmsv2.GetHashIfNotEmpty(response.KeyID), err))
-	} else if len(errs) == 0 {
-		// Only extend/rotate the write DEK when the plugin reports itself
-		// healthy (Healthz == "ok" and version matches). Otherwise the
-		// 3-minute write TTL must be allowed to expire so writes start failing.
-		envelopemetrics.RecordKeyIDFromStatus(h.name, response.KeyID, h.apiServerID)
-		errs = append(errs, h.rotateDEKOnKeyIDChange(ctx, response.KeyID, string(uuid.NewUUID())))
 	} else {
-		// Unhealthy but KeyID structurally valid: record it for metrics
-		// without touching the DEK state, so the existing expiration stands.
 		envelopemetrics.RecordKeyIDFromStatus(h.name, response.KeyID, h.apiServerID)
+		// only extend or rotate the write DEK when the Status response had no errors
+		if len(errs) == 0 {
+			// unconditionally append as we filter out nil errors below
+			errs = append(errs, h.rotateDEKOnKeyIDChange(ctx, response.KeyID, string(uuid.NewUUID())))
+		}
 	}
 
 	if err := utilerrors.Reduce(utilerrors.NewAggregate(errs)); err != nil {
