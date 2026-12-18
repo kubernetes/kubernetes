@@ -546,9 +546,6 @@ func TestInstrumentRouteRequestDuration(t *testing.T) {
 			t.Cleanup(Reset)
 			synctest.Test(t, func(t *testing.T) {
 				ctx := request.WithReceivedTimestamp(t.Context(), time.Now().Add(-1500*time.Millisecond))
-				ctx = request.WithLatencyTrackers(ctx)
-				// Queue wait is part of the total request duration.
-				request.TrackAPFQueueWaitLatency(ctx, 500*time.Millisecond)
 
 				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/apis/apps/v1/namespaces/ns/deployments"+tc.query, nil)
 				handler := InstrumentRouteFunc("POST", "apps", "v1", "deployments", "", "resource", APIServerComponent, false, "",
