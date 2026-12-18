@@ -213,3 +213,87 @@ func TestCELReservedSymbolsNoDoubleUnderscore(t *testing.T) {
 		}
 	}
 }
+
+func TestUnescapeEdgeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		escaped string
+		want    string
+		wantOK  bool
+	}{
+		// Fast path: no "__" substring.
+		{name: "empty", escaped: "", want: "", wantOK: true},
+		{name: "single char", escaped: "a", want: "a", wantOK: true},
+		{name: "plain identifier", escaped: "containers", want: "containers", wantOK: true},
+		{name: "single underscore", escaped: "_", want: "_", wantOK: true},
+		{name: "leading single underscore", escaped: "_if", want: "_if", wantOK: true},
+		{name: "multiple single underscores", escaped: "a_b_c_d", want: "a_b_c_d", wantOK: true},
+		{name: "surrounding single underscores", escaped: "_name_", want: "_name_", wantOK: true},
+		// Slow path: contains "__" but no valid or invalid escape sequence matches unexpandMatcher.
+		{name: "only double underscore", escaped: "__", want: "__", wantOK: true},
+		{name: "triple underscore", escaped: "___", want: "___", wantOK: true},
+		{name: "quadruple underscore", escaped: "____", want: "____", wantOK: true},
+		{name: "single double underscore in middle", escaped: "a__b", want: "a__b", wantOK: true},
+		// Slow path: valid escape sequences.
+		{name: "escaped dot", escaped: "a__dot__b", want: "a.b", wantOK: true},
+		{name: "escaped dash", escaped: "a__dash__b", want: "a-b", wantOK: true},
+		{name: "escaped slash", escaped: "a__slash__b", want: "a/b", wantOK: true},
+		{name: "escaped underscores", escaped: "a__underscores__b", want: "a__b", wantOK: true},
+		{name: "escaped reserved keyword", escaped: "__namespace__", want: "namespace", wantOK: true},
+		{name: "chained escapes", escaped: "app__dot__k8s__dot__io__slash__part__dash__of", want: "app.k8s.io/part-of", wantOK: true},
+		// Slow path: malformed escape sequences.
+		{name: "reserved with suffix", escaped: "__namespace__extra", wantOK: false},
+		{name: "reserved with prefix", escaped: "prefix__namespace__", wantOK: false},
+		{name: "unknown escape token", escaped: "a__bogus__b", wantOK: false},
+		{name: "non-reserved keyword escape", escaped: "__int__extra", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := Unescape(tc.escaped)
+			if ok != tc.wantOK {
+				t.Fatalf("Unescape(%q) ok = %v, want %v (got %q)", tc.escaped, ok, tc.wantOK, got)
+			}
+			if tc.wantOK && got != tc.want {
+				t.Errorf("Unescape(%q) = %q, want %q", tc.escaped, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnescapeFastPathAllocs(t *testing.T) {
+	inputs := []string{"", "name", "metadata", "containers", "pod_spec_name", "_single"}
+	for _, in := range inputs {
+		allocs := testing.AllocsPerRun(100, func() {
+			got, ok := Unescape(in)
+			if !ok || got != in {
+				t.Fatalf("Unescape(%q) = (%q, %v), want (%q, true)", in, got, ok, in)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("Unescape(%q) allocated %.1f times/op, want 0", in, allocs)
+		}
+	}
+}
+
+func BenchmarkUnescape(b *testing.B) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{name: "plain", input: "containers"},
+		{name: "single_underscore", input: "pod_spec_name"},
+		{name: "escaped_delimiter", input: "app__dot__kubernetes__dot__io__slash__name"},
+		{name: "escaped_reserved", input: "__namespace__"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, ok := Unescape(tc.input); !ok {
+					b.Fatalf("unexpected Unescape failure for %q", tc.input)
+				}
+			}
+		})
+	}
+}
