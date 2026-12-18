@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/informers"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -304,7 +305,7 @@ func (pl *PodTopologySpread) getConstraints(pod *v1.Pod) ([]topologySpreadConstr
 	return constraints, nil
 }
 
-// isSchedulableAfterNodeChange returns Queue when node has topologyKey in its labels, else return QueueSkip.
+// isSchedulableAfterNodeChange checks whether a node change can affect the skew of a hard spread constraint.
 func (pl *PodTopologySpread) isSchedulableAfterNodeChange(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
 	originalNode, modifiedNode, err := util.As[*v1.Node](oldObj, newObj)
 	if err != nil {
@@ -329,6 +330,7 @@ func (pl *PodTopologySpread) isSchedulableAfterNodeChange(logger klog.Logger, po
 	// - The original node matched the pod's topology spread constraints, but the modified node does not.
 	// - The modified node matches the pod's topology spread constraints, but the original node does not.
 	// - The modified node matches the pod's topology spread constraints, and the original node and the modified node have different label values for any topologyKey.
+	// - The node enters or leaves the set of nodes included in a constraint's skew calculation.
 	// 2. Node/UpdateNodeTaint:
 	//  - The modified node match the pod's topology spread constraints, and the original node and the modified node have different taints.
 	// 3. Node/Add: The created node matches the pod's topology spread constraints.
@@ -339,10 +341,25 @@ func (pl *PodTopologySpread) isSchedulableAfterNodeChange(logger klog.Logger, po
 				"pod", klog.KObj(pod), "node", klog.KObj(modifiedNode), "originalMatching", originalNodeMatching, "newMatching", modifiedNodeMatching)
 			return fwk.Queue, nil
 		}
-		if modifiedNodeMatching && (checkTopologyKeyLabelsChanged(originalNode.Labels, modifiedNode.Labels, constraints) || !equality.Semantic.DeepEqual(originalNode.Spec.Taints, modifiedNode.Spec.Taints)) {
+		if !modifiedNodeMatching {
+			return fwk.QueueSkip, nil
+		}
+		if checkTopologyKeyLabelsChanged(originalNode.Labels, modifiedNode.Labels, constraints) || !equality.Semantic.DeepEqual(originalNode.Spec.Taints, modifiedNode.Spec.Taints) {
 			logger.V(5).Info("the node is updated and now has different taints or labels, and the pod may be schedulable now",
 				"pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
 			return fwk.Queue, nil
+		}
+		// A node losing a required label can remove an empty domain and
+		// make the Pod schedulable on a different node.
+		if len(pod.Spec.NodeSelector) > 0 || pod.Spec.Affinity != nil {
+			required := nodeaffinity.GetRequiredNodeAffinity(pod)
+			for _, c := range constraints {
+				wasIncluded := c.matchNodeInclusionPolicies(logger, pod, originalNode, required, pl.enableTaintTolerationComparisonOperators)
+				isIncluded := c.matchNodeInclusionPolicies(logger, pod, modifiedNode, required, pl.enableTaintTolerationComparisonOperators)
+				if wasIncluded != isIncluded {
+					return fwk.Queue, nil
+				}
+			}
 		}
 		return fwk.QueueSkip, nil
 	}
