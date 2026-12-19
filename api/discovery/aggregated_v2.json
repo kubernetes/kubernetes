@@ -1874,32 +1874,6 @@
               ]
             }
           ],
-          "version": "v1beta1"
-        },
-        {
-          "freshness": "Current",
-          "resources": [
-            {
-              "resource": "leasecandidates",
-              "responseKind": {
-                "group": "",
-                "kind": "LeaseCandidate",
-                "version": ""
-              },
-              "scope": "Namespaced",
-              "singularResource": "leasecandidate",
-              "verbs": [
-                "create",
-                "delete",
-                "deletecollection",
-                "get",
-                "list",
-                "patch",
-                "update",
-                "watch"
-              ]
-            }
-          ],
           "version": "v1alpha2"
         }
       ]
@@ -2115,26 +2089,6 @@
           "freshness": "Current",
           "resources": [
             {
-              "resource": "deviceclasses",
-              "responseKind": {
-                "group": "",
-                "kind": "DeviceClass",
-                "version": ""
-              },
-              "scope": "Cluster",
-              "singularResource": "deviceclass",
-              "verbs": [
-                "create",
-                "delete",
-                "deletecollection",
-                "get",
-                "list",
-                "patch",
-                "update",
-                "watch"
-              ]
-            },
-            {
               "resource": "devicetaintrules",
               "responseKind": {
                 "group": "",
@@ -2158,81 +2112,6 @@
                   ]
                 }
               ],
-              "verbs": [
-                "create",
-                "delete",
-                "deletecollection",
-                "get",
-                "list",
-                "patch",
-                "update",
-                "watch"
-              ]
-            },
-            {
-              "resource": "resourceclaims",
-              "responseKind": {
-                "group": "",
-                "kind": "ResourceClaim",
-                "version": ""
-              },
-              "scope": "Namespaced",
-              "singularResource": "resourceclaim",
-              "subresources": [
-                {
-                  "responseKind": {
-                    "group": "",
-                    "kind": "ResourceClaim",
-                    "version": ""
-                  },
-                  "subresource": "status",
-                  "verbs": [
-                    "get",
-                    "patch",
-                    "update"
-                  ]
-                }
-              ],
-              "verbs": [
-                "create",
-                "delete",
-                "deletecollection",
-                "get",
-                "list",
-                "patch",
-                "update",
-                "watch"
-              ]
-            },
-            {
-              "resource": "resourceclaimtemplates",
-              "responseKind": {
-                "group": "",
-                "kind": "ResourceClaimTemplate",
-                "version": ""
-              },
-              "scope": "Namespaced",
-              "singularResource": "resourceclaimtemplate",
-              "verbs": [
-                "create",
-                "delete",
-                "deletecollection",
-                "get",
-                "list",
-                "patch",
-                "update",
-                "watch"
-              ]
-            },
-            {
-              "resource": "resourceslices",
-              "responseKind": {
-                "group": "",
-                "kind": "ResourceSlice",
-                "version": ""
-              },
-              "scope": "Cluster",
-              "singularResource": "resourceslice",
               "verbs": [
                 "create",
                 "delete",
