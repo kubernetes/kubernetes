@@ -2108,6 +2108,69 @@ func TestPodStrategyValidateUpdate(t *testing.T) {
 	}
 }
 
+func TestPodStrategyValidateMutableContainerProbesUpdate(t *testing.T) {
+	tests := []struct {
+		name      string
+		enabled   bool
+		wantError bool
+	}{
+		{
+			name:      "disabled",
+			wantError: true,
+		},
+		{
+			name:    "enabled",
+			enabled: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ContainerScopedProbes, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicContainers, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MutableContainerProbes, tc.enabled)
+
+			ctx := genericapirequest.NewContext()
+			oldPod := podtest.MakePod("pod", podtest.SetResourceVersion("1"), podtest.SetGeneration(1))
+			oldPod.Spec.Containers[0].ReadinessProbe = &api.Probe{
+				ProbeHandler: api.ProbeHandler{
+					Exec: &api.ExecAction{Command: []string{"check"}},
+				},
+				TimeoutSeconds:   1,
+				PeriodSeconds:    10,
+				SuccessThreshold: 1,
+				FailureThreshold: 3,
+			}
+
+			newPod := oldPod.DeepCopy()
+			newPod.Spec.Containers[0].ReadinessProbe.PeriodSeconds = 5
+
+			for name, strategy := range map[string]rest.RESTUpdateStrategy{
+				"pod":    Strategy,
+				"resize": ResizeStrategy,
+			} {
+				if errs := strategy.ValidateUpdate(ctx, newPod, oldPod); len(errs) == 0 {
+					t.Errorf("%s endpoint must reject probe updates", name)
+				}
+			}
+			DynamicStrategy.PrepareForUpdate(ctx, newPod, oldPod)
+			errs := DynamicStrategy.ValidateUpdate(ctx, newPod, oldPod)
+			if tc.wantError {
+				if len(errs) == 0 {
+					t.Fatal("expected probe update to be rejected")
+				}
+				return
+			}
+			if len(errs) != 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if newPod.Generation != oldPod.Generation+1 {
+				t.Errorf("expected generation %d, got %d", oldPod.Generation+1, newPod.Generation)
+			}
+		})
+	}
+}
+
 func TestDropNonEphemeralContainerUpdates(t *testing.T) {
 	tests := []struct {
 		name                    string
