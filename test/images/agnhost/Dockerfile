@@ -51,7 +51,8 @@ RUN apk --update add bind-tools curl netcat-openbsd iproute2 iperf bash util-lin
     && ln -s /usr/bin/iperf /usr/local/bin/iperf \
     && ls -altrh /usr/local/bin/iperf
 
-ADD https://github.com/coredns/coredns/releases/download/v1.6.2/coredns_1.6.2_linux_${TARGETARCH}.tgz /coredns.tgz
+# v1.11.3 is the first CoreDNS release with linux/riscv64 assets (1.6.2 has none).
+ADD https://github.com/coredns/coredns/releases/download/v1.11.3/coredns_1.11.3_linux_${TARGETARCH}.tgz /coredns.tgz
 RUN tar -xzvf /coredns.tgz && rm -f /coredns.tgz
 
 # PORT 80 needed by: test-webserver
