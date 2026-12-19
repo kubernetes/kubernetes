@@ -87,6 +87,10 @@ spec:
       containers:
       - name: autoscaler
         image: registry.k8s.io/cpa/cluster-proportional-autoscaler:1.8.4
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         resources:
             requests:
                 cpu: "20m"
