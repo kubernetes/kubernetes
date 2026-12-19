@@ -126,6 +126,11 @@ type HorizontalController struct {
 	scaleDownEvents     map[string][]timestampedScaleEvent
 	scaleDownEventsLock sync.RWMutex
 
+	// UID of the HPA object that the recommendations and scale events above belong to.
+	// An HPA recreated with the same namespace and name must not inherit them.
+	historyUIDs     map[string]types.UID
+	historyUIDsLock sync.Mutex
+
 	// this tracks HPAs and their selectors. The exact
 	// implementation is selected by the HPAOptimizedSelectorStore feature gate.
 	selectorTracker hpaSelectorTracker
@@ -186,6 +191,7 @@ func NewHorizontalController(
 		scaleUpEventsLock:   sync.RWMutex{},
 		scaleDownEvents:     map[string][]timestampedScaleEvent{},
 		scaleDownEventsLock: sync.RWMutex{},
+		historyUIDs:         map[string]types.UID{},
 		consistencyStore:    consistencyStore,
 	}
 
@@ -573,17 +579,10 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 		a.consistencyStore.Clear(hpaNamespacedName, "")
 		logger.Info("Horizontal Pod Autoscaler has been deleted", "HPA", klog.KRef(namespace, name))
 
-		a.recommendationsLock.Lock()
-		delete(a.recommendations, key)
-		a.recommendationsLock.Unlock()
-
-		a.scaleUpEventsLock.Lock()
-		delete(a.scaleUpEvents, key)
-		a.scaleUpEventsLock.Unlock()
-
-		a.scaleDownEventsLock.Lock()
-		delete(a.scaleDownEvents, key)
-		a.scaleDownEventsLock.Unlock()
+		a.historyUIDsLock.Lock()
+		delete(a.historyUIDs, key)
+		a.clearHistory(key)
+		a.historyUIDsLock.Unlock()
 
 		return true, nil
 	}
@@ -592,6 +591,34 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 	}
 
 	return false, a.reconcileAutoscaler(ctx, hpa, key)
+}
+
+// clearHistory drops the stored recommendations and scale events for key.
+func (a *HorizontalController) clearHistory(key string) {
+	a.recommendationsLock.Lock()
+	delete(a.recommendations, key)
+	a.recommendationsLock.Unlock()
+
+	a.scaleUpEventsLock.Lock()
+	delete(a.scaleUpEvents, key)
+	a.scaleUpEventsLock.Unlock()
+
+	a.scaleDownEventsLock.Lock()
+	delete(a.scaleDownEvents, key)
+	a.scaleDownEventsLock.Unlock()
+}
+
+// resetHistoryIfRecreated drops the stored history for key when it belongs to an earlier
+// HPA object with the same namespace and name. A delete followed by a create between two
+// syncs, or a delete that the informer missed, never reaches the NotFound branch of
+// reconcileKey, so without this the new HPA would inherit the old HPA's history.
+func (a *HorizontalController) resetHistoryIfRecreated(key string, uid types.UID) {
+	a.historyUIDsLock.Lock()
+	defer a.historyUIDsLock.Unlock()
+	if prev, ok := a.historyUIDs[key]; ok && prev != uid {
+		a.clearHistory(key)
+	}
+	a.historyUIDs[key] = uid
 }
 
 // computeStatusForObjectMetric computes the desired number of replicas for the specified metric of type ObjectMetricSourceType.
@@ -839,6 +866,8 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 
 		a.monitor.ObserveReconciliationResult(actionLabel, errorLabel, time.Since(start))
 	}()
+
+	a.resetHistoryIfRecreated(key, hpaShared.UID)
 
 	// make a copy so that we never mutate the shared informer cache (conversion can mutate the object)
 	hpa := hpaShared.DeepCopy()
