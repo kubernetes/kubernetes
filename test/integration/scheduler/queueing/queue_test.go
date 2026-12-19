@@ -468,8 +468,6 @@ func (p *firstFailBindPlugin) Bind(ctx context.Context, state fwk.CycleState, po
 
 // TestRequeueByPermitRejection verify Pods failed by permit plugins in the binding cycle are
 // put back to the queue
-// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins are still requeued immediately.
-// To check whether to enable this case for PodGroups after revisiting the behavior.
 func TestRequeueByPermitRejection(t *testing.T) {
 	var queueingHintCalledCounter atomic.Int32
 	fakePermit := &fakePermitPlugin{}

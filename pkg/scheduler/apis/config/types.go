@@ -197,6 +197,7 @@ type Plugins struct {
 	Reserve PluginSet
 
 	// Permit is a list of plugins that control binding of a Pod. These plugins can prevent or delay binding of a Pod.
+	// Permit plugins are only called for standalone pods and are skipped for pods scheduled as part of a PodGroup or CompositePodGroup.
 	Permit PluginSet
 
 	// PreBind is a list of plugins that should be invoked before a pod is bound.

@@ -3856,7 +3856,7 @@ type podGroupStateTrackerPlugin struct {
 	mu                  sync.Mutex
 	syncReserveCount    int
 	asyncReserveCount   int
-	asyncPermitCount    int
+	permitCount         int
 	syncUnreserveCount  int
 	asyncUnreserveCount int
 	unreserveError      error
@@ -3893,14 +3893,7 @@ func (u *podGroupStateTrackerPlugin) Reserve(ctx context.Context, state fwk.Cycl
 func (u *podGroupStateTrackerPlugin) Permit(ctx context.Context, state fwk.CycleState, p *v1.Pod, nodeName string) (*fwk.Status, time.Duration) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if p.Name == u.podToTrack {
-		if state.GetPodGroupCycleState() == nil {
-			if state.GetPlacementCycleState() != nil {
-				return fwk.AsStatus(fmt.Errorf("PlacementCycleState should not be set in Permit")), 0
-			}
-			u.asyncPermitCount++
-		}
-	}
+	u.permitCount++
 	return nil, 0
 }
 
@@ -3930,7 +3923,8 @@ func (u *podGroupStateTrackerPlugin) Bind(ctx context.Context, state fwk.CycleSt
 }
 
 // Verify that PodGroupCycleState is accessible to Reserve plugins during synchronous Reserve and Unreserve
-// (e.g. gang scheduling rollback), but is stripped prior to Permit, preparation for binding, and asynchronous binding.
+// (e.g. gang scheduling rollback), but is stripped prior to preparation for binding and asynchronous binding.
+// Also verify that Permit plugins are never invoked for PodGroup pods.
 // IMPORTANT: The dynamicresources (DRA / devicemanagement) plugin relies on this contract in Unreserve
 // to distinguish synchronous gang rollbacks from asynchronous binding failures when releasing pending allocations.
 func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
@@ -3943,7 +3937,6 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 		failBind             bool
 		expectSyncReserve    int
 		expectAsyncReserve   int
-		expectPermit         int
 		expectSyncUnreserve  int
 		expectAsyncUnreserve int
 	}{
@@ -3954,7 +3947,6 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			failBind:             false,
 			expectSyncReserve:    1,
 			expectAsyncReserve:   0,
-			expectPermit:         0,
 			expectSyncUnreserve:  1,
 			expectAsyncUnreserve: 0,
 		},
@@ -3965,7 +3957,6 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			failBind:             true,
 			expectSyncReserve:    1,
 			expectAsyncReserve:   1,
-			expectPermit:         1,
 			expectSyncUnreserve:  1,
 			expectAsyncUnreserve: 1,
 		},
@@ -4081,7 +4072,7 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			trackerPlugin.mu.Lock()
 			syncReserveCount := trackerPlugin.syncReserveCount
 			asyncReserveCount := trackerPlugin.asyncReserveCount
-			permitCount := trackerPlugin.asyncPermitCount
+			permitCount := trackerPlugin.permitCount
 			syncUnreserveCount := trackerPlugin.syncUnreserveCount
 			asyncUnreserveCount := trackerPlugin.asyncUnreserveCount
 			unreserveError := trackerPlugin.unreserveError
@@ -4093,8 +4084,8 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 			if asyncReserveCount != tt.expectAsyncReserve {
 				t.Errorf("Expected async Reserve count to be %d, got %d", tt.expectAsyncReserve, asyncReserveCount)
 			}
-			if permitCount != tt.expectPermit {
-				t.Errorf("Expected Permit count to be %d, got %d", tt.expectPermit, permitCount)
+			if permitCount != 0 {
+				t.Errorf("Expected Permit count to be 0 for PodGroup pods, got %d", permitCount)
 			}
 			if syncUnreserveCount != tt.expectSyncUnreserve {
 				t.Errorf("Expected sync Unreserve count to be %d, got %d", tt.expectSyncUnreserve, syncUnreserveCount)
