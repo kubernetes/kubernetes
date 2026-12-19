@@ -33,9 +33,11 @@ import (
 	"github.com/spf13/cobra"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -52,6 +54,7 @@ import (
 	cacheddiscovery "k8s.io/client-go/discovery/cached/memory"
 	clientgofeaturegate "k8s.io/client-go/features"
 	"k8s.io/client-go/informers"
+	corev1informers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/metadata/metadatainformer"
@@ -62,6 +65,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/transport"
 	certutil "k8s.io/client-go/util/cert"
+	bootstrapapi "k8s.io/cluster-bootstrap/token/api"
 	cliflag "k8s.io/component-base/cli/flag"
 	"k8s.io/component-base/cli/globalflag"
 	basecompatibility "k8s.io/component-base/compatibility"
@@ -91,6 +95,7 @@ import (
 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
 	kubectrlmgrconfig "k8s.io/kubernetes/pkg/controller/apis/config"
 	configv1alpha1conversion "k8s.io/kubernetes/pkg/controller/apis/config/v1alpha1"
+	"k8s.io/kubernetes/pkg/controller/certificates/rootcacertpublisher"
 	garbagecollector "k8s.io/kubernetes/pkg/controller/garbagecollector"
 	"k8s.io/kubernetes/pkg/controller/podautoscaler/metrics"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
@@ -304,6 +309,8 @@ func Run(ctx context.Context, c *config.CompletedConfig) error {
 		stopCh := ctx.Done()
 		controllerContext.InformerFactory.StartWithContext(ctx)
 		defer controllerContext.InformerFactory.Shutdown()
+		shutdownFilteredInformers := controllerContext.startFilteredInformers(ctx)
+		defer shutdownFilteredInformers()
 		controllerContext.ObjectOrMetadataInformerFactory.Start(stopCh)
 		close(controllerContext.InformersStarted)
 
@@ -551,6 +558,89 @@ type ControllerContext struct {
 	// controller manager is not leading and resumed once it leads again.
 	// It is nil unless leader election recovery is enabled.
 	PausableRegistrar PausableRegistrar
+
+	// Filtered informer factories scope Secret and ConfigMap watches to the exact
+	// subsets required by typed controllers so unrelated opaque payloads are never
+	// transferred, unmarshaled, or retained in kube-controller-manager's cache.
+	saTokenSecretInformerFactory          informers.SharedInformerFactory
+	bootstrapTokenSecretInformerFactory   informers.SharedInformerFactory
+	bootstrapClusterInfoCMInformerFactory informers.SharedInformerFactory
+	rootCAConfigMapInformerFactory        informers.SharedInformerFactory
+}
+
+var metadataOnlyGVRs = map[schema.GroupVersionResource]struct{}{
+	{Group: "", Version: "v1", Resource: "secrets"}:    {},
+	{Group: "", Version: "v1", Resource: "configmaps"}: {},
+}
+
+// metadataPreferredInformerFactory routes selected payload-heavy resources
+// (Secrets and ConfigMaps) directly to metadataInformers so metadata-only
+// consumers (GarbageCollector, StorageVersionMigrator, ResourceQuota) do not
+// instantiate full unfiltered typed informers.
+type metadataPreferredInformerFactory struct {
+	delegate        informerfactory.InformerFactory
+	metadataFactory metadatainformer.SharedInformerFactory
+	metadataOnly    map[schema.GroupVersionResource]struct{}
+}
+
+func (m *metadataPreferredInformerFactory) ForResource(resource schema.GroupVersionResource) (informers.GenericInformer, error) {
+	if _, ok := m.metadataOnly[resource]; ok {
+		return m.metadataFactory.ForResource(resource), nil
+	}
+	return m.delegate.ForResource(resource)
+}
+
+func (m *metadataPreferredInformerFactory) Start(stopCh <-chan struct{}) {
+	m.delegate.Start(stopCh)
+}
+
+func (c ControllerContext) saTokenSecretInformer() corev1informers.SecretInformer {
+	if c.saTokenSecretInformerFactory != nil {
+		return c.saTokenSecretInformerFactory.Core().V1().Secrets()
+	}
+	return c.InformerFactory.Core().V1().Secrets()
+}
+
+func (c ControllerContext) bootstrapTokenSecretInformer() corev1informers.SecretInformer {
+	if c.bootstrapTokenSecretInformerFactory != nil {
+		return c.bootstrapTokenSecretInformerFactory.Core().V1().Secrets()
+	}
+	return c.InformerFactory.Core().V1().Secrets()
+}
+
+func (c ControllerContext) bootstrapClusterInfoConfigMapInformer() corev1informers.ConfigMapInformer {
+	if c.bootstrapClusterInfoCMInformerFactory != nil {
+		return c.bootstrapClusterInfoCMInformerFactory.Core().V1().ConfigMaps()
+	}
+	return c.InformerFactory.Core().V1().ConfigMaps()
+}
+
+func (c ControllerContext) rootCAConfigMapInformer() corev1informers.ConfigMapInformer {
+	if c.rootCAConfigMapInformerFactory != nil {
+		return c.rootCAConfigMapInformerFactory.Core().V1().ConfigMaps()
+	}
+	return c.InformerFactory.Core().V1().ConfigMaps()
+}
+
+func (c ControllerContext) startFilteredInformers(ctx context.Context) func() {
+	factories := []informers.SharedInformerFactory{
+		c.saTokenSecretInformerFactory,
+		c.bootstrapTokenSecretInformerFactory,
+		c.bootstrapClusterInfoCMInformerFactory,
+		c.rootCAConfigMapInformerFactory,
+	}
+	for _, f := range factories {
+		if f != nil {
+			f.StartWithContext(ctx)
+		}
+	}
+	return func() {
+		for _, f := range factories {
+			if f != nil {
+				f.Shutdown()
+			}
+		}
+	}
 }
 
 // PausableRegistrar is implemented by *leaderelection.LeaderElector, see
@@ -651,6 +741,48 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 
 	sharedInformers := informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
 
+	saTokenSecretSelector := fields.OneTermEqualSelector("type", string(corev1.SecretTypeServiceAccountToken)).String()
+	saTokenSecretInformerFactory := informers.NewSharedInformerFactoryWithOptions(
+		versionedClient,
+		ResyncPeriod(s)(),
+		informers.WithTransform(trim),
+		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+			opts.FieldSelector = saTokenSecretSelector
+		}),
+	)
+
+	bootstrapTokenSecretSelector := fields.OneTermEqualSelector("type", string(bootstrapapi.SecretTypeBootstrapToken)).String()
+	bootstrapTokenSecretInformerFactory := informers.NewSharedInformerFactoryWithOptions(
+		versionedClient,
+		ResyncPeriod(s)(),
+		informers.WithNamespace(metav1.NamespaceSystem),
+		informers.WithTransform(trim),
+		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+			opts.FieldSelector = bootstrapTokenSecretSelector
+		}),
+	)
+
+	bootstrapClusterInfoSelector := fields.OneTermEqualSelector("metadata.name", bootstrapapi.ConfigMapClusterInfo).String()
+	bootstrapClusterInfoCMInformerFactory := informers.NewSharedInformerFactoryWithOptions(
+		versionedClient,
+		ResyncPeriod(s)(),
+		informers.WithNamespace(metav1.NamespacePublic),
+		informers.WithTransform(trim),
+		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+			opts.FieldSelector = bootstrapClusterInfoSelector
+		}),
+	)
+
+	rootCAConfigMapSelector := fields.OneTermEqualSelector("metadata.name", rootcacertpublisher.RootCACertConfigMapName).String()
+	rootCAConfigMapInformerFactory := informers.NewSharedInformerFactoryWithOptions(
+		versionedClient,
+		ResyncPeriod(s)(),
+		informers.WithTransform(trim),
+		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+			opts.FieldSelector = rootCAConfigMapSelector
+		}),
+	)
+
 	metadataClient, err := informerClientBuilder.MetadataClient("metadata-informers")
 	if err != nil {
 		return ControllerContext{}, fmt.Errorf("failed to create metadata client: %w", err)
@@ -681,17 +813,27 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 		kubeAPIServerCAData = s.Kubeconfig.CAData
 	}
 
+	objectOrMetadataInformerFactory := &metadataPreferredInformerFactory{
+		delegate:        informerfactory.NewInformerFactory(sharedInformers, metadataInformers),
+		metadataFactory: metadataInformers,
+		metadataOnly:    metadataOnlyGVRs,
+	}
+
 	controllerContext := ControllerContext{
-		ClientBuilder:                   clientBuilder,
-		RootClientBuilder:               rootClientBuilder,
-		InformerFactory:                 sharedInformers,
-		ObjectOrMetadataInformerFactory: informerfactory.NewInformerFactory(sharedInformers, metadataInformers),
-		ComponentConfig:                 s.ComponentConfig,
-		RESTMapper:                      restMapper,
-		InformersStarted:                make(chan struct{}),
-		ResyncPeriod:                    ResyncPeriod(s),
-		ControllerManagerMetrics:        controllersmetrics.NewControllerManagerMetrics(kubeControllerManager),
-		KubeAPIServerCAData:             kubeAPIServerCAData,
+		ClientBuilder:                         clientBuilder,
+		RootClientBuilder:                     rootClientBuilder,
+		InformerFactory:                       sharedInformers,
+		ObjectOrMetadataInformerFactory:       objectOrMetadataInformerFactory,
+		ComponentConfig:                       s.ComponentConfig,
+		RESTMapper:                            restMapper,
+		InformersStarted:                      make(chan struct{}),
+		ResyncPeriod:                          ResyncPeriod(s),
+		ControllerManagerMetrics:              controllersmetrics.NewControllerManagerMetrics(kubeControllerManager),
+		KubeAPIServerCAData:                   kubeAPIServerCAData,
+		saTokenSecretInformerFactory:          saTokenSecretInformerFactory,
+		bootstrapTokenSecretInformerFactory:   bootstrapTokenSecretInformerFactory,
+		bootstrapClusterInfoCMInformerFactory: bootstrapClusterInfoCMInformerFactory,
+		rootCAConfigMapInformerFactory:        rootCAConfigMapInformerFactory,
 	}
 
 	if controllerContext.ComponentConfig.GarbageCollectorController.EnableGarbageCollector &&
