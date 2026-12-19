@@ -295,9 +295,6 @@ type NodePluginScores struct {
 	Scores []PluginScore
 	// TotalScore is the total score in Scores.
 	TotalScore int64
-	// Randomizer is used to provide randomness
-	// when randomizing nodes within a common score.
-	Randomizer int
 }
 
 // PluginScore is a struct with plugin/extender name and score.
