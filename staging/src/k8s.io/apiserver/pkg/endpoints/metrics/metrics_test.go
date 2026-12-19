@@ -19,6 +19,7 @@ package metrics
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -30,6 +31,64 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
 )
+
+func TestInstrumentHandlerRecordsReadResponseSizes(t *testing.T) {
+	Register()
+	Reset()
+	t.Cleanup(Reset)
+
+	for _, tc := range []struct {
+		method, verb, path, scope string
+		writes                    []int
+	}{
+		{http.MethodGet, MethodGet, "/apis/apps/v1/namespaces/ns/deployments/demo/status", "resource", []int{200, 300}},
+		{http.MethodGet, MethodGet, "/apis/apps/v1/namespaces/ns/deployments/demo/status", "resource", []int{800, 700}},
+		{http.MethodGet, MethodList, "/apis/apps/v1/namespaces/ns/deployments", "namespace", []int{2100}},
+		{http.MethodPost, "POST", "/apis/apps/v1/namespaces/ns/deployments", "namespace", []int{5000}},
+	} {
+		subresource := ""
+		if tc.scope == "resource" {
+			subresource = "status"
+		}
+		handler := InstrumentHandlerFunc(tc.verb, "apps", "v1", "deployments", subresource, tc.scope, APIServerComponent, false, "",
+			func(w http.ResponseWriter, _ *http.Request) {
+				for _, size := range tc.writes {
+					if _, err := w.Write(make([]byte, size)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tc.method, tc.path, nil))
+	}
+
+	const want = `
+# HELP apiserver_response_sizes [STABLE] Response size distribution in bytes for each group, version, verb, resource, subresource, scope and component.
+# TYPE apiserver_response_sizes histogram
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="1000"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="10000"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="100000"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="1e+06"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="1e+07"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="1e+08"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="1e+09"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1",le="+Inf"} 2
+apiserver_response_sizes_sum{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1"} 2000
+apiserver_response_sizes_count{component="apiserver",group="apps",resource="deployments",scope="resource",subresource="status",verb="GET",version="v1"} 2
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="1000"} 0
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="10000"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="100000"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="1e+06"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="1e+07"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="1e+08"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="1e+09"} 1
+apiserver_response_sizes_bucket{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1",le="+Inf"} 1
+apiserver_response_sizes_sum{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1"} 2100
+apiserver_response_sizes_count{component="apiserver",group="apps",resource="deployments",scope="namespace",subresource="",verb="LIST",version="v1"} 1
+`
+	if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(want), "apiserver_response_sizes"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestCleanVerb(t *testing.T) {
 	testCases := []struct {
