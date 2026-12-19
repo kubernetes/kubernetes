@@ -116,6 +116,16 @@ func (s *DaemonSetStatusViewer) Status(obj runtime.Unstructured, revision int64)
 	return fmt.Sprintf("Waiting for daemon set spec update to be observed...\n"), false, nil
 }
 
+// waitingForAvailableStatefulSetPods reports whether a rollout that has otherwise finished still has to wait
+// for pods to become available. The controller waits for pods to be available (ready for minReadySeconds),
+// not just ready.
+func waitingForAvailableStatefulSetPods(sts *appsv1.StatefulSet) (string, bool) {
+	if sts.Spec.Replicas == nil || sts.Spec.MinReadySeconds == 0 || sts.Status.AvailableReplicas >= *sts.Spec.Replicas {
+		return "", false
+	}
+	return fmt.Sprintf("Waiting for %d pods to be available...\n", *sts.Spec.Replicas-sts.Status.AvailableReplicas), true
+}
+
 // Status returns a message describing statefulset status, and a bool value indicating if the status is considered done.
 func (s *StatefulSetStatusViewer) Status(obj runtime.Unstructured, revision int64) (string, bool, error) {
 	sts := &appsv1.StatefulSet{}
@@ -140,12 +150,18 @@ func (s *StatefulSetStatusViewer) Status(obj runtime.Unstructured, revision int6
 					sts.Status.UpdatedReplicas, *sts.Spec.Replicas-*sts.Spec.UpdateStrategy.RollingUpdate.Partition), false, nil
 			}
 		}
+		if msg, waiting := waitingForAvailableStatefulSetPods(sts); waiting {
+			return msg, false, nil
+		}
 		return fmt.Sprintf("partitioned roll out complete: %d new pods have been updated...\n",
 			sts.Status.UpdatedReplicas), true, nil
 	}
 	if sts.Status.UpdateRevision != sts.Status.CurrentRevision {
 		return fmt.Sprintf("waiting for statefulset rolling update to complete %d pods at revision %s...\n",
 			sts.Status.UpdatedReplicas, sts.Status.UpdateRevision), false, nil
+	}
+	if msg, waiting := waitingForAvailableStatefulSetPods(sts); waiting {
+		return msg, false, nil
 	}
 	return fmt.Sprintf("statefulset rolling update complete %d pods at revision %s...\n", sts.Status.CurrentReplicas, sts.Status.CurrentRevision), true, nil
 
