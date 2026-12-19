@@ -687,3 +687,143 @@
       highPriorityPodsPerGroup: 10
       highPriorityCpuRequest: 800m
       disruptionMode: All
+
+# GangPreemptionPodGroupsTopology benchmarks the performance of gang preemption
+# (WorkloadAwarePreemption) when high-priority PodGroups with topology-aware scheduling (TAS)
+# constraints preempt low-priority PodGroups that are also co-located within zones, under both
+# Single and All disruption modes.
+#
+# The scenario flow is:
+# 1. Create a set of nodes distributed across multiple zones (topology.kubernetes.io/zone).
+# 2. Fill the cluster with low-priority PodGroups (gangs) with TAS constraints co-locating
+#    each victim gang within a single zone.
+# 3. Submit high-priority PodGroups (gangs) with TAS constraints requiring all member pods
+#    to be co-located within the same zone.
+# 4. This forces the scheduler to choose a feasible zone and preempt low-priority PodGroups
+#    in that zone according to the configured disruptionMode (Single or All).
+- name: GangPreemptionPodGroupsTopology
+  featureGates:
+    GenericWorkload: true
+    TopologyAwareWorkloadScheduling: true
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["zone-1", "zone-2", "zone-3"]
+  - opcode: createNamespaces
+    prefix: gang-preempt
+    count: 2
+  - opcode: createPodGroups
+    countParam: $lowPriorityGroups
+    namespace: gang-preempt-1
+    templatePath: templates/podgroup.yaml
+    templateParams:
+      podsPerGroup: $podsPerGroup
+      priority: 1000
+      disruptionMode: $disruptionMode
+      topologyKey: topology.kubernetes.io/zone
+  - opcode: createPods
+    countParam: $lowPriorityGroups
+    countMultiplierParam: $podsPerGroup
+    namespace: gang-preempt-1
+    podTemplatePath: templates/gang-pod.yaml
+    templateParams:
+      podsPerGroup: $podsPerGroup
+      cpuRequest: $lowPriorityCpuRequest
+      hostPortBase: 8000
+      priority: 1000
+  - opcode: createPodGroups
+    countParam: $highPriorityGroups
+    namespace: gang-preempt-0
+    templatePath: templates/podgroup.yaml
+    templateParams:
+      podsPerGroup: $podsPerGroup
+      priority: 10000
+      disruptionMode: $disruptionMode
+      topologyKey: topology.kubernetes.io/zone
+  - opcode: createPods
+    collectMetrics: true
+    countParam: $highPriorityGroups
+    countMultiplierParam: $podsPerGroup
+    namespace: gang-preempt-0
+    podTemplatePath: templates/gang-pod.yaml
+    templateParams:
+      podsPerGroup: $podsPerGroup
+      cpuRequest: $highPriorityCpuRequest
+      hostPortBase: 9000
+      priority: 10000
+  workloads:
+  # 9 nodes (3 per zone) host 6 low-priority TAS PodGroups (3 pods each, 1500m CPU/pod).
+  # Since floor(4000m / 1500m) = 2, each zone holds exactly 2 low-priority gangs (3000m/node used).
+  # The high-priority TAS PodGroup (3 pods, 3500m CPU/pod) must pick a zone and evict both
+  # low-priority gangs in that zone while leaving the 4 gangs in the other 2 zones untouched.
+  - name: 9Nodes_1PreemptorGang_3PodsEach_Evicting_6LowPriorityGangs_SingleDisruptionMode
+    labels: [short, integration-test]
+    params:
+      initNodes: 9
+      lowPriorityGroups: 6
+      highPriorityGroups: 1
+      podsPerGroup: 3
+      lowPriorityCpuRequest: 1500m
+      highPriorityCpuRequest: 3500m
+      disruptionMode: Single
+  - name: 9Nodes_1PreemptorGang_3PodsEach_Evicting_6LowPriorityGangs_AllDisruptionMode
+    labels: [short, integration-test]
+    params:
+      initNodes: 9
+      lowPriorityGroups: 6
+      highPriorityGroups: 1
+      podsPerGroup: 3
+      lowPriorityCpuRequest: 1500m
+      highPriorityCpuRequest: 3500m
+      disruptionMode: All
+  # 100 nodes across 3 zones (34/33/33 nodes) host 30 low-priority TAS PodGroups (16 pods each,
+  # 480 pods total, ~10 gangs / 160 pods per zone, ~4.85 pods/node * 600m = ~2910m CPU/node).
+  # 6 high-priority TAS PodGroups (16 pods each, 3500m CPU/pod, 1 pod/node -> 2 gangs per zone)
+  # must select feasible zones and preempt low-priority PodGroups to fit.
+  - name: 100Nodes_6PreemptorGangs_16PodsEach_Evicting_30LowPriorityGangs_SingleDisruptionMode
+    labels: [performance]
+    params:
+      initNodes: 100
+      lowPriorityGroups: 30
+      highPriorityGroups: 6
+      podsPerGroup: 16
+      lowPriorityCpuRequest: 600m
+      highPriorityCpuRequest: 3500m
+      disruptionMode: Single
+  - name: 100Nodes_6PreemptorGangs_16PodsEach_Evicting_30LowPriorityGangs_SingleDisruptionMode_CompositePodGroupEnabled
+    labels: [performance]
+    params:
+      initNodes: 100
+      lowPriorityGroups: 30
+      highPriorityGroups: 6
+      podsPerGroup: 16
+      lowPriorityCpuRequest: 600m
+      highPriorityCpuRequest: 3500m
+      disruptionMode: Single
+    featureGates:
+      CompositePodGroup: true
+  - name: 100Nodes_6PreemptorGangs_16PodsEach_Evicting_30LowPriorityGangs_AllDisruptionMode
+    labels: [performance]
+    params:
+      initNodes: 100
+      lowPriorityGroups: 30
+      highPriorityGroups: 6
+      podsPerGroup: 16
+      lowPriorityCpuRequest: 600m
+      highPriorityCpuRequest: 3500m
+      disruptionMode: All
+  - name: 100Nodes_6PreemptorGangs_16PodsEach_Evicting_30LowPriorityGangs_AllDisruptionMode_CompositePodGroupEnabled
+    labels: [performance]
+    params:
+      initNodes: 100
+      lowPriorityGroups: 30
+      highPriorityGroups: 6
+      podsPerGroup: 16
+      lowPriorityCpuRequest: 600m
+      highPriorityCpuRequest: 3500m
+      disruptionMode: All
+    featureGates:
+      CompositePodGroup: true
