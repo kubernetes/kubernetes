@@ -1825,8 +1825,8 @@ func TestSharedCounterPolicyUpdates(t *testing.T) {
 					Strategy.PrepareForUpdate(ctx, obj, old)
 					errs := rest.ValidateUpdate(ctx, obj, old, Strategy)
 					if !fractional && (change == "sibling-counter" || change == "policy-change") {
-						if len(errs) != 1 || errs[0].Type != field.ErrorTypeDuplicate || errs[0].Field != "spec.sharedCounters[0].counters[memory].consumptionPolicy.validValues[1]" {
-							t.Fatalf("expected policy revalidation to reject rounded duplicate values, got %v", errs)
+						if len(errs) != 1 || errs[0].Type != field.ErrorTypeInvalid || errs[0].Field != "spec.sharedCounters[0].counters[memory].consumptionPolicy.validValues[1]" {
+							t.Fatalf("expected policy revalidation to reject values that round to the same integer, got %v", errs)
 						}
 					} else if len(errs) != 0 {
 						t.Fatalf("expected policy update to succeed, got %v", errs)
