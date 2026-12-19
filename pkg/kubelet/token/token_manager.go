@@ -43,13 +43,13 @@ const (
 )
 
 // NewManager returns a new token manager.
-func NewManager(c clientset.Interface) *Manager {
+func NewManager(ctx context.Context, c clientset.Interface) *Manager {
 	// check whether the server supports token requests so we can give a more helpful error message
 	supported := false
 	once := &sync.Once{}
 	tokenRequestsSupported := func() bool {
 		once.Do(func() {
-			resources, err := c.Discovery().ServerResourcesForGroupVersionWithContext(context.TODO(), ("v1"))
+			resources, err := c.Discovery().ServerResourcesForGroupVersionWithContext(ctx, ("v1"))
 			if err != nil {
 				return
 			}
@@ -68,14 +68,15 @@ func NewManager(c clientset.Interface) *Manager {
 			if c == nil {
 				return nil, errors.New("cannot use TokenManager when kubelet is in standalone mode")
 			}
-			tokenRequest, err := c.CoreV1().ServiceAccounts(namespace).CreateToken(context.TODO(), name, tr, metav1.CreateOptions{})
+			tokenRequest, err := c.CoreV1().ServiceAccounts(namespace).CreateToken(ctx, name, tr, metav1.CreateOptions{})
 			if apierrors.IsNotFound(err) && !tokenRequestsSupported() {
 				return nil, fmt.Errorf("the API server does not have TokenRequest endpoints enabled")
 			}
 			return tokenRequest, err
 		},
-		cache: make(map[string]*authenticationv1.TokenRequest),
-		clock: clock.RealClock{},
+		cache:  make(map[string]*authenticationv1.TokenRequest),
+		clock:  clock.RealClock{},
+		logger: klog.FromContext(ctx),
 	}
 	go wait.Forever(m.cleanup, gcPeriod)
 	return m
@@ -91,6 +92,8 @@ type Manager struct {
 	// mocked for testing
 	getToken func(name, namespace string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error)
 	clock    clock.Clock
+
+	logger klog.Logger
 }
 
 // GetServiceAccountToken gets a service account token for a pod from cache or
@@ -102,13 +105,11 @@ type Manager struct {
 // * If refresh fails and the old token is still valid, log an error and return the old token.
 // * If refresh fails and the old token is no longer valid, return an error
 func (m *Manager) GetServiceAccountToken(namespace, name string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
-	// TODO: pass ctx to GetServiceAccountToken after switching pkg/volume to contextual logging
-	ctx := context.TODO()
 	key := keyFunc(name, namespace, tr)
 
 	ctr, ok := m.get(key)
 
-	if ok && !m.requiresRefresh(ctx, ctr) {
+	if ok && !m.requiresRefresh(ctr) {
 		return ctr, nil
 	}
 
@@ -120,8 +121,7 @@ func (m *Manager) GetServiceAccountToken(namespace, name string, tr *authenticat
 		case m.expired(ctr):
 			return nil, fmt.Errorf("token %s expired and refresh failed: %v", key, err)
 		default:
-			logger := klog.FromContext(ctx)
-			logger.Error(err, "Couldn't update token", "cacheKey", key)
+			m.logger.Error(err, "Couldn't update token", "cacheKey", key)
 			return ctr, nil
 		}
 	}
@@ -171,12 +171,11 @@ func (m *Manager) expired(t *authenticationv1.TokenRequest) bool {
 
 // requiresRefresh returns true if the token is older than 80% of its total
 // ttl, or if the token is older than 24 hours.
-func (m *Manager) requiresRefresh(ctx context.Context, tr *authenticationv1.TokenRequest) bool {
+func (m *Manager) requiresRefresh(tr *authenticationv1.TokenRequest) bool {
 	if tr.Spec.ExpirationSeconds == nil {
 		cpy := tr.DeepCopy()
 		cpy.Status.Token = ""
-		logger := klog.FromContext(ctx)
-		logger.Error(nil, "Expiration seconds was nil for token request", "tokenRequest", cpy)
+		m.logger.Error(nil, "Expiration seconds was nil for token request", "tokenRequest", cpy)
 		return false
 	}
 	now := m.clock.Now()
