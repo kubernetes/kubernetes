@@ -187,6 +187,8 @@ type DeviceAttributes struct {
 	DriverName UniqueString
 }
 
+// DeepCopy is handwritten because deepcopy-gen does not support maps with
+// UniqueString keys or values of type any in Nested.
 func (m DeviceAttributes) DeepCopy() DeviceAttributes {
 	if m.Nested == nil {
 		return DeviceAttributes{}
@@ -217,6 +219,8 @@ func (m DeviceAttributes) DeepCopy() DeviceAttributes {
 			case string:
 				inner[k] = v
 			case semver.Version:
+				v.Pre = slices.Clone(v.Pre)
+				v.Build = slices.Clone(v.Build)
 				inner[k] = v
 			case []int64:
 				inner[k] = slices.Clone(v)
@@ -225,7 +229,12 @@ func (m DeviceAttributes) DeepCopy() DeviceAttributes {
 			case []string:
 				inner[k] = slices.Clone(v)
 			case []semver.Version:
-				inner[k] = slices.Clone(v)
+				versions := slices.Clone(v)
+				for i := range versions {
+					versions[i].Pre = slices.Clone(versions[i].Pre)
+					versions[i].Build = slices.Clone(versions[i].Build)
+				}
+				inner[k] = versions
 			default:
 				panic(fmt.Sprintf("internal error, missing case for %T", v))
 			}
@@ -276,6 +285,8 @@ type DeviceCapacities struct {
 	DriverName             UniqueString
 }
 
+// DeepCopy is handwritten because deepcopy-gen does not support maps with
+// UniqueString keys.
 func (m DeviceCapacities) DeepCopy() DeviceCapacities {
 	if m.Nested == nil {
 		return DeviceCapacities{}
