@@ -15,13 +15,18 @@
 
 ## Contributor Guidelines
 
-- Keep changes focused and reviewable
+- Keep changes focused and reviewable.
+- Avoid drafting lengthy comments, commit messages, PR or issue descriptions for the human
+author. Detail is appreciated but try to keep it short, concise and readable, so that other humans
+can quickly review it.
 - Add or update relevant tests. Do not add trivial unit tests just for the sake of code coverage.
-- When creating or submitting a pull request, disclose whether AI was used and briefly describe how
-- Remind the human author that they are responsible for all submitted changes and refer them to `CONTRIBUTING.md`
-- Do not put `@mentions` or `fixes #...` keywords in commit messages
-- Do not add `Co-authored-by:`  in commit messages
-- When responding to a review, squash fixes back into the commits they are fixing. Never push a PR containing known-incorrect commits followed by fixups to those commits.
+- When drafting a PR or issue description, state that AI was used and briefly describe how.
+- Remind the human author that they are responsible for all submitted changes, refer them to
+`CONTRIBUTING.md`.
+- Do not put `@mentions` or `fixes #...` keywords in commit messages.
+- Do not add `Co-authored-by:`, `Assisted-by:` or similar lines for AI agents in commit messages.
+- When responding to a review, squash fixes back into the commits they are fixing. Never push a PR
+containing known-incorrect commits followed by fixups to those commits.
 
 ## Commands
 
