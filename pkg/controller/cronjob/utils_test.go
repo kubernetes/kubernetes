@@ -17,6 +17,7 @@ limitations under the License.
 package cronjob
 
 import (
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -82,6 +83,7 @@ func TestGetJobFromTemplate2(t *testing.T) {
 		name                        string
 		timeZone                    *string
 		inputAnnotations            map[string]string
+		podAnnotations              map[string]string
 		expectedScheduledTime       func() time.Time
 		expectedNumberOfAnnotations int
 	}{
@@ -107,6 +109,10 @@ func TestGetJobFromTemplate2(t *testing.T) {
 			name:             "correct timezone and multiple annotation",
 			timeZone:         &timeZoneCorrect,
 			inputAnnotations: map[string]string{"x": "y", "z": "x"},
+			podAnnotations: map[string]string{
+				"example.com/key": "value",
+				batchv1.CronJobScheduledTimestampAnnotation: "stale",
+			},
 			expectedScheduledTime: func() time.Time {
 				location, _ := time.LoadLocation(timeZoneCorrect)
 				return scheduledTime.In(location)
@@ -119,6 +125,7 @@ func TestGetJobFromTemplate2(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cj.Spec.JobTemplate.Annotations = tt.inputAnnotations
 			cj.Spec.TimeZone = tt.timeZone
+			cj.Spec.JobTemplate.Spec.Template.Annotations = maps.Clone(tt.podAnnotations)
 
 			var job *batchv1.Job
 			job, err := getJobFromTemplate2(&cj, scheduledTime)
@@ -142,6 +149,15 @@ func TestGetJobFromTemplate2(t *testing.T) {
 			}
 			if len(job.ObjectMeta.Annotations) != 0 && scheduledAnnotation != tt.expectedScheduledTime().Format(time.RFC3339) {
 				t.Errorf("Wrong cronJob scheduled timestamp annotation, expexted %s, got %s.", tt.expectedScheduledTime().In(timeZoneLocation).Format(time.RFC3339), scheduledAnnotation)
+			}
+			wantPodAnnotations := make(map[string]string)
+			maps.Copy(wantPodAnnotations, tt.podAnnotations)
+			wantPodAnnotations[batchv1.CronJobScheduledTimestampAnnotation] = scheduledAnnotation
+			if got := job.Spec.Template.Annotations; !maps.Equal(got, wantPodAnnotations) {
+				t.Errorf("Pod template annotations = %v, want %v", got, wantPodAnnotations)
+			}
+			if !maps.Equal(cj.Spec.JobTemplate.Spec.Template.Annotations, tt.podAnnotations) {
+				t.Error("CronJob's original Pod template annotations were modified")
 			}
 		})
 	}
