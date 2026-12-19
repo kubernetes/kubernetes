@@ -25,6 +25,7 @@ import (
 
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/meta/testrestmapper"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -357,6 +358,7 @@ func newFakeResourceMetricsClient(f *calcScenario) *metricsfake.Clientset {
 
 // newFakeCustomMetricsClient returns a fake custom-metrics client.
 func newFakeCustomMetricsClient(t *testing.T, f *calcScenario) *cmfake.FakeCustomMetricsClient {
+	tCtx := ktesting.Init(t)
 	fakeCMClient := &cmfake.FakeCustomMetricsClient{}
 	fakeCMClient.AddReactor("get", "*", func(action core.Action) (handled bool, ret runtime.Object, err error) {
 		getForAction, wasGetFor := action.(cmfake.GetForAction)
@@ -392,7 +394,7 @@ func newFakeCustomMetricsClient(t *testing.T, f *calcScenario) *cmfake.FakeCusto
 		assert.NotNil(t, f.metric.singleObject, "should have only requested a single-object metric when calling GetObjectMetricReplicas")
 		mapper := testrestmapper.TestOnlyStaticRESTMapper(legacyscheme.Scheme)
 		gk := schema.FromAPIVersionAndKind(f.metric.singleObject.APIVersion, f.metric.singleObject.Kind).GroupKind()
-		mapping, err := mapper.RESTMapping(gk)
+		mapping, err := meta.ToRESTMapperWithContext(mapper).RESTMappingWithContext(tCtx, gk)
 		if err != nil {
 			return true, nil, fmt.Errorf("unable to get mapping for %s: %w", gk.String(), err)
 		}

@@ -18,7 +18,6 @@ package validatingadmissionpolicystatus
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -90,10 +89,10 @@ func NewController(ctx context.Context, policyInformer informerv1.ValidatingAdmi
 	}
 	reg, err := policyInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			c.enqueuePolicy(obj)
+			c.enqueuePolicy(logger, obj)
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
-			c.enqueuePolicy(newObj)
+			c.enqueuePolicy(logger, newObj)
 		},
 	}, cache.HandlerOptions{Logger: &logger})
 	if err != nil {
@@ -103,12 +102,12 @@ func NewController(ctx context.Context, policyInformer informerv1.ValidatingAdmi
 	return c, nil
 }
 
-func (c *Controller) enqueuePolicy(policy any) {
+func (c *Controller) enqueuePolicy(logger klog.Logger, policy any) {
 	if policy, ok := policy.(*v1.ValidatingAdmissionPolicy); ok {
 		// policy objects are cluster-scoped, no point include its namespace.
 		key := policy.ObjectMeta.Name
 		if key == "" {
-			utilruntime.HandleError(fmt.Errorf("cannot get name of object %v", policy))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Cannot get name of object", "object", policy)
 		}
 		c.policyQueue.Add(key)
 	}
@@ -143,7 +142,7 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 		return true
 	}
 
-	utilruntime.HandleError(err)
+	utilruntime.HandleErrorWithContext(ctx, err, "Failed to reconcile policy", "policy", key)
 	c.policyQueue.AddRateLimited(key)
 
 	return true

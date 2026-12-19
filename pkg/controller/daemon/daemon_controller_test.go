@@ -513,7 +513,7 @@ func TestExpectationsOnRecreate(t *testing.T) {
 	waitForQueueLength := func(expected int, msg string) {
 		t.Helper()
 		i := 0
-		err = wait.PollImmediate(100*time.Millisecond, informerSyncTimeout, func() (bool, error) {
+		err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, informerSyncTimeout, true, func(context.Context) (bool, error) {
 			current := dsc.queue.Len()
 			switch {
 			case current == expected:
@@ -2536,7 +2536,7 @@ func TestUpdateNode(t *testing.T) {
 				addPods(manager.podStore, c.oldNode.Name, simpleDaemonSetLabel, c.ds, 1)
 			}
 
-			manager.enqueueDaemonSet = func(ds *apps.DaemonSet) {
+			manager.enqueueDaemonSet = func(_ klog.Logger, ds *apps.DaemonSet) {
 				if ds.Name == "ds" {
 					enqueued = true
 				}

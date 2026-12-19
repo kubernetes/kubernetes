@@ -234,10 +234,10 @@ func NewAttachDetachController(
 
 	_, err = pvcInformer.Informer().AddEventHandlerWithOptions(kcache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			adc.enqueuePVC(obj)
+			adc.enqueuePVC(logger, obj)
 		},
 		UpdateFunc: func(old, new interface{}) {
-			adc.enqueuePVC(new)
+			adc.enqueuePVC(logger, new)
 		},
 	}, kcache.HandlerOptions{Logger: &logger})
 	if err != nil {
@@ -554,7 +554,7 @@ func (adc *attachDetachController) podDelete(logger klog.Logger, obj interface{}
 	}
 	pod, ok := obj.(*v1.Pod)
 	if !ok {
-		runtime.HandleError(fmt.Errorf("unexpected object type: %T", obj))
+		runtime.HandleErrorWithLogger(logger, nil, "Unexpected object type", "type", fmt.Sprintf("%T", obj))
 		return
 	}
 
@@ -611,10 +611,10 @@ func (adc *attachDetachController) nodeDelete(logger klog.Logger, obj interface{
 	adc.processVolumesInUse(logger, nodeName, nil)
 }
 
-func (adc *attachDetachController) enqueuePVC(obj interface{}) {
+func (adc *attachDetachController) enqueuePVC(logger klog.Logger, obj interface{}) {
 	key, err := kcache.DeletionHandlingMetaNamespaceKeyFunc(obj)
 	if err != nil {
-		runtime.HandleError(fmt.Errorf("Couldn't get key for object %+v: %v", obj, err))
+		runtime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "object", obj)
 		return
 	}
 	adc.pvcQueue.Add(key)
@@ -637,7 +637,7 @@ func (adc *attachDetachController) processNextItem(logger klog.Logger) bool {
 		// Rather than wait for a full resync, re-add the key to the
 		// queue to be processed.
 		adc.pvcQueue.AddRateLimited(keyObj)
-		runtime.HandleError(fmt.Errorf("failed to sync pvc %q, will retry again: %w", keyObj, err))
+		runtime.HandleErrorWithLogger(logger, err, "Failed to sync pvc, will retry again", "pvcKey", keyObj)
 		return true
 	}
 

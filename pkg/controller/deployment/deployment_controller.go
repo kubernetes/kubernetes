@@ -79,7 +79,7 @@ type DeploymentController struct {
 	// To allow injection of syncDeployment for testing.
 	syncHandler func(ctx context.Context, dKey string) error
 	// used for unit testing
-	enqueueDeployment func(deployment *apps.Deployment)
+	enqueueDeployment func(logger klog.Logger, deployment *apps.Deployment)
 
 	// dLister can list/get deployments from the shared informer's store
 	dLister appslisters.DeploymentLister
@@ -177,7 +177,7 @@ func NewDeploymentController(ctx context.Context, dInformer appsinformers.Deploy
 	dc.podIndexer = podInformer.Informer().GetIndexer()
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.WorkloadWithDeployment) {
-		if err := dc.addSchedulingInformers(workloadInformer); err != nil {
+		if err := dc.addSchedulingInformers(logger, workloadInformer); err != nil {
 			return nil, err
 		}
 	}
@@ -223,14 +223,14 @@ func (dc *DeploymentController) Run(ctx context.Context, workers int) {
 func (dc *DeploymentController) addDeployment(logger klog.Logger, obj interface{}) {
 	d := obj.(*apps.Deployment)
 	logger.V(4).Info("Adding deployment", "deployment", klog.KObj(d))
-	dc.enqueueDeployment(d)
+	dc.enqueueDeployment(logger, d)
 }
 
 func (dc *DeploymentController) updateDeployment(logger klog.Logger, old, cur interface{}) {
 	oldD := old.(*apps.Deployment)
 	curD := cur.(*apps.Deployment)
 	logger.V(4).Info("Updating deployment", "deployment", klog.KObj(oldD))
-	dc.enqueueDeployment(curD)
+	dc.enqueueDeployment(logger, curD)
 }
 
 func (dc *DeploymentController) deleteDeployment(logger klog.Logger, obj interface{}) {
@@ -238,17 +238,17 @@ func (dc *DeploymentController) deleteDeployment(logger klog.Logger, obj interfa
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		d, ok = tombstone.Obj.(*apps.Deployment)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Deployment %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a Deployment", "object", obj)
 			return
 		}
 	}
 	logger.V(4).Info("Deleting deployment", "deployment", klog.KObj(d))
-	dc.enqueueDeployment(d)
+	dc.enqueueDeployment(logger, d)
 }
 
 // addReplicaSet enqueues the deployment that manages a ReplicaSet when the ReplicaSet is created.
@@ -268,7 +268,7 @@ func (dc *DeploymentController) addReplicaSet(logger klog.Logger, obj interface{
 			return
 		}
 		logger.V(4).Info("ReplicaSet added", "replicaSet", klog.KObj(rs))
-		dc.enqueueDeployment(d)
+		dc.enqueueDeployment(logger, d)
 		return
 	}
 
@@ -280,7 +280,7 @@ func (dc *DeploymentController) addReplicaSet(logger klog.Logger, obj interface{
 	}
 	logger.V(4).Info("Orphan ReplicaSet added", "replicaSet", klog.KObj(rs))
 	for _, d := range ds {
-		dc.enqueueDeployment(d)
+		dc.enqueueDeployment(logger, d)
 	}
 }
 
@@ -323,7 +323,7 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 	if controllerRefChanged && oldControllerRef != nil {
 		// The ControllerRef was changed. Sync the old controller, if any.
 		if d := dc.resolveControllerRef(oldRS.Namespace, oldControllerRef); d != nil {
-			dc.enqueueDeployment(d)
+			dc.enqueueDeployment(logger, d)
 		}
 	}
 	// If it has a ControllerRef, that's all that matters.
@@ -333,7 +333,7 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 			return
 		}
 		logger.V(4).Info("ReplicaSet updated", "replicaSet", klog.KObj(curRS))
-		dc.enqueueDeployment(d)
+		dc.enqueueDeployment(logger, d)
 		return
 	}
 
@@ -347,7 +347,7 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 		}
 		logger.V(4).Info("Orphan ReplicaSet updated", "replicaSet", klog.KObj(curRS))
 		for _, d := range ds {
-			dc.enqueueDeployment(d)
+			dc.enqueueDeployment(logger, d)
 		}
 	}
 }
@@ -365,12 +365,12 @@ func (dc *DeploymentController) deleteReplicaSet(logger klog.Logger, obj interfa
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		rs, ok = tombstone.Obj.(*apps.ReplicaSet)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a ReplicaSet %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a ReplicaSet", "object", obj)
 			return
 		}
 	}
@@ -385,7 +385,7 @@ func (dc *DeploymentController) deleteReplicaSet(logger klog.Logger, obj interfa
 		return
 	}
 	logger.V(4).Info("ReplicaSet deleted", "replicaSet", klog.KObj(rs))
-	dc.enqueueDeployment(d)
+	dc.enqueueDeployment(logger, d)
 }
 
 // deletePod will enqueue a Recreate Deployment once all of its pods have stopped running.
@@ -399,12 +399,12 @@ func (dc *DeploymentController) deletePod(logger klog.Logger, obj interface{}) {
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "object", obj)
 			return
 		}
 		pod, ok = tombstone.Obj.(*v1.Pod)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a pod %#v", obj))
+			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a pod", "object", obj)
 			return
 		}
 	}
@@ -414,24 +414,24 @@ func (dc *DeploymentController) deletePod(logger klog.Logger, obj interface{}) {
 	}
 	logger.V(4).Info("Pod deleted", "pod", klog.KObj(pod))
 	if d.Spec.Strategy.Type == apps.RecreateDeploymentStrategyType {
-		dc.enqueueDeployment(d)
+		dc.enqueueDeployment(logger, d)
 	}
 }
 
-func (dc *DeploymentController) enqueue(deployment *apps.Deployment) {
+func (dc *DeploymentController) enqueue(logger klog.Logger, deployment *apps.Deployment) {
 	key, err := controller.KeyFunc(deployment)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", deployment, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "deployment", klog.KObj(deployment))
 		return
 	}
 
 	dc.queue.Add(key)
 }
 
-func (dc *DeploymentController) enqueueRateLimited(deployment *apps.Deployment) {
+func (dc *DeploymentController) enqueueRateLimited(logger klog.Logger, deployment *apps.Deployment) {
 	key, err := controller.KeyFunc(deployment)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", deployment, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "deployment", klog.KObj(deployment))
 		return
 	}
 
@@ -439,10 +439,10 @@ func (dc *DeploymentController) enqueueRateLimited(deployment *apps.Deployment) 
 }
 
 // enqueueAfter will enqueue a deployment after the provided amount of time.
-func (dc *DeploymentController) enqueueAfter(deployment *apps.Deployment, after time.Duration) {
+func (dc *DeploymentController) enqueueAfter(logger klog.Logger, deployment *apps.Deployment, after time.Duration) {
 	key, err := controller.KeyFunc(deployment)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", deployment, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "deployment", klog.KObj(deployment))
 		return
 	}
 
@@ -535,7 +535,7 @@ func (dc *DeploymentController) handleErr(ctx context.Context, err error, key st
 		return
 	}
 
-	utilruntime.HandleError(err)
+	utilruntime.HandleErrorWithContext(ctx, err, "Dropping deployment out of the queue", "deployment", klog.KRef(ns, name))
 	logger.V(2).Info("Dropping deployment out of the queue", "deployment", klog.KRef(ns, name), "err", err)
 	dc.queue.Forget(key)
 }
@@ -576,13 +576,13 @@ func (dc *DeploymentController) getReplicaSetsForDeployment(ctx context.Context,
 // according to the Pod's ControllerRef.
 // NOTE: The pod pointers returned by this method point the pod objects in the cache and thus
 // shouldn't be modified in any way.
-func (dc *DeploymentController) getPodMapForDeployment(d *apps.Deployment, rsList []*apps.ReplicaSet) (map[types.UID][]*v1.Pod, error) {
+func (dc *DeploymentController) getPodMapForDeployment(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet) (map[types.UID][]*v1.Pod, error) {
 	// Group Pods by their controller (if it's in rsList).
 	podMap := make(map[types.UID][]*v1.Pod, len(rsList))
 
 	for _, rs := range rsList {
 		// list all pods managed by this ReplicaSet using the pod indexer
-		pods, err := controller.FilterPodsByOwner(dc.podIndexer, &rs.ObjectMeta, "ReplicaSet", false)
+		pods, err := controller.FilterPodsByOwner(ctx, dc.podIndexer, &rs.ObjectMeta, "ReplicaSet", false)
 		if err != nil {
 			return nil, err
 		}
@@ -677,7 +677,7 @@ func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) 
 	case apps.RecreateDeploymentStrategyType:
 		// List all Pods owned by this Deployment, grouped by their ReplicaSet, to
 		// check that no old Pods are running in the middle of a Recreate rollout.
-		podMap, err := dc.getPodMapForDeployment(d, rsList)
+		podMap, err := dc.getPodMapForDeployment(ctx, d, rsList)
 		if err != nil {
 			return err
 		}

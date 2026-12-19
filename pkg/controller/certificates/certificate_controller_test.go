@@ -64,13 +64,11 @@ func TestCertificateController(t *testing.T) {
 	)
 	controller.csrsSynced = func() bool { return true }
 
-	stopCh := make(chan struct{})
-	defer close(stopCh)
 	informerFactory.StartWithContext(ctx)
 	informerFactory.WaitForCacheSyncWithContext(ctx)
-	wait.PollUntil(10*time.Millisecond, func() (bool, error) {
+	_ = wait.PollUntilContextCancel(ctx, 10*time.Millisecond, false, func(context.Context) (bool, error) {
 		return controller.queue.Len() >= 1, nil
-	}, stopCh)
+	})
 	controller.processNextWorkItem(ctx)
 
 	actions := client.Actions()

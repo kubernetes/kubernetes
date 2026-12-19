@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2/ktesting"
 	"k8s.io/utils/dump"
 	"k8s.io/utils/ptr"
 )
@@ -400,7 +401,8 @@ func TestGetPodServicesToUpdate(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			key, _ := GetPodUpdateProjectionKey(test.pod, nil)
+			logger, _ := ktesting.NewTestContext(t)
+			key, _ := GetPodUpdateProjectionKey(logger, test.pod, nil)
 			services, err := GetServicesToUpdate(fakeInformerFactory.Core().V1().Services().Lister(), key)
 			if err != nil {
 				t.Errorf("Error from cache.GetServicesToUpdate: %v", err)
@@ -442,8 +444,9 @@ func BenchmarkGetPodServicesToUpdate(b *testing.B) {
 		},
 	}
 
+	logger, _ := ktesting.NewTestContext(b)
 	expect := sets.NewString("test/service-0")
-	key, _ := GetPodUpdateProjectionKey(pod, nil)
+	key, _ := GetPodUpdateProjectionKey(logger, pod, nil)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		services, err := GetServicesToUpdate(fakeInformerFactory.Core().V1().Services().Lister(), key)
@@ -626,8 +629,9 @@ func TestGetPodUpdateProjectionKey(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
 			var got *PodProjectionKey
-			if key, ok := GetPodUpdateProjectionKey(tc.oldObj, tc.newObj); ok {
+			if key, ok := GetPodUpdateProjectionKey(logger, tc.oldObj, tc.newObj); ok {
 				got = &key
 			}
 			if diff := cmp.Diff(tc.expected, got); diff != "" {

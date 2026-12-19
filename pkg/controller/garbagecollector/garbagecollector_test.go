@@ -105,7 +105,7 @@ func TestGarbageCollectorConstruction(t *testing.T) {
 	// construction will not fail.
 	alwaysStarted := make(chan struct{})
 	close(alwaysStarted)
-	logger, tCtx := ktesting.NewTestContext(t)
+	_, tCtx := ktesting.NewTestContext(t)
 	gc, err := NewGarbageCollector(tCtx, client, metadataClient, rm, map[schema.GroupResource]struct{}{},
 		informerfactory.NewInformerFactory(sharedInformers, metadataInformers), alwaysStarted)
 	if err != nil {
@@ -115,13 +115,13 @@ func TestGarbageCollectorConstruction(t *testing.T) {
 
 	// Make sure resource monitor syncing creates and stops resource monitors.
 	tweakableRM.Add(schema.GroupVersionKind{Group: "tpr.io", Version: "v1", Kind: "unknown"}, nil)
-	err = gc.resyncMonitors(logger, twoResources)
+	err = gc.resyncMonitors(tCtx, twoResources)
 	if err != nil {
 		t.Errorf("Failed adding a monitor: %v", err)
 	}
 	assert.Len(t, gc.dependencyGraphBuilder.monitors, 2)
 
-	err = gc.resyncMonitors(logger, podResource)
+	err = gc.resyncMonitors(tCtx, podResource)
 	if err != nil {
 		t.Errorf("Failed removing a monitor: %v", err)
 	}
@@ -129,13 +129,13 @@ func TestGarbageCollectorConstruction(t *testing.T) {
 
 	go gc.Run(tCtx, 1, 5*time.Second)
 
-	err = gc.resyncMonitors(logger, twoResources)
+	err = gc.resyncMonitors(tCtx, twoResources)
 	if err != nil {
 		t.Errorf("Failed adding a monitor: %v", err)
 	}
 	assert.Len(t, gc.dependencyGraphBuilder.monitors, 2)
 
-	err = gc.resyncMonitors(logger, podResource)
+	err = gc.resyncMonitors(tCtx, podResource)
 	if err != nil {
 		t.Errorf("Failed removing a monitor: %v", err)
 	}
@@ -570,7 +570,7 @@ func BenchmarkReferencesDiffs(t *testing.B) {
 // TestDependentsRace relies on golang's data race detector to check if there is
 // data race among in the dependents field.
 func TestDependentsRace(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	logger, tCtx := ktesting.NewTestContext(t)
 
 	gc := setupGC(t, &restclient.Config{})
 	defer close(gc.stop)
@@ -593,7 +593,7 @@ func TestDependentsRace(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < updates; i++ {
 			gc.attemptToOrphan.Add(owner)
-			gc.processAttemptToOrphanWorker(logger)
+			gc.processAttemptToOrphanWorker(tCtx)
 		}
 	}()
 	wg.Wait()
@@ -805,7 +805,7 @@ func TestUnblockOwnerReference(t *testing.T) {
 }
 
 func TestOrphanDependentsFailure(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, tCtx := ktesting.NewTestContext(t)
 
 	testHandler := &fakeActionHandler{
 		response: map[string]FakeResponse{
@@ -833,7 +833,7 @@ func TestOrphanDependentsFailure(t *testing.T) {
 			},
 		},
 	}
-	err := gc.orphanDependents(logger, objectReference{}, dependents)
+	err := gc.orphanDependents(tCtx, objectReference{}, dependents)
 	expected := `the server reported a conflict`
 	if err == nil || !strings.Contains(err.Error(), expected) {
 		if err != nil {
