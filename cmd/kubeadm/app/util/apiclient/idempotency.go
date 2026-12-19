@@ -52,6 +52,66 @@ type kubernetesObject interface {
 	metav1.Object
 }
 
+// Get retrieves a runtime object, retrying transient API errors.
+func Get[T kubernetesObject](client kubernetesInterface[T], name string) (T, error) {
+	var obj T
+	var lastError error
+	err := wait.PollUntilContextTimeout(context.Background(),
+		apiCallRetryInterval, kubeadmapi.GetActiveTimeouts().KubernetesAPICall.Duration,
+		true, func(_ context.Context) (bool, error) {
+			var err error
+			obj, err = client.Get(context.Background(), name, metav1.GetOptions{})
+			if err == nil {
+				return true, nil
+			}
+			lastError = errors.Wrapf(err, "unable to get %T", obj)
+			if apierrors.IsNotFound(err) {
+				return false, err
+			}
+			return false, nil
+		})
+	if err == nil {
+		return obj, nil
+	}
+	return obj, lastError
+}
+
+// Update retries updates that fail due to transient API errors.
+func Update[T kubernetesObject](client kubernetesInterface[T], obj T) error {
+	var lastError error
+	err := wait.PollUntilContextTimeout(context.Background(),
+		apiCallRetryInterval, kubeadmapi.GetActiveTimeouts().KubernetesAPICall.Duration,
+		true, func(_ context.Context) (bool, error) {
+			if _, err := client.Update(context.Background(), obj, metav1.UpdateOptions{}); err != nil {
+				lastError = errors.Wrapf(err, "unable to update %T", obj)
+				return false, nil
+			}
+			return true, nil
+		})
+	if err == nil {
+		return nil
+	}
+	return lastError
+}
+
+// Retry retries an API operation that fails with a transient error.
+func Retry(operation func() error) error {
+	var lastError error
+	err := wait.PollUntilContextTimeout(context.Background(),
+		apiCallRetryInterval, kubeadmapi.GetActiveTimeouts().KubernetesAPICall.Duration,
+		true, func(_ context.Context) (bool, error) {
+			if err := operation(); err != nil {
+				lastError = err
+				return false, nil
+			}
+			return true, nil
+		})
+	if err == nil {
+		return nil
+	}
+	return lastError
+}
+
 // CreateOrUpdate creates a runtime object if the target resource doesn't exist.
 // If the resource exists already, this function will update the resource instead.
 func CreateOrUpdate[T kubernetesObject](client kubernetesInterface[T], obj T) error {
@@ -64,6 +124,31 @@ func CreateOrUpdate[T kubernetesObject](client kubernetesInterface[T], obj T) er
 			ctx := context.Background()
 			if _, err := client.Create(ctx, obj, metav1.CreateOptions{}); err != nil {
 				if !apierrors.IsAlreadyExists(err) {
+					lastError = errors.Wrapf(err, "unable to create %T", obj)
+					return false, nil
+				}
+				if _, err := client.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+					lastError = errors.Wrapf(err, "unable to update %T", obj)
+					return false, nil
+				}
+			}
+			return true, nil
+		})
+	if err == nil {
+		return nil
+	}
+	return lastError
+}
+
+// CreateOrUpdateIgnoringInvalid retries creation and updates the object when creation fails with an invalid error.
+func CreateOrUpdateIgnoringInvalid[T kubernetesObject](client kubernetesInterface[T], obj T) error {
+	var lastError error
+	err := wait.PollUntilContextTimeout(context.Background(),
+		apiCallRetryInterval, kubeadmapi.GetActiveTimeouts().KubernetesAPICall.Duration,
+		true, func(_ context.Context) (bool, error) {
+			ctx := context.Background()
+			if _, err := client.Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+				if !apierrors.IsAlreadyExists(err) && !apierrors.IsInvalid(err) {
 					lastError = errors.Wrapf(err, "unable to create %T", obj)
 					return false, nil
 				}
