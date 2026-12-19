@@ -142,6 +142,7 @@ var _ = utils.SIGDescribe("PersistentVolumes", func() {
 
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			_, nfsServerPod, serverHost = e2evolume.NewNFSServer(ctx, c, ns, []string{"-G", "777", "/exports"})
+			e2evolume.EnsureNFSServerRunning(ctx, f, nfsServerPod)
 			pvConfig = e2epv.PersistentVolumeConfig{
 				NamePrefix: "nfs-",
 				Labels:     volLabel,

@@ -225,6 +225,7 @@ func (n *nfsDriver) CreateVolume(ctx context.Context, config *storageframework.P
 		fallthrough
 	case storageframework.PreprovisionedPV:
 		c, serverPod, serverHost := e2evolume.NewNFSServer(ctx, cs, ns.Name, []string{})
+		e2evolume.EnsureNFSServerRunning(ctx, f, serverPod)
 		config.ServerConfig = &c
 		return &nfsVolume{
 			serverHost: serverHost,
