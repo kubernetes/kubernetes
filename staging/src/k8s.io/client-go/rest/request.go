@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -770,7 +771,7 @@ func (b *throttledLogger) info(logger klog.Logger, message string, kv ...any) {
 // Returns a watch.Interface, or an error.
 func (r *Request) Watch(ctx context.Context) (watch.Interface, error) {
 	if r.body == nil {
-		logBody(klog.FromContext(ctx), 2, "Request Body", r.bodyBytes)
+		r.logRequestBody(klog.FromContext(ctx))
 	}
 
 	// We specifically don't want to rate limit watches, so we
@@ -911,7 +912,7 @@ func sanitize(req *Request, resp *http.Response, err error) (string, string) {
 // If we can, we return that as an error.  Otherwise, we create an error that lists the http status and the content of the response.
 func (r *Request) Stream(ctx context.Context) (io.ReadCloser, error) {
 	if r.body == nil {
-		logBody(klog.FromContext(ctx), 2, "Request Body", r.bodyBytes)
+		r.logRequestBody(klog.FromContext(ctx))
 	}
 
 	if r.err != nil {
@@ -1149,7 +1150,7 @@ func (r *Request) request(ctx context.Context, fn func(*http.Request, *http.Resp
 func (r *Request) Do(ctx context.Context) Result {
 	logger := klog.FromContext(ctx)
 	if r.body == nil {
-		logBody(logger, 2, "Request Body", r.bodyBytes)
+		r.logRequestBody(logger)
 	}
 
 	var result Result
@@ -1169,7 +1170,7 @@ func (r *Request) Do(ctx context.Context) Result {
 func (r *Request) DoRaw(ctx context.Context) ([]byte, error) {
 	logger := klog.FromContext(ctx)
 	if r.body == nil {
-		logBody(logger, 2, "Request Body", r.bodyBytes)
+		r.logRequestBody(logger)
 	}
 
 	var result Result
@@ -1298,6 +1299,29 @@ func truncateBody(logger klog.Logger, body string) string {
 	}
 
 	return body[:max] + fmt.Sprintf(" [truncated %d chars]", len(body)-max)
+}
+
+// logRequestBody renders Kubernetes protobuf requests as JSON when the
+// negotiated decoder can recover the object. Unknown formats retain the
+// original byte-oriented logging.
+func (r *Request) logRequestBody(logger klog.Logger) {
+	if !logger.V(8).Enabled() {
+		return
+	}
+	body := r.bodyBytes
+	if bytes.HasPrefix(body, []byte("k8s\x00")) && r.contentConfig.Negotiator != nil {
+		if decoder, err := r.contentConfig.Negotiator.Decoder(runtime.ContentTypeProtobuf, nil); err == nil {
+			if obj, gvk, err := decoder.Decode(body, nil, nil); err == nil {
+				if gvk != nil {
+					obj.GetObjectKind().SetGroupVersionKind(*gvk)
+				}
+				if data, err := json.Marshal(obj); err == nil {
+					body = data
+				}
+			}
+		}
+	}
+	logBody(logger, 3, "Request Body", body)
 }
 
 // logBody logs a body output that could be either JSON or protobuf. It explicitly guards against
