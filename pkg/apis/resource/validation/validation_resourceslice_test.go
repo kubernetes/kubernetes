@@ -156,9 +156,10 @@ func testResourceSliceWithNodeAllocatableResources(name, nodeName, driverName st
 	}
 	for d := range numDevices {
 		device := resourceapi.Device{
-			Name:       fmt.Sprintf("device-%d", d),
-			Attributes: testAttributes(),
-			Capacity:   testNodeAllocatableResourceCapacity(),
+			Name:                     fmt.Sprintf("device-%d", d),
+			AllowMultipleAllocations: ptr.To(true),
+			Attributes:               testAttributes(),
+			Capacity:                 testNodeAllocatableResourceCapacity(),
 			NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 				v1.ResourceCPU: {
 					Mapping: &resourceapi.NodeAllocatableMapping{
@@ -2208,6 +2209,90 @@ func TestValidateResourceSlice(t *testing.T) {
 			}(),
 			enableDRANodeAllocatableResourcesFeatureGate: true,
 		},
+		"bad-node-allocatable-resources-capacity-key-without-allow-multiple-allocations": {
+			wantFailures: field.ErrorList{
+				field.Forbidden(field.NewPath("spec", "devices").Index(0).Child("nodeAllocatableResources").Key(string(v1.ResourceCPU)).Child("mapping", "capacityKey"), "allowMultipleAllocations must be true"),
+			},
+			slice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSliceWithNodeAllocatableResources(goodName, goodName, driverName, 1)
+				slice.Spec.Devices[0].AllowMultipleAllocations = nil
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {
+						Mapping: &resourceapi.NodeAllocatableMapping{
+							CapacityKey:        ptr.To[resourceapi.QualifiedName]("dra.example.com/cpu"),
+							CapacityMultiplier: ptr.To(resource.MustParse("1")),
+						},
+					},
+				}
+				return slice
+			}(),
+			enableDRANodeAllocatableResourcesFeatureGate: true,
+		},
+		"bad-node-allocatable-resources-capacity-key-with-allow-multiple-allocations-false": {
+			wantFailures: field.ErrorList{
+				field.Forbidden(field.NewPath("spec", "devices").Index(0).Child("nodeAllocatableResources").Key(string(v1.ResourceCPU)).Child("mapping", "capacityKey"), "allowMultipleAllocations must be true"),
+			},
+			slice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSliceWithNodeAllocatableResources(goodName, goodName, driverName, 1)
+				slice.Spec.Devices[0].AllowMultipleAllocations = ptr.To(false)
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {
+						Mapping: &resourceapi.NodeAllocatableMapping{
+							CapacityKey:        ptr.To[resourceapi.QualifiedName]("dra.example.com/cpu"),
+							CapacityMultiplier: ptr.To(resource.MustParse("1")),
+						},
+					},
+				}
+				return slice
+			}(),
+			enableDRANodeAllocatableResourcesFeatureGate: true,
+		},
+		"good-node-allocatable-resources-capacity-key-with-allow-multiple-allocations-true": {
+			slice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSliceWithNodeAllocatableResources(goodName, goodName, driverName, 1)
+				slice.Spec.Devices[0].AllowMultipleAllocations = ptr.To(true)
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {
+						Mapping: &resourceapi.NodeAllocatableMapping{
+							CapacityKey:        ptr.To[resourceapi.QualifiedName]("dra.example.com/cpu"),
+							CapacityMultiplier: ptr.To(resource.MustParse("1")),
+						},
+					},
+				}
+				return slice
+			}(),
+			enableDRANodeAllocatableResourcesFeatureGate: true,
+		},
+		"good-node-allocatable-resources-device-multiplier-without-allow-multiple-allocations": {
+			slice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSlice(goodName, goodName, driverName, 1)
+				slice.Spec.Devices[0].AllowMultipleAllocations = nil
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {
+						Mapping: &resourceapi.NodeAllocatableMapping{
+							DeviceMultiplier: ptr.To(resource.MustParse("1")),
+						},
+					},
+				}
+				return slice
+			}(),
+			enableDRANodeAllocatableResourcesFeatureGate: true,
+		},
+		"good-node-allocatable-resources-device-multiplier-with-allow-multiple-allocations-false": {
+			slice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSlice(goodName, goodName, driverName, 1)
+				slice.Spec.Devices[0].AllowMultipleAllocations = ptr.To(false)
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {
+						Mapping: &resourceapi.NodeAllocatableMapping{
+							DeviceMultiplier: ptr.To(resource.MustParse("1")),
+						},
+					},
+				}
+				return slice
+			}(),
+			enableDRANodeAllocatableResourcesFeatureGate: true,
+		},
 		"valid: skipNodeOperations All and Prepare": {
 			slice: func() *resourceapi.ResourceSlice {
 				slice := testResourceSlice(goodName, goodName, driverName, 1)
@@ -2677,6 +2762,40 @@ func TestValidateResourceSliceUpdate(t *testing.T) {
 				updateConsumableCapacity(slice, 0, func(cap *resourceapi.DeviceCapacity) {
 					cap.RequestPolicy = nil
 				})
+				return slice
+			},
+		},
+		"node-allocatable-resources-disable-multiple-allocations-keeps-capacity-key": {
+			consumableCapacityFeatureGate: true,
+			wantFailures: field.ErrorList{
+				field.Forbidden(field.NewPath("spec", "devices").Index(0).Child("nodeAllocatableResources").Key(string(v1.ResourceCPU)).Child("mapping", "capacityKey"), "allowMultipleAllocations must be true"),
+			},
+			oldResourceSlice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSliceWithNodeAllocatableResources(name, name, name, 1)
+				slice.Spec.Devices[0].NodeAllocatableResources = map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+					v1.ResourceCPU: {
+						Mapping: &resourceapi.NodeAllocatableMapping{
+							CapacityKey:        ptr.To[resourceapi.QualifiedName]("dra.example.com/cpu"),
+							CapacityMultiplier: ptr.To(resource.MustParse("1")),
+						},
+					},
+				}
+				return slice
+			}(),
+			update: func(slice *resourceapi.ResourceSlice) *resourceapi.ResourceSlice {
+				slice.Spec.Devices[0].AllowMultipleAllocations = ptr.To(false)
+				return slice
+			},
+		},
+		"valid-update-keeps-stored-capacity-key-without-allow-multiple-allocations-while-bumping-generation": {
+			consumableCapacityFeatureGate: true,
+			oldResourceSlice: func() *resourceapi.ResourceSlice {
+				slice := testResourceSliceWithNodeAllocatableResources(name, name, name, 1)
+				slice.Spec.Devices[0].AllowMultipleAllocations = nil
+				return slice
+			}(),
+			update: func(slice *resourceapi.ResourceSlice) *resourceapi.ResourceSlice {
+				slice.Spec.Pool.Generation++
 				return slice
 			},
 		},
