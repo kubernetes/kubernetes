@@ -28,7 +28,7 @@ import (
 	"golang.org/x/time/rate"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/kubernetes/pkg/proxy"
+	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/proxy/conntrack"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/runner"
@@ -63,34 +63,27 @@ func TestProxyRulesInUserNS(t *testing.T) {
 	networkInterfacer.AddInterfaceAddr(&itf, addrs)
 
 	fp := &Proxier{
-		ipFamily:            v1.IPv4Protocol,
-		svcPortMap:          make(proxy.ServicePortMap),
-		serviceChanges:      proxy.NewServiceChangeTracker(v1.IPv4Protocol, newServiceInfo, nil),
-		endpointsMap:        make(proxy.EndpointsMap),
-		endpointsChanges:    proxy.NewEndpointsChangeTracker(v1.IPv4Protocol, testNodeName, newEndpointInfo, nil),
-		needFullSync:        true,
-		nftables:            nft,
-		masqueradeMark:      "0x4000",
-		masqueradeRule:      "mark set mark or 0x4000",
-		conntrack:           conntrack.NewFake(),
-		localDetector:       detectLocal,
-		nodeName:            testNodeName,
+		nftables:  nft,
+		conntrack: conntrack.NewFake(),
+
 		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
-		nodeIP:              netutils.ParseIPSloppy(testNodeIP),
-		nodePortAddresses:   proxyutil.NewNodePortAddresses(v1.IPv4Protocol, nodePortAddresses),
-		networkInterfacer:   networkInterfacer,
-		staleChains:         make(map[string]time.Time),
-		serviceCIDRs:        serviceCIDRs,
-		logRateLimiter:      rate.NewLimiter(rate.Every(24*time.Hour), 1),
-		clusterIPs:          newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:          newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:         newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:  newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts: newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:    newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:  newNFTElementStorage("set", hairpinConnectionsSet),
+
+		logger:         klog.FromContext(t.Context()),
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: networkInterfacer,
+
+		ipFamily:          v1.IPv4Protocol,
+		masqueradeMark:    "0x4000",
+		masqueradeRule:    "mark set mark or 0x4000",
+		localDetector:     detectLocal,
+		nodeName:          testNodeName,
+		nodeIP:            netutils.ParseIPSloppy(testNodeIP),
+		nodePortAddresses: proxyutil.NewNodePortAddresses(v1.IPv4Protocol, nodePortAddresses),
+		serviceCIDRs:      serviceCIDRs,
 	}
-	fp.setInitialized(true)
+	fp.init()
+	fp.initialized.Store(true)
 	fp.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", fp.syncProxyRules, 0, 30*time.Second, time.Minute)
 
 	if err := fp.syncProxyRules(); err != nil {

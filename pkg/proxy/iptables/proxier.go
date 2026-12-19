@@ -125,49 +125,61 @@ func NewDualStackProxier(
 
 // Proxier is an iptables-based proxy
 type Proxier struct {
-	// ipFamily defines the IP family which this proxier is tracking.
-	ipFamily v1.IPFamily
+	// Kernel interfaces
+	iptables  utiliptables.Interface
+	conntrack conntrack.Interface
+	nfacct    nfacct.Interface
 
-	// endpointsChanges and serviceChanges contains all changes to endpoints and
-	// services that happened since iptables was synced. For a single object,
-	// changes are accumulated, i.e. previous is state from before all of them,
-	// current is state after applying all of those.
-	endpointsChanges *proxy.EndpointsChangeTracker
+	// Service/Endpoint change trackers. These are updated by the
+	// Service/EndpointSlice informers, but have their own internal locks and so don't
+	// require holding the Proxier's mutex.
 	serviceChanges   *proxy.ServiceChangeTracker
+	endpointsChanges *proxy.EndpointsChangeTracker
 
-	mu             sync.Mutex // protects the following fields
+	// syncRunner governs calls to syncProxyRules
+	syncRunner *runner.BoundedFrequencyRunner
+
+	// The proxy-wide healthz server and the HealthCheckNodePort server
+	healthzServer       *healthcheck.ProxyHealthServer
+	serviceHealthServer healthcheck.ServiceHealthServer
+
+	// logging
+	logger klog.Logger
+
+	// Fields that exist only to be overridden by unit tests
+	networkInterfacer proxyutil.NetworkInterfacer
+
+	// Configuration
+	ipFamily            v1.IPFamily
+	masqueradeAll       bool
+	masqueradeMark      string
+	conntrackTCPLiberal bool
+	localDetector       proxyutil.LocalTrafficDetector
+	nodeName            string
+	nodeIP              net.IP
+	nodePortAddresses   *proxyutil.NodePortAddresses
+	localhostNodePorts  bool
+	syncPeriod          time.Duration
+
+	// All of the fields above are constant after construction time and can be
+	// accessed without any locking. Everything after this point is mutable and may be
+	// accessed from different threads, so they should only be accessed when `mu` is
+	// held.
+	mu sync.Mutex
+
+	// Initialization/sync status
+	initialized          atomic.Bool
+	servicesSynced       bool
+	endpointSlicesSynced bool
+	needFullSync         bool
+	lastFullSync         time.Time
+	lastIPTablesCleanup  time.Time
+
+	// Service and Endpoint maps are updated from the change trackers at the
+	// start of each sync. topologyLabels is updated by the Node informer.
 	svcPortMap     proxy.ServicePortMap
 	endpointsMap   proxy.EndpointsMap
 	topologyLabels map[string]string
-	// endpointSlicesSynced, and servicesSynced are set to true
-	// when corresponding objects are synced after startup. This is used to avoid
-	// updating iptables with some partial data after kube-proxy restart.
-	endpointSlicesSynced bool
-	servicesSynced       bool
-	lastFullSync         time.Time
-	needFullSync         bool
-	initialized          int32
-	syncRunner           *runner.BoundedFrequencyRunner // governs calls to syncProxyRules
-	syncPeriod           time.Duration
-	lastIPTablesCleanup  time.Time
-
-	// These are effectively const and do not need the mutex to be held.
-	iptables       utiliptables.Interface
-	masqueradeAll  bool
-	masqueradeMark string
-	conntrack      conntrack.Interface
-	nfacct         nfacct.Interface
-	localDetector  proxyutil.LocalTrafficDetector
-	nodeName       string
-	nodeIP         net.IP
-
-	serviceHealthServer healthcheck.ServiceHealthServer
-	healthzServer       *healthcheck.ProxyHealthServer
-
-	// Since converting probabilities (floats) to strings is expensive
-	// and we are using only probabilities in the format of 1/n, we are
-	// precomputing some number of those and cache for future reuse.
-	precomputedProbabilities []string
 
 	// The following buffers are used to reuse memory and avoid allocations
 	// that are significantly impacting performance.
@@ -178,25 +190,15 @@ type Proxier struct {
 	natChains                proxyutil.LineBuffer
 	natRules                 proxyutil.LineBuffer
 
+	// Since converting probabilities (floats) to strings is expensive
+	// and we are using only probabilities in the format of 1/n, we are
+	// precomputing some number of those and cache for future reuse.
+	precomputedProbabilities []string
+
 	// largeClusterMode is set at the beginning of syncProxyRules if we are
 	// going to end up outputting "lots" of iptables rules and so we need to
 	// optimize for performance over debuggability.
 	largeClusterMode bool
-
-	// localhostNodePorts indicates whether we allow NodePort services to be accessed
-	// via localhost.
-	localhostNodePorts bool
-
-	// conntrackTCPLiberal indicates whether the system sets the kernel nf_conntrack_tcp_be_liberal
-	conntrackTCPLiberal bool
-
-	// nodePortAddresses selects the interfaces where nodePort works.
-	nodePortAddresses *proxyutil.NodePortAddresses
-	// networkInterfacer defines an interface for several net library functions.
-	// Inject for test purpose.
-	networkInterfacer proxyutil.NetworkInterfacer
-
-	logger klog.Logger
 
 	// nfAcctCounters can be used to determine if a counter exist in the nfacct subsystem.
 	nfAcctCounters map[string]bool
@@ -263,40 +265,34 @@ func NewProxier(ctx context.Context,
 	minSyncPeriod := config.MinSyncPeriod.Duration
 
 	proxier := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		syncPeriod:               syncPeriod,
-		iptables:                 ipt,
-		masqueradeAll:            config.Linux.MasqueradeAll,
-		masqueradeMark:           masqueradeMark,
-		conntrack:                conntrack.New(),
-		nfacct:                   nfacctRunner,
-		localDetector:            localDetector,
-		nodeName:                 nodeName,
-		nodeIP:                   nodeIP,
-		serviceHealthServer:      serviceHealthServer,
-		healthzServer:            healthzServer,
-		precomputedProbabilities: make([]string, 0, 1001),
-		iptablesData:             bytes.NewBuffer(nil),
-		existingFilterChainsData: bytes.NewBuffer(nil),
-		filterChains:             proxyutil.NewLineBuffer(),
-		filterRules:              proxyutil.NewLineBuffer(),
-		natChains:                proxyutil.NewLineBuffer(),
-		natRules:                 proxyutil.NewLineBuffer(),
-		localhostNodePorts:       localhostNodePorts,
-		nodePortAddresses:        nodePortAddresses,
-		networkInterfacer:        proxyutil.RealNetwork{},
-		conntrackTCPLiberal:      conntrackTCPLiberal,
-		logger:                   logger,
+		iptables:  ipt,
+		conntrack: conntrack.New(),
+		nfacct:    nfacctRunner,
+
+		healthzServer:       healthzServer,
+		serviceHealthServer: serviceHealthServer,
+
+		logger: logger,
+
+		networkInterfacer: proxyutil.RealNetwork{},
+
+		ipFamily:            ipFamily,
+		masqueradeAll:       config.Linux.MasqueradeAll,
+		masqueradeMark:      masqueradeMark,
+		conntrackTCPLiberal: conntrackTCPLiberal,
+		localDetector:       localDetector,
+		nodeName:            nodeName,
+		nodeIP:              nodeIP,
+		nodePortAddresses:   nodePortAddresses,
+		localhostNodePorts:  localhostNodePorts,
+		syncPeriod:          syncPeriod,
+
 		nfAcctCounters: map[string]bool{
 			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: false,
 			metrics.LocalhostNodePortAcceptedNFAcctCounter:     false,
 		},
 	}
+	proxier.init()
 
 	logger.V(2).Info("Iptables sync params", "minSyncPeriod", minSyncPeriod, "syncPeriod", syncPeriod, "maxSyncPeriod", proxyutil.FullSyncPeriod)
 	// We pass syncPeriod to ipt.Monitor, which will call us only if it needs to.
@@ -308,6 +304,24 @@ func NewProxier(ctx context.Context,
 		proxier.forceSyncProxyRules, syncPeriod)
 
 	return proxier, nil
+}
+
+func (proxier *Proxier) init() {
+	proxier.needFullSync = true
+
+	proxier.serviceChanges = proxy.NewServiceChangeTracker(proxier.ipFamily, newServiceInfo, nil)
+	proxier.svcPortMap = make(proxy.ServicePortMap)
+	proxier.endpointsChanges = proxy.NewEndpointsChangeTracker(proxier.ipFamily, proxier.nodeName, newEndpointInfo, nil)
+	proxier.endpointsMap = make(proxy.EndpointsMap)
+
+	proxier.iptablesData = bytes.NewBuffer(nil)
+	proxier.existingFilterChainsData = bytes.NewBuffer(nil)
+	proxier.filterChains = proxyutil.NewLineBuffer()
+	proxier.filterRules = proxyutil.NewLineBuffer()
+	proxier.natChains = proxyutil.NewLineBuffer()
+	proxier.natRules = proxyutil.NewLineBuffer()
+
+	proxier.precomputedProbabilities = make([]string, 0, 1001)
 }
 
 // internal struct for string service information
@@ -431,18 +445,6 @@ func (proxier *Proxier) SyncLoop() {
 
 }
 
-func (proxier *Proxier) setInitialized(value bool) {
-	var initialized int32
-	if value {
-		initialized = 1
-	}
-	atomic.StoreInt32(&proxier.initialized, initialized)
-}
-
-func (proxier *Proxier) isInitialized() bool {
-	return atomic.LoadInt32(&proxier.initialized) > 0
-}
-
 // OnServiceAdd is called whenever creation of new service object
 // is observed.
 func (proxier *Proxier) OnServiceAdd(service *v1.Service) {
@@ -452,7 +454,7 @@ func (proxier *Proxier) OnServiceAdd(service *v1.Service) {
 // OnServiceUpdate is called whenever modification of an existing
 // service object is observed.
 func (proxier *Proxier) OnServiceUpdate(oldService, service *v1.Service) {
-	if proxier.serviceChanges.Update(oldService, service) && proxier.isInitialized() {
+	if proxier.serviceChanges.Update(oldService, service) && proxier.initialized.Load() {
 		proxier.Sync()
 	}
 }
@@ -469,7 +471,7 @@ func (proxier *Proxier) OnServiceDelete(service *v1.Service) {
 func (proxier *Proxier) OnServiceSynced() {
 	proxier.mu.Lock()
 	proxier.servicesSynced = true
-	proxier.setInitialized(proxier.endpointSlicesSynced)
+	proxier.initialized.Store(proxier.endpointSlicesSynced)
 	proxier.mu.Unlock()
 
 	// Sync unconditionally - this is called once per lifetime.
@@ -479,7 +481,7 @@ func (proxier *Proxier) OnServiceSynced() {
 // OnEndpointSliceAdd is called whenever creation of a new endpoint slice object
 // is observed.
 func (proxier *Proxier) OnEndpointSliceAdd(endpointSlice *discovery.EndpointSlice) {
-	if proxier.endpointsChanges.EndpointSliceUpdate(endpointSlice, false) && proxier.isInitialized() {
+	if proxier.endpointsChanges.EndpointSliceUpdate(endpointSlice, false) && proxier.initialized.Load() {
 		proxier.Sync()
 	}
 }
@@ -487,7 +489,7 @@ func (proxier *Proxier) OnEndpointSliceAdd(endpointSlice *discovery.EndpointSlic
 // OnEndpointSliceUpdate is called whenever modification of an existing endpoint
 // slice object is observed.
 func (proxier *Proxier) OnEndpointSliceUpdate(_, endpointSlice *discovery.EndpointSlice) {
-	if proxier.endpointsChanges.EndpointSliceUpdate(endpointSlice, false) && proxier.isInitialized() {
+	if proxier.endpointsChanges.EndpointSliceUpdate(endpointSlice, false) && proxier.initialized.Load() {
 		proxier.Sync()
 	}
 }
@@ -495,7 +497,7 @@ func (proxier *Proxier) OnEndpointSliceUpdate(_, endpointSlice *discovery.Endpoi
 // OnEndpointSliceDelete is called whenever deletion of an existing endpoint slice
 // object is observed.
 func (proxier *Proxier) OnEndpointSliceDelete(endpointSlice *discovery.EndpointSlice) {
-	if proxier.endpointsChanges.EndpointSliceUpdate(endpointSlice, true) && proxier.isInitialized() {
+	if proxier.endpointsChanges.EndpointSliceUpdate(endpointSlice, true) && proxier.initialized.Load() {
 		proxier.Sync()
 	}
 }
@@ -505,7 +507,7 @@ func (proxier *Proxier) OnEndpointSliceDelete(endpointSlice *discovery.EndpointS
 func (proxier *Proxier) OnEndpointSlicesSynced() {
 	proxier.mu.Lock()
 	proxier.endpointSlicesSynced = true
-	proxier.setInitialized(proxier.servicesSynced)
+	proxier.initialized.Store(proxier.servicesSynced)
 	proxier.mu.Unlock()
 
 	// Sync unconditionally - this is called once per lifetime.
@@ -627,7 +629,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	defer proxier.mu.Unlock()
 
 	// don't sync rules till we've received services and endpoints
-	if !proxier.isInitialized() {
+	if !proxier.initialized.Load() {
 		proxier.logger.V(2).Info("Not syncing iptables until Services and Endpoints have been received from master")
 		return
 	}

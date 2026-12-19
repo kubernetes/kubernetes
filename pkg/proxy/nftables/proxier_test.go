@@ -49,7 +49,6 @@ import (
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	proxyutiltest "k8s.io/kubernetes/pkg/proxy/util/testing"
 	netutils "k8s.io/utils/net"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/knftables"
 )
 
@@ -115,36 +114,27 @@ func NewFakeProxier(ipFamily v1.IPFamily) (*knftables.Fake, *Proxier) {
 		nodeIP = netutils.ParseIPSloppy(testNodeIPv6)
 	}
 	p := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, testNodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		nftables:                 nft,
-		masqueradeMark:           "0x4000",
-		masqueradeRule:           "mark set mark or 0x4000",
-		conntrack:                conntrack.NewFake(),
-		localDetector:            detectLocal,
-		nodeName:                 testNodeName,
-		serviceHealthServer:      healthcheck.NewFakeServiceHealthServer(),
-		nodeIP:                   nodeIP,
-		nodePortAddresses:        proxyutil.NewNodePortAddresses(ipFamily, nodePortAddresses),
-		networkInterfacer:        networkInterfacer,
-		staleChains:              make(map[string]time.Time),
-		serviceCIDRs:             serviceCIDRs,
-		logger:                   klog.TODO(), // klog.FromContext(t.Context())
-		logRateLimiter:           rate.NewLimiter(rate.Every(24*time.Hour), 1),
-		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:       newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts:      newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
+		nftables:  nft,
+		conntrack: conntrack.NewFake(),
+
+		serviceHealthServer: healthcheck.NewFakeServiceHealthServer(),
+
+		logger:         klog.TODO(), // klog.FromContext(t.Context())
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: networkInterfacer,
+
+		ipFamily:          ipFamily,
+		masqueradeMark:    "0x4000",
+		masqueradeRule:    "mark set mark or 0x4000",
+		localDetector:     detectLocal,
+		nodeName:          testNodeName,
+		nodeIP:            nodeIP,
+		nodePortAddresses: proxyutil.NewNodePortAddresses(ipFamily, nodePortAddresses),
+		serviceCIDRs:      serviceCIDRs,
 	}
-	p.setInitialized(true)
+	p.init()
+	p.initialized.Store(true)
 	p.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", p.syncProxyRules, 0, 30*time.Second, time.Minute)
 
 	return nft, p
@@ -357,7 +347,7 @@ func TestOverallNFTablesRules(t *testing.T) {
 			svc.Spec.SessionAffinity = v1.ServiceAffinityClientIP
 			svc.Spec.SessionAffinityConfig = &v1.SessionAffinityConfig{
 				ClientIP: &v1.ClientIPConfig{
-					TimeoutSeconds: ptr.To[int32](10800),
+					TimeoutSeconds: new(int32(10800)),
 				},
 			}
 		}),
@@ -379,12 +369,12 @@ func TestOverallNFTablesRules(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.0.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		// create Local LoadBalancer endpoints. Note that we set NodeName to the
@@ -394,12 +384,12 @@ func TestOverallNFTablesRules(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.0.2"},
-				NodeName:  ptr.To("other-node"),
+				NodeName:  new("other-node"),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		// create NodePort service endpoints
@@ -407,12 +397,12 @@ func TestOverallNFTablesRules(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.0.3"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		// create ExternalIP service endpoints
@@ -420,15 +410,15 @@ func TestOverallNFTablesRules(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.0.4"},
-				NodeName:  ptr.To("other-node"),
+				NodeName:  new("other-node"),
 			}, {
 				Addresses: []string{"10.180.0.5"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		// create Cluster LoadBalancer endpoints
@@ -436,12 +426,12 @@ func TestOverallNFTablesRules(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.0.3"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -502,13 +492,13 @@ func TestOverallNFTablesRules(t *testing.T) {
 		# svc5
 		add set ip kube-proxy affinity-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 { type ipv4_addr ; flags dynamic,timeout ; timeout 10800s ; }
 		add chain ip kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80
+		add chain ip kube-proxy endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80
 		add rule ip kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 ip saddr @affinity-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 goto endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80
 		add rule ip kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 numgen random mod 1 vmap { 0 : goto endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 }
 		add chain ip kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80
 		add rule ip kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80 mark set mark or 0x4000 comment "masquerade"
 		add rule ip kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80 goto service-HVFWP5L3-ns5/svc5/tcp/p80
 
-		add chain ip kube-proxy endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80
 		add rule ip kube-proxy endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 update @affinity-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 { ip saddr }
 		add rule ip kube-proxy endpoint-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80 meta l4proto tcp dnat to 10.180.0.3:80
 
@@ -755,13 +745,13 @@ func TestOverallNFTablesRulesIPv6(t *testing.T) {
 		# svc5
 		add set ip6 kube-proxy affinity-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 { type ipv6_addr ; flags dynamic,timeout ; timeout 10800s ; }
 		add chain ip6 kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80
+		add chain ip6 kube-proxy endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80
 		add rule ip6 kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 ip6 saddr @affinity-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 goto endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80
 		add rule ip6 kube-proxy service-HVFWP5L3-ns5/svc5/tcp/p80 numgen random mod 1 vmap { 0 : goto endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 }
 		add chain ip6 kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80
 		add rule ip6 kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80 mark set mark or 0x4000 comment "masquerade"
 		add rule ip6 kube-proxy external-HVFWP5L3-ns5/svc5/tcp/p80 goto service-HVFWP5L3-ns5/svc5/tcp/p80
 
-		add chain ip6 kube-proxy endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80
 		add rule ip6 kube-proxy endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 update @affinity-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 { ip6 saddr }
 		add rule ip6 kube-proxy endpoint-5HFFSBBM-ns5/svc5/tcp/p80__fd00.10.180..3/80 meta l4proto tcp dnat to [fd00:10:180::3]:80
 
@@ -1091,12 +1081,12 @@ func TestClusterIPGeneral(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.0.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("http"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("http"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		makeTestEndpointSlice("ns2", "svc2", 1, func(eps *discovery.EndpointSlice) {
@@ -1104,38 +1094,38 @@ func TestClusterIPGeneral(t *testing.T) {
 			eps.Endpoints = []discovery.Endpoint{
 				{
 					Addresses: []string{"10.180.0.1"},
-					NodeName:  ptr.To(testNodeName),
+					NodeName:  new(testNodeName),
 				},
 				{
 					Addresses: []string{"10.180.2.1"},
-					NodeName:  ptr.To("node2"),
+					NodeName:  new("node2"),
 				},
 			}
 			eps.Ports = []discovery.EndpointPort{
 				{
-					Name:     ptr.To("http"),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new("http"),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				},
 				{
-					Name:     ptr.To("https"),
-					Port:     ptr.To[int32](8443),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new("https"),
+					Port:     new(int32(8443)),
+					Protocol: new(v1.ProtocolTCP),
 				},
 				{
-					Name:     ptr.To("dns-udp"),
-					Port:     ptr.To[int32](53),
-					Protocol: ptr.To(v1.ProtocolUDP),
+					Name:     new("dns-udp"),
+					Port:     new(int32(53)),
+					Protocol: new(v1.ProtocolUDP),
 				},
 				{
-					Name:     ptr.To("dns-tcp"),
-					Port:     ptr.To[int32](5353),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new("dns-tcp"),
+					Port:     new(int32(5353)),
+					Protocol: new(v1.ProtocolTCP),
 				},
 				{
-					Name:     ptr.To("dns-sctp"),
-					Port:     ptr.To[int32](53),
-					Protocol: ptr.To(v1.ProtocolSCTP),
+					Name:     new("dns-sctp"),
+					Port:     new(int32(53)),
+					Protocol: new(v1.ProtocolSCTP),
 				},
 			}
 		}),
@@ -1270,12 +1260,12 @@ func TestLoadBalancer(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{epIP},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To(svcPortName.Port),
-				Port:     ptr.To(int32(svcPort)),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new(svcPortName.Port),
+				Port:     new(int32(svcPort)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -1481,15 +1471,15 @@ func TestNodePorts(t *testing.T) {
 					}
 					eps.Endpoints = []discovery.Endpoint{{
 						Addresses: []string{epIP1},
-						NodeName:  ptr.To("other-node"),
+						NodeName:  new("other-node"),
 					}, {
 						Addresses: []string{epIP2},
-						NodeName:  ptr.To(testNodeName),
+						NodeName:  new(testNodeName),
 					}}
 					eps.Ports = []discovery.EndpointPort{{
-						Name:     ptr.To("p80"),
-						Port:     ptr.To[int32](80),
-						Protocol: ptr.To(v1.ProtocolTCP),
+						Name:     new("p80"),
+						Port:     new(int32(80)),
+						Protocol: new(v1.ProtocolTCP),
 					}}
 				}),
 			)
@@ -1607,15 +1597,15 @@ func TestExternalTrafficPolicyLocal(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{epIP1},
-				NodeName:  ptr.To("other-node"),
+				NodeName:  new("other-node"),
 			}, {
 				Addresses: []string{epIP2},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To(svcPortName.Port),
-				Port:     ptr.To(int32(svcPort)),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new(svcPortName.Port),
+				Port:     new(int32(svcPort)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -1723,15 +1713,15 @@ func TestExternalTrafficPolicyCluster(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{epIP1},
-				NodeName:  ptr.To("other-node"),
+				NodeName:  new("other-node"),
 			}, {
 				Addresses: []string{epIP2},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To(svcPortName.Port),
-				Port:     ptr.To(int32(svcPort)),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new(svcPortName.Port),
+				Port:     new(int32(svcPort)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -2105,24 +2095,24 @@ func TestUpdateEndpointsMap(t *testing.T) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.1"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p11"),
-			Port:     ptr.To[int32](11),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p11"),
+			Port:     new(int32(11)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	subset2 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.2"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p12"),
-			Port:     ptr.To[int32](12),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p12"),
+			Port:     new(int32(12)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	namedPortLocal := []*discovery.EndpointSlice{
@@ -2131,12 +2121,12 @@ func TestUpdateEndpointsMap(t *testing.T) {
 				eps.AddressType = discovery.AddressTypeIPv4
 				eps.Endpoints = []discovery.Endpoint{{
 					Addresses: []string{"10.1.1.1"},
-					NodeName:  ptr.To(testNodeName),
+					NodeName:  new(testNodeName),
 				}}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p11"),
-					Port:     ptr.To[int32](11),
-					Protocol: ptr.To(v1.ProtocolUDP),
+					Name:     new("p11"),
+					Port:     new(int32(11)),
+					Protocol: new(v1.ProtocolUDP),
 				}}
 			}),
 	}
@@ -2149,12 +2139,12 @@ func TestUpdateEndpointsMap(t *testing.T) {
 				eps.AddressType = discovery.AddressTypeIPv4
 				eps.Endpoints = []discovery.Endpoint{{
 					Addresses: []string{"10.1.1.1"},
-					NodeName:  ptr.To("other-node"),
+					NodeName:  new("other-node"),
 				}}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p11-2"),
-					Port:     ptr.To[int32](11),
-					Protocol: ptr.To(v1.ProtocolUDP),
+					Name:     new("p11-2"),
+					Port:     new(int32(11)),
+					Protocol: new(v1.ProtocolUDP),
 				}}
 			}),
 	}
@@ -2164,12 +2154,12 @@ func TestUpdateEndpointsMap(t *testing.T) {
 				eps.AddressType = discovery.AddressTypeIPv4
 				eps.Endpoints = []discovery.Endpoint{{
 					Addresses: []string{"10.1.1.1"},
-					NodeName:  ptr.To("other-node"),
+					NodeName:  new("other-node"),
 				}}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p11"),
-					Port:     ptr.To[int32](22),
-					Protocol: ptr.To(v1.ProtocolUDP),
+					Name:     new("p11"),
+					Port:     new(int32(22)),
+					Protocol: new(v1.ProtocolUDP),
 				}}
 			}),
 	}
@@ -2179,19 +2169,19 @@ func TestUpdateEndpointsMap(t *testing.T) {
 				eps.AddressType = discovery.AddressTypeIPv4
 				eps.Endpoints = []discovery.Endpoint{{
 					Addresses: []string{"10.1.1.1"},
-					NodeName:  ptr.To("other-node"),
+					NodeName:  new("other-node"),
 				}, {
 					Addresses: []string{"10.1.1.2"},
-					NodeName:  ptr.To(testNodeName),
+					NodeName:  new(testNodeName),
 				}}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p11"),
-					Port:     ptr.To[int32](11),
-					Protocol: ptr.To(v1.ProtocolUDP),
+					Name:     new("p11"),
+					Port:     new(int32(11)),
+					Protocol: new(v1.ProtocolUDP),
 				}, {
-					Name:     ptr.To("p12"),
-					Port:     ptr.To[int32](12),
-					Protocol: ptr.To(v1.ProtocolUDP),
+					Name:     new("p12"),
+					Port:     new(int32(12)),
+					Protocol: new(v1.ProtocolUDP),
 				}}
 			}),
 	}
@@ -2203,12 +2193,12 @@ func TestUpdateEndpointsMap(t *testing.T) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.2"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p12"),
-			Port:     ptr.To[int32](12),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p12"),
+			Port:     new(int32(12)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	multipleSubsetsWithLocal := []*discovery.EndpointSlice{
@@ -2219,28 +2209,28 @@ func TestUpdateEndpointsMap(t *testing.T) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.1"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p11"),
-			Port:     ptr.To[int32](11),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p11"),
+			Port:     new(int32(11)),
+			Protocol: new(v1.ProtocolUDP),
 		}, {
-			Name:     ptr.To("p12"),
-			Port:     ptr.To[int32](12),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p12"),
+			Port:     new(int32(12)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	subset3 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.3"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p13"),
-			Port:     ptr.To[int32](13),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p13"),
+			Port:     new(int32(13)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	multipleSubsetsMultiplePortsLocal := []*discovery.EndpointSlice{
@@ -2251,57 +2241,57 @@ func TestUpdateEndpointsMap(t *testing.T) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.1"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}, {
 			Addresses: []string{"10.1.1.2"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p11"),
-			Port:     ptr.To[int32](11),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p11"),
+			Port:     new(int32(11)),
+			Protocol: new(v1.ProtocolUDP),
 		}, {
-			Name:     ptr.To("p12"),
-			Port:     ptr.To[int32](12),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p12"),
+			Port:     new(int32(12)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	subsetMultipleIPsPorts2 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.3"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}, {
 			Addresses: []string{"10.1.1.4"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p13"),
-			Port:     ptr.To[int32](13),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p13"),
+			Port:     new(int32(13)),
+			Protocol: new(v1.ProtocolUDP),
 		}, {
-			Name:     ptr.To("p14"),
-			Port:     ptr.To[int32](14),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p14"),
+			Port:     new(int32(14)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	subsetMultipleIPsPorts3 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.2.2.1"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}, {
 			Addresses: []string{"10.2.2.2"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p21"),
-			Port:     ptr.To[int32](21),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p21"),
+			Port:     new(int32(21)),
+			Protocol: new(v1.ProtocolUDP),
 		}, {
-			Name:     ptr.To("p22"),
-			Port:     ptr.To[int32](22),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p22"),
+			Port:     new(int32(22)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	multipleSubsetsIPsPorts := []*discovery.EndpointSlice{
@@ -2313,109 +2303,109 @@ func TestUpdateEndpointsMap(t *testing.T) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.2.2.2"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}, {
 			Addresses: []string{"10.2.2.22"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p22"),
-			Port:     ptr.To[int32](22),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p22"),
+			Port:     new(int32(22)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset2 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.2.2.3"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p23"),
-			Port:     ptr.To[int32](23),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p23"),
+			Port:     new(int32(23)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset3 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.4.4.4"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}, {
 			Addresses: []string{"10.4.4.5"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p44"),
-			Port:     ptr.To[int32](44),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p44"),
+			Port:     new(int32(44)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset4 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.4.4.6"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p45"),
-			Port:     ptr.To[int32](45),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p45"),
+			Port:     new(int32(45)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset5 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.1"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}, {
 			Addresses: []string{"10.1.1.11"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p11"),
-			Port:     ptr.To[int32](11),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p11"),
+			Port:     new(int32(11)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset6 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.1.1.2"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p12"),
-			Port:     ptr.To[int32](12),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p12"),
+			Port:     new(int32(12)),
+			Protocol: new(v1.ProtocolUDP),
 		}, {
-			Name:     ptr.To("p122"),
-			Port:     ptr.To[int32](122),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p122"),
+			Port:     new(int32(122)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset7 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.3.3.3"},
-			NodeName:  ptr.To("other-node"),
+			NodeName:  new("other-node"),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p33"),
-			Port:     ptr.To[int32](33),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p33"),
+			Port:     new(int32(33)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexSubset8 := func(eps *discovery.EndpointSlice) {
 		eps.AddressType = discovery.AddressTypeIPv4
 		eps.Endpoints = []discovery.Endpoint{{
 			Addresses: []string{"10.4.4.4"},
-			NodeName:  ptr.To(testNodeName),
+			NodeName:  new(testNodeName),
 		}}
 		eps.Ports = []discovery.EndpointPort{{
-			Name:     ptr.To("p44"),
-			Port:     ptr.To[int32](44),
-			Protocol: ptr.To(v1.ProtocolUDP),
+			Name:     new("p44"),
+			Port:     new(int32(44)),
+			Protocol: new(v1.ProtocolUDP),
 		}}
 	}
 	complexBefore := []*discovery.EndpointSlice{
@@ -2870,27 +2860,27 @@ func TestHealthCheckNodePortWhenTerminating(t *testing.T) {
 			Labels:    map[string]string{discovery.LabelServiceName: serviceName},
 		},
 		Ports: []discovery.EndpointPort{{
-			Name:     ptr.To(""),
-			Port:     ptr.To[int32](80),
-			Protocol: ptr.To(v1.ProtocolTCP),
+			Name:     new(""),
+			Port:     new(int32(80)),
+			Protocol: new(v1.ProtocolTCP),
 		}},
 		AddressType: discovery.AddressTypeIPv4,
 		Endpoints: []discovery.Endpoint{{
 			Addresses:  []string{"10.0.1.1"},
-			Conditions: discovery.EndpointConditions{Ready: ptr.To(true)},
-			NodeName:   ptr.To(testNodeName),
+			Conditions: discovery.EndpointConditions{Ready: new(true)},
+			NodeName:   new(testNodeName),
 		}, {
 			Addresses:  []string{"10.0.1.2"},
-			Conditions: discovery.EndpointConditions{Ready: ptr.To(true)},
-			NodeName:   ptr.To(testNodeName),
+			Conditions: discovery.EndpointConditions{Ready: new(true)},
+			NodeName:   new(testNodeName),
 		}, {
 			Addresses:  []string{"10.0.1.3"},
-			Conditions: discovery.EndpointConditions{Ready: ptr.To(true)},
-			NodeName:   ptr.To(testNodeName),
+			Conditions: discovery.EndpointConditions{Ready: new(true)},
+			NodeName:   new(testNodeName),
 		}, { // not ready endpoints should be ignored
 			Addresses:  []string{"10.0.1.4"},
-			Conditions: discovery.EndpointConditions{Ready: ptr.To(false)},
-			NodeName:   ptr.To(testNodeName),
+			Conditions: discovery.EndpointConditions{Ready: new(false)},
+			NodeName:   new(testNodeName),
 		}},
 	}
 
@@ -2909,43 +2899,43 @@ func TestHealthCheckNodePortWhenTerminating(t *testing.T) {
 			Labels:    map[string]string{discovery.LabelServiceName: serviceName},
 		},
 		Ports: []discovery.EndpointPort{{
-			Name:     ptr.To(""),
-			Port:     ptr.To[int32](80),
-			Protocol: ptr.To(v1.ProtocolTCP),
+			Name:     new(""),
+			Port:     new(int32(80)),
+			Protocol: new(v1.ProtocolTCP),
 		}},
 		AddressType: discovery.AddressTypeIPv4,
 		Endpoints: []discovery.Endpoint{{
 			Addresses: []string{"10.0.1.1"},
 			Conditions: discovery.EndpointConditions{
-				Ready:       ptr.To(false),
-				Serving:     ptr.To(true),
-				Terminating: ptr.To(false),
+				Ready:       new(false),
+				Serving:     new(true),
+				Terminating: new(false),
 			},
-			NodeName: ptr.To(testNodeName),
+			NodeName: new(testNodeName),
 		}, {
 			Addresses: []string{"10.0.1.2"},
 			Conditions: discovery.EndpointConditions{
-				Ready:       ptr.To(false),
-				Serving:     ptr.To(true),
-				Terminating: ptr.To(true),
+				Ready:       new(false),
+				Serving:     new(true),
+				Terminating: new(true),
 			},
-			NodeName: ptr.To(testNodeName),
+			NodeName: new(testNodeName),
 		}, {
 			Addresses: []string{"10.0.1.3"},
 			Conditions: discovery.EndpointConditions{
-				Ready:       ptr.To(false),
-				Serving:     ptr.To(true),
-				Terminating: ptr.To(true),
+				Ready:       new(false),
+				Serving:     new(true),
+				Terminating: new(true),
 			},
-			NodeName: ptr.To(testNodeName),
+			NodeName: new(testNodeName),
 		}, { // not ready endpoints should be ignored
 			Addresses: []string{"10.0.1.4"},
 			Conditions: discovery.EndpointConditions{
-				Ready:       ptr.To(false),
-				Serving:     ptr.To(false),
-				Terminating: ptr.To(true),
+				Ready:       new(false),
+				Serving:     new(false),
+				Terminating: new(true),
 			},
-			NodeName: ptr.To(testNodeName),
+			NodeName: new(testNodeName),
 		}},
 	}
 
@@ -2977,7 +2967,7 @@ func TestInternalTrafficPolicy(t *testing.T) {
 		{
 			name:                  "internalTrafficPolicy is cluster",
 			line:                  getLine(),
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyCluster),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyCluster),
 			endpoints: []endpoint{
 				{"10.0.1.1", testNodeName},
 				{"10.0.1.2", "node1"},
@@ -2997,7 +2987,7 @@ func TestInternalTrafficPolicy(t *testing.T) {
 		{
 			name:                  "internalTrafficPolicy is local and there is one local endpoint",
 			line:                  getLine(),
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			endpoints: []endpoint{
 				{"10.0.1.1", testNodeName},
 				{"10.0.1.2", "node1"},
@@ -3017,7 +3007,7 @@ func TestInternalTrafficPolicy(t *testing.T) {
 		{
 			name:                  "internalTrafficPolicy is local and there are multiple local endpoints",
 			line:                  getLine(),
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			endpoints: []endpoint{
 				{"10.0.1.1", testNodeName},
 				{"10.0.1.2", testNodeName},
@@ -3037,7 +3027,7 @@ func TestInternalTrafficPolicy(t *testing.T) {
 		{
 			name:                  "internalTrafficPolicy is local and there are no local endpoints",
 			line:                  getLine(),
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			endpoints: []endpoint{
 				{"10.0.1.1", "node0"},
 				{"10.0.1.2", "node1"},
@@ -3085,17 +3075,17 @@ func TestInternalTrafficPolicy(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: serviceName},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 			}
 			for _, ep := range tc.endpoints {
 				endpointSlice.Endpoints = append(endpointSlice.Endpoints, discovery.Endpoint{
 					Addresses:  []string{ep.ip},
-					Conditions: discovery.EndpointConditions{Ready: ptr.To(true)},
-					NodeName:   ptr.To(ep.nodeName),
+					Conditions: discovery.EndpointConditions{Ready: new(true)},
+					NodeName:   new(ep.nodeName),
 				})
 			}
 
@@ -3162,59 +3152,59 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
 					{
 						Addresses: []string{"10.0.1.1"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						Addresses: []string{"10.0.1.2"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be ignored for external since there are ready non-terminating endpoints
 						Addresses: []string{"10.0.1.3"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be ignored for external since there are ready non-terminating endpoints
 						Addresses: []string{"10.0.1.4"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be ignored for external since it's not local
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To("node-1"),
+						NodeName: new("node-1"),
 					},
 				},
 			},
@@ -3247,9 +3237,9 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
@@ -3257,41 +3247,41 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 						// this endpoint should be used since there are only ready terminating endpoints
 						Addresses: []string{"10.0.1.2"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be used since there are only ready terminating endpoints
 						Addresses: []string{"10.0.1.3"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should not be used since it is both terminating and not ready.
 						Addresses: []string{"10.0.1.4"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be ignored for external since it's not local
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To("node-1"),
+						NodeName: new("node-1"),
 					},
 				},
 			},
@@ -3324,9 +3314,9 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
@@ -3335,11 +3325,11 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 						// but it will prevent a REJECT rule from being created
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("node-1"),
+						NodeName: new("node-1"),
 					},
 				},
 			},
@@ -3370,9 +3360,9 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
@@ -3380,21 +3370,21 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 						// Local but not ready or serving
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// Remote and not ready or serving
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("node-1"),
+						NodeName: new("node-1"),
 					},
 				},
 			},
@@ -3495,58 +3485,58 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
 					{
 						Addresses: []string{"10.0.1.1"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						Addresses: []string{"10.0.1.2"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be ignored since there are ready non-terminating endpoints
 						Addresses: []string{"10.0.1.3"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("another-node"),
+						NodeName: new("another-node"),
 					},
 					{
 						// this endpoint should be ignored since it is not "serving"
 						Addresses: []string{"10.0.1.4"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("another-node"),
+						NodeName: new("another-node"),
 					},
 					{
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(true),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(false),
+							Ready:       new(true),
+							Serving:     new(true),
+							Terminating: new(false),
 						},
-						NodeName: ptr.To("another-node"),
+						NodeName: new("another-node"),
 					},
 				},
 			},
@@ -3579,9 +3569,9 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
@@ -3589,41 +3579,41 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 						// this endpoint should be used since there are only ready terminating endpoints
 						Addresses: []string{"10.0.1.2"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should be used since there are only ready terminating endpoints
 						Addresses: []string{"10.0.1.3"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// this endpoint should not be used since it is both terminating and not ready.
 						Addresses: []string{"10.0.1.4"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("another-node"),
+						NodeName: new("another-node"),
 					},
 					{
 						// this endpoint should be used since there are only ready terminating endpoints
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("another-node"),
+						NodeName: new("another-node"),
 					},
 				},
 			},
@@ -3656,20 +3646,20 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
 					{
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(true),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(true),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("node-1"),
+						NodeName: new("node-1"),
 					},
 				},
 			},
@@ -3702,9 +3692,9 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: "svc1"},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 				Endpoints: []discovery.Endpoint{
@@ -3712,21 +3702,21 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 						// Local, not ready or serving
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To(testNodeName),
+						NodeName: new(testNodeName),
 					},
 					{
 						// Remote, not ready or serving
 						Addresses: []string{"10.0.1.5"},
 						Conditions: discovery.EndpointConditions{
-							Ready:       ptr.To(false),
-							Serving:     ptr.To(false),
-							Terminating: ptr.To(true),
+							Ready:       new(false),
+							Serving:     new(false),
+							Terminating: new(true),
 						},
-						NodeName: ptr.To("node-1"),
+						NodeName: new("node-1"),
 					},
 				},
 			},
@@ -3828,7 +3818,7 @@ func TestInternalExternalMasquerade(t *testing.T) {
 					NodePort: int32(3003),
 				}}
 				svc.Spec.HealthCheckNodePort = 30003
-				svc.Spec.InternalTrafficPolicy = ptr.To(v1.ServiceInternalTrafficPolicyLocal)
+				svc.Spec.InternalTrafficPolicy = new(v1.ServiceInternalTrafficPolicyLocal)
 				svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{
 					IP: "9.10.11.12",
 				}}
@@ -3841,17 +3831,17 @@ func TestInternalExternalMasquerade(t *testing.T) {
 				eps.Endpoints = []discovery.Endpoint{
 					{
 						Addresses: []string{"10.180.0.1"},
-						NodeName:  ptr.To(testNodeName),
+						NodeName:  new(testNodeName),
 					},
 					{
 						Addresses: []string{"10.180.1.1"},
-						NodeName:  ptr.To("remote"),
+						NodeName:  new("remote"),
 					},
 				}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p80"),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new("p80"),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}}
 			}),
 			makeTestEndpointSlice("ns2", "svc2", 1, func(eps *discovery.EndpointSlice) {
@@ -3859,17 +3849,17 @@ func TestInternalExternalMasquerade(t *testing.T) {
 				eps.Endpoints = []discovery.Endpoint{
 					{
 						Addresses: []string{"10.180.0.2"},
-						NodeName:  ptr.To(testNodeName),
+						NodeName:  new(testNodeName),
 					},
 					{
 						Addresses: []string{"10.180.1.2"},
-						NodeName:  ptr.To("remote"),
+						NodeName:  new("remote"),
 					},
 				}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p80"),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new("p80"),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}}
 			}),
 			makeTestEndpointSlice("ns3", "svc3", 1, func(eps *discovery.EndpointSlice) {
@@ -3877,17 +3867,17 @@ func TestInternalExternalMasquerade(t *testing.T) {
 				eps.Endpoints = []discovery.Endpoint{
 					{
 						Addresses: []string{"10.180.0.3"},
-						NodeName:  ptr.To(testNodeName),
+						NodeName:  new(testNodeName),
 					},
 					{
 						Addresses: []string{"10.180.1.3"},
-						NodeName:  ptr.To("remote"),
+						NodeName:  new("remote"),
 					},
 				}
 				eps.Ports = []discovery.EndpointPort{{
-					Name:     ptr.To("p80"),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new("p80"),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}}
 			}),
 		)
@@ -4210,31 +4200,31 @@ func TestInternalExternalMasquerade(t *testing.T) {
 				// ClusterIP is assumed to be from a pod, and thus to not
 				// require masquerading.
 				"node to ClusterIP": {
-					masq: ptr.To(false),
+					masq: new(false),
 				},
 				"node to ClusterIP with eTP:Local": {
-					masq: ptr.To(false),
+					masq: new(false),
 				},
 				"node to ClusterIP with iTP:Local": {
-					masq: ptr.To(false),
+					masq: new(false),
 				},
 				"external to ClusterIP": {
-					masq: ptr.To(false),
+					masq: new(false),
 				},
 				"external to ClusterIP with eTP:Local": {
-					masq: ptr.To(false),
+					masq: new(false),
 				},
 				"external to ClusterIP with iTP:Local": {
-					masq: ptr.To(false),
+					masq: new(false),
 				},
 
 				// And there's no eTP:Local short-circuit for pod traffic,
 				// so pods get only the local endpoints.
 				"pod to NodePort with eTP:Local": {
-					output: ptr.To("10.180.0.2:80"),
+					output: new("10.180.0.2:80"),
 				},
 				"pod to LB with eTP:Local": {
-					output: ptr.To("10.180.0.2:80"),
+					output: new("10.180.0.2:80"),
 				},
 			},
 		},
@@ -4247,13 +4237,13 @@ func TestInternalExternalMasquerade(t *testing.T) {
 				// All "to ClusterIP" traffic gets masqueraded when using
 				// --masquerade-all.
 				"pod to ClusterIP": {
-					masq: ptr.To(true),
+					masq: new(true),
 				},
 				"pod to ClusterIP with eTP:Local": {
-					masq: ptr.To(true),
+					masq: new(true),
 				},
 				"pod to ClusterIP with iTP:Local": {
-					masq: ptr.To(true),
+					masq: new(true),
 				},
 			},
 		},
@@ -4265,21 +4255,21 @@ func TestInternalExternalMasquerade(t *testing.T) {
 			overrides: map[string]packetFlowTestOverride{
 				// As in "masqueradeAll"
 				"pod to ClusterIP": {
-					masq: ptr.To(true),
+					masq: new(true),
 				},
 				"pod to ClusterIP with eTP:Local": {
-					masq: ptr.To(true),
+					masq: new(true),
 				},
 				"pod to ClusterIP with iTP:Local": {
-					masq: ptr.To(true),
+					masq: new(true),
 				},
 
 				// As in "no LocalTrafficDetector"
 				"pod to NodePort with eTP:Local": {
-					output: ptr.To("10.180.0.2:80"),
+					output: new("10.180.0.2:80"),
 				},
 				"pod to LB with eTP:Local": {
-					output: ptr.To("10.180.0.2:80"),
+					output: new("10.180.0.2:80"),
 				},
 			},
 		},
@@ -4321,6 +4311,185 @@ func TestInternalExternalMasquerade(t *testing.T) {
 			runPacketFlowTests(t, tc.line, nft, testNodeIPs, tcFlowTests)
 		})
 	}
+}
+
+// TestAffinity tests services using session affinity
+func TestAffinity(t *testing.T) {
+	nft, fp := NewFakeProxier(v1.IPv4Protocol)
+
+	makeServiceMap(fp,
+		makeTestService("ns5", "svc5", func(svc *v1.Service) {
+			svc.Spec.Type = "LoadBalancer"
+			svc.Spec.ClusterIP = "172.30.0.45"
+			svc.Spec.Ports = []v1.ServicePort{{
+				Name:     "p80",
+				Port:     80,
+				Protocol: v1.ProtocolTCP,
+				NodePort: 3002,
+			}}
+			svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{
+				IP: "5.6.7.8",
+			}}
+
+			svc.Spec.SessionAffinity = v1.ServiceAffinityClientIP
+			svc.Spec.SessionAffinityConfig = &v1.SessionAffinityConfig{
+				ClientIP: &v1.ClientIPConfig{
+					TimeoutSeconds: new(int32(10800)),
+				},
+			}
+		}),
+	)
+	populateEndpointSlices(fp,
+		makeTestEndpointSlice("ns5", "svc5", 1, func(eps *discovery.EndpointSlice) {
+			eps.AddressType = discovery.AddressTypeIPv4
+			eps.Endpoints = []discovery.Endpoint{{
+				Addresses: []string{"10.180.0.3"},
+				NodeName:  new(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.4"},
+				NodeName:  new(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.5"},
+				NodeName:  new(testNodeName),
+			}, {
+				Addresses: []string{"10.180.0.6"},
+				NodeName:  new(testNodeName),
+			}}
+			eps.Ports = []discovery.EndpointPort{{
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
+			}}
+		}),
+	)
+
+	fp.syncProxyRules()
+
+	// For non-affinity services, when you connect, the tracer reports all endpoints
+	// in `output`. For affinity services, if no affinity has yet been established,
+	// then it "randomly" picks one endpoint, records affinity for it, and returns
+	// just that. Further connections will use the established affinity (affinity
+	// expiry is not implemented).
+	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
+		{
+			name:     "clusterIP connection with no affinity picks a random endpoint",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			random:   1,
+			output:   "10.180.0.4:80",
+		},
+		{
+			name:     "clusterIP connection reuses established affinity",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			output:   "10.180.0.4:80",
+		},
+		{
+			name:     "affinity established via clusterIP also applies to LB IP",
+			sourceIP: "10.0.0.2",
+			destIP:   "5.6.7.8",
+			destPort: 80,
+			output:   "10.180.0.4:80",
+			masq:     true,
+		},
+		{
+			name:     "affinity established via clusterIP also applies to NodePort",
+			sourceIP: "10.0.0.2",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			output:   "10.180.0.4:80",
+			masq:     true,
+		},
+		{
+			name:     "LB IP connection by new client with no affinity picks a random endpoint",
+			sourceIP: "10.0.0.3",
+			destIP:   "5.6.7.8",
+			destPort: 80,
+			random:   2,
+			output:   "10.180.0.5:80",
+			masq:     true,
+		},
+		{
+			name:     "LB IP connection reuses established affinity",
+			sourceIP: "10.0.0.3",
+			destIP:   "5.6.7.8",
+			destPort: 80,
+			output:   "10.180.0.5:80",
+			masq:     true,
+		},
+		{
+			name:     "NodePort connection by new client with no affinity picks a random endpoint",
+			sourceIP: "10.0.0.4",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			random:   3,
+			output:   "10.180.0.6:80",
+			masq:     true,
+		},
+		{
+			name:     "NodePort connection reuses established affinity",
+			sourceIP: "10.0.0.4",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			output:   "10.180.0.6:80",
+			masq:     true,
+		},
+	})
+
+	nft.Lock()
+	ep1Affinity := nft.Table.Sets["affinity-GTK6MW7G-ns5/svc5/tcp/p80__10.180.0.3/80"]
+	ep2Affinity := nft.Table.Sets["affinity-PCTS6QRA-ns5/svc5/tcp/p80__10.180.0.4/80"]
+	ep3Affinity := nft.Table.Sets["affinity-QR2OSYWX-ns5/svc5/tcp/p80__10.180.0.5/80"]
+	ep4Affinity := nft.Table.Sets["affinity-WLGLN4N3-ns5/svc5/tcp/p80__10.180.0.6/80"]
+
+	// "Expire" all existing affinity
+	ep1Affinity.Elements = nil
+	ep2Affinity.Elements = nil
+	ep3Affinity.Elements = nil
+	ep4Affinity.Elements = nil
+
+	// Manually establish alternate affinity
+	ep3Affinity.Elements = []*knftables.Element{
+		{
+			Set: ep3Affinity.Name,
+			Key: []string{"10.0.0.2"},
+		},
+	}
+	ep4Affinity.Elements = []*knftables.Element{
+		{
+			Set: ep4Affinity.Name,
+			Key: []string{"10.0.0.4"},
+		},
+	}
+	nft.Unlock()
+
+	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
+		{
+			name:     "first client now has affinity for endpoint 3",
+			sourceIP: "10.0.0.2",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			output:   "10.180.0.5:80",
+		},
+		{
+			name:     "second client now has no established affinity",
+			sourceIP: "10.0.0.3",
+			destIP:   "172.30.0.45",
+			destPort: 80,
+			random:   0,
+			output:   "10.180.0.3:80",
+		},
+		{
+			name:     "third client now has affinity for endpoint 4",
+			sourceIP: "10.0.0.4",
+			destIP:   testNodeIP,
+			destPort: 3002,
+			output:   "10.180.0.6:80",
+			masq:     true,
+		},
+	})
 }
 
 // assertNumOperations asserts that the last transaction on nft had a number of operations
@@ -4379,24 +4548,24 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.0.1.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		makeTestEndpointSlice("ns2", "svc2", 1, func(eps *discovery.EndpointSlice) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.0.2.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p8080"),
-				Port:     ptr.To[int32](8080),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p8080"),
+				Port:     new(int32(8080)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -4438,12 +4607,12 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.0.3.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -4561,12 +4730,12 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.0.4.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -4638,7 +4807,7 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	eps3update2 := eps3update.DeepCopy()
 	eps3update2.Endpoints = append(eps3update2.Endpoints, discovery.Endpoint{
 		Addresses: []string{"10.0.3.3"},
-		NodeName:  ptr.To(testNodeName),
+		NodeName:  new(testNodeName),
 	})
 	fp.OnEndpointSliceUpdate(eps3update, eps3update2)
 	fp.syncProxyRules()
@@ -4838,29 +5007,29 @@ func TestSyncProxyRulesStartup(t *testing.T) {
 			eps.Endpoints = []discovery.Endpoint{
 				{
 					Addresses: []string{"10.0.1.1"},
-					NodeName:  ptr.To(testNodeName),
+					NodeName:  new(testNodeName),
 				},
 				{
 					Addresses: []string{"10.0.1.2"},
-					NodeName:  ptr.To(testNodeName),
+					NodeName:  new(testNodeName),
 				},
 			}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 		makeTestEndpointSlice("ns2", "svc2", 1, func(eps *discovery.EndpointSlice) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.0.2.1"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p8080"),
-				Port:     ptr.To[int32](8080),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p8080"),
+				Port:     new(int32(8080)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
@@ -4910,7 +5079,7 @@ func TestNoEndpointsMetric(t *testing.T) {
 	}{
 		{
 			name:                  "internalTrafficPolicy is set and there are local endpoints",
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			endpoints: []endpoint{
 				{"10.0.1.1", testNodeName},
 				{"10.0.1.2", "node1"},
@@ -4928,7 +5097,7 @@ func TestNoEndpointsMetric(t *testing.T) {
 		},
 		{
 			name:                  "both policies are set and there are local endpoints",
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			externalTrafficPolicy: v1.ServiceExternalTrafficPolicyLocal,
 			endpoints: []endpoint{
 				{"10.0.1.1", testNodeName},
@@ -4938,7 +5107,7 @@ func TestNoEndpointsMetric(t *testing.T) {
 		},
 		{
 			name:                  "internalTrafficPolicy is set and there are no local endpoints",
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			endpoints: []endpoint{
 				{"10.0.1.1", "node0"},
 				{"10.0.1.2", "node1"},
@@ -4958,7 +5127,7 @@ func TestNoEndpointsMetric(t *testing.T) {
 		},
 		{
 			name:                  "both policies are set and there are no local endpoints",
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			externalTrafficPolicy: v1.ServiceExternalTrafficPolicyLocal,
 			endpoints: []endpoint{
 				{"10.0.1.1", "node0"},
@@ -4970,7 +5139,7 @@ func TestNoEndpointsMetric(t *testing.T) {
 		},
 		{
 			name:                  "both policies are set and there are no endpoints at all",
-			internalTrafficPolicy: ptr.To(v1.ServiceInternalTrafficPolicyLocal),
+			internalTrafficPolicy: new(v1.ServiceInternalTrafficPolicyLocal),
 			externalTrafficPolicy: v1.ServiceExternalTrafficPolicyLocal,
 			endpoints:             []endpoint{},
 			expectedSyncProxyRulesNoLocalEndpointsTotalInternal: 0,
@@ -5012,17 +5181,17 @@ func TestNoEndpointsMetric(t *testing.T) {
 					Labels:    map[string]string{discovery.LabelServiceName: serviceName},
 				},
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To(""),
-					Port:     ptr.To[int32](80),
-					Protocol: ptr.To(v1.ProtocolTCP),
+					Name:     new(""),
+					Port:     new(int32(80)),
+					Protocol: new(v1.ProtocolTCP),
 				}},
 				AddressType: discovery.AddressTypeIPv4,
 			}
 			for _, ep := range tc.endpoints {
 				endpointSlice.Endpoints = append(endpointSlice.Endpoints, discovery.Endpoint{
 					Addresses:  []string{ep.ip},
-					Conditions: discovery.EndpointConditions{Ready: ptr.To(true)},
-					NodeName:   ptr.To(ep.nodeName),
+					Conditions: discovery.EndpointConditions{Ready: new(true)},
+					NodeName:   new(ep.nodeName),
 				})
 			}
 
@@ -5061,14 +5230,14 @@ func TestLoadBalancerIngressRouteTypeProxy(t *testing.T) {
 			name:         "ipMode Proxy",
 			svcIP:        "10.20.30.41",
 			svcLBIP:      "1.2.3.4",
-			ipMode:       ptr.To(v1.LoadBalancerIPModeProxy),
+			ipMode:       new(v1.LoadBalancerIPModeProxy),
 			expectedRule: false,
 		},
 		{
 			name:         "ipMode VIP",
 			svcIP:        "10.20.30.42",
 			svcLBIP:      "1.2.3.5",
-			ipMode:       ptr.To(v1.LoadBalancerIPModeVIP),
+			ipMode:       new(v1.LoadBalancerIPModeVIP),
 			expectedRule: true,
 		},
 		{
@@ -5113,12 +5282,12 @@ func TestLoadBalancerIngressRouteTypeProxy(t *testing.T) {
 					eps.AddressType = discovery.AddressTypeIPv4
 					eps.Endpoints = []discovery.Endpoint{{
 						Addresses: []string{"10.180.0.1"},
-						NodeName:  ptr.To(testNodeName),
+						NodeName:  new(testNodeName),
 					}}
 					eps.Ports = []discovery.EndpointPort{{
-						Name:     ptr.To("p80"),
-						Port:     ptr.To[int32](80),
-						Protocol: ptr.To(v1.ProtocolTCP),
+						Name:     new("p80"),
+						Port:     new(int32(80)),
+						Protocol: new(v1.ProtocolTCP),
 					}}
 				}),
 			)
@@ -5333,12 +5502,12 @@ func TestBadIPs(t *testing.T) {
 			eps.AddressType = discovery.AddressTypeIPv4
 			eps.Endpoints = []discovery.Endpoint{{
 				Addresses: []string{"10.180.00.001"},
-				NodeName:  ptr.To(testNodeName),
+				NodeName:  new(testNodeName),
 			}}
 			eps.Ports = []discovery.EndpointPort{{
-				Name:     ptr.To("p80"),
-				Port:     ptr.To[int32](80),
-				Protocol: ptr.To(v1.ProtocolTCP),
+				Name:     new("p80"),
+				Port:     new(int32(80)),
+				Protocol: new(v1.ProtocolTCP),
 			}}
 		}),
 	)
