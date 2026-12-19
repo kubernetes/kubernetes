@@ -103,11 +103,11 @@ func TestSecretStore(t *testing.T) {
 	actions := fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected actions")
 	// Should issue Get request
-	store.Get("ns1", "name1")
+	_, _ = store.Get("ns1", "name1")
 	// Shouldn't issue Get request, as secret is not registered
-	store.Get("ns2", "name2")
+	_, _ = store.Get("ns2", "name2")
 	// Should issue Get request
-	store.Get("ns3", "name3")
+	_, _ = store.Get("ns3", "name3")
 
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 2, "unexpected actions")
@@ -167,7 +167,7 @@ func TestSecretStoreGetAlwaysRefresh(t *testing.T) {
 	wg.Add(100)
 	for i := 0; i < 100; i++ {
 		go func(i int) {
-			store.Get(fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
+			_, _ = store.Get(fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
 			wg.Done()
 		}(i)
 	}
@@ -195,7 +195,7 @@ func TestSecretStoreGetNeverRefresh(t *testing.T) {
 	wg.Add(100)
 	for i := 0; i < 100; i++ {
 		go func(i int) {
-			store.Get(fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
+			_, _ = store.Get(fmt.Sprintf("ns-%d", i%10), fmt.Sprintf("name-%d", i%10))
 			wg.Done()
 		}(i)
 	}
@@ -218,30 +218,30 @@ func TestCustomTTL(t *testing.T) {
 	store := newSecretStore(tCtx, fakeClient, fakeClock, customTTL, time.Minute)
 
 	store.AddReference("ns", "name", "pod")
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	fakeClient.ClearActions()
 
 	// Set 0-ttl and see if that works.
 	ttl = time.Duration(0)
 	ttlExists = true
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	actions := fakeClient.Actions()
 	assert.Len(t, actions, 1, "unexpected actions")
 	fakeClient.ClearActions()
 
 	// Set 5-minute ttl and see if this works.
 	ttl = time.Duration(5) * time.Minute
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	actions = fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected actions")
 	// Still no effect after 4 minutes.
 	fakeClock.Step(4 * time.Minute)
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	actions = fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected actions")
 	// Now it should have an effect.
 	fakeClock.Step(time.Minute)
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 1, "unexpected actions")
 	fakeClient.ClearActions()
@@ -249,12 +249,12 @@ func TestCustomTTL(t *testing.T) {
 	// Now remove the custom ttl and see if that works.
 	ttlExists = false
 	fakeClock.Step(55 * time.Second)
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	actions = fakeClient.Actions()
 	assert.Empty(t, actions, "unexpected action")
 	// Pass the minute and it should be triggered now.
 	fakeClock.Step(5 * time.Second)
-	store.Get("ns", "name")
+	_, _ = store.Get("ns", "name")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 1, "unexpected actions")
 }
@@ -406,9 +406,9 @@ func TestCacheInvalidation(t *testing.T) {
 	}
 	manager.RegisterPod(podWithSecrets("ns1", "name1", s1))
 	// Fetch both secrets - this should trigger get operations.
-	store.Get("ns1", "s1")
-	store.Get("ns1", "s10")
-	store.Get("ns1", "s2")
+	_, _ = store.Get("ns1", "s1")
+	_, _ = store.Get("ns1", "s10")
+	_, _ = store.Get("ns1", "s2")
 	actions := fakeClient.Actions()
 	assert.Len(t, actions, 3, "unexpected number of actions")
 	fakeClient.ClearActions()
@@ -424,10 +424,10 @@ func TestCacheInvalidation(t *testing.T) {
 	}
 	manager.RegisterPod(podWithSecrets("ns1", "name1", s2))
 	// Fetch only s3 and s20 secrets - this should trigger get operations.
-	store.Get("ns1", "s1")
-	store.Get("ns1", "s2")
-	store.Get("ns1", "s20")
-	store.Get("ns1", "s3")
+	_, _ = store.Get("ns1", "s1")
+	_, _ = store.Get("ns1", "s2")
+	_, _ = store.Get("ns1", "s20")
+	_, _ = store.Get("ns1", "s3")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 2, "unexpected actions")
 	fakeClient.ClearActions()
@@ -435,11 +435,11 @@ func TestCacheInvalidation(t *testing.T) {
 	// Create a new pod that is refencing the first three secrets - those should
 	// be invalidated.
 	manager.RegisterPod(podWithSecrets("ns1", "name2", s1))
-	store.Get("ns1", "s1")
-	store.Get("ns1", "s10")
-	store.Get("ns1", "s2")
-	store.Get("ns1", "s20")
-	store.Get("ns1", "s3")
+	_, _ = store.Get("ns1", "s1")
+	_, _ = store.Get("ns1", "s10")
+	_, _ = store.Get("ns1", "s2")
+	_, _ = store.Get("ns1", "s20")
+	_, _ = store.Get("ns1", "s3")
 	actions = fakeClient.Actions()
 	assert.Len(t, actions, 3, "unexpected actions")
 	fakeClient.ClearActions()
