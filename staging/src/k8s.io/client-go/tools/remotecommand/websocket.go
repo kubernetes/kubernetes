@@ -121,6 +121,13 @@ func (e *wsStreamExecutor) StreamWithContext(ctx context.Context, options Stream
 	if err != nil {
 		return err
 	}
+
+	cancelWrites, waitWrites := prepareContextWriters(ctx, &options)
+	defer func() {
+		cancelWrites()
+		waitWrites()
+	}()
+
 	conn, err := websocket.Negotiate(e.transport, e.upgrader, req, e.protocols...)
 	if err != nil {
 		return err
