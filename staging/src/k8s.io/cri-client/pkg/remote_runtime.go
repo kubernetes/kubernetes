@@ -216,6 +216,10 @@ func (b *RemoteRuntimeServiceBuilder) Build(ctx context.Context) (internalapi.Ru
 	service.useStreaming.Store(b.useStreaming)
 
 	if err := service.validateServiceConnection(ctx, conn, b.endpoint); err != nil {
+		// The caller gets no service to Close, so close the connection here.
+		if closeErr := conn.Close(); closeErr != nil {
+			logger.Error(closeErr, "Close remote runtime service connection failed", "address", addr)
+		}
 		return nil, fmt.Errorf("validate service connection: %w", err)
 	}
 
