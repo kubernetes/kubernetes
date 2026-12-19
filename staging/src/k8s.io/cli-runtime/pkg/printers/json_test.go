@@ -18,12 +18,16 @@ package printers
 
 import (
 	"bytes"
+	gojson "encoding/json"
+	"math"
 	"reflect"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -52,6 +56,46 @@ func (in *TestStruct) DeepCopyObject() runtime.Object {
 
 func TestJSONPrinter(t *testing.T) {
 	testPrinter(t, NewTypeSetter(scheme.Scheme).ToPrinter(&JSONPrinter{}), json.Unmarshal)
+}
+
+func TestJSONPrinterMatchesMarshalIndent(t *testing.T) {
+	objects := map[string]runtime.Object{
+		"unstructured list": newBenchmarkList(),
+		"unstructured": &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"data":       map[string]interface{}{"html": "<a&b>", "separators": "\u2028\u2029", "invalid": "\xff"},
+			"numbers":    []interface{}{int64(math.MaxInt64), 1e21, 1e-7, math.Copysign(0, -1)},
+			"empty": map[string]interface{}{
+				"map": map[string]interface{}{}, "slice": []interface{}{}, "null": nil,
+				"nilMap": map[string]interface{}(nil), "nilSlice": []interface{}(nil),
+			},
+		}},
+		"NaN": &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "v1", "kind": "ConfigMap", "nan": math.NaN()}},
+		"typed": &v1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", CreationTimestamp: metav1.Unix(1, 0)},
+			Spec: v1.PodSpec{Containers: []v1.Container{{Name: "c", Resources: v1.ResourceRequirements{
+				Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1500m")},
+			}}}},
+		},
+	}
+	for name, obj := range objects {
+		t.Run(name, func(t *testing.T) {
+			want, wantErr := gojson.MarshalIndent(obj, "", "    ")
+			var got bytes.Buffer
+			err := (&JSONPrinter{}).PrintObj(obj, &got)
+			if (err != nil) != (wantErr != nil) {
+				t.Fatalf("got error %v, want %v", err, wantErr)
+			}
+			if wantErr != nil {
+				return
+			}
+			if diff := cmp.Diff(string(want)+"\n", got.String()); diff != "" {
+				t.Error(diff)
+			}
+		})
+	}
 }
 
 func testPrinter(t *testing.T, printer ResourcePrinter, unmarshalFunc func(data []byte, v interface{}) error) {

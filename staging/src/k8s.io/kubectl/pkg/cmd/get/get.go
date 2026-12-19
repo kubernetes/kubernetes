@@ -742,7 +742,9 @@ func (o *GetOptions) printGeneric(r *resource.Result) error {
 	}
 
 	var obj runtime.Object
-	if !singleItemImplied || len(infos) != 1 {
+	if items, ok := unstructuredItems(infos); ok && (!singleItemImplied || len(infos) != 1) {
+		obj = &unstructured.UnstructuredList{Items: items}
+	} else if !singleItemImplied || len(infos) != 1 {
 		// we have zero or multple items, so coerce all items into a list.
 		// we don't want an *unstructured.Unstructured list yet, as we
 		// may be dealing with non-unstructured objects. Compose all items
@@ -808,6 +810,20 @@ func (o *GetOptions) printGeneric(r *resource.Result) error {
 	}
 
 	return utilerrors.Reduce(utilerrors.Flatten(utilerrors.NewAggregate(errs)))
+}
+
+// unstructuredItems returns the objects of infos if they are all
+// unstructured, so that they can be listed without a JSON round trip.
+func unstructuredItems(infos []*resource.Info) ([]unstructured.Unstructured, bool) {
+	items := make([]unstructured.Unstructured, 0, len(infos))
+	for _, info := range infos {
+		u, ok := info.Object.(*unstructured.Unstructured)
+		if !ok {
+			return nil, false
+		}
+		items = append(items, *u)
+	}
+	return items, true
 }
 
 func addServerPrintColumnFlags(cmd *cobra.Command, opt *GetOptions) {

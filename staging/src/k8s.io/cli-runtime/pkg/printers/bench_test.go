@@ -49,6 +49,15 @@ func newBenchmarkList() *unstructured.UnstructuredList {
 						"first-label":  "12",
 						"second-label": "label-value",
 					},
+					"managedFields": []interface{}{map[string]interface{}{
+						"manager":    "kubectl",
+						"operation":  "Update",
+						"fieldsType": "FieldsV1",
+						"fieldsV1": map[string]interface{}{"f:metadata": map[string]interface{}{"f:labels": map[string]interface{}{
+							"f:first-label":  map[string]interface{}{},
+							"f:second-label": map[string]interface{}{},
+						}}},
+					}},
 				},
 			},
 		})

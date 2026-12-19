@@ -19,12 +19,15 @@ package printers
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -70,11 +73,17 @@ func (p *JSONPrinter) PrintObj(obj runtime.Object, w io.Writer) error {
 		return fmt.Errorf("missing apiVersion or kind; try GetObjectKind().SetGroupVersionKind() if you know the type")
 	}
 
-	data, err := json.MarshalIndent(obj, "", "    ")
-	if err != nil {
+	// Stream the same output as json.MarshalIndent. Unstructured objects are
+	// encoded from their content because their MarshalJSON builds the whole
+	// output in memory first.
+	var v any = obj
+	switch obj.(type) {
+	case *unstructured.Unstructured, *unstructured.UnstructuredList:
+		v = obj.(runtime.Unstructured).UnstructuredContent()
+	}
+	if err := jsonv2.MarshalWrite(w, v, json.DefaultOptionsV1(), jsontext.WithIndent("    ")); err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	_, err = w.Write(data)
+	_, err := w.Write([]byte{'\n'})
 	return err
 }
