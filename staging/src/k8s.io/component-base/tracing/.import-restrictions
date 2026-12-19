@@ -1,0 +1,10 @@
+# Code that only creates spans imports this package. The OTLP exporter and
+# gRPC must not come with it, so NewProvider lives in ./provider.
+#
+# The OpenTelemetry SDK is not listed here: the tests of this package record
+# spans with it, and import-boss applies these rules to test files too.
+rules:
+  - selectorRegexp: ^(go[.]opentelemetry[.]io/otel/exporters|google[.]golang[.]org/grpc)(/.*)?$
+    forbiddenPrefixes:
+      - ''
+    transitive: true

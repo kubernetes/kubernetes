@@ -39,6 +39,7 @@ import (
 	"k8s.io/apiserver/pkg/util/feature"
 	tracing "k8s.io/component-base/tracing"
 	tracingapi "k8s.io/component-base/tracing/api/v1"
+	"k8s.io/component-base/tracing/provider"
 	"k8s.io/utils/path"
 )
 
@@ -119,7 +120,7 @@ func (o *TracingOptions) ApplyTo(es *egressselector.EgressSelector, c *server.Co
 			semconv.ServiceInstanceIDKey.String(c.APIServerID),
 		),
 	}
-	tp, err := tracing.NewProvider(context.Background(), traceConfig, opts, resourceOpts)
+	tp, err := provider.NewProvider(context.Background(), traceConfig, opts, resourceOpts)
 	if err != nil {
 		return err
 	}
