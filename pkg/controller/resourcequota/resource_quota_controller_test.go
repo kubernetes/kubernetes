@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1320,5 +1321,353 @@ func (f *fakeActionHandler) ServeHTTP(response http.ResponseWriter, request *htt
 		}
 		defer connection.Close()
 		time.Sleep(30 * time.Second)
+	}
+}
+
+type countingEvaluator struct {
+	quota.Evaluator
+	usageStatsCalls atomic.Int32
+	mu              sync.Mutex
+	errToReturn     error
+}
+
+func (c *countingEvaluator) UsageStats(options quota.UsageStatsOptions) (quota.UsageStats, error) {
+	c.usageStatsCalls.Add(1)
+	c.mu.Lock()
+	err := c.errToReturn
+	c.mu.Unlock()
+	if err != nil {
+		return quota.UsageStats{}, err
+	}
+	return c.Evaluator.UsageStats(options)
+}
+
+func (c *countingEvaluator) setErr(err error) {
+	c.mu.Lock()
+	c.errToReturn = err
+	c.mu.Unlock()
+}
+
+func TestTargetedReplenishment(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	widgetsGR := schema.GroupResource{Group: "example.com", Resource: "widgets"}
+	gadgetsGR := schema.GroupResource{Group: "example.com", Resource: "gadgets"}
+	widgetsRes := generic.ObjectCountQuotaResourceNameFor(widgetsGR)
+	gadgetsRes := generic.ObjectCountQuotaResourceNameFor(gadgetsGR)
+
+	var widgetItems []runtime.Object
+	widgetItems = []runtime.Object{
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "w1", Namespace: "default"}},
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "w2", Namespace: "default"}},
+	}
+	gadgetItems := []runtime.Object{
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "g1", Namespace: "default"}},
+	}
+
+	widgetsEval := &countingEvaluator{
+		Evaluator: generic.NewObjectCountEvaluator(widgetsGR, func(ns string) ([]runtime.Object, error) {
+			return widgetItems, nil
+		}, ""),
+	}
+	gadgetsEval := &countingEvaluator{
+		Evaluator: generic.NewObjectCountEvaluator(gadgetsGR, func(ns string) ([]runtime.Object, error) {
+			return gadgetItems, nil
+		}, ""),
+	}
+
+	rqObj := &v1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rq-targeted"},
+		Spec: v1.ResourceQuotaSpec{
+			Hard: v1.ResourceList{
+				widgetsRes: resource.MustParse("10"),
+				gadgetsRes: resource.MustParse("10"),
+			},
+		},
+		Status: v1.ResourceQuotaStatus{
+			Hard: v1.ResourceList{
+				widgetsRes: resource.MustParse("10"),
+				gadgetsRes: resource.MustParse("10"),
+			},
+			Used: v1.ResourceList{
+				widgetsRes: resource.MustParse("2"),
+				gadgetsRes: resource.MustParse("1"),
+			},
+		},
+	}
+
+	kubeClient := fake.NewSimpleClientset(rqObj)
+	informerFactory := informers.NewSharedInformerFactory(kubeClient, controller.NoResyncPeriodFunc())
+	rqInformer := informerFactory.Core().V1().ResourceQuotas()
+	if err := rqInformer.Informer().GetIndexer().Add(rqObj); err != nil {
+		t.Fatalf("failed to seed quota informer: %v", err)
+	}
+
+	alwaysStarted := make(chan struct{})
+	close(alwaysStarted)
+	qc, err := NewController(ctx, &ControllerOptions{
+		QuotaClient:               kubeClient.CoreV1(),
+		ResourceQuotaInformer:     rqInformer,
+		ResyncPeriod:              controller.NoResyncPeriodFunc,
+		ReplenishmentResyncPeriod: controller.NoResyncPeriodFunc,
+		Registry:                  generic.NewRegistry([]quota.Evaluator{widgetsEval, gadgetsEval}),
+		InformersStarted:          alwaysStarted,
+		InformerFactory:           informerFactory,
+	})
+	if err != nil {
+		t.Fatalf("NewController failed: %v", err)
+	}
+
+	// 1. Targeted replenishment with unchanged usage: only widgetsEval runs, zero UpdateStatus calls.
+	qc.replenishQuota(ctx, widgetsGR, "default")
+	if qc.queue.Len() != 1 {
+		t.Fatalf("expected 1 queued key, got %d", qc.queue.Len())
+	}
+	key, _ := qc.queue.Get()
+	if err := qc.syncResourceQuotaFromKey(ctx, key); err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+	qc.queue.Done(key)
+
+	if got := widgetsEval.usageStatsCalls.Load(); got != 1 {
+		t.Errorf("expected widgetsEval called once, got %d", got)
+	}
+	if got := gadgetsEval.usageStatsCalls.Load(); got != 0 {
+		t.Errorf("expected gadgetsEval not called on targeted widget sync, got %d", got)
+	}
+	if len(kubeClient.Actions()) != 0 {
+		t.Errorf("expected 0 API actions on unchanged targeted sync, got %d", len(kubeClient.Actions()))
+	}
+
+	// 2. Targeted replenishment with changed usage: only widgetsEval runs, UpdateStatus preserves gadgets usage.
+	widgetItems = append(widgetItems, &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "w3", Namespace: "default"}})
+	qc.replenishQuota(ctx, widgetsGR, "default")
+	key, _ = qc.queue.Get()
+	if err := qc.syncResourceQuotaFromKey(ctx, key); err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+	qc.queue.Done(key)
+
+	if got := widgetsEval.usageStatsCalls.Load(); got != 2 {
+		t.Errorf("expected widgetsEval called twice, got %d", got)
+	}
+	if got := gadgetsEval.usageStatsCalls.Load(); got != 0 {
+		t.Errorf("expected gadgetsEval still uncalled, got %d", got)
+	}
+	actions := kubeClient.Actions()
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 UpdateStatus action, got %d", len(actions))
+	}
+	updated := actions[0].(core.UpdateAction).GetObject().(*v1.ResourceQuota)
+	if got := updated.Status.Used[widgetsRes]; got.Value() != 3 {
+		t.Errorf("expected widgets used=3, got %v", got.String())
+	}
+	if got := updated.Status.Used[gadgetsRes]; got.Value() != 1 {
+		t.Errorf("expected gadgets used=1 preserved, got %v", got.String())
+	}
+	if err := rqInformer.Informer().GetIndexer().Update(updated); err != nil {
+		t.Fatalf("failed to update quota informer: %v", err)
+	}
+
+	// 3. Evaluator error on targeted replenishment forces full sync on retry.
+	widgetsEval.setErr(fmt.Errorf("transient lister failure"))
+	qc.replenishQuota(ctx, widgetsGR, "default")
+	key, _ = qc.queue.Get()
+	if err := qc.syncResourceQuotaFromKey(ctx, key); err == nil {
+		t.Fatalf("expected sync error from widgetsEval")
+	}
+	qc.queue.Done(key)
+
+	widgetsEval.setErr(nil)
+	if err := qc.syncResourceQuotaFromKey(ctx, key); err != nil {
+		t.Fatalf("unexpected retry sync error: %v", err)
+	}
+	if got := gadgetsEval.usageStatsCalls.Load(); got != 1 {
+		t.Errorf("expected full sync retry to evaluate gadgetsEval once, got %d", got)
+	}
+
+	// 4. enqueueAll triggers full sync across all evaluators.
+	beforeWidgets := widgetsEval.usageStatsCalls.Load()
+	beforeGadgets := gadgetsEval.usageStatsCalls.Load()
+	qc.enqueueAll(ctx)
+	key, _ = qc.queue.Get()
+	if err := qc.syncResourceQuotaFromKey(ctx, key); err != nil {
+		t.Fatalf("unexpected enqueueAll sync error: %v", err)
+	}
+	qc.queue.Done(key)
+	if widgetsEval.usageStatsCalls.Load() != beforeWidgets+1 || gadgetsEval.usageStatsCalls.Load() != beforeGadgets+1 {
+		t.Errorf("expected enqueueAll to evaluate both evaluators")
+	}
+
+	// 5. Registry mutation invalidates lazy ResourceName -> Evaluator cache.
+	sprocketsGR := schema.GroupResource{Group: "example.com", Resource: "sprockets"}
+	sprocketsRes := generic.ObjectCountQuotaResourceNameFor(sprocketsGR)
+	if got := qc.matchingEvaluatorsForResource(sprocketsRes); len(got) != 0 {
+		t.Fatalf("expected no evaluator for sprockets before Add, got %d", len(got))
+	}
+	qc.registry.Add(generic.NewObjectCountEvaluator(sprocketsGR, func(ns string) ([]runtime.Object, error) {
+		return nil, nil
+	}, ""))
+	if got := qc.matchingEvaluatorsForResource(sprocketsRes); len(got) != 1 {
+		t.Fatalf("expected 1 evaluator for sprockets after Add, got %d", len(got))
+	}
+}
+
+func TestFastObjectCountEvaluator(t *testing.T) {
+	gr := schema.GroupResource{Group: "apps", Resource: "replicasets"}
+	resName := generic.ObjectCountQuotaResourceNameFor(gr)
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+	objs := []runtime.Object{
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "a1", Namespace: "ns-a"}},
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "a2", Namespace: "ns-a"}},
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "a3", Namespace: "ns-a"}},
+		&v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "b1", Namespace: "ns-b"}},
+	}
+	for _, obj := range objs {
+		if err := indexer.Add(obj); err != nil {
+			t.Fatalf("failed to add object to indexer: %v", err)
+		}
+	}
+
+	var synced atomic.Bool
+	baseList := func(ns string) ([]runtime.Object, error) {
+		if !synced.Load() {
+			return nil, fmt.Errorf("not yet synced")
+		}
+		raw, err := indexer.ByIndex(cache.NamespaceIndex, ns)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]runtime.Object, len(raw))
+		for i, o := range raw {
+			out[i] = o.(runtime.Object)
+		}
+		return out, nil
+	}
+	baseEval := generic.NewObjectCountEvaluator(gr, baseList, "")
+	fastEval := newFastObjectCountEvaluator(baseEval, indexer, synced.Load, "")
+
+	// MatchingResources parity.
+	if got := fastEval.MatchingResources([]v1.ResourceName{v1.ResourceCPU, resName}); len(got) != 1 || got[0] != resName {
+		t.Fatalf("unexpected MatchingResources result: %v", got)
+	}
+	if got := fastEval.MatchingResources([]v1.ResourceName{v1.ResourceCPU}); len(got) != 0 {
+		t.Fatalf("expected empty MatchingResources result, got %v", got)
+	}
+
+	// Unsynced informer must delegate and return error just like baseEval.
+	if _, err := fastEval.UsageStats(quota.UsageStatsOptions{
+		Namespace: "ns-a",
+		Resources: []v1.ResourceName{resName},
+	}); err == nil {
+		t.Fatalf("expected error while informer is unsynced")
+	}
+
+	// Once synced, UsageStats must match baseEval identically across all cases.
+	synced.Store(true)
+	cases := []quota.UsageStatsOptions{
+		{Namespace: "ns-a", Resources: []v1.ResourceName{resName}},
+		{Namespace: "ns-b", Resources: []v1.ResourceName{resName}},
+		{Namespace: "ns-empty", Resources: []v1.ResourceName{resName}},
+		{Namespace: "ns-a", Resources: []v1.ResourceName{"other"}},
+		{Namespace: "ns-empty", Resources: []v1.ResourceName{"other"}},
+		{Namespace: "ns-a", Resources: []v1.ResourceName{resName}, Scopes: []v1.ResourceQuotaScope{v1.ResourceQuotaScopeBestEffort}},
+		{Namespace: "ns-a", Resources: []v1.ResourceName{resName}, ScopeSelector: &v1.ScopeSelector{}},
+	}
+	for i, opts := range cases {
+		want, wantErr := baseEval.UsageStats(opts)
+		got, gotErr := fastEval.UsageStats(opts)
+		if (wantErr != nil) != (gotErr != nil) {
+			t.Errorf("case %d: error mismatch want=%v got=%v", i, wantErr, gotErr)
+			continue
+		}
+		if !quota.Equals(want.Used, got.Used) {
+			t.Errorf("case %d: UsageStats mismatch want=%v got=%v", i, want.Used, got.Used)
+		}
+	}
+
+	// Legacy alias parity (e.g., configmaps / count/configmaps).
+	cmGR := schema.GroupResource{Resource: "configmaps"}
+	cmCountRes := generic.ObjectCountQuotaResourceNameFor(cmGR)
+	baseAliasEval := generic.NewObjectCountEvaluator(cmGR, baseList, v1.ResourceConfigMaps)
+	fastAliasEval := newFastObjectCountEvaluator(baseAliasEval, indexer, func() bool { return true }, v1.ResourceConfigMaps)
+	if got := fastAliasEval.MatchingResources([]v1.ResourceName{v1.ResourceConfigMaps, cmCountRes, v1.ResourceConfigMaps}); len(got) != 2 {
+		t.Fatalf("expected 2 matched resources with legacy alias, got %v", got)
+	}
+	for _, opts := range []quota.UsageStatsOptions{
+		{Namespace: "ns-a", Resources: []v1.ResourceName{v1.ResourceConfigMaps}},
+		{Namespace: "ns-empty", Resources: []v1.ResourceName{v1.ResourceConfigMaps}},
+		{Namespace: "ns-a", Resources: []v1.ResourceName{cmCountRes, v1.ResourceConfigMaps}},
+	} {
+		want, _ := baseAliasEval.UsageStats(opts)
+		got, err := fastAliasEval.UsageStats(opts)
+		if err != nil {
+			t.Fatalf("unexpected legacy alias UsageStats error: %v", err)
+		}
+		if !quota.Equals(want.Used, got.Used) {
+			t.Errorf("legacy alias UsageStats mismatch for %+v: want=%v got=%v", opts, want.Used, got.Used)
+		}
+	}
+
+	// Indexer without NamespaceIndex falls back cleanly to baseEval.
+	noIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	fallbackEval := newFastObjectCountEvaluator(baseEval, noIdx, func() bool { return true }, "")
+	got, err := fallbackEval.UsageStats(quota.UsageStatsOptions{Namespace: "ns-a", Resources: []v1.ResourceName{resName}})
+	if err != nil {
+		t.Fatalf("unexpected fallback error: %v", err)
+	}
+	if q := got.Used[resName]; q.Value() != 3 {
+		t.Errorf("expected fallback count=3, got %v", q.String())
+	}
+}
+
+func TestQuotaMonitorCoalescing(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	gvr := v1.SchemeGroupVersion.WithResource("configmaps")
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	alwaysStarted := make(chan struct{})
+	close(alwaysStarted)
+
+	qm := NewMonitor(
+		ctx,
+		alwaysStarted,
+		nil,
+		nil,
+		controller.NoResyncPeriodFunc,
+		func(ctx context.Context, gr schema.GroupResource, namespace string) {
+			mu.Lock()
+			calls[gr.String()+"/"+namespace]++
+			mu.Unlock()
+		},
+		generic.NewRegistry(nil),
+		nil,
+	)
+	defer qm.resourceChanges.ShutDown()
+
+	// Burst of 5 events for ns-1 and 2 for ns-2 should coalesce to 2 queue entries.
+	for i := 0; i < 5; i++ {
+		qm.enqueueResourceChange(ctx, logger, gvr, deleteEvent, &v1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cm-%d", i), Namespace: "ns-1"},
+		})
+	}
+	for i := 0; i < 2; i++ {
+		qm.enqueueResourceChange(ctx, logger, gvr, deleteEvent, &v1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cm-b-%d", i), Namespace: "ns-2"},
+		})
+	}
+
+	if got := qm.resourceChanges.Len(); got != 2 {
+		t.Fatalf("expected 2 coalesced keys in resourceChanges queue, got %d", got)
+	}
+	for qm.resourceChanges.Len() > 0 {
+		qm.processResourceChanges(ctx)
+	}
+
+	if calls["configmaps/ns-1"] != 1 || calls["configmaps/ns-2"] != 1 {
+		t.Fatalf("expected exactly 1 replenishment call per namespace, got %v", calls)
 	}
 }
