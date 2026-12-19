@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2319,20 +2320,189 @@ func TestScaleDownCM(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 1, int(afterReconciliationsTotal-beforeReconciliationsTotal), "reconciliation metric should be recorded for action=%s", monitor.ActionLabelScaleDown)
 
+			// Scaling to zero updates the status before and after scaling, check the final one.
+			var updatedHPA *autoscalingv2.HorizontalPodAutoscaler
 			for _, action := range setup.testClient.Actions() {
 				if action.GetVerb() == "update" && action.GetResource().Resource == "horizontalpodautoscalers" {
-					updatedHPA := action.(core.UpdateAction).GetObject().(*autoscalingv2.HorizontalPodAutoscaler)
-					assert.Equal(t, tt.expectedDesiredReplicas, updatedHPA.Status.DesiredReplicas, "the desired replica count reported in the object status should be as expected")
-					if tt.expectedConditions != nil {
-						actualConditions := updatedHPA.Status.Conditions
-						for i := range actualConditions {
-							actualConditions[i].Message = ""
-							actualConditions[i].LastTransitionTime = metav1.Time{}
-						}
-						assert.Equal(t, tt.expectedConditions, actualConditions, "status conditions should match")
-					}
+					updatedHPA = action.(core.UpdateAction).GetObject().(*autoscalingv2.HorizontalPodAutoscaler)
 				}
 			}
+			require.NotNil(t, updatedHPA, "HPA status should have been updated")
+			assert.Equal(t, tt.expectedDesiredReplicas, updatedHPA.Status.DesiredReplicas, "the desired replica count reported in the object status should be as expected")
+			if tt.expectedConditions != nil {
+				actualConditions := updatedHPA.Status.Conditions
+				for i := range actualConditions {
+					actualConditions[i].Message = ""
+					actualConditions[i].LastTransitionTime = metav1.Time{}
+				}
+				assert.Equal(t, tt.expectedConditions, actualConditions, "status conditions should match")
+			}
+		})
+	}
+}
+
+// TestScaledToZeroConditionPersistence verifies that the ScaledToZero condition is persisted before the
+// workload is scaled to zero, and that the outcome of an interrupted scale to zero gets resolved.
+func TestScaledToZeroConditionPersistence(t *testing.T) {
+	condition := func(status v1.ConditionStatus) []autoscalingv2.HorizontalPodAutoscalerCondition {
+		return []autoscalingv2.HorizontalPodAutoscalerCondition{{Type: autoscalingv2.ScaledToZero, Status: status}}
+	}
+	scaleResource := schema.GroupResource{Resource: "replicationcontrollers"}
+
+	tests := []struct {
+		name              string
+		hpaScaleToZero    bool
+		replicas          int32
+		initialConditions []autoscalingv2.HorizontalPodAutoscalerCondition
+		// metricValue is the value of a metric with the target 10000.
+		metricValue uint64
+		statusErr   error
+		scaleErr    error
+		wantErr     bool
+		// wantUpdates are the updates of the scale, with the replicas, and of the HPA status, with the
+		// status of the ScaledToZero condition, in order.
+		wantUpdates []string
+	}{
+		{
+			name:           "condition is persisted before scaling to zero",
+			hpaScaleToZero: true,
+			replicas:       5,
+			wantUpdates:    []string{"status Unknown", "scale 0", "status True"},
+		},
+		{
+			name:        "no condition with HPAScaleToZero disabled",
+			replicas:    5,
+			wantUpdates: []string{"scale 0", "status"},
+		},
+		{
+			name:           "no scaling to zero when the condition can't be persisted",
+			hpaScaleToZero: true,
+			replicas:       5,
+			statusErr:      errors.New("conflict"),
+			wantErr:        true,
+			wantUpdates:    []string{"status Unknown"},
+		},
+		{
+			name:              "condition is persisted again when the cached HPA has it already",
+			hpaScaleToZero:    true,
+			replicas:          5,
+			initialConditions: condition(v1.ConditionTrue),
+			wantUpdates:       []string{"status Unknown", "scale 0", "status True"},
+		},
+		{
+			name:           "outcome stays unknown when scaling to zero fails",
+			hpaScaleToZero: true,
+			replicas:       5,
+			scaleErr:       k8serrors.NewTimeoutError("timeout", 0),
+			wantErr:        true,
+			wantUpdates:    []string{"status Unknown", "scale 0", "status Unknown"},
+		},
+		{
+			name:           "outcome stays unknown when scaling to zero conflicts",
+			hpaScaleToZero: true,
+			replicas:       5,
+			scaleErr:       k8serrors.NewConflict(scaleResource, "test-rc", errors.New("modified")),
+			wantErr:        true,
+			wantUpdates:    []string{"status Unknown", "scale 0", "status Unknown"},
+		},
+		{
+			name:           "condition is false when scaling to zero is rejected",
+			hpaScaleToZero: true,
+			replicas:       5,
+			scaleErr:       k8serrors.NewForbidden(scaleResource, "test-rc", errors.New("denied")),
+			wantErr:        true,
+			wantUpdates:    []string{"status Unknown", "scale 0", "status False"},
+		},
+		{
+			name:              "interrupted scale to zero went through, metric is zero",
+			hpaScaleToZero:    true,
+			initialConditions: condition(v1.ConditionUnknown),
+			wantUpdates:       []string{"status True"},
+		},
+		{
+			name:              "interrupted scale to zero went through, metric is above zero",
+			hpaScaleToZero:    true,
+			initialConditions: condition(v1.ConditionUnknown),
+			metricValue:       20000,
+			wantUpdates:       []string{"scale 2", "status False"},
+		},
+		{
+			name:              "interrupted scale to zero did not go through",
+			hpaScaleToZero:    true,
+			replicas:          5,
+			initialConditions: condition(v1.ConditionUnknown),
+			metricValue:       10000,
+			wantUpdates:       []string{"status False"},
+		},
+		{
+			name:              "workload was scaled up manually",
+			hpaScaleToZero:    true,
+			replicas:          5,
+			initialConditions: condition(v1.ConditionTrue),
+			metricValue:       10000,
+			wantUpdates:       []string{"status False"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HPAScaleToZero, tt.hpaScaleToZero)
+
+			fixture := horizontalScenario{
+				minReplicas:    0,
+				maxReplicas:    6,
+				specReplicas:   tt.replicas,
+				statusReplicas: tt.replicas,
+				metricsTarget: []autoscalingv2.MetricSpec{{
+					Type: autoscalingv2.ExternalMetricSourceType,
+					External: &autoscalingv2.ExternalMetricSource{
+						Metric: autoscalingv2.MetricIdentifier{Name: "qps", Selector: &metav1.LabelSelector{}},
+						Target: autoscalingv2.MetricTarget{
+							Type:  autoscalingv2.ValueMetricType,
+							Value: resource.NewMilliQuantity(10000, resource.DecimalSI),
+						},
+					},
+				}},
+				resource:          &fakeResource{name: "test-rc", apiVersion: "v1", kind: "ReplicationController"},
+				reportedLevels:    []uint64{tt.metricValue},
+				recommendations:   []timestampedRecommendation{},
+				initialConditions: tt.initialConditions,
+			}
+
+			var updates []string
+			testClient := &fake.Clientset{}
+			testClient.AddWatchReactor("*", core.DefaultWatchReactor(watch.NewFake(), nil))
+			testClient.AddReactor("update", "horizontalpodautoscalers", func(action core.Action) (bool, runtime.Object, error) {
+				update := "status"
+				for _, c := range action.(core.UpdateAction).GetObject().(*autoscalingv2.HorizontalPodAutoscaler).Status.Conditions {
+					if c.Type == autoscalingv2.ScaledToZero {
+						update += " " + string(c.Status)
+					}
+				}
+				updates = append(updates, update)
+				return tt.statusErr != nil, nil, tt.statusErr
+			})
+			AddListPodsReactor(testClient, &fixture)
+
+			scaleClient := &scalefake.FakeScaleClient{}
+			scaleClient.AddReactor("update", "replicationcontrollers", func(action core.Action) (bool, runtime.Object, error) {
+				updates = append(updates, fmt.Sprintf("scale %d", action.(core.UpdateAction).GetObject().(*autoscalingv1.Scale).Spec.Replicas))
+				return tt.scaleErr != nil, nil, tt.scaleErr
+			})
+			AddGetScaleReactor(scaleClient, "replicationcontrollers", &fixture)
+			AddUpdateScaleReactor(scaleClient, "replicationcontrollers")
+
+			emClient := &emfake.FakeExternalMetricsClient{}
+			AddListExternalMetricsReactor(emClient, &fixture)
+
+			setup := newHorizontalSetup(t, &fixture, testClient, &fake.Clientset{}, &metricsfake.Clientset{}, &cmfake.FakeCustomMetricsClient{}, emClient, scaleClient)
+			hpa := buildHPA(t, &fixture)
+			setup.controller.selectorTracker.PutIfAbsent(hpa.Namespace, selectors.Key{Name: hpa.Name, Namespace: hpa.Namespace}, labels.Nothing())
+
+			err := setup.controller.reconcileAutoscaler(setup.ctx, hpa, fmt.Sprintf("%s/%s", hpa.Namespace, hpa.Name))
+			assert.Equal(t, tt.wantErr, err != nil, "unexpected error: %v", err)
+			// Conflicts are retried, only look at the distinct updates.
+			assert.Equal(t, tt.wantUpdates, slices.Compact(updates))
 		})
 	}
 }
