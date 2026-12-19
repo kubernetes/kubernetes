@@ -78,6 +78,10 @@ type D struct {
 	A []interface{} `json:"da"`
 }
 
+type MapOfStructs struct {
+	A map[string]A `json:"ma"`
+}
+
 type E struct {
 	A interface{} `json:"ea"`
 }
@@ -423,6 +427,25 @@ func TestUnknownFields(t *testing.T) {
 		`unknown field "aa"`,
 	}
 
+	// map-values checks that the path of an unknown field
+	// inside a map value includes the map key.
+	var mapValuesData = `{
+"ma": {
+	"first": {
+		"aa": 1,
+		"unknown1": 24
+	},
+	"second": {
+		"unknown2": "foo"
+	}
+}
+}`
+
+	var mapValuesErrs = []string{
+		`unknown field "ma.first.unknown1"`,
+		`unknown field "ma.second.unknown2"`,
+	}
+
 	// combined tests everything together
 	var combinedData = `
 	{
@@ -596,6 +619,17 @@ func TestUnknownFields(t *testing.T) {
 		{
 			jsonData:            inlinedInlinedData,
 			obj:                 &I{},
+			returnUnknownFields: false,
+		},
+		{
+			jsonData:            mapValuesData,
+			obj:                 &MapOfStructs{},
+			returnUnknownFields: true,
+			expectedErrs:        mapValuesErrs,
+		},
+		{
+			jsonData:            mapValuesData,
+			obj:                 &MapOfStructs{},
 			returnUnknownFields: false,
 		},
 		{
