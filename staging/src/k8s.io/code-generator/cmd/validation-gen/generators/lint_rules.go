@@ -18,6 +18,8 @@ package generators
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/code-generator/cmd/validation-gen/util"
@@ -375,11 +377,251 @@ func enumConsistency(tagPrefix string) lintRule {
 	}
 }
 
+type gateConditionKind uint8
+
+const (
+	gateOption gateConditionKind = iota
+	gateInUse
+)
+
+type gateCondition struct {
+	kind   gateConditionKind
+	option string
+	wanted bool
+}
+
+type gatedLeaf struct {
+	name       string
+	conditions []gateCondition
+}
+
+type gateTags struct {
+	prefix string
+	gates  []string
+	leaves []gatedLeaf
+}
+
+// collectGateTags gathers gate-related tags that apply to the field as a whole.
+func collectGateTags(tagPrefix string, tags []codetags.Tag) gateTags {
+	g := gateTags{prefix: tagPrefix}
+	for _, tag := range tags {
+		if tag.Name == tagPrefix+"featureGate" && tag.Value != "" && !slices.Contains(g.gates, tag.Value) {
+			g.gates = append(g.gates, tag.Value)
+		}
+	}
+	for _, tag := range tags {
+		if tag.Name == tagPrefix+"featureGate" {
+			continue
+		}
+		g.walk(tag, nil)
+	}
+	return g
+}
+
+func (g *gateTags) walk(tag codetags.Tag, conditions []gateCondition) {
+	switch tag.Name {
+	case g.prefix + "ifEnabled", g.prefix + "ifDisabled", g.prefix + "ifInUse", g.prefix + "unlessInUse":
+		if tag.ValueTag == nil {
+			return
+		}
+		opt := ""
+		if arg, ok := tag.PositionalArg(); ok {
+			opt = arg.Value
+		} else if len(tag.Args) == 0 && len(g.gates) == 1 {
+			opt = g.gates[0]
+		}
+		kind := gateOption
+		if tag.Name == g.prefix+"ifInUse" || tag.Name == g.prefix+"unlessInUse" {
+			kind = gateInUse
+		}
+		wanted := tag.Name == g.prefix+"ifEnabled" || tag.Name == g.prefix+"ifInUse"
+		condition := gateCondition{kind: kind, option: opt, wanted: wanted}
+		g.walk(*tag.ValueTag, append(slices.Clone(conditions), condition))
+	case g.prefix + "alpha", g.prefix + "beta":
+		if tag.ValueTag != nil {
+			g.walk(*tag.ValueTag, conditions)
+		}
+	default:
+		if tag.ValueTag == nil {
+			g.leaves = append(g.leaves, gatedLeaf{name: strings.TrimPrefix(tag.Name, g.prefix), conditions: conditions})
+		}
+	}
+}
+
+func (g gateTags) has(name string, conditions ...gateCondition) bool {
+	for _, l := range g.leaves {
+		if l.name == name && slices.Equal(l.conditions, conditions) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g gateTags) under(name string, c gateCondition) []gatedLeaf {
+	var found []gatedLeaf
+	for _, l := range g.leaves {
+		if l.name == name && slices.Contains(l.conditions, c) {
+			found = append(found, l)
+		}
+	}
+	return found
+}
+
+func (c gateCondition) tagName() string {
+	switch {
+	case c.kind == gateInUse && c.wanted:
+		return "ifInUse"
+	case c.kind == gateInUse:
+		return "unlessInUse"
+	case c.wanted:
+		return "ifEnabled"
+	default:
+		return "ifDisabled"
+	}
+}
+
+func (g gateTags) render(l gatedLeaf) string {
+	var b strings.Builder
+	for _, c := range l.conditions {
+		if c.option != "" {
+			fmt.Fprintf(&b, "+%s%s(%s)=", g.prefix, c.tagName(), c.option)
+		} else {
+			fmt.Fprintf(&b, "+%s%s=", g.prefix, c.tagName())
+		}
+	}
+	fmt.Fprintf(&b, "+%s%s", g.prefix, l.name)
+	return b.String()
+}
+
+func (g gateTags) hasOmittedGate() bool {
+	for _, l := range g.leaves {
+		for _, c := range l.conditions {
+			if c.option == "" && (c.kind == gateInUse || len(g.gates) > 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g gateTags) tagHint(tag, gate, leaf string) string {
+	if len(g.gates) == 1 && g.gates[0] == gate {
+		return fmt.Sprintf("+%[1]s%[2]s=+%[1]s%[3]s", g.prefix, tag, leaf)
+	}
+	return fmt.Sprintf("+%[1]s%[2]s(%[3]s)=+%[1]s%[4]s", g.prefix, tag, gate, leaf)
+}
+
+func (g gateTags) unlessInUseHint(gate, leaf string) string {
+	return g.tagHint("unlessInUse", gate, leaf)
+}
+
+func fieldGateRule(tagPrefix string, check func(g gateTags) []string) lintRule {
+	return func(container *types.Type, t *types.Type, tags []codetags.Tag) (string, error) {
+		if container == nil || container.Kind != types.Struct || container == t {
+			return "", nil
+		}
+		return strings.Join(check(collectGateTags(tagPrefix, tags)), "; "), nil
+	}
+}
+
+// featureGateNeedsEnforcement requires a field with +k8s:featureGate to be
+// forbidden unless that gate is in use. Without this, a user could set the
+// field when the feature gate is disabled and cause the resource to be detected
+// as in-use, effectively bypassing the feature gate.
+func featureGateNeedsEnforcement(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		if g.hasOmittedGate() {
+			return nil
+		}
+		var msgs []string
+		for _, gate := range g.gates {
+			if g.has("forbidden", gateCondition{kind: gateInUse, option: gate}) {
+				continue
+			}
+			if g.has("forbidden", gateCondition{kind: gateOption, option: gate}) {
+				continue
+			}
+			msgs = append(msgs, fmt.Sprintf("+%sfeatureGate=%s requires %s on the same field", tagPrefix, gate, g.unlessInUseHint(gate, "forbidden")))
+		}
+		return msgs
+	})
+}
+
+func featureGateNotForbiddenWhenDisabled(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, gate := range g.gates {
+			for _, l := range g.under("forbidden", gateCondition{kind: gateOption, option: gate}) {
+				msgs = append(msgs, fmt.Sprintf("%s with +%sfeatureGate=%s blocks updates to existing objects while %s is disabled; use %s instead",
+					g.render(l), tagPrefix, gate, gate, g.unlessInUseHint(gate, "forbidden")))
+			}
+		}
+		return msgs
+	})
+}
+
+func featureGateNotRequired(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		if !g.has("required") {
+			return nil
+		}
+		var msgs []string
+		for _, gate := range g.gates {
+			msgs = append(msgs, fmt.Sprintf("+%[1]sfeatureGate=%[2]s cannot be combined with +%[1]srequired: every create would fail while %[2]s is disabled", tagPrefix, gate))
+		}
+		return msgs
+	})
+}
+
+func featureGateNotImmutableWhenNotInUse(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		for _, gate := range g.gates {
+			for _, l := range g.under("immutable", gateCondition{kind: gateInUse, option: gate}) {
+				msgs = append(msgs, fmt.Sprintf("%s never fires with +%sfeatureGate=%s: a stored value puts %s in use, so unlessInUse is skipped; use %s to freeze the field while the gate is disabled",
+					g.render(l), tagPrefix, gate, gate, g.tagHint("ifDisabled", gate, "immutable")))
+			}
+		}
+		return msgs
+	})
+}
+
+func inferredGateValid(tagPrefix string) lintRule {
+	return fieldGateRule(tagPrefix, func(g gateTags) []string {
+		var msgs []string
+		seen := sets.New[string]()
+		for _, l := range g.leaves {
+			for _, c := range l.conditions {
+				if c.option != "" || (c.kind == gateOption && len(g.gates) == 0) {
+					continue
+				}
+				name := tagPrefix + c.tagName()
+				if seen.Has(name) {
+					continue
+				}
+				seen.Insert(name)
+				if len(g.gates) == 0 {
+					msgs = append(msgs, fmt.Sprintf("+%s without a feature gate argument requires +%sfeatureGate on the same field", name, tagPrefix))
+				} else {
+					sorted := slices.Sorted(slices.Values(g.gates))
+					msgs = append(msgs, fmt.Sprintf("+%s without a feature gate argument cannot be used with multiple +%sfeatureGate tags on the same field (%s); pass the gate name explicitly or gate the field with a single feature gate", name, tagPrefix, strings.Join(sorted, ", ")))
+				}
+			}
+		}
+		return msgs
+	})
+}
+
 func lintRules(extractor validators.ValidationExtractor, tagPrefix string) []lintRule {
 	return []lintRule{
 		alphaBetaPrefix(tagPrefix),
 		enumConsistency(tagPrefix),
 		requiredAndOptional(extractor, tagPrefix),
 		nonPointerStructRequiredness(extractor, tagPrefix),
+		inferredGateValid(tagPrefix),
+		featureGateNeedsEnforcement(tagPrefix),
+		featureGateNotForbiddenWhenDisabled(tagPrefix),
+		featureGateNotRequired(tagPrefix),
+		featureGateNotImmutableWhenNotInUse(tagPrefix),
 	}
 }

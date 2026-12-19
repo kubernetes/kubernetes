@@ -27,10 +27,10 @@ import (
 
 	"sigs.k8s.io/randfill"
 
+	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/api/validate"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	runtimetest "k8s.io/apimachinery/pkg/runtime/testing"
 	"k8s.io/apimachinery/pkg/test/coverage"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -122,10 +122,9 @@ func VerifyVersionedValidationEquivalence(t *testing.T, obj, old runtime.Object,
 	}
 	kind := kinds[0].Kind
 	if old == nil {
-		runtimetest.RunValidationForEachVersion(t, legacyscheme.Scheme, opts.Options, internalObj, accumulate, opts.IgnoreObjectConversionErrors, opts.SubResources...)
+		runValidationForEachVersion(t, legacyscheme.Scheme, opts.Options, internalObj, nil, accumulate, opts.IgnoreObjectConversionErrors, opts.SubResources...)
 	} else {
 		// Convert old versioned object to internal format before validation.
-		// runtimetest.RunUpdateValidationForEachVersion requires unversioned (internal) objects as input.
 		internalOld, err := convertToInternal(t, legacyscheme.Scheme, old)
 		if err != nil {
 			t.Fatal(err)
@@ -137,7 +136,7 @@ func VerifyVersionedValidationEquivalence(t *testing.T, obj, old runtime.Object,
 		if opts.Fuzzer != nil {
 			opts.Fuzzer.Fill(internalOld)
 		}
-		runtimetest.RunUpdateValidationForEachVersion(t, legacyscheme.Scheme, opts.Options, internalObj, internalOld, accumulate, opts.IgnoreObjectConversionErrors, opts.SubResources...)
+		runValidationForEachVersion(t, legacyscheme.Scheme, opts.Options, internalObj, internalOld, accumulate, opts.IgnoreObjectConversionErrors, opts.SubResources...)
 	}
 
 	// Make a copy so we can modify it.
@@ -249,6 +248,70 @@ func fmtErrs(errs field.ErrorList) string {
 	}
 
 	return buf.String()
+}
+
+// runValidationForEachVersion validates each served version of an internal
+// object.
+func runValidationForEachVersion(t *testing.T, scheme *runtime.Scheme, explicit map[string]bool, unversioned, unversionedOld runtime.Object, fn func(*testing.T, string, field.ErrorList), ignoreConversionErrors bool, subresources ...string) {
+	t.Helper()
+	unversionedGVKs, _, err := scheme.ObjectKinds(unversioned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unversionedGVK := range unversionedGVKs {
+		if unversionedGVK.Version != runtime.APIVersionInternal {
+			continue
+		}
+		for _, gv := range scheme.VersionsForGroupKind(unversionedGVK.GroupKind()) {
+			if gv.Version == runtime.APIVersionInternal {
+				continue
+			}
+			gvk := gv.WithKind(unversionedGVK.Kind)
+			t.Run(gvk.String(), func(t *testing.T) {
+				versioned, ok := convertInternalToGVK(t, scheme, unversioned, gvk, ignoreConversionErrors)
+				if !ok {
+					return
+				}
+				var versionedOld runtime.Object
+				if unversionedOld != nil {
+					versionedOld, ok = convertInternalToGVK(t, scheme, unversionedOld, gvk, ignoreConversionErrors)
+					if !ok {
+						return
+					}
+				}
+				options, inUse, err := rest.ResolveFeatureGateOptions(scheme, utilfeature.DefaultFeatureGate, versioned, versionedOld, subresources, explicit)
+				if err != nil {
+					t.Fatalf("resolving feature gate options for %s: %v", gvk, err)
+				}
+				op := operation.Operation{
+					Type:    operation.Create,
+					Request: operation.Request{Subresources: subresources},
+					Options: options,
+					InUse:   inUse,
+				}
+				if versionedOld != nil {
+					op.Type = operation.Update
+				}
+				fn(t, gv.String(), scheme.ValidateOperation(context.Background(), op, versioned, versionedOld))
+			})
+		}
+	}
+}
+
+func convertInternalToGVK(t *testing.T, scheme *runtime.Scheme, unversioned runtime.Object, gvk schema.GroupVersionKind, ignoreConversionErrors bool) (runtime.Object, bool) {
+	t.Helper()
+	versioned, err := scheme.New(gvk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scheme.Convert(unversioned, versioned, nil); err != nil {
+		if ignoreConversionErrors {
+			t.Skipf("Failed to convert object from internal type to %s: %v", gvk.Version, err)
+			return nil, false
+		}
+		t.Fatal(err)
+	}
+	return versioned, true
 }
 
 func convertToInternal(t *testing.T, scheme *runtime.Scheme, obj runtime.Object) (runtime.Object, error) {

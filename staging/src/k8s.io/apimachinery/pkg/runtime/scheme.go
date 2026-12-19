@@ -19,7 +19,9 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"iter"
 	"reflect"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/operation"
@@ -77,6 +79,13 @@ type Scheme struct {
 	// validation such as transition rules and immutability checks.
 	validationFuncs map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
 
+	// featureGateInUseFuncs holds the registered feature gates and in-use function per type.
+	// The provided oldObject must be a pointer.
+	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
+
+	// dropFieldFuncs holds the registered field-dropping functions per type.
+	dropFieldFuncs map[reflect.Type]dropFieldFunc
+
 	// converter stores all registered conversion functions. It also has
 	// default converting behavior.
 	converter *conversion.Converter
@@ -106,6 +115,8 @@ func NewScheme() *Scheme {
 		fieldLabelConversionFuncs: map[schema.GroupVersionKind]FieldLabelConversionFunc{},
 		defaulterFuncs:            map[reflect.Type]func(interface{}){},
 		validationFuncs:           map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList{},
+		featureGateInUseFuncs:     map[reflect.Type]featureGateInUseFunc{},
+		dropFieldFuncs:            map[reflect.Type]dropFieldFunc{},
 		versionPriority:           map[string][]string{},
 		schemeName:                naming.GetNameFromCallsite(internalPackages...),
 	}
@@ -386,11 +397,112 @@ func (s *Scheme) ValidateUpdate(ctx context.Context, options map[string]bool, ob
 	return nil
 }
 
+// ValidateOperation validates object and oldObject according to the generated
+// declarative validation code, using the provided op.
+// WARNING: This does not validate all objects!  The handwritten validation code in validation.go
+// is not run when this is called.  Only the generated zz_generated.validations.go validation code is run.
+func (s *Scheme) ValidateOperation(ctx context.Context, op operation.Operation, object, oldObject Object) field.ErrorList {
+	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
+		return fn(ctx, op, object, oldObject)
+	}
+	return nil
+}
+
 // HasValidationFunc reports whether a validation function is registered for the
 // object's type. Unlike Validate, it distinguishes "no function registered" from
 // "function ran and found no errors", which both yield a nil error list.
 func (s *Scheme) HasValidationFunc(obj Object) bool {
 	_, ok := s.validationFuncs[reflect.TypeOf(obj)]
+	return ok
+}
+
+type featureGateInUseFunc struct {
+	gates []string
+	inUse func(op operation.Operation, oldObject interface{}) []string
+}
+
+// AddFeatureGateInUseFunc registers the function that detects in-use feature
+// gates for srcType. These functions are invoked when FeatureGatesInUse() is
+// called. If this function is invoked twice with the same srcType, the fn
+// passed to the later call will be used instead.
+func (s *Scheme) AddFeatureGateInUseFunc(srcType Object, gates []string, fn func(op operation.Operation, oldObject interface{}) []string) {
+	s.featureGateInUseFuncs[reflect.TypeOf(srcType)] = featureGateInUseFunc{gates: slices.Clone(gates), inUse: fn}
+}
+
+func emptyFeatureGates(func(string) bool) {}
+
+// FeatureGates returns the feature gates registered for the object's type.
+func (s *Scheme) FeatureGates(object Object) iter.Seq[string] {
+	if object == nil {
+		return emptyFeatureGates
+	}
+	gates := s.featureGateInUseFuncs[reflect.TypeOf(object)].gates
+	if len(gates) == 0 {
+		return emptyFeatureGates
+	}
+	return slices.Values(gates)
+}
+
+// FeatureGatesInUse reports which feature gates oldObject uses for the given
+// subresources. Returns nil if oldObject is nil or unregistered.
+func (s *Scheme) FeatureGatesInUse(oldObject Object, subresources ...string) []string {
+	if oldObject == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(oldObject); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	entry, ok := s.featureGateInUseFuncs[reflect.TypeOf(oldObject)]
+	if !ok || entry.inUse == nil {
+		return nil
+	}
+	return entry.inUse(operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}}, oldObject)
+}
+
+type dropFieldFunc struct {
+	options    []string
+	dropFields func(op operation.Operation, object interface{}) bool
+}
+
+// AddDropFieldFuncs registers the function that drops disabled fields for
+// srcType. These functions are invoked when DropFields() is called. If this
+// function is invoked twice with the same srcType, the dropFields function
+// passed to the later call will be used instead.
+func (s *Scheme) AddDropFieldFuncs(srcType Object, options []string, dropFields func(op operation.Operation, object interface{}) bool) {
+	s.dropFieldFuncs[reflect.TypeOf(srcType)] = dropFieldFunc{options: slices.Clone(options), dropFields: dropFields}
+}
+
+// DropFieldOptions returns the field-dropping options registered for gvk.
+func (s *Scheme) DropFieldOptions(gvk schema.GroupVersionKind) iter.Seq[string] {
+	t, ok := s.gvkToType[gvk]
+	if !ok {
+		return emptyFeatureGates
+	}
+	options := s.dropFieldFuncs[reflect.PointerTo(t)].options
+	if len(options) == 0 {
+		return emptyFeatureGates
+	}
+	return slices.Values(options)
+}
+
+// DropFields clears disabled fields on object using the registered
+// field-dropping function for its type. It returns true if any field was
+// cleared.
+func (s *Scheme) DropFields(op operation.Operation, object Object) bool {
+	info, ok := s.dropFieldFuncs[reflect.TypeOf(object)]
+	if !ok || info.dropFields == nil {
+		return false
+	}
+	return info.dropFields(op, object)
+}
+
+// HasDropFields returns true if a field-dropping function is registered for gvk.
+func (s *Scheme) HasDropFields(gvk schema.GroupVersionKind) bool {
+	t, ok := s.gvkToType[gvk]
+	if !ok {
+		return false
+	}
+	_, ok = s.dropFieldFuncs[reflect.PointerTo(t)]
 	return ok
 }
 
