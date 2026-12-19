@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/ktesting"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/ktesting/format"
+	st "k8s.io/kubernetes/pkg/scheduler/testing"
 )
 
 var (
@@ -53,6 +54,12 @@ func testDeviceBindingConditions(tCtx ktesting.TContext, enabled bool) {
 		tCtx.Run("FailureRemove", func(tCtx ktesting.TContext) { testDeviceBindingFailureConditionsReschedule(tCtx, false) })
 		tCtx.Run("TimeoutReached", func(tCtx ktesting.TContext) { testDeviceBindingConditionsTimeoutReached(tCtx) })
 		tCtx.Run("TimeoutRecover", func(tCtx ktesting.TContext) { testDeviceBindingConditionsTimeoutRecovery(tCtx) })
+		tCtx.Run("TemplateClaimDeletedReschedule", func(tCtx ktesting.TContext) { testDeviceBindingConditionsDeletedClaimReschedule(tCtx, true) })
+		tCtx.Run("StandaloneClaimDeletedReschedule", func(tCtx ktesting.TContext) { testDeviceBindingConditionsDeletedClaimReschedule(tCtx, false) })
+		tCtx.Run("ExtendedResourceDeletedReschedule", func(tCtx ktesting.TContext) { testDeviceBindingConditionsDeletedExtendedReschedule(tCtx) })
+		tCtx.Run("StandaloneClaimTimeoutReschedule", func(tCtx ktesting.TContext) { testDeviceBindingConditionsTimeoutReschedule(tCtx) })
+		tCtx.Run("SharedClaimReschedule", func(tCtx ktesting.TContext) { testDeviceBindingConditionsSharedClaimReschedule(tCtx) })
+		tCtx.Run("StandaloneClaimDeallocatedReschedule", func(tCtx ktesting.TContext) { testDeviceBindingConditionsDeallocatedReschedule(tCtx) })
 	}
 }
 
@@ -386,8 +393,8 @@ func testDeviceBindingFailureConditionsReschedule(tCtx ktesting.TContext, useTai
 	waitForPodScheduled(tCtx, namespace, pod.Name)
 }
 
-// testBindingConditionsTimeoutReachedd verifies that a short bindingTimeout triggers
-// a PreBind timeout when the required BindingConditions never become true.
+// testBindingConditionsTimeoutReached verifies that an unready device
+// blocks binding until the binding timeout expires.
 //
 // It runs the scheduler with non-standard settings and thus cannot run in parallel.
 func testDeviceBindingConditionsTimeoutReached(tCtx ktesting.TContext) {
@@ -473,17 +480,18 @@ profiles:
 		gomega.BeNumerically("<=", maxTO),
 		"bindingTimeout should trigger roughly near %s (observed %v)", wantTO, elapsed,
 	)
-	// Verify that the pod remains unscheduled after the binding timeout.
-	tCtx.Eventually(func(tCtx ktesting.TContext) (*v1.Pod, error) {
+	// The pod must stay unscheduled for the whole observation window.
+	tCtx.Consistently(func(tCtx ktesting.TContext) (*v1.Pod, error) {
 		return tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, pod.Name, metav1.GetOptions{})
 	}).WithTimeout(wantTO).WithPolling(200 * time.Millisecond).Should(gomega.SatisfyAll(
 		gomega.HaveField("Spec.NodeName", gomega.BeEmpty()),
 
-		gomega.HaveField("Status.Conditions",
-			gomega.Not(gomega.ContainElement(v1.PodCondition{
-				Type:   v1.PodScheduled,
-				Status: v1.ConditionTrue,
-			}))),
+		gomega.HaveField("Status.Conditions", gomega.Not(gomega.ContainElement(
+			gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+				"Type":   gomega.Equal(v1.PodScheduled),
+				"Status": gomega.Equal(v1.ConditionTrue),
+			}),
+		))),
 	))
 }
 
@@ -610,4 +618,451 @@ profiles:
 		)), "Expected allocation to the device without binding conditions")
 
 	waitForPodScheduled(tCtx, namespace, pod.Name)
+}
+
+// testDeviceBindingConditionsDeletedClaimReschedule verifies that deleting
+// the holder releases its device so the waiter gets allocated without
+// waiting for the periodic queue flush.
+func testDeviceBindingConditionsDeletedClaimReschedule(tCtx ktesting.TContext, template bool) {
+	namespace := createTestNamespace(tCtx, nil)
+	class, driverName := createTestClass(tCtx, namespace)
+	startScheduler(tCtx)
+	startClaimController(tCtx)
+
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: namespace + "-recovery-"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Pool: resourceapi.ResourcePool{
+				Name:               poolWithBinding,
+				ResourceSliceCount: 1,
+			},
+			Driver: driverName,
+			Devices: []resourceapi.Device{{
+				Name:                     "with-binding",
+				BindingConditions:        []string{bindingCondition},
+				BindingFailureConditions: []string{failureCondition},
+			}},
+		},
+	}
+	createSlice(tCtx, slice)
+
+	var holderClaim *resourceapi.ResourceClaim
+	var templateName string
+	if template {
+		holderClaim = createClaim(tCtx, namespace, "-holder", class, claim)
+		templateName = "recovery-template"
+		template := &resourceapi.ResourceClaimTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: templateName, Namespace: namespace},
+			Spec:       resourceapi.ResourceClaimTemplateSpec{Spec: holderClaim.Spec},
+		}
+		_, err := tCtx.Client().ResourceV1().ResourceClaimTemplates(namespace).Create(tCtx, template, metav1.CreateOptions{})
+		tCtx.ExpectNoError(err, "create ResourceClaimTemplate")
+		// The standalone claim above only donates its spec to the template.
+		// The holder uses a controller-generated claim instead.
+		deleteAndWait(tCtx, tCtx.Client().ResourceV1().ResourceClaims(namespace).Delete,
+			tCtx.Client().ResourceV1().ResourceClaims(namespace).Get, holderClaim.Name)
+		holderClaim = nil
+	}
+
+	makePod := func(name string) (*v1.Pod, *resourceapi.ResourceClaim) {
+		pod := st.MakePod().Name(name).Namespace(namespace).Container("test-container").Obj()
+		if template {
+			pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "device", ResourceClaimTemplateName: &templateName}}
+			return createPod(tCtx, namespace, "", pod), nil
+		}
+		podClaim := createClaim(tCtx, namespace, "-"+name, class, claim)
+		return createPod(tCtx, namespace, "", pod, podClaim), podClaim
+	}
+
+	holder, holderClaim := makePod("holder")
+	if template {
+		holderClaim = nil
+		tCtx.Eventually(func(tCtx ktesting.TContext) (*resourceapi.ResourceClaim, error) {
+			claims, err := tCtx.Client().ResourceV1().ResourceClaims(namespace).List(tCtx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			for i := range claims.Items {
+				candidate := &claims.Items[i]
+				if candidate.Status.Allocation == nil {
+					continue
+				}
+				for _, consumer := range candidate.Status.ReservedFor {
+					if consumer.UID == holder.UID {
+						holderClaim = candidate
+						return candidate, nil
+					}
+				}
+			}
+			return nil, fmt.Errorf("no allocated claim for holder %s yet", holder.Name)
+		}).WithTimeout(schedulingTimeout).ShouldNot(gomega.BeNil())
+	} else {
+		holderClaim = waitForClaimAllocatedToDevice(tCtx, namespace, holderClaim.Name, schedulingTimeout)
+	}
+	tCtx.Eventually(func(tCtx ktesting.TContext) ([]v1.Event, error) {
+		events, err := tCtx.Client().CoreV1().Events(namespace).List(tCtx, metav1.ListOptions{FieldSelector: "involvedObject.name=" + holder.Name})
+		if err != nil {
+			return nil, err
+		}
+		return events.Items, nil
+	}).WithTimeout(schedulingTimeout).Should(
+		gomega.ContainElement(gomega.HaveField("Reason", "BindingConditionsPending")),
+		"holder should wait in PreBind for binding conditions",
+	)
+
+	waiter, _ := makePod("waiter")
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*v1.Pod, error) {
+		return tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, waiter.Name, metav1.GetOptions{})
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Conditions", gomega.ContainElement(
+		gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Type":    gomega.Equal(v1.PodScheduled),
+			"Status":  gomega.Equal(v1.ConditionFalse),
+			"Message": gomega.MatchRegexp("cannot allocate|in the process of being allocated"),
+		}),
+	)), "waiter should be rejected while the holder waits in PreBind")
+
+	deleteAndWait(tCtx, tCtx.Client().CoreV1().Pods(namespace).Delete, tCtx.Client().CoreV1().Pods(namespace).Get, holder.Name)
+	if !template {
+		deleteAndWait(tCtx, tCtx.Client().ResourceV1().ResourceClaims(namespace).Delete, tCtx.Client().ResourceV1().ResourceClaims(namespace).Get, holderClaim.Name)
+	}
+
+	// The waiter must get the released device allocated without the periodic
+	// queue flush. It then waits in PreBind for the same binding conditions
+	// which never become ready, so it never gets scheduled.
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*resourceapi.ResourceClaim, error) {
+		claims, err := tCtx.Client().ResourceV1().ResourceClaims(namespace).List(tCtx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		for i := range claims.Items {
+			candidate := &claims.Items[i]
+			if candidate.Status.Allocation == nil {
+				continue
+			}
+			for _, consumer := range candidate.Status.ReservedFor {
+				if consumer.UID == waiter.UID {
+					return candidate, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("no allocated claim for waiter %s yet", waiter.Name)
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Allocation.Devices.Results",
+		gomega.HaveExactElements(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Device": gomega.Equal("with-binding"),
+		})),
+	), "waiter should get the released device allocated without the periodic queue flush")
+}
+
+// testDeviceBindingConditionsDeletedExtendedReschedule is the extended
+// resource variant of the deletion recovery test above.
+func testDeviceBindingConditionsDeletedExtendedReschedule(tCtx ktesting.TContext) {
+	namespace := createTestNamespace(tCtx, nil)
+	resourceName := "example.com/" + namespace
+	_, driverName := createTestClassWithSpec(tCtx, namespace, &resourceapi.DeviceClassSpec{ExtendedResourceName: &resourceName})
+	startScheduler(tCtx)
+	startClaimController(tCtx)
+
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: namespace + "-recovery-"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Pool: resourceapi.ResourcePool{
+				Name:               poolWithBinding,
+				ResourceSliceCount: 1,
+			},
+			Driver: driverName,
+			Devices: []resourceapi.Device{{
+				Name:                     "with-binding",
+				BindingConditions:        []string{bindingCondition},
+				BindingFailureConditions: []string{failureCondition},
+			}},
+		},
+	}
+	createSlice(tCtx, slice)
+
+	makePod := func(name string) *v1.Pod {
+		pod := st.MakePod().Name(name).Namespace(namespace).Container("test-container").Obj()
+		return createPodWithExtendedResource(tCtx, namespace, resourceName, "1", pod)
+	}
+
+	holder := makePod("holder")
+	getExtendedResourceClaim(tCtx, namespace, holder.Name)
+	tCtx.Eventually(func(tCtx ktesting.TContext) ([]v1.Event, error) {
+		events, err := tCtx.Client().CoreV1().Events(namespace).List(tCtx, metav1.ListOptions{FieldSelector: "involvedObject.name=" + holder.Name})
+		if err != nil {
+			return nil, err
+		}
+		return events.Items, nil
+	}).WithTimeout(schedulingTimeout).Should(
+		gomega.ContainElement(gomega.HaveField("Reason", "BindingConditionsPending")),
+		"holder should wait in PreBind for binding conditions",
+	)
+
+	waiter := makePod("waiter")
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*v1.Pod, error) {
+		return tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, waiter.Name, metav1.GetOptions{})
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Conditions", gomega.ContainElement(
+		gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Type":    gomega.Equal(v1.PodScheduled),
+			"Status":  gomega.Equal(v1.ConditionFalse),
+			"Message": gomega.MatchRegexp("cannot allocate|in the process of being allocated"),
+		}),
+	)), "waiter should be rejected while the holder waits in PreBind")
+
+	deleteAndWait(tCtx, tCtx.Client().CoreV1().Pods(namespace).Delete, tCtx.Client().CoreV1().Pods(namespace).Get, holder.Name)
+
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*resourceapi.ResourceClaim, error) {
+		claims, err := tCtx.Client().ResourceV1().ResourceClaims(namespace).List(tCtx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		for i := range claims.Items {
+			candidate := &claims.Items[i]
+			if candidate.Status.Allocation == nil {
+				continue
+			}
+			for _, consumer := range candidate.Status.ReservedFor {
+				if consumer.UID == waiter.UID {
+					return candidate, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("no allocated claim for waiter %s yet", waiter.Name)
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Allocation.Devices.Results",
+		gomega.HaveExactElements(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Device": gomega.Equal("with-binding"),
+		})),
+	), "waiter should get the released device allocated without the periodic queue flush")
+}
+
+// testDeviceBindingConditionsTimeoutReschedule verifies that the waiter gets
+// the device after the holder hits the binding timeout.
+//
+// It runs the scheduler with non-standard settings and thus cannot run in parallel.
+func testDeviceBindingConditionsTimeoutReschedule(tCtx ktesting.TContext) {
+	namespace := createTestNamespace(tCtx, nil)
+	class, driverName := createTestClass(tCtx, namespace)
+
+	const cfg = `
+profiles:
+- schedulerName: default-scheduler
+  pluginConfig:
+  - name: DynamicResources
+    args:
+      bindingTimeout: 8s
+`
+	startSchedulerWithConfig(tCtx, cfg)
+	startClaimController(tCtx)
+
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: namespace + "-recovery-"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Pool: resourceapi.ResourcePool{
+				Name:               poolWithBinding,
+				ResourceSliceCount: 1,
+			},
+			Driver: driverName,
+			Devices: []resourceapi.Device{{
+				Name:                     "with-binding",
+				BindingConditions:        []string{bindingCondition},
+				BindingFailureConditions: []string{failureCondition},
+			}},
+		},
+	}
+	createSlice(tCtx, slice)
+
+	holderClaim := createClaim(tCtx, namespace, "-holder", class, claim)
+	holder := st.MakePod().Name("holder").Namespace(namespace).Container("test-container").Obj()
+	holder = createPod(tCtx, namespace, "", holder, holderClaim)
+	waitForClaimAllocatedToDevice(tCtx, namespace, holderClaim.Name, schedulingTimeout)
+	tCtx.Eventually(func(tCtx ktesting.TContext) ([]v1.Event, error) {
+		events, err := tCtx.Client().CoreV1().Events(namespace).List(tCtx, metav1.ListOptions{FieldSelector: "involvedObject.name=" + holder.Name})
+		if err != nil {
+			return nil, err
+		}
+		return events.Items, nil
+	}).WithTimeout(schedulingTimeout).Should(
+		gomega.ContainElement(gomega.HaveField("Reason", "BindingConditionsPending")),
+		"holder should wait in PreBind for binding conditions",
+	)
+
+	waiterClaim := createClaim(tCtx, namespace, "-waiter", class, claim)
+	waiter := st.MakePod().Name("waiter").Namespace(namespace).Container("test-container").Obj()
+	waiter = createPod(tCtx, namespace, "", waiter, waiterClaim)
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*v1.Pod, error) {
+		return tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, waiter.Name, metav1.GetOptions{})
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Conditions", gomega.ContainElement(
+		gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Type":    gomega.Equal(v1.PodScheduled),
+			"Status":  gomega.Equal(v1.ConditionFalse),
+			"Message": gomega.MatchRegexp("cannot allocate|in the process of being allocated"),
+		}),
+	)), "waiter should be rejected while the holder waits in PreBind")
+
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*v1.Pod, error) {
+		return tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, holder.Name, metav1.GetOptions{})
+	}).WithTimeout(30*time.Second).WithPolling(300*time.Millisecond).Should(
+		gomega.HaveField("Status.Conditions",
+			gomega.ContainElement(
+				gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+					"Message": gomega.ContainSubstring("binding timeout"),
+				}),
+			),
+		),
+		"holder should leave PreBind through the binding timeout",
+	)
+
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*resourceapi.ResourceClaim, error) {
+		return tCtx.Client().ResourceV1().ResourceClaims(namespace).Get(tCtx, waiterClaim.Name, metav1.GetOptions{})
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Allocation.Devices.Results",
+		gomega.HaveExactElements(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Device": gomega.Equal("with-binding"),
+		})),
+	), "waiter should get the released device allocated without the periodic queue flush")
+}
+
+// testDeviceBindingConditionsSharedClaimReschedule verifies that deleting one pod
+// keeps the allocation shared with the waiter.
+func testDeviceBindingConditionsSharedClaimReschedule(tCtx ktesting.TContext) {
+	namespace := createTestNamespace(tCtx, nil)
+	class, driverName := createTestClass(tCtx, namespace)
+	startScheduler(tCtx)
+	startClaimController(tCtx)
+
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: namespace + "-recovery-"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Pool: resourceapi.ResourcePool{
+				Name:               poolWithBinding,
+				ResourceSliceCount: 1,
+			},
+			Driver: driverName,
+			Devices: []resourceapi.Device{{
+				Name:                     "with-binding",
+				BindingConditions:        []string{bindingCondition},
+				BindingFailureConditions: []string{failureCondition},
+			}},
+		},
+	}
+	createSlice(tCtx, slice)
+
+	sharedClaim := createClaim(tCtx, namespace, "-shared", class, claim)
+
+	holder := st.MakePod().Name("holder").Namespace(namespace).Container("test-container").Obj()
+	holder = createPod(tCtx, namespace, "", holder, sharedClaim)
+	sharedClaim = waitForClaimAllocatedToDevice(tCtx, namespace, sharedClaim.Name, schedulingTimeout)
+	tCtx.Eventually(func(tCtx ktesting.TContext) ([]v1.Event, error) {
+		events, err := tCtx.Client().CoreV1().Events(namespace).List(tCtx, metav1.ListOptions{FieldSelector: "involvedObject.name=" + holder.Name})
+		if err != nil {
+			return nil, err
+		}
+		return events.Items, nil
+	}).WithTimeout(schedulingTimeout).Should(
+		gomega.ContainElement(gomega.HaveField("Reason", "BindingConditionsPending")),
+		"holder should wait in PreBind for binding conditions",
+	)
+
+	waiter := st.MakePod().Name("waiter").Namespace(namespace).Container("test-container").Obj()
+	waiter = createPod(tCtx, namespace, "", waiter, sharedClaim)
+	if len(waiter.Spec.ResourceClaims) != 1 || *waiter.Spec.ResourceClaims[0].ResourceClaimName != sharedClaim.Name {
+		tCtx.Fatal("holder and waiter must reference the same standalone claim")
+	}
+
+	getShared := func(tCtx ktesting.TContext) (*resourceapi.ResourceClaim, error) {
+		return tCtx.Client().ResourceV1().ResourceClaims(namespace).Get(tCtx, sharedClaim.Name, metav1.GetOptions{})
+	}
+
+	// The claim is already allocated, so the waiter does not wait for the
+	// holder. It joins ReservedFor and waits in its own PreBind.
+	tCtx.Eventually(getShared).WithTimeout(schedulingTimeout).Should(
+		gomega.HaveField("Status.ReservedFor", gomega.ConsistOf(gomega.HaveField("UID", holder.UID), gomega.HaveField("UID", waiter.UID))),
+		"both pods reserve the shared claim")
+	before, err := getShared(tCtx)
+	tCtx.Expect(before).ShouldNot(gomega.BeNil())
+	tCtx.ExpectNoError(err, "get shared claim")
+
+	deleteAndWait(tCtx, tCtx.Client().CoreV1().Pods(namespace).Delete, tCtx.Client().CoreV1().Pods(namespace).Get, holder.Name)
+	tCtx.Eventually(getShared).WithTimeout(schedulingTimeout).Should(gomega.And(
+		gomega.HaveField("Status.ReservedFor", gomega.ConsistOf(gomega.HaveField("UID", waiter.UID))),
+		gomega.HaveField("Status.Allocation", gomega.Equal(before.Status.Allocation)),
+	), "shared claim must keep its allocation after one pod is deleted")
+}
+
+// testDeviceBindingConditionsDeallocatedReschedule verifies that the waiter
+// gets the device after the holder claim is deallocated mid-wait.
+func testDeviceBindingConditionsDeallocatedReschedule(tCtx ktesting.TContext) {
+	namespace := createTestNamespace(tCtx, nil)
+	class, driverName := createTestClass(tCtx, namespace)
+	startScheduler(tCtx)
+	startClaimController(tCtx)
+
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: namespace + "-recovery-"},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Pool: resourceapi.ResourcePool{
+				Name:               poolWithBinding,
+				ResourceSliceCount: 1,
+			},
+			Driver: driverName,
+			Devices: []resourceapi.Device{{
+				Name:                     "with-binding",
+				BindingConditions:        []string{bindingCondition},
+				BindingFailureConditions: []string{failureCondition},
+			}},
+		},
+	}
+	createSlice(tCtx, slice)
+
+	holderClaim := createClaim(tCtx, namespace, "-holder", class, claim)
+	holder := st.MakePod().Name("holder").Namespace(namespace).Container("test-container").Obj()
+	holder = createPod(tCtx, namespace, "", holder, holderClaim)
+	holderClaim = waitForClaimAllocatedToDevice(tCtx, namespace, holderClaim.Name, schedulingTimeout)
+	tCtx.Eventually(func(tCtx ktesting.TContext) ([]v1.Event, error) {
+		events, err := tCtx.Client().CoreV1().Events(namespace).List(tCtx, metav1.ListOptions{FieldSelector: "involvedObject.name=" + holder.Name})
+		if err != nil {
+			return nil, err
+		}
+		return events.Items, nil
+	}).WithTimeout(schedulingTimeout).Should(
+		gomega.ContainElement(gomega.HaveField("Reason", "BindingConditionsPending")),
+		"holder should wait in PreBind for binding conditions",
+	)
+
+	waiterClaim := createClaim(tCtx, namespace, "-waiter", class, claim)
+	waiter := st.MakePod().Name("waiter").Namespace(namespace).Container("test-container").Obj()
+	waiter = createPod(tCtx, namespace, "", waiter, waiterClaim)
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*v1.Pod, error) {
+		return tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, waiter.Name, metav1.GetOptions{})
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Conditions", gomega.ContainElement(
+		gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Type":    gomega.Equal(v1.PodScheduled),
+			"Status":  gomega.Equal(v1.ConditionFalse),
+			"Message": gomega.MatchRegexp("cannot allocate|in the process of being allocated"),
+		}),
+	)), "waiter should be rejected while the holder waits in PreBind")
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest, err := tCtx.Client().ResourceV1().ResourceClaims(namespace).Get(tCtx, holderClaim.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		latest = latest.DeepCopy()
+		latest.Status.Allocation = nil
+		latest.Status.ReservedFor = nil
+		_, err = tCtx.Client().ResourceV1().ResourceClaims(namespace).UpdateStatus(tCtx, latest, metav1.UpdateOptions{})
+		return err
+	})
+	tCtx.ExpectNoError(err, "deallocate holder claim")
+
+	tCtx.Eventually(func(tCtx ktesting.TContext) (*resourceapi.ResourceClaim, error) {
+		return tCtx.Client().ResourceV1().ResourceClaims(namespace).Get(tCtx, waiterClaim.Name, metav1.GetOptions{})
+	}).WithTimeout(schedulingTimeout).Should(gomega.HaveField("Status.Allocation.Devices.Results",
+		gomega.HaveExactElements(gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
+			"Device": gomega.Equal("with-binding"),
+		})),
+	), "waiter should get the released device allocated without the periodic queue flush")
 }
