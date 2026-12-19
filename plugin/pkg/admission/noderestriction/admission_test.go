@@ -308,6 +308,8 @@ func Test_nodePlugin_Admit(t *testing.T) {
 
 		mynodeObjTaintA    = &api.Node{ObjectMeta: mynodeObjMeta, Spec: api.NodeSpec{Taints: []api.Taint{{Key: "mykey", Value: "A"}}}}
 		mynodeObjTaintB    = &api.Node{ObjectMeta: mynodeObjMeta, Spec: api.NodeSpec{Taints: []api.Taint{{Key: "mykey", Value: "B"}}}}
+		mynodeObjPreemptA  = &api.Node{ObjectMeta: mynodeObjMeta, Spec: api.NodeSpec{PodPreemptionPolicy: &api.NodePodPreemptionPolicy{DisableResizePreemption: []string{"mypod-a"}}}}
+		mynodeObjPreemptB  = &api.Node{ObjectMeta: mynodeObjMeta, Spec: api.NodeSpec{PodPreemptionPolicy: &api.NodePodPreemptionPolicy{DisableResizePreemption: []string{"mypod-b"}}}}
 		mynodeObjOwnerRefA = &api.Node{ObjectMeta: mynodeObjMetaOwnerRefA}
 		mynodeObjOwnerRefB = &api.Node{ObjectMeta: mynodeObjMetaOwnerRefB}
 		othernodeObj       = &api.Node{ObjectMeta: metav1.ObjectMeta{Name: "othernode"}}
@@ -1325,6 +1327,36 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			podsGetter: existingPods,
 			attributes: admission.NewAttributesRecord(mynodeObjTaintA, mynodeObjTaintB, nodeKind, mynodeObj.Namespace, mynodeObj.Name, nodeResource, "", admission.Update, &metav1.UpdateOptions{}, false, mynode),
 			err:        "is not allowed to modify taints",
+		},
+		{
+			name:       "forbid create of my node with podPreemptionPolicy",
+			podsGetter: noExistingPods,
+			attributes: admission.NewAttributesRecord(mynodeObjPreemptA, nil, nodeKind, mynodeObj.Namespace, "mynode", nodeResource, "", admission.Create, &metav1.CreateOptions{}, false, mynode),
+			err:        "is not allowed to create a node with a non-nil podPreemptionPolicy",
+		},
+		{
+			name:       "allow update of my node: no change to podPreemptionPolicy",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(mynodeObjPreemptA, mynodeObjPreemptA, nodeKind, mynodeObj.Namespace, mynodeObj.Name, nodeResource, "", admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			err:        "",
+		},
+		{
+			name:       "forbid update of my node: add podPreemptionPolicy",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(mynodeObjPreemptA, mynodeObj, nodeKind, mynodeObj.Namespace, mynodeObj.Name, nodeResource, "", admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			err:        "is not allowed to modify podPreemptionPolicy",
+		},
+		{
+			name:       "forbid update of my node: remove podPreemptionPolicy",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(mynodeObj, mynodeObjPreemptA, nodeKind, mynodeObj.Namespace, mynodeObj.Name, nodeResource, "", admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			err:        "is not allowed to modify podPreemptionPolicy",
+		},
+		{
+			name:       "forbid update of my node: change podPreemptionPolicy",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(mynodeObjPreemptA, mynodeObjPreemptB, nodeKind, mynodeObj.Namespace, mynodeObj.Name, nodeResource, "", admission.Update, &metav1.UpdateOptions{}, false, mynode),
+			err:        "is not allowed to modify podPreemptionPolicy",
 		},
 		{
 			name:       "forbid update of my node: add labels",
