@@ -230,9 +230,10 @@ func Apply(c *v1.MetricsConfiguration) {
 		SetShowHidden()
 	}
 	SetDisabledMetrics(c.DisabledMetrics)
+	// Both allow-list settings are optional.
 	if c.AllowListMapping != nil {
 		SetLabelAllowList(c.AllowListMapping)
-	} else {
+	} else if c.AllowListMappingManifest != "" {
 		SetLabelAllowListFromManifest(c.AllowListMappingManifest)
 	}
 }
