@@ -3346,3 +3346,27 @@ func TestApplyOverrideDoesNotMatchSameLeafCommand(t *testing.T) {
 		t.Fatalf("unexpected output flag value: got %q, want %q", got, "default")
 	}
 }
+
+func TestApplySkipsKubercCommandsWithMissingExplicitFile(t *testing.T) {
+	rootCmd := &cobra.Command{Use: "kubectl"}
+	getCmd := &cobra.Command{Use: "get"}
+	kubercCmd := &cobra.Command{Use: "kuberc"}
+	kubercSetCmd := &cobra.Command{Use: "set"}
+	kubercCmd.AddCommand(kubercSetCmd)
+	rootCmd.AddCommand(getCmd, kubercCmd)
+
+	opts := genericclioptions.NewConfigFlags(false)
+	pref := NewPreferences()
+	pref.AddFlags(rootCmd.PersistentFlags())
+
+	nonExistent := filepath.Join(t.TempDir(), "custom-kuberc")
+
+	// kuberc set with a non-existent --kuberc path should be skipped by Apply
+	// so that kuberc set can create the file itself.
+	_, err := pref.Apply(rootCmd, opts, []string{"kubectl", "kuberc", "set", "--kuberc=" + nonExistent}, io.Discard)
+	require.NoError(t, err)
+
+	// Other commands with a non-existent --kuberc path should still fail.
+	_, err = pref.Apply(rootCmd, opts, []string{"kubectl", "get", "--kuberc=" + nonExistent}, io.Discard)
+	require.Error(t, err)
+}
