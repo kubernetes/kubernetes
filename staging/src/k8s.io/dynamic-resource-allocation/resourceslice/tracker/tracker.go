@@ -17,6 +17,7 @@ limitations under the License.
 package tracker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -588,6 +589,12 @@ func (t *Tracker) applyPatches(ctx context.Context, slice *draapi.ResourceSlice,
 	// slice will be DeepCopied just-in-time, only when necessary.
 	patchedSlice := slice
 
+	type sliceRule struct {
+		rule       *resourceapi.DeviceTaintRule
+		deviceName *string
+		logger     klog.Logger
+	}
+	var sliceRules []sliceRule
 	for _, taintRule := range taintRules {
 		logger := klog.LoggerWithValues(logger, "deviceTaintRule", klog.KObj(taintRule))
 		logger.V(6).Info("processing DeviceTaintRule")
@@ -606,13 +613,20 @@ func (t *Tracker) applyPatches(ctx context.Context, slice *draapi.ResourceSlice,
 			logger.V(7).Info("DeviceTaintRule does not apply, mismatched pool", "slicePool", slice.Spec.Pool.Name, "taintPool", *deviceSelector.Pool)
 			continue
 		}
-		deviceName := deviceSelector.Device
+		sliceRules = append(sliceRules, sliceRule{rule: taintRule, deviceName: deviceSelector.Device, logger: logger})
+	}
+
+	// syncSlice compares the taints by index, so apply the rules in a fixed order.
+	slices.SortFunc(sliceRules, func(a, b sliceRule) int { return cmp.Compare(a.rule.Name, b.rule.Name) })
+
+	for _, r := range sliceRules {
+		taintRule, deviceName, logger := r.rule, r.deviceName, r.logger
 		for dIndex, device := range slice.Spec.Devices {
 			deviceID := deviceID(slice.Spec.Driver.String(), slice.Spec.Pool.Name.String(), device.Name.String())
 			logger := logger.WithValues("device", deviceID)
 
 			if deviceName != nil && *deviceName != device.Name.String() {
-				logger.V(7).Info("DeviceTaintRule does not apply, mismatched device", "sliceDevice", device.Name, "taintDevice", *deviceSelector.Device)
+				logger.V(7).Info("DeviceTaintRule does not apply, mismatched device", "sliceDevice", device.Name, "taintDevice", *deviceName)
 				continue
 			}
 

@@ -319,6 +319,22 @@ var (
 	taintPool2DevicesRule   = taintPoolDevicesRule(taintAllDevicesRule, pool2)
 	taintDriver1DevicesRule = taintDriverDevicesRule(taintAllDevicesRule, driver1)
 	taintDevice1Rule        = taintNamedDevicesRule(taintAllDevicesRule, device1Name)
+
+	sameKeyRule = func(name, value string) *resourceapi.DeviceTaintRule {
+		rule := taintAllDevicesRule.DeepCopy()
+		rule.Name = name
+		rule.Spec.Taint.Value = value
+		return rule
+	}
+	sameKeyRuleA       = sameKeyRule("rule-a", "a")
+	sameKeyRuleB       = sameKeyRule("rule-b", "b")
+	sameKeyRuleAStatus = func() *resourceapi.DeviceTaintRule {
+		rule := sameKeyRuleA.DeepCopy()
+		rule.Status.Conditions = []metav1.Condition{{Type: resourceapi.DeviceTaintConditionEvictionInProgress, Status: metav1.ConditionTrue, Reason: "Test"}}
+		return rule
+	}()
+	slice1RuleB  = sliceWithDevices(slice1, []resourceapi.Device{deviceWithTaints(device1, []resourceapi.DeviceTaint{sameKeyRuleB.Spec.Taint})})
+	slice1RuleAB = sliceWithDevices(slice1, []resourceapi.Device{deviceWithTaints(device1, []resourceapi.DeviceTaint{sameKeyRuleA.Spec.Taint, sameKeyRuleB.Spec.Taint})})
 )
 
 func apiSlice(in *resourceapi.ResourceSlice) *draapi.ResourceSlice {
@@ -492,6 +508,21 @@ func testListPatchedResourceSlices(tCtx ktesting.TContext) {
 			},
 			expectedHandlerEvents: []handlerEvent{
 				{event: handlerEventAdd, newObj: apiSlice(slice1MergedTaints)},
+			},
+		},
+		"two-rules-one-device": {
+			events: []any{
+				add(slice1),
+				add(sameKeyRuleB),
+				[]any{add(sameKeyRuleA), update(sameKeyRuleA, sameKeyRuleAStatus)},
+			},
+			expectedPatchedSlices: []*resourceapi.ResourceSlice{
+				slice1RuleAB,
+			},
+			expectedHandlerEvents: []handlerEvent{
+				{event: handlerEventAdd, newObj: apiSlice(slice1)},
+				{event: handlerEventUpdate, oldObj: apiSlice(slice1), newObj: apiSlice(slice1RuleB)},
+				{event: handlerEventUpdate, oldObj: apiSlice(slice1RuleB), newObj: apiSlice(slice1RuleAB)},
 			},
 		},
 		"add-taint-for-driver": {
@@ -1114,7 +1145,7 @@ func benchmarkEventHandlers(tCtx ktesting.TContext) {
 			tracker := newBenchTracker(tCtx)
 
 			for _, slice := range benchmark.resourceSlices {
-				err := tracker.resourceSlices.GetIndexer().Add(slice)
+				err := tracker.resourceSlices.GetIndexer().Add(apiSlice(slice))
 				tCtx.ExpectNoError(err)
 			}
 
