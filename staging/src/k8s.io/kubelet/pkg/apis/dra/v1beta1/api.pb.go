@@ -218,7 +218,10 @@ type Device struct {
 	DeviceName string `protobuf:"bytes,3,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
 	// A single device instance may map to several CDI device IDs.
 	// None is also valid.
-	CdiDeviceIds  []string `protobuf:"bytes,4,rep,name=cdi_device_ids,json=cdiDeviceIds,proto3" json:"cdi_device_ids,omitempty"`
+	CdiDeviceIds []string `protobuf:"bytes,4,rep,name=cdi_device_ids,json=cdiDeviceIds,proto3" json:"cdi_device_ids,omitempty"`
+	// The share ID of device.
+	// Optional.
+	ShareId       *string `protobuf:"bytes,5,opt,name=share_id,json=shareId,proto3,oneof" json:"share_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -279,6 +282,13 @@ func (x *Device) GetCdiDeviceIds() []string {
 		return x.CdiDeviceIds
 	}
 	return nil
+}
+
+func (x *Device) GetShareId() string {
+	if x != nil && x.ShareId != nil {
+		return *x.ShareId
+	}
+	return ""
 }
 
 type NodeUnprepareResourcesRequest struct {
@@ -499,13 +509,15 @@ const file_staging_src_k8s_io_kubelet_pkg_apis_dra_v1beta1_api_proto_rawDesc = "
 	"\x05value\x18\x02 \x01(\v2@.k8s.io.kubelet.pkg.apis.dra.v1beta1.NodePrepareResourceResponseR\x05value:\x028\x01\"z\n" +
 	"\x1bNodePrepareResourceResponse\x12E\n" +
 	"\adevices\x18\x01 \x03(\v2+.k8s.io.kubelet.pkg.apis.dra.v1beta1.DeviceR\adevices\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"\x91\x01\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\xbe\x01\n" +
 	"\x06Device\x12#\n" +
 	"\rrequest_names\x18\x01 \x03(\tR\frequestNames\x12\x1b\n" +
 	"\tpool_name\x18\x02 \x01(\tR\bpoolName\x12\x1f\n" +
 	"\vdevice_name\x18\x03 \x01(\tR\n" +
 	"deviceName\x12$\n" +
-	"\x0ecdi_device_ids\x18\x04 \x03(\tR\fcdiDeviceIds\"c\n" +
+	"\x0ecdi_device_ids\x18\x04 \x03(\tR\fcdiDeviceIds\x12\x1e\n" +
+	"\bshare_id\x18\x05 \x01(\tH\x00R\ashareId\x88\x01\x01B\v\n" +
+	"\t_share_id\"c\n" +
 	"\x1dNodeUnprepareResourcesRequest\x12B\n" +
 	"\x06claims\x18\x01 \x03(\v2*.k8s.io.kubelet.pkg.apis.dra.v1beta1.ClaimR\x06claims\"\x88\x02\n" +
 	"\x1eNodeUnprepareResourcesResponse\x12g\n" +
@@ -572,6 +584,7 @@ func file_staging_src_k8s_io_kubelet_pkg_apis_dra_v1beta1_api_proto_init() {
 	if File_staging_src_k8s_io_kubelet_pkg_apis_dra_v1beta1_api_proto != nil {
 		return
 	}
+	file_staging_src_k8s_io_kubelet_pkg_apis_dra_v1beta1_api_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
