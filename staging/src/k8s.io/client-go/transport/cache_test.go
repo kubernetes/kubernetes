@@ -1285,3 +1285,57 @@ func unwrapConnectionPool(t *testing.T, rt http.RoundTripper) *connectionPool {
 		}
 	}
 }
+
+func TestDisableCompressionHonoredWithoutTLSSettings(t *testing.T) {
+	var acceptEncoding string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		acceptEncoding = r.Header.Get("Accept-Encoding")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+
+	testCases := []struct {
+		name               string
+		disableCompression bool
+		expectEncoding     string
+	}{
+		{
+			name:               "compression is requested by default",
+			disableCompression: false,
+			expectEncoding:     "gzip",
+		},
+		{
+			name:               "compression is not requested when it is disabled",
+			disableCompression: true,
+			expectEncoding:     "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newTLSCache()
+			config := &Config{DisableCompression: tc.disableCompression}
+
+			rt, err := cache.get(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.disableCompression && rt == http.DefaultTransport {
+				t.Error("expected a dedicated transport when compression is disabled, got http.DefaultTransport")
+			}
+
+			acceptEncoding = "unset"
+			resp, err := (&http.Client{Transport: rt}).Get(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+
+			if acceptEncoding != tc.expectEncoding {
+				t.Errorf("expected Accept-Encoding %q, got %q", tc.expectEncoding, acceptEncoding)
+			}
+		})
+	}
+}

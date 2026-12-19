@@ -112,8 +112,10 @@ func (c *tlsTransportCache) get(config *Config) (http.RoundTripper, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The options didn't require a custom TLS config
-	if tlsConfig == nil && config.DialHolder == nil && config.Proxy == nil && connectionPoolSize(config) == 0 {
+	// The options didn't require a custom TLS config. A config that disables
+	// compression still needs a dedicated transport, because the shared
+	// http.DefaultTransport always asks for compressed responses.
+	if tlsConfig == nil && config.DialHolder == nil && config.Proxy == nil && connectionPoolSize(config) == 0 && !config.DisableCompression {
 		return http.DefaultTransport, nil
 	}
 
