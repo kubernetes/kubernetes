@@ -1,5 +1,4 @@
 //go:build !windows && !linux && !freebsd && !openbsd && !darwin
-// +build !windows,!linux,!freebsd,!openbsd,!darwin
 
 package mountinfo
 
@@ -16,4 +15,12 @@ func parseMountTable(_ FilterFunc) ([]*Info, error) {
 
 func mounted(path string) (bool, error) {
 	return false, errNotImplemented
+}
+
+func mountOf(_ string) (*Info, error) {
+	return nil, errNotImplemented
+}
+
+func submounts(_ string) ([]*Info, error) {
+	return nil, errNotImplemented
 }
