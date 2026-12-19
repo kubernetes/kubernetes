@@ -74,11 +74,22 @@ func (*AmbiguousKindError) Is(target error) bool {
 	return ok
 }
 
+var (
+	ambiguousResourceErrTarget = &AmbiguousResourceError{}
+	ambiguousKindErrTarget     = &AmbiguousKindError{}
+	noResourceMatchErrTarget   = &NoResourceMatchError{}
+	noKindMatchErrTarget       = &NoKindMatchError{}
+)
+
 func IsAmbiguousError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, &AmbiguousResourceError{}) || errors.Is(err, &AmbiguousKindError{})
+	switch err.(type) {
+	case *AmbiguousResourceError, *AmbiguousKindError:
+		return true
+	}
+	return errors.Is(err, ambiguousResourceErrTarget) || errors.Is(err, ambiguousKindErrTarget)
 }
 
 // NoResourceMatchError is returned if the RESTMapper can't find any match for a resource
@@ -128,5 +139,9 @@ func IsNoMatchError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, &NoResourceMatchError{}) || errors.Is(err, &NoKindMatchError{})
+	switch err.(type) {
+	case *NoResourceMatchError, *NoKindMatchError:
+		return true
+	}
+	return errors.Is(err, noResourceMatchErrTarget) || errors.Is(err, noKindMatchErrTarget)
 }

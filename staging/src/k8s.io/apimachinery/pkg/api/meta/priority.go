@@ -259,6 +259,9 @@ func (m PriorityRESTMapperWithContext) RESTMappingWithContext(ctx context.Contex
 	if originalErr != nil && len(mappings) == 0 {
 		return nil, originalErr
 	}
+	if len(mappings) == 1 {
+		return mappings[0], originalErr
+	}
 
 	// any versions the user provides take priority
 	priorities := m.KindPriority
