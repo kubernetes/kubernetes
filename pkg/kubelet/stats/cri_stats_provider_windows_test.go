@@ -17,6 +17,7 @@ limitations under the License.
 package stats
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -115,7 +116,6 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 		fields  fakeNetworkStatsProvider
 		want    map[string]*statsapi.NetworkStats
 		wantErr bool
-		skipped bool
 	}{
 		{
 			name: "basic example",
@@ -421,16 +421,11 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 				},
 			},
 			wantErr: false,
-			skipped: true,
 		},
 	}
 	logger, _ := ktesting.NewTestContext(t)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// TODO: Remove skip once https://github.com/kubernetes/kubernetes/issues/116692 is fixed.
-			if tt.skipped {
-				t.Skip("Test temporarily skipped.")
-			}
 			p := &criStatsProvider{
 				windowsNetworkStatsProvider: fakeNetworkStatsProvider{
 					containers: tt.fields.containers,
@@ -445,6 +440,206 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("listContainerNetworkStats() got = %v, want %v", got, tt.want)
 			}
+		})
+	}
+}
+
+type stubNetworkStatsProvider struct {
+	endpoints []hnslib.HNSEndpoint
+	listErr   error
+	stats     map[string]*hnslib.HNSEndpointStats
+	statsErr  map[string]error
+}
+
+func (s stubNetworkStatsProvider) HNSListEndpointRequest() ([]hnslib.HNSEndpoint, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.endpoints, nil
+}
+
+func (s stubNetworkStatsProvider) GetHNSEndpointStats(endpointID string) (*hnslib.HNSEndpointStats, error) {
+	if err, ok := s.statsErr[endpointID]; ok {
+		return nil, err
+	}
+	return s.stats[endpointID], nil
+}
+
+func Test_criStatsProvider_listContainerNetworkStats_MultiInterfaceAndErrors(t *testing.T) {
+	fakeClock := testingclock.NewFakeClock(time.Unix(1000, 0))
+	expectedTime := v1.NewTime(fakeClock.Now())
+
+	tests := []struct {
+		name     string
+		provider stubNetworkStatsProvider
+		want     map[string]*statsapi.NetworkStats
+		wantErr  bool
+	}{
+		{
+			name: "reordered endpoints select deterministic default interface by Name",
+			provider: stubNetworkStatsProvider{
+				endpoints: []hnslib.HNSEndpoint{
+					{Id: "ep-net1", Name: "net1", SharedContainers: []string{"c1"}},
+					{Id: "ep-eth0", Name: "eth0", SharedContainers: []string{"c1"}},
+				},
+				stats: map[string]*hnslib.HNSEndpointStats{
+					"ep-net1": {EndpointID: "ep-net1", BytesReceived: 30, BytesSent: 300},
+					"ep-eth0": {EndpointID: "ep-eth0", BytesReceived: 10, BytesSent: 100},
+				},
+			},
+			want: map[string]*statsapi.NetworkStats{
+				"c1": {
+					Time: expectedTime,
+					InterfaceStats: statsapi.InterfaceStats{
+						Name:    "eth0",
+						RxBytes: ptr.To[uint64](10),
+						TxBytes: ptr.To[uint64](100),
+					},
+					Interfaces: []statsapi.InterfaceStats{
+						{Name: "eth0", RxBytes: ptr.To[uint64](10), TxBytes: ptr.To[uint64](100)},
+						{Name: "net1", RxBytes: ptr.To[uint64](30), TxBytes: ptr.To[uint64](300)},
+					},
+				},
+			},
+		},
+		{
+			name: "duplicate endpoint matching default interface name does not overwrite other interfaces",
+			provider: stubNetworkStatsProvider{
+				endpoints: []hnslib.HNSEndpoint{
+					{Id: "ep-2", Name: "net1", SharedContainers: []string{"c1"}},
+					{Id: "ep-3", Name: "eth0", SharedContainers: []string{"c1"}},
+					{Id: "ep-1", Name: "eth0", SharedContainers: []string{"c1"}},
+				},
+				stats: map[string]*hnslib.HNSEndpointStats{
+					"ep-1": {EndpointID: "ep-1", BytesReceived: 1, BytesSent: 10},
+					"ep-2": {EndpointID: "ep-2", BytesReceived: 2, BytesSent: 20},
+					"ep-3": {EndpointID: "ep-3", BytesReceived: 3, BytesSent: 30},
+				},
+			},
+			want: map[string]*statsapi.NetworkStats{
+				"c1": {
+					Time: expectedTime,
+					InterfaceStats: statsapi.InterfaceStats{
+						Name:    "eth0",
+						RxBytes: ptr.To[uint64](1),
+						TxBytes: ptr.To[uint64](10),
+					},
+					Interfaces: []statsapi.InterfaceStats{
+						{Name: "eth0", RxBytes: ptr.To[uint64](1), TxBytes: ptr.To[uint64](10)},
+						{Name: "net1", RxBytes: ptr.To[uint64](2), TxBytes: ptr.To[uint64](20)},
+					},
+				},
+			},
+		},
+		{
+			name: "duplicate secondary interface name is deduplicated deterministically by Id",
+			provider: stubNetworkStatsProvider{
+				endpoints: []hnslib.HNSEndpoint{
+					{Id: "ep-b", Name: "net1", SharedContainers: []string{"c1"}},
+					{Id: "ep-a", Name: "net1", SharedContainers: []string{"c1"}},
+					{Id: "ep-0", Name: "eth0", SharedContainers: []string{"c1"}},
+				},
+				stats: map[string]*hnslib.HNSEndpointStats{
+					"ep-0": {EndpointID: "ep-0", BytesReceived: 5, BytesSent: 50},
+					"ep-a": {EndpointID: "ep-a", BytesReceived: 20, BytesSent: 200},
+					"ep-b": {EndpointID: "ep-b", BytesReceived: 30, BytesSent: 300},
+				},
+			},
+			want: map[string]*statsapi.NetworkStats{
+				"c1": {
+					Time: expectedTime,
+					InterfaceStats: statsapi.InterfaceStats{
+						Name:    "eth0",
+						RxBytes: ptr.To[uint64](5),
+						TxBytes: ptr.To[uint64](50),
+					},
+					Interfaces: []statsapi.InterfaceStats{
+						{Name: "eth0", RxBytes: ptr.To[uint64](5), TxBytes: ptr.To[uint64](50)},
+						{Name: "net1", RxBytes: ptr.To[uint64](20), TxBytes: ptr.To[uint64](200)},
+					},
+				},
+			},
+		},
+		{
+			name: "endpoints with no shared containers are skipped without stats lookup",
+			provider: stubNetworkStatsProvider{
+				endpoints: []hnslib.HNSEndpoint{
+					{Id: "ep-remote", Name: "remote"},
+					{Id: "ep-1", Name: "eth0", SharedContainers: []string{"c1"}},
+				},
+				stats: map[string]*hnslib.HNSEndpointStats{
+					"ep-1": {EndpointID: "ep-1", BytesReceived: 7, BytesSent: 70},
+				},
+				statsErr: map[string]error{
+					"ep-remote": errors.New("remote endpoint has no stats"),
+				},
+			},
+			want: map[string]*statsapi.NetworkStats{
+				"c1": {
+					Time: expectedTime,
+					InterfaceStats: statsapi.InterfaceStats{
+						Name:    "eth0",
+						RxBytes: ptr.To[uint64](7),
+						TxBytes: ptr.To[uint64](70),
+					},
+					Interfaces: []statsapi.InterfaceStats{
+						{Name: "eth0", RxBytes: ptr.To[uint64](7), TxBytes: ptr.To[uint64](70)},
+					},
+				},
+			},
+		},
+		{
+			name: "endpoint stats error skips failed endpoint and preserves remaining endpoints",
+			provider: stubNetworkStatsProvider{
+				endpoints: []hnslib.HNSEndpoint{
+					{Id: "ep-1", Name: "a-eth0", SharedContainers: []string{"c1"}},
+					{Id: "ep-2", Name: "b-net1", SharedContainers: []string{"c1"}},
+				},
+				stats: map[string]*hnslib.HNSEndpointStats{
+					"ep-2": {EndpointID: "ep-2", BytesReceived: 9, BytesSent: 90},
+				},
+				statsErr: map[string]error{
+					"ep-1": errors.New("endpoint stats unavailable"),
+				},
+			},
+			want: map[string]*statsapi.NetworkStats{
+				"c1": {
+					Time: expectedTime,
+					InterfaceStats: statsapi.InterfaceStats{
+						Name:    "b-net1",
+						RxBytes: ptr.To[uint64](9),
+						TxBytes: ptr.To[uint64](90),
+					},
+					Interfaces: []statsapi.InterfaceStats{
+						{Name: "b-net1", RxBytes: ptr.To[uint64](9), TxBytes: ptr.To[uint64](90)},
+					},
+				},
+			},
+		},
+		{
+			name: "HNSListEndpointRequest error returns error",
+			provider: stubNetworkStatsProvider{
+				listErr: errors.New("hns list failed"),
+			},
+			wantErr: true,
+		},
+	}
+
+	logger, _ := ktesting.NewTestContext(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &criStatsProvider{
+				windowsNetworkStatsProvider: tt.provider,
+				clock:                       fakeClock,
+			}
+			got, err := p.listContainerNetworkStats(logger)
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.Nil(t, got)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
