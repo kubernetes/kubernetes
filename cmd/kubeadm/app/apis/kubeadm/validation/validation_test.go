@@ -254,6 +254,42 @@ func TestValidateIPNetFromString(t *testing.T) {
 	}
 }
 
+func TestValidateNetworkingNodeCIDRAllocation(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{name: "omitted", wantErr: true},
+		{name: "enabled", value: "true", wantErr: true},
+		{name: "enabled numeric", value: "1", wantErr: true},
+		{name: "invalid", value: "off", wantErr: true},
+		{name: "disabled", value: "false"},
+		{name: "disabled title case", value: "False"},
+		{name: "disabled uppercase", value: "FALSE"},
+		{name: "disabled short", value: "f"},
+		{name: "disabled short uppercase", value: "F"},
+		{name: "disabled numeric", value: "0"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := &kubeadmapi.ClusterConfiguration{
+				Networking: kubeadmapi.Networking{
+					DNSDomain: "cluster.local",
+					PodSubnet: "192.0.2.0/25",
+				},
+			}
+			if test.value != "" {
+				cfg.ControllerManager.ExtraArgs = []kubeadmapi.Arg{{Name: "allocate-node-cidrs", Value: test.value}}
+			}
+			errs := ValidateNetworking(cfg, field.NewPath("networking"))
+			if (len(errs) != 0) != test.wantErr {
+				t.Errorf("ValidateNetworking() errors = %v, want error = %t", errs, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidatePodSubnetNodeMask(t *testing.T) {
 	var tests = []struct {
 		name        string
