@@ -357,16 +357,7 @@ func (r *REST) beginCreate(ctx context.Context, obj runtime.Object, options *met
 		return nil, err
 	}
 
-	// Our cleanup callback
-	finish := func(_ context.Context, success bool) {
-		if success {
-			txn.Commit()
-		} else {
-			txn.Revert()
-		}
-	}
-
-	return finish, nil
+	return finishTransaction(txn), nil
 }
 
 func (r *REST) beginUpdate(ctx context.Context, obj, oldObj runtime.Object, options *metav1.UpdateOptions) (genericregistry.FinishFunc, error) {
@@ -391,16 +382,23 @@ func (r *REST) beginUpdate(ctx context.Context, obj, oldObj runtime.Object, opti
 		return nil, err
 	}
 
-	// Our cleanup callback
-	finish := func(_ context.Context, success bool) {
-		if success {
+	return finishTransaction(txn), nil
+}
+
+// finishTransaction returns our cleanup callback.
+func finishTransaction(txn transaction) genericregistry.FinishFunc {
+	return func(_ context.Context, result genericregistry.FinishResult) {
+		switch result {
+		case genericregistry.FinishSucceeded:
 			txn.Commit()
-		} else {
+		case genericregistry.FinishFailed:
 			txn.Revert()
+		default:
+			// We don't know if the Service was persisted, so keep everything
+			// that is allocated. It is better to leak than to double-allocate,
+			// the repair loops will clean up.
 		}
 	}
-
-	return finish, nil
 }
 
 // ResourceLocation returns a URL to which one can send traffic for the specified service.
