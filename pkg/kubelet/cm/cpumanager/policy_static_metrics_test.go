@@ -17,6 +17,7 @@ limitations under the License.
 package cpumanager
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"testing"
@@ -90,6 +91,12 @@ type cpuMetricsSnapshot struct {
 	perNUMA         map[string]float64
 }
 
+type cpuAlignmentMetricsSnapshot struct {
+	uncoreCacheAligned float64
+	physicalCPUAligned float64
+	physicalCPUFailed  float64
+}
+
 // readCPUMetrics reads the per-NUMA gauge by gathering the registry rather
 // than through WithLabelValues, which would silently create a missing series:
 // a NUMA node absent from the snapshot means no series exists for it.
@@ -128,16 +135,37 @@ func assertCPUMetrics(t *testing.T, expected cpuMetricsSnapshot) {
 	require.InDeltaMapValues(t, expected.perNUMA, got.perNUMA, delta, "allocation per NUMA node")
 }
 
-func newMetricsTestPolicy(t *testing.T, topo *topology.CPUTopology, numReservedCPUs int, reservedCPUs cpuset.CPUSet, hint *topologymanager.TopologyHint) *staticPolicy {
+func assertCPUsAlignmentMetrics(t *testing.T, scope string, expected cpuAlignmentMetricsSnapshot) {
+	t.Helper()
+	const delta = 0.001
+
+	aligned, err := testutil.GetCounterMetricValue(metrics.ContainerAlignedComputeResources.WithLabelValues(scope, metrics.AlignedPhysicalCPU))
+	require.NoError(t, err)
+	failed, err := testutil.GetCounterMetricValue(metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(scope, metrics.AlignedPhysicalCPU))
+	require.NoError(t, err)
+	uncore, err := testutil.GetCounterMetricValue(metrics.ContainerAlignedComputeResources.WithLabelValues(scope, metrics.AlignedUncoreCache))
+	require.NoError(t, err)
+
+	require.InDelta(t, expected.physicalCPUAligned, aligned, delta, "physical_cpu aligned count")
+	require.InDelta(t, expected.physicalCPUFailed, failed, delta, "physical_cpu failure count")
+	require.InDelta(t, expected.uncoreCacheAligned, uncore, delta, "uncore_cache aligned count")
+}
+
+func newMetricsTestPolicyWithOptions(t *testing.T, topo *topology.CPUTopology, numReservedCPUs int, reservedCPUs cpuset.CPUSet, hint *topologymanager.TopologyHint, opts map[string]string) *staticPolicy {
 	t.Helper()
 	metrics.Register()
 	metrics.CPUManagerAllocationPerNUMA.Reset()
 
 	logger, _ := ktesting.NewTestContext(t)
 	affinity := topologymanager.NewFakeManagerWithHint(logger, hint)
-	policy, err := NewStaticPolicy(logger, topo, numReservedCPUs, reservedCPUs, affinity, nil)
+	policy, err := NewStaticPolicy(logger, topo, numReservedCPUs, reservedCPUs, affinity, opts)
 	require.NoError(t, err)
 	return policy.(*staticPolicy)
+}
+
+func newMetricsTestPolicy(t *testing.T, topo *topology.CPUTopology, numReservedCPUs int, reservedCPUs cpuset.CPUSet, hint *topologymanager.TopologyHint) *staticPolicy {
+	t.Helper()
+	return newMetricsTestPolicyWithOptions(t, topo, numReservedCPUs, reservedCPUs, hint, nil)
 }
 
 func resetCPUMetrics() {
@@ -1070,4 +1098,209 @@ func TestStaticPolicyMetricsResize(t *testing.T) {
 	require.NoError(t, p.Allocate(logger, m.state, scaledDown, &scaledDown.Spec.Containers[0], lifecycle.AddOperation))
 	requireResizeCounters(t, before, resizeCounters{pinningRequests: 1, allocations: 1})
 	assertCPUMetrics(t, allocated)
+}
+
+func TestStaticPolicyMetricsCPUsAlignment(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.PodLevelResources, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.PodLevelResourceManagers, true)
+
+	testCases := []struct {
+		name            string
+		assignedCPUs    cpuset.CPUSet
+		expectedMetrics cpuAlignmentMetricsSnapshot
+		scope           string
+		pod             *v1.Pod
+		readmission     bool
+		expectedErr     error
+	}{
+		{
+			name:            "pod scope, full physical core (2 CPUs) is counted as aligned",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUAligned: 1, uncoreCacheAligned: 1}, // topoDualSocketHT do not set UncoreCacheID, so every successful allocation is uncore aligned.
+			scope:           metrics.AlignScopePod,
+			pod:             makePodWithPodLevelResources("plrm-pod1", "2", "2", "ctn1", "1", "1"),
+		},
+		{
+			name:            "container scope, full physical cores (6 CPUs) are counted as aligned",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUAligned: 1, uncoreCacheAligned: 1},
+			scope:           metrics.AlignScopeContainer,
+			pod:             makePod("pod1", "ctn1", "6", "6"),
+		},
+		{
+			name:            "pod scope, partial physical cores (3 CPUs) fails",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUFailed: 1},
+			scope:           metrics.AlignScopePod,
+			pod:             makePodWithPodLevelResources("plrm-pod1", "3", "3", "ctn1", "1", "1"),
+			expectedErr:     SMTAlignmentError{},
+		},
+		{
+			name:            "container scope, partial physical core (1 CPU) fails",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUFailed: 1},
+			scope:           metrics.AlignScopeContainer,
+			pod:             makePod("pod1", "ctn1", "1", "1"),
+			expectedErr:     SMTAlignmentError{},
+		},
+		{
+			name:            "pod scope, request larger than the free physical cores fails",
+			assignedCPUs:    cpuset.New(2, 3, 4, 5, 8, 9, 10, 11),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUFailed: 1},
+			scope:           metrics.AlignScopePod,
+			pod:             makePodWithPodLevelResources("plrm-pod1", "4", "4", "ctn1", "1", "1"),
+			expectedErr:     SMTAlignmentError{},
+		},
+		{
+			name:            "container scope, full physical core (2 CPUs) is counted as aligned, re-admission enabled",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUAligned: 1, uncoreCacheAligned: 1},
+			scope:           metrics.AlignScopeContainer,
+			pod:             makePod("pod1", "ctn1", "2", "2"),
+			readmission:     true,
+		},
+		{
+			name:            "pod scope, full physical cores (4 CPUs) are counted as aligned, re-admission enabled",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUAligned: 1, uncoreCacheAligned: 1},
+			scope:           metrics.AlignScopePod,
+			pod:             makePodWithPodLevelResources("plrm-pod1", "4", "4", "ctn1", "1", "1"),
+			readmission:     true,
+		},
+		{
+			name:            "pod scope, partial physical core (1 CPUs) fails, re-admission enabled",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUFailed: 1},
+			scope:           metrics.AlignScopePod,
+			pod:             makePodWithPodLevelResources("plrm-pod1", "1", "1", "ctn1", "250m", "250m"),
+			readmission:     true,
+			expectedErr:     SMTAlignmentError{},
+		},
+		{
+			name:            "pod scope, non-SMT error does not count as alignment failure",
+			assignedCPUs:    cpuset.New(),
+			expectedMetrics: cpuAlignmentMetricsSnapshot{},
+			scope:           metrics.AlignScopePod,
+			pod:             makeMultiContainerPodWithOptionsAndPodLevelResources("2", nil, []*containerOptions{{name: "ctn1", request: "2", limit: "2"}, {name: "ctn3", request: "250m", limit: "250m"}}),
+			expectedErr:     &admission.EmptyPodSharedPoolError{},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			hint := &topologymanager.TopologyHint{NUMANodeAffinity: newNUMAAffinity(0), Preferred: true}
+
+			opts := map[string]string{"full-pcpus-only": "true"}
+			p := newMetricsTestPolicyWithOptions(t, topoDualSocketHT, 1, cpuset.New(0), hint, opts)
+
+			st := &mockState{assignments: state.ContainerCPUAssignments{"pod2": {"ctn2": tc.assignedCPUs}}, defaultCPUSet: topoDualSocketHT.CPUDetails.CPUs().Difference(tc.assignedCPUs)}
+			require.NoError(t, p.Start(logger, st))
+
+			allocateAndAssert := func(expected cpuAlignmentMetricsSnapshot) {
+				t.Helper()
+				var (
+					unusedScope string
+					err         error
+				)
+				metrics.ContainerAlignedComputeResources.Reset()
+				metrics.ContainerAlignedComputeResourcesFailure.Reset()
+
+				switch tc.scope {
+				case metrics.AlignScopeContainer:
+					err = p.Allocate(logger, st, tc.pod, &tc.pod.Spec.Containers[0], lifecycle.AddOperation)
+					unusedScope = metrics.AlignScopePod
+				case metrics.AlignScopePod:
+					err = p.AllocatePod(logger, st, tc.pod, lifecycle.AddOperation)
+					unusedScope = metrics.AlignScopeContainer
+				default:
+					t.Fatalf("unknown %s scope", tc.scope)
+				}
+
+				if tc.expectedErr == nil {
+					require.NoError(t, err)
+				} else {
+					require.Equal(t, fmt.Sprintf("%T", tc.expectedErr), fmt.Sprintf("%T", err))
+				}
+				assertCPUsAlignmentMetrics(t, unusedScope, cpuAlignmentMetricsSnapshot{})
+				assertCPUsAlignmentMetrics(t, tc.scope, expected)
+			}
+
+			allocateAndAssert(tc.expectedMetrics)
+
+			if tc.readmission {
+				// Emulate a kubelet restart: counters are lost, allocation is restored from state;
+				// uncoreCacheAligned = 0, because on re-admission only physical_cpu is counted.
+				tc.expectedMetrics.uncoreCacheAligned = 0
+				allocateAndAssert(tc.expectedMetrics)
+			}
+		})
+	}
+}
+
+func TestStaticPolicyMetricsCPUsAlignmentResize(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.InPlacePodVerticalScalingExclusiveCPUs, true)
+
+	testCases := []struct {
+		name            string
+		allocated       cpuMetricsSnapshot
+		baselineCPUs    string
+		resizedCPUs     string
+		expectedMetrics cpuAlignmentMetricsSnapshot
+		expectedErr     error
+	}{
+		{
+			name:            "resize to full physical cores (4 CPUs) is counted as aligned",
+			baselineCPUs:    "2",
+			resizedCPUs:     "4",
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUAligned: 1, uncoreCacheAligned: 1}, // topoSingleSocketHT do not set UncoreCacheID, so every successful allocation is uncore aligned.
+			allocated:       cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}},
+		},
+		{
+			name:            "resize to a partial physical cores (3 CPUs) fails",
+			baselineCPUs:    "2",
+			resizedCPUs:     "3",
+			expectedMetrics: cpuAlignmentMetricsSnapshot{physicalCPUFailed: 1},
+			expectedErr:     SMTAlignmentError{},
+			allocated:       cpuMetricsSnapshot{exclusiveCPUs: 2, sharedPoolMilli: 5000, perNUMA: map[string]float64{"0": 2}},
+		},
+		{
+			name:            "resize below the baseline fails, non-SMT error does not count as alignment failure",
+			baselineCPUs:    "4",
+			resizedCPUs:     "2",
+			expectedMetrics: cpuAlignmentMetricsSnapshot{},
+			expectedErr:     resizeFeasibilityError{},
+			allocated:       cpuMetricsSnapshot{exclusiveCPUs: 4, sharedPoolMilli: 3000, perNUMA: map[string]float64{"0": 4}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+
+			opts := map[string]string{"full-pcpus-only": "true"}
+			p := newMetricsTestPolicyWithOptions(t, topoSingleSocketHT, 1, cpuset.New(0), nil, opts)
+
+			st := state.NewMemoryState(logger)
+			require.NoError(t, p.Start(logger, st))
+
+			pod := makePod("pod1", "ctn1", tc.baselineCPUs, tc.baselineCPUs)
+			require.NoError(t, p.Allocate(logger, st, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+
+			// Emulate a kubelet restart: counters are lost, resize was admitted but not
+			// committed => spec has the resized CPUs, the state still holds the baseline assignment.
+			metrics.ContainerAlignedComputeResources.Reset()
+			metrics.ContainerAlignedComputeResourcesFailure.Reset()
+			resizedPod := makePod("pod1", "ctn1", tc.resizedCPUs, tc.resizedCPUs)
+
+			err := p.Allocate(logger, st, resizedPod, &resizedPod.Spec.Containers[0], lifecycle.AddOperation)
+			if tc.expectedErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, fmt.Sprintf("%T", tc.expectedErr), fmt.Sprintf("%T", err))
+			}
+
+			assertCPUsAlignmentMetrics(t, metrics.AlignScopeContainer, tc.expectedMetrics)
+			assertCPUsAlignmentMetrics(t, metrics.AlignScopePod, cpuAlignmentMetricsSnapshot{})
+			assertCPUMetrics(t, tc.allocated)
+		})
+	}
 }
