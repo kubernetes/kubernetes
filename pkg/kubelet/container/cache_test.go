@@ -17,6 +17,7 @@ limitations under the License.
 package container
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"testing"
@@ -216,7 +217,6 @@ func TestRegisterNotification(t *testing.T) {
 }
 
 func TestGetNewerThan(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	podID := types.UID("test-pod")
 	status := &PodStatus{ID: podID}
 
@@ -256,6 +256,7 @@ func TestGetNewerThan(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				tCtx := ktesting.Init(t)
 				initial := time.Now()
 				minTime := initial.Add(10 * time.Second)
 
@@ -298,6 +299,76 @@ func TestGetNewerThan(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestGetNewerThanCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		deadline        bool
+		otherSubscriber bool
+	}{
+		{name: "cancel last subscriber"},
+		{name: "cancel one subscriber", otherSubscriber: true},
+		{name: "deadline", deadline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newTestCache()
+				podID := types.UID("test-pod")
+				minTime := time.Now()
+				defer c.UpdateTime(minTime.Add(time.Hour))
+				ctx, cancel := context.WithCancel(context.Background())
+				wantErr := context.Canceled
+				if tc.deadline {
+					cancel()
+					ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+					wantErr = context.DeadlineExceeded
+				}
+				defer cancel()
+
+				var other chan *data
+				if tc.otherSubscriber {
+					other = c.subscribe(podID, minTime)
+				}
+				type cacheResult struct {
+					status *PodStatus
+					err    error
+				}
+				result := make(chan cacheResult, 1)
+				go func() {
+					status, err := c.GetNewerThan(ctx, podID, minTime)
+					result <- cacheResult{status: status, err: err}
+				}()
+				requireBlocked(t, result, "Waiting for fresh status")
+				if tc.deadline {
+					time.Sleep(time.Second)
+				} else {
+					cancel()
+				}
+				got := requireUnblocked(t, result, "Cancelled cache wait")
+				assert.Nil(t, got.status)
+				assert.ErrorIs(t, got.err, wantErr)
+				if tc.otherSubscriber {
+					assert.Len(t, c.subscribers[podID], 1, "cancellation must remove only its own subscription")
+					c.UpdateTime(minTime.Add(time.Second))
+					assert.Equal(t, podID, requireUnblocked(t, other, "Remaining subscriber").status.ID)
+				}
+				assert.Empty(t, c.subscribers)
+			})
+		})
+	}
+}
+
+func TestGetNewerThanAlreadyCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := newTestCache()
+	minTime := time.Now()
+	c.UpdateTime(minTime.Add(time.Second))
+	status, err := c.GetNewerThan(ctx, types.UID("test-pod"), minTime)
+	assert.Nil(t, status)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, c.subscribers)
 }
 
 func requireBlocked[T any](t *testing.T, ch <-chan T, msg string) {
