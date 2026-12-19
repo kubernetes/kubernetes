@@ -303,6 +303,21 @@ func TestPatch(t *testing.T) {
 			patchType:             types.MergePatchType,
 			patchBytes:            []byte(`{ "spec": { "foo": "baz" } }`),
 			expectedPatchedObject: newUnstructuredWithSpec(map[string]interface{}{"foo": "baz"}),
+		}, {
+			// https://github.com/kubernetes/kubernetes/issues/133549
+			name: "apply patch updates an unstructured field and keeps untouched fields",
+			object: func() runtime.Object {
+				obj := newUnstructuredWithSpec(map[string]interface{}{"foo": "bar", "keep": "yes"})
+				obj.SetLabels(map[string]string{"app": "demo"})
+				return obj
+			}(),
+			patchType:  types.ApplyPatchType,
+			patchBytes: []byte(`{"apiVersion":"testgroup/testversion","kind":"TestKind","metadata":{"name":"testname","namespace":"testns"},"spec":{"foo":"baz"}}`),
+			expectedPatchedObject: func() runtime.Object {
+				obj := newUnstructuredWithSpec(map[string]interface{}{"foo": "baz", "keep": "yes"})
+				obj.SetLabels(map[string]string{"app": "demo"})
+				return obj
+			}(),
 		},
 		// TODO: Add tests for strategic merge using v1.Pod for example to ensure the test cases
 		// demonstrate expected use cases.
