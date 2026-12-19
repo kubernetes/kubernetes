@@ -55,6 +55,7 @@ type ServerRunOptions struct {
 	ExternalHost                 string
 	MaxRequestsInFlight          int
 	MaxMutatingRequestsInFlight  int
+	MaxListRequestSeats          uint64
 	RequestTimeout               time.Duration
 	GoawayChance                 float64
 	LivezGracePeriod             time.Duration
@@ -156,6 +157,7 @@ func (s *ServerRunOptions) ApplyTo(c *server.Config) error {
 	c.ExternalAddress = s.ExternalHost
 	c.MaxRequestsInFlight = s.MaxRequestsInFlight
 	c.MaxMutatingRequestsInFlight = s.MaxMutatingRequestsInFlight
+	c.MaxListRequestSeats = s.MaxListRequestSeats
 	c.LivezGracePeriod = s.LivezGracePeriod
 	c.RequestTimeout = s.RequestTimeout
 	c.GoawayChance = s.GoawayChance
@@ -364,6 +366,9 @@ func (s *ServerRunOptions) AddUniversalFlags(fs *pflag.FlagSet) {
 
 	fs.StringVar(&s.ExternalHost, "external-hostname", s.ExternalHost,
 		"The hostname to use when generating externalized URLs for this master (e.g. Swagger API Docs or OpenID Discovery).")
+
+	fs.Uint64Var(&s.MaxListRequestSeats, "max-list-request-seats", s.MaxListRequestSeats,
+		"Maximum seats estimated for a list request by API Priority and Fairness. Zero uses the built-in default.")
 
 	fs.IntVar(&s.MaxRequestsInFlight, "max-requests-inflight", s.MaxRequestsInFlight, ""+
 		"This and --max-mutating-requests-inflight are summed to determine the server's total concurrency limit "+
