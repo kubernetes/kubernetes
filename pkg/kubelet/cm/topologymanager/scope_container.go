@@ -82,12 +82,39 @@ func (s *containerScope) Admit(ctx context.Context, pod *v1.Pod, operation lifec
 			return admission.GetPodAdmitResult(err)
 		}
 
-		if IsAlignmentGuaranteed(s.policy) {
-			logger.V(4).Info("Resource alignment at container scope guaranteed", "pod", klog.KObj(pod))
-			metrics.ContainerAlignedComputeResources.WithLabelValues(metrics.AlignScopeContainer, metrics.AlignedNUMANode).Inc()
+		// An update is counted once it is committed, see CompleteAdmit.
+		if operation != lifecycle.UpdateOperation {
+			s.updateSuccessMetrics(logger, pod, container)
 		}
 	}
 	return admission.GetPodAdmitResult(nil)
+}
+
+// CompleteAdmit completes the admission of the pod in the hint providers, see
+// scope.CompleteAdmit, and counts the aligned containers of an update that was
+// admitted. Admit does not count them: an update admitted by the Topology
+// Manager can still be rejected by a later admit handler, and it is then
+// retried, so it would be counted on every retry without being allocated.
+// Every container of the pod is counted, as when the pod is added, because
+// Admit aligned all of them again.
+func (s *containerScope) CompleteAdmit(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, result lifecycle.AdmitResult) {
+	s.scope.CompleteAdmit(ctx, pod, operation, result)
+
+	if operation != lifecycle.UpdateOperation || result != lifecycle.AdmitSuccess {
+		return
+	}
+	logger := klog.FromContext(ctx)
+	for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
+		s.updateSuccessMetrics(logger, pod, container)
+	}
+}
+
+func (s *containerScope) updateSuccessMetrics(logger klog.Logger, pod *v1.Pod, container *v1.Container) {
+	if IsAlignmentGuaranteed(s.policy) {
+		// Increment success metric only if alignment was guaranteed.
+		logger.V(4).Info("Resource alignment at container scope guaranteed", "pod", klog.KObj(pod), "containerName", container.Name)
+		metrics.ContainerAlignedComputeResources.WithLabelValues(metrics.AlignScopeContainer, metrics.AlignedNUMANode).Inc()
+	}
 }
 
 func (s *containerScope) accumulateProvidersHints(logger klog.Logger, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) []map[string][]TopologyHint {

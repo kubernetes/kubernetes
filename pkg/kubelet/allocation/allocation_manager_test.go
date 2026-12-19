@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -52,6 +53,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager"
+	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
@@ -3695,6 +3697,115 @@ func TestRetryPendingResizesAdmitTransaction(t *testing.T) {
 			} else if assert.NotNil(t, inProgress, "PodResizeInProgress condition") {
 				assert.Equal(t, *tc.expectInProgress, inProgress.Reason, "PodResizeInProgress reason")
 			}
+		})
+	}
+}
+
+// getNUMAAlignedResourcesCounter returns container_aligned_compute_resources_count of the Topology Manager
+// scope.
+func getNUMAAlignedResourcesCounter(t *testing.T, scope string) float64 {
+	t.Helper()
+	value, err := testutil.GetCounterMetricValue(metrics.ContainerAlignedComputeResources.WithLabelValues(scope, metrics.AlignedNUMANode))
+	require.NoError(t, err)
+	return value
+}
+
+// getTopologyManagerAdmissionRequestsCounter returns topology_manager_admission_requests_total.
+func getTopologyManagerAdmissionRequestsCounter(t *testing.T) float64 {
+	t.Helper()
+	value, err := testutil.GetCounterMetricValue(metrics.TopologyManagerAdmissionRequestsTotal)
+	require.NoError(t, err)
+	return value
+}
+
+// TestRetryPendingResizesTopologyManagerAlignmentMetric checks that a resize deferred by an admit handler
+// that runs after the Topology Manager, as the predicate admit handler does, is not counted in
+// container_aligned_compute_resources_count, however many times it is retried, and that it is counted
+// once when it is admitted.
+func TestRetryPendingResizesTopologyManagerAlignmentMetric(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("InPlacePodVerticalScaling is not currently supported for Windows")
+	}
+	// An unregistered metric silently discards every update and always reads back zero.
+	metrics.Register()
+
+	// The counters are floats, so they are compared with a tolerance.
+	const delta = 0.001
+	halfCPU := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")}}
+	oneCPU := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}}
+
+	tests := []struct {
+		scope string
+		// expectedAligned is the count of the aligned resources of the pod: its containers in the
+		// container scope, the pod in the pod scope.
+		expectedAligned float64
+	}{
+		{scope: topologymanager.ContainerTopologyScope, expectedAligned: 3},
+		{scope: topologymanager.PodTopologyScope, expectedAligned: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.scope+" scope", func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "1111", Name: "pod", Namespace: "ns", Generation: 1},
+				Spec: v1.PodSpec{
+					InitContainers: []v1.Container{{Name: "init", Image: "i1", Resources: halfCPU}},
+					Containers: []v1.Container{
+						{Name: "c1", Image: "i1", Resources: halfCPU},
+						{Name: "c2", Image: "i1", Resources: halfCPU},
+					},
+				},
+			}
+			allocatedPod := pod.DeepCopy()
+			// The resize changes one container only.
+			pod.Spec.Containers[0].Resources = oneCPU
+
+			allocationManager := makeAllocationManager(t, &containertest.FakeRuntime{}, []*v1.Pod{pod}, nil)
+			require.NoError(t, allocationManager.SetAllocatedPod(logger, allocatedPod))
+
+			// Without hint providers, the single-numa-node policy admits every pod.
+			topologyManager, err := topologymanager.NewManager(logger, []cadvisorapi.Node{{Id: 0}, {Id: 1}},
+				topologymanager.PolicySingleNumaNode, tc.scope, nil)
+			require.NoError(t, err)
+			outOfCPU := true
+			rejecting := &testPodAdmitHandler{
+				admitFunc: func(*lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
+					if !outOfCPU {
+						return lifecycle.PodAdmitResult{Admit: true}
+					}
+					return lifecycle.PodAdmitResult{Admit: false, Reason: lifecycle.OutOfCPU, Message: "rejected by the test", RejectionType: lifecycle.RejectionResourceShortage}
+				},
+			}
+			allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{topologyManager, rejecting})
+
+			expectedAligned := getNUMAAlignedResourcesCounter(t, tc.scope)
+			expectedRequests := getTopologyManagerAdmissionRequestsCounter(t)
+
+			// The resize is deferred, and it is retried.
+			allocationManager.PushPendingAllocation(logger, pod.UID)
+			for range 3 {
+				allocationManager.RetryPendingAllocations(tCtx, TriggerReasonPodUpdated)
+				require.True(t, allocationManager.HasPendingAllocations(), "the resize must stay pending")
+				// The Topology Manager admits the resize on every retry.
+				expectedRequests++
+				require.InDelta(t, expectedRequests, getTopologyManagerAdmissionRequestsCounter(t), delta, "Topology Manager admission requests after a retry of the deferred resize")
+				require.InDelta(t, expectedAligned, getNUMAAlignedResourcesCounter(t, tc.scope), delta, "aligned resources after a retry of the deferred resize")
+			}
+
+			// The resize is admitted.
+			outOfCPU = false
+			allocationManager.RetryPendingAllocations(tCtx, TriggerReasonPodUpdated)
+			require.False(t, allocationManager.HasPendingAllocations(), "the resize must be admitted")
+			expectedRequests++
+			require.InDelta(t, expectedRequests, getTopologyManagerAdmissionRequestsCounter(t), delta, "Topology Manager admission requests after the resize was admitted")
+			expectedAligned += tc.expectedAligned
+			require.InDelta(t, expectedAligned, getNUMAAlignedResourcesCounter(t, tc.scope), delta, "aligned resources after the resize was admitted")
+
+			// Nothing is pending anymore, so the Topology Manager is not asked again.
+			allocationManager.RetryPendingAllocations(tCtx, TriggerReasonPodUpdated)
+			require.InDelta(t, expectedRequests, getTopologyManagerAdmissionRequestsCounter(t), delta, "Topology Manager admission requests after a retry with nothing pending")
+			require.InDelta(t, expectedAligned, getNUMAAlignedResourcesCounter(t, tc.scope), delta, "aligned resources after a retry with nothing pending")
 		})
 	}
 }

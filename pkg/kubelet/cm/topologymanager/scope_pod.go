@@ -82,7 +82,10 @@ func (s *podScope) admitUsingContainerResources(ctx context.Context, pod *v1.Pod
 		}
 	}
 
-	s.updateSuccessMetrics(logger, pod)
+	// An update is counted once it is committed, see CompleteAdmit.
+	if operation != lifecycle.UpdateOperation {
+		s.updateSuccessMetrics(logger, pod)
+	}
 	return admission.GetPodAdmitResult(nil)
 }
 
@@ -115,7 +118,10 @@ func (s *podScope) admitUsingPodResources(ctx context.Context, pod *v1.Pod, oper
 		return admission.GetPodAdmitResult(err)
 	}
 
-	s.updateSuccessMetrics(logger, pod)
+	// An update is counted once it is committed, see CompleteAdmit.
+	if operation != lifecycle.UpdateOperation {
+		s.updateSuccessMetrics(logger, pod)
+	}
 	return admission.GetPodAdmitResult(nil)
 }
 
@@ -133,6 +139,20 @@ func (s *podScope) checkAffinity(logger klog.Logger, pod *v1.Pod, operation life
 		return TopologyHint{}, false
 	}
 	return bestHint, true
+}
+
+// CompleteAdmit completes the admission of the pod in the hint providers, see
+// scope.CompleteAdmit, and counts the aligned pod of an update that was
+// admitted. Admit does not count it: an update admitted by the Topology
+// Manager can still be rejected by a later admit handler, and it is then
+// retried, so it would be counted on every retry without being allocated.
+func (s *podScope) CompleteAdmit(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, result lifecycle.AdmitResult) {
+	s.scope.CompleteAdmit(ctx, pod, operation, result)
+
+	if operation != lifecycle.UpdateOperation || result != lifecycle.AdmitSuccess {
+		return
+	}
+	s.updateSuccessMetrics(klog.FromContext(ctx), pod)
 }
 
 func (s *podScope) updateSuccessMetrics(logger klog.Logger, pod *v1.Pod) {
