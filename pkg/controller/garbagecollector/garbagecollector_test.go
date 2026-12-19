@@ -752,6 +752,19 @@ func TestDeleteOwnerRefPatch(t *testing.T) {
 	}
 }
 
+func TestHasUIDCollision(t *testing.T) {
+	solid := []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: "solid-owner", UID: "shared-uid"}}
+	danglingSameUID := []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "dangling-owner", UID: "shared-uid"}}
+	danglingOtherUID := []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "other-owner", UID: "other-uid"}}
+
+	if !hasUIDCollision(solid, danglingSameUID) {
+		t.Errorf("expected UID collision when solid and dangling share UID")
+	}
+	if hasUIDCollision(solid, danglingOtherUID) {
+		t.Errorf("expected no UID collision when UIDs differ")
+	}
+}
+
 func TestUnblockOwnerReference(t *testing.T) {
 	trueVar := true
 	falseVar := false

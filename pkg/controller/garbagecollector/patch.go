@@ -122,6 +122,25 @@ func (gc *GarbageCollector) deleteOwnerRefJSONMergePatch(item *node, ownerUIDs .
 	return json.Marshal(objectForPatch{expectedObjectMeta})
 }
 
+// Returns JSON merge patch that removes only the ownerReferences matching the
+// given (APIVersion, Kind, Name, UID) coordinates.
+func (gc *GarbageCollector) deleteOwnerRefsJSONMergePatch(item *node, refsToDelete ...metav1.OwnerReference) ([]byte, error) {
+	accessor, err := gc.getMetadata(item.identity.APIVersion, item.identity.Kind, item.identity.Namespace, item.identity.Name)
+	if err != nil {
+		return nil, err
+	}
+	expectedObjectMeta := ObjectMetaForPatch{}
+	expectedObjectMeta.ResourceVersion = accessor.GetResourceVersion()
+	for _, ref := range accessor.GetOwnerReferences() {
+		if !slices.ContainsFunc(refsToDelete, func(d metav1.OwnerReference) bool {
+			return ref.APIVersion == d.APIVersion && ref.Kind == d.Kind && ref.Name == d.Name && ref.UID == d.UID
+		}) {
+			expectedObjectMeta.OwnerReferences = append(expectedObjectMeta.OwnerReferences, ref)
+		}
+	}
+	return json.Marshal(objectForPatch{expectedObjectMeta})
+}
+
 // Generate a patch that unsets the BlockOwnerDeletion field of all
 // ownerReferences of node.
 func (n *node) unblockOwnerReferencesStrategicMergePatch() ([]byte, error) {
