@@ -1749,3 +1749,21 @@ func verifyEventEmitted(t *testing.T, dc *disruptionController, expectedEvent st
 		}
 	}
 }
+
+func TestZeroMaxUnavailableForJobs(t *testing.T) {
+	controller := true
+	pods := []*v1.Pod{
+		{ObjectMeta: metav1.ObjectMeta{Name: "first", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "first", Controller: &controller}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "second", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "second", Controller: &controller}}}},
+	}
+	zero := intstr.FromInt32(0)
+	pdb := &policy.PodDisruptionBudget{Spec: policy.PodDisruptionBudgetSpec{MaxUnavailable: &zero}}
+	dc := &DisruptionController{}
+	expected, healthy, unmanaged, err := dc.getExpectedPodCount(t.Context(), pdb, pods)
+	if err != nil || expected != 2 || healthy != 2 || len(unmanaged) != 0 {
+		t.Fatalf("expected count 2 and desired healthy 2, got %d, %d, %v, %v", expected, healthy, unmanaged, err)
+	}
+	if allPodsControlledByJobs(append(pods, &v1.Pod{})) {
+		t.Fatal("uncontrolled pods must use the regular scale calculation")
+	}
+}
