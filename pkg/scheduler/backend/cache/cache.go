@@ -47,7 +47,7 @@ var (
 // "ctx" is the context that would close the background goroutine.
 func New(ctx context.Context, apiDispatcher fwk.APIDispatcher, genericWorkloadEnabled, compositePodGroupEnabled bool) Cache {
 	cache := newCache(ctx, updateMetricsPeriod, apiDispatcher, genericWorkloadEnabled, compositePodGroupEnabled)
-	cache.run()
+	cache.run(ctx)
 	return cache
 }
 
@@ -61,7 +61,6 @@ type nodeInfoListItem struct {
 }
 
 type cacheImpl struct {
-	stop   <-chan struct{}
 	period time.Duration
 
 	// This mutex guards all fields within this cache struct.
@@ -106,7 +105,6 @@ func newCache(ctx context.Context, period time.Duration, apiDispatcher fwk.APIDi
 	logger := klog.FromContext(ctx)
 	return &cacheImpl{
 		period: period,
-		stop:   ctx.Done(),
 
 		nodes:                    make(map[string]*nodeInfoListItem),
 		nodeTree:                 newNodeTree(logger, nil),
@@ -858,8 +856,8 @@ func (cache *cacheImpl) removeNodeImageStates(node *v1.Node) {
 	}
 }
 
-func (cache *cacheImpl) run() {
-	go wait.Until(cache.updateMetrics, cache.period, cache.stop)
+func (cache *cacheImpl) run(ctx context.Context) {
+	go wait.UntilWithContext(ctx, func(context.Context) { cache.updateMetrics() }, cache.period)
 }
 
 // updateMetrics updates cache size metric values for pods, assumed pods, and nodes
