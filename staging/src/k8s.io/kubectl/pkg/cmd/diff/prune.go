@@ -19,6 +19,7 @@ package diff
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -32,6 +33,7 @@ import (
 )
 
 type tracker struct {
+	mu                sync.Mutex
 	visitedUids       sets.Set[types.UID]
 	visitedNamespaces sets.Set[string]
 }
@@ -124,6 +126,9 @@ func (p *pruner) prune(tracker *tracker, namespace string, mapping *meta.RESTMap
 
 // MarkVisited marks visited namespaces and uids
 func (t *tracker) MarkVisited(info *resource.Info) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if info.Namespaced() {
 		t.visitedNamespaces.Insert(info.Namespace)
 	}
