@@ -4161,6 +4161,170 @@ func TestSuspendJobWithZeroCompletions(t *testing.T) {
 	}
 }
 
+// TestSuspendedJobFinishesWhenTerminatingPodTerminates verifies that a Job
+// suspended while a Pod is already terminating still reaches Failed or Complete
+// when that Pod terminates, even though status.startTime was cleared on suspend.
+func TestSuspendedJobFinishesWhenTerminatingPodTerminates(t *testing.T) {
+	t.Cleanup(setDurationDuringTest(&jobcontroller.SyncJobBatchPeriod, fastSyncJobBatchPeriod))
+
+	testCases := map[string]struct {
+		backoffLimit     int32
+		podFailurePolicy *batchv1.PodFailurePolicy
+		podPhase         v1.PodPhase
+		podExitCode      int32
+		wantConditions   []batchv1.JobConditionType
+		wantReason       string
+	}{
+		"pod fails and exceeds backoffLimit": {
+			backoffLimit:   0,
+			podPhase:       v1.PodFailed,
+			wantConditions: []batchv1.JobConditionType{batchv1.JobFailureTarget, batchv1.JobFailed},
+			wantReason:     batchv1.JobReasonBackoffLimitExceeded,
+		},
+		"pod fails and matches PodFailurePolicy FailJob rule": {
+			backoffLimit: 3,
+			podFailurePolicy: &batchv1.PodFailurePolicy{
+				Rules: []batchv1.PodFailurePolicyRule{
+					{
+						Action: batchv1.PodFailurePolicyActionFailJob,
+						OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+							Operator: batchv1.PodFailurePolicyOnExitCodesOpIn,
+							Values:   []int32{42},
+						},
+					},
+				},
+			},
+			podPhase:       v1.PodFailed,
+			podExitCode:    42,
+			wantConditions: []batchv1.JobConditionType{batchv1.JobFailureTarget, batchv1.JobFailed},
+			wantReason:     batchv1.JobReasonPodFailurePolicy,
+		},
+		"pod succeeds and reaches completions": {
+			backoffLimit:   0,
+			podPhase:       v1.PodSucceeded,
+			wantConditions: []batchv1.JobConditionType{batchv1.JobSuccessCriteriaMet, batchv1.JobComplete},
+			wantReason:     batchv1.JobReasonCompletionsReached,
+		},
+	}
+
+	closeFn, restConfig, clientSet, ns := setup(t, "suspended-job-terminating-pod")
+	t.Cleanup(closeFn)
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := startJobControllerAndWaitForCaches(t, restConfig)
+			t.Cleanup(cancel)
+
+			jobObj, err := createJobWithDefaults(ctx, clientSet, ns.Name, &batchv1.Job{
+				Spec: batchv1.JobSpec{
+					Parallelism:          ptr.To[int32](1),
+					Completions:          ptr.To[int32](1),
+					BackoffLimit:         ptr.To(tc.backoffLimit),
+					PodReplacementPolicy: ptr.To(batchv1.Failed),
+					PodFailurePolicy:     tc.podFailurePolicy,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Failed to create Job: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := cleanUp(ctx, clientSet, jobObj, []string{batchv1.JobTrackingFinalizer}); err != nil {
+					t.Errorf("Failed cleanup: %v", err)
+				}
+			})
+
+			validateJobPodsStatus(ctx, t, clientSet, jobObj, "", podsByStatus{
+				Active:      1,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+			})
+
+			// Delete the Pod externally so it stays terminating with the tracking finalizer.
+			pods, err := getJobPods(ctx, t, clientSet, jobObj, func(v1.PodStatus) bool { return true })
+			if err != nil {
+				t.Fatalf("Failed to list Job Pods: %v", err)
+			}
+			for _, pod := range pods {
+				if err := clientSet.CoreV1().Pods(ns.Name).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatalf("Failed to delete Pod %s: %v", pod.Name, err)
+				}
+			}
+			validateJobsPodsStatusOnly(ctx, t, clientSet, jobObj, "", podsByStatus{
+				Active:      0,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](1),
+			})
+
+			// Suspend the Job while the Pod is still terminating; status.startTime is cleared.
+			jobClient := clientSet.BatchV1().Jobs(ns.Name)
+			if _, err := updateJob(ctx, jobClient, jobObj.Name, func(j *batchv1.Job) {
+				j.Spec.Suspend = ptr.To(true)
+			}); err != nil {
+				t.Fatalf("Failed to suspend Job: %v", err)
+			}
+			validateJobCondition(ctx, t, clientSet, jobObj, batchv1.JobSuspended)
+
+			gotJob, err := jobClient.Get(ctx, jobObj.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Failed to get suspended Job: %v", err)
+			}
+			if gotJob.Status.StartTime != nil {
+				t.Fatalf("Expected status.startTime to be cleared when suspended, got %v", gotJob.Status.StartTime)
+			}
+
+			// Transition the terminating Pod to its terminal phase.
+			if _, err := updateJobPodsStatus(ctx, clientSet, jobObj, func(p *v1.Pod) bool {
+				if p.DeletionTimestamp == nil {
+					return false
+				}
+				p.Status.Phase = tc.podPhase
+				p.Status.ContainerStatuses = []v1.ContainerStatus{
+					{
+						Name: "foo",
+						State: v1.ContainerState{
+							Terminated: &v1.ContainerStateTerminated{
+								ExitCode:   tc.podExitCode,
+								FinishedAt: metav1.Now(),
+							},
+						},
+					},
+				}
+				return true
+			}, 1); err != nil {
+				t.Fatalf("Failed to update terminating Pod status: %v", err)
+			}
+
+			for _, cond := range tc.wantConditions {
+				validateJobCondition(ctx, t, clientSet, jobObj, cond)
+			}
+
+			gotJob, err = jobClient.Get(ctx, jobObj.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Failed to get finished Job: %v", err)
+			}
+			if gotJob.Status.StartTime != nil {
+				t.Errorf("Expected status.startTime to remain nil, got %v", gotJob.Status.StartTime)
+			}
+			lastCond := tc.wantConditions[len(tc.wantConditions)-1]
+			if lastCond == batchv1.JobComplete && gotJob.Status.CompletionTime == nil {
+				t.Errorf("Expected status.completionTime to be set when Complete")
+			}
+			found := false
+			for _, c := range gotJob.Status.Conditions {
+				if c.Type == lastCond && c.Status == v1.ConditionTrue {
+					found = true
+					if c.Reason != tc.wantReason {
+						t.Errorf("Condition %s reason = %q, want %q", lastCond, c.Reason, tc.wantReason)
+					}
+				}
+			}
+			if !found {
+				t.Errorf("Expected condition %s=True on Job, got conditions: %+v", lastCond, gotJob.Status.Conditions)
+			}
+		})
+	}
+}
+
 func TestSuspendJobControllerRestart(t *testing.T) {
 	closeFn, restConfig, clientSet, ns := setup(t, "suspend")
 	t.Cleanup(closeFn)

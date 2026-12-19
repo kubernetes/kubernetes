@@ -356,7 +356,7 @@ func getStatusValidationOptions(newJob, oldJob *batch.Job) batchvalidation.JobSt
 	isUncountedTerminatedPodsChanged := !apiequality.Semantic.DeepEqual(oldJob.Status.UncountedTerminatedPods, newJob.Status.UncountedTerminatedPods)
 	isReadyChanged := !ptr.Equal(oldJob.Status.Ready, newJob.Status.Ready)
 	isTerminatingChanged := !ptr.Equal(oldJob.Status.Terminating, newJob.Status.Terminating)
-	isSuspendedWithZeroCompletions := ptr.Equal(newJob.Spec.Suspend, new(true)) && ptr.Equal(newJob.Spec.Completions, ptr.To[int32](0))
+	isSuspended := ptr.Deref(newJob.Spec.Suspend, false)
 	// Detect job resume via condition changes (JobSuspended: True -> False)
 	// This handles the case where the controller updates status after the user has already
 	// changed spec.suspend=false, which is the scenario from https://github.com/kubernetes/kubernetes/issues/134521
@@ -377,7 +377,10 @@ func getStatusValidationOptions(newJob, oldJob *batch.Job) batchvalidation.JobSt
 		RejectFailedJobWithoutFailureTarget:          isJobFailedChanged || isFailedIndexesChanged,
 		RejectCompleteJobWithoutSuccessCriteriaMet:   isJobCompleteChanged || isJobSuccessCriteriaMetChanged,
 		RejectFinishedJobWithActivePods:              isJobFinishedChanged || isActiveChanged,
-		RejectFinishedJobWithoutStartTime:            (isJobFinishedChanged || isStartTimeChanged) && !isSuspendedWithZeroCompletions,
+		// A suspended Job may have startTime unset (never started, or cleared upon
+		// suspension) when transitioning to a finished state, while clearing startTime
+		// on a finished Job remains rejected.
+		RejectFinishedJobWithoutStartTime:            (isJobFinishedChanged && !isSuspended) || isStartTimeChanged,
 		RejectFinishedJobWithUncountedTerminatedPods: isJobFinishedChanged || isUncountedTerminatedPodsChanged,
 		RejectStartTimeUpdateForUnsuspendedJob:       isStartTimeChanged && !isJobResuming,
 		RejectCompletionTimeBeforeStartTime:          isStartTimeChanged || isCompletionTimeChanged,
