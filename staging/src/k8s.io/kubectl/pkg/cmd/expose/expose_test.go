@@ -17,11 +17,15 @@ limitations under the License.
 package expose
 
 import (
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,6 +35,7 @@ import (
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/client-go/rest/fake"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/scheme"
 )
 
@@ -675,6 +680,127 @@ func TestRunExposeService(t *testing.T) {
 
 			if !strings.Contains(out, test.expected) {
 				t.Errorf("%s: Unexpected output! Expected\n%s\ngot\n%s", test.name, test.expected, out)
+			}
+		})
+	}
+}
+
+func TestRunExposeFromFileUsesObjectNamespace(t *testing.T) {
+	deployment := func(name, namespace string) string {
+		labels := map[string]string{"app": name}
+		return runtime.EncodeOrDie(scheme.DefaultJSONEncoder(), &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{
+						Name:  name,
+						Image: "nginx",
+						Ports: []corev1.ContainerPort{{ContainerPort: 8080}},
+					}}},
+				},
+			},
+		})
+	}
+
+	tests := []struct {
+		name          string
+		manifests     []string // each is written to its own file and passed with -f
+		namespace     string   // value of -n; empty means the flag is not set
+		flags         map[string]string
+		wantRequests  []string
+		wantOutput    string
+		wantNotOutput string
+		wantErr       string
+	}{
+		{
+			name:         "object namespace differs from CLI namespace",
+			manifests:    []string{deployment("web", "team-a")},
+			wantRequests: []string{"POST /namespaces/team-a/services"},
+			wantOutput:   "service/web exposed",
+		},
+		{
+			name:       "object namespace differs from CLI namespace, dry-run client",
+			manifests:  []string{deployment("web", "team-a")},
+			flags:      map[string]string{"dry-run": "client", "output": "yaml"},
+			wantOutput: "namespace: team-a",
+		},
+		{
+			name:         "object without namespace uses CLI namespace",
+			manifests:    []string{deployment("web", "")},
+			wantRequests: []string{"POST /namespaces/default/services"},
+			wantOutput:   "service/web exposed",
+		},
+		{
+			name:          "object without namespace, dry-run client prints no namespace",
+			manifests:     []string{deployment("web", "")},
+			flags:         map[string]string{"dry-run": "client", "output": "yaml"},
+			wantOutput:    "name: web",
+			wantNotOutput: "namespace:",
+		},
+		{
+			name:         "objects in different namespaces",
+			manifests:    []string{deployment("web", "team-a"), deployment("api", "team-b")},
+			wantRequests: []string{"POST /namespaces/team-a/services", "POST /namespaces/team-b/services"},
+		},
+		{
+			name:      "-n conflicting with object namespace is rejected",
+			manifests: []string{deployment("web", "team-a")},
+			namespace: "dev",
+			wantErr:   `the namespace from the provided object "team-a" does not match the namespace "dev"`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var gotErr string
+			cmdutil.BehaviorOnFatal(func(msg string, _ int) { gotErr = msg })
+			defer cmdutil.DefaultBehaviorOnFatal()
+
+			// WithNamespace behaves like -n, which would hide a mismatch between the CLI and object namespaces.
+			tf := cmdtesting.NewTestFactory()
+			if test.namespace != "" {
+				tf = tf.WithNamespace(test.namespace)
+			}
+			defer tf.Cleanup()
+
+			codec := runtime.NewCodec(scheme.DefaultJSONEncoder(), scheme.Codecs.UniversalDecoder(scheme.Scheme.PrioritizedVersionsAllGroups()...))
+			var requests []string
+			tf.Client = &fake.RESTClient{
+				GroupVersion:         schema.GroupVersion{Version: "v1"},
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					requests = append(requests, req.Method+" "+req.URL.Path)
+					svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}}
+					return &http.Response{StatusCode: http.StatusCreated, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, svc)}, nil
+				}),
+			}
+
+			ioStreams, _, buf, _ := genericiooptions.NewTestIOStreams()
+			cmd := NewCmdExposeService(tf, ioStreams)
+			cmd.SetOut(buf)
+			dir := t.TempDir()
+			for i, manifest := range test.manifests {
+				file := filepath.Join(dir, fmt.Sprintf("deploy-%d.json", i))
+				require.NoError(t, os.WriteFile(file, []byte(manifest), 0o644))
+				require.NoError(t, cmd.Flags().Set("filename", file))
+			}
+			for flag, value := range test.flags {
+				require.NoError(t, cmd.Flags().Set(flag, value))
+			}
+			cmd.Run(cmd, []string{})
+
+			if test.wantErr == "" {
+				require.Empty(t, gotErr)
+			} else {
+				require.Contains(t, gotErr, test.wantErr)
+			}
+			require.Equal(t, test.wantRequests, requests)
+			if test.wantOutput != "" {
+				require.Contains(t, buf.String(), test.wantOutput)
+			}
+			if test.wantNotOutput != "" {
+				require.NotContains(t, buf.String(), test.wantNotOutput)
 			}
 		})
 	}

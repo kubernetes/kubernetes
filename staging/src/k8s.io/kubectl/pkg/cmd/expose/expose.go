@@ -388,8 +388,8 @@ func (o *ExposeServiceOptions) RunExpose(cmd *cobra.Command, args []string) erro
 		}
 
 		if o.DryRunStrategy == cmdutil.DryRunClient {
-			if meta, err := meta.Accessor(overrideService); err == nil && o.EnforceNamespace {
-				meta.SetNamespace(o.Namespace)
+			if meta, err := meta.Accessor(overrideService); err == nil && (o.EnforceNamespace || info.Namespace != o.Namespace) {
+				meta.SetNamespace(info.Namespace)
 			}
 			return o.PrintObj(overrideService, o.Out)
 		}
@@ -418,7 +418,7 @@ func (o *ExposeServiceOptions) RunExpose(cmd *cobra.Command, args []string) erro
 			NewHelper(client, objMapping).
 			DryRun(o.DryRunStrategy == cmdutil.DryRunServer).
 			WithFieldManager(o.fieldManager).
-			Create(o.Namespace, false, asUnstructured)
+			Create(info.Namespace, false, asUnstructured)
 		if err != nil {
 			return err
 		}
