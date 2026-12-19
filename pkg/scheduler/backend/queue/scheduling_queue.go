@@ -2274,9 +2274,11 @@ func (p *PriorityQueue) nominatedPodToInfo(logger klog.Logger, np podRef, unlock
 	if pInfo != nil {
 		return pInfo.PodInfo
 	}
-	if p.nominator.TracksNominationInMemory(pod) {
+	if p.nominator.draPreemption {
 		// An in-flight pod is not in any queue. Without the pod object that
 		// it was popped with, callers would see a pod with priority 0.
+		// That holds for a member of a popped pod group as well, although its
+		// nomination is not tracked in memory.
 		if inFlightPod := unlockedActiveQ.getInFlightPod(np.uid); inFlightPod != nil {
 			// The error is ignored for the same reason as in
 			// handleSchedulingFailure: affinity terms may be invalid.
