@@ -44,6 +44,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -4362,4 +4363,30 @@ func TestTryThrottleWithInfoContextDeadline(t *testing.T) {
 	err := r.tryThrottleWithInfo(ctx, "")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.NotContains(t, err.Error(), "client rate limiter")
+}
+
+func TestProtobufRequestBodyLogging(t *testing.T) {
+	state := klog.CaptureState()
+	defer state.Restore()
+	var output bytes.Buffer
+	klog.SetOutput(&output)
+	klog.LogToStderr(false)
+	var flags flag.FlagSet
+	klog.InitFlags(&flags)
+	require.NoError(t, flags.Set("v", "8"))
+	require.NoError(t, flags.Set("one_output", "true"))
+
+	config := defaultContentConfig()
+	config.ContentType = runtime.ContentTypeProtobuf
+	req := (&Request{contentConfig: config}).Body(&authorizationv1.SelfSubjectAccessReview{
+		Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{Verb: "impersonate", Resource: "groups"},
+		},
+	})
+	require.NoError(t, req.Error())
+	require.True(t, bytes.HasPrefix(req.bodyBytes, []byte("k8s\x00")))
+	req.logRequestBody(klog.Background())
+	klog.Flush()
+	require.Contains(t, output.String(), `\"verb\":\"impersonate\"`)
+	require.Contains(t, output.String(), `\"resource\":\"groups\"`)
 }
