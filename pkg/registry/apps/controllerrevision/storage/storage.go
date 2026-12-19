@@ -17,7 +17,13 @@ limitations under the License.
 package storage
 
 import (
+	"bytes"
+	"encoding/json"
+	"strconv"
+	"strings"
+
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	"k8s.io/kubernetes/pkg/apis/apps"
@@ -30,6 +36,44 @@ import (
 // REST implements a RESTStorage for ControllerRevision
 type REST struct {
 	*genericregistry.Store
+}
+
+// RestoreApplyCreateData preserves integer precision in the atomic data field
+// after apply has recorded its ownership and before admission and validation.
+func (*REST) RestoreApplyCreateData(obj runtime.Object, patch []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(patch, &fields); err != nil {
+		if err := yaml.Unmarshal(patch, &fields); err != nil {
+			return err
+		}
+	}
+	if data := fields["data"]; hasRoundedInteger(data) {
+		return obj.(*apps.ControllerRevision).Data.UnmarshalJSON(data)
+	}
+	return nil
+}
+
+// hasRoundedInteger checks whether the apply decoder's float64 fallback would
+// change an integer. Preserve ordinary JSON's existing encoding on create.
+func hasRoundedInteger(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		number, ok := token.(json.Number)
+		if !ok || strings.ContainsAny(number.String(), ".eE") {
+			continue
+		}
+		if _, err := number.Int64(); err != nil {
+			f, err := number.Float64()
+			if err != nil || strconv.FormatFloat(f, 'f', -1, 64) != number.String() {
+				return true
+			}
+		}
+	}
 }
 
 // NewREST returns a RESTStorage object that will work with ControllerRevision objects.

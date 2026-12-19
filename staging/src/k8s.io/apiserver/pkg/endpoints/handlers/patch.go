@@ -639,6 +639,13 @@ func (p *patcher) applyPatch(ctx context.Context, _, currentObject runtime.Objec
 	if patchErr != nil {
 		return nil, patchErr
 	}
+	if storage, ok := p.restPatcher.(interface {
+		RestoreApplyCreateData(runtime.Object, []byte) error
+	}); ok && !currentObjectHasUID && p.patchType == types.ApplyYAMLPatchType {
+		if err := storage.RestoreApplyCreateData(objToUpdate, p.patchBytes); err != nil {
+			return nil, errors.NewBadRequest(fmt.Sprintf("error restoring opaque data from apply patch: %v", err))
+		}
+	}
 
 	objToUpdateHasUID, err := hasUID(objToUpdate)
 	if err != nil {
