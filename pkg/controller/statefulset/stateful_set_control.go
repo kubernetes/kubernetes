@@ -633,7 +633,15 @@ func (ssc *defaultStatefulSetControl) updateStatefulSet(ctx context.Context, set
 	status.CollisionCount = new(int32)
 	*status.CollisionCount = collisionCount
 
-	status.Conditions = append(status.Conditions, set.Status.Conditions...)
+	for _, condition := range set.Status.Conditions {
+		// Recreate progress no longer describes the rollout after a strategy switch.
+		if set.Spec.UpdateStrategy.Type != apps.RecreateStatefulSetStrategyType &&
+			condition.Type == apps.StatefulSetProgressing &&
+			(condition.Reason == RecreateInProgressReason || condition.Reason == RecreateCompletedReason) {
+			continue
+		}
+		status.Conditions = append(status.Conditions, condition)
+	}
 
 	updateStatus(&status, set.Spec.MinReadySeconds, currentRevision, updateRevision, now, pods)
 
