@@ -17,6 +17,8 @@ limitations under the License.
 package retry
 
 import (
+	"context"
+	stderrors "errors"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -46,23 +48,9 @@ var DefaultBackoff = wait.Backoff{
 // according to the provided function. backoff defines the maximum retries and the wait
 // interval between two retries.
 func OnError(backoff wait.Backoff, retriable func(error) bool, fn func() error) error {
-	var lastErr error
-	err := wait.ExponentialBackoff(backoff, func() (bool, error) {
-		err := fn()
-		switch {
-		case err == nil:
-			return true, nil
-		case retriable(err):
-			lastErr = err
-			return false, nil
-		default:
-			return false, err
-		}
+	return OnErrorWithContext(context.Background(), backoff, retriable, func(_ context.Context) error {
+		return fn()
 	})
-	if wait.Interrupted(err) && lastErr != nil {
-		err = lastErr
-	}
-	return err
 }
 
 // RetryOnConflict is used to make an update to a resource when you have to worry about
@@ -102,4 +90,60 @@ func OnError(backoff wait.Backoff, retriable func(error) bool, fn func() error) 
 // TODO: Make Backoff an interface?
 func RetryOnConflict(backoff wait.Backoff, fn func() error) error {
 	return OnError(backoff, errors.IsConflict, fn)
+}
+
+// OnErrorWithContext is like OnError but accepts a context and passes it to fn.
+// If the context is cancelled or its deadline is exceeded while waiting between
+// retries, the context error is returned immediately without waiting for the
+// full backoff duration to elapse.
+//
+// If ctx is done before an attempt starts or while waiting between attempts, the
+// context error (context.Canceled or context.DeadlineExceeded) is returned, even
+// if an earlier attempt returned a retriable error. If fn returns a non-retriable
+// error, that error is returned immediately. If all attempts return retriable
+// errors, the last retriable error is returned.
+func OnErrorWithContext(ctx context.Context, backoff wait.Backoff, retriable func(error) bool, fn func(ctx context.Context) error) error {
+	var lastErr, terminalErr error
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		err := fn(ctx)
+		switch {
+		case err == nil:
+			return true, nil
+		case retriable(err):
+			lastErr = err
+			return false, nil
+		default:
+			terminalErr = err
+			return false, err
+		}
+	})
+	// Substitute the last retriable error only when the backoff ran out of steps.
+	// Context errors must stay visible to callers — that is the main reason to
+	// use a context-aware variant — and terminal errors returned by fn must not
+	// be replaced either (even if they happen to match wait.Interrupted, e.g.
+	// because fn wraps another wait helper).
+	if err != nil && terminalErr == nil && lastErr != nil &&
+		!stderrors.Is(err, context.Canceled) && !stderrors.Is(err, context.DeadlineExceeded) {
+		err = lastErr
+	}
+	return err
+}
+
+// RetryOnConflictWithContext is like RetryOnConflict but accepts a context and
+// passes it to fn. If the context is cancelled or its deadline is exceeded
+// while waiting between retries, the context error is returned immediately
+// without waiting for the full backoff duration to elapse. See
+// OnErrorWithContext for how errors are returned.
+//
+//	err := retry.RetryOnConflictWithContext(ctx, retry.DefaultRetry, func(ctx context.Context) error {
+//	    pod, err := c.Pods("mynamespace").Get(ctx, name, metav1.GetOptions{})
+//	    if err != nil {
+//	        return err
+//	    }
+//	    pod.Status.Phase = v1.PodFailed
+//	    _, err = c.Pods("mynamespace").UpdateStatus(ctx, pod)
+//	    return err
+//	})
+func RetryOnConflictWithContext(ctx context.Context, backoff wait.Backoff, fn func(ctx context.Context) error) error {
+	return OnErrorWithContext(ctx, backoff, errors.IsConflict, fn)
 }
