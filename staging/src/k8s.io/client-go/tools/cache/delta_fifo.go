@@ -580,7 +580,8 @@ func (f *DeltaFIFO) Pop(process PopProcessFunc) (interface{}, error) {
 		depth := len(f.queue)
 		if f.initialPopulationCount > 0 {
 			f.initialPopulationCount--
-			f.checkSynced_locked()
+			// Publish completion after the callback has updated the consumer's store.
+			defer f.checkSynced_locked()
 		}
 		item, ok := f.items[id]
 		if !ok {

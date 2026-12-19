@@ -942,6 +942,44 @@ func TestDeltaFIFO_HasSynced(t *testing.T) {
 	}
 }
 
+func TestDeltaFIFO_HasSyncedAfterProcessingInitialList(t *testing.T) {
+	for _, processErr := range []error{nil, fmt.Errorf("processing failed")} {
+		t.Run(fmt.Sprintf("processError=%v", processErr), func(t *testing.T) {
+			f := NewDeltaFIFOWithOptions(DeltaFIFOOptions{KeyFunction: testFifoObjectKeyFunc})
+			initialList := []interface{}{mkFifoObj("a", 1), mkFifoObj("b", 2)}
+			if err := f.Replace(initialList, "0"); err != nil {
+				t.Fatal(err)
+			}
+			checker := f.HasSyncedChecker()
+			if IsDone(checker) {
+				t.Fatal("queue synced before processing the initial list")
+			}
+
+			for i := range initialList {
+				_, err := f.Pop(func(obj interface{}, isInInitialList bool) error {
+					if !isInInitialList {
+						t.Error("initial item was not marked as part of the initial list")
+					}
+					if IsDone(checker) {
+						t.Error("queue synced before the initial item's processing callback completed")
+					}
+					return processErr
+				})
+				if err != processErr {
+					t.Fatalf("Pop returned %v, want %v", err, processErr)
+				}
+				wantSynced := i == len(initialList)-1
+				if got := IsDone(checker); got != wantSynced {
+					t.Errorf("after processing item %d, sync checker done = %v, want %v", i, got, wantSynced)
+				}
+				if got := f.HasSynced(); got != wantSynced {
+					t.Errorf("after processing item %d, HasSynced = %v, want %v", i, got, wantSynced)
+				}
+			}
+		})
+	}
+}
+
 // TestDeltaFIFO_PopShouldUnblockWhenClosed checks that any blocking Pop on an empty queue
 // should unblock and return after Close is called.
 func TestDeltaFIFO_PopShouldUnblockWhenClosed(t *testing.T) {
