@@ -19,6 +19,8 @@ package config
 import (
 	"bytes"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	utiltesting "k8s.io/client-go/util/testing"
@@ -224,5 +226,46 @@ func (test setClusterTest) run(t *testing.T) {
 		if cluster.TLSServerName != test.expectedConfig.Clusters[test.args[0]].TLSServerName {
 			t.Errorf("Fail in %q\n expected cluster TLS server name %q\n but got %q\n ", test.description, test.expectedConfig.Clusters[test.args[0]].TLSServerName, cluster.TLSServerName)
 		}
+	}
+}
+
+func TestSetClusterEmbedCertsUnreadableCA(t *testing.T) {
+	// A directory passes the os.Stat check in validate() but cannot be read.
+	caDir := t.TempDir()
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	startingConfig := clientcmdapi.Config{
+		Clusters: map[string]*clientcmdapi.Cluster{
+			"my-cluster": {Server: "https://192.168.0.1", CertificateAuthorityData: []byte("existing-ca")},
+		},
+	}
+	if err := clientcmd.WriteToFile(startingConfig, kubeconfig); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	pathOptions := clientcmd.NewDefaultPathOptions()
+	pathOptions.GlobalFile = kubeconfig
+	pathOptions.EnvVar = ""
+	// run() is called directly: the command itself exits the process on error.
+	opts := &setClusterOptions{configAccess: pathOptions, name: "my-cluster"}
+	if err := opts.certificateAuthority.Set(caDir); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := opts.embedCAData.Set("true"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	err := opts.run()
+	if err == nil {
+		t.Fatal("expected an error when the certificate authority file cannot be read")
+	}
+	if !strings.Contains(err.Error(), caDir) {
+		t.Errorf("expected error to name %q, got: %v", caDir, err)
+	}
+
+	config, err := clientcmd.LoadFromFile(kubeconfig)
+	if err != nil {
+		t.Fatalf("unexpected error loading kubeconfig file: %v", err)
+	}
+	if got := string(config.Clusters["my-cluster"].CertificateAuthorityData); got != "existing-ca" {
+		t.Errorf("kubeconfig must be left untouched on error, got CertificateAuthorityData %q", got)
 	}
 }
