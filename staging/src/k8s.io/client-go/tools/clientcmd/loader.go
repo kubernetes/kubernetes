@@ -667,12 +667,12 @@ func MakeRelative(path, base string) (string, error) {
 	return path, nil
 }
 
-// deduplicate removes any duplicated values and returns a new slice, keeping the order unchanged
+// deduplicate skips empty and duplicate paths, preserving the order of the rest.
 func deduplicate(s []string) []string {
 	encountered := map[string]bool{}
 	ret := make([]string, 0)
 	for i := range s {
-		if encountered[s[i]] {
+		if s[i] == "" || encountered[s[i]] {
 			continue
 		}
 		encountered[s[i]] = true
