@@ -297,3 +297,39 @@ func TestCreateServiceWithNamespace(t *testing.T) {
 		t.Errorf("expected output: %s, but got: %s", ns, buf.String())
 	}
 }
+
+func TestParsePorts(t *testing.T) {
+	tests := []struct {
+		name       string
+		portString string
+		wantPort   int32
+		wantTarget intstr.IntOrString
+		expectErr  bool
+	}{
+		{name: "single port", portString: "80", wantPort: 80, wantTarget: intstr.FromInt32(80)},
+		{name: "port and numeric targetPort", portString: "80:8080", wantPort: 80, wantTarget: intstr.FromInt32(8080)},
+		{name: "port and named targetPort", portString: "80:http", wantPort: 80, wantTarget: intstr.FromString("http")},
+		{name: "plus-signed targetPort", portString: "80:+80", expectErr: true},
+		{name: "negative targetPort", portString: "80:-1", expectErr: true},
+		{name: "zero targetPort", portString: "80:0", expectErr: true},
+		{name: "out-of-range targetPort", portString: "80:65536", expectErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			port, target, err := parsePorts(tt.portString)
+			if tt.expectErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got nil", tt.portString)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tt.portString, err)
+			}
+			if port != tt.wantPort || target != tt.wantTarget {
+				t.Fatalf("got (%d, %v), want (%d, %v)", port, target, tt.wantPort, tt.wantTarget)
+			}
+		})
+	}
+}
