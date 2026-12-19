@@ -937,3 +937,116 @@ func duplicate(path ...string) validationMatch {
 func invalid(path ...string) validationMatch {
 	return validationMatch{path: field.NewPath(path[0], path[1:]...), errorType: field.ErrorTypeInvalid}
 }
+
+func TestValidateListSetsAndMapsUpdateNested(t *testing.T) {
+	tags := schema.Structural{
+		Generic:    schema.Generic{Type: "array"},
+		Extensions: schema.Extensions{XListType: ptr.To("set")},
+		Items:      &schema.Structural{Generic: schema.Generic{Type: "string"}},
+	}
+	s := &schema.Structural{
+		Generic: schema.Generic{Type: "object"},
+		Properties: map[string]schema.Structural{
+			"items": {
+				Generic:    schema.Generic{Type: "array"},
+				Extensions: schema.Extensions{XListType: ptr.To("map"), XListMapKeys: []string{"name"}},
+				Items: &schema.Structural{
+					Generic: schema.Generic{Type: "object"},
+					Properties: map[string]schema.Structural{
+						"name": {Generic: schema.Generic{Type: "string"}},
+						"tags": tags,
+					},
+				},
+			},
+		},
+	}
+	item := func(name string, tags ...interface{}) interface{} {
+		return map[string]interface{}{"name": name, "tags": tags}
+	}
+	obj := func(items ...interface{}) map[string]interface{} {
+		return map[string]interface{}{"items": items}
+	}
+
+	tests := []struct {
+		name    string
+		old     map[string]interface{}
+		new     map[string]interface{}
+		wantErr bool
+	}{
+		{
+			name: "invalid nested list whose parent moved",
+			old:  obj(item("a", "x", "x")),
+			new:  obj(item("z"), item("a", "x", "x")),
+		},
+		{
+			name:    "new nested duplicate, no old nested list invalid",
+			old:     obj(item("a", "x")),
+			new:     obj(item("a", "x", "x")),
+			wantErr: true,
+		},
+		{
+			name:    "new nested duplicate in a new element, no old nested list invalid",
+			old:     obj(item("a", "x")),
+			new:     obj(item("a", "x"), item("b", "y", "y")),
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidateListSetsAndMapsUpdate(nil, s, tc.new, tc.old)
+			if got := len(errs) > 0; got != tc.wantErr {
+				t.Errorf("want error %v, got %v", tc.wantErr, errs)
+			}
+		})
+	}
+}
+
+func TestValidateListSetsAndMapsUpdate(t *testing.T) {
+	set := schema.Structural{
+		Generic:    schema.Generic{Type: "array"},
+		Extensions: schema.Extensions{XListType: ptr.To("set")},
+		Items:      &schema.Structural{Generic: schema.Generic{Type: "string"}},
+	}
+	s := &schema.Structural{
+		Generic: schema.Generic{Type: "object"},
+		Properties: map[string]schema.Structural{
+			"a": set,
+			"b": set,
+		},
+	}
+	list := func(v ...interface{}) []interface{} { return v }
+	obj := func(a, b []interface{}) map[string]interface{} {
+		return map[string]interface{}{"a": a, "b": b}
+	}
+
+	tests := []struct {
+		name string
+		old  map[string]interface{}
+		new  map[string]interface{}
+		want []string
+	}{
+		{name: "valid old", old: obj(list("x"), list("p")), new: obj(list("x"), list("p", "p")), want: []string{"b[1]"}},
+		{name: "old duplicate untouched", old: obj(list("x", "x"), list("p")), new: obj(list("x", "x"), list("p"))},
+		{name: "old duplicate in a, new in b", old: obj(list("x", "x"), list("p")), new: obj(list("x", "x"), list("p", "p")), want: []string{"b[1]"}},
+		{name: "index of old duplicate moved", old: obj(list("x", "x"), list("p")), new: obj(list("z", "x", "x"), list("p"))},
+		{name: "both lists already invalid", old: obj(list("x", "x"), list("p", "p")), new: obj(list("x", "x"), list("p", "p"))},
+		{name: "nil old", old: nil, new: obj(list("x", "x"), list("p")), want: []string{"a[1]"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidateListSetsAndMapsUpdate(nil, s, tc.new, tc.old)
+			var got []string
+			for _, err := range errs {
+				got = append(got, err.Field)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, got)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("want %v, got %v", tc.want, got)
+				}
+			}
+		})
+	}
+}
