@@ -45,6 +45,12 @@ func TestJSONMergePatchPreservesNullsInArrays(t *testing.T) {
 			patch: `{"spec":{"items":[{"list":[1,null,{"value":null}],"mode":null}],"remove":null}}`,
 			want:  `{"spec":{"items":[{"list":[1,null,{"value":null}],"mode":null}]}}`,
 		},
+		{
+			name:  "replace a scalar with an array",
+			base:  `{"spec":{"items":7}}`,
+			patch: `{"spec":{"items":[{"value":null}]}}`,
+			want:  `{"spec":{"items":[{"value":null}]}}`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
