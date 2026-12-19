@@ -87,6 +87,10 @@ func (kl *Kubelet) registerWithAPIServer(ctx context.Context) {
 // successful.  If a node with the same name already exists, it reconciles the
 // value of the annotation for controller-managed attach-detach of attachable
 // persistent volumes for the node.
+//
+// Nodes().Create() is intentionally called before Nodes().Get(); do not
+// optimize this to Get-first. Preserving this Create-before-Get sequence helps
+// prevent stale node adoption when a node is recreated with the same name.
 func (kl *Kubelet) tryRegisterWithAPIServer(ctx context.Context, node *v1.Node) bool {
 	logger := klog.FromContext(ctx)
 	_, err := kl.kubeClient.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
