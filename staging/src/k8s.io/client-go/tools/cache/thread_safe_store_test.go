@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestThreadSafeStoreDeleteRemovesEmptySetsFromIndex(t *testing.T) {
@@ -48,8 +47,8 @@ func TestThreadSafeStoreDeleteRemovesEmptySetsFromIndex(t *testing.T) {
 	// Assumption check, there should be a set for the `testKey` with one element in the added index
 	set := store.index.indices[testIndexer][testKey]
 
-	if len(set) != 1 {
-		t.Errorf("Initial assumption of index backing string set having 1 element failed. Actual elements: %d", len(set))
+	if set.len() != 1 {
+		t.Errorf("Initial assumption of index backing string set having 1 element failed. Actual elements: %d", set.len())
 		return
 	}
 
@@ -57,7 +56,7 @@ func TestThreadSafeStoreDeleteRemovesEmptySetsFromIndex(t *testing.T) {
 	set, present := store.index.indices[testIndexer][testKey]
 
 	if present {
-		t.Errorf("Index backing string set not deleted from index. Set length: %d", len(set))
+		t.Errorf("Index backing string set not deleted from index. Set length: %d", set.len())
 	}
 }
 
@@ -81,8 +80,8 @@ func TestThreadSafeStoreAddKeepsNonEmptySetPostDeleteFromIndex(t *testing.T) {
 	// Assumption check, there should be a set for the `testIndex` with two elements
 	set := store.index.indices[testIndexer][testIndex]
 
-	if len(set) != 2 {
-		t.Errorf("Initial assumption of index backing string set having 2 elements failed. Actual elements: %d", len(set))
+	if set.len() != 2 {
+		t.Errorf("Initial assumption of index backing string set having 2 elements failed. Actual elements: %d", set.len())
 		return
 	}
 
@@ -94,8 +93,8 @@ func TestThreadSafeStoreAddKeepsNonEmptySetPostDeleteFromIndex(t *testing.T) {
 		return
 	}
 
-	if len(set) != 1 {
-		t.Errorf("Index backing string set has incorrect length, expect 1. Set length: %d", len(set))
+	if set.len() != 1 {
+		t.Errorf("Index backing string set has incorrect length, expect 1. Set length: %d", set.len())
 	}
 }
 
@@ -117,7 +116,7 @@ func TestThreadSafeStoreIndexingFunctionsWithMultipleValues(t *testing.T) {
 	assert := assert.New(t)
 
 	compare := func(key string, expected []string) error {
-		values := sets.List(store.index.indices[testIndexer][key])
+		values := store.index.indices[testIndexer][key].list()
 		if cmp.Equal(values, expected) {
 			return nil
 		}

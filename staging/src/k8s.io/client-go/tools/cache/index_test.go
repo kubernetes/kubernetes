@@ -17,12 +17,15 @@ limitations under the License.
 package cache
 
 import (
-	"k8s.io/apimachinery/pkg/util/sets"
+	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func testIndexFunc(obj interface{}) ([]string, error) {
@@ -130,4 +133,128 @@ func TestMultiIndexKeys(t *testing.T) {
 			t.Errorf("Expected only 'one' but got %s", bertPod.(*v1.Pod).Name)
 		}
 	}
+}
+
+func TestKeySet(t *testing.T) {
+	var s keySet
+	check := func(step string, want []string, inline bool) {
+		t.Helper()
+		if got := s.list(); !slices.Equal(got, want) {
+			t.Errorf("%s: list() = %v, want %v", step, got, want)
+		}
+		if s.len() != len(want) {
+			t.Errorf("%s: len() = %d, want %d", step, s.len(), len(want))
+		}
+		if all := slices.Sorted(s.all); !slices.Equal(all, want) {
+			t.Errorf("%s: all() = %v, want %v", step, all, want)
+		}
+		if (s.set == nil) != inline {
+			t.Errorf("%s: set allocated = %v, want %v", step, s.set != nil, !inline)
+		}
+	}
+
+	check("empty", []string{}, true)
+	s = s.insert("a")
+	check("one key", []string{"a"}, true)
+	s = s.insert("a")
+	check("same key again", []string{"a"}, true)
+	s = s.insert("b")
+	check("two keys", []string{"a", "b"}, false)
+	s = s.insert("c")
+	check("three keys", []string{"a", "b", "c"}, false)
+	s = s.delete("b")
+	check("two keys left", []string{"a", "c"}, false)
+	s = s.delete("a")
+	check("one key left", []string{"c"}, true)
+	s = s.delete("x")
+	check("delete a missing key", []string{"c"}, true)
+	s = s.delete("c")
+	check("all deleted", []string{}, true)
+
+	// The empty key always lives in the set, so that the zero keySet is empty.
+	s = s.insert("")
+	check("empty key", []string{""}, false)
+	s = s.insert("a")
+	check("empty key and another", []string{"", "a"}, false)
+	s = s.delete("a")
+	check("empty key left", []string{""}, false)
+	s = s.delete("")
+	check("empty key deleted", []string{}, true)
+	s = s.insert("a").insert("")
+	s = s.delete("")
+	check("other key left", []string{"a"}, true)
+}
+
+// BenchmarkIndex measures a store with an index whose values are unique, such
+// as a pod IP, and one whose values ten objects share.
+func BenchmarkIndex(b *testing.B) {
+	const n = 10000
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("ns/obj-%05d", i)
+	}
+	newStore := func() Indexer {
+		return NewIndexer(func(obj interface{}) (string, error) { return obj.(string), nil }, Indexers{
+			"unique": func(obj interface{}) ([]string, error) { return []string{obj.(string)}, nil },
+			"shared": func(obj interface{}) ([]string, error) {
+				key := obj.(string)
+				return []string{key[:len(key)-1]}, nil
+			},
+		})
+	}
+	filled := func(b *testing.B) Indexer {
+		store := newStore()
+		for _, key := range keys {
+			if err := store.Add(key); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportAllocs()
+		return store
+	}
+
+	b.Run("Fill", func(b *testing.B) {
+		var stores []Indexer
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		for b.Loop() {
+			stores = append(stores, filled(b))
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		b.ReportMetric(float64(after.HeapAlloc-before.HeapAlloc)/float64(len(stores))/n, "retained-B/obj")
+		runtime.KeepAlive(stores)
+	})
+	b.Run("ByIndexUnique", func(b *testing.B) {
+		store, i := filled(b), 0
+		for b.Loop() {
+			_, _ = store.ByIndex("unique", keys[i%n])
+			i++
+		}
+	})
+	b.Run("ByIndexShared", func(b *testing.B) {
+		store, i := filled(b), 0
+		for b.Loop() {
+			key := keys[i%n]
+			_, _ = store.ByIndex("shared", key[:len(key)-1])
+			i++
+		}
+	})
+	b.Run("IndexKeysUnique", func(b *testing.B) {
+		store, i := filled(b), 0
+		for b.Loop() {
+			_, _ = store.IndexKeys("unique", keys[i%n])
+			i++
+		}
+	})
+	b.Run("DeleteAdd", func(b *testing.B) {
+		store, i := filled(b), 0
+		for b.Loop() {
+			key := keys[i%n]
+			_ = store.Delete(key)
+			_ = store.Add(key)
+			i++
+		}
+	})
 }
