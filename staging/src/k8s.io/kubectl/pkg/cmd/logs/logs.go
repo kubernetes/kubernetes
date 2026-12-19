@@ -423,14 +423,56 @@ func (o LogsOptions) parallelConsumeRequest(ctx context.Context, requests map[co
 }
 
 func (o LogsOptions) sequentialConsumeRequest(ctx context.Context, requests map[corev1.ObjectReference]rest.ResponseWrapper) error {
+	output := &streamBoundaryWriter{out: o.Out}
 	for objRef, request := range requests {
-		out := o.addPrefixIfNeeded(objRef, o.Out)
-		if err := o.consumeWithRetry(ctx, request, out, o.Out); err != nil {
+		output.newStream = true
+		out := o.addPrefixIfNeeded(objRef, output)
+		if err := o.consumeWithRetry(ctx, request, out, output); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+type streamBoundaryWriter struct {
+	out        io.Writer
+	newStream  bool
+	lineEnding string
+	separator  string
+}
+
+func (w *streamBoundaryWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// Wait for output from the next stream so an empty stream cannot add a newline.
+	if w.newStream {
+		if w.separator != "" {
+			if _, err := io.WriteString(w.out, w.separator); err != nil {
+				return 0, err
+			}
+		}
+		w.newStream = false
+		w.lineEnding = "\n"
+		w.separator = ""
+	}
+	n, err := w.out.Write(p)
+	if n > 0 {
+		switch p[n-1] {
+		case '\n':
+			w.lineEnding = "\n"
+			if n >= 2 && p[n-2] == '\r' {
+				w.lineEnding = "\r\n"
+			}
+			w.separator = ""
+		case '\r':
+			w.separator = "\n"
+		default:
+			w.separator = w.lineEnding
+		}
+	}
+	return n, err
 }
 
 func (o LogsOptions) consumeWithRetry(ctx context.Context, request rest.ResponseWrapper, out io.Writer, internalErrOut io.Writer) error {
