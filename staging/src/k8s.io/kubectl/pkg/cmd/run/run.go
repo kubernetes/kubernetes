@@ -58,6 +58,7 @@ import (
 	"k8s.io/kubectl/pkg/util/interrupt"
 	"k8s.io/kubectl/pkg/util/templates"
 	uexec "k8s.io/utils/exec"
+	utilsnet "k8s.io/utils/net"
 )
 
 var (
@@ -309,8 +310,8 @@ func (o *RunOptions) Validate(args []string) error {
 		return fmt.Errorf("--port must be set when exposing a service")
 	}
 	if len(o.Port) > 0 {
-		if _, err := strconv.Atoi(o.Port); err != nil {
-			return fmt.Errorf("--port must be a number")
+		if _, err := utilsnet.ParsePort(o.Port, false); err != nil {
+			return fmt.Errorf("--port must be a number between 1 and 65535")
 		}
 	}
 	if !o.Attach && o.Remove {
