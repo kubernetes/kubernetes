@@ -295,6 +295,43 @@ func TestScore(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "bin-packing shape, class with unknown capacity",
+			shape: helper.FunctionShape{
+				{
+					Utilization: 0,
+					Score:       0,
+				},
+				{
+					Utilization: 100,
+					Score:       100,
+				},
+			},
+			cases: []scoreCase{
+				{
+					classResourceMap{
+						classHDD: &StorageResource{
+							Requested: 10,
+							Capacity:  100,
+						},
+						classSSD: &StorageResource{
+							Requested:       10,
+							CapacityUnknown: true,
+						},
+					},
+					5,
+				},
+				{
+					classResourceMap{
+						classSSD: &StorageResource{
+							Requested:       10,
+							CapacityUnknown: true,
+						},
+					},
+					0,
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
