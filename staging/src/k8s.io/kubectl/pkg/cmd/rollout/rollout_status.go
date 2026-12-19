@@ -53,7 +53,12 @@ var (
 		you can use --watch=false. Note that if a new rollout starts in-between, then
 		'rollout status' will continue watching the latest revision. If you want to
 		pin to a specific revision and abort if it is rolled over by another revision,
-		use --revision=N where N is the revision you need to watch for.`))
+		use --revision=N where N is the revision you need to watch for.
+
+		A Deployment can report a successful rollout while Pods from a previous
+		ReplicaSet are still terminating. If your workflow requires those Pods to
+		exit, wait for their deletion separately. See [terminating Deployment Pods](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#terminating-pods)
+		for more information.`))
 
 	statusExample = templates.Examples(`
 		# Watch the rollout status of a deployment
