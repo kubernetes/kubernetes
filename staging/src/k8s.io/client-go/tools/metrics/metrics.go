@@ -133,6 +133,12 @@ type TransportCacheGCCallsMetric interface {
 	Increment(result string)
 }
 
+// TransportTLSHandshakesMetric counts TLS handshakes partitioned by
+// tls_version, curve_id, and cipher_suite.
+type TransportTLSHandshakesMetric interface {
+	Increment(tlsVersion, curveID, cipherSuite string)
+}
+
 var (
 	// ClientCertExpiry is the expiry time of a client certificate
 	ClientCertExpiry ExpiryMetric = noopExpiry{}
@@ -173,6 +179,9 @@ var (
 	// TransportCacheGCCalls counts the number of times a GC cleanup attempts
 	// to delete a transport cache entry, partitioned by result: deleted, skipped.
 	TransportCacheGCCalls TransportCacheGCCallsMetric = noopTransportCacheGCCalls{}
+	// TransportTLSHandshakes counts TLS handshakes partitioned by
+	// tls_version, curve_id, and cipher_suite.
+	TransportTLSHandshakes TransportTLSHandshakesMetric = noopTransportTLSHandshakes{}
 )
 
 // RegisterOpts contains all the metrics to register. Metrics may be nil.
@@ -193,6 +202,7 @@ type RegisterOpts struct {
 	TransportCAReloads           TransportCAReloadsMetric
 	TransportCertRotationGCCalls TransportCertRotationGCCallsMetric
 	TransportCacheGCCalls        TransportCacheGCCallsMetric
+	TransportTLSHandshakes       TransportTLSHandshakesMetric
 
 	// RegisterFn, if non-nil, is invoked exactly once by EnsureRegistered().
 	// before the first rest client is constructed. Adapters use this to defer
@@ -252,6 +262,9 @@ func Register(opts RegisterOpts) {
 		}
 		if opts.TransportCacheGCCalls != nil {
 			TransportCacheGCCalls = opts.TransportCacheGCCalls
+		}
+		if opts.TransportTLSHandshakes != nil {
+			TransportTLSHandshakes = opts.TransportTLSHandshakes
 		}
 		if opts.RegisterFn != nil {
 			ensureRegisteredFn = opts.RegisterFn
@@ -315,3 +328,7 @@ func (noopTransportCertRotationGCCalls) Increment() {}
 type noopTransportCacheGCCalls struct{}
 
 func (noopTransportCacheGCCalls) Increment(string) {}
+
+type noopTransportTLSHandshakes struct{}
+
+func (noopTransportTLSHandshakes) Increment(string, string, string) {}
