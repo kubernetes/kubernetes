@@ -5026,7 +5026,8 @@ func TestGetImageVolumes(t *testing.T) {
 		},
 	} {
 
-		imageVolumePulls, err := manager.getImageVolumes(tCtx, tc.pod, podSandboxConfig, nil)
+		imageVolumePulls, releaseImageVolumes, err := manager.getImageVolumes(tCtx, tc.pod, podSandboxConfig, nil)
+		releaseImageVolumes()
 		if tc.expectedError != nil {
 			require.EqualError(t, err, tc.expectedError.Error())
 		} else {
@@ -8699,7 +8700,8 @@ func TestComputePodActions_DynamicVolumeContainerStartReadiness(t *testing.T) {
 	assert.Equal(t, []int{0}, readyActions.EphemeralContainersToStart)
 
 	// 4. getImageVolumes skips unreferenced unused-img and records dyn-img in actuatedState once pulled.
-	pulls, err := m.getImageVolumes(tCtx, pod, &runtimeapi.PodSandboxConfig{}, nil)
+	pulls, releaseImageVolumes, err := m.getImageVolumes(tCtx, pod, &runtimeapi.PodSandboxConfig{}, nil)
+	releaseImageVolumes()
 	require.NoError(t, err)
 	assert.Contains(t, pulls, "dyn-img")
 	assert.NotContains(t, pulls, "unused-img", "unreferenced OCI Image volume must be skipped")
