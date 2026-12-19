@@ -148,11 +148,10 @@ func NewSchedulingAlgorithm(snapshot *internalcache.Snapshot, cache internalcach
 }
 
 // opportunisticBatchingEnabled reports whether opportunistic batching can run. It needs the
-// feature gate, a cycle provider (batch state is keyed by scheduling cycle, so without a real
-// counter the batch cannot tell consecutive cycles apart), and batching not to be disabled on
-// the framework.
-func (a *SchedulingAlgorithm) opportunisticBatchingEnabled(schedFramework framework.Framework) bool {
-	return a.cycleProvider != nil && utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching) && !schedFramework.IsBatchingDisabled()
+// feature gate and a cycle provider (batch state is keyed by scheduling cycle, so without a real
+// counter the batch cannot tell consecutive cycles apart).
+func (a *SchedulingAlgorithm) opportunisticBatchingEnabled() bool {
+	return a.cycleProvider != nil && utilfeature.DefaultFeatureGate.Enabled(features.OpportunisticBatching)
 }
 
 // SchedulePod runs PreFilter, Filter, filter extenders and Score, and returns the
@@ -192,7 +191,7 @@ func (a *SchedulingAlgorithm) SchedulePod(ctx context.Context, schedFramework fr
 			}
 		}
 		node := bestNode.NodeInfo.Node().Name
-		if a.opportunisticBatchingEnabled(schedFramework) {
+		if a.opportunisticBatchingEnabled() {
 			schedFramework.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, nil, a.cycleProvider())
 		}
 		return ScheduleResult{
@@ -217,7 +216,7 @@ func (a *SchedulingAlgorithm) SchedulePod(ctx context.Context, schedFramework fr
 		return result, err
 	}
 
-	batchingEnabled := a.opportunisticBatchingEnabled(schedFramework)
+	batchingEnabled := a.opportunisticBatchingEnabled()
 	// Only build a ranked heap when the batch cache can store it; otherwise nodesToScore
 	// already contains only the lowest feasible rank.
 	sortedPrioritizedNodes := sortScoredNodes(priorityList, nodesToScore, fit.ranked && podInfo.PodSignature != nil && batchingEnabled)
@@ -422,7 +421,7 @@ func (a *SchedulingAlgorithm) findNodesThatFitPod(ctx context.Context, schedFram
 		return fit, status.AsError()
 	}
 
-	if a.opportunisticBatchingEnabled(schedFramework) {
+	if a.opportunisticBatchingEnabled() {
 		// We get the node hint even if we have a nominated name for simplicity, but we could potentially avoid it
 		// in this scenario in the future.
 		fit.nodeHint = schedFramework.GetNodeHint(ctx, pod, podInfo.PodSignature, state, a.cycleProvider())
@@ -454,7 +453,7 @@ func (a *SchedulingAlgorithm) findNodesThatFitPod(ctx context.Context, schedFram
 
 	// Keep higher ranks only when this pod can seed a batch (signed, not firstFit,
 	// batching enabled).
-	keepHigherRanks := !a.firstFit && podInfo.PodSignature != nil && a.opportunisticBatchingEnabled(schedFramework)
+	keepHigherRanks := !a.firstFit && podInfo.PodSignature != nil && a.opportunisticBatchingEnabled()
 
 	// The budget is computed from the candidate list, which PreFilter may have narrowed —
 	// not from allNodes.

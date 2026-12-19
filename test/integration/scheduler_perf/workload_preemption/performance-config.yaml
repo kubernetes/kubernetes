@@ -538,7 +538,7 @@
       disruptionMode: Single
   # Sparse victims scenario: 2400 nodes are free, 2450 nodes run higher-priority pods (priority 2000000),
   # and 50 nodes run low-priority victims (priority 100). Isolates the CPU cost of victim-aware ranking
-  # and disabling OpportunisticBatching when eviction count (50 pods) is minimal.
+  # when eviction count (50 pods) is minimal.
   - name: 4900Nodes_Hero2450Pods_SparseVictims
     labels: [performance]
     params:
@@ -692,8 +692,8 @@
 # with opportunistic batching in action. In every test case above, all pods are unsignable, as the
 # default scheduler configuration spreads them by default, and no two pods would share a signature
 # anyway, as each of them gets a "signature" label of its own.
-# Here, all pods of the Hero PodGroup have the same signature, so that the regular scheduling
-# pass reuses the nodes found for a pod for the pods that follow it.
+# Here, all pods of the Hero PodGroup have the same signature, so that both the regular scheduling
+# pass and the one run for preemption reuse the nodes found for a pod for the pods that follow it.
 - name: GangPreemptionHeroWorkloadOpportunisticBatching
   featureGates:
     GenericWorkload: true
@@ -804,7 +804,8 @@
       heroGroups: 1
       heroPodsPerGroup: 5
       disruptionMode: All
-  # Every victim is a PodGroup that runs on many nodes.
+  # Every victim is a PodGroup that runs on many nodes. Preempting it for one Hero pod changes
+  # the preemption cost of all those nodes, so the nodes have to be evaluated again for the next pod.
   - name: 4900Nodes_Hero2450Pods_60PctOccupied
     labels: [performance]
     params:
@@ -818,7 +819,8 @@
       heroGroups: 1
       heroPodsPerGroup: 2450
       disruptionMode: All
-  # Every victim is a single pod.
+  # Every victim is a single pod. Preempting it only changes the preemption cost of the node
+  # that the Hero pod goes to, which lets the following pods keep using the nodes found before.
   - name: 4900Nodes_Hero2450Pods_60PctOccupied_SingleDisruptionMode
     labels: [performance]
     params:
