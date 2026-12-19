@@ -35,13 +35,17 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dranodeallocatableresources"
 	draapi "k8s.io/dynamic-resource-allocation/api"
+	"k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/utils/ptr"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	fwk "k8s.io/kube-scheduler/framework"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 )
@@ -56,6 +60,7 @@ type mockDRAManager struct {
 	fwk.SharedDRAManager
 	claims         []*resourceapi.ResourceClaim
 	resourceSlices []*draapi.ResourceSlice
+	deviceClasses  []*resourceapi.DeviceClass
 }
 
 func apiSlices(in ...*resourceapi.ResourceSlice) []*draapi.ResourceSlice {
@@ -110,7 +115,28 @@ func (m *mockDRAManager) GatherAllocatedState() (*structured.AllocatedState, err
 }
 
 func (m *mockDRAManager) ListAllAllocatedDevices() (sets.Set[structured.DeviceID], error) {
-	return nil, nil
+	return sets.New[structured.DeviceID](), nil
+}
+
+func (m *mockDRAManager) DeviceClasses() fwk.DeviceClassLister {
+	return mockDeviceClassLister{classes: m.deviceClasses}
+}
+
+type mockDeviceClassLister struct {
+	classes []*resourceapi.DeviceClass
+}
+
+func (l mockDeviceClassLister) Get(className string) (*resourceapi.DeviceClass, error) {
+	for _, class := range l.classes {
+		if class.Name == className {
+			return class, nil
+		}
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Group: resourceapi.GroupName, Resource: "deviceclasses"}, className)
+}
+
+func (l mockDeviceClassLister) List() ([]*resourceapi.DeviceClass, error) {
+	return l.classes, nil
 }
 
 func (m *mockDRAManager) ResourceSlices() fwk.ResourceSliceLister {
@@ -2736,4 +2762,294 @@ func TestValidatePodLevelResourcesCoverDRA(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodeAllocatableResourcesIgnoresObsoletePoolGeneration(t *testing.T) {
+	const (
+		ns       = "test-ns"
+		driverA  = "driver-a.example.com"
+		driverB  = "driver-b.example.com"
+		poolName = "worker-1"
+		devName  = "dev-0"
+	)
+
+	makeSlice := func(name, driver, pool string, generation, sliceCount int64, devices ...resourceapi.Device) *resourceapi.ResourceSlice {
+		return &resourceapi.ResourceSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: resourceapi.ResourceSliceSpec{
+				Driver:   driver,
+				NodeName: new(pool),
+				Pool: resourceapi.ResourcePool{
+					Name:               pool,
+					Generation:         generation,
+					ResourceSliceCount: sliceCount,
+				},
+				Devices: devices,
+			},
+		}
+	}
+
+	mappedMemDevice := func(name, mem string) resourceapi.Device {
+		return resourceapi.Device{
+			Name: name,
+			NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
+				v1.ResourceMemory: {
+					Mapping: &resourceapi.NodeAllocatableMapping{
+						DeviceMultiplier: new(resource.MustParse(mem)),
+					},
+				},
+			},
+		}
+	}
+
+	plainDevice := func(name string) resourceapi.Device {
+		return resourceapi.Device{Name: name}
+	}
+
+	assertDeviceMem := func(t *testing.T, byPool map[string][]*draapi.ResourceSlice, driver, device, want string) {
+		t.Helper()
+		res := &resourceapi.DeviceRequestAllocationResult{Driver: driver, Pool: poolName, Device: device}
+		dev := nodeAllocatableDevice(byPool, res)
+		if want == "" {
+			if dev != nil {
+				t.Fatalf("expected nil device for %s/%s, got %+v", driver, device, dev)
+			}
+			return
+		}
+		if dev == nil {
+			t.Fatalf("expected device %s/%s with %s, got nil", driver, device, want)
+		}
+		got := dev.NodeAllocatableResources[v1.ResourceMemory].Mapping.DeviceMultiplier
+		if got == nil || !got.Equal(resource.MustParse(want)) {
+			t.Fatalf("device %s/%s memory multiplier = %v, want %s", driver, device, got, want)
+		}
+	}
+
+	t.Run("nodeAllocatableSlicesByPool", func(t *testing.T) {
+		oldGenMapped := makeSlice("a-gen1", driverA, poolName, 1, 1, mappedMemDevice(devName, "1Gi"))
+		newGenUpdated := makeSlice("a-gen2", driverA, poolName, 2, 1, mappedMemDevice(devName, "4Gi"))
+		newGenRemoved := makeSlice("a-gen2-plain", driverA, poolName, 2, 1, plainDevice(devName))
+		newGenMultiA := makeSlice("a-gen2-0", driverA, poolName, 2, 2, mappedMemDevice("dev-0", "2Gi"))
+		newGenMultiB := makeSlice("a-gen2-1", driverA, poolName, 2, 2, mappedMemDevice("dev-1", "3Gi"))
+		driverAHighPlain := makeSlice("a-gen5-plain", driverA, poolName, 5, 1, plainDevice(devName))
+		driverBLowMapped := makeSlice("b-gen1-mapped", driverB, poolName, 1, 1, mappedMemDevice(devName, "2Gi"))
+
+		gen1Complete4Gi := makeSlice("a-gen1-4gi", driverA, poolName, 1, 1, mappedMemDevice("dev-0", "4Gi"))
+		gen2PartialOther := makeSlice("a-gen2-partial-other", driverA, poolName, 2, 2, mappedMemDevice("dev-1", "2Gi"))
+		gen2SecondOther := makeSlice("a-gen2-second-other", driverA, poolName, 2, 2, mappedMemDevice("dev-2", "1Gi"))
+		gen2PartialUpdated := makeSlice("a-gen2-partial-updated", driverA, poolName, 2, 2, mappedMemDevice("dev-0", "8Gi"))
+		gen2PartialRemoved := makeSlice("a-gen2-partial-removed", driverA, poolName, 2, 2, plainDevice("dev-0"))
+
+		tests := []struct {
+			name    string
+			slices  []*resourceapi.ResourceSlice
+			wantMem map[string]string // "driver/device" -> expected memory or "" for nil
+		}{
+			{
+				name:    "updated mapping old-then-new",
+				slices:  []*resourceapi.ResourceSlice{oldGenMapped, newGenUpdated},
+				wantMem: map[string]string{driverA + "/dev-0": "4Gi"},
+			},
+			{
+				name:    "updated mapping new-then-old",
+				slices:  []*resourceapi.ResourceSlice{newGenUpdated, oldGenMapped},
+				wantMem: map[string]string{driverA + "/dev-0": "4Gi"},
+			},
+			{
+				name:    "removed mapping old-then-new",
+				slices:  []*resourceapi.ResourceSlice{oldGenMapped, newGenRemoved},
+				wantMem: map[string]string{driverA + "/dev-0": ""},
+			},
+			{
+				name:    "removed mapping new-then-old",
+				slices:  []*resourceapi.ResourceSlice{newGenRemoved, oldGenMapped},
+				wantMem: map[string]string{driverA + "/dev-0": ""},
+			},
+			{
+				name:    "complete multi-slice latest generation drops obsolete generation",
+				slices:  []*resourceapi.ResourceSlice{oldGenMapped, newGenMultiA, newGenMultiB},
+				wantMem: map[string]string{driverA + "/dev-0": "2Gi", driverA + "/dev-1": "3Gi"},
+			},
+			{
+				name:    "different drivers sharing pool name keep independent generations",
+				slices:  []*resourceapi.ResourceSlice{driverAHighPlain, driverBLowMapped},
+				wantMem: map[string]string{driverA + "/dev-0": "", driverB + "/dev-0": "2Gi"},
+			},
+			{
+				name:    "incomplete multi-slice generation keeps older slice (old-then-new)",
+				slices:  []*resourceapi.ResourceSlice{gen1Complete4Gi, gen2PartialOther},
+				wantMem: map[string]string{driverA + "/dev-0": "4Gi", driverA + "/dev-1": "2Gi"},
+			},
+			{
+				name:    "incomplete multi-slice generation keeps older slice (new-then-old)",
+				slices:  []*resourceapi.ResourceSlice{gen2PartialOther, gen1Complete4Gi},
+				wantMem: map[string]string{driverA + "/dev-0": "4Gi", driverA + "/dev-1": "2Gi"},
+			},
+			{
+				name:    "completing multi-slice generation drops older slice",
+				slices:  []*resourceapi.ResourceSlice{gen1Complete4Gi, gen2PartialOther, gen2SecondOther},
+				wantMem: map[string]string{driverA + "/dev-0": "", driverA + "/dev-1": "2Gi", driverA + "/dev-2": "1Gi"},
+			},
+			{
+				name:    "incomplete multi-slice generation prefers newer updated device (old-then-new)",
+				slices:  []*resourceapi.ResourceSlice{gen1Complete4Gi, gen2PartialUpdated},
+				wantMem: map[string]string{driverA + "/dev-0": "8Gi"},
+			},
+			{
+				name:    "incomplete multi-slice generation prefers newer updated device (new-then-old)",
+				slices:  []*resourceapi.ResourceSlice{gen2PartialUpdated, gen1Complete4Gi},
+				wantMem: map[string]string{driverA + "/dev-0": "8Gi"},
+			},
+			{
+				name:    "incomplete multi-slice generation prefers newer removed mapping (old-then-new)",
+				slices:  []*resourceapi.ResourceSlice{gen1Complete4Gi, gen2PartialRemoved},
+				wantMem: map[string]string{driverA + "/dev-0": ""},
+			},
+			{
+				name:    "incomplete multi-slice generation prefers newer removed mapping (new-then-old)",
+				slices:  []*resourceapi.ResourceSlice{gen2PartialRemoved, gen1Complete4Gi},
+				wantMem: map[string]string{driverA + "/dev-0": ""},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				byPool := nodeAllocatableSlicesByPool(apiSlices(tc.slices...))
+				for key, want := range tc.wantMem {
+					driver, device, _ := strings.Cut(key, "/")
+					assertDeviceMem(t, byPool, driver, device, want)
+					alloc := &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{
+							Results: []resourceapi.DeviceRequestAllocationResult{
+								{Driver: driver, Pool: poolName, Device: device},
+							},
+						},
+					}
+					if got := allocationHasNodeAllocatableMapping(alloc, byPool); got != (want != "") {
+						t.Fatalf("allocationHasNodeAllocatableMapping(%s) = %v, want %v", key, got, want != "")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("PreFilter and Filter", func(t *testing.T) {
+		class := &resourceapi.DeviceClass{ObjectMeta: metav1.ObjectMeta{Name: "gpu-class"}}
+		claim := &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-claim", Namespace: ns, UID: "claim-uid-1"},
+			Spec: resourceapi.ResourceClaimSpec{
+				Devices: resourceapi.DeviceClaim{
+					Requests: []resourceapi.DeviceRequest{{
+						Name: "req-0",
+						Exactly: &resourceapi.ExactDeviceRequest{
+							DeviceClassName: class.Name,
+							AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+							Count:           1,
+						},
+					}},
+				},
+			},
+		}
+		pod := st.MakePod().Name("test-pod").Namespace(ns).UID("pod-uid-1").
+			PodResourceClaims(v1.PodResourceClaim{Name: "claim-ref", ResourceClaimName: new(claim.Name)}).
+			Containers([]v1.Container{{
+				Name:      "c1",
+				Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "claim-ref"}}},
+			}}).Obj()
+
+		runPreFilterAndFilter := func(t *testing.T, testClaim *resourceapi.ResourceClaim, slices []*resourceapi.ResourceSlice, node *v1.Node) (*fwk.Status, []v1.ExtraNodeAllocatableResource) {
+			t.Helper()
+			pl := &DynamicResources{
+				fts:      feature.Features{EnableDRANodeAllocatableResources: true},
+				celCache: cel.NewCache(10, cel.Features{}),
+				draManager: &mockDRAManager{
+					claims:         []*resourceapi.ResourceClaim{testClaim},
+					resourceSlices: apiSlices(slices...),
+					deviceClasses:  []*resourceapi.DeviceClass{class},
+				},
+			}
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(node)
+			cs := framework.NewCycleState()
+			if _, preStatus := pl.PreFilter(context.Background(), cs, pod, []fwk.NodeInfo{nodeInfo}); !preStatus.IsSuccess() {
+				t.Fatalf("PreFilter unexpectedly failed: %v", preStatus)
+			}
+			filterStatus := pl.Filter(context.Background(), cs, pod, nodeInfo)
+			return filterStatus, framework.GetOrCreateExtraNodeAllocatableResourcesState(cs).Get(node.Name)
+		}
+
+		old1Gi := makeSlice("slice-gen1", driverA, poolName, 1, 1, mappedMemDevice(devName, "1Gi"))
+		old4Gi := makeSlice("slice-gen1-4gi", driverA, poolName, 1, 1, mappedMemDevice(devName, "4Gi"))
+		new4Gi := makeSlice("slice-gen2", driverA, poolName, 2, 1, mappedMemDevice(devName, "4Gi"))
+		newPlain := makeSlice("slice-gen2-plain", driverA, poolName, 2, 1, plainDevice(devName))
+		newPartialOther := makeSlice("slice-gen2-0", driverA, poolName, 2, 2, plainDevice("dev-1"))
+
+		smallNode := st.MakeNode().Name(poolName).
+			Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "4", v1.ResourceMemory: "2Gi"}).
+			DeclaredFeatures([]string{dranodeallocatableresources.DRANodeAllocatableResourcesFeature}).Obj()
+		largeNode := st.MakeNode().Name(poolName).
+			Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "4", v1.ResourceMemory: "8Gi"}).
+			DeclaredFeatures([]string{dranodeallocatableresources.DRANodeAllocatableResourcesFeature}).Obj()
+		nodeWithoutFeature := st.MakeNode().Name(poolName).
+			Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "4", v1.ResourceMemory: "2Gi"}).Obj()
+
+		t.Run("enforces newer generation memory demand", func(t *testing.T) {
+			status, _ := runPreFilterAndFilter(t, claim, []*resourceapi.ResourceSlice{old1Gi, new4Gi}, smallNode)
+			if status.Code() != fwk.UnschedulableAndUnresolvable || !strings.Contains(status.Message(), "Insufficient memory") {
+				t.Fatalf("expected Insufficient memory from gen2 4Gi > 2Gi, got code=%v msg=%q", status.Code(), status.Message())
+			}
+
+			status, extra := runPreFilterAndFilter(t, claim, []*resourceapi.ResourceSlice{old1Gi, new4Gi}, largeNode)
+			if !status.IsSuccess() {
+				t.Fatalf("expected Filter success on 8Gi node, got %v", status)
+			}
+			wantExtra := []v1.ExtraNodeAllocatableResource{
+				{
+					Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+					Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+				},
+				{
+					ContainerName: "c1",
+					Limits:        v1.ResourceList{v1.ResourceMemory: resource.MustParse("4Gi")},
+				},
+			}
+			if diff := cmp.Diff(wantExtra, extra); diff != "" {
+				t.Fatalf("ExtraNodeAllocatableResources diff (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("admits pod without declared feature once newer generation removes mapping", func(t *testing.T) {
+			for _, slices := range [][]*resourceapi.ResourceSlice{{old4Gi, newPlain}, {newPlain, old4Gi}} {
+				status, extra := runPreFilterAndFilter(t, claim, slices, nodeWithoutFeature)
+				if !status.IsSuccess() || len(extra) != 0 {
+					t.Fatalf("expected Filter success with empty extra, got status=%v extra=%+v", status, extra)
+				}
+			}
+		})
+
+		t.Run("counts pre-allocated device from older slice while newest generation is incomplete", func(t *testing.T) {
+			allocatedClaim := claim.DeepCopy()
+			allocatedClaim.Status = resourceapi.ResourceClaimStatus{
+				Allocation: &resourceapi.AllocationResult{
+					Devices: resourceapi.DeviceAllocationResult{
+						Results: []resourceapi.DeviceRequestAllocationResult{
+							{Request: "req-0", Driver: driverA, Pool: poolName, Device: devName},
+						},
+					},
+					NodeSelector: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{{
+							MatchFields: []v1.NodeSelectorRequirement{{
+								Key: "metadata.name", Operator: v1.NodeSelectorOpIn, Values: []string{poolName},
+							}},
+						}},
+					},
+				},
+				ReservedFor: []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", Name: pod.Name, UID: pod.UID}},
+			}
+			status, _ := runPreFilterAndFilter(t, allocatedClaim, []*resourceapi.ResourceSlice{old4Gi, newPartialOther}, smallNode)
+			if status.Code() != fwk.UnschedulableAndUnresolvable || !strings.Contains(status.Message(), "Insufficient memory") {
+				t.Fatalf("expected Insufficient memory from gen1 4Gi while gen2 is incomplete, got code=%v msg=%q", status.Code(), status.Message())
+			}
+		})
+	})
 }
