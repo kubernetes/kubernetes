@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
+	"k8s.io/apiserver/pkg/authentication/user"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/klog/v2"
@@ -103,6 +104,13 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	}
 
 	resp, ok, err := r.tokenAuthenticator.AuthenticateRequest(fakeReq)
+	// The anonymous authenticator answers for a request that carried no
+	// credential. A token the bearer parser discards (for example one that starts
+	// with a space) reaches it the same way, but a TokenReview asks who a token
+	// belongs to, so the anonymous user is never a valid answer.
+	if ok && resp != nil && resp.User != nil && resp.User.GetName() == user.Anonymous {
+		resp, ok = nil, false
+	}
 	tokenReview.Status.Authenticated = ok
 	if err != nil {
 		tokenReview.Status.Error = err.Error()
