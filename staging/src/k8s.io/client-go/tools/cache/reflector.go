@@ -891,15 +891,18 @@ func (r *Reflector) watchList(ctx context.Context) (watch.Interface, error) {
 	}
 	// We successfully got initial state from watch-list confirmed by the
 	// "k8s.io/initial-events-end" bookmark.
-	initTrace.Step("Objects streamed", trace.Field{Key: "count", Value: len(temporaryStore.List())})
+	items := temporaryStore.List()
+	initTrace.Step("Objects streamed", trace.Field{Key: "count", Value: len(items)})
 	r.setIsLastSyncResourceVersionUnavailable(false)
 
 	// we utilize the temporaryStore to ensure independence from the current store implementation.
 	// as of today, the store is implemented as a queue and will be drained by the higher-level
 	// component as soon as it finishes replacing the content.
-	checkWatchListDataConsistencyIfRequested(ctx, r.name, resourceVersion, r.listerWatcher.ListWithContext, transformer, temporaryStore.List)
+	checkWatchListDataConsistencyIfRequested(ctx, r.name, resourceVersion, r.listerWatcher.ListWithContext, transformer, func() []interface{} {
+		return items
+	})
 
-	if err := r.store.Replace(temporaryStore.List(), resourceVersion); err != nil {
+	if err := r.store.Replace(items, resourceVersion); err != nil {
 		return w, fmt.Errorf("unable to sync watch-list result: %w", err)
 	}
 	initTrace.Step("SyncWith done")

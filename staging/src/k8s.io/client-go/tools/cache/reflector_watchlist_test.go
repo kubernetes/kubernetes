@@ -660,6 +660,52 @@ func TestWatchList(t *testing.T) {
 	}
 }
 
+func BenchmarkReflectorWatchList(b *testing.B) {
+	for _, size := range []int{10_000, 100_000} {
+		b.Run(fmt.Sprintf("pods=%d", size), func(b *testing.B) {
+			logger := ktesting.NewLogger(b, ktesting.NewConfig(ktesting.Verbosity(0)))
+			ctx := klog.NewContext(b.Context(), logger)
+			pods := &v1.PodList{Items: make([]v1.Pod, size)}
+			for i := range pods.Items {
+				pods.Items[i] = *makePod(fmt.Sprintf("pod-%d", i), "1")
+				pods.Items[i].Namespace = metav1.NamespaceDefault
+			}
+			bookmark := makePod("", "2")
+			bookmark.Annotations = map[string]string{metav1.InitialEventsAnnotationKey: "true"}
+
+			b.ReportAllocs()
+			b.StopTimer()
+			b.ResetTimer()
+			for range b.N {
+				// Preload the stream to measure snapshot construction and delivery to the queue.
+				stream := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger, ChannelSize: size + 1})
+				for i := range pods.Items {
+					stream.Add(&pods.Items[i])
+				}
+				stream.Action(watch.Bookmark, bookmark)
+				lw := &fakeListWatcher{fakeWatcher: stream, customListResponse: pods}
+				queue := NewRealFIFOWithOptions(RealFIFOOptions{Logger: &logger, AtomicEvents: true})
+				r := NewReflectorWithOptions(lw, &v1.Pod{}, queue, ReflectorOptions{Logger: &logger})
+
+				b.StartTimer()
+				w, err := r.watchList(ctx)
+				b.StopTimer()
+				require.NoError(b, err)
+				require.NotNil(b, w)
+				w.Stop()
+
+				deltas := queue.getItems()
+				require.Len(b, deltas, 1)
+				require.Equal(b, ReplacedAll, deltas[0].Type)
+				snapshot, ok := deltas[0].Object.(ReplacedAllInfo)
+				require.True(b, ok, "expected ReplacedAllInfo, got %T", deltas[0].Object)
+				require.Len(b, snapshot.Objects, size)
+				require.Equal(b, bookmark.ResourceVersion, snapshot.ResourceVersion)
+			}
+		})
+	}
+}
+
 func verifyRequestOptions(t *testing.T, lw *fakeListWatcher, expectedRequestOptions []metav1.ListOptions) {
 	if len(lw.requestOptions) != len(expectedRequestOptions) {
 		t.Fatalf("expected to receive exactly %v requests, got %v", len(expectedRequestOptions), len(lw.requestOptions))
