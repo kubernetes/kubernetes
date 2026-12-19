@@ -291,9 +291,19 @@ func (s *store) Get(ctx context.Context, key string, opts storage.GetOptions, ou
 
 // Create implements storage.Interface.Create.
 func (s *store) Create(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) error {
+	_, err := s.create(ctx, key, obj, out, ttl, false)
+	return err
+}
+
+// CreateWithExisting implements storage.CreateWithExistingStorage.
+func (s *store) CreateWithExisting(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) (runtime.Object, error) {
+	return s.create(ctx, key, obj, out, ttl, true)
+}
+
+func (s *store) create(ctx context.Context, key string, obj, out runtime.Object, ttl uint64, returnExisting bool) (runtime.Object, error) {
 	preparedKey, err := s.prepareKey(key, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx, span := tracing.Start(ctx, "Create etcd3",
 		attribute.String("audit-id", audit.GetAuditIDTruncated(ctx)),
@@ -304,16 +314,16 @@ func (s *store) Create(ctx context.Context, key string, obj, out runtime.Object,
 	)
 	defer span.End(500 * time.Millisecond)
 	if version, err := s.versioner.ObjectResourceVersion(obj); err == nil && version != 0 {
-		return storage.ErrResourceVersionSetOnCreate
+		return nil, storage.ErrResourceVersionSetOnCreate
 	}
 	if err := s.versioner.PrepareObjectForStorage(obj); err != nil {
-		return fmt.Errorf("PrepareObjectForStorage failed: %v", err)
+		return nil, fmt.Errorf("PrepareObjectForStorage failed: %v", err)
 	}
 	span.AddEvent("About to Encode")
 	data, err := runtime.Encode(s.codec, obj)
 	if err != nil {
 		span.AddEvent("Encode failed", attribute.Int("len", len(data)), attribute.String("err", err.Error()))
-		return err
+		return nil, err
 	}
 	span.AddEvent("Encode succeeded", attribute.Int("len", len(data)))
 
@@ -321,28 +331,41 @@ func (s *store) Create(ctx context.Context, key string, obj, out runtime.Object,
 	if ttl != 0 {
 		lease, err = s.leaseManager.GetLease(ctx, int64(ttl))
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	newData, err := s.transformer.TransformToStorage(ctx, data, authenticatedDataString(preparedKey))
 	if err != nil {
 		span.AddEvent("TransformToStorage failed", attribute.String("err", err.Error()))
-		return storage.NewInternalError(err)
+		return nil, storage.NewInternalError(err)
 	}
 	span.AddEvent("TransformToStorage succeeded")
 
 	startTime := time.Now()
-	txnResp, err := s.client.Kubernetes.OptimisticPut(ctx, preparedKey, newData, 0, kubernetes.PutOptions{LeaseID: lease})
+	txnResp, err := s.client.Kubernetes.OptimisticPut(ctx, preparedKey, newData, 0, kubernetes.PutOptions{LeaseID: lease, GetOnFailure: returnExisting})
 	metrics.RecordEtcdRequest("create", s.groupResource, txnError(txnResp.Succeeded, err), startTime)
 	if err != nil {
 		span.AddEvent("Txn call failed", attribute.String("err", err.Error()))
-		return err
+		return nil, err
 	}
 	span.AddEvent("Txn call succeeded")
 
 	if !txnResp.Succeeded {
-		return storage.NewKeyExistsError(preparedKey, 0)
+		conflict := storage.NewKeyExistsError(preparedKey, 0)
+		// A failed read must not mask the create conflict.
+		if !returnExisting || txnResp.KV == nil || out == nil {
+			return nil, conflict
+		}
+		v, err := conversion.EnforcePtr(out)
+		if err != nil {
+			return nil, conflict
+		}
+		state, err := s.stateFromEtcdResponse(ctx, txnResp.KV, txnResp.Revision, preparedKey, v, false, false)
+		if err != nil {
+			return nil, conflict
+		}
+		return state.Obj, conflict
 	}
 
 	if out != nil {
@@ -350,11 +373,11 @@ func (s *store) Create(ctx context.Context, key string, obj, out runtime.Object,
 		if err != nil {
 			span.AddEvent("Decode failed", attribute.Int("len", len(data)), attribute.String("err", err.Error()))
 			recordDecodeError(s.groupResource, preparedKey)
-			return err
+			return nil, err
 		}
 		span.AddEvent("Decode succeeded", attribute.Int("len", len(data)))
 	}
-	return nil
+	return nil, nil
 }
 
 // Delete implements storage.Interface.Delete.

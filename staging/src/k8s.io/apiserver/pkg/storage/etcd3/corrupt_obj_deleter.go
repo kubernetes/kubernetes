@@ -124,6 +124,10 @@ type corruptObjectDeleter struct {
 	groupResource schema.GroupResource
 }
 
+func (s *corruptObjectDeleter) CreateWithExisting(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) (runtime.Object, error) {
+	return storage.CreateWithExisting(ctx, s.Interface, key, obj, out, ttl)
+}
+
 func (s *corruptObjectDeleter) Get(ctx context.Context, key string, opts storage.GetOptions, out runtime.Object) error {
 	if err := s.Interface.Get(ctx, key, opts, out); err != nil {
 		var corruptObjErr *corruptObjectError

@@ -641,16 +641,19 @@ func (e *Store) create(ctx context.Context, obj runtime.Object, createValidation
 		return nil, err
 	}
 	out := e.NewFunc()
-	if err := e.Storage.Create(ctx, key, obj, out, ttl, dryrun.IsDryRun(options.DryRun)); err != nil {
+	if existing, err := e.Storage.createWithExisting(ctx, key, obj, out, ttl, dryrun.IsDryRun(options.DryRun)); err != nil {
 		err = storeerr.InterpretCreateError(err, qualifiedResource, name)
 		err = rest.CheckGeneratedNameError(ctx, e.CreateStrategy, err, obj)
 		if !apierrors.IsAlreadyExists(err) {
 			return nil, err
 		}
-		if errGet := e.Storage.Get(ctx, key, storage.GetOptions{}, out); errGet != nil {
-			return nil, err
+		if existing == nil {
+			if errGet := e.Storage.Get(ctx, key, storage.GetOptions{}, out); errGet != nil {
+				return nil, err
+			}
+			existing = out
 		}
-		accessor, errGetAcc := meta.Accessor(out)
+		accessor, errGetAcc := meta.Accessor(existing)
 		if errGetAcc != nil {
 			return nil, err
 		}
