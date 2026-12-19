@@ -174,11 +174,9 @@ func (ssc *defaultStatefulSetControl) AdoptOrphanRevisions(
 	return nil
 }
 
-// truncateHistory truncates any non-live ControllerRevisions in revisions from set's history. The UpdateRevision and
-// CurrentRevision in set's Status are considered to be live. Any revisions associated with the Pods in pods are also
-// considered to be live. Non-live revisions are deleted, starting with the revision with the lowest Revision, until
-// only RevisionHistoryLimit revisions remain. If the returned error is nil the operation was successful. This method
-// expects that revisions is sorted when supplied.
+// truncateHistory preserves the resolved current and update revisions and any revisions referenced by Pods.
+// It deletes the oldest eligible revisions first to enforce RevisionHistoryLimit.
+// The supplied revisions must be sorted by revision number.
 func (ssc *defaultStatefulSetControl) truncateHistory(
 	set *apps.StatefulSet,
 	pods []*v1.Pod,
@@ -208,11 +206,19 @@ func (ssc *defaultStatefulSetControl) truncateHistory(
 	if historyLimit < 0 || historyLen <= historyLimit {
 		return nil
 	}
-	// delete any non-live history to maintain the revision limit.
-	history = history[:(historyLen - historyLimit)]
-	for i := 0; i < len(history); i++ {
-		if err := ssc.controllerHistory.DeleteControllerRevision(history[i]); err != nil {
+	for _, rev := range history {
+		// If revision resolution failed, keep the template needed below the partition on retry.
+		// Count it toward the limit so other revisions can still be deleted to free quota.
+		if current == nil && rev.Name == set.Status.CurrentRevision && *set.Spec.Replicas > 0 &&
+			shouldUseCurrentRevision(set, getStartOrdinal(set)) {
+			continue
+		}
+		if err := ssc.controllerHistory.DeleteControllerRevision(rev); err != nil {
 			return err
+		}
+		historyLen--
+		if historyLen == historyLimit {
+			break
 		}
 	}
 	return nil
