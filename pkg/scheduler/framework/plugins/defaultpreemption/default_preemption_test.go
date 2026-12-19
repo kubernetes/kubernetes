@@ -5649,6 +5649,27 @@ type podGroupPreemptionRankNodesTestCase struct {
 	expectedInitialRanked      []rankedNode
 	reserveNode                string
 	expectedRankedAfterReserve []rankedNode
+	// reserveInvalidatesAll and reserveInvalidatedNodes describe what Reserve reports
+	// to NodeRankInvalidator: all ranks when victims span multiple nodes, only the
+	// reserved node when victims stay on it, and nothing when no victims are condemned.
+	reserveInvalidatesAll   bool
+	reserveInvalidatedNodes []string
+	// unreserveInvalidatesAll tells whether Unreserve reports full rank invalidation.
+	unreserveInvalidatesAll bool
+}
+
+// rankInvalidationRecorder records reports of changed node ranks.
+type rankInvalidationRecorder struct {
+	all   bool
+	nodes []string
+}
+
+func (r *rankInvalidationRecorder) InvalidateNodeRanks() {
+	r.all = true
+}
+
+func (r *rankInvalidationRecorder) InvalidateNodeRank(nodeName string) {
+	r.nodes = append(r.nodes, nodeName)
 }
 
 func TestDefaultPreemption_PodGroupPreemptionRankNodes(t *testing.T) {
@@ -5744,6 +5765,68 @@ func TestDefaultPreemption_PodGroupPreemptionRankNodes(t *testing.T) {
 				{Node: "node-pod", Rank: 1},
 				{Node: "node-high", Rank: 2},
 			},
+			// The PodGroup victim takes node-pg-2 along.
+			reserveInvalidatesAll:   true,
+			unreserveInvalidatesAll: true,
+		},
+		{
+			name:      "Reserve and Unreserve on a node with a standalone pod change the rank of that node only",
+			nodeNames: []string{"node-high", "node-pod", "node-free"},
+			victims: []fwk.PreemptionVictim{
+				makeVictim(10, fwk.PodKeyType, 0, st.MakePod().Name("victim-pod").UID("victim-pod").Node("node-pod").Priority(10).Obj()),
+				makeVictim(20, fwk.PodKeyType, 0, st.MakePod().Name("victim-high").UID("victim-high").Node("node-high").Priority(20).Obj()),
+			},
+			expectedInitialRanked: []rankedNode{
+				{Node: "node-free", Rank: 0},
+				{Node: "node-pod", Rank: 1},
+				{Node: "node-high", Rank: 2},
+			},
+			reserveNode: "node-pod",
+			expectedRankedAfterReserve: []rankedNode{
+				{Node: "node-pod", Rank: 0},
+				{Node: "node-free", Rank: 0},
+				{Node: "node-high", Rank: 1},
+			},
+			// Reserve reports only the reserved node, Unreserve invalidates all ranks.
+			reserveInvalidatedNodes: []string{"node-pod"},
+			unreserveInvalidatesAll: true,
+		},
+		{
+			name:      "Reserve and Unreserve on a node whose PodGroup victim has all its pods there change the rank of that node only",
+			nodeNames: []string{"node-pg", "node-free"},
+			victims: []fwk.PreemptionVictim{
+				makeVictim(10, fwk.PodGroupKeyType, 0,
+					st.MakePod().Name("victim-pg-1").UID("victim-pg-1").Node("node-pg").Priority(10).PodGroupName("pg-victim").Obj(),
+					st.MakePod().Name("victim-pg-2").UID("victim-pg-2").Node("node-pg").Priority(10).PodGroupName("pg-victim").Obj(),
+				),
+			},
+			expectedInitialRanked: []rankedNode{
+				{Node: "node-free", Rank: 0},
+				{Node: "node-pg", Rank: 1},
+			},
+			reserveNode: "node-pg",
+			expectedRankedAfterReserve: []rankedNode{
+				{Node: "node-pg", Rank: 0},
+				{Node: "node-free", Rank: 0},
+			},
+			reserveInvalidatedNodes: []string{"node-pg"},
+			unreserveInvalidatesAll: true,
+		},
+		{
+			name:      "Reserve and Unreserve on a node without victims change no rank",
+			nodeNames: []string{"node-pod", "node-free"},
+			victims: []fwk.PreemptionVictim{
+				makeVictim(10, fwk.PodKeyType, 0, st.MakePod().Name("victim-pod").UID("victim-pod").Node("node-pod").Priority(10).Obj()),
+			},
+			expectedInitialRanked: []rankedNode{
+				{Node: "node-free", Rank: 0},
+				{Node: "node-pod", Rank: 1},
+			},
+			reserveNode: "node-free",
+			expectedRankedAfterReserve: []rankedNode{
+				{Node: "node-free", Rank: 0},
+				{Node: "node-pod", Rank: 1},
+			},
 		},
 	}
 
@@ -5801,6 +5884,21 @@ func runPodGroupPreemptionRankNodesTests(
 			if err != nil {
 				t.Fatal(err)
 			}
+			if pl.rankInvalidator == nil {
+				t.Fatal("expected the plugin to report changed node ranks to the framework")
+			}
+			invalidationRecorder := &rankInvalidationRecorder{}
+			pl.rankInvalidator = invalidationRecorder
+			checkInvalidations := func(after string, wantAll bool, wantNodes []string) {
+				t.Helper()
+				if invalidationRecorder.all != wantAll {
+					t.Errorf("%s called InvalidateNodeRanks: got %v, want %v", after, invalidationRecorder.all, wantAll)
+				}
+				if diff := cmp.Diff(wantNodes, invalidationRecorder.nodes); diff != "" {
+					t.Errorf("%s called InvalidateNodeRank mismatch (-want, +got):\n%s", after, diff)
+				}
+				*invalidationRecorder = rankInvalidationRecorder{}
+			}
 
 			nodeInfos := make([]fwk.NodeInfo, 0, len(nodes))
 			for _, n := range nodes {
@@ -5856,6 +5954,7 @@ func runPodGroupPreemptionRankNodesTests(
 			if status := pl.Reserve(ctx, state1, preemptor1, tt.reserveNode); !status.IsSuccess() {
 				t.Fatalf("Reserve failed: %v", status)
 			}
+			checkInvalidations("Reserve", tt.reserveInvalidatesAll, tt.reserveInvalidatedNodes)
 
 			state2 := newCycleStateWithPreemption()
 			gotAfterReserve := rankAllNodes(state2, preemptor2)
@@ -5864,6 +5963,7 @@ func runPodGroupPreemptionRankNodesTests(
 			}
 
 			pl.Unreserve(ctx, state1, preemptor1, tt.reserveNode)
+			checkInvalidations("Unreserve", tt.unreserveInvalidatesAll, nil)
 			state3 := newCycleStateWithPreemption()
 			gotAfterUnreserve := rankAllNodes(state3, preemptor2)
 			if diff := cmp.Diff(tt.expectedInitialRanked, gotAfterUnreserve); diff != "" {
@@ -5965,6 +6065,8 @@ func TestDefaultPreemption_PodGroupPreemptionRankNodes_CustomPreemptionManager(t
 				{Node: "node-shared-2", Rank: 1},
 				{Node: "node-single-20", Rank: 2},
 			},
+			reserveInvalidatesAll:   true,
+			unreserveInvalidatesAll: true,
 		},
 	}
 
