@@ -32,7 +32,6 @@ import (
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/utils/ptr"
 )
 
 type singleDeviceClassLister struct {
@@ -91,7 +90,7 @@ func TestAllocatedDevicesKeepsRemainingHold(t *testing.T) {
 		Spec: resourceapi.ResourceSliceSpec{
 			Driver:   "driver.example.com",
 			Pool:     resourceapi.ResourcePool{Name: "pool", ResourceSliceCount: 1},
-			NodeName: ptr.To("node-1"),
+			NodeName: new("node-1"),
 			Devices:  []resourceapi.Device{{Name: "dev-0"}},
 		},
 	}
@@ -192,5 +191,61 @@ func TestAllocatedDevicesSingleClaimMultipleShares(t *testing.T) {
 	ids, _ = a.get()
 	if ids.Has(deviceID) {
 		t.Fatalf("expected %s to be removed after deleting single holder, still in %v", deviceID, ids)
+	}
+}
+
+func TestDedicatedOwnersAcrossClaimReplacement(t *testing.T) {
+	for _, coalesced := range []bool{false, true} {
+		name := "observed delete and add"
+		if coalesced {
+			name = "coalesced update"
+		}
+		t.Run(name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			a := newAllocatedDevices(logger)
+			a.enabledConsumableCapacity = false
+			a.enabledSharedConsumableCapacity = false
+			const driver = "driver.example.com"
+			claim := func(name, uid, device string, shared bool) *resourceapi.ResourceClaim {
+				r := resourceapi.DeviceRequestAllocationResult{Driver: driver, Pool: "pool", Device: device, Request: "r"}
+				if shared {
+					id := types.UID("share-" + uid)
+					r.ShareID = &id
+				}
+				return &resourceapi.ResourceClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", UID: types.UID(uid)},
+					Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{r}},
+					}},
+				}
+			}
+			oldA := claim("a", "first", "gpu-0", true)
+			b := claim("b", "second", "gpu-0", true)
+			newA := claim("a", "replacement", "gpu-1", false)
+			check := func(step string, want0, want1 bool) {
+				t.Helper()
+				ids, _ := a.get()
+				got0 := ids.Has(structured.MakeDeviceID(driver, "pool", "gpu-0"))
+				got1 := ids.Has(structured.MakeDeviceID(driver, "pool", "gpu-1"))
+				if got0 != want0 || got1 != want1 {
+					t.Errorf("%s: got (%t,%t), want (%t,%t)", step, got0, got1, want0, want1)
+				}
+			}
+			a.onAdd(oldA)
+			a.onAdd(b)
+			check("initial", true, false)
+			if coalesced {
+				a.onUpdate(oldA, newA)
+			} else {
+				a.onDelete(oldA)
+				check("B still holds GPU 0", true, false)
+				a.onAdd(newA)
+			}
+			check("replaced", true, true)
+			a.onDelete(b)
+			check("only replacement", false, true)
+			a.onDelete(newA)
+			check("empty", false, false)
+		})
 	}
 }

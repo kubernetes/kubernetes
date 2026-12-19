@@ -189,6 +189,13 @@ func (a *allocatedDevices) onUpdate(oldObj, newObj any) {
 	}
 
 	switch {
+	case originalClaim.UID != modifiedClaim.UID:
+		if originalClaim.Status.Allocation != nil {
+			a.removeDevices(originalClaim)
+		}
+		if modifiedClaim.Status.Allocation != nil {
+			a.addDevices(modifiedClaim)
+		}
 	case originalClaim.Status.Allocation == nil && modifiedClaim.Status.Allocation != nil:
 		a.addDevices(modifiedClaim)
 	case originalClaim.Status.Allocation != nil && modifiedClaim.Status.Allocation == nil:
