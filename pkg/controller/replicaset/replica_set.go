@@ -31,7 +31,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -264,7 +264,7 @@ func NewBaseController(ctx context.Context, rsInformer appsinformers.ReplicaSetI
 			if !ok {
 				return []string{}, nil
 			}
-			controllerRef := metav1.GetControllerOf(rs)
+			controllerRef := metav1.GetControllerOfNoCopy(rs)
 			if controllerRef == nil {
 				return []string{}, nil
 			}
@@ -335,7 +335,7 @@ func (rsc *ReplicaSetController) Run(ctx context.Context, workers int) {
 // getReplicaSetsWithSameController returns a list of ReplicaSets with the same
 // owner as the given ReplicaSet.
 func (rsc *ReplicaSetController) getReplicaSetsWithSameController(logger klog.Logger, rs *apps.ReplicaSet) []*apps.ReplicaSet {
-	controllerRef := metav1.GetControllerOf(rs)
+	controllerRef := metav1.GetControllerOfNoCopy(rs)
 	if controllerRef == nil {
 		utilruntime.HandleError(fmt.Errorf("ReplicaSet has no controller: %v", rs))
 		return nil
@@ -500,7 +500,7 @@ func (rsc *ReplicaSetController) addPod(logger klog.Logger, obj interface{}) {
 	}
 
 	// If it has a ControllerRef, that's all that matters.
-	if controllerRef := metav1.GetControllerOf(pod); controllerRef != nil {
+	if controllerRef := metav1.GetControllerOfNoCopy(pod); controllerRef != nil {
 		rs := rsc.resolveControllerRef(pod.Namespace, controllerRef)
 		if rs == nil {
 			return
@@ -509,7 +509,9 @@ func (rsc *ReplicaSetController) addPod(logger klog.Logger, obj interface{}) {
 		if err != nil {
 			return
 		}
-		logger.V(4).Info("Pod created", "pod", klog.KObj(pod), "detail", pod)
+		if klogV := logger.V(4); klogV.Enabled() {
+			klogV.Info("Pod created", "pod", klog.KObj(pod), "detail", pod)
+		}
 		rsc.expectations.CreationObserved(logger, rsKey)
 		rsc.queue.Add(rsKey)
 		return
@@ -523,7 +525,9 @@ func (rsc *ReplicaSetController) addPod(logger klog.Logger, obj interface{}) {
 	if len(rss) == 0 {
 		return
 	}
-	logger.V(4).Info("Orphan Pod created", "pod", klog.KObj(pod), "detail", pod)
+	if klogV := logger.V(4); klogV.Enabled() {
+		klogV.Info("Orphan Pod created", "pod", klog.KObj(pod), "detail", pod)
+	}
 	for _, rs := range rss {
 		rsc.enqueueRS(rs)
 	}
@@ -541,7 +545,7 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 		return
 	}
 
-	labelChanged := !reflect.DeepEqual(curPod.Labels, oldPod.Labels)
+	labelChanged := !maps.Equal(curPod.Labels, oldPod.Labels)
 	if curPod.DeletionTimestamp != nil {
 		// when a pod is deleted gracefully it's deletion timestamp is first modified to reflect a grace period,
 		// and after such time has passed, the kubelet actually deletes it from the store. We receive an update
@@ -556,9 +560,9 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 		return
 	}
 
-	curControllerRef := metav1.GetControllerOf(curPod)
-	oldControllerRef := metav1.GetControllerOf(oldPod)
-	controllerRefChanged := !reflect.DeepEqual(curControllerRef, oldControllerRef)
+	curControllerRef := metav1.GetControllerOfNoCopy(curPod)
+	oldControllerRef := metav1.GetControllerOfNoCopy(oldPod)
+	controllerRefChanged := !ownerReferenceEqual(curControllerRef, oldControllerRef)
 	if controllerRefChanged && oldControllerRef != nil {
 		// The ControllerRef was changed. Sync the old controller, if any.
 		if rs := rsc.resolveControllerRef(oldPod.Namespace, oldControllerRef); rs != nil {
@@ -572,7 +576,9 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 		if rs == nil {
 			return
 		}
-		logger.V(4).Info("Pod objectMeta updated.", "pod", klog.KObj(oldPod), "oldObjectMeta", oldPod.ObjectMeta, "curObjectMeta", curPod.ObjectMeta)
+		if klogV := logger.V(4); klogV.Enabled() {
+			klogV.Info("Pod objectMeta updated.", "pod", klog.KObj(oldPod), "oldObjectMeta", oldPod.ObjectMeta, "curObjectMeta", curPod.ObjectMeta)
+		}
 		rsc.enqueueRS(rs)
 		// TODO: MinReadySeconds in the Pod will generate an Available condition to be added in
 		// the Pod status which in turn will trigger a requeue of the owning replica set thus
@@ -598,7 +604,9 @@ func (rsc *ReplicaSetController) updatePod(logger klog.Logger, old, cur interfac
 		if len(rss) == 0 {
 			return
 		}
-		logger.V(4).Info("Orphan Pod objectMeta updated.", "pod", klog.KObj(oldPod), "oldObjectMeta", oldPod.ObjectMeta, "curObjectMeta", curPod.ObjectMeta)
+		if klogV := logger.V(4); klogV.Enabled() {
+			klogV.Info("Orphan Pod objectMeta updated.", "pod", klog.KObj(oldPod), "oldObjectMeta", oldPod.ObjectMeta, "curObjectMeta", curPod.ObjectMeta)
+		}
 		for _, rs := range rss {
 			rsc.enqueueRS(rs)
 		}
@@ -627,7 +635,7 @@ func (rsc *ReplicaSetController) deletePod(logger klog.Logger, obj interface{}) 
 		}
 	}
 
-	controllerRef := metav1.GetControllerOf(pod)
+	controllerRef := metav1.GetControllerOfNoCopy(pod)
 	if controllerRef == nil {
 		// No controller should care about orphans being deleted.
 		return
@@ -641,7 +649,9 @@ func (rsc *ReplicaSetController) deletePod(logger klog.Logger, obj interface{}) 
 		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", rs, err))
 		return
 	}
-	logger.V(4).Info("Pod deleted", "delete_by", utilruntime.GetCaller(), "deletion_timestamp", klog.SafePtr(pod.DeletionTimestamp), "pod", klog.KObj(pod))
+	if klogV := logger.V(4); klogV.Enabled() {
+		klogV.Info("Pod deleted", "delete_by", utilruntime.GetCaller(), "deletion_timestamp", klog.SafePtr(pod.DeletionTimestamp), "pod", klog.KObj(pod))
+	}
 	rsc.expectations.DeletionObserved(logger, rsKey, controller.PodKey(pod))
 	rsc.queue.Add(rsKey)
 }
@@ -875,12 +885,12 @@ func (rsc *ReplicaSetController) syncReplicaSet(ctx context.Context, key string)
 			manageReplicasErr = rsc.manageReplicas(ctx, activePods, rs, podGroup)
 		}
 	}
-	rs = rs.DeepCopy()
 	// Use the same time for calculating status and nextSyncDuration.
 	now := rsc.clock.Now()
 	newStatus := calculateStatus(rs, activePods, terminatingPods, manageReplicasErr, rsc.controllerFeatures, now)
 
 	// Always updates status as pods come up or die.
+	// updateReplicaSetStatus deep-copies rs only when a status update is actually needed.
 	updatedRS, err := updateReplicaSetStatus(logger, rsc.kubeClient.AppsV1().ReplicaSets(rs.Namespace), rs, newStatus, rsc.controllerFeatures)
 	if err != nil {
 		// Multiple things could lead to this update failing. Requeuing the replica set ensures
@@ -984,14 +994,18 @@ func (rsc *ReplicaSetController) getIndirectlyRelatedPods(logger klog.Logger, rs
 		}
 		for _, pod := range pods {
 			if otherRS, found := seen[pod.UID]; found {
-				logger.V(5).Info("Pod is owned by both", "pod", klog.KObj(pod), "kind", rsc.Kind, "replicaSets", klog.KObjSlice([]klog.KMetadata{otherRS, relatedRS}))
+				if klogV := logger.V(5); klogV.Enabled() {
+					klogV.Info("Pod is owned by both", "pod", klog.KObj(pod), "kind", rsc.Kind, "replicaSets", klog.KObjSlice([]klog.KMetadata{otherRS, relatedRS}))
+				}
 				continue
 			}
 			seen[pod.UID] = relatedRS
 			relatedPods = append(relatedPods, pod)
 		}
 	}
-	logger.V(4).Info("Found related pods", "kind", rsc.Kind, "replicaSet", klog.KObj(rs), "pods", klog.KObjSlice(relatedPods))
+	if klogV := logger.V(4); klogV.Enabled() {
+		klogV.Info("Found related pods", "kind", rsc.Kind, "replicaSet", klog.KObj(rs), "pods", klog.KObjSlice(relatedPods))
+	}
 	return relatedPods, nil
 }
 

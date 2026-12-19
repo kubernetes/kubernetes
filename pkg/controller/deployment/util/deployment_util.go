@@ -19,7 +19,9 @@ package util
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +31,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -114,9 +117,15 @@ func NewDeploymentCondition(condType apps.DeploymentConditionType, status v1.Con
 
 // GetDeploymentCondition returns the condition with the provided type.
 func GetDeploymentCondition(status apps.DeploymentStatus, condType apps.DeploymentConditionType) *apps.DeploymentCondition {
+	return FindDeploymentCondition(&status, condType)
+}
+
+// FindDeploymentCondition returns a pointer to a copy of the condition with the provided type
+// without copying the entire DeploymentStatus struct by value.
+func FindDeploymentCondition(status *apps.DeploymentStatus, condType apps.DeploymentConditionType) *apps.DeploymentCondition {
 	for i := range status.Conditions {
-		c := status.Conditions[i]
-		if c.Type == condType {
+		if status.Conditions[i].Type == condType {
+			c := status.Conditions[i]
 			return &c
 		}
 	}
@@ -126,7 +135,7 @@ func GetDeploymentCondition(status apps.DeploymentStatus, condType apps.Deployme
 // SetDeploymentCondition updates the deployment to include the provided condition. If the condition that
 // we are about to add already exists and has the same status and reason then we are not going to update.
 func SetDeploymentCondition(status *apps.DeploymentStatus, condition apps.DeploymentCondition) {
-	currentCond := GetDeploymentCondition(*status, condition.Type)
+	currentCond := FindDeploymentCondition(status, condition.Type)
 	if currentCond != nil && currentCond.Status == condition.Status && currentCond.Reason == condition.Reason {
 		return
 	}
@@ -140,6 +149,16 @@ func SetDeploymentCondition(status *apps.DeploymentStatus, condition apps.Deploy
 
 // RemoveDeploymentCondition removes the deployment condition with the provided type.
 func RemoveDeploymentCondition(status *apps.DeploymentStatus, condType apps.DeploymentConditionType) {
+	found := false
+	for i := range status.Conditions {
+		if status.Conditions[i].Type == condType {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
 	status.Conditions = filterOutCondition(status.Conditions, condType)
 }
 
@@ -149,6 +168,9 @@ func filterOutCondition(conditions []apps.DeploymentCondition, condType apps.Dep
 	for _, c := range conditions {
 		if c.Type == condType {
 			continue
+		}
+		if newConditions == nil {
+			newConditions = make([]apps.DeploymentCondition, 0, len(conditions))
 		}
 		newConditions = append(newConditions, c)
 	}
@@ -216,15 +238,67 @@ func LastRevision(logger klog.Logger, allRSs []*apps.ReplicaSet) int64 {
 
 // Revision returns the revision number of the input object.
 func Revision(obj runtime.Object) (int64, error) {
-	acc, err := meta.Accessor(obj)
-	if err != nil {
-		return 0, err
+	var annotations map[string]string
+	switch o := obj.(type) {
+	case *apps.ReplicaSet:
+		if o != nil {
+			annotations = o.Annotations
+		} else {
+			acc, err := meta.Accessor(obj)
+			if err != nil {
+				return 0, err
+			}
+			annotations = acc.GetAnnotations()
+		}
+	case *apps.Deployment:
+		if o != nil {
+			annotations = o.Annotations
+		} else {
+			acc, err := meta.Accessor(obj)
+			if err != nil {
+				return 0, err
+			}
+			annotations = acc.GetAnnotations()
+		}
+	default:
+		acc, err := meta.Accessor(obj)
+		if err != nil {
+			return 0, err
+		}
+		annotations = acc.GetAnnotations()
 	}
-	v, ok := acc.GetAnnotations()[RevisionAnnotation]
+	v, ok := annotations[RevisionAnnotation]
 	if !ok {
 		return 0, nil
 	}
 	return strconv.ParseInt(v, 10, 64)
+}
+
+// NewReplicaSetAnnotationsNeedUpdate performs a read-only check determining whether
+// SetNewReplicaSetAnnotations(..., exists=true, ...) would modify newRS.Annotations
+// or log a parse error for an invalid existing revision annotation.
+func NewReplicaSetAnnotationsNeedUpdate(deployment *apps.Deployment, newRS *apps.ReplicaSet, newRevisionInt int64) bool {
+	var oldRevisionInt int64
+	if oldRevision := newRS.Annotations[RevisionAnnotation]; oldRevision != "" {
+		parsed, err := strconv.ParseInt(oldRevision, 10, 64)
+		if err != nil {
+			// Fall back to SetNewReplicaSetAnnotations to preserve invalid-revision logging.
+			return true
+		}
+		oldRevisionInt = parsed
+	}
+	if oldRevisionInt < newRevisionInt {
+		return true
+	}
+	for k, v := range deployment.Annotations {
+		if skipCopyAnnotation(k) {
+			continue
+		}
+		if rsVal, exist := newRS.Annotations[k]; !exist || rsVal != v {
+			return true
+		}
+	}
+	return false
 }
 
 // SetNewReplicaSetAnnotations sets new replica set's annotations appropriately by updating its revision and
@@ -286,7 +360,7 @@ func SetNewReplicaSetAnnotations(ctx context.Context, deployment *apps.Deploymen
 		}
 	}
 	// If the new replica set is about to be created, we need to add replica annotations to it.
-	if !exists && SetReplicasAnnotations(newRS, *(deployment.Spec.Replicas), *(deployment.Spec.Replicas)+MaxSurge(*deployment)) {
+	if !exists && SetReplicasAnnotations(newRS, *(deployment.Spec.Replicas), *(deployment.Spec.Replicas)+MaxSurgeForDeployment(deployment)) {
 		annotationChanged = true
 	}
 	return annotationChanged
@@ -414,14 +488,14 @@ func getNonNegativeInt32FromAnnotation(rs *apps.ReplicaSet, annotationKey string
 func SetReplicasAnnotations(rs *apps.ReplicaSet, desiredReplicas, maxReplicas int32) bool {
 	updated := false
 	if rs.Annotations == nil {
-		rs.Annotations = make(map[string]string)
+		rs.Annotations = make(map[string]string, 2)
 	}
-	desiredString := fmt.Sprintf("%d", desiredReplicas)
+	desiredString := strconv.FormatInt(int64(desiredReplicas), 10)
 	if hasString := rs.Annotations[DesiredReplicasAnnotation]; hasString != desiredString {
 		rs.Annotations[DesiredReplicasAnnotation] = desiredString
 		updated = true
 	}
-	maxString := fmt.Sprintf("%d", maxReplicas)
+	maxString := strconv.FormatInt(int64(maxReplicas), 10)
 	if hasString := rs.Annotations[MaxReplicasAnnotation]; hasString != maxString {
 		rs.Annotations[MaxReplicasAnnotation] = maxString
 		updated = true
@@ -434,11 +508,11 @@ func ReplicasAnnotationsNeedUpdate(rs *apps.ReplicaSet, desiredReplicas, maxRepl
 	if rs.Annotations == nil {
 		return true
 	}
-	desiredString := fmt.Sprintf("%d", desiredReplicas)
+	desiredString := strconv.FormatInt(int64(desiredReplicas), 10)
 	if hasString := rs.Annotations[DesiredReplicasAnnotation]; hasString != desiredString {
 		return true
 	}
-	maxString := fmt.Sprintf("%d", maxReplicas)
+	maxString := strconv.FormatInt(int64(maxReplicas), 10)
 	if hasString := rs.Annotations[MaxReplicasAnnotation]; hasString != maxString {
 		return true
 	}
@@ -447,7 +521,13 @@ func ReplicasAnnotationsNeedUpdate(rs *apps.ReplicaSet, desiredReplicas, maxRepl
 
 // MaxUnavailable returns the maximum unavailable pods a rolling deployment can take.
 func MaxUnavailable(deployment apps.Deployment) int32 {
-	if !IsRollingUpdate(&deployment) || *(deployment.Spec.Replicas) == 0 {
+	return MaxUnavailableForDeployment(&deployment)
+}
+
+// MaxUnavailableForDeployment returns the maximum unavailable pods a rolling deployment can take
+// without copying the Deployment struct by value.
+func MaxUnavailableForDeployment(deployment *apps.Deployment) int32 {
+	if !IsRollingUpdate(deployment) || *(deployment.Spec.Replicas) == 0 {
 		return int32(0)
 	}
 	// Error caught by validation
@@ -463,12 +543,18 @@ func MinAvailable(deployment *apps.Deployment) int32 {
 	if !IsRollingUpdate(deployment) {
 		return int32(0)
 	}
-	return *(deployment.Spec.Replicas) - MaxUnavailable(*deployment)
+	return *(deployment.Spec.Replicas) - MaxUnavailableForDeployment(deployment)
 }
 
 // MaxSurge returns the maximum surge pods a rolling deployment can take.
 func MaxSurge(deployment apps.Deployment) int32 {
-	if !IsRollingUpdate(&deployment) {
+	return MaxSurgeForDeployment(&deployment)
+}
+
+// MaxSurgeForDeployment returns the maximum surge pods a rolling deployment can take
+// without copying the Deployment struct by value.
+func MaxSurgeForDeployment(deployment *apps.Deployment) int32 {
+	if !IsRollingUpdate(deployment) {
 		return int32(0)
 	}
 	// Error caught by validation
@@ -617,17 +703,543 @@ func ListPods(deployment *apps.Deployment, rsList []*apps.ReplicaSet, getPodList
 //     (e.g. the addition of a new field will cause the hash code to change)
 //  2. The deployment template won't have hash labels
 func EqualIgnoreHash(template1, template2 *v1.PodTemplateSpec) bool {
-	t1Copy := template1.DeepCopy()
-	t2Copy := template2.DeepCopy()
-	// Remove hash labels from template.Labels before comparing
-	delete(t1Copy.Labels, apps.DefaultDeploymentUniqueLabelKey)
-	delete(t2Copy.Labels, apps.DefaultDeploymentUniqueLabelKey)
-	return apiequality.Semantic.DeepEqual(t1Copy, t2Copy)
+	if template1 == template2 {
+		return true
+	}
+	if template1 == nil || template2 == nil {
+		return false
+	}
+	if !labelsEqualIgnoreHash(template1.Labels, template2.Labels) {
+		return false
+	}
+	if !objectMetaEqualIgnoreLabels(&template1.ObjectMeta, &template2.ObjectMeta) {
+		return false
+	}
+	return podSpecEqual(&template1.Spec, &template2.Spec)
+}
+
+func labelsEqualIgnoreHash(l1, l2 map[string]string) bool {
+	n1 := len(l1)
+	if _, ok := l1[apps.DefaultDeploymentUniqueLabelKey]; ok {
+		n1--
+	}
+	n2 := len(l2)
+	if _, ok := l2[apps.DefaultDeploymentUniqueLabelKey]; ok {
+		n2--
+	}
+	if n1 != n2 {
+		return false
+	}
+	if n1 == 0 {
+		return true
+	}
+	for k, v1 := range l1 {
+		if k == apps.DefaultDeploymentUniqueLabelKey {
+			continue
+		}
+		v2, ok := l2[k]
+		if !ok || v1 != v2 {
+			return false
+		}
+	}
+	return true
+}
+
+func ptrEqual[T comparable](a, b *T) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func semanticPtrEqual[T any](a, b *T) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return apiequality.Semantic.DeepEqual(a, b)
+}
+
+func semanticSliceEqual[T any](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return apiequality.Semantic.DeepEqual(a, b)
+}
+
+func metaTimeEqual(a, b metav1.Time) bool {
+	return a.UTC() == b.UTC()
+}
+
+func metaTimePtrEqual(a, b *metav1.Time) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return metaTimeEqual(*a, *b)
+}
+
+func quantityPtrEqual(a, b *resource.Quantity) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Cmp(*b) == 0
+}
+
+func resourceListEqual(a, b v1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.Cmp(vb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func resourceRequirementsEqual(a, b *v1.ResourceRequirements) bool {
+	return resourceListEqual(a.Limits, b.Limits) &&
+		resourceListEqual(a.Requests, b.Requests) &&
+		semanticSliceEqual(a.Claims, b.Claims)
+}
+
+func resourceRequirementsPtrEqual(a, b *v1.ResourceRequirements) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return resourceRequirementsEqual(a, b)
+}
+
+func ownerReferencesEqual(a, b []metav1.OwnerReference) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ra, rb := &a[i], &b[i]
+		if ra.APIVersion != rb.APIVersion ||
+			ra.Kind != rb.Kind ||
+			ra.Name != rb.Name ||
+			ra.UID != rb.UID ||
+			!ptrEqual(ra.Controller, rb.Controller) ||
+			!ptrEqual(ra.BlockOwnerDeletion, rb.BlockOwnerDeletion) {
+			return false
+		}
+	}
+	return true
+}
+
+func objectMetaEqualIgnoreLabels(m1, m2 *metav1.ObjectMeta) bool {
+	return m1.Name == m2.Name &&
+		m1.GenerateName == m2.GenerateName &&
+		m1.Namespace == m2.Namespace &&
+		m1.SelfLink == m2.SelfLink &&
+		m1.UID == m2.UID &&
+		m1.ResourceVersion == m2.ResourceVersion &&
+		m1.Generation == m2.Generation &&
+		metaTimeEqual(m1.CreationTimestamp, m2.CreationTimestamp) &&
+		metaTimePtrEqual(m1.DeletionTimestamp, m2.DeletionTimestamp) &&
+		ptrEqual(m1.DeletionGracePeriodSeconds, m2.DeletionGracePeriodSeconds) &&
+		maps.Equal(m1.Annotations, m2.Annotations) &&
+		ownerReferencesEqual(m1.OwnerReferences, m2.OwnerReferences) &&
+		slices.Equal(m1.Finalizers, m2.Finalizers) &&
+		semanticSliceEqual(m1.ManagedFields, m2.ManagedFields)
+}
+
+func capabilitiesEqual(a, b *v1.Capabilities) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return slices.Equal(a.Add, b.Add) && slices.Equal(a.Drop, b.Drop)
+}
+
+func seccompProfileEqual(a, b *v1.SeccompProfile) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Type == b.Type &&
+		ptrEqual(a.LocalhostProfile, b.LocalhostProfile) &&
+		semanticPtrEqual(a.OCI, b.OCI)
+}
+
+func securityContextEqual(a, b *v1.SecurityContext) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return capabilitiesEqual(a.Capabilities, b.Capabilities) &&
+		ptrEqual(a.Privileged, b.Privileged) &&
+		ptrEqual(a.SELinuxOptions, b.SELinuxOptions) &&
+		semanticPtrEqual(a.WindowsOptions, b.WindowsOptions) &&
+		ptrEqual(a.RunAsUser, b.RunAsUser) &&
+		ptrEqual(a.RunAsGroup, b.RunAsGroup) &&
+		ptrEqual(a.RunAsNonRoot, b.RunAsNonRoot) &&
+		ptrEqual(a.ReadOnlyRootFilesystem, b.ReadOnlyRootFilesystem) &&
+		ptrEqual(a.AllowPrivilegeEscalation, b.AllowPrivilegeEscalation) &&
+		ptrEqual(a.ProcMount, b.ProcMount) &&
+		seccompProfileEqual(a.SeccompProfile, b.SeccompProfile) &&
+		semanticPtrEqual(a.AppArmorProfile, b.AppArmorProfile) &&
+		semanticPtrEqual(a.CgroupOptions, b.CgroupOptions)
+}
+
+func podSecurityContextEqual(a, b *v1.PodSecurityContext) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return ptrEqual(a.SELinuxOptions, b.SELinuxOptions) &&
+		semanticPtrEqual(a.WindowsOptions, b.WindowsOptions) &&
+		ptrEqual(a.RunAsUser, b.RunAsUser) &&
+		ptrEqual(a.RunAsGroup, b.RunAsGroup) &&
+		ptrEqual(a.RunAsNonRoot, b.RunAsNonRoot) &&
+		slices.Equal(a.SupplementalGroups, b.SupplementalGroups) &&
+		ptrEqual(a.SupplementalGroupsPolicy, b.SupplementalGroupsPolicy) &&
+		ptrEqual(a.FSGroup, b.FSGroup) &&
+		slices.Equal(a.Sysctls, b.Sysctls) &&
+		ptrEqual(a.FSGroupChangePolicy, b.FSGroupChangePolicy) &&
+		seccompProfileEqual(a.SeccompProfile, b.SeccompProfile) &&
+		semanticPtrEqual(a.AppArmorProfile, b.AppArmorProfile) &&
+		ptrEqual(a.SELinuxChangePolicy, b.SELinuxChangePolicy)
+}
+
+func execActionEqual(a, b *v1.ExecAction) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return slices.Equal(a.Command, b.Command)
+}
+
+func httpGetActionEqual(a, b *v1.HTTPGetAction) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Path == b.Path &&
+		a.Port == b.Port &&
+		a.Host == b.Host &&
+		a.Scheme == b.Scheme &&
+		slices.Equal(a.HTTPHeaders, b.HTTPHeaders) &&
+		ptrEqual(a.Protocol, b.Protocol)
+}
+
+func grpcActionEqual(a, b *v1.GRPCAction) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port &&
+		ptrEqual(a.Service, b.Service) &&
+		ptrEqual(a.Mode, b.Mode)
+}
+
+func probeEqual(a, b *v1.Probe) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.InitialDelaySeconds == b.InitialDelaySeconds &&
+		a.TimeoutSeconds == b.TimeoutSeconds &&
+		a.PeriodSeconds == b.PeriodSeconds &&
+		a.SuccessThreshold == b.SuccessThreshold &&
+		a.FailureThreshold == b.FailureThreshold &&
+		ptrEqual(a.TerminationGracePeriodSeconds, b.TerminationGracePeriodSeconds) &&
+		execActionEqual(a.Exec, b.Exec) &&
+		httpGetActionEqual(a.HTTPGet, b.HTTPGet) &&
+		ptrEqual(a.TCPSocket, b.TCPSocket) &&
+		grpcActionEqual(a.GRPC, b.GRPC)
+}
+
+func envVarsEqual(a, b []v1.EnvVar) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Value != b[i].Value ||
+			!semanticPtrEqual(a[i].ValueFrom, b[i].ValueFrom) {
+			return false
+		}
+	}
+	return true
+}
+
+func volumeMountsEqual(a, b []v1.VolumeMount) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		va, vb := &a[i], &b[i]
+		if va.Name != vb.Name ||
+			va.ReadOnly != vb.ReadOnly ||
+			!ptrEqual(va.RecursiveReadOnly, vb.RecursiveReadOnly) ||
+			va.MountPath != vb.MountPath ||
+			va.SubPath != vb.SubPath ||
+			!ptrEqual(va.MountPropagation, vb.MountPropagation) ||
+			va.SubPathExpr != vb.SubPathExpr ||
+			!slices.Equal(va.BindMountOptions, vb.BindMountOptions) {
+			return false
+		}
+	}
+	return true
+}
+
+func tolerationsEqual(a, b []v1.Toleration) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ta, tb := &a[i], &b[i]
+		if ta.Key != tb.Key ||
+			ta.Operator != tb.Operator ||
+			ta.Value != tb.Value ||
+			ta.Effect != tb.Effect ||
+			!ptrEqual(ta.TolerationSeconds, tb.TolerationSeconds) {
+			return false
+		}
+	}
+	return true
+}
+
+func keyToPathsEqual(a, b []v1.KeyToPath) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ka, kb := &a[i], &b[i]
+		if ka.Key != kb.Key ||
+			ka.Path != kb.Path ||
+			!ptrEqual(ka.Mode, kb.Mode) ||
+			!ptrEqual(ka.User, kb.User) {
+			return false
+		}
+	}
+	return true
+}
+
+func hostPathVolumeSourceEqual(a, b *v1.HostPathVolumeSource) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Path == b.Path && ptrEqual(a.Type, b.Type)
+}
+
+func emptyDirVolumeSourceEqual(a, b *v1.EmptyDirVolumeSource) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Medium == b.Medium &&
+		quantityPtrEqual(a.SizeLimit, b.SizeLimit) &&
+		ptrEqual(a.Mode, b.Mode)
+}
+
+func secretVolumeSourceEqual(a, b *v1.SecretVolumeSource) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.SecretName == b.SecretName &&
+		keyToPathsEqual(a.Items, b.Items) &&
+		ptrEqual(a.DefaultMode, b.DefaultMode) &&
+		ptrEqual(a.Optional, b.Optional) &&
+		ptrEqual(a.DefaultUser, b.DefaultUser)
+}
+
+func configMapVolumeSourceEqual(a, b *v1.ConfigMapVolumeSource) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.LocalObjectReference == b.LocalObjectReference &&
+		keyToPathsEqual(a.Items, b.Items) &&
+		ptrEqual(a.DefaultMode, b.DefaultMode) &&
+		ptrEqual(a.Optional, b.Optional) &&
+		ptrEqual(a.DefaultUser, b.DefaultUser)
+}
+
+func volumeSourceEqual(a, b *v1.VolumeSource) bool {
+	return hostPathVolumeSourceEqual(a.HostPath, b.HostPath) &&
+		emptyDirVolumeSourceEqual(a.EmptyDir, b.EmptyDir) &&
+		semanticPtrEqual(a.GCEPersistentDisk, b.GCEPersistentDisk) &&
+		semanticPtrEqual(a.AWSElasticBlockStore, b.AWSElasticBlockStore) &&
+		semanticPtrEqual(a.GitRepo, b.GitRepo) &&
+		secretVolumeSourceEqual(a.Secret, b.Secret) &&
+		semanticPtrEqual(a.NFS, b.NFS) &&
+		semanticPtrEqual(a.ISCSI, b.ISCSI) &&
+		semanticPtrEqual(a.Glusterfs, b.Glusterfs) &&
+		semanticPtrEqual(a.PersistentVolumeClaim, b.PersistentVolumeClaim) &&
+		semanticPtrEqual(a.RBD, b.RBD) &&
+		semanticPtrEqual(a.FlexVolume, b.FlexVolume) &&
+		semanticPtrEqual(a.Cinder, b.Cinder) &&
+		semanticPtrEqual(a.CephFS, b.CephFS) &&
+		semanticPtrEqual(a.Flocker, b.Flocker) &&
+		semanticPtrEqual(a.DownwardAPI, b.DownwardAPI) &&
+		semanticPtrEqual(a.FC, b.FC) &&
+		semanticPtrEqual(a.AzureFile, b.AzureFile) &&
+		configMapVolumeSourceEqual(a.ConfigMap, b.ConfigMap) &&
+		semanticPtrEqual(a.VsphereVolume, b.VsphereVolume) &&
+		semanticPtrEqual(a.Quobyte, b.Quobyte) &&
+		semanticPtrEqual(a.AzureDisk, b.AzureDisk) &&
+		semanticPtrEqual(a.PhotonPersistentDisk, b.PhotonPersistentDisk) &&
+		semanticPtrEqual(a.Projected, b.Projected) &&
+		semanticPtrEqual(a.PortworxVolume, b.PortworxVolume) &&
+		semanticPtrEqual(a.ScaleIO, b.ScaleIO) &&
+		semanticPtrEqual(a.StorageOS, b.StorageOS) &&
+		semanticPtrEqual(a.CSI, b.CSI) &&
+		semanticPtrEqual(a.Ephemeral, b.Ephemeral) &&
+		semanticPtrEqual(a.Image, b.Image)
+}
+
+func volumesEqual(a, b []v1.Volume) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || !volumeSourceEqual(&a[i].VolumeSource, &b[i].VolumeSource) {
+			return false
+		}
+	}
+	return true
+}
+
+func containerEqual(c1, c2 *v1.Container) bool {
+	return c1.Name == c2.Name &&
+		c1.Image == c2.Image &&
+		slices.Equal(c1.Command, c2.Command) &&
+		slices.Equal(c1.Args, c2.Args) &&
+		c1.WorkingDir == c2.WorkingDir &&
+		slices.Equal(c1.Ports, c2.Ports) &&
+		semanticSliceEqual(c1.EnvFrom, c2.EnvFrom) &&
+		envVarsEqual(c1.Env, c2.Env) &&
+		resourceRequirementsEqual(&c1.Resources, &c2.Resources) &&
+		semanticSliceEqual(c1.ResizePolicy, c2.ResizePolicy) &&
+		ptrEqual(c1.RestartPolicy, c2.RestartPolicy) &&
+		semanticSliceEqual(c1.RestartPolicyRules, c2.RestartPolicyRules) &&
+		volumeMountsEqual(c1.VolumeMounts, c2.VolumeMounts) &&
+		slices.Equal(c1.VolumeDevices, c2.VolumeDevices) &&
+		probeEqual(c1.LivenessProbe, c2.LivenessProbe) &&
+		probeEqual(c1.ReadinessProbe, c2.ReadinessProbe) &&
+		probeEqual(c1.StartupProbe, c2.StartupProbe) &&
+		semanticPtrEqual(c1.Lifecycle, c2.Lifecycle) &&
+		c1.TerminationMessagePath == c2.TerminationMessagePath &&
+		c1.TerminationMessagePolicy == c2.TerminationMessagePolicy &&
+		c1.ImagePullPolicy == c2.ImagePullPolicy &&
+		securityContextEqual(c1.SecurityContext, c2.SecurityContext) &&
+		ptrEqual(c1.HostCgroupNamespace, c2.HostCgroupNamespace) &&
+		c1.Stdin == c2.Stdin &&
+		c1.StdinOnce == c2.StdinOnce &&
+		c1.TTY == c2.TTY
+}
+
+func containersEqual(a, b []v1.Container) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !containerEqual(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func podSpecEqual(s1, s2 *v1.PodSpec) bool {
+	return volumesEqual(s1.Volumes, s2.Volumes) &&
+		containersEqual(s1.InitContainers, s2.InitContainers) &&
+		containersEqual(s1.Containers, s2.Containers) &&
+		semanticSliceEqual(s1.EphemeralContainers, s2.EphemeralContainers) &&
+		s1.RestartPolicy == s2.RestartPolicy &&
+		ptrEqual(s1.TerminationGracePeriodSeconds, s2.TerminationGracePeriodSeconds) &&
+		ptrEqual(s1.ActiveDeadlineSeconds, s2.ActiveDeadlineSeconds) &&
+		s1.DNSPolicy == s2.DNSPolicy &&
+		maps.Equal(s1.NodeSelector, s2.NodeSelector) &&
+		s1.ServiceAccountName == s2.ServiceAccountName &&
+		s1.DeprecatedServiceAccount == s2.DeprecatedServiceAccount &&
+		ptrEqual(s1.AutomountServiceAccountToken, s2.AutomountServiceAccountToken) &&
+		s1.NodeName == s2.NodeName &&
+		s1.HostNetwork == s2.HostNetwork &&
+		s1.HostPID == s2.HostPID &&
+		s1.HostIPC == s2.HostIPC &&
+		ptrEqual(s1.ShareProcessNamespace, s2.ShareProcessNamespace) &&
+		podSecurityContextEqual(s1.SecurityContext, s2.SecurityContext) &&
+		slices.Equal(s1.ImagePullSecrets, s2.ImagePullSecrets) &&
+		s1.Hostname == s2.Hostname &&
+		s1.Subdomain == s2.Subdomain &&
+		semanticPtrEqual(s1.Affinity, s2.Affinity) &&
+		s1.SchedulerName == s2.SchedulerName &&
+		tolerationsEqual(s1.Tolerations, s2.Tolerations) &&
+		semanticSliceEqual(s1.HostAliases, s2.HostAliases) &&
+		s1.PriorityClassName == s2.PriorityClassName &&
+		ptrEqual(s1.Priority, s2.Priority) &&
+		semanticPtrEqual(s1.DNSConfig, s2.DNSConfig) &&
+		slices.Equal(s1.ReadinessGates, s2.ReadinessGates) &&
+		ptrEqual(s1.RuntimeClassName, s2.RuntimeClassName) &&
+		ptrEqual(s1.EnableServiceLinks, s2.EnableServiceLinks) &&
+		ptrEqual(s1.PreemptionPolicy, s2.PreemptionPolicy) &&
+		resourceListEqual(s1.Overhead, s2.Overhead) &&
+		semanticSliceEqual(s1.TopologySpreadConstraints, s2.TopologySpreadConstraints) &&
+		ptrEqual(s1.SetHostnameAsFQDN, s2.SetHostnameAsFQDN) &&
+		ptrEqual(s1.OS, s2.OS) &&
+		ptrEqual(s1.HostUsers, s2.HostUsers) &&
+		slices.Equal(s1.SchedulingGates, s2.SchedulingGates) &&
+		semanticSliceEqual(s1.ResourceClaims, s2.ResourceClaims) &&
+		resourceRequirementsPtrEqual(s1.Resources, s2.Resources) &&
+		ptrEqual(s1.HostnameOverride, s2.HostnameOverride) &&
+		semanticPtrEqual(s1.SchedulingGroup, s2.SchedulingGroup) &&
+		semanticSliceEqual(s1.EvictionResponders, s2.EvictionResponders) &&
+		semanticPtrEqual(s1.PodNetwork, s2.PodNetwork)
 }
 
 // FindNewReplicaSet returns the new RS this given deployment targets (the one with the same pod template).
 func FindNewReplicaSet(deployment *apps.Deployment, rsList []*apps.ReplicaSet) *apps.ReplicaSet {
-	sort.Sort(controller.ReplicaSetsByCreationTimestamp(rsList))
+	if len(rsList) > 1 {
+		sort.Sort(controller.ReplicaSetsByCreationTimestamp(rsList))
+	}
 	for i := range rsList {
 		if EqualIgnoreHash(&rsList[i].Spec.Template, &deployment.Spec.Template) {
 			// In rare cases, such as after cluster upgrades, Deployment may end up with
@@ -641,18 +1253,38 @@ func FindNewReplicaSet(deployment *apps.Deployment, rsList []*apps.ReplicaSet) *
 	return nil
 }
 
+// PartitionReplicaSets partitions rsList into the deployment's new ReplicaSet (if any)
+// and all old ReplicaSets in a single pass.
+func PartitionReplicaSets(deployment *apps.Deployment, rsList []*apps.ReplicaSet) (*apps.ReplicaSet, []*apps.ReplicaSet) {
+	if len(rsList) == 0 {
+		return nil, nil
+	}
+	if len(rsList) == 1 {
+		if EqualIgnoreHash(&rsList[0].Spec.Template, &deployment.Spec.Template) {
+			return rsList[0], nil
+		}
+		return nil, []*apps.ReplicaSet{rsList[0]}
+	}
+	newRS := FindNewReplicaSet(deployment, rsList)
+	var oldRSs []*apps.ReplicaSet
+	for _, rs := range rsList {
+		if newRS != nil && rs.UID == newRS.UID {
+			continue
+		}
+		if oldRSs == nil {
+			oldRSs = make([]*apps.ReplicaSet, 0, len(rsList))
+		}
+		oldRSs = append(oldRSs, rs)
+	}
+	return newRS, oldRSs
+}
+
 // FindOldReplicaSets returns the old replica sets targeted by the given Deployment, with the given slice of RSes.
 // Note that the first set of old replica sets doesn't include the ones with no pods, and the second set of old replica sets include all old replica sets.
 func FindOldReplicaSets(deployment *apps.Deployment, rsList []*apps.ReplicaSet) ([]*apps.ReplicaSet, []*apps.ReplicaSet) {
 	var requiredRSs []*apps.ReplicaSet
-	var allRSs []*apps.ReplicaSet
-	newRS := FindNewReplicaSet(deployment, rsList)
-	for _, rs := range rsList {
-		// Filter out new replica set
-		if newRS != nil && rs.UID == newRS.UID {
-			continue
-		}
-		allRSs = append(allRSs, rs)
+	_, allRSs := PartitionReplicaSets(deployment, rsList)
+	for _, rs := range allRSs {
 		if *(rs.Spec.Replicas) != 0 {
 			requiredRSs = append(requiredRSs, rs)
 		}
@@ -779,7 +1411,7 @@ func DeploymentTimedOut(ctx context.Context, deployment *apps.Deployment, newSta
 	// Look for the Progressing condition. If it doesn't exist, we have no base to estimate progress.
 	// If it's already set with a TimedOutReason reason, we have already timed out, no need to check
 	// again.
-	condition := GetDeploymentCondition(*newStatus, apps.DeploymentProgressing)
+	condition := FindDeploymentCondition(newStatus, apps.DeploymentProgressing)
 	if condition == nil {
 		return false
 	}

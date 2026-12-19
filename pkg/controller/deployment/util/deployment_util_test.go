@@ -29,6 +29,8 @@ import (
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1566,6 +1568,219 @@ func TestGetReplicaSetFraction(t *testing.T) {
 			fraction := getReplicaSetFraction(logger, tRS, tDeployment)
 			if test.expectedFraction != fraction {
 				t.Fatalf("expected fraction: %v, got:%v", test.expectedFraction, fraction)
+			}
+		})
+	}
+}
+
+func TestEqualIgnoreHashFieldCoverage(t *testing.T) {
+	// Guards that typed comparators cover all struct fields; if upstream adds a field,
+	// this test catches it immediately.
+	checks := []struct {
+		name      string
+		typ       reflect.Type
+		wantCount int
+	}{
+		{"metav1.ObjectMeta", reflect.TypeOf(metav1.ObjectMeta{}), 15},
+		{"v1.PodSpec", reflect.TypeOf(v1.PodSpec{}), 44},
+		{"v1.Container", reflect.TypeOf(v1.Container{}), 26},
+		{"v1.ResourceRequirements", reflect.TypeOf(v1.ResourceRequirements{}), 3},
+		{"v1.ContainerPort", reflect.TypeOf(v1.ContainerPort{}), 5},
+		{"v1.EnvVar", reflect.TypeOf(v1.EnvVar{}), 3},
+		{"v1.VolumeMount", reflect.TypeOf(v1.VolumeMount{}), 8},
+		{"v1.Probe", reflect.TypeOf(v1.Probe{}), 7},
+		{"v1.ProbeHandler", reflect.TypeOf(v1.ProbeHandler{}), 4},
+		{"v1.HTTPGetAction", reflect.TypeOf(v1.HTTPGetAction{}), 6},
+		{"v1.HTTPHeader", reflect.TypeOf(v1.HTTPHeader{}), 2},
+		{"v1.TCPSocketAction", reflect.TypeOf(v1.TCPSocketAction{}), 2},
+		{"v1.GRPCAction", reflect.TypeOf(v1.GRPCAction{}), 3},
+		{"v1.ExecAction", reflect.TypeOf(v1.ExecAction{}), 1},
+		{"v1.SecurityContext", reflect.TypeOf(v1.SecurityContext{}), 13},
+		{"v1.PodSecurityContext", reflect.TypeOf(v1.PodSecurityContext{}), 13},
+		{"v1.Capabilities", reflect.TypeOf(v1.Capabilities{}), 2},
+		{"v1.SeccompProfile", reflect.TypeOf(v1.SeccompProfile{}), 3},
+		{"v1.Toleration", reflect.TypeOf(v1.Toleration{}), 5},
+		{"v1.Volume", reflect.TypeOf(v1.Volume{}), 2},
+		{"v1.VolumeSource", reflect.TypeOf(v1.VolumeSource{}), 30},
+		{"v1.ConfigMapVolumeSource", reflect.TypeOf(v1.ConfigMapVolumeSource{}), 5},
+		{"v1.SecretVolumeSource", reflect.TypeOf(v1.SecretVolumeSource{}), 5},
+		{"v1.EmptyDirVolumeSource", reflect.TypeOf(v1.EmptyDirVolumeSource{}), 3},
+		{"v1.HostPathVolumeSource", reflect.TypeOf(v1.HostPathVolumeSource{}), 2},
+		{"v1.KeyToPath", reflect.TypeOf(v1.KeyToPath{}), 4},
+		{"apps.DeploymentStatus", reflect.TypeOf(apps.DeploymentStatus{}), 9},
+		{"apps.DeploymentCondition", reflect.TypeOf(apps.DeploymentCondition{}), 6},
+	}
+	for _, tc := range checks {
+		if got := tc.typ.NumField(); got != tc.wantCount {
+			t.Errorf("%s has %d fields, expected %d; update typed comparator", tc.name, got, tc.wantCount)
+		}
+	}
+}
+
+func TestEqualIgnoreHashZeroAllocAndParity(t *testing.T) {
+	loc := time.FixedZone("UTC+2", 2*3600)
+	tsUTC := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tsZone := tsUTC.In(loc)
+
+	buildTemplate := func(hash string, cpuQty string, ts time.Time) v1.PodTemplateSpec {
+		lbls := map[string]string{"app": "web", "tier": "frontend"}
+		if hash != "" {
+			lbls[apps.DefaultDeploymentUniqueLabelKey] = hash
+		}
+		return v1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:            lbls,
+				Annotations:       map[string]string{"a": "b"},
+				CreationTimestamp: metav1.Time{Time: ts},
+			},
+			Spec: v1.PodSpec{
+				RestartPolicy:                 v1.RestartPolicyAlways,
+				DNSPolicy:                     v1.DNSClusterFirst,
+				TerminationGracePeriodSeconds: ptr.To[int64](30),
+				SecurityContext: &v1.PodSecurityContext{
+					RunAsNonRoot: ptr.To(true),
+					FSGroup:      ptr.To[int64](1000),
+					SeccompProfile: &v1.SeccompProfile{
+						Type: v1.SeccompProfileTypeRuntimeDefault,
+					},
+				},
+				Volumes: []v1.Volume{
+					{
+						Name: "cfg",
+						VolumeSource: v1.VolumeSource{
+							ConfigMap: &v1.ConfigMapVolumeSource{
+								LocalObjectReference: v1.LocalObjectReference{Name: "app-cfg"},
+								DefaultMode:          ptr.To[int32](0644),
+							},
+						},
+					},
+					{
+						Name: "tmp",
+						VolumeSource: v1.VolumeSource{
+							EmptyDir: &v1.EmptyDirVolumeSource{
+								SizeLimit: ptr.To(resource.MustParse("1Gi")),
+							},
+						},
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name:            "app",
+						Image:           "nginx:1.27",
+						ImagePullPolicy: v1.PullIfNotPresent,
+						Ports:           []v1.ContainerPort{{Name: "http", ContainerPort: 8080, Protocol: v1.ProtocolTCP}},
+						Env:             []v1.EnvVar{{Name: "ENV", Value: "prod"}},
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse(cpuQty),
+								v1.ResourceMemory: resource.MustParse("128Mi"),
+							},
+						},
+						VolumeMounts: []v1.VolumeMount{{Name: "cfg", MountPath: "/etc/cfg", ReadOnly: true}},
+						ReadinessProbe: &v1.Probe{
+							ProbeHandler: v1.ProbeHandler{
+								HTTPGet: &v1.HTTPGetAction{
+									Path:   "/healthz",
+									Port:   intstr.FromInt32(8080),
+									Scheme: v1.URISchemeHTTP,
+								},
+							},
+							PeriodSeconds:    10,
+							TimeoutSeconds:   1,
+							SuccessThreshold: 1,
+							FailureThreshold: 3,
+						},
+						SecurityContext: &v1.SecurityContext{
+							ReadOnlyRootFilesystem: ptr.To(true),
+							Capabilities:           &v1.Capabilities{Drop: []v1.Capability{"ALL"}},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	referenceEqual := func(a, b *v1.PodTemplateSpec) bool {
+		ac := a.DeepCopy()
+		bc := b.DeepCopy()
+		delete(ac.Labels, apps.DefaultDeploymentUniqueLabelKey)
+		delete(bc.Labels, apps.DefaultDeploymentUniqueLabelKey)
+		return apiequality.Semantic.DeepEqual(ac, bc)
+	}
+
+	t1 := buildTemplate("", "1000m", tsUTC)
+	t2 := buildTemplate("abc123", "1", tsZone)
+	if got, want := EqualIgnoreHash(&t1, &t2), referenceEqual(&t1, &t2); got != want || !got {
+		t.Fatalf("EqualIgnoreHash parity failed for equivalent templates: got %v, want %v", got, want)
+	}
+
+	// Verify 0 allocations on realistic production PodTemplateSpec comparison.
+	allocs := testing.AllocsPerRun(100, func() {
+		if !EqualIgnoreHash(&t1, &t2) {
+			t.Fatal("expected equal")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("expected 0 allocs/run for EqualIgnoreHash, got %v", allocs)
+	}
+
+	// Verify nil/empty/hash-only label equivalence and probe/volume/quantity diffs.
+	tNil := v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: nil}}
+	tHashOnly := v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{apps.DefaultDeploymentUniqueLabelKey: "h1"}}}
+	if !EqualIgnoreHash(&tNil, &tHashOnly) {
+		t.Errorf("expected nil labels and hash-only labels to be equal")
+	}
+
+	tDiffProbe := buildTemplate("abc123", "1", tsUTC)
+	tDiffProbe.Spec.Containers[0].ReadinessProbe.HTTPGet.Path = "/readyz"
+	if got, want := EqualIgnoreHash(&t1, &tDiffProbe), referenceEqual(&t1, &tDiffProbe); got != want || got {
+		t.Errorf("probe diff mismatch: got %v, want %v", got, want)
+	}
+
+	tDiffVol := buildTemplate("abc123", "1", tsUTC)
+	tDiffVol.Spec.Volumes[1].EmptyDir.SizeLimit = ptr.To(resource.MustParse("2Gi"))
+	if got, want := EqualIgnoreHash(&t1, &tDiffVol), referenceEqual(&t1, &tDiffVol); got != want || got {
+		t.Errorf("volume SizeLimit diff mismatch: got %v, want %v", got, want)
+	}
+}
+
+func TestPartitionReplicaSets(t *testing.T) {
+	now := metav1.Now()
+	later := metav1.Time{Time: now.Add(time.Minute)}
+	before := metav1.Time{Time: now.Add(-time.Minute)}
+
+	d := generateDeployment("nginx")
+	newRS := generateRS(d)
+	newRS.CreationTimestamp = later
+	newRSDup := generateRS(d)
+	newRSDup.CreationTimestamp = now
+
+	oldD := generateDeployment("nginx")
+	oldD.Spec.Template.Spec.Containers[0].Image = "nginx:old"
+	oldRS := generateRS(oldD)
+	oldRS.CreationTimestamp = before
+
+	cases := []struct {
+		name   string
+		rsList []*apps.ReplicaSet
+	}{
+		{"empty", nil},
+		{"single new", []*apps.ReplicaSet{&newRS}},
+		{"single old", []*apps.ReplicaSet{&oldRS}},
+		{"mixed with dup new", []*apps.ReplicaSet{&newRS, &oldRS, &newRSDup}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			listA := append([]*apps.ReplicaSet(nil), tc.rsList...)
+			listB := append([]*apps.ReplicaSet(nil), tc.rsList...)
+			gotNew, gotOld := PartitionReplicaSets(&d, listA)
+			wantNew := FindNewReplicaSet(&d, listB)
+			_, wantOld := FindOldReplicaSets(&d, listB)
+			if !reflect.DeepEqual(gotNew, wantNew) {
+				t.Errorf("newRS mismatch: got %#v, want %#v", gotNew, wantNew)
+			}
+			if !reflect.DeepEqual(gotOld, wantOld) {
+				t.Errorf("oldRSs mismatch: got %#v, want %#v", gotOld, wantOld)
 			}
 		})
 	}

@@ -19,7 +19,8 @@ package deployment
 import (
 	"context"
 	"fmt"
-	"reflect"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -45,22 +46,33 @@ const (
 
 // syncStatusOnly only updates Deployments Status and doesn't take any mutating actions.
 func (dc *DeploymentController) syncStatusOnly(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet) error {
-	newRS, oldRSs, err := dc.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, false)
+	newRS, oldRSs, updatedD, err := dc.resolveReplicaSetsAndSyncRevision(ctx, d, rsList, false)
 	if err != nil {
 		return err
 	}
 
-	allRSs := append(oldRSs, newRS)
-	return dc.syncDeploymentStatus(ctx, allRSs, newRS, d)
+	var oneRS [1]*apps.ReplicaSet
+	var allRSs []*apps.ReplicaSet
+	if len(oldRSs) == 0 {
+		oneRS[0] = newRS
+		allRSs = oneRS[:]
+	} else {
+		allRSs = append(oldRSs, newRS)
+	}
+	return dc.syncDeploymentStatus(ctx, allRSs, newRS, updatedD)
 }
 
 // sync is responsible for reconciling deployments on scaling events or when they
 // are paused.
 func (dc *DeploymentController) sync(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet) error {
-	newRS, oldRSs, err := dc.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, false)
+	newRS, oldRSs, updatedD, err := dc.resolveReplicaSetsAndSyncRevision(ctx, d, rsList, false)
 	if err != nil {
 		return err
 	}
+	return dc.syncWithReplicaSets(ctx, updatedD, newRS, oldRSs)
+}
+
+func (dc *DeploymentController) syncWithReplicaSets(ctx context.Context, d *apps.Deployment, newRS *apps.ReplicaSet, oldRSs []*apps.ReplicaSet) error {
 	if err := dc.scale(ctx, d, newRS, oldRSs); err != nil {
 		// If we get an error while trying to scale, the deployment will be requeued
 		// so we can abort this resync
@@ -68,13 +80,20 @@ func (dc *DeploymentController) sync(ctx context.Context, d *apps.Deployment, rs
 	}
 
 	// Clean up the deployment when it's paused and no rollback is in flight.
-	if d.Spec.Paused && getRollbackTo(d) == nil {
+	if len(oldRSs) > 0 && d.Spec.Paused && getRollbackTo(d) == nil {
 		if err := dc.cleanupDeployment(ctx, oldRSs, d); err != nil {
 			return err
 		}
 	}
 
-	allRSs := append(oldRSs, newRS)
+	var oneRS [1]*apps.ReplicaSet
+	var allRSs []*apps.ReplicaSet
+	if len(oldRSs) == 0 {
+		oneRS[0] = newRS
+		allRSs = oneRS[:]
+	} else {
+		allRSs = append(oldRSs, newRS)
+	}
 	return dc.syncDeploymentStatus(ctx, allRSs, newRS, d)
 }
 
@@ -82,34 +101,48 @@ func (dc *DeploymentController) sync(ctx context.Context, d *apps.Deployment, rs
 // These conditions are needed so that we won't accidentally report lack of progress for resumed deployments
 // that were paused for longer than progressDeadlineSeconds.
 func (dc *DeploymentController) checkPausedConditions(ctx context.Context, d *apps.Deployment) error {
-	if !deploymentutil.HasProgressDeadline(d) {
-		return nil
+	updatedD, err := dc.checkPausedConditionsWithCopy(ctx, d)
+	if updatedD != d {
+		d.Status = updatedD.Status
+		if updatedD.ResourceVersion != "" {
+			d.ResourceVersion = updatedD.ResourceVersion
+		}
 	}
-	cond := deploymentutil.GetDeploymentCondition(d.Status, apps.DeploymentProgressing)
+	return err
+}
+
+func (dc *DeploymentController) checkPausedConditionsWithCopy(ctx context.Context, d *apps.Deployment) (*apps.Deployment, error) {
+	if !deploymentutil.HasProgressDeadline(d) {
+		return d, nil
+	}
+	cond := deploymentutil.FindDeploymentCondition(&d.Status, apps.DeploymentProgressing)
 	if cond != nil && cond.Reason == deploymentutil.TimedOutReason {
 		// If we have reported lack of progress, do not overwrite it with a paused condition.
-		return nil
+		return d, nil
 	}
 	pausedCondExists := cond != nil && cond.Reason == deploymentutil.PausedDeployReason
 
-	needsUpdate := false
+	var condition *apps.DeploymentCondition
 	if d.Spec.Paused && !pausedCondExists {
-		condition := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionUnknown, deploymentutil.PausedDeployReason, "Deployment is paused")
-		deploymentutil.SetDeploymentCondition(&d.Status, *condition)
-		needsUpdate = true
+		condition = deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionUnknown, deploymentutil.PausedDeployReason, "Deployment is paused")
 	} else if !d.Spec.Paused && pausedCondExists {
-		condition := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionUnknown, deploymentutil.ResumedDeployReason, "Deployment is resumed")
-		deploymentutil.SetDeploymentCondition(&d.Status, *condition)
-		needsUpdate = true
+		condition = deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionUnknown, deploymentutil.ResumedDeployReason, "Deployment is resumed")
 	}
 
-	if !needsUpdate {
-		return nil
+	if condition == nil {
+		return d, nil
 	}
 
-	var err error
-	_, err = dc.client.AppsV1().Deployments(d.Namespace).UpdateStatus(ctx, d, metav1.UpdateOptions{})
-	return err
+	dCopy := *d
+	deploymentutil.SetDeploymentCondition(&dCopy.Status, *condition)
+	updatedD, err := dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
+	if err != nil {
+		return &dCopy, err
+	}
+	if updatedD != nil && updatedD.ResourceVersion != "" {
+		dCopy.ResourceVersion = updatedD.ResourceVersion
+	}
+	return &dCopy, nil
 }
 
 // getAllReplicaSetsAndSyncRevision returns all the replica sets for the provided deployment (new and all old), with new RS's and deployment's revision updated.
@@ -124,15 +157,30 @@ func (dc *DeploymentController) checkPausedConditions(ctx context.Context, d *ap
 // Note that currently the deployment controller is using caches to avoid querying the server for reads.
 // This may lead to stale reads of replica sets, thus incorrect deployment status.
 func (dc *DeploymentController) getAllReplicaSetsAndSyncRevision(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet, createIfNotExisted bool) (*apps.ReplicaSet, []*apps.ReplicaSet, error) {
-	_, allOldRSs := deploymentutil.FindOldReplicaSets(d, rsList)
-
-	// Get new replica set with the updated revision number
-	newRS, err := dc.getNewReplicaSet(ctx, d, rsList, allOldRSs, createIfNotExisted)
+	newRS, allOldRSs, updatedD, err := dc.resolveReplicaSetsAndSyncRevision(ctx, d, rsList, createIfNotExisted)
 	if err != nil {
 		return nil, nil, err
 	}
-
+	if updatedD != d {
+		d.Annotations = updatedD.Annotations
+		d.Status = updatedD.Status
+		if updatedD.ResourceVersion != "" {
+			d.ResourceVersion = updatedD.ResourceVersion
+		}
+	}
 	return newRS, allOldRSs, nil
+}
+
+func (dc *DeploymentController) resolveReplicaSetsAndSyncRevision(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet, createIfNotExisted bool) (*apps.ReplicaSet, []*apps.ReplicaSet, *apps.Deployment, error) {
+	existingNewRS, allOldRSs := deploymentutil.PartitionReplicaSets(d, rsList)
+
+	// Get new replica set with the updated revision number
+	newRS, updatedD, err := dc.syncNewReplicaSet(ctx, d, existingNewRS, allOldRSs, createIfNotExisted)
+	if err != nil {
+		return nil, nil, d, err
+	}
+
+	return newRS, allOldRSs, updatedD, nil
 }
 
 const (
@@ -146,57 +194,97 @@ const (
 // 3. If there's no existing new RS and createIfNotExisted is true, create one with appropriate revision number (maxOldRevision + 1) and replicas.
 // Note that the pod-template-hash will be added to adopted RSes and pods.
 func (dc *DeploymentController) getNewReplicaSet(ctx context.Context, d *apps.Deployment, rsList, oldRSs []*apps.ReplicaSet, createIfNotExisted bool) (*apps.ReplicaSet, error) {
-	logger := klog.FromContext(ctx)
 	existingNewRS := deploymentutil.FindNewReplicaSet(d, rsList)
+	newRS, updatedD, err := dc.syncNewReplicaSet(ctx, d, existingNewRS, oldRSs, createIfNotExisted)
+	if updatedD != d {
+		d.Annotations = updatedD.Annotations
+		d.Status = updatedD.Status
+		if updatedD.ResourceVersion != "" {
+			d.ResourceVersion = updatedD.ResourceVersion
+		}
+	}
+	return newRS, err
+}
+
+func (dc *DeploymentController) syncNewReplicaSet(ctx context.Context, d *apps.Deployment, existingNewRS *apps.ReplicaSet, oldRSs []*apps.ReplicaSet, createIfNotExisted bool) (*apps.ReplicaSet, *apps.Deployment, error) {
+	if existingNewRS == nil && !createIfNotExisted {
+		return nil, d, nil
+	}
+
+	logger := klog.FromContext(ctx)
 
 	// Calculate the max revision number among all old RSes
-	maxOldRevision := deploymentutil.MaxRevision(logger, oldRSs)
-	// Calculate revision number for this new replica set
-	newRevision := strconv.FormatInt(maxOldRevision+1, 10)
+	var maxOldRevision int64
+	if len(oldRSs) > 0 {
+		maxOldRevision = deploymentutil.MaxRevision(logger, oldRSs)
+	}
+	newRevisionInt := maxOldRevision + 1
 
 	// Latest replica set exists. We need to sync its annotations (includes copying all but
 	// annotationsToSkip from the parent deployment, and update revision, desiredReplicas,
 	// and maxReplicas) and also update the revision annotation in the deployment with the
 	// latest revision.
 	if existingNewRS != nil {
-		rsCopy := existingNewRS.DeepCopy()
-
-		// Set existing new replica set's annotation
-		annotationsUpdated := deploymentutil.SetNewReplicaSetAnnotations(ctx, d, rsCopy, newRevision, true, maxRevHistoryLengthInChars)
-		minReadySecondsNeedsUpdate := rsCopy.Spec.MinReadySeconds != d.Spec.MinReadySeconds
-		if annotationsUpdated || minReadySecondsNeedsUpdate {
-			rsCopy.Spec.MinReadySeconds = d.Spec.MinReadySeconds
-			return dc.client.AppsV1().ReplicaSets(rsCopy.ObjectMeta.Namespace).Update(ctx, rsCopy, metav1.UpdateOptions{})
+		annotationsNeedUpdate := deploymentutil.NewReplicaSetAnnotationsNeedUpdate(d, existingNewRS, newRevisionInt)
+		minReadySecondsNeedsUpdate := existingNewRS.Spec.MinReadySeconds != d.Spec.MinReadySeconds
+		if annotationsNeedUpdate || minReadySecondsNeedsUpdate {
+			rsCopy := *existingNewRS
+			annotationsUpdated := false
+			if annotationsNeedUpdate {
+				if existingNewRS.Annotations != nil {
+					rsCopy.Annotations = maps.Clone(existingNewRS.Annotations)
+				}
+				newRevision := strconv.FormatInt(newRevisionInt, 10)
+				annotationsUpdated = deploymentutil.SetNewReplicaSetAnnotations(ctx, d, &rsCopy, newRevision, true, maxRevHistoryLengthInChars)
+			}
+			if annotationsUpdated || minReadySecondsNeedsUpdate {
+				rsCopy.Spec.MinReadySeconds = d.Spec.MinReadySeconds
+				updatedRS, err := dc.client.AppsV1().ReplicaSets(rsCopy.ObjectMeta.Namespace).Update(ctx, &rsCopy, metav1.UpdateOptions{})
+				return updatedRS, d, err
+			}
 		}
 
 		// Should use the revision in existingNewRS's annotation, since it set by before
-		needsUpdate := deploymentutil.SetDeploymentRevision(d, rsCopy.Annotations[deploymentutil.RevisionAnnotation])
+		rsRevision := existingNewRS.Annotations[deploymentutil.RevisionAnnotation]
+		revisionNeedsUpdate := d.Annotations[deploymentutil.RevisionAnnotation] != rsRevision
 		// If no other Progressing condition has been recorded and we need to estimate the progress
 		// of this deployment then it is likely that old users started caring about progress. In that
 		// case we need to take into account the first time we noticed their new replica set.
-		cond := deploymentutil.GetDeploymentCondition(d.Status, apps.DeploymentProgressing)
-		if deploymentutil.HasProgressDeadline(d) && cond == nil {
-			msg := fmt.Sprintf("Found new replica set %q", rsCopy.Name)
-			condition := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionTrue, deploymentutil.FoundNewRSReason, msg)
-			deploymentutil.SetDeploymentCondition(&d.Status, *condition)
-			needsUpdate = true
-		}
+		condNeedsUpdate := deploymentutil.HasProgressDeadline(d) && deploymentutil.FindDeploymentCondition(&d.Status, apps.DeploymentProgressing) == nil
 
-		if needsUpdate {
-			var err error
-			if _, err = dc.client.AppsV1().Deployments(d.Namespace).UpdateStatus(ctx, d, metav1.UpdateOptions{}); err != nil {
-				return nil, err
+		if revisionNeedsUpdate || condNeedsUpdate {
+			dCopy := *d
+			if revisionNeedsUpdate {
+				if d.Annotations != nil {
+					dCopy.Annotations = maps.Clone(d.Annotations)
+				} else {
+					dCopy.Annotations = make(map[string]string, 1)
+				}
+				dCopy.Annotations[deploymentutil.RevisionAnnotation] = rsRevision
 			}
+			if condNeedsUpdate {
+				msg := fmt.Sprintf("Found new replica set %q", existingNewRS.Name)
+				condition := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionTrue, deploymentutil.FoundNewRSReason, msg)
+				deploymentutil.SetDeploymentCondition(&dCopy.Status, *condition)
+			}
+			updatedD, err := dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
+			if err != nil {
+				return nil, &dCopy, err
+			}
+			if updatedD != nil && updatedD.ResourceVersion != "" {
+				dCopy.ResourceVersion = updatedD.ResourceVersion
+			}
+			return existingNewRS, &dCopy, nil
 		}
-		return rsCopy, nil
+		return existingNewRS, d, nil
 	}
 
-	if !createIfNotExisted {
-		return nil, nil
-	}
+	// Calculate revision number for this new replica set
+	newRevision := strconv.FormatInt(newRevisionInt, 10)
 
 	// new ReplicaSet does not exist, create one.
-	newRSTemplate := *d.Spec.Template.DeepCopy()
+	// Shallow copy is safe: ComputeHash is read-only and Labels is replaced below with a fresh clone.
+	newRSTemplate := d.Spec.Template
 	podTemplateSpecHash := controller.ComputeHash(&newRSTemplate, d.Status.CollisionCount)
 	newRSTemplate.Labels = labelsutil.CloneAndAddLabel(d.Spec.Template.Labels, apps.DefaultDeploymentUniqueLabelKey, podTemplateSpecHash)
 	// Add podTemplateHash label to selector.
@@ -218,10 +306,17 @@ func (dc *DeploymentController) getNewReplicaSet(ctx context.Context, d *apps.De
 			Template:        newRSTemplate,
 		},
 	}
-	allRSs := append(oldRSs, &newRS)
+	var oneRS [1]*apps.ReplicaSet
+	var allRSs []*apps.ReplicaSet
+	if len(oldRSs) == 0 {
+		oneRS[0] = &newRS
+		allRSs = oneRS[:]
+	} else {
+		allRSs = append(oldRSs, &newRS)
+	}
 	newReplicasCount, err := deploymentutil.NewRSNewReplicas(d, allRSs, &newRS)
 	if err != nil {
-		return nil, err
+		return nil, d, err
 	}
 
 	*(newRS.Spec.Replicas) = newReplicasCount
@@ -251,14 +346,14 @@ func (dc *DeploymentController) getNewReplicaSet(ctx context.Context, d *apps.De
 		// Fetch a copy of the ReplicaSet.
 		rs, rsErr := dc.rsLister.ReplicaSets(newRS.Namespace).Get(newRS.Name)
 		if rsErr != nil {
-			return nil, rsErr
+			return nil, d, rsErr
 		}
 
 		// If the Deployment owns the ReplicaSet and the ReplicaSet's PodTemplateSpec is semantically
 		// deep equal to the PodTemplateSpec of the Deployment, it's the Deployment's new ReplicaSet.
 		// Otherwise, this is a hash collision and we need to increment the collisionCount field in
 		// the status of the Deployment and requeue to try the creation in the next sync.
-		controllerRef := metav1.GetControllerOf(rs)
+		controllerRef := metav1.GetControllerOfNoCopy(rs)
 		if controllerRef != nil && controllerRef.UID == d.UID && deploymentutil.EqualIgnoreHash(&d.Spec.Template, &rs.Spec.Template) {
 			createdRS = rs
 			err = nil
@@ -267,49 +362,70 @@ func (dc *DeploymentController) getNewReplicaSet(ctx context.Context, d *apps.De
 
 		// Matching ReplicaSet is not equal - increment the collisionCount in the DeploymentStatus
 		// and requeue the Deployment.
-		if d.Status.CollisionCount == nil {
-			d.Status.CollisionCount = new(int32)
+		dCopy := *d
+		var preCollisionCount int32
+		if d.Status.CollisionCount != nil {
+			preCollisionCount = *d.Status.CollisionCount
 		}
-		preCollisionCount := *d.Status.CollisionCount
-		*d.Status.CollisionCount++
+		nextCollisionCount := preCollisionCount + 1
+		dCopy.Status.CollisionCount = &nextCollisionCount
 		// Update the collisionCount for the Deployment and let it requeue by returning the original
 		// error.
-		_, dErr := dc.client.AppsV1().Deployments(d.Namespace).UpdateStatus(ctx, d, metav1.UpdateOptions{})
+		_, dErr := dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
 		if dErr == nil {
-			logger.V(2).Info("Found a hash collision for deployment - bumping collisionCount to resolve it", "deployment", klog.KObj(d), "oldCollisionCount", preCollisionCount, "newCollisionCount", *d.Status.CollisionCount)
+			logger.V(2).Info("Found a hash collision for deployment - bumping collisionCount to resolve it", "deployment", klog.KObj(&dCopy), "oldCollisionCount", preCollisionCount, "newCollisionCount", nextCollisionCount)
 		}
-		return nil, err
+		return nil, &dCopy, err
 	case errors.HasStatusCause(err, v1.NamespaceTerminatingCause):
 		// if the namespace is terminating, all subsequent creates will fail and we can safely do nothing
-		return nil, err
+		return nil, d, err
 	case err != nil:
 		msg := fmt.Sprintf("Failed to create new replica set %q: %v", newRS.Name, err)
 		if deploymentutil.HasProgressDeadline(d) {
+			dCopy := *d
 			cond := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionFalse, deploymentutil.FailedRSCreateReason, msg)
-			deploymentutil.SetDeploymentCondition(&d.Status, *cond)
+			deploymentutil.SetDeploymentCondition(&dCopy.Status, *cond)
 			// We don't really care about this error at this point, since we have a bigger issue to report.
 			// TODO: Identify which errors are permanent and switch DeploymentIsFailed to take into account
 			// these reasons as well. Related issue: https://github.com/kubernetes/kubernetes/issues/18568
-			_, _ = dc.client.AppsV1().Deployments(d.Namespace).UpdateStatus(ctx, d, metav1.UpdateOptions{})
+			_, _ = dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
+			dc.eventRecorder.Eventf(&dCopy, v1.EventTypeWarning, deploymentutil.FailedRSCreateReason, "%s", msg)
+			return nil, &dCopy, err
 		}
 		dc.eventRecorder.Eventf(d, v1.EventTypeWarning, deploymentutil.FailedRSCreateReason, "%s", msg)
-		return nil, err
+		return nil, d, err
 	}
 	if !alreadyExists && newReplicasCount > 0 {
 		dc.eventRecorder.Eventf(d, v1.EventTypeNormal, "ScalingReplicaSet", "Scaled up replica set %s from 0 to %d", createdRS.Name, newReplicasCount)
 	}
 
-	needsUpdate := deploymentutil.SetDeploymentRevision(d, newRevision)
-	if !alreadyExists && deploymentutil.HasProgressDeadline(d) {
-		msg := fmt.Sprintf("Created new replica set %q", createdRS.Name)
-		condition := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionTrue, deploymentutil.NewReplicaSetReason, msg)
-		deploymentutil.SetDeploymentCondition(&d.Status, *condition)
-		needsUpdate = true
+	revisionNeedsUpdate := d.Annotations[deploymentutil.RevisionAnnotation] != newRevision
+	condNeedsUpdate := !alreadyExists && deploymentutil.HasProgressDeadline(d)
+	if revisionNeedsUpdate || condNeedsUpdate {
+		dCopy := *d
+		if revisionNeedsUpdate {
+			if d.Annotations != nil {
+				dCopy.Annotations = maps.Clone(d.Annotations)
+			} else {
+				dCopy.Annotations = make(map[string]string, 1)
+			}
+			dCopy.Annotations[deploymentutil.RevisionAnnotation] = newRevision
+		}
+		if condNeedsUpdate {
+			msg := fmt.Sprintf("Created new replica set %q", createdRS.Name)
+			condition := deploymentutil.NewDeploymentCondition(apps.DeploymentProgressing, v1.ConditionTrue, deploymentutil.NewReplicaSetReason, msg)
+			deploymentutil.SetDeploymentCondition(&dCopy.Status, *condition)
+		}
+		updatedD, updateErr := dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
+		if updateErr != nil {
+			return createdRS, &dCopy, updateErr
+		}
+		if updatedD != nil && updatedD.ResourceVersion != "" {
+			dCopy.ResourceVersion = updatedD.ResourceVersion
+		}
+		return createdRS, &dCopy, nil
 	}
-	if needsUpdate {
-		_, err = dc.client.AppsV1().Deployments(d.Namespace).UpdateStatus(ctx, d, metav1.UpdateOptions{})
-	}
-	return createdRS, err
+	return createdRS, d, nil
 }
 
 // scale scales proportionally in order to mitigate risk. Otherwise, scaling up can increase the size
@@ -348,7 +464,7 @@ func (dc *DeploymentController) scale(ctx context.Context, deployment *apps.Depl
 
 		allowedSize := int32(0)
 		if *(deployment.Spec.Replicas) > 0 {
-			allowedSize = *(deployment.Spec.Replicas) + deploymentutil.MaxSurge(*deployment)
+			allowedSize = *(deployment.Spec.Replicas) + deploymentutil.MaxSurgeForDeployment(deployment)
 		}
 
 		// Number of additional replicas that can be either added or removed from the total
@@ -424,16 +540,22 @@ func (dc *DeploymentController) scaleReplicaSet(ctx context.Context, rs *apps.Re
 	}
 
 	sizeNeedsUpdate := *(rs.Spec.Replicas) != newScale
-	annotationsNeedUpdate := deploymentutil.ReplicasAnnotationsNeedUpdate(rs, *(deployment.Spec.Replicas), *(deployment.Spec.Replicas)+deploymentutil.MaxSurge(*deployment))
+	desiredReplicas := *(deployment.Spec.Replicas)
+	maxReplicas := desiredReplicas + deploymentutil.MaxSurgeForDeployment(deployment)
+	annotationsNeedUpdate := deploymentutil.ReplicasAnnotationsNeedUpdate(rs, desiredReplicas, maxReplicas)
 
 	scaled := false
 	var err error
 	if sizeNeedsUpdate || annotationsNeedUpdate {
 		oldScale := *(rs.Spec.Replicas)
-		rsCopy := rs.DeepCopy()
-		*(rsCopy.Spec.Replicas) = newScale
-		deploymentutil.SetReplicasAnnotations(rsCopy, *(deployment.Spec.Replicas), *(deployment.Spec.Replicas)+deploymentutil.MaxSurge(*deployment))
-		rs, err = dc.client.AppsV1().ReplicaSets(rsCopy.Namespace).Update(ctx, rsCopy, metav1.UpdateOptions{})
+		rsCopy := *rs
+		newScaleCopy := newScale
+		rsCopy.Spec.Replicas = &newScaleCopy
+		if rs.Annotations != nil {
+			rsCopy.Annotations = maps.Clone(rs.Annotations)
+		}
+		deploymentutil.SetReplicasAnnotations(&rsCopy, desiredReplicas, maxReplicas)
+		rs, err = dc.client.AppsV1().ReplicaSets(rsCopy.Namespace).Update(ctx, &rsCopy, metav1.UpdateOptions{})
 		if err == nil && sizeNeedsUpdate {
 			var scalingOperation string
 			if oldScale < newScale {
@@ -488,24 +610,75 @@ func (dc *DeploymentController) cleanupDeployment(ctx context.Context, oldRSs []
 	return nil
 }
 
+func int32PtrEqual(a, b *int32) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func deploymentStatusEqual(a, b *apps.DeploymentStatus) bool {
+	if a.ObservedGeneration != b.ObservedGeneration ||
+		a.Replicas != b.Replicas ||
+		a.UpdatedReplicas != b.UpdatedReplicas ||
+		a.ReadyReplicas != b.ReadyReplicas ||
+		a.AvailableReplicas != b.AvailableReplicas ||
+		a.UnavailableReplicas != b.UnavailableReplicas {
+		return false
+	}
+	if !int32PtrEqual(a.TerminatingReplicas, b.TerminatingReplicas) ||
+		!int32PtrEqual(a.CollisionCount, b.CollisionCount) {
+		return false
+	}
+	if (a.Conditions == nil) != (b.Conditions == nil) {
+		return false
+	}
+	return slices.Equal(a.Conditions, b.Conditions)
+}
+
 // syncDeploymentStatus checks if the status is up-to-date and sync it if necessary
 func (dc *DeploymentController) syncDeploymentStatus(ctx context.Context, allRSs []*apps.ReplicaSet, newRS *apps.ReplicaSet, d *apps.Deployment) error {
 	newStatus := calculateStatus(allRSs, newRS, d)
 
-	if reflect.DeepEqual(d.Status, newStatus) {
+	if deploymentStatusEqual(&d.Status, &newStatus) {
 		return nil
 	}
 
-	newDeployment := d
-	newDeployment.Status = newStatus
-	_, err := dc.client.AppsV1().Deployments(newDeployment.Namespace).UpdateStatus(ctx, newDeployment, metav1.UpdateOptions{})
+	dCopy := *d
+	dCopy.Status = newStatus
+	_, err := dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
 	return err
 }
 
 // calculateStatus calculates the latest status for the provided deployment by looking into the provided replica sets.
 func calculateStatus(allRSs []*apps.ReplicaSet, newRS *apps.ReplicaSet, deployment *apps.Deployment) apps.DeploymentStatus {
-	availableReplicas := deploymentutil.GetAvailableReplicaCountForReplicaSets(allRSs)
-	totalReplicas := deploymentutil.GetReplicaCountForReplicaSets(allRSs)
+	var availableReplicas, totalReplicas, actualReplicas, readyReplicas int32
+	trackTerminating := utilfeature.DefaultFeatureGate.Enabled(features.DeploymentReplicaSetTerminatingReplicas)
+	var terminatingReplicas int32
+	terminatingValid := trackTerminating
+	for _, rs := range allRSs {
+		if rs == nil {
+			continue
+		}
+		availableReplicas += rs.Status.AvailableReplicas
+		totalReplicas += *(rs.Spec.Replicas)
+		actualReplicas += rs.Status.Replicas
+		readyReplicas += rs.Status.ReadyReplicas
+		if terminatingValid {
+			switch {
+			case rs.Status.ObservedGeneration == 0 && rs.Status.TerminatingReplicas == nil:
+				// Unsynced ReplicaSets don't contribute to TerminatingReplicas.
+			case rs.Status.TerminatingReplicas == nil:
+				terminatingValid = false
+			default:
+				terminatingReplicas += *rs.Status.TerminatingReplicas
+			}
+		}
+	}
+
 	unavailableReplicas := totalReplicas - availableReplicas
 	// If unavailableReplicas is negative, then that means the Deployment has more available replicas running than
 	// desired, e.g. whenever it scales down. In such a case we should simply default unavailableReplicas to zero.
@@ -513,32 +686,38 @@ func calculateStatus(allRSs []*apps.ReplicaSet, newRS *apps.ReplicaSet, deployme
 		unavailableReplicas = 0
 	}
 
+	var updatedReplicas int32
+	if newRS != nil {
+		updatedReplicas = newRS.Status.Replicas
+	}
+
 	status := apps.DeploymentStatus{
 		// TODO: Ensure that if we start retrying status updates, we won't pick up a new Generation value.
 		ObservedGeneration:  deployment.Generation,
-		Replicas:            deploymentutil.GetActualReplicaCountForReplicaSets(allRSs),
-		UpdatedReplicas:     deploymentutil.GetActualReplicaCountForReplicaSets([]*apps.ReplicaSet{newRS}),
-		ReadyReplicas:       deploymentutil.GetReadyReplicaCountForReplicaSets(allRSs),
+		Replicas:            actualReplicas,
+		UpdatedReplicas:     updatedReplicas,
+		ReadyReplicas:       readyReplicas,
 		AvailableReplicas:   availableReplicas,
 		UnavailableReplicas: unavailableReplicas,
 		CollisionCount:      deployment.Status.CollisionCount,
+		// Share read-only slice; SetDeploymentCondition / RemoveDeploymentCondition always allocate a new slice on mutation.
+		Conditions: deployment.Status.Conditions,
 	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.DeploymentReplicaSetTerminatingReplicas) {
-		status.TerminatingReplicas = deploymentutil.GetTerminatingReplicaCountForReplicaSets(allRSs)
-	}
-
-	// Copy conditions one by one so we won't mutate the original object.
-	conditions := deployment.Status.Conditions
-	for i := range conditions {
-		status.Conditions = append(status.Conditions, conditions[i])
+	if terminatingValid {
+		status.TerminatingReplicas = &terminatingReplicas
 	}
 
-	if availableReplicas >= *(deployment.Spec.Replicas)-deploymentutil.MaxUnavailable(*deployment) {
-		minAvailability := deploymentutil.NewDeploymentCondition(apps.DeploymentAvailable, v1.ConditionTrue, deploymentutil.MinimumReplicasAvailable, "Deployment has minimum availability.")
-		deploymentutil.SetDeploymentCondition(&status, *minAvailability)
-	} else {
-		noMinAvailability := deploymentutil.NewDeploymentCondition(apps.DeploymentAvailable, v1.ConditionFalse, deploymentutil.MinimumReplicasUnavailable, "Deployment does not have minimum availability.")
-		deploymentutil.SetDeploymentCondition(&status, *noMinAvailability)
+	availStatus := v1.ConditionFalse
+	availReason := deploymentutil.MinimumReplicasUnavailable
+	availMsg := "Deployment does not have minimum availability."
+	if availableReplicas >= *(deployment.Spec.Replicas)-deploymentutil.MaxUnavailableForDeployment(deployment) {
+		availStatus = v1.ConditionTrue
+		availReason = deploymentutil.MinimumReplicasAvailable
+		availMsg = "Deployment has minimum availability."
+	}
+	if currentAvail := deploymentutil.FindDeploymentCondition(&status, apps.DeploymentAvailable); currentAvail == nil || currentAvail.Status != availStatus || currentAvail.Reason != availReason {
+		cond := deploymentutil.NewDeploymentCondition(apps.DeploymentAvailable, availStatus, availReason, availMsg)
+		deploymentutil.SetDeploymentCondition(&status, *cond)
 	}
 
 	return status
@@ -553,18 +732,25 @@ func (dc *DeploymentController) isScalingEvent(ctx context.Context, d *apps.Depl
 	if err != nil {
 		return false, err
 	}
-	allRSs := append(oldRSs, newRS)
+	return dc.isScalingEventForReplicaSets(ctx, d, newRS, oldRSs), nil
+}
+
+func (dc *DeploymentController) isScalingEventForReplicaSets(ctx context.Context, d *apps.Deployment, newRS *apps.ReplicaSet, oldRSs []*apps.ReplicaSet) bool {
 	logger := klog.FromContext(ctx)
-	for _, rs := range controller.FilterActiveReplicaSets(allRSs) {
-		desired, ok := deploymentutil.GetDesiredReplicasAnnotation(logger, rs)
-		if !ok {
-			continue
-		}
-		if desired != *(d.Spec.Replicas) {
-			return true, nil
+	desiredReplicas := *(d.Spec.Replicas)
+	if newRS != nil && *(newRS.Spec.Replicas) > 0 {
+		if desired, ok := deploymentutil.GetDesiredReplicasAnnotation(logger, newRS); ok && desired != desiredReplicas {
+			return true
 		}
 	}
-	return false, nil
+	for _, rs := range oldRSs {
+		if rs != nil && *(rs.Spec.Replicas) > 0 {
+			if desired, ok := deploymentutil.GetDesiredReplicasAnnotation(logger, rs); ok && desired != desiredReplicas {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // generateReplicaSetName generates a ReplicaSet name by adding a pod template spec hash
