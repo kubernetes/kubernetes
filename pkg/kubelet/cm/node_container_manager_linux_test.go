@@ -19,7 +19,9 @@ limitations under the License.
 package cm
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -570,4 +572,55 @@ func hugepagesResourceList(cpu, memory, hugepages2Mi string) v1.ResourceList {
 		rl[v1.ResourceName("hugepages-2Mi")] = resource.MustParse(hugepages2Mi)
 	}
 	return rl
+}
+
+func TestValidateNodeAllocatableConcurrentLock(t *testing.T) {
+	cm := &containerManagerImpl{
+		NodeConfig: NodeConfig{
+			NodeAllocatableConfig: NodeAllocatableConfig{
+				KubeReserved:   getResourceList("100m", "100Mi"),
+				SystemReserved: getResourceList("50m", "50Mi"),
+			},
+		},
+		capacity: getResourceList("4", "4Gi"),
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				cm.Lock()
+				cm.Unlock()
+			}
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		for range 500 {
+			if err := cm.validateNodeAllocatable(); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		close(stop)
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("validateNodeAllocatable returned unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(stop)
+		t.Fatal("validateNodeAllocatable deadlocked under concurrent RWMutex write lock contention")
+	}
 }
