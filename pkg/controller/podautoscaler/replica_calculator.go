@@ -153,14 +153,18 @@ func (c *ReplicaCalculator) GetResourceReplicas(ctx context.Context, currentRepl
 		return currentReplicas, utilization, rawUtilization, timestamp, nil
 	}
 
-	newReplicas := ceilToInt32(newUsageRatio * float64(len(metrics)))
+	// GetResourceUtilizationRatio skips samples without a matching request.
+	// Count only the pods that contributed to the adjusted ratio.
+	adjustedPodCount := readyPodCount + len(missingPods)
+	if scaleUpWithUnready {
+		adjustedPodCount += len(unreadyPods)
+	}
+	newReplicas := ceilToInt32(newUsageRatio * float64(adjustedPodCount))
 	if (newUsageRatio < 1.0 && newReplicas > currentReplicas) || (newUsageRatio > 1.0 && newReplicas < currentReplicas) {
-		// return the current replicas if the change of metrics length would cause a change in scale direction
+		// Keep the current replica count if the adjusted pod count would reverse the scaling direction.
 		return currentReplicas, utilization, rawUtilization, timestamp, nil
 	}
 
-	// return the result, where the number of replicas considered is
-	// however many replicas factored into our calculation
 	return newReplicas, utilization, rawUtilization, timestamp, nil
 }
 

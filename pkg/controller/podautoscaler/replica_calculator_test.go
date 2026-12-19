@@ -1811,6 +1811,36 @@ func TestReplicaCalcResourceMissingMetrics(t *testing.T) {
 			expectedRawValue:    numContainersPerPod * 100,
 		},
 		{
+			name: "scale up: ignore unmatched sample when a pod is missing metrics",
+			fixture: calcScenario{
+				currentReplicas: 3,
+				resource: &cpuResource{
+					requests: cpuRequests(3, "1.0"),
+					levels:   makePodMetricLevels(900, 900, 900),
+					podNames: []string{podNamePrefix + "-0", podNamePrefix + "-1", "other-pod"},
+				},
+			},
+			targetUtilization:   50,
+			expectedReplicas:    4,
+			expectedUtilization: 90,
+			expectedRawValue:    numContainersPerPod * 900,
+		},
+		{
+			name: "scale down: ignore unmatched sample when a pod is missing metrics",
+			fixture: calcScenario{
+				currentReplicas: 4,
+				resource: &cpuResource{
+					requests: cpuRequests(4, "1.0"),
+					levels:   makePodMetricLevels(100, 100, 100, 100),
+					podNames: []string{podNamePrefix + "-0", podNamePrefix + "-1", podNamePrefix + "-2", "other-pod"},
+				},
+			},
+			targetUtilization:   50,
+			expectedReplicas:    3,
+			expectedUtilization: 10,
+			expectedRawValue:    numContainersPerPod * 100,
+		},
+		{
 			name: "disjoint pod and metric names",
 			fixture: calcScenario{
 				currentReplicas: 1,
