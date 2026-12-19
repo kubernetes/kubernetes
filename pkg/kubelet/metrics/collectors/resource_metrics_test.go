@@ -463,7 +463,10 @@ func TestCollectResourceMetrics(t *testing.T) {
 			provider.EXPECT().GetCPUAndMemoryStats(ctx).Return(tc.summary, tc.summaryErr).Maybe()
 			collector := NewResourceMetricsCollector(provider)
 
-			if err := testutil.CustomCollectAndCompare(collector, strings.NewReader(tc.expectedMetrics), interestedMetrics...); err != nil {
+			// scrape_error is deprecated since 1.29 and later hidden; use a version before that.
+			registry := testutil.NewFakeKubeRegistry("1.28.0")
+			registry.CustomMustRegister(collector)
+			if err := testutil.GatherAndCompare(registry, strings.NewReader(tc.expectedMetrics), interestedMetrics...); err != nil {
 				t.Fatal(err)
 			}
 		})

@@ -29,6 +29,10 @@ func TestEnforceVersionPolicies(t *testing.T) {
 	minimumKubeletVersion := version.MustParseSemantic("v1.3.0")
 	minimumControlPlaneVersion := version.MustParseSemantic("v1.3.0")
 	currentKubernetesVersion := version.MustParseSemantic("v1.4.0")
+
+	// The cases below use fixed versions that don't depend on the build version.
+	t.Cleanup(constants.OverrideVersionsForTest(minimumControlPlaneVersion, nil))
+
 	tests := []struct {
 		name                        string
 		vg                          *fakeVersionGetter
