@@ -18,6 +18,7 @@ package cel
 
 import (
 	"fmt"
+	"sync"
 
 	"cel.dev/cel-go/cel"
 
@@ -153,14 +154,57 @@ type Compiler interface {
 }
 
 type compiler struct {
-	varEnvs variableDeclEnvs
+	envs *lazyCompilerEnvs
+}
+
+type lazyCompilerEnvs struct {
+	baseEnv *environment.EnvSet
+	slots   [8]lazyEnvSlot
+}
+
+type lazyEnvSlot struct {
+	once sync.Once
+	env  *environment.EnvSet
+	err  error
+}
+
+var (
+	sharedRequestType   = BuildRequestType()
+	sharedNamespaceType = BuildNamespaceType()
+)
+
+func envSlotIndex(opts OptionalVariableDeclarations) int {
+	idx := 0
+	if opts.HasParams {
+		idx |= 1
+	}
+	if opts.HasAuthorizer {
+		idx |= 2
+	}
+	if opts.HasPatchTypes {
+		idx |= 4
+	}
+	return idx
 }
 
 func NewCompiler(env *environment.EnvSet) Compiler {
-	return &compiler{varEnvs: mustBuildEnvs(env)}
+	return &compiler{envs: &lazyCompilerEnvs{baseEnv: env}}
 }
 
-type variableDeclEnvs map[OptionalVariableDeclarations]*environment.EnvSet
+func (c compiler) envForOptions(opts OptionalVariableDeclarations) (*environment.EnvSet, error) {
+	if c.envs == nil {
+		return nil, fmt.Errorf("compiler environments not initialized")
+	}
+	slot := &c.envs.slots[envSlotIndex(opts)]
+	slot.once.Do(func() {
+		if c.envs.baseEnv == nil {
+			slot.err = fmt.Errorf("base CEL environment is nil")
+			return
+		}
+		slot.env, slot.err = createEnvForOpts(c.envs.baseEnv, sharedNamespaceType, sharedRequestType, opts)
+	})
+	return slot.env, slot.err
+}
 
 // CompileCELExpression returns a compiled CEL expression.
 // perCallLimit was added for testing purpose only. Callers should always use const PerCallLimit from k8s.io/apiserver/pkg/apis/cel/config.go as input.
@@ -176,7 +220,11 @@ func (c compiler) CompileCELExpression(expressionAccessor ExpressionAccessor, op
 		}
 	}
 
-	env, err := c.varEnvs[options].Env(envType)
+	envSet, err := c.envForOptions(options)
+	if err != nil {
+		return resultError(fmt.Sprintf("unexpected error building CEL environment: %v", err), apiservercel.ErrorTypeInternal, err)
+	}
+	env, err := envSet.Env(envType)
 	if err != nil {
 		return resultError(fmt.Sprintf("unexpected error loading CEL environment: %v", err), apiservercel.ErrorTypeInternal, nil)
 	}
@@ -220,32 +268,6 @@ func (c compiler) CompileCELExpression(expressionAccessor ExpressionAccessor, op
 		ExpressionAccessor: expressionAccessor,
 		OutputType:         ast.OutputType(),
 	}
-}
-
-func mustBuildEnvs(baseEnv *environment.EnvSet) variableDeclEnvs {
-	requestType := BuildRequestType()
-	namespaceType := BuildNamespaceType()
-	envs := make(variableDeclEnvs, 8) // since the number of variable combinations is small, pre-build a environment for each
-	for _, hasParams := range []bool{false, true} {
-		for _, hasAuthorizer := range []bool{false, true} {
-			var err error
-			{
-				decl := OptionalVariableDeclarations{HasParams: hasParams, HasAuthorizer: hasAuthorizer}
-				envs[decl], err = createEnvForOpts(baseEnv, namespaceType, requestType, decl)
-				if err != nil {
-					panic(err)
-				}
-			}
-			{
-				decl := OptionalVariableDeclarations{HasParams: hasParams, HasAuthorizer: hasAuthorizer, HasPatchTypes: true}
-				envs[decl], err = createEnvForOpts(baseEnv, namespaceType, requestType, decl)
-				if err != nil {
-					panic(err)
-				}
-			}
-		}
-	}
-	return envs
 }
 
 func createEnvForOpts(baseEnv *environment.EnvSet, namespaceType *apiservercel.DeclType, requestType *apiservercel.DeclType, opts OptionalVariableDeclarations) (*environment.EnvSet, error) {
