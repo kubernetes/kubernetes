@@ -20,10 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
@@ -45,36 +48,116 @@ import (
 )
 
 func TestStatefulPodControlCreatesPods(t *testing.T) {
-	recorder := record.NewFakeRecorder(10)
-	set := newStatefulSet(3)
-	pod := newStatefulSetPod(set, 0)
-	fakeClient := &fake.Clientset{}
-	claimIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	claimLister := corelisters.NewPersistentVolumeClaimLister(claimIndexer)
-	control := NewStatefulPodControl(fakeClient, nil, claimLister, recorder, consistency.NewNoopConsistencyStore())
-	fakeClient.AddReactor("get", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewNotFound(action.GetResource().GroupResource(), action.GetResource().Resource)
-	})
-	fakeClient.AddReactor("create", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
-		create := action.(core.CreateAction)
-		claimIndexer.Add(create.GetObject())
-		return true, create.GetObject(), nil
-	})
-	fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
-		create := action.(core.CreateAction)
-		return true, create.GetObject(), nil
-	})
-	if err := control.CreateStatefulPod(context.TODO(), set, pod); err != nil {
-		t.Errorf("StatefulPodControl failed to create Pod error: %s", err)
-	}
-	events := collectEvents(recorder.Events)
-	if eventCount := len(events); eventCount != 2 {
-		t.Errorf("Expected 2 events for successful create found %d", eventCount)
-	}
-	for i := range events {
-		if !strings.Contains(events[i], v1.EventTypeNormal) {
-			t.Errorf("Found unexpected non-normal event %s", events[i])
-		}
+	const (
+		retain = apps.RetainPersistentVolumeClaimRetentionPolicyType
+		del    = apps.DeletePersistentVolumeClaimRetentionPolicyType
+	)
+	otherController := metav1.OwnerReference{APIVersion: "example.com/v1", Kind: "Other", Name: "other", UID: "other", Controller: new(true)}
+	// Validation does not cover template ObjectMeta, so a StatefulSet can carry a
+	// ref with an empty UID; it must not be confused with the not-yet-created Pod.
+	emptyUIDOwner := metav1.OwnerReference{APIVersion: "example.com/v1", Kind: "Other", Name: "other"}
+	setOwner := *metav1.NewControllerRef(newStatefulSet(3), controllerKind)
+	// Owner-ref permutations are covered by the isClaimOwnerUpToDate and
+	// updateClaimOwnerRefForSetAndPod tests; these check what the PVC is created with.
+	for _, tc := range []struct {
+		name         string
+		whenDeleted  apps.PersistentVolumeClaimRetentionPolicyType
+		whenScaled   apps.PersistentVolumeClaimRetentionPolicyType
+		ordinal      int
+		owners       []metav1.OwnerReference
+		wantOwners   []metav1.OwnerReference
+		wantConflict bool
+	}{
+		{name: "retain both", whenDeleted: retain, whenScaled: retain},
+		{name: "delete with set", whenDeleted: del, whenScaled: retain, wantOwners: []metav1.OwnerReference{setOwner}},
+		{name: "delete on scale down only", whenDeleted: retain, whenScaled: del},
+		{name: "delete both", whenDeleted: del, whenScaled: del, wantOwners: []metav1.OwnerReference{setOwner}},
+		{
+			name:         "respect another controller",
+			whenDeleted:  del,
+			whenScaled:   retain,
+			owners:       []metav1.OwnerReference{otherController},
+			wantOwners:   []metav1.OwnerReference{otherController},
+			wantConflict: true,
+		},
+		{
+			name:        "preserve unrelated owner with empty UID",
+			whenDeleted: del,
+			whenScaled:  retain,
+			owners:      []metav1.OwnerReference{emptyUIDOwner},
+			wantOwners:  []metav1.OwnerReference{emptyUIDOwner, setOwner},
+		},
+		{
+			// The Pod owner ref a scaled-down Pod needs cannot be stamped before the
+			// Pod has a UID.
+			name:        "scaled-down Pod",
+			whenDeleted: del,
+			whenScaled:  del,
+			ordinal:     3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := record.NewFakeRecorder(10)
+			set := newStatefulSet(3)
+			set.Spec.PersistentVolumeClaimRetentionPolicy = &apps.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: tc.whenDeleted, WhenScaled: tc.whenScaled}
+			set.Spec.VolumeClaimTemplates[0].OwnerReferences = tc.owners
+			original := set.DeepCopy()
+			pod := newStatefulSetPod(set, tc.ordinal)
+			fakeClient := &fake.Clientset{}
+			claimIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			claimLister := corelisters.NewPersistentVolumeClaimLister(claimIndexer)
+			control := NewStatefulPodControl(fakeClient, nil, claimLister, recorder, consistency.NewNoopConsistencyStore())
+			fakeClient.AddReactor("create", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
+				create := action.(core.CreateAction)
+				// Check the create request itself: a later ownership update cannot
+				// protect a PVC created during deletion.
+				claim := create.GetObject().(*v1.PersistentVolumeClaim)
+				if !reflect.DeepEqual(tc.wantOwners, claim.OwnerReferences) {
+					return true, nil, fmt.Errorf("unexpected PVC owner references: got %v, want %v", claim.OwnerReferences, tc.wantOwners)
+				}
+				// Make the PVC visible so the ConflictingController warning is emitted by
+				// the retention update that follows Pod creation. Without this, the warning
+				// is only emitted if that update runs again (e.g. while the Pod is Pending):
+				// a claim whose only controller is foreign already matches the policy.
+				if err := claimIndexer.Add(create.GetObject()); err != nil {
+					return true, nil, err
+				}
+				return true, create.GetObject(), nil
+			})
+			fakeClient.AddReactor("create", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				create := action.(core.CreateAction)
+				return true, create.GetObject(), nil
+			})
+			if err := control.CreateStatefulPod(context.TODO(), set, pod); err != nil {
+				t.Fatalf("StatefulPodControl failed to create Pod error: %s", err)
+			}
+			// The PVC is already visible, so creation-time stamping must leave nothing for
+			// the follow-up retention update to write, except a scaled-down Pod's ref.
+			claimUpdated := false
+			for _, action := range fakeClient.Actions() {
+				claimUpdated = claimUpdated || action.Matches("update", "persistentvolumeclaims")
+			}
+			assert.Equal(t, !podInOrdinalRange(pod, set), claimUpdated, "unexpected PVC update")
+			events := collectEvents(recorder.Events)
+			expectedEvents := 2
+			if tc.wantConflict {
+				expectedEvents++
+			}
+			require.Len(t, events, expectedEvents, "unexpected event count")
+			conflicts := 0
+			for i := range events {
+				if tc.wantConflict && strings.Contains(events[i], "ConflictingController") {
+					assert.Contains(t, events[i], v1.EventTypeWarning)
+					conflicts++
+					continue
+				}
+				assert.Contains(t, events[i], v1.EventTypeNormal, "unexpected non-normal event")
+			}
+			assert.Equal(t, tc.wantConflict, conflicts == 1, "unexpected conflicting-controller event count")
+			// getPersistentVolumeClaims deep-copies templates so owner-reference
+			// changes on a new claim must not mutate the StatefulSet template.
+			assert.Equal(t, original, set, "claim template must not be mutated")
+		})
 	}
 }
 
@@ -459,6 +542,90 @@ func TestStatefulPodControlUpdatePodConflictSuccess(t *testing.T) {
 	}
 	if !identityMatches(set, pod) {
 		t.Error("Name update failed identity does not match")
+	}
+}
+
+// A Pod update conflict retries the whole update; claim writes from the first
+// attempt are not yet in the lister and must not be repeated.
+func TestStatefulPodControlUpdatePodConflictSkipsClaimWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// existingClaims seeds unowned claims and drifts the Pod's identity instead of its
+		// storage, so the first attempt updates the claims instead of creating them.
+		existingClaims bool
+	}{
+		{name: "missing claims are created once"},
+		{name: "unowned claims are updated once", existingClaims: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			set := newStatefulSet(3)
+			set.Spec.PersistentVolumeClaimRetentionPolicy = &apps.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: apps.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  apps.RetainPersistentVolumeClaimRetentionPolicyType,
+			}
+			pod := newStatefulSetPod(set, 0)
+			pod.UID = "existing-pod"
+			pvcs := getPersistentVolumeClaims(set, pod)
+			// The claim indexer never sees the controller's writes, to model informer lag.
+			claimIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			if tc.existingClaims {
+				for k := range pvcs {
+					claim := pvcs[k]
+					require.NoError(t, claimIndexer.Add(&claim))
+				}
+				pod.Labels[apps.StatefulSetPodNameLabel] = "goo-0"
+			} else {
+				pod.Spec.Volumes = slices.DeleteFunc(pod.Spec.Volumes, func(v v1.Volume) bool {
+					_, ok := pvcs[v.Name]
+					return ok
+				})
+			}
+			// The conflict retry re-reads this copy, so the drift is still there.
+			podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, podIndexer.Add(pod.DeepCopy()))
+			fakeClient := &fake.Clientset{}
+			control := NewStatefulPodControl(fakeClient, corelisters.NewPodLister(podIndexer), corelisters.NewPersistentVolumeClaimLister(claimIndexer), record.NewFakeRecorder(10), consistency.NewNoopConsistencyStore())
+			created, updated := map[string]int{}, map[string]int{}
+			fakeClient.AddReactor("create", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
+				claim := action.(core.CreateAction).GetObject().(*v1.PersistentVolumeClaim)
+				if created[claim.Name]++; created[claim.Name] > 1 {
+					return true, nil, apierrors.NewAlreadyExists(action.GetResource().GroupResource(), claim.Name)
+				}
+				// Lagged storage updates must still stamp the StatefulSet owner at creation.
+				if want := []metav1.OwnerReference{*metav1.NewControllerRef(set, controllerKind)}; !reflect.DeepEqual(want, claim.OwnerReferences) {
+					return true, nil, fmt.Errorf("unexpected PVC owner references: got %v, want %v", claim.OwnerReferences, want)
+				}
+				return true, claim, nil
+			})
+			fakeClient.AddReactor("update", "persistentvolumeclaims", func(action core.Action) (bool, runtime.Object, error) {
+				claim := action.(core.UpdateAction).GetObject().(*v1.PersistentVolumeClaim)
+				// A repeat update carries the stale resourceVersion from the lister.
+				if updated[claim.Name]++; updated[claim.Name] > 1 {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), claim.Name, errors.New("the object has been modified"))
+				}
+				return true, claim, nil
+			})
+			podUpdates := 0
+			fakeClient.AddReactor("update", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				if podUpdates++; podUpdates == 1 {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), pod.Name, errors.New("conflict"))
+				}
+				return true, action.(core.UpdateAction).GetObject(), nil
+			})
+			require.NoError(t, control.UpdateStatefulPod(ctx, set, pod))
+			assert.Equal(t, 2, podUpdates, "pod update should be retried once after the conflict")
+			once := map[string]int{}
+			for _, claim := range pvcs {
+				once[claim.Name] = 1
+			}
+			wantCreated, wantUpdated := once, map[string]int{}
+			if tc.existingClaims {
+				wantCreated, wantUpdated = map[string]int{}, once
+			}
+			assert.Equal(t, wantCreated, created, "claim creates")
+			assert.Equal(t, wantUpdated, updated, "claim updates")
+		})
 	}
 }
 
@@ -936,7 +1103,7 @@ func TestStatefulPodControlConsistencyStore(t *testing.T) {
 		{
 			name: "CreateClaim",
 			action: func(ctx context.Context, control *StatefulPodControl, set *apps.StatefulSet, pod *v1.Pod) error {
-				return control.createPersistentVolumeClaims(set, pod)
+				return control.createPersistentVolumeClaims(ctx, set, pod)
 			},
 			resource: persistentVolumeClaimGroupResource,
 			setupMocks: func(fakeClient *fake.Clientset, claimIndexer cache.Indexer, pod *v1.Pod, set *apps.StatefulSet) {
