@@ -89,6 +89,8 @@ def file_passes(filename, refs, regexs):
         data, found = regexs["go_build_constraints"].subn("", data, 1)
     elif extension in ["sh", "py"]:
         data, found = regexs["shebang"].subn("", data, 1)
+        if extension == "py":
+            data = regexs["encoding"].sub("", data, count=1)
 
     data = data.splitlines()
 
@@ -208,6 +210,7 @@ def get_regexs():
     )
     # strip #!.* from scripts
     regexs["shebang"] = re.compile(r"^(#!.*\n)\n*", re.MULTILINE)
+    regexs["encoding"] = re.compile(r"^#.*coding[:=]\s*[-\w.]+.*\n")
     # Search for generated files
     regexs["generated"] = re.compile(r"^[/*#]+ +.* DO NOT EDIT\.$", re.MULTILINE)
     return regexs
