@@ -138,8 +138,8 @@ func getBindMountOptions(path string, statfs func(path string, buf *unix.Statfs_
 // Performs a bind mount with the specified options, and then remounts
 // the mount point with the same `nodev`, `nosuid`, `noexec`, `nosuid`, `noatime`,
 // `relatime`, `nodiratime` options as the original mount point.
-func (mounter *Mounter) bindMountSensitive(mounterPath string, mountCmd string, source string, target string, fstype string, bindOpts []string, bindRemountOpts []string, bindRemountOptsSensitive []string, mountFlags []string, systemdMountRequired bool) error {
-	err := mounter.doMount(mounterPath, mountCmd, source, target, fstype, bindOpts, bindRemountOptsSensitive, mountFlags, systemdMountRequired)
+func (mounter *Mounter) bindMountSensitive(ctx context.Context, mounterPath string, mountCmd string, source string, target string, fstype string, bindOpts []string, bindRemountOpts []string, bindRemountOptsSensitive []string, mountFlags []string, systemdMountRequired bool) error {
+	err := mounter.doMountContext(ctx, mounterPath, mountCmd, source, target, fstype, bindOpts, bindRemountOptsSensitive, mountFlags, systemdMountRequired)
 	if err != nil {
 		return err
 	}
@@ -151,7 +151,7 @@ func (mounter *Mounter) bindMountSensitive(mounterPath string, mountCmd string, 
 	}
 	// ... and retry the mount with flags found above.
 	bindRemountOpts = append(bindRemountOpts, fixMountOpts...)
-	return mounter.doMount(mounterPath, mountCmd, source, target, fstype, bindRemountOpts, bindRemountOptsSensitive, mountFlags, systemdMountRequired)
+	return mounter.doMountContext(ctx, mounterPath, mountCmd, source, target, fstype, bindRemountOpts, bindRemountOptsSensitive, mountFlags, systemdMountRequired)
 }
 
 // Mount mounts source to target as fstype with given options. 'source' and 'fstype' must
@@ -160,7 +160,12 @@ func (mounter *Mounter) bindMountSensitive(mounterPath string, mountCmd string, 
 // currently come from mount(8), e.g. "ro", "remount", "bind", etc. If no more option is
 // required, call Mount with an empty string list or nil.
 func (mounter *Mounter) Mount(source string, target string, fstype string, options []string) error {
-	return mounter.MountSensitive(source, target, fstype, options, nil)
+	return mounter.MountSensitiveContext(context.Background(), source, target, fstype, options, nil)
+}
+
+// MountContext is like Mount but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountContext(ctx context.Context, source string, target string, fstype string, options []string) error {
+	return mounter.MountSensitiveContext(ctx, source, target, fstype, options, nil)
 }
 
 // MountSensitive is the same as Mount() but this method allows
@@ -169,12 +174,17 @@ func (mounter *Mounter) Mount(source string, target string, fstype string, optio
 // method should be used by callers that pass sensitive material (like
 // passwords) as mount options.
 func (mounter *Mounter) MountSensitive(source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	return mounter.MountSensitiveContext(context.Background(), source, target, fstype, options, sensitiveOptions)
+}
+
+// MountSensitiveContext is like MountSensitive but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountSensitiveContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
 	// Path to mounter binary if containerized mounter is needed. Otherwise, it is set to empty.
 	// All Linux distros are expected to be shipped with a mount utility that a support bind mounts.
 	mounterPath := ""
 	bind, bindOpts, bindRemountOpts, bindRemountOptsSensitive := MakeBindOptsSensitive(options, sensitiveOptions)
 	if bind {
-		return mounter.bindMountSensitive(mounterPath, defaultMountCommand, source, target, fstype, bindOpts, bindRemountOpts, bindRemountOptsSensitive, nil /* mountFlags */, mounter.trySystemd)
+		return mounter.bindMountSensitive(ctx, mounterPath, defaultMountCommand, source, target, fstype, bindOpts, bindRemountOpts, bindRemountOptsSensitive, nil /* mountFlags */, mounter.trySystemd)
 	}
 	// The list of filesystems that require containerized mounter on GCI image cluster
 	fsTypesNeedMounter := map[string]struct{}{
@@ -186,20 +196,31 @@ func (mounter *Mounter) MountSensitive(source string, target string, fstype stri
 	if _, ok := fsTypesNeedMounter[fstype]; ok {
 		mounterPath = mounter.mounterPath
 	}
-	return mounter.doMount(mounterPath, defaultMountCommand, source, target, fstype, options, sensitiveOptions, nil /* mountFlags */, mounter.trySystemd)
+	return mounter.doMountContext(ctx, mounterPath, defaultMountCommand, source, target, fstype, options, sensitiveOptions, nil /* mountFlags */, mounter.trySystemd)
 }
 
 // MountSensitiveWithoutSystemd is the same as MountSensitive() but disable using systemd mount.
 func (mounter *Mounter) MountSensitiveWithoutSystemd(source string, target string, fstype string, options []string, sensitiveOptions []string) error {
-	return mounter.MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype, options, sensitiveOptions, nil /* mountFlags */)
+	return mounter.MountSensitiveWithoutSystemdWithMountFlagsContext(context.Background(), source, target, fstype, options, sensitiveOptions, nil /* mountFlags */)
+}
+
+// MountSensitiveWithoutSystemdContext is like MountSensitiveWithoutSystemd but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountSensitiveWithoutSystemdContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	return mounter.MountSensitiveWithoutSystemdWithMountFlagsContext(ctx, source, target, fstype, options, sensitiveOptions, nil /* mountFlags */)
 }
 
 // MountSensitiveWithoutSystemdWithMountFlags is the same as MountSensitiveWithoutSystemd with additional mount flags.
 func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlags(source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
+	return mounter.MountSensitiveWithoutSystemdWithMountFlagsContext(context.Background(), source, target, fstype, options, sensitiveOptions, mountFlags)
+}
+
+// MountSensitiveWithoutSystemdWithMountFlagsContext is like MountSensitiveWithoutSystemdWithMountFlags
+// but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlagsContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
 	mounterPath := ""
 	bind, bindOpts, bindRemountOpts, bindRemountOptsSensitive := MakeBindOptsSensitive(options, sensitiveOptions)
 	if bind {
-		return mounter.bindMountSensitive(mounterPath, defaultMountCommand, source, target, fstype, bindOpts, bindRemountOpts, bindRemountOptsSensitive, mountFlags, false)
+		return mounter.bindMountSensitive(ctx, mounterPath, defaultMountCommand, source, target, fstype, bindOpts, bindRemountOpts, bindRemountOptsSensitive, mountFlags, false)
 	}
 	// The list of filesystems that require containerized mounter on GCI image cluster
 	fsTypesNeedMounter := map[string]struct{}{
@@ -211,13 +232,17 @@ func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlags(source string
 	if _, ok := fsTypesNeedMounter[fstype]; ok {
 		mounterPath = mounter.mounterPath
 	}
-	return mounter.doMount(mounterPath, defaultMountCommand, source, target, fstype, options, sensitiveOptions, mountFlags, false)
+	return mounter.doMountContext(ctx, mounterPath, defaultMountCommand, source, target, fstype, options, sensitiveOptions, mountFlags, false)
 }
 
 // doMount runs the mount command. mounterPath is the path to mounter binary if containerized mounter is used.
 // sensitiveOptions is an extension of options except they will not be logged (because they may contain sensitive material)
 // systemdMountRequired is an extension of option to decide whether uses systemd mount.
 func (mounter *Mounter) doMount(mounterPath string, mountCmd string, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string, systemdMountRequired bool) error {
+	return mounter.doMountContext(context.Background(), mounterPath, mountCmd, source, target, fstype, options, sensitiveOptions, mountFlags, systemdMountRequired)
+}
+
+func (mounter *Mounter) doMountContext(ctx context.Context, mounterPath string, mountCmd string, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string, systemdMountRequired bool) error {
 	mountArgs, mountArgsLogStr := MakeMountArgsSensitiveWithMountFlags(source, target, fstype, options, sensitiveOptions, mountFlags)
 	if len(mounterPath) > 0 {
 		mountArgs = append([]string{mountCmd}, mountArgs...)
@@ -257,9 +282,14 @@ func (mounter *Mounter) doMount(mounterPath string, mountCmd string, source stri
 
 	// Logging with sensitive mount options removed.
 	klog.V(4).Infof("Mounting cmd (%s) with arguments (%s)", mountCmd, mountArgsLogStr)
-	command := exec.Command(mountCmd, mountArgs...)
+	command := exec.CommandContext(ctx, mountCmd, mountArgs...)
 	output, err := command.CombinedOutput()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			klog.Errorf("Mount failed: %v (%v)\nMounting command: %s\nMounting arguments: %s\nOutput: %s\n", err, ctxErr, mountCmd, mountArgsLogStr, string(output))
+			return fmt.Errorf("mount failed: %w (%v)\nMounting command: %s\nMounting arguments: %s\nOutput: %s",
+				ctxErr, err, mountCmd, mountArgsLogStr, string(output))
+		}
 		if err.Error() == errNoChildProcesses {
 			if command.ProcessState.Success() {
 				// We don't consider errNoChildProcesses an error if the process itself succeeded (see - k/k issue #103753).
