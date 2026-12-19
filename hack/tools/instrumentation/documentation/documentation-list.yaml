@@ -2275,6 +2275,17 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
+- name: watch_decode_errors_total
+  namespace: apiserver
+  help: Number of watch event decode errors split by object type
+  type: Counter
+  stabilityLevel: ALPHA
+  labels:
+  - group
+  - resource
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
 - name: dispatch_duration_seconds
   subsystem: watch_events
   namespace: apiserver
