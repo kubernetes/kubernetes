@@ -284,6 +284,14 @@ func saAssociatedWithAllocatedNode(u user.Info, allocatedNodeName string) bool {
 		return false
 	}
 
+	// A direct Node-bound token identifies a token-lifetime dependency, not a
+	// workload running on that Node.
+	podNames := u.GetExtra()[serviceaccount.PodNameKey]
+	podUIDs := u.GetExtra()[serviceaccount.PodUIDKey]
+	if len(podNames) != 1 || podNames[0] == "" || len(podUIDs) != 1 || podUIDs[0] == "" {
+		return false
+	}
+
 	// Must have exactly one node-name extra attribute
 	nodeNames := u.GetExtra()[serviceaccount.NodeNameKey]
 	if len(nodeNames) != 1 {

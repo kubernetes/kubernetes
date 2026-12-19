@@ -330,6 +330,17 @@ func TestAuthorizedForBinding(t *testing.T) {
 	}
 }
 
+func podBoundServiceAccountOnNode(name, nodeName string) *user.DefaultInfo {
+	return &user.DefaultInfo{
+		Name: name,
+		Extra: map[string][]string{
+			serviceaccount.PodNameKey:  {"dra-driver"},
+			serviceaccount.PodUIDKey:   {"pod-uid"},
+			serviceaccount.NodeNameKey: {nodeName},
+		},
+	}
+}
+
 func TestAuthorizedForDeviceStatus(t *testing.T) {
 	saName := "system:serviceaccount:kube-system:dra-driver"
 	nodeName := "test-node"
@@ -372,12 +383,32 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 				Allocation: singleNodeAllocation(nodeName),
 				Devices:    []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {nodeName}}},
+			user: podBoundServiceAccountOnNode(saName, nodeName),
 			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
 				fmt.Sprintf("associated-node:update/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
 			}},
 			verb:       "update",
 			expectErrs: 0,
+		},
+		{
+			name: "associated-node: direct Node-bound SA denied",
+			newStatus: resource.ResourceClaimStatus{
+				Allocation: singleNodeAllocation(nodeName),
+				Devices:    []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-new"}},
+			},
+			oldStatus: resource.ResourceClaimStatus{
+				Allocation: singleNodeAllocation(nodeName),
+				Devices:    []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
+			},
+			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{
+				serviceaccount.NodeNameKey: {nodeName},
+				serviceaccount.NodeUIDKey:  {"node-uid"},
+			}},
+			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
+				fmt.Sprintf("associated-node:update/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
+			}},
+			verb:       "update",
+			expectErrs: 1,
 		},
 		{
 			name: "associated-node: SA on same node, allowed by arbitrary-node fallback",
@@ -389,7 +420,7 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 				Allocation: singleNodeAllocation(nodeName),
 				Devices:    []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {nodeName}}},
+			user: podBoundServiceAccountOnNode(saName, nodeName),
 			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
 				fmt.Sprintf("arbitrary-node:update/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
 			}},
@@ -406,7 +437,7 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 				Allocation: singleNodeAllocation(nodeName),
 				Devices:    []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user:       &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {nodeName}}},
+			user:       podBoundServiceAccountOnNode(saName, nodeName),
 			authz:      &fakeAuthorizer{rules: map[string]authorizer.Decision{}},
 			verb:       "update",
 			expectErrs: 1,
@@ -420,7 +451,7 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 			oldStatus: resource.ResourceClaimStatus{
 				Devices: []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {nodeName}}},
+			user: podBoundServiceAccountOnNode(saName, nodeName),
 			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
 				fmt.Sprintf("arbitrary-node:update/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
 			}},
@@ -436,7 +467,7 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 			oldStatus: resource.ResourceClaimStatus{
 				Devices: []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {nodeName}}},
+			user: podBoundServiceAccountOnNode(saName, nodeName),
 			// Only grant associated-node, which should NOT be checked since nodes differ
 			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
 				fmt.Sprintf("associated-node:update/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
@@ -491,7 +522,7 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 			oldStatus: resource.ResourceClaimStatus{
 				Devices: []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {"node-a"}}},
+			user: podBoundServiceAccountOnNode(saName, "node-a"),
 			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
 				fmt.Sprintf("arbitrary-node:update/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
 			}},
@@ -507,7 +538,7 @@ func TestAuthorizedForDeviceStatus(t *testing.T) {
 			oldStatus: resource.ResourceClaimStatus{
 				Devices: []resource.AllocatedDeviceStatus{{Driver: driverName, Pool: "pool", Device: "dev-old"}},
 			},
-			user: &user.DefaultInfo{Name: saName, Extra: map[string][]string{serviceaccount.NodeNameKey: {nodeName}}},
+			user: podBoundServiceAccountOnNode(saName, nodeName),
 			authz: &fakeAuthorizer{rules: map[string]authorizer.Decision{
 				fmt.Sprintf("associated-node:patch/resourceclaims/driver/%s", driverName): authorizer.DecisionAllow,
 			}},
@@ -643,12 +674,7 @@ func TestNodeNameFromAllocation(t *testing.T) {
 }
 
 func TestSAAssociatedWithAllocatedNode(t *testing.T) {
-	validSA := &user.DefaultInfo{
-		Name: "system:serviceaccount:default:dra-driver-sa",
-		Extra: map[string][]string{
-			serviceaccount.NodeNameKey: {"worker-node-1"},
-		},
-	}
+	validSA := podBoundServiceAccountOnNode("system:serviceaccount:default:dra-driver-sa", "worker-node-1")
 
 	testCases := []struct {
 		name              string
@@ -661,6 +687,18 @@ func TestSAAssociatedWithAllocatedNode(t *testing.T) {
 			userInfo:          validSA,
 			allocatedNodeName: "worker-node-1",
 			expected:          true,
+		},
+		{
+			name: "direct Node-bound SA",
+			userInfo: &user.DefaultInfo{
+				Name: "system:serviceaccount:default:dra-driver-sa",
+				Extra: map[string][]string{
+					serviceaccount.NodeNameKey: {"worker-node-1"},
+					serviceaccount.NodeUIDKey:  {"node-uid"},
+				},
+			},
+			allocatedNodeName: "worker-node-1",
+			expected:          false,
 		},
 		{
 			name:              "SA on different node",
