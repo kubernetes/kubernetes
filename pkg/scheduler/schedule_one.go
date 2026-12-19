@@ -647,28 +647,12 @@ func prioritizeNodes(
 	schedFramework framework.Framework,
 	state fwk.CycleState,
 	pod *v1.Pod,
-	rankedNodes []framework.NodeWithRank,
+	nodes []fwk.NodeInfo,
 ) ([]fwk.NodePluginScores, error) {
 	logger := klog.FromContext(ctx)
 	var extenders []fwk.Extender
 	if !utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) || !compresource.IsPodResizeDeferred(pod) {
 		extenders = schedFramework.Extenders()
-	}
-
-	var nodes []fwk.NodeInfo
-	if len(rankedNodes) > 0 {
-		minRank := rankedNodes[0].Rank
-		for _, n := range rankedNodes[1:] {
-			if n.Rank < minRank {
-				minRank = n.Rank
-			}
-		}
-		nodes = make([]fwk.NodeInfo, 0, len(rankedNodes))
-		for _, n := range rankedNodes {
-			if n.Rank == minRank {
-				nodes = append(nodes, n.NodeInfo)
-			}
-		}
 	}
 
 	// If no priority configs are provided, then all nodes will have a score of one.
@@ -707,7 +691,7 @@ func prioritizeNodes(
 		}
 	}
 
-	if len(extenders) != 0 && nodes != nil {
+	if len(extenders) != 0 && len(nodes) > 0 {
 		// allNodeExtendersScores has all extenders scores for all nodes.
 		// It is keyed with node name.
 		allNodeExtendersScores := make(map[string]*fwk.NodePluginScores, len(nodes))

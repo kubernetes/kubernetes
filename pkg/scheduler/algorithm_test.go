@@ -1056,8 +1056,8 @@ func TestFindNodesThatPassFiltersBudget(t *testing.T) {
 				NodeToStatus: framework.NewDefaultNodeToStatus(),
 			}
 
-			got, err := algo.findNodesThatPassFilters(
-				ctx, schedFwk, framework.NewCycleState(), pod, &diagnosis, nodes, tt.numNodesToFind, true /* allowRankNodes */)
+			got, _, err := algo.findNodesThatPassFilters(
+				ctx, schedFwk, framework.NewCycleState(), pod, &diagnosis, nodes, tt.numNodesToFind, true /* allowRankNodes */, false /* keepHigherRanks */)
 			if err != nil {
 				t.Fatalf("findNodesThatPassFilters returned error: %v", err)
 			}
@@ -1116,7 +1116,7 @@ func TestFindNodesThatPassFiltersEmptyNodes(t *testing.T) {
 			diagnosis := framework.Diagnosis{
 				NodeToStatus: framework.NewDefaultNodeToStatus(),
 			}
-			res, err := algo.findNodesThatPassFilters(ctx, schedFwk, framework.NewCycleState(), pod, &diagnosis, nil, 1, true /* allowRankNodes */)
+			res, _, err := algo.findNodesThatPassFilters(ctx, schedFwk, framework.NewCycleState(), pod, &diagnosis, nil, 1, true /* allowRankNodes */, false /* keepHigherRanks */)
 			if err != nil {
 				t.Fatalf("findNodesThatPassFilters returned unexpected error: %v", err)
 			}
@@ -1163,7 +1163,7 @@ func TestCycleProvider(t *testing.T) {
 
 	// The scheduling path asks the batch for a hint, and must pass it the cycle the
 	// provider reports.
-	if _, _, _, err := algo.findNodesThatFitPod(ctx, recordingFwk, framework.NewCycleState(), queuedPodInfo); err != nil {
+	if _, err := algo.findNodesThatFitPod(ctx, recordingFwk, framework.NewCycleState(), queuedPodInfo); err != nil {
 		t.Fatalf("findNodesThatFitPod returned unexpected error: %v", err)
 	}
 	if !recordingFwk.hintRequested {
@@ -1264,6 +1264,7 @@ type rankNodesTestPlugin struct {
 	filterHook       func(ctx context.Context, nodeName string)
 	rankInputOrder   []string
 	filteredNodes    []string
+	scoredNodes      []string
 	rankNodesInvoked bool
 }
 
@@ -1327,7 +1328,11 @@ func (p *rankNodesTestPlugin) Filter(ctx context.Context, state fwk.CycleState, 
 }
 
 func (p *rankNodesTestPlugin) Score(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
-	return p.scoresByNode[nodeInfo.Node().Name], nil
+	nodeName := nodeInfo.Node().Name
+	p.lock.Lock()
+	p.scoredNodes = append(p.scoredNodes, nodeName)
+	p.lock.Unlock()
+	return p.scoresByNode[nodeName], nil
 }
 
 func (p *rankNodesTestPlugin) ScoreExtensions() fwk.ScoreExtensions { return nil }
@@ -2055,6 +2060,240 @@ func TestSchedulePodOpportunisticBatching(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.wantScheduledHosts, gotHosts); diff != "" {
 				t.Errorf("scheduled hosts (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type rankNodesBatchingTestConfig struct {
+	nodeNames             []string
+	ranks                 map[string]int
+	scores                map[string]int64
+	opportunisticBatching bool
+	withCycleProvider     bool
+}
+
+func setupRankNodesBatchingTest(t *testing.T, cfg rankNodesBatchingTestConfig) (
+	context.Context, *SchedulingAlgorithm, framework.Framework, *rankNodesTestPlugin,
+) {
+	t.Helper()
+	featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.GenericWorkload:       true,
+		features.OpportunisticBatching: cfg.opportunisticBatching,
+	})
+	logger, ctx := ktesting.NewTestContext(t)
+
+	plugin := &rankNodesTestPlugin{
+		name:          names.DefaultPreemption,
+		ranksByNode:   cfg.ranks,
+		scoresByNode:  cfg.scores,
+		rejectedNodes: sets.New[string](),
+	}
+	cache := internalcache.New(ctx, nil, true, false)
+	for _, name := range cfg.nodeNames {
+		cache.AddNode(logger, st.MakeNode().Name(name).Obj())
+	}
+	snapshot := internalcache.NewEmptySnapshot()
+	if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+		t.Fatalf("Failed to update snapshot: %v", err)
+	}
+	registry := frameworkruntime.Registry{
+		queuesort.Name:     queuesort.New,
+		defaultbinder.Name: defaultbinder.New,
+		plugin.name: func(ctx context.Context, obj runtime.Object, handle fwk.Handle) (fwk.Plugin, error) {
+			return plugin, nil
+		},
+	}
+	enabled := schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: plugin.name, Weight: 1}}}
+	profileCfg := schedulerapi.KubeSchedulerProfile{
+		SchedulerName: "default-scheduler",
+		Plugins: &schedulerapi.Plugins{
+			QueueSort:          schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: queuesort.Name}}},
+			Filter:             enabled,
+			Score:              enabled,
+			Reserve:            enabled,
+			PodGroupPostFilter: enabled,
+			Bind:               schedulerapi.PluginSet{Enabled: []schedulerapi.Plugin{{Name: defaultbinder.Name}}},
+		},
+	}
+	schedFwk, err := frameworkruntime.NewFramework(ctx, registry, &profileCfg,
+		frameworkruntime.WithSnapshotSharedLister(snapshot),
+		frameworkruntime.WithPodNominator(internalqueue.NewTestQueue(ctx, nil)),
+		frameworkruntime.WithParallelism(1),
+		// The steps depend on the cache surviving from one pod to the next.
+		frameworkruntime.WithMaxBatchAge(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	var algoOpts []AlgorithmOption
+	if cfg.withCycleProvider {
+		algoOpts = append(algoOpts, WithCurrentCycleProvider(func() int64 { return 1 }))
+	}
+	algo, err := NewSchedulingAlgorithm(snapshot, cache, algoOpts...)
+	if err != nil {
+		t.Fatalf("Failed to create algorithm: %v", err)
+	}
+	return ctx, algo, schedFwk, plugin
+}
+
+// TestSchedulePodWithRankNodesBatching schedules pods that share a signature one after another within
+// one PodGroup scheduling cycle and checks how opportunistic batching reuses ranked nodes for them.
+func TestSchedulePodWithRankNodesBatching(t *testing.T) {
+	nodeNames := []string{"node1", "node2", "node3", "node4"}
+	allNodes := sets.New(nodeNames...)
+	ranks := map[string]int{"node1": 0, "node2": 1, "node3": 1, "node4": 2}
+	scores := map[string]int64{"node1": 10, "node2": 50, "node3": 90, "node4": 100}
+	ctx, algo, schedFwk, plugin := setupRankNodesBatchingTest(t, rankNodesBatchingTestConfig{
+		nodeNames:             nodeNames,
+		ranks:                 ranks,
+		scores:                scores,
+		opportunisticBatching: true,
+		withCycleProvider:     true,
+	})
+
+	// Pods are never assumed here. A node that received one is rejected for the pods after it instead.
+	steps := []struct {
+		name string
+		// prepare changes what the plugin returns from now on and reports changed ranks, as a plugin would.
+		prepare  func()
+		wantHost string
+		// wantRankedNodes are the nodes that RankNodes was called with for the pod, if at all.
+		wantRankedNodes sets.Set[string]
+		// wantFilteredNodes are the nodes that Filter was called with for the pod, in that order.
+		wantFilteredNodes []string
+	}{
+		{
+			name:              "first pod evaluates the nodes of all ranks and takes the best of the lowest one",
+			wantHost:          "node1",
+			wantRankedNodes:   allNodes,
+			wantFilteredNodes: []string{"node1", "node2", "node3", "node4"},
+		},
+		{
+			name: "next rank is hinted without ranking the nodes again",
+			prepare: func() {
+				plugin.rejectedNodes.Insert("node1")
+			},
+			wantHost:          "node3",
+			wantFilteredNodes: []string{"node1", "node3"},
+		},
+		{
+			// A new rank of the previous node needs no report.
+			name: "previous node that is still feasible is ranked together with the cached nodes",
+			prepare: func() {
+				plugin.ranksByNode["node3"] = 3
+			},
+			wantHost:          "node2",
+			wantRankedNodes:   sets.New("node2", "node3", "node4"),
+			wantFilteredNodes: []string{"node3", "node2"},
+		},
+		{
+			name: "new rank of a node other than the previous one makes the pod start over",
+			prepare: func() {
+				plugin.rejectedNodes.Insert("node2")
+				plugin.ranksByNode["node4"] = 0
+				schedFwk.InvalidateNodeRanks()
+			},
+			wantHost:          "node4",
+			wantRankedNodes:   allNodes,
+			wantFilteredNodes: []string{"node1", "node4", "node2", "node3"},
+		},
+	}
+
+	for i, step := range steps {
+		if step.prepare != nil {
+			step.prepare()
+		}
+		plugin.rankNodesInvoked, plugin.rankInputOrder, plugin.filteredNodes, plugin.scoredNodes = false, nil, nil, nil
+
+		podName := fmt.Sprintf("pod%d", i+1)
+		podInfo, err := framework.NewPodInfo(st.MakePod().Name(podName).Namespace("default").UID(podName).Obj())
+		if err != nil {
+			t.Fatalf("%s: failed to create PodInfo: %v", step.name, err)
+		}
+		queuedPodInfo := &framework.QueuedPodInfo{PodInfo: podInfo, PodSignature: fwk.PodSignature("sig")}
+
+		res, err := algo.SchedulePod(ctx, schedFwk, newPodGroupCycleState(), queuedPodInfo)
+		if err != nil {
+			t.Fatalf("%s: SchedulePod failed: %v", step.name, err)
+		}
+		if res.SuggestedHost != step.wantHost {
+			t.Errorf("%s: SuggestedHost = %q, want %q", step.name, res.SuggestedHost, step.wantHost)
+		}
+		var gotRankedNodes sets.Set[string]
+		if plugin.rankNodesInvoked {
+			gotRankedNodes = sets.New(plugin.rankInputOrder...)
+		}
+		if diff := cmp.Diff(step.wantRankedNodes, gotRankedNodes); diff != "" {
+			t.Errorf("%s: unexpected nodes passed to RankNodes (-want, +got):\n%s", step.name, diff)
+		}
+		if diff := cmp.Diff(step.wantFilteredNodes, plugin.filteredNodes); diff != "" {
+			t.Errorf("%s: unexpected filteredNodes (-want, +got):\n%s", step.name, diff)
+		}
+	}
+}
+
+// TestSchedulePodWithRankNodesWithoutBatching verifies that a signed pod with RankNodes stops
+// filtering and scoring at the lowest feasible rank when opportunistic batching is unavailable
+// (either because the feature gate is disabled or because no cycle provider is configured).
+func TestSchedulePodWithRankNodesWithoutBatching(t *testing.T) {
+	nodeNames := []string{"node1", "node2", "node3", "node4"}
+	allNodes := sets.New(nodeNames...)
+	lowestRankNodes := sets.New("node1", "node2")
+	ranks := map[string]int{"node1": 0, "node2": 0, "node3": 1, "node4": 2}
+	scores := map[string]int64{"node1": 60, "node2": 50, "node3": 90, "node4": 100}
+
+	tests := []struct {
+		name                  string
+		opportunisticBatching bool
+		withCycleProvider     bool
+	}{
+		{
+			name:                  "OpportunisticBatching disabled",
+			opportunisticBatching: false,
+			withCycleProvider:     true,
+		},
+		{
+			name:                  "cycle provider omitted",
+			opportunisticBatching: true,
+			withCycleProvider:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, algo, schedFwk, plugin := setupRankNodesBatchingTest(t, rankNodesBatchingTestConfig{
+				nodeNames:             nodeNames,
+				ranks:                 ranks,
+				scores:                scores,
+				opportunisticBatching: tt.opportunisticBatching,
+				withCycleProvider:     tt.withCycleProvider,
+			})
+
+			podInfo, err := framework.NewPodInfo(st.MakePod().Name("pod1").Namespace("default").UID("pod1").Obj())
+			if err != nil {
+				t.Fatalf("failed to create PodInfo: %v", err)
+			}
+			queuedPodInfo := &framework.QueuedPodInfo{PodInfo: podInfo, PodSignature: fwk.PodSignature("sig")}
+
+			res, err := algo.SchedulePod(ctx, schedFwk, newPodGroupCycleState(), queuedPodInfo)
+			if err != nil {
+				t.Fatalf("SchedulePod failed: %v", err)
+			}
+			if res.SuggestedHost != "node1" {
+				t.Errorf("SuggestedHost = %q, want %q", res.SuggestedHost, "node1")
+			}
+			if !plugin.rankNodesInvoked {
+				t.Fatal("expected RankNodes to be invoked")
+			}
+			if diff := cmp.Diff(allNodes, sets.New(plugin.rankInputOrder...)); diff != "" {
+				t.Errorf("unexpected nodes passed to RankNodes (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(lowestRankNodes, sets.New(plugin.filteredNodes...)); diff != "" {
+				t.Errorf("unexpected filteredNodes (-want, +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(lowestRankNodes, sets.New(plugin.scoredNodes...)); diff != "" {
+				t.Errorf("unexpected scoredNodes (-want, +got):\n%s", diff)
 			}
 		})
 	}
