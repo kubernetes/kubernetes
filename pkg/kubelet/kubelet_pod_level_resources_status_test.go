@@ -28,11 +28,14 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	resourcehelper "k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	cm "k8s.io/kubernetes/pkg/kubelet/cm"
 	cmtesting "k8s.io/kubernetes/pkg/kubelet/cm/testing"
 )
@@ -159,6 +162,226 @@ func TestConvertToAPIPodLevelResourcesStatus(t *testing.T) {
 			got := kl.convertToAPIPodLevelResourcesStatus(logger, pod, v1.PodStatus{}, v1.PodRunning)
 			require.NotNil(t, got)
 			require.Equal(t, tc.expectedMilliCPU, got.Requests.Cpu().MilliValue())
+		})
+	}
+}
+
+func TestConvertToAPIPodLevelResourcesStatusDefaultCgroupV2Weight(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.PodLevelResources:                       true,
+		features.InPlacePodLevelResourcesVerticalScaling: true,
+	})
+
+	makeContainerPod := func(cpuReq, memReq, overheadCPU string) *v1.Pod {
+		reqs := v1.ResourceList{
+			v1.ResourceMemory: resource.MustParse(memReq),
+		}
+		if cpuReq != "" {
+			reqs[v1.ResourceCPU] = resource.MustParse(cpuReq)
+		}
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       types.UID("pod-uid-1"),
+				Name:      "pod-1",
+				Namespace: "default",
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{
+					Name:      "c1",
+					Resources: v1.ResourceRequirements{Requests: reqs},
+				}},
+			},
+			Status: v1.PodStatus{Phase: v1.PodRunning},
+		}
+		if overheadCPU != "" {
+			pod.Spec.Overhead = v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse(overheadCPU),
+			}
+		}
+		return pod
+	}
+
+	testCases := []struct {
+		name               string
+		pod                *v1.Pod
+		oldPodStatus       v1.PodStatus
+		actuatedPodLevel   *v1.ResourceRequirements
+		readbackShares     uint64
+		expectCPUKey       bool
+		expectedMilliCPU   int64
+		expectedAggregated int64
+	}{
+		{
+			name:               "memory-only pod with cpu.weight=100 readback (2597 shares) omits CPU request",
+			pod:                makeContainerPod("", "50Mi", ""),
+			readbackShares:     2597,
+			expectCPUKey:       false,
+			expectedMilliCPU:   0,
+			expectedAggregated: 0,
+		},
+		{
+			name:               "memory-only pod with cpu.weight=100 readback (2598 shares) omits CPU request",
+			pod:                makeContainerPod("", "50Mi", ""),
+			readbackShares:     2598,
+			expectCPUKey:       false,
+			expectedMilliCPU:   0,
+			expectedAggregated: 0,
+		},
+		{
+			name:               "100m CPU pod with cpu.weight=100 readback (2597 shares) preserves 100m",
+			pod:                makeContainerPod("100m", "50Mi", ""),
+			readbackShares:     2597,
+			expectCPUKey:       true,
+			expectedMilliCPU:   100,
+			expectedAggregated: 100,
+		},
+		{
+			name:               "100m CPU pod with cpu.weight=100 readback (2598 shares) preserves 100m",
+			pod:                makeContainerPod("100m", "50Mi", ""),
+			readbackShares:     2598,
+			expectCPUKey:       true,
+			expectedMilliCPU:   100,
+			expectedAggregated: 100,
+		},
+		{
+			name: "genuine downsize from 2550m to 100m reports 2537m when old status mapped to cpu.weight=100",
+			pod:  makeContainerPod("100m", "50Mi", ""),
+			oldPodStatus: v1.PodStatus{
+				Phase: v1.PodRunning,
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2550m"),
+						v1.ResourceMemory: resource.MustParse("50Mi"),
+					},
+				},
+			},
+			readbackShares:     2597,
+			expectCPUKey:       true,
+			expectedMilliCPU:   2537,
+			expectedAggregated: 2537,
+		},
+		{
+			name: "actuatedState heals poisoned 2537m old status on 100m pod",
+			pod:  makeContainerPod("100m", "50Mi", ""),
+			oldPodStatus: v1.PodStatus{
+				Phase: v1.PodRunning,
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2537m"),
+						v1.ResourceMemory: resource.MustParse("50Mi"),
+					},
+				},
+			},
+			actuatedPodLevel: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			readbackShares:     2597,
+			expectCPUKey:       true,
+			expectedMilliCPU:   100,
+			expectedAggregated: 100,
+		},
+		{
+			name: "actuatedState omits CPU for memory-only pod despite cpu.weight=100 readback",
+			pod:  makeContainerPod("", "50Mi", ""),
+			actuatedPodLevel: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			readbackShares:     2597,
+			expectCPUKey:       false,
+			expectedMilliCPU:   0,
+			expectedAggregated: 0,
+		},
+		{
+			name: "actuatedState preserves overhead for 40m spec + 10m overhead pod",
+			pod:  makeContainerPod("40m", "50Mi", "10m"),
+			actuatedPodLevel: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("40m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			readbackShares:     2597,
+			expectCPUKey:       true,
+			expectedMilliCPU:   50,
+			expectedAggregated: 40,
+		},
+		{
+			name: "actuatedState reports actuated 100m during in-progress upsize to 500m",
+			pod:  makeContainerPod("500m", "50Mi", ""),
+			actuatedPodLevel: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("100m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			readbackShares:     2597,
+			expectCPUKey:       true,
+			expectedMilliCPU:   100,
+			expectedAggregated: 500,
+		},
+		{
+			name: "actuatedState reports actuated 2550m during in-progress downsize to 100m",
+			pod:  makeContainerPod("100m", "50Mi", ""),
+			actuatedPodLevel: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2550m"),
+					v1.ResourceMemory: resource.MustParse("50Mi"),
+				},
+			},
+			readbackShares:     2597,
+			expectCPUKey:       true,
+			expectedMilliCPU:   2550,
+			expectedAggregated: 2550,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := newBufferedTestLogger(t)
+			cpuPeriod := uint64(100000)
+			cpuQuota := int64(0)
+			readbackShares := tc.readbackShares
+			cpuCfg := &cm.ResourceConfig{
+				CPUShares: &readbackShares,
+				CPUPeriod: &cpuPeriod,
+				CPUQuota:  &cpuQuota,
+			}
+
+			mockPCM := cmtesting.NewMockPodContainerManager(t)
+			mockPCM.EXPECT().GetPodCgroupConfig(tc.pod, v1.ResourceMemory).Return(nil, nil)
+			mockPCM.EXPECT().GetPodCgroupConfig(tc.pod, v1.ResourceCPU).Return(cpuCfg, nil)
+
+			mockCM := cmtesting.NewMockContainerManager(t)
+			mockCM.EXPECT().NewPodContainerManager().Return(mockPCM)
+
+			kl := &Kubelet{containerManager: mockCM}
+			if tc.actuatedPodLevel != nil {
+				actuatedState := state.NewStateMemory(logger, nil, nil)
+				require.NoError(t, actuatedState.SetPodLevelResources(logger, tc.pod.UID, tc.actuatedPodLevel))
+				kl.actuatedState = actuatedState
+			}
+
+			got := kl.convertToAPIPodLevelResourcesStatus(logger, tc.pod, tc.oldPodStatus, v1.PodRunning)
+			require.NotNil(t, got)
+			_, hasCPU := got.Requests[v1.ResourceCPU]
+			require.Equal(t, tc.expectCPUKey, hasCPU)
+			require.Equal(t, tc.expectedMilliCPU, got.Requests.Cpu().MilliValue())
+
+			// Regression check: AggregateContainerRequests must not count phantom 2537m CPU.
+			podWithStatus := tc.pod.DeepCopy()
+			podWithStatus.Status.Resources = got
+			podWithStatus.Status.AllocatedResources = resourcehelper.PodRequests(podWithStatus, resourcehelper.PodResourcesOptions{})
+			aggregated := resourcehelper.AggregateContainerRequests(podWithStatus, resourcehelper.PodResourcesOptions{
+				UseStatusResources:                             true,
+				InPlacePodLevelResourcesVerticalScalingEnabled: true,
+			})
+			require.Equal(t, tc.expectedAggregated, aggregated.Cpu().MilliValue())
+			require.Equal(t, int64(50*1024*1024), aggregated.Memory().Value())
 		})
 	}
 }
