@@ -728,8 +728,11 @@ func (kl *Kubelet) setNodeStatus(ctx context.Context, node *v1.Node) {
 			logger.Error(err, "Failed to set some node status fields", "node", klog.KObj(node))
 		}
 	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) && kl.nodeDeclaredFeatures != nil {
+	if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) && len(kl.nodeDeclaredFeatures) != 0 {
 		node.Status.DeclaredFeatures = kl.nodeDeclaredFeatures
+	} else {
+		// Unset DeclaredFeatures so scheduler doesn't incorrectly choose this node with the feature off.
+		node.Status.DeclaredFeatures = nil
 	}
 }
 

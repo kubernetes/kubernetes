@@ -3180,16 +3180,25 @@ func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
 		name               string
 		featureGateEnabled bool
 		discoveredFeatures []string
+		inheritedFeatures  []string
 		expectedFeatures   []string
 	}{
 		{
 			name:               "Feature gate enabled, features discovered",
 			featureGateEnabled: true,
 			discoveredFeatures: []string{"feature1", "feature2"},
+			inheritedFeatures:  []string{"feature1"},
 			expectedFeatures:   []string{"feature1", "feature2"},
 		},
 		{
-			name:               "Feature gate disabled",
+			name:               "Feature gate disabled, inherited features are cleared",
+			featureGateEnabled: false,
+			discoveredFeatures: []string{"feature1", "feature2"},
+			inheritedFeatures:  []string{"feature1", "feature2"},
+			expectedFeatures:   nil,
+		},
+		{
+			name:               "Feature gate disabled, no inherited features",
 			featureGateEnabled: false,
 			discoveredFeatures: []string{"feature1", "feature2"},
 			expectedFeatures:   nil,
@@ -3198,6 +3207,20 @@ func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
 			name:               "Feature gate enabled, no features discovered",
 			featureGateEnabled: true,
 			discoveredFeatures: nil,
+			expectedFeatures:   nil,
+		},
+		{
+			name:               "Feature gate enabled, inherited features are cleared when none are discovered",
+			featureGateEnabled: true,
+			discoveredFeatures: nil,
+			inheritedFeatures:  []string{"feature1", "feature2"},
+			expectedFeatures:   nil,
+		},
+		{
+			name:               "Feature gate enabled, inherited features are cleared on an empty discovered list",
+			featureGateEnabled: true,
+			discoveredFeatures: []string{},
+			inheritedFeatures:  []string{"feature1", "feature2"},
 			expectedFeatures:   nil,
 		},
 	}
@@ -3216,7 +3239,10 @@ func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
 			kubelet.kubeClient = nil
 
 			kubeClient := testKubelet.fakeKubeClient
-			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
+			existingNode := v1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname},
+				Status:     v1.NodeStatus{DeclaredFeatures: tc.inheritedFeatures},
+			}
 			kubeClient.ReactionChain = fake.NewClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
 			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
 			machineInfo := &cadvisorapi.MachineInfo{}
