@@ -50,8 +50,6 @@ import (
 	"k8s.io/kubernetes/pkg/volume"
 	fakecsi "k8s.io/kubernetes/pkg/volume/csi/fake"
 	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
-	"k8s.io/mount-utils"
-	testingexec "k8s.io/utils/exec/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -1295,14 +1293,13 @@ func TestUnmounterTeardown(t *testing.T) {
 		t.Errorf("failed to create dir [%s]: %v", dir, err)
 	}
 
-	// do a fake local mount
-	diskMounter := mount.NewSafeFormatAndMount(plug.host.GetMounter(), &testingexec.FakeExec{DisableScripts: true})
+	// Teardown only needs a mount record; there is no device to format.
 	device := "/fake/device"
 	if goruntime.GOOS == "windows" {
 		// We need disk numbers on Windows.
 		device = "1"
 	}
-	if err := diskMounter.FormatAndMount(device, dir, "testfs", nil); err != nil {
+	if err := plug.host.GetMounter().Mount(device, dir, "testfs", nil); err != nil {
 		t.Errorf("failed to mount dir [%s]: %v", dir, err)
 	}
 
@@ -1352,14 +1349,13 @@ func TestUnmounterTeardownNoClientError(t *testing.T) {
 		t.Errorf("failed to create dir [%s]: %v", dir, err)
 	}
 
-	// do a fake local mount
-	diskMounter := mount.NewSafeFormatAndMount(plug.host.GetMounter(), &testingexec.FakeExec{DisableScripts: true})
+	// Teardown only needs a mount record; there is no device to format.
 	device := "/fake/device"
 	if goruntime.GOOS == "windows" {
 		// We need disk numbers on Windows.
 		device = "1"
 	}
-	if err := diskMounter.FormatAndMount(device, dir, "testfs", nil); err != nil {
+	if err := plug.host.GetMounter().Mount(device, dir, "testfs", nil); err != nil {
 		t.Errorf("failed to mount dir [%s]: %v", dir, err)
 	}
 
