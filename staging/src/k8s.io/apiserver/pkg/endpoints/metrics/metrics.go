@@ -475,6 +475,9 @@ func RecordRequestPostTimeout(source string, status string) {
 }
 
 // RecordRequestAbort records that the request was aborted possibly due to a timeout.
+// The group, version, resource and subresource labels are left empty because
+// requestInfo is parsed from the raw request path, and recording it would let any
+// client create new series.
 func RecordRequestAbort(req *http.Request, requestInfo *request.RequestInfo) {
 	if requestInfo == nil {
 		requestInfo = &request.RequestInfo{Verb: req.Method, Path: req.URL.Path}
@@ -482,15 +485,14 @@ func RecordRequestAbort(req *http.Request, requestInfo *request.RequestInfo) {
 
 	scope := CleanScope(requestInfo)
 	reportedVerb := cleanVerb(CanonicalVerb(strings.ToUpper(req.Method), scope), "", req, requestInfo)
-	resource := requestInfo.Resource
-	subresource := requestInfo.Subresource
-	group := requestInfo.APIGroup
-	version := requestInfo.APIVersion
 
-	requestAbortsTotal.WithContext(req.Context()).WithLabelValues(reportedVerb, group, version, resource, subresource, scope).Inc()
+	requestAbortsTotal.WithContext(req.Context()).WithLabelValues(reportedVerb, "", "", "", "", scope).Inc()
 }
 
 // RecordDroppedRequest records that the request was rejected via http.TooManyRequests.
+// The group, version, resource and subresource labels are left empty because the
+// request is dropped before any handler matches its path to a served API, so
+// requestInfo holds whatever the client sent.
 func RecordDroppedRequest(req *http.Request, requestInfo *request.RequestInfo, component string, isMutatingRequest bool) {
 	if requestInfo == nil {
 		requestInfo = &request.RequestInfo{Verb: req.Method, Path: req.URL.Path}
@@ -504,17 +506,16 @@ func RecordDroppedRequest(req *http.Request, requestInfo *request.RequestInfo, c
 	// However, we need to tweak it e.g. to differentiate GET from LIST.
 	reportedVerb := cleanVerb(CanonicalVerb(strings.ToUpper(req.Method), scope), "", req, requestInfo)
 
-	if requestInfo.IsResourceRequest {
-		requestCounter.WithContext(req.Context()).WithLabelValues(reportedVerb, dryRun, requestInfo.APIGroup, requestInfo.APIVersion, requestInfo.Resource, requestInfo.Subresource, scope, component, codeToString(http.StatusTooManyRequests)).Inc()
-	} else {
-		requestCounter.WithContext(req.Context()).WithLabelValues(reportedVerb, dryRun, "", "", "", requestInfo.Subresource, scope, component, codeToString(http.StatusTooManyRequests)).Inc()
-	}
+	requestCounter.WithContext(req.Context()).WithLabelValues(reportedVerb, dryRun, "", "", "", "", scope, component, codeToString(http.StatusTooManyRequests)).Inc()
 }
 
 // RecordRequestTermination records that the request was terminated early as part of a resource
 // preservation or apiserver self-defense mechanism (e.g. timeouts, maxinflight throttling,
 // proxyHandler errors). RecordRequestTermination should only be called zero or one times
 // per request.
+// The group, version, resource and subresource labels are left empty because
+// requestInfo is parsed from the raw request path, and clients can trigger a
+// termination for any path, for example by passing a short timeout parameter.
 func RecordRequestTermination(req *http.Request, requestInfo *request.RequestInfo, component string, code int) {
 	if requestInfo == nil {
 		requestInfo = &request.RequestInfo{Verb: req.Method, Path: req.URL.Path}
@@ -527,11 +528,7 @@ func RecordRequestTermination(req *http.Request, requestInfo *request.RequestInf
 	// However, we need to tweak it e.g. to differentiate GET from LIST.
 	reportedVerb := cleanVerb(CanonicalVerb(strings.ToUpper(req.Method), scope), "", req, requestInfo)
 
-	if requestInfo.IsResourceRequest {
-		requestTerminationsTotal.WithContext(req.Context()).WithLabelValues(reportedVerb, requestInfo.APIGroup, requestInfo.APIVersion, requestInfo.Resource, requestInfo.Subresource, scope, component, codeToString(code)).Inc()
-	} else {
-		requestTerminationsTotal.WithContext(req.Context()).WithLabelValues(reportedVerb, "", "", "", requestInfo.Path, scope, component, codeToString(code)).Inc()
-	}
+	requestTerminationsTotal.WithContext(req.Context()).WithLabelValues(reportedVerb, "", "", "", "", scope, component, codeToString(code)).Inc()
 }
 
 // RecordLongRunning tracks the execution of a long running request against the API server. It provides an accurate count
