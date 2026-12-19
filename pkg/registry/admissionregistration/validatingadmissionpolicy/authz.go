@@ -83,12 +83,14 @@ func (v *validatingAdmissionPolicyStrategy) authorize(ctx context.Context, polic
 	}
 
 	// require that the user can read (verb "get") the referred kind.
+	// Leave Name and Namespace empty: RBAC matches resourceNames literally,
+	// so "*" would let a rule restricted to a literal "*" object through.
 	attrs := authorizer.AttributesRecord{
 		User:            user,
 		Verb:            "get",
 		ResourceRequest: true,
-		Name:            "*",
-		Namespace:       "*",
+		Name:            "",
+		Namespace:       "",
 		APIGroup:        apiGroup,
 		APIVersion:      apiVersion,
 		Resource:        resource,
