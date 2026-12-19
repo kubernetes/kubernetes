@@ -99,6 +99,7 @@ func TestCreateMasterAuditPolicy(t *testing.T) {
 		podStatus       = resource("pods", "default", "", "status")
 		secrets         = resource("secrets", "default")
 		tokenReviews    = resource("tokenreviews", "", "authentication.k8s.io")
+		saTokens        = resource("serviceaccounts", "default", "", "token")
 		deployments     = resource("deployments", "default", "apps")
 		clusterRoles    = resource("clusterroles", "", "rbac.authorization.k8s.io")
 		events          = resource("events", "default")
@@ -128,6 +129,7 @@ func TestCreateMasterAuditPolicy(t *testing.T) {
 	at.testResources(none, kubelet, node, "get", nodes, nodeStatus)
 	at.testResources(metadata, kubelet, node, "get", sysConfigmaps, secrets)
 	at.testResources(response, kubelet, node, "create", deployments, pods)
+	at.testResources(metadata, kubelet, node, "create", saTokens)
 
 	at.testResources(none, controller, scheduler, endpointController, "get", "update", sysEndpoints)
 	at.testResources(request, controller, scheduler, endpointController, "get", endpoints)
@@ -151,7 +153,7 @@ func TestCreateMasterAuditPolicy(t *testing.T) {
 
 	at.testResources(request, namespaceController, "deletecollection", pods, namespaces)
 
-	at.testResources(metadata, defaultSA, anonymous, namespaceController, "get", "create", "update", secrets, configmaps, sysConfigmaps, tokenReviews)
+	at.testResources(metadata, defaultSA, anonymous, namespaceController, "get", "create", "update", secrets, configmaps, sysConfigmaps, tokenReviews, saTokens)
 	at.testResources(request, defaultSA, anonymous, namespaceController, "get", "list", "watch", sysEndpoints, podMetrics, pods, clusterRoles, deployments)
 	at.testResources(response, defaultSA, anonymous, namespaceController, "create", "update", "patch", "delete", sysEndpoints, podMetrics, pods, clusterRoles, deployments)
 
