@@ -84,16 +84,21 @@ func CalcSwapForBurstablePods(memoryRequest, nodeTotalMemory, totalPodsSwapAvail
 	return int64(swapAllocation), nil
 }
 
-// ApplyPodLevelSwapConfig sets memory.swap.max on the pod cgroup when PodLevelResources
-// is enabled and pod-level resources are set on cgroup v2 with the swap controller available.
+// ApplyPodLevelSwapConfig sets memory.swap.max on the pod cgroup on cgroup v2 with the swap controller available.
+// NoSwap sets it to 0 on every pod cgroup, because the sandbox (the pause process, or a VM-based runtime)
+// runs in the pod cgroup outside any container cgroup.
+// When swap is enabled, it is set only if PodLevelResources is enabled and pod-level resources are set;
+// container-only pods keep "max" on the pod cgroup and are limited per container (KEP-2400).
 // This is only invoked from EnsureExists when creating a new pod cgroup; existing pod cgroups
 // do not have memory.swap.max recomputed.
-// Container-only pods leave pod cgroup memory.swap.max untouched ("max") per KEP-2400.
 // Skipping when the swap controller is absent avoids libcontainer Unified write failures on swapless kernels.
 func ApplyPodLevelSwapConfig(logger klog.Logger, pod *v1.Pod, rc *ResourceConfig, memorySwapBehavior kubetypes.SwapBehavior, nodeTotalMemory, totalPodsSwapAvailable int64, isCgroup2, swapControllerAvailable bool) {
-	if rc == nil || pod == nil || !isCgroup2 || !swapControllerAvailable ||
-		!utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) ||
-		!resourcehelper.IsPodLevelResourcesSet(pod) {
+	if rc == nil || pod == nil || !isCgroup2 || !swapControllerAvailable {
+		return
+	}
+	podLevelResourcesSet := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) &&
+		resourcehelper.IsPodLevelResourcesSet(pod)
+	if !podLevelResourcesSet && IsSwapBehaviorEnabled(string(memorySwapBehavior)) {
 		return
 	}
 
