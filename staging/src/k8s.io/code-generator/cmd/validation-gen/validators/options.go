@@ -88,7 +88,7 @@ func (itv ifTagValidator) Docs() TagDoc {
 		Args: []TagArgDoc{{
 			Description: "<option>",
 			Type:        codetags.ArgTypeString,
-			Required:    true,
+			Required:    false,
 		}},
 		Scopes: sets.List(itv.ValidScopes()),
 	}
@@ -96,13 +96,13 @@ func (itv ifTagValidator) Docs() TagDoc {
 	doc.PayloadsType = codetags.ValueTypeTag
 	doc.PayloadsRequired = true
 	if itv.enabled {
-		doc.Description = "Declares a validation that only applies when an option is enabled."
+		doc.Description = "Declares a validation that only applies when an option is enabled. The option argument may be omitted on a field that declares a single +k8s:featureGate tag."
 		doc.Payloads = []TagPayloadDoc{{
 			Description: "<validation-tag>",
 			Docs:        "This validation tag will be evaluated only if the validation option is enabled.",
 		}}
 	} else {
-		doc.Description = "Declares a validation that only applies when an option is disabled."
+		doc.Description = "Declares a validation that only applies when an option is disabled. The option argument may be omitted on a field that declares a single +k8s:featureGate tag."
 		doc.Payloads = []TagPayloadDoc{{
 			Description: "<validation-tag>",
 			Docs:        "This validation tag will be evaluated only if the validation option is disabled.",
