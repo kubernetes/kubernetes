@@ -127,6 +127,9 @@ type kubeGenericRuntimeManager struct {
 	// Container GC manager
 	containerGC *containerGC
 
+	// pulledImageVolumes records the image volumes pulled for each pod.
+	pulledImageVolumes pulledImageVolumes
+
 	// Runner of lifecycle events.
 	runner kubecontainer.HandlerRunner
 
@@ -2628,7 +2631,14 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 	// currently: "container", "init container" or "ephemeral container"
 	// metricLabel is the label used to describe this type of container in monitoring metrics.
 	// currently: "container", "init_container" or "ephemeral_container"
-	startWithInitState := func(ctx context.Context, typeName, metricLabel string, spec *startSpec, podSandboxConfig *runtimeapi.PodSandboxConfig, imageVolumePullResults imageVolumePulls) error {
+	var (
+		podSandboxConfig       *runtimeapi.PodSandboxConfig
+		imageVolumesEnsured    bool
+		imageVolumePullResults imageVolumePulls
+		imageVolumesErr        error
+	)
+
+	startWithInitState := func(ctx context.Context, typeName, metricLabel string, spec *startSpec) error {
 		startContainerResult := kubecontainer.NewSyncResult(kubecontainer.StartContainer, spec.container.Name)
 		result.AddSyncResult(startContainerResult)
 
@@ -2637,6 +2647,23 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 			startContainerResult.Fail(err, msg)
 			logger.V(4).Info("Backing Off restarting container in pod", "containerType", typeName, "container", spec.container.Name, "pod", klog.KObj(pod))
 			return err
+		}
+
+		// Ensure all image volumes of the pod before the first container that
+		// is not in backoff gets started, so that no image volumes are pulled
+		// while all containers to start are in backoff.
+		if !imageVolumesEnsured {
+			imageVolumesEnsured = true
+			imageVolumePullResults, imageVolumesErr = m.getImageVolumes(ctx, pod, podSandboxConfig, pullSecrets)
+			if imageVolumesErr != nil {
+				logger.Error(imageVolumesErr, "Get image volumes for pod failed", "pod", klog.KObj(pod))
+				result.Fail(imageVolumesErr)
+			}
+		}
+		if imageVolumesErr != nil {
+			// Don't start any containers until we have all image volumes.
+			startContainerResult.Fail(imageVolumesErr, imageVolumesErr.Error())
+			return imageVolumesErr
 		}
 
 		metrics.StartedContainersTotal.WithLabelValues(metricLabel).Inc()
@@ -2684,12 +2711,6 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 		return nil
 	}
 
-	// State required only if we need to start any containers.
-	var (
-		podSandboxConfig       *runtimeapi.PodSandboxConfig
-		imageVolumePullResults imageVolumePulls
-	)
-
 	// lazyStart initializes state required to start containers and returns a start function.
 	lazyStart := func() func(ctx context.Context, typeName, metricLabel string, spec *startSpec) error {
 		var err error
@@ -2703,18 +2724,8 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 			}
 		}
 
-		if imageVolumePullResults == nil {
-			imageVolumePullResults, err = m.getImageVolumes(ctx, pod, podSandboxConfig, pullSecrets)
-			if err != nil {
-				// Don't start any containers until we have all image volumes.
-				logger.Error(err, "Get image volumes for pod failed", "pod", klog.KObj(pod))
-				result.Fail(err)
-				return nil
-			}
-		}
-
 		return func(ctx context.Context, typeName, metricLabel string, spec *startSpec) error {
-			return startWithInitState(ctx, typeName, metricLabel, spec, podSandboxConfig, imageVolumePullResults)
+			return startWithInitState(ctx, typeName, metricLabel, spec)
 		}
 	}
 
@@ -2864,13 +2875,21 @@ func (m *kubeGenericRuntimeManager) getImageVolumes(ctx context.Context, pod *v1
 	dynamicVolumesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes)
 	res := make(imageVolumePulls)
 	for _, volume := range pod.Spec.Volumes {
-		if volume.Image == nil || (dynamicVolumesEnabled && !isVolumeMountedInPodSpec(&pod.Spec, volume.Name)) {
+		// Image volumes which are not mounted by any container are not pulled,
+		// because nothing can use them.
+		if volume.Image == nil || !isVolumeMountedInPodSpec(&pod.Spec, volume.Name) {
 			continue
+		}
+
+		pullPolicy := volume.Image.PullPolicy
+		if pullPolicy == v1.PullAlways && m.pulledImageVolumes.isPulled(pod.UID, volume.Name, volume.Image.Reference) {
+			logger.V(4).Info("Image volume already pulled for pod, using pull policy IfNotPresent", "pod", klog.KObj(pod), "volumeName", volume.Name)
+			pullPolicy = v1.PullIfNotPresent
 		}
 
 		objectRef, _ := ref.GetReference(legacyscheme.Scheme, pod) // objectRef can be nil, no error check required
 		ref, msg, err := m.imagePuller.EnsureImageExists(
-			ctx, objectRef, pod, volume.Image.Reference, pullSecrets, podSandboxConfig, podRuntimeHandler, volume.Image.PullPolicy,
+			ctx, objectRef, pod, volume.Image.Reference, pullSecrets, podSandboxConfig, podRuntimeHandler, pullPolicy,
 		)
 		if err != nil {
 			logger.Error(err, "Failed to ensure image", "pod", klog.KObj(pod), "volumeName", volume.Name)
@@ -2879,6 +2898,7 @@ func (m *kubeGenericRuntimeManager) getImageVolumes(ctx context.Context, pod *v1
 		}
 
 		logger.V(4).Info("Pulled image", "ref", ref, "pod", klog.KObj(pod), "volumeName", volume.Name)
+		m.pulledImageVolumes.setPulled(pod.UID, volume.Name, volume.Image.Reference)
 		if dynamicVolumesEnabled && m.actuatedState != nil {
 			if setErr := m.actuatedState.SetPodVolume(logger, pod.UID, volume); setErr != nil {
 				logger.Error(setErr, "Failed to record image volume in actuated state", "pod", klog.KObj(pod), "volumeName", volume.Name)
@@ -3132,6 +3152,8 @@ func (m *kubeGenericRuntimeManager) GarbageCollect(ctx context.Context, gcPolicy
 			logger.Error(err, "Failed to remove pod from actuated state", "podUID", uid)
 		}
 	}
+
+	m.pulledImageVolumes.removeIf(m.podStateProvider.ShouldPodContentBeRemoved)
 
 	return m.containerGC.GarbageCollect(ctx, gcPolicy, allSourcesReady, evictNonDeletedPods)
 }
