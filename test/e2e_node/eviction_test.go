@@ -345,12 +345,14 @@ var _ = SIGDescribe("LocalStorageEviction", framework.WithSlow(), framework.With
 			initialConfig.EvictionMinimumReclaim = map[string]string{}
 		})
 
+		emptyDirDiskHog := diskConsumingPod("container-disk-hog", lotsOfDisk, &v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}, v1.ResourceRequirements{})
 		runEvictionTest(f, pressureTimeout, expectedNodeCondition, expectedStarvedResource, logDiskMetrics, []podEvictSpec{
 			{
 				evictionPriority: 1,
 				// TODO(#127864): Container runtime may not immediate free up the resources after the pod eviction,
 				// causing the test to fail. We provision an emptyDir volume to avoid relying on the runtime behavior.
-				pod: diskConsumingPod("container-disk-hog", lotsOfDisk, &v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}, v1.ResourceRequirements{}),
+				pod:                 emptyDirDiskHog,
+				verifyEvictionEvent: verifyEmptyDirEvictionEvent(emptyDirDiskHog, resource.MustParse("1Gi")),
 			},
 			{
 				evictionPriority: 0,
@@ -386,12 +388,14 @@ var _ = SIGDescribe("LocalStorageSoftEviction", framework.WithSlow(), framework.
 			// setting a threshold to 0% disables; non-empty map overrides default value (necessary due to omitempty)
 			initialConfig.EvictionHard = map[string]string{string(evictionapi.SignalMemoryAvailable): "0%"}
 		})
+		emptyDirDiskHog := diskConsumingPod("container-disk-hog", lotsOfDisk, &v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}, v1.ResourceRequirements{})
 		runEvictionTest(f, pressureTimeout, expectedNodeCondition, expectedStarvedResource, logDiskMetrics, []podEvictSpec{
 			{
 				evictionPriority: 1,
 				// TODO(#127864): Container runtime may not immediate free up the resources after the pod eviction,
 				// causing the test to fail. We provision an emptyDir volume to avoid relying on the runtime behavior.
-				pod: diskConsumingPod("container-disk-hog", lotsOfDisk, &v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}, v1.ResourceRequirements{}),
+				pod:                 emptyDirDiskHog,
+				verifyEvictionEvent: verifyEmptyDirEvictionEvent(emptyDirDiskHog, resource.MustParse("1Gi")),
 			},
 			{
 				evictionPriority: 0,
@@ -814,6 +818,9 @@ type podEvictSpec struct {
 	// Can be used in order to alter pod using runtime data
 	prePodCreationModificationFunc func(ctx context.Context, pod *v1.Pod)
 
+	// Optional hook to validate pod-specific eviction event details.
+	verifyEvictionEvent func(event *v1.Event)
+
 	// When set, the pod's container is expected to handle SIGTERM by exiting
 	// 0 and the published status is expected to still report the eviction.
 	wantEvictionAfterCleanExit *cleanExitEviction
@@ -1217,7 +1224,38 @@ func verifyEvictionEvents(ctx context.Context, f *framework.Framework, testSpecs
 						usageQuantity.String(), pod.Name, request.String())
 				}
 			}
+			if spec.verifyEvictionEvent != nil {
+				spec.verifyEvictionEvent(&event)
+			}
 		}
+	}
+}
+
+func verifyEmptyDirEvictionEvent(pod *v1.Pod, minUsage resource.Quantity) func(event *v1.Event) {
+	containerName := pod.Spec.Containers[0].Name
+	return func(event *v1.Event) {
+		offendingContainers, found := event.Annotations[eviction.OffendingContainersKey]
+		if !found {
+			framework.Failf("Expected eviction event for pod %s to include annotation %s", pod.Name, eviction.OffendingContainersKey)
+		}
+		gomega.Expect(strings.Split(offendingContainers, ",")).To(gomega.ContainElement(containerName),
+			"Expected %s annotation for pod %s to include container %s", eviction.OffendingContainersKey, pod.Name, containerName)
+
+		usageString, found := event.Annotations[eviction.OffendingContainersUsageKey]
+		if !found {
+			framework.Failf("Expected eviction event for pod %s to include annotation %s", pod.Name, eviction.OffendingContainersUsageKey)
+		}
+		usageQuantities := strings.Split(usageString, ",")
+		gomega.Expect(usageQuantities).ToNot(gomega.BeEmpty(), "Expected %s annotation for pod %s to contain at least one quantity",
+			eviction.OffendingContainersUsageKey, pod.Name)
+		usageQuantity, err := resource.ParseQuantity(usageQuantities[0])
+		framework.ExpectNoError(err, "parsing pod %s's %s annotation as a quantity", pod.Name, eviction.OffendingContainersUsageKey)
+		gomega.Expect(usageQuantity.Cmp(minUsage)).To(gomega.BeNumerically(">=", 0),
+			"Expected container ephemeral storage usage in eviction event for pod %s to be at least %s, got %s",
+			pod.Name, minUsage.String(), usageQuantity.String())
+		gomega.Expect(event.Message).To(gomega.ContainSubstring(
+			fmt.Sprintf("Container %s was using %s, request is 0, has larger consumption of %s.", containerName, usageQuantity.String(), v1.ResourceEphemeralStorage),
+		), "Expected eviction message for pod %s to include container ephemeral storage usage from emptyDir volume", pod.Name)
 	}
 }
 
