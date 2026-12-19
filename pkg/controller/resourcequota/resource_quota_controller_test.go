@@ -42,9 +42,11 @@ import (
 	"k8s.io/client-go/rest"
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/quota/v1/install"
+	fakeclock "k8s.io/utils/clock/testing"
 )
 
 func getResourceList(cpu, memory string) v1.ResourceList {
@@ -1321,4 +1323,216 @@ func (f *fakeActionHandler) ServeHTTP(response http.ResponseWriter, request *htt
 		defer connection.Close()
 		time.Sleep(30 * time.Second)
 	}
+}
+
+func TestPeriodicResyncDecreaseConfirmation(t *testing.T) {
+	podGVR := v1.SchemeGroupVersion.WithResource("pods")
+	makeQuota := func(rv string, usedPods string) *v1.ResourceQuota {
+		return &v1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "testing",
+				Name:            "rq",
+				ResourceVersion: rv,
+			},
+			Spec: v1.ResourceQuotaSpec{
+				Hard: v1.ResourceList{v1.ResourcePods: resource.MustParse("2")},
+			},
+			Status: v1.ResourceQuotaStatus{
+				Hard: v1.ResourceList{v1.ResourcePods: resource.MustParse("2")},
+				Used: v1.ResourceList{v1.ResourcePods: resource.MustParse(usedPods)},
+			},
+		}
+	}
+	makePod := func(name string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "testing", Name: name},
+			Status:     v1.PodStatus{Phase: v1.PodRunning},
+		}
+	}
+
+	setup := func(t *testing.T, rq *v1.ResourceQuota, pods ...*v1.Pod) (*fake.Clientset, *Controller, cache.Indexer, cache.Indexer, *fakeclock.FakeClock, func()) {
+		t.Helper()
+		kubeClient := fake.NewSimpleClientset(rq)
+		podStore := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{"namespace": cache.MetaNamespaceIndexFunc})
+		for _, p := range pods {
+			if err := podStore.Add(p); err != nil {
+				t.Fatalf("add pod: %v", err)
+			}
+		}
+		listers := map[schema.GroupVersionResource]cache.GenericLister{
+			podGVR: cache.NewGenericLister(podStore, podGVR.GroupResource()),
+		}
+		informerFactory := informers.NewSharedInformerFactory(kubeClient, controller.NoResyncPeriodFunc())
+		quotaConfig, err := install.NewQuotaConfigurationForControllers(mockListerForResourceFunc(listers), informerFactory)
+		if err != nil {
+			t.Fatalf("quota config: %v", err)
+		}
+		alwaysStarted := make(chan struct{})
+		close(alwaysStarted)
+		_, ctx := ktesting.NewTestContext(t)
+		qc, err := NewController(ctx, &ControllerOptions{
+			QuotaClient:               kubeClient.CoreV1(),
+			ResourceQuotaInformer:     informerFactory.Core().V1().ResourceQuotas(),
+			ResyncPeriod:              controller.NoResyncPeriodFunc,
+			ReplenishmentResyncPeriod: controller.NoResyncPeriodFunc,
+			IgnoredResourcesFunc:      quotaConfig.IgnoredResources,
+			DiscoveryFunc:             mockDiscoveryFunc,
+			Registry:                  generic.NewRegistry(quotaConfig.Evaluators()),
+			InformersStarted:          alwaysStarted,
+			InformerFactory:           informerFactory,
+		})
+		if err != nil {
+			t.Fatalf("new controller: %v", err)
+		}
+		fakeClk := fakeclock.NewFakeClock(time.Unix(1000, 0))
+		qc.clock = fakeClk
+		rqIndexer := informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer()
+		if err := rqIndexer.Add(rq); err != nil {
+			t.Fatalf("add quota to indexer: %v", err)
+		}
+		kubeClient.ClearActions()
+		return kubeClient, qc, rqIndexer, podStore, fakeClk, func() {
+			qc.queue.ShutDown()
+			qc.missingUsageQueue.ShutDown()
+		}
+	}
+
+	t.Run("defers periodic decrease until pods catch up and avoids overwrite", func(t *testing.T) {
+		rq := makeQuota("10", "2")
+		kubeClient, qc, _, podStore, fakeClk, cleanup := setup(t, rq, makePod("p1"))
+		defer cleanup()
+
+		ctx := context.Background()
+		key := "testing/rq"
+
+		// First enqueueAll sync sees 1 pod vs Used=2: must defer.
+		qc.enqueueAll(ctx)
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(kubeClient.Actions()) != 0 {
+			t.Fatalf("expected no UpdateStatus on initial periodic decrease, got %v", kubeClient.Actions())
+		}
+
+		// Early periodic resync before confirmation deadline must still defer.
+		fakeClk.Step(qc.decreaseConfirmationDelay / 2)
+		qc.enqueueAll(ctx)
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(kubeClient.Actions()) != 0 {
+			t.Fatalf("expected no UpdateStatus before confirmation deadline, got %v", kubeClient.Actions())
+		}
+
+		// Second pod arrives in informer; after deadline, sync sees 2 == 2 and skips update.
+		if err := podStore.Add(makePod("p2")); err != nil {
+			t.Fatalf("add p2: %v", err)
+		}
+		fakeClk.Step(qc.decreaseConfirmationDelay)
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(kubeClient.Actions()) != 0 {
+			t.Fatalf("expected no UpdateStatus once pods caught up, got %v", kubeClient.Actions())
+		}
+		if _, pending := qc.unconfirmedDecreases[key]; pending {
+			t.Fatalf("expected unconfirmedDecreases entry to be cleared")
+		}
+	})
+
+	t.Run("heals leaked quota after confirmation delay if RV unchanged", func(t *testing.T) {
+		rq := makeQuota("10", "2")
+		kubeClient, qc, _, _, fakeClk, cleanup := setup(t, rq, makePod("p1"))
+		defer cleanup()
+
+		ctx := context.Background()
+		key := "testing/rq"
+
+		qc.enqueueAll(ctx)
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(kubeClient.Actions()) != 0 {
+			t.Fatalf("expected initial sync to defer, got %v", kubeClient.Actions())
+		}
+
+		fakeClk.Step(qc.decreaseConfirmationDelay)
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		actions := kubeClient.Actions()
+		if len(actions) != 1 || actions[0].GetVerb() != "update" || actions[0].GetSubresource() != "status" {
+			t.Fatalf("expected 1 UpdateStatus after confirmation delay, got %v", actions)
+		}
+		updated := actions[0].(core.UpdateAction).GetObject().(*v1.ResourceQuota)
+		if got := updated.Status.Used[v1.ResourcePods]; got.Cmp(resource.MustParse("1")) != 0 {
+			t.Fatalf("expected healed pods usage 1, got %s", got.String())
+		}
+	})
+
+	t.Run("resets confirmation when ResourceVersion changes", func(t *testing.T) {
+		rq := makeQuota("10", "2")
+		kubeClient, qc, rqIndexer, _, fakeClk, cleanup := setup(t, rq, makePod("p1"))
+		defer cleanup()
+
+		ctx := context.Background()
+		key := "testing/rq"
+
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		fakeClk.Step(qc.decreaseConfirmationDelay)
+		if err := rqIndexer.Update(makeQuota("11", "3")); err != nil {
+			t.Fatalf("update quota: %v", err)
+		}
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(kubeClient.Actions()) != 0 {
+			t.Fatalf("expected confirmation reset on new RV, got %v", kubeClient.Actions())
+		}
+	})
+
+	t.Run("immediate replenishment decreases without delay", func(t *testing.T) {
+		rq := makeQuota("10", "2")
+		kubeClient, qc, _, _, _, cleanup := setup(t, rq, makePod("p1"))
+		defer cleanup()
+
+		ctx := context.Background()
+		key := "testing/rq"
+
+		qc.enqueueResourceQuota(klog.Background(), rq)
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		actions := kubeClient.Actions()
+		if len(actions) != 1 || actions[0].GetVerb() != "update" || actions[0].GetSubresource() != "status" {
+			t.Fatalf("expected immediate UpdateStatus on replenish, got %v", actions)
+		}
+	})
+
+	t.Run("clears confirmation state when quota is deleted", func(t *testing.T) {
+		rq := makeQuota("10", "2")
+		_, qc, rqIndexer, _, _, cleanup := setup(t, rq, makePod("p1"))
+		defer cleanup()
+
+		ctx := context.Background()
+		key := "testing/rq"
+
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if _, pending := qc.unconfirmedDecreases[key]; !pending {
+			t.Fatalf("expected pending decrease confirmation")
+		}
+		if err := rqIndexer.Delete(rq); err != nil {
+			t.Fatalf("delete quota: %v", err)
+		}
+		if err := qc.syncHandler(ctx, key); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if _, pending := qc.unconfirmedDecreases[key]; pending {
+			t.Fatalf("expected pending decrease confirmation to be cleared on delete")
+		}
+	})
 }
