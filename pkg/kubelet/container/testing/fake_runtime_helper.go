@@ -41,6 +41,7 @@ type FakeRuntimeHelper struct {
 	PodContainerDir                   string
 	RuntimeHandlers                   map[string]kubecontainer.RuntimeHandler
 	Err                               error
+	PodServiceEnvVarsError            error
 	PodStats                          map[kubetypes.UID]*statsapi.PodStats
 	EffectiveEphemeralVolumeLimitFunc func(pod *v1.Pod, volumeName string) (*resource.Quantity, error)
 	// PodSwapStatsByUID is returned by PodSwapStats.
@@ -48,6 +49,10 @@ type FakeRuntimeHelper struct {
 	// PodSwapStatsCalls counts PodSwapStats calls.
 	PodSwapStatsCalls        int
 	CleanedSubPathContainers []string
+}
+
+func (f *FakeRuntimeHelper) CheckPodServiceEnvVars(_ *v1.Pod) error {
+	return f.PodServiceEnvVarsError
 }
 
 func (f *FakeRuntimeHelper) GenerateRunContainerOptions(_ context.Context, pod *v1.Pod, container *v1.Container, podIP string, podIPs []string, imageVolumes kubecontainer.ImageVolumes) (*kubecontainer.RunContainerOptions, func(), error) {

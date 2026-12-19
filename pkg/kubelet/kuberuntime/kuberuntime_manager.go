@@ -2378,6 +2378,15 @@ func (m *kubeGenericRuntimeManager) SyncPod(ctx context.Context, pod *v1.Pod, po
 	// Step 1: Compute sandbox and container changes.
 	podContainerChanges := m.computePodActions(ctx, pod, podStatus, restartAllContainers)
 	logger.V(3).Info("computePodActions got for pod", "podActions", podContainerChanges, "pod", klog.KObj(pod))
+	// Check before tearing down a sandbox or advancing the container restart backoff.
+	if len(podContainerChanges.ContainersToStart) > 0 ||
+		len(podContainerChanges.InitContainersToStart) > 0 ||
+		len(podContainerChanges.EphemeralContainersToStart) > 0 {
+		if err := m.runtimeHelper.CheckPodServiceEnvVars(pod); err != nil {
+			result.Fail(err)
+			return
+		}
+	}
 	if podContainerChanges.CreateSandbox {
 		ref, err := ref.GetReference(legacyscheme.Scheme, pod)
 		if err != nil {
