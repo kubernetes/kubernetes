@@ -17,6 +17,8 @@ limitations under the License.
 package framework
 
 import (
+	"errors"
+
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
@@ -154,7 +156,9 @@ type ResourceClaimTracker interface {
 	// any changes made via AssumeClaimAfterAPICall(), and SignalClaimPendingAllocation().
 	ListAllAllocatedDevices() (sets.Set[schedulerapi.DeviceID], error)
 	// GatherAllocatedState gathers information about allocated devices from allocated ResourceClaims. The result is guaranteed to immediately include
-	// any changes made via AssumeClaimAfterAPICall(), and SignalClaimPendingAllocation().
+	// any changes made via AssumeClaimAfterAPICall(), and SignalClaimPendingAllocation(). It returns
+	// ErrClaimTrackerConcurrentModification when a concurrent modification invalidates the result and the
+	// caller should retry.
 	GatherAllocatedState() (*schedulerapi.AllocatedState, error)
 
 	// SignalClaimPendingAllocation signals to the tracker that the given ResourceClaim will be allocated via an API call in the
@@ -182,6 +186,10 @@ type ResourceClaimTracker interface {
 	// and go back to the informer version.
 	AssumedClaimRestore(namespace, claimName string)
 }
+
+// ErrClaimTrackerConcurrentModification indicates that ResourceClaimTracker data
+// changed while it was being read and the operation should be retried.
+var ErrClaimTrackerConcurrentModification = errors.New("conflicting concurrent modification")
 
 // DeviceClassResolver resolves device class names from extended resource names.
 type DeviceClassResolver interface {

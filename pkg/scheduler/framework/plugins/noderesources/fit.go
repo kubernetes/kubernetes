@@ -146,7 +146,7 @@ func (f *Fit) PreScore(ctx context.Context, cycleState fwk.CycleState, pod *v1.P
 		podRequests: podRequests,
 	}
 	if f.enableDRAExtendedResource {
-		draPreScoreState, status := getDRAPreScoredParams(f.draManager, f.resources)
+		draPreScoreState, status := getDRAPreScoredParams(ctx, f.draManager, f.resources)
 		if status != nil {
 			return status
 		}
@@ -684,7 +684,7 @@ func (f *Fit) Score(ctx context.Context, state fwk.CycleState, pod *v1.Pod, node
 			podRequests: f.calculatePodResourceRequestList(pod, f.resources),
 		}
 		if f.enableDRAExtendedResource {
-			draPreScoreState, status := getDRAPreScoredParams(f.draManager, f.resources)
+			draPreScoreState, status := getDRAPreScoredParams(ctx, f.draManager, f.resources)
 			if status != nil {
 				return 0, status
 			}
