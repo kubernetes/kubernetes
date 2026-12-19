@@ -739,8 +739,21 @@ func validateGangMinCount(spec *apps.DeploymentSpec, fldPath *field.Path) field.
 		fmt.Sprintf("must not be greater than replicas (%d)", spec.Replicas))}
 }
 
-// delegationAnnotations select a template in an external Workload.
-var delegationAnnotations = []string{apischeduling.WorkloadNameAnnotation, apischeduling.GroupTemplateNameAnnotation}
+// requiredDelegationAnnotations select a template in an external Workload.
+// Both must be set to non-empty values whenever any delegation annotation is set.
+var requiredDelegationAnnotations = []string{
+	apischeduling.WorkloadNameAnnotation,
+	apischeduling.GroupTemplateNameAnnotation,
+}
+
+// delegationAnnotations are all scheduling delegation annotations on a
+// Deployment or ReplicaSet. They conflict with spec.scheduling and cannot
+// change after creation.
+var delegationAnnotations = []string{
+	apischeduling.WorkloadNameAnnotation,
+	apischeduling.GroupTemplateNameAnnotation,
+	apischeduling.ParentCompositePodGroupAnnotation,
+}
 
 // validateSchedulingAndDelegationAnnotations rejects spec.scheduling when the
 // object also carries a delegation annotation. On update, an annotation is
@@ -767,22 +780,32 @@ func validateSchedulingAndDelegationAnnotations(meta, oldMeta *metav1.ObjectMeta
 	return nil
 }
 
-// validateDelegationAnnotations requires both delegation annotations to be
-// set to non-empty values once either is present. fldPath points at
+// validateDelegationAnnotations requires both workload-name and
+// group-template-name annotations to be set to non-empty values once any
+// delegation annotation is present, and rejects an empty
+// parent-compositepodgroup annotation. fldPath points at
 // metadata.annotations.
 func validateDelegationAnnotations(meta *metav1.ObjectMeta, fldPath *field.Path) field.ErrorList {
-	_, hasWorkload := meta.Annotations[apischeduling.WorkloadNameAnnotation]
-	_, hasTemplate := meta.Annotations[apischeduling.GroupTemplateNameAnnotation]
-	if !hasWorkload && !hasTemplate {
+	hasAny := false
+	for _, key := range delegationAnnotations {
+		if _, ok := meta.Annotations[key]; ok {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
 		return nil
 	}
 	var allErrs field.ErrorList
-	for _, key := range delegationAnnotations {
+	for _, key := range requiredDelegationAnnotations {
 		if meta.Annotations[key] == "" {
 			allErrs = append(allErrs, field.Required(fldPath.Key(key),
-				fmt.Sprintf("must be set to a non-empty value when %s or %s is set",
-					apischeduling.WorkloadNameAnnotation, apischeduling.GroupTemplateNameAnnotation)))
+				fmt.Sprintf("must be set to a non-empty value when %s, %s, or %s is set",
+					apischeduling.WorkloadNameAnnotation, apischeduling.GroupTemplateNameAnnotation, apischeduling.ParentCompositePodGroupAnnotation)))
 		}
+	}
+	if parent, ok := meta.Annotations[apischeduling.ParentCompositePodGroupAnnotation]; ok && parent == "" {
+		allErrs = append(allErrs, field.Invalid(fldPath.Key(apischeduling.ParentCompositePodGroupAnnotation), parent, "must be a non-empty value when set"))
 	}
 	return allErrs
 }

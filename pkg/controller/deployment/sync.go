@@ -237,6 +237,9 @@ func (dc *DeploymentController) getNewReplicaSet(ctx context.Context, d *apps.De
 		hasDelegatedPodGroup(d) {
 		newRS.Annotations[apischeduling.WorkloadNameAnnotation] = d.Annotations[apischeduling.WorkloadNameAnnotation]
 		newRS.Annotations[apischeduling.GroupTemplateNameAnnotation] = d.Annotations[apischeduling.GroupTemplateNameAnnotation]
+		if parent := d.Annotations[apischeduling.ParentCompositePodGroupAnnotation]; parent != "" {
+			newRS.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = parent
+		}
 	}
 	// Create the new ReplicaSet. If it already exists, then we need to check for possible
 	// hash collisions. If there is any other error, we need to report it in the status of
