@@ -74,9 +74,14 @@ func (s *SecureServingOptionsWithLoopback) applyTo(secureServingInfo **server.Se
 
 	// create self-signed cert+key with the fake server.LoopbackClientServerNameOverride and
 	// let the server return it when the loopback client connects.
+	generateKey, err := selfSignedKeyGenerator(s.SelfSignedKeyAlgorithm)
+	if err != nil {
+		return err
+	}
 	certPem, keyPem, err := certutil.GenerateSelfSignedCertKeyWithOptions(certutil.SelfSignedCertKeyOptions{
-		Host:   server.LoopbackClientServerNameOverride,
-		MaxAge: maxAge,
+		Host:        server.LoopbackClientServerNameOverride,
+		MaxAge:      maxAge,
+		GenerateKey: generateKey,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to generate self-signed certificate for loopback connection: %v", err)
