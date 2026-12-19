@@ -468,6 +468,21 @@ func assertResourceReplicas(t *testing.T, wantReplicas int32, wantUtilization in
 func TestReplicaCalcResourceScale(t *testing.T) {
 	testCases := []resourceCase{
 		{
+			name: "surge pods do not cause scale up below target",
+			fixture: calcScenario{
+				currentReplicas: 2,
+				podPhase:        []v1.PodPhase{v1.PodRunning, v1.PodRunning, v1.PodRunning, v1.PodRunning},
+				resource: &cpuResource{
+					requests: cpuRequests(4, "1.0"),
+					levels:   makePodMetricLevels(400, 400, 400, 400),
+				},
+			},
+			targetUtilization:   50,
+			expectedReplicas:    2,
+			expectedUtilization: 40,
+			expectedRawValue:    numContainersPerPod * 400,
+		},
+		{
 			name: "scale up",
 			fixture: calcScenario{
 				currentReplicas: 3,
@@ -1081,6 +1096,17 @@ func TestReplicaCalcPodMetric(t *testing.T) {
 		return &customMetric{name: "qps", levels: levels}
 	}
 	testCases := []metricCase{
+		{
+			name: "surge pods do not cause scale up below target",
+			fixture: calcScenario{
+				currentReplicas: 2,
+				podPhase:        []v1.PodPhase{v1.PodRunning, v1.PodRunning, v1.PodRunning, v1.PodRunning},
+				metric:          podMetric(800, 800, 800, 800),
+			},
+			targetUsage:      1000,
+			expectedReplicas: 2,
+			expectedUsage:    800,
+		},
 		{
 			name: "scale up",
 			fixture: calcScenario{

@@ -115,7 +115,7 @@ func (c *ReplicaCalculator) GetResourceReplicas(ctx context.Context, currentRepl
 		}
 
 		// if we don't have any unready or missing pods, we can calculate the new replica count now
-		return ceilToInt32(usageRatio * float64(readyPodCount)), utilization, rawUtilization, timestamp, nil
+		return replicasForUsageRatio(currentReplicas, usageRatio, readyPodCount), utilization, rawUtilization, timestamp, nil
 	}
 
 	if len(missingPods) > 0 {
@@ -162,6 +162,16 @@ func (c *ReplicaCalculator) GetResourceReplicas(ctx context.Context, currentRepl
 	// return the result, where the number of replicas considered is
 	// however many replicas factored into our calculation
 	return newReplicas, utilization, rawUtilization, timestamp, nil
+}
+
+// Surge pods can make the ready count differ from the target's desired replicas.
+// Avoid scaling up when the observed utilization is below target.
+func replicasForUsageRatio(currentReplicas int32, usageRatio float64, readyPodCount int) int32 {
+	newReplicas := ceilToInt32(usageRatio * float64(readyPodCount))
+	if usageRatio < 1.0 && newReplicas > currentReplicas {
+		return currentReplicas
+	}
+	return newReplicas
 }
 
 // GetRawResourceReplicas calculates the desired replica count based on a target resource usage (as a raw milli-value)
@@ -220,7 +230,7 @@ func (c *ReplicaCalculator) calcPlainMetricReplicas(metrics metricsclient.PodMet
 		}
 
 		// if we don't have any unready or missing pods, we can calculate the new replica count now
-		return ceilToInt32(usageRatio * float64(readyPodCount)), usage, nil
+		return replicasForUsageRatio(currentReplicas, usageRatio, readyPodCount), usage, nil
 	}
 
 	if len(missingPods) > 0 {
