@@ -41,25 +41,13 @@ func NewStatusStrategy(strategy customResourceStrategy) statusStrategy {
 	return statusStrategy{strategy}
 }
 
-// GetResetFields returns the set of fields that get reset by the strategy
-// and should not be modified by the user.
-func (a statusStrategy) GetResetFields() map[fieldpath.APIVersion]*fieldpath.Set {
-	fields := map[fieldpath.APIVersion]*fieldpath.Set{
-		fieldpath.APIVersion(a.customResourceStrategy.kind.GroupVersion().String()): fieldpath.NewSet(
-			// Note that if there are other top level fields unique to CRDs,
-			// those will also get removed by the apiserver prior to persisting,
-			// but won't be added to the resetFields set.
-
-			// This isn't an issue now, but if it becomes an issue in the future
-			// we might need a mechanism that is the inverse of resetFields where
-			// you specify only the fields to be kept rather than the fields to be wiped
-			// that way you could wipe everything but the status in this case.
-			fieldpath.MakePathOrDie("metadata"),
-			fieldpath.MakePathOrDie("spec"),
+// GetResetFieldsFilter limits field ownership on the status subresource to status.
+func (a statusStrategy) GetResetFieldsFilter() map[fieldpath.APIVersion]fieldpath.Filter {
+	return map[fieldpath.APIVersion]fieldpath.Filter{
+		fieldpath.APIVersion(a.kind.GroupVersion().String()): fieldpath.NewIncludeMatcherFilter(
+			fieldpath.MakePrefixMatcherOrDie("status"),
 		),
 	}
-
-	return fields
 }
 
 func (a statusStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
