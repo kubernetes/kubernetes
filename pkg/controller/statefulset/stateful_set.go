@@ -109,6 +109,21 @@ var (
 	}
 )
 
+// claimOwnerIndex is the name of the index of PVCs by the UIDs of their owners.
+const claimOwnerIndex = "claimOwnerUID"
+
+func claimOwnerIndexFunc(obj interface{}) ([]string, error) {
+	claim, ok := obj.(*v1.PersistentVolumeClaim)
+	if !ok {
+		return nil, nil
+	}
+	var uids []string
+	for _, ref := range claim.OwnerReferences {
+		uids = append(uids, string(ref.UID))
+	}
+	return uids, nil
+}
+
 // NewStatefulSetController creates a new statefulset controller.
 func NewStatefulSetController(
 	ctx context.Context,
@@ -126,6 +141,9 @@ func NewStatefulSetController(
 	metrics.Register()
 	if err := history.AddControllerRevisionControllerIndexer(revInformer.Informer()); err != nil {
 		utilruntime.HandleError(fmt.Errorf("unable to add controller revision controller indexer: %w", err))
+	}
+	if err := pvcInformer.Informer().AddIndexers(cache.Indexers{claimOwnerIndex: claimOwnerIndexFunc}); err != nil {
+		utilruntime.HandleError(fmt.Errorf("unable to add claim owner indexer: %w", err))
 	}
 
 	var consistencyStore consistencyutil.ConsistencyStore
@@ -160,6 +178,7 @@ func NewStatefulSetController(
 				kubeClient,
 				podInformer.Lister(),
 				pvcInformer.Lister(),
+				pvcInformer.Informer().GetIndexer(),
 				recorder,
 				consistencyStore),
 			NewRealStatefulSetStatusUpdater(kubeClient, setInformer.Lister(), consistencyStore),
