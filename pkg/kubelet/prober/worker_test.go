@@ -18,8 +18,10 @@ package prober
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1508,6 +1510,232 @@ func TestWorkerContextCancellation(t *testing.T) {
 					tCtx.Error("worker did not exit when its context was cancelled")
 				}
 			})
+		})
+	}
+}
+
+func TestProberResultsMetric(t *testing.T) {
+	_ = legacyregistry.Register(ProberResults)
+
+	const metricHeader = `
+# HELP prober_probe_total [BETA] Cumulative number of a liveness, readiness or startup probe for a container by result.
+# TYPE prober_probe_total counter
+`
+	const testNS = "test-ns"
+	formatSeries := func(pt probeType, result string, count int) string {
+		return fmt.Sprintf(
+			"prober_probe_total{container=%q,namespace=%q,pod=%q,pod_uid=%q,probe_type=%q,result=%q} %d\n",
+			testContainerName, testNS, "testPod", testPodUID, pt.String(), result, count,
+		)
+	}
+
+	testCases := []struct {
+		name       string
+		probeType  probeType
+		probeSpec  v1.Probe
+		started    bool
+		execSteps  []fakeExecProber
+		wantMetric string
+	}{
+		{
+			name:      "readiness probe records successful attempts",
+			probeType: readiness,
+			probeSpec: v1.Probe{SuccessThreshold: 1, FailureThreshold: 1},
+			started:   true,
+			execSteps: []fakeExecProber{
+				{result: probe.Success},
+				{result: probe.Success},
+			},
+			wantMetric: metricHeader + formatSeries(readiness, probeResultSuccessful, 2),
+		},
+		{
+			name:      "liveness probe records failed attempts before reaching threshold",
+			probeType: liveness,
+			probeSpec: v1.Probe{SuccessThreshold: 1, FailureThreshold: 3},
+			started:   true,
+			execSteps: []fakeExecProber{
+				{result: probe.Failure},
+				{result: probe.Failure},
+			},
+			wantMetric: metricHeader + formatSeries(liveness, probeResultFailed, 2),
+		},
+		{
+			name:      "startup probe counts warning and success as successful",
+			probeType: startup,
+			probeSpec: v1.Probe{SuccessThreshold: 2, FailureThreshold: 1},
+			started:   false,
+			execSteps: []fakeExecProber{
+				{result: probe.Warning},
+				{result: probe.Success},
+			},
+			wantMetric: metricHeader + formatSeries(startup, probeResultSuccessful, 2),
+		},
+		{
+			name:      "prober error does not increment counter",
+			probeType: readiness,
+			probeSpec: v1.Probe{SuccessThreshold: 1, FailureThreshold: 1},
+			started:   true,
+			execSteps: []fakeExecProber{
+				{result: probe.Failure, err: errors.New("simulated exec error")},
+			},
+			wantMetric: "",
+		},
+		{
+			name:      "probe skipped during initialDelaySeconds does not increment counter",
+			probeType: readiness,
+			probeSpec: v1.Probe{InitialDelaySeconds: 60, SuccessThreshold: 1, FailureThreshold: 1},
+			started:   true,
+			execSteps: []fakeExecProber{
+				{result: probe.Success},
+			},
+			wantMetric: "",
+		},
+		{
+			name:      "liveness probe skipped while container is not started",
+			probeType: liveness,
+			probeSpec: v1.Probe{SuccessThreshold: 1, FailureThreshold: 1},
+			started:   false,
+			execSteps: []fakeExecProber{
+				{result: probe.Success},
+			},
+			wantMetric: "",
+		},
+		{
+			name:      "mixed results record separate series for the same worker",
+			probeType: readiness,
+			probeSpec: v1.Probe{SuccessThreshold: 1, FailureThreshold: 1},
+			started:   true,
+			execSteps: []fakeExecProber{
+				{result: probe.Success},
+				{result: probe.Failure},
+			},
+			wantMetric: metricHeader +
+				formatSeries(readiness, probeResultFailed, 1) +
+				formatSeries(readiness, probeResultSuccessful, 1),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			ProberResults.Reset()
+			t.Cleanup(ProberResults.Reset)
+
+			m := newTestManager()
+			pod := getTestPod()
+			pod.Namespace = testNS
+			setTestProbe(pod, tc.probeType, tc.probeSpec)
+			w := newWorker(m, tc.probeType, pod, pod.Spec.Containers[0])
+			m.statusManager.SetPodStatus(tCtx.Logger(), pod, getTestRunningStatusWithStarted(tc.started))
+
+			for _, step := range tc.execSteps {
+				m.prober.exec = step
+				w.doProbe(tCtx)
+			}
+
+			if err := testutil.GatherAndCompare(
+				legacyregistry.DefaultGatherer,
+				strings.NewReader(tc.wantMetric),
+				"prober_probe_total",
+			); err != nil {
+				t.Errorf("unexpected metric output for prober_probe_total:\n%v", err)
+			}
+		})
+	}
+}
+
+func TestProberResultsCleanupOnExit(t *testing.T) {
+	_ = legacyregistry.Register(ProberResults)
+
+	const metricHeader = `
+# HELP prober_probe_total [BETA] Cumulative number of a liveness, readiness or startup probe for a container by result.
+# TYPE prober_probe_total counter
+`
+	const testNS = "test-ns"
+	wantOneSuccess := metricHeader + fmt.Sprintf(
+		"prober_probe_total{container=%q,namespace=%q,pod=%q,pod_uid=%q,probe_type=%q,result=%q} 1\n",
+		testContainerName, testNS, "testPod", testPodUID, readiness.String(), probeResultSuccessful,
+	)
+
+	testCases := []struct {
+		name          string
+		replaceWorker bool
+		wantAfterExit string
+	}{
+		{
+			name:          "unreplaced worker deletes its metrics on exit",
+			replaceWorker: false,
+			wantAfterExit: "",
+		},
+		{
+			name:          "replaced worker preserves metrics on exit",
+			replaceWorker: true,
+			wantAfterExit: wantOneSuccess,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			ProberResults.Reset()
+			t.Cleanup(ProberResults.Reset)
+
+			m := newTestManager()
+			// Prevent initial probe jitter so the worker executes its first probe immediately.
+			m.start = time.Now().Add(-time.Hour)
+			m.prober.exec = fakeExecProber{result: probe.Success}
+
+			pod := getTestPod()
+			pod.Namespace = testNS
+			setTestProbe(pod, readiness, v1.Probe{
+				PeriodSeconds:    3600,
+				TimeoutSeconds:   1,
+				SuccessThreshold: 1,
+				FailureThreshold: 1,
+			})
+			m.statusManager.SetPodStatus(tCtx.Logger(), pod, getTestRunningStatus())
+
+			oldWorker := newWorker(m, readiness, pod, pod.Spec.Containers[0])
+			key := probeKey{testPodUID, testContainerName, readiness}
+			m.workers[key] = oldWorker
+
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				oldWorker.run(tCtx)
+			}()
+
+			err := wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+				return testutil.GatherAndCompare(
+					legacyregistry.DefaultGatherer,
+					strings.NewReader(wantOneSuccess),
+					"prober_probe_total",
+				) == nil, nil
+			})
+			if err != nil {
+				t.Fatalf("prober_probe_total did not reach expected count before worker stop: %v", err)
+			}
+
+			if tc.replaceWorker {
+				m.workerLock.Lock()
+				m.workers[key] = newWorker(m, readiness, pod, pod.Spec.Containers[0])
+				m.workerLock.Unlock()
+			}
+
+			oldWorker.stop()
+			select {
+			case <-exited:
+			case <-time.After(wait.ForeverTestTimeout):
+				t.Fatal("timed out waiting for worker to exit")
+			}
+
+			if err := testutil.GatherAndCompare(
+				legacyregistry.DefaultGatherer,
+				strings.NewReader(tc.wantAfterExit),
+				"prober_probe_total",
+			); err != nil {
+				t.Errorf("unexpected prober_probe_total after worker exit:\n%v", err)
+			}
 		})
 	}
 }
