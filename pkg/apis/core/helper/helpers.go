@@ -177,6 +177,9 @@ var podComputeQuotaResources = sets.New(
 	core.ResourceLimitsMemory,
 	core.ResourceRequestsCPU,
 	core.ResourceRequestsMemory,
+	core.ResourceEphemeralStorage,
+	core.ResourceRequestsEphemeralStorage,
+	core.ResourceLimitsEphemeralStorage,
 )
 
 var pvcObjectCountQuotaResources = sets.New(
