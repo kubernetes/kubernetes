@@ -119,6 +119,7 @@ type InformerManager[T clusterTrustBundle] struct {
 
 	normalizationCache *lrucache.LRUExpireCache
 	cacheTTL           time.Duration
+	shuffleSeed        int64
 }
 
 var _ Manager = (*InformerManager[certificatesv1.ClusterTrustBundle])(nil)
@@ -160,6 +161,7 @@ func newInformerManager[T clusterTrustBundle](ctx context.Context, handlers clus
 		ctbHandlers:        handlers,
 		normalizationCache: lrucache.NewLRUExpireCache(cacheSize),
 		cacheTTL:           cacheTTL,
+		shuffleSeed:        rand.Int63(),
 	}
 
 	logger := klog.FromContext(ctx)
@@ -319,7 +321,8 @@ func (m *InformerManager[T]) normalizeTrustAnchors(ctbList []*T) ([]byte, error)
 
 	// Give the list a stable ordering that changes each time Kubelet restarts.
 	trustAnchorList := sets.List(trustAnchorSet)
-	rand.Shuffle(len(trustAnchorList), func(i, j int) {
+	r := rand.New(rand.NewSource(m.shuffleSeed))
+	r.Shuffle(len(trustAnchorList), func(i, j int) {
 		trustAnchorList[i], trustAnchorList[j] = trustAnchorList[j], trustAnchorList[i]
 	})
 
