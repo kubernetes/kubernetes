@@ -30,22 +30,26 @@ import (
 
 	libcontainercgroups "github.com/opencontainers/cgroups"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	internalapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
+	cmtesting "k8s.io/kubernetes/pkg/kubelet/cm/testing"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/utils/cpuset"
@@ -3653,11 +3657,63 @@ func TestGenerateUpdatePodSandboxResourcesRequest(t *testing.T) {
 				expectedLcr.CpuPeriod = 0
 			}
 
-			updatePodSandboxRequest := m.generateUpdatePodSandboxResourcesRequest("123", tc.pod, podResourcesCfg)
+			updatePodSandboxRequest := m.generateUpdatePodSandboxResourcesRequest("123", tc.pod, podResourcesCfg, cm.EffectivePodResources(tc.pod))
 			assert.NotNil(t, updatePodSandboxRequest, "updatePodSandboxRequest is expected to be not nil")
 
 			assert.Equal(t, expectedLcr, updatePodSandboxRequest.Resources, "expectedLcr need to be equal then updatePodSandboxRequest.Resources")
 			assert.Equal(t, expectedLcrOverhead, updatePodSandboxRequest.Overhead, "expectedLcrOverhead need to be equal then updatePodSandboxRequest.Overhead")
+		})
+	}
+}
+
+func TestUpdatePodSandboxCPUOverhead(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cpu          string
+		overhead     string
+		disableQuota bool
+		podLevel     bool
+		wantShares   int64
+		wantQuota    int64
+	}{
+		{name: "capped shares", cpu: "300", overhead: "100", wantShares: 262144, wantQuota: 30000000},
+		{name: "minimum quota", cpu: "1m", overhead: "1m", wantShares: 2, wantQuota: 1000},
+		{name: "quota at minimum", cpu: "10m", overhead: "1m", wantShares: 10, wantQuota: 1000},
+		{name: "small overhead", cpu: "100m", overhead: "1m", wantShares: 102, wantQuota: 10000},
+		{name: "rounded shares", cpu: "200m", overhead: "100m", wantShares: 204, wantQuota: 20000},
+		{name: "disabled quota", cpu: "100m", overhead: "1m", disableQuota: true, wantShares: 102, wantQuota: -1},
+		{name: "pod level resources", cpu: "300", overhead: "100", podLevel: true, wantShares: 262144, wantQuota: 30000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			_, _, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			m.cpuCFSQuota = !tc.disableQuota
+			resources := v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(tc.cpu)},
+				Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse(tc.cpu)},
+			}
+			pod := &v1.Pod{Spec: v1.PodSpec{
+				Containers: []v1.Container{{Name: "app", Resources: resources}},
+				Overhead:   v1.ResourceList{v1.ResourceCPU: resource.MustParse(tc.overhead)},
+			}}
+			if tc.podLevel {
+				pod.Spec.Resources = resources.DeepCopy()
+				pod.Spec.Containers[0].Resources = v1.ResourceRequirements{}
+			}
+			originalPod := pod.DeepCopy()
+			cfg := cm.ResourceConfigForPod(pod, m.cpuCFSQuota, 100000, false, kubeletconfiginternal.NoneMemoryReservationPolicy)
+			originalShares, originalQuota := *cfg.CPUShares, *cfg.CPUQuota
+			got := m.generateUpdatePodSandboxResourcesRequest("sandbox", pod, cfg, cm.EffectivePodResources(pod))
+			assert.Equal(t, tc.wantShares, got.Resources.CpuShares)
+			assert.Equal(t, tc.wantQuota, got.Resources.CpuQuota)
+			if !tc.disableQuota {
+				assert.Equal(t, m.calculateSandboxResources(tCtx, pod), got.Resources)
+			}
+			assert.Equal(t, m.convertOverheadToLinuxResources(pod), got.Overhead)
+			assert.Equal(t, originalShares, *cfg.CPUShares)
+			assert.Equal(t, originalQuota, *cfg.CPUQuota)
+			assert.Equal(t, originalPod, pod)
 		})
 	}
 }
@@ -3694,7 +3750,7 @@ func TestUpdatePodSandboxResources(t *testing.T) {
 
 	resourceConfig := &cm.ResourceConfig{}
 
-	err = m.updatePodSandboxResources(tCtx, fakeSandbox.Id, pod, resourceConfig)
+	err = m.updatePodSandboxResources(tCtx, fakeSandbox.Id, pod, resourceConfig, cm.EffectivePodResources(pod))
 	require.NoError(t, err)
 
 	// Verify sandbox is updated
@@ -4003,6 +4059,85 @@ func TestValidateCgroupNamespaceMountMode(t *testing.T) {
 				assert.EqualError(t, err, `container "test" must be privileged to use a read-write cgroup mount with the host cgroup namespace`)
 			} else {
 				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+type sandboxCPUUpdateRecorder struct {
+	internalapi.RuntimeService
+	updates []*runtimeapi.UpdatePodSandboxResourcesRequest
+}
+
+func (r *sandboxCPUUpdateRecorder) UpdatePodSandboxResources(ctx context.Context, req *runtimeapi.UpdatePodSandboxResourcesRequest) (*runtimeapi.UpdatePodSandboxResourcesResponse, error) {
+	r.updates = append(r.updates, req)
+	return r.RuntimeService.UpdatePodSandboxResources(ctx, req)
+}
+
+func TestPodResizeCPUOverheadRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		failCgroupUpdate bool
+		missingRecord    bool
+	}{
+		{name: "successful resize"},
+		{name: "rollback", failCgroupUpdate: true},
+		{name: "missing actuated record", missingRecord: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			_, _, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			m.cpuCFSQuota = true
+			recorder := &sandboxCPUUpdateRecorder{RuntimeService: m.runtimeService}
+			m.runtimeService = recorder
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod"}, Spec: v1.PodSpec{
+				Containers: []v1.Container{{Name: "app"}},
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m")},
+					Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m")},
+				},
+				Overhead: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1m")},
+			}}
+			oldResources := &v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")},
+				Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m")},
+			}
+			if !tc.missingRecord {
+				require.NoError(t, m.actuatedState.SetPodLevelResources(tCtx.Logger(), pod.UID, oldResources))
+			}
+			mockCM := cmtesting.NewMockContainerManager(t)
+			mockPCM := cmtesting.NewMockPodContainerManager(t)
+			m.containerManager = mockCM
+			mockCM.EXPECT().NewPodContainerManager().Return(mockPCM)
+			mockCM.EXPECT().PodHasExclusiveCPUs(mock.Anything, pod).Return(false).Maybe()
+			mockPCM.EXPECT().GetPodCgroupConfig(pod, v1.ResourceMemory).Return(&cm.ResourceConfig{}, nil)
+			mockPCM.EXPECT().GetPodCgroupConfig(pod, v1.ResourceCPU).Return(&cm.ResourceConfig{
+				CPUShares: ptr.To(cm.MilliCPUToShares(101)),
+				CPUQuota:  ptr.To[int64](10100), CPUPeriod: ptr.To[uint64](100000),
+			}, nil)
+			if tc.failCgroupUpdate {
+				mockPCM.EXPECT().SetPodCgroupConfig(mock.Anything, pod, mock.Anything).Return(fmt.Errorf("cgroup update failed")).Once()
+			} else {
+				mockPCM.EXPECT().SetPodCgroupConfig(mock.Anything, pod, mock.Anything).Return(nil).Twice()
+			}
+			result := m.doPodResizeAction(tCtx, pod, &kubecontainer.PodStatus{}, podActions{
+				SandboxID: "sandbox", PodCgroupResourcesToUpdate: sets.New(v1.ResourceCPU),
+			})
+			require.Len(t, recorder.updates, 2)
+			assert.Equal(t, int64(20000), recorder.updates[0].Resources.CpuQuota)
+			assert.Equal(t, int64(102), recorder.updates[0].Resources.CpuShares)
+			if tc.failCgroupUpdate {
+				require.Error(t, result.Error)
+				assert.Equal(t, int64(10000), recorder.updates[1].Resources.CpuQuota)
+				assert.Equal(t, int64(102), recorder.updates[1].Resources.CpuShares)
+				actuated, found := m.actuatedState.GetPodLevelResources(pod.UID)
+				require.True(t, found)
+				assert.Equal(t, oldResources, actuated)
+			} else {
+				require.NoError(t, result.Error)
+				assert.Equal(t, int64(20000), recorder.updates[1].Resources.CpuQuota)
+				assert.Equal(t, int64(204), recorder.updates[1].Resources.CpuShares)
 			}
 		})
 	}
