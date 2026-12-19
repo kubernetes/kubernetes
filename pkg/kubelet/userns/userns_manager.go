@@ -21,6 +21,7 @@ package userns
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -49,6 +50,9 @@ const (
 	// userNsUnitLength is the unit length of UserNS
 	userNsUnitLength = 65536
 )
+
+// errOutOfRange is returned by record for a mapping outside the kubelet's range.
+var errOutOfRange = errors.New("out of range")
 
 type UsernsManager struct {
 	used    *allocator.AllocationBitmap
@@ -194,6 +198,13 @@ func MakeUserNsManager(logger klog.Logger, kl userNsPodsManager, idsPerPod *int6
 	for _, podUID := range found {
 		logger.V(5).Info("reading pod from disk for user namespace", "podUID", podUID)
 		if err := m.recordPodMappings(logger, podUID); err != nil {
+			if errors.Is(err, errOutOfRange) {
+				// The pod may still be running on those IDs, so they must not be
+				// handed out again. Draining needs a running kubelet, hence the
+				// detour through the previous range.
+				return nil, fmt.Errorf("record pod mappings for existing pod %q: %w; the kubelet's range [%d, %d) changed while the pod was on the node: restore the previous range, drain the node, then change it",
+					podUID, err, kubeletMappingID, kubeletMappingID+kubeletMappingLen)
+			}
 			return nil, fmt.Errorf("record pod mappings for existing pod %q: %w", podUID, err)
 		}
 	}
@@ -260,7 +271,8 @@ func (m *UsernsManager) record(logger klog.Logger, pod types.UID, from, length u
 	}
 	index := int(from/m.userNsLength) - m.off
 	if index < 0 || index >= m.len {
-		return fmt.Errorf("id %v is out of range", from)
+		// Widen before adding length to an ID from a persisted mapping.
+		return fmt.Errorf("user namespace IDs [%d, %d) are %w", from, uint64(from)+uint64(length), errOutOfRange)
 	}
 	// if the pod wasn't found then verify the range is free.
 	if !found && m.used.Has(index) {
