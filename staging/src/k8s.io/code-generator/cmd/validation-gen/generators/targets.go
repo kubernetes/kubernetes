@@ -540,6 +540,16 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 					generators = []generator.Generator{
 						NewGenValidations(args.OutputFile, pkg.Path, typesPkg.Path, rootTypes, td, inputToOutputPkgs, schemeRegistry, registerThisPkg, deepEqualFunc, prefix),
 					}
+					if args.FeatureGateOutputFile != "" {
+						if gg := NewGenFeatureGateInUse(args.FeatureGateOutputFile, pkg.Path, typesPkg.Path, rootTypes, td, inputToOutputPkgs, schemeRegistry, registerThisPkg); gg.hasFeatureGates(typesPkg) {
+							generators = append(generators, gg)
+						}
+					}
+					if args.DropFieldsOutputFile != "" {
+						if gg := NewGenDropFields(args.DropFieldsOutputFile, pkg.Path, typesPkg.Path, rootTypes, td, inputToOutputPkgs, schemeRegistry, registerThisPkg, prefix); gg.hasDropFields() {
+							generators = append(generators, gg)
+						}
+					}
 					testFixtureTags := testFixtureTag(prefix, pkg)
 					if testFixtureTags.Len() > 0 {
 						if !strings.HasSuffix(args.OutputFile, ".go") {
@@ -549,19 +559,7 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 						generators = append(generators, FixtureTests(filename, testFixtureTags))
 					}
 					if generateTestTargetsTag(prefix, pkg) {
-						var reports []*report
-						for _, t := range rootTypes {
-							rules := collectRules(td.typeNodes[t])
-							if len(rules) == 0 {
-								continue
-							}
-							reports = append(reports, &report{
-								Group:   pkg.Path,
-								Version: pkg.Name,
-								Kind:    t.Name.Name,
-								Rules:   rules,
-							})
-						}
+						reports := buildReports(pkg.Path, pkg.Name, rootTypes, td, prefix, args.DropFieldsOutputFile != "", args.FeatureGateOutputFile != "")
 						if len(reports) > 0 {
 							filename := args.OutputFile[0:len(args.OutputFile)-3] + "_coverage_test.go"
 							generators = append(generators, newCoverageTestGen(pkg.Path, filename, reports, true, nil))
@@ -576,7 +574,7 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 		// package generated from the same input has identical rules, so counting
 		// it too would double-list the version for the Kind.
 		if args.TestOutputRoot != "" && registerThisPkg {
-			collectReports(typesPkg, rootTypes, td, groupKindReports)
+			collectKindReports(typesPkg, rootTypes, td, groupKindReports, prefix, args.DropFieldsOutputFile != "", args.FeatureGateOutputFile != "")
 		}
 	}
 

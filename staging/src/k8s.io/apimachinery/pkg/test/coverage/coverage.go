@@ -17,6 +17,7 @@ limitations under the License.
 package coverage
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -88,17 +89,23 @@ func RecordObservedRules(gvk schema.GroupVersionKind, errs field.ErrorList) {
 	}
 }
 
-// AssertDeclarativeCoverage returns nil if every rule registered via
-// RegisterDeclaredRules was observed at least once during this test process;
-// otherwise an error listing the uncovered rules.
+// AssertDeclarativeCoverage returns an error if any declared validation rule,
+// drop-field rule, or feature gate was not covered by tests.
 func AssertDeclarativeCoverage() error {
 	rulesMu.Lock()
 	uncovered := declared.Difference(observed).UnsortedList()
 	rulesMu.Unlock()
-	if len(uncovered) == 0 {
-		return nil
+	var errs []error
+	if len(uncovered) > 0 {
+		errs = append(errs, fmt.Errorf("%d uncovered declarative-validation rules:\n%s", len(uncovered), formatUncovered(uncovered)))
 	}
-	return fmt.Errorf("%d uncovered declarative-validation rules:\n%s", len(uncovered), formatUncovered(uncovered))
+	if err := AssertDropFieldCoverage(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := AssertFeatureGateCoverage(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // formatUncovered renders uncovered rules grouped by GVK, one rule per line.
@@ -118,22 +125,10 @@ func formatUncovered(uncovered []ruleKey) string {
 	for gvk := range gvksToRules {
 		gvks = append(gvks, gvk)
 	}
-	sort.Slice(gvks, func(i, j int) bool {
-		if gvks[i].Group != gvks[j].Group {
-			return gvks[i].Group < gvks[j].Group
-		}
-		if gvks[i].Version != gvks[j].Version {
-			return gvks[i].Version < gvks[j].Version
-		}
-		return gvks[i].Kind < gvks[j].Kind
-	})
+	sortGVKs(gvks)
 	var sb strings.Builder
 	for _, gvk := range gvks {
-		gv := gvk.Group + "/" + gvk.Version
-		if gvk.Group == "" {
-			gv = gvk.Version
-		}
-		fmt.Fprintf(&sb, "%s, Kind=%s:\n", gv, gvk.Kind)
+		fmt.Fprintf(&sb, "%s:\n", formatGVK(gvk))
 		keys := gvksToRules[gvk]
 		sort.Slice(keys, func(i, j int) bool {
 			if keys[i].path != keys[j].path {
