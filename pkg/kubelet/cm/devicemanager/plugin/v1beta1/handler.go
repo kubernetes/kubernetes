@@ -78,7 +78,6 @@ func (s *server) connectClient(ctx context.Context, name string, socketPath stri
 	logger := klog.FromContext(ctx)
 	c := NewPluginClient(name, socketPath, s.chandler)
 
-	s.registerClient(logger, name, c)
 	if err := c.Connect(ctx); err != nil {
 		// The kubelet expects that the plugin will retry registration if it fails.
 		// The best practice for the plugin implementation is to restart its gRPC server completely,
@@ -95,11 +94,11 @@ func (s *server) connectClient(ctx context.Context, name string, socketPath stri
 		// Kubelet can register the first plugin (reply OK), but connect ListAndWatch to the second plugin.
 		// Kubelet then will reply to the second plugin with "device plugin already connected" error.
 		// If the second plugin retries registration at the same socket, kubelet will reply with the same error again.
-		s.deregisterClient(logger, name, socketPath)
 		logger.Error(err, "Failed to connect to new client", "resource", name, "socketPath", socketPath)
 		return err
 	}
 
+	s.registerClient(logger, name, c)
 	logger.V(2).Info("Connected to new client", "resource", name, "socketPath", socketPath)
 	go func() {
 		s.runClient(ctx, name, c)
@@ -109,7 +108,9 @@ func (s *server) connectClient(ctx context.Context, name string, socketPath stri
 }
 
 func (s *server) disconnectClient(logger klog.Logger, name string, c Client) error {
-	s.deregisterClient(logger, name, c.SocketPath())
+	if !s.deregisterClient(logger, name, c) {
+		return nil
+	}
 	return c.Disconnect(logger)
 }
 func (s *server) registerClient(logger klog.Logger, name string, c Client) {
@@ -120,26 +121,32 @@ func (s *server) registerClient(logger klog.Logger, name string, c Client) {
 	logger.V(2).Info("Registered client", "name", name, "socketPath", c.SocketPath())
 }
 
-func (s *server) deregisterClient(logger klog.Logger, name string, socketPath string) {
+func (s *server) deregisterClient(logger klog.Logger, name string, target Client) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
 	// When a client is deregistered, we will rebuild the clients array, removing the given client.
 	// We intentionally avoid mutating in place.
-	// We only remove the connection when both the client name and socket path matches.
-	// This ensures if there is two connections with same client name, only that specific client is removed.
+	// We match by Client instance identity (rather than socketPath) so tearing down or rejecting
+	// one client cannot accidentally remove a different live client sharing the same socket path.
 	// Protection against the fast-takeover race (where plugin1's dial
 	// connects to plugin2's server on the same socket) comes from
 	// PluginConnected in the manager: it rejects duplicate
 	// (resourceName, socketPath) registrations, so only one endpoint can
 	// be registered per socket at a time.
 	var newClients []Client
+	removed := false
 	for _, c := range s.clients[name] {
-		if c.SocketPath() == socketPath {
-			logger.V(2).Info("Deregistered client", "name", name, "socketPath", socketPath)
+		if c == target {
+			logger.V(2).Info("Deregistered client", "name", name, "socketPath", c.SocketPath())
+			removed = true
 			continue
 		}
 		newClients = append(newClients, c)
+	}
+
+	if !removed {
+		return false
 	}
 
 	if len(newClients) == 0 {
@@ -147,16 +154,12 @@ func (s *server) deregisterClient(logger klog.Logger, name string, socketPath st
 	} else {
 		s.clients[name] = newClients
 	}
+	return true
 }
 
 func (s *server) runClient(ctx context.Context, name string, c Client) {
 	logger := klog.FromContext(ctx)
 	c.Run(ctx)
-
-	c = s.getClient(name, c.SocketPath())
-	if c == nil {
-		return
-	}
 
 	if err := s.disconnectClient(logger, name, c); err != nil {
 		logger.Error(err, "Unable to disconnect client", "resource", name, "client", c)
