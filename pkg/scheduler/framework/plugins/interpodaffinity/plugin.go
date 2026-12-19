@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -202,6 +203,24 @@ func (pl *InterPodAffinity) namespaceLabelsForNamespace(namespace string, needed
 	return labels.Set(ns.Labels), true, nil
 }
 
+// Terms with the same topology key block the same domain on an assigned Pod's
+// node. Losing the last match for one key can free a whole zone even if a
+// hostname term still matches.
+func lostAntiAffinityMatch(terms []fwk.AffinityTerm, oldPod, newPod *v1.Pod, nsLabels labels.Set) bool {
+	blocked := sets.New[string]()
+	for _, term := range terms {
+		if term.Matches(oldPod, nsLabels) {
+			blocked.Insert(term.TopologyKey)
+		}
+	}
+	for _, term := range terms {
+		if blocked.Has(term.TopologyKey) && term.Matches(newPod, nsLabels) {
+			blocked.Delete(term.TopologyKey)
+		}
+	}
+	return len(blocked) > 0
+}
+
 func (pl *InterPodAffinity) isSchedulableAfterAssignedPodChange(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
 	originalPod, modifiedPod, err := util.As[*v1.Pod](oldObj, newObj)
 	if err != nil {
@@ -245,9 +264,8 @@ func (pl *InterPodAffinity) isSchedulableAfterAssignedPodChange(logger klog.Logg
 				"pod", klog.KObj(pod), "modifiedPod", klog.KObj(modifiedPod))
 			return fwk.Queue, nil
 		}
-		if podMatchesAnyAffinityTermsWithNSLabels(antiTerms, originalPod, nsLabels) &&
-			!podMatchesAnyAffinityTermsWithNSLabels(antiTerms, modifiedPod, nsLabels) {
-			logger.V(5).Info("a scheduled pod was updated not to match the target pod's anti affinity, and the pod may be schedulable now",
+		if lostAntiAffinityMatch(antiTerms, originalPod, modifiedPod, nsLabels) {
+			logger.V(5).Info("An assigned pod no longer matches the target pod's anti-affinity for a topology key",
 				"pod", klog.KObj(pod), "modifiedPod", klog.KObj(modifiedPod))
 			return fwk.Queue, nil
 		}

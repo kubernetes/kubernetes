@@ -617,26 +617,31 @@ var CoreResourceEnqueueTestCases = []*CoreResourceEnqueueTestCase{
 		WantRequeuedPods: sets.New("pod1"),
 	},
 	{
-		Name:          "Pod rejected by the InterPodAffinity plugin is requeued when deleting the existed pod's label that matches the podAntiAffinity",
+		Name:          "InterPodAffinity requeues Pods when a label update releases a topology domain",
 		EnablePlugins: []string{names.InterPodAffinity},
-		InitialNodes:  []*v1.Node{st.MakeNode().Name("fake-node").Label("node", "fake-node").Obj()},
+		InitialNodes: []*v1.Node{
+			st.MakeNode().Name("node1").Label(v1.LabelTopologyZone, "zone1").Label(v1.LabelHostname, "node1").Obj(),
+			st.MakeNode().Name("node2").Label(v1.LabelTopologyZone, "zone1").Label(v1.LabelHostname, "node2").Obj(),
+		},
 		InitialPods: []*v1.Pod{
-			st.MakePod().Name("pod1").Label("anti1", "anti1").Label("anti2", "anti2").Container("image").Node("fake-node").Obj(),
+			st.MakePod().Name("pod1").Label("anti1", "anti1").Label("anti2", "anti2").Container("image").Node("node1").Obj(),
 		},
 		Pods: []*v1.Pod{
-			// - Pod2 and pod3 will be rejected by the PodAffinity plugin.
-			st.MakePod().Name("pod2").Label("anti1", "anti1").PodAntiAffinityExists("anti1", "node", st.PodAntiAffinityWithRequiredReq).Container("image").Obj(),
-			st.MakePod().Name("pod3").Label("anti2", "anti2").PodAntiAffinityExists("anti2", "node", st.PodAntiAffinityWithRequiredReq).Container("image").Obj(),
+			st.MakePod().Name("pod2").PodAntiAffinityExists("anti1", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).Container("image").Obj(),
+			st.MakePod().Name("pod3").PodAntiAffinityExists("anti2", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).Container("image").Obj(),
+			// Removing anti1 frees node2 even though anti2 still rules out node1.
+			st.MakePod().Name("pod4").Container("image").
+				PodAntiAffinityExists("anti1", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).
+				PodAntiAffinityExists("anti2", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).Obj(),
 		},
-
 		TriggerFn: func(testCtx *schedulerutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
-			// Delete the pod's label 'anti1' which will make it match pod2's antiAffinity.
-			if _, err := testCtx.Client().CoreV1().Pods(testCtx.Namespace()).Update(testCtx, st.MakePod().Name("pod1").Label("anti2", "anti2").Container("image").Node("fake-node").Obj(), metav1.UpdateOptions{}); err != nil {
+			if _, err := testCtx.Client().CoreV1().Pods(testCtx.Namespace()).Update(testCtx, st.MakePod().Name("pod1").Label("anti2", "anti2").Container("image").Node("node1").Obj(), metav1.UpdateOptions{}); err != nil {
 				return nil, fmt.Errorf("failed to update pod1: %w", err)
 			}
 			return map[fwk.ClusterEvent]uint64{{Resource: fwk.AssignedPod, ActionType: fwk.UpdatePodLabel}: 1}, nil
 		},
-		WantRequeuedPods: sets.New("pod2"),
+		WantRequeuedPods:  sets.New("pod2", "pod4"),
+		WantScheduledPods: sets.New("pod2", "pod4"),
 	},
 	{
 		Name:          "Pod rejected by the InterPodAffinity plugin is requeued when deleting the existing pod that matches the target podAntiAffinity",
