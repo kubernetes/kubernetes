@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	namespaceconfig "k8s.io/kubernetes/pkg/controller/namespace/config"
@@ -56,5 +57,8 @@ func (o *NamespaceControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentNamespaceSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-namespace-syncs must be greater than 0, but got %d", o.ConcurrentNamespaceSyncs))
+	}
 	return errs
 }

@@ -57,5 +57,8 @@ func (o *TTLAfterFinishedControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentTTLSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-ttl-after-finished-syncs must be greater than 0, but got %d", o.ConcurrentTTLSyncs))
+	}
 	return errs
 }

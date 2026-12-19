@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	replicationconfig "k8s.io/kubernetes/pkg/controller/replication/config"
@@ -54,5 +55,8 @@ func (o *ReplicationControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentRCSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent_rc_syncs must be greater than 0, but got %d", o.ConcurrentRCSyncs))
+	}
 	return errs
 }
