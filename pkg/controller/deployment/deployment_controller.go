@@ -31,7 +31,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -89,6 +88,8 @@ type DeploymentController struct {
 	podLister corelisters.PodLister
 	// podIndexer allows looking up pods by ControllerRef UID
 	podIndexer cache.Indexer
+	// rsIndexer allows looking up ReplicaSets by ControllerRef
+	rsIndexer cache.Indexer
 
 	// Workload lister and synced check for the workload API.
 	// These are nil when the feature gate is disabled.
@@ -171,10 +172,15 @@ func NewDeploymentController(ctx context.Context, dInformer appsinformers.Deploy
 	dc.rsListerSynced = rsInformer.Informer().HasSynced
 	dc.podListerSynced = podInformer.Informer().HasSynced
 
-	if err := controller.AddPodControllerIndexer(podInformer.Informer()); err != nil {
+	if err := controller.AddControllerIndexer(podInformer.Informer()); err != nil {
 		return nil, fmt.Errorf("adding Pod controller UID indexer: %w", err)
 	}
 	dc.podIndexer = podInformer.Informer().GetIndexer()
+
+	if err := controller.AddControllerIndexer(rsInformer.Informer()); err != nil {
+		return nil, fmt.Errorf("adding ReplicaSet controller indexer: %w", err)
+	}
+	dc.rsIndexer = rsInformer.Informer().GetIndexer()
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.WorkloadWithDeployment) {
 		if err := dc.addSchedulingInformers(workloadInformer); err != nil {
@@ -544,9 +550,9 @@ func (dc *DeploymentController) handleErr(ctx context.Context, err error, key st
 // ControllerRef by adopting and orphaning.
 // It returns the list of ReplicaSets that this Deployment should manage.
 func (dc *DeploymentController) getReplicaSetsForDeployment(ctx context.Context, d *apps.Deployment) ([]*apps.ReplicaSet, error) {
-	// List all ReplicaSets to find those we own but that no longer match our
-	// selector. They will be orphaned by ClaimReplicaSets().
-	rsList, err := dc.rsLister.ReplicaSets(d.Namespace).List(labels.Everything())
+	// Get the ReplicaSets we own, including those that no longer match our selector
+	// (ClaimReplicaSets orphans them), and the orphans in our namespace it may adopt.
+	rsList, err := controller.FilterObjectsByOwner[*apps.ReplicaSet](dc.rsIndexer, &d.ObjectMeta, controllerKind.Kind, true)
 	if err != nil {
 		return nil, err
 	}
@@ -582,7 +588,7 @@ func (dc *DeploymentController) getPodMapForDeployment(d *apps.Deployment, rsLis
 
 	for _, rs := range rsList {
 		// list all pods managed by this ReplicaSet using the pod indexer
-		pods, err := controller.FilterPodsByOwner(dc.podIndexer, &rs.ObjectMeta, "ReplicaSet", false)
+		pods, err := controller.FilterObjectsByOwner[*v1.Pod](dc.podIndexer, &rs.ObjectMeta, "ReplicaSet", false)
 		if err != nil {
 			return nil, err
 		}

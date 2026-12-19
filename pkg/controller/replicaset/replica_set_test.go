@@ -108,7 +108,7 @@ func newReplicaSet(replicas int, selectorMap map[string]string) *apps.ReplicaSet
 			Name:      "foobar",
 			Namespace: metav1.NamespaceDefault,
 			OwnerReferences: []metav1.OwnerReference{
-				{UID: "123", Controller: &isController},
+				{Kind: "Deployment", Name: "owner", UID: "123", Controller: &isController},
 			},
 			ResourceVersion: "18",
 		},

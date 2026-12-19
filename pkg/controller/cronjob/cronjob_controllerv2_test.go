@@ -1682,7 +1682,7 @@ func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 			name: "jobs are still deleted when a cronjob can't create jobs due to jobs quota being reached (avoiding a deadlock)",
 			now:  *justAfterTheHour(),
 			cronJob: &batchv1.CronJob{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer"},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer", UID: "fooer-uid"},
 				Spec: batchv1.CronJobSpec{
 					Schedule:                   onTheHour,
 					SuccessfulJobsHistoryLimit: ptr.To[int32](1),
@@ -1697,7 +1697,7 @@ func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:       "foo-ns",
 						Name:            "finished-job-started-hour-ago",
-						OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: ptr.To(true)}},
+						OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: "fooer", UID: "fooer-uid", Controller: new(true)}},
 					},
 					Status: batchv1.JobStatus{StartTime: &metav1.Time{Time: justBeforeThePriorHour()}},
 				},
@@ -1705,7 +1705,7 @@ func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:       "foo-ns",
 						Name:            "finished-job-started-minute-ago",
-						OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: ptr.To(true)}},
+						OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: "fooer", UID: "fooer-uid", Controller: new(true)}},
 					},
 					Status: batchv1.JobStatus{StartTime: &metav1.Time{Time: justBeforeTheHour()}},
 				},
@@ -1717,7 +1717,7 @@ func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 			name: "jobs are not deleted if history limit not reached",
 			now:  justBeforeTheHour(),
 			cronJob: &batchv1.CronJob{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer"},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer", UID: "fooer-uid"},
 				Spec: batchv1.CronJobSpec{
 					Schedule:                   onTheHour,
 					SuccessfulJobsHistoryLimit: ptr.To[int32](2),
@@ -1732,7 +1732,7 @@ func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:       "foo-ns",
 						Name:            "finished-job-started-hour-ago",
-						OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: ptr.To(true)}},
+						OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: "fooer", UID: "fooer-uid", Controller: new(true)}},
 					},
 					Status: batchv1.JobStatus{StartTime: &metav1.Time{Time: justBeforeThePriorHour()}},
 				},

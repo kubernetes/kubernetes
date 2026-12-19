@@ -79,10 +79,6 @@ const (
 
 	// The number of times we retry updating a ReplicaSet's status.
 	statusUpdateRetries = 1
-
-	// controllerUIDIndex is the name for the ReplicaSet store's index function,
-	// which is to index by ReplicaSet's controllerUID.
-	controllerUIDIndex = "controllerUID"
 )
 
 var (
@@ -258,19 +254,7 @@ func NewBaseController(ctx context.Context, rsInformer appsinformers.ReplicaSetI
 			rsc.deleteRS(logger, obj)
 		},
 	}, cache.HandlerOptions{Logger: &logger})
-	rsInformer.Informer().AddIndexers(cache.Indexers{
-		controllerUIDIndex: func(obj interface{}) ([]string, error) {
-			rs, ok := obj.(*apps.ReplicaSet)
-			if !ok {
-				return []string{}, nil
-			}
-			controllerRef := metav1.GetControllerOf(rs)
-			if controllerRef == nil {
-				return []string{}, nil
-			}
-			return []string{string(controllerRef.UID)}, nil
-		},
-	})
+	controller.AddControllerIndexer(rsInformer.Informer()) //nolint:errcheck
 	rsc.rsIndexer = rsInformer.Informer().GetIndexer()
 	rsc.rsLister = rsInformer.Lister()
 	rsc.rsListerSynced = rsInformer.Informer().HasSynced
@@ -341,14 +325,18 @@ func (rsc *ReplicaSetController) getReplicaSetsWithSameController(logger klog.Lo
 		return nil
 	}
 
-	objects, err := rsc.rsIndexer.ByIndex(controllerUIDIndex, string(controllerRef.UID))
+	owner := &metav1.ObjectMeta{Namespace: rs.Namespace, Name: controllerRef.Name, UID: controllerRef.UID}
+	// metav1.Object, because the replication controller wraps this informer and stores ReplicationControllers.
+	objects, err := controller.FilterObjectsByOwner[metav1.Object](rsc.rsIndexer, owner, controllerRef.Kind, false)
 	if err != nil {
 		utilruntime.HandleError(err)
 		return nil
 	}
 	relatedRSs := make([]*apps.ReplicaSet, 0, len(objects))
 	for _, obj := range objects {
-		relatedRSs = append(relatedRSs, obj.(*apps.ReplicaSet))
+		if relatedRS, ok := obj.(*apps.ReplicaSet); ok {
+			relatedRSs = append(relatedRSs, relatedRS)
+		}
 	}
 
 	if klogV := logger.V(2); klogV.Enabled() {
