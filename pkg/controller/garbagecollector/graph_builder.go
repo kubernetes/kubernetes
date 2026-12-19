@@ -19,7 +19,6 @@ package garbagecollector
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -34,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/tools/cache"
@@ -43,6 +41,7 @@ import (
 	"k8s.io/controller-manager/pkg/informerfactory"
 	"k8s.io/kubernetes/pkg/controller/apis/config/scheme"
 	"k8s.io/kubernetes/pkg/controller/garbagecollector/metaonly"
+	"k8s.io/utils/ptr"
 )
 
 type eventType int
@@ -201,8 +200,9 @@ func (gb *GraphBuilder) controllerFor(logger klog.Logger, resource schema.GroupV
 			gb.graphChanges.Add(event)
 		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
-			// TODO: check if there are differences in the ownerRefs,
-			// finalizers, and DeletionTimestamp; if not, ignore the update.
+			if gb.canIgnoreUpdate(oldObj, newObj) {
+				return
+			}
 			event := &event{
 				eventType: updateEvent,
 				obj:       newObj,
@@ -317,7 +317,9 @@ func (gb *GraphBuilder) startMonitors(logger klog.Logger) {
 	for _, monitor := range monitors {
 		if monitor.stopCh == nil {
 			monitor.stopCh = make(chan struct{})
-			gb.sharedInformers.Start(gb.stopCh)
+			if started == 0 {
+				gb.sharedInformers.Start(gb.stopCh)
+			}
 			gb.monitorWG.Go(monitor.Run)
 			started++
 		}
@@ -572,21 +574,128 @@ type ownerRefPair struct {
 	newRef metav1.OwnerReference
 }
 
-// TODO: profile this function to see if a naive N^2 algorithm performs better
-// when the number of references is small.
-func referencesDiffs(old []metav1.OwnerReference, new []metav1.OwnerReference) (added []metav1.OwnerReference, removed []metav1.OwnerReference, changed []ownerRefPair) {
-	oldUIDToRef := make(map[string]metav1.OwnerReference)
-	for _, value := range old {
-		oldUIDToRef[string(value.UID)] = value
+func ownerReferenceEqual(a, b metav1.OwnerReference) bool {
+	return a.APIVersion == b.APIVersion &&
+		a.Kind == b.Kind &&
+		a.Name == b.Name &&
+		a.UID == b.UID &&
+		ptr.Equal(a.Controller, b.Controller) &&
+		ptr.Equal(a.BlockOwnerDeletion, b.BlockOwnerDeletion)
+}
+
+func ownerReferencesEqual(a, b []metav1.OwnerReference) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	oldUIDSet := sets.StringKeySet(oldUIDToRef)
-	for _, value := range new {
-		newUID := string(value.UID)
-		if oldUIDSet.Has(newUID) {
-			if !reflect.DeepEqual(oldUIDToRef[newUID], value) {
-				changed = append(changed, ownerRefPair{oldRef: oldUIDToRef[newUID], newRef: value})
+	for i := range a {
+		if !ownerReferenceEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDuplicateOwnerUID(refs []metav1.OwnerReference) bool {
+	for i := 0; i < len(refs); i++ {
+		for j := i + 1; j < len(refs); j++ {
+			if refs[i].UID == refs[j].UID {
+				return true
 			}
-			oldUIDSet.Delete(newUID)
+		}
+	}
+	return false
+}
+
+// canIgnoreUpdate returns true when an informer update cannot affect the
+// dependency graph or trigger GC transitions. Virtual or not-yet-recorded
+// nodes are never ignored so processGraphChanges can observe and record them.
+func (gb *GraphBuilder) canIgnoreUpdate(oldObj, newObj interface{}) bool {
+	if oldObj == nil || newObj == nil {
+		return false
+	}
+	oldAcc, err := meta.Accessor(oldObj)
+	if err != nil {
+		return false
+	}
+	newAcc, err := meta.Accessor(newObj)
+	if err != nil {
+		return false
+	}
+	if oldAcc.GetUID() != newAcc.GetUID() {
+		return false
+	}
+	existingNode, found := gb.uidToNode.Read(newAcc.GetUID())
+	if !found || !existingNode.isObserved() {
+		return false
+	}
+	if beingDeleted(oldAcc) || beingDeleted(newAcc) {
+		return false
+	}
+	return ownerReferencesEqual(oldAcc.GetOwnerReferences(), newAcc.GetOwnerReferences())
+}
+
+func referencesDiffs(old []metav1.OwnerReference, new []metav1.OwnerReference) (added []metav1.OwnerReference, removed []metav1.OwnerReference, changed []ownerRefPair) {
+	if len(old) == 0 {
+		if len(new) == 0 {
+			return nil, nil, nil
+		}
+		return new, nil, nil
+	}
+	if len(new) == 0 && (len(old) == 1 || !hasDuplicateOwnerUID(old)) {
+		return nil, old, nil
+	}
+	if len(old) == 1 && len(new) == 1 {
+		if old[0].UID == new[0].UID {
+			if ownerReferenceEqual(old[0], new[0]) {
+				return nil, nil, nil
+			}
+			return nil, nil, []ownerRefPair{{oldRef: old[0], newRef: new[0]}}
+		}
+		return new, old, nil
+	}
+	if len(old) <= 4 && len(new) <= 4 && !hasDuplicateOwnerUID(old) && !hasDuplicateOwnerUID(new) {
+		if ownerReferencesEqual(old, new) {
+			return nil, nil, nil
+		}
+		var matched [4]bool
+		for _, n := range new {
+			found := false
+			for j, o := range old {
+				if o.UID == n.UID {
+					matched[j] = true
+					found = true
+					if !ownerReferenceEqual(o, n) {
+						changed = append(changed, ownerRefPair{oldRef: o, newRef: n})
+					}
+					break
+				}
+			}
+			if !found {
+				added = append(added, n)
+			}
+		}
+		for j, o := range old {
+			if !matched[j] {
+				removed = append(removed, o)
+			}
+		}
+		return added, removed, changed
+	}
+
+	oldUIDToRef := make(map[types.UID]metav1.OwnerReference, len(old))
+	for _, value := range old {
+		oldUIDToRef[value.UID] = value
+	}
+	oldUIDSet := make(map[types.UID]struct{}, len(oldUIDToRef))
+	for uid := range oldUIDToRef {
+		oldUIDSet[uid] = struct{}{}
+	}
+	for _, value := range new {
+		if _, ok := oldUIDSet[value.UID]; ok {
+			if !ownerReferenceEqual(oldUIDToRef[value.UID], value) {
+				changed = append(changed, ownerRefPair{oldRef: oldUIDToRef[value.UID], newRef: value})
+			}
+			delete(oldUIDSet, value.UID)
 		} else {
 			added = append(added, value)
 		}
@@ -771,7 +880,6 @@ func (gb *GraphBuilder) processGraphChanges(logger klog.Logger) bool {
 	case (event.eventType == addEvent || event.eventType == updateEvent) && !found:
 		newNode := &node{
 			identity:           identityFromEvent(event, accessor),
-			dependents:         make(map[*node]struct{}),
 			owners:             accessor.GetOwnerReferences(),
 			deletingDependents: beingDeleted(accessor) && hasDeleteDependentsFinalizer(accessor),
 			beingDeleted:       beingDeleted(accessor),
@@ -867,14 +975,14 @@ func (gb *GraphBuilder) processGraphChanges(logger klog.Logger) bool {
 		if removeExistingNode {
 			// removeNode updates the graph
 			gb.removeNode(existingNode)
-			existingNode.dependentsLock.RLock()
-			defer existingNode.dependentsLock.RUnlock()
+			existingNode.mu.RLock()
 			if len(existingNode.dependents) > 0 {
 				gb.absentOwnerCache.Add(identityFromEvent(event, accessor))
 			}
 			for dep := range existingNode.dependents {
 				gb.attemptToDelete.Add(dep)
 			}
+			existingNode.mu.RUnlock()
 			for _, owner := range existingNode.owners {
 				ownerNode, found := gb.uidToNode.Read(owner.UID)
 				if !found || !ownerNode.isDeletingDependents() {

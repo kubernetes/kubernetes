@@ -515,7 +515,11 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 	// TODO: It's only necessary to talk to the API server if this is a
 	// "virtual" node. The local graph could lag behind the real status, but in
 	// practice, the difference is small.
-	latest, err := gc.getObject(item.identity)
+	resource, namespaced, err := gc.apiResource(item.identity.APIVersion, item.identity.Kind)
+	if err != nil {
+		return err
+	}
+	latest, err := gc.getObjectWithResource(item.identity, resource, namespaced)
 	switch {
 	case errors.IsNotFound(err):
 		// the GraphBuilder can add "virtual" node for an owner that doesn't
@@ -622,7 +626,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 		// FinalizerDeletingDependents from the item, resulting in the final
 		// deletion of the item.
 		policy := metav1.DeletePropagationForeground
-		err := gc.deleteObject(item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
+		err := gc.deleteObjectWithResource(item.identity, resource, namespaced, latest.ResourceVersion, latest.OwnerReferences, &policy)
 		if errors.IsNotFound(err) {
 			gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
 			return enqueuedVirtualDeleteEventErr
@@ -648,7 +652,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 			"item", item.identity,
 			"propagationPolicy", policy,
 		)
-		err := gc.deleteObject(item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
+		err := gc.deleteObjectWithResource(item.identity, resource, namespaced, latest.ResourceVersion, latest.OwnerReferences, &policy)
 		if errors.IsNotFound(err) {
 			gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
 			return enqueuedVirtualDeleteEventErr
@@ -750,12 +754,7 @@ func (gc *GarbageCollector) attemptToOrphanWorker(logger klog.Logger, item inter
 		return forgetItem
 	}
 	// we don't need to lock each element, because they never get updated
-	owner.dependentsLock.RLock()
-	dependents := make([]*node, 0, len(owner.dependents))
-	for dependent := range owner.dependents {
-		dependents = append(dependents, dependent)
-	}
-	owner.dependentsLock.RUnlock()
+	dependents := owner.getDependents()
 
 	err := gc.orphanDependents(logger, owner.identity, dependents)
 	if err != nil {
