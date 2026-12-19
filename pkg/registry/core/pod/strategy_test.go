@@ -52,6 +52,7 @@ import (
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/client"
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
 	// ensure types are installed
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
@@ -6064,4 +6065,72 @@ func TestPodVolumeStatusesOwnership(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSubresourceResetFieldsFilter(t *testing.T) {
+	p := fieldpath.MakePathOrDie
+	all := fieldpath.NewSet(
+		p("metadata", "labels", "team"),
+		p("metadata", "name"),
+		p("spec", "activeDeadlineSeconds"),
+		p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "image"),
+		p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "resources", "requests", "cpu"),
+		p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "resizePolicy", fieldpath.KeyByFields("resourceName", "cpu"), "restartPolicy"),
+		p("spec", "initContainers", fieldpath.KeyByFields("name", "i1"), "resources", "limits", "memory"),
+		p("spec", "initContainers", fieldpath.KeyByFields("name", "i1"), "image"),
+		p("spec", "ephemeralContainers", fieldpath.KeyByFields("name", "e1"), "image"),
+		p("spec", "resources", "requests", "cpu"),
+		p("spec", "volumes", fieldpath.KeyByFields("name", "v1"), "emptyDir", "medium"),
+	)
+
+	tests := []struct {
+		name      string
+		ephemeral bool
+		gates     map[featuregate.Feature]bool
+		expected  *fieldpath.Set
+	}{
+		{
+			name:  "resize without memory backed volumes",
+			gates: map[featuregate.Feature]bool{features.InPlacePodVerticalScalingMemoryBackedVolumes: false},
+			expected: fieldpath.NewSet(
+				p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "resources", "requests", "cpu"),
+				p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "resizePolicy", fieldpath.KeyByFields("resourceName", "cpu"), "restartPolicy"),
+				p("spec", "initContainers", fieldpath.KeyByFields("name", "i1"), "resources", "limits", "memory"),
+				p("spec", "resources", "requests", "cpu"),
+			),
+		},
+		{
+			name:  "resize with memory backed volumes",
+			gates: map[featuregate.Feature]bool{features.InPlacePodVerticalScalingMemoryBackedVolumes: true},
+			expected: fieldpath.NewSet(
+				p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "resources", "requests", "cpu"),
+				p("spec", "containers", fieldpath.KeyByFields("name", "c1"), "resizePolicy", fieldpath.KeyByFields("resourceName", "cpu"), "restartPolicy"),
+				p("spec", "initContainers", fieldpath.KeyByFields("name", "i1"), "resources", "limits", "memory"),
+				p("spec", "resources", "requests", "cpu"),
+				p("spec", "volumes", fieldpath.KeyByFields("name", "v1"), "emptyDir", "medium"),
+			),
+		},
+		{
+			name:      "ephemeralcontainers",
+			ephemeral: true,
+			expected: fieldpath.NewSet(
+				p("spec", "ephemeralContainers", fieldpath.KeyByFields("name", "e1"), "image"),
+			),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for f, v := range tc.gates {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, f, v)
+			}
+			filter := ResizeStrategy.GetResetFieldsFilter()
+			if tc.ephemeral {
+				filter = EphemeralContainersStrategy.GetResetFieldsFilter()
+			}
+			got := filter["v1"].Filter(all)
+			if !got.Equals(tc.expected) {
+				t.Errorf("unexpected fields kept.\nexpected: %v\ngot: %v", tc.expected, got)
+			}
+		})
+	}
 }
