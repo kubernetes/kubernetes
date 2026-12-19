@@ -527,7 +527,7 @@ func TestNewFrameworkComponentsDeviceClassHandlerError(t *testing.T) {
 	if err := goleak.Find(
 		ignoreCurrent,
 		goleak.IgnoreAnyFunction("k8s.io/kubernetes/pkg/scheduler/metrics.(*MetricAsyncRecorder).run"),
-		goleak.IgnoreAnyFunction("k8s.io/apimachinery/pkg/util/wait.JitterUntil"),
+		goleak.IgnoreAnyFunction("k8s.io/apimachinery/pkg/util/wait.JitterUntilWithContext"),
 	); err != nil {
 		t.Errorf("unexpected goroutine leak after NewFrameworkComponents error (resourceSliceTracker not stopped?): %v", err)
 	}
