@@ -1365,6 +1365,98 @@ type testPluginCase struct {
 	metrics          func(ktesting.TContext, compbasemetrics.Gatherer)
 }
 
+// TestIsClaimReadyForBindingSharedDevice checks that every result uses the status entry with its ShareID.
+func TestIsClaimReadyForBindingSharedDevice(t *testing.T) {
+	testIsClaimReadyForBindingSharedDevice(ktesting.Init(t))
+}
+
+func testIsClaimReadyForBindingSharedDevice(tCtx ktesting.TContext) {
+	shareA, shareB := types.UID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"), types.UID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+	result := func(request string, shareID *types.UID) resourceapi.DeviceRequestAllocationResult {
+		return resourceapi.DeviceRequestAllocationResult{
+			Request:                  request,
+			Driver:                   driver,
+			Pool:                     nodeName,
+			Device:                   "instance-1",
+			ShareID:                  shareID,
+			BindingConditions:        bindingConditions,
+			BindingFailureConditions: bindingFailureConditions,
+		}
+	}
+	status := func(shareID *types.UID, ready, failed metav1.ConditionStatus) resourceapi.AllocatedDeviceStatus {
+		return resourceapi.AllocatedDeviceStatus{
+			Driver:  driver,
+			Pool:    nodeName,
+			Device:  "instance-1",
+			ShareID: (*string)(shareID),
+			Conditions: []metav1.Condition{
+				{Type: "condition", Status: ready},
+				{Type: "failed", Status: failed},
+			},
+		}
+	}
+	shared := []resourceapi.DeviceRequestAllocationResult{result("req-1", &shareA), result("req-2", &shareB)}
+	admin := result("req-admin", nil)
+	admin.AdminAccess = new(true)
+
+	for name, tc := range map[string]struct {
+		results  []resourceapi.DeviceRequestAllocationResult
+		statuses []resourceapi.AllocatedDeviceStatus
+		want     bool
+		wantErr  error
+	}{
+		"not-shared": {
+			results:  []resourceapi.DeviceRequestAllocationResult{result("req-1", nil)},
+			statuses: []resourceapi.AllocatedDeviceStatus{status(nil, metav1.ConditionTrue, metav1.ConditionFalse)},
+			want:     true,
+		},
+		"all-shares-ready": {
+			results: shared,
+			statuses: []resourceapi.AllocatedDeviceStatus{
+				status(&shareA, metav1.ConditionTrue, metav1.ConditionFalse),
+				status(&shareB, metav1.ConditionTrue, metav1.ConditionFalse),
+			},
+			want: true,
+		},
+		"other-share-not-ready": {
+			results: shared,
+			statuses: []resourceapi.AllocatedDeviceStatus{
+				status(&shareA, metav1.ConditionTrue, metav1.ConditionFalse),
+				status(&shareB, metav1.ConditionFalse, metav1.ConditionFalse),
+			},
+		},
+		"other-share-failed": {
+			results: shared,
+			statuses: []resourceapi.AllocatedDeviceStatus{
+				status(&shareA, metav1.ConditionTrue, metav1.ConditionFalse),
+				status(&shareB, metav1.ConditionFalse, metav1.ConditionTrue),
+			},
+			wantErr: ErrDeviceBindingFailed,
+		},
+		"other-share-without-status": {
+			results:  shared,
+			statuses: []resourceapi.AllocatedDeviceStatus{status(&shareA, metav1.ConditionTrue, metav1.ConditionFalse)},
+		},
+		"admin-access-not-ready": {
+			results: []resourceapi.DeviceRequestAllocationResult{admin, result("req-1", &shareA)},
+			statuses: []resourceapi.AllocatedDeviceStatus{
+				status(&shareA, metav1.ConditionTrue, metav1.ConditionFalse),
+				status(nil, metav1.ConditionFalse, metav1.ConditionFalse),
+			},
+		},
+	} {
+		tCtx.Run(name, func(tCtx ktesting.TContext) {
+			claim := st.FromResourceClaim(allocatedClaim).
+				Allocation(&resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: tc.results}}).
+				AllocatedDeviceStatuses(tc.statuses).
+				Obj()
+			ready, err := (&DynamicResources{}).isClaimReadyForBinding(claim)
+			require.ErrorIs(tCtx, err, tc.wantErr)
+			require.Equal(tCtx, tc.want, ready)
+		})
+	}
+}
+
 // TestConsumedCapacityPreBindHandoff checks that a second claim fits before,
 // during, and after the first allocation moves from pending to persisted.
 // PreBind can defer pending-allocation cleanup while waiting for binding conditions.
