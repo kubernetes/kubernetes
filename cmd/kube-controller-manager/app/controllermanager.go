@@ -223,9 +223,12 @@ func Run(ctx context.Context, c *config.CompletedConfig) error {
 	}
 	externalConfig.SetGroupVersionKind(configv1alpha1.SchemeGroupVersion.WithKind("KubeControllerManagerConfiguration"))
 
-	if cfgz, err := configz.New(ConfigzName); err != nil {
+	cfgz, err := configz.New(ConfigzName)
+	if err != nil {
 		return fmt.Errorf("unable to register configz: %w", err)
-	} else if err := cfgz.Set(externalConfig); err != nil {
+	}
+	defer configz.Delete(ConfigzName)
+	if err := cfgz.Set(externalConfig); err != nil {
 		return fmt.Errorf("unable to set configz: %w", err)
 	}
 
