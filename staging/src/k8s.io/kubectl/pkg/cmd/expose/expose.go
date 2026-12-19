@@ -312,6 +312,15 @@ func (o *ExposeServiceOptions) RunExpose(cmd *cobra.Command, args []string) erro
 			return err
 		}
 
+		// Values derived below are per-object. Restore the user-provided
+		// options so that they don't leak into the other objects being exposed.
+		originalSelector, originalLabels := o.Selector, o.Labels
+		originalPort, originalPorts, originalProtocols := o.Port, o.Ports, o.Protocols
+		defer func() {
+			o.Selector, o.Labels = originalSelector, originalLabels
+			o.Port, o.Ports, o.Protocols = originalPort, originalPorts, originalProtocols
+		}()
+
 		mapping := info.ResourceMapping()
 		if err := o.CanBeExposed(mapping.GroupVersionKind.GroupKind()); err != nil {
 			return err
