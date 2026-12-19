@@ -109,12 +109,12 @@ func (m *qosContainerManagerImpl) Start(ctx context.Context, getNodeAllocatable 
 
 	// update qos cgroup tiers on startup and in periodic intervals
 	// to ensure desired state is in sync with actual state.
-	go wait.Until(func() {
+	go wait.UntilWithContext(context.WithoutCancel(ctx), func(context.Context) {
 		err := m.UpdateCgroups(logger)
 		if err != nil {
 			logger.Info("Failed to reserve QoS requests", "err", err)
 		}
-	}, periodicQOSCgroupUpdateInterval, wait.NeverStop)
+	}, periodicQOSCgroupUpdateInterval)
 
 	return nil
 }

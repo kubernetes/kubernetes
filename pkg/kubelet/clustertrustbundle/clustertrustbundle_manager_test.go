@@ -290,7 +290,7 @@ func testInformerManagerDropCacheFor[T clusterTrustBundle](tCtx ktesting.TContex
 
 	ctbManager, _ := b.informerManagerConstructor(tCtx, informerFactory, 256, 5*time.Minute)
 
-	informerFactory.Start(tCtx.Done())
+	informerFactory.StartWithContext(tCtx)
 	ctbInformer := b.informerGetter(informerFactory)
 	if !cache.WaitForCacheSync(tCtx.Done(), ctbInformer.HasSynced) {
 		t.Fatalf("Timed out waiting for informer to sync")

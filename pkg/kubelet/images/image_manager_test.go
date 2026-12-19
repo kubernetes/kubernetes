@@ -27,6 +27,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -878,7 +879,7 @@ func pullerTestEnv(
 		keyring = &credentialprovider.BasicDockerKeyring{}
 	}
 
-	puller = NewImageManager(fakeRecorder, keyring, fakeRuntime, pullManager, backOff, serialized, maxParallelImagePulls, c.qps, c.burst, fakePodPullingTimeRecorder)
+	puller = NewImageManager(ktesting.Init(t), fakeRecorder, keyring, fakeRuntime, pullManager, backOff, serialized, maxParallelImagePulls, c.qps, c.burst, fakePodPullingTimeRecorder)
 	return
 }
 
@@ -1546,7 +1547,7 @@ func TestEnsureImageExistsWithServiceAccountCoordinates(t *testing.T) {
 			backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
 			backOff.Clock = fakeClock
 
-			puller := NewImageManager(fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
+			puller := NewImageManager(tCtx, fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
 
 			container := &v1.Container{
 				Name:            "container_name",
@@ -1628,7 +1629,7 @@ func TestEnsureImageExistsWithNodeCredentialsOnly(t *testing.T) {
 	backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
 	backOff.Clock = fakeClock
 
-	puller := NewImageManager(fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
+	puller := NewImageManager(tCtx, fakeRecorder, keyring, fakeRuntime, mockPullManager, backOff, true, nil, 0.0, 0, fakePodPullingTimeRecorder)
 
 	container := &v1.Container{
 		Name:            "container_name",
@@ -1660,4 +1661,71 @@ func ensureExistsMetricForLabels(pullPolicy, imagePresentLocally, pullRequired s
 		pullPolicy,
 		pullRequired,
 	)
+}
+
+func TestSerialImagePullerPullImageCancellation(t *testing.T) {
+	ktesting.Init(t).SyncTest("", testSerialImagePullerPullImageCancellation)
+}
+
+func testSerialImagePullerPullImageCancellation(tCtx ktesting.TContext) {
+	cause := errors.New("test-cause")
+	tCtx = tCtx.WithCancel()
+	sip := &serialImagePuller{pullRequests: make(chan *imagePullRequest, maxImagePullRequests)}
+	for range maxImagePullRequests {
+		sip.pullRequests <- &imagePullRequest{}
+	}
+	pullChan := make(chan pullResult, 1)
+	go sip.pullImage(tCtx, kubecontainer.ImageSpec{Image: "image"}, nil, pullChan, nil)
+
+	// pullImage is now blocked on the full queue.
+	tCtx.Wait()
+	tCtx.CancelBecause(cause)
+	tCtx.Wait()
+
+	select {
+	case result := <-pullChan:
+		tCtx.Expect(result.err).To(gomega.MatchError(cause))
+	default:
+		tCtx.Fatal("pullImage did not report a result after context cancellation")
+	}
+}
+
+// unresponsivePuller never delivers a result, like a serial puller whose
+// processor has stopped.
+type unresponsivePuller struct{ imagePuller }
+
+func (unresponsivePuller) pullImage(context.Context, kubecontainer.ImageSpec, []credentialprovider.TrackedAuthConfig, chan<- pullResult, *runtimeapi.PodSandboxConfig) {
+}
+
+func TestEnsureImageExistsCancelledWhilePulling(t *testing.T) {
+	ktesting.Init(t).SyncTest("", testEnsureImageExistsCancelledWhilePulling)
+}
+
+func testEnsureImageExistsCancelledWhilePulling(tCtx ktesting.TContext) {
+	cause := errors.New("test-cause")
+	tCtx = tCtx.WithCancel()
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test_pod", Namespace: "test-ns", UID: "bar"}}
+	c := pullerTestCase{containerImage: "missing_image", policy: v1.PullAlways}
+	puller, _, _, container, _, _ := pullerTestEnv(tCtx, c, true, nil)
+	puller.(*imageManager).puller = unresponsivePuller{}
+	sandboxConfig := &runtimeapi.PodSandboxConfig{Metadata: &runtimeapi.PodSandboxMetadata{Name: pod.Name, Namespace: pod.Namespace, Uid: string(pod.UID)}}
+
+	var msg string
+	var err error
+	done := false
+	go func() {
+		_, msg, err = puller.EnsureImageExists(tCtx, &v1.ObjectReference{}, pod, container.Image, nil, sandboxConfig, "", container.ImagePullPolicy)
+		done = true
+	}()
+
+	// EnsureImageExists is now waiting for the puller.
+	tCtx.Wait()
+	tCtx.CancelBecause(cause)
+	tCtx.Wait()
+
+	if !done {
+		tCtx.Fatal("EnsureImageExists did not return after context cancellation")
+	}
+	tCtx.Expect(err).To(gomega.MatchError(ErrImagePull))
+	tCtx.Expect(msg).To(gomega.ContainSubstring(cause.Error()))
 }

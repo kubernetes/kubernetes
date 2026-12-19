@@ -99,9 +99,9 @@ type serialImagePuller struct {
 	pullRequests chan *imagePullRequest
 }
 
-func newSerialImagePuller(imageService kubecontainer.ImageService) imagePuller {
+func newSerialImagePuller(ctx context.Context, imageService kubecontainer.ImageService) imagePuller {
 	imagePuller := &serialImagePuller{imageService, make(chan *imagePullRequest, maxImagePullRequests)}
-	go wait.Until(imagePuller.processImagePullRequests, time.Second, wait.NeverStop)
+	go wait.UntilWithContext(ctx, imagePuller.processImagePullRequests, time.Second)
 	return imagePuller
 }
 
@@ -116,12 +116,18 @@ type imagePullRequest struct {
 }
 
 func (sip *serialImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
-	sip.pullRequests <- &imagePullRequest{
+	request := &imagePullRequest{
 		ctx:              ctx,
 		spec:             spec,
 		credentials:      credentials,
 		pullChan:         pullChan,
 		podSandboxConfig: podSandboxConfig,
+	}
+	select {
+	case sip.pullRequests <- request:
+	case <-ctx.Done():
+		// The processor may be gone, so report the failure directly.
+		pullChan <- pullResult{err: context.Cause(ctx)}
 	}
 }
 
@@ -154,8 +160,14 @@ func (sip *serialImagePuller) pullSecurityProfile(ctx context.Context, spec kube
 	}
 }
 
-func (sip *serialImagePuller) processImagePullRequests() {
-	for pullRequest := range sip.pullRequests {
+func (sip *serialImagePuller) processImagePullRequests(ctx context.Context) {
+	for {
+		var pullRequest *imagePullRequest
+		select {
+		case <-ctx.Done():
+			return
+		case pullRequest = <-sip.pullRequests:
+		}
 		if pullRequest.pull != nil {
 			pullRequest.pull()
 			continue

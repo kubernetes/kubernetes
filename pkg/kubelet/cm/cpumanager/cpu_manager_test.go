@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1984,5 +1985,42 @@ func TestCPUManagerAddResize(t *testing.T) {
 					testStep.operation, testStep.description, testStep.expDefaultCPUSet, mgr.state.GetDefaultCPUSet())
 			}
 		}
+	}
+}
+
+func TestStartReconcileLoopStopsOnCancel(t *testing.T) {
+	ktesting.Init(t).SyncTest("", testStartReconcileLoopStopsOnCancel)
+}
+
+func testStartReconcileLoopStopsOnCancel(tCtx ktesting.TContext) {
+	tCtx = tCtx.WithCancel()
+
+	mgr := &manager{
+		policy:             &mockPolicy{},
+		reconcilePeriod:    time.Second,
+		lastUpdateState:    state.NewMemoryState(tCtx.Logger()),
+		stateFileDirectory: tCtx.TempDir(),
+	}
+	var calls atomic.Int64
+	activePods := func() []*v1.Pod {
+		calls.Add(1)
+		return nil
+	}
+
+	tCtx.ExpectNoError(mgr.Start(tCtx, activePods, &sourcesReadyStub{}, mockPodStatusProvider{}, mockRuntimeService{}, containermap.NewContainerMap()))
+
+	time.Sleep(5 * time.Second)
+	tCtx.Wait()
+	if calls.Load() == 0 {
+		tCtx.Fatal("reconcile loop did not run")
+	}
+
+	tCtx.Cancel("test is done")
+	tCtx.Wait()
+	stopped := calls.Load()
+	time.Sleep(5 * time.Second)
+	tCtx.Wait()
+	if got := calls.Load(); got != stopped {
+		tCtx.Errorf("reconcile loop kept running after cancellation: %d calls, expected %d", got, stopped)
 	}
 }

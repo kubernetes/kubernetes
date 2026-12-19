@@ -17,6 +17,7 @@ limitations under the License.
 package stats
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -77,9 +78,9 @@ func (s *volumeStatCalculator) SetPod(pod *v1.Pod) {
 // StartOnce starts pod volume calc that will occur periodically in the background until s.StopOnce is called
 func (s *volumeStatCalculator) StartOnce(logger klog.Logger) *volumeStatCalculator {
 	s.startO.Do(func() {
-		go wait.JitterUntil(func() {
+		go wait.JitterUntilWithContext(klog.NewContext(wait.ContextForChannel(s.stopChannel), logger), func(context.Context) {
 			s.calcAndStoreStats(logger)
-		}, s.jitterPeriod, 1.0, true, s.stopChannel)
+		}, s.jitterPeriod, 1.0, true)
 	})
 	return s
 }

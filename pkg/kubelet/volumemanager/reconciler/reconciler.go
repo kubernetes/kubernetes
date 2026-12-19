@@ -27,7 +27,7 @@ func (rc *reconciler) Run(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	rc.reconstructVolumes(logger)
 	logger.Info("Reconciler: start to sync state")
-	wait.Until(func() { rc.reconcile(ctx) }, rc.loopSleepDuration, ctx.Done())
+	wait.UntilWithContext(ctx, rc.reconcile, rc.loopSleepDuration)
 }
 
 func (rc *reconciler) reconcile(ctx context.Context) {

@@ -208,7 +208,7 @@ func NewObjectCache(
 		items:                                    make(map[objectKey]*objectCacheItem),
 	}
 
-	go wait.Until(store.startRecycleIdleWatch, time.Minute, stopCh)
+	go wait.UntilWithContext(klog.NewContext(wait.ContextForChannel(stopCh), store.logger), func(context.Context) { store.startRecycleIdleWatch() }, time.Minute)
 	go store.shutdownWhenStopped(stopCh)
 	return store
 }
@@ -330,6 +330,7 @@ func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
 	if !c.isStopped() {
 		item.restartReflectorIfNeeded()
 	}
+	//nolint:logcheck // No context available here.
 	if err := wait.PollImmediate(10*time.Millisecond, time.Second, item.hasSynced); err != nil {
 		return nil, fmt.Errorf("failed to sync %s cache: %v", c.groupResource.String(), err)
 	}

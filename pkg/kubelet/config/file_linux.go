@@ -19,6 +19,7 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,7 +51,7 @@ func (s *sourceFile) startWatch(logger klog.Logger) {
 	backOff := flowcontrol.NewBackOff(retryPeriod, maxRetryPeriod)
 	backOffID := "watch"
 
-	go wait.Forever(func() {
+	go wait.UntilWithContext(klog.NewContext(context.Background(), logger), func(context.Context) {
 		if backOff.IsInBackOffSinceUpdate(backOffID, time.Now()) {
 			return
 		}

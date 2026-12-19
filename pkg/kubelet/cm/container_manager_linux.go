@@ -715,7 +715,7 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 	}
 	if hasEnsureStateFuncs {
 		// Run ensure state functions every minute.
-		go wait.Until(func() {
+		go wait.UntilWithContext(context.WithoutCancel(ctx), func(context.Context) {
 			for _, cont := range cm.systemContainers {
 				if cont.ensureStateFunc != nil {
 					if err := cont.ensureStateFunc(cont.manager); err != nil {
@@ -723,18 +723,18 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 					}
 				}
 			}
-		}, time.Minute, wait.NeverStop)
+		}, time.Minute)
 
 	}
 
 	if len(cm.periodicTasks) > 0 {
-		go wait.Until(func() {
+		go wait.UntilWithContext(context.WithoutCancel(ctx), func(context.Context) {
 			for _, task := range cm.periodicTasks {
 				if task != nil {
 					task()
 				}
 			}
-		}, 5*time.Minute, wait.NeverStop)
+		}, 5*time.Minute)
 	}
 
 	// Starts device manager.

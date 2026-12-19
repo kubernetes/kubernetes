@@ -43,7 +43,7 @@ const (
 )
 
 // NewManager returns a new token manager.
-func NewManager(c clientset.Interface) *Manager {
+func NewManager(logger klog.Logger, c clientset.Interface) *Manager {
 	// check whether the server supports token requests so we can give a more helpful error message
 	supported := false
 	once := &sync.Once{}
@@ -77,7 +77,7 @@ func NewManager(c clientset.Interface) *Manager {
 		cache: make(map[string]*authenticationv1.TokenRequest),
 		clock: clock.RealClock{},
 	}
-	go wait.Forever(m.cleanup, gcPeriod)
+	go wait.UntilWithContext(klog.NewContext(context.Background(), logger), func(context.Context) { m.cleanup() }, gcPeriod)
 	return m
 }
 

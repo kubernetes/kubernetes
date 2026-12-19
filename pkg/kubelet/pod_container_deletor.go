@@ -48,15 +48,14 @@ func newPodContainerDeletor(logger klog.Logger, runtime kubecontainer.Runtime, c
 	buffer := make(chan kubecontainer.ContainerID, containerDeletorBufferLimit)
 	// Keep the container deletor worker detached from the main kubelet context tree
 	// while still propagating the caller's logger into DeleteContainer calls.
-	deleteCtx := klog.NewContext(context.TODO(), logger)
-	go wait.Until(func() {
+	go wait.UntilWithContext(klog.NewContext(context.TODO(), logger), func(ctx context.Context) {
 		for {
 			id := <-buffer
-			if err := runtime.DeleteContainer(deleteCtx, id); err != nil {
+			if err := runtime.DeleteContainer(ctx, id); err != nil {
 				logger.Info("DeleteContainer returned error", "containerID", id, "err", err)
 			}
 		}
-	}, 0, wait.NeverStop)
+	}, 0)
 
 	return &podContainerDeletor{
 		worker:           buffer,
