@@ -718,6 +718,15 @@ func (nc *Controller) monitorNodeHealth(ctx context.Context) error {
 		var currentReadyCondition *v1.NodeCondition
 		node := nodes[piece].DeepCopy()
 
+		// nodesToRetry is in-memory only, so after a restart a node that is already
+		// not ready would never get MarkPodsNotReady (no True->NotReady transition is
+		// observed), even if the previous instance died partway through marking its pods.
+		if nc.nodeHealthMap.getDeepCopy(node.Name) == nil {
+			if _, ready := controllerutil.GetNodeCondition(&node.Status, v1.NodeReady); ready != nil && ready.Status != v1.ConditionTrue {
+				nc.nodesToRetry.Store(node.Name, struct{}{})
+			}
+		}
+
 		if err := wait.PollImmediate(retrySleepTime, retrySleepTime*scheduler.NodeHealthUpdateRetry, func() (bool, error) {
 			var err error
 			_, observedReadyCondition, currentReadyCondition, err = nc.tryUpdateNodeHealth(ctx, node)

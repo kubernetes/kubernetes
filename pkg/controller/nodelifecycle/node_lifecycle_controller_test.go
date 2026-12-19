@@ -866,6 +866,11 @@ func TestPodStatusChange(t *testing.T) {
 		},
 	}
 
+	// The pod is already NotReady, as it would be after the node first became unreachable,
+	// so that only the eviction status update (with a reason) is observed.
+	notReadyPod := testutil.NewPod("pod0", "node0")
+	notReadyPod.Status.Conditions[0].Status = v1.ConditionFalse
+
 	// Node created long time ago, node controller posted Unknown for a long period of time.
 	table := []struct {
 		fakeNodeHandler     *testutil.FakeNodeHandler
@@ -922,7 +927,7 @@ func TestPodStatusChange(t *testing.T) {
 						},
 					},
 				},
-				Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*testutil.NewPod("pod0", "node0")}}),
+				Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*notReadyPod}}),
 			},
 			timeToPass: 60 * time.Minute,
 			newNodeStatus: v1.NodeStatus{
@@ -2171,6 +2176,79 @@ func TestMonitorNodeHealthMarkPodsNotReady(t *testing.T) {
 		if podStatusUpdated != item.expectedPodStatusUpdate {
 			t.Errorf("Case[%d] expect pod status updated to be %v, but got %v", i, item.expectedPodStatusUpdate, podStatusUpdated)
 		}
+	}
+}
+
+// TestMonitorNodeHealthMarkPodsNotReadyAfterControllerRestart verifies that a
+// freshly started controller marks pods NotReady on nodes that are already not
+// ready, e.g. when the previous instance exited partway through marking them.
+func TestMonitorNodeHealthMarkPodsNotReadyAfterControllerRestart(t *testing.T) {
+	fakeNow := metav1.Date(2015, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name                    string
+		readyStatus             v1.ConditionStatus
+		expectedPodStatusUpdate bool
+	}{
+		{name: "node already NotReady", readyStatus: v1.ConditionFalse, expectedPodStatusUpdate: true},
+		{name: "node already Unknown", readyStatus: v1.ConditionUnknown, expectedPodStatusUpdate: true},
+		{name: "node Ready", readyStatus: v1.ConditionTrue, expectedPodStatusUpdate: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeNodeHandler := &testutil.FakeNodeHandler{
+				Existing: []*v1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              "node0",
+							CreationTimestamp: metav1.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC),
+						},
+						Status: v1.NodeStatus{
+							Conditions: []v1.NodeCondition{
+								{
+									Type:               v1.NodeReady,
+									Status:             tc.readyStatus,
+									LastHeartbeatTime:  fakeNow,
+									LastTransitionTime: fakeNow,
+								},
+							},
+						},
+					},
+				},
+				Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*testutil.NewPod("pod0", "node0")}}),
+			}
+
+			tCtx := ktesting.Init(t)
+			nodeController, _ := newNodeLifecycleControllerFromClient(
+				tCtx,
+				fakeNodeHandler,
+				testRateLimiterQPS,
+				testRateLimiterQPS,
+				testLargeClusterThreshold,
+				testUnhealthyThreshold,
+				testNodeMonitorGracePeriod,
+				testNodeStartupGracePeriod,
+				testNodeMonitorPeriod,
+			)
+			nodeController.now = func() metav1.Time { return fakeNow }
+			nodeController.recorder = testutil.NewFakeRecorder()
+			nodeController.getPodsAssignedToNode = fakeGetPodsAssignedToNode(fakeNodeHandler.Clientset)
+			if err := nodeController.syncNodeStore(fakeNodeHandler); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// First monitor pass of a new controller instance: nodeHealthMap is empty.
+			if err := nodeController.monitorNodeHealth(tCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			podStatusUpdated := false
+			for _, action := range fakeNodeHandler.Actions() {
+				if action.GetVerb() == "update" && action.GetResource().Resource == "pods" && action.GetSubresource() == "status" {
+					podStatusUpdated = true
+				}
+			}
+			if podStatusUpdated != tc.expectedPodStatusUpdate {
+				t.Errorf("expected pod status updated to be %v, but got %v", tc.expectedPodStatusUpdate, podStatusUpdated)
+			}
+		})
 	}
 }
 
@@ -3506,6 +3584,9 @@ func TestTaintsNodeByCondition(t *testing.T) {
 
 func TestNodeEventGeneration(t *testing.T) {
 	fakeNow := metav1.Date(2016, 9, 10, 12, 0, 0, 0, time.UTC)
+	// Already NotReady, so that marking pods NotReady does not emit extra pod events.
+	notReadyPod := testutil.NewPod("pod0", "node0")
+	notReadyPod.Status.Conditions[0].Status = v1.ConditionFalse
 	fakeNodeHandler := &testutil.FakeNodeHandler{
 		Existing: []*v1.Node{
 			{
@@ -3526,7 +3607,7 @@ func TestNodeEventGeneration(t *testing.T) {
 				},
 			},
 		},
-		Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*testutil.NewPod("pod0", "node0")}}),
+		Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*notReadyPod}}),
 	}
 
 	tCtx := ktesting.Init(t)
