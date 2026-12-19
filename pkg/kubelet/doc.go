@@ -16,4 +16,10 @@ limitations under the License.
 
 // Package kubelet is the package that contains the libraries that drive the Kubelet binary.
 // The kubelet is responsible for node level pod management.  It runs on each worker in the cluster.
+//
+// The kubelet cannot guarantee progress when the node is starved of resources.
+// I/O contention can delay volume operations and disk usage accounting, and
+// memory exhaustion can cause the operating system to kill the kubelet before
+// eviction completes. Operators should monitor node resource pressure and
+// reserve resources for system processes.
 package kubelet
