@@ -1730,3 +1730,21 @@ func TestCalculatePoolStatus_CounterSnapshots(t *testing.T) {
 		})
 	}
 }
+
+func TestCalculatePoolStatus_EquivalentPartitionCosts(t *testing.T) {
+	const driver = "test.example.com"
+	counters := makePartitionCounterSlice("counters", driver, "pool-0", "node-0", 2)
+	counters.Spec.PartitionTypeAttribute = nil
+	devices := makePartitionDeviceSlice("devices", driver, "pool-0", "node-0", 2)
+	devices.Spec.Devices = []resourcev1.Device{
+		partitionSliceDevice("half-0", "Half", "40Gi"),
+		partitionSliceDevice("half-1", "Half", "42949672960"),
+	}
+	pool := requireSinglePool(t, runCalculatePoolStatus(t, makeRequest(driver), []*resourcev1.ResourceSlice{counters, devices}, nil))
+	if pool.ValidationError != nil {
+		t.Fatalf("equal counter costs (40Gi and 42949672960) rejected: %s", *pool.ValidationError)
+	}
+	if len(pool.PartitionSummary) != 1 || pool.PartitionSummary[0].Type != "Half" || ptr.Deref(pool.PartitionSummary[0].Total, 0) != 2 || ptr.Deref(pool.PartitionSummary[0].Allocatable, 0) != 2 {
+		t.Errorf("expected two allocatable Half partitions, got %+v", pool.PartitionSummary)
+	}
+}
