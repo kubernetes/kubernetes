@@ -52,6 +52,7 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/metrics"
 	"k8s.io/kubernetes/pkg/proxy/runner"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
+	"k8s.io/kubernetes/pkg/proxy/util/nfacct"
 	proxyutiltest "k8s.io/kubernetes/pkg/proxy/util/testing"
 	netutils "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
@@ -119,6 +120,7 @@ func NewFakeProxier(ipt utiliptables.Interface) *Proxier {
 		iptables:                 ipt,
 		masqueradeMark:           "0x4000",
 		conntrack:                conntrack.NewFake(),
+		nfacct:                   nfacct.NewFake(),
 		localDetector:            detectLocal,
 		nodeName:                 testNodeName,
 		serviceHealthServer:      healthcheck.NewFakeServiceHealthServer(),
@@ -133,10 +135,6 @@ func NewFakeProxier(ipt utiliptables.Interface) *Proxier {
 		localhostNodePorts:       true,
 		nodePortAddresses:        proxyutil.NewNodePortAddresses(ipfamily, nil),
 		networkInterfacer:        networkInterfacer,
-		nfAcctCounters: map[string]bool{
-			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: true,
-			metrics.LocalhostNodePortAcceptedNFAcctCounter:     true,
-		},
 	}
 	p.setInitialized(true)
 	p.syncRunner = runner.NewBoundedFrequencyRunner("test-sync-runner", p.syncProxyRules, 0, 30*time.Second, time.Minute)
@@ -410,7 +408,7 @@ func countRules(logger klog.Logger, tableName utiliptables.Table, ruleData strin
 }
 
 func countRulesFromMetric(logger klog.Logger, tableName utiliptables.Table, ipFamily string) int {
-	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.IPTablesRulesTotal.WithLabelValues(string(tableName), ipFamily))
+	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.SyncProxyRulesIPTablesTotal.WithLabelValues(string(tableName), ipFamily))
 	if err != nil {
 		logger.Error(err, "metrics are not registered?")
 		return -1
@@ -419,7 +417,7 @@ func countRulesFromMetric(logger klog.Logger, tableName utiliptables.Table, ipFa
 }
 
 func countRulesFromLastSyncMetric(logger klog.Logger, tableName utiliptables.Table, ipFamily string) int {
-	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.IPTablesRulesLastSync.WithLabelValues(string(tableName), ipFamily))
+	numRulesFloat, err := testutil.GetGaugeMetricValue(metrics.SyncProxyRulesIPTablesLast.WithLabelValues(string(tableName), ipFamily))
 	if err != nil {
 		logger.Error(err, "metrics are not registered?")
 		return -1
@@ -2555,30 +2553,24 @@ func TestDropInvalidRule(t *testing.T) {
 	`)
 
 	testCases := []struct {
-		nfacctEnsured  bool
-		tcpLiberal     bool
-		dropRule       string
-		nfAcctCounters map[string]bool
+		nfacctEnsured bool
+		tcpLiberal    bool
+		dropRule      string
 	}{
 		{
-			nfacctEnsured:  false,
-			tcpLiberal:     false,
-			nfAcctCounters: map[string]bool{},
-			dropRule:       "-A KUBE-FORWARD -m conntrack --ctstate INVALID -j DROP",
+			nfacctEnsured: false,
+			tcpLiberal:    false,
+			dropRule:      "-A KUBE-FORWARD -m conntrack --ctstate INVALID -j DROP",
 		},
 		{
 			nfacctEnsured: true,
 			tcpLiberal:    false,
-			nfAcctCounters: map[string]bool{
-				metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: true,
-			},
-			dropRule: fmt.Sprintf("-A KUBE-FORWARD -m conntrack --ctstate INVALID -m nfacct --nfacct-name %s -j DROP", metrics.IPTablesCTStateInvalidDroppedNFAcctCounter),
+			dropRule:      fmt.Sprintf("-A KUBE-FORWARD -m conntrack --ctstate INVALID -m nfacct --nfacct-name %s -j DROP", ctStateInvalidDroppedPacketsCounter),
 		},
 		{
-			nfacctEnsured:  false,
-			tcpLiberal:     true,
-			nfAcctCounters: map[string]bool{},
-			dropRule:       "",
+			nfacctEnsured: false,
+			tcpLiberal:    true,
+			dropRule:      "",
 		},
 	}
 	for _, tc := range testCases {
@@ -2586,7 +2578,9 @@ func TestDropInvalidRule(t *testing.T) {
 			ipt := iptablestest.NewFake()
 			fp := NewFakeProxier(ipt)
 			fp.conntrackTCPLiberal = tc.tcpLiberal
-			fp.nfAcctCounters = tc.nfAcctCounters
+			if !tc.nfacctEnsured {
+				fp.nfacct = nil
+			}
 			fp.syncProxyRules()
 
 			expected := tc.dropRule + kubeForwardChainRules
@@ -6246,7 +6240,7 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	if fp.needFullSync {
 		t.Fatalf("Proxier unexpectedly already needs a full sync?")
 	}
-	partialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.IPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
+	partialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.SyncProxyRulesIPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
 	if err != nil {
 		t.Fatalf("Could not get partial restore failures metric: %v", err)
 	}
@@ -6280,7 +6274,7 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	if !fp.needFullSync {
 		t.Errorf("Proxier did not fail on previous partial resync?")
 	}
-	updatedPartialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.IPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
+	updatedPartialRestoreFailures, err := testutil.GetCounterMetricValue(metrics.SyncProxyRulesIPTablesPartialRestoreFailuresTotal.WithLabelValues(string(fp.ipFamily)))
 	if err != nil {
 		t.Errorf("Could not get partial restore failures metric: %v", err)
 	}

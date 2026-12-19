@@ -90,7 +90,7 @@ func (ect *EndpointsChangeTracker) EndpointSliceUpdate(endpointSlice *discovery.
 		return false
 	}
 
-	metrics.EndpointChangesTotal.Inc()
+	metrics.SyncProxyRulesEndpointChangesTotal.Inc()
 
 	ect.lock.Lock()
 	defer ect.lock.Unlock()
@@ -98,7 +98,7 @@ func (ect *EndpointsChangeTracker) EndpointSliceUpdate(endpointSlice *discovery.
 	changeNeeded := ect.endpointSliceCache.updatePending(endpointSlice, removeSlice)
 
 	if changeNeeded {
-		metrics.EndpointChangesPending.Inc()
+		metrics.SyncProxyRulesEndpointChangesPending.Inc()
 		// In case of Endpoints deletion, the LastChangeTriggerTime annotation is
 		// by-definition coming from the time of last update, which is not what
 		// we want to measure. So we simply ignore it in this cases.
@@ -118,7 +118,7 @@ func (ect *EndpointsChangeTracker) EndpointSliceUpdate(endpointSlice *discovery.
 // checkoutChanges returns a map of pending endpointsChanges and marks them as
 // applied.
 func (ect *EndpointsChangeTracker) checkoutChanges() map[types.NamespacedName]*endpointsChange {
-	metrics.EndpointChangesPending.Set(0)
+	metrics.SyncProxyRulesEndpointChangesPending.Set(0)
 
 	return ect.endpointSliceCache.checkoutChanges()
 }

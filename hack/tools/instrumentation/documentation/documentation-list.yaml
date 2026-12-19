@@ -5202,7 +5202,7 @@
     endpoint: /metrics
 - name: conntrack_reconciler_sync_duration_seconds
   subsystem: kubeproxy
-  help: ReconcileConntrackFlowsLatency latency in seconds
+  help: Conntrack reconciler sync latency in seconds
   type: Histogram
   stabilityLevel: ALPHA
   labels:
@@ -5227,7 +5227,7 @@
   - component: kube-proxy
     endpoint: /metrics
 - name: kubeproxy_iptables_ct_state_invalid_dropped_packets_total
-  help: packets dropped by iptables to work around conntrack problems
+  help: Packets dropped by iptables to work around conntrack problems
   type: Custom
   stabilityLevel: ALPHA
   componentEndpoints:

@@ -322,11 +322,11 @@ func TestCleanStaleEntries(t *testing.T) {
 		},
 	)
 
-	legacyregistry.MustRegister(metrics.ReconcileConntrackFlowsDeletedEntriesTotal)
+	legacyregistry.MustRegister(metrics.ConntrackReconcilerDeletedEntriesTotal)
 	CleanStaleEntries(ct, testIPFamily, svcPortMap, endpointsMap, nil)
 	actualEntries, _ := ct.ListEntries(ipFamilyMap[testIPFamily])
 
-	metricCount, err := testutil.GetCounterMetricValue(metrics.ReconcileConntrackFlowsDeletedEntriesTotal.WithLabelValues(string(testIPFamily)))
+	metricCount, err := testutil.GetCounterMetricValue(metrics.ConntrackReconcilerDeletedEntriesTotal.WithLabelValues(string(testIPFamily)))
 	require.NoError(t, err)
 	require.Equal(t, int(metricCount), len(entriesBeforeCleanup)-len(entriesAfterCleanup))
 

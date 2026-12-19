@@ -20,6 +20,9 @@ package util
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -28,3 +31,21 @@ import (
 
 var MaxAttemptsEINTR = wait.Backoff{Steps: 5}
 var ShouldRetryOnEINTR = func(err error) bool { return errors.Is(err, unix.EINTR) }
+
+// CheckKernelIPv6 checks that IPv6 is enabled at the kernel level. This does not imply
+// that IPv6 is actually in use on the host, or that the host has IPv6 routing, but if
+// this returns an error then it is likely that attempts to configure IPv6 addresses,
+// routing, or iptables/nftables rules will fail.
+func CheckKernelIPv6() error {
+	// Check that the kernel was booted with IPv6 support
+	if _, err := os.Stat("/proc/net/if_inet6"); err != nil {
+		return fmt.Errorf("no kernel support for IPv6")
+	}
+
+	// Also check that it hasn't been runtime-disabled
+	content, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6")
+	if err == nil && strings.TrimSpace(string(content)) == "1" {
+		return fmt.Errorf("kernel IPv6 support is disabled")
+	}
+	return nil
+}
