@@ -184,6 +184,7 @@ var _ = sigDescribe(feature.Windows, "Eviction", framework.WithSerial(), framewo
 
 		framework.Logf("Waiting for pod2 to be evicted")
 
+		var evictionAnnotations map[string]string
 		gomega.Eventually(ctx, func() error {
 			// Get updated node info
 			node, err = f.ClientSet.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
@@ -211,8 +212,9 @@ var _ = sigDescribe(feature.Windows, "Eviction", framework.WithSerial(), framewo
 			evicted := false
 			for _, e := range events.Items {
 				if e.Reason == "Evicted" {
-					if e.InvolvedObject.Name == pod2.Name {
+					if e.InvolvedObject.UID == pod2.UID {
 						framework.Logf("Eviction event for pod2: %q", e.Message)
+						evictionAnnotations = e.Annotations
 						evicted = true
 					} else {
 						framework.Logf("Eviction event for other pod %q: %q", e.InvolvedObject.Name, e.Message)
@@ -235,6 +237,14 @@ var _ = sigDescribe(feature.Windows, "Eviction", framework.WithSerial(), framewo
 		// wait for node.kubernetes.io/memory-pressure=NoSchedule to be removed so other tests can run
 		err = e2enode.WaitForAllNodesSchedulable(ctx, f.ClientSet, 10*time.Minute)
 		framework.ExpectNoError(err)
+
+		ginkgo.By("Checking the memory usage attributed to the evicted container")
+		container := pod2.Spec.Containers[0]
+		gomega.Expect(evictionAnnotations["starved_resource"]).To(gomega.Equal(string(v1.ResourceMemory)))
+		gomega.Expect(evictionAnnotations["offending_containers"]).To(gomega.Equal(container.Name))
+		usage, err := resource.ParseQuantity(evictionAnnotations["offending_containers_usage"])
+		framework.ExpectNoError(err, "parsing the memory usage in the eviction event")
+		gomega.Expect(usage.Cmp(container.Resources.Requests[v1.ResourceMemory])).To(gomega.Equal(1))
 	})
 })
 
