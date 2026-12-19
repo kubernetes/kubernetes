@@ -28,9 +28,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	noopoteltrace "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/ktesting"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	"k8s.io/kubernetes/pkg/features"
@@ -451,6 +456,79 @@ func TestDetectImagesWithRemovedImages(t *testing.T) {
 	_, err = manager.detectImages(ctx, time.Now())
 	require.NoError(t, err)
 	assert.Equal(0, manager.imageRecordsLen())
+}
+
+// containerStatusRuntime returns statusErr for the containers in gone and a
+// status with an image volume mount for every other container.
+type containerStatusRuntime struct {
+	*containertest.FakeRuntime
+	gone      sets.Set[string]
+	statusErr error
+	mount     string
+	lookedUp  []string
+}
+
+func (r *containerStatusRuntime) GetContainerStatus(_ context.Context, _ types.UID, id container.ContainerID) (*container.Status, error) {
+	r.lookedUp = append(r.lookedUp, id.ID)
+	if r.gone.Has(id.ID) {
+		return nil, fmt.Errorf("runtime container status: %w", r.statusErr)
+	}
+	return &container.Status{
+		Mounts: []container.Mount{{Image: &runtimeapi.ImageSpec{Image: r.mount}}},
+	}, nil
+}
+
+func TestDetectImagesContainerRemovedDuringScan(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		statusErr error
+		wantErr   bool
+	}{
+		{
+			name:      "not found is skipped",
+			statusErr: grpcstatus.Error(codes.NotFound, "container not found"),
+		},
+		{
+			name:      "other errors fail the scan",
+			statusErr: grpcstatus.Error(codes.Unavailable, "runtime unavailable"),
+			wantErr:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := ktesting.Init(t)
+			manager, fakeRuntime := newRealImageGCManager(ImageGCPolicy{}, statstest.NewMockProvider(t))
+			runtime := &containerStatusRuntime{
+				FakeRuntime: fakeRuntime,
+				gone:        sets.New("container-1"),
+				statusErr:   tc.statusErr,
+				mount:       imageID(3),
+			}
+			manager.runtime = runtime
+			fakeRuntime.ImageList = []container.Image{
+				makeImage(1, 1024),
+				makeImage(2, 1024),
+				makeImage(3, 1024),
+			}
+			fakeRuntime.AllPodList = []*containertest.FakePod{
+				{Pod: &container.Pod{
+					Containers: []*container.Container{
+						makeContainer(1),
+						makeContainer(2),
+					},
+				}},
+			}
+
+			imagesInUse, err := manager.detectImages(ctx, zero)
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.statusErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"container-1", "container-2"}, runtime.lookedUp)
+			assert.True(t, imagesInUse.HasAll(imageID(2), imageID(3)), "images in use: %v", sets.List(imagesInUse))
+			assert.Equal(t, 3, manager.imageRecordsLen())
+		})
+	}
 }
 
 func TestFreeSpaceImagesInUseContainersAreIgnored(t *testing.T) {
