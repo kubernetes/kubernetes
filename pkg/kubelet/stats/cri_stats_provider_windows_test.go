@@ -67,11 +67,13 @@ func (s fakeNetworkStatsProvider) GetHNSEndpointStats(endpointName string) (*hns
 		for _, stat := range c.hcsStats {
 			if endpointName == stat.InstanceId {
 				eps = hnslib.HNSEndpointStats{
-					EndpointID:      stat.EndpointId,
-					BytesSent:       stat.BytesSent,
-					BytesReceived:   stat.BytesReceived,
-					PacketsReceived: stat.PacketsReceived,
-					PacketsSent:     stat.PacketsSent,
+					EndpointID:             stat.EndpointId,
+					BytesSent:              stat.BytesSent,
+					BytesReceived:          stat.BytesReceived,
+					PacketsReceived:        stat.PacketsReceived,
+					PacketsSent:            stat.PacketsSent,
+					DroppedPacketsIncoming: stat.DroppedPacketsIncoming,
+					DroppedPacketsOutgoing: stat.DroppedPacketsOutgoing,
 				}
 			}
 		}
@@ -126,10 +128,12 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 							ID: "c1",
 						}, hcsStats: []fakeNetworkStats{
 							{
-								BytesReceived: 1,
-								BytesSent:     10,
-								EndpointId:    "test",
-								InstanceId:    "test",
+								BytesReceived:          1,
+								BytesSent:              10,
+								DroppedPacketsIncoming: 5,
+								DroppedPacketsOutgoing: 2,
+								EndpointId:             "test",
+								InstanceId:             "test",
 							},
 						},
 					},
@@ -151,31 +155,38 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 				"c1": {
 					Time: v1.NewTime(fakeClock.Now()),
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test",
-						RxBytes: ptr.To[uint64](1),
-						TxBytes: ptr.To[uint64](10),
+						Name:      "test",
+						RxBytes:   ptr.To[uint64](1),
+						RxDropped: ptr.To[uint64](5),
+						TxBytes:   ptr.To[uint64](10),
+						TxDropped: ptr.To[uint64](2),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test",
-							RxBytes: ptr.To[uint64](1),
-
-							TxBytes: ptr.To[uint64](10),
+							Name:      "test",
+							RxBytes:   ptr.To[uint64](1),
+							RxDropped: ptr.To[uint64](5),
+							TxBytes:   ptr.To[uint64](10),
+							TxDropped: ptr.To[uint64](2),
 						},
 					},
 				},
 				"c2": {
 					Time: v1.Time{},
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test2",
-						RxBytes: ptr.To[uint64](2),
-						TxBytes: ptr.To[uint64](20),
+						Name:      "test2",
+						RxBytes:   ptr.To[uint64](2),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](20),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test2",
-							RxBytes: ptr.To[uint64](2),
-							TxBytes: ptr.To[uint64](20),
+							Name:      "test2",
+							RxBytes:   ptr.To[uint64](2),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](20),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
@@ -228,46 +239,57 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 				"c1": {
 					Time: v1.NewTime(fakeClock.Now()),
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test",
-						RxBytes: ptr.To[uint64](1),
-						TxBytes: ptr.To[uint64](10),
+						Name:      "test",
+						RxBytes:   ptr.To[uint64](1),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](10),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test",
-							RxBytes: ptr.To[uint64](1),
-
-							TxBytes: ptr.To[uint64](10),
+							Name:      "test",
+							RxBytes:   ptr.To[uint64](1),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](10),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
 				"c2": {
 					Time: v1.Time{},
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test2",
-						RxBytes: ptr.To[uint64](2),
-						TxBytes: ptr.To[uint64](20),
+						Name:      "test2",
+						RxBytes:   ptr.To[uint64](2),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](20),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test2",
-							RxBytes: ptr.To[uint64](2),
-							TxBytes: ptr.To[uint64](20),
+							Name:      "test2",
+							RxBytes:   ptr.To[uint64](2),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](20),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
 				"c3": {
 					Time: v1.Time{},
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test2",
-						RxBytes: ptr.To[uint64](2),
-						TxBytes: ptr.To[uint64](20),
+						Name:      "test2",
+						RxBytes:   ptr.To[uint64](2),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](20),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test2",
-							RxBytes: ptr.To[uint64](2),
-							TxBytes: ptr.To[uint64](20),
+							Name:      "test2",
+							RxBytes:   ptr.To[uint64](2),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](20),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
@@ -314,31 +336,38 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 				"c1": {
 					Time: v1.NewTime(fakeClock.Now()),
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test",
-						RxBytes: ptr.To[uint64](1),
-						TxBytes: ptr.To[uint64](10),
+						Name:      "test",
+						RxBytes:   ptr.To[uint64](1),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](10),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test",
-							RxBytes: ptr.To[uint64](1),
-
-							TxBytes: ptr.To[uint64](10),
+							Name:      "test",
+							RxBytes:   ptr.To[uint64](1),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](10),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
 				"c2": {
 					Time: v1.Time{},
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test2",
-						RxBytes: ptr.To[uint64](2),
-						TxBytes: ptr.To[uint64](20),
+						Name:      "test2",
+						RxBytes:   ptr.To[uint64](2),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](20),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test2",
-							RxBytes: ptr.To[uint64](2),
-							TxBytes: ptr.To[uint64](20),
+							Name:      "test2",
+							RxBytes:   ptr.To[uint64](2),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](20),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
@@ -385,37 +414,45 @@ func Test_criStatsProvider_listContainerNetworkStats(t *testing.T) {
 				"c1": {
 					Time: v1.NewTime(fakeClock.Now()),
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test",
-						RxBytes: ptr.To[uint64](1),
-						TxBytes: ptr.To[uint64](10),
+						Name:      "test",
+						RxBytes:   ptr.To[uint64](1),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](10),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test",
-							RxBytes: ptr.To[uint64](1),
-
-							TxBytes: ptr.To[uint64](10),
+							Name:      "test",
+							RxBytes:   ptr.To[uint64](1),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](10),
+							TxDropped: ptr.To[uint64](0),
 						},
 						{
-							Name:    "test3",
-							RxBytes: ptr.To[uint64](3),
-
-							TxBytes: ptr.To[uint64](30),
+							Name:      "test3",
+							RxBytes:   ptr.To[uint64](3),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](30),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
 				"c2": {
 					Time: v1.Time{},
 					InterfaceStats: statsapi.InterfaceStats{
-						Name:    "test2",
-						RxBytes: ptr.To[uint64](2),
-						TxBytes: ptr.To[uint64](20),
+						Name:      "test2",
+						RxBytes:   ptr.To[uint64](2),
+						RxDropped: ptr.To[uint64](0),
+						TxBytes:   ptr.To[uint64](20),
+						TxDropped: ptr.To[uint64](0),
 					},
 					Interfaces: []statsapi.InterfaceStats{
 						{
-							Name:    "test2",
-							RxBytes: ptr.To[uint64](2),
-							TxBytes: ptr.To[uint64](20),
+							Name:      "test2",
+							RxBytes:   ptr.To[uint64](2),
+							RxDropped: ptr.To[uint64](0),
+							TxBytes:   ptr.To[uint64](20),
+							TxDropped: ptr.To[uint64](0),
 						},
 					},
 				},
@@ -744,5 +781,99 @@ func TestAddCRIPodNetworkStatsWindows(t *testing.T) {
 			addCRIPodNetworkStats(ps, tc.stats)
 			assert.Equal(t, tc.want, ps.Network)
 		})
+	}
+}
+
+func Test_criInterfaceToWinSummary_droppedCounters(t *testing.T) {
+	tests := []struct {
+		name     string
+		criIface *runtimeapi.WindowsNetworkInterfaceUsage
+		want     statsapi.InterfaceStats
+	}{
+		{
+			name:     "nil interface returns empty stats",
+			criIface: nil,
+			want:     statsapi.InterfaceStats{},
+		},
+		{
+			name: "populated dropped counters",
+			criIface: &runtimeapi.WindowsNetworkInterfaceUsage{
+				Name:             "eth0",
+				RxBytes:          &runtimeapi.UInt64Value{Value: 1000},
+				RxPacketsDropped: &runtimeapi.UInt64Value{Value: 7},
+				TxBytes:          &runtimeapi.UInt64Value{Value: 2000},
+				TxPacketsDropped: &runtimeapi.UInt64Value{Value: 3},
+			},
+			want: statsapi.InterfaceStats{
+				Name:      "eth0",
+				RxBytes:   ptr.To[uint64](1000),
+				RxDropped: ptr.To[uint64](7),
+				TxBytes:   ptr.To[uint64](2000),
+				TxDropped: ptr.To[uint64](3),
+			},
+		},
+		{
+			name: "nil dropped counters stay nil",
+			criIface: &runtimeapi.WindowsNetworkInterfaceUsage{
+				Name:    "eth0",
+				RxBytes: &runtimeapi.UInt64Value{Value: 100},
+				TxBytes: &runtimeapi.UInt64Value{Value: 200},
+			},
+			want: statsapi.InterfaceStats{
+				Name:    "eth0",
+				RxBytes: ptr.To[uint64](100),
+				TxBytes: ptr.To[uint64](200),
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := criInterfaceToWinSummary(tc.criIface)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("criInterfaceToWinSummary() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func Test_addCRIPodNetworkStats_droppedCounters(t *testing.T) {
+	ps := &statsapi.PodStats{}
+	criPodStat := &runtimeapi.PodSandboxStats{
+		Windows: &runtimeapi.WindowsPodSandboxStats{
+			Network: &runtimeapi.WindowsNetworkUsage{
+				Timestamp: 1000,
+				DefaultInterface: &runtimeapi.WindowsNetworkInterfaceUsage{
+					Name:             "eth0",
+					RxBytes:          &runtimeapi.UInt64Value{Value: 10},
+					RxPacketsDropped: &runtimeapi.UInt64Value{Value: 2},
+					TxBytes:          &runtimeapi.UInt64Value{Value: 20},
+					TxPacketsDropped: &runtimeapi.UInt64Value{Value: 4},
+				},
+				Interfaces: []*runtimeapi.WindowsNetworkInterfaceUsage{
+					{
+						Name:             "eth0",
+						RxBytes:          &runtimeapi.UInt64Value{Value: 10},
+						RxPacketsDropped: &runtimeapi.UInt64Value{Value: 2},
+						TxBytes:          &runtimeapi.UInt64Value{Value: 20},
+						TxPacketsDropped: &runtimeapi.UInt64Value{Value: 4},
+					},
+					{
+						Name:             "eth1",
+						RxBytes:          &runtimeapi.UInt64Value{Value: 30},
+						RxPacketsDropped: &runtimeapi.UInt64Value{Value: 1},
+					},
+				},
+			},
+		},
+	}
+	addCRIPodNetworkStats(ps, criPodStat)
+	if ps.Network == nil {
+		t.Fatal("addCRIPodNetworkStats() left ps.Network nil")
+	}
+	assert.Equal(t, ptr.To[uint64](2), ps.Network.InterfaceStats.RxDropped)
+	assert.Equal(t, ptr.To[uint64](4), ps.Network.InterfaceStats.TxDropped)
+	if assert.Len(t, ps.Network.Interfaces, 2) {
+		assert.Equal(t, ptr.To[uint64](1), ps.Network.Interfaces[1].RxDropped)
+		assert.Nil(t, ps.Network.Interfaces[1].TxDropped)
 	}
 }
