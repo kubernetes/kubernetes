@@ -19,11 +19,22 @@ package env
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
 
-// ParseEnv implements a strict parser for environment files using a subset of POSIX shell syntax.
+// ParseEnv opens envFilePath and parses key using ParseEnvFromReader.
+func ParseEnv(envFilePath, key string) (string, bool, error) {
+	file, err := os.Open(envFilePath)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to open environment variable file %q: %w", envFilePath, err)
+	}
+	defer func() { _ = file.Close() }()
+	return ParseEnvFromReader(file, envFilePath, key)
+}
+
+// ParseEnvFromReader implements a strict parser for environment files using a subset of POSIX shell syntax.
 // The parser enforces that all variable values must be enclosed in single quotes.
 //
 // Supported format:
@@ -38,16 +49,11 @@ import (
 //   - Whitespace after '=' followed by nothing or a comment assigns an empty string (e.g., VAR= # comment)
 //   - Any other content after that whitespace is invalid (e.g., VAR= 'value' is rejected)
 //
-// The returned bool reports whether the key was present, which distinguishes a
-// key with an empty value from a key that is absent.
-func ParseEnv(envFilePath, key string) (string, bool, error) {
-	file, err := os.Open(envFilePath)
-	if err != nil {
-		return "", false, fmt.Errorf("failed to open environment variable file %q: %w", envFilePath, err)
-	}
-	defer func() { _ = file.Close() }()
-
-	scanner := bufio.NewScanner(file)
+// envFilePath is used only for error messages. The returned bool reports whether
+// the key was present, which distinguishes a key with an empty value from a key
+// that is absent.
+func ParseEnvFromReader(r io.Reader, envFilePath, key string) (string, bool, error) {
+	scanner := bufio.NewScanner(r)
 	lineNum := 0
 
 	for scanner.Scan() {
