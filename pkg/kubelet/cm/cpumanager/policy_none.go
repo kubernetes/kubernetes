@@ -52,7 +52,7 @@ func (p *nonePolicy) Start(logger klog.Logger, _ state.State) error {
 	return nil
 }
 
-func (p *nonePolicy) Allocate(_ klog.Logger, _ state.State, _ *v1.Pod, _ *v1.Container, _ lifecycle.Operation) error {
+func (p *nonePolicy) Allocate(_ klog.Logger, _ state.State, _ *v1.Pod, _ *v1.Container, _ lifecycle.Operation, _ bool) error {
 	return nil
 }
 

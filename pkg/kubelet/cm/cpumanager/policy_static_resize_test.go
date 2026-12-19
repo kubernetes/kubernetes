@@ -1008,7 +1008,7 @@ func runStaticPolicyTestCaseWithInPlacePodVerticalScalingExclusiveCPUs(t *testin
 	}
 
 	container := &testCase.pod.Spec.Containers[0]
-	err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation)
+	err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation, false)
 	if !reflect.DeepEqual(err, testCase.expErr) {
 		t.Errorf("StaticPolicy Allocate() error (%v). expected add error: %q but got: %q",
 			testCase.description, testCase.expErr, err)
@@ -1579,7 +1579,7 @@ func TestStaticPolicyPodResizeCPUsSingleContainerPod(t *testing.T) {
 
 			// allocate
 			for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
-				err := policy.Allocate(logger, stConsistent, pod, &container, lifecycle.AddOperation)
+				err := policy.Allocate(logger, stConsistent, pod, &container, lifecycle.AddOperation, false)
 				if err != nil {
 					t.Errorf("StaticPolicy Allocate() error (%v). expected no error but got %v",
 						testCase.description, err)
@@ -1615,7 +1615,7 @@ func TestStaticPolicyPodResizeCPUsSingleContainerPod(t *testing.T) {
 					defaultCPUSet: testCase.stDefaultCPUSetInconsistent,
 				}
 				for _, container := range append(podResized.Spec.InitContainers, podResized.Spec.Containers...) {
-					err := policy.Allocate(logger, stInconsistent, podResized, &container, lifecycle.UpdateOperation)
+					err := policy.Allocate(logger, stInconsistent, podResized, &container, lifecycle.UpdateOperation, false)
 					if testCase.expAllocErr != nil && err == nil && container.Name == testCase.containerName {
 						t.Errorf("StaticPolicy Allocate() error (%v), expected error: %v but got: %v",
 							testCase.description, testCase.expAllocErr, err)
@@ -1633,7 +1633,7 @@ func TestStaticPolicyPodResizeCPUsSingleContainerPod(t *testing.T) {
 				}
 			} else {
 				for _, container := range append(podResized.Spec.InitContainers, podResized.Spec.Containers...) {
-					err := policy.Allocate(logger, stConsistent, podResized, &container, lifecycle.UpdateOperation)
+					err := policy.Allocate(logger, stConsistent, podResized, &container, lifecycle.UpdateOperation, false)
 					if testCase.expAllocErr != nil && err == nil && container.Name == testCase.containerName {
 						t.Errorf("StaticPolicy Allocate() error (%v), expected error: %v but got: %v",
 							testCase.description, testCase.expAllocErr, err)
@@ -1687,7 +1687,7 @@ func TestStaticPolicyPodResizeCPUsSingleContainerPod(t *testing.T) {
 				}
 				podResized := pod
 				for _, container := range append(podResized.Spec.InitContainers, podResized.Spec.Containers...) {
-					err := policy.Allocate(logger, stConsistent, podResized, &container, lifecycle.UpdateOperation)
+					err := policy.Allocate(logger, stConsistent, podResized, &container, lifecycle.UpdateOperation, false)
 					if testCase.expAllocErrAfterSecondResize != nil && err == nil && container.Name == testCase.containerName {
 						t.Errorf("StaticPolicy Allocate() error (%v), expected error: %v but got: %v",
 							testCase.description, testCase.expAllocErr, err)
@@ -2001,7 +2001,7 @@ func TestStaticPolicyPodResizeCPUsMultiContainerPod(t *testing.T) {
 
 			// allocate
 			for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
-				err := policy.Allocate(logger, st, pod, &container, lifecycle.AddOperation)
+				err := policy.Allocate(logger, st, pod, &container, lifecycle.AddOperation, false)
 				if err != nil {
 					t.Errorf("StaticPolicy Allocate() error (%v). expected no error but got %v",
 						testCase.description, err)
@@ -2031,7 +2031,7 @@ func TestStaticPolicyPodResizeCPUsMultiContainerPod(t *testing.T) {
 			}
 			podResized := pod
 			for _, container := range append(podResized.Spec.InitContainers, podResized.Spec.Containers...) {
-				err := policy.Allocate(logger, st, podResized, &container, lifecycle.UpdateOperation)
+				err := policy.Allocate(logger, st, podResized, &container, lifecycle.UpdateOperation, false)
 				if testCase.expAllocErr != nil && err == nil && container.Name == testCase.containerName {
 					t.Errorf("StaticPolicy Allocate() error (%v), expected error: %v but got: %v",
 						testCase.description, testCase.expAllocErr, err)
@@ -2318,7 +2318,7 @@ func TestStaticPolicyPodResizeReusableCPUs(t *testing.T) {
 			podUID := string(pod.UID)
 
 			for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
-				require.NoError(t, policy.Allocate(logger, st, pod, container, lifecycle.AddOperation), "Allocate() of container %s", container.Name)
+				require.NoError(t, policy.Allocate(logger, st, pod, container, lifecycle.AddOperation, false), "Allocate() of container %s", container.Name)
 			}
 			if !testCase.cpusTakenAfterAddByAnotherPod.IsEmpty() {
 				require.True(t, testCase.cpusTakenAfterAddByAnotherPod.IsSubsetOf(st.GetDefaultCPUSet()), "CPUs %s are not in the shared pool %s", testCase.cpusTakenAfterAddByAnotherPod, st.GetDefaultCPUSet())
@@ -2360,7 +2360,7 @@ func TestStaticPolicyPodResizeReusableCPUs(t *testing.T) {
 				// Like the topology manager, stop at the first container that fails.
 				var err error
 				for container := range podutil.ContainerIter(&resized.Spec, podutil.InitContainers|podutil.Containers) {
-					if err = policy.Allocate(logger, st, resized, container, lifecycle.UpdateOperation); err != nil {
+					if err = policy.Allocate(logger, st, resized, container, lifecycle.UpdateOperation, false); err != nil {
 						break
 					}
 				}
@@ -2464,7 +2464,7 @@ func TestStaticPolicyPodResizeMultipleContainersWithTopologyManager(t *testing.T
 			})
 			podUID := string(pod.UID)
 			for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
-				require.NoError(t, policy.Allocate(logger, st, pod, container, lifecycle.AddOperation), "Allocate() of container %s", container.Name)
+				require.NoError(t, policy.Allocate(logger, st, pod, container, lifecycle.AddOperation, false), "Allocate() of container %s", container.Name)
 			}
 			assignmentsBefore := st.GetCPUAssignments()
 
@@ -2477,7 +2477,7 @@ func TestStaticPolicyPodResizeMultipleContainersWithTopologyManager(t *testing.T
 			}
 			// Like the topology manager, stop at the first container that fails.
 			for container := range podutil.ContainerIter(&resized.Spec, podutil.InitContainers|podutil.Containers) {
-				if err = policy.Allocate(logger, st, resized, container, lifecycle.UpdateOperation); err != nil {
+				if err = policy.Allocate(logger, st, resized, container, lifecycle.UpdateOperation, false); err != nil {
 					break
 				}
 			}
@@ -3111,7 +3111,7 @@ func TestStaticPolicyAddWithResvListAlongsideInPlacePodVerticalScalingExclusiveC
 			}
 
 			container := &testCase.pod.Spec.Containers[0]
-			err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation)
+			err = policy.Allocate(logger, st, testCase.pod, container, lifecycle.AddOperation, false)
 			if !reflect.DeepEqual(err, testCase.expErr) {
 				t.Errorf("StaticPolicy Allocate() error (%v). expected add error: %v but got: %v",
 					testCase.description, testCase.expErr, err)

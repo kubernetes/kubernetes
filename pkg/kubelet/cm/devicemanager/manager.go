@@ -422,10 +422,16 @@ func (m *ManagerImpl) Stop(logger klog.Logger) error {
 
 // Allocate is the call that you can use to allocate a set of devices
 // from the registered device plugins.
-func (m *ManagerImpl) Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error {
+func (m *ManagerImpl) Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error {
 	logger := klog.LoggerWithValues(klog.FromContext(ctx), "pod", klog.KObj(pod), "containerName", container.Name, "operation", operation)
 	if operation != lifecycle.AddOperation {
 		logger.V(2).Info("Device Manager support only Allocate(add)")
+		return nil
+	}
+	if dryRun {
+		// The device manager allocates at once, so it can't allocate for an
+		// admission that does not admit the pod.
+		logger.V(4).Info("Device Manager allocation skipped in dry run")
 		return nil
 	}
 	if _, ok := m.devicesToReuse[string(pod.UID)]; !ok {
@@ -1118,7 +1124,7 @@ func (m *ManagerImpl) GetDeviceRunContainerOptions(ctx context.Context, pod *v1.
 	if needsReAllocate {
 		logger.V(2).Info("Needs to re-allocate device plugin resources for pod", "pod", klog.KObj(pod), "containerName", container.Name)
 		// Device Manager support only Allocate(add)
-		if err := m.Allocate(ctx, pod, container, lifecycle.AddOperation); err != nil {
+		if err := m.Allocate(ctx, pod, container, lifecycle.AddOperation, false); err != nil {
 			return nil, err
 		}
 	}
@@ -1254,7 +1260,7 @@ func (m *ManagerImpl) GetAllocatableDevices(logger klog.Logger) ResourceDeviceIn
 }
 
 // AllocatePod is called to trigger the allocation of resources to a pod.
-func (m *ManagerImpl) AllocatePod(logger klog.Logger, _ *v1.Pod, _ lifecycle.Operation) error {
+func (m *ManagerImpl) AllocatePod(logger klog.Logger, _ *v1.Pod, _ lifecycle.Operation, _ bool) error {
 	// Device Manager does not support pod level resource allocation.
 	logger.V(2).Info("Device Manager does not support pod level resource allocation")
 	return nil
