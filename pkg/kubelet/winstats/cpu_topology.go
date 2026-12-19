@@ -20,6 +20,7 @@ package winstats
 
 import (
 	"fmt"
+	"sort"
 	"syscall"
 	"unsafe"
 
@@ -33,7 +34,17 @@ var (
 	getNumaAvailableMemoryNodeEx         = modkernel32.NewProc("GetNumaAvailableMemoryNodeEx")
 	procGetNumaNodeProcessorMask2        = modkernel32.NewProc("GetNumaNodeProcessorMask2")
 	procGetMaximumProcessorGroupCount    = modkernel32.NewProc("GetMaximumProcessorGroupCount")
+	getNumaAvailableMemoryFn             = getNumaAvailableMemory
 )
+
+func getNumaAvailableMemory(nodeID int) (uint64, error) {
+	var availableBytes uint64
+	r1, _, err := getNumaAvailableMemoryNodeEx.Call(uintptr(nodeID), uintptr(unsafe.Pointer(&availableBytes)))
+	if r1 == 0 {
+		return 0, fmt.Errorf("call to GetNumaAvailableMemoryNodeEx failed: %v", err)
+	}
+	return availableBytes, nil
+}
 
 type relationType int
 
@@ -147,6 +158,7 @@ type processor struct {
 	CoreID   int
 	SocketID int
 	NodeID   int
+	hasNode  bool
 }
 
 func processorInfo(logger klog.Logger, relationShip relationType) (int, int, []cadvisorapi.Node, error) {
@@ -182,6 +194,7 @@ func convertWinApiToCadvisorApi(logger klog.Logger, buffer []byte) (int, int, []
 	numofSockets := 0
 	numOfcores := 0
 	nodes := []cadvisorapi.Node{}
+	nodeIdxByID := make(map[int]int)
 	for offset := 0; offset < len(buffer); {
 		// check size in buffer to avoid out of bounds access, we don't know the type or size yet
 		if offset+int(unsafe.Sizeof(systemLogicalProcessorInformationEx{})) > len(buffer) {
@@ -232,16 +245,21 @@ func convertWinApiToCadvisorApi(logger klog.Logger, buffer []byte) (int, int, []
 				groupMasks[i] = *(*GroupAffinity)(unsafe.Pointer(uintptr(unsafe.Pointer(&numaNodeRelationship.GroupMasks)) + uintptr(i)*unsafe.Sizeof(GroupAffinity{})))
 			}
 
-			nodes = append(nodes, cadvisorapi.Node{Id: int(numaNodeRelationship.NodeNumber)})
+			nodeID := int(numaNodeRelationship.NodeNumber)
+			if _, exists := nodeIdxByID[nodeID]; !exists {
+				nodeIdxByID[nodeID] = len(nodes)
+				nodes = append(nodes, cadvisorapi.Node{Id: nodeID})
+			}
 
 			for _, groupMask := range groupMasks {
-				for processorId := range groupMask.Processors() {
+				for _, processorId := range groupMask.Processors() {
 					p, ok := logicalProcessors[processorId]
 					if !ok {
 						p = &processor{}
 						logicalProcessors[processorId] = p
 					}
-					p.NodeID = int(numaNodeRelationship.NodeNumber)
+					p.NodeID = nodeID
+					p.hasNode = true
 				}
 			}
 
@@ -253,24 +271,39 @@ func convertWinApiToCadvisorApi(logger klog.Logger, buffer []byte) (int, int, []
 		offset += int(info.Size)
 	}
 
+	for i := range nodes {
+		availableBytes, err := getNumaAvailableMemoryFn(nodes[i].Id)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		nodes[i].Memory = availableBytes
+	}
+
 	for processId, p := range logicalProcessors {
-		node := nodes[p.NodeID]
-		if node.Id != p.NodeID {
-			return 0, 0, nil, fmt.Errorf("node ID mismatch: %d != %d", node.Id, p.NodeID)
+		if !p.hasNode {
+			return 0, 0, nil, fmt.Errorf("processor %d has no NUMA node assignment", processId)
 		}
-		availableBytes := uint64(0)
-		r1, _, err := getNumaAvailableMemoryNodeEx.Call(uintptr(p.NodeID), uintptr(unsafe.Pointer(&availableBytes)))
-		if r1 == 0 {
-			return 0, 0, nil, fmt.Errorf("call to GetNumaAvailableMemoryNodeEx failed: %v", err)
+		nodeIdx, ok := nodeIdxByID[p.NodeID]
+		if !ok {
+			return 0, 0, nil, fmt.Errorf("NUMA node %d not found in topology", p.NodeID)
 		}
-		node.Memory = availableBytes
+		node := nodes[nodeIdx]
 		node.AddThread(processId, p.CoreID)
 		ok, coreIdx := node.FindCore(p.CoreID)
 		if !ok {
 			return 0, 0, nil, fmt.Errorf("core not found: %d", p.CoreID)
 		}
 		node.Cores[coreIdx].SocketID = p.SocketID
-		nodes[p.NodeID] = node
+		nodes[nodeIdx] = node
+	}
+
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].Id < nodes[j].Id
+	})
+	for i := range nodes {
+		sort.Slice(nodes[i].Cores, func(a, b int) bool {
+			return nodes[i].Cores[a].Id < nodes[i].Cores[b].Id
+		})
 	}
 
 	return numOfcores, numofSockets, nodes, nil

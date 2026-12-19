@@ -354,6 +354,123 @@ func Test_convertWinApiToCadvisorApi(t *testing.T) {
 	}
 }
 
+func makeProcessorInfo(rel relationType, cpus []int) systemLogicalProcessorInformationEx {
+	groups := CpusToGroupAffinity(cpus)
+	groupAffinities := make([]GroupAffinity, 0, len(groups))
+	for _, group := range groups {
+		groupAffinities = append(groupAffinities, *group)
+	}
+	return systemLogicalProcessorInformationEx{
+		Relationship: uint32(rel),
+		Size:         uint32(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_SIZE + PROCESSOR_RELATIONSHIP_SIZE + (GROUP_AFFINITY_SIZE * len(groupAffinities))),
+		data: processorRelationship{
+			GroupCount: uint16(len(groupAffinities)),
+			GroupMasks: groupAffinities,
+		},
+	}
+}
+
+func makeNumaNodeInfo(nodeNumber uint32, cpus []int) systemLogicalProcessorInformationEx {
+	groups := CpusToGroupAffinity(cpus)
+	groupAffinities := make([]GroupAffinity, 0, len(groups))
+	for _, group := range groups {
+		groupAffinities = append(groupAffinities, *group)
+	}
+	return systemLogicalProcessorInformationEx{
+		Relationship: uint32(relationNumaNode),
+		Size:         uint32(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_SIZE + NUMA_NODE_RELATIONSHIP_SIZE + (GROUP_AFFINITY_SIZE * len(groupAffinities))),
+		data: numaNodeRelationship{
+			NodeNumber: nodeNumber,
+			GroupCount: uint16(len(groupAffinities)),
+			GroupMasks: groupAffinities,
+		},
+	}
+}
+
+func Test_convertWinApiToCadvisorApi_MultiNUMA(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	origFn := getNumaAvailableMemoryFn
+	t.Cleanup(func() { getNumaAvailableMemoryFn = origFn })
+	getNumaAvailableMemoryFn = func(nodeID int) (uint64, error) {
+		return uint64((nodeID + 1) * 1024), nil
+	}
+
+	t.Run("disjoint CPUs assigned to correct NUMA nodes", func(t *testing.T) {
+		buf := genBuffer(
+			makeProcessorInfo(relationProcessorCore, []int{0, 1}),
+			makeProcessorInfo(relationProcessorCore, []int{4, 5}),
+			makeProcessorInfo(relationProcessorPackage, []int{0, 1}),
+			makeProcessorInfo(relationProcessorPackage, []int{4, 5}),
+			makeNumaNodeInfo(0, []int{0, 1}),
+			makeNumaNodeInfo(1, []int{4, 5}),
+		)
+
+		numCores, numSockets, nodes, err := convertWinApiToCadvisorApi(logger, buf)
+		assert.NoError(t, err)
+		assert.Equal(t, 2, numCores)
+		assert.Equal(t, 2, numSockets)
+		assert.Len(t, nodes, 2)
+
+		assert.Equal(t, 0, nodes[0].Id)
+		assert.Equal(t, uint64(1024), nodes[0].Memory)
+		assert.Len(t, nodes[0].Cores, 1)
+		assert.ElementsMatch(t, []int{0, 1}, nodes[0].Cores[0].Threads)
+
+		assert.Equal(t, 1, nodes[1].Id)
+		assert.Equal(t, uint64(2048), nodes[1].Memory)
+		assert.Len(t, nodes[1].Cores, 1)
+		assert.ElementsMatch(t, []int{4, 5}, nodes[1].Cores[0].Threads)
+	})
+
+	t.Run("out-of-order and non-contiguous NUMA node IDs", func(t *testing.T) {
+		buf := genBuffer(
+			makeProcessorInfo(relationProcessorCore, []int{0, 1}),
+			makeProcessorInfo(relationProcessorCore, []int{64, 65}),
+			makeProcessorInfo(relationProcessorPackage, []int{0, 1, 64, 65}),
+			makeNumaNodeInfo(2, []int{64, 65}),
+			makeNumaNodeInfo(0, []int{0, 1}),
+		)
+
+		numCores, numSockets, nodes, err := convertWinApiToCadvisorApi(logger, buf)
+		assert.NoError(t, err)
+		assert.Equal(t, 2, numCores)
+		assert.Equal(t, 1, numSockets)
+		assert.Len(t, nodes, 2)
+
+		assert.Equal(t, 0, nodes[0].Id)
+		assert.Equal(t, uint64(1024), nodes[0].Memory)
+		assert.ElementsMatch(t, []int{0, 1}, nodes[0].Cores[0].Threads)
+
+		assert.Equal(t, 2, nodes[1].Id)
+		assert.Equal(t, uint64(3072), nodes[1].Memory)
+		assert.ElementsMatch(t, []int{64, 65}, nodes[1].Cores[0].Threads)
+	})
+
+	t.Run("missing NUMA relationship returns error instead of panicking", func(t *testing.T) {
+		buf := genBuffer(
+			makeProcessorInfo(relationProcessorCore, []int{0, 1}),
+			makeNumaNodeInfo(0, []int{0}),
+		)
+		_, _, _, err := convertWinApiToCadvisorApi(logger, buf)
+		assert.Error(t, err)
+	})
+
+	t.Run("CPU-less NUMA node still gets memory populated", func(t *testing.T) {
+		buf := genBuffer(
+			makeProcessorInfo(relationProcessorCore, []int{0}),
+			makeProcessorInfo(relationProcessorPackage, []int{0}),
+			makeNumaNodeInfo(0, []int{0}),
+			makeNumaNodeInfo(1, nil),
+		)
+		_, _, nodes, err := convertWinApiToCadvisorApi(logger, buf)
+		assert.NoError(t, err)
+		assert.Len(t, nodes, 2)
+		assert.Equal(t, uint64(1024), nodes[0].Memory)
+		assert.Equal(t, uint64(2048), nodes[1].Memory)
+		assert.Empty(t, nodes[1].Cores)
+	})
+}
+
 func containsThread(threads []int, thread int) bool {
 	for _, t := range threads {
 		if t == thread {
