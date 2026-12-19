@@ -54,13 +54,45 @@ if [[ ${NODE_LOCAL_SSDS:-} -ge 1 ]] && [[ -n ${NODE_LOCAL_SSDS_EXT:-} ]] ; then
   exit 2
 fi
 
+# Run a command ($@) up to 3 times until it prints something; print its output.
+# On some transient API errors gcloud prints only a warning and exits 0.
+function retry-while-empty() {
+  local output
+  local attempt=1
+  while true; do
+    output=$("$@") || return
+    if [[ -n "${output}" ]] || (( attempt >= 3 )); then
+      break
+    fi
+    echo -e "${color_yellow:-}Attempt ${attempt}: ${1} printed nothing. Retrying.${color_norm:-}" >&2
+    sleep $((attempt * 5))
+    attempt=$((attempt + 1))
+  done
+  echo "${output}"
+}
+
+# Exit if an image lookup below left MASTER_IMAGE or NODE_IMAGE empty.
+function check-master-image() {
+  if [[ -z "${MASTER_IMAGE}" ]]; then
+    echo -e "${color_red}No master image found in family ${MASTER_IMAGE_FAMILY} of project ${MASTER_IMAGE_PROJECT}.${color_norm}" >&2
+    exit 1
+  fi
+}
+
+function check-node-image() {
+  if [[ -z "${NODE_IMAGE}" ]]; then
+    echo -e "${color_red}No node image found in family ${NODE_IMAGE_FAMILY} of project ${NODE_IMAGE_PROJECT}.${color_norm}" >&2
+    exit 1
+  fi
+}
+
 # If the master image is not set, we use the latest image based on image
 # family.
 kube_master_image="${KUBE_GCE_MASTER_IMAGE:-}"
 if [[ -z "${kube_master_image}" ]]; then
   # remove architecture:X86_64 once we move on from ubuntu jammy as that image family has both X86_64 and ARM images
   # a family may briefly contain more than one non-deprecated image; take the newest (the family head)
-  kube_master_image=$(gcloud compute images list --project="${MASTER_IMAGE_PROJECT}" --no-standard-images --filter="family:${MASTER_IMAGE_FAMILY} architecture:X86_64 status=(READY)" --sort-by='~creationTimestamp' --limit=1 --format 'value(name)')
+  kube_master_image=$(retry-while-empty gcloud compute images list --project="${MASTER_IMAGE_PROJECT}" --no-standard-images --filter="family:${MASTER_IMAGE_FAMILY} architecture:X86_64 status=(READY)" --sort-by='~creationTimestamp' --limit=1 --format 'value(name)')
 fi
 
 echo "Using image: ${kube_master_image} from project: ${MASTER_IMAGE_PROJECT} as master image" >&2
@@ -81,7 +113,7 @@ function set-linux-node-image() {
   if [[ -z "${kube_node_image}" ]]; then
     # remove architecture:X86_64 once we move on from ubuntu jammy as that image family has both X86_64 and ARM images
     # a family may briefly contain more than one non-deprecated image; take the newest (the family head)
-    kube_node_image=$(gcloud compute images list --project="${NODE_IMAGE_PROJECT}" --no-standard-images --filter="family:${NODE_IMAGE_FAMILY} architecture:X86_64 status=(READY)" --sort-by='~creationTimestamp' --limit=1 --format 'value(name)')
+    kube_node_image=$(retry-while-empty gcloud compute images list --project="${NODE_IMAGE_PROJECT}" --no-standard-images --filter="family:${NODE_IMAGE_FAMILY} architecture:X86_64 status=(READY)" --sort-by='~creationTimestamp' --limit=1 --format 'value(name)')
   fi
 
   echo "Using image: ${kube_node_image} from project: ${NODE_IMAGE_PROJECT} as node image" >&2
@@ -2378,6 +2410,11 @@ function create-node-template() {
   local os="$5"
   local machine_type="$6"
 
+  # gcloud does not reject an empty --image here.
+  if [[ "${os}" == "linux" ]]; then
+    check-node-image
+  fi
+
   # First, ensure the template doesn't exist.
   # TODO(zmerlynn): To make this really robust, we need to parse the output and
   #                 add retries. Just relying on a non-zero exit code doesn't
@@ -2513,6 +2550,9 @@ function kube-up() {
   set_num_migs
 
   if [[ ${KUBE_USE_EXISTING_MASTER:-} == "true" ]]; then
+    if [[ -n "${HEAPSTER_MACHINE_TYPE:-}" ]]; then
+      check-node-image
+    fi
     detect-master
     parse-master-env
     create-subnetworks
@@ -2521,6 +2561,7 @@ function kube-up() {
     create-windows-nodes
     create-linux-nodes
   elif [[ ${KUBE_REPLICATE_EXISTING_MASTER:-} == "true" ]]; then
+    check-master-image
     detect-master
     if  [[ "${MASTER_OS_DISTRIBUTION}" != "gci" && "${MASTER_OS_DISTRIBUTION}" != "ubuntu" ]]; then
       echo "Master replication supported only for gci and ubuntu"
@@ -2536,6 +2577,8 @@ function kube-up() {
       remove-replica-from-etcd 4002 false || true
     fi
   else
+    check-master-image
+    check-node-image
     check-existing
     create-network
     create-subnetworks
