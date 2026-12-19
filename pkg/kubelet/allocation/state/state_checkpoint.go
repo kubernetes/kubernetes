@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"path"
 	"sync"
+	"sync/atomic"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -46,22 +47,28 @@ type stateCheckpoint struct {
 	// omitV1PodLevelResources leaves the pod-level resources out of the legacy V1 representation.
 	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
 	omitV1PodLevelResources bool
+	// deferFlush defers checkpoint writes on mutations until Flush is called, letting a
+	// caller batch multiple updates (such as across SyncPod) into a single disk sync.
+	deferFlush bool
+	dirty      atomic.Bool
 }
 
 // NewStateCheckpoint creates new State for keeping track of pod resource information with checkpoint backend
 func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, false)
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, false, false)
 }
 
 // NewActuatedStateCheckpoint is NewStateCheckpoint for the actuated state, whose pod-level
 // resources are the effective resources of the pod cgroup. A kubelet that only reads the legacy V1
 // representation would take them for explicit pod-level resources, so they are left out of it.
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+// Mutations only update the in-memory cache and mark the state dirty; callers must call Flush
+// to persist accumulated changes to disk.
+// TODO: Remove omitV1PodLevelResources in v1.39 when the V1 checkpoint format is no longer supported.
 func NewActuatedStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true)
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true, true)
 }
 
-func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources bool) (State, error) {
+func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources, deferFlush bool) (State, error) {
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager for pod resource information tracking: %w", err)
@@ -80,6 +87,7 @@ func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, mas
 		checkpointName:          checkpointName,
 		lastChecksum:            checksum,
 		omitV1PodLevelResources: omitV1PodLevelResources,
+		deferFlush:              deferFlush,
 	}
 
 	if migrated {
@@ -125,12 +133,20 @@ func restoreState(logger klog.Logger, checkpointManager checkpointmanager.Checkp
 func (sc *stateCheckpoint) storeState(logger klog.Logger) error {
 	sc.mux.Lock()
 	defer sc.mux.Unlock()
+	return sc.storeStateLocked(logger)
+}
+
+func (sc *stateCheckpoint) storeStateLocked(logger klog.Logger) error {
+	// Clear dirty before snapshotting the cache so any concurrent update that
+	// finishes after toPodList() will re-arm dirty before returning.
+	sc.dirty.Store(false)
 
 	// The cache is not locked while the pods are encoded, since it never modifies a stored pod.
 	podList := sc.cache.toPodList()
 
 	checkpoint, err := NewCheckpointV2(podList, sc.omitV1PodLevelResources)
 	if err != nil {
+		sc.dirty.Store(true)
 		return fmt.Errorf("failed to create checkpoint: %w", err)
 	}
 	if checkpoint.Checksum == sc.lastChecksum {
@@ -139,11 +155,33 @@ func (sc *stateCheckpoint) storeState(logger klog.Logger) error {
 	}
 	err = sc.checkpointManager.CreateCheckpoint(sc.checkpointName, checkpoint)
 	if err != nil {
+		sc.dirty.Store(true)
 		logger.Error(err, "Failed to save pod resource information checkpoint")
 		return err
 	}
 	sc.lastChecksum = checkpoint.Checksum
 	return nil
+}
+
+func (sc *stateCheckpoint) markUpdated(logger klog.Logger) error {
+	if sc.deferFlush {
+		sc.dirty.Store(true)
+		return nil
+	}
+	return sc.storeState(logger)
+}
+
+// Flush persists any buffered state updates to the checkpoint on disk.
+func (sc *stateCheckpoint) Flush(logger klog.Logger) error {
+	if !sc.dirty.Load() {
+		return nil
+	}
+	sc.mux.Lock()
+	defer sc.mux.Unlock()
+	if !sc.dirty.Load() {
+		return nil
+	}
+	return sc.storeStateLocked(logger)
 }
 
 // GetContainerResources returns current resources information to a pod's container
@@ -203,7 +241,7 @@ func (sc *stateCheckpoint) SetContainer(logger klog.Logger, podUID types.UID, co
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // SetContainerResources sets resources information for a pod's container
@@ -212,7 +250,7 @@ func (sc *stateCheckpoint) SetContainerResources(logger klog.Logger, podUID type
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // RemoveContainers removes the named containers of the given type
@@ -221,7 +259,7 @@ func (sc *stateCheckpoint) RemoveContainers(logger klog.Logger, podUID types.UID
 	if err != nil || !removed {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // SetPodLevelResources sets resources information for a pod's resources at pod-level.
@@ -230,7 +268,7 @@ func (sc *stateCheckpoint) SetPodLevelResources(logger klog.Logger, podUID types
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // SetEmptyDirVolumeLimit sets the size limit for a pod's emptyDir volume.
@@ -239,7 +277,7 @@ func (sc *stateCheckpoint) SetEmptyDirVolumeLimit(logger klog.Logger, podUID typ
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // SetPodVolume sets volume information for a pod
@@ -248,7 +286,7 @@ func (sc *stateCheckpoint) SetPodVolume(logger klog.Logger, podUID types.UID, vo
 	if err != nil || !changed {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // RemovePodVolume removes volume information for a pod
@@ -257,7 +295,7 @@ func (sc *stateCheckpoint) RemovePodVolume(logger klog.Logger, podUID types.UID,
 	if err != nil || !changed {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // SetPod sets pod allocation information
@@ -266,7 +304,7 @@ func (sc *stateCheckpoint) SetPod(logger klog.Logger, pod *v1.Pod) error {
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.markUpdated(logger)
 }
 
 // Delete deletes resource information for specified pod
@@ -367,3 +405,7 @@ func (sc *noopStateCheckpoint) RemovePod(_ klog.Logger, _ types.UID) error {
 }
 
 func (sc *noopStateCheckpoint) RemoveOrphanedPods(_ sets.Set[types.UID]) {}
+
+func (sc *noopStateCheckpoint) Flush(_ klog.Logger) error {
+	return nil
+}

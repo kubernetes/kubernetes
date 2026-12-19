@@ -498,3 +498,7 @@ func (s *stateMemory) RemoveOrphanedPods(remainingPods sets.Set[types.UID]) {
 		}
 	}
 }
+
+func (s *stateMemory) Flush(_ klog.Logger) error {
+	return nil
+}

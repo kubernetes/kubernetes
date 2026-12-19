@@ -235,6 +235,7 @@ func (rc *reconciler) unmountVolumes(logger klog.Logger) {
 	// them from actuatedState once absent from desired and actual state and no longer mounted by
 	// any actuated container.
 	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) && rc.actuatedState != nil {
+		removed := false
 		for _, uid := range rc.actuatedState.GetPodUIDs() {
 			actuatedPod, ok := rc.actuatedState.GetPodReadOnly(uid)
 			if !ok || actuatedPod == nil {
@@ -260,9 +261,15 @@ func (rc *reconciler) unmountVolumes(logger klog.Logger) {
 					if err := rc.actuatedState.RemovePodVolume(logger, uid, vol.Name); err != nil {
 						logger.Error(err, "Failed to remove unmounted volume from actuated state", "podUID", uid, "volumeName", vol.Name)
 					} else {
+						removed = true
 						logger.Info("Removed unmounted volume from actuated state", "podUID", uid, "volumeName", vol.Name)
 					}
 				}
+			}
+		}
+		if removed {
+			if err := rc.actuatedState.Flush(logger); err != nil {
+				logger.Error(err, "Failed to flush actuated state after removing unmounted volumes")
 			}
 		}
 	}

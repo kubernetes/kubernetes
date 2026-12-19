@@ -1044,10 +1044,7 @@ func (asw *actualStateOfWorld) DeletePodFromVolume(
 			utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) {
 			// When cleanOrphanVolumes tears down a volume that failed reconstruction, the volume is
 			// not in attachedVolumes and volumeName is set to volumeSpecName while podName is podUID.
-			logger := klog.TODO()
-			if err := asw.actuatedState.RemovePodVolume(logger, types.UID(podName), string(volumeName)); err != nil {
-				logger.Error(err, "Failed to remove pod volume from actuated state", "podUID", podName, "volumeName", volumeName)
-			}
+			asw.removeActuatedPodVolume(types.UID(podName), string(volumeName))
 		}
 		return fmt.Errorf(
 			"no volume with the name %q exists in the list of attached volumes",
@@ -1069,13 +1066,33 @@ func (asw *actualStateOfWorld) DeletePodFromVolume(
 	asw.Unlock()
 
 	if podWasMounted && podObj.volumeSpec != nil && shouldRecordVolumeInActuatedState(podObj.volumeSpec.Volume) {
-		logger := klog.TODO()
-		if err := asw.actuatedState.RemovePodVolume(logger, podObj.podUID, podObj.volumeSpec.Name()); err != nil {
-			logger.Error(err, "Failed to remove pod volume from actuated state", "podUID", podObj.podUID, "volumeName", podObj.volumeSpec.Name())
-		}
+		asw.removeActuatedPodVolume(podObj.podUID, podObj.volumeSpec.Name())
 	}
 
 	return nil
+}
+
+func (asw *actualStateOfWorld) removeActuatedPodVolume(podUID types.UID, volumeName string) {
+	actuatedPod, ok := asw.actuatedState.GetPodReadOnly(podUID)
+	if !ok || actuatedPod == nil {
+		return
+	}
+	found := false
+	for i := range actuatedPod.Spec.Volumes {
+		if actuatedPod.Spec.Volumes[i].Name == volumeName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	logger := klog.TODO()
+	if err := asw.actuatedState.RemovePodVolume(logger, podUID, volumeName); err != nil {
+		logger.Error(err, "Failed to remove pod volume from actuated state", "podUID", podUID, "volumeName", volumeName)
+	} else if err := asw.actuatedState.Flush(logger); err != nil {
+		logger.Error(err, "Failed to flush actuated state after removing pod volume", "podUID", podUID, "volumeName", volumeName)
+	}
 }
 
 func podUIDFromPodScopedVolume(volumeObj attachedVolume) (types.UID, bool) {

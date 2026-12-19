@@ -2226,6 +2226,11 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 	logger := klog.FromContext(ctx)
 	logger.V(4).Info("SyncPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
 	defer func() {
+		if kl.actuatedState != nil {
+			if flushErr := kl.actuatedState.Flush(logger); flushErr != nil && !isTerminal && err == nil {
+				err = fmt.Errorf("failed to flush actuated state checkpoint: %w", flushErr)
+			}
+		}
 		if err != nil {
 			otelSpan.RecordError(err)
 			otelSpan.SetStatus(codes.Error, err.Error())
@@ -2795,6 +2800,9 @@ func (kl *Kubelet) SyncTerminatedPod(ctx context.Context, pod *v1.Pod, podStatus
 				if err := kl.actuatedState.RemovePodVolume(logger, pod.UID, vol.Name); err != nil {
 					logger.Error(err, "Failed to remove volume from actuated state for terminated pod", "pod", klog.KObj(pod), "podUID", pod.UID, "volumeName", vol.Name)
 				}
+			}
+			if err := kl.actuatedState.Flush(logger); err != nil {
+				logger.Error(err, "Failed to flush actuated state for terminated pod", "pod", klog.KObj(pod), "podUID", pod.UID)
 			}
 		}
 	}

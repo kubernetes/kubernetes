@@ -8196,3 +8196,153 @@ func TestSyncLoopIteration_VolumePodSync(t *testing.T) {
 	require.True(t, ok)
 	testKubelet.fakeRuntime.AssertStartedPods([]string{string(pod.UID)})
 }
+
+type flushCountingState struct {
+	state.State
+	flushCount int
+	flushErr   error
+}
+
+func (s *flushCountingState) Flush(logger klog.Logger) error {
+	s.flushCount++
+	if s.flushErr != nil {
+		return s.flushErr
+	}
+	return s.State.Flush(logger)
+}
+
+type actuatedWritingRuntime struct {
+	*containertest.FakeRuntime
+	actuatedState state.State
+	checkpoint    string
+	onSyncPod     func(logger klog.Logger, pod *v1.Pod)
+}
+
+func (r *actuatedWritingRuntime) UpdateActuatedPodLevelResources(logger klog.Logger, actuatedPod *v1.Pod) error {
+	return r.actuatedState.SetPodLevelResources(logger, actuatedPod.UID, actuatedPod.Spec.Resources)
+}
+
+func (r *actuatedWritingRuntime) InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod, _ *kubecontainer.PodStatus) {
+	_ = r.actuatedState.SetPod(logger, allocatedPod)
+}
+
+func (r *actuatedWritingRuntime) SyncPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, pullSecrets []v1.Secret, backOff *flowcontrol.Backoff, restartAllContainers bool) kubecontainer.PodSyncResult {
+	if r.onSyncPod != nil {
+		r.onSyncPod(klog.FromContext(ctx), pod)
+	}
+	return r.FakeRuntime.SyncPod(ctx, pod, podStatus, pullSecrets, backOff, restartAllContainers)
+}
+
+func TestSyncPod_FlushesActuatedState(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+	kl := testKubelet.kubelet
+
+	stateDir := t.TempDir()
+	checkpointPath := filepath.Join(stateDir, actuatedPodsStateFile)
+	actuated, err := state.NewActuatedStateCheckpoint(logger, stateDir, actuatedPodsStateFile, kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	countingState := &flushCountingState{State: actuated}
+	kl.actuatedState = countingState
+
+	pod := podWithUIDNameNsSpec("sync-flush-uid", "sync-flush-pod", "default", v1.PodSpec{
+		Containers: []v1.Container{
+			{
+				Name:  "c1",
+				Image: "busybox",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("64Mi")},
+					Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+				},
+			},
+			{
+				Name:  "c2",
+				Image: "busybox",
+				Resources: v1.ResourceRequirements{
+					Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("64Mi")},
+					Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+				},
+			},
+		},
+	})
+
+	checkedPreFlush := false
+	rt := &actuatedWritingRuntime{
+		FakeRuntime:   testKubelet.fakeRuntime,
+		actuatedState: countingState,
+		checkpoint:    checkpointPath,
+		onSyncPod: func(logger klog.Logger, p *v1.Pod) {
+			if !checkedPreFlush {
+				checkedPreFlush = true
+				// Neither UpdateActuatedPodLevelResources nor InitializeActuatedPod has flushed to disk yet.
+				_, statErr := os.Stat(checkpointPath)
+				assert.True(t, os.IsNotExist(statErr), "actuated checkpoint must not be written before SyncPod finishes")
+			}
+			for _, c := range p.Spec.Containers {
+				require.NoError(t, countingState.SetContainer(logger, p.UID, podutil.Containers, c))
+			}
+			assert.Equal(t, flushesBeforeSync(countingState, checkedPreFlush), countingState.flushCount)
+		},
+	}
+	kl.containerRuntime = rt
+
+	isTerminal, _, err := kl.SyncPod(tCtx, kubetypes.SyncPodCreate, pod, nil, &kubecontainer.PodStatus{}, 0)
+	require.NoError(t, err)
+	assert.False(t, isTerminal)
+	assert.Equal(t, 1, countingState.flushCount)
+
+	// Checkpoint is now persisted with both containers.
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, actuatedPodsStateFile, kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	for _, c := range pod.Spec.Containers {
+		got, ok := restored.GetContainer(pod.UID, c.Name, podutil.Containers)
+		require.True(t, ok, "expected container %s in flushed checkpoint", c.Name)
+		assert.Equal(t, c.Image, got.Image)
+	}
+
+	// Flush errors fail non-terminal SyncPod so the pod worker retries.
+	countingState.flushErr = errors.New("flush failed")
+	isTerminal, _, err = kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, &kubecontainer.PodStatus{}, 0)
+	require.ErrorContains(t, err, "flush failed")
+	assert.False(t, isTerminal)
+}
+
+func flushesBeforeSync(s *flushCountingState, started bool) int {
+	if started && s.flushErr == nil {
+		return 0
+	}
+	return s.flushCount
+}
+
+func TestSyncTerminatedPod_FlushesActuatedState(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+	kl := testKubelet.kubelet
+
+	stateDir := t.TempDir()
+	actuated, err := state.NewActuatedStateCheckpoint(logger, stateDir, actuatedPodsStateFile, kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	countingState := &flushCountingState{State: actuated}
+	kl.actuatedState = countingState
+
+	pod := podWithUIDNameNsSpec("term-flush-uid", "term-flush-pod", "default", v1.PodSpec{
+		Containers: []v1.Container{{Name: "c1", Image: "busybox"}},
+	})
+	require.NoError(t, actuated.SetPod(logger, pod))
+	require.NoError(t, actuated.SetPodVolume(logger, pod.UID, v1.Volume{Name: "vol-1", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}))
+	require.NoError(t, actuated.SetPodVolume(logger, pod.UID, v1.Volume{Name: "vol-2", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}))
+	require.NoError(t, actuated.Flush(logger))
+
+	require.NoError(t, kl.SyncTerminatedPod(tCtx, pod, &kubecontainer.PodStatus{}))
+	assert.Equal(t, 1, countingState.flushCount, "SyncTerminatedPod should flush once after removing all pod volumes")
+
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, actuatedPodsStateFile, kuberuntime.KeepOnlyResourceValues)
+	require.NoError(t, err)
+	vols, ok := restored.GetPodVolumes(pod.UID)
+	assert.False(t, ok)
+	assert.Empty(t, vols)
+}
