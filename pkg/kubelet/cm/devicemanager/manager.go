@@ -117,6 +117,13 @@ type ManagerImpl struct {
 
 	// update channel for device health updates
 	update chan resourceupdates.Update
+
+	// capacityChanged is signaled when the number of healthy or unhealthy
+	// devices of a resource changes, so the node status can be synced without
+	// waiting for its next periodic update. It has a buffer of one: signals that
+	// arrive before the reader drains it are coalesced into one. It is nil when
+	// the DevicePluginFastNodeStatusUpdate feature gate is disabled.
+	capacityChanged chan struct{}
 }
 
 type endpointInfo struct {
@@ -173,6 +180,9 @@ func newManagerImpl(logger klog.Logger, socketPath string, topology []cadvisorap
 		devicesToReuse:        make(PodReusableDevices),
 		update:                make(chan resourceupdates.Update, 100),
 	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.DevicePluginFastNodeStatusUpdate) {
+		manager.capacityChanged = make(chan struct{}, 1)
+	}
 
 	server, err := plugin.NewServer(logger, socketPath, manager, manager)
 	if err != nil {
@@ -197,6 +207,22 @@ func newManagerImpl(logger klog.Logger, socketPath string, topology []cadvisorap
 
 func (m *ManagerImpl) Updates() <-chan resourceupdates.Update {
 	return m.update
+}
+
+// CapacityUpdates returns a channel that receives a signal when the number of
+// healthy or unhealthy devices of a resource changes. It returns nil when the
+// DevicePluginFastNodeStatusUpdate feature gate is disabled.
+func (m *ManagerImpl) CapacityUpdates() <-chan struct{} {
+	return m.capacityChanged
+}
+
+// signalCapacityChanged notifies the reader of capacityChanged without blocking.
+// A signal already pending covers this one, so it is dropped.
+func (m *ManagerImpl) signalCapacityChanged() {
+	select {
+	case m.capacityChanged <- struct{}{}:
+	default:
+	}
 }
 
 // CleanupPluginDirectory is to remove all existing unix sockets
@@ -303,7 +329,11 @@ func (m *ManagerImpl) PluginDisconnected(logger klog.Logger, resourceName string
 	last := len(endpoints) == 1
 	if last {
 		delete(m.endpointStore, resourceName)
+		hadHealthyDevices := m.healthyDevices[resourceName].Len() > 0
 		m.markResourceUnhealthy(logger, resourceName)
+		if m.capacityChanged != nil && hadHealthyDevices {
+			m.signalCapacityChanged()
+		}
 		logger.V(2).Info("Last device plugin for this resource disconnected", "resource", resourceName)
 	} else {
 		delete(endpoints, socketPath)
@@ -326,6 +356,11 @@ func (m *ManagerImpl) PluginListAndWatchReceiver(logger klog.Logger, resourceNam
 func (m *ManagerImpl) genericDeviceUpdateCallback(logger klog.Logger, resourceName string, devices []*pluginapi.Device) {
 	healthyCount := 0
 	m.mutex.Lock()
+	var oldHealthyCount, oldUnhealthyCount int
+	if m.capacityChanged != nil {
+		oldHealthyCount = m.healthyDevices[resourceName].Len()
+		oldUnhealthyCount = m.unhealthyDevices[resourceName].Len()
+	}
 	m.healthyDevices[resourceName] = sets.New[string]()
 	m.unhealthyDevices[resourceName] = sets.New[string]()
 	oldDevices := m.allDevices[resourceName]
@@ -360,7 +395,16 @@ func (m *ManagerImpl) genericDeviceUpdateCallback(logger klog.Logger, resourceNa
 			m.unhealthyDevices[resourceName].Insert(dev.ID)
 		}
 	}
+	capacityChanged := false
+	if m.capacityChanged != nil {
+		capacityChanged = oldHealthyCount != m.healthyDevices[resourceName].Len() ||
+			oldUnhealthyCount != m.unhealthyDevices[resourceName].Len()
+	}
 	m.mutex.Unlock()
+
+	if capacityChanged {
+		m.signalCapacityChanged()
+	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.ResourceHealthStatus) {
 		if len(podsToUpdate) > 0 {

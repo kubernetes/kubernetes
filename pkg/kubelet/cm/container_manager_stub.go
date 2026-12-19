@@ -209,6 +209,10 @@ func (cm *containerManagerStub) Updates() <-chan resourceupdates.Update {
 	return nil
 }
 
+func (cm *containerManagerStub) NodeStatusUpdates() <-chan struct{} {
+	return nil
+}
+
 func (cm *containerManagerStub) PodHasExclusiveCPUs(_ klog.Logger, _ *v1.Pod) bool {
 	return false
 }

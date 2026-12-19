@@ -163,6 +163,12 @@ const (
 	// nodeStatusUpdateRetry specifies how many times kubelet retries when posting node status failed.
 	nodeStatusUpdateRetry = 5
 
+	// nodeStatusOnSignalMinInterval is the minimum time between two node status
+	// syncs triggered by the container manager's NodeStatusUpdates signal. Signals
+	// that arrive in between are coalesced into one sync, so a device plugin that
+	// keeps changing its devices cannot raise the node status update rate above it.
+	nodeStatusOnSignalMinInterval = 1 * time.Second
+
 	// nodeReadyGracePeriod is the period to allow for before fast status update is
 	// terminated and container runtime not being ready is logged without verbosity guard.
 	nodeReadyGracePeriod = 120 * time.Second
@@ -2102,11 +2108,12 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 	go kl.volumeManager.Run(ctx, kl.sourcesReady)
 
 	if kl.kubeClient != nil {
-		// Start two go-routines to update the status.
+		// Start go-routines to update the status.
 		//
 		// The first will report to the apiserver every nodeStatusUpdateFrequency and is aimed to provide regular status intervals,
 		// while the second is used to provide a more timely status update during initialization and runs an one-shot update to the apiserver
-		// once the node becomes ready, then exits afterwards.
+		// once the node becomes ready, then exits afterwards. A third one, behind the DevicePluginFastNodeStatusUpdate feature gate,
+		// reports device plugin resource changes as they happen.
 		//
 		// Introduce some small jittering to ensure that over time the requests won't start
 		// accumulating at approximately the same time from the set of nodes due to priority and
@@ -2121,6 +2128,12 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 		// Keep the previous detached behavior from context.Background while still
 		// propagating logging values for contextual logging.
 		go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
+
+		// Report changes in device plugin resources (devices registered, or turned
+		// unhealthy) without waiting for the next periodic node status update.
+		if utilfeature.DefaultFeatureGate.Enabled(features.DevicePluginFastNodeStatusUpdate) {
+			go kl.syncNodeStatusOnSignal(ctx, kl.containerManager.NodeStatusUpdates(), nodeStatusOnSignalMinInterval)
+		}
 
 		// Keep renewing the node lease until the kubelet exits.
 		// This intentionally does not use the kubelet context so lease renewal can
@@ -3800,6 +3813,37 @@ func (kl *Kubelet) fastStatusUpdateOnce(ctx context.Context) {
 			close(stopCh)
 		}
 	}, 100*time.Millisecond, stopCh)
+}
+
+// syncNodeStatusOnSignal syncs the node status each time updates receives a
+// signal, until ctx is done. After each sync it waits minInterval before it
+// reads the next signal, which bounds the rate of these syncs; signals sent in
+// the meantime are coalesced by the sender. A nil updates channel never fires.
+//
+// No signal is read before a container runtime status check has succeeded,
+// so that a sync never reports the node NotReady only because the runtime
+// state is not known yet. A signal sent before then stays pending.
+func (kl *Kubelet) syncNodeStatusOnSignal(ctx context.Context, updates <-chan struct{}, minInterval time.Duration) {
+	logger := klog.FromContext(ctx)
+	if err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
+		return kl.runtimeState.runtimeSynced(), nil
+	}); err != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-updates:
+		}
+		logger.V(4).Info("Syncing node status on resource capacity change")
+		kl.syncNodeStatus(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-kl.clock.After(minInterval):
+		}
+	}
 }
 
 // CheckpointContainer tries to checkpoint a container. The parameters are used to

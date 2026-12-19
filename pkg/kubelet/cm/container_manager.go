@@ -156,6 +156,12 @@ type ContainerManager interface {
 	// Updates returns a channel that receives an Update when the device changed its status.
 	Updates() <-chan resourceupdates.Update
 
+	// NodeStatusUpdates returns a channel that receives a signal when a change in
+	// the resources managed by the container manager should be reported in the
+	// node status without waiting for the next periodic update. A nil channel
+	// means no signals are sent.
+	NodeStatusUpdates() <-chan struct{}
+
 	// PodHasExclusiveCPUs returns true if the provided pod has containers with exclusive CPUs,
 	// This means that at least one sidecar container or one app container has exclusive CPUs allocated.
 	PodHasExclusiveCPUs(logger klog.Logger, pod *v1.Pod) bool

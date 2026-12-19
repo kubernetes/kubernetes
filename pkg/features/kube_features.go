@@ -424,6 +424,14 @@ const (
 	// Deployments and replica sets can now also track terminating pods via .status.terminatingReplicas.
 	DeploymentReplicaSetTerminatingReplicas featuregate.Feature = "DeploymentReplicaSetTerminatingReplicas"
 
+	// owner: @SergeyKanzhelev
+	// issue: https://github.com/kubernetes/kubernetes/issues/145090
+	//
+	// Kubelet syncs the node status as soon as the number of healthy or unhealthy
+	// devices of a device plugin resource changes, instead of waiting for the next
+	// periodic node status update. The gate is a kill switch for this behavior.
+	DevicePluginFastNodeStatusUpdate featuregate.Feature = "DevicePluginFastNodeStatusUpdate"
+
 	// owner: @ffromani
 	// beta: v1.33
 	//
@@ -1600,6 +1608,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
 	},
 
+	DevicePluginFastNodeStatusUpdate: {
+		{Version: version.MustParse("1.39"), Default: true, PreRelease: featuregate.Beta},
+	},
+
 	DisableCPUQuotaWithExclusiveCPUs: {
 		{Version: version.MustParse("1.33"), Default: true, PreRelease: featuregate.Beta},
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.Deprecated},
@@ -2628,6 +2640,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	DefaultPodSysctls: {},
 
 	DeploymentReplicaSetTerminatingReplicas: {},
+
+	DevicePluginFastNodeStatusUpdate: {},
 
 	DisableCPUQuotaWithExclusiveCPUs: {},
 

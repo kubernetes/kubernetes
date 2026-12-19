@@ -3357,3 +3357,143 @@ func TestPluginConnectedDuplicateRejectionIsDetectable(t *testing.T) {
 	require.Contains(t, logs, "incumbentStopped=false",
 		"a live incumbent (the stuck-takeover shape) must be reported as not stopped")
 }
+
+// capacitySignaled reports whether a capacity update signal is pending, and
+// consumes it.
+func capacitySignaled(m *ManagerImpl) bool {
+	select {
+	case <-m.CapacityUpdates():
+		return true
+	default:
+		return false
+	}
+}
+
+func TestCapacityUpdatesOnDeviceUpdate(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DevicePluginFastNodeStatusUpdate, true)
+	logger, _ := ktesting.NewTestContext(t)
+	manager, cleanup := newSameSocketTestManager(t)
+	defer cleanup()
+	require.NotNil(t, manager.CapacityUpdates())
+
+	const resourceName = "domain1.com/resource1"
+	steps := []struct {
+		name    string
+		devices []*pluginapi.Device
+		signal  bool
+	}{
+		{
+			name: "first devices of a resource",
+			devices: []*pluginapi.Device{
+				{ID: "dev1", Health: pluginapi.Healthy},
+				{ID: "dev2", Health: pluginapi.Healthy},
+			},
+			signal: true,
+		},
+		{
+			name: "same devices resent",
+			devices: []*pluginapi.Device{
+				{ID: "dev1", Health: pluginapi.Healthy},
+				{ID: "dev2", Health: pluginapi.Healthy},
+			},
+			signal: false,
+		},
+		{
+			name: "device turned unhealthy",
+			devices: []*pluginapi.Device{
+				{ID: "dev1", Health: pluginapi.Healthy},
+				{ID: "dev2", Health: pluginapi.Unhealthy},
+			},
+			signal: true,
+		},
+		{
+			name: "device added",
+			devices: []*pluginapi.Device{
+				{ID: "dev1", Health: pluginapi.Healthy},
+				{ID: "dev2", Health: pluginapi.Unhealthy},
+				{ID: "dev3", Health: pluginapi.Healthy},
+			},
+			signal: true,
+		},
+		{
+			name: "device replaced by another with the same health",
+			devices: []*pluginapi.Device{
+				{ID: "dev1", Health: pluginapi.Healthy},
+				{ID: "dev2", Health: pluginapi.Unhealthy},
+				{ID: "dev4", Health: pluginapi.Healthy},
+			},
+			signal: false,
+		},
+		{
+			name: "unhealthy device removed",
+			devices: []*pluginapi.Device{
+				{ID: "dev1", Health: pluginapi.Healthy},
+				{ID: "dev4", Health: pluginapi.Healthy},
+			},
+			signal: true,
+		},
+	}
+	for _, step := range steps {
+		manager.genericDeviceUpdateCallback(logger, resourceName, step.devices)
+		require.Equal(t, step.signal, capacitySignaled(manager), step.name)
+	}
+}
+
+func TestCapacityUpdatesCoalesced(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DevicePluginFastNodeStatusUpdate, true)
+	logger, _ := ktesting.NewTestContext(t)
+	manager, cleanup := newSameSocketTestManager(t)
+	defer cleanup()
+
+	// Nobody reads the channel while the device health flaps: the updates
+	// must not block, and they leave a single pending signal.
+	const resourceName = "domain1.com/resource1"
+	for i := range 10 {
+		health := pluginapi.Healthy
+		if i%2 == 1 {
+			health = pluginapi.Unhealthy
+		}
+		manager.genericDeviceUpdateCallback(logger, resourceName, []*pluginapi.Device{{ID: "dev1", Health: health}})
+	}
+	require.True(t, capacitySignaled(manager))
+	require.False(t, capacitySignaled(manager))
+}
+
+func TestCapacityUpdatesOnPluginDisconnected(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DevicePluginFastNodeStatusUpdate, true)
+	logger, _ := ktesting.NewTestContext(t)
+	manager, cleanup := newSameSocketTestManager(t)
+	defer cleanup()
+
+	const resourceName = "domain1.com/resource1"
+	const socketA = "/var/lib/kubelet/plugins/socketA.sock"
+	const socketB = "/var/lib/kubelet/plugins/socketB.sock"
+	installEndpoint(manager, resourceName, makeEndpointAt(resourceName, socketA))
+	installEndpoint(manager, resourceName, makeEndpointAt(resourceName, socketB))
+	manager.genericDeviceUpdateCallback(logger, resourceName, []*pluginapi.Device{{ID: "dev1", Health: pluginapi.Healthy}})
+	require.True(t, capacitySignaled(manager))
+
+	// Another endpoint still serves the resource, so its devices stay healthy.
+	manager.PluginDisconnected(logger, resourceName, socketA)
+	require.False(t, capacitySignaled(manager), "no signal while another endpoint serves the resource")
+
+	// The last endpoint going marks the healthy devices unhealthy.
+	manager.PluginDisconnected(logger, resourceName, socketB)
+	require.Equal(t, 0, manager.healthyDevices[resourceName].Len())
+	require.True(t, capacitySignaled(manager), "signal when the last endpoint disconnects")
+}
+
+func TestCapacityUpdatesFeatureGateDisabled(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DevicePluginFastNodeStatusUpdate, false)
+	logger, _ := ktesting.NewTestContext(t)
+	manager, cleanup := newSameSocketTestManager(t)
+	defer cleanup()
+	require.Nil(t, manager.CapacityUpdates())
+
+	const resourceName = "domain1.com/resource1"
+	const socketA = "/var/lib/kubelet/plugins/socketA.sock"
+	installEndpoint(manager, resourceName, makeEndpointAt(resourceName, socketA))
+	manager.genericDeviceUpdateCallback(logger, resourceName, []*pluginapi.Device{{ID: "dev1", Health: pluginapi.Healthy}})
+	manager.PluginDisconnected(logger, resourceName, socketA)
+	require.Nil(t, manager.CapacityUpdates())
+}
