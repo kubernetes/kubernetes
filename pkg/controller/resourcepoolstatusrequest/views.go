@@ -117,6 +117,7 @@ type poolViewInput struct {
 	inUse       map[string]struct{}
 	allocations []resourcev1.DeviceRequestAllocationResult
 	// consumedCapacity is per-key consumption summed over non-AdminAccess claims.
+	// Keys are normalized using poolCapacityKey in calculatePoolStatus.
 	consumedCapacity map[resourcev1.QualifiedName]resource.Quantity
 }
 
