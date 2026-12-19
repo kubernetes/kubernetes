@@ -4300,6 +4300,12 @@ func TestStaticPolicyGetPodTopologyHints(t *testing.T) {
 							SystemReserved: 512 * mb,
 							TotalMemSize:   3 * gb,
 						},
+						hugepages1Gi: {
+							Allocatable:  2 * gb,
+							Free:         2 * gb,
+							Reserved:     0,
+							TotalMemSize: 2 * gb,
+						},
 					},
 					Cells: []int{0},
 				},
@@ -4311,6 +4317,12 @@ func TestStaticPolicyGetPodTopologyHints(t *testing.T) {
 							Reserved:       0,
 							SystemReserved: 512 * mb,
 							TotalMemSize:   3 * gb,
+						},
+						hugepages1Gi: {
+							Allocatable:  2 * gb,
+							Free:         2 * gb,
+							Reserved:     0,
+							TotalMemSize: 2 * gb,
 						},
 					},
 					Cells: []int{1},
@@ -4354,6 +4366,23 @@ func TestStaticPolicyGetPodTopologyHints(t *testing.T) {
 						Score:            1,
 					},
 				},
+				string(hugepages1Gi): {
+					{
+						NUMANodeAffinity: newNUMAAffinity(0),
+						Preferred:        true,
+						Score:            1,
+					},
+					{
+						NUMANodeAffinity: newNUMAAffinity(1),
+						Preferred:        true,
+						Score:            1,
+					},
+					{
+						NUMANodeAffinity: newNUMAAffinity(0, 1),
+						Preferred:        false,
+						Score:            1,
+					},
+				},
 			},
 			podLevelResourcesEnabled:        true,
 			podLevelResourceManagersEnabled: true,
@@ -4371,6 +4400,12 @@ func TestStaticPolicyGetPodTopologyHints(t *testing.T) {
 							SystemReserved: 512 * mb,
 							TotalMemSize:   3 * gb,
 						},
+						hugepages1Gi: {
+							Allocatable:  2 * gb,
+							Free:         2 * gb,
+							Reserved:     0,
+							TotalMemSize: 2 * gb,
+						},
 					},
 					Cells: []int{0},
 				},
@@ -4382,6 +4417,12 @@ func TestStaticPolicyGetPodTopologyHints(t *testing.T) {
 							Reserved:       0,
 							SystemReserved: 512 * mb,
 							TotalMemSize:   3 * gb,
+						},
+						hugepages1Gi: {
+							Allocatable:  2 * gb,
+							Free:         2 * gb,
+							Reserved:     0,
+							TotalMemSize: 2 * gb,
 						},
 					},
 					Cells: []int{1},
@@ -4409,6 +4450,23 @@ func TestStaticPolicyGetPodTopologyHints(t *testing.T) {
 			},
 			expectedTopologyHints: map[string][]topologymanager.TopologyHint{
 				string(v1.ResourceMemory): {
+					{
+						NUMANodeAffinity: newNUMAAffinity(0),
+						Preferred:        true,
+						Score:            1,
+					},
+					{
+						NUMANodeAffinity: newNUMAAffinity(1),
+						Preferred:        true,
+						Score:            1,
+					},
+					{
+						NUMANodeAffinity: newNUMAAffinity(0, 1),
+						Preferred:        false,
+						Score:            1,
+					},
+				},
+				string(hugepages1Gi): {
 					{
 						NUMANodeAffinity: newNUMAAffinity(0),
 						Preferred:        true,
@@ -6530,4 +6588,539 @@ func TestStaticPolicyAdmissionRejectionType(t *testing.T) {
 	require.False(t, res.Admit)
 	require.Equal(t, lifecycle.OutOfMemory, res.Reason)
 	require.Equal(t, lifecycle.RejectionBlocked, res.RejectionType)
+}
+
+func Test_getPodRequestedResourcesPodLevelHugepages(t *testing.T) {
+	hugepages2Mi := v1.ResourceName(v1.ResourceHugePagesPrefix + "2Mi")
+
+	testCases := []struct {
+		description string
+		pod         *v1.Pod
+		expected    map[v1.ResourceName]uint64
+	}{
+		{
+			description: "pod-level cpu/memory with container-only hugepages on exclusive container",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: "pod1"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "exclusive-hugepages",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("1Gi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("1Gi"),
+								},
+							},
+						},
+						{Name: "shared"},
+					},
+				},
+			},
+			expected: map[v1.ResourceName]uint64{
+				v1.ResourceMemory: 2 * gb,
+				hugepages2Mi:      1 * gb,
+			},
+		},
+		{
+			description: "pod-level cpu/memory with container-only hugepages on non-guaranteed container",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: "pod2"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "burstable-hugepages",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("500m"),
+									v1.ResourceMemory: resource.MustParse("512Mi"),
+									hugepages2Mi:      resource.MustParse("512Mi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("512Mi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: map[v1.ResourceName]uint64{
+				v1.ResourceMemory: 2 * gb,
+				hugepages2Mi:      512 * mb,
+			},
+		},
+		{
+			description: "pod-level hugepage size takes precedence while undeclared hugepage size is aggregated from containers",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod3", UID: "pod3"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+							hugepages2Mi:      resource.MustParse("2Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+							hugepages2Mi:      resource.MustParse("2Gi"),
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("1Gi"),
+									hugepages1Gi:      resource.MustParse("1Gi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("1Gi"),
+									hugepages1Gi:      resource.MustParse("1Gi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: map[v1.ResourceName]uint64{
+				v1.ResourceMemory: 2 * gb,
+				hugepages2Mi:      2 * gb,
+				hugepages1Gi:      1 * gb,
+			},
+		},
+		{
+			description: "pod-level cpu/memory with init, restartable init, and app container hugepages",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod4", UID: "pod4"},
+				Spec: v1.PodSpec{
+					Resources: &v1.ResourceRequirements{
+						Requests: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						Limits: v1.ResourceList{
+							v1.ResourceCPU:    resource.MustParse("2"),
+							v1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					},
+					InitContainers: []v1.Container{
+						{
+							Name:          "sidecar",
+							RestartPolicy: &containerRestartPolicyAlways,
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("1Gi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("1Gi"),
+								},
+							},
+						},
+						{
+							Name: "init",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("2Gi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("2Gi"),
+								},
+							},
+						},
+					},
+					Containers: []v1.Container{
+						{
+							Name: "app",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("512Mi"),
+								},
+								Limits: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("1"),
+									v1.ResourceMemory: resource.MustParse("1Gi"),
+									hugepages2Mi:      resource.MustParse("512Mi"),
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: map[v1.ResourceName]uint64{
+				v1.ResourceMemory: 2 * gb,
+				hugepages2Mi:      3 * gb,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+			logger, _ := ktesting.NewTestContext(t)
+
+			actual, err := getPodRequestedResources(logger, tc.pod)
+			require.NoError(t, err)
+			if diff := cmp.Diff(tc.expected, actual); diff != "" {
+				t.Errorf("getPodRequestedResources() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestStaticPolicyAllocatePodContainerOnlyHugepages(t *testing.T) {
+	hugepages2Mi := v1.ResourceName(v1.ResourceHugePagesPrefix + "2Mi")
+
+	newMachineState := func() state.NUMANodeMap {
+		return state.NUMANodeMap{
+			0: &state.NUMANodeState{
+				MemoryMap: map[v1.ResourceName]*state.MemoryTable{
+					v1.ResourceMemory: {
+						Allocatable:    4 * gb,
+						Free:           4 * gb,
+						Reserved:       0,
+						SystemReserved: 512 * mb,
+						TotalMemSize:   4*gb + 512*mb,
+					},
+					hugepages2Mi: {
+						Allocatable:  2 * gb,
+						Free:         2 * gb,
+						Reserved:     0,
+						TotalMemSize: 2 * gb,
+					},
+				},
+				NumberOfAssignments: 0,
+				Cells:               []int{0},
+			},
+		}
+	}
+
+	systemReserved := systemReservedMemory{
+		0: map[v1.ResourceName]uint64{v1.ResourceMemory: 512 * mb},
+	}
+
+	t.Run("exclusive container hugepages with shared container does not underflow and reserves hugepages", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+		logger, _ := ktesting.NewTestContext(t)
+
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-hugepages", UID: "pod-hugepages"},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name: "exclusive-hugepages",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+						},
+					},
+					{Name: "shared"},
+				},
+			},
+		}
+
+		p, err := NewPolicyStatic(logger, nil, systemReserved, topologymanager.NewFakeManagerWithHint(logger, &topologymanager.TopologyHint{
+			NUMANodeAffinity: newNUMAAffinity(0),
+			Preferred:        true,
+		}))
+		require.NoError(t, err)
+
+		s := state.NewMemoryState(logger)
+		s.SetMachineState(newMachineState())
+
+		hints := p.GetPodTopologyHints(logger, s, pod, lifecycle.AddOperation)
+		require.Contains(t, hints, string(v1.ResourceMemory))
+		require.Contains(t, hints, string(hugepages2Mi))
+		require.NotEmpty(t, hints[string(hugepages2Mi)])
+
+		err = p.AllocatePod(logger, s, pod, lifecycle.AddOperation)
+		require.NoError(t, err)
+
+		expectedAssignments := state.ContainerMemoryAssignments{
+			"pod-hugepages": {
+				"exclusive-hugepages": []state.Block{
+					{NUMAAffinity: []int{0}, Size: 1 * gb, Type: v1.ResourceMemory},
+					{NUMAAffinity: []int{0}, Size: 1 * gb, Type: hugepages2Mi},
+				},
+				"shared": []state.Block{
+					{NUMAAffinity: []int{0}, Size: 1 * gb, Type: v1.ResourceMemory},
+				},
+			},
+		}
+		require.True(t, areContainerMemoryAssignmentsEqual(t, s.GetMemoryAssignments(), expectedAssignments),
+			"unexpected container assignments: %+v", s.GetMemoryAssignments())
+
+		podBlocks := s.GetPodMemoryBlocks("pod-hugepages")
+		require.ElementsMatch(t, []state.Block{
+			{NUMAAffinity: []int{0}, Size: 2 * gb, Type: v1.ResourceMemory},
+			{NUMAAffinity: []int{0}, Size: 1 * gb, Type: hugepages2Mi},
+		}, podBlocks)
+
+		hpTable := s.GetMachineState()[0].MemoryMap[hugepages2Mi]
+		require.Equal(t, uint64(1*gb), hpTable.Reserved)
+		require.Equal(t, uint64(1*gb), hpTable.Free)
+	})
+
+	t.Run("exclusive and non-guaranteed containers both requesting container-only hugepages", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+		logger, _ := ktesting.NewTestContext(t)
+
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-mixed-hp", UID: "pod-mixed-hp"},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name: "exclusive",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+						},
+					},
+					{
+						Name: "shared-with-hp",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("500m"),
+								v1.ResourceMemory: resource.MustParse("512Mi"),
+								hugepages2Mi:      resource.MustParse("512Mi"),
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("512Mi"),
+							},
+						},
+					},
+				},
+			},
+		}
+
+		p, err := NewPolicyStatic(logger, nil, systemReserved, topologymanager.NewFakeManagerWithHint(logger, &topologymanager.TopologyHint{
+			NUMANodeAffinity: newNUMAAffinity(0),
+			Preferred:        true,
+		}))
+		require.NoError(t, err)
+
+		s := state.NewMemoryState(logger)
+		s.SetMachineState(newMachineState())
+
+		err = p.AllocatePod(logger, s, pod, lifecycle.AddOperation)
+		require.NoError(t, err)
+
+		expectedAssignments := state.ContainerMemoryAssignments{
+			"pod-mixed-hp": {
+				"exclusive": []state.Block{
+					{NUMAAffinity: []int{0}, Size: 1 * gb, Type: v1.ResourceMemory},
+					{NUMAAffinity: []int{0}, Size: 1 * gb, Type: hugepages2Mi},
+				},
+				"shared-with-hp": []state.Block{
+					{NUMAAffinity: []int{0}, Size: 1 * gb, Type: v1.ResourceMemory},
+					{NUMAAffinity: []int{0}, Size: 512 * mb, Type: hugepages2Mi},
+				},
+			},
+		}
+		require.True(t, areContainerMemoryAssignmentsEqual(t, s.GetMemoryAssignments(), expectedAssignments),
+			"unexpected container assignments: %+v", s.GetMemoryAssignments())
+
+		hpTable := s.GetMachineState()[0].MemoryMap[hugepages2Mi]
+		require.Equal(t, uint64(1536*mb), hpTable.Reserved)
+		require.Equal(t, uint64(512*mb), hpTable.Free)
+	})
+
+	t.Run("restartable init container hugepages with shared standard init container", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+		logger, _ := ktesting.NewTestContext(t)
+
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-sidecar-hp", UID: "pod-sidecar-hp"},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+				InitContainers: []v1.Container{
+					{
+						Name:          "sidecar-hp",
+						RestartPolicy: &containerRestartPolicyAlways,
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+						},
+					},
+					{Name: "shared-init"},
+				},
+				Containers: []v1.Container{
+					{Name: "shared-app"},
+				},
+			},
+		}
+
+		p, err := NewPolicyStatic(logger, nil, systemReserved, topologymanager.NewFakeManagerWithHint(logger, &topologymanager.TopologyHint{
+			NUMANodeAffinity: newNUMAAffinity(0),
+			Preferred:        true,
+		}))
+		require.NoError(t, err)
+
+		s := state.NewMemoryState(logger)
+		s.SetMachineState(newMachineState())
+
+		err = p.AllocatePod(logger, s, pod, lifecycle.AddOperation)
+		require.NoError(t, err)
+
+		hpTable := s.GetMachineState()[0].MemoryMap[hugepages2Mi]
+		require.Equal(t, uint64(1*gb), hpTable.Reserved)
+		require.Equal(t, uint64(1*gb), hpTable.Free)
+	})
+
+	t.Run("rejects container request exceeding pod budget instead of underflowing", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+		logger, _ := ktesting.NewTestContext(t)
+
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-underflow-guard", UID: "pod-underflow-guard"},
+			Spec: v1.PodSpec{
+				Resources: &v1.ResourceRequirements{
+					Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+						hugepages2Mi:      resource.MustParse("512Mi"),
+					},
+					Limits: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("2"),
+						v1.ResourceMemory: resource.MustParse("2Gi"),
+						hugepages2Mi:      resource.MustParse("512Mi"),
+					},
+				},
+				Containers: []v1.Container{
+					{
+						Name: "oversized-hp",
+						Resources: v1.ResourceRequirements{
+							Requests: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+							Limits: v1.ResourceList{
+								v1.ResourceCPU:    resource.MustParse("1"),
+								v1.ResourceMemory: resource.MustParse("1Gi"),
+								hugepages2Mi:      resource.MustParse("1Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+
+		p, err := NewPolicyStatic(logger, nil, systemReserved, topologymanager.NewFakeManagerWithHint(logger, &topologymanager.TopologyHint{
+			NUMANodeAffinity: newNUMAAffinity(0),
+			Preferred:        true,
+		}))
+		require.NoError(t, err)
+
+		s := state.NewMemoryState(logger)
+		s.SetMachineState(newMachineState())
+
+		err = p.AllocatePod(logger, s, pod, lifecycle.AddOperation)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "exceeds remaining pod budget")
+		require.Empty(t, s.GetMemoryAssignments())
+		require.Nil(t, s.GetPodMemoryBlocks("pod-underflow-guard"))
+		require.Equal(t, uint64(0), s.GetMachineState()[0].MemoryMap[hugepages2Mi].Reserved)
+	})
 }
