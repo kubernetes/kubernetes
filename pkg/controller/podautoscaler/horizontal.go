@@ -434,6 +434,12 @@ func (a *HorizontalController) computeReplicasForMetrics(ctx context.Context, hp
 // Returns an error if the check has failed or the parsed selector if succeeded.
 // In case of an error the ScalingActive is set to false with the corresponding reason.
 func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.HorizontalPodAutoscaler, selector string) (labels.Selector, error) {
+	start := time.Now()
+	result := monitor.ResultLabelError
+	defer func() {
+		a.monitor.ObserveSelectorValidationResult(result, time.Since(start))
+	}()
+
 	if selector == "" {
 		errMsg := "selector is required"
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "SelectorRequired", errMsg)
@@ -469,6 +475,7 @@ func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.Horiz
 		return nil, errors.New(errMsg)
 	}
 
+	result = monitor.ResultLabelSuccess
 	return parsedSelector, nil
 }
 
