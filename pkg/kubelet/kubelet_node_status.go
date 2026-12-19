@@ -84,15 +84,15 @@ func (kl *Kubelet) registerWithAPIServer(ctx context.Context) {
 
 // tryRegisterWithAPIServer makes an attempt to register the given node with
 // the API server, returning a boolean indicating whether the attempt was
-// successful.  If a node with the same name already exists, it reconciles the
-// value of the annotation for controller-managed attach-detach of attachable
-// persistent volumes for the node.
+// successful. If a node with the same name already exists, or if the newly
+// created node returned by the API server differs from the initial node, it
+// reconciles the initial node with the returned node.
 func (kl *Kubelet) tryRegisterWithAPIServer(ctx context.Context, node *v1.Node) bool {
 	logger := klog.FromContext(ctx)
-	_, err := kl.kubeClient.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
+	createdNode, err := kl.kubeClient.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
 	if err == nil {
 		kl.nodeStartupLatencyTracker.RecordRegisteredNewNode()
-		return true
+		return kl.reconcileAndPatchNode(logger, node, createdNode)
 	}
 
 	switch {
@@ -120,21 +120,21 @@ func (kl *Kubelet) tryRegisterWithAPIServer(ctx context.Context, node *v1.Node) 
 		return false
 	}
 
-	originalNode := existingNode.DeepCopy()
-
 	logger.Info("Node was previously registered", "node", klog.KObj(node))
+	return kl.reconcileAndPatchNode(logger, node, existingNode)
+}
 
-	// Edge case: the node was previously registered; reconcile
-	// the value of the controller-managed attach-detach
-	// annotation.
-	requiresUpdate := kl.reconcileInitialNodeWithExistingNode(logger, node, existingNode)
+// reconcileAndPatchNode reconciles the initial node with the target node (either an
+// existing node or a newly created node) and applies a patch if updates are required.
+func (kl *Kubelet) reconcileAndPatchNode(logger klog.Logger, initialNode, targetNode *v1.Node) bool {
+	originalNode := targetNode.DeepCopy()
+	requiresUpdate := kl.reconcileInitialNodeWithExistingNode(logger, initialNode, targetNode)
 	if requiresUpdate {
-		if _, _, err := nodeutil.PatchNodeStatus(kl.kubeClient.CoreV1(), types.NodeName(kl.nodeName), originalNode, existingNode); err != nil {
-			logger.Error(err, "Unable to reconcile node with API server,error updating node", "node", klog.KObj(node))
+		if _, _, err := nodeutil.PatchNodeStatus(kl.kubeClient.CoreV1(), types.NodeName(kl.nodeName), originalNode, targetNode); err != nil {
+			logger.Error(err, "Unable to reconcile node with API server, error updating node", "node", klog.KObj(initialNode))
 			return false
 		}
 	}
-
 	return true
 }
 
