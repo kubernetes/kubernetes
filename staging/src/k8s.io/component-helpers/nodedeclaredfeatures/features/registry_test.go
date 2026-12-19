@@ -17,8 +17,10 @@ limitations under the License.
 package features_test
 
 import (
+	"slices"
 	"testing"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features"
 	testhelpers "k8s.io/component-helpers/nodedeclaredfeatures/testing"
@@ -26,8 +28,8 @@ import (
 )
 
 // TestFeatureRequirementsConsistency checks that each feature's Discover method
-// actually checks the gates it declares in Requirements
-// and returns the correct boolean value.
+// actually checks the gates, runtime features, and operating systems it declares
+// in Requirements and returns the correct boolean value.
 func TestFeatureRequirementsConsistency(t *testing.T) {
 	for _, registeredFeature := range features.AllFeatures {
 		t.Run(registeredFeature.Name(), func(t *testing.T) {
@@ -54,9 +56,29 @@ func TestFeatureRequirementsConsistency(t *testing.T) {
 				discoverCfg.RuntimeFeatures = *reqs.RequiredRuntimeFeatures
 			}
 
-			featureEnabled := registeredFeature.Discover(discoverCfg)
-			if !featureEnabled {
-				t.Fatalf("Discover should return true when all requirements are met for feature %s", registeredFeature.Name())
+			supportedOSes := reqs.SupportedOperatingSystems
+			if len(supportedOSes) == 0 {
+				supportedOSes = []string{string(v1.Linux), string(v1.Windows)}
+			}
+			for _, osName := range supportedOSes {
+				cfg := *discoverCfg
+				cfg.StaticConfig.OperatingSystem = osName
+				if !registeredFeature.Discover(&cfg) {
+					t.Fatalf("Discover should return true when all requirements are met for feature %s on OS %q", registeredFeature.Name(), osName)
+				}
+			}
+
+			if len(reqs.SupportedOperatingSystems) > 0 {
+				for _, osName := range []string{string(v1.Linux), string(v1.Windows), "unsupported"} {
+					if slices.Contains(reqs.SupportedOperatingSystems, osName) {
+						continue
+					}
+					cfg := *discoverCfg
+					cfg.StaticConfig.OperatingSystem = osName
+					if registeredFeature.Discover(&cfg) {
+						t.Fatalf("Discover should return false for unsupported OS %q on feature %s", osName, registeredFeature.Name())
+					}
+				}
 			}
 
 			// Feature Gate Disabled
@@ -71,7 +93,8 @@ func TestFeatureRequirementsConsistency(t *testing.T) {
 			}
 
 			discoverCfg.FeatureGates = disabledMockFG
-			featureEnabled = registeredFeature.Discover(discoverCfg)
+			discoverCfg.StaticConfig.OperatingSystem = supportedOSes[0]
+			featureEnabled := registeredFeature.Discover(discoverCfg)
 			if featureEnabled {
 				t.Fatalf("Discover should return false when gate %s is disabled for feature %s", gateToDisable, registeredFeature.Name())
 			}
