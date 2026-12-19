@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -58,16 +59,33 @@ func NewDispatcher(a authorizer.UnconditionalAuthorizer, m *matching.Matcher, tc
 	return res
 }
 
+var _ admission.Destroyer = &dispatcher{}
+
 type dispatcher struct {
 	matcher              *matching.Matcher
 	authz                authorizer.UnconditionalAuthorizer
 	typeConverterManager patch.TypeConverterManager
 	generic.Dispatcher[PolicyHook]
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func (d *dispatcher) Start(ctx context.Context) error {
-	go d.typeConverterManager.Run(ctx)
+	ctx, d.cancel = context.WithCancel(ctx)
+	d.wg.Go(func() {
+		d.typeConverterManager.Run(ctx)
+	})
 	return d.Dispatcher.Start(ctx)
+}
+
+// Destroy implements admission.Destroyer. It stops the goroutines started by Start
+// and waits for them to exit.
+func (d *dispatcher) Destroy() {
+	if d.cancel != nil {
+		d.cancel()
+	}
+	d.wg.Wait()
 }
 
 func (d *dispatcher) dispatchInvocations(
