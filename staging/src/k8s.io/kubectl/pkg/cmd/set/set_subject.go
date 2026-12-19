@@ -228,6 +228,9 @@ func (o *SubjectOptions) Run(fn updateSubjects) error {
 			name := tokens[1]
 			if len(namespace) == 0 {
 				namespace = o.namespace
+				if rb, ok := obj.(*rbacv1.RoleBinding); ok && len(rb.Namespace) > 0 {
+					namespace = rb.Namespace
+				}
 			}
 			subject := rbacv1.Subject{
 				Kind:      rbacv1.ServiceAccountKind,
