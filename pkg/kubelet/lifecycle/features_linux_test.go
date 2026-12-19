@@ -19,7 +19,6 @@ limitations under the License.
 package lifecycle
 
 import (
-	"context"
 	"testing"
 
 	libcontainercgroups "github.com/opencontainers/cgroups"
@@ -29,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 )
 
@@ -151,9 +151,10 @@ func TestIsPerPodPIDLimitSupported(t *testing.T) {
 	// The pid-limit check must also be reachable through the combined
 	// podFeaturesAdmitHandler, after the pod-level-resources check.
 	t.Run("via podFeaturesAdmitHandler", func(t *testing.T) {
+		tCtx := ktesting.Init(t)
 		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PerPodPIDLimit, false)
 		handler := NewPodFeaturesAdmitHandler()
-		result := handler.Admit(context.Background(), &PodAdmitAttributes{Pod: podWithPIDLimit})
+		result := handler.Admit(tCtx, &PodAdmitAttributes{Pod: podWithPIDLimit})
 		if result.Admit {
 			t.Fatal("expected handler to reject pod with pid limit when the gate is disabled")
 		}

@@ -30,7 +30,7 @@ import (
 	"github.com/google/cadvisor/lib/container/crio"
 	cadvisorfs "github.com/google/cadvisor/lib/fs"
 	"github.com/opencontainers/cgroups"
-	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 )
 
 func TestIsPsiEnabled(t *testing.T) {
@@ -53,6 +53,7 @@ func TestIsPsiEnabled(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.description, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			tmpDir := t.TempDir()
 
 			if tc.createPSIFile {
@@ -60,7 +61,7 @@ func TestIsPsiEnabled(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			result := isPsiEnabled(klog.Background(), tmpDir, "cpu.pressure")
+			result := isPsiEnabled(tCtx.Logger(), tmpDir, "cpu.pressure")
 			assert.Equal(t, tc.expected, result)
 		})
 	}

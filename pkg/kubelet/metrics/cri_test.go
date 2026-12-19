@@ -17,7 +17,6 @@ limitations under the License.
 package metrics
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -25,18 +24,20 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics/testutil"
 	crimetrics "k8s.io/cri-client/pkg/metrics"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 )
 
 func TestCRIStreamingMetrics(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CRIListStreaming, true)
 	CRIListStreamingTotal.Reset()
 	t.Cleanup(CRIListStreamingTotal.Reset)
 
 	RegisterCRIStreamingMetrics()
-	crimetrics.ListStreamingTotal.Increment(context.Background(), "list_containers", "success")
-	crimetrics.ListStreamingTotal.Increment(context.Background(), "list_containers", "error")
-	crimetrics.ListStreamingTotal.Increment(context.Background(), "list_images", "fallback")
+	crimetrics.ListStreamingTotal.Increment(tCtx, "list_containers", "success")
+	crimetrics.ListStreamingTotal.Increment(tCtx, "list_containers", "error")
+	crimetrics.ListStreamingTotal.Increment(tCtx, "list_images", "fallback")
 
 	// Observations before kubelet's general metric registration must be preserved.
 	RegisterCRIStreamingMetrics()

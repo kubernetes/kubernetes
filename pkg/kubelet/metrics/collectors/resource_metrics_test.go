@@ -17,12 +17,13 @@ limitations under the License.
 package collectors
 
 import (
-	"context"
 	"fmt"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/mock"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/testutil"
@@ -458,9 +459,8 @@ func TestCollectResourceMetrics(t *testing.T) {
 	for _, test := range tests {
 		tc := test
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.TODO()
 			provider := summaryprovidertest.NewMockSummaryProvider(t)
-			provider.EXPECT().GetCPUAndMemoryStats(ctx).Return(tc.summary, tc.summaryErr).Maybe()
+			provider.EXPECT().GetCPUAndMemoryStats(mock.Anything).Return(tc.summary, tc.summaryErr).Maybe()
 			collector := NewResourceMetricsCollector(provider)
 
 			if err := testutil.CustomCollectAndCompare(collector, strings.NewReader(tc.expectedMetrics), interestedMetrics...); err != nil {
@@ -561,7 +561,7 @@ func TestCollectResourceMemoryMetrics(t *testing.T) {
 				`, *want, *want, *want)
 			}
 			provider := summaryprovidertest.NewMockSummaryProvider(t)
-			provider.EXPECT().GetCPUAndMemoryStats(context.TODO()).Return(summary, nil)
+			provider.EXPECT().GetCPUAndMemoryStats(mock.Anything).Return(summary, nil)
 			collector := NewResourceMetricsCollector(provider)
 			if err := testutil.CustomCollectAndCompare(collector, strings.NewReader(expected),
 				"node_memory_working_set_bytes", "pod_memory_working_set_bytes", "container_memory_working_set_bytes"); err != nil {

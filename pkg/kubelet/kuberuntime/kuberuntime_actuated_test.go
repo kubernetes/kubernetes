@@ -32,7 +32,6 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/util/flowcontrol"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
@@ -60,7 +59,7 @@ func TestInitializeActuatedPodSeedsResources(t *testing.T) {
 	_, _, m, err := createTestRuntimeManager(tCtx)
 	require.NoError(t, err)
 
-	m.InitializeActuatedPod(klog.Background(), pod, nil)
+	m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
 	seeded, ok := m.actuatedState.GetContainer(pod.UID, "main", podutil.Containers)
 	require.True(t, ok)
 	assert.True(t, apiequality.Semantic.DeepEqual(&v1.Container{Name: "main", Resources: resources}, seeded), "%+v", seeded)
@@ -240,7 +239,7 @@ func TestKillRemovedContainerUsesActuatedSpec(t *testing.T) {
 			removedID := kubecontainer.ContainerID{Type: "fake", ID: fakeContainers[1].Id}
 			actuated := pod.Spec.Containers[1].DeepCopy()
 			actuated.Lifecycle = preStop("from-actuated")
-			require.NoError(t, m.actuatedState.SetContainer(klog.Background(), pod.UID, podutil.Containers, *actuated))
+			require.NoError(t, m.actuatedState.SetContainer(tCtx.Logger(), pod.UID, podutil.Containers, *actuated))
 
 			pod.Spec.Containers = pod.Spec.Containers[:1]
 			require.NoError(t, m.killContainer(tCtx, pod, removedID, "removed", "removed from pod spec", "", nil, nil))
