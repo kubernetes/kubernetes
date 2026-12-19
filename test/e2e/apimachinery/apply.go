@@ -179,7 +179,7 @@ var _ = SIGDescribe("ServerSideApply", func() {
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}`,
@@ -291,7 +291,7 @@ var _ = SIGDescribe("ServerSideApply", func() {
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 						"ports": [{
 							"containerPort": 80,
 							"protocol": "TCP"
@@ -336,7 +336,7 @@ var _ = SIGDescribe("ServerSideApply", func() {
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}
@@ -397,7 +397,7 @@ var _ = SIGDescribe("ServerSideApply", func() {
 					"hostname": "test-hostname",
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}
@@ -442,7 +442,7 @@ var _ = SIGDescribe("ServerSideApply", func() {
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}
@@ -503,7 +503,7 @@ var _ = SIGDescribe("ServerSideApply", func() {
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}
@@ -989,7 +989,7 @@ spec:
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}
@@ -1038,7 +1038,7 @@ spec:
 				"spec": {
 					"containers": [{
 						"name":  "nginx",
-						"image": "` + imageutils.GetE2EImage(imageutils.NginxNew) + `",
+						"image": "` + imageutils.GetE2EImage(imageutils.Agnhost) + `",
 					}]
 				}
 			}
