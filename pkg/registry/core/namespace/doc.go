@@ -14,6 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package namespace provides Registry interface and it's REST
-// implementation for storing Namespace api objects.
+// Package namespace provides storage for Namespace API objects.
+//
+// Namespace finalizers have two independent locations. metadata.finalizers
+// follows the generic object finalization flow. spec.finalizers is used by the
+// namespace controller to ensure that namespaced resources are removed before
+// the namespace is deleted. The latter is updated through the finalize
+// subresource. Clearing one list does not clear the other.
 package namespace
