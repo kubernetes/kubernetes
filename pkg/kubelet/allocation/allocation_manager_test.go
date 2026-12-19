@@ -18,7 +18,6 @@ package allocation
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	goruntime "runtime"
@@ -47,8 +46,6 @@ import (
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager/checksum"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager"
@@ -209,17 +206,6 @@ func TestUpdatePodFromAllocation(t *testing.T) {
 	}, {
 		name:         "no allocations",
 		pod:          pod,
-		expectUpdate: false,
-	}, {
-		// A pod migrated from a V1 checkpoint has no name, and only the containers that were checkpointed.
-		name: "missing container allocation",
-		pod:  pod,
-		allocated: &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{UID: pod.UID},
-			Spec: v1.PodSpec{
-				Containers: []v1.Container{pod.Spec.Containers[1]},
-			},
-		},
 		expectUpdate: false,
 	}, {
 		name:         "resized container",
@@ -506,117 +492,12 @@ func testUpdatePodFromAllocationFieldClassification(t *testing.T, dynamicContain
 	}
 }
 
-// TestUpdatePodFromAllocationMigratedFromV1 follows a pod that is only known from a V1 checkpoint,
-// which only has resources, until it is added again and stored as a whole.
-//
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
-func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
-	logger, ctx := ktesting.NewTestContext(t)
-
-	cpu := func(quantity string) v1.ResourceList {
-		return v1.ResourceList{v1.ResourceCPU: resource.MustParse(quantity)}
-	}
-
-	// A V1 checkpoint has no entry for the init container, since V1 skipped containers that cannot be resized.
-	v1Data, err := json.Marshal(state.PodResourceCheckpointInfo{Entries: state.PodResourceInfoMap{
-		"uid1": {
-			ContainerResources:   map[string]v1.ResourceRequirements{"c1": {Requests: cpu("1")}},
-			PodLevelResources:    &v1.ResourceRequirements{Requests: cpu("3")},
-			EmptyDirVolumeLimits: map[string]*resource.Quantity{"mem-vol": new(resource.MustParse("64Mi"))},
-		},
-	}})
-	require.NoError(t, err)
-	v1Checkpoint := &state.Checkpoint{Data: string(v1Data)}
-	v1Checkpoint.Checksum = checksum.New(v1Checkpoint.Data)
-
-	stateDir := t.TempDir()
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
-	require.NoError(t, err)
-	require.NoError(t, checkpointManager.CreateCheckpoint(allocatedPodsStateFile, v1Checkpoint))
-	allocated, err := state.NewStateCheckpoint(logger, stateDir, allocatedPodsStateFile, nil)
-	require.NoError(t, err)
-	m := &manager{allocated: allocated}
-
-	// All of its resources have been resized since they were allocated.
-	desired := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{UID: "uid1", Name: "pod1", Namespace: "ns1"},
-		Spec: v1.PodSpec{
-			NodeName:    "node1",
-			Tolerations: []v1.Toleration{{Key: "key", Operator: v1.TolerationOpExists}},
-			InitContainers: []v1.Container{{
-				Name:      "init",
-				Image:     "i0",
-				Resources: v1.ResourceRequirements{Requests: cpu("100m")},
-			}},
-			Containers: []v1.Container{{
-				Name:      "c1",
-				Image:     "i1",
-				Resources: v1.ResourceRequirements{Requests: cpu("2")},
-			}},
-			Resources: &v1.ResourceRequirements{Requests: cpu("4")},
-			Volumes: []v1.Volume{{
-				Name: "mem-vol",
-				VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{
-					Medium:    v1.StorageMediumMemory,
-					SizeLimit: new(resource.MustParse("128Mi")),
-				}},
-			}},
-		},
-	}
-	assertAllocatedResources := func(t *testing.T, pod *v1.Pod) {
-		t.Helper()
-		assert.Equal(t, "1", pod.Spec.Containers[0].Resources.Requests.Cpu().String(), "container")
-		assert.Equal(t, "3", pod.Spec.Resources.Requests.Cpu().String(), "pod")
-		assert.Equal(t, "64Mi", pod.Spec.Volumes[0].EmptyDir.SizeLimit.String(), "emptyDir")
-	}
-
-	migrated, found := m.allocated.GetPod("uid1")
-	require.True(t, found)
-	assert.True(t, state.IsMigratedFromV1(migrated))
-
-	// The resources are overlaid onto the pod, which has everything else, including the resources
-	// that the checkpoint does not have.
-	allocatedPod, updated := m.UpdatePodFromAllocation(desired)
-	assert.True(t, updated, "updated")
-	assertAllocatedResources(t, allocatedPod)
-	assert.Equal(t, "100m", allocatedPod.Spec.InitContainers[0].Resources.Requests.Cpu().String(), "init container")
-	assert.Equal(t, desired.Spec.NodeName, allocatedPod.Spec.NodeName)
-	assert.Equal(t, "i1", allocatedPod.Spec.Containers[0].Image)
-	assert.Equal(t, "2", desired.Spec.Containers[0].Resources.Requests.Cpu().String(), "the pod must not be modified")
-
-	// Adding the pod stores it as a whole, with the resources it had been allocated.
-	admitted, reason, message := m.AddPod(ctx, nil, desired)
-	require.True(t, admitted, "%s: %s", reason, message)
-	stored, found := m.allocated.GetPod("uid1")
-	require.True(t, found)
-	assert.False(t, state.IsMigratedFromV1(stored))
-	assertAllocatedResources(t, stored)
-	assert.Equal(t, "i1", stored.Spec.Containers[0].Image)
-
-	// From then on the allocated pod is built from the stored pod. A gated field can only be told
-	// apart from a passthrough one by changing the former, which does not happen to a real pod.
-	changed := desired.DeepCopy()
-	changed.Spec.NodeName = "node2"
-	changed.Spec.Tolerations = nil
-	allocatedPod, updated = m.UpdatePodFromAllocation(changed)
-	assert.True(t, updated, "updated")
-	assertAllocatedResources(t, allocatedPod)
-	assert.Equal(t, "node1", allocatedPod.Spec.NodeName, "gated")
-	assert.Empty(t, allocatedPod.Spec.Tolerations, "passthrough")
-}
-
 // TestUpdatePodFromAllocationPending checks which changes to a pod are pending: the ones to a gated
-// field. For a pod that is stored as a whole, that is any of them, whichever the feature gates. A pod
-// migrated from a V1 checkpoint goes through the overlay instead, which only compares the resources
-// that the feature gates enable.
+// field, whichever the feature gates.
 //
 // It also checks which of the pending changes are resizes, since only those get the resize events and
 // conditions. That does not depend on the feature gates either: the admit handlers reject a resize
 // that is not allowed.
-//
-// TODO: Remove the checks of the overlay in v1.39 when the V1 checkpoint format is no longer supported.
 func TestUpdatePodFromAllocationPending(t *testing.T) {
 	cpu := func(quantity string) v1.ResourceRequirements {
 		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(quantity)}}
@@ -648,60 +529,51 @@ func TestUpdatePodFromAllocationPending(t *testing.T) {
 		}
 	}
 
-	always := func(podLevelGate, memoryBackedGate bool) bool { return true }
-	never := func(podLevelGate, memoryBackedGate bool) bool { return false }
-	withPodLevelGate := func(podLevelGate, memoryBackedGate bool) bool { return podLevelGate }
-	withMemoryBackedGate := func(podLevelGate, memoryBackedGate bool) bool { return memoryBackedGate }
-
 	tests := []struct {
 		name string
 		// change makes the pod differ from its allocated pod.
 		change func(pod, allocated *v1.Pod)
-		// overlayPending returns whether the overlay finds the change pending, given the state of the
-		// feature gates.
-		overlayPending func(podLevelGate, memoryBackedGate bool) bool
-		// pending is whether the change is pending for a pod that is stored as a whole, whichever the
-		// feature gates.
+		// pending is whether the change is pending, whichever the feature gates.
 		pending bool
 		// containerResize, podResize, and volumeResize report which kind of resize the change is,
 		// whichever the feature gates.
 		containerResize, podResize, volumeResize bool
 	}{
-		{"no change", func(pod, allocated *v1.Pod) {}, never, false, false, false, false},
-		{"container resources", func(pod, allocated *v1.Pod) { pod.Spec.Containers[0].Resources = cpu("400m") }, always, true, true, false, false},
-		{"init container resources", func(pod, allocated *v1.Pod) { pod.Spec.InitContainers[0].Resources = cpu("400m") }, always, true, true, false, false},
-		{"sidecar resources", func(pod, allocated *v1.Pod) { pod.Spec.InitContainers[1].Resources = cpu("400m") }, always, true, true, false, false},
-		{"container missing from the allocated pod", func(pod, allocated *v1.Pod) { allocated.Spec.Containers = nil }, never, true, false, false, false},
-		{"pod-level resources", func(pod, allocated *v1.Pod) { pod.Spec.Resources = new(cpu("2")) }, withPodLevelGate, true, false, true, false},
-		{"pod-level resources removed", func(pod, allocated *v1.Pod) { pod.Spec.Resources = nil }, withPodLevelGate, true, false, true, false},
+		{"no change", func(pod, allocated *v1.Pod) {}, false, false, false, false},
+		{"container resources", func(pod, allocated *v1.Pod) { pod.Spec.Containers[0].Resources = cpu("400m") }, true, true, false, false},
+		{"init container resources", func(pod, allocated *v1.Pod) { pod.Spec.InitContainers[0].Resources = cpu("400m") }, true, true, false, false},
+		{"sidecar resources", func(pod, allocated *v1.Pod) { pod.Spec.InitContainers[1].Resources = cpu("400m") }, true, true, false, false},
+		{"container missing from the allocated pod", func(pod, allocated *v1.Pod) { allocated.Spec.Containers = nil }, true, false, false, false},
+		{"pod-level resources", func(pod, allocated *v1.Pod) { pod.Spec.Resources = new(cpu("2")) }, true, false, true, false},
+		{"pod-level resources removed", func(pod, allocated *v1.Pod) { pod.Spec.Resources = nil }, true, false, true, false},
 		{"pod-level and container resources", func(pod, allocated *v1.Pod) {
 			pod.Spec.Resources = new(cpu("2"))
 			pod.Spec.Containers[0].Resources = cpu("400m")
-		}, always, true, true, true, false},
+		}, true, true, true, false},
 		{"memory-backed emptyDir limit", func(pod, allocated *v1.Pod) {
 			pod.Spec.Volumes[0].EmptyDir.SizeLimit = new(resource.MustParse("128Mi"))
-		}, withMemoryBackedGate, true, false, false, true},
+		}, true, false, false, true},
 		{"memory-backed emptyDir limit in another unit", func(pod, allocated *v1.Pod) {
 			pod.Spec.Volumes[0].EmptyDir.SizeLimit = new(resource.MustParse("65536Ki"))
-		}, never, false, false, false, false},
+		}, false, false, false, false},
 		{"disk-backed emptyDir limit", func(pod, allocated *v1.Pod) {
 			pod.Spec.Volumes[1].EmptyDir.SizeLimit = new(resource.MustParse("128Mi"))
-		}, never, true, false, false, false},
-		{"emptyDir limit removed", func(pod, allocated *v1.Pod) { pod.Spec.Volumes[0].EmptyDir.SizeLimit = nil }, withMemoryBackedGate, true, false, false, true},
+		}, true, false, false, false},
+		{"emptyDir limit removed", func(pod, allocated *v1.Pod) { pod.Spec.Volumes[0].EmptyDir.SizeLimit = nil }, true, false, false, true},
 		{"emptyDir limit added", func(pod, allocated *v1.Pod) {
 			pod.Spec.Volumes[2].EmptyDir.SizeLimit = new(resource.MustParse("64Mi"))
-		}, never, true, false, false, true},
-		{"volume missing from the allocated pod", func(pod, allocated *v1.Pod) { allocated.Spec.Volumes = nil }, never, true, false, false, false},
+		}, true, false, false, true},
+		{"volume missing from the allocated pod", func(pod, allocated *v1.Pod) { allocated.Spec.Volumes = nil }, true, false, false, false},
 		{"memory-backed emptyDir limit with added volume", func(pod, allocated *v1.Pod) {
 			pod.Spec.Volumes[0].EmptyDir.SizeLimit = new(resource.MustParse("128Mi"))
 			pod.Spec.Volumes = append([]v1.Volume{{Name: "added-vol", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}}, pod.Spec.Volumes...)
-		}, withMemoryBackedGate, true, false, false, true},
-		{"pod field that is not a resource", func(pod, allocated *v1.Pod) { pod.Spec.HostUsers = new(false) }, never, true, false, false, false},
-		{"container field that is not a resource", func(pod, allocated *v1.Pod) { pod.Spec.Containers[0].Command = []string{"new"} }, never, true, false, false, false},
+		}, true, false, false, true},
+		{"pod field that is not a resource", func(pod, allocated *v1.Pod) { pod.Spec.HostUsers = new(false) }, true, false, false, false},
+		{"container field that is not a resource", func(pod, allocated *v1.Pod) { pod.Spec.Containers[0].Command = []string{"new"} }, true, false, false, false},
 		{"passthrough fields", func(pod, allocated *v1.Pod) {
 			pod.Spec.Tolerations = []v1.Toleration{{Key: "key", Operator: v1.TolerationOpExists}}
 			pod.Spec.Containers[0].Image = "new"
-		}, never, false, false, false, false},
+		}, false, false, false, false},
 	}
 
 	for _, test := range tests {
@@ -715,9 +587,6 @@ func TestUpdatePodFromAllocationPending(t *testing.T) {
 					featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, memoryBackedGate)
 					pod, allocated := newPod(), newPod()
 					test.change(pod, allocated)
-
-					_, overlayPending := state.UpdatePodFromV1(pod, allocated)
-					assert.Equal(t, test.overlayPending(podLevelGate, memoryBackedGate), overlayPending, "overlay")
 
 					logger, _ := ktesting.NewTestContext(t)
 					m := &manager{allocated: state.NewStateMemory(logger, nil, nil)}
@@ -3918,8 +3787,8 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 			ipprPLRFeatureGate: true,
 		},
 		{
-			name:                           "PLR IPPR Disabled - request different from current allocation. Admission fails. Allocated resources not updated.",
-			initialAllocatedResourcesState: map[types.UID]resourceState{pod1UID: {containerResources: cpu1Mem1G}},
+			name:                           "PLR IPPR Disabled - request different from current allocation. Pod still admitted based on existing allocation, and allocated resources remain unchanged.",
+			initialAllocatedResourcesState: map[types.UID]resourceState{pod1UID: {containerResources: cpu1Mem1G, podResources: cpu1Mem1G}},
 			currentActivePods:              []*v1.Pod{pod1SmallWithPLR},
 			podToAdd:                       pod1LargeWithPLR,
 			admitFunc: func(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
@@ -3934,12 +3803,10 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 				return lifecycle.PodAdmitResult{Admit: true}
 			},
 			// pod is still admitted as allocated resources are considered during admission.
-			expectAdmit:             false,
-			admissionFailureReason:  "OutOfcpu",
-			admissionFailureMessage: "not enough CPUs available for pod ns1/pod1, requested: 2, available:1",
+			expectAdmit: true,
 			// allocated Resources state must not be updated.
 			expectedAllocatedResourcesState: map[types.UID]resourceState{
-				pod1UID: {containerResources: cpu1Mem1G},
+				pod1UID: {containerResources: cpu1Mem1G, podResources: cpu1Mem1G},
 			},
 			ipprPLRFeatureGate: false,
 		},
@@ -3956,7 +3823,7 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 
 			podForAllocation := func(uid types.UID, resources resourceState) *v1.Pod {
 				pod := &v1.Pod{
-					ObjectMeta: metav1.ObjectMeta{UID: uid},
+					ObjectMeta: metav1.ObjectMeta{UID: uid, Name: string(uid)},
 					Spec: v1.PodSpec{
 						Containers: []v1.Container{{
 							Name:      containerName,

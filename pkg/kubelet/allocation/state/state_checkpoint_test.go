@@ -34,7 +34,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
@@ -42,21 +41,6 @@ import (
 )
 
 const testCheckpoint = "pod_status_manager_state"
-
-func newTestStateCheckpoint(t *testing.T) *stateCheckpoint {
-	logger, _ := ktesting.NewTestContext(t)
-	testingDir := getTestDir(t)
-	cache := newStateMemory(logger, PodMap{}, nil)
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(testingDir)
-	require.NoError(t, err, "failed to create checkpoint manager")
-	checkpointName := "pod_state_checkpoint"
-	sc := &stateCheckpoint{
-		cache:             cache,
-		checkpointManager: checkpointManager,
-		checkpointName:    checkpointName,
-	}
-	return sc
-}
 
 func getTestDir(t *testing.T) string {
 	testingDir, err := os.MkdirTemp("", "pod_resource_allocation_state_test")
@@ -216,82 +200,6 @@ func Test_stateCheckpoint_storeState(t *testing.T) {
 	}
 }
 
-func Test_stateCheckpoint_formatUpgraded(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
-	// Based on the PodResourceAllocationInfo struct, it's mostly possible that new field will be added
-	// in struct PodResourceAllocationInfo, rather than in struct PodResourceAllocationInfo.AllocationEntries.
-	// Emulate upgrade scenario by pretending that `ResizeStatusEntries` is a new field.
-	// The checkpoint content doesn't have it and that shouldn't prevent the checkpoint from being loaded.
-	sc := newTestStateCheckpoint(t)
-
-	// prepare old checkpoint, ResizeStatusEntries is unset,
-	// pretend that the old checkpoint is unaware for the field ResizeStatusEntries
-	const checkpointContent = `{"data":"{\"entries\":{\"pod1\":{\"ContainerResources\":{\"container1\":{\"requests\":{\"cpu\":\"1Ki\",\"memory\":\"1Ki\"}}}}}}","checksum":1178570812}`
-	expectedPodResourceAllocation := PodMap{
-		"pod1": {
-			ObjectMeta: metav1.ObjectMeta{UID: "pod1"},
-			Spec: v1.PodSpec{
-				Containers: []v1.Container{
-					{
-						Name: "container1",
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("1Ki"),
-								v1.ResourceMemory: resource.MustParse("1Ki"),
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	checkpoint := &Checkpoint{}
-	err := checkpoint.UnmarshalCheckpoint([]byte(checkpointContent))
-	require.NoError(t, err, "failed to unmarshal checkpoint")
-
-	err = sc.checkpointManager.CreateCheckpoint(sc.checkpointName, checkpoint)
-	require.NoError(t, err, "failed to create old checkpoint")
-
-	actualPodResourceAllocation, _, migrated, err := restoreState(logger, sc.checkpointManager, sc.checkpointName)
-	require.NoError(t, err, "failed to restore state")
-	require.True(t, migrated, "a checkpoint without a version should be migrated")
-
-	verifyPodResourceAllocation(t, &expectedPodResourceAllocation, &actualPodResourceAllocation, "pod resource allocation info is not equal")
-
-	sc.cache = newStateMemory(logger, actualPodResourceAllocation, nil)
-
-	actualPodResourceAllocation = getPodMap(sc.cache)
-
-	verifyPodResourceAllocation(t, &expectedPodResourceAllocation, &actualPodResourceAllocation, "pod resource allocation info is not equal")
-}
-
-func Test_stateCheckpoint_migrationIsWrittenOnce(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
-	testDir := getTestDir(t)
-	checkpointPath := filepath.Join(testDir, testCheckpoint)
-
-	const legacyContent = `{"data":"{\"entries\":{\"pod1\":{\"ContainerResources\":{\"container1\":{\"requests\":{\"cpu\":\"1Ki\",\"memory\":\"1Ki\"}}}}}}","checksum":1178570812}`
-	require.NoError(t, os.WriteFile(checkpointPath, []byte(legacyContent), 0o600))
-
-	sc, err := NewStateCheckpoint(logger, testDir, testCheckpoint, nil)
-	require.NoError(t, err)
-	resources, found := sc.GetContainerResources("pod1", "container1")
-	require.True(t, found)
-	require.True(t, resource.MustParse("1Ki").Equal(*resources.Requests.Cpu()))
-
-	// Starting up converted the checkpoint file.
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(testDir)
-	require.NoError(t, err)
-	checkpoint := &Checkpoint{}
-	require.NoError(t, checkpointManager.GetCheckpoint(testCheckpoint, checkpoint))
-	require.Equal(t, checkpointVersionV2, checkpoint.Version)
-
-	// The next start finds nothing to migrate.
-	_, _, migrated, err := restoreState(logger, checkpointManager, testCheckpoint)
-	require.NoError(t, err)
-	require.False(t, migrated)
-}
-
 func Test_stateCheckpoint_currentFormatIsNotRewritten(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	testDir := getTestDir(t)
@@ -449,7 +357,7 @@ func Test_stateCheckpoint_slowWriteDoesNotBlockReaders(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	podList, _, err := fake.lastWritten().GetPodList()
+	podList, err := fake.lastWritten().GetPodList()
 	require.NoError(t, err)
 	expectedUIDs := []types.UID{"late"}
 	for i := range pods {
@@ -539,34 +447,4 @@ func Test_stateCheckpoint_containersSurviveRestart(t *testing.T) {
 	assert.Equal(t, main, got)
 	_, ok = restored.GetContainer(podUID, "removed", podutil.Containers)
 	assert.False(t, ok)
-}
-
-// The actuated state keeps pod-level resources in its V2 pod list but leaves them out of the
-// legacy V1 entries, which the allocated state still writes them to.
-func Test_stateCheckpoint_v1PodLevelResources(t *testing.T) {
-	podResources := requirements("500m", "512Mi")
-	for name, tc := range map[string]struct {
-		newState func(klog.Logger, string, string, func(*v1.Pod)) (State, error)
-		wantV1   *v1.ResourceRequirements
-	}{
-		"allocated": {newState: NewStateCheckpoint, wantV1: &podResources},
-		"actuated":  {newState: NewActuatedStateCheckpoint},
-	} {
-		t.Run(name, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
-			testDir := getTestDir(t)
-			sc, err := tc.newState(logger, testDir, testCheckpoint, nil)
-			require.NoError(t, err)
-			require.NoError(t, sc.SetPodLevelResources(logger, "pod-1", &podResources))
-
-			restored, err := tc.newState(logger, testDir, testCheckpoint, nil)
-			require.NoError(t, err)
-			got, _ := restored.GetPodLevelResources("pod-1")
-			requireNoDiff(t, &podResources, got, "pod-level resources restored from the V2 pod list")
-
-			file, err := os.ReadFile(filepath.Join(testDir, testCheckpoint))
-			require.NoError(t, err)
-			requireNoDiff(t, tc.wantV1, readLegacyFile(t, file)["pod-1"].PodLevelResources, "pod-level resources in the V1 entries")
-		})
-	}
 }

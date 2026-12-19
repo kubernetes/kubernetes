@@ -27,9 +27,9 @@ var _ checkpointmanager.Checkpoint = &Checkpoint{}
 
 // Checkpoint represents a structure to store pod resource allocation checkpoint data
 type Checkpoint struct {
-	// Version is the checkpoint format version. It is empty for legacy V1 checkpoints.
+	// Version is the checkpoint format version.
 	Version string `json:"version,omitempty"`
-	// Data is the serialized payload: a PodResourceCheckpointInfo for V1, a CheckpointData for V2.
+	// Data is the serialized CheckpointData payload.
 	Data string `json:"data"`
 	// Checksum is a checksum of Data
 	Checksum checksum.Checksum `json:"checksum"`

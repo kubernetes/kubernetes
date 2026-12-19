@@ -70,7 +70,6 @@ func (s *stateMemory) GetContainerResources(podUID types.UID, containerName stri
 		return v1.ResourceRequirements{}, ok
 	}
 
-	// Look in all kinds of containers: a pod migrated from a V1 checkpoint has all of them in Spec.Containers.
 	for c := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
 		if c.Name == containerName {
 			return *c.Resources.DeepCopy(), true
@@ -233,44 +232,45 @@ func (s *stateMemory) updatePod(podUID types.UID, mutate func(pod *v1.Pod) error
 }
 
 // updateContainer applies mutate to the stored container of the given name and type, or else to a
-// new container with only the name set, which it appends to the list for containerType. Only a pod
-// migrated from a V1 checkpoint can have the name under another type, since V1 didn't record
-// container types (see migrateV1ToV2), so the name is first moved from the other lists.
+// new container with only the name set, which it appends to the list for containerType.
 func (s *stateMemory) updateContainer(podUID types.UID, containerName string, containerType podutil.ContainerType, mutate func(*v1.Container)) error {
 	return s.updatePod(podUID, func(pod *v1.Pod) error {
 		// Copy on write: storeState encodes the stored pods without holding the lock.
-		pod.Spec.InitContainers = slices.Clone(pod.Spec.InitContainers)
-		pod.Spec.Containers = slices.Clone(pod.Spec.Containers)
-		pod.Spec.EphemeralContainers = slices.Clone(pod.Spec.EphemeralContainers)
-
-		container := v1.Container{Name: containerName}
-		for c, existingType := range podutil.ContainerIter(&pod.Spec, podutil.AllContainers) {
-			if c.Name == containerName {
-				if existingType == containerType {
-					mutate(c)
-					return nil
-				}
-				container = *c
-				break
-			}
-		}
-
-		// Remove the container from any other list before appending it to the list for containerType.
-		// TODO: Remove the move between lists in v1.39, with the V1 checkpoint format.
-		switch containerType {
-		case podutil.InitContainers, podutil.Containers, podutil.EphemeralContainers:
-			pod.Spec.InitContainers = slices.DeleteFunc(pod.Spec.InitContainers, func(c v1.Container) bool { return c.Name == containerName })
-			pod.Spec.Containers = slices.DeleteFunc(pod.Spec.Containers, func(c v1.Container) bool { return c.Name == containerName })
-			pod.Spec.EphemeralContainers = slices.DeleteFunc(pod.Spec.EphemeralContainers, func(c v1.EphemeralContainer) bool { return c.Name == containerName })
-		}
-
-		mutate(&container)
 		switch containerType {
 		case podutil.InitContainers:
+			pod.Spec.InitContainers = slices.Clone(pod.Spec.InitContainers)
+			for i := range pod.Spec.InitContainers {
+				if pod.Spec.InitContainers[i].Name == containerName {
+					mutate(&pod.Spec.InitContainers[i])
+					return nil
+				}
+			}
+			container := v1.Container{Name: containerName}
+			mutate(&container)
 			pod.Spec.InitContainers = append(pod.Spec.InitContainers, container)
 		case podutil.Containers:
+			pod.Spec.Containers = slices.Clone(pod.Spec.Containers)
+			for i := range pod.Spec.Containers {
+				if pod.Spec.Containers[i].Name == containerName {
+					mutate(&pod.Spec.Containers[i])
+					return nil
+				}
+			}
+			container := v1.Container{Name: containerName}
+			mutate(&container)
 			pod.Spec.Containers = append(pod.Spec.Containers, container)
 		case podutil.EphemeralContainers:
+			pod.Spec.EphemeralContainers = slices.Clone(pod.Spec.EphemeralContainers)
+			for i := range pod.Spec.EphemeralContainers {
+				if pod.Spec.EphemeralContainers[i].Name == containerName {
+					container := v1.Container(pod.Spec.EphemeralContainers[i].EphemeralContainerCommon)
+					mutate(&container)
+					pod.Spec.EphemeralContainers[i].EphemeralContainerCommon = v1.EphemeralContainerCommon(container)
+					return nil
+				}
+			}
+			container := v1.Container{Name: containerName}
+			mutate(&container)
 			pod.Spec.EphemeralContainers = append(pod.Spec.EphemeralContainers,
 				v1.EphemeralContainer{EphemeralContainerCommon: v1.EphemeralContainerCommon(container)})
 		default:
