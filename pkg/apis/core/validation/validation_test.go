@@ -30368,6 +30368,7 @@ func TestValidatePodResize(t *testing.T) {
 		new                               *core.Pod
 		disableInitCtrResize              bool
 		enableMemoryBackedVolumesResize   bool
+		enableWindowsInPlacePodResize     bool
 		enableDRANodeAllocatableResources bool
 		disableWorkloadControlledSwap     bool
 		err                               string
@@ -30687,6 +30688,17 @@ func TestValidatePodResize(t *testing.T) {
 			old:  mkPod(core.ResourceList{}, getResources("100m", "0", "1Gi", ""), podtest.SetOS(core.Windows)),
 			new:  mkPod(core.ResourceList{}, getResources("200m", "0", "1Gi", ""), podtest.SetOS(core.Windows)),
 			err:  "Forbidden: windows pods cannot be resized",
+		}, {
+			test:                          "windows pod, resource change allowed when WindowsInPlacePodResize is enabled",
+			old:                           mkPod(getResources("100m", "128Mi", "", ""), getResources("200m", "256Mi", "", ""), podtest.SetOS(core.Windows)),
+			new:                           mkPod(getResources("150m", "192Mi", "", ""), getResources("300m", "512Mi", "", ""), podtest.SetOS(core.Windows)),
+			enableWindowsInPlacePodResize: true,
+		}, {
+			test:                          "windows pod, QoS change still forbidden when WindowsInPlacePodResize is enabled",
+			old:                           mkPod(getResources("100m", "100Mi", "", ""), core.ResourceList{}, podtest.SetOS(core.Windows)),
+			new:                           mkPod(getResources("100m", "100Mi", "", ""), getResources("100m", "100Mi", "", ""), podtest.SetOS(core.Windows)),
+			enableWindowsInPlacePodResize: true,
+			err:                           "Pod QOS Class may not change as a result of resizing",
 		}, {
 			test: "Pod QoS unchanged, burstable -> burstable, remove cpu limit",
 			old:  mkPod(core.ResourceList{}, getResources("100m", "100Mi", "", "")),
@@ -32119,6 +32131,7 @@ func TestValidatePodResize(t *testing.T) {
 				InPlacePodLevelResourcesVerticalScalingEnabled:      true,
 				PodLevelResourcesEnabled:                            true,
 				InPlacePodVerticalScalingMemoryBackedVolumesEnabled: test.enableMemoryBackedVolumesResize,
+				WindowsInPlacePodResizeEnabled:                      test.enableWindowsInPlacePodResize,
 				AllowInitContainerLimitsExceedingPodLimits:          hasInitContainerLimitsExceedingPodLimits(&test.old.Spec),
 				AllowWorkloadControlledSwap:                         !test.disableWorkloadControlledSwap,
 			})
@@ -34501,11 +34514,12 @@ func TestValidatePodDynamicUpdate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                     string
-		old                      func(*core.Pod)
-		new                      func(*core.Pod)
-		disablePodLevelResizeOpt bool
-		err                      string
+		name                          string
+		old                           func(*core.Pod)
+		new                           func(*core.Pod)
+		disablePodLevelResizeOpt      bool
+		enableWindowsInPlacePodResize bool
+		err                           string
 		// notErr must not be in the errors.
 		notErr string
 	}{{
@@ -34846,6 +34860,26 @@ func TestValidatePodDynamicUpdate(t *testing.T) {
 		new:  addCtr(mkCtr("c3")),
 		err:  "windows pods cannot be resized or have containers added or removed",
 	}, {
+		name:                          "add container to windows pod remains forbidden when WindowsInPlacePodResize is enabled",
+		old:                           func(p *core.Pod) { p.Spec.OS = &core.PodOS{Name: core.Windows} },
+		new:                           addCtr(mkCtr("c3")),
+		enableWindowsInPlacePodResize: true,
+		err:                           "windows pods cannot be resized or have containers added or removed",
+	}, {
+		name: "resize windows pod forbidden when WindowsInPlacePodResize is disabled",
+		old:  func(p *core.Pod) { p.Spec.OS = &core.PodOS{Name: core.Windows} },
+		new: editCtr("c1", func(c *core.Container) {
+			c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "200m"}, nil)
+		}),
+		err: "windows pods cannot be resized or have containers added or removed",
+	}, {
+		name: "resize windows pod allowed when WindowsInPlacePodResize is enabled",
+		old:  func(p *core.Pod) { p.Spec.OS = &core.PodOS{Name: core.Windows} },
+		new: editCtr("c1", func(c *core.Container) {
+			c.Resources = podtest.MakeResourceRequirements(map[string]string{"cpu": "200m"}, nil)
+		}),
+		enableWindowsInPlacePodResize: true,
+	}, {
 		name: "add container to static pod",
 		old: func(p *core.Pod) {
 			p.Annotations = map[string]string{core.MirrorPodAnnotationKey: "mirror"}
@@ -34944,6 +34978,7 @@ func TestValidatePodDynamicUpdate(t *testing.T) {
 				PodLevelResourcesEnabled:                       true,
 				DynamicContainersEnabled:                       true,
 				InPlacePodLevelResourcesVerticalScalingEnabled: !tc.disablePodLevelResizeOpt,
+				WindowsInPlacePodResizeEnabled:                 tc.enableWindowsInPlacePodResize,
 			})
 			if tc.err == "" {
 				if len(errs) != 0 {
@@ -35861,6 +35896,23 @@ func TestValidateDynamicNodeLocalEphemeralVolumes(t *testing.T) {
 		{
 			name: "rejects dynamic volume update on windows pod",
 			opts: dynOpts,
+			mutate: func(newPod, oldPod *core.Pod) {
+				oldPod.Spec.OS = &core.PodOS{Name: core.Windows}
+				newPod.Spec.OS = &core.PodOS{Name: core.Windows}
+				newPod.Spec.Volumes = append(slices.Clone(newPod.Spec.Volumes),
+					core.Volume{Name: "v-empty", VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}}},
+				)
+			},
+			wantErr: "windows pods cannot be resized or have containers added or removed or volumes modified",
+		},
+		{
+			name: "rejects dynamic volume update on windows pod even when WindowsInPlacePodResize is enabled",
+			opts: PodValidationOptions{
+				ResourceIsPod:                           true,
+				DynamicContainersEnabled:                true,
+				DynamicNodeLocalEphemeralVolumesEnabled: true,
+				WindowsInPlacePodResizeEnabled:          true,
+			},
 			mutate: func(newPod, oldPod *core.Pod) {
 				oldPod.Spec.OS = &core.PodOS{Name: core.Windows}
 				newPod.Spec.OS = &core.PodOS{Name: core.Windows}

@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	goruntime "runtime"
 	"strconv"
 
 	v1 "k8s.io/api/core/v1"
@@ -154,6 +155,9 @@ func disallowResizeForMemoryBackedVolumes(desiredPod, allocatedPod *v1.Pod, cgro
 	if IsMemoryBackedVolumeResizeRequested(allocatedPod, desiredPod) {
 		if !utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) {
 			return true, "Memory-backed emptyDir volume resize is disabled", "memory_volume_resize_gate_off"
+		}
+		if goruntime.GOOS == "windows" {
+			return true, "Memory-backed emptyDir volume resize is not supported on Windows", "windows"
 		}
 		if cgroupVersion == 1 {
 			return true, "Memory-backed emptyDir volume resize is not supported on cgroups v1", "cgroups_v1_unsupported"

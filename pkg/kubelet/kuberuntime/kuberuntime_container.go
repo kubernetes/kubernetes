@@ -753,7 +753,7 @@ func (m *kubeGenericRuntimeManager) toKubeContainerStatus(ctx context.Context, p
 	cStatusResources := toKubeContainerResources(status.Resources)
 
 	// Fill missing resource values from the actuated resources.
-	if cStatusResources == nil || cStatusResources.MemoryRequest == nil {
+	if cStatusResources == nil || cStatusResources.MemoryRequest == nil || cStatusResources.CPURequest == nil {
 		if actuatedResources, ok := m.actuatedState.GetContainerResources(podUID, labeledInfo.ContainerName); ok {
 			if cStatusResources == nil {
 				cStatusResources = &kubecontainer.ContainerResources{
@@ -762,9 +762,16 @@ func (m *kubeGenericRuntimeManager) toKubeContainerStatus(ctx context.Context, p
 					MemoryRequest: actuatedResources.Requests.Memory(),
 					MemoryLimit:   actuatedResources.Limits.Memory(),
 				}
-			} else if cStatusResources.MemoryRequest == nil {
-				if memReq := actuatedResources.Requests[v1.ResourceMemory]; !memReq.IsZero() {
-					cStatusResources.MemoryRequest = &memReq
+			} else {
+				if cStatusResources.CPURequest == nil {
+					if cpuReq := actuatedResources.Requests[v1.ResourceCPU]; !cpuReq.IsZero() {
+						cStatusResources.CPURequest = &cpuReq
+					}
+				}
+				if cStatusResources.MemoryRequest == nil {
+					if memReq := actuatedResources.Requests[v1.ResourceMemory]; !memReq.IsZero() {
+						cStatusResources.MemoryRequest = &memReq
+					}
 				}
 			}
 		}
