@@ -1381,14 +1381,14 @@ func (m *manager) syncBatch(ctx context.Context, all bool) int {
 
 	for _, update := range updatedStatuses {
 		logger.V(5).Info("Sync pod status", "podUID", update.podUID, "statusUID", update.statusUID, "version", update.status.version)
-		m.syncPod(ctx, update.podUID, update.status)
+		m.syncPod(ctx, update.podUID, update.statusUID, update.status)
 	}
 
 	return len(updatedStatuses)
 }
 
 // syncPod syncs the given status with the API server. The caller must not hold the status lock.
-func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPodStatus) {
+func (m *manager) syncPod(ctx context.Context, uid types.UID, statusUID kubetypes.MirrorPodUID, status versionedPodStatus) {
 	logger := klog.FromContext(ctx)
 	// TODO: make me easier to express from client code
 	pod, err := m.kubeClient.CoreV1().Pods(status.podNamespace).Get(ctx, status.podName, metav1.GetOptions{})
@@ -1398,6 +1398,10 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 			"pod", klog.KRef(status.podNamespace, status.podName))
 		// If the Pod is deleted the status will be cleared in
 		// RemoveOrphanedStatuses, so we just ignore the update here.
+		// Record this version as synced so subsequent sync cycles do not keep
+		// issuing 404 GETs while cleanup is pending (e.g., on a degraded node).
+		// A newer status version will still trigger a retry.
+		m.apiStatusVersions[statusUID] = status.version
 		return
 	}
 	if err != nil {
@@ -1415,6 +1419,7 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 			"oldPodUID", uid,
 			"podUID", translatedUID)
 		m.deletePodStatus(uid)
+		delete(m.apiStatusVersions, statusUID)
 		return
 	}
 
@@ -1462,6 +1467,7 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 		}
 		logger.V(3).Info("Pod fully terminated and removed from etcd", "pod", klog.KObj(pod))
 		m.deletePodStatus(uid)
+		delete(m.apiStatusVersions, kubetypes.MirrorPodUID(pod.UID))
 	}
 }
 
