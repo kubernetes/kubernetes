@@ -18,7 +18,9 @@ package egressselector
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -33,6 +35,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/apis/apiserver"
 	"k8s.io/apiserver/pkg/server/egressselector/metrics"
 	certutil "k8s.io/client-go/util/cert"
@@ -412,6 +415,67 @@ func TestGetTLSConfig(t *testing.T) {
 				t.Errorf("expected ServerName %q, got %q", tc.expectedServerName, tlsConfig.ServerName)
 			}
 		})
+	}
+}
+
+func TestDialerCreatorReloadsClientCert(t *testing.T) {
+	tempDir := t.TempDir()
+	certPath := filepath.Join(tempDir, "client.crt")
+	keyPath := filepath.Join(tempDir, "client.key")
+
+	writeCertKey := func(host string) []byte {
+		t.Helper()
+		certPEM, keyPEM, err := certutil.GenerateSelfSignedCertKey(host, nil, nil)
+		if err != nil {
+			t.Fatalf("Failed to generate test certificates: %v", err)
+		}
+		for path, data := range map[string][]byte{certPath: certPEM, keyPath: keyPEM} {
+			if err := os.WriteFile(path+".tmp", data, 0600); err != nil {
+				t.Fatalf("Failed to write %s: %v", path, err)
+			}
+			if err := os.Rename(path+".tmp", path); err != nil {
+				t.Fatalf("Failed to replace %s: %v", path, err)
+			}
+		}
+		certs, err := certutil.ParseCertsPEM(certPEM)
+		if err != nil {
+			t.Fatalf("Failed to parse test certificate: %v", err)
+		}
+		return certs[0].Raw
+	}
+
+	first := writeCertKey("first")
+	dialerCreator, err := connectionToDialerCreator("cluster", apiserver.Connection{
+		ProxyProtocol: apiserver.ProtocolHTTPConnect,
+		Transport: &apiserver.Transport{
+			TCP: &apiserver.TCPTransport{
+				URL:       "https://127.0.0.1:8131",
+				TLSConfig: &apiserver.TLSConfig{ClientCert: certPath, ClientKey: keyPath},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("connectionToDialerCreator returned unexpected error: %v", err)
+	}
+	tlsConfig := dialerCreator.connector.(*tcpHTTPConnectConnector).tlsConfig
+	clientCert := func() []byte {
+		cert, err := tlsConfig.GetClientCertificate(&tls.CertificateRequestInfo{})
+		if err != nil {
+			t.Fatalf("GetClientCertificate returned unexpected error: %v", err)
+		}
+		return cert.Certificate[0]
+	}
+	if !bytes.Equal(clientCert(), first) {
+		t.Fatal("expected the initial client certificate to be used")
+	}
+
+	go dialerCreator.clientCertController.Run(t.Context(), 1)
+	second := writeCertKey("second")
+	err = wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+		return bytes.Equal(clientCert(), second), nil
+	})
+	if err != nil {
+		t.Fatalf("expected the replaced client certificate to be used: %v", err)
 	}
 }
 
