@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -328,6 +329,8 @@ func (o *DrainCmdOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args [
 	})
 }
 
+const drainFailedConditionTimeout = 5 * time.Second
+
 // RunDrain runs the 'drain' command
 func (o *DrainCmdOptions) RunDrain(ctx context.Context) error {
 	if err := o.RunCordonOrUncordon(ctx, true); err != nil {
@@ -338,8 +341,16 @@ func (o *DrainCmdOptions) RunDrain(ctx context.Context) error {
 	var fatal []error
 
 	remainingNodes := []string{}
-	for _, info := range o.nodeInfos {
-		if err := o.runDrainWithSignalHandler(ctx, info); err == nil {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	for i, info := range o.nodeInfos {
+		if runCtx.Err() != nil {
+			fatal = append(fatal, runCtx.Err())
+			remainingNodes = appendRemainingNodes(remainingNodes, o.nodeInfos[i:], drainedNodes)
+			break
+		}
+		if err := o.runDrainWithSignalHandler(runCtx, cancelRun, info); err == nil {
 			drainedNodes.Insert(info.Name)
 
 			printObj, err := o.ToPrinter("drained")
@@ -356,7 +367,10 @@ func (o *DrainCmdOptions) RunDrain(ctx context.Context) error {
 				remainingNodes = append(remainingNodes, info.Name)
 			}
 
-			continue
+			if runCtx.Err() != nil {
+				remainingNodes = appendRemainingNodes(remainingNodes, o.nodeInfos[i+1:], drainedNodes)
+				break
+			}
 		}
 	}
 
@@ -368,6 +382,15 @@ func (o *DrainCmdOptions) RunDrain(ctx context.Context) error {
 	}
 
 	return utilerrors.NewAggregate(fatal)
+}
+
+func appendRemainingNodes(remaining []string, infos []*resource.Info, drained sets.Set[string]) []string {
+	for _, info := range infos {
+		if !drained.Has(info.Name) {
+			remaining = append(remaining, info.Name)
+		}
+	}
+	return remaining
 }
 
 func (o *DrainCmdOptions) deleteOrEvictPodsSimple(nodeInfo *resource.Info) error {
@@ -404,20 +427,39 @@ func (o *DrainCmdOptions) deleteOrEvictPodsSimple(nodeInfo *resource.Info) error
 	return nil
 }
 
-func (o *DrainCmdOptions) runDrainWithSignalHandler(ctx context.Context, nodeInfo *resource.Info) error {
+func (o *DrainCmdOptions) runDrainWithSignalHandler(ctx context.Context, onSignal func(), nodeInfo *resource.Info) error {
 	drainCtx, cancelDrain := context.WithCancel(ctx)
-	intr := interrupt.New(nil, cancelDrain)
-	return intr.Run(func() error {
-		o.reportCondition(drainCtx, nodeInfo.Name, drain.NodeConditionDrainStarted)
+	defer cancelDrain()
 
-		drainErr := o.deleteOrEvictPodsSimple(nodeInfo)
+	prevCtx := o.drainer.Ctx
+	o.drainer.Ctx = drainCtx
+	defer func() { o.drainer.Ctx = prevCtx }()
+
+	var drainErr error
+	// Pass a non-nil final handler so OS signals cancel drainCtx without
+	// exiting before NodeConditionDrainFailed is reported.
+	intr := interrupt.New(func(os.Signal) {
+		if onSignal != nil {
+			onSignal()
+		}
+	}, cancelDrain)
+	_ = intr.Run(func() error {
+		o.reportCondition(drainCtx, nodeInfo.Name, drain.NodeConditionDrainStarted)
+		drainErr = o.deleteOrEvictPodsSimple(nodeInfo)
 		if drainErr == nil {
 			o.reportCondition(drainCtx, nodeInfo.Name, drain.NodeConditionDrainCompleted)
-		} else {
-			o.reportCondition(drainCtx, nodeInfo.Name, drain.NodeConditionDrainFailed)
 		}
 		return drainErr
 	})
+
+	if drainErr != nil {
+		// Use an uncanceled context so cancellation or signal interruption
+		// can still clear DrainInProgress on the Node.
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(drainCtx), drainFailedConditionTimeout)
+		defer cancelCleanup()
+		o.reportCondition(cleanupCtx, nodeInfo.Name, drain.NodeConditionDrainFailed)
+	}
+	return drainErr
 }
 
 // RunCordonOrUncordon runs either Cordon or Uncordon.  The desired value for
