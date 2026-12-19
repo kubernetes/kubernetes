@@ -437,7 +437,7 @@ func (p *jsonPatcher) applyJSPatch(versionedJS []byte) (patchedJS []byte, strict
 			}
 		}
 
-		patchedJS, retErr = jsonpatch.MergePatch(versionedJS, p.patchBytes)
+		patchedJS, retErr = applyJSONMergePatch(versionedJS, p.patchBytes)
 		if retErr == jsonpatch.ErrBadJSONPatch {
 			return nil, nil, errors.NewBadRequest(retErr.Error())
 		}
@@ -446,6 +446,47 @@ func (p *jsonPatcher) applyJSPatch(versionedJS []byte) (patchedJS []byte, strict
 		// only here as a safety net - go-restful filters content-type
 		return nil, nil, fmt.Errorf("unknown Content-Type header for patch: %v", p.patchType)
 	}
+}
+
+func applyJSONMergePatch(original, patch []byte) ([]byte, error) {
+	original, patch = bytes.TrimLeft(original, " \t\r\n"), bytes.TrimLeft(patch, " \t\r\n")
+	if len(original) == 0 || original[0] != '{' || len(patch) == 0 || patch[0] != '{' {
+		return jsonpatch.MergePatch(original, patch)
+	}
+
+	var target, update map[string]json.RawMessage
+	if err := json.Unmarshal(original, &target); err != nil {
+		return nil, jsonpatch.ErrBadJSONDoc
+	}
+	if err := json.Unmarshal(patch, &update); err != nil {
+		return nil, jsonpatch.ErrBadJSONPatch
+	}
+	return json.Marshal(mergeJSONObjects(target, update))
+}
+
+func mergeJSONObjects(target, patch map[string]json.RawMessage) map[string]any {
+	merged := make(map[string]any, len(target))
+	for key, value := range target {
+		merged[key] = value
+	}
+	for key, value := range patch {
+		// RFC 7396 makes arrays atomic replacements; only object members can be deleted.
+		switch value[0] {
+		case 'n':
+			delete(merged, key)
+		case '{':
+			var targetObject, patchObject map[string]json.RawMessage
+			// Object-valued RawMessages have already been validated by the outer unmarshal.
+			if old := target[key]; len(old) > 0 && old[0] == '{' {
+				_ = json.Unmarshal(old, &targetObject)
+			}
+			_ = json.Unmarshal(value, &patchObject)
+			merged[key] = mergeJSONObjects(targetObject, patchObject)
+		default:
+			merged[key] = value
+		}
+	}
+	return merged
 }
 
 type smpPatcher struct {

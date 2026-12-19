@@ -21,9 +21,48 @@ import (
 	"encoding/json"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	cbor "k8s.io/apimachinery/pkg/runtime/serializer/cbor/direct"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+func TestJSONMergePatchPreservesNullsInArrays(t *testing.T) {
+	tests := []struct {
+		name  string
+		base  string
+		patch string
+		want  string
+	}{
+		{
+			name:  "add an array under a new object",
+			base:  `{"spec":{}}`,
+			patch: `{"spec":{"nested":{"omit":null,"items":[null,{"value":null}]}}}`,
+			want:  `{"spec":{"nested":{"items":[null,{"value":null}]}}}`,
+		},
+		{
+			name:  "replace an existing array",
+			base:  `{"spec":{"items":[{"old":true}],"remove":1}}`,
+			patch: `{"spec":{"items":[{"list":[1,null,{"value":null}],"mode":null}],"remove":null}}`,
+			want:  `{"spec":{"items":[{"list":[1,null,{"value":null}],"mode":null}]}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := jsonPatcher{patcher: &patcher{
+				patchType:           types.MergePatchType,
+				patchBytes:          []byte(tt.patch),
+				validationDirective: metav1.FieldValidationStrict,
+			}}
+			got, strictErrs, err := p.applyJSPatch([]byte(tt.base))
+			if err != nil || len(strictErrs) > 0 {
+				t.Fatalf("applyJSPatch returned error %v, strict errors %v", err, strictErrs)
+			}
+			if string(got) != tt.want {
+				t.Errorf("applyJSPatch = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestValidateAndTranscodePatch(t *testing.T) {
 	tests := []struct {
