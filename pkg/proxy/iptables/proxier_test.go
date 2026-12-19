@@ -20,6 +20,7 @@ package iptables
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"reflect"
@@ -52,6 +53,7 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/metrics"
 	"k8s.io/kubernetes/pkg/proxy/runner"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
+	"k8s.io/kubernetes/pkg/proxy/util/nfacct"
 	proxyutiltest "k8s.io/kubernetes/pkg/proxy/util/testing"
 	netutils "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
@@ -2546,6 +2548,95 @@ func TestHealthCheckNodePort(t *testing.T) {
 			output:   "",
 		},
 	})
+}
+
+type fakeNFAcct struct{}
+
+func (fakeNFAcct) Ensure(string) error { return nil }
+func (fakeNFAcct) Add(string) error    { return nil }
+func (fakeNFAcct) Get(string) (*nfacct.Counter, error) {
+	return nil, nil
+}
+func (fakeNFAcct) List() ([]*nfacct.Counter, error) { return nil, nil }
+
+type nfacctUnavailableIPTables struct {
+	*iptablestest.FakeIPTables
+	probeAttempts int
+}
+
+func (f *nfacctUnavailableIPTables) EnsureRule(ctx context.Context, position utiliptables.RulePosition, table utiliptables.Table, chain utiliptables.Chain, args ...string) (bool, error) {
+	if strings.Contains(strings.Join(args, " "), "-m nfacct") {
+		f.probeAttempts++
+		return false, fmt.Errorf("nfacct match unavailable")
+	}
+	return f.FakeIPTables.EnsureRule(ctx, position, table, chain, args...)
+}
+
+func (f *nfacctUnavailableIPTables) Restore(ctx context.Context, data []byte) error {
+	if bytes.Contains(data, []byte("-m nfacct")) {
+		return fmt.Errorf("nfacct match unavailable")
+	}
+	return f.FakeIPTables.Restore(ctx, data)
+}
+
+func TestSyncProxyRulesNFAcctMatchUnavailable(t *testing.T) {
+	ipt := &nfacctUnavailableIPTables{FakeIPTables: iptablestest.NewFake()}
+	fp := NewFakeProxier(ipt)
+	fp.nfacct = fakeNFAcct{}
+	fp.nfAcctCounters = map[string]bool{
+		metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: false,
+		metrics.LocalhostNodePortAcceptedNFAcctCounter:     false,
+	}
+
+	for i := 0; i < 2; i++ {
+		fp.needFullSync = true
+		if err := fp.syncProxyRules(); err != nil {
+			t.Fatalf("expected sync %d to succeed without nfacct rules: %v", i+1, err)
+		}
+		if !strings.Contains(fp.iptablesData.String(), string(kubeServicesChain)) {
+			t.Errorf("expected sync %d to restore service rules", i+1)
+		}
+		if strings.Contains(fp.iptablesData.String(), "-m nfacct") {
+			t.Errorf("expected restored rules not to contain nfacct matches: %s", fp.iptablesData.String())
+		}
+	}
+	if ipt.probeAttempts != 1 {
+		t.Errorf("expected one nfacct match probe, got %d", ipt.probeAttempts)
+	}
+	for name, enabled := range fp.nfAcctCounters {
+		if enabled {
+			t.Errorf("expected counter %q to be disabled", name)
+		}
+	}
+}
+
+func TestSyncProxyRulesNFAcctMatchSupported(t *testing.T) {
+	ipt := iptablestest.NewFake()
+	fp := NewFakeProxier(ipt)
+	fp.nfacct = fakeNFAcct{}
+	fp.nfAcctCounters = map[string]bool{
+		metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: false,
+		metrics.LocalhostNodePortAcceptedNFAcctCounter:     false,
+	}
+
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("expected sync to succeed with nfacct rules: %v", err)
+	}
+	for name, enabled := range fp.nfAcctCounters {
+		if !enabled {
+			t.Errorf("expected counter %q to remain enabled", name)
+		}
+	}
+	if !strings.Contains(fp.iptablesData.String(), "-m nfacct") {
+		t.Errorf("expected restored rules to contain nfacct matches: %s", fp.iptablesData.String())
+	}
+	canary, err := ipt.Dump.GetChain(utiliptables.TableFilter, kubeProxyCanaryChain)
+	if err != nil {
+		t.Fatalf("expected nfacct probe canary chain: %v", err)
+	}
+	if len(canary.Rules) != 0 {
+		t.Errorf("expected probe rule to be removed, got %v", canary.Rules)
+	}
 }
 
 func TestDropInvalidRule(t *testing.T) {
