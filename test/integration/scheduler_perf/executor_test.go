@@ -1629,6 +1629,11 @@ func TestMetricThreshold(t *testing.T) {
 		},
 	}
 
+	// Check against the exact threshold.
+	oldMargin := thresholdSafetyMargin
+	t.Cleanup(func() { thresholdSafetyMargin = oldMargin })
+	thresholdSafetyMargin = 0
+
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			tCtx := ktesting.Init(t)
@@ -1645,7 +1650,7 @@ func TestMetricThreshold(t *testing.T) {
 			workload := &Workload{
 				Name: "some/workload",
 				Threshold: thresholds{
-					valuesByTopic: map[string]float64{"example": tc.thresholdValue},
+					valuesByTopic: map[string]threshold{"example": {value: tc.thresholdValue}},
 				},
 				ThresholdMetricSelector: tc.thresholdMetricSelector,
 			}

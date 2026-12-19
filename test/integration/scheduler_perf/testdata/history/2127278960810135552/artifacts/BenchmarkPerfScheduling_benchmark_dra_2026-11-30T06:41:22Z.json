@@ -1,0 +1,119 @@
+{
+  "version": "v1",
+  "dataItems": [
+    {
+      "data": {
+        "Average": 290.5124931290732,
+        "AverageThreshold": 232,
+        "Perc50": 269.19472023786255,
+        "Perc90": 379.8487089181789,
+        "Perc95": 379.8487089181789,
+        "Perc99": 379.8487089181789
+      },
+      "unit": "pods/s",
+      "labels": {
+        "Metric": "SchedulingThroughput",
+        "Name": "BenchmarkPerfScheduling/SchedulingWithResourceClaimTemplate/5000pods_500nodes/test",
+        "event": "not applicable",
+        "extension_point": "not applicable",
+        "plugin": "not applicable",
+        "result": "not applicable"
+      }
+    },
+    {
+      "data": {
+        "Average": 202.88885194713203,
+        "AverageThreshold": 121,
+        "Perc50": 202.77204103543144,
+        "Perc90": 213.0068826783931,
+        "Perc95": 213.0068826783931,
+        "Perc99": 213.0068826783931
+      },
+      "unit": "pods/s",
+      "labels": {
+        "Metric": "SchedulingThroughput",
+        "Name": "BenchmarkPerfScheduling/SchedulingWithResourceClaimTemplate/empty_500nodes/test",
+        "event": "not applicable",
+        "extension_point": "not applicable",
+        "plugin": "not applicable",
+        "result": "not applicable"
+      }
+    },
+    {
+      "data": {
+        "Average": 198.66151147692443,
+        "AverageThreshold": 158,
+        "Perc50": 200.06065398895507,
+        "Perc90": 204.06207160093956,
+        "Perc95": 204.06207160093956,
+        "Perc99": 204.06207160093956
+      },
+      "unit": "pods/s",
+      "labels": {
+        "Metric": "SchedulingThroughput",
+        "Name": "BenchmarkPerfScheduling/SchedulingWithResourceClaimTemplate/half_500nodes/test",
+        "event": "not applicable",
+        "extension_point": "not applicable",
+        "plugin": "not applicable",
+        "result": "not applicable"
+      }
+    },
+    {
+      "data": {
+        "Average": 197.10795390357754,
+        "AverageThreshold": 155,
+        "Perc50": 197.95815699048245,
+        "Perc90": 203.0126757054457,
+        "Perc95": 203.0126757054457,
+        "Perc99": 203.0126757054457
+      },
+      "unit": "pods/s",
+      "labels": {
+        "Metric": "SchedulingThroughput",
+        "Name": "BenchmarkPerfScheduling/SchedulingWithResourceClaimTemplate/full_500nodes/test",
+        "event": "not applicable",
+        "extension_point": "not applicable",
+        "plugin": "not applicable",
+        "result": "not applicable"
+      }
+    },
+    {
+      "data": {
+        "Average": 191.0543516233181,
+        "AverageThreshold": 151,
+        "Perc50": 190.98087021015454,
+        "Perc90": 200.47993975369312,
+        "Perc95": 200.47993975369312,
+        "Perc99": 200.47993975369312
+      },
+      "unit": "pods/s",
+      "labels": {
+        "Metric": "SchedulingThroughput",
+        "Name": "BenchmarkPerfScheduling/SchedulingWithResourceClaimTemplate/selector_empty_500nodes/test",
+        "event": "not applicable",
+        "extension_point": "not applicable",
+        "plugin": "not applicable",
+        "result": "not applicable"
+      }
+    },
+    {
+      "data": {
+        "Average": 117.99107170026997,
+        "AverageThreshold": 93,
+        "Perc50": 117.02396428443012,
+        "Perc90": 122.06099790866789,
+        "Perc95": 122.06099790866789,
+        "Perc99": 122.06099790866789
+      },
+      "unit": "pods/s",
+      "labels": {
+        "Metric": "SchedulingThroughput",
+        "Name": "BenchmarkPerfScheduling/SchedulingWithResourceClaimTemplate/match_empty_500nodes/test",
+        "event": "not applicable",
+        "extension_point": "not applicable",
+        "plugin": "not applicable",
+        "result": "not applicable"
+      }
+    }
+  ]
+}
