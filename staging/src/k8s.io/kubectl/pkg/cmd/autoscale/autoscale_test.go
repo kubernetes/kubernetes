@@ -17,18 +17,36 @@ limitations under the License.
 package autoscale
 
 import (
+	"bytes"
 	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/printers"
+	"k8s.io/cli-runtime/pkg/resource"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest/fake"
+	k8stesting "k8s.io/client-go/testing"
+	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/kubectl/pkg/scheme"
 	"k8s.io/utils/ptr"
 )
 
@@ -1062,4 +1080,127 @@ func TestCreateHorizontalPodAutoscalerV1(t *testing.T) {
 			assert.Equal(t, tc.expectedHPAV1, hpa)
 		})
 	}
+}
+
+type fakeScaleKindResolver struct{}
+
+func (fakeScaleKindResolver) ScaleForResource(res schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	return schema.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"}, nil
+}
+
+func TestAutoscaleRunNamespace(t *testing.T) {
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: prod
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: web
+        image: nginx
+`
+	manifestPath := filepath.Join(t.TempDir(), "deploy.yaml")
+	require.NoError(t, os.WriteFile(manifestPath, []byte(manifest), 0600))
+
+	newTestOptions := func(t *testing.T, dryRun cmdutil.DryRunStrategy, fakeClient *k8sfake.Clientset) (*AutoscaleOptions, *cmdtesting.TestFactory, *bytes.Buffer) {
+		t.Helper()
+		tf := cmdtesting.NewTestFactory().WithNamespace("default")
+		codec := unstructured.UnstructuredJSONScheme
+		tf.UnstructuredClient = &fake.RESTClient{
+			GroupVersion:         schema.GroupVersion{Group: "apps", Version: "v1"},
+			NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+			Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet && req.URL.Path == "/namespaces/prod/deployments/web" {
+					obj := &unstructured.Unstructured{
+						Object: map[string]interface{}{
+							"apiVersion": "apps/v1",
+							"kind":       "Deployment",
+							"metadata": map[string]interface{}{
+								"name":      "web",
+								"namespace": "prod",
+							},
+						},
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, obj)}, nil
+				}
+				return nil, fmt.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			}),
+		}
+
+		ioStreams, _, outBuf, _ := genericiooptions.NewTestIOStreams()
+		printFlags := genericclioptions.NewPrintFlags("autoscaled").WithTypeSetter(scheme.Scheme)
+		opts := &AutoscaleOptions{
+			FilenameOptions: &resource.FilenameOptions{
+				Filenames: []string{manifestPath},
+			},
+			Max:               5,
+			Min:               2,
+			CPU:               "80%",
+			CPUPercent:        -1,
+			IOStreams:         ioStreams,
+			PrintFlags:        printFlags,
+			Recorder:          genericclioptions.NoopRecorder{},
+			builder:           tf.NewBuilder(),
+			scaleKindResolver: fakeScaleKindResolver{},
+			HPAClientV2:       fakeClient.AutoscalingV2(),
+			HPAClientV1:       fakeClient.AutoscalingV1(),
+			namespace:         "default",
+			enforceNamespace:  false,
+			dryRunStrategy:    dryRun,
+			ToPrinter: func(operation string) (printers.ResourcePrinter, error) {
+				printFlags.NamePrintFlags.Operation = operation
+				cmdutil.PrintFlagsWithDryRunStrategy(printFlags, dryRun)
+				return printFlags.ToPrinter()
+			},
+		}
+		return opts, tf, outBuf
+	}
+
+	t.Run("creates v2 HPA in resource namespace from manifest", func(t *testing.T) {
+		fakeClient := k8sfake.NewClientset()
+		opts, tf, _ := newTestOptions(t, cmdutil.DryRunNone, fakeClient)
+		defer tf.Cleanup()
+
+		require.NoError(t, opts.Run())
+		actions := fakeClient.Actions()
+		require.Len(t, actions, 1)
+		assert.Equal(t, "prod", actions[0].GetNamespace())
+	})
+
+	t.Run("falls back to v1 HPA in resource namespace from manifest", func(t *testing.T) {
+		fakeClient := k8sfake.NewClientset()
+		fakeClient.PrependReactor("create", "horizontalpodautoscalers", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource().Version == "v2" {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "autoscaling", Resource: "horizontalpodautoscalers"}, "web")
+			}
+			return false, nil, nil
+		})
+		opts, tf, _ := newTestOptions(t, cmdutil.DryRunNone, fakeClient)
+		defer tf.Cleanup()
+
+		require.NoError(t, opts.Run())
+		actions := fakeClient.Actions()
+		require.Len(t, actions, 2)
+		assert.Equal(t, "prod", actions[0].GetNamespace())
+		assert.Equal(t, "prod", actions[1].GetNamespace())
+	})
+
+	t.Run("dry-run=client preserves resource namespace from manifest", func(t *testing.T) {
+		fakeClient := k8sfake.NewClientset()
+		opts, tf, outBuf := newTestOptions(t, cmdutil.DryRunClient, fakeClient)
+		defer tf.Cleanup()
+		yamlFormat := "yaml"
+		opts.PrintFlags.OutputFormat = &yamlFormat
+
+		require.NoError(t, opts.Run())
+		assert.Contains(t, outBuf.String(), "namespace: prod")
+	})
 }
