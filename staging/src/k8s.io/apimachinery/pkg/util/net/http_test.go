@@ -1,5 +1,3 @@
-//go:build go1.8
-
 /*
 Copyright 2016 The Kubernetes Authors.
 
@@ -24,10 +22,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	netutils "k8s.io/utils/net"
@@ -936,6 +936,127 @@ func TestPingTimeoutSeconds(t *testing.T) {
 	t.Setenv("HTTP2_PING_TIMEOUT_SECONDS", "illegal value")
 	if e, a := 15, pingTimeoutSeconds(); e != a {
 		t.Errorf("expected %d, got %d", e, a)
+	}
+}
+
+func TestSetTransportDefaultsHTTP2(t *testing.T) {
+	http1Only := func() *http.Protocols {
+		var p http.Protocols
+		p.SetHTTP1(true)
+		return &p
+	}
+	testCases := []struct {
+		name      string
+		env       map[string]string
+		transport *http.Transport
+		// nil means HTTP/2 must not have been configured.
+		expectHTTP2 *http.HTTP2Config
+	}{
+		{
+			name:        "no TLS config",
+			transport:   &http.Transport{},
+			expectHTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
+		},
+		{
+			name:        "custom TLS config",
+			transport:   &http.Transport{TLSClientConfig: &tls.Config{ServerName: "example.com"}},
+			expectHTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
+		},
+		{
+			name:      "NextProtos excludes h2",
+			transport: &http.Transport{TLSClientConfig: &tls.Config{NextProtos: []string{"http/1.1"}}},
+		},
+		{
+			name:      "DISABLE_HTTP2",
+			env:       map[string]string{"DISABLE_HTTP2": "true"},
+			transport: &http.Transport{},
+		},
+		{
+			name:        "timeouts from environment",
+			env:         map[string]string{"HTTP2_READ_IDLE_TIMEOUT_SECONDS": "0", "HTTP2_PING_TIMEOUT_SECONDS": "5"},
+			transport:   &http.Transport{},
+			expectHTTP2: &http.HTTP2Config{SendPingTimeout: 0, PingTimeout: 5 * time.Second},
+		},
+		{
+			name:        "caller-provided HTTP2 settings take precedence",
+			transport:   &http.Transport{HTTP2: &http.HTTP2Config{SendPingTimeout: 7 * time.Second, MaxReadFrameSize: 1 << 20}},
+			expectHTTP2: &http.HTTP2Config{SendPingTimeout: 7 * time.Second, PingTimeout: 15 * time.Second, MaxReadFrameSize: 1 << 20},
+		},
+		{
+			// golang.org/x/net/http2.ConfigureTransports also enabled HTTP/2 in this case.
+			name:        "caller-provided Protocols without HTTP/2",
+			transport:   &http.Transport{Protocols: http1Only()},
+			expectHTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, k := range []string{"DISABLE_HTTP2", "HTTP2_READ_IDLE_TIMEOUT_SECONDS", "HTTP2_PING_TIMEOUT_SECONDS"} {
+				t.Setenv(k, tc.env[k])
+			}
+			originalProtocols, originalHTTP2 := tc.transport.Protocols, tc.transport.HTTP2
+			var protocolsBefore http.Protocols
+			var http2Before http.HTTP2Config
+			if originalProtocols != nil {
+				protocolsBefore = *originalProtocols
+			}
+			if originalHTTP2 != nil {
+				http2Before = *originalHTTP2
+			}
+
+			tr := SetTransportDefaults(tc.transport)
+
+			if tc.expectHTTP2 == nil {
+				if tr.Protocols != originalProtocols || tr.HTTP2 != originalHTTP2 {
+					t.Errorf("expected HTTP/2 to be left unconfigured, got Protocols %v, HTTP2 %+v", tr.Protocols, tr.HTTP2)
+				}
+				return
+			}
+			if tr.Protocols == nil || !tr.Protocols.HTTP1() || !tr.Protocols.HTTP2() {
+				t.Errorf("expected HTTP/1 and HTTP/2 to be enabled, got Protocols %v", tr.Protocols)
+			}
+			if tr.TLSClientConfig == nil {
+				t.Error("expected TLSClientConfig to be set")
+			}
+			if !reflect.DeepEqual(tr.HTTP2, tc.expectHTTP2) {
+				t.Errorf("expected HTTP2 %+v, got %+v", tc.expectHTTP2, tr.HTTP2)
+			}
+			if originalProtocols != nil && *originalProtocols != protocolsBefore {
+				t.Errorf("caller's Protocols were modified: %v", originalProtocols)
+			}
+			if originalHTTP2 != nil && !reflect.DeepEqual(*originalHTTP2, http2Before) {
+				t.Errorf("caller's HTTP2 config was modified: %+v", originalHTTP2)
+			}
+		})
+	}
+}
+
+// net/http does not negotiate HTTP/2 on its own for transports with a custom
+// TLS configuration, which is how client-go builds them.
+func TestSetTransportDefaultsNegotiatesHTTP2(t *testing.T) {
+	t.Setenv("DISABLE_HTTP2", "")
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	testTransport, ok := ts.Client().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", ts.Client().Transport)
+	}
+	tr := &http.Transport{
+		TLSClientConfig: testTransport.TLSClientConfig.Clone(),
+		Proxy:           func(*http.Request) (*url.URL, error) { return nil, nil },
+	}
+	defer tr.CloseIdleConnections()
+
+	resp, err := (&http.Client{Transport: SetTransportDefaults(tr)}).Get(ts.URL)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.ProtoMajor != 2 {
+		t.Errorf("expected HTTP/2, got %s", resp.Proto)
 	}
 }
 
