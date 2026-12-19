@@ -248,11 +248,12 @@ func (r *RepairIPAddress) RunUntil(onFirstSuccess func(), stopCh chan struct{}) 
 // runOnce verifies the state of the ClusterIP allocations and returns an error if an unrecoverable problem occurs.
 func (r *RepairIPAddress) runOnce() error {
 	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
-		// When trying to repair the ClusterIP allocations, we may get a conflict or forbidden error.
+		// When trying to repair the ClusterIP allocations, we may get a conflict, forbidden,
+		// or already-exists error (e.g. concurrent allocation or informer lag during startup).
 		// IsForbidden depends on the admission chain to be ready that may depend on the
 		// Namespace informer to be ready.
-		// Ref: https://issues.k8s.io/136288
-		if apierrors.IsConflict(err) || apierrors.IsForbidden(err) {
+		// Ref: https://issues.k8s.io/136288, https://issues.k8s.io/144635
+		if apierrors.IsConflict(err) || apierrors.IsForbidden(err) || apierrors.IsAlreadyExists(err) {
 			klog.ErrorS(err, "Running ipallocator repair failed ... retrying")
 			return true
 		}
@@ -379,13 +380,24 @@ func (r *RepairIPAddress) syncService(key string) error {
 		ipAddress, err := r.ipAddressLister.Get(ip.String())
 		if apierrors.IsNotFound(err) {
 			// ClusterIP doesn't seem to be allocated, create it.
-			r.recorder.Eventf(svc, nil, v1.EventTypeWarning, "ClusterIPNotAllocated", "ClusterIPAllocation", "Cluster IP [%v]: %s is not allocated; repairing", family, ip)
-			runtime.HandleError(fmt.Errorf("the ClusterIP [%v]: %s for Service %s/%s is not allocated; repairing", family, ip, svc.Namespace, svc.Name))
-			_, err := r.client.NetworkingV1().IPAddresses().Create(context.Background(), newIPAddress(ip.String(), svc), metav1.CreateOptions{})
+			_, createErr := r.client.NetworkingV1().IPAddresses().Create(context.Background(), newIPAddress(ip.String(), svc), metav1.CreateOptions{})
+			if createErr == nil {
+				r.recorder.Eventf(svc, nil, v1.EventTypeWarning, "ClusterIPNotAllocated", "ClusterIPAllocation", "Cluster IP [%v]: %s is not allocated; repairing", family, ip)
+				runtime.HandleError(fmt.Errorf("the ClusterIP [%v]: %s for Service %s/%s is not allocated; repairing", family, ip, svc.Namespace, svc.Name))
+				continue
+			}
+			if !apierrors.IsAlreadyExists(createErr) {
+				return createErr
+			}
+			// Informer cache may lag behind the API server; fetch the live object
+			// so we still validate its ParentRef and labels below.
+			ipAddress, err = r.client.NetworkingV1().IPAddresses().Get(context.Background(), ip.String(), metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return createErr
+			}
 			if err != nil {
 				return err
 			}
-			continue
 		}
 		if err != nil {
 			r.recorder.Eventf(svc, nil, v1.EventTypeWarning, "UnknownError", "ClusterIPAllocation", "Unable to allocate ClusterIP [%v]: %s due to an unknown error", family, ip)
