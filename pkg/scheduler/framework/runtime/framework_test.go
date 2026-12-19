@@ -5182,6 +5182,89 @@ func TestRecordingMetrics(t *testing.T) {
 	}
 }
 
+type signPluginWithStatus struct {
+	code      fwk.Code
+	fragments []fwk.SignFragment
+}
+
+func (pl *signPluginWithStatus) Name() string { return "signPluginWithStatus" }
+
+func (pl *signPluginWithStatus) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	if pl.code == fwk.Success {
+		return pl.fragments, nil
+	}
+	return nil, fwk.NewStatus(pl.code, "cannot sign")
+}
+
+func TestSignPodExtensionPointMetricStatus(t *testing.T) {
+	codes := []fwk.Code{fwk.Success, fwk.Unschedulable, fwk.Error}
+	tests := []struct {
+		name       string
+		plugin     *signPluginWithStatus
+		wantStatus fwk.Code
+	}{
+		{
+			name:       "Success",
+			plugin:     &signPluginWithStatus{code: fwk.Success},
+			wantStatus: fwk.Success,
+		},
+		{
+			name:       "Unschedulable",
+			plugin:     &signPluginWithStatus{code: fwk.Unschedulable},
+			wantStatus: fwk.Unschedulable,
+		},
+		{
+			name:       "Error",
+			plugin:     &signPluginWithStatus{code: fwk.Error},
+			wantStatus: fwk.Error,
+		},
+		{
+			name: "Marshal error",
+			plugin: &signPluginWithStatus{
+				code: fwk.Success,
+				// json.Marshal cannot encode a channel.
+				fragments: []fwk.SignFragment{{Key: "unmarshalable", Value: make(chan int)}},
+			},
+			wantStatus: fwk.Error,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			metrics.FrameworkExtensionPointDuration.Reset()
+			recorder := metrics.NewMetricsAsyncRecorder(100, time.Nanosecond, ctx.Done())
+			f := &frameworkImpl{
+				enableSignatures: true,
+				batchablePlugins: []fwk.SignPlugin{tt.plugin},
+				metricsRecorder:  recorder,
+				profileName:      testProfileName,
+			}
+			f.SignPod(ctx, st.MakePod().Name("p").Obj())
+
+			cancel()
+			<-recorder.IsStoppedCh
+			recorder.FlushMetrics()
+
+			for _, code := range codes {
+				count, err := testutil.GetHistogramMetricCount(metrics.FrameworkExtensionPointDuration.WithLabelValues(metrics.Sign, code.String(), testProfileName))
+				if err != nil {
+					t.Fatalf("Failed to get %s sample count: %v", metrics.FrameworkExtensionPointDuration.Name, err)
+				}
+				var want uint64
+				if code == tt.wantStatus {
+					want = 1
+				}
+				if count != want {
+					t.Errorf("Unexpected %s sample count for status %s: want %d, got %d", metrics.FrameworkExtensionPointDuration.Name, code, want, count)
+				}
+			}
+		})
+	}
+}
+
 func TestRunBindPlugins(t *testing.T) {
 	tests := []struct {
 		name       string
