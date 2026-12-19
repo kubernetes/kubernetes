@@ -179,7 +179,7 @@ func getPVSpecFromCache(name string, pvcReadOnly bool, expectedClaimUID types.UI
 // DetermineVolumeAction returns true if volume and pod needs to be added to dswp
 // and it returns false if volume and pod needs to be removed from dswp
 func DetermineVolumeAction(pod *v1.Pod, defaultAction bool) bool {
-	if pod == nil || len(pod.Spec.Volumes) <= 0 {
+	if pod == nil || len(pod.Spec.Volumes) == 0 {
 		return defaultAction
 	}
 
@@ -195,7 +195,7 @@ func ProcessPodVolumes(logger klog.Logger, pod *v1.Pod, addVolumes bool, desired
 	if pod == nil {
 		return
 	}
-	if len(pod.Spec.Volumes) <= 0 {
+	if len(pod.Spec.Volumes) == 0 {
 		logger.V(10).Info("Skipping processing of pod, it has no volumes", "pod", klog.KObj(pod))
 		return
 	}

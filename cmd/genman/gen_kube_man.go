@@ -209,16 +209,8 @@ January 2015, Originally compiled by Eric Paris (eparis at redhat dot com) based
 	final := mangen.Render(out.Bytes())
 
 	filename := docsDir + dname + ".1"
-	outFile, err := os.Create(filename)
-	if err != nil {
+	if err := os.WriteFile(filename, final, 0o666); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
-	defer outFile.Close()
-	_, err = outFile.Write(final)
-	if err != nil {
-		fmt.Println(err)
-		os.Exit(1)
-	}
-
 }

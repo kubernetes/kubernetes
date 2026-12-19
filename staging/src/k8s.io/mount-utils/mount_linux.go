@@ -689,7 +689,7 @@ func getDiskFormat(exec utilexec.Interface, disk string) (string, error) {
 
 	lines := strings.Split(output, "\n")
 	for _, l := range lines {
-		if len(l) <= 0 {
+		if len(l) == 0 {
 			// Ignore empty line.
 			continue
 		}
