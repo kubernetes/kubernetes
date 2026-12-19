@@ -204,9 +204,11 @@ func VisitPodSecretNames(pod *api.Pod, visitor Visitor, containerType ContainerT
 			return false
 		}
 	}
-	VisitContainers(&pod.Spec, containerType, func(c *api.Container, containerType ContainerType) bool {
+	if !VisitContainers(&pod.Spec, containerType, func(c *api.Container, containerType ContainerType) bool {
 		return visitContainerSecretNames(c, visitor)
-	})
+	}) {
+		return false
+	}
 	var source *api.VolumeSource
 	for i := range pod.Spec.Volumes {
 		source = &pod.Spec.Volumes[i].VolumeSource
@@ -288,9 +290,11 @@ func visitContainerSecretNames(container *api.Container, visitor Visitor) bool {
 // Returns true if visiting completed, false if visiting was short-circuited.
 func VisitPodConfigmapNames(pod *api.Pod, visitor Visitor, containerType ContainerType) bool {
 	visitor = skipEmptyNames(visitor)
-	VisitContainers(&pod.Spec, containerType, func(c *api.Container, containerType ContainerType) bool {
+	if !VisitContainers(&pod.Spec, containerType, func(c *api.Container, containerType ContainerType) bool {
 		return visitContainerConfigmapNames(c, visitor)
-	})
+	}) {
+		return false
+	}
 	var source *api.VolumeSource
 	for i := range pod.Spec.Volumes {
 		source = &pod.Spec.Volumes[i].VolumeSource
