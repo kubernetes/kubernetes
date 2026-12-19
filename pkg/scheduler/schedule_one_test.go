@@ -966,6 +966,32 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			eventReason:                            "FailedScheduling",
 		},
 		{
+			name:    "pod cancelled while waiting on permit and allowed afterwards, it should not be bound",
+			sendPod: testPod,
+			registerPluginFuncs: []tf.RegisterPluginFunc{
+				tf.RegisterPermitPlugin("FakePermit", tf.NewFakePermitPlugin(fwk.NewStatus(fwk.Wait), time.Minute)),
+				// PreBind succeeds, so only the cancelled PodInPreBind entry can stop the bind.
+				tf.RegisterPreBindPlugin("FakePreBind", tf.NewFakePreBindPlugin(nil, nil)),
+			},
+			mockScheduleResult: scheduleResultOk,
+			postSchedulingCycle: func(ctx context.Context, sched *Scheduler) {
+				// The pod waits on Permit: its binding cycle has no context to cancel yet.
+				// The cancellation has to reach the binding cycle once the pod is allowed below.
+				if bp := sched.Profiles[testSchedulerName].GetPodInPreBind(testPod.UID); bp != nil {
+					bp.CancelPod("cancelled while waiting on permit")
+				}
+			},
+			podToAdmit: &podToAdmit{pluginName: "FakePermit", pod: testPod.UID},
+			// PodGroup scheduling cycle treats Wait status from Permit as unschedulable.
+			scheduleAsPodGroup:  ptr.To(false),
+			expectAssumedPod:    assignedTestPod,
+			expectErrorPod:      assignedTestPod,
+			expectForgetPod:     assignedTestPod,
+			expectPodInBackoffQ: testPod,
+			expectError:         errors.New("cancelled while waiting on permit"),
+			eventReason:         "FailedScheduling",
+		},
+		{
 			name:                "binding failed",
 			sendPod:             testPod,
 			injectBindError:     bindingErr,
@@ -2293,6 +2319,136 @@ func TestHandleSchedulingFailureOfAssumedPodRequeuesBlockedPods(t *testing.T) {
 	}
 }
 
+// TestPodInPreBindAfterBindingCycle checks the PodInPreBind entry that a pod keeps when its binding cycle is over.
+// A canceled entry tells preemption not to delete the pod, so it must only stay with a pod that is pending.
+func TestPodInPreBindAfterBindingCycle(t *testing.T) {
+	const nodeName = "node1"
+	// The pod needs a namespace to be found through the pod lister.
+	newPod := func(desiredHost string) *v1.Pod {
+		pod := podWithID("foo", desiredHost)
+		pod.Namespace = "foo-ns"
+		return pod
+	}
+	pendingPod := newPod("")
+	boundPod := newPod(nodeName)
+	recreatedPod := newPod("")
+	recreatedPod.UID = "foo-recreated"
+
+	tests := []struct {
+		name string
+		// podInInformer is the pod as the informer cache has it when the binding cycle fails. Nil: the pod was deleted.
+		podInInformer *v1.Pod
+		// prebound marks the pod as being past PreBind before its binding cycle fails.
+		prebound bool
+		// deleted and bound deliver the event of the pod's deletion or binding after its binding cycle failed.
+		deleted bool
+		bound   bool
+		// wantCanceled is true when the pod keeps a canceled entry, false when it has no entry.
+		wantCanceled bool
+	}{
+		{
+			name:          "pod is pending after a failed binding cycle",
+			podInInformer: pendingPod,
+			wantCanceled:  true,
+		},
+		{
+			name:          "pod was prebound before its binding cycle failed",
+			podInInformer: pendingPod,
+			prebound:      true,
+		},
+		{
+			name: "pod was deleted before its binding cycle failed",
+		},
+		{
+			name:          "pod was deleted and created again before its binding cycle failed",
+			podInInformer: recreatedPod,
+		},
+		{
+			name:          "pod was bound although the bind call failed",
+			podInInformer: boundPod,
+			prebound:      true,
+		},
+		{
+			name:          "pod was bound by another component before failure handling without being prebound",
+			podInInformer: boundPod,
+		},
+		{
+			name:          "pod is deleted after its binding cycle failed",
+			podInInformer: pendingPod,
+			deleted:       true,
+		},
+		{
+			name:          "pod is bound by another component after its binding cycle failed",
+			podInInformer: pendingPod,
+			bound:         true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			client := clientsetfake.NewClientset()
+			if tt.podInInformer != nil {
+				client = clientsetfake.NewClientset(tt.podInInformer)
+			}
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			informerFactory.Core().V1().Pods().Informer()
+			scache := internalcache.New(ctx, nil, false, false)
+			scache.AddNode(logger, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, UID: types.UID(nodeName)}})
+			sched, _ := setupTestScheduler(ctx, t, client, clientcache.NewFIFO(clientcache.MetaNamespaceKeyFunc), scache, nil, informerFactory, nil,
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			)
+			informerFactory.Start(ctx.Done())
+			informerFactory.WaitForCacheSync(ctx.Done())
+			schedFwk := sched.Profiles[testSchedulerName]
+
+			// The pod got a node in a scheduling cycle.
+			assumedPod := newPod(nodeName)
+			if err := scache.AssumePod(logger, assumedPod); err != nil {
+				t.Fatal(err)
+			}
+			bindingCtx, bindingCancel := context.WithCancelCause(ctx)
+			defer bindingCancel(nil)
+			schedFwk.AddPodInPreBind(assumedPod.UID, bindingCancel)
+			if tt.prebound && !schedFwk.GetPodInPreBind(assumedPod.UID).MarkPrebound() {
+				t.Fatal("Failed to mark the pod as prebound")
+			}
+
+			bindingFailure := errors.New("binding failed")
+			sched.handleBindingCycleError(ctx, framework.NewCycleState(), schedFwk, &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(t, assumedPod)},
+				time.Now(), ScheduleResult{SuggestedHost: nodeName}, fwk.AsStatus(bindingFailure))
+
+			if tt.deleted {
+				sched.deletePodFromSchedulingQueue(pendingPod, false)
+			}
+			if tt.bound {
+				sched.deletePodFromSchedulingQueue(pendingPod, true)
+			}
+
+			bp := schedFwk.GetPodInPreBind(assumedPod.UID)
+			if !tt.wantCanceled {
+				if bp != nil {
+					t.Errorf("Expected the pod to have no PodInPreBind entry")
+				}
+				return
+			}
+			if bp == nil {
+				t.Fatalf("Expected the pod to keep a PodInPreBind entry")
+			}
+			if !errors.Is(context.Cause(bindingCtx), bindingFailure) {
+				t.Errorf("Expected binding cycle to be canceled with %v, got %v", bindingFailure, context.Cause(bindingCtx))
+			}
+			if bp.MarkPrebound() {
+				t.Errorf("Expected the PodInPreBind entry to be canceled, but it is not")
+			}
+		})
+	}
+}
+
 func TestHandleSchedulingFailure_PodGroupFitErrorCloned(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 
@@ -2854,6 +3010,7 @@ func TestScheduleOneMarksPodAsProcessedBeforePreBind(t *testing.T) {
 					frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
 					frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
 					frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+					frameworkruntime.WithInformerFactory(informerFactory),
 				)
 				if err != nil {
 					t.Fatal(err)
@@ -7220,6 +7377,7 @@ func TestSchedulingCycle_AlgorithmLatencyMetrics(t *testing.T) {
 				frameworkruntime.WithMutableSnapshotLister(snapshot),
 				frameworkruntime.WithInformerFactory(informerFactory),
 				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+				frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 			)
 			if err != nil {
 				t.Fatalf("NewFramework failed: %v", err)

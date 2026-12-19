@@ -42,6 +42,9 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler"
 	configtesting "k8s.io/kubernetes/pkg/scheduler/apis/config/testing"
+	internalqueue "k8s.io/kubernetes/pkg/scheduler/backend/queue"
+	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	schedulerutils "k8s.io/kubernetes/test/integration/scheduler"
@@ -2183,6 +2186,186 @@ func TestPreemptionRespectsWaitingPod(t *testing.T) {
 	}
 	if p.Spec.NodeName != "big-node" {
 		t.Fatalf("Preemptor should be scheduled on big-node, but was scheduled on %s", p.Spec.NodeName)
+	}
+}
+
+type assignedPodDeleteTrackingQueue struct {
+	internalqueue.SchedulingQueue
+	podName  string
+	notified chan struct{}
+	once     sync.Once
+}
+
+func (q *assignedPodDeleteTrackingQueue) MoveAllToActiveOrBackoffQueue(logger klog.Logger, event fwk.ClusterEvent, oldObj, newObj interface{}, preCheck internalqueue.PreEnqueueCheck) {
+	q.SchedulingQueue.MoveAllToActiveOrBackoffQueue(logger, event, oldObj, newObj, preCheck)
+	if event != schedulerframework.EventAssignedPodDelete {
+		return
+	}
+	pod, ok := oldObj.(*v1.Pod)
+	if ok && pod.Name == q.podName {
+		q.once.Do(func() { close(q.notified) })
+	}
+}
+
+// TestPreemptionSkipsVictimRejectedWhileWaiting covers a victim which waits on Permit and gets
+// rejected by someone else than the preemptor, after the preemptor selected it and before the
+// preemption goroutine reaches it. Such a victim gave its node back and is a pending pod again:
+// the preemption must not delete it, and the preemptor must not wait for a Pod deletion event
+// which never comes.
+func TestPreemptionSkipsVictimRejectedWhileWaiting(t *testing.T) {
+	// The node has room for either the victim or the preemptor.
+	nodeRes := map[v1.ResourceName]string{
+		v1.ResourceCPU:    "2",
+		v1.ResourceMemory: "2Gi",
+	}
+	node := st.MakeNode().Name("node").Capacity(nodeRes).Obj()
+
+	victim := st.MakePod().Name("victim").Priority(asyncframework.LowPriority).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).Obj()
+	preemptor := st.MakePod().Name("preemptor").Priority(asyncframework.HighPriority).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1.5", v1.ResourceMemory: "1.5Gi"}).Obj()
+
+	victimToBlock := &asyncframework.BlockedPod{
+		Blocked: make(chan struct{}),
+	}
+	podsToBlock := map[string]*asyncframework.BlockedPod{
+		victim.Name: victimToBlock,
+	}
+
+	registry := make(frameworkruntime.Registry)
+	err := registry.Register(asyncframework.BlockingPermitPluginName, func(ctx context.Context, obj runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
+		return asyncframework.NewBlockingPermitPlugin(ctx, obj, fh, podsToBlock), nil
+	})
+	if err != nil {
+		t.Fatalf("Error registering plugin: %v", err)
+	}
+	// The preemption goroutine of the preemptor waits until this channel is closed.
+	preemptionDoneChannels := &sync.Map{}
+	releasePreemption := make(chan struct{})
+	preemptionDoneChannels.Store(preemptor.Name, releasePreemption)
+	delayedPreemptionPluginName, getPreemptionPlugin, err := asyncframework.RegisterDelayedPreemptionPlugin(&registry, preemptionDoneChannels)
+	if err != nil {
+		t.Fatalf("Error registering a preemption plugin: %v", err)
+	}
+
+	cfg := configtesting.V1ToInternalWithDefaults(t, configv1.KubeSchedulerConfiguration{
+		Profiles: []configv1.KubeSchedulerProfile{{
+			SchedulerName: new(v1.DefaultSchedulerName),
+			Plugins: &configv1.Plugins{
+				MultiPoint: configv1.PluginSet{
+					Enabled: []configv1.Plugin{
+						{Name: delayedPreemptionPluginName},
+					},
+					Disabled: []configv1.Plugin{
+						{Name: names.DefaultPreemption},
+					},
+				},
+				Permit: configv1.PluginSet{
+					Enabled: []configv1.Plugin{
+						{Name: asyncframework.BlockingPermitPluginName},
+					},
+				},
+			},
+		}},
+	})
+	testCtx := schedulerutils.InitTestSchedulerWithOptions(t,
+		testutils.InitTestAPIServer(t, "preemption-rejected-waiting", nil),
+		0,
+		scheduler.WithProfiles(cfg.Profiles...),
+		scheduler.WithFrameworkOutOfTreeRegistry(registry))
+	defer testCtx.SchedulerCloseFn()
+	schedulerutils.SyncSchedulerInformerFactory(testCtx)
+	victimForgetHandled := make(chan struct{})
+	testCtx.Scheduler.SchedulingQueue = &assignedPodDeleteTrackingQueue{
+		SchedulingQueue: testCtx.Scheduler.SchedulingQueue,
+		podName:         victim.Name,
+		notified:        victimForgetHandled,
+	}
+	go testCtx.Scheduler.Run(testCtx.SchedulerCtx)
+
+	cs := testCtx.Client()
+	schedFwk := testCtx.Scheduler.Profiles[v1.DefaultSchedulerName]
+
+	if _, err := createNode(testCtx, cs, node); err != nil {
+		t.Fatalf("Error creating node: %v", err)
+	}
+
+	t.Logf("Creating victim pod")
+	victim, err = cs.CoreV1().Pods(testCtx.Namespace()).Create(testCtx, victim, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("Error creating victim: %v", err)
+	}
+
+	t.Logf("Waiting for victim to reach WaitOnPermit")
+	select {
+	case <-victimToBlock.Blocked:
+		t.Logf("Victim reached WaitOnPermit")
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatalf("Timed out waiting for victim to reach WaitOnPermit")
+	}
+	if err := wait.PollUntilContextTimeout(testCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+		return schedFwk.GetWaitingPod(victim.UID) != nil, nil
+	}); err != nil {
+		t.Fatalf("Timed out waiting for victim to be recorded as a waiting pod: %v", err)
+	}
+
+	t.Logf("Creating preemptor pod")
+	preemptor, err = cs.CoreV1().Pods(testCtx.Namespace()).Create(testCtx, preemptor, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("Error creating preemptor: %v", err)
+	}
+
+	// The preemptor selects the waiting victim. Its preemption goroutine is held before it reaches the victim.
+	t.Logf("Waiting for preemptor to start the preemption")
+	if err := wait.PollUntilContextTimeout(testCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+		return getPreemptionPlugin().Executor.IsPodRunningPreemption(preemptor.UID), nil
+	}); err != nil {
+		t.Fatalf("Timed out waiting for preemptor to start the preemption: %v", err)
+	}
+
+	// Someone else than the preemptor rejects the victim, like a Permit timeout or a Permit plugin would.
+	t.Logf("Rejecting the waiting victim")
+	if !schedFwk.RejectWaitingPod(victim.UID) {
+		t.Fatalf("Expected the victim to be a waiting pod that can be rejected")
+	}
+	// Wait until the victim gave its node back, returned to the scheduling queue, and the
+	// resulting AssignedPodDelete wakeup was processed while the preemptor was still gated.
+	select {
+	case <-victimForgetHandled:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("Timed out waiting for the rejected victim's AssignedPodDelete event to be handled")
+	}
+	if !asyncframework.PodInUnschedulablePodPool(t, testCtx.Scheduler.SchedulingQueue, victim.Name) {
+		t.Fatal("Expected the rejected victim to be in the unschedulable pod pool")
+	}
+	if !asyncframework.PodInUnschedulablePodPool(t, testCtx.Scheduler.SchedulingQueue, preemptor.Name) {
+		t.Fatal("Expected the AssignedPodDelete event to leave the running preemptor gated")
+	}
+
+	t.Logf("Letting the preemption goroutine continue")
+	close(releasePreemption)
+
+	// The victim must not be deleted: it doesn't hold the node anymore. Its failure wakeup already
+	// ran while the preemptor was gated, and no Pod event follows from here on. Only the Activate call
+	// of the preemption goroutine can wake the preemptor before the 5-minute unschedulable flush.
+	t.Logf("Waiting for preemptor to be scheduled")
+	err = wait.PollUntilContextTimeout(testCtx, 100*time.Millisecond, 15*time.Second, false, func(ctx context.Context) (bool, error) {
+		v, err := cs.CoreV1().Pods(testCtx.Namespace()).Get(ctx, victim.Name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("victim pod was deleted")
+			}
+			return false, err
+		}
+		if v.DeletionTimestamp != nil {
+			return false, fmt.Errorf("victim pod is being deleted")
+		}
+		p, err := cs.CoreV1().Pods(testCtx.Namespace()).Get(ctx, preemptor.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		return p.Spec.NodeName != "", nil
+	})
+	if err != nil {
+		t.Fatalf("Failed waiting for preemptor to be scheduled while the victim stays: %v", err)
 	}
 }
 
