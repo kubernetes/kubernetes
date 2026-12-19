@@ -153,6 +153,15 @@ var (
 		},
 		[]string{"group", "resource"},
 	)
+	watchDecodeErrorCounts = compbasemetrics.NewCounterVec(
+		&compbasemetrics.CounterOpts{
+			Namespace:      "apiserver",
+			Name:           "watch_decode_errors_total",
+			Help:           "Number of watch event decode errors split by object type",
+			StabilityLevel: compbasemetrics.ALPHA,
+		},
+		[]string{"group", "resource"},
+	)
 	listLatency = compbasemetrics.NewHistogramVec(
 		&compbasemetrics.HistogramOpts{
 			Namespace: "apiserver",
@@ -184,6 +193,7 @@ func Register() {
 		legacyregistry.MustRegister(etcdBookmarkTotal)
 		legacyregistry.MustRegister(etcdLeaseObjectCounts)
 		legacyregistry.MustRegister(decodeErrorCounts)
+		legacyregistry.MustRegister(watchDecodeErrorCounts)
 		legacyregistry.MustRegister(listLatency)
 	})
 }
@@ -265,6 +275,11 @@ func RecordEtcdBookmark(groupResource schema.GroupResource) {
 // RecordDecodeError sets the storage_decode_errors metrics.
 func RecordDecodeError(groupResource schema.GroupResource) {
 	decodeErrorCounts.WithLabelValues(groupResource.Group, groupResource.Resource).Inc()
+}
+
+// RecordWatchDecodeError records a watch event decode error by object type.
+func RecordWatchDecodeError(groupResource schema.GroupResource) {
+	watchDecodeErrorCounts.WithLabelValues(groupResource.Group, groupResource.Resource).Inc()
 }
 
 // Reset resets the etcd_request_duration_seconds metric.
