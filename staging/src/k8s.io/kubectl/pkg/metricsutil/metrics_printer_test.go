@@ -610,7 +610,7 @@ test-1   200m         2048Mi          256Mi
 
 			top := NewTopCmdPrinter(out, test.showSwap)
 			err := top.PrintPodMetrics(test.podMetric, test.printContainers,
-				test.withNamespace, test.noHeader, test.sortBy, test.sum)
+				test.withNamespace, test.noHeader, test.sortBy, test.sum, PodMetricsPrintOptions{})
 			assert.Equal(t, test.expectedErr, err)
 			assert.Equal(t, test.expectedOutput, out.String())
 		})
