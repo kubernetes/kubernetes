@@ -23,9 +23,9 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
-	"k8s.io/apimachinery/pkg/util/validation"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/kubernetes/pkg/apis/core/helper"
 	"k8s.io/kubernetes/pkg/features"
@@ -35,17 +35,19 @@ import (
 // 1. the resource name is not in the default namespace;
 // 2. resource name does not have "requests." prefix,
 // to avoid confusion with the convention in quota
-// 3. it satisfies the rules in IsQualifiedName() after converted into quota resource name
+// 3. it satisfies the rules in IsLabelKey() after converted into quota resource name
 func IsExtendedResourceName(name v1.ResourceName) bool {
-	if IsNativeResource(name) || strings.HasPrefix(string(name), v1.DefaultResourceRequestsPrefix) {
+	s := string(name)
+	prefix, _, ok := strings.Cut(s, "/")
+	if !ok || IsPrefixedNativeResource(name) || strings.HasPrefix(s, v1.DefaultResourceRequestsPrefix) {
 		return false
 	}
-	// Ensure it satisfies the rules in IsQualifiedName() after converted into quota resource name
-	nameForQuota := fmt.Sprintf("%s%s", v1.DefaultResourceRequestsPrefix, string(name))
-	if errs := validation.IsQualifiedName(nameForQuota); len(errs) != 0 {
+	// Prepending "requests." to a DNS1123 subdomain only tightens its max length,
+	// so checking the combined prefix length avoids allocating the quota resource name.
+	if len(v1.DefaultResourceRequestsPrefix)+len(prefix) > content.DNS1123SubdomainMaxLength {
 		return false
 	}
-	return true
+	return len(content.IsLabelKey(s)) == 0
 }
 
 // IsPrefixedNativeResource returns true if the resource name is in the
