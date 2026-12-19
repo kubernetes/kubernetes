@@ -40,6 +40,7 @@ import (
 	"k8s.io/kubectl/pkg/polymorphichelpers"
 	"k8s.io/kubectl/pkg/scheme"
 	"k8s.io/kubectl/pkg/util/i18n"
+	"k8s.io/kubectl/pkg/util/podutils"
 	"k8s.io/kubectl/pkg/util/templates"
 )
 
@@ -454,7 +455,7 @@ func (o *EnvOptions) RunEnv() error {
 							continue
 						}
 
-						value, err := envutil.GetEnvVarRefValue(o.clientset, o.namespace, store, env.ValueFrom, obj, c)
+						value, err := o.resolveEnvVarRef(store, env.ValueFrom, obj, spec, c)
 						// Print the resolved value
 						if err == nil {
 							fmt.Fprintf(o.Out, "%s=%s\n", env.Name, value)
@@ -539,4 +540,23 @@ func (o *EnvOptions) RunEnv() error {
 		}
 	}
 	return utilerrors.NewAggregate(allErrs)
+}
+
+func (o *EnvOptions) resolveEnvVarRef(store *envutil.ResourceStore, from *v1.EnvVarSource, obj runtime.Object, spec *v1.PodSpec, container *v1.Container) (string, error) {
+	if ref := from.ResourceFieldRef; ref != nil && ref.ContainerName != "" && ref.ContainerName != container.Name {
+		// The referenced container may be outside the set selected for display.
+		var target *v1.Container
+		podutils.VisitContainers(spec, podutils.Containers|podutils.InitContainers, func(c *v1.Container, _ podutils.ContainerType) bool {
+			if c.Name == ref.ContainerName {
+				target = c
+				return false
+			}
+			return true
+		})
+		if target == nil {
+			return "", fmt.Errorf("container %s not found", ref.ContainerName)
+		}
+		container = target
+	}
+	return envutil.GetEnvVarRefValue(o.clientset, o.namespace, store, from, obj, container)
 }
