@@ -29,6 +29,7 @@ import (
 	"github.com/opencontainers/cgroups"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,9 +37,12 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2/ktesting"
+	podresourcesapi "k8s.io/kubelet/pkg/apis/podresources/v1"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	cadvisortest "k8s.io/kubernetes/pkg/kubelet/cadvisor/testing"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager"
+	"k8s.io/kubernetes/pkg/kubelet/cm/dra"
+	"k8s.io/kubernetes/pkg/kubelet/cm/dra/state"
 	cmqos "k8s.io/kubernetes/pkg/kubelet/cm/qos"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/mount-utils"
@@ -744,5 +748,34 @@ func TestPodHasExclusiveCPUs(t *testing.T) {
 			result := cm.PodHasExclusiveCPUs(logger, tc.pod)
 			assert.Equal(t, tc.expectExclusiveCPUs, result)
 		})
+	}
+}
+
+func TestDynamicResourcesFromClaimInfos(t *testing.T) {
+	claimInfos := []*dra.ClaimInfo{{
+		ClaimInfoState: state.ClaimInfoState{
+			ClaimName: "claim",
+			Namespace: "default",
+			DriverState: map[string]state.DriverState{
+				"driver": {Devices: []state.Device{
+					{PoolName: "pool", DeviceName: "device-1", CDIDeviceIDs: []string{"vendor.com/class=device-1"}},
+					{PoolName: "pool", DeviceName: "device-2", CDIDeviceIDs: []string{"vendor.com/class=device-2"}},
+				}},
+			},
+		},
+	}}
+
+	want := []*podresourcesapi.DynamicResource{{
+		ClaimName:      "claim",
+		ClaimNamespace: "default",
+		ClaimResources: []*podresourcesapi.ClaimResource{
+			{DriverName: "driver", PoolName: "pool", DeviceName: "device-1", CdiDevices: []*podresourcesapi.CDIDevice{{Name: "vendor.com/class=device-1"}}},
+			{DriverName: "driver", PoolName: "pool", DeviceName: "device-2", CdiDevices: []*podresourcesapi.CDIDevice{{Name: "vendor.com/class=device-2"}}},
+		},
+	}}
+	got := dynamicResourcesFromClaimInfos(claimInfos)
+	require.Len(t, got, len(want))
+	for i := range want {
+		assert.Truef(t, proto.Equal(want[i], got[i]), "want %v, got %v", want[i], got[i])
 	}
 }

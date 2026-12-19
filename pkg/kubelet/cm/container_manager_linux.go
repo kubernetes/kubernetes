@@ -1075,17 +1075,22 @@ func (cm *containerManagerImpl) GetPodMemory(logger klog.Logger, podUID string) 
 }
 
 func (cm *containerManagerImpl) GetDynamicResources(logger klog.Logger, pod *v1.Pod, container *v1.Container) []*podresourcesapi.DynamicResource {
-	var containerDynamicResources []*podresourcesapi.DynamicResource
 	containerClaimInfos, err := cm.draManager.GetContainerClaimInfos(pod, container)
 	if err != nil {
 		logger.Error(err, "Unable to get container claim info state")
 		return []*podresourcesapi.DynamicResource{}
 	}
+	return dynamicResourcesFromClaimInfos(containerClaimInfos)
+}
+
+// dynamicResourcesFromClaimInfos converts claim infos into PodResources entries, with one ClaimResource per device.
+func dynamicResourcesFromClaimInfos(containerClaimInfos []*dra.ClaimInfo) []*podresourcesapi.DynamicResource {
+	var containerDynamicResources []*podresourcesapi.DynamicResource
 	for _, containerClaimInfo := range containerClaimInfos {
 		var claimResources []*podresourcesapi.ClaimResource
 		for driverName, driverState := range containerClaimInfo.DriverState {
-			var cdiDevices []*podresourcesapi.CDIDevice
 			for _, device := range driverState.Devices {
+				var cdiDevices []*podresourcesapi.CDIDevice
 				for _, cdiDeviceID := range device.CDIDeviceIDs {
 					cdiDevices = append(cdiDevices, &podresourcesapi.CDIDevice{Name: cdiDeviceID})
 				}
