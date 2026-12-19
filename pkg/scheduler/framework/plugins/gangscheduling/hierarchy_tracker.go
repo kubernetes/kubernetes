@@ -164,14 +164,12 @@ func (ht *HierarchyTracker) isGroupReady(group *hierarchyGroup) bool {
 // propagateReadinessDelta applies a readiness delta up the group hierarchy. It assumes ht.lock is held.
 // Upward propagation continues only while a parent transitions across its readiness boundary,
 // preventing redundant updates when a group gains or loses members above or below its minCount quorum.
+// In a cycle, the group visited twice still gets the delta, so counts are right once the cycle is broken.
+// Until then, the groups in the cycle can keep each other ready with no pods; findRootGroup returns an error for them.
 func (ht *HierarchyTracker) propagateReadinessDelta(logger klog.Logger, parentKey *fwk.EntityKey, delta int) {
 	var visited []fwk.EntityKey
 	for parentKey != nil && delta != 0 {
-		if slices.Contains(visited, *parentKey) {
-			visited = append(visited, *parentKey)
-			utilruntime.HandleErrorWithLogger(logger, nil, fmt.Sprintf(cycleDetectedMsgFmt, visited))
-			return
-		}
+		inCycle := slices.Contains(visited, *parentKey)
 		visited = append(visited, *parentKey)
 
 		parent := ht.getOrCreateGroup(*parentKey)
@@ -188,6 +186,11 @@ func (ht *HierarchyTracker) propagateReadinessDelta(logger klog.Logger, parentKe
 		}
 		if delta < 0 && parent.empty() {
 			delete(ht.groups, *parentKey)
+		}
+		if inCycle {
+			// parent flipped on its first visit, so this delta cannot flip it again.
+			utilruntime.HandleErrorWithLogger(logger, nil, fmt.Sprintf(cycleDetectedMsgFmt, visited))
+			return
 		}
 
 		parentKey, delta = nextKey, nextDelta
@@ -280,22 +283,24 @@ func (ht *HierarchyTracker) updateGroupReadiness(logger klog.Logger, group *hier
 	wasReady := ht.isGroupReady(group)
 
 	group.minCount = minCount
-	group.parentKey = parentKey
-
-	isNowReady := ht.isGroupReady(group)
 
 	// Parent link can change when resolved from nil (out-of-order arrival) or when an informer
 	// collapses a delete+recreate into an Update. Retract readiness from old parent and propagate to new.
 	if !ptr.Equal(oldParent, parentKey) {
+		// Unlink first so that a retraction coming back through a cycle stops here.
+		group.parentKey = nil
 		if wasReady {
 			ht.propagateReadinessDelta(logger, oldParent, -1)
 		}
-		if isNowReady {
+		group.parentKey = parentKey
+		// In a cycle, the retraction may have come back and lowered the group's own count.
+		if ht.isGroupReady(group) {
 			ht.propagateReadinessDelta(logger, parentKey, 1)
 		}
 		return
 	}
 
+	isNowReady := ht.isGroupReady(group)
 	if wasReady == isNowReady {
 		return
 	}
@@ -344,11 +349,13 @@ func (ht *HierarchyTracker) DeleteGenericPodGroup(logger klog.Logger, gpg *fwk.G
 		return
 	}
 	wasReady := ht.isGroupReady(group)
+	parentKey := group.parentKey
 	group.genericGroup = nil
-	if wasReady {
-		ht.propagateReadinessDelta(logger, group.parentKey, -1)
-	}
+	// Unlink first so that a retraction coming back through a cycle stops here.
 	group.parentKey = nil
+	if wasReady {
+		ht.propagateReadinessDelta(logger, parentKey, -1)
+	}
 	if group.empty() {
 		delete(ht.groups, key)
 	}
