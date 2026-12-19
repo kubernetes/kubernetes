@@ -111,6 +111,10 @@ type tcpLB struct {
 }
 
 func (lb *tcpLB) handleConnection(in net.Conn, stopCh chan struct{}) {
+	// Keep the client side open after both copy loops exit. Otherwise GC can
+	// close it before the HTTP/2 ping times out.
+	lb.t.Cleanup(func() { _ = in.Close() })
+
 	out, err := net.Dial("tcp", lb.serverURL)
 	if err != nil {
 		lb.t.Log(err)
