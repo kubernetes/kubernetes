@@ -174,6 +174,71 @@ func TestSyncHandler(t *testing.T) {
 	}
 }
 
+func TestOnPVCDelete(t *testing.T) {
+	tests := []struct {
+		name          string
+		obj           interface{}
+		expectEnqueue bool
+	}{
+		{
+			name:          "pvc",
+			obj:           testPodEphemeralClaim,
+			expectEnqueue: true,
+		},
+		{
+			name:          "tombstone with a pvc",
+			obj:           cache.DeletedFinalStateUnknown{Key: testNamespace + "/" + testPodEphemeralClaim.Name, Obj: testPodEphemeralClaim},
+			expectEnqueue: true,
+		},
+		{
+			name: "tombstone with another object",
+			obj:  cache.DeletedFinalStateUnknown{Key: testNamespace + "/" + testPodName, Obj: testPod},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+
+			fakeKubeClient := createTestClient(testPodWithEphemeral)
+			informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
+			// cancel must be called before Shutdown to unblock informer goroutines.
+			defer informerFactory.Shutdown()
+			defer cancel()
+			podInformer := informerFactory.Core().V1().Pods()
+			pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
+
+			c, err := NewController(ctx, fakeKubeClient, podInformer, pvcInformer)
+			if err != nil {
+				t.Fatalf("error creating ephemeral controller : %v", err)
+			}
+			ec, _ := c.(*ephemeralController)
+			defer ec.queue.ShutDown()
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			// Drop the key that the pod add event queued.
+			for ec.queue.Len() > 0 {
+				key, _ := ec.queue.Get()
+				ec.queue.Done(key)
+			}
+
+			ec.onPVCDelete(tc.obj)
+
+			if !tc.expectEnqueue {
+				assert.Equal(t, 0, ec.queue.Len())
+				return
+			}
+			if !assert.Equal(t, 1, ec.queue.Len()) {
+				return
+			}
+			key, _ := ec.queue.Get()
+			assert.Equal(t, testNamespace+"/"+testPodName, key)
+		})
+	}
+}
+
 func makePVC(name, namespace string, owner *metav1.OwnerReference) *v1.PersistentVolumeClaim {
 	pvc := &v1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
