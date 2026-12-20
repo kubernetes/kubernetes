@@ -19,6 +19,7 @@ package get
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -698,7 +699,7 @@ func (o *GetOptions) watch(f cmdutil.Factory, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	intr := interrupt.New(nil, cancel)
-	intr.Run(func() error {
+	err = intr.Run(func() error {
 		_, err := watchtools.UntilWithoutRetry(ctx, w, func(e watch.Event) (bool, error) {
 			objToPrint := e.Object
 			if o.OutputWatchEvents {
@@ -714,7 +715,11 @@ func (o *GetOptions) watch(f cmdutil.Factory, args []string) error {
 		})
 		return err
 	})
-	return nil
+	// the server closing the watch is the normal way for it to end
+	if errors.Is(err, watchtools.ErrWatchClosed) {
+		return nil
+	}
+	return err
 }
 
 func (o *GetOptions) printGeneric(r *resource.Result) error {

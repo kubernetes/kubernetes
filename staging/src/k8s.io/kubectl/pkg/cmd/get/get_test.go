@@ -2205,6 +2205,59 @@ foo    <unknown>
 	}
 }
 
+func TestWatchResourcePrintError(t *testing.T) {
+	pods, events := watchTestData()
+	pod := pods[1].DeepCopy()
+	pod.Labels = map[string]string{"app": "web"}
+
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
+
+	tf.UnstructuredClient = &fake.RESTClient{
+		NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/namespaces/test/pods/foo":
+				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, pod)}, nil
+			case "/namespaces/test/pods":
+				if req.URL.Query().Get("watch") == "true" && req.URL.Query().Get("fieldSelector") == "metadata.name=foo" {
+					// the watched pod no longer has the label the template asks for
+					return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: watchBody(codec, events[2:])}, nil
+				}
+				t.Fatalf("request url: %#v,and request: %#v", req.URL, req)
+				return nil, nil
+			default:
+				t.Fatalf("request url: %#v,and request: %#v", req.URL, req)
+				return nil, nil
+			}
+		}),
+	}
+
+	streams, _, buf, _ := genericiooptions.NewTestIOStreams()
+	cmd := NewCmdGet("kubectl", tf, streams)
+	cmd.SetOut(buf)
+	cmd.SetErr(buf)
+
+	var fatalErr string
+	cmdutil.BehaviorOnFatal(func(str string, code int) {
+		fatalErr = str
+	})
+	defer cmdutil.DefaultBehaviorOnFatal()
+
+	cmd.Flags().Set("watch", "true")
+	cmd.Flags().Set("output", "jsonpath={.metadata.labels.app}{\"\\n\"}")
+	cmd.Flags().Set("allow-missing-template-keys", "false")
+	cmd.Run(cmd, []string{"pods", "foo"})
+
+	if e, a := "web\n", buf.String(); e != a {
+		t.Errorf("expected\n%v\ngot\n%v", e, a)
+	}
+	if !strings.Contains(fatalErr, "labels is not found") {
+		t.Errorf("expected the print error of the watched object to be returned, got %q", fatalErr)
+	}
+}
+
 func TestWatchNonExistObject(t *testing.T) {
 	pods, _ := watchTestData()
 
