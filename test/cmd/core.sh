@@ -589,6 +589,15 @@ run_pod_tests() {
   output_message=$(kubectl get pod valid-pod -o=jsonpath='{.metadata.managedFields[*].manager}' "${kube_flags[@]:?}" 2>&1)
   kube::test::if_has_string "${output_message}" 'kubectl-replace'
 
+  ## --force replace with an invalid manifest doesn't delete the pod
+  local uid_before
+  uid_before=$(kubectl get "${kube_flags[@]}" pod valid-pod -o jsonpath='{.metadata.uid}')
+  # Command
+  output_message=$(! ${SED} 's/"restartPolicy"/"restartPolicyTypo"/' /tmp/tmp-valid-pod.json | kubectl replace "${kube_flags[@]}" --force -f - 2>&1)
+  kube::test::if_has_string "${output_message}" 'unknown field "spec.restartPolicyTypo"'
+  # Post-condition: it is still the same pod
+  kube::test::get_object_assert 'pod valid-pod' "{{.metadata.uid}}" "${uid_before}"
+
   ## check replace --grace-period requires --force
   output_message=$(! kubectl replace "${kube_flags[@]}" --grace-period=1 -f /tmp/tmp-valid-pod.json 2>&1)
   kube::test::if_has_string "${output_message}" '\-\-grace-period must have \-\-force specified'

@@ -18,10 +18,12 @@ package replace
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,7 +32,11 @@ import (
 	"k8s.io/klog/v2"
 
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
@@ -347,6 +353,13 @@ func (o *ReplaceOptions) forceReplace() error {
 		return err
 	}
 
+	// Find mistakes in the manifest while the live objects still exist. This must not use
+	// o.Schema: with its cache filled, a custom resource is created right after its
+	// CustomResourceDefinition, before the server serves it.
+	if err := o.checkReplacements(r); err != nil {
+		return err
+	}
+
 	if err := o.DeleteOptions.DeleteResult(r); err != nil {
 		return err
 	}
@@ -420,4 +433,73 @@ func (o *ReplaceOptions) forceReplace() error {
 		return fmt.Errorf("no objects passed to replace")
 	}
 	return nil
+}
+
+// checkReplacements returns an error if an object in r can't be created because of a mistake in
+// the manifest. It asks the server with a dry run, while the live objects still exist.
+func (o *ReplaceOptions) checkReplacements(r *resource.Result) error {
+	infos, err := r.Infos()
+	if err != nil {
+		return err
+	}
+
+	// Custom resources can't be checked if the input also replaces their definition, because the
+	// server still has the old one.
+	redefined := sets.New[schema.GroupKind]()
+	for _, info := range infos {
+		if info.Mapping.GroupVersionKind.GroupKind() != (schema.GroupKind{Group: "apiextensions.k8s.io", Kind: "CustomResourceDefinition"}) {
+			continue
+		}
+		if crd, ok := info.Object.(*unstructured.Unstructured); ok {
+			group, _, _ := unstructured.NestedString(crd.Object, "spec", "group")
+			kind, _, _ := unstructured.NestedString(crd.Object, "spec", "names", "kind")
+			redefined.Insert(schema.GroupKind{Group: group, Kind: kind})
+		}
+	}
+
+	return resource.ContinueOnErrorVisitor{Visitor: resource.InfoListVisitor(infos)}.Visit(func(info *resource.Info, err error) error {
+		if err != nil {
+			return err
+		}
+		if len(info.Name) == 0 {
+			return cmdutil.AddSourceToErr("replacing", info.Source, fmt.Errorf("resource name may not be empty"))
+		}
+		if redefined.Has(info.Mapping.GroupVersionKind.GroupKind()) {
+			return nil
+		}
+
+		if err := util.CreateOrUpdateAnnotation(o.createAnnotation, info.Object, scheme.DefaultJSONEncoder()); err != nil {
+			return err
+		}
+		_, err = resource.NewHelper(info.Client, info.Mapping).
+			DryRun(true).
+			WithFieldManager(o.fieldManager).
+			WithFieldValidation(o.validationDirective).
+			Create(info.Namespace, true, info.Object)
+		if isManifestError(err) {
+			return cmdutil.AddSourceToErr("replacing", info.Source, err)
+		}
+		return nil
+	})
+}
+
+// isManifestError returns true if err, returned for a create, means that the object can't be
+// decoded or that one of its fields is invalid. Other errors may be caused by the live objects
+// and go away with them, such as AlreadyExists, an exceeded quota or a denied admission.
+func isManifestError(err error) bool {
+	status, ok := goerrors.AsType[*errors.StatusError](err)
+	if !ok || strings.Contains(status.ErrStatus.Message, "denied the request") {
+		// An admission webhook can deny a request with any reason, including Invalid.
+		return false
+	}
+	switch status.ErrStatus.Reason {
+	case metav1.StatusReasonBadRequest:
+		return strings.Contains(status.ErrStatus.Message, "cannot be handled as a")
+	case metav1.StatusReasonInvalid:
+		return status.ErrStatus.Details != nil && slices.ContainsFunc(status.ErrStatus.Details.Causes, func(cause metav1.StatusCause) bool {
+			// The live Service still holds its IPs and node ports.
+			return len(cause.Field) > 0 && !strings.Contains(cause.Message, "already allocated")
+		})
+	}
+	return false
 }
