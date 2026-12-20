@@ -370,6 +370,18 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 				if claimInfo.isUnpreparing() {
 					return fmt.Errorf("ResourceClaim %s is being unprepared", resourceClaim.Name)
 				}
+				// Refresh SkipNodeOperations from the current ResourceClaim so
+				// a cached entry restored from an older checkpoint stays
+				// consistent with the plugin lookup above and subsequent
+				// unprepareResources calls.
+				if claimInfo.DriverState == nil {
+					claimInfo.DriverState = make(map[string]state.DriverState, len(infos[i].claimInfo.DriverState))
+				}
+				for driverName, freshState := range infos[i].claimInfo.DriverState {
+					cachedState := claimInfo.DriverState[driverName]
+					cachedState.SkipNodeOperations = slices.Clone(freshState.SkipNodeOperations)
+					claimInfo.DriverState[driverName] = cachedState
+				}
 				logger.V(6).Info("Found existing claim info cache entry", "podClaim", podClaim.Name, "claim", klog.KObj(resourceClaim), "claimInfoEntry", claimInfo)
 			}
 
@@ -406,6 +418,9 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 					continue
 				}
 				plugin := infos[i].plugins[driverName]
+				if plugin == nil {
+					return fmt.Errorf("internal error: missing plugin for driver %s on ResourceClaim %s", driverName, claimInfo.ClaimName)
+				}
 				batches[plugin] = append(batches[plugin], claim)
 			}
 		}
