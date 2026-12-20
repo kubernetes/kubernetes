@@ -138,7 +138,9 @@ func getPersistentPlugin(t *testing.T) (string, volume.PersistentVolumePlugin) {
 func getDeviceMountablePlugin(t *testing.T, rootDir string, pathToFSType map[string]hostutil.FileType) *localVolumePlugin {
 	t.Helper()
 	plugMgr := volume.VolumePluginMgr{}
-	plugMgr.InitPlugins(ProbeVolumePlugins(), nil /* prober */, volumetest.NewFakeKubeletVolumeHostWithMounterFSType(t, rootDir, nil, nil, pathToFSType))
+	if err := plugMgr.InitPlugins(ProbeVolumePlugins(), nil /* prober */, volumetest.NewFakeKubeletVolumeHostWithMounterFSType(t, rootDir, nil, nil, pathToFSType)); err != nil {
+		t.Fatalf("Failed to initialize volume plugins: %v", err)
+	}
 
 	plug, err := plugMgr.FindDeviceMountablePluginByName(localVolumePluginName)
 	if err != nil {
