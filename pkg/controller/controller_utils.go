@@ -224,6 +224,54 @@ func (e *ControlleeExpectations) isExpired(clk clock.Clock) bool {
 	return clk.Since(e.timestamp) > ExpectationsTimeout
 }
 
+// RemainingDuration returns how long until an unfulfilled expectation expires.
+// It returns 0 when the expectation is already fulfilled or expired.
+func (e *ControlleeExpectations) RemainingDuration(clk clock.PassiveClock) time.Duration {
+	if e == nil || e.Fulfilled() {
+		return 0
+	}
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+	elapsed := clk.Since(e.timestamp)
+	if elapsed > ExpectationsTimeout {
+		return 0
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	// isExpired uses strict '>', so expiration occurs 1ns past ExpectationsTimeout.
+	return ExpectationsTimeout - elapsed + time.Nanosecond
+}
+
+// RemainingExpectationDuration returns the time left until unfulfilled expectations
+// for controllerKey expire, and true when unfulfilled expectations exist.
+func (r *ControllerExpectations) RemainingExpectationDuration(controllerKey string) (time.Duration, bool) {
+	exp, exists, err := r.GetExpectations(controllerKey)
+	if err != nil || !exists || exp.Fulfilled() {
+		return 0, false
+	}
+	return exp.RemainingDuration(r.clock), true
+}
+
+// RemainingExpectationDuration reports the remaining lifetime of unfulfilled expectations
+// for controllerKey without widening ControllerExpectationsInterface.
+func RemainingExpectationDuration(expectations ControllerExpectationsInterface, controllerKey string) (time.Duration, bool) {
+	if expectations == nil {
+		return 0, false
+	}
+	if tracker, ok := expectations.(interface {
+		RemainingExpectationDuration(string) (time.Duration, bool)
+	}); ok {
+		return tracker.RemainingExpectationDuration(controllerKey)
+	}
+	exp, exists, err := expectations.GetExpectations(controllerKey)
+	if err != nil || !exists || exp.Fulfilled() {
+		return 0, false
+	}
+	return exp.RemainingDuration(ExpectationsClock), true
+}
+
 // SetExpectations registers new expectations for the given controller. Forgets existing expectations.
 func (r *ControllerExpectations) SetExpectations(logger klog.Logger, controllerKey string, add, del int) error {
 	exp := &ControlleeExpectations{add: int64(add), del: int64(del), key: controllerKey, timestamp: r.clock.Now()}
@@ -365,6 +413,12 @@ func (u *UIDTrackingControllerExpectations) GetUIDs(controllerKey string) sets.S
 		return uid.(*UIDSet).String
 	}
 	return nil
+}
+
+// RemainingExpectationDuration returns the time left until unfulfilled expectations
+// for controllerKey expire, and true when unfulfilled expectations exist.
+func (u *UIDTrackingControllerExpectations) RemainingExpectationDuration(controllerKey string) (time.Duration, bool) {
+	return RemainingExpectationDuration(u.ControllerExpectationsInterface, controllerKey)
 }
 
 // ExpectDeletions records expectations for the given deleteKeys, against the given controller.
