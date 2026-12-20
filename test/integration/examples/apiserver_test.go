@@ -456,6 +456,21 @@ func testAggregatedAPIServer(t *testing.T, setWardleFeatureGate, banFlunder bool
 		t.Error("expected non-empty resource version for fischer list")
 	}
 
+	if banFlunder {
+		// BanFlunder reads Fischers from an informer, which may not have seen
+		// panda yet. Dry runs go through admission without storing badname.
+		var lastErr error
+		err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+			_, lastErr = wardleClient.Flunders(metav1.NamespaceSystem).Create(ctx, &wardlev1alpha1.Flunder{
+				ObjectMeta: metav1.ObjectMeta{Name: "badname"},
+			}, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			// BanFlunder also returns Forbidden while its informer is not synced.
+			return apierrors.IsForbidden(lastErr) && strings.Contains(lastErr.Error(), "this name may not be used"), nil
+		})
+		if err != nil {
+			t.Fatalf("BanFlunder did not reject flunder:badname: %v, last error: %v", err, lastErr)
+		}
+	}
 	_, err = wardleClient.Flunders(metav1.NamespaceSystem).Create(ctx, &wardlev1alpha1.Flunder{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "badname",
