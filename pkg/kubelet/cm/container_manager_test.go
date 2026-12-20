@@ -22,6 +22,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+	podresourcesapi "k8s.io/kubelet/pkg/apis/podresources/v1"
+	"k8s.io/kubernetes/pkg/kubelet/cm/devicemanager"
 )
 
 func TestParsePercentage(t *testing.T) {
@@ -89,4 +92,25 @@ func TestParsePercentage(t *testing.T) {
 			require.Equal(t, testCase.expected, result)
 		})
 	}
+}
+
+func TestContainerDevicesFromResourceDeviceInstances(t *testing.T) {
+	const resource = "example.com/gpu"
+	devices := devicemanager.ResourceDeviceInstances{
+		resource: {
+			"no-topology":    {},
+			"empty-topology": {Topology: &pluginapi.TopologyInfo{}},
+			"with-topology": {Topology: &pluginapi.TopologyInfo{
+				Nodes: []*pluginapi.NUMANode{{ID: 1}},
+			}},
+		},
+	}
+
+	require.ElementsMatch(t, []*podresourcesapi.ContainerDevices{
+		{ResourceName: resource, DeviceIds: []string{"no-topology"}},
+		{ResourceName: resource, DeviceIds: []string{"empty-topology"}},
+		{ResourceName: resource, DeviceIds: []string{"with-topology"}, Topology: &podresourcesapi.TopologyInfo{
+			Nodes: []*podresourcesapi.NUMANode{{ID: 1}},
+		}},
+	}, containerDevicesFromResourceDeviceInstances(devices))
 }
