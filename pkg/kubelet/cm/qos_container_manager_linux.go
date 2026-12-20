@@ -439,11 +439,9 @@ func (m *qosContainerManagerImpl) setMemoryQoS(logger klog.Logger, configs map[v
 
 	// Root (kubepods.slice): ancestor coverage for both protection chains.
 	// v1.PodQOSGuaranteed is the map key for the root cgroup, not per-pod config.
-	rootMin := minRequests
-	if m.memoryReservationPolicy == kubeletconfig.TieredReservationMemoryReservationPolicy {
-		rootMin += burstableRequests
-	}
-	setUnified(v1.PodQOSGuaranteed, Cgroup2MemoryMin, rootMin)
+	// Do not add Burstable requests to the TieredReservation hard budget:
+	// memory_recursiveprot can share unused ancestor protection with BestEffort.
+	setUnified(v1.PodQOSGuaranteed, Cgroup2MemoryMin, minRequests)
 	setUnified(v1.PodQOSGuaranteed, Cgroup2MemoryLow, lowRequests)
 	switch m.memoryReservationPolicy {
 	case kubeletconfig.HardMemoryReservationPolicy:

@@ -376,45 +376,53 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				"pod memory.low should equal sum of all container requests")
 		})
 
-		ginkgo.It("should propagate memory protection through QoS cgroup hierarchy", func(ctx context.Context) {
+		ginkgo.It("should apply Guaranteed and Burstable requests to separate root cgroup protections", func(ctx context.Context) {
 			configureMemoryQoSWithPolicy(ctx, 0.9, kubeletconfig.TieredReservationMemoryReservationPolicy)
 
-			requestsMem := resource.MustParse("128Mi")
-			limitsMem := resource.MustParse("256Mi")
-
-			pod := memqosMakePod("memqos-hierarchy", f.Namespace.Name,
-				v1.ResourceList{v1.ResourceMemory: requestsMem},
-				v1.ResourceList{v1.ResourceMemory: limitsMem},
-			)
-			e2epod.NewPodClient(f).CreateSync(ctx, pod)
-
-			var burstableCgroupPath string
-			var kubepodsCgroupPath string
+			var kubepodsCgroupPath, burstableCgroupPath string
 			if cgroupDriver == "systemd" {
 				kubepodsCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice")
-				burstableCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice", "kubepods-burstable.slice")
+				burstableCgroupPath = filepath.Join(kubepodsCgroupPath, "kubepods-burstable.slice")
 			} else {
 				kubepodsCgroupPath = filepath.Join(cgroupRoot, "kubepods")
-				burstableCgroupPath = filepath.Join(cgroupRoot, "kubepods", "burstable")
+				burstableCgroupPath = filepath.Join(kubepodsCgroupPath, "burstable")
 			}
 
-			kubepodsMemMin, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
-			framework.ExpectNoError(err, "reading kubepods memory.min")
-			framework.Logf("kubepods memory.min: %d", kubepodsMemMin)
-			gomega.Expect(kubepodsMemMin).To(gomega.BeNumerically(">", 0),
-				"kubepods cgroup must have memory.min > 0 for hierarchy protection to work")
+			guaranteedMem := resource.MustParse("64Mi")
+			guaranteedResources := v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("100m"),
+				v1.ResourceMemory: guaranteedMem,
+			}
+			guaranteedPod := memqosMakePod("memqos-hierarchy-guaranteed", f.Namespace.Name, guaranteedResources, guaranteedResources)
+			e2epod.NewPodClient(f).CreateSync(ctx, guaranteedPod)
 
-			kubepodsMemLow, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryLow)
-			framework.ExpectNoError(err, "reading kubepods memory.low")
-			framework.Logf("kubepods memory.low: %d", kubepodsMemLow)
-			gomega.Expect(kubepodsMemLow).To(gomega.BeNumerically(">", 0),
-				"kubepods cgroup must have memory.low > 0 for burstable effective_low to propagate")
+			var initialMin, initialLow int64
+			gomega.Eventually(ctx, func(g gomega.Gomega) {
+				var err error
+				initialMin, err = memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
+				g.Expect(err).To(gomega.Succeed())
+				g.Expect(initialMin).To(gomega.BeNumerically(">=", guaranteedMem.Value()))
+				initialLow, err = memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryLow)
+				g.Expect(err).To(gomega.Succeed())
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(gomega.Succeed())
 
-			burstableMemLow, err := memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
-			framework.ExpectNoError(err, "reading burstable QoS memory.low")
-			framework.Logf("burstable QoS memory.low: %d", burstableMemLow)
-			gomega.Expect(burstableMemLow).To(gomega.BeNumerically(">", 0),
-				"burstable QoS cgroup must have memory.low > 0")
+			burstableMem := resource.MustParse("128Mi")
+			burstablePod := memqosMakePod("memqos-hierarchy-burstable", f.Namespace.Name,
+				v1.ResourceList{v1.ResourceMemory: burstableMem},
+				v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")})
+			e2epod.NewPodClient(f).CreateSync(ctx, burstablePod)
+
+			gomega.Eventually(ctx, func(g gomega.Gomega) {
+				rootLow, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryLow)
+				g.Expect(err).To(gomega.Succeed())
+				g.Expect(rootLow).To(gomega.BeNumerically(">=", initialLow+burstableMem.Value()))
+				burstableLow, err := memqosReadCgroupInt64(burstableCgroupPath, cgroupMemoryLow)
+				g.Expect(err).To(gomega.Succeed())
+				g.Expect(burstableLow).To(gomega.Equal(rootLow))
+				rootMin, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
+				g.Expect(err).To(gomega.Succeed())
+				g.Expect(rootMin).To(gomega.Equal(initialMin), "Burstable requests must not increase root memory.min")
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(gomega.Succeed())
 		})
 	})
 
@@ -1464,29 +1472,6 @@ var _ = SIGDescribe("MemoryQoS", framework.WithSerial(), func() {
 				gomega.Expect(memMin).To(gomega.Equal(int64(0)),
 					"Burstable pod should have memory.min=0")
 			}
-		})
-
-		ginkgo.It("should include burstable requests in kubepods root memory.min", func(ctx context.Context) {
-			configureMemoryQoSWithPolicy(ctx, 0.9, kubeletconfig.TieredReservationMemoryReservationPolicy)
-
-			requestsMem := resource.MustParse("200Mi")
-			pod := memqosMakePod("memqos-hierarchy-check", f.Namespace.Name,
-				v1.ResourceList{v1.ResourceMemory: requestsMem},
-				v1.ResourceList{v1.ResourceMemory: resource.MustParse("400Mi")})
-			e2epod.NewPodClient(f).CreateSync(ctx, pod)
-
-			var kubepodsCgroupPath string
-			if cgroupDriver == "systemd" {
-				kubepodsCgroupPath = filepath.Join(cgroupRoot, "kubepods.slice")
-			} else {
-				kubepodsCgroupPath = filepath.Join(cgroupRoot, "kubepods")
-			}
-
-			kubepodsMemMin, err := memqosReadCgroupInt64(kubepodsCgroupPath, cgroupMemoryMin)
-			framework.ExpectNoError(err)
-			framework.Logf("kubepods memory.min=%d, pod requests=%d", kubepodsMemMin, requestsMem.Value())
-			gomega.Expect(kubepodsMemMin).To(gomega.BeNumerically(">=", requestsMem.Value()),
-				"kubepods memory.min must include burstable pod requests")
 		})
 
 		ginkgo.It("should remove burstable memory.low contribution when pod is deleted", func(ctx context.Context) {
