@@ -869,7 +869,7 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	// except for a runtime-only kill to clean up lingering containers observed in CRI.
 	if status.IsFinished() {
 		if isRuntimePod {
-			p.enqueueFinishedRuntimePodKill(ctx, updateLogger, uid, status, options)
+			p.enqueueFinishedRuntimePodKill(ctx, uid, status, options)
 		} else {
 			updateLogger.V(4).Info("Pod is finished processing, no further updates")
 		}
@@ -1037,7 +1037,8 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 // SyncTerminatingRuntimePod for lingering CRI containers of an already-finished pod,
 // without mutating its finished lifecycle state or re-running SyncTerminatingPod /
 // SyncTerminatedPod. Must be called while holding p.podLock.
-func (p *podWorkers) enqueueFinishedRuntimePodKill(ctx context.Context, updateLogger klog.Logger, uid types.UID, status *podSyncStatus, options UpdatePodOptions) {
+func (p *podWorkers) enqueueFinishedRuntimePodKill(ctx context.Context, uid types.UID, status *podSyncStatus, options UpdatePodOptions) {
+	logger := klog.FromContext(ctx)
 	status.observedRuntime = true
 	if options.KillPodOptions != nil {
 		if ch := options.KillPodOptions.CompletedCh; ch != nil {
@@ -1058,7 +1059,6 @@ func (p *podWorkers) enqueueFinishedRuntimePodKill(ctx context.Context, updateLo
 			outCh = podUpdates
 		}
 
-		logger := klog.FromContext(ctx)
 		go func() {
 			defer runtime.HandleCrashWithContext(ctx)
 			defer logger.V(3).Info("Pod worker has stopped", "podUID", uid)
@@ -1072,7 +1072,7 @@ func (p *podWorkers) enqueueFinishedRuntimePodKill(ctx context.Context, updateLo
 
 	status.pendingUpdate = &options
 	status.working = true
-	updateLogger.V(4).Info("Notifying pod of pending runtime-only kill", "workType", TerminatingPod)
+	logger.V(4).Info("Notifying pod of pending runtime-only kill", "pod", klog.KRef(options.RunningPod.Namespace, options.RunningPod.Name), "podUID", uid, "updateType", options.UpdateType, "workType", TerminatingPod)
 	select {
 	case podUpdates <- struct{}{}:
 	default:
