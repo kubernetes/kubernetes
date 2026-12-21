@@ -31,8 +31,9 @@ func GetProcessStart() (float64, error) {
 		return 0, err
 	}
 
-	if stat, err := p.Stat(); err == nil {
-		return stat.StartTime()
+	stat, err := p.Stat()
+	if err != nil {
+		return 0, err
 	}
-	return 0, err
+	return stat.StartTime()
 }
