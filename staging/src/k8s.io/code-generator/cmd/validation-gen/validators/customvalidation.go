@@ -17,12 +17,15 @@ limitations under the License.
 package validators
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/code-generator/cmd/validation-gen/util"
 	"k8s.io/gengo/v2/codetags"
 	"k8s.io/gengo/v2/generator"
@@ -37,10 +40,10 @@ const (
 
 // Fixed types in the custom-validation signature; value/oldValue types vary.
 var (
-	contextType   = types.Name{Package: "context", Name: "Context"}
-	operationType = types.Name{Package: "k8s.io/apimachinery/pkg/api/operation", Name: "Operation"}
-	fieldPathType = types.Name{Package: "k8s.io/apimachinery/pkg/util/validation/field", Name: "Path"}
-	errorListType = types.Name{Package: "k8s.io/apimachinery/pkg/util/validation/field", Name: "ErrorList"}
+	contextType   = util.TypeNameFor[context.Context]()
+	operationType = util.TypeNameFor[operation.Operation]()
+	fieldPathType = util.TypeNameFor[field.Path]()
+	errorListType = util.TypeNameFor[field.ErrorList]()
 )
 
 var customValidationValidator = &customValidationTagValidator{}
