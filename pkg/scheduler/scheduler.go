@@ -350,6 +350,7 @@ func New(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	comps.start(ctx)
 	profiles, err := NewFrameworkMap(ctx, comps, recorderFactory, snapshot)
 	if err != nil {
 		return nil, err
