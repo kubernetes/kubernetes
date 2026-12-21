@@ -703,6 +703,9 @@ func TestPodNetworkGateDisabled(t *testing.T) {
 	if _, err := deployment.create("isolated", new(v1.PodNetworkIsolated)); err != nil {
 		t.Fatalf("failed to create deployment: %v", err)
 	}
+	if _, err := deployment.create("isolated-kept", new(v1.PodNetworkIsolated)); err != nil {
+		t.Fatalf("failed to create kept deployment: %v", err)
+	}
 
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NetworkIsolatedPods, false)
 
@@ -812,5 +815,26 @@ func TestPodNetworkGateDisabled(t *testing.T) {
 			t.Fatalf("patch to Default: %v", err)
 		}
 		expectTemplate(t, spec, new(v1.PodNetworkDefault), false)
+	})
+
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NetworkIsolatedPods, true)
+
+	t.Run("re-enabling the gate restores creation and keeps stored templates", func(t *testing.T) {
+		created, err := client.CoreV1().Pods(ns.Name).Create(ctx, &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "reenabled-isolated", Namespace: ns.Name},
+			Spec:       v1.PodSpec{PodNetwork: new(v1.PodNetworkIsolated), Containers: []v1.Container{isolatedContainer()}},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("failed to create pod after re-enabling gate: %v", err)
+		}
+		if ptr.Deref(created.Spec.PodNetwork, "") != v1.PodNetworkIsolated {
+			t.Errorf("spec.podNetwork = %v, want Isolated", created.Spec.PodNetwork)
+		}
+
+		spec, err := deployment.patch("isolated-kept", types.StrategicMergePatchType, `{"metadata":{"labels":{"reenabled":"true"}}}`)
+		if err != nil {
+			t.Fatalf("failed to patch kept deployment after re-enabling gate: %v", err)
+		}
+		expectTemplate(t, spec, new(v1.PodNetworkIsolated), false)
 	})
 }

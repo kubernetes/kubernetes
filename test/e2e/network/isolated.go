@@ -103,8 +103,9 @@ func createIsolatedServiceMember(ctx context.Context, f *framework.Framework, na
 }
 
 // The tests require a container runtime that reports the pod_network_isolated
-// capability; otherwise the kubelet rejects the pods with PodFeatureUnsupported.
-var _ = common.SIGDescribe("Network Isolated Pods", feature.NetworkIsolatedPodsSupport, framework.WithFeatureGate(features.NetworkIsolatedPods), func() {
+// capability and a kubelet that enables NetworkIsolatedPods by default (1.39+);
+// otherwise the kubelet rejects the pods with PodFeatureUnsupported.
+var _ = common.SIGDescribe("Network Isolated Pods", feature.NetworkIsolatedPodsSupport, framework.WithFeatureGate(features.NetworkIsolatedPods), framework.WithKubeletMinVersion("1.39"), func() {
 	f := framework.NewDefaultFramework("network-isolated")
 	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
 
