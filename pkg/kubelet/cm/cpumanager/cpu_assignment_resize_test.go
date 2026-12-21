@@ -1096,6 +1096,56 @@ func TestTakeByTopologyNUMAPackedForResize(t *testing.T) {
 	}
 }
 
+// TestTakeByTopologyNestedUncoreCachesForResize checks that a resize completes the
+// nested uncore cache groups of the retained CPUs and then takes wholly free groups.
+func TestTakeByTopologyNestedUncoreCachesForResize(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+
+	testCases := map[string]struct {
+		topo      *topology.CPUTopology
+		available string
+		allocated string
+		baseline  string
+		numCPUs   int
+		want      string
+	}{
+		"scale-up-fills-the-l2-group-of-the-retained-cpu": {
+			// L3 groups of 8 CPUs, L2 groups of 2 CPUs, CPUs 0-1 reserved
+			topo: newUncoreLayersTopology(16, 8, 2), available: "2-15", allocated: "5", baseline: "5", numCPUs: 2,
+			want: "4-5",
+		},
+		"scale-up-completes-the-l2-group-then-takes-whole-l2-groups": {
+			topo: newUncoreLayersTopology(16, 8, 2), available: "4-15", allocated: "5", baseline: "5", numCPUs: 4,
+			want: "4-7",
+		},
+		"scale-up-takes-a-wholly-free-l2-group-before-a-hole": {
+			// CPU 3 belongs to another container, so 2 would leave that L2 group split
+			topo: newUncoreLayersTopology(16, 8, 2), available: "2,4-15", allocated: "4-5", baseline: "4-5", numCPUs: 4,
+			want: "4-7",
+		},
+		"scale-up-fills-the-cluster-of-the-retained-cpu": {
+			// clusters of 4 cores inside one L3 group of 16 (Xeon 6 with E-cores shape)
+			topo: newUncoreLayersTopology(16, 16, 4), available: "0-15", allocated: "3", baseline: "3", numCPUs: 4,
+			want: "0-3",
+		},
+		"scale-down-keeps-the-baseline-and-whole-l2-groups": {
+			// of 7-9 the CPUs 8-9 are a whole L2 group, 7 and 8 would split two
+			topo: newUncoreLayersTopology(16, 8, 2), available: "4-5,7-9", allocated: "4-5,7-9", baseline: "4-5", numCPUs: 4,
+			want: "4-5,8-9",
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			result, err := takeByTopologyNUMAPackedForResize(logger, tc.topo, mustParseCPUSet(t, tc.available), tc.numCPUs,
+				CPUSortingStrategyPacked, true, mustParseCPUSet(t, tc.allocated), mustParseCPUSet(t, tc.baseline))
+			checkError(t, "", err)
+			if want := mustParseCPUSet(t, tc.want); !result.Equals(want) {
+				t.Errorf("expected result [%s] to equal [%s]", result, want)
+			}
+		})
+	}
+}
+
 type takeByTopologyExtendedTestCaseForResize struct {
 	description   string
 	topo          *topology.CPUTopology

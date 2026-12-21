@@ -530,6 +530,15 @@ func (a *cpuAccumulatorForResize) takeUncoreCache() {
 		return
 	}
 
+	// with nested uncore caches, use the UncoreCache where the request fits best
+	// together with the retained CPUs
+	if a.alignsNestedUncoreCaches() {
+		if pick, ok := a.pickPartialUncoreByNestedCaches(a.sortAvailableUncoreCaches()); ok {
+			a.take(pick)
+		}
+		return
+	}
+
 	// take partial UncoreCache if the CPUs needed is less than free UncoreCache size
 	for _, uncore := range a.sortAvailableUncoreCaches() {
 		a.takePartialUncore(uncore)

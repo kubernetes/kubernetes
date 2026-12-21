@@ -624,10 +624,11 @@ func (a *cpuAccumulator) alignsNestedUncoreCaches() bool {
 	return a.topo.NumCPUs == a.topo.NumCores && a.topo.CPUDetails.NestedUncoreCacheLayers() > 0
 }
 
-// takePartialUncoreByNestedCaches takes the CPUs still needed from the uncore cache
-// where they fit most cleanly into the nested groups. A tie goes to the first in
-// `uncores`, the one with the fewest free CPUs.
-func (a *cpuAccumulator) takePartialUncoreByNestedCaches(uncores []int) {
+// pickPartialUncoreByNestedCaches picks the CPUs still needed from the uncore cache
+// where they fit most cleanly into the nested groups, counting the CPUs already in
+// the result. A tie goes to the first in `uncores`. It returns false if no uncore
+// cache has room.
+func (a *cpuAccumulator) pickPartialUncoreByNestedCaches(uncores []int) (cpuset.CPUSet, bool) {
 	var best cpuset.CPUSet
 	var bestShared []int
 	wholeSizeSeen := map[int]bool{}
@@ -648,12 +649,19 @@ func (a *cpuAccumulator) takePartialUncoreByNestedCaches(uncores []int) {
 			bestShared, best = shared, pick
 		}
 	}
-	a.logger.V(4).Info("takePartialUncore: tried the uncore caches by nested uncore caches",
-		"needed", a.numCPUsNeeded,
-		"claimed", bestShared != nil,
-		"cpus", best.String())
-	if bestShared != nil {
-		a.take(best)
+	if logger := a.logger.V(4); logger.Enabled() {
+		logger.Info("takePartialUncore: tried the uncore caches by nested uncore caches",
+			"needed", a.numCPUsNeeded,
+			"claimed", bestShared != nil,
+			"cpus", best.String())
+	}
+	return best, bestShared != nil
+}
+
+// takePartialUncoreByNestedCaches takes the CPUs picked by pickPartialUncoreByNestedCaches.
+func (a *cpuAccumulator) takePartialUncoreByNestedCaches(uncores []int) {
+	if pick, ok := a.pickPartialUncoreByNestedCaches(uncores); ok {
+		a.take(pick)
 	}
 }
 
@@ -671,9 +679,11 @@ func (a *cpuAccumulator) nestedUncoreGroups(layer int) map[int]cpuset.CPUSet {
 }
 
 // sharedNestedGroups counts, per nested layer from `layer` on, the groups that cpus
-// touch but do not cover. Those stay shared or keep a hole.
+// and the result so far touch but do not fully contain. Those stay shared or keep
+// a hole.
 func (a *cpuAccumulator) sharedNestedGroups(layer int, cpus cpuset.CPUSet) []int {
 	details := a.topo.CPUDetails
+	cpus = cpus.Union(a.result)
 	var shared []int
 	for l, layers := layer, details.NestedUncoreCacheLayers(); l < layers; l++ {
 		touched := map[int]bool{}
