@@ -817,6 +817,10 @@ func (o *ApplyOptions) saveLastApplyAnnotationIfNecessary(
 	helper *resource.Helper,
 	info *resource.Info,
 ) error {
+	if len(o.Subresource) > 0 {
+		// Only needed for the migration, which is skipped for subresources.
+		return nil
+	}
 	if o.FieldManager != fieldManagerServerSideApply {
 		// There is no point in preserving the annotation if the field manager
 		// will not remain default. This is because the server will not keep
@@ -903,6 +907,10 @@ func (o *ApplyOptions) migrateToSSAIfNecessary(
 	helper *resource.Helper,
 	info *resource.Info,
 ) (migrated bool, err error) {
+	if len(o.Subresource) > 0 {
+		// The apiserver ignores managedFields sent to a subresource.
+		return false, nil
+	}
 	accessor, err := meta.Accessor(info.Object)
 	if err != nil {
 		return false, err
