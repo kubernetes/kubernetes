@@ -347,8 +347,6 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	return &countingConn{Conn: conn, closed: &l.closed}, nil
 }
 
-func (l *countingListener) open() int64 { return l.accepted.Load() - l.closed.Load() }
-
 type countingConn struct {
 	net.Conn
 	once   sync.Once
@@ -367,7 +365,9 @@ func newSocketPath(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix socket test is not applicable on windows")
 	}
-	dir, err := os.MkdirTemp("", "cri-client")
+	// Not t.TempDir or $TMPDIR: a long temporary directory can exceed the
+	// unix socket path limit (104 bytes on macOS).
+	dir, err := os.MkdirTemp("/tmp", "cri-client")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return filepath.Join(dir, "cri.sock")
@@ -399,8 +399,10 @@ func startServerWithoutCRI(t *testing.T) (string, *countingListener) {
 func requireAllConnectionsClosed(t *testing.T, listener *countingListener) {
 	t.Helper()
 	require.Positive(t, listener.accepted.Load(), "no connection was made")
-	require.Eventually(t, func() bool { return listener.open() == 0 }, 2*time.Second, 10*time.Millisecond,
-		"connections left open: accepted=%d closed=%d", listener.accepted.Load(), listener.closed.Load())
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		accepted, closed := listener.accepted.Load(), listener.closed.Load()
+		assert.Equal(c, accepted, closed, "connections left open: accepted=%d closed=%d", accepted, closed)
+	}, 2*time.Second, 10*time.Millisecond)
 }
 
 // requireNoReconnect starts serving on socket after Build failed there with
