@@ -1,0 +1,13 @@
+version: 1
+tasks:
+- name: logs
+  cmd: kinder
+  args: [export, logs, '--name={{ .vars.cluster }}', '{{ .env.ARTIFACTS }}']
+  force: true
+  ignoreError: true
+  timeout: 2m
+- name: delete
+  cmd: kinder
+  args: [delete, cluster, '--name={{ .vars.cluster }}']
+  force: true
+  timeout: 2m

@@ -1,0 +1,8 @@
+version: 1
+workflows:
+- name: etcd-rollback
+  workflow: regression/etcd-rollback.yaml
+  timeout: 30m
+- name: kube-proxy-disabled
+  workflow: regression/kube-proxy-disabled.yaml
+  timeout: 15m
