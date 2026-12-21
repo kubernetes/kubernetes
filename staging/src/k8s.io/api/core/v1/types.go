@@ -4712,6 +4712,8 @@ type PodSpec struct {
 	// If not specified, the pod priority will be default or zero if there is no
 	// default.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
 	PriorityClassName string `json:"priorityClassName,omitempty" protobuf:"bytes,24,opt,name=priorityClassName"`
 	// priority specifies the priority value. Various system components use this field to find the
 	// priority of the pod. When Priority Admission Controller is enabled, it
