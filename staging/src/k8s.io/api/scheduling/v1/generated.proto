@@ -62,6 +62,7 @@ message PriorityClass {
   // One of Never, PreemptLowerPriority.
   // Defaults to PreemptLowerPriority if unset.
   // +optional
+  // +k8s:opaqueType
   optional string preemptionPolicy = 5;
 }
 

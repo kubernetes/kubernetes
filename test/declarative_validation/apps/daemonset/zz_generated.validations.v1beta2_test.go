@@ -151,6 +151,9 @@ func init() {
 			"spec.template.spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.template.spec.preemptionPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
 			"spec.template.spec.restartPolicy": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
