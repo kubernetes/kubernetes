@@ -413,7 +413,7 @@ func newHorizontalSetup(t *testing.T, s *horizontalScenario, testClient *fake.Cl
 	hpaController.monitor = monitor.New()
 
 	if s.recommendations != nil {
-		hpaController.recommendations["test-namespace/test-hpa"] = s.recommendations
+		hpaController.histories["test-namespace/test-hpa"] = &hpaHistory{recommendations: s.recommendations}
 	}
 
 	informerFactory.StartWithContext(tCtx)
@@ -5261,16 +5261,16 @@ func TestNormalizeDesiredReplicas(t *testing.T) {
 	for _, tc := range tests {
 		hc := HorizontalController{
 			downscaleStabilisationWindow: 5 * time.Minute,
-			recommendations: map[string][]timestampedRecommendation{
-				tc.key: tc.recommendations,
+			histories: map[string]*hpaHistory{
+				tc.key: {recommendations: tc.recommendations},
 			},
 		}
 		r := hc.stabilizeRecommendation(tc.key, tc.prenormalizedDesiredReplicas)
 		if r != tc.expectedStabilizedReplicas {
 			t.Errorf("[%s] got %d stabilized replicas, expected %d", tc.name, r, tc.expectedStabilizedReplicas)
 		}
-		if len(hc.recommendations[tc.key]) != tc.expectedLogLength {
-			t.Errorf("[%s] after  stabilization recommendations log has %d entries, expected %d", tc.name, len(hc.recommendations[tc.key]), tc.expectedLogLength)
+		if len(hc.histories[tc.key].recommendations) != tc.expectedLogLength {
+			t.Errorf("[%s] after  stabilization recommendations log has %d entries, expected %d", tc.name, len(hc.histories[tc.key].recommendations), tc.expectedLogLength)
 		}
 	}
 }
@@ -5724,11 +5724,8 @@ func TestScalingWithRules(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			hc := HorizontalController{
-				scaleUpEvents: map[string][]timestampedScaleEvent{
-					tc.key: tc.scaleUpEvents,
-				},
-				scaleDownEvents: map[string][]timestampedScaleEvent{
-					tc.key: tc.scaleDownEvents,
+				histories: map[string]*hpaHistory{
+					tc.key: {scaleUpEvents: tc.scaleUpEvents, scaleDownEvents: tc.scaleDownEvents},
 				},
 			}
 			arg := NormalizationArg{
@@ -5871,17 +5868,17 @@ func TestStoreScaleEvents(t *testing.T) {
 				}
 			}
 			hcUp := HorizontalController{
-				scaleUpEvents: map[string][]timestampedScaleEvent{
-					tc.key: append([]timestampedScaleEvent{}, tc.prevScaleEvents...),
+				histories: map[string]*hpaHistory{
+					tc.key: {scaleUpEvents: append([]timestampedScaleEvent{}, tc.prevScaleEvents...)},
 				},
 			}
-			gotReplicasChangeUp := getReplicasChangePerPeriod(60, hcUp.scaleUpEvents[tc.key])
+			gotReplicasChangeUp := getReplicasChangePerPeriod(60, hcUp.histories[tc.key].scaleUpEvents)
 			assert.Equal(t, tc.expectedReplicasChange, gotReplicasChangeUp)
 			hcUp.storeScaleEvent(behaviorUp, tc.key, 10, 10+tc.replicaChange)
-			if !assert.Len(t, hcUp.scaleUpEvents[tc.key], len(tc.newScaleEvents), "up: scale events differ in length") {
+			if !assert.Len(t, hcUp.histories[tc.key].scaleUpEvents, len(tc.newScaleEvents), "up: scale events differ in length") {
 				return
 			}
-			for i, gotEvent := range hcUp.scaleUpEvents[tc.key] {
+			for i, gotEvent := range hcUp.histories[tc.key].scaleUpEvents {
 				expEvent := tc.newScaleEvents[i]
 				assert.Equal(t, expEvent.replicaChange, gotEvent.replicaChange, "up: idx:%v replicaChange", i)
 				assert.Equal(t, expEvent.outdated, gotEvent.outdated, "up: idx:%v outdated", i)
@@ -5894,17 +5891,17 @@ func TestStoreScaleEvents(t *testing.T) {
 				}
 			}
 			hcDown := HorizontalController{
-				scaleDownEvents: map[string][]timestampedScaleEvent{
-					tc.key: append([]timestampedScaleEvent{}, tc.prevScaleEvents...),
+				histories: map[string]*hpaHistory{
+					tc.key: {scaleDownEvents: append([]timestampedScaleEvent{}, tc.prevScaleEvents...)},
 				},
 			}
-			gotReplicasChangeDown := getReplicasChangePerPeriod(60, hcDown.scaleDownEvents[tc.key])
+			gotReplicasChangeDown := getReplicasChangePerPeriod(60, hcDown.histories[tc.key].scaleDownEvents)
 			assert.Equal(t, tc.expectedReplicasChange, gotReplicasChangeDown)
 			hcDown.storeScaleEvent(behaviorDown, tc.key, 10, 10-tc.replicaChange)
-			if !assert.Len(t, hcDown.scaleDownEvents[tc.key], len(tc.newScaleEvents), "down: scale events differ in length") {
+			if !assert.Len(t, hcDown.histories[tc.key].scaleDownEvents, len(tc.newScaleEvents), "down: scale events differ in length") {
 				return
 			}
-			for i, gotEvent := range hcDown.scaleDownEvents[tc.key] {
+			for i, gotEvent := range hcDown.histories[tc.key].scaleDownEvents {
 				expEvent := tc.newScaleEvents[i]
 				assert.Equal(t, expEvent.replicaChange, gotEvent.replicaChange, "down: idx:%v replicaChange", i)
 				assert.Equal(t, expEvent.outdated, gotEvent.outdated, "down: idx:%v outdated", i)
@@ -6099,8 +6096,8 @@ func TestNormalizeDesiredReplicasWithBehavior(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			hc := HorizontalController{
-				recommendations: map[string][]timestampedRecommendation{
-					tc.key: tc.recommendations,
+				histories: map[string]*hpaHistory{
+					tc.key: {recommendations: tc.recommendations},
 				},
 			}
 			arg := NormalizationArg{
@@ -6117,10 +6114,10 @@ func TestNormalizeDesiredReplicasWithBehavior(t *testing.T) {
 			r, _, _ := hc.stabilizeRecommendationWithBehaviors(arg)
 			assert.Equal(t, tc.expectedStabilizedReplicas, r, "expected replicas do not match")
 			if tc.expectedRecommendations != nil {
-				if !assert.Len(t, hc.recommendations[tc.key], len(tc.expectedRecommendations), "stored recommendations differ in length") {
+				if !assert.Len(t, hc.histories[tc.key].recommendations, len(tc.expectedRecommendations), "stored recommendations differ in length") {
 					return
 				}
-				for i, r := range hc.recommendations[tc.key] {
+				for i, r := range hc.histories[tc.key].recommendations {
 					expectedRecommendation := tc.expectedRecommendations[i]
 					assert.Equal(t, expectedRecommendation.recommendation, r.recommendation, "stored recommendation differs at position %d", i)
 				}
@@ -6346,8 +6343,7 @@ func TestMultipleHPAs(t *testing.T) {
 	testClient.AddWatchReactor("pods", core.DefaultWatchReactor(podWatcher, nil))
 
 	hpaList := [hpaCount]autoscalingv2.HorizontalPodAutoscaler{}
-	scaleUpEventsMap := map[string][]timestampedScaleEvent{}
-	scaleDownEventsMap := map[string][]timestampedScaleEvent{}
+	histories := map[string]*hpaHistory{}
 	scaleList := map[string]*autoscalingv1.Scale{}
 	podList := map[string]*v1.Pod{}
 
@@ -6457,8 +6453,10 @@ func TestMultipleHPAs(t *testing.T) {
 		}
 		podList[deploymentName] = &pod
 
-		scaleUpEventsMap[fmt.Sprintf("%s/%s", testNamespace, hpaName)] = generateEventsUniformDistribution([]int{8, 12, 9, 11}, 120)
-		scaleDownEventsMap[fmt.Sprintf("%s/%s", testNamespace, hpaName)] = generateEventsUniformDistribution([]int{10, 10, 10}, 120)
+		histories[fmt.Sprintf("%s/%s", testNamespace, hpaName)] = &hpaHistory{
+			scaleUpEvents:   generateEventsUniformDistribution([]int{8, 12, 9, 11}, 120),
+			scaleDownEvents: generateEventsUniformDistribution([]int{10, 10, 10}, 120),
+		}
 	}
 
 	testMetricsClient.AddReactor("list", "pods", func(action core.Action) (handled bool, ret runtime.Object, err error) {
@@ -6581,8 +6579,7 @@ func TestMultipleHPAs(t *testing.T) {
 		defaultTestingCPUInitializationPeriod,
 		defaultTestingDelayOfInitialReadinessStatus,
 	)
-	hpaController.scaleUpEvents = scaleUpEventsMap
-	hpaController.scaleDownEvents = scaleDownEventsMap
+	hpaController.histories = histories
 	monitor.Register()
 	monitor.NumHorizontalPodAutoscalers.Set(0)
 	hpaController.monitor = monitor.New()
@@ -7177,6 +7174,119 @@ func TestDeleteHPAClearsConsistencyStore(t *testing.T) {
 
 			if err := consistencyStore.EnsureReady(owner); err != nil {
 				t.Errorf("expected consistency store record to be cleared after deleteHPA, got: %v", err)
+			}
+		})
+	}
+}
+
+// A recreated HPA with the same namespace and name must not inherit the stored
+// recommendations or scale events of the deleted HPA, even when the controller
+// never saw the delete.
+func TestRecreatedHPADoesNotInheritHistory(t *testing.T) {
+	tenSecondsAgo := time.Now().Add(-10 * time.Second)
+	testCases := []struct {
+		name            string
+		reportedLevel   uint64
+		recommendations []timestampedRecommendation
+		scaleUpEvents   []timestampedScaleEvent
+		scaleDownEvents []timestampedScaleEvent
+		scaleUpRules    *autoscalingv2.HPAScalingRules
+		scaleDownRules  *autoscalingv2.HPAScalingRules
+		// Replicas the recreated HPA scales to, or 0 if it must not scale.
+		wantReplicas int32
+	}{
+		{
+			// At 10% CPU, the deleted HPA's recommendation of 10 replicas a minute ago
+			// would scale the new HPA up to maxReplicas.
+			name:            "recommendations",
+			reportedLevel:   10,
+			recommendations: []timestampedRecommendation{{10, time.Now().Add(-1 * time.Minute)}},
+		},
+		{
+			// The deleted HPA removed a pod 10s ago, which used up the 1 pod per
+			// minute scale-down budget, so the new HPA would stay at 4.
+			name:            "scale-down events",
+			reportedLevel:   10,
+			scaleDownEvents: []timestampedScaleEvent{{replicaChange: 1, timestamp: tenSecondsAgo}},
+			scaleDownRules:  generateScalingRules(1, 60, 0, 0, 0),
+			wantReplicas:    3,
+		},
+		{
+			// The deleted HPA added a pod 10s ago, which used up the 1 pod per
+			// minute scale-up budget, so the new HPA would stay at 4.
+			name:          "scale-up events",
+			reportedLevel: 300,
+			scaleUpEvents: []timestampedScaleEvent{{replicaChange: 1, timestamp: tenSecondsAgo}},
+			scaleUpRules:  generateScalingRules(1, 60, 0, 0, 0),
+			wantReplicas:  5,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := horizontalScenario{
+				minReplicas:         1,
+				maxReplicas:         5,
+				specReplicas:        4,
+				statusReplicas:      4,
+				CPUTarget:           100,
+				reportedLevels:      []uint64{tc.reportedLevel, tc.reportedLevel, tc.reportedLevel},
+				reportedCPURequests: []resource.Quantity{resource.MustParse("0.1"), resource.MustParse("0.1"), resource.MustParse("0.1")},
+				resource:            &fakeResource{name: "test-rc", apiVersion: "v1", kind: "ReplicationController"},
+				scaleUpRules:        tc.scaleUpRules,
+				scaleDownRules:      tc.scaleDownRules,
+			}
+
+			logger, _ := ktesting.NewTestContext(t)
+			fakeWatch := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
+			testClient := &fake.Clientset{}
+			testClient.AddWatchReactor("*", core.DefaultWatchReactor(fakeWatch, nil))
+
+			oldHPA := buildHPA(t, &fixture)
+			oldHPA.UID = "old-uid"
+
+			AddListHPAReactor(testClient, oldHPA)
+			AddListPodsReactor(testClient, &fixture)
+			AddUpdateAutoscalingReactor(testClient)
+
+			fakeScaleClient := &scalefake.FakeScaleClient{}
+			AddGetScaleReactor(fakeScaleClient, "replicationcontrollers", &fixture)
+			AddUpdateScaleReactor(fakeScaleClient, "replicationcontrollers")
+
+			fakeMetricsClient := &metricsfake.Clientset{}
+			AddListPodMetricsReactor(fakeMetricsClient, &fixture)
+
+			eventClient := &fake.Clientset{}
+			AddCreateEventReactor(eventClient)
+
+			setup := newHorizontalSetup(t, &fixture, testClient, eventClient, fakeMetricsClient, nil, nil, fakeScaleClient)
+
+			key := fmt.Sprintf("%s/%s", oldHPA.Namespace, oldHPA.Name)
+			hpaKey := selectors.Key{Name: oldHPA.Name, Namespace: oldHPA.Namespace}
+			setup.controller.selectorTracker.PutIfAbsent(oldHPA.Namespace, hpaKey, labels.Nothing())
+			setup.controller.histories[key] = &hpaHistory{
+				uid:             oldHPA.UID,
+				recommendations: tc.recommendations,
+				scaleUpEvents:   tc.scaleUpEvents,
+				scaleDownEvents: tc.scaleDownEvents,
+			}
+
+			// The old HPA uses its own history.
+			require.NoError(t, setup.controller.reconcileAutoscaler(setup.ctx, oldHPA, key))
+			setup.scaleClient.ClearActions()
+
+			// The HPA is deleted and created again between two syncs, so the controller only sees the new object.
+			newHPA := buildHPA(t, &fixture)
+			newHPA.UID = "new-uid"
+			require.NoError(t, setup.controller.reconcileAutoscaler(setup.ctx, newHPA, key))
+
+			var gotReplicas int32
+			for _, action := range setup.scaleClient.Actions() {
+				if action.GetVerb() == "update" {
+					gotReplicas = action.(core.UpdateAction).GetObject().(*autoscalingv1.Scale).Spec.Replicas
+				}
+			}
+			if gotReplicas != tc.wantReplicas {
+				t.Errorf("recreated HPA scaled to %d replicas, want %d (0 means no scale update)", gotReplicas, tc.wantReplicas)
 			}
 		})
 	}
