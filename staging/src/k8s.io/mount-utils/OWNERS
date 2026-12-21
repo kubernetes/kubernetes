@@ -8,9 +8,9 @@ reviewers:
   - andyzhangx
   - gnufied
 approvers:
-  - gnufied 
+  - gnufied
+  - jsafrane
   - xing-yang
   - msau42
-  - jsafrane
 labels:
   - sig/storage
