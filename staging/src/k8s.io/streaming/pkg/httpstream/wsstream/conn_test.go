@@ -17,13 +17,17 @@ limitations under the License.
 package wsstream
 
 import (
+	"bufio"
 	"encoding/base64"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/net/websocket"
 )
@@ -417,5 +421,134 @@ func TestProtocolSupportsStreamClose(t *testing.T) {
 		if actual != test.expected {
 			t.Errorf("%s: expected (%t), got (%t)", name, test.expected, actual)
 		}
+	}
+}
+
+const (
+	wsOpcodeBinary = 0x2
+	wsOpcodePong   = 0xA
+)
+
+// rawWebSocketClient speaks just enough of RFC 6455 to send one masked binary
+// frame and to observe every frame the server writes, control frames included.
+// golang.org/x/net/websocket consumes pong frames internally, so it can not be
+// used to assert on them.
+type rawWebSocketClient struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func dialRawWebSocket(t *testing.T, addr string) *rawWebSocketClient {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")))
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("unexpected handshake status: %s", resp.Status)
+	}
+	return &rawWebSocketClient{conn: conn, br: br}
+}
+
+// writeBinary sends payload as a single masked binary frame. The payload must
+// fit the 7 bit length encoding.
+func (c *rawWebSocketClient) writeBinary(t *testing.T, payload []byte) {
+	t.Helper()
+	if len(payload) > 125 {
+		t.Fatalf("payload of %d bytes needs an extended length", len(payload))
+	}
+	mask := [4]byte{1, 2, 3, 4}
+	frame := []byte{0x80 | wsOpcodeBinary, 0x80 | byte(len(payload))}
+	frame = append(frame, mask[:]...)
+	for i, b := range payload {
+		frame = append(frame, b^mask[i%4])
+	}
+	if _, err := c.conn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readOpcode reads one unmasked server frame and returns its opcode.
+func (c *rawWebSocketClient) readOpcode(timeout time.Duration) (byte, error) {
+	if err := c.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return 0, err
+	}
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(c.br, header); err != nil {
+		return 0, err
+	}
+	length := int(header[1] & 0x7f)
+	if length > 125 {
+		return 0, fmt.Errorf("unexpected extended frame length marker %d", length)
+	}
+	if _, err := io.CopyN(io.Discard, c.br, int64(length)); err != nil {
+		return 0, err
+	}
+	return header[0] & 0x0f, nil
+}
+
+// TestConnKeepaliveWhileDeliveryBlocked verifies that the peer keeps getting a
+// sign of life while the read loop is stuck handing a frame to a channel that
+// nobody reads. The read loop can not answer pings in that state, and a peer
+// which bases its liveness check on pongs would otherwise give up on a healthy
+// connection, see https://issues.k8s.io/144260.
+func TestConnKeepaliveWhileDeliveryBlocked(t *testing.T) {
+	const period = 20 * time.Millisecond
+
+	conn := NewConn(NewDefaultChannelProtocols([]ChannelType{ReadChannel}))
+	conn.keepalivePeriod = period
+
+	s, addr := newServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conn.Open(w, req) //nolint:errcheck
+	}))
+	defer s.Close()
+
+	client := dialRawWebSocket(t, addr)
+	defer client.conn.Close() //nolint:errcheck
+	<-conn.ready
+
+	// An idle connection must stay silent, keepalives are only for the blocked state.
+	if opcode, err := client.readOpcode(10 * period); err == nil {
+		t.Fatalf("unexpected frame with opcode %#x on an idle connection", opcode)
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("expected a read timeout on an idle connection, got: %v", err)
+	}
+
+	// Nobody reads channel 0 yet, so the read loop blocks delivering this frame.
+	client.writeBinary(t, []byte{0, 'x'})
+	for i := 0; i < 3; i++ {
+		opcode, err := client.readOpcode(30 * time.Second)
+		if err != nil {
+			t.Fatalf("no keepalive while the read loop is blocked: %v", err)
+		}
+		if opcode != wsOpcodePong {
+			t.Fatalf("expected a pong frame (opcode %#x), got opcode %#x", wsOpcodePong, opcode)
+		}
+	}
+
+	// The blocked frame is still delivered once the channel is read.
+	data := make([]byte, 16)
+	n, err := conn.channels[0].Read(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data[:n]) != "x" {
+		t.Errorf("unexpected channel data: %q", data[:n])
 	}
 }
