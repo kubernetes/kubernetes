@@ -857,3 +857,67 @@ func TestSetEnvDoubleStdinUsage(t *testing.T) {
 	err = opts.RunEnv()
 	assert.ErrorIs(t, err, resource.StdinMultiUseError)
 }
+
+func TestSetEnvListReturnsErrors(t *testing.T) {
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-pod", Namespace: "test"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "app",
+					Image: "nginx",
+					Env: []corev1.EnvVar{
+						{
+							Name: "SECRET_VAL",
+							ValueFrom: &corev1.EnvVarSource{
+								SecretKeyRef: &corev1.SecretKeySelector{
+									LocalObjectReference: corev1.LocalObjectReference{Name: "missing-secret"},
+									Key:                  "token",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	tf.Client = &fake.RESTClient{
+		GroupVersion:         schema.GroupVersion{Group: "", Version: "v1"},
+		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			switch p, m := req.URL.Path, req.Method; {
+			case p == "/namespaces/test/pods/my-pod" && m == http.MethodGet:
+				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(pod)}, nil
+			case p == "/api/v1/namespaces/test/secrets/missing-secret" && m == http.MethodGet:
+				return &http.Response{StatusCode: http.StatusNotFound, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.StringBody("")}, nil
+			default:
+				t.Fatalf("unexpected request: %s %#v", m, req.URL)
+				return nil, nil
+			}
+		}),
+	}
+
+	streams := genericiooptions.NewTestIOStreamsDiscard()
+	opts := NewEnvOptions(streams)
+	opts.List = true
+	opts.Resolve = true
+	opts.ContainerSelector = "*"
+
+	if err := opts.Complete(tf, NewCmdEnv(tf, streams), []string{"pod/my-pod"}); err != nil {
+		t.Fatalf("unexpected Complete error: %v", err)
+	}
+	if err := opts.Validate(); err != nil {
+		t.Fatalf("unexpected Validate error: %v", err)
+	}
+	err := opts.RunEnv()
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "failed to retrieve valueFrom references") {
+		t.Fatalf("expected error containing %q, got %q", "failed to retrieve valueFrom references", err.Error())
+	}
+}

@@ -493,7 +493,13 @@ func (o *EnvOptions) RunEnv() error {
 	})
 
 	if o.List {
-		return nil
+		var listErrs []error
+		for _, patch := range patches {
+			if patch.Err != nil {
+				listErrs = append(listErrs, fmt.Errorf("%s: %w", patch.Info.ObjectName(), patch.Err))
+			}
+		}
+		return utilerrors.NewAggregate(listErrs)
 	}
 
 	allErrs := []error{}
