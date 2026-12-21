@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -306,4 +307,16 @@ func TestImageServiceBuildClosesConnectionWhenValidationFails(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, imgSvc)
 	requireAllConnectionsClosed(t, listener)
+}
+
+func TestImageServiceBuildStopsReconnectingWhenNothingListens(t *testing.T) {
+	socket := newSocketPath(t)
+
+	imgSvc, err := NewRemoteImageServiceBuilder().
+		WithEndpoint("unix://" + socket).
+		WithConnectionTimeout(200 * time.Millisecond).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, imgSvc)
+	requireNoReconnect(t, socket)
 }

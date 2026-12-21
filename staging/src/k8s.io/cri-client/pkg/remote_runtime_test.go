@@ -360,9 +360,9 @@ func (c *countingConn) Close() error {
 	return c.Conn.Close()
 }
 
-// startServerWithoutCRI serves gRPC on a unix socket without registering the
-// CRI services, so every CRI call fails with Unimplemented.
-func startServerWithoutCRI(t *testing.T) (string, *countingListener) {
+// newSocketPath returns a unix socket path in a new temporary directory.
+// Nothing listens on it yet.
+func newSocketPath(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("unix socket test is not applicable on windows")
@@ -370,13 +370,28 @@ func startServerWithoutCRI(t *testing.T) (string, *countingListener) {
 	dir, err := os.MkdirTemp("", "cri-client")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	l, err := net.Listen("unix", filepath.Join(dir, "cri.sock"))
+	return filepath.Join(dir, "cri.sock")
+}
+
+// serveWithoutCRI serves gRPC on socket without registering the CRI
+// services, so every CRI call fails with Unimplemented.
+func serveWithoutCRI(t *testing.T, socket string) *countingListener {
+	t.Helper()
+	l, err := net.Listen("unix", socket)
 	require.NoError(t, err)
 	listener := &countingListener{Listener: l}
 	server := grpc.NewServer()
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	return "unix://" + filepath.Join(dir, "cri.sock"), listener
+	return listener
+}
+
+// startServerWithoutCRI serves gRPC without the CRI services on a new unix
+// socket and returns its endpoint.
+func startServerWithoutCRI(t *testing.T) (string, *countingListener) {
+	t.Helper()
+	socket := newSocketPath(t)
+	return "unix://" + socket, serveWithoutCRI(t, socket)
 }
 
 // requireAllConnectionsClosed fails unless the server accepted a connection
@@ -388,7 +403,18 @@ func requireAllConnectionsClosed(t *testing.T, listener *countingListener) {
 		"connections left open: accepted=%d closed=%d", listener.accepted.Load(), listener.closed.Load())
 }
 
-func TestBuildClosesConnectionWhenValidationFails(t *testing.T) {
+// requireNoReconnect starts serving on socket after Build failed there with
+// nothing listening, and fails if a client connects within 2s. A ClientConn
+// that was not closed keeps reconnecting with backoff and connects well within
+// that time.
+func requireNoReconnect(t *testing.T, socket string) {
+	t.Helper()
+	listener := serveWithoutCRI(t, socket)
+	require.Never(t, func() bool { return listener.accepted.Load() > 0 }, 2*time.Second, 10*time.Millisecond,
+		"a client reconnected after Build failed")
+}
+
+func TestRuntimeServiceBuildClosesConnectionWhenValidationFails(t *testing.T) {
 	endpoint, listener := startServerWithoutCRI(t)
 
 	rtSvc, err := NewRemoteRuntimeServiceBuilder().
@@ -398,4 +424,16 @@ func TestBuildClosesConnectionWhenValidationFails(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, rtSvc)
 	requireAllConnectionsClosed(t, listener)
+}
+
+func TestRuntimeServiceBuildStopsReconnectingWhenNothingListens(t *testing.T) {
+	socket := newSocketPath(t)
+
+	rtSvc, err := NewRemoteRuntimeServiceBuilder().
+		WithEndpoint("unix://" + socket).
+		WithConnectionTimeout(200 * time.Millisecond).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, rtSvc)
+	requireNoReconnect(t, socket)
 }
