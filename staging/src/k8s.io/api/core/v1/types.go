@@ -4637,6 +4637,8 @@ type PodSpec struct {
 	// This field should not be used to express a desire for the pod to be scheduled on a specific node.
 	// https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
 	NodeName string `json:"nodeName,omitempty" protobuf:"bytes,10,opt,name=nodeName"`
 	// hostNetwork indicates that the pod should use the host's network namespace.
 	// When using hostNetwork you should specify ports so the scheduler is aware.
