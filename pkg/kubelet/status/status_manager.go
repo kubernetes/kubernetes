@@ -1353,13 +1353,21 @@ func (m *manager) syncBatch(ctx context.Context, all bool) int {
 				uidOfStatus = mirrorUID
 			}
 
+			// The statuses are synced after the lock is released, and syncPod changes them,
+			// so they must not share memory with the cache entries.
+			appendUpdatedStatus := func() {
+				synced := status
+				synced.status = *status.status.DeepCopy()
+				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, synced})
+			}
+
 			// if a new status update has been delivered, trigger an update, otherwise the
 			// pod can wait for the next bulk check (which performs reconciliation as well)
 			if !all {
 				if m.apiStatusVersions[uidOfStatus] >= status.version {
 					continue
 				}
-				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, status})
+				appendUpdatedStatus()
 				continue
 			}
 
@@ -1367,14 +1375,14 @@ func (m *manager) syncBatch(ctx context.Context, all bool) int {
 			// deletion gets updated. If a status update fails we retry the next time any
 			// other pod is updated.
 			if m.needsUpdate(logger, types.UID(uidOfStatus), status) {
-				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, status})
+				appendUpdatedStatus()
 			} else if m.needsReconcile(logger, uid, status.status) {
 				// Delete the apiStatusVersions here to force an update on the pod status
 				// In most cases the deleted apiStatusVersions here should be filled
 				// soon after the following syncPod() [If the syncPod() sync an update
 				// successfully].
 				delete(m.apiStatusVersions, uidOfStatus)
-				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, status})
+				appendUpdatedStatus()
 			}
 		}
 	}()
