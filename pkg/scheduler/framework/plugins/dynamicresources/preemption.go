@@ -160,24 +160,30 @@ func (data *preemptionData) allocatedStateForSlices(resourceSlices []*draapi.Res
 }
 
 // nodeSlices lazily indexes PreFilter's ResourceSlices by node on first use,
-// avoiding the indexing cost when preemption never runs. Each index is built
-// once and only read afterwards, so concurrent Filter calls need no locking.
+// avoiding the indexing cost when preemption never runs. The pool index is
+// built once and read-only afterwards; per-node local device sets are computed
+// on demand for the nodes being checked and cached under localDevicesMu.
 type nodeSlices struct {
 	slices []*draapi.ResourceSlice
 
 	indexOnce sync.Once
-	// byPool has all slices of each pool, of every generation. nodePools
-	// has the pools with a slice for a node via spec.nodeName, sharedPools
-	// those with a slice without spec.nodeName.
-	byPool      map[poolID][]*draapi.ResourceSlice
-	nodePools   map[string]sets.Set[poolID]
-	sharedPools sets.Set[poolID]
+	// byPool has all slices of each pool, of every generation. latestGen
+	// records each pool's highest generation across all of its slices.
+	// nodePools has the pools with a slice for a node via spec.nodeName,
+	// sharedPools those with a slice without spec.nodeName, and
+	// perDeviceSlices the subset of slices without spec.nodeName that use
+	// PerDeviceNodeSelection.
+	byPool          map[poolID][]*draapi.ResourceSlice
+	latestGen       map[poolID]int64
+	nodePools       map[string][]poolID
+	sharedPools     sets.Set[poolID]
+	perDeviceSlices []*draapi.ResourceSlice
 
-	// devicesOnce is separate from indexOnce because Filter on a node with a
-	// hold only needs forNode, and building the devices of every node there
-	// would be wasted.
-	devicesOnce sync.Once
-	// localDevicesByNode holds the IDs of the devices restricted to each
+	perDeviceOnce        sync.Once
+	perDeviceLocalByNode map[string]sets.Set[structured.DeviceID]
+
+	localDevicesMu sync.RWMutex
+	// localDevicesByNode caches the IDs of devices restricted to each checked
 	// node, either via slice-level spec.nodeName or device-level nodeName
 	// under PerDeviceNodeSelection, in the latest generation of each pool.
 	localDevicesByNode map[string]sets.Set[structured.DeviceID]
@@ -189,21 +195,27 @@ type poolID struct {
 
 func (s *nodeSlices) buildIndex() {
 	s.indexOnce.Do(func() {
-		s.byPool = make(map[poolID][]*draapi.ResourceSlice)
-		s.nodePools = make(map[string]sets.Set[poolID])
-		s.sharedPools = sets.New[poolID]()
+		s.byPool = make(map[poolID][]*draapi.ResourceSlice, len(s.slices))
+		s.latestGen = make(map[poolID]int64, len(s.slices))
+		s.nodePools = make(map[string][]poolID, len(s.slices))
 		for _, slice := range s.slices {
 			id := poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}
 			s.byPool[id] = append(s.byPool[id], slice)
+			s.latestGen[id] = max(s.latestGen[id], slice.Spec.Pool.Generation)
 			nodeName := ptr.Deref(slice.Spec.NodeName, "")
 			if nodeName == "" {
+				if s.sharedPools == nil {
+					s.sharedPools = sets.New[poolID]()
+				}
 				s.sharedPools.Insert(id)
+				if ptr.Deref(slice.Spec.PerDeviceNodeSelection, false) {
+					s.perDeviceSlices = append(s.perDeviceSlices, slice)
+				}
 				continue
 			}
-			if s.nodePools[nodeName] == nil {
-				s.nodePools[nodeName] = sets.New[poolID]()
+			if !slices.Contains(s.nodePools[nodeName], id) {
+				s.nodePools[nodeName] = append(s.nodePools[nodeName], id)
 			}
-			s.nodePools[nodeName].Insert(id)
 		}
 	})
 }
@@ -214,51 +226,43 @@ func (s *nodeSlices) buildIndex() {
 // slices. Leaving out the pools of other nodes keeps per-node allocators small.
 func (s *nodeSlices) forNode(nodeName string) []*draapi.ResourceSlice {
 	s.buildIndex()
+	nodePools := s.nodePools[nodeName]
 	var result []*draapi.ResourceSlice
-	for id := range s.nodePools[nodeName].Union(s.sharedPools) {
+	for _, id := range nodePools {
+		result = append(result, s.byPool[id]...)
+	}
+	for id := range s.sharedPools {
+		if slices.Contains(nodePools, id) {
+			continue
+		}
 		result = append(result, s.byPool[id]...)
 	}
 	return result
 }
 
-// TODO(https://github.com/kubernetes/enhancements/issues/5690): Before beta,
-// build the local devices only of the nodes being checked (nodePools plus
-// PerDeviceNodeSelection slices) instead of every node.
-func (s *nodeSlices) buildLocalDevices() {
-	s.devicesOnce.Do(func() {
-		// The allocator only uses each pool's latest generation, so ignore
-		// older slices.
-		latest := make(map[poolID]int64)
-		for _, slice := range s.slices {
+func (s *nodeSlices) perDeviceLocalDevices(nodeName string) sets.Set[structured.DeviceID] {
+	s.perDeviceOnce.Do(func() {
+		s.perDeviceLocalByNode = make(map[string]sets.Set[structured.DeviceID])
+		for _, slice := range s.perDeviceSlices {
 			id := poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}
-			latest[id] = max(latest[id], slice.Spec.Pool.Generation)
-		}
-		s.localDevicesByNode = make(map[string]sets.Set[structured.DeviceID])
-		for _, slice := range s.slices {
-			if slice.Spec.Pool.Generation < latest[poolID{driver: slice.Spec.Driver, pool: slice.Spec.Pool.Name}] {
-				continue
-			}
-			sliceNodeName := ptr.Deref(slice.Spec.NodeName, "")
-			if sliceNodeName == "" && !ptr.Deref(slice.Spec.PerDeviceNodeSelection, false) {
+			if slice.Spec.Pool.Generation < s.latestGen[id] {
 				continue
 			}
 			for _, device := range slice.Spec.Devices {
-				nodeName := sliceNodeName
-				if nodeName == "" {
-					nodeName = ptr.Deref(device.NodeName, "")
-				}
-				if nodeName == "" {
+				devNode := ptr.Deref(device.NodeName, "")
+				if devNode == "" {
 					continue
 				}
-				devices := s.localDevicesByNode[nodeName]
+				devices := s.perDeviceLocalByNode[devNode]
 				if devices == nil {
 					devices = sets.New[structured.DeviceID]()
-					s.localDevicesByNode[nodeName] = devices
+					s.perDeviceLocalByNode[devNode] = devices
 				}
 				devices.Insert(structured.DeviceID{Driver: slice.Spec.Driver, Pool: slice.Spec.Pool.Name, Device: device.Name})
 			}
 		}
 	})
+	return s.perDeviceLocalByNode[nodeName]
 }
 
 // localDevices returns the IDs of devices restricted to nodeName (either via
@@ -266,8 +270,55 @@ func (s *nodeSlices) buildLocalDevices() {
 // PerDeviceNodeSelection), nil if there are none. The returned set is shared;
 // callers must not mutate it.
 func (s *nodeSlices) localDevices(nodeName string) sets.Set[structured.DeviceID] {
-	s.buildLocalDevices()
-	return s.localDevicesByNode[nodeName]
+	if nodeName == "" {
+		return nil
+	}
+	s.buildIndex()
+
+	s.localDevicesMu.RLock()
+	devices, ok := s.localDevicesByNode[nodeName]
+	s.localDevicesMu.RUnlock()
+	if ok {
+		return devices
+	}
+
+	for _, id := range s.nodePools[nodeName] {
+		latest := s.latestGen[id]
+		for _, slice := range s.byPool[id] {
+			if slice.Spec.Pool.Generation < latest || ptr.Deref(slice.Spec.NodeName, "") != nodeName {
+				continue
+			}
+
+			if devices == nil && len(slice.Spec.Devices) > 0 {
+				devices = make(sets.Set[structured.DeviceID], len(slice.Spec.Devices))
+			}
+
+			for _, device := range slice.Spec.Devices {
+				devices.Insert(structured.DeviceID{Driver: slice.Spec.Driver, Pool: slice.Spec.Pool.Name, Device: device.Name})
+			}
+		}
+	}
+	if len(s.perDeviceSlices) > 0 {
+		if pd := s.perDeviceLocalDevices(nodeName); len(pd) > 0 {
+			if devices == nil {
+				devices = pd
+			} else {
+				devices = devices.Union(pd)
+			}
+		}
+	}
+
+	s.localDevicesMu.Lock()
+	if s.localDevicesByNode == nil {
+		s.localDevicesByNode = make(map[string]sets.Set[structured.DeviceID])
+	}
+	if existing, ok := s.localDevicesByNode[nodeName]; ok {
+		s.localDevicesMu.Unlock()
+		return existing
+	}
+	s.localDevicesByNode[nodeName] = devices
+	s.localDevicesMu.Unlock()
+	return devices
 }
 
 // preemptionSimulationState tracks the pod removals and nominated-pod holds

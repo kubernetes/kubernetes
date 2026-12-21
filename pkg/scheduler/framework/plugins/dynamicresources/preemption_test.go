@@ -17,8 +17,10 @@ limitations under the License.
 package dynamicresources
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/structured"
 	"k8s.io/dynamic-resource-allocation/structured/schedulerapi"
 	"k8s.io/ktesting"
@@ -888,21 +891,125 @@ func TestAllocatedStateForSlices(t *testing.T) {
 	require.Equal(t, sets.New(exclusive, elsewhere), data.allocatedState.AllocatedDevices, "AllocatedDevices of PreFilter")
 }
 
-// TestNodeSlicesLocalDevices checks that a device listed only in an older
-// generation of its pool is not treated as local, because the allocator ignores
-// older generations.
+// TestNodeSlicesLocalDevices checks that localDevices returns only devices in
+// the latest generation of each pool restricted to the requested node, via
+// either slice-level spec.nodeName or device-level PerDeviceNodeSelection.
 func TestNodeSlicesLocalDevices(t *testing.T) {
-	makeSlice := func(name string, generation int64, devices ...string) *resourceapi.ResourceSlice {
-		slice := st.MakeResourceSlice(nodeName, driver).Devices(devices...).Obj()
+	makeSlice := func(name, pool, node string, generation int64, devices ...string) *resourceapi.ResourceSlice {
+		slice := st.MakeResourceSlice(node, driver).Devices(devices...).Obj()
 		slice.Name = name
+		slice.Spec.Pool.Name = pool
 		slice.Spec.Pool.Generation = generation
 		return slice
 	}
+	perDeviceOld := st.MakeResourceSliceWithPerDeviceNodeSelection("per-dev", driver).
+		Device("pd-old", st.NodeName(nodeName)).Obj()
+	perDeviceOld.Name = "per-dev-old"
+	perDeviceOld.Spec.Pool.Generation = 1
+
+	perDeviceNew := st.MakeResourceSliceWithPerDeviceNodeSelection("per-dev", driver).
+		Device("pd-1", st.NodeName(nodeName)).
+		Device("pd-2", st.NodeName(node2Name)).
+		Device("pd-all").Obj()
+	perDeviceNew.Name = "per-dev-new"
+	perDeviceNew.Spec.Pool.Generation = 2
+
 	s := &nodeSlices{slices: apiSlices(
-		makeSlice("old", 1, "gpu-0", "gpu-1"),
-		makeSlice("new", 2, "gpu-0"),
+		makeSlice("old", nodeName, nodeName, 1, "gpu-0", "gpu-1"),
+		makeSlice("new", nodeName, nodeName, 2, "gpu-0"),
+		// Newer generation on another node invalidates the older slice on nodeName.
+		makeSlice("cross-old", "cross", nodeName, 1, "cross-0"),
+		makeSlice("cross-new", "cross", node2Name, 2, "cross-1"),
+		// Multi-node pool with slices on both nodes in the same generation.
+		makeSlice("span-1", "span", nodeName, 1, "span-a"),
+		makeSlice("span-2", "span", node2Name, 1, "span-b"),
+		perDeviceOld,
+		perDeviceNew,
 	)}
-	require.Equal(t, sets.New(structured.MakeDeviceID(driver, nodeName, "gpu-0")), s.localDevices(nodeName))
+
+	wantNode1 := sets.New(
+		structured.MakeDeviceID(driver, nodeName, "gpu-0"),
+		structured.MakeDeviceID(driver, "span", "span-a"),
+		structured.MakeDeviceID(driver, "per-dev", "pd-1"),
+	)
+	wantNode2 := sets.New(
+		structured.MakeDeviceID(driver, "cross", "cross-1"),
+		structured.MakeDeviceID(driver, "span", "span-b"),
+		structured.MakeDeviceID(driver, "per-dev", "pd-2"),
+	)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			require.Equal(t, wantNode1, s.localDevices(nodeName))
+			require.Equal(t, wantNode2, s.localDevices(node2Name))
+			require.Nil(t, s.localDevices("node-without-slices"))
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkNodeSlicesLocalDevices(b *testing.B) {
+	const numNodes = 1000
+	const devicesPerNode = 8
+
+	nodeNames := make([]string, numNodes)
+	baseSlices := make([]*resourceapi.ResourceSlice, numNodes)
+	devNames := make([]string, devicesPerNode)
+	for j := range devicesPerNode {
+		devNames[j] = fmt.Sprintf("gpu-%d", j)
+	}
+	for i := range numNodes {
+		name := fmt.Sprintf("node-%04d", i)
+		nodeNames[i] = name
+		s := st.MakeResourceSlice(name, driver).Devices(devNames...).Obj()
+		s.Name = name + "-slice"
+		baseSlices[i] = s
+	}
+	converted := apiSlices(baseSlices...)
+
+	// Add 2 PerDeviceNodeSelection slices covering 100 nodes each.
+	withPerDevice := make([]*resourceapi.ResourceSlice, 0, numNodes+2)
+	withPerDevice = append(withPerDevice, baseSlices...)
+	for k := range 2 {
+		w := st.MakeResourceSliceWithPerDeviceNodeSelection(fmt.Sprintf("per-dev-%d", k), driver)
+		for i := range 100 {
+			w = w.Device(fmt.Sprintf("dev-%d-%d", k, i), st.NodeName(nodeNames[i]))
+		}
+		s := w.Obj()
+		s.Name = fmt.Sprintf("per-dev-slice-%d", k)
+		withPerDevice = append(withPerDevice, s)
+	}
+	convertedPerDevice := apiSlices(withPerDevice...)
+
+	for _, tc := range []struct {
+		name       string
+		slices     []*draapi.ResourceSlice
+		checkNodes int
+		preIndex   bool
+	}{
+		{name: "1000nodes_check_1", slices: converted, checkNodes: 1},
+		{name: "1000nodes_check_10", slices: converted, checkNodes: 10},
+		{name: "1000nodes_check_100", slices: converted, checkNodes: 100},
+		{name: "1000nodes_check_all", slices: converted, checkNodes: numNodes},
+		{name: "1000nodes_check_10_after_forNode", slices: converted, checkNodes: 10, preIndex: true},
+		{name: "1000nodes_perDevice_check_10", slices: convertedPerDevice, checkNodes: 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ns := &nodeSlices{slices: tc.slices}
+				if tc.preIndex {
+					_ = ns.forNode(nodeNames[0])
+				}
+				for i := range tc.checkNodes {
+					_ = ns.localDevices(nodeNames[i])
+				}
+			}
+		})
+	}
 }
 
 // TestNodeSlicesForNode checks that an allocator for a node gets all slices of
