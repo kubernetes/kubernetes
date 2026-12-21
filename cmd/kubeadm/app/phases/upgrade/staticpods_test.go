@@ -30,6 +30,7 @@ import (
 	"go.etcd.io/etcd/client/pkg/v3/transport"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/tools/clientcmd"
 	certutil "k8s.io/client-go/util/cert"
 
@@ -305,6 +306,10 @@ func (c fakePodManifestEtcdClient) RemoveMember(id uint64) ([]etcdutil.Member, e
 }
 
 func TestStaticPodControlPlane(t *testing.T) {
+	// The old and new configs must differ and pass the minimum version check,
+	// regardless of the build version.
+	t.Cleanup(constants.OverrideVersionsForTest(version.MustParseSemantic("v1.3.0"), version.MustParseSemantic("v1.4.0")))
+
 	tests := []struct {
 		description          string
 		waitErrsToReturn     map[string]error
