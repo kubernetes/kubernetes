@@ -549,6 +549,16 @@ func getSkewedKubernetesVersionImpl(versionInfo *apimachineryversion.Info, n int
 	// TODO: handle the case of Kubernetes moving to v2.0 or having MAJOR version updates in the future.
 	// This would require keeping track (in a table) of the last MINOR for a particular MAJOR.
 	minor := uint(int(ver.Minor()) + n)
+	if strings.Contains(versionInfo.GitVersion, "alpha.0") {
+		// When the current source is still at or before alpha.0,
+		// then pretend to still be the previous major.minor release
+		// because we are still transitioning to the next release cycle.
+		// For example, there might not be any release artifacts for the
+		// upcoming release cycle (happens in the PR which starts
+		// that cycle), in which case we want to allow testing against artifacts
+		// that are one release older than normal.
+		minor--
+	}
 	return version.MustParseSemantic(fmt.Sprintf("v%d.%d.0", ver.Major(), minor))
 }
 
