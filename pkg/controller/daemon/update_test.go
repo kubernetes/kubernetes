@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller/daemon/util"
+	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 )
 
@@ -624,6 +626,71 @@ func TestDaemonSetUpdatesAllOldPodsNotReadyMaxSurge(t *testing.T) {
 	manager.failedPodsBackoff.Clock = testingclock.NewFakeClock(time.Unix(350, 0))
 	clearExpectations(t, manager, ds, podControl)
 	expectSyncDaemonSets(t, manager, ds, podControl, 0, 0, 0)
+}
+
+// A pod becomes available MinReadySeconds after it becomes ready, and no event marks that moment.
+// The sync of a surged node has to ask for its own requeue, to delete the old pod when the new pod is available.
+func TestDaemonSetSurgeRequeuesWhenNewPodIsNotYetAvailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, ctx := ktesting.NewTestContext(t)
+		ds := newDaemonSet("foo")
+		manager, podControl, _, err := newTestController(ctx, ds)
+		if err != nil {
+			t.Fatalf("error creating DaemonSets controller: %v", err)
+		}
+		manager.failedPodsBackoff.Clock = clock.RealClock{}
+		defer manager.queue.ShutDown()
+		defer manager.nodeUpdateQueue.ShutDown()
+		defer manager.eventBroadcaster.Shutdown()
+
+		ds.Spec.MinReadySeconds = 10
+		addNodes(manager.nodeStore, 0, 2, nil)
+		manager.dsStore.Add(ds)
+		expectSyncDaemonSets(t, manager, ds, podControl, 2, 0, 0)
+		setPodReadiness(t, manager, true, 2, func(_ *v1.Pod) bool { return true })
+
+		// the old pods are available
+		synctest.Sleep(time.Minute)
+		ds.Spec.Template.Spec.Containers[0].Image = "foo2/bar2"
+		ds.Spec.UpdateStrategy = newUpdateSurge(intstr.FromInt32(2))
+		manager.dsStore.Update(ds)
+		clearExpectations(t, manager, ds, podControl)
+		expectSyncDaemonSets(t, manager, ds, podControl, 2, 0, 0)
+
+		// the new pods become ready 2s apart
+		setPodReadiness(t, manager, true, 1, func(_ *v1.Pod) bool { return true })
+		synctest.Sleep(2 * time.Second)
+		setPodReadiness(t, manager, true, 1, func(_ *v1.Pod) bool { return true })
+
+		synctest.Sleep(1 * time.Second)
+		clearExpectations(t, manager, ds, podControl)
+		expectSyncDaemonSets(t, manager, ds, podControl, 0, 0, 0)
+
+		// the first pod is ready for 3s, so it becomes available in 7s and the DaemonSet is queued then
+		synctest.Sleep(6 * time.Second)
+		if got := manager.queue.Len(); got != 0 {
+			t.Fatalf("expected the DaemonSet not to be queued before the first pod is available, got %d items", got)
+		}
+		synctest.Sleep(1 * time.Second)
+		if got := manager.queue.Len(); got != 1 {
+			t.Fatalf("expected the DaemonSet to be queued when the first pod becomes available, got %d items", got)
+		}
+
+		// the second pod is ready for 8s now, so it becomes available in 2s and the DaemonSet is queued again then
+		key, _ := manager.queue.Get()
+		manager.queue.Done(key)
+		clearExpectations(t, manager, ds, podControl)
+		expectSyncDaemonSets(t, manager, ds, podControl, 0, 1, 0)
+
+		synctest.Sleep(1 * time.Second)
+		if got := manager.queue.Len(); got != 0 {
+			t.Fatalf("expected the DaemonSet not to be queued before the second pod is available, got %d items", got)
+		}
+		synctest.Sleep(1 * time.Second)
+		if got := manager.queue.Len(); got != 1 {
+			t.Fatalf("expected the DaemonSet to be queued when the second pod becomes available, got %d items", got)
+		}
+	})
 }
 
 func podsByNodeMatchingHash(dsc *daemonSetsController, hash string) map[string][]string {
