@@ -130,6 +130,7 @@ func NewFrameworkComponents(ctx context.Context, client clientset.Interface, inf
 		comps.registeredHandlers = append(comps.registeredHandlers, reg)
 	}
 
+	comps.start(ctx)
 	return comps, nil
 }
 
@@ -138,6 +139,8 @@ func NewFrameworkComponents(ctx context.Context, client clientset.Interface, inf
 // register ExtendedResourceCache on the DeviceClasses informer, because
 // scheduler.New chains its own event handler onto the cache first.
 //
+// Callers must invoke comps.start(ctx) once fallible initialization succeeds
+// to start the background metrics recorder and scheduler cache loops.
 // Callers outside package scheduler must use the exported NewFrameworkComponents.
 func newFrameworkComponents(ctx context.Context,
 	client clientset.Interface,
@@ -145,7 +148,6 @@ func newFrameworkComponents(ctx context.Context,
 	options schedulerOptions,
 ) (*FrameworkComponents, error) {
 	logger := klog.FromContext(ctx)
-	stopEverything := ctx.Done()
 
 	if options.applyDefaultProfile {
 		var versionedCfg configv1.KubeSchedulerConfiguration
@@ -161,8 +163,6 @@ func newFrameworkComponents(ctx context.Context,
 	if err != nil {
 		return nil, fmt.Errorf("couldn't build extenders: %w", err)
 	}
-
-	metricsRecorder := metrics.NewMetricsAsyncRecorder(1000, time.Second, stopEverything)
 
 	resourceClaimInformer := informerFactory.Resource().V1().ResourceClaims().Informer()
 	resourceClaimCache := assumecache.NewAssumeCache(logger, resourceClaimInformer, "ResourceClaim", "", nil)
@@ -200,14 +200,9 @@ func newFrameworkComponents(ctx context.Context,
 		podGroupHierarchyTracker = gangscheduling.NewHierarchyTracker(feature.DefaultFeatureGate.Enabled(features.CompositePodGroup))
 	}
 
-	schedulerCache := internalcache.New(ctx, apiDispatcher, feature.DefaultFeatureGate.Enabled(features.GenericWorkload), feature.DefaultFeatureGate.Enabled(features.CompositePodGroup))
-
 	return &FrameworkComponents{
-		cache: schedulerCache,
-
 		extenders:                extenders,
 		apiDispatcher:            apiDispatcher,
-		metricsRecorder:          metricsRecorder,
 		resourceClaimCache:       resourceClaimCache,
 		resourceSliceTracker:     resourceSliceTracker,
 		draManager:               draManager,
@@ -217,6 +212,19 @@ func newFrameworkComponents(ctx context.Context,
 		informerFactory:          informerFactory,
 		options:                  options,
 	}, nil
+}
+
+// start initializes the background components whose goroutines run until ctx
+// is canceled. Calling this after all fallible setup completes ensures
+// initialization errors do not leak those goroutines.
+func (c *FrameworkComponents) start(ctx context.Context) {
+	c.metricsRecorder = metrics.NewMetricsAsyncRecorder(1000, time.Second, ctx.Done())
+	c.cache = internalcache.New(
+		ctx,
+		c.apiDispatcher,
+		feature.DefaultFeatureGate.Enabled(features.GenericWorkload),
+		feature.DefaultFeatureGate.Enabled(features.CompositePodGroup),
+	)
 }
 
 // GetCache returns the shared scheduler cache instance.
