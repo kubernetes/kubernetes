@@ -625,5 +625,10 @@ func (ed *emptyDir) generateTmpfsMountOptions(noswapSupported bool) (options []s
 		options = append(options, swap.TmpfsNoswapOption)
 	}
 
+	// The tmpfs mount hides the directory setupDir chmod-ed, so the mode has to be set on the mount itself.
+	if ed.mode != nil {
+		options = append(options, fmt.Sprintf("mode=%o", *ed.mode))
+	}
+
 	return options
 }
