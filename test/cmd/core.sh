@@ -803,6 +803,18 @@ run_create_secret_tests() {
     output_message=$(kubectl get "${kube_flags[@]}" --raw /api/v1/namespaces/default/configmaps/tester-update-cm 2>&1 "${kube_flags[@]}")
     kube::test::if_has_string "${output_message}" 'config1'
 
+    # raw requests don't support dry run, so they must be refused instead of sent
+    output_message=$(! kubectl create configmap tester-dry-run-cm -o json --dry-run=client | kubectl create "${kube_flags[@]}" --raw /api/v1/namespaces/default/configmaps -f - --dry-run=client 2>&1)
+    kube::test::if_has_string "${output_message}" 'raw and --dry-run are mutually exclusive'
+    output_message=$(! kubectl get "${kube_flags[@]}" configmap tester-dry-run-cm 2>&1)
+    kube::test::if_has_string "${output_message}" 'configmaps "tester-dry-run-cm" not found'
+    output_message=$(! kubectl create configmap tester-update-cm --from-literal=key1=config2 -o json --dry-run=client | kubectl replace "${kube_flags[@]}" --raw /api/v1/namespaces/default/configmaps/tester-update-cm -f - --dry-run=server 2>&1)
+    kube::test::if_has_string "${output_message}" 'raw and --dry-run are mutually exclusive'
+    output_message=$(! kubectl delete "${kube_flags[@]}" --raw /api/v1/namespaces/default/configmaps/tester-update-cm --dry-run=server 2>&1)
+    kube::test::if_has_string "${output_message}" 'raw and --dry-run are mutually exclusive'
+    output_message=$(kubectl get "${kube_flags[@]}" --raw /api/v1/namespaces/default/configmaps/tester-update-cm)
+    kube::test::if_has_string "${output_message}" 'config1'
+
     # if DELETE raw works correctly, this will delete the configmap
     kubectl delete "${kube_flags[@]}" --raw /api/v1/namespaces/default/configmaps/tester-update-cm
     output_message=$(! kubectl get "${kube_flags[@]}" configmap tester-update-cm 2>&1 "${kube_flags[@]}")
