@@ -124,6 +124,7 @@ func compareVictimStructuralImportance(vi1, vi2 Victim) int {
 func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisruptionBudget) (violatingVictims []ViolatingVictim[T], nonViolatingVictims []T) {
 	pdbsAllowed := make([]int32, len(pdbs))
 	podIsViolating := func(pod *v1.Pod) bool {
+		violating := false
 		for i, pdb := range pdbs {
 			if pdb.Namespace != pod.Namespace {
 				continue
@@ -145,13 +146,14 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 			// Only decrement the matched pdb when it's not in its <DisruptedPods>;
 			// otherwise we may over-decrement the budget number.
 			pdbsAllowed[i]--
-			// We have found a matching PDB.
+			// Check the pod against every PDB even after one of them is violated, because
+			// subsequent pods protected by the same PDBs are evaluated against the leftover budget.
 			if pdbsAllowed[i] < 0 {
-				return true
+				violating = true
 			}
 		}
 
-		return false
+		return violating
 	}
 
 	for i, pdb := range pdbs {

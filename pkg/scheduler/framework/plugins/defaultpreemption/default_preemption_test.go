@@ -3884,6 +3884,28 @@ func TestSelectVictimsOnNode(t *testing.T) {
 			expectedNumViolatingVictim: 1,
 		},
 		{
+			name:      "PDB: Victim matching multiple PDBs consumes disruptions from all of them, even when the violated PDB is listed first",
+			nodeNames: []string{"node1"},
+			mainNode:  "node1",
+			initPods: []*v1.Pod{
+				st.MakePod().Name("v-both").UID("v1").Node("node1").Label("app", "foo").Label("tier", "backend").Priority(midPriority).Req(mediumRes).Obj(),
+				st.MakePod().Name("v-foo").UID("v2").Node("node1").Label("app", "foo").Priority(lowPriority).Req(mediumRes).Obj(),
+			},
+			pdbs: []*policy.PodDisruptionBudget{
+				{
+					Spec:   policy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "backend"}}},
+					Status: policy.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+				},
+				{
+					Spec:   policy.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}}},
+					Status: policy.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+				},
+			},
+			preemptor:                  st.MakePod().Name("p").UID("p").Priority(highPriority).Req(veryLargeRes).Obj(),
+			expectedPods:               sets.New("v-both", "v-foo"),
+			expectedNumViolatingVictim: 2,
+		},
+		{
 			name:      "Workload Aware: Atomic preemption of PodGroup",
 			nodeNames: []string{"node1"},
 			mainNode:  "node1",
