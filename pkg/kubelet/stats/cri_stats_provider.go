@@ -1232,6 +1232,9 @@ func extractIDFromCgroupPath(cgroupPath string) string {
 }
 
 func criInterfaceToSummary(criIface *runtimeapi.NetworkInterfaceUsage) statsapi.InterfaceStats {
+	if criIface == nil {
+		return statsapi.InterfaceStats{}
+	}
 	return statsapi.InterfaceStats{
 		Name:     criIface.Name,
 		RxBytes:  valueOfUInt64Value(criIface.RxBytes),

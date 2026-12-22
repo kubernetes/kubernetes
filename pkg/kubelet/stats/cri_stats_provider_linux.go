@@ -83,11 +83,16 @@ func addCRIPodNetworkStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSand
 	}
 	criNetwork := criPodStat.Linux.Network
 	iStats := statsapi.NetworkStats{
-		Time:           metav1.NewTime(time.Unix(0, criNetwork.Timestamp)),
-		InterfaceStats: criInterfaceToSummary(criNetwork.DefaultInterface),
-		Interfaces:     make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
+		Time:       metav1.NewTime(time.Unix(0, criNetwork.Timestamp)),
+		Interfaces: make([]statsapi.InterfaceStats, 0, len(criNetwork.Interfaces)),
+	}
+	if criNetwork.DefaultInterface != nil {
+		iStats.InterfaceStats = criInterfaceToSummary(criNetwork.DefaultInterface)
 	}
 	for _, iface := range criNetwork.Interfaces {
+		if iface == nil {
+			continue
+		}
 		iStats.Interfaces = append(iStats.Interfaces, criInterfaceToSummary(iface))
 	}
 	ps.Network = &iStats
