@@ -4738,6 +4738,8 @@ type PodSpec struct {
 	// empty definition that uses the default runtime handler.
 	// More info: https://git.k8s.io/enhancements/keps/sig-node/585-runtime-class
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
 	RuntimeClassName *string `json:"runtimeClassName,omitempty" protobuf:"bytes,29,opt,name=runtimeClassName"`
 	// enableServiceLinks indicates whether information about services should be injected into pod's
 	// environment variables, matching the syntax of Docker links.

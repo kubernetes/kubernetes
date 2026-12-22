@@ -154,6 +154,9 @@ func init() {
 			"spec.template.spec.restartPolicy": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.template.spec.runtimeClassName": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
+			},
 			"spec.template.spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},
