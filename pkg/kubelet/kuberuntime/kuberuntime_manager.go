@@ -950,8 +950,9 @@ func (m *kubeGenericRuntimeManager) computePodResizeAction(ctx context.Context, 
 func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod) {
 	stored, hasPod := m.actuatedState.GetPod(allocatedPod.UID)
 	// SyncPod calls UpdateActuatedPodLevelResources and WaitForAttachAndMount before
-	// InitializeActuatedPod, which can create a nameless pod entry; initialize it here while
-	// preserving stored.Spec.Resources and stored.Spec.Volumes.
+	// InitializeActuatedPod, which can create a nameless pod entry (as can a V1 checkpoint
+	// migration); initialize it here while preserving stored container resources,
+	// stored.Spec.Resources, and stored.Spec.Volumes.
 	if hasPod && stored.Name != "" {
 		return
 	}
@@ -961,6 +962,12 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 	// which depend on which containers are running.
 	actuatedPod := *allocatedPod.DeepCopy()
 	for c := range podutil.ContainerIter(&actuatedPod.Spec, podutil.InitContainers|podutil.Containers) {
+		if hasPod {
+			if storedCtr := findContainerInPodSpec(&stored.Spec, c.Name, podutil.InitContainers|podutil.Containers); storedCtr != nil {
+				c.Resources = *storedCtr.Resources.DeepCopy()
+				continue
+			}
+		}
 		c.Resources = actuatedContainerResources(allocatedPod, c)
 	}
 	if hasPod && stored.Spec.Resources != nil {

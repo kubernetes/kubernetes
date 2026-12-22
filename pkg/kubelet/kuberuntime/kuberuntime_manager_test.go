@@ -8275,6 +8275,13 @@ func TestInitializeActuatedPodLevelResources(t *testing.T) {
 		expected:     cm.EffectivePodResources(resizedPod),
 		expectResize: true,
 	}, {
+		name: "V1 checkpoint with a pending container resize",
+		setup: func(m *kubeGenericRuntimeManager) error {
+			return m.actuatedState.SetContainerResources(logger, pod.UID, "c", podutil.Containers, resizedPod.Spec.Containers[0].Resources)
+		},
+		expected:     cm.EffectivePodResources(resizedPod),
+		expectResize: true,
+	}, {
 		name: "V1 checkpoint with explicit pod-level hugepages",
 		setup: func(m *kubeGenericRuntimeManager) error {
 			podLevelResources := cm.EffectivePodResources(pod)

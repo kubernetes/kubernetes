@@ -11508,3 +11508,55 @@ func TestConvertStatusToAPIStatusFirstStartFailurePreservesVolumeMounts(t *testi
 	assert.Equal(t, "registry.k8s.io/example@sha256:abcdef", unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus.Image.ImageRef,
 		"in-spec container must preserve oldStatus VolumeStatus.Image.ImageRef across ContainerStateUnknown")
 }
+
+// TestGenerateAPIPodStatus_NamelessAllocatedEntryPreservesInitStatuses verifies that a completed
+// pod whose allocation entry is a leftover nameless V1-migrated record keeps its full spec and
+// init container statuses when status is recalculated.
+func TestGenerateAPIPodStatus_NamelessAllocatedEntryPreservesInitStatuses(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	tk := newTestKubelet(t, false)
+	defer tk.Cleanup()
+	kl := tk.kubelet
+
+	res := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}}
+	term := func(n string) v1.ContainerStatus {
+		return v1.ContainerStatus{
+			Name:        n,
+			Image:       "i",
+			ContainerID: "test://" + n,
+			State: v1.ContainerState{
+				Terminated: &v1.ContainerStateTerminated{
+					ExitCode:    0,
+					Reason:      "Completed",
+					ContainerID: "test://" + n,
+				},
+			},
+		}
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "u", Name: "p", Namespace: "ns"},
+		Spec: v1.PodSpec{
+			RestartPolicy:  v1.RestartPolicyNever,
+			InitContainers: []v1.Container{{Name: "init", Image: "i"}},
+			Containers:     []v1.Container{{Name: "c", Image: "i", Resources: res}},
+		},
+		Status: v1.PodStatus{
+			Phase:                 v1.PodSucceeded,
+			InitContainerStatuses: []v1.ContainerStatus{term("init")},
+			ContainerStatuses:     []v1.ContainerStatus{term("c")},
+		},
+	}
+
+	require.NoError(t, kl.allocationManager.SetAllocatedPod(tCtx.Logger(), &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "u"},
+		Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "c", Resources: res}}},
+	}))
+	kl.podManager.AddPod(pod)
+	kl.statusManager.SetPodStatus(tCtx.Logger(), pod, pod.Status)
+
+	allocated, _ := kl.allocationManager.GetAllocatedPod(pod)
+	assert.Equal(t, v1.RestartPolicyNever, allocated.Spec.RestartPolicy)
+	st := kl.generateAPIPodStatus(tCtx, allocated, &kubecontainer.PodStatus{ID: "u", Name: "p", Namespace: "ns"}, TerminatedPod)
+	assert.Len(t, st.InitContainerStatuses, 1)
+	assert.Len(t, st.ContainerStatuses, 1)
+}

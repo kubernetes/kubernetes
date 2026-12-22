@@ -69,6 +69,47 @@ func TestInitializeActuatedPodSeedsResources(t *testing.T) {
 	assert.True(t, apiequality.Semantic.DeepEqual(&v1.Container{Name: "sidecar", Resources: resources}, seeded), "%+v", seeded)
 }
 
+// TestInitializeActuatedPod_PreservesNamelessContainerResources verifies that if actuatedState
+// holds a leftover nameless entry with container resources (e.g. from a V1 checkpoint migration),
+// InitializeActuatedPod preserves those recorded resources instead of overwriting them with a
+// pending resize from the allocated pod.
+func TestInitializeActuatedPod_PreservesNamelessContainerResources(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+
+	cpuReq := func(c string) v1.ResourceRequirements {
+		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(c)}}
+	}
+	restartAlways := v1.ContainerRestartPolicyAlways
+
+	// Simulate a nameless V1-migrated actuated entry (all containers stored in Spec.Containers).
+	require.NoError(t, m.actuatedState.SetContainerResources(tCtx.Logger(), "u", "c", podutil.Containers, cpuReq("100m")))
+	require.NoError(t, m.actuatedState.SetContainerResources(tCtx.Logger(), "u", "sidecar", podutil.Containers, cpuReq("50m")))
+
+	allocatedPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "u", Name: "p", Namespace: "ns"},
+		Spec: v1.PodSpec{
+			InitContainers: []v1.Container{{Name: "sidecar", Image: "i", RestartPolicy: &restartAlways, Resources: cpuReq("150m")}},
+			Containers:     []v1.Container{{Name: "c", Image: "i", Resources: cpuReq("200m")}},
+		},
+	}
+
+	m.InitializeActuatedPod(tCtx.Logger(), allocatedPod)
+
+	gotMain, ok := m.actuatedState.GetContainerResources("u", "c")
+	require.True(t, ok)
+	assert.Equal(t, "100m", gotMain.Requests.Cpu().String(), "main container must keep its recorded actuated CPU")
+
+	gotSidecar, ok := m.actuatedState.GetContainerResources("u", "sidecar")
+	require.True(t, ok)
+	assert.Equal(t, "50m", gotSidecar.Requests.Cpu().String(), "sidecar container must keep its recorded actuated CPU")
+
+	actuatedPod, ok := m.actuatedState.GetPod("u")
+	require.True(t, ok)
+	assert.Equal(t, "p", actuatedPod.Name)
+}
+
 // cgroupContainerManager provides pod cgroup configs, which the fake pod container manager lacks,
 // so that pods can be resized.
 type cgroupContainerManager struct {
