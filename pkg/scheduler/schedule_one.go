@@ -266,6 +266,16 @@ func (sched *Scheduler) prepareForBindingCycle(
 
 		return assumedPodInfo, runPermitStatus
 	}
+	if !sched.isDeferredResize(assumedPod) {
+		// From here on, the pod holds its node in memory until it is bound or its binding cycle fails.
+		// Track it for that whole time, so that preemption can tell a victim that is bound
+		// from one that is not bound yet or gave its node back.
+		//
+		// This comes after AddWaitingPod: a preemption that gets in between then finds a waiting pod
+		// that it can reject. In the other order it would cancel an entry that nothing acts on yet,
+		// and the pod would keep its node until its wait on Permit ends.
+		schedFramework.AddPodInPreBind(assumedPod.UID, nil)
+	}
 	if schedFramework.TracksNominationInMemory(assumedPod) && sched.SchedulingQueue != nil {
 		// Reserve and Permit succeeded, which ends the nomination that
 		// AssumeAndReserveInCache kept.
@@ -361,7 +371,7 @@ func (sched *Scheduler) bindingCycle(
 	logger := klog.FromContext(ctx)
 
 	assumedPod := assumedPodInfo.Pod
-	isDeferredResize := sched.inPlacePodVerticalScalingSchedulerPreemptionEnabled && len(assumedPod.Spec.NodeName) > 0 && compresource.IsPodResizeDeferred(assumedPod)
+	isDeferredResize := sched.isDeferredResize(assumedPod)
 
 	var preFlightStatus *fwk.Status
 	if !isDeferredResize && sched.nominatedNodeNameForExpectationEnabled {
@@ -413,14 +423,16 @@ func (sched *Scheduler) bindingCycle(
 		sched.SchedulingQueue.Done(assumedPod.UID)
 	}
 
-	// If we are going to run prebind plugins we put the pod in binding map to optimize preemption.
-	if preFlightStatus.IsSuccess() {
-		var podInPreBindCancel context.CancelCauseFunc
-		ctx, podInPreBindCancel = context.WithCancelCause(ctx)
-		defer podInPreBindCancel(nil)
+	// Let preemption cancel the rest of the binding cycle instead of deleting the pod.
+	// If the pod was preempted since it passed Permit, this cancels ctx right away.
+	var podInPreBindCancel context.CancelCauseFunc
+	ctx, podInPreBindCancel = context.WithCancelCause(ctx)
+	defer podInPreBindCancel(nil)
+	if isDeferredResize {
+		// A deferred resize pod is bound already, so it is only tracked while it is in this binding cycle.
 		defer schedFramework.RemovePodInPreBind(assumedPod.UID)
-		schedFramework.AddPodInPreBind(assumedPod.UID, podInPreBindCancel)
 	}
+	schedFramework.AddPodInPreBind(assumedPod.UID, podInPreBindCancel)
 	// Run "prebind" plugins.
 	if status := schedFramework.RunPreBindPlugins(ctx, state, assumedPod, scheduleResult.SuggestedHost); !status.IsSuccess() {
 		return status
@@ -437,6 +449,8 @@ func (sched *Scheduler) bindingCycle(
 	if status := sched.bind(ctx, schedFramework, assumedPod, scheduleResult.SuggestedHost, state); !status.IsSuccess() {
 		return status
 	}
+	// The pod is bound: preemption has to delete it from now on.
+	schedFramework.RemovePodInPreBind(assumedPod.UID)
 	if isDeferredResize {
 		sched.SchedulingQueue.Done(assumedPod.UID)
 	}
@@ -479,6 +493,13 @@ func (sched *Scheduler) handleBindingCycleError(
 	logger := klog.FromContext(ctx)
 
 	assumedPod := podInfo.Pod
+	isDeferredResize := sched.isDeferredResize(assumedPod)
+	if !isDeferredResize {
+		// The pod gives its node back below. Mark that before it happens: a preemption that
+		// selected the pod as a victim must not delete it anymore. A pod that was marked as
+		// prebound is the exception. It loses its entry, and preemption deletes it as before.
+		fwk.MarkPodBindingFailed(assumedPod.UID, status.AsError())
+	}
 	// trigger un-reserve plugins to clean up state associated with the reserved Pod
 	if forgetErr := sched.algorithm.UnreserveAndForgetFromCache(ctx, state, fwk, podInfo, scheduleResult.SuggestedHost); forgetErr != nil {
 		utilruntime.HandleErrorWithContext(ctx, forgetErr, "ForgetPod failed")
@@ -494,6 +515,14 @@ func (sched *Scheduler) handleBindingCycleError(
 		} else {
 			sched.SchedulingQueue.MoveAllToActiveOrBackoffQueue(logger, framework.EventAssignedPodDelete, assumedPod, nil, nil)
 		}
+	}
+
+	if !isDeferredResize && fwk.GetPodInPreBind(assumedPod.UID) != nil && !isPendingInInformerCache(fwk, assumedPod) {
+		// The canceled entry is only right for a pod that is pending. If this pod was deleted, or was
+		// bound after all (for example, the bind call timed out but went through), the event handler
+		// of that change may have run before the entry was canceled above, so remove the entry here.
+		// If the pod still is pending here, that event handler runs later and removes the entry.
+		fwk.RemovePodInPreBind(assumedPod.UID)
 	}
 
 	if errors.Is(status.AsError(), framework.ErrStalePodGeneration) {
@@ -512,6 +541,18 @@ func (sched *Scheduler) handleBindingCycleError(
 	}
 
 	sched.FailureHandler(ctx, fwk, podInfo, status, clearNominatedNode, start)
+}
+
+// isDeferredResize returns true if the pod is a bound pod that goes through the scheduler for a deferred resize.
+func (sched *Scheduler) isDeferredResize(pod *v1.Pod) bool {
+	return sched.inPlacePodVerticalScalingSchedulerPreemptionEnabled && len(pod.Spec.NodeName) > 0 && compresource.IsPodResizeDeferred(pod)
+}
+
+// isPendingInInformerCache returns true if the pod exists in the informer cache and is not assigned to a node.
+func isPendingInInformerCache(fwk framework.Framework, pod *v1.Pod) bool {
+	informerFactory := fwk.SharedInformerFactory()
+	cachedPod, err := informerFactory.Core().V1().Pods().Lister().Pods(pod.Namespace).Get(pod.Name)
+	return err == nil && cachedPod.UID == pod.UID && len(cachedPod.Spec.NodeName) == 0
 }
 
 // getDifferentUIDPreCheck is a PreEnqueueCheck function that selects only entities

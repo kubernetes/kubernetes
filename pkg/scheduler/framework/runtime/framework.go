@@ -2574,12 +2574,14 @@ func (f *frameworkImpl) RejectWaitingPod(uid types.UID) bool {
 	return false
 }
 
-// AddPodInPreBind adds a pod to the pods in preBind list.
+// AddPodInPreBind starts tracking a pod that got a node when cancel is nil.
+// Otherwise it attaches cancel to the pod's entry, adding one if needed.
 func (f *frameworkImpl) AddPodInPreBind(uid types.UID, cancel context.CancelCauseFunc) {
 	f.podsInPreBind.add(uid, cancel)
 }
 
-// GetPodInPreBind returns a pod that is in the binding cycle but before it is bound given its UID.
+// GetPodInPreBind returns the entry of a pod that got a node and is not bound, given its UID.
+// A pod whose binding cycle failed before it was marked as prebound keeps a canceled entry while it is pending.
 func (f *frameworkImpl) GetPodInPreBind(uid types.UID) fwk.PodInPreBind {
 	if bp := f.podsInPreBind.get(uid); bp != nil {
 		return bp
@@ -2590,6 +2592,12 @@ func (f *frameworkImpl) GetPodInPreBind(uid types.UID) fwk.PodInPreBind {
 // RemovePodInPreBind removes a pod from the pods in preBind list.
 func (f *frameworkImpl) RemovePodInPreBind(uid types.UID) {
 	f.podsInPreBind.remove(uid)
+}
+
+// MarkPodBindingFailed marks the pod's binding attempt as failed before its assumption is released.
+// It cancels a non-prebound entry, or removes the entry if the pod was marked as prebound.
+func (f *frameworkImpl) MarkPodBindingFailed(uid types.UID, cause error) {
+	f.podsInPreBind.fail(uid, cause)
 }
 
 // HasFilterPlugins returns true if at least one filter plugin is defined.
