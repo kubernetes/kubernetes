@@ -842,6 +842,13 @@ const (
 	// Enables the DeclaredFeatures API in the NodeStatus, populated by the Kubelet. Also enables the scheduler filter using DeclaredFeatures.
 	NodeDeclaredFeatures featuregate.Feature = "NodeDeclaredFeatures"
 
+	// owner: @kubernetes/sig-node
+	//
+	// Enables the SysctlAllowlist API in NodeStatus, populated by the Kubelet.
+	// Also enables the scheduler filter that matches pod sysctls against the
+	// node's allowlist.
+	NodeSysctlAllowlist featuregate.Feature = "NodeSysctlAllowlist"
+
 	// owner: @kerthcet
 	// kep: https://kep.k8s.io/3094
 	//
@@ -1919,6 +1926,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.35"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.Beta},
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
+	},
+
+	NodeSysctlAllowlist: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	NodeInclusionPolicyInPodTopologySpread: {

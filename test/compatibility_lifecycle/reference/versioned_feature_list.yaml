@@ -1496,6 +1496,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "1.38"
+- name: NodeSysctlAllowlist
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "1.38"
 - name: NominatedNodeNameForExpectation
   versionedSpecs:
   - default: false

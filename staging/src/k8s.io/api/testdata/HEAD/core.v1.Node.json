@@ -181,6 +181,9 @@
     },
     "declaredFeatures": [
       "declaredFeaturesValue"
+    ],
+    "sysctlAllowlist": [
+      "sysctlAllowlistValue"
     ]
   }
 }

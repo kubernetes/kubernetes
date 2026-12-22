@@ -17,8 +17,6 @@ limitations under the License.
 package validation
 
 import (
-	"regexp"
-
 	policyapiv1beta1 "k8s.io/api/policy/v1beta1"
 	unversionedvalidation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -27,6 +25,7 @@ import (
 	appsvalidation "k8s.io/kubernetes/pkg/apis/apps/validation"
 	apivalidation "k8s.io/kubernetes/pkg/apis/core/validation"
 	"k8s.io/kubernetes/pkg/apis/policy"
+	sysctlutil "k8s.io/kubernetes/pkg/util/sysctl"
 )
 
 var supportedUnhealthyPodEvictionPolicies = sets.NewString(
@@ -92,12 +91,8 @@ func ValidatePodDisruptionBudgetStatusUpdate(status, oldStatus policy.PodDisrupt
 	return allErrs
 }
 
-const sysctlPatternSegmentFmt string = "([a-z0-9][-_a-z0-9]*)?[a-z0-9*]"
-
 // SysctlContainSlashPatternFmt is a regex that contains a slash used for matching valid sysctl patterns.
-const SysctlContainSlashPatternFmt string = "(" + apivalidation.SysctlSegmentFmt + "[\\./])*" + sysctlPatternSegmentFmt
-
-var sysctlContainSlashPatternRegexp = regexp.MustCompile("^" + SysctlContainSlashPatternFmt + "$")
+const SysctlContainSlashPatternFmt string = sysctlutil.ContainSlashPatternFmt
 
 // IsValidSysctlPattern checks if name is a valid sysctl pattern.
 // i.e. matches sysctlContainSlashPatternRegexp.
@@ -106,8 +101,5 @@ var sysctlContainSlashPatternRegexp = regexp.MustCompile("^" + SysctlContainSlas
 //	https://man7.org/linux/man-pages/man8/sysctl.8.html
 //	https://man7.org/linux/man-pages/man5/sysctl.d.5.html
 func IsValidSysctlPattern(name string) bool {
-	if len(name) > apivalidation.SysctlMaxLength {
-		return false
-	}
-	return sysctlContainSlashPatternRegexp.MatchString(name)
+	return sysctlutil.IsValidPattern(name)
 }

@@ -53,6 +53,7 @@ type Features struct {
 	EnablePodLevelResourcesFixInitContainerLimits      bool
 	EnableStorageCapacityScoring                       bool
 	EnableNodeDeclaredFeatures                         bool
+	EnableNodeSysctlAllowlist                          bool
 	EnableGenericWorkload                              bool
 	EnableTaintTolerationComparisonOperators           bool
 	EnableInPlacePodLevelResourcesVerticalScaling      bool
@@ -93,6 +94,7 @@ func NewSchedulerFeaturesFromGates(featureGate featuregate.FeatureGate) Features
 		EnableDRAPreemption:                                featureGate.Enabled(features.DRAPreemption),
 		EnableStorageCapacityScoring:                       featureGate.Enabled(features.StorageCapacityScoring),
 		EnableNodeDeclaredFeatures:                         featureGate.Enabled(features.NodeDeclaredFeatures),
+		EnableNodeSysctlAllowlist:                          featureGate.Enabled(features.NodeSysctlAllowlist),
 		EnableGenericWorkload:                              featureGate.Enabled(features.GenericWorkload),
 		EnableTaintTolerationComparisonOperators:           featureGate.Enabled(features.TaintTolerationComparisonOperators),
 		EnableInPlacePodLevelResourcesVerticalScaling:      featureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling),

@@ -70,6 +70,9 @@ type NodeStatusApplyConfiguration struct {
 	Features *NodeFeaturesApplyConfiguration `json:"features,omitempty"`
 	// DeclaredFeatures represents the features related to feature gates that are declared by the node.
 	DeclaredFeatures []string `json:"declaredFeatures,omitempty"`
+	// SysctlAllowlist is the allowlist of sysctls and sysctl patterns supported by the node.
+	// The kubelet populates this field based on its configuration.
+	SysctlAllowlist []string `json:"sysctlAllowlist,omitempty"`
 }
 
 // NodeStatusApplyConfiguration constructs a declarative configuration of the NodeStatus type for use with
@@ -215,6 +218,16 @@ func (b *NodeStatusApplyConfiguration) WithFeatures(value *NodeFeaturesApplyConf
 func (b *NodeStatusApplyConfiguration) WithDeclaredFeatures(values ...string) *NodeStatusApplyConfiguration {
 	for i := range values {
 		b.DeclaredFeatures = append(b.DeclaredFeatures, values[i])
+	}
+	return b
+}
+
+// WithSysctlAllowlist adds the given value to the SysctlAllowlist field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the SysctlAllowlist field.
+func (b *NodeStatusApplyConfiguration) WithSysctlAllowlist(values ...string) *NodeStatusApplyConfiguration {
+	for i := range values {
+		b.SysctlAllowlist = append(b.SysctlAllowlist, values[i])
 	}
 	return b
 }
