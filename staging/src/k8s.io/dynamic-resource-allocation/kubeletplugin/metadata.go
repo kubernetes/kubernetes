@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
 
@@ -232,6 +233,7 @@ func (w *metadataWriter) updateRequestMetadata(
 
 	generation := prev.Generation + 1
 	dm := w.buildDeviceMetadata(ref, generation, requestName, devices)
+	keepCDIDeviceIDs(dm, prev)
 
 	data, err := w.encodeMetadataStream(dm)
 	if err != nil {
@@ -243,6 +245,30 @@ func (w *metadataWriter) updateRequestMetadata(
 	}
 
 	return nil
+}
+
+// keepCDIDeviceIDs copies CDI device IDs from the previous metadata into
+// devices that have none. Drivers that update the metadata later, for example
+// with network data after CNI, usually don't repeat the IDs they returned when
+// the claim was prepared, and those IDs are still valid.
+func keepCDIDeviceIDs(dm, prev *metadata.DeviceMetadata) {
+	type key struct{ pool, name string }
+	old := map[key][]string{}
+	for _, req := range prev.Requests {
+		for _, dev := range req.Devices {
+			if len(dev.CDIDeviceIDs) > 0 {
+				old[key{dev.Pool, dev.Name}] = dev.CDIDeviceIDs
+			}
+		}
+	}
+	for i := range dm.Requests {
+		for j := range dm.Requests[i].Devices {
+			dev := &dm.Requests[i].Devices[j]
+			if len(dev.CDIDeviceIDs) == 0 {
+				dev.CDIDeviceIDs = slices.Clone(old[key{dev.Pool, dev.Name}])
+			}
+		}
+	}
 }
 
 // writeMetadataFile writes a single metadata file for one request in a claim.
@@ -287,9 +313,10 @@ func (w *metadataWriter) buildDeviceMetadata(
 	metadataDevices := make([]metadata.Device, 0, len(devices))
 	for _, dev := range devices {
 		d := metadata.Device{
-			Driver: w.driverName,
-			Pool:   dev.PoolName,
-			Name:   dev.DeviceName,
+			Driver:       w.driverName,
+			Pool:         dev.PoolName,
+			Name:         dev.DeviceName,
+			CDIDeviceIDs: slices.Clone(dev.CDIDeviceIDs),
 		}
 		if dev.Metadata != nil {
 			if dev.Metadata.Attributes != nil {
