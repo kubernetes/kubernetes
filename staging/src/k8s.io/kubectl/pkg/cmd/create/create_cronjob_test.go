@@ -17,12 +17,16 @@ limitations under the License.
 package create
 
 import (
+	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
+	restclient "k8s.io/client-go/rest"
+	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
 )
 
 func TestCreateCronJob(t *testing.T) {
@@ -114,6 +118,39 @@ func TestCreateCronJob(t *testing.T) {
 			cronjob := o.createCronJob()
 			if !apiequality.Semantic.DeepEqual(cronjob, tc.expected) {
 				t.Errorf("expected:\n%#v\ngot:\n%#v", tc.expected, cronjob)
+			}
+		})
+	}
+}
+
+func TestCreateCronJobCompleteRejectsEmptyRequiredValues(t *testing.T) {
+	tests := []struct {
+		name     string
+		image    string
+		schedule string
+		wantFlag string
+	}{
+		{name: "empty image", schedule: "0/5 * * * ?", wantFlag: "--image"},
+		{name: "empty schedule", image: "busybox", wantFlag: "--schedule"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			t.Cleanup(tf.Cleanup)
+			tf.ClientConfigVal = &restclient.Config{}
+
+			streams, _, _, _ := genericiooptions.NewTestIOStreams()
+			cmd := NewCmdCreateCronJob(tf, streams)
+			if err := cmd.ParseFlags([]string{"--image=" + tt.image, "--schedule=" + tt.schedule, "--dry-run=client", "test-job"}); err != nil {
+				t.Fatal(err)
+			}
+			opts := NewCreateCronJobOptions(streams)
+			opts.Image = tt.image
+			opts.Schedule = tt.schedule
+
+			err := opts.Complete(tf, cmd, cmd.Flags().Args())
+			if err == nil || !strings.Contains(err.Error(), tt.wantFlag) {
+				t.Fatalf("expected an error about %s, got %v", tt.wantFlag, err)
 			}
 		})
 	}

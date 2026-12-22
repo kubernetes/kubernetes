@@ -118,6 +118,12 @@ func (o *CreateCronJobOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, a
 	if err != nil {
 		return err
 	}
+	if o.Image == "" {
+		return fmt.Errorf("--image must not be empty")
+	}
+	if o.Schedule == "" {
+		return fmt.Errorf("--schedule must not be empty")
+	}
 	o.Name = name
 	if len(args) > 1 {
 		o.Command = args[1:]
