@@ -432,7 +432,12 @@ type Stats struct {
 	ObjectCount int64
 	// EstimatedAverageObjectSizeBytes informs about size of objects stored in the storage, based on size of serialized values.
 	// Value is an estimate, meaning it doesn't need to provide accurate nor consistent.
+	// It is only meaningful when SizeEstimationEnabled is true.
 	EstimatedAverageObjectSizeBytes int64
+	// SizeEstimationEnabled reports whether the storage estimates the size of the stored objects.
+	// It is false for a storage that has no size estimator, for example a resource without a watch cache,
+	// where EstimatedAverageObjectSizeBytes carries no information and no size can be reported.
+	SizeEstimationEnabled bool
 }
 
 func PrepareKey(resourcePrefix, key string, recursive bool) (string, error) {

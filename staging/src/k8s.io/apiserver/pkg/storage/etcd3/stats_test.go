@@ -49,6 +49,18 @@ func TestStatsCachePrefix(t *testing.T) {
 	}
 }
 
+func TestStatsReportsSizeEstimationEnabled(t *testing.T) {
+	estimator := newResourceSizeEstimator("/prefix", func(context.Context) ([]string, error) {
+		return []string{"/prefix/foo"}, nil
+	})
+	t.Cleanup(estimator.Close)
+
+	stats, err := estimator.Stats(t.Context())
+	require.NoError(t, err)
+	assert.True(t, stats.SizeEstimationEnabled, "a storage with a size estimator must report that it estimates sizes")
+	assert.Equal(t, int64(1), stats.ObjectCount)
+}
+
 func TestStatsCache(t *testing.T) {
 	ctx := t.Context()
 	store := newResourceSizeEstimator("/prefix", func(ctx context.Context) ([]string, error) { return []string{}, nil })
