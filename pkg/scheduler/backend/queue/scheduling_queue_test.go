@@ -53,6 +53,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/schedulinggates"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
+	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
 	testingclock "k8s.io/utils/clock/testing"
 )
 
@@ -7034,19 +7035,6 @@ func Test_isPodWorthRequeuing(t *testing.T) {
 	}
 }
 
-func makeQueuedPodGroup(namespace, pgName string, podInfos ...*framework.QueuedPodInfo) *framework.QueuedPodGroupInfo {
-	pg := st.MakePodGroup().Namespace(namespace).Name(pgName).Obj()
-	pgqi := &framework.QueuedPodGroupInfo{
-		PodGroupInfo: &framework.PodGroupInfo{
-			GenericPodGroup: fwk.NewGenericPodGroup(pg),
-		},
-	}
-	for _, pInfo := range podInfos {
-		pgqi.AddPod(pInfo)
-	}
-	return pgqi
-}
-
 func Test_isEntityWorthRequeuing(t *testing.T) {
 	var evaluatedPods []string
 	queueHintReturnQueue := func(_ klog.Logger, pod *v1.Pod, _, _ any) (fwk.QueueingHint, error) {
@@ -7057,6 +7045,8 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 		evaluatedPods = append(evaluatedPods, pod.Name)
 		return fwk.QueueSkip, nil
 	}
+
+	pg1 := st.MakePodGroup().Name("pg1").Namespace("ns1").Obj()
 
 	tests := []struct {
 		name            string
@@ -7150,7 +7140,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginA"),
@@ -7175,7 +7165,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginSkip"),
@@ -7203,7 +7193,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginSkip"),
@@ -7228,7 +7218,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginUnsched"),
@@ -7253,7 +7243,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginUnsched"),
@@ -7277,7 +7267,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:        mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					PendingPlugins: sets.New("pluginPending"),
@@ -7301,7 +7291,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:        mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					PendingPlugins: sets.New("pluginSkip"),
@@ -7327,7 +7317,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo: mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 				},
@@ -7350,7 +7340,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo: mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 				},
@@ -7376,7 +7366,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				setQueuedPodInfoGated(&framework.QueuedPodInfo{
 					PodInfo: mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 				}, "pluginGate", []fwk.ClusterEvent{nodeAdd}),
@@ -7404,7 +7394,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:        mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					PendingPlugins: sets.New("pluginPending"),
@@ -7428,7 +7418,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo: mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 				},
@@ -7453,7 +7443,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginSkip"),
@@ -7480,7 +7470,7 @@ func Test_isEntityWorthRequeuing(t *testing.T) {
 					},
 				},
 			},
-			entity: makeQueuedPodGroup("ns1", "pg1",
+			entity: tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pg1),
 				&framework.QueuedPodInfo{
 					PodInfo:              mustNewPodInfo(st.MakePod().Name("p1").Namespace("ns1").PodGroupName("pg1").Obj()),
 					UnschedulablePlugins: sets.New("pluginSkip"),
@@ -11507,38 +11497,21 @@ func putPodToUnschedulable(t *testing.T, ctx context.Context, q *PriorityQueue, 
 // newQueuedPodGroupInfoForLookup builds a QueuedPodGroupInfo object for a lookup in the queue.
 func newQueuedPodGroupInfoForLookup(namespace, name string, entityType fwk.EntityKeyType) *framework.QueuedPodGroupInfo {
 	if entityType == fwk.CompositePodGroupKeyType {
-		return &framework.QueuedPodGroupInfo{
-			PodGroupInfo: &framework.PodGroupInfo{
-				GenericPodGroup: fwk.NewGenericCompositePodGroup(st.MakeCompositePodGroup().Namespace(namespace).Name(name).Obj()),
-			},
-		}
+		return tf.NewQueuedPodGroupInfo(tf.NewCompositePodGroupInfo(st.MakeCompositePodGroup().Namespace(namespace).Name(name).Obj()))
 	}
-	return &framework.QueuedPodGroupInfo{
-		PodGroupInfo: &framework.PodGroupInfo{
-			GenericPodGroup: fwk.NewGenericPodGroup(st.MakePodGroup().Namespace(namespace).Name(name).Obj()),
-		},
-	}
+	return tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(st.MakePodGroup().Namespace(namespace).Name(name).Obj()))
 }
 
 func newSingleLevelPodGroupInfo(podInfo *framework.QueuedPodInfo, podGroup *schedulingv1beta1.PodGroup) *framework.QueuedPodGroupInfo {
-	pgName := *podInfo.Pod.Spec.SchedulingGroup.PodGroupName
 	pgObj := podGroup
 	if pgObj == nil {
-		pgObj = &schedulingv1beta1.PodGroup{
-			Namespace: podInfo.Pod.Namespace,
-			Name:      pgName,
-		}
+		pgObj = st.MakePodGroup().Namespace(podInfo.Pod.Namespace).Name(*podInfo.Pod.Spec.SchedulingGroup.PodGroupName).Obj()
 	}
-	pgqi := &framework.QueuedPodGroupInfo{
-		PodGroupInfo: &framework.PodGroupInfo{
-			GenericPodGroup: fwk.NewGenericPodGroup(pgObj),
-		},
-		QueueingParams: framework.QueueingParams{
-			Timestamp:               podInfo.Timestamp,
-			InitialAttemptTimestamp: podInfo.InitialAttemptTimestamp,
-		},
+	pgqi := tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pgObj), podInfo)
+	pgqi.QueueingParams = framework.QueueingParams{
+		Timestamp:               podInfo.Timestamp,
+		InitialAttemptTimestamp: podInfo.InitialAttemptTimestamp,
 	}
-	pgqi.AddPod(podInfo)
 	return pgqi
 }
 

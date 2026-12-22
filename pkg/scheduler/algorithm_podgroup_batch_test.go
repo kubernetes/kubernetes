@@ -193,7 +193,7 @@ func (h *podGroupBatchHarness) setupHierarchy(
 			qInfo.PodSignature = sigByPod[pod.Name]
 			qInfos = append(qInfos, qInfo)
 		}
-		root = newQueuedPodGroupInfo(&framework.PodGroupInfo{GenericPodGroup: fwk.NewGenericPodGroup(pgs[0])}, qInfos...)
+		root = tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pgs[0]), qInfos...)
 	}
 
 	h.updateSnapshot()
