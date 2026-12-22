@@ -732,6 +732,166 @@ func TestPickBestStrategy(t *testing.T) {
 			wantStrategy: "",
 			wantError:    true,
 		},
+		{
+			name: "conflicting strategies at older binary version, newest candidate last, should resolve",
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate1",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.31.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate2",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.31.0",
+						Strategy:      v1.CoordinatedLeaseStrategy("foo.com/bar"),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate3",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+			},
+			wantStrategy: v1.OldestEmulationVersion,
+			wantError:    false,
+		},
+		{
+			name: "conflicting strategies at newest binary version, older candidate first, should fail",
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate1",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.31.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate2",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate3",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.CoordinatedLeaseStrategy("foo.com/bar"),
+					},
+				},
+			},
+			wantStrategy: "",
+			wantError:    true,
+		},
+		{
+			name: "conflicting strategies at newest binary version, older candidate last, should fail",
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate1",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate2",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.CoordinatedLeaseStrategy("foo.com/bar"),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate3",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.31.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+			},
+			wantStrategy: "",
+			wantError:    true,
+		},
+		{
+			name: "differing strategy at older binary version, newest candidates agree, should resolve",
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate1",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.31.0",
+						Strategy:      v1.CoordinatedLeaseStrategy("foo.com/bar"),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate2",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "candidate3",
+						Namespace: "default",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:     "component-A",
+						BinaryVersion: "1.32.0",
+						Strategy:      v1.OldestEmulationVersion,
+					},
+				},
+			},
+			wantStrategy: v1.OldestEmulationVersion,
+			wantError:    false,
+		},
 	}
 
 	for _, tc := range tests {

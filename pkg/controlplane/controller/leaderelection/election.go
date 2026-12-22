@@ -48,6 +48,7 @@ func pickBestStrategy(candidates []*v1beta1.LeaseCandidate) (v1.CoordinatedLease
 	strategy := candidates[0].Spec.Strategy
 	highestBV := getBinaryVersionOrZero(candidates[0])
 
+	var conflict error
 	for _, c := range candidates[1:] {
 		binVersion := getBinaryVersionOrZero(c)
 		result := highestBV.Compare(binVersion)
@@ -55,9 +56,13 @@ func pickBestStrategy(candidates []*v1beta1.LeaseCandidate) (v1.CoordinatedLease
 			strategy = c.Spec.Strategy
 			highestBV = binVersion
 			candidateName = c.Name
-		} else if result == 0 && c.Spec.Strategy != strategy {
-			return nilStrategy, fmt.Errorf("candidates %q, %q at same binary version but received differing strategies %s, %s", candidateName, c.Name, strategy, c.Spec.Strategy)
+			conflict = nil
+		} else if result == 0 && c.Spec.Strategy != strategy && conflict == nil {
+			conflict = fmt.Errorf("candidates %q, %q at same binary version but received differing strategies %s, %s", candidateName, c.Name, strategy, c.Spec.Strategy)
 		}
+	}
+	if conflict != nil {
+		return nilStrategy, conflict
 	}
 	return strategy, nil
 }
