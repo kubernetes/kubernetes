@@ -25,6 +25,7 @@ import (
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/rest/fake"
+	cmddelete "k8s.io/kubectl/pkg/cmd/delete"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
 	"k8s.io/kubectl/pkg/scheme"
 )
@@ -246,5 +247,36 @@ func TestForceReplaceObjectNotFound(t *testing.T) {
 
 	if buf.String() != "replicationcontroller/rc1\n" {
 		t.Errorf("unexpected output: %s", buf.String())
+	}
+}
+
+func TestValidateForceSubresource(t *testing.T) {
+	tests := []struct {
+		name        string
+		force       bool
+		subresource string
+		wantErr     string
+	}{
+		{name: "force", force: true},
+		{name: "subresource", subresource: "status"},
+		{name: "force with subresource", force: true, subresource: "status", wantErr: "--force and --subresource are mutually exclusive"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := NewReplaceOptions(genericiooptions.NewTestIOStreamsDiscard())
+			o.Subresource = tc.subresource
+			o.DeleteOptions = &cmddelete.DeleteOptions{
+				ForceDeletion:   tc.force,
+				GracePeriod:     -1,
+				FilenameOptions: resource.FilenameOptions{Filenames: []string{"object.json"}},
+			}
+			var got string
+			if err := o.Validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tc.wantErr {
+				t.Errorf("expected error %q, got %q", tc.wantErr, got)
+			}
+		})
 	}
 }

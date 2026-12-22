@@ -597,6 +597,10 @@ run_pod_tests() {
   output_message=$(! kubectl replace "${kube_flags[@]}" --timeout=1s -f /tmp/tmp-valid-pod.json 2>&1)
   kube::test::if_has_string "${output_message}" '\-\-timeout must have \-\-force specified'
 
+  ## check replace --force can't be used with --subresource
+  output_message=$(! kubectl replace "${kube_flags[@]}" --force --subresource=status -f /tmp/tmp-valid-pod.json 2>&1)
+  kube::test::if_has_string "${output_message}" '\-\-force and \-\-subresource are mutually exclusive'
+
   #cleaning
   rm /tmp/tmp-valid-pod.json
 

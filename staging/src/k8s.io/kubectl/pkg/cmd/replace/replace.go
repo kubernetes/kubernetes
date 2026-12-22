@@ -225,6 +225,11 @@ func (o *ReplaceOptions) Validate() error {
 		return fmt.Errorf("--dry-run can not be used when --force is set")
 	}
 
+	// --force deletes and recreates the whole object, which can't be limited to a subresource.
+	if o.DeleteOptions.ForceDeletion && len(o.Subresource) > 0 {
+		return fmt.Errorf("--force and --subresource are mutually exclusive")
+	}
+
 	if cmdutil.IsFilenameSliceEmpty(o.DeleteOptions.FilenameOptions.Filenames, o.DeleteOptions.FilenameOptions.Kustomize) {
 		return fmt.Errorf("must specify --filename to replace")
 	}
