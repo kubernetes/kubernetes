@@ -18,6 +18,7 @@ package framework
 
 import (
 	"container/heap"
+	"math/rand"
 
 	fwk "k8s.io/kube-scheduler/framework"
 )
@@ -28,8 +29,14 @@ type sortedNodeScores struct {
 	nodes nodeScoreHeap
 }
 
-// NewSortedScoredNodes creates a SortedScoredNodes backed by a max-heap keyed on TotalScore.
+// NewSortedScoredNodes creates a SortedScoredNodes backed by a max-heap keyed on TotalScore,
+// breaking ties uniformly at random. It reorders nodeScoreList in place.
 func NewSortedScoredNodes(nodeScoreList []fwk.NodePluginScores) SortedScoredNodes {
+	// Because nodeScoreHeap only compares TotalScore, shuffling beforehand ensures
+	// each equal-score tier is popped in a uniformly random order without extra allocations.
+	rand.Shuffle(len(nodeScoreList), func(i, j int) {
+		nodeScoreList[i], nodeScoreList[j] = nodeScoreList[j], nodeScoreList[i]
+	})
 	var h nodeScoreHeap = nodeScoreList
 	heap.Init(&h)
 	return &sortedNodeScores{nodes: h}
@@ -59,8 +66,7 @@ var _ heap.Interface = &nodeScoreHeap{}
 
 func (h nodeScoreHeap) Len() int { return len(h) }
 func (h nodeScoreHeap) Less(i, j int) bool {
-	return (h[i].TotalScore > h[j].TotalScore ||
-		(h[i].TotalScore == h[j].TotalScore && h[i].Randomizer > h[j].Randomizer))
+	return h[i].TotalScore > h[j].TotalScore
 }
 func (h nodeScoreHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 

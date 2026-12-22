@@ -941,12 +941,9 @@ func TestBatchRescoreTieBreak(t *testing.T) {
 	sig := fwk.PodSignature("sig")
 	batch := newOpportunisticBatch(testFwk, false, time.Minute)
 
-	// Seed cached nodes with Randomizer=1 so this catches both leaving the
-	// rescored node at 0 (n3 is starved after n1 and n2 are popped) and
-	// re-rolling only the rescored or zero-valued nodes (n3 always wins).
 	otherNodes := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
-		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}, Randomizer: 1},
-		{Name: "n2", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}, Randomizer: 1},
+		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}},
+		{Name: "n2", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}},
 	})
 	batch.StoreScheduleResults(ctx, sig, "", "n3", otherNodes, 1)
 
