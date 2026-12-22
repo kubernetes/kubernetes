@@ -120,7 +120,7 @@ func recycleSlices(slices *slicesByAction) {
 // removeSlice removes an EndpointSlice from a list of EndpointSlices.
 func removeSlice(slices []*discovery.EndpointSlice, sliceToRemove *discovery.EndpointSlice) []*discovery.EndpointSlice {
 	for i, slice := range slices {
-		if slice.Name == sliceToRemove.Name {
+		if slice == sliceToRemove {
 			return append(slices[:i], slices[i+1:]...)
 		}
 	}
