@@ -8034,6 +8034,71 @@ func TestInitializeActuatedPod_PreservesActuatedVolumes(t *testing.T) {
 	require.False(t, m.actuatedState.HasPod(pod.UID))
 }
 
+func TestInitializeActuatedPod_PreservesResizedEmptyDirVolumeLimit(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
+
+	makePod := func(limit string) *v1.Pod {
+		q := resource.MustParse(limit)
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       "pod-uid-resize",
+				Name:      "pod1",
+				Namespace: "ns1",
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{Name: "c1", Image: "busybox"}},
+				Volumes: []v1.Volume{{
+					Name: "mem-vol",
+					VolumeSource: v1.VolumeSource{
+						EmptyDir: &v1.EmptyDirVolumeSource{
+							Medium:    v1.StorageMediumMemory,
+							SizeLimit: &q,
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	for _, withPodLevelUpdate := range []bool{false, true} {
+		name := "without pod-level update"
+		if withPodLevelUpdate {
+			name = "with pod-level update"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, _, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			m.runtimeHelper = &containertest.FakeRuntimeHelper{
+				EffectiveEphemeralVolumeLimitFunc: fakeEffectiveEphemeralVolumeLimit,
+			}
+
+			before := makePod("64Mi")
+			after := makePod("128Mi")
+
+			if withPodLevelUpdate {
+				require.NoError(t, m.UpdateActuatedPodLevelResources(tCtx.Logger(), before))
+			}
+			// Simulate VolumeManager mounting the memory-backed emptyDir at 64Mi while another
+			// volume still blocks startup before InitializeActuatedPod runs.
+			require.NoError(t, m.actuatedState.SetPodVolume(tCtx.Logger(), before.UID, before.Spec.Volumes[0]))
+
+			// Pod is resized to 128Mi before the blocking volume becomes ready and InitializeActuatedPod runs.
+			m.InitializeActuatedPod(tCtx.Logger(), after)
+
+			gotLimit, ok := m.actuatedState.GetEmptyDirVolumeLimit(after.UID, "mem-vol")
+			require.True(t, ok)
+			expectedLimit := resource.MustParse("64Mi")
+			assert.True(t, expectedLimit.Equal(*gotLimit), "expected recorded limit %s, got %s", expectedLimit.String(), gotLimit.String())
+
+			changes := &podActions{}
+			m.computeVolumeResizeAction(tCtx, after, changes)
+			assert.Len(t, changes.VolumesToUpsize, 1, "volume upsize should remain queued")
+			assert.True(t, m.isMemoryBackedVolumeResizeInProgress(after), "volume resize should be reported as in progress")
+		})
+	}
+}
+
 func TestRemovedContainersToPrune(t *testing.T) {
 	now := time.Now()
 	pod := &v1.Pod{Spec: v1.PodSpec{
@@ -8241,6 +8306,27 @@ func TestInitializeActuatedPodLevelResources(t *testing.T) {
 			assert.Equal(t, expectResize, m.isPodLevelResourcesResizeInProgress(pod, podStatus), "pod cgroup resize in progress")
 		})
 	}
+
+	// A memory-backed emptyDir limit recorded in a V1 checkpoint stays actuated until the pending
+	// pod-level memory resize shrinks it.
+	t.Run("V1 checkpoint with a pending pod-level memory resize and a memory-backed emptyDir", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
+		_, _, m, err := createTestRuntimeManager(tCtx)
+		require.NoError(t, err)
+		m.runtimeHelper = &containertest.FakeRuntimeHelper{EffectiveEphemeralVolumeLimitFunc: fakeEffectiveEphemeralVolumeLimit}
+		vol := v1.Volume{Name: "vol", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{Medium: v1.StorageMediumMemory}}}
+		podWithVolume := pod.DeepCopy()
+		podWithVolume.Spec.Volumes = []v1.Volume{vol}
+		podWithVolume.Spec.Resources = &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("200Mi")}}
+		actuatedLimit := resource.MustParse("500Mi")
+		require.NoError(t, m.actuatedState.SetPodLevelResources(logger, pod.UID, &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: actuatedLimit}}))
+		require.NoError(t, m.actuatedState.SetEmptyDirVolumeLimit(logger, pod.UID, vol.Name, &v1.EmptyDirVolumeSource{Medium: v1.StorageMediumMemory, SizeLimit: &actuatedLimit}))
+
+		m.InitializeActuatedPod(logger, podWithVolume)
+		got, ok := m.actuatedState.GetEmptyDirVolumeLimit(pod.UID, vol.Name)
+		require.True(t, ok)
+		assert.True(t, actuatedLimit.Equal(*got), "want %v, got %v", actuatedLimit, got)
+	})
 }
 
 // TestDoPodResizeAction_PodCgroupReconciliation checks that the actuated pod-level resources track

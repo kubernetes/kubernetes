@@ -973,7 +973,7 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) && hasPod {
 		for _, vol := range stored.Spec.Volumes {
-			if !allocation.VolHasMemoryBackedEmptyDir(&vol) {
+			if !allocation.VolHasMemoryBackedEmptyDir(&vol) || vol.EmptyDir.SizeLimit != nil {
 				continue
 			}
 			effectiveLimit, err := m.runtimeHelper.EffectiveEphemeralVolumeLimit(&actuatedPod, vol.Name)
@@ -981,7 +981,7 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 				logger.Error(err, "Failed to calculate effective emptyDir volume limit", "pod", klog.KObj(&actuatedPod), "volume", vol.Name)
 				continue
 			}
-			if vol.EmptyDir.SizeLimit != nil && effectiveLimit != nil && vol.EmptyDir.SizeLimit.Equal(*effectiveLimit) {
+			if effectiveLimit == nil {
 				continue
 			}
 			actuatedEmptyDir := &v1.EmptyDirVolumeSource{
