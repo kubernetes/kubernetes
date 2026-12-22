@@ -4020,7 +4020,7 @@ func validateContainerCommon(ctr *core.Container, volumes map[string]core.Volume
 	switch ctr.TerminationMessagePolicy {
 	case core.TerminationMessageReadFile, core.TerminationMessageFallbackToLogsOnError:
 	case "":
-		allErrs = append(allErrs, field.Required(path.Child("terminationMessagePolicy"), ""))
+		allErrs = append(allErrs, field.Required(path.Child("terminationMessagePolicy"), "").MarkCoveredByDeclarative())
 	default:
 		supported := []core.TerminationMessagePolicy{
 			core.TerminationMessageReadFile,

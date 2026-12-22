@@ -3411,6 +3411,7 @@ type Container struct {
 	// Defaults to File.
 	// Cannot be updated.
 	// +optional
+	// +k8s:alpha(since: "1.38")=+k8s:required
 	TerminationMessagePolicy TerminationMessagePolicy `json:"terminationMessagePolicy,omitempty" protobuf:"bytes,20,opt,name=terminationMessagePolicy,casttype=TerminationMessagePolicy"`
 	// imagePullPolicy is the image pull policy.
 	// One of Always, Never, IfNotPresent.
@@ -5766,6 +5767,7 @@ type EphemeralContainerCommon struct {
 	// Defaults to File.
 	// Cannot be updated.
 	// +optional
+	// +k8s:alpha(since: "1.38")=+k8s:required
 	TerminationMessagePolicy TerminationMessagePolicy `json:"terminationMessagePolicy,omitempty" protobuf:"bytes,20,opt,name=terminationMessagePolicy,casttype=TerminationMessagePolicy"`
 	// imagePullPolicy is the image pull policy.
 	// One of Always, Never, IfNotPresent.
