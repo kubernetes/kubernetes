@@ -18,7 +18,6 @@ package kubernetesservice
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -84,29 +83,29 @@ func New(config Config, client kubernetes.Interface, serviceInformer v1informers
 
 // Start begins the core controller loops that must exist for bootstrapping
 // a cluster.
-func (c *Controller) Start(stopCh <-chan struct{}) {
-	if !cache.WaitForCacheSync(stopCh, c.serviceSynced) {
-		runtime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
+func (c *Controller) Start(ctx context.Context) {
+	if !cache.WaitForNamedCacheSyncWithContext(ctx, c.serviceSynced) {
 		return
 	}
+	logger := klog.FromContext(ctx)
 	// Reconcile during first run removing itself until server is ready.
 	endpointPorts := createEndpointPortSpec(c.PublicServicePort, "https")
-	if err := c.EndpointReconciler.RemoveEndpoints(kubernetesServiceName, c.PublicIP, endpointPorts); err == nil {
-		klog.Error("Found stale data, removed previous endpoints on kubernetes service, apiserver didn't exit successfully previously")
+	if err := c.EndpointReconciler.RemoveEndpoints(ctx, kubernetesServiceName, c.PublicIP, endpointPorts); err == nil {
+		logger.Error(nil, "Removed stale endpoints for Kubernetes Service after an unclean shutdown")
 	} else if !storage.IsNotFound(err) {
-		klog.Errorf("Error removing old endpoints from kubernetes service: %v", err)
+		logger.Error(err, "Unable to remove stale endpoints for Kubernetes Service")
 	}
 
-	localStopCh := make(chan struct{})
+	runCtx, cancel := context.WithCancel(ctx)
 	go func() {
-		defer close(localStopCh)
+		defer cancel()
 		select {
-		case <-stopCh: // from Start
+		case <-ctx.Done(): // from Start
 		case <-c.stopCh: // from Stop
 		}
 	}()
 
-	go c.Run(localStopCh)
+	go c.Run(runCtx)
 }
 
 // Stop cleans up this API Servers endpoint reconciliation leases so another master can take over more quickly.
@@ -121,14 +120,17 @@ func (c *Controller) Stop() {
 		close(c.stopCh)
 	}
 
+	cleanupCtx := context.Background()
+	logger := klog.FromContext(cleanupCtx)
 	endpointPorts := createEndpointPortSpec(c.PublicServicePort, "https")
 	finishedReconciling := make(chan struct{})
 	go func() {
 		defer close(finishedReconciling)
-		klog.Infof("Shutting down kubernetes service endpoint reconciler")
+		logger.Info("Shutting down Kubernetes Service endpoint reconciler")
 		c.EndpointReconciler.StopReconciling()
-		if err := c.EndpointReconciler.RemoveEndpoints(kubernetesServiceName, c.PublicIP, endpointPorts); err != nil {
-			klog.Errorf("Unable to remove endpoints from kubernetes service: %v", err)
+		// Lease removal must still work after the reconciliation context is canceled.
+		if err := c.EndpointReconciler.RemoveEndpoints(cleanupCtx, kubernetesServiceName, c.PublicIP, endpointPorts); err != nil {
+			logger.Error(err, "Unable to remove endpoints from Kubernetes Service")
 		}
 		c.EndpointReconciler.Destroy()
 	}()
@@ -138,14 +140,13 @@ func (c *Controller) Stop() {
 		// done
 	case <-time.After(2 * c.EndpointInterval):
 		// don't block server shutdown forever if we can't reach etcd to remove ourselves
-		klog.Warning("RemoveEndpoints() timed out")
+		logger.Info("Timed out waiting for Kubernetes Service endpoint cleanup")
 	}
 }
 
 // Run periodically updates the kubernetes service
-func (c *Controller) Run(ch <-chan struct{}) {
+func (c *Controller) Run(ctx context.Context) {
 	// wait until process is ready
-	ctx := wait.ContextForChannel(ch)
 	err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
 		var code int
 		c.client.CoreV1().RESTClient().Get().AbsPath("/readyz").Do(context.TODO()).StatusCode(&code)
@@ -155,25 +156,25 @@ func (c *Controller) Run(ch <-chan struct{}) {
 		return
 	}
 
-	wait.NonSlidingUntil(func() {
+	wait.NonSlidingUntilWithContext(ctx, func(ctx context.Context) {
 		// Service definition is not reconciled after first
 		// run, ports and type will be corrected only during
 		// start.
-		if err := c.UpdateKubernetesService(false); err != nil {
-			runtime.HandleError(fmt.Errorf("unable to sync kubernetes service: %v", err))
+		if err := c.UpdateKubernetesService(ctx, false); err != nil {
+			runtime.HandleErrorWithContext(ctx, err, "Unable to sync Kubernetes Service")
 		}
-	}, c.EndpointInterval, ch)
+	}, c.EndpointInterval)
 }
 
 // UpdateKubernetesService attempts to update the default Kube service.
-func (c *Controller) UpdateKubernetesService(reconcile bool) error {
+func (c *Controller) UpdateKubernetesService(ctx context.Context, reconcile bool) error {
 	// Update service & endpoint records.
 	servicePorts, serviceType := createPortAndServiceSpec(c.ServicePort, c.PublicServicePort, c.KubernetesServiceNodePort, "https")
-	if err := c.CreateOrUpdateMasterServiceIfNeeded(kubernetesServiceName, c.ServiceIP, servicePorts, serviceType, reconcile); err != nil {
+	if err := c.CreateOrUpdateMasterServiceIfNeeded(ctx, kubernetesServiceName, c.ServiceIP, servicePorts, serviceType, reconcile); err != nil {
 		return err
 	}
 	endpointPorts := createEndpointPortSpec(c.PublicServicePort, "https")
-	if err := c.EndpointReconciler.ReconcileEndpoints(kubernetesServiceName, c.PublicIP, endpointPorts, reconcile); err != nil {
+	if err := c.EndpointReconciler.ReconcileEndpoints(ctx, kubernetesServiceName, c.PublicIP, endpointPorts, reconcile); err != nil {
 		return err
 	}
 	return nil
@@ -209,14 +210,15 @@ func createEndpointPortSpec(endpointPort int, endpointPortName string) []corev1.
 
 // CreateOrUpdateMasterServiceIfNeeded will create the specified service if it
 // doesn't already exist.
-func (c *Controller) CreateOrUpdateMasterServiceIfNeeded(serviceName string, serviceIP net.IP, servicePorts []corev1.ServicePort, serviceType corev1.ServiceType, reconcile bool) error {
+func (c *Controller) CreateOrUpdateMasterServiceIfNeeded(ctx context.Context, serviceName string, serviceIP net.IP, servicePorts []corev1.ServicePort, serviceType corev1.ServiceType, reconcile bool) error {
+	logger := klog.FromContext(ctx)
 	if s, err := c.serviceLister.Services(metav1.NamespaceDefault).Get(serviceName); err == nil {
 		// The service already exists.
 		// This path is no executed since 1.17 2a9a9fa, keeping it in case it needs to be revisited
 		if reconcile {
 			if svc, updated := getMasterServiceUpdateIfNeeded(s, servicePorts, serviceType); updated {
-				klog.Warningf("Resetting master service %q to %#v", serviceName, svc)
-				_, err := c.client.CoreV1().Services(metav1.NamespaceDefault).Update(context.TODO(), svc, metav1.UpdateOptions{})
+				logger.Info("Resetting Kubernetes Service", "service", svc)
+				_, err := c.client.CoreV1().Services(metav1.NamespaceDefault).Update(ctx, svc, metav1.UpdateOptions{})
 				return err
 			}
 		}
@@ -240,9 +242,9 @@ func (c *Controller) CreateOrUpdateMasterServiceIfNeeded(serviceName string, ser
 		},
 	}
 
-	_, err := c.client.CoreV1().Services(metav1.NamespaceDefault).Create(context.TODO(), svc, metav1.CreateOptions{})
+	_, err := c.client.CoreV1().Services(metav1.NamespaceDefault).Create(ctx, svc, metav1.CreateOptions{})
 	if errors.IsAlreadyExists(err) {
-		return c.CreateOrUpdateMasterServiceIfNeeded(serviceName, serviceIP, servicePorts, serviceType, reconcile)
+		return c.CreateOrUpdateMasterServiceIfNeeded(ctx, serviceName, serviceIP, servicePorts, serviceType, reconcile)
 	}
 	return err
 }
