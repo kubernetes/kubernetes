@@ -66,6 +66,27 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID: "readinessGates_conditionType_required",
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				pod.Spec.ReadinessGates = []core.PodReadinessGate{{ConditionType: ""}}
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("readinessGates").Index(0).Child("conditionType"), "").MarkAlpha(),
+			},
+		},
+		{
+			ID: "readinessGates_conditionType_invalid",
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				pod.Spec.ReadinessGates = []core.PodReadinessGate{
+					{ConditionType: "example.com/valid"},
+					{ConditionType: "invalid/condition/type"},
+				}
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("readinessGates").Index(1).Child("conditionType"), nil, "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }
