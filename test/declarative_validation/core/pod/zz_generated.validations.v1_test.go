@@ -181,6 +181,9 @@ func init() {
 			"status.extraNodeAllocatableResources[*].limits": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"status.observedGeneration": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"status.volumeStatuses[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},
