@@ -906,8 +906,8 @@ func TestControllerUpdateStatusWithFailure(t *testing.T) {
 	fakeRSClient := fakeClient.AppsV1().ReplicaSets("default")
 	numReplicas := int32(10)
 	newStatus := apps.ReplicaSetStatus{Replicas: numReplicas}
-	logger, _ := ktesting.NewTestContext(t)
-	_, err := updateReplicaSetStatus(logger, fakeRSClient, rs, newStatus, DefaultReplicaSetControllerFeatures())
+	logger, ctx := ktesting.NewTestContext(t)
+	_, err := updateReplicaSetStatus(ctx, logger, fakeRSClient, rs, newStatus, DefaultReplicaSetControllerFeatures())
 	if err == nil {
 		t.Errorf("Expected update err")
 	}
