@@ -637,6 +637,90 @@ func TestGetPodUpdateProjectionKey(t *testing.T) {
 	}
 }
 
+func TestGetPodUpdateProjectionKeyNamedPorts(t *testing.T) {
+	container := func(name, portName string, port int32, protocol v1.Protocol) v1.Container {
+		return v1.Container{
+			Name:  name,
+			Ports: []v1.ContainerPort{{Name: portName, ContainerPort: port, Protocol: protocol}},
+		}
+	}
+	main := container("main", "control", 9090, v1.ProtocolTCP)
+	worker := container("worker", "web", 8080, v1.ProtocolTCP)
+	other := container("other", "web", 8181, v1.ProtocolTCP)
+	udp := container("udp", "web", 8080, v1.ProtocolUDP)
+	unnamed := container("unnamed", "", 8080, v1.ProtocolTCP)
+
+	tests := []struct {
+		name       string
+		before     []v1.Container
+		after      []v1.Container
+		wantUpdate bool
+	}{
+		{
+			name:       "remove container with a named port",
+			before:     []v1.Container{main, worker},
+			after:      []v1.Container{main},
+			wantUpdate: true,
+		},
+		{
+			name:       "add container with a named port",
+			before:     []v1.Container{main},
+			after:      []v1.Container{main, worker},
+			wantUpdate: true,
+		},
+		{
+			name:       "replace container with a different port number",
+			before:     []v1.Container{main, worker},
+			after:      []v1.Container{main, other},
+			wantUpdate: true,
+		},
+		{
+			name:       "replace container with a different protocol",
+			before:     []v1.Container{main, worker},
+			after:      []v1.Container{main, udp},
+			wantUpdate: true,
+		},
+		{
+			name:       "remove container with only an unnamed port",
+			before:     []v1.Container{main, unnamed},
+			after:      []v1.Container{main},
+			wantUpdate: false,
+		},
+		{
+			name:       "reorder containers with distinct named ports",
+			before:     []v1.Container{main, worker},
+			after:      []v1.Container{worker, main},
+			wantUpdate: false,
+		},
+		{
+			name:       "remove first of two containers declaring the same named port",
+			before:     []v1.Container{worker, other},
+			after:      []v1.Container{other},
+			wantUpdate: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{ResourceVersion: "1", Generation: 1},
+				Spec:       v1.PodSpec{Containers: tc.before},
+				Status: v1.PodStatus{
+					PodIPs:     []v1.PodIP{{IP: "10.0.0.1"}},
+					Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+				},
+			}
+			newPod := oldPod.DeepCopy()
+			newPod.ResourceVersion = "2"
+			newPod.Generation++
+			newPod.Spec.Containers = tc.after
+
+			if _, ok := GetPodUpdateProjectionKey(oldPod, newPod); ok != tc.wantUpdate {
+				t.Errorf("GetPodUpdateProjectionKey returned ok = %t, want %t", ok, tc.wantUpdate)
+			}
+		})
+	}
+}
+
 func Test_podChanged(t *testing.T) {
 	testCases := []struct {
 		testName      string

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"hash"
 	"hash/fnv"
+	"maps"
 	"reflect"
 	"sort"
 
@@ -265,11 +266,40 @@ func podEndpointsChanged(oldPod, newPod *v1.Pod) (bool, bool) {
 		}
 	}
 
+	// Adding or removing a container via pods/dynamic can change a named
+	// targetPort without changing Pod readiness.
+	if oldPod.Generation != newPod.Generation && !maps.Equal(namedPorts(oldPod), namedPorts(newPod)) {
+		return true, labelsChanged
+	}
+
 	// Endpoints may also reference a pod's Name, Namespace, UID, and NodeName, but
 	// the first three are immutable, and NodeName is immutable once initially set,
 	// which happens before the pod gets an IP.
 
 	return false, labelsChanged
+}
+
+type namedPortKey struct {
+	name     string
+	protocol v1.Protocol
+}
+
+func namedPorts(pod *v1.Pod) map[namedPortKey]int32 {
+	ports := make(map[namedPortKey]int32)
+	// Init container ports are immutable, including those of restartable init containers.
+	for i := range pod.Spec.Containers {
+		for _, port := range pod.Spec.Containers[i].Ports {
+			if port.Name == "" {
+				continue
+			}
+			// FindPort uses the first matching name and protocol.
+			key := namedPortKey{name: port.Name, protocol: port.Protocol}
+			if _, found := ports[key]; !found {
+				ports[key] = port.ContainerPort
+			}
+		}
+	}
+	return ports
 }
 
 func getPodFromObject(obj interface{}) *v1.Pod {
