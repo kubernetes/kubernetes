@@ -205,6 +205,11 @@ func TestStateMemory_SetContainerResources_ContainerTypes(t *testing.T) {
 		expected := resource.MustParse(tc.cpu)
 		assert.True(t, expected.Equal(cpuOf(tc.name)), "%s as %d", tc.name, tc.containerType)
 	}
+	require.NoError(t, state.SetContainerResources(logger, podUID, "debug", podutil.EphemeralContainers, resources("6")))
+	ephem, ephemFound := state.GetContainer(podUID, "debug", podutil.EphemeralContainers)
+	require.True(t, ephemFound)
+	expectedEphem := resource.MustParse("6")
+	assert.True(t, expectedEphem.Equal(*ephem.Resources.Requests.Cpu()), "ephemeral container should be updated in place")
 	pod, _ = state.GetPod(podUID)
 	assert.Len(t, pod.Spec.InitContainers, 1)
 	assert.Len(t, pod.Spec.Containers, 1)

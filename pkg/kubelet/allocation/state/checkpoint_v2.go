@@ -100,6 +100,6 @@ func (cp *Checkpoint) GetPodList() (*v1.PodList, bool, error) {
 		return podList, true, nil
 
 	default:
-		return nil, false, fmt.Errorf("unsupported checkpoint version %q: this kubelet reads legacy (unversioned) and %q checkpoints", cp.Version, checkpointVersionV2)
+		return nil, false, fmt.Errorf("unsupported checkpoint version %q: this kubelet reads legacy (pre-v1.38, unversioned) and %q checkpoints", cp.Version, checkpointVersionV2)
 	}
 }
