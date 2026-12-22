@@ -30,10 +30,13 @@ const (
 	// (e.g., JobSet) creates the Workload and CompositePodGroup, but the child
 	// (e.g., Job) creates its own PodGroup. If the parent centrally manages
 	// both the CompositePodGroup and PodGroups, this annotation is unnecessary.
+	// When set, it must be non-empty and requires both WorkloadNameAnnotation
+	// and GroupTemplateNameAnnotation.
 	ParentCompositePodGroupAnnotation = GroupName + "/parent-compositepodgroup"
 
 	// WorkloadNameAnnotation is the name of the Workload, in the same namespace,
 	// that holds the template named by GroupTemplateNameAnnotation.
-	// It is required whenever GroupTemplateNameAnnotation is set.
+	// It is required whenever GroupTemplateNameAnnotation or
+	// ParentCompositePodGroupAnnotation is set.
 	WorkloadNameAnnotation = GroupName + "/workload-name"
 )
