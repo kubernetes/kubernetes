@@ -95,6 +95,7 @@ func init() {
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.containers[*].terminationMessagePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
@@ -116,6 +117,7 @@ func init() {
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.ephemeralContainers[*].terminationMessagePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.evictionResponders": {
@@ -155,6 +157,7 @@ func init() {
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.initContainers[*].terminationMessagePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.podNetwork": {

@@ -405,6 +405,8 @@ func Validate_Container(
 			if earlyReturn {
 				return // do not proceed
 			}
+			// call the type's validation function
+			errs = append(errs, Validate_TerminationMessagePolicy(ctx, op, fldPath, obj, oldObj)...)
 			return
 		}
 		oldVal := safe.Field(oldObj,
@@ -565,6 +567,8 @@ func Validate_EphemeralContainerCommon(
 			if earlyReturn {
 				return // do not proceed
 			}
+			// call the type's validation function
+			errs = append(errs, Validate_TerminationMessagePolicy(ctx, op, fldPath, obj, oldObj)...)
 			return
 		}
 		oldVal := safe.Field(oldObj,
@@ -2740,6 +2744,21 @@ func Validate_ServiceAccount(
 	// field corev1.ServiceAccount.Secrets has no validation
 	// field corev1.ServiceAccount.ImagePullSecrets has no validation
 	// field corev1.ServiceAccount.AutomountServiceAccountToken has no validation
+	return errs
+}
+
+var symbolsForTerminationMessagePolicy = sets.New(corev1.TerminationMessageFallbackToLogsOnError, corev1.TerminationMessageReadFile)
+
+// Validate_TerminationMessagePolicy validates an instance of TerminationMessagePolicy according
+// to declarative validation rules in the API schema.
+func Validate_TerminationMessagePolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.TerminationMessagePolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForTerminationMessagePolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
 	return errs
 }
 

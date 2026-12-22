@@ -4026,7 +4026,7 @@ func validateContainerCommon(ctr *core.Container, volumes map[string]core.Volume
 			core.TerminationMessageReadFile,
 			core.TerminationMessageFallbackToLogsOnError,
 		}
-		allErrs = append(allErrs, field.NotSupported(path.Child("terminationMessagePolicy"), ctr.TerminationMessagePolicy, supported))
+		allErrs = append(allErrs, field.NotSupported(path.Child("terminationMessagePolicy"), ctr.TerminationMessagePolicy, supported).MarkCoveredByDeclarative())
 	}
 
 	volMounts := GetVolumeMountMap(ctr.VolumeMounts)

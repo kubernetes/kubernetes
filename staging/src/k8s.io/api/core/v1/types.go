@@ -3145,7 +3145,7 @@ const (
 
 // TerminationMessagePolicy describes how termination messages are retrieved from a container.
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.38")=+k8s:enum
 type TerminationMessagePolicy string
 
 const (
