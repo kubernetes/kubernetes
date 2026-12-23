@@ -558,6 +558,9 @@ var _ = SIGDescribe(framework.WithNodeConformance(), "Containers Lifecycle", fun
 									TerminationSeconds: containerTerminationSeconds,
 									ExitCode:           1,
 								}),
+								Lifecycle: &v1.Lifecycle{
+									PostStart: startedPostStartGate(),
+								},
 							},
 						},
 					},
