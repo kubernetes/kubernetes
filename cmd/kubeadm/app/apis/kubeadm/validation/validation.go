@@ -489,6 +489,12 @@ func ValidateServiceSubnetSize(subnetStr string, fldPath *field.Path) field.Erro
 
 // ValidatePodSubnetNodeMask validates that the relation between podSubnet and node-masks is correct
 func ValidatePodSubnetNodeMask(subnetStr string, c *kubeadm.ClusterConfiguration, fldPath *field.Path) field.ErrorList {
+	// With a pod subnet configured, kubeadm enables allocation unless explicitly disabled.
+	value, _ := kubeadm.GetArgValue(c.ControllerManager.ExtraArgs, "allocate-node-cidrs", -1)
+	if allocateNodeCIDRs, err := strconv.ParseBool(value); err == nil && !allocateNodeCIDRs {
+		return nil
+	}
+
 	allErrs := field.ErrorList{}
 	// subnets were already validated
 	subnets, _ := netutils.ParseCIDRs(strings.Split(subnetStr, ","))
@@ -572,11 +578,7 @@ func ValidateNetworking(c *kubeadm.ClusterConfiguration, fldPath *field.Path) fi
 	}
 	if len(c.Networking.PodSubnet) != 0 {
 		allErrs = append(allErrs, ValidateIPNetFromString(c.Networking.PodSubnet, constants.MinimumAddressesInPodSubnet, fldPath.Child("podSubnet"))...)
-		val, _ := kubeadm.GetArgValue(c.ControllerManager.ExtraArgs, "allocate-node-cidrs", -1)
-		if val != "false" {
-			// Pod subnet was already validated, we need to validate now against the node-mask
-			allErrs = append(allErrs, ValidatePodSubnetNodeMask(c.Networking.PodSubnet, c, fldPath.Child("podSubnet"))...)
-		}
+		allErrs = append(allErrs, ValidatePodSubnetNodeMask(c.Networking.PodSubnet, c, fldPath.Child("podSubnet"))...)
 	}
 	return allErrs
 }

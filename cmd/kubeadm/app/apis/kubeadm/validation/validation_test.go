@@ -261,6 +261,8 @@ func TestValidatePodSubnetNodeMask(t *testing.T) {
 		cmExtraArgs []kubeadmapi.Arg
 		expected    bool
 	}{
+		{"node CIDR allocation enabled", "10.0.0.0/25", []kubeadmapi.Arg{{Name: "allocate-node-cidrs", Value: "true"}}, false},
+		{"node CIDR allocation disabled", "10.0.0.0/25", []kubeadmapi.Arg{{Name: "allocate-node-cidrs", Value: "False"}}, true},
 		// dual-stack:
 		{"dual IPv4 only, but mask too small. Default node-mask", "10.0.0.16/29", nil, false},
 		{"dual IPv4 only, but mask too small. Configured node-mask", "10.0.0.16/24", []kubeadmapi.Arg{{Name: "node-cidr-mask-size-ipv4", Value: "23"}}, false},
