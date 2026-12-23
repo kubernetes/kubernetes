@@ -173,8 +173,8 @@ func (p *Preferences) applyOverrides(rootCmd *cobra.Command, kuberc *config.Pref
 	originalCommand := bytes.Buffer{}
 	for _, c := range kuberc.Defaults {
 		parsedCmds := strings.Fields(c.Command)
-		overrideCmd, _, err := rootCmd.Find(parsedCmds)
-		if err != nil {
+		overrideCmd, remaining, err := rootCmd.Find(parsedCmds)
+		if err != nil || len(remaining) != 0 {
 			fmt.Fprintf(errOut, "Warning: command %q not found to set kuberc override\n", c.Command)
 			continue
 		}
