@@ -49,6 +49,7 @@ import (
 	"k8s.io/apiserver/pkg/util/webhook"
 	scheme "k8s.io/client-go/kubernetes/scheme"
 	corev1 "k8s.io/client-go/listers/core/v1"
+	metricsfeatures "k8s.io/component-base/metrics/features"
 	netutils "k8s.io/utils/net"
 )
 
@@ -113,6 +114,13 @@ func (o CustomResourceDefinitionsServerOptions) Config() (*apiserver.Config, err
 	if err := o.ServerRunOptions.ApplyTo(&serverConfig.Config); err != nil {
 		return nil, err
 	}
+	// Propagate feature gate state to the metrics subsystem. This must be called
+	// after feature gates are set and before any histogram metrics are registered.
+	featureGate := serverConfig.FeatureGate
+	if featureGate == nil {
+		featureGate = utilfeature.DefaultFeatureGate
+	}
+	metricsfeatures.ApplyFeatureGates(featureGate)
 	if err := o.RecommendedOptions.ApplyTo(serverConfig); err != nil {
 		return nil, err
 	}

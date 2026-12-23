@@ -31,6 +31,8 @@ import (
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/apiserver/pkg/server/filters"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	metricsfeatures "k8s.io/component-base/metrics/features"
 	"k8s.io/kube-aggregator/pkg/apis/apiregistration/v1beta1"
 	"k8s.io/kube-aggregator/pkg/apiserver"
 	aggregatorscheme "k8s.io/kube-aggregator/pkg/apiserver/scheme"
@@ -135,6 +137,13 @@ func (o AggregatorOptions) RunAggregator(ctx context.Context) error {
 	if err := o.ServerRunOptions.ApplyTo(&serverConfig.Config); err != nil {
 		return err
 	}
+	// Propagate feature gate state to the metrics subsystem. This must be called
+	// after feature gates are set and before any histogram metrics are registered.
+	featureGate := serverConfig.FeatureGate
+	if featureGate == nil {
+		featureGate = utilfeature.DefaultFeatureGate
+	}
+	metricsfeatures.ApplyFeatureGates(featureGate)
 	if err := o.RecommendedOptions.ApplyTo(serverConfig); err != nil {
 		return err
 	}
