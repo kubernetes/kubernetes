@@ -294,3 +294,49 @@ func TestMutationCacheByIndexConcurrentDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []interface{}{replacementPod}, items)
 }
+
+func TestMutationCacheByIndexExcludesNonMatchingMutationAndStaleMutation(t *testing.T) {
+	byNodeIndex := "by-node"
+	indexer := NewIndexer(MetaNamespaceKeyFunc, Indexers{
+		byNodeIndex: func(obj interface{}) ([]string, error) {
+			pod := obj.(*v1.Pod)
+			if pod.Spec.NodeName == "" {
+				return nil, nil
+			}
+			return []string{pod.Spec.NodeName}, nil
+		},
+	})
+	mc := NewIntegerResourceVersionMutationCache(klog.Background(), NewStore(MetaNamespaceKeyFunc), indexer, time.Minute, true /* includeAdds */)
+
+	// Bug 1: Backing indexer has pod-a on node-1 (RV 1), mutation cache has pod-a moved to node-2 (RV 2).
+	// ByIndex(byNodeIndex, "node-1") must not return pod-a, while ByIndex(byNodeIndex, "node-2") must return it.
+	podA1 := makeMutationTestPod("pod-a", "uid-a", "1")
+	podA1.Spec.NodeName = "node-1"
+	require.NoError(t, indexer.Add(podA1))
+
+	podA2 := makeMutationTestPod("pod-a", "uid-a", "2")
+	podA2.Spec.NodeName = "node-2"
+	mc.Mutation(podA2)
+
+	items, err := mc.ByIndex(byNodeIndex, "node-1")
+	require.NoError(t, err)
+	assert.Empty(t, items, "mutated object whose indexed field changed must not be returned for old indexKey")
+
+	items, err = mc.ByIndex(byNodeIndex, "node-2")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{podA2}, items)
+
+	// Bug 2: Mutation cache has stale pod-b on node-1 (RV 1), while backing indexer already has pod-b on node-2 (RV 2).
+	// ByIndex(byNodeIndex, "node-1") must detect the newer backing object, evict the stale mutation, and return nothing.
+	podB1 := makeMutationTestPod("pod-b", "uid-b", "1")
+	podB1.Spec.NodeName = "node-1"
+	mc.Mutation(podB1)
+
+	podB2 := makeMutationTestPod("pod-b", "uid-b", "2")
+	podB2.Spec.NodeName = "node-2"
+	require.NoError(t, indexer.Add(podB2))
+
+	items, err = mc.ByIndex(byNodeIndex, "node-1")
+	require.NoError(t, err)
+	assert.Empty(t, items, "stale mutation must not be returned when backing indexer has newer object")
+}

@@ -212,6 +212,7 @@ func (c *mutationCache) ByIndex(name string, indexKey string) ([]interface{}, er
 	}
 	var items []interface{}
 	keySet := sets.NewString()
+	fn := c.indexer.GetIndexers()[name]
 	for _, key := range keys {
 		obj, exists, err := c.indexer.GetByKey(key)
 		if err != nil {
@@ -225,42 +226,60 @@ func (c *mutationCache) ByIndex(name string, indexKey string) ([]interface{}, er
 		// adding the same key again in our if c.includeAdds logic below.
 		keySet.Insert(key)
 		if objRuntime, ok := obj.(runtime.Object); ok {
-			items = append(items, c.newerObject(key, objRuntime))
+			newer := c.newerObject(key, objRuntime)
+			if fn != nil && !matchesIndex(c.logger, fn, key, newer, indexKey) {
+				continue
+			}
+			items = append(items, newer)
 		} else {
 			items = append(items, obj)
 		}
 	}
 
-	if c.includeAdds {
-		fn := c.indexer.GetIndexers()[name]
+	if c.includeAdds && fn != nil {
 		// Keys() is returned oldest to newest, so full traversal does not alter the LRU behavior
 		for _, key := range c.mutationCache.Keys() {
-			updated, ok := c.mutationCache.Get(key)
-			if !ok {
+			keyStr := key.(string)
+			if keySet.Has(keyStr) {
 				continue
 			}
-			if keySet.Has(key.(string)) {
+			updated, ok := c.mutationCache.Get(key)
+			if !ok {
 				continue
 			}
 			if _, ok := updated.(*tombstone); ok {
 				continue
 			}
-			elements, err := fn(updated)
-			if err != nil {
-				c.logger.V(4).Info("Unable to calculate an index entry for mutation cache entry", "key", key, "err", err)
-				continue
-			}
-			for _, inIndex := range elements {
-				if inIndex != indexKey {
-					continue
+			if obj, exists, err := c.indexer.GetByKey(keyStr); err != nil {
+				return nil, err
+			} else if exists {
+				if objRuntime, ok := obj.(runtime.Object); ok {
+					updated = c.newerObject(keyStr, objRuntime)
+				} else {
+					updated = obj
 				}
+			}
+			if matchesIndex(c.logger, fn, key, updated, indexKey) {
 				items = append(items, updated)
-				break
 			}
 		}
 	}
 
 	return items, nil
+}
+
+func matchesIndex(logger klog.Logger, fn IndexFunc, key interface{}, obj interface{}, indexKey string) bool {
+	elements, err := fn(obj)
+	if err != nil {
+		logger.V(4).Info("Unable to calculate an index entry for mutation cache entry", "key", key, "err", err)
+		return false
+	}
+	for _, inIndex := range elements {
+		if inIndex == indexKey {
+			return true
+		}
+	}
+	return false
 }
 
 // newerObject checks the mutation cache for a newer object and returns one if found. If the
