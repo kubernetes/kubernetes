@@ -1610,6 +1610,9 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 	allNodePluginScores := make([]fwk.NodePluginScores, len(nodes))
 	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
 	if len(plugins) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
+		}
 		for i, nodeInfo := range nodes {
 			allNodePluginScores[i] = fwk.NodePluginScores{
 				Name:      nodeInfo.Node().Name,
@@ -1661,6 +1664,11 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 	if err := errCh.Receive(); err != nil {
 		return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
 	}
+	// Parallelizer stops handing out work once ctx is done without reporting it,
+	// which leaves entries of allNodePluginScores and pluginToNodeScores unset.
+	if err := ctx.Err(); err != nil {
+		return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
+	}
 
 	status = f.normalizeScores(ctx, state, pod, plugins, allNodePluginScores, pluginToNodeScores)
 	if !status.IsSuccess() {
@@ -1698,6 +1706,9 @@ func (f *frameworkImpl) NormalizeScores(ctx context.Context, state fwk.CycleStat
 	scores []fwk.NodePluginScores) *fwk.Status {
 	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
 	if len(plugins) == 0 {
+		if err := ctx.Err(); err != nil {
+			return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+		}
 		for i := range scores {
 			scores[i].Scores = make([]fwk.PluginScore, 0)
 			scores[i].TotalScore = 0
@@ -1753,6 +1764,9 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleStat
 	if err := errCh.Receive(); err != nil {
 		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
 	}
+	if err := ctx.Err(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+	}
 
 	// Apply score weight for each ScorePlugin in parallel.
 	f.Parallelizer().Until(ctx, len(scores), func(index int) {
@@ -1775,6 +1789,11 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleStat
 		scores[index].TotalScore = totalScore
 	}, metrics.Score)
 	if err := errCh.Receive(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
+	}
+	// Parallelizer stops handing out work once ctx is done without reporting it,
+	// which leaves entries of scores unset.
+	if err := ctx.Err(); err != nil {
 		return fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
 	}
 

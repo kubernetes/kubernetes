@@ -2323,12 +2323,13 @@ func TestRunPreScorePlugins(t *testing.T) {
 
 func TestRunScorePlugins(t *testing.T) {
 	tests := []struct {
-		name           string
-		registry       Registry
-		plugins        *config.Plugins
-		pluginConfigs  []config.PluginConfig
-		want           []fwk.NodePluginScores
-		skippedPlugins sets.Set[string]
+		name            string
+		registry        Registry
+		plugins         *config.Plugins
+		pluginConfigs   []config.PluginConfig
+		want            []fwk.NodePluginScores
+		skippedPlugins  sets.Set[string]
+		canceledContext bool
 		// If err is true, we expect RunScorePlugin to fail.
 		err bool
 	}{
@@ -2769,6 +2770,18 @@ func TestRunScorePlugins(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:            "canceled context, no plugins",
+			plugins:         buildScoreConfigDefaultWeights(),
+			canceledContext: true,
+			err:             true,
+		},
+		{
+			name:            "canceled context",
+			plugins:         buildScoreConfigDefaultWeights(scorePlugin1),
+			canceledContext: true,
+			err:             true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2791,7 +2804,13 @@ func TestRunScorePlugins(t *testing.T) {
 
 			state := framework.NewCycleState()
 			state.SetSkipScorePlugins(tt.skippedPlugins)
-			res, status := f.RunScorePlugins(ctx, state, pod, BuildNodeInfos(nodes))
+			scoreCtx := ctx
+			if tt.canceledContext {
+				var scoreCancel context.CancelFunc
+				scoreCtx, scoreCancel = context.WithCancel(ctx)
+				scoreCancel()
+			}
+			res, status := f.RunScorePlugins(scoreCtx, state, pod, BuildNodeInfos(nodes))
 
 			if tt.err {
 				if status.IsSuccess() {
@@ -2953,13 +2972,14 @@ func TestRunRawScorePlugins(t *testing.T) {
 
 func TestNormalizeScores(t *testing.T) {
 	tests := []struct {
-		name          string
-		plugins       *config.Plugins
-		pluginConfigs []config.PluginConfig
-		skippedPlugin string
-		inputScores   []fwk.NodePluginScores
-		want          []fwk.NodePluginScores
-		err           bool
+		name            string
+		plugins         *config.Plugins
+		pluginConfigs   []config.PluginConfig
+		skippedPlugin   string
+		inputScores     []fwk.NodePluginScores
+		want            []fwk.NodePluginScores
+		canceledContext bool
+		err             bool
 	}{
 		{
 			name:    "single plugin without NormalizeScore",
@@ -3254,6 +3274,32 @@ func TestNormalizeScores(t *testing.T) {
 			},
 			err: true,
 		},
+		{
+			name:    "canceled context, no plugins",
+			plugins: buildScoreConfigDefaultWeights(),
+			inputScores: []fwk.NodePluginScores{
+				{Name: nodeName},
+			},
+			canceledContext: true,
+			err:             true,
+		},
+		{
+			name:    "canceled context",
+			plugins: buildScoreConfigDefaultWeights(scorePlugin1),
+			inputScores: []fwk.NodePluginScores{
+				{
+					Name: nodeName,
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  scorePlugin1,
+							Score: 5,
+						},
+					},
+				},
+			},
+			canceledContext: true,
+			err:             true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -3277,7 +3323,13 @@ func TestNormalizeScores(t *testing.T) {
 			}
 
 			scores := tt.inputScores
-			status := f.NormalizeScores(ctx, state, pod, scores)
+			normCtx := ctx
+			if tt.canceledContext {
+				var normCancel context.CancelFunc
+				normCtx, normCancel = context.WithCancel(ctx)
+				normCancel()
+			}
+			status := f.NormalizeScores(normCtx, state, pod, scores)
 
 			if tt.err {
 				if status.IsSuccess() {
