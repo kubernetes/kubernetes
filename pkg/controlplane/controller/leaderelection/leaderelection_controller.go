@@ -385,7 +385,7 @@ func (c *Controller) reconcileElectionStep(ctx context.Context, leaseNN types.Na
 
 	isExpired := isLeaseExpired(c.clock, existing)
 	noHolderIdentity := leaderLease.Spec.HolderIdentity != nil && (existing.Spec.HolderIdentity == nil || *existing.Spec.HolderIdentity == "")
-	expiredAndNewHolder := isExpired && leaderLease.Spec.HolderIdentity != nil && *existing.Spec.HolderIdentity != *leaderLease.Spec.HolderIdentity
+	canResetExpiredLease := isExpired && leaderLease.Spec.HolderIdentity != nil
 	strategyChanged := existing.Spec.Strategy == nil || *existing.Spec.Strategy != strategy
 	differentHolder := leaderLease.Spec.HolderIdentity != nil && *leaderLease.Spec.HolderIdentity != *existing.Spec.HolderIdentity
 
@@ -394,7 +394,8 @@ func (c *Controller) reconcileElectionStep(ctx context.Context, leaseNN types.Na
 		klog.Infof("Lease %s strategy changed to %q", leaseNN, strategy)
 		existing.Spec.Strategy = &strategy
 	}
-	if noHolderIdentity || expiredAndNewHolder {
+	// An expired lease needs a fresh term even when the same candidate is elected.
+	if noHolderIdentity || canResetExpiredLease {
 		if noHolderIdentity {
 			klog.Infof("Lease %s had no holder, setting holder to %q", leaseNN, *leaderLease.Spec.HolderIdentity)
 		} else {

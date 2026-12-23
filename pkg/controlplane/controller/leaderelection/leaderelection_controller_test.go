@@ -51,6 +51,7 @@ func TestReconcileElectionStep(t *testing.T) {
 		expectedError           bool
 		expectedStrategy        *v1.CoordinatedLeaseStrategy
 		candidatesPinged        bool
+		expectedLeaseReset      bool
 	}{
 		{
 			name:                   "no candidates, no lease, noop",
@@ -222,6 +223,82 @@ func TestReconcileElectionStep(t *testing.T) {
 			expectedStrategy:       ptr.To[v1.CoordinatedLeaseStrategy]("OldestEmulationVersion"),
 			expectedRequeue:        true,
 			expectedError:          false,
+			expectedLeaseReset:     true,
+		},
+		{
+			name:    "expired lease, same holder, no preferred holder",
+			leaseNN: types.NamespacedName{Namespace: "default", Name: "component-A"},
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "component-identity-1",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:        "component-A",
+						EmulationVersion: "1.19.0",
+						BinaryVersion:    "1.19.0",
+						RenewTime:        ptr.To(metav1.NewMicroTime(fakeClock.Now())),
+						Strategy:         v1.OldestEmulationVersion,
+					},
+				},
+			},
+			existingLease: &v1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      "component-A",
+				},
+				Spec: v1.LeaseSpec{
+					HolderIdentity:       ptr.To("component-identity-1"),
+					AcquireTime:          ptr.To(metav1.NewMicroTime(fakeClock.Now().Add(-time.Hour))),
+					LeaseDurationSeconds: ptr.To(int32(10)),
+					RenewTime:            ptr.To(metav1.NewMicroTime(fakeClock.Now().Add(-1 * time.Minute))),
+				},
+			},
+			expectLease:            true,
+			expectedHolderIdentity: ptr.To("component-identity-1"),
+			expectedStrategy:       ptr.To[v1.CoordinatedLeaseStrategy]("OldestEmulationVersion"),
+			expectedRequeue:        true,
+			expectedError:          false,
+			expectedLeaseReset:     true,
+		},
+		{
+			name:    "expired lease, same holder, stale preferred holder",
+			leaseNN: types.NamespacedName{Namespace: "default", Name: "component-A"},
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "component-identity-1",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:        "component-A",
+						EmulationVersion: "1.19.0",
+						BinaryVersion:    "1.19.0",
+						RenewTime:        ptr.To(metav1.NewMicroTime(fakeClock.Now())),
+						Strategy:         v1.OldestEmulationVersion,
+					},
+				},
+			},
+			existingLease: &v1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      "component-A",
+				},
+				Spec: v1.LeaseSpec{
+					HolderIdentity:       ptr.To("component-identity-1"),
+					AcquireTime:          ptr.To(metav1.NewMicroTime(fakeClock.Now().Add(-time.Hour))),
+					PreferredHolder:      ptr.To("dead-candidate"),
+					LeaseDurationSeconds: ptr.To(int32(10)),
+					RenewTime:            ptr.To(metav1.NewMicroTime(fakeClock.Now().Add(-1 * time.Minute))),
+				},
+			},
+			expectLease:            true,
+			expectedHolderIdentity: ptr.To("component-identity-1"),
+			expectedStrategy:       ptr.To[v1.CoordinatedLeaseStrategy]("OldestEmulationVersion"),
+			expectedRequeue:        true,
+			expectedError:          false,
+			expectedLeaseReset:     true,
 		},
 		{
 			name:    "candidates exist, no acked candidates should return error",
@@ -399,6 +476,10 @@ func TestReconcileElectionStep(t *testing.T) {
 					t.Errorf("reconcileElectionStep() preferredHolder = %s, want %s", strOrNil(lease.Spec.PreferredHolder), *tc.expectedPreferredHolder)
 				} else if tc.expectedPreferredHolder == nil && lease.Spec.PreferredHolder != nil && *lease.Spec.PreferredHolder != "" {
 					t.Errorf("reconcileElectionStep() preferredHolder = %s, want nil", *lease.Spec.PreferredHolder)
+				}
+
+				if tc.expectedLeaseReset && isLeaseExpired(fakeClock, lease) {
+					t.Error("expected the elected holder's lease to be reset")
 				}
 
 				// Check chosen strategy in the Lease
