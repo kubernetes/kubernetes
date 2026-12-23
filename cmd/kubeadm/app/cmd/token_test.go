@@ -164,6 +164,20 @@ func TestRunCreateToken(t *testing.T) {
 	}
 }
 
+func TestRunCreateTokenCertificateKeyWithoutPrintJoinCommand(t *testing.T) {
+	var buf bytes.Buffer
+	client := fake.NewClientset()
+	cfg := &kubeadmapiv1.InitConfiguration{}
+
+	if err := RunCreateToken(&buf, client, "", cfg, false, "test-key", ""); err == nil {
+		t.Error("expected an error when a certificate key is set without printJoinCommand")
+	}
+	// The arguments must be rejected before a token is created on the server.
+	if actions := client.Actions(); len(actions) != 0 {
+		t.Errorf("expected no API calls, got: %v", actions)
+	}
+}
+
 func TestNewCmdTokenGenerate(t *testing.T) {
 	var buf bytes.Buffer
 	args := []string{}
