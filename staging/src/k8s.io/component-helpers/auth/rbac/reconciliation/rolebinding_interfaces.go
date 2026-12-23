@@ -103,6 +103,11 @@ func (c RoleBindingClientAdapter) Create(in RoleBinding) (RoleBinding, error) {
 	return RoleBindingAdapter{RoleBinding: ret}, err
 }
 
+func (c RoleBindingClientAdapter) CreateDryRun(in RoleBinding) error {
+	_, err := c.Client.RoleBindings(in.GetNamespace()).Create(context.TODO(), in.(RoleBindingAdapter).RoleBinding, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+	return err
+}
+
 func (c RoleBindingClientAdapter) Update(in RoleBinding) (RoleBinding, error) {
 	ret, err := c.Client.RoleBindings(in.GetNamespace()).Update(context.TODO(), in.(RoleBindingAdapter).RoleBinding, metav1.UpdateOptions{})
 	if err != nil {

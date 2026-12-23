@@ -204,6 +204,10 @@ func (listedObjects[T]) Create(obj T) (T, error) {
 	return obj, errors.New("dry-run reconcile attempted a write")
 }
 
+func (listedObjects[T]) CreateDryRun(T) error {
+	return errors.New("dry-run reconcile attempted a write")
+}
+
 func (listedObjects[T]) Update(obj T) (T, error) {
 	return obj, errors.New("dry-run reconcile attempted a write")
 }

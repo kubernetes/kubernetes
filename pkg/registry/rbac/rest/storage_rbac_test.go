@@ -78,11 +78,13 @@ func TestEnsureRBACPolicy(t *testing.T) {
 				"list clusterroles", "list clusterrolebindings",
 				"get clusterroles/cluster-admin", "update clusterroles/cluster-admin",
 				"get clusterroles/system:monitoring", // protected, so not updated
-				"get clusterrolebindings/system:basic-user", "delete clusterrolebindings/system:basic-user", "create clusterrolebindings/system:basic-user",
+				"get clusterrolebindings/system:basic-user", "dry-run create clusterrolebindings/system:basic-user",
+				"delete clusterrolebindings/system:basic-user", "create clusterrolebindings/system:basic-user",
 				"list roles in kube-system",
 				"get roles/extension-apiserver-authentication-reader in kube-system", "update roles/extension-apiserver-authentication-reader in kube-system",
 				"list rolebindings in kube-system",
-				"get rolebindings/system:controller:bootstrap-signer in kube-system", "delete rolebindings/system:controller:bootstrap-signer in kube-system",
+				"get rolebindings/system:controller:bootstrap-signer in kube-system", "dry-run create rolebindings/system:controller:bootstrap-signer in kube-system",
+				"delete rolebindings/system:controller:bootstrap-signer in kube-system",
 				"get namespaces/kube-system", "create rolebindings/system:controller:bootstrap-signer in kube-system",
 			},
 		},
@@ -255,7 +257,7 @@ func TestEnsureRBACPolicy(t *testing.T) {
 	}
 }
 
-// requestString describes a client request as "verb resource[/name][ in namespace]".
+// requestString describes a client request as "[dry-run ]verb resource[/name][ in namespace]".
 func requestString(action clienttesting.Action) string {
 	request := action.GetVerb() + " " + action.GetResource().Resource
 	switch action := action.(type) {
@@ -263,6 +265,9 @@ func requestString(action clienttesting.Action) string {
 		request += "/" + action.GetName()
 	case clienttesting.CreateAction: // also matches Updates
 		request += "/" + action.GetObject().(metav1.Object).GetName()
+	}
+	if create, ok := action.(clienttesting.CreateActionImpl); ok && len(create.CreateOptions.DryRun) > 0 {
+		request = "dry-run " + request
 	}
 	if namespace := action.GetNamespace(); namespace != "" {
 		request += " in " + namespace

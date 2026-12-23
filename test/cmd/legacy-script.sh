@@ -920,6 +920,16 @@ runTests() {
     kube::test::get_object_assert 'clusterrolebindings -l test-cmd=auth' "{{range.items}}{{$id_field}}:{{end}}" 'testing-CRB:'
     kube::test::get_object_assert 'clusterroles -l test-cmd=auth' "{{range.items}}{{$id_field}}:{{end}}" 'testing-CR:'
 
+    # a refused roleRef change keeps the existing binding
+    kubectl get "${kube_flags[@]}" rolebinding testing-RB -n some-other-random -o json | sed 's/"name": "testing-CR"/"name": "view"/' > "${KUBE_TEMP}"/rolebinding.json
+    failure_message=$(! sed 's/"kind": "Group"/"kind": "group"/' "${KUBE_TEMP}"/rolebinding.json | kubectl auth reconcile "${kube_flags[@]}" -f - 2>&1 )
+    kube::test::if_has_string "${failure_message}" 'Unsupported value: "group"'
+    kube::test::get_object_assert 'rolebinding testing-RB -n some-other-random' '{{.roleRef.name}}' 'testing-CR'
+    # an accepted roleRef change replaces it, also with an exported binding
+    kubectl auth reconcile "${kube_flags[@]}" -f "${KUBE_TEMP}"/rolebinding.json
+    kube::test::get_object_assert 'rolebinding testing-RB -n some-other-random' '{{.roleRef.name}}' 'view'
+    rm "${KUBE_TEMP}"/rolebinding.json
+
     failure_message=$(! kubectl auth reconcile "${kube_flags[@]}" -f test/fixtures/pkg/kubectl/cmd/auth/rbac-v1beta1.yaml 2>&1 )
     kube::test::if_has_string "${failure_message}" 'only rbac.authorization.k8s.io/v1 is supported'
 

@@ -22,6 +22,7 @@ import (
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -30,6 +31,8 @@ type RoleBindingModifier interface {
 	Get(namespace, name string) (RoleBinding, error)
 	Delete(namespace, name string, uid types.UID) error
 	Create(RoleBinding) (RoleBinding, error)
+	// CreateDryRun sends the create as a server-side dry run, so nothing is persisted.
+	CreateDryRun(RoleBinding) error
 	Update(RoleBinding) (RoleBinding, error)
 }
 
@@ -122,13 +125,34 @@ func (o *ReconcileRoleBindingOptions) run(attempts int) (*ReconcileClusterRoleBi
 		return result, nil
 	}
 
+	if result.Operation == ReconcileCreate || result.Operation == ReconcileRecreate {
+		// The expected binding has a resourceVersion if it was exported from a cluster. The server
+		// refuses to create such an object, and a dry run doesn't report that.
+		result.RoleBinding = result.RoleBinding.DeepCopyRoleBinding()
+		accessor, err := meta.Accessor(result.RoleBinding.GetObject())
+		if err != nil {
+			return nil, err
+		}
+		accessor.SetResourceVersion("")
+	}
+
+	deleted := false
 	switch result.Operation {
 	case ReconcileRecreate:
+		// Once the existing binding is deleted, a refused create leaves its subjects without access,
+		// so check first that the server would accept the new binding now. This can't tell if the caller
+		// is only allowed to create it because of the existing binding.
+		// AlreadyExists means it would: the server validates and authorizes a create before it looks
+		// for an existing object.
+		if err := o.Client.CreateDryRun(result.RoleBinding); err != nil && !errors.IsAlreadyExists(err) {
+			return nil, err
+		}
 		// Try deleting
-		err := o.Client.Delete(existingBinding.GetNamespace(), existingBinding.GetName(), existingBinding.GetUID())
+		err = o.Client.Delete(existingBinding.GetNamespace(), existingBinding.GetName(), existingBinding.GetUID())
 		switch {
 		case err == nil, errors.IsNotFound(err):
 			// object no longer exists, as desired
+			deleted = err == nil
 		case errors.IsConflict(err):
 			// delete failed because our UID precondition conflicted
 			// this could mean another object exists with a different UID, re-run
@@ -146,6 +170,9 @@ func (o *ReconcileRoleBindingOptions) run(attempts int) (*ReconcileClusterRoleBi
 			return o.run(attempts + 1)
 		}
 		if err != nil {
+			if deleted {
+				return nil, fmt.Errorf("deleted the existing binding %q to change its roleRef, but failed to create the new one: %w", existingBinding.GetName(), err)
+			}
 			return nil, err
 		}
 		result.RoleBinding = created

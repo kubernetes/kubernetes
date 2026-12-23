@@ -97,6 +97,11 @@ func (c ClusterRoleBindingClientAdapter) Create(in RoleBinding) (RoleBinding, er
 	return ClusterRoleBindingAdapter{ClusterRoleBinding: ret}, err
 }
 
+func (c ClusterRoleBindingClientAdapter) CreateDryRun(in RoleBinding) error {
+	_, err := c.Client.Create(context.TODO(), in.(ClusterRoleBindingAdapter).ClusterRoleBinding, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+	return err
+}
+
 func (c ClusterRoleBindingClientAdapter) Update(in RoleBinding) (RoleBinding, error) {
 	ret, err := c.Client.Update(context.TODO(), in.(ClusterRoleBindingAdapter).ClusterRoleBinding, metav1.UpdateOptions{})
 	if err != nil {
