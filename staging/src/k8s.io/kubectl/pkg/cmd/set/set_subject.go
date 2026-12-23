@@ -49,6 +49,10 @@ var (
 	# Update a role binding for user1, user2, and group1
 	kubectl set subject rolebinding admin --user=user1 --user=user2 --group=group1
 
+	# Update a role binding from a file for serviceaccount1 in the role binding's namespace
+	# (":serviceaccount1" would use the current namespace, not the namespace set in the file)
+	kubectl set subject -f rolebinding.yaml --serviceaccount=team-a:serviceaccount1
+
 	# Print the result (in YAML format) of updating rolebinding subjects from a local, without hitting the server
 	kubectl create rolebinding admin --role=admin --user=admin -o yaml --dry-run=client | kubectl set subject --local -f - --user=foo -o yaml`)
 )
@@ -116,7 +120,7 @@ func NewCmdSubject(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra
 	cmdutil.AddDryRunFlag(cmd)
 	cmd.Flags().StringArrayVar(&o.Users, "user", o.Users, "Usernames to bind to the role")
 	cmd.Flags().StringArrayVar(&o.Groups, "group", o.Groups, "Groups to bind to the role")
-	cmd.Flags().StringArrayVar(&o.ServiceAccounts, "serviceaccount", o.ServiceAccounts, "Service accounts to bind to the role")
+	cmd.Flags().StringArrayVar(&o.ServiceAccounts, "serviceaccount", o.ServiceAccounts, "Service accounts to bind to the role, as <namespace>:<name>. An empty namespace (:<name>) uses the current namespace from the kubeconfig or --namespace, not the role binding's namespace. Cluster role bindings require a namespace.")
 	cmdutil.AddFieldManagerFlagVar(cmd, &o.fieldManager, "kubectl-set")
 	return cmd
 }
