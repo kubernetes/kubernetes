@@ -24,10 +24,13 @@ import (
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	kubeletconfig "k8s.io/kubelet/config/v1beta1"
+	"k8s.io/utils/ptr"
 
+	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
 	"k8s.io/kubernetes/cmd/kubeadm/app/cmd/phases/workflow"
 	"k8s.io/kubernetes/cmd/kubeadm/app/componentconfigs"
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
+	kubeletphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/kubelet"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/apiclient"
 	dryrunutil "k8s.io/kubernetes/cmd/kubeadm/app/util/dryrun"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
@@ -68,17 +71,17 @@ func runWaitControlPlanePhase(c workflow.RunData) error {
 		return errors.Wrap(err, "error creating waiter")
 	}
 
+	healthzAddress, healthzPort, err := getKubeletHealthzAddressAndPort(&data.Cfg().ClusterConfiguration, data.PatchesDir())
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("[wait-control-plane] Waiting for the kubelet to boot up the control plane as static Pods"+
 		" from directory %q\n",
 		data.ManifestDir())
 
 	waiter.SetTimeout(data.Cfg().Timeouts.KubeletHealthCheck.Duration)
-	kubeletConfig := data.Cfg().ClusterConfiguration.ComponentConfigs[componentconfigs.KubeletGroup].Get()
-	kubeletConfigTyped, ok := kubeletConfig.(*kubeletconfig.KubeletConfiguration)
-	if !ok {
-		return errors.New("could not convert the KubeletConfiguration to a typed object")
-	}
-	if err := waiter.WaitForKubelet(kubeletConfigTyped.HealthzBindAddress, *kubeletConfigTyped.HealthzPort); err != nil {
+	if err := waiter.WaitForKubelet(healthzAddress, healthzPort); err != nil {
 		apiclient.PrintKubeletErrorHelpScreen(data.OutputWriter())
 		return errors.Wrap(err, "failed while waiting for the kubelet to start")
 	}
@@ -97,6 +100,25 @@ func runWaitControlPlanePhase(c workflow.RunData) error {
 	}
 
 	return nil
+}
+
+// getKubeletHealthzAddressAndPort returns the kubelet healthz address and port with the patches from patchesDir applied.
+func getKubeletHealthzAddressAndPort(cfg *kubeadmapi.ClusterConfiguration, patchesDir string) (string, int32, error) {
+	if len(patchesDir) != 0 {
+		cfg = cfg.DeepCopy()
+		if err := kubeletphase.ApplyPatchesToConfig(cfg, patchesDir); err != nil {
+			return "", 0, errors.Wrap(err, "could not apply patches to the in-memory kubelet configuration")
+		}
+	}
+	kubeletCfg, ok := cfg.ComponentConfigs[componentconfigs.KubeletGroup]
+	if !ok {
+		return "", 0, errors.New("no kubelet component config found")
+	}
+	kubeletConfigTyped, ok := kubeletCfg.Get().(*kubeletconfig.KubeletConfiguration)
+	if !ok {
+		return "", 0, errors.New("could not convert the KubeletConfiguration to a typed object")
+	}
+	return kubeletConfigTyped.HealthzBindAddress, ptr.Deref(kubeletConfigTyped.HealthzPort, constants.KubeletHealthzPort), nil
 }
 
 // newControlPlaneWaiter returns a new waiter that is used to wait on the control plane to boot up.
