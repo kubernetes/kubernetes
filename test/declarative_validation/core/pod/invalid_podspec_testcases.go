@@ -59,6 +59,34 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID:     "schedulingGates_name_required",
+			Tweaks: []podtest.Tweak{podtest.SetSchedulingGates(core.PodSchedulingGate{Name: ""})},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("schedulingGates").Index(0).Child("name"), "").MarkAlpha(),
+			},
+		},
+		{
+			ID: "schedulingGates_name_invalid",
+			Tweaks: []podtest.Tweak{podtest.SetSchedulingGates(
+				core.PodSchedulingGate{Name: "example.com/valid"},
+				core.PodSchedulingGate{Name: "invalid/gate/name"},
+			)},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("schedulingGates").Index(1).Child("name"), nil, "").WithOrigin("format=k8s-label-key").MarkAlpha(),
+			},
+		},
+		{
+			ID: "schedulingGates_name_duplicate",
+			Tweaks: []podtest.Tweak{podtest.SetSchedulingGates(
+				core.PodSchedulingGate{Name: "example.com/foo"},
+				core.PodSchedulingGate{Name: "example.com/bar"},
+				core.PodSchedulingGate{Name: "example.com/foo"},
+			)},
+			ExpectedErrs: field.ErrorList{
+				field.Duplicate(fldPath.Child("schedulingGates").Index(2), nil).MarkAlpha(),
+			},
+		},
+		{
 			ID:     "podNetwork_unsupported_value",
 			Tweaks: []podtest.Tweak{podtest.SetPodNetwork(core.PodNetwork("Bridge"))},
 			ExpectedErrs: field.ErrorList{
