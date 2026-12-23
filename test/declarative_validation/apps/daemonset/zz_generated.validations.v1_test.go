@@ -127,6 +127,10 @@ func init() {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.template.spec.hostnameOverride": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
+				{ErrorType: "FieldValueTooLong", Origin: "maxBytes"},
+			},
 			"spec.template.spec.initContainers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},

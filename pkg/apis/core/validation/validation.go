@@ -4165,20 +4165,18 @@ func validatePodHostName(spec *core.PodSpec, fldPath *field.Path) field.ErrorLis
 		return allErrs
 	}
 
-	// If SetHostnameAsFQDN is true, HostnameOverride must not be set.
+	hostnamePath := fldPath.Child("hostnameOverride")
 	if spec.SetHostnameAsFQDN != nil && *spec.SetHostnameAsFQDN {
-		allErrs = append(allErrs, field.Forbidden(fldPath.Child("hostnameOverride"), "may not be specified when setHostnameAsFQDN is true"))
+		allErrs = append(allErrs, field.Forbidden(hostnamePath, "may not be specified when setHostnameAsFQDN is true"))
 	}
-	// If HostNetwork is true, HostnameOverride must not be set.
 	if spec.HostNetwork {
-		allErrs = append(allErrs, field.Forbidden(fldPath.Child("hostnameOverride"), "may not be specified when hostNetwork is true"))
-	}
-	if len(*spec.HostnameOverride) > 64 {
-		allErrs = append(allErrs, field.TooLong(fldPath.Child("hostnameOverride"), "" /*unused*/, 64))
+		allErrs = append(allErrs, field.Forbidden(hostnamePath, "may not be specified when hostNetwork is true"))
 	}
 
-	// Not allow to set a string that is not an RFC 1123 DNS subdomain as a hostname.
-	allErrs = append(allErrs, ValidateDNS1123Subdomain(*spec.HostnameOverride, fldPath.Child("hostnameOverride"))...)
+	if len(*spec.HostnameOverride) > 64 {
+		allErrs = append(allErrs, field.TooLong(hostnamePath, "", 64).WithOrigin("maxBytes").MarkCoveredByDeclarative())
+	}
+	allErrs = append(allErrs, ValidateDNS1123Subdomain(*spec.HostnameOverride, hostnamePath).MarkCoveredByDeclarative()...)
 
 	return allErrs
 }

@@ -17,6 +17,8 @@ limitations under the License.
 package pod
 
 import (
+	"strings"
+
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	"k8s.io/kubernetes/pkg/apis/core"
@@ -39,6 +41,24 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			Tweaks: []podtest.Tweak{podtest.SetContainers()},
 			ExpectedErrs: field.ErrorList{
 				field.Required(fldPath.Child("containers"), "").MarkAlpha(),
+			},
+		},
+		{
+			ID: "hostnameOverride_invalid_format",
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				pod.Spec.HostnameOverride = new("Invalid_Host")
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("hostnameOverride"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+			},
+		},
+		{
+			ID: "hostnameOverride_too_long",
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				pod.Spec.HostnameOverride = new(strings.Repeat("a", 61) + ".com")
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.TooLong(fldPath.Child("hostnameOverride"), "", 64).WithOrigin("maxBytes").MarkAlpha(),
 			},
 		},
 		{
