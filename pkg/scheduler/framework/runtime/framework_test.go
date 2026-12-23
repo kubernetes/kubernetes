@@ -2331,7 +2331,8 @@ func TestRunScorePlugins(t *testing.T) {
 		skippedPlugins  sets.Set[string]
 		canceledContext bool
 		// If err is true, we expect RunScorePlugin to fail.
-		err bool
+		err     bool
+		wantErr error
 	}{
 		{
 			name:    "no Score plugins",
@@ -2775,12 +2776,14 @@ func TestRunScorePlugins(t *testing.T) {
 			plugins:         buildScoreConfigDefaultWeights(),
 			canceledContext: true,
 			err:             true,
+			wantErr:         context.Canceled,
 		},
 		{
 			name:            "canceled context",
 			plugins:         buildScoreConfigDefaultWeights(scorePlugin1),
 			canceledContext: true,
 			err:             true,
+			wantErr:         context.Canceled,
 		},
 	}
 
@@ -2815,6 +2818,12 @@ func TestRunScorePlugins(t *testing.T) {
 			if tt.err {
 				if status.IsSuccess() {
 					t.Errorf("Expected status to be non-success. got: %v", status.Code().String())
+				}
+				if tt.wantErr != nil && !errors.Is(status.AsError(), tt.wantErr) {
+					t.Errorf("Expected error %v, got: %v", tt.wantErr, status.AsError())
+				}
+				if res != nil {
+					t.Errorf("Expected nil scores on error, got: %v", res)
 				}
 				return
 			}
@@ -2980,6 +2989,7 @@ func TestNormalizeScores(t *testing.T) {
 		want            []fwk.NodePluginScores
 		canceledContext bool
 		err             bool
+		wantErr         error
 	}{
 		{
 			name:    "single plugin without NormalizeScore",
@@ -3282,6 +3292,7 @@ func TestNormalizeScores(t *testing.T) {
 			},
 			canceledContext: true,
 			err:             true,
+			wantErr:         context.Canceled,
 		},
 		{
 			name:    "canceled context",
@@ -3299,6 +3310,7 @@ func TestNormalizeScores(t *testing.T) {
 			},
 			canceledContext: true,
 			err:             true,
+			wantErr:         context.Canceled,
 		},
 	}
 
@@ -3335,6 +3347,16 @@ func TestNormalizeScores(t *testing.T) {
 				if status.IsSuccess() {
 					t.Errorf("expected error status, got success")
 				}
+				if tt.wantErr != nil && !errors.Is(status.AsError(), tt.wantErr) {
+					t.Errorf("expected error %v, got: %v", tt.wantErr, status.AsError())
+				}
+				if tt.canceledContext {
+					for _, s := range scores {
+						if s.Scores != nil || s.TotalScore != 0 {
+							t.Errorf("expected no partial scores on canceled context, got: %+v", s)
+						}
+					}
+				}
 				return
 			}
 			if !status.IsSuccess() {
@@ -3345,6 +3367,157 @@ func TestNormalizeScores(t *testing.T) {
 			}
 		})
 	}
+}
+
+type cancelScorePlugin struct {
+	name          string
+	cancelOnScore context.CancelFunc
+	cancelOnNorm  context.CancelFunc
+}
+
+func (pl *cancelScorePlugin) Name() string {
+	return pl.name
+}
+
+func (pl *cancelScorePlugin) Score(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ fwk.NodeInfo) (int64, *fwk.Status) {
+	if pl.cancelOnScore != nil {
+		pl.cancelOnScore()
+	}
+	return 10, nil
+}
+
+func (pl *cancelScorePlugin) NormalizeScore(_ context.Context, _ fwk.CycleState, _ *v1.Pod, _ fwk.NodeScoreList) *fwk.Status {
+	if pl.cancelOnNorm != nil {
+		pl.cancelOnNorm()
+	}
+	return nil
+}
+
+func (pl *cancelScorePlugin) ScoreExtensions() fwk.ScoreExtensions {
+	return pl
+}
+
+func TestScorePluginsCanceledMidRun(t *testing.T) {
+	const pluginName = "cancel-score-plugin"
+	scoreNodes := []*v1.Node{
+		st.MakeNode().Name("node1").Obj(),
+		st.MakeNode().Name("node2").Obj(),
+	}
+
+	t.Run("RunScorePlugins canceled during Score", func(t *testing.T) {
+		_, ctx := ktesting.NewTestContext(t)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		scoreCtx, scoreCancel := context.WithCancel(ctx)
+		defer scoreCancel()
+
+		r := Registry{
+			pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return &cancelScorePlugin{name: pluginName, cancelOnScore: scoreCancel}, nil
+			},
+		}
+		profile := config.KubeSchedulerProfile{
+			Plugins: buildScoreConfigDefaultWeights(pluginName),
+		}
+		f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile)
+		if err != nil {
+			t.Fatalf("Failed to create framework for testing: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		res, status := f.RunScorePlugins(scoreCtx, framework.NewCycleState(), pod, BuildNodeInfos(scoreNodes))
+		if status.IsSuccess() {
+			t.Fatalf("Expected error status, got success")
+		}
+		if !errors.Is(status.AsError(), context.Canceled) {
+			t.Errorf("Expected context.Canceled error, got: %v", status.AsError())
+		}
+		if res != nil {
+			t.Errorf("Expected nil scores on canceled context, got: %v", res)
+		}
+	})
+
+	t.Run("RunScorePlugins canceled during NormalizeScore", func(t *testing.T) {
+		_, ctx := ktesting.NewTestContext(t)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		scoreCtx, scoreCancel := context.WithCancel(ctx)
+		defer scoreCancel()
+
+		r := Registry{
+			pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return &cancelScorePlugin{name: pluginName, cancelOnNorm: scoreCancel}, nil
+			},
+		}
+		profile := config.KubeSchedulerProfile{
+			Plugins: buildScoreConfigDefaultWeights(pluginName),
+		}
+		f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile)
+		if err != nil {
+			t.Fatalf("Failed to create framework for testing: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		res, status := f.RunScorePlugins(scoreCtx, framework.NewCycleState(), pod, BuildNodeInfos(scoreNodes))
+		if status.IsSuccess() {
+			t.Fatalf("Expected error status, got success")
+		}
+		if !errors.Is(status.AsError(), context.Canceled) {
+			t.Errorf("Expected context.Canceled error, got: %v", status.AsError())
+		}
+		if res != nil {
+			t.Errorf("Expected nil scores on canceled context, got: %v", res)
+		}
+	})
+
+	t.Run("NormalizeScores canceled during NormalizeScore", func(t *testing.T) {
+		_, ctx := ktesting.NewTestContext(t)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		normCtx, normCancel := context.WithCancel(ctx)
+		defer normCancel()
+
+		r := Registry{
+			pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+				return &cancelScorePlugin{name: pluginName, cancelOnNorm: normCancel}, nil
+			},
+		}
+		profile := config.KubeSchedulerProfile{
+			Plugins: buildScoreConfigDefaultWeights(pluginName),
+		}
+		f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile)
+		if err != nil {
+			t.Fatalf("Failed to create framework for testing: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		scores := []fwk.NodePluginScores{
+			{
+				Name: "node1",
+				RawScores: []fwk.PluginScore{
+					{Name: pluginName, Score: 10},
+				},
+			},
+			{
+				Name: "node2",
+				RawScores: []fwk.PluginScore{
+					{Name: pluginName, Score: 20},
+				},
+			},
+		}
+		status := f.NormalizeScores(normCtx, framework.NewCycleState(), pod, scores)
+		if status.IsSuccess() {
+			t.Fatalf("Expected error status, got success")
+		}
+		if !errors.Is(status.AsError(), context.Canceled) {
+			t.Errorf("Expected context.Canceled error, got: %v", status.AsError())
+		}
+		for _, s := range scores {
+			if s.Scores != nil || s.TotalScore != 0 {
+				t.Errorf("Expected no partial scores on canceled context, got: %+v", s)
+			}
+		}
+	})
 }
 
 func TestPreFilterPlugins(t *testing.T) {

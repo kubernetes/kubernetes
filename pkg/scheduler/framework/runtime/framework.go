@@ -1607,12 +1607,12 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 	defer func() {
 		metrics.FrameworkExtensionPointDuration.WithLabelValues(metrics.Score, status.Code().String(), f.profileName).Observe(metrics.SinceInSeconds(startTime))
 	}()
+	if err := ctx.Err(); err != nil {
+		return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
+	}
 	allNodePluginScores := make([]fwk.NodePluginScores, len(nodes))
 	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
 	if len(plugins) == 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
-		}
 		for i, nodeInfo := range nodes {
 			allNodePluginScores[i] = fwk.NodePluginScores{
 				Name:      nodeInfo.Node().Name,
@@ -1704,11 +1704,11 @@ func (f *frameworkImpl) runRawScorePlugins(ctx context.Context, state fwk.CycleS
 
 func (f *frameworkImpl) NormalizeScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 	scores []fwk.NodePluginScores) *fwk.Status {
+	if err := ctx.Err(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+	}
 	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
 	if len(plugins) == 0 {
-		if err := ctx.Err(); err != nil {
-			return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
-		}
 		for i := range scores {
 			scores[i].Scores = make([]fwk.PluginScore, 0)
 			scores[i].TotalScore = 0
