@@ -1785,6 +1785,22 @@ func TestFormatEndpointSlices(t *testing.T) {
 			}},
 			expected: "10.0.0.1,10.0.0.2,10.0.0.3 + 1 more...",
 		},
+		{
+			name: "endpoint port without a port number",
+			endpointSlices: []discoveryv1.EndpointSlice{{
+				Ports:     []discoveryv1.EndpointPort{{Name: new("http")}},
+				Endpoints: []discoveryv1.Endpoint{endpoint("10.0.0.1", true), endpoint("10.0.0.2", true)},
+			}},
+			expected: "10.0.0.1:<unset>,10.0.0.2:<unset>",
+		},
+		{
+			name: "ipv6 endpoint port without a port number",
+			endpointSlices: []discoveryv1.EndpointSlice{{
+				Ports:     []discoveryv1.EndpointPort{{Name: new("http")}},
+				Endpoints: []discoveryv1.Endpoint{endpoint("2001:db8::1", true), endpoint("2001:db8::2", true)},
+			}},
+			expected: "[2001:db8::1]:<unset>,[2001:db8::2]:<unset>",
+		},
 	}
 
 	for _, tc := range testCases {
