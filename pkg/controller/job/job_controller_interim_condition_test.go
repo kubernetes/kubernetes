@@ -150,12 +150,13 @@ func TestInterimConditionPersistedBeforePodDeletion(t *testing.T) {
 		return job
 	}
 	cases := map[string]struct {
-		job          *batch.Job
-		indexed      bool
-		runningPods  int
-		interruption interruption
-		wantType     batch.JobConditionType
-		wantReason   string
+		job           *batch.Job
+		indexed       bool
+		runningPods   int
+		interruption  interruption
+		initialStatus v1.ConditionStatus
+		wantType      batch.JobConditionType
+		wantReason    string
 	}{
 		"deadline, no interruption": {
 			job: deadlineJob(1), runningPods: 1, interruption: noInterruption,
@@ -163,6 +164,22 @@ func TestInterimConditionPersistedBeforePodDeletion(t *testing.T) {
 		},
 		"success policy, no interruption": {
 			job: successPolicyJob(), indexed: true, interruption: noInterruption,
+			wantType: batch.JobSuccessCriteriaMet, wantReason: batch.JobReasonSuccessPolicy,
+		},
+		"deadline with existing False condition": {
+			job: deadlineJob(1), runningPods: 1, initialStatus: v1.ConditionFalse,
+			wantType: batch.JobFailureTarget, wantReason: batch.JobReasonDeadlineExceeded,
+		},
+		"deadline with existing Unknown condition": {
+			job: deadlineJob(1), runningPods: 1, initialStatus: v1.ConditionUnknown,
+			wantType: batch.JobFailureTarget, wantReason: batch.JobReasonDeadlineExceeded,
+		},
+		"success policy with existing False condition": {
+			job: successPolicyJob(), indexed: true, initialStatus: v1.ConditionFalse,
+			wantType: batch.JobSuccessCriteriaMet, wantReason: batch.JobReasonSuccessPolicy,
+		},
+		"success policy with existing Unknown condition": {
+			job: successPolicyJob(), indexed: true, initialStatus: v1.ConditionUnknown,
 			wantType: batch.JobSuccessCriteriaMet, wantReason: batch.JobReasonSuccessPolicy,
 		},
 		"deadline, status update after deletion fails": {
@@ -209,6 +226,9 @@ func TestInterimConditionPersistedBeforePodDeletion(t *testing.T) {
 			manager.jobStoreSynced = alwaysReady
 
 			job := tc.job
+			if tc.initialStatus != "" {
+				job.Status.Conditions = []batch.JobCondition{{Type: tc.wantType, Status: tc.initialStatus, Reason: "PreviousReason"}}
+			}
 			jobIndexer := sharedInformerFactory.Batch().V1().Jobs().Informer().GetIndexer()
 			podIndexer := sharedInformerFactory.Core().V1().Pods().Informer().GetIndexer()
 			if err := jobIndexer.Add(job); err != nil {
@@ -305,6 +325,12 @@ func TestInterimConditionPersistedBeforePodDeletion(t *testing.T) {
 			// Phase 1: the deleted pods are still terminating.
 			runSyncs(6)
 			for i, w := range writes {
+				if tc.initialStatus != "" {
+					conditions := getConditionsByType(w.Conditions, tc.wantType)
+					if len(conditions) != 1 || conditions[0].Status != v1.ConditionTrue || conditions[0].Reason != tc.wantReason {
+						t.Errorf("Status write %d has %d %s conditions, want exactly one True condition with reason %s: %+v", i, len(conditions), tc.wantType, tc.wantReason, w.Conditions)
+					}
+				}
 				for _, c := range w.Conditions {
 					if (c.Type == batch.JobComplete || c.Type == batch.JobFailed) && c.Status == v1.ConditionTrue {
 						t.Errorf("Status write %d added terminal condition %s while pods were still terminating: %+v", i, c.Type, w.Conditions)

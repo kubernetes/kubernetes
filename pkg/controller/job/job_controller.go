@@ -1255,7 +1255,7 @@ func (jm *Controller) persistInterimCondition(ctx context.Context, jobCtx *syncJ
 		return nil
 	}
 	job := jobCtx.job.DeepCopy()
-	job.Status.Conditions = append(job.Status.Conditions, *cond)
+	job.Status.Conditions, _ = ensureJobConditionStatus(job.Status.Conditions, cond.Type, cond.Status, cond.Reason, cond.Message, jm.clock.Now())
 	newJob, err := jm.updateStatusHandler(ctx, job)
 	if err != nil {
 		return fmt.Errorf("adding interim %s condition before deleting active pods: %w", cond.Type, err)
