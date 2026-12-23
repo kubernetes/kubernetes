@@ -18,7 +18,6 @@ package dynamicresources
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -324,7 +323,7 @@ func (c *claimTracker) List() ([]*resourceapi.ResourceClaim, error) {
 //
 // A claim being first in the cache, then only in-flight cannot happen,
 // so we don't need to re-check the in-flight claims.
-var errClaimTrackerConcurrentModification = errors.New("conflicting concurrent modification")
+var errClaimTrackerConcurrentModification = fwk.ErrClaimTrackerConcurrentModification
 
 func (c *claimTracker) ListAllAllocatedDevices() (a sets.Set[structured.DeviceID], err error) {
 	c.logger.V(6).Info("Starting ListAllAllocatedDevices")
