@@ -92,7 +92,7 @@ func TestInterimConditionSurvivesLostStatusUpdate(t *testing.T) {
 				Spec: batchv1.JobSpec{
 					Parallelism:    ptr.To[int32](3),
 					Completions:    ptr.To[int32](3),
-					CompletionMode: ptr.To(batchv1.IndexedCompletion),
+					CompletionMode: new(batchv1.IndexedCompletion),
 					BackoffLimit:   ptr.To[int32](0),
 					SuccessPolicy: &batchv1.SuccessPolicy{
 						Rules: []batchv1.SuccessPolicyRule{{SucceededCount: ptr.To[int32](1)}},

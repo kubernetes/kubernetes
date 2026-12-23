@@ -82,7 +82,7 @@ func TestInterimConditionScenarios(t *testing.T) {
 	}
 	withPFP := func(j *batch.Job, rules ...batch.PodFailurePolicyRule) *batch.Job {
 		j.Spec.PodFailurePolicy = &batch.PodFailurePolicy{Rules: rules}
-		j.Spec.PodReplacementPolicy = ptr.To(batch.Failed)
+		j.Spec.PodReplacementPolicy = new(batch.Failed)
 		return j
 	}
 	onExitCode := func(action batch.PodFailurePolicyAction, code int32) batch.PodFailurePolicyRule {
@@ -150,7 +150,7 @@ func TestInterimConditionScenarios(t *testing.T) {
 		"deadline, podReplacementPolicy=Failed, deleted pods fail": {
 			job: func() *batch.Job {
 				j := deadline(newJob(2, 2, 0, nonIndexed))
-				j.Spec.PodReplacementPolicy = ptr.To(batch.Failed)
+				j.Spec.PodReplacementPolicy = new(batch.Failed)
 				return j
 			}(),
 			pods:             running(2),
@@ -209,7 +209,7 @@ func TestInterimConditionScenarios(t *testing.T) {
 		"success policy, podReplacementPolicy=Failed, deleted pods fail": {
 			job: func() *batch.Job {
 				j := successPolicy(started(newJob(3, 3, 0, indexedMode)))
-				j.Spec.PodReplacementPolicy = ptr.To(batch.Failed)
+				j.Spec.PodReplacementPolicy = new(batch.Failed)
 				return j
 			}(),
 			pods:             indexed(v1.PodSucceeded, v1.PodRunning, v1.PodRunning),
