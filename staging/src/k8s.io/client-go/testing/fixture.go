@@ -435,9 +435,12 @@ func (t *tracker) List(gvr schema.GroupVersionResource, gvk schema.GroupVersionK
 }
 
 func (t *tracker) Watch(gvr schema.GroupVersionResource, ns string, opts ...metav1.ListOptions) (watch.Interface, error) {
-	_, err := assertOptionalSingleArgument(opts)
+	listOpts, err := assertOptionalSingleArgument(opts)
 	if err != nil {
 		return nil, err
+	}
+	if listOpts.SendInitialEvents != nil && *listOpts.SendInitialEvents {
+		return nil, apierrors.NewBadRequest("sendInitialEvents is not supported by the fake object tracker")
 	}
 
 	// By default, emulate the traditional behavior of the tracker and don't deliver
