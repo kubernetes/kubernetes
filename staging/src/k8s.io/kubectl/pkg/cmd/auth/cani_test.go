@@ -32,6 +32,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/rest/fake"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/scheme"
 )
 
@@ -183,6 +184,35 @@ func TestRunAccessCheck(t *testing.T) {
 				return
 			}
 		})
+	}
+}
+
+func TestCanIDeniedExitCode(t *testing.T) {
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+
+	tf.Client = &fake.RESTClient{
+		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			body := `{"kind":"SelfSubjectAccessReview","apiVersion":"authorization.k8s.io/v1","status":{"allowed":false}}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}),
+	}
+	tf.ClientConfigVal.ContentType = runtime.ContentTypeJSON
+
+	exitCode := 0
+	cmdutil.BehaviorOnFatal(func(_ string, code int) { exitCode = code })
+	defer cmdutil.DefaultBehaviorOnFatal()
+
+	ioStreams, _, out, _ := genericiooptions.NewTestIOStreams()
+	cmd := NewCmdCanI(tf, ioStreams)
+	cmd.Run(cmd, []string{"get", "/logs"})
+
+	if exitCode != 1 {
+		t.Errorf("expected exit code 1, got %d", exitCode)
+	}
+	if out.String() != "no\n" {
+		t.Errorf("expected output %q, got %q", "no\n", out.String())
 	}
 }
 
