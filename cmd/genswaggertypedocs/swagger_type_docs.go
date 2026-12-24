@@ -41,36 +41,51 @@ func main() {
 		klog.Fatalf("Please define -s flag as it is the source file")
 	}
 
+	os.Exit(run())
+}
+
+// run returns the process exit code; with --verify, that is the number of
+// missing descriptions, which hack/verify-description.sh reports.
+func run() (rc int) {
 	var funcOut io.Writer
 	if *functionDest == "-" {
 		funcOut = os.Stdout
 	} else {
 		file, err := os.Create(*functionDest)
 		if err != nil {
-			klog.Fatalf("Couldn't open %v: %v", *functionDest, err)
+			fmt.Fprintf(os.Stderr, "Couldn't open %v: %v\n", *functionDest, err)
+			return 1
 		}
-		defer file.Close()
+		defer func() {
+			if err := file.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "Error closing %v: %v\n", *functionDest, err)
+				if rc == 0 {
+					rc = 1
+				}
+			}
+		}()
 		funcOut = file
 	}
 
 	docsForTypes, err := kruntime.ParseDocumentationFrom(*typeSrc)
 	if err != nil {
 		fmt.Println(err)
-		os.Exit(1)
+		return 1
 	}
 
 	if *verify {
-		rc, err := kruntime.VerifySwaggerDocsExist(docsForTypes, funcOut)
+		missing, err := kruntime.VerifySwaggerDocsExist(docsForTypes, funcOut)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error in verification process: %s\n", err)
 		}
-		os.Exit(rc)
+		return missing
 	}
 
 	if len(docsForTypes) > 0 {
 		if err := kruntime.WriteSwaggerDocFunc(docsForTypes, funcOut); err != nil {
 			fmt.Fprintf(os.Stderr, "Error when writing swagger documentation functions: %s\n", err)
-			os.Exit(-1)
+			return -1
 		}
 	}
+	return 0
 }

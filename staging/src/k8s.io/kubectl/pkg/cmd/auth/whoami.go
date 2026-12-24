@@ -201,13 +201,13 @@ func (o WhoAmIOptions) Run() error {
 }
 
 func getUserInfo(obj runtime.Object) (authenticationv1.UserInfo, error) {
-	switch obj.(type) {
+	switch obj := obj.(type) {
 	case *authenticationv1alpha1.SelfSubjectReview:
-		return obj.(*authenticationv1alpha1.SelfSubjectReview).Status.UserInfo, nil
+		return obj.Status.UserInfo, nil
 	case *authenticationv1beta1.SelfSubjectReview:
-		return obj.(*authenticationv1beta1.SelfSubjectReview).Status.UserInfo, nil
+		return obj.Status.UserInfo, nil
 	case *authenticationv1.SelfSubjectReview:
-		return obj.(*authenticationv1.SelfSubjectReview).Status.UserInfo, nil
+		return obj.Status.UserInfo, nil
 	default:
 		return authenticationv1.UserInfo{}, fmt.Errorf("unexpected response type %T, expected SelfSubjectReview", obj)
 	}

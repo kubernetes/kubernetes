@@ -78,7 +78,7 @@ func (b *backend) logEvent(ev *auditinternal.Event) bool {
 			audit.HandlePluginError(PluginName, err, ev)
 			return false
 		}
-		line = string(bs[:])
+		line = string(bs)
 	default:
 		audit.HandlePluginError(PluginName, fmt.Errorf("log format %q is not in list of known formats (%s)",
 			b.format, strings.Join(AllowedFormats, ",")), ev)

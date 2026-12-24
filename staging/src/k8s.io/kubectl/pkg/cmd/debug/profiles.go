@@ -155,12 +155,10 @@ func (kflags KeepFlags) RemoveInitContainers(p *corev1.Pod) {
 }
 
 func getDebugStyle(pod *corev1.Pod, target runtime.Object) (debugStyle, error) {
-	switch target.(type) {
+	switch target := target.(type) {
 	case *corev1.Pod:
-		if asserted, ok := target.(*corev1.Pod); ok {
-			if pod != asserted { // comparing addresses
-				return podCopy, nil
-			}
+		if pod != target { // comparing addresses
+			return podCopy, nil
 		}
 		return ephemeral, nil
 	case *corev1.Node:
