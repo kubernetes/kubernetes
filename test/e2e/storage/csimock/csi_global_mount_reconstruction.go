@@ -119,8 +119,7 @@ var _ = utils.SIGDescribe("CSI Mock global mount reconstruction", framework.With
 			// starts with that directory, whatever the old one did.
 			ginkgo.By("Leaving an empty pod directory on the node")
 			framework.Logf("Pod directory %s left by the old kubelet: %v", podDir, podDirExists(ctx, node, podDir))
-			createCmd := fmt.Sprintf("sudo -n true 2>/dev/null && S=sudo; $S mkdir -p %q", podDir)
-			_, err = e2essh.IssueSSHCommandWithResult(ctx, createCmd, framework.TestContext.Provider, node)
+			_, err = e2essh.IssueSSHCommandWithResult(ctx, fmt.Sprintf("sudo mkdir -p %q", podDir), framework.TestContext.Provider, node)
 			framework.ExpectNoError(err, "while creating %s", podDir)
 		}
 		gomega.Expect(podDirExists(ctx, node, podDir)).To(gomega.Equal(!podDirGone), "pod directory %s on the node", podDir)
@@ -152,12 +151,11 @@ var _ = utils.SIGDescribe("CSI Mock global mount reconstruction", framework.With
 	)
 })
 
-// podDirExists reports whether dir exists on node.
-func podDirExists(ctx context.Context, node *v1.Node, dir string) bool {
-	cmd := fmt.Sprintf("sudo -n true 2>/dev/null && S=sudo; if $S test -e %q; then echo present; else echo absent; fi", dir)
-	result, err := e2essh.IssueSSHCommandWithResult(ctx, cmd, framework.TestContext.Provider, node)
-	framework.ExpectNoError(err, "while checking %s", dir)
-	return strings.TrimSpace(result.Stdout) == "present"
+// podDirExists reports whether podDir exists on node.
+func podDirExists(ctx context.Context, node *v1.Node, podDir string) bool {
+	result, err := e2essh.IssueSSHCommandWithResult(ctx, fmt.Sprintf("sudo ls %q", path.Dir(podDir)), framework.TestContext.Provider, node)
+	framework.ExpectNoError(err, "while listing the pod directories")
+	return strings.Contains(result.Stdout, path.Base(podDir))
 }
 
 // waitForCSICalls waits until the mock driver received all expectedCalls, in order.
