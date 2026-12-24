@@ -126,6 +126,7 @@ func (w *watchCacheHistory) updateCache(event *watchCacheEvent) {
 		w.startIndex++
 		w.removedEventSinceRelist = true
 	}
+	event.historyIndex = w.endIndex
 	w.cache[w.endIndex%w.capacity] = event
 	w.endIndex++
 }
@@ -234,12 +235,11 @@ func (w *watchCacheHistory) GetIntervalLocked(resourceVersion uint64, locker syn
 	return ci, nil
 }
 
-// eventsAfterLocked yields buffered events with ResourceVersion > resourceVersion
-// in ascending ResourceVersion order. This function assumes to be called under
-// the lock.
-func (w *watchCacheHistory) eventsAfterLocked(resourceVersion uint64) iter.Seq[*watchCacheEvent] {
+// eventsFromLocked yields buffered events starting at a valid history index.
+// The caller must hold the watch cache lock.
+func (w *watchCacheHistory) eventsFromLocked(startIndex int) iter.Seq[*watchCacheEvent] {
 	return func(yield func(*watchCacheEvent) bool) {
-		for i := w.firstIndexAfterLocked(resourceVersion); i < w.endIndex; i++ {
+		for i := startIndex; i < w.endIndex; i++ {
 			if !yield(w.cache[i%w.capacity]) {
 				return
 			}
