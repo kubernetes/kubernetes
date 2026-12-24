@@ -642,12 +642,22 @@ func getPreFilterState(cycleState fwk.CycleState) (*preFilterState, error) {
 // terms indicated by the existing pods.
 func satisfyExistingPodsAntiAffinity(state *preFilterState, nodeInfo fwk.NodeInfo) bool {
 	if len(state.existingClusterWideAntiAffinityCounts) > 0 {
-		// Iterate over topology pairs to get any of the pods being affected by
-		// the scheduled pod anti-affinity terms
-		for topologyKey, topologyValue := range nodeInfo.Node().Labels {
-			tp := topologyPair{key: topologyKey, value: topologyValue}
-			if state.existingClusterWideAntiAffinityCounts[tp] > 0 {
-				return false
+		nodeLabels := nodeInfo.Node().Labels
+		// Iterate over the smaller set to minimize topology lookups.
+		if len(nodeLabels) < len(state.existingClusterWideAntiAffinityCounts) {
+			for topologyKey, topologyValue := range nodeLabels {
+				tp := topologyPair{key: topologyKey, value: topologyValue}
+				if state.existingClusterWideAntiAffinityCounts[tp] > 0 {
+					return false
+				}
+			}
+		} else {
+			for tp, count := range state.existingClusterWideAntiAffinityCounts {
+				if count > 0 {
+					if topologyValue, ok := nodeLabels[tp.key]; ok && topologyValue == tp.value {
+						return false
+					}
+				}
 			}
 		}
 	}

@@ -561,3 +561,87 @@
     params:
       gatedPods: 10000
       measurePods: 20000
+
+# One cluster-wide topology pair; each target node has 33 explicit labels.
+# The seed is scheduled first and rejects incoming Pods only on its own
+# non-host-scoped topology. Keep the seed in a separate namespace so
+# only measured Pods count toward workload completion.
+- name: SchedulingExistingAntiAffinityMoreLabels
+  featureGates:
+    InterPodAffinityHostnameFastPath: true
+  defaultPodTemplatePath: anti-affinity-topology-lookup/incoming.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    count: 1
+    nodeTemplatePath: anti-affinity-topology-lookup/seed-one.yaml
+  - opcode: createNodes
+    countParam: $targetNodes
+    nodeTemplatePath: anti-affinity-topology-lookup/target-many.yaml
+  - opcode: createNamespaces
+    prefix: seed
+    count: 1
+  - opcode: createNamespaces
+    prefix: sched
+    count: 1
+  - opcode: createPods
+    podTemplatePath: anti-affinity-topology-lookup/seed-one-pod.yaml
+    count: 1
+    namespace: seed-0
+  - opcode: createPods
+    countParam: $measurePods
+    collectMetrics: true
+    namespace: sched-0
+  workloads:
+  - name: Smoke
+    labels: [integration-test, short]
+    params:
+      targetNodes: 4
+      measurePods: 10
+  - name: 201Nodes_2500MeasuredPods
+    # Opt in locally with -perf-scheduling-label-filter=anti-affinity-topology-lookup.
+    labels: [anti-affinity-topology-lookup]
+    params:
+      targetNodes: 200
+      measurePods: 2500
+
+# Twenty cluster-wide topology pairs; each target node has two explicit labels.
+# The seed is scheduled first and rejects incoming Pods only on its own
+# non-host-scoped topology. Keep the seed in a separate namespace so
+# only measured Pods count toward workload completion.
+- name: SchedulingExistingAntiAffinityMoreCounts
+  featureGates:
+    InterPodAffinityHostnameFastPath: true
+  defaultPodTemplatePath: anti-affinity-topology-lookup/incoming.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    count: 1
+    nodeTemplatePath: anti-affinity-topology-lookup/seed-many.yaml
+  - opcode: createNodes
+    countParam: $targetNodes
+    nodeTemplatePath: anti-affinity-topology-lookup/target-few.yaml
+  - opcode: createNamespaces
+    prefix: seed
+    count: 1
+  - opcode: createNamespaces
+    prefix: sched
+    count: 1
+  - opcode: createPods
+    podTemplatePath: anti-affinity-topology-lookup/seed-many-pod.yaml
+    count: 1
+    namespace: seed-0
+  - opcode: createPods
+    countParam: $measurePods
+    collectMetrics: true
+    namespace: sched-0
+  workloads:
+  - name: Smoke
+    labels: [integration-test, short]
+    params:
+      targetNodes: 4
+      measurePods: 10
+  - name: 201Nodes_2500MeasuredPods
+    # Opt in locally with -perf-scheduling-label-filter=anti-affinity-topology-lookup.
+    labels: [anti-affinity-topology-lookup]
+    params:
+      targetNodes: 200
+      measurePods: 2500

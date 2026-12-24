@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: Node
+metadata:
+  generateName: scheduler-perf-
+  labels:
+    bench-role: target
+    topology-0: allowed
+    topology-1: allowed
+    topology-2: allowed
+    topology-3: allowed
+    topology-4: allowed
+    topology-5: allowed
+    topology-6: allowed
+    topology-7: allowed
+    topology-8: allowed
+    topology-9: allowed
+    topology-10: allowed
+    topology-11: allowed
+    topology-12: allowed
+    topology-13: allowed
+    topology-14: allowed
+    topology-15: allowed
+    topology-16: allowed
+    topology-17: allowed
+    topology-18: allowed
+    topology-19: allowed
+    topology-20: allowed
+    topology-21: allowed
+    topology-22: allowed
+    topology-23: allowed
+    topology-24: allowed
+    topology-25: allowed
+    topology-26: allowed
+    topology-27: allowed
+    topology-28: allowed
+    topology-29: allowed
+    topology-30: allowed
+    topology-31: allowed
+spec: {}
+status:
+  capacity:
+    pods: "110"
+    cpu: "4"
+    memory: 32Gi
+  conditions:
+    - status: "True"
+      type: Ready
+  phase: Running

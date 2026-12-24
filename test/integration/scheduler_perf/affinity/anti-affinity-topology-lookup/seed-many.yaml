@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Node
+metadata:
+  generateName: scheduler-perf-
+  labels:
+    bench-role: seed
+    topology-0: blocked
+    topology-1: blocked
+    topology-2: blocked
+    topology-3: blocked
+    topology-4: blocked
+    topology-5: blocked
+    topology-6: blocked
+    topology-7: blocked
+    topology-8: blocked
+    topology-9: blocked
+    topology-10: blocked
+    topology-11: blocked
+    topology-12: blocked
+    topology-13: blocked
+    topology-14: blocked
+    topology-15: blocked
+    topology-16: blocked
+    topology-17: blocked
+    topology-18: blocked
+    topology-19: blocked
+spec: {}
+status:
+  capacity:
+    pods: "110"
+    cpu: "4"
+    memory: 32Gi
+  conditions:
+    - status: "True"
+      type: Ready
+  phase: Running
