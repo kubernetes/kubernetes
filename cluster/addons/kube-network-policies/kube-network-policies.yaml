@@ -21,27 +21,39 @@ spec:
         k8s-app: kube-network-policies
     spec:
       hostNetwork: true
+      priorityClassName: system-node-critical
       tolerations:
       - operator: Exists
         effect: NoSchedule
       serviceAccountName: kube-network-policies
       containers:
       - name: kube-network-policies
-        image: registry.k8s.io/networking/kube-network-policies:v1.1.0
+        image: registry.k8s.io/networking/kube-network-policies:v1.2.0
         command:
         - /bin/netpol
-        - --v=4
+        - --hostname-override=$(MY_NODE_NAME)
+        - --v=2
         resources:
           requests:
             cpu: "100m"
             memory: "50Mi"
         securityContext:
           privileged: true
+        env:
+        - name: MY_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         volumeMounts:
-        - mountPath: /lib/modules
-          name: lib-modules
-          readOnly: true
+        - name: nri-plugin
+          mountPath: /var/run/nri
+        - name: netns
+          mountPath: /var/run/netns
+          mountPropagation: HostToContainer
       volumes:
-      - name: lib-modules
+      - name: nri-plugin
         hostPath:
-          path: /lib/modules
+          path: /var/run/nri
+      - name: netns
+        hostPath:
+          path: /var/run/netns
