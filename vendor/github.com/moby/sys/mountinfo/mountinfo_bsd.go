@@ -1,5 +1,4 @@
 //go:build freebsd || openbsd || darwin
-// +build freebsd openbsd darwin
 
 package mountinfo
 
@@ -20,18 +19,17 @@ func parseMountTable(filter FilterFunc) ([]*Info, error) {
 
 	var out []*Info
 	for _, entry := range entries {
-		var skip, stop bool
 		mountinfo := getMountinfo(&entry)
 
+		var skip, stop bool
 		if filter != nil {
 			// filter out entries we're not interested in
 			skip, stop = filter(mountinfo)
-			if skip {
-				continue
-			}
 		}
 
-		out = append(out, mountinfo)
+		if !skip {
+			out = append(out, mountinfo)
+		}
 		if stop {
 			break
 		}
@@ -53,4 +51,12 @@ func mounted(path string) (bool, error) {
 
 	// Fallback to parsing mountinfo
 	return mountedByMountinfo(path)
+}
+
+func mountOf(path string) (*Info, error) {
+	return mountOfByParentsSlow(path)
+}
+
+func submounts(path string) ([]*Info, error) {
+	return submountsByPrefixSlow(path)
 }

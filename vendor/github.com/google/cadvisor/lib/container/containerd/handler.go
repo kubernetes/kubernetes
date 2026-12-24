@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/opencontainers/cgroups"
@@ -54,9 +55,17 @@ type containerdContainerHandler struct {
 
 	libcontainerHandler *containerlibcontainer.Handler
 	client              ContainerdClient
+
+	// sandboxID is set only for a container of a pod that has no sandbox
+	// container, see filterPodNetwork.
+	sandboxID string
 }
 
 var _ container.ContainerHandler = &containerdContainerHandler{}
+
+// podNetworkReporters maps the ID of a sandbox that has no container to the
+// handler that reports the network stats of the pod.
+var podNetworkReporters sync.Map
 
 // newContainerdContainerHandler returns a new container.ContainerHandler
 func newContainerdContainerHandler(
@@ -134,7 +143,17 @@ func newContainerdContainerHandler(
 	// infrastructure container -- does not need their stats to be
 	// reported. This stops metrics being reported multiple times for each
 	// container in a pod.
-	metrics := common.RemoveNetMetrics(includedMetrics, cntr.Labels["io.cri-containerd.kind"] != "sandbox")
+	kind := cntr.Labels["io.cri-containerd.kind"]
+	// A pod can have no infrastructure container. The spec of a CRI container
+	// then names a sandbox, and containerd has no container with that ID.
+	// One container of such a pod reports the network stats of the pod.
+	sandboxID := ""
+	if id := spec.Annotations["io.kubernetes.cri.sandbox-id"]; kind == "container" && id != "" && includedMetrics.Has(container.NetworkUsageMetrics) {
+		if _, err := client.LoadContainer(ctx, id); errors.Is(err, ErrNotFound) {
+			sandboxID = id
+		}
+	}
+	metrics := common.RemoveNetMetrics(includedMetrics, kind != "sandbox" && sandboxID == "")
 
 	libcontainerHandler := containerlibcontainer.NewHandler(cgroupManager, rootfs, int(taskPid), metrics)
 
@@ -148,6 +167,7 @@ func newContainerdContainerHandler(
 		reference:           containerReference,
 		libcontainerHandler: libcontainerHandler,
 		client:              client,
+		sandboxID:           sandboxID,
 	}
 	if !cntr.CreatedAt.IsZero() && !cntr.CreatedAt.Before(time.Unix(0, 0)) {
 		handler.creationTime = cntr.CreatedAt
@@ -212,6 +232,7 @@ func (h *containerdContainerHandler) getFsStats(stats *info.ContainerStats) erro
 
 func (h *containerdContainerHandler) GetStats() (*info.ContainerStats, error) {
 	stats, err := h.libcontainerHandler.GetStats()
+	h.filterPodNetwork(stats)
 	if err != nil {
 		return stats, err
 	}
@@ -257,6 +278,34 @@ func (h *containerdContainerHandler) Start() {
 }
 
 func (h *containerdContainerHandler) Cleanup() {
+	if h.sandboxID != "" {
+		podNetworkReporters.CompareAndDelete(h.sandboxID, h)
+	}
+}
+
+// filterPodNetwork selects one container of a pod that has no sandbox
+// container to report the network stats of the pod: the first one whose
+// stats have an interface. It removes the network stats of the others. A
+// different container can report after a call in which the selected one has
+// no interface.
+func (h *containerdContainerHandler) filterPodNetwork(stats *info.ContainerStats) {
+	if h.sandboxID == "" {
+		return
+	}
+	hasStats := stats != nil && stats.Network != nil
+	// Only a sample that has an interface can report. The crio handler
+	// takes a sample with no interface as the sign of a pid that is no
+	// longer valid.
+	if hasStats && len(stats.Network.Interfaces) > 0 {
+		if reporter, _ := podNetworkReporters.LoadOrStore(h.sandboxID, h); reporter == h {
+			return
+		}
+	}
+	// A different container reports, or can report from now on.
+	podNetworkReporters.CompareAndDelete(h.sandboxID, h)
+	if hasStats {
+		stats.Network = &info.NetworkStats{}
+	}
 }
 
 func (h *containerdContainerHandler) GetContainerIPAddress() string {
