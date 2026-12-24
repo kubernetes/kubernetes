@@ -196,6 +196,14 @@ func (crc *MigrationRunnerController) sync(ctx context.Context, resource metav1.
 		}
 	}
 
+	if len(svmsToCleanup) > 0 {
+		// Only promote once the informer shows the finished migrations as not running.
+		// Otherwise a retry with a stale informer would clean them up again, and take the
+		// CRD condition of the promoted migration for theirs. The SVM status updates above
+		// trigger the next sync.
+		return nil
+	}
+
 	if svmToPromote != nil {
 		if err := crc.markAsActive(ctx, svmToPromote); err != nil {
 			return err
@@ -259,6 +267,10 @@ func (crc *MigrationRunnerController) markAsActive(ctx context.Context, svm *svm
 				// generation we set in the condition.
 				WithResourceVersion(crd.ResourceVersion).
 				WithStatus(applyconfigurationapiextensionsv1.CustomResourceDefinitionStatus().
+					// An earlier migration may have made this field manager the only owner of
+					// storedVersions. Leaving the field out would then remove it, and defaulting
+					// would reset it to the storage version before any object is migrated.
+					WithStoredVersions(crd.Status.StoredVersions...).
 					WithConditions(applyconfigurationapiextensionsv1.CustomResourceDefinitionCondition().
 						WithType(apiextensionsv1.StorageMigrating).
 						WithStatus(apiextensionsv1.ConditionTrue).
@@ -365,6 +377,12 @@ func (crc *MigrationRunnerController) finishCRDMigration(ctx context.Context, cr
 			return err
 		}
 		migratingCond := apihelpers.FindCRDCondition(crd, apiextensionsv1.StorageMigrating)
+		if migratingCond != nil && migratingCond.Status == apiextensionsv1.ConditionFalse {
+			// An earlier attempt finished the CRD, but the SVM status update after it failed.
+			// The condition now has the generation of that attempt instead of the one the
+			// migration started with, so it can't be used to decide on storedVersions again.
+			return nil
+		}
 		// A failed migration may have left objects in an older version, so
 		// only a successful one may drop old versions from storedVersions.
 		// Otherwise those versions could be removed from the CRD and the
@@ -402,16 +420,19 @@ func (crc *MigrationRunnerController) finishCRDMigration(ctx context.Context, cr
 					WithMessage(msg).
 					WithObservedGeneration(crd.Generation)))
 
+		// Always apply storedVersions, see markAsActive.
+		storedVersions := crd.Status.StoredVersions
 		if canUpdateStoredVersions {
 			// Wipe out all stored versions that we have migrated off of if nothing else
 			// has transpired while the migration was in progress.
 			for _, version := range crd.Spec.Versions {
 				if version.Storage {
-					applyConfig.Status.WithStoredVersions(version.Name)
+					storedVersions = []string{version.Name}
 					break
 				}
 			}
 		}
+		applyConfig.Status.WithStoredVersions(storedVersions...)
 
 		// TODO: We should see if there's a way to surface non-conflict/not-found errors
 		// to the SVM Status to let the user know that the migration is stuck due to issues

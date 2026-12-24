@@ -40,6 +40,7 @@ import (
 	svmv1 "k8s.io/api/storagemigration/v1"
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
+	"k8s.io/apiextensions-apiserver/pkg/apihelpers"
 	crdintegration "k8s.io/apiextensions-apiserver/test/integration"
 	metaconditions "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -874,6 +875,27 @@ func (svm *svmTest) waitForCRDUpdate(
 	if err != nil {
 		t.Fatalf("Failed to update a CRD: Name: %s, Err: %v", crdName, err)
 	}
+}
+
+// waitForCRDMigrationFinished waits until the CRD reports that a migration ended
+// with the given reason.
+func (svm *svmTest) waitForCRDMigrationFinished(ctx context.Context, t utils.TB, crdName, reason string) *apiextensionsv1.CustomResourceDefinition {
+	t.Helper()
+
+	var crd *apiextensionsv1.CustomResourceDefinition
+	err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
+		var err error
+		crd, err = svm.apiextensionsclient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		cond := apihelpers.FindCRDCondition(crd, apiextensionsv1.StorageMigrating)
+		return cond != nil && cond.Status == apiextensionsv1.ConditionFalse && cond.Reason == reason, nil
+	})
+	if err != nil {
+		t.Fatalf("Timed out waiting for the CRD to report %s: %v, last status: %+v", reason, err, crd.Status)
+	}
+	return crd
 }
 
 type testingT interface {

@@ -372,6 +372,17 @@ func TestStorageVersionMigrationDuringChaos(t *testing.T) {
 // still stored in the old version, so dropping it from storedVersions would let
 // it be removed from the CRD and make those objects unreadable.
 func TestStorageVersionMigrationFailureKeepsStoredVersions(t *testing.T) {
+	t.Run("first migration", func(t *testing.T) {
+		testMigrationFailureKeepsStoredVersions(t, false)
+	})
+	// An earlier successful migration makes the controller the owner of
+	// status.storedVersions, which changes what its later applies do.
+	t.Run("after a successful migration", func(t *testing.T) {
+		testMigrationFailureKeepsStoredVersions(t, true)
+	})
+}
+
+func testMigrationFailureKeepsStoredVersions(t *testing.T, afterSuccessfulMigration bool) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.StorageVersionMigrator:                                  true,
 		featuregate.Feature(clientgofeaturegate.InformerResourceVersion): true,
@@ -385,6 +396,14 @@ func TestStorageVersionMigrationFailureKeepsStoredVersions(t *testing.T) {
 	crd := svmTest.createCRD(t, crdName, crdGroup, nil, v1CRDVersion)
 	svmTest.createCR(ctx, t, "cr1", "v1")
 	svmTest.createCR(ctx, t, "cr2", "v1")
+	gr := metav1.GroupResource{Group: crdGroup, Resource: crd.Spec.Names.Plural}
+
+	if afterSuccessfulMigration {
+		if _, err := svmTest.createSVMResource(ctx, t, "earlier", gr); err != nil {
+			t.Fatalf("Failed to create SVM resource: %v", err)
+		}
+		svmTest.waitForCRDMigrationFinished(ctx, t, crd.Name, "MigrationSucceeded")
+	}
 
 	// Reject every update of cr2, which makes the migration fail with cr2
 	// still stored as v1.
@@ -438,7 +457,7 @@ func TestStorageVersionMigrationFailureKeepsStoredVersions(t *testing.T) {
 
 	svmTest.updateCRD(ctx, t, crd.Name, v2StorageCRDVersion, []string{"v1", "v2"}, "v2")
 
-	if _, err := svmTest.createSVMResource(ctx, t, svmName, metav1.GroupResource{Group: crdGroup, Resource: crd.Spec.Names.Plural}); err != nil {
+	if _, err := svmTest.createSVMResource(ctx, t, svmName, gr); err != nil {
 		t.Fatalf("Failed to create SVM resource: %v", err)
 	}
 	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
@@ -452,22 +471,7 @@ func TestStorageVersionMigrationFailureKeepsStoredVersions(t *testing.T) {
 		t.Fatalf("Timed out waiting for the migration to fail: %v", err)
 	}
 
-	var migratedCRD *apiextensionsv1.CustomResourceDefinition
-	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		migratedCRD, err = svmTest.apiextensionsclient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crd.Name, metav1.GetOptions{})
-		if err != nil {
-			return false, err
-		}
-		for _, cond := range migratedCRD.Status.Conditions {
-			if cond.Type == apiextensionsv1.StorageMigrating {
-				return cond.Status == apiextensionsv1.ConditionFalse && cond.Reason == "MigrationFailed", nil
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		t.Fatalf("Timed out waiting for the CRD to report the failed migration: %v", err)
-	}
+	migratedCRD := svmTest.waitForCRDMigrationFinished(ctx, t, crd.Name, "MigrationFailed")
 
 	if !svmTest.isCRStoredAtVersion(t, "v1", "cr2") {
 		t.Fatalf("Expected cr2 to still be stored as v1")
