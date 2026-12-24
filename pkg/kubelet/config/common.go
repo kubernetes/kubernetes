@@ -45,6 +45,7 @@ import (
 	k8s_api_v1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/apis/core/validation"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+	registry "k8s.io/kubernetes/pkg/registry/core/pod"
 	"k8s.io/kubernetes/pkg/util/hash"
 
 	"k8s.io/klog/v2"
@@ -133,6 +134,29 @@ func validateStaticPod(logger klog.Logger, pod *api.Pod) field.ErrorList {
 	return rest.ValidateDeclarativelyForManifest(ctx, legacyscheme.Scheme, v1.SchemeGroupVersion, pod, errs, rest.DeclarativeValidationConfig{})
 }
 
+// prepareStaticPod applies the API server's pod strategy mutations after validation so
+// validateStaticPod still rejects fields of disabled features instead of DropDisabledPodFields
+// silently dropping them.
+func prepareStaticPod(logger klog.Logger, pod *api.Pod) {
+	ctx := klog.NewContext(context.Background(), logger)
+	origGeneration := pod.Generation
+	origStatus := pod.Status
+
+	registry.Strategy.PrepareForCreate(ctx, pod)
+	// Static pods are replaced rather than updated because their UID is derived from content hash.
+	// Still call PrepareForUpdate to match the invariant that running pods pass through it at least once.
+	registry.Strategy.PrepareForUpdate(ctx, pod, pod)
+
+	// Preserve Generation so mirror pod ObservedGeneration stays 0.
+	pod.Generation = origGeneration
+	// Preserve Status (leaving QOSClass empty) while keeping any conditions added by PrepareForCreate.
+	newConditions := pod.Status.Conditions
+	pod.Status = origStatus
+	if len(newConditions) > 0 && len(pod.Status.Conditions) == 0 {
+		pod.Status.Conditions = newConditions
+	}
+}
+
 // tryDecodeSinglePod takes data and tries to extract valid Pod config information from it.
 func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) (parsed bool, pod *v1.Pod, err error) {
 	// JSON is valid YAML, so this should work for everything.
@@ -162,6 +186,7 @@ func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) 
 	if errs := validateStaticPod(logger, newPod); len(errs) > 0 {
 		return true, pod, fmt.Errorf("invalid pod: %v", errs)
 	}
+	prepareStaticPod(logger, newPod)
 	v1Pod := &v1.Pod{}
 	if err := k8s_api_v1.Convert_core_Pod_To_v1_Pod(newPod, v1Pod, nil); err != nil {
 		logger.Error(err, "Pod failed to convert to v1", "pod", klog.KObj(newPod))
@@ -211,6 +236,7 @@ func tryDecodePodList(logger klog.Logger, data []byte, defaultFn defaultFunc) (p
 			err = fmt.Errorf("invalid pod: %v", errs)
 			return true, pods, err
 		}
+		prepareStaticPod(logger, newPod)
 		// Check if pod has references to API objects
 		_, resource, err := podutil.HasAPIObjectReference(newPod)
 		if err != nil {
