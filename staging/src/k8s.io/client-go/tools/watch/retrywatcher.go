@@ -130,6 +130,10 @@ func (rw *RetryWatcher) doReceive(ctx context.Context) (bool, time.Duration) {
 		return false, 0
 
 	default:
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return true, 0
+		}
+
 		msg := "Watch failed"
 		if net.IsProbableEOF(err) || net.IsTimeout(err) {
 			klog.FromContext(ctx).V(5).Info(msg, "err", err)
@@ -173,7 +177,7 @@ func (rw *RetryWatcher) doReceive(ctx context.Context) (bool, time.Duration) {
 			return false, 0
 		}
 
-		klog.FromContext(ctx).Error(err, msg)
+		klog.FromContext(ctx).Error(err, "RetryWatcher failed to establish watch", "resourceVersion", rw.lastResourceVersion)
 		// Retry
 		return false, 0
 	}

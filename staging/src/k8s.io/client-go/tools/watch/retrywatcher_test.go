@@ -17,6 +17,7 @@ limitations under the License.
 package watch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -34,7 +35,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
+	ktestingklog "k8s.io/klog/v2/ktesting"
 	"k8s.io/ktesting"
+	"k8s.io/ktesting/initoption"
 	"k8s.io/utils/dump"
 )
 
@@ -158,6 +161,44 @@ func TestNewRetryWatcher(t *testing.T) {
 			_, err := NewRetryWatcher(tc.initialRV, nil)
 			if !reflect.DeepEqual(err, tc.err) {
 				t.Errorf("Expected error: %v, got: %v", tc.err, err)
+			}
+		})
+	}
+}
+
+func TestRetryWatcherCancellationDuringWatch(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		stop bool
+	}{
+		{"watcher canceled", true},
+		{"request canceled while watcher is active", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t, initoption.BufferLogs(true))
+			ctx, cancel := context.WithCancel(tCtx)
+			defer cancel()
+			client := &cache.ListWatch{WatchFuncWithContext: func(ctx context.Context, _ metav1.ListOptions) (watch.Interface, error) {
+				if test.stop {
+					cancel()
+				}
+				return nil, fmt.Errorf("starting watch: %w", context.Canceled)
+			}}
+			rw := &RetryWatcher{watcherClient: client, lastResourceVersion: "1"}
+
+			done, _ := rw.doReceive(ctx)
+			if done != test.stop {
+				t.Errorf("doReceive returned done=%t, want %t", done, test.stop)
+			}
+			logs := tCtx.Logger().GetSink().(ktestingklog.Underlier).GetBuffer().Data()
+			logged := false
+			for _, entry := range logs {
+				if entry.Err != nil {
+					logged = true
+				}
+			}
+			if wantError := !test.stop; logged != wantError {
+				t.Errorf("unexpected watch error logging: %v", logs)
 			}
 		})
 	}
