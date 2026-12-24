@@ -22,21 +22,21 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	svmv1 "k8s.io/api/storagemigration/v1"
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-apiserver/pkg/apihelpers"
 	extensionfeatures "k8s.io/apiextensions-apiserver/pkg/features"
 	crdintegration "k8s.io/apiextensions-apiserver/test/integration"
 	metaconditions "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	encryptionconfigcontroller "k8s.io/apiserver/pkg/server/options/encryptionconfig/controller"
 	etcd3watcher "k8s.io/apiserver/pkg/storage/etcd3"
@@ -47,7 +47,6 @@ import (
 	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/utils/ptr"
 )
 
 // TestStorageVersionMigration is an integration test that verifies storage version migration works.
@@ -367,11 +366,16 @@ func TestStorageVersionMigrationDuringChaos(t *testing.T) {
 	svmTest.validateRVAndGeneration(ctx, t, crVersions, "v1")
 }
 
-// TestStorageVersionMigrationFailureKeepsStoredVersions verifies that a failed
-// migration leaves the CRD's status.storedVersions alone. Some objects are
-// still stored in the old version, so dropping it from storedVersions would let
-// it be removed from the CRD and make those objects unreadable.
-func TestStorageVersionMigrationFailureKeepsStoredVersions(t *testing.T) {
+// TestStorageVersionMigrationStoredVersions verifies that a migration only drops old
+// versions from the CRD's status.storedVersions when it succeeds and the CRD didn't
+// change in the meantime. Otherwise some objects may still be stored in the old
+// version, so dropping it from storedVersions would let it be removed from the CRD
+// and make those objects unreadable.
+//
+// The migrations run one after the other on the same CRD, because the first one that
+// drops a version makes the controller the owner of status.storedVersions. That changes
+// what all its later applies do.
+func TestStorageVersionMigrationStoredVersions(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.StorageVersionMigrator:                                  true,
 		featuregate.Feature(clientgofeaturegate.InformerResourceVersion): true,
@@ -379,110 +383,123 @@ func TestStorageVersionMigrationFailureKeepsStoredVersions(t *testing.T) {
 	})
 
 	ctx := ktesting.Init(t)
-	// the admission policy below rejects the migration of cr2
-	svmTest := svmSetup(ctx, t, http.StatusUnprocessableEntity)
+	// freezeCR and breakCRUpdates make updates fail with these
+	svmTest := svmSetup(ctx, t, http.StatusUnprocessableEntity, http.StatusInternalServerError)
 
 	crd := svmTest.createCRD(t, crdName, crdGroup, nil, v1CRDVersion)
 	svmTest.createCR(ctx, t, "cr1", "v1")
 	svmTest.createCR(ctx, t, "cr2", "v1")
+	gr := metav1.GroupResource{Group: crdGroup, Resource: crd.Spec.Names.Plural}
 
-	// Reject every update of cr2, which makes the migration fail with cr2
-	// still stored as v1.
-	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "freeze-cr2"},
-		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
-			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
-			MatchConstraints: &admissionregistrationv1.MatchResources{
-				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
-					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
-						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
-						Rule: admissionregistrationv1.Rule{
-							APIGroups:   []string{crdGroup},
-							APIVersions: []string{"*"},
-							Resources:   []string{crd.Spec.Names.Plural},
-						},
-					},
-				}},
-			},
-			Validations: []admissionregistrationv1.Validation{{
-				Expression: "object.metadata.name != 'cr2'",
-				Message:    "cr2 is frozen",
-			}},
-		},
-	}
-	if _, err := svmTest.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, policy, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("Failed to create ValidatingAdmissionPolicy: %v", err)
-	}
-	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "freeze-cr2"},
-		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
-			PolicyName:        policy.Name,
-			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
-		},
-	}
-	if _, err := svmTest.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, binding, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("Failed to create ValidatingAdmissionPolicyBinding: %v", err)
-	}
-	v1Resource := schema.GroupVersionResource{Group: crdGroup, Version: "v1", Resource: crd.Spec.Names.Plural}
-	err := wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
-		cr2, err := svmTest.dynamicClient.Resource(v1Resource).Namespace(defaultNamespace).Get(ctx, "cr2", metav1.GetOptions{})
+	expectFinished := func(name, wantReason string, wantStoredVersions ...string) {
+		t.Helper()
+		// The controller finishes the CRD before it sets Running to False.
+		svmTest.waitForSVM(ctx, t, name, "finish", func(svm *svmv1.StorageVersionMigration) bool {
+			return metaconditions.IsStatusConditionFalse(svm.Status.Conditions, string(svmv1.MigrationRunning))
+		})
+		crd, err := svmTest.apiextensionsclient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crd.Name, metav1.GetOptions{})
 		if err != nil {
-			return false, err
+			t.Fatalf("Failed to get CRD: %v", err)
 		}
-		_, err = svmTest.dynamicClient.Resource(v1Resource).Namespace(defaultNamespace).Update(ctx, cr2, metav1.UpdateOptions{})
-		return err != nil, nil
-	})
-	if err != nil {
-		t.Fatalf("Timed out waiting for the admission policy to reject updates of cr2: %v", err)
-	}
-
-	svmTest.updateCRD(ctx, t, crd.Name, v2StorageCRDVersion, []string{"v1", "v2"}, "v2")
-
-	if _, err := svmTest.createSVMResource(ctx, t, svmName, metav1.GroupResource{Group: crdGroup, Resource: crd.Spec.Names.Plural}); err != nil {
-		t.Fatalf("Failed to create SVM resource: %v", err)
-	}
-	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		svm, err := svmTest.getSVM(ctx, t, svmName)
-		if err != nil {
-			return false, err
+		cond := apihelpers.FindCRDCondition(crd, apiextensionsv1.StorageMigrating)
+		if cond == nil || cond.Status != apiextensionsv1.ConditionFalse || cond.Reason != wantReason {
+			t.Fatalf("Expected the CRD to report %s after migration %s, got %+v", wantReason, name, cond)
 		}
-		return metaconditions.IsStatusConditionTrue(svm.Status.Conditions, string(svmv1.MigrationFailed)), nil
-	})
-	if err != nil {
-		t.Fatalf("Timed out waiting for the migration to fail: %v", err)
-	}
-
-	var migratedCRD *apiextensionsv1.CustomResourceDefinition
-	err = wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
-		migratedCRD, err = svmTest.apiextensionsclient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crd.Name, metav1.GetOptions{})
-		if err != nil {
-			return false, err
+		if !slices.Equal(crd.Status.StoredVersions, wantStoredVersions) {
+			t.Fatalf("Expected status.storedVersions %v after migration %s, got %v", wantStoredVersions, name, crd.Status.StoredVersions)
 		}
-		for _, cond := range migratedCRD.Status.Conditions {
-			if cond.Type == apiextensionsv1.StorageMigrating {
-				return cond.Status == apiextensionsv1.ConditionFalse && cond.Reason == "MigrationFailed", nil
+	}
+	expectCRsStoredAt := func(version string, names ...string) {
+		t.Helper()
+		for _, name := range names {
+			if !svmTest.isCRStoredAtVersion(t, version, name) {
+				t.Fatalf("Expected %s to be stored as %s", name, version)
 			}
 		}
-		return false, nil
-	})
-	if err != nil {
-		t.Fatalf("Timed out waiting for the CRD to report the failed migration: %v", err)
 	}
-
-	if !svmTest.isCRStoredAtVersion(t, "v1", "cr2") {
-		t.Fatalf("Expected cr2 to still be stored as v1")
+	setStorageVersion := func(version string) {
+		t.Helper()
+		versions := slices.Clone(v2StorageCRDVersion)
+		for i := range versions {
+			versions[i].Storage = versions[i].Name == version
+		}
+		svmTest.updateCRD(ctx, t, crd.Name, versions, []string{"v1", "v2"}, version)
 	}
-	if !slices.Contains(migratedCRD.Status.StoredVersions, "v1") {
-		t.Fatalf("Expected v1 to remain in status.storedVersions after a failed migration, got %v", migratedCRD.Status.StoredVersions)
-	}
-
-	// While v1 is a stored version, it must not be possible to remove it.
-	_, err = crdintegration.UpdateV1CustomResourceDefinitionWithRetry(svmTest.apiextensionsclient, crd.Name, func(c *apiextensionsv1.CustomResourceDefinition) {
-		c.Spec.Versions = slices.DeleteFunc(c.Spec.Versions, func(v apiextensionsv1.CustomResourceDefinitionVersion) bool {
-			return v.Name == "v1"
+	removeVersion := func(version string) error {
+		_, err := crdintegration.UpdateV1CustomResourceDefinitionWithRetry(svmTest.apiextensionsclient, crd.Name, func(c *apiextensionsv1.CustomResourceDefinition) {
+			c.Spec.Versions = slices.DeleteFunc(c.Spec.Versions, func(v apiextensionsv1.CustomResourceDefinitionVersion) bool {
+				return v.Name == version
+			})
 		})
+		return err
+	}
+
+	// The first migration of the CRD fails.
+	setStorageVersion("v2")
+	unfreeze := svmTest.freezeCR(ctx, t, "cr2")
+	svmTest.startMigration(ctx, t, "first-fails", gr)
+	expectFinished("first-fails", "MigrationFailed", "v1", "v2")
+	expectCRsStoredAt("v1", "cr2")
+	// While v1 is a stored version, it must not be possible to remove it.
+	if err := removeVersion("v1"); err == nil || !strings.Contains(err.Error(), "status.storedVersions") {
+		t.Fatalf("Expected removing stored version v1 from the CRD to be rejected, got %v", err)
+	}
+
+	// A new migration recovers from the failure.
+	unfreeze()
+	svmTest.startMigration(ctx, t, "first-recovers", gr)
+	expectFinished("first-recovers", "MigrationSucceeded", "v2")
+	expectCRsStoredAt("v2", "cr1", "cr2")
+
+	// A migration after a successful one drops the old version too. Another one is waiting
+	// while it runs, and starts after it.
+	setStorageVersion("v1")
+	repair := svmTest.breakCRUpdates(ctx, t, "cr2")
+	svmTest.startMigration(ctx, t, "second-succeeds", gr)
+	if _, err := svmTest.createSVMResource(ctx, t, "queued", gr); err != nil {
+		t.Fatalf("Failed to create SVM resource: %v", err)
+	}
+	repair()
+	svmTest.triggerMigration(ctx, t, "queued")
+	expectFinished("queued", "MigrationSucceeded", "v1")
+	expectCRsStoredAt("v1", "cr1", "cr2")
+
+	// The CRD changes while a migration is running.
+	setStorageVersion("v2")
+	repair = svmTest.breakCRUpdates(ctx, t, "cr2")
+	svmTest.startMigration(ctx, t, "crd-changes", gr)
+	svmTest.waitForSVM(ctx, t, "crd-changes", "retry", func(svm *svmv1.StorageVersionMigration) bool {
+		running := metaconditions.FindStatusCondition(svm.Status.Conditions, string(svmv1.MigrationRunning))
+		return running != nil && strings.Contains(running.Message, "transient error")
 	})
-	if err == nil {
-		t.Fatalf("Expected removing stored version v1 from the CRD to be rejected")
+	if _, err := crdintegration.UpdateV1CustomResourceDefinitionWithRetry(svmTest.apiextensionsclient, crd.Name, func(c *apiextensionsv1.CustomResourceDefinition) {
+		c.Spec.Names.Categories = []string{"changed"}
+	}); err != nil {
+		t.Fatalf("Failed to update CRD: %v", err)
+	}
+	repair()
+	expectFinished("crd-changes", "MigrationSucceeded", "v1", "v2")
+	expectCRsStoredAt("v2", "cr1", "cr2")
+
+	// A migration after a successful one fails.
+	setStorageVersion("v1")
+	svmTest.startMigration(ctx, t, "third-succeeds", gr)
+	expectFinished("third-succeeds", "MigrationSucceeded", "v1")
+	setStorageVersion("v2")
+	unfreeze = svmTest.freezeCR(ctx, t, "cr2")
+	svmTest.startMigration(ctx, t, "later-fails", gr)
+	expectFinished("later-fails", "MigrationFailed", "v1", "v2")
+	expectCRsStoredAt("v1", "cr2")
+	if err := removeVersion("v1"); err == nil || !strings.Contains(err.Error(), "status.storedVersions") {
+		t.Fatalf("Expected removing stored version v1 from the CRD to be rejected, got %v", err)
+	}
+
+	// A new migration recovers from that as well, and then v1 can be removed.
+	unfreeze()
+	svmTest.startMigration(ctx, t, "later-recovers", gr)
+	expectFinished("later-recovers", "MigrationSucceeded", "v2")
+	expectCRsStoredAt("v2", "cr1", "cr2")
+	if err := removeVersion("v1"); err != nil {
+		t.Fatalf("Failed to remove v1 from the CRD: %v", err)
 	}
 }

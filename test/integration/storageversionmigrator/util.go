@@ -36,11 +36,13 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	svmv1 "k8s.io/api/storagemigration/v1"
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	crdintegration "k8s.io/apiextensions-apiserver/test/integration"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metaconditions "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -182,6 +184,14 @@ resources:
 					},
 				},
 			},
+		},
+	}
+	crUpdates = admissionregistrationv1.RuleWithOperations{
+		Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+		Rule: admissionregistrationv1.Rule{
+			APIGroups:   []string{crdGroup},
+			APIVersions: []string{"*"},
+			Resources:   []string{crdName + "s"},
 		},
 	}
 	v2StorageCRDVersion = []apiextensionsv1.CustomResourceDefinitionVersion{
@@ -873,6 +883,146 @@ func (svm *svmTest) waitForCRDUpdate(
 	)
 	if err != nil {
 		t.Fatalf("Failed to update a CRD: Name: %s, Err: %v", crdName, err)
+	}
+}
+
+// startMigration creates the SVM and triggers its migration.
+func (svm *svmTest) startMigration(ctx context.Context, t utils.TB, svmName string, gr metav1.GroupResource) {
+	t.Helper()
+
+	if _, err := svm.createSVMResource(ctx, t, svmName, gr); err != nil {
+		t.Fatalf("Failed to create SVM resource: %v", err)
+	}
+	svm.triggerMigration(ctx, t, svmName)
+}
+
+// triggerMigration makes sure that nothing delays the migration once the SVM is running.
+func (svm *svmTest) triggerMigration(ctx context.Context, t utils.TB, svmName string) {
+	t.Helper()
+
+	svm.waitForSVM(ctx, t, svmName, "get a resource version", func(s *svmv1.StorageVersionMigration) bool {
+		return s.Status.ResourceVersion != ""
+	})
+	// The migration waits until the GC informer caught up to this resource version. An event
+	// gets it there without waiting for a watch bookmark.
+	svm.createCR(ctx, t, svmName, "v1")
+	svm.deleteCR(ctx, t, svmName, "v1")
+}
+
+func (svm *svmTest) waitForSVM(ctx context.Context, t utils.TB, svmName, description string, condition func(*svmv1.StorageVersionMigration) bool) {
+	t.Helper()
+
+	var last *svmv1.StorageVersionMigration
+	err := wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
+		s, err := svm.getSVM(ctx, t, svmName)
+		if err != nil {
+			return false, err
+		}
+		last = s
+		return condition(s), nil
+	})
+	if err != nil {
+		t.Fatalf("Timed out waiting for SVM %s to %s: %v, last seen: %+v", svmName, description, err, last)
+	}
+}
+
+// freezeCR rejects every update of a CR, which makes a migration fail with the CR still
+// stored in the old version. The returned function allows updates again.
+func (svm *svmTest) freezeCR(ctx context.Context, t utils.TB, crName string) (unfreeze func()) {
+	t.Helper()
+
+	policies := svm.client.AdmissionregistrationV1().ValidatingAdmissionPolicies()
+	bindings := svm.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
+	name := "freeze-" + crName
+
+	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: new(admissionregistrationv1.Fail),
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{RuleWithOperations: crUpdates}},
+			},
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: fmt.Sprintf("object.metadata.name != '%s'", crName),
+				Message:    crName + " is frozen",
+			}},
+		},
+	}
+	if _, err := policies.Create(ctx, policy, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create ValidatingAdmissionPolicy: %v", err)
+	}
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+	if _, err := bindings.Create(ctx, binding, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create ValidatingAdmissionPolicyBinding: %v", err)
+	}
+	svm.waitForCRUpdate(ctx, t, crName, "be rejected", apierrors.IsInvalid)
+
+	return func() {
+		t.Helper()
+		if err := bindings.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("Failed to delete ValidatingAdmissionPolicyBinding: %v", err)
+		}
+		if err := policies.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("Failed to delete ValidatingAdmissionPolicy: %v", err)
+		}
+		svm.waitForCRUpdate(ctx, t, crName, "be accepted", func(err error) bool { return err == nil })
+	}
+}
+
+// breakCRUpdates makes updates of all CRs fail with an error that a migration retries, so it
+// keeps running until the returned function is called.
+func (svm *svmTest) breakCRUpdates(ctx context.Context, t utils.TB, crName string) (repair func()) {
+	t.Helper()
+
+	webhooks := svm.client.AdmissionregistrationV1().ValidatingWebhookConfigurations()
+	const name = "unreachable.example.com"
+
+	webhook := &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+			Name:                    name,
+			ClientConfig:            admissionregistrationv1.WebhookClientConfig{URL: new("https://127.0.0.1:1/")},
+			Rules:                   []admissionregistrationv1.RuleWithOperations{crUpdates},
+			FailurePolicy:           new(admissionregistrationv1.Fail),
+			SideEffects:             new(admissionregistrationv1.SideEffectClassNone),
+			AdmissionReviewVersions: []string{"v1"},
+		}},
+	}
+	if _, err := webhooks.Create(ctx, webhook, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create ValidatingWebhookConfiguration: %v", err)
+	}
+	svm.waitForCRUpdate(ctx, t, crName, "fail", apierrors.IsInternalError)
+
+	return func() {
+		t.Helper()
+		if err := webhooks.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("Failed to delete ValidatingWebhookConfiguration: %v", err)
+		}
+	}
+}
+
+// waitForCRUpdate updates the CR without changing it until the result is as wanted.
+func (svm *svmTest) waitForCRUpdate(ctx context.Context, t utils.TB, crName, description string, wanted func(error) bool) {
+	t.Helper()
+
+	client := svm.dynamicClient.Resource(schema.GroupVersionResource{Group: crdGroup, Version: "v1", Resource: crdName + "s"}).Namespace(defaultNamespace)
+	var last error
+	err := wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		cr, err := client.Get(ctx, crName, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		_, last = client.Update(ctx, cr, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+		return wanted(last), nil
+	})
+	if err != nil {
+		t.Fatalf("Timed out waiting for updates of %s to %s: %v, last update: %v", crName, description, err, last)
 	}
 }
 

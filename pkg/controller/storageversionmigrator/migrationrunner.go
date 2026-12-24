@@ -42,11 +42,14 @@ import (
 	svminformers "k8s.io/client-go/informers/storagemigration/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	svmlisters "k8s.io/client-go/listers/storagemigration/v1"
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 )
 
 const MigrationRunnerControllerName string = "migration-runner-controller"
 
 const migrationRunningReason = "MigrationRunning"
+
+var storedVersionsPath = fieldpath.MakePathOrDie("status", "storedVersions")
 
 // MigrationRunnerController is responsible for managing the lifecycle of
 // StorageVersionMigration resources. It will ensure that only a single StorageVersionMigration
@@ -196,6 +199,14 @@ func (crc *MigrationRunnerController) sync(ctx context.Context, resource metav1.
 		}
 	}
 
+	if len(svmsToCleanup) > 0 {
+		// Only promote once the informer shows the finished migrations as not running.
+		// Otherwise a retry with a stale informer would clean them up again, and take the
+		// CRD condition of the promoted migration for theirs. The SVM status updates above
+		// trigger the next sync.
+		return nil
+	}
+
 	if svmToPromote != nil {
 		if err := crc.markAsActive(ctx, svmToPromote); err != nil {
 			return err
@@ -253,6 +264,10 @@ func (crc *MigrationRunnerController) markAsActive(ctx context.Context, svm *svm
 			if err != nil {
 				return err
 			}
+			keepStoredVersions, err := ownsStoredVersions(crd)
+			if err != nil {
+				return err
+			}
 			applyConfig := applyconfigurationapiextensionsv1.CustomResourceDefinition(crd.Name).
 				// We add resource version to ensure there were no changes to the CRD
 				// between our get and apply, since if there was that may affect the
@@ -266,6 +281,9 @@ func (crc *MigrationRunnerController) markAsActive(ctx context.Context, svm *svm
 						WithReason("MigrationRunning").
 						WithMessage(fmt.Sprintf("Migration %s is running", svm.Name)).
 						WithObservedGeneration(crd.Generation)))
+			if keepStoredVersions {
+				applyConfig.Status.WithStoredVersions(crd.Status.StoredVersions...)
+			}
 
 			// TODO: We should see if there's a way to surface non-conflict/not-found errors
 			// to the SVM Status to let the user know that the migration is stuck due to issues
@@ -365,6 +383,14 @@ func (crc *MigrationRunnerController) finishCRDMigration(ctx context.Context, cr
 			return err
 		}
 		migratingCond := apihelpers.FindCRDCondition(crd, apiextensionsv1.StorageMigrating)
+		if migratingCond != nil && migratingCond.Status == apiextensionsv1.ConditionFalse {
+			// An earlier attempt finished the CRD, but the SVM status update after it failed.
+			// The condition now has the generation of that attempt instead of the one the
+			// migration started with, so it can't be used to decide on storedVersions again.
+			// False doesn't say which migration it belongs to. This relies on markAsActive
+			// setting the condition to True before it lets a migration run.
+			return nil
+		}
 		// A failed migration may have left objects in an older version, so
 		// only a successful one may drop old versions from storedVersions.
 		// Otherwise those versions could be removed from the CRD and the
@@ -402,6 +428,10 @@ func (crc *MigrationRunnerController) finishCRDMigration(ctx context.Context, cr
 					WithMessage(msg).
 					WithObservedGeneration(crd.Generation)))
 
+		keepStoredVersions, err := ownsStoredVersions(crd)
+		if err != nil {
+			return err
+		}
 		if canUpdateStoredVersions {
 			// Wipe out all stored versions that we have migrated off of if nothing else
 			// has transpired while the migration was in progress.
@@ -411,6 +441,8 @@ func (crc *MigrationRunnerController) finishCRDMigration(ctx context.Context, cr
 					break
 				}
 			}
+		} else if keepStoredVersions {
+			applyConfig.Status.WithStoredVersions(crd.Status.StoredVersions...)
 		}
 
 		// TODO: We should see if there's a way to surface non-conflict/not-found errors
@@ -419,6 +451,35 @@ func (crc *MigrationRunnerController) finishCRDMigration(ctx context.Context, cr
 		_, err = crc.crdClient.ApplyStatus(ctx, applyConfig, metav1.ApplyOptions{FieldManager: MigrationRunnerControllerName, Force: true})
 		return err
 	})
+}
+
+// ownsStoredVersions returns whether this controller owns status.storedVersions, which it
+// does after the first migration that dropped versions.
+//
+// As an owner, it has to include the field in every apply. Leaving it out would remove it,
+// and defaulting would then set it to only the storage version.
+//
+// Until then, it has to leave the field out. Otherwise it would already be an owner while
+// old versions are still needed, and an older kube-controller-manager that takes over would
+// reset the field, because it only includes it to drop versions.
+//
+// ExtractCustomResourceDefinitionStatus isn't used because it converts the whole CRD, which
+// fails for some valid ones, for example if a schema repeats a validation rule.
+func ownsStoredVersions(crd *apiextensionsv1.CustomResourceDefinition) (bool, error) {
+	for _, entry := range crd.ManagedFields {
+		if entry.Manager != MigrationRunnerControllerName ||
+			entry.Operation != metav1.ManagedFieldsOperationApply ||
+			entry.Subresource != "status" ||
+			entry.FieldsV1 == nil {
+			continue
+		}
+		fields := &fieldpath.Set{}
+		if err := fields.FromJSON(entry.FieldsV1.GetRawReader()); err != nil {
+			return false, fmt.Errorf("failed to parse the managed fields of CRD %s: %w", crd.Name, err)
+		}
+		return fields.Has(storedVersionsPath), nil
+	}
+	return false, nil
 }
 
 func (crc *MigrationRunnerController) crdForGroupResource(ctx context.Context, gr metav1.GroupResource) (*apiextensionsv1.CustomResourceDefinition, bool, error) {
