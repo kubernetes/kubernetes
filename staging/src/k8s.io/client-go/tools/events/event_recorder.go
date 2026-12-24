@@ -19,6 +19,7 @@ package events
 import (
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	v1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
@@ -125,7 +126,23 @@ func (recorder *recorderImpl) makeEvent(refRegarding *v1.ObjectReference, refRel
 		Reason:              reason,
 		Regarding:           *refRegarding,
 		Related:             refRelated,
-		Note:                message,
+		Note:                truncateNote(message),
 		Type:                eventtype,
 	}
+}
+
+// noteLengthLimit is the length in bytes that the API server accepts in the note of an events.k8s.io Event.
+const noteLengthLimit = 1024
+
+// truncateNote shortens a note that is too long for the API server, which would reject the event.
+func truncateNote(note string) string {
+	if len(note) <= noteLengthLimit {
+		return note
+	}
+	const suffix = " ..."
+	end := noteLengthLimit - len(suffix)
+	for end > 0 && !utf8.RuneStart(note[end]) {
+		end--
+	}
+	return note[:end] + suffix
 }
