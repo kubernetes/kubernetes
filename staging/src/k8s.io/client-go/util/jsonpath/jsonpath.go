@@ -362,7 +362,7 @@ func (j *JSONPath) evalUnion(input []reflect.Value, node *UnionNode) ([]reflect.
 
 func (j *JSONPath) findFieldInValue(value *reflect.Value, node *FieldNode) (reflect.Value, error) {
 	t := value.Type()
-	var inlineValue *reflect.Value
+	var inlineValues []reflect.Value
 	for ix := 0; ix < t.NumField(); ix++ {
 		f := t.Field(ix)
 		jsonTag, _ := f.Tag.Lookup("json")
@@ -373,21 +373,18 @@ func (j *JSONPath) findFieldInValue(value *reflect.Value, node *FieldNode) (refl
 		if parts[0] == node.Value {
 			return value.Field(ix), nil
 		}
-		if len(parts[0]) == 0 && f.Anonymous {
-			val := value.Field(ix)
-			inlineValue = &val
+		if len(parts[0]) == 0 && f.Anonymous && f.Type.Kind() == reflect.Struct {
+			inlineValues = append(inlineValues, value.Field(ix))
 		}
 	}
-	if inlineValue != nil {
-		if inlineValue.Kind() == reflect.Struct {
-			// handle 'inline'
-			match, err := j.findFieldInValue(inlineValue, node)
-			if err != nil {
-				return reflect.Value{}, err
-			}
-			if match.IsValid() {
-				return match, nil
-			}
+	// Keep the last inline field's precedence, but check earlier fields too.
+	for i := len(inlineValues) - 1; i >= 0; i-- {
+		match, err := j.findFieldInValue(&inlineValues[i], node)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+		if match.IsValid() {
+			return match, nil
 		}
 	}
 	return value.FieldByName(node.Value), nil

@@ -949,3 +949,24 @@ func TestStep(t *testing.T) {
 		t,
 	)
 }
+
+func TestMultipleInlineFields(t *testing.T) {
+	type Metadata struct {
+		Name string `json:"name"`
+	}
+	type Status struct {
+		Phase string `json:"phase"`
+	}
+	input := struct {
+		Metadata `json:",inline"`
+		Status   `json:",inline"`
+	}{
+		Metadata: Metadata{Name: "pod-1"},
+		Status:   Status{Phase: "Running"},
+	}
+	testJSONPath([]jsonpathTest{
+		{"first inline field", "{.name}", input, "pod-1", false},
+		{"last inline field", "{.phase}", input, "Running", false},
+		{"missing field", "{.missing}", input, "", true},
+	}, false, t)
+}
