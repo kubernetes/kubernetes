@@ -72,6 +72,18 @@ func TestServiceAllocNewServiceCIDR(t *testing.T) {
 	informerFactory.Start(ctx.Done())
 	informerFactory.WaitForCacheSync(ctx.Done())
 
+	// The apiserver creates kubernetes.default asynchronously. Without it the range
+	// has a free address left and the Service expected to fail is created.
+	if err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		_, err := client.CoreV1().Services(metav1.NamespaceDefault).Get(ctx, "kubernetes", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}); err != nil {
+		t.Fatalf("waiting for the kubernetes service: %v", err)
+	}
+
 	// /29 = 6 services, kubernetes.default takes the first address
 	// make 5 more services to take up all IPs
 	for i := range 5 {
