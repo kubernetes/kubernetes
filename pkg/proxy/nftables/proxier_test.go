@@ -437,7 +437,9 @@ func TestOverallNFTablesRules(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	expected := baseRules + dedent.Dedent(`
 		# svc1
@@ -980,7 +982,9 @@ func TestNoEndpointsReject(t *testing.T) {
 			}}
 		}),
 	)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
 		{
@@ -1132,7 +1136,9 @@ func TestClusterIPGeneral(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
 		{
@@ -1271,7 +1277,9 @@ func TestLoadBalancer(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
 		{
@@ -1485,7 +1493,9 @@ func TestNodePorts(t *testing.T) {
 				}),
 			)
 
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 
 			var podIP, externalClientIP, altNodeIP string
 			if tc.family == v1.IPv4Protocol {
@@ -1611,7 +1621,9 @@ func TestExternalTrafficPolicyLocal(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
 		{
@@ -1727,7 +1739,9 @@ func TestExternalTrafficPolicyCluster(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	runPacketFlowTests(t, getLine(), nft, testNodeIPs, []packetFlowTest{
 		{
@@ -3091,11 +3105,15 @@ func TestInternalTrafficPolicy(t *testing.T) {
 			}
 
 			fp.OnEndpointSliceAdd(endpointSlice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			runPacketFlowTests(t, tc.line, nft, testNodeIPs, tc.flowTests)
 
 			fp.OnEndpointSliceDelete(endpointSlice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			runPacketFlowTests(t, tc.line, nft, testNodeIPs, []packetFlowTest{
 				{
 					name:     "endpoints deleted",
@@ -3417,11 +3435,15 @@ func TestTerminatingEndpointsTrafficPolicyLocal(t *testing.T) {
 			fp.OnServiceAdd(service)
 
 			fp.OnEndpointSliceAdd(testcase.endpointslice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			runPacketFlowTests(t, testcase.line, nft, testNodeIPs, testcase.flowTests)
 
 			fp.OnEndpointSliceDelete(testcase.endpointslice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			runPacketFlowTests(t, testcase.line, nft, testNodeIPs, []packetFlowTest{
 				{
 					name:     "pod to clusterIP after endpoints deleted",
@@ -3750,11 +3772,15 @@ func TestTerminatingEndpointsTrafficPolicyCluster(t *testing.T) {
 			fp.OnServiceAdd(service)
 
 			fp.OnEndpointSliceAdd(testcase.endpointslice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			runPacketFlowTests(t, testcase.line, nft, testNodeIPs, testcase.flowTests)
 
 			fp.OnEndpointSliceDelete(testcase.endpointslice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			runPacketFlowTests(t, testcase.line, nft, testNodeIPs, []packetFlowTest{
 				{
 					name:     "pod to clusterIP after endpoints deleted",
@@ -3883,7 +3909,9 @@ func TestInternalExternalMasquerade(t *testing.T) {
 			}),
 		)
 
-		fp.syncProxyRules()
+		if err := fp.syncProxyRules(); err != nil {
+			t.Fatalf("syncProxyRules failed: %v", err)
+		}
 	}
 
 	// We use the same flowTests for all of the testCases. The "output" and "masq"
@@ -4392,7 +4420,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	expected := baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
@@ -4438,7 +4468,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 			}}
 		}),
 	)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
@@ -4468,7 +4500,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 
 	// Delete a service; its chains will be flushed, but not immediately deleted.
 	fp.OnServiceDelete(svc2)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
 		add element ip kube-proxy cluster-ips { 172.30.0.43 }
@@ -4493,7 +4527,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 
 	// Fake the passage of time and confirm that the stale chains get deleted.
 	ageStaleChains()
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
 		add element ip kube-proxy cluster-ips { 172.30.0.43 }
@@ -4524,7 +4560,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 			}}
 		}),
 	)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
 		add element ip kube-proxy cluster-ips { 172.30.0.43 }
@@ -4561,7 +4599,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 			}}
 		}),
 	)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
 		add element ip kube-proxy cluster-ips { 172.30.0.43 }
@@ -4593,7 +4633,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	eps3update := eps3.DeepCopy()
 	eps3update.Endpoints[0].Addresses[0] = "10.0.3.2"
 	fp.OnEndpointSliceUpdate(eps3, eps3update)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	// The old endpoint chain (for 10.0.3.1) will not be deleted yet.
 	expected = baseRules + dedent.Dedent(`
@@ -4632,7 +4674,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 		NodeName:  new(testNodeName),
 	})
 	fp.OnEndpointSliceUpdate(eps3update, eps3update2)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
@@ -4666,7 +4710,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	eps3update3 := eps3update2.DeepCopy()
 	eps3update3.Endpoints = []discovery.Endpoint{}
 	fp.OnEndpointSliceUpdate(eps3update2, eps3update3)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
 		add element ip kube-proxy cluster-ips { 172.30.0.43 }
@@ -4699,7 +4745,9 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	}
 	// Restore endpoints to non-empty immediately; its chains will be restored, and deleted from staleChains.
 	fp.OnEndpointSliceUpdate(eps3update3, eps3update2)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	expected = baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
 		add element ip kube-proxy cluster-ips { 172.30.0.43 }
@@ -4736,15 +4784,21 @@ func TestSyncProxyRulesRepeated(t *testing.T) {
 	// - its chains will be flushed, but not immediately deleted in the first sync.
 	// - its chains will be deleted first, then recreated in the second sync.
 	fp.OnEndpointSliceUpdate(eps3update2, eps3update3)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	ageStaleChains()
 	fp.OnEndpointSliceUpdate(eps3update3, eps3update2)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	// The second change counteracts the first one, so same expected rules as last time
 	assertNFTablesTransactionEqual(t, getLine(), expected, nft.Dump())
 
 	// Sync with no new changes, so same expected rules as last time
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	assertNFTablesTransactionEqual(t, getLine(), expected, nft.Dump())
 	assertNumOperations(t, nft, 0)
 }
@@ -4796,7 +4850,9 @@ func TestSyncProxyRulesRetry(t *testing.T) {
 
 func TestSyncProxyRulesStartup(t *testing.T) {
 	nft, fp := NewFakeProxier(v1.IPv4Protocol)
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 	// measure the amount of ops required for the initial sync
 	setupOps := nft.LastTransaction.NumOperations()
 
@@ -4901,7 +4957,9 @@ func TestSyncProxyRulesStartup(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	expected := baseRules + dedent.Dedent(`
 		add element ip kube-proxy cluster-ips { 172.30.0.41 }
@@ -5063,7 +5121,9 @@ func TestNoEndpointsMetric(t *testing.T) {
 			}
 
 			fp.OnEndpointSliceAdd(endpointSlice)
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 			syncProxyRulesNoLocalEndpointsTotalInternal, err := testutil.GetGaugeMetricValue(metrics.SyncProxyRulesNoLocalEndpointsTotal.WithLabelValues("internal", string(fp.ipFamily)))
 			if err != nil {
 				t.Errorf("failed to get %s value, err: %v", metrics.SyncProxyRulesNoLocalEndpointsTotal.Name, err)
@@ -5159,7 +5219,9 @@ func TestLoadBalancerIngressRouteTypeProxy(t *testing.T) {
 				}),
 			)
 
-			fp.syncProxyRules()
+			if err := fp.syncProxyRules(); err != nil {
+				t.Fatalf("syncProxyRules failed: %v", err)
+			}
 
 			element := nft.Table.Maps["service-ips"].FindElement(testCase.svcLBIP, "tcp", "80")
 			ruleExists := element != nil
@@ -5379,7 +5441,9 @@ func TestBadIPs(t *testing.T) {
 		}),
 	)
 
-	fp.syncProxyRules()
+	if err := fp.syncProxyRules(); err != nil {
+		t.Fatalf("syncProxyRules failed: %v", err)
+	}
 
 	expected := baseRules + dedent.Dedent(`
 		# svc1
