@@ -120,8 +120,7 @@ var _ = SIGDescribe("ContainerMetrics", "[LinuxOnly]", framework.WithNodeConform
 				"container_network_transmit_packets_dropped_total": boundedSample(0, 1000),
 				"container_network_transmit_packets_total":         boundedSample(0, 1000),
 			}
-			// TODO: determine why these are missing from containerd but not CRI-O
-			appendMatchesForContainer(f.Namespace.Name, pod0, pod1, "POD", podMatches, keys, gstruct.AllowDuplicates|gstruct.IgnoreMissing|gstruct.IgnoreExtras)
+			appendMatchesForPodNetwork(f.Namespace.Name, pod0, pod1, podMatches, keys, gstruct.AllowDuplicates|gstruct.IgnoreExtras)
 
 			matchResourceMetrics := gstruct.MatchKeys(gstruct.IgnoreExtras, keys)
 			ginkgo.By("Giving pods a minute to start up and produce metrics")
