@@ -424,6 +424,21 @@ func Validate_Container(
 	return errs
 }
 
+var symbolsForDNSPolicy = sets.New(corev1.DNSClusterFirst, corev1.DNSClusterFirstWithHostNet, corev1.DNSDefault, corev1.DNSNone)
+
+// Validate_DNSPolicy validates an instance of DNSPolicy according
+// to declarative validation rules in the API schema.
+func Validate_DNSPolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.DNSPolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForDNSPolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
+	return errs
+}
+
 // Validate_Endpoints validates an instance of Endpoints according
 // to declarative validation rules in the API schema.
 func Validate_Endpoints(
@@ -1490,7 +1505,37 @@ func Validate_PodSpec(
 		errs = append(errs, fn(fldPath.Child("activeDeadlineSeconds"), obj.ActiveDeadlineSeconds, oldVal, oldObj != nil)...)
 	}
 
-	// field corev1.PodSpec.DNSPolicy has no validation
+	{ // field corev1.PodSpec.DNSPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.DNSPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_DNSPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *corev1.DNSPolicy {
+				return &oldObj.DNSPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("dnsPolicy"), &obj.DNSPolicy, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.NodeSelector has no validation
 	// field corev1.PodSpec.ServiceAccountName has no validation
 	// field corev1.PodSpec.DeprecatedServiceAccount has no validation
