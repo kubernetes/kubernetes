@@ -83,6 +83,9 @@ var (
 		# If a taint with that key and effect already exists, its value is replaced as specified
 		kubectl taint nodes foo dedicated=special-user:NoSchedule
 
+		# Same as above, using the TYPE/NAME form
+		kubectl taint node/foo dedicated=special-user:NoSchedule
+
 		# Remove from node 'foo' the taint with key 'dedicated' and effect 'NoSchedule' if one exists
 		kubectl taint nodes foo dedicated:NoSchedule-
 
@@ -105,7 +108,7 @@ func NewCmdTaint(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.C
 	validArgs := []string{"node"}
 
 	cmd := &cobra.Command{
-		Use:                   "taint NODE NAME KEY_1=VAL_1:TAINT_EFFECT_1 ... KEY_N=VAL_N:TAINT_EFFECT_N",
+		Use:                   "taint (NODE NAME | NODE/NAME) KEY_1=VAL_1:TAINT_EFFECT_1 ... KEY_N=VAL_N:TAINT_EFFECT_N",
 		DisableFlagsInUseLine: true,
 		Short:                 i18n.T("Update the taints on one or more nodes"),
 		Long:                  fmt.Sprintf(taintLong, validation.DNS1123SubdomainMaxLength, validation.LabelValueMaxLength),
@@ -176,7 +179,7 @@ func (o *TaintOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []st
 	}
 
 	if len(o.resources) < 1 {
-		return fmt.Errorf("one or more resources must be specified as <resource> <name>")
+		return fmt.Errorf("one or more resources must be specified as <resource> <name> or <resource>/<name>")
 	}
 	if len(taintArgs) < 1 {
 		return fmt.Errorf("at least one taint update is required")
@@ -195,8 +198,12 @@ func (o *TaintOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []st
 	if o.all {
 		o.builder = o.builder.SelectAllParam(o.all).ResourceTypes("node").Flatten().Latest()
 	}
-	if !o.all && o.selector == "" && len(o.resources) >= 2 {
-		o.builder = o.builder.ResourceNames("node", o.resources[1:]...)
+	if !o.all && o.selector == "" {
+		if o.usesTypeNameForm() {
+			o.builder = o.builder.ResourceNames("", o.resources...)
+		} else if len(o.resources) >= 2 {
+			o.builder = o.builder.ResourceNames("node", o.resources[1:]...)
+		}
 	}
 	o.builder = o.builder.LabelSelectorParam(o.selector).
 		Flatten().
@@ -206,15 +213,24 @@ func (o *TaintOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []st
 	return nil
 }
 
+// usesTypeNameForm reports whether nodes were given as node/name rather than as a type followed by names.
+func (o TaintOptions) usesTypeNameForm() bool {
+	return len(o.resources) > 0 && strings.Contains(o.resources[0], "/")
+}
+
 // validateFlags checks for the validation of flags for kubectl taints.
 func (o TaintOptions) validateFlags() error {
 	// Cannot have a non-empty selector and all flag set. They are mutually exclusive.
 	if o.all && o.selector != "" {
 		return fmt.Errorf("setting 'all' parameter with a non empty selector is prohibited")
 	}
+	// The name would otherwise be ignored, tainting more nodes than the one asked for.
+	if o.usesTypeNameForm() && (o.all || o.selector != "") {
+		return fmt.Errorf("%s names a specific node and cannot be combined with --all or a selector", o.resources[0])
+	}
 	// If both selector and all are not set.
 	if !o.all && o.selector == "" {
-		if len(o.resources) < 2 {
+		if len(o.resources) < 2 && !o.usesTypeNameForm() {
 			return fmt.Errorf("at least one resource name must be specified since 'all' parameter is not set")
 		} else {
 			return nil
@@ -225,19 +241,29 @@ func (o TaintOptions) validateFlags() error {
 
 // Validate checks to the TaintOptions to see if there is sufficient information run the command.
 func (o TaintOptions) Validate() error {
-	resourceType := strings.ToLower(o.resources[0])
-	fullySpecifiedGVR, _, err := explain.SplitAndParseResourceRequest(resourceType, o.Mapper)
-	if err != nil {
-		return err
+	typeArgs := o.resources[:1]
+	if o.usesTypeNameForm() {
+		typeArgs = o.resources
 	}
+	for _, arg := range typeArgs {
+		resourceType, name, hasName := strings.Cut(arg, "/")
+		if o.usesTypeNameForm() && (!hasName || resourceType == "" || name == "") {
+			return fmt.Errorf("invalid argument %q, every node must be specified as <resource>/<name> when using that form", arg)
+		}
+		resourceType = strings.ToLower(resourceType)
+		fullySpecifiedGVR, _, err := explain.SplitAndParseResourceRequest(resourceType, o.Mapper)
+		if err != nil {
+			return err
+		}
 
-	gvk, err := o.Mapper.KindFor(fullySpecifiedGVR)
-	if err != nil {
-		return err
-	}
+		gvk, err := o.Mapper.KindFor(fullySpecifiedGVR)
+		if err != nil {
+			return err
+		}
 
-	if gvk.Kind != "Node" {
-		return fmt.Errorf("invalid resource type %s, only node types are supported", resourceType)
+		if gvk.Kind != "Node" {
+			return fmt.Errorf("invalid resource type %s, only node types are supported", resourceType)
+		}
 	}
 
 	// check the format of taint args and checks removed taints aren't in the new taints list
