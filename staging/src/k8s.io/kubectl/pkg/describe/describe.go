@@ -5460,8 +5460,12 @@ func formatEndpointSlices(endpointSlices []discoveryv1.EndpointSlice, ports sets
 							continue
 						}
 						if len(list) < max {
-							hostPort := net.JoinHostPort(addr, strconv.Itoa(int(*port.Port)))
-							list = append(list, hostPort)
+							// The port number is optional in the EndpointSlice API.
+							portNum := "<unset>"
+							if port.Port != nil {
+								portNum = strconv.Itoa(int(*port.Port))
+							}
+							list = append(list, net.JoinHostPort(addr, portNum))
 						}
 						count++
 					}
