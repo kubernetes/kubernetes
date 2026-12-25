@@ -247,7 +247,8 @@ func (gb *GraphBuilder) controllerFor(logger klog.Logger, resource schema.GroupV
 // instead of immediately exiting on an error. It may be called before or after
 // Run. Monitors are NOT started as part of the sync. To ensure all existing
 // monitors are started, call startMonitors.
-func (gb *GraphBuilder) syncMonitors(logger klog.Logger, resources map[schema.GroupVersionResource]struct{}) error {
+func (gb *GraphBuilder) syncMonitors(ctx context.Context, resources map[schema.GroupVersionResource]struct{}) error {
+	logger := klog.FromContext(ctx)
 	gb.monitorLock.Lock()
 	defer gb.monitorLock.Unlock()
 
@@ -269,7 +270,7 @@ func (gb *GraphBuilder) syncMonitors(logger klog.Logger, resources map[schema.Gr
 			kept++
 			continue
 		}
-		kind, err := gb.restMapper.KindFor(resource)
+		kind, err := meta.ToRESTMapperWithContext(gb.restMapper).KindForWithContext(ctx, resource)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("couldn't look up resource %q: %v", resource, err))
 			continue
@@ -403,7 +404,7 @@ func (gb *GraphBuilder) Run(ctx context.Context) {
 
 	// Start monitors and begin change processing until the stop channel is closed.
 	gb.startMonitors(logger)
-	wait.Until(func() { gb.runProcessGraphChanges(logger) }, 1*time.Second, ctx.Done())
+	wait.UntilWithContext(ctx, func(context.Context) { gb.runProcessGraphChanges(logger) }, 1*time.Second)
 
 	// Mark as not running so that no new monitors can be started.
 	// Not doing this here could cause goroutine leaks and deadlocks since it would make it possible for startMonitors
@@ -598,7 +599,7 @@ func referencesDiffs(old []metav1.OwnerReference, new []metav1.OwnerReference) (
 	return added, removed, changed
 }
 
-func deletionStartsWithFinalizer(oldObj interface{}, newAccessor metav1.Object, matchingFinalizer string) bool {
+func deletionStartsWithFinalizer(logger klog.Logger, oldObj interface{}, newAccessor metav1.Object, matchingFinalizer string) bool {
 	// if the new object isn't being deleted, or doesn't have the finalizer we're interested in, return false
 	if !beingDeleted(newAccessor) || !hasFinalizer(newAccessor, matchingFinalizer) {
 		return false
@@ -610,7 +611,7 @@ func deletionStartsWithFinalizer(oldObj interface{}, newAccessor metav1.Object, 
 	}
 	oldAccessor, err := meta.Accessor(oldObj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("cannot access oldObj: %v", err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Cannot access oldObj")
 		return false
 	}
 	return !beingDeleted(oldAccessor) || !hasFinalizer(oldAccessor, matchingFinalizer)
@@ -635,14 +636,14 @@ func hasFinalizer(accessor metav1.Object, matchingFinalizer string) bool {
 
 // this function takes newAccessor directly because the caller already
 // instantiates an accessor for the newObj.
-func startsWaitingForDependentsDeleted(oldObj interface{}, newAccessor metav1.Object) bool {
-	return deletionStartsWithFinalizer(oldObj, newAccessor, metav1.FinalizerDeleteDependents)
+func startsWaitingForDependentsDeleted(logger klog.Logger, oldObj interface{}, newAccessor metav1.Object) bool {
+	return deletionStartsWithFinalizer(logger, oldObj, newAccessor, metav1.FinalizerDeleteDependents)
 }
 
 // this function takes newAccessor directly because the caller already
 // instantiates an accessor for the newObj.
-func startsWaitingForDependentsOrphaned(oldObj interface{}, newAccessor metav1.Object) bool {
-	return deletionStartsWithFinalizer(oldObj, newAccessor, metav1.FinalizerOrphanDependents)
+func startsWaitingForDependentsOrphaned(logger klog.Logger, oldObj interface{}, newAccessor metav1.Object) bool {
+	return deletionStartsWithFinalizer(logger, oldObj, newAccessor, metav1.FinalizerOrphanDependents)
 }
 
 // if an blocking ownerReference points to an object gets removed, or gets set to
@@ -673,12 +674,12 @@ func (gb *GraphBuilder) addUnblockedOwnersToDeleteQueue(logger klog.Logger, remo
 }
 
 func (gb *GraphBuilder) processTransitions(logger klog.Logger, oldObj interface{}, newAccessor metav1.Object, n *node) {
-	if startsWaitingForDependentsOrphaned(oldObj, newAccessor) {
+	if startsWaitingForDependentsOrphaned(logger, oldObj, newAccessor) {
 		logger.V(5).Info("add item to attemptToOrphan", "item", n.identity)
 		gb.attemptToOrphan.Add(n)
 		return
 	}
-	if startsWaitingForDependentsDeleted(oldObj, newAccessor) {
+	if startsWaitingForDependentsDeleted(logger, oldObj, newAccessor) {
 		logger.V(2).Info("add item to attemptToDelete, because it's waiting for its dependents to be deleted", "item", n.identity)
 		// if the n is added as a "virtual" node, its deletingDependents field is not properly set, so always set it here.
 		n.markDeletingDependents()
@@ -717,7 +718,7 @@ func (gb *GraphBuilder) processGraphChanges(logger klog.Logger) bool {
 	obj := item.obj
 	accessor, err := meta.Accessor(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("cannot access obj: %v", err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Cannot access obj")
 		return true
 	}
 

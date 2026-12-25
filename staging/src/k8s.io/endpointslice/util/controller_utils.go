@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	v1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/dump"
 )
 
@@ -58,11 +59,11 @@ type PodProjectionKey struct {
 
 // GetPodUpdateProjectionKey returns the projection key for a pod event, or
 // false if the event cannot affect any service's endpoints.
-func GetPodUpdateProjectionKey(oldObj, newObj any) (PodProjectionKey, bool) {
-	newPod := getPodFromObject(newObj)
-	oldPod := getPodFromObject(oldObj)
+func GetPodUpdateProjectionKey(logger klog.Logger, oldObj, newObj any) (PodProjectionKey, bool) {
+	newPod := getPodFromObject(logger, newObj)
+	oldPod := getPodFromObject(logger, oldObj)
 	if newPod == nil && oldPod == nil {
-		utilruntime.HandleError(fmt.Errorf("unexpected pod event with both old/new values as nil, ignoring"))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Invalid pod event, both old/new values are nil, ignoring")
 		return PodProjectionKey{}, false
 	}
 	// A pod that cannot be in endpoints before or after the event cannot affect any endpoints.
@@ -272,7 +273,7 @@ func podEndpointsChanged(oldPod, newPod *v1.Pod) (bool, bool) {
 	return false, labelsChanged
 }
 
-func getPodFromObject(obj interface{}) *v1.Pod {
+func getPodFromObject(logger klog.Logger, obj interface{}) *v1.Pod {
 	if obj == nil {
 		return nil
 	}
@@ -282,12 +283,12 @@ func getPodFromObject(obj interface{}) *v1.Pod {
 	// If we reached here it means the pod was deleted but its final state is unrecorded.
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type, couldn't get object from tombstone", "object", obj)
 		return nil
 	}
 	pod, ok := tombstone.Obj.(*v1.Pod)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a Pod: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type, tombstone contained object that is not a Pod", "object", obj)
 		return nil
 	}
 	return pod

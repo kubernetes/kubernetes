@@ -547,13 +547,13 @@ func TestOnEndpointSliceUpdate(t *testing.T) {
 		AddressType: discovery.AddressTypeIPv4,
 	}
 
-	logger, _ := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	epSlice2 := epSlice1.DeepCopy()
 	epSlice2.Labels[discovery.LabelManagedBy] = "something else"
 
 	assert.Equal(t, 0, esController.serviceQueue.Len())
 	esController.onEndpointSliceUpdate(logger, epSlice1, epSlice2)
-	err := wait.PollImmediate(100*time.Millisecond, 3*time.Second, func() (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 3*time.Second, true, func(context.Context) (bool, error) {
 		if esController.serviceQueue.Len() > 0 {
 			return true, nil
 		}
@@ -1422,7 +1422,7 @@ func TestPodAddsBatching(t *testing.T) {
 
 				p := newPod(i, ns, true, 0, false)
 				esController.podStore.Add(p)
-				esController.onPodUpdate(nil, p)
+				esController.onPodUpdate(klog.FromContext(ctx), nil, p)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -1571,7 +1571,7 @@ func TestPodUpdatesBatching(t *testing.T) {
 				resourceVersion++
 
 				esController.podStore.Update(newPod)
-				esController.onPodUpdate(oldPod, newPod)
+				esController.onPodUpdate(klog.FromContext(ctx), oldPod, newPod)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -1699,7 +1699,7 @@ func TestPodDeleteBatching(t *testing.T) {
 				require.NoError(t, err, "error while retrieving old value of %q: %v", update.podName, err)
 				assert.True(t, exists, "pod should exist")
 				esController.podStore.Delete(old)
-				esController.onPodUpdate(old, nil)
+				esController.onPodUpdate(klog.FromContext(ctx), old, nil)
 			}
 
 			time.Sleep(tc.finalDelay)
@@ -2241,6 +2241,7 @@ func TestSyncServiceServiceRecreated(t *testing.T) {
 
 // Pod events that resolve to the same services must collapse in podQueue.
 func TestPodQueueDeduplicates(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	_, esController := newController(t, []string{"node-1"}, 0)
 	t.Cleanup(func() {
 		esController.serviceQueue.ShutDown()
@@ -2254,16 +2255,16 @@ func TestPodQueueDeduplicates(t *testing.T) {
 	for i := range replicas {
 		pod := newPod(i, ns, true, 0, false)
 		pod.Labels = map[string]string{"app": "web", "pod-template-hash": "abc"}
-		esController.onPodUpdate(nil, pod)
+		esController.onPodUpdate(logger, nil, pod)
 
 		updated := pod.DeepCopy()
 		updated.ResourceVersion = pod.ResourceVersion + "-updated"
 		updated.Status.PodIPs = []v1.PodIP{{IP: fmt.Sprintf("10.200.0.%d", i)}}
-		if _, ok := endpointsliceutil.GetPodUpdateProjectionKey(pod, updated); !ok {
+		if _, ok := endpointsliceutil.GetPodUpdateProjectionKey(logger, pod, updated); !ok {
 			t.Fatal("expected the pod IP change to produce a projection key")
 		}
-		esController.onPodUpdate(pod, updated)
-		esController.onPodUpdate(updated, nil)
+		esController.onPodUpdate(logger, pod, updated)
+		esController.onPodUpdate(logger, updated, nil)
 	}
 	if got := esController.podQueue.Len(); got != 1 {
 		t.Fatalf("expected %d pod events with identical labels to collapse into 1 queue item, got %d", 3*replicas, got)
@@ -2271,7 +2272,7 @@ func TestPodQueueDeduplicates(t *testing.T) {
 
 	other := newPod(replicas, ns, true, 0, false)
 	other.Labels = map[string]string{"app": "db"}
-	esController.onPodUpdate(nil, other)
+	esController.onPodUpdate(logger, nil, other)
 	if got := esController.podQueue.Len(); got != 2 {
 		t.Fatalf("expected a pod with different labels to add a queue item, got %d", got)
 	}
@@ -2316,6 +2317,7 @@ func benchmarkScaleLargeService(b *testing.B, services int) {
 		workers        = 5
 	)
 
+	logger, _ := ktesting.NewTestContext(b)
 	client, esController := newController(b, []string{"node-1"}, batchPeriod)
 	podSyncs := instrumentQueue(&esController.podQueue)
 
@@ -2345,7 +2347,7 @@ func benchmarkScaleLargeService(b *testing.B, services int) {
 		}
 
 		service := createService(b, esController, ns, name, selector)
-		esController.onServiceUpdate(service)
+		esController.onServiceUpdate(logger, service)
 	}
 
 	var wg sync.WaitGroup
@@ -2361,12 +2363,12 @@ func benchmarkScaleLargeService(b *testing.B, services int) {
 	for b.Loop() {
 		for _, pod := range pods[scaledDownPods:] {
 			require.NoError(b, esController.podStore.Delete(pod))
-			esController.onPodUpdate(pod, nil)
+			esController.onPodUpdate(logger, pod, nil)
 		}
 
 		for _, pod := range pods[scaledDownPods:] {
 			require.NoError(b, esController.podStore.Add(pod))
-			esController.onPodUpdate(nil, pod)
+			esController.onPodUpdate(logger, nil, pod)
 		}
 
 		waitEventsProcessed()

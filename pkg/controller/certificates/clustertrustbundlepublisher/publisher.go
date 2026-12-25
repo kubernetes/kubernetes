@@ -383,7 +383,7 @@ func (p *ClusterTrustBundlePublisher[T]) processNextWorkItem(ctx context.Context
 	defer p.queue.Done(key)
 
 	if err := p.syncClusterTrustBundle(ctx); err != nil {
-		utilruntime.HandleError(fmt.Errorf("syncing %q failed: %w", key, err))
+		utilruntime.HandleErrorWithContext(ctx, err, "Syncing ClusterTrustBundle failed", "key", key)
 		p.queue.AddRateLimited(key)
 		return true
 	}
