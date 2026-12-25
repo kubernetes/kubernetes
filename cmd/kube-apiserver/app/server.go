@@ -156,7 +156,8 @@ func Run(ctx context.Context, opts options.CompletedOptions) error {
 
 	logger.Info("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))
 
-	if opts.InformerName == nil {
+	ownsInformerName := opts.InformerName == nil
+	if ownsInformerName {
 		informerName, err := cache.NewInformerName("kube-apiserver")
 		if err != nil {
 			return err
@@ -166,6 +167,9 @@ func Run(ctx context.Context, opts options.CompletedOptions) error {
 
 	config, err := NewConfig(opts)
 	if err != nil {
+		if ownsInformerName {
+			opts.InformerName.Release()
+		}
 		return err
 	}
 	completed, err := config.Complete()
