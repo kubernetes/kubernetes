@@ -489,9 +489,9 @@ func (m *kubeGenericRuntimeManager) getActuatedContainer(podUID kubetypes.UID, c
 	return c, true
 }
 
-func (m *kubeGenericRuntimeManager) updatePodSandboxResources(ctx context.Context, sandboxID string, pod *v1.Pod, podResources *cm.ResourceConfig) error {
+func (m *kubeGenericRuntimeManager) updatePodSandboxResources(ctx context.Context, sandboxID string, pod *v1.Pod, podResources *cm.ResourceConfig, cpuResources *v1.ResourceRequirements) error {
 	logger := klog.FromContext(ctx)
-	podResourcesRequest := m.generateUpdatePodSandboxResourcesRequest(sandboxID, pod, podResources)
+	podResourcesRequest := m.generateUpdatePodSandboxResourcesRequest(sandboxID, pod, podResources, cpuResources)
 	if podResourcesRequest == nil {
 		return fmt.Errorf("sandboxID %q updatePodSandboxResources failed: cannot generate resources config", sandboxID)
 	}

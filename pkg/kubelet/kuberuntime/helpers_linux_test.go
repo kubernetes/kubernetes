@@ -459,7 +459,7 @@ func TestSubtractOverheadFromResourceConfig(t *testing.T) {
 			},
 			expected: &cm.ResourceConfig{
 				Memory:    ptr.To[int64](335544320),
-				CPUShares: ptr.To[uint64](203),
+				CPUShares: ptr.To[uint64](204),
 				CPUPeriod: ptr.To[uint64](100000),
 				CPUQuota:  ptr.To[int64](20000),
 			},
@@ -493,7 +493,7 @@ func TestSubtractOverheadFromResourceConfig(t *testing.T) {
 			},
 			expected: &cm.ResourceConfig{
 				Memory:    ptr.To[int64](335544320),
-				CPUShares: ptr.To[uint64](203),
+				CPUShares: ptr.To[uint64](204),
 			},
 		},
 		{
@@ -557,14 +557,14 @@ func TestSubtractOverheadFromResourceConfig(t *testing.T) {
 			},
 			expected: &cm.ResourceConfig{
 				Memory:    ptr.To[int64](268435456),
-				CPUShares: ptr.To[uint64](203),
+				CPUShares: ptr.To[uint64](204),
 				CPUPeriod: ptr.To[uint64](100000),
 				CPUQuota:  ptr.To[int64](20000),
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotCfg := subtractOverheadFromResourceConfig(tc.cfgInput, tc.pod)
+			gotCfg := subtractOverheadFromResourceConfig(tc.cfgInput, tc.pod, cm.EffectivePodResources(tc.pod))
 
 			if tc.expected.CPUPeriod != nil && *gotCfg.CPUPeriod != *tc.expected.CPUPeriod {
 				t.Errorf("Test %s: expected CPUPeriod %v, but got %v", tc.name, *tc.expected.CPUPeriod, *gotCfg.CPUPeriod)
@@ -578,6 +578,27 @@ func TestSubtractOverheadFromResourceConfig(t *testing.T) {
 			if tc.expected.Memory != nil && *gotCfg.Memory != *tc.expected.Memory {
 				t.Errorf("Test %s: expected Memory %v, but got %v", tc.name, *tc.expected.Memory, *gotCfg.Memory)
 			}
+		})
+	}
+}
+
+func TestSubtractOverheadWithoutCPUQuantities(t *testing.T) {
+	pod := &v1.Pod{Spec: v1.PodSpec{Overhead: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1m")}}}
+	for _, tc := range []struct {
+		name      string
+		quota     *int64
+		wantQuota *int64
+	}{
+		{name: "legacy state", quota: ptr.To[int64](10100), wantQuota: ptr.To[int64](9100)},
+		{name: "unlimited quota", quota: ptr.To[int64](-1), wantQuota: ptr.To[int64](-1)},
+		{name: "unset quota"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &cm.ResourceConfig{CPUPeriod: ptr.To[uint64](100000), CPUQuota: tc.quota, CPUShares: ptr.To[uint64](103)}
+			got := subtractOverheadFromResourceConfig(cfg, pod, nil)
+			assert.Equal(t, tc.wantQuota, got.CPUQuota)
+			assert.Equal(t, uint64(102), *got.CPUShares)
+			assert.Equal(t, uint64(103), *cfg.CPUShares)
 		})
 	}
 }
