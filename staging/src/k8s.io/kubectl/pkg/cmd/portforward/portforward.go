@@ -166,14 +166,17 @@ func (f *defaultPortForwarder) ForwardPorts(method string, url *url.URL, opts Po
 }
 
 // splitPort splits port string which is in form of [LOCAL PORT]:REMOTE PORT
-// and returns local and remote ports separately
-func splitPort(port string) (local, remote string) {
+// and returns local and remote ports separately.
+func splitPort(port string) (local, remote string, err error) {
 	parts := strings.Split(port, ":")
-	if len(parts) == 2 {
-		return parts[0], parts[1]
+	switch len(parts) {
+	case 1:
+		return parts[0], parts[0], nil
+	case 2:
+		return parts[0], parts[1], nil
+	default:
+		return "", "", fmt.Errorf("invalid port format '%s'", port)
 	}
-
-	return parts[0], parts[0]
 }
 
 // Translates service port to target port
@@ -183,7 +186,10 @@ func splitPort(port string) (local, remote string) {
 func translateServicePortToTargetPort(ports []string, svc corev1.Service, pod corev1.Pod) ([]string, error) {
 	var translated []string
 	for _, port := range ports {
-		localPort, remotePort := splitPort(port)
+		localPort, remotePort, err := splitPort(port)
+		if err != nil {
+			return nil, err
+		}
 
 		portnum, err := strconv.Atoi(remotePort)
 		if err != nil {
@@ -220,12 +226,15 @@ func translateServicePortToTargetPort(ports []string, svc corev1.Service, pod co
 func convertPodNamedPortToNumber(ports []string, pod corev1.Pod) ([]string, error) {
 	var converted []string
 	for _, port := range ports {
-		localPort, remotePort := splitPort(port)
+		localPort, remotePort, err := splitPort(port)
+		if err != nil {
+			return nil, err
+		}
 		if remotePort == "" {
 			return nil, fmt.Errorf("remote port cannot be empty")
 		}
 		containerPortStr := remotePort
-		_, err := strconv.Atoi(remotePort)
+		_, err = strconv.Atoi(remotePort)
 		if err != nil {
 			containerPort, err := util.LookupContainerPortNumberByName(pod, remotePort)
 			if err != nil {
@@ -247,7 +256,10 @@ func convertPodNamedPortToNumber(ports []string, pod corev1.Pod) ([]string, erro
 
 func checkUDPPorts(udpOnlyPorts sets.Set[int], ports []string, obj metav1.Object) error {
 	for _, port := range ports {
-		_, remotePort := splitPort(port)
+		_, remotePort, err := splitPort(port)
+		if err != nil {
+			return err
+		}
 		portNum, err := strconv.Atoi(remotePort)
 		if err != nil {
 			switch v := obj.(type) {
