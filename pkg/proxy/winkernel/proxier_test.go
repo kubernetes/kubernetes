@@ -2773,21 +2773,21 @@ func TestLBMetricEmission(t *testing.T) {
 	}{
 		{
 			name:      "create failure with clusterip and network_not_found",
-			metricVec: metrics.WinKernelLBCreateFailure,
+			metricVec: metrics.SyncProxyRulesWinKernelLBCreateFailuresTotal,
 			ipFamily:  "IPv4",
 			lbType:    lbTypeClusterIP,
 			errType:   lbErrNetworkNotFound,
 		},
 		{
 			name:      "update failure with nodeport and port_already_exists",
-			metricVec: metrics.WinKernelLBUpdateFailure,
+			metricVec: metrics.SyncProxyRulesWinKernelLBUpdateFailuresTotal,
 			ipFamily:  "IPv4",
 			lbType:    lbTypeNodePort,
 			errType:   lbErrPortAlreadyExists,
 		},
 		{
 			name:      "delete failure with ingressip and other",
-			metricVec: metrics.WinKernelLBDeleteFailure,
+			metricVec: metrics.SyncProxyRulesWinKernelLBDeleteFailuresTotal,
 			ipFamily:  "IPv6",
 			lbType:    lbTypeIngressIP,
 			errType:   lbErrOther,
