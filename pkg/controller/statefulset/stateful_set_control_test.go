@@ -3906,10 +3906,9 @@ func parallelScaleUpStatefulSetControl(set *apps.StatefulSet,
 		return err
 	}
 
-	// Give up after 2 loops.
-	// 2 * 500 pods per loop = 1000 max pods <- this should be enough for all test cases.
-	// Anything slower than that (requiring more iterations) indicates a problem and should fail the test.
-	maxLoops := 2
+	// A sync creates at most MaxPodsToCreatePerSync Pods, and the final status needs one
+	// more loop to converge. Anything slower indicates a problem.
+	maxLoops := int(*set.Spec.Replicas)/MaxPodsToCreatePerSync + 2
 	loops := maxLoops
 	for set.Status.Replicas < *set.Spec.Replicas {
 		if loops < 1 {
@@ -4879,4 +4878,271 @@ func TestStatefulSetMetrics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPartitionReplicas(t *testing.T) {
+	set := newStatefulSet(10)
+	set.Spec.Ordinals = &apps.StatefulSetOrdinals{Start: 2} // ordinal range [2, 11]
+	rev := newRevisionOrDie(set, 1)
+
+	existingPod := func(ordinal int) *v1.Pod {
+		pod := newStatefulSetPod(set, ordinal)
+		pod.Status.Phase = v1.PodRunning
+		return pod
+	}
+	unparsable := existingPod(3)
+	unparsable.Name = "foo-not-an-ordinal"
+	defaultPods := []*v1.Pod{existingPod(7), existingPod(0), existingPod(3), existingPod(12), unparsable}
+
+	// Many condemned pods push len(pods) above replicaCount-maxCreate, exercising
+	// fast-path compaction when missing > maxCreate.
+	condemnedHeavyPods := []*v1.Pod{
+		existingPod(5),
+		existingPod(12), existingPod(13), existingPod(14), existingPod(15),
+		existingPod(16), existingPod(17), existingPod(18), existingPod(19),
+	}
+
+	ordinalsOf := func(pods []*v1.Pod) []int {
+		ords := make([]int, 0, len(pods))
+		for _, pod := range pods {
+			ords = append(ords, getOrdinal(pod))
+		}
+		return ords
+	}
+
+	for _, tc := range []struct {
+		name              string
+		pods              []*v1.Pod
+		maxCreate         int
+		wantOrdinals      []int
+		wantCreated       []int
+		wantPending       int
+		wantCondemnedOrds []int
+	}{
+		{
+			name:              "budget covers all missing ordinals: replicas is dense",
+			pods:              defaultPods,
+			maxCreate:         100,
+			wantOrdinals:      []int{2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+			wantCreated:       []int{2, 4, 5, 6, 8, 9, 10, 11},
+			wantPending:       0,
+			wantCondemnedOrds: []int{0, 12},
+		},
+		{
+			name:              "budget of one builds only the lowest missing ordinal",
+			pods:              defaultPods,
+			maxCreate:         1,
+			wantOrdinals:      []int{2, 3, 7},
+			wantCreated:       []int{2},
+			wantPending:       7,
+			wantCondemnedOrds: []int{0, 12},
+		},
+		{
+			name:              "budget is spent on the lowest missing ordinals across gaps",
+			pods:              defaultPods,
+			maxCreate:         3,
+			wantOrdinals:      []int{2, 3, 4, 5, 7},
+			wantCreated:       []int{2, 4, 5},
+			wantPending:       5,
+			wantCondemnedOrds: []int{0, 12},
+		},
+		{
+			name:              "condemned pods do not inflate create budget on fast path",
+			pods:              condemnedHeavyPods,
+			maxCreate:         3,
+			wantOrdinals:      []int{2, 3, 4, 5},
+			wantCreated:       []int{2, 3, 4},
+			wantPending:       6,
+			wantCondemnedOrds: []int{12, 13, 14, 15, 16, 17, 18, 19},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replicas, condemned, pending := partitionReplicas(set, set, set, rev, rev, tc.pods, tc.maxCreate)
+
+			if got := ordinalsOf(replicas); !slices.Equal(got, tc.wantOrdinals) {
+				t.Errorf("replicas ordinals: want %v, got %v", tc.wantOrdinals, got)
+			}
+			var created []int
+			for _, pod := range replicas {
+				if !isCreated(pod) {
+					created = append(created, getOrdinal(pod))
+				}
+			}
+			if !slices.Equal(created, tc.wantCreated) {
+				t.Errorf("newly built ordinals: want %v, got %v", tc.wantCreated, created)
+			}
+			if pending != tc.wantPending {
+				t.Errorf("pendingReplicas: want %d, got %d", tc.wantPending, pending)
+			}
+			gotCondemned := ordinalsOf(condemned)
+			slices.Sort(gotCondemned)
+			if !slices.Equal(gotCondemned, tc.wantCondemnedOrds) {
+				t.Errorf("condemned ordinals: want %v, got %v", tc.wantCondemnedOrds, gotCondemned)
+			}
+		})
+	}
+}
+
+func TestStatefulSetControlBoundsPodCreation(t *testing.T) {
+	// A single StatefulSet with a huge spec.replicas must not make the
+	// controller allocate a Pod object per ordinal before any API call.
+	for _, tc := range []struct {
+		name             string
+		burst            bool
+		expectedPodCount int
+	}{
+		{name: "OrderedReady", expectedPodCount: 1},
+		{name: "Parallel", burst: true, expectedPodCount: MaxPodsToCreatePerSync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := newStatefulSet(0)
+			if tc.burst {
+				set = burst(set)
+			}
+			*set.Spec.Replicas = math.MaxInt32
+			client := fake.NewSimpleClientset(set)
+			om, _, ssc := setupController(client)
+
+			selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pods, err := om.podsLister.Pods(set.Namespace).List(selector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			pods, err = om.podsLister.Pods(set.Namespace).List(selector)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(pods) != tc.expectedPodCount {
+				t.Fatalf("created %d pods, want %d", len(pods), tc.expectedPodCount)
+			}
+		})
+	}
+}
+
+func TestStatefulSetControlSparseHighOrdinal(t *testing.T) {
+	// A single existing Pod at a high ordinal (e.g. adopted orphan or changed
+	// ordinals.start) must not cause the controller to materialize every lower
+	// missing ordinal.
+	for _, tc := range []struct {
+		name        string
+		burst       bool
+		wantCreated int
+	}{
+		{name: "OrderedReady", wantCreated: 1},
+		{name: "Parallel", burst: true, wantCreated: MaxPodsToCreatePerSync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := newStatefulSet(2_000_000_000)
+			if tc.burst {
+				set = burst(set)
+			}
+			om, _, ssc := setupController(fake.NewSimpleClientset(set))
+			pod := newStatefulSetPod(set, 1_999_999_999)
+			pod.Status.Phase = v1.PodRunning
+			if _, err := ssc.UpdateStatefulSet(context.TODO(), set, []*v1.Pod{pod}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if got := om.createPodTracker.requests; got != tc.wantCreated {
+				t.Fatalf("created %d pods, want %d", got, tc.wantCreated)
+			}
+		})
+	}
+}
+
+func TestStatefulSetControlScaleUpWithRolloutMaxUnavailablePercent(t *testing.T) {
+	// Scaling up past MaxPodsToCreatePerSync while also changing the template
+	// with percentage maxUnavailable must not delete running old-revision Pods
+	// before the remaining missing ordinals are accounted for.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)
+	set := burst(newStatefulSet(100))
+	partition, maxUnavailable := int32(0), intstr.FromString("50%")
+	set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{
+		Type:          apps.RollingUpdateStatefulSetStrategyType,
+		RollingUpdate: &apps.RollingUpdateStatefulSetStrategy{Partition: &partition, MaxUnavailable: &maxUnavailable},
+	}
+	om, _, ssc := setupController(fake.NewSimpleClientset())
+	if err := scaleUpStatefulSetControl(set, ssc, om, assertBurstInvariants, nil); err != nil {
+		t.Fatal(err)
+	}
+	set, err := om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Sort(ascendingOrdinal(pods))
+
+	set.Spec.Template.Spec.Containers[0].Image = "new-image"
+	*set.Spec.Replicas = 100_000
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := om.deletePodTracker.requests; got != 0 {
+		t.Errorf("deleted %d of 100 running Pods in one sync; want 0 while scale-up is in progress", got)
+	}
+}
+
+// A fresh controller per iteration keeps Pod creations from one sync from
+// affecting the next.
+func benchSyncSetup(replicas int32, existing int) (*apps.StatefulSet, []*v1.Pod, StatefulSetControlInterface) {
+	set := newStatefulSet(replicas)
+	client := fake.NewSimpleClientset(set)
+	_, _, ssc := setupController(client)
+	pods := make([]*v1.Pod, 0, existing)
+	for i := 0; i < existing; i++ {
+		pods = append(pods, newStatefulSetPod(set, i))
+	}
+	return set, pods, ssc
+}
+
+func benchSync(b *testing.B, replicas int32, existing int) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		set, pods, ssc := benchSyncSetup(replicas, existing)
+		b.StartTimer()
+		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkSyncEmpty measures a sync with no existing Pods. Without a bounded
+// working window the controller builds one Pod object per ordinal before
+// making a single API call, so the cost grows with spec.replicas.
+func BenchmarkSyncEmpty(b *testing.B) {
+	for _, n := range []int32{1_000, 10_000, 100_000} {
+		b.Run(fmt.Sprintf("replicas=%d", n), func(b *testing.B) {
+			benchSync(b, n, 0)
+		})
+	}
+}
+
+// BenchmarkSyncSteady guards the common case, where every ordinal already has
+// a Pod and the working window is the full range. It should stay equivalent to
+// the unbounded implementation.
+func BenchmarkSyncSteady(b *testing.B) {
+	for _, n := range []int32{100, 1_000, 5_000} {
+		b.Run(fmt.Sprintf("replicas=%d", n), func(b *testing.B) {
+			benchSync(b, n, int(n))
+		})
+	}
+}
+
+// BenchmarkSyncHuge is deliberately extreme: a single StatefulSet object must
+// not make the controller allocate a Pod per ordinal.
+func BenchmarkSyncHuge(b *testing.B) {
+	benchSync(b, 50_000_000, 0)
 }
