@@ -34,10 +34,11 @@ const DefaultTagPrefix = "k8s:"
 var tagPrefixRE = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_.-]*:)*$`)
 
 type Args struct {
-	OutputFile   string
-	ReadOnlyPkgs []string // Always consider these as last-ditch possibilities for validations.
-	GoHeaderFile string
-	PrintDocs    bool
+	OutputFile           string
+	DropFieldsOutputFile string
+	ReadOnlyPkgs         []string // Always consider these as last-ditch possibilities for validations.
+	GoHeaderFile         string
+	PrintDocs            bool
 	// TestOutputRoot, when non-empty, enables coverage test fixture
 	// generation. For each Kind with declared rules, emits a test directory
 	// at <TestOutputRoot>/<short-group>/<lowercase(kind)>/ containing one
@@ -68,6 +69,10 @@ type Args struct {
 	// project adds to the built-in ones. Empty means the built-in ones only.
 	ExtensionsFiles []string
 
+	// FeatureGateOutputFile is the filename for generated feature gate in-use
+	// detection code. When empty, no file is generated.
+	FeatureGateOutputFile string
+
 	apidefinitions.LintArgs
 }
 
@@ -82,6 +87,10 @@ func New() *Args {
 func (args *Args) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&args.OutputFile, "output-file", "generated.validations.go",
 		"the name of the file to be generated")
+	fs.StringVar(&args.FeatureGateOutputFile, "featuregate-output-file", "",
+		"if non-empty, also emit +k8s:featureGate in-use detection support to this file")
+	fs.StringVar(&args.DropFieldsOutputFile, "dropfields-output-file", "",
+		"if non-empty, also emit +k8s:dropField support to this file")
 	fs.StringSliceVar(&args.ReadOnlyPkgs, "readonly-pkg", args.ReadOnlyPkgs,
 		"the import path of a package whose validation can be used by generated code, but is not being generated for")
 	fs.StringVar(&args.GoHeaderFile, "go-header-file", "",

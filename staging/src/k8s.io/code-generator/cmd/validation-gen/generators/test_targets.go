@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/code-generator/cmd/validation-gen/validators"
 	"k8s.io/gengo/v2/generator"
 	"k8s.io/gengo/v2/namer"
@@ -39,13 +40,15 @@ import (
 // Package symbols referenced in emitted test fixtures. fmtPkgSymbols (shared
 // with validation.go) covers Fprintln.
 var (
-	schemaPkg               = "k8s.io/apimachinery/pkg/runtime/schema"
-	schemaPkgSymbols        = mkPkgNames(schemaPkg, "GroupVersionKind")
-	osPkgSymbols            = mkPkgNames("os", "Stderr", "Exit")
-	testingSymbols          = mkPkgNames("testing", "M")
-	runtimeTestPkg          = "k8s.io/apimachinery/pkg/test/coverage"
-	runtimeRegisterSymbols  = mkPkgNames(runtimeTestPkg, "RegisterDeclaredRules", "FieldRules")
-	runtimeAssertCovSymbols = mkPkgNames(runtimeTestPkg, "AssertDeclarativeCoverage")
+	schemaPkg                  = "k8s.io/apimachinery/pkg/runtime/schema"
+	schemaPkgSymbols           = mkPkgNames(schemaPkg, "GroupVersionKind")
+	osPkgSymbols               = mkPkgNames("os", "Stderr", "Exit")
+	testingSymbols             = mkPkgNames("testing", "M")
+	runtimeTestPkg             = "k8s.io/apimachinery/pkg/test/coverage"
+	runtimeRegisterSymbols     = mkPkgNames(runtimeTestPkg, "RegisterDeclaredRules", "FieldRules")
+	runtimeRegisterDropSymbols = mkPkgNames(runtimeTestPkg, "RegisterDeclaredDropFields", "FieldDropRules", "DropFieldRule")
+	runtimeRegisterGateSymbols = mkPkgNames(runtimeTestPkg, "RegisterDeclaredFeatureGates")
+	runtimeAssertCovSymbols    = mkPkgNames(runtimeTestPkg, "AssertDeclarativeCoverage")
 )
 
 // apiVersionRe matches Kubernetes-style API versions: v1, v1alpha1, v2beta3.
@@ -59,16 +62,27 @@ type rule struct {
 	Origin    string
 }
 
+// dropRule is one declared +k8s:dropField rule.
+type dropRule struct {
+	Subresource string
+	FeatureGate string
+}
+
 // fieldRules maps field path → declared rules for a single Kind.
 type fieldRules map[string][]rule
+
+// fieldDropRules maps field path to declared drop-field rules for a single Kind.
+type fieldDropRules map[string][]dropRule
 
 // report is one GVK's declared rules. Used as in-memory scaffolding while
 // emitting per-Kind test fixtures; not serialized.
 type report struct {
-	Group   string
-	Version string
-	Kind    string
-	Rules   fieldRules
+	Group        string
+	Version      string
+	Kind         string
+	Rules        fieldRules
+	DropRules    fieldDropRules
+	FeatureGates []string
 }
 
 // allowlistEntry filters a declared rule out of coverage fixture generation.
@@ -126,11 +140,22 @@ func filterReports(reports []*report, allowlist []allowlistEntry) []*report {
 				filtered[path] = append(filtered[path], rule)
 			}
 		}
-		if len(filtered) == 0 {
+		filteredDrops := fieldDropRules{}
+		for path, drs := range r.DropRules {
+			for _, dr := range drs {
+				if slices.ContainsFunc(allowlist, func(e allowlistEntry) bool {
+					return e.matches(r.Group, r.Version, r.Kind, path, rule{ErrorType: "DropField", Origin: dr.FeatureGate})
+				}) {
+					continue
+				}
+				filteredDrops[path] = append(filteredDrops[path], dr)
+			}
+		}
+		if len(filtered) == 0 && len(filteredDrops) == 0 && len(r.FeatureGates) == 0 {
 			continue
 		}
 		out = append(out, &report{
-			Group: r.Group, Version: r.Version, Kind: r.Kind, Rules: filtered,
+			Group: r.Group, Version: r.Version, Kind: r.Kind, Rules: filtered, DropRules: filteredDrops, FeatureGates: r.FeatureGates,
 		})
 	}
 	return out
@@ -201,44 +226,91 @@ func (g *coverageTestGen) Filter(*generator.Context, *types.Type) bool { return 
 
 func emitRegisterDeclaredRules(sw *generator.SnippetWriter, c *generator.Context, reports []*report) {
 	for _, r := range reports {
+		hasRules := len(r.Rules) > 0
+		hasDropRules := len(r.DropRules) > 0
+		hasGates := len(r.FeatureGates) > 0
+		if !hasRules && !hasDropRules && !hasGates {
+			continue
+		}
 		args := generator.Args{
 			"schema":  mkSymbolArgs(c, schemaPkgSymbols),
 			"runtime": mkSymbolArgs(c, runtimeRegisterSymbols),
+			"drop":    mkSymbolArgs(c, runtimeRegisterDropSymbols),
+			"gate":    mkSymbolArgs(c, runtimeRegisterGateSymbols),
 			"group":   strconv.Quote(r.Group),
 			"version": strconv.Quote(r.Version),
 			"kind":    strconv.Quote(r.Kind),
+			"gates":   quotedList(r.FeatureGates),
 		}
 		sw.Do("func init() {\n", nil)
-		sw.Do("    $.runtime.RegisterDeclaredRules|raw$(\n", args)
-		sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
-		sw.Do("        $.runtime.FieldRules|raw${\n", args)
+		if hasRules {
+			sw.Do("    $.runtime.RegisterDeclaredRules|raw$(\n", args)
+			sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
+			sw.Do("        $.runtime.FieldRules|raw${\n", args)
 
-		paths := make([]string, 0, len(r.Rules))
-		for p := range r.Rules {
-			paths = append(paths, p)
-		}
-		slices.Sort(paths)
-		for _, path := range paths {
-			rules := slices.Clone(r.Rules[path])
-			slices.SortFunc(rules, func(a, b rule) int {
-				if c := cmp.Compare(a.ErrorType, b.ErrorType); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.Origin, b.Origin)
-			})
-			sw.Do("            $.path$: {\n", generator.Args{"path": strconv.Quote(path)})
-			for _, r := range rules {
-				ruleArgs := generator.Args{"errorType": strconv.Quote(r.ErrorType)}
-				if r.Origin != "" {
-					ruleArgs["origin"] = strconv.Quote(r.Origin)
-					sw.Do("                {ErrorType: $.errorType$, Origin: $.origin$},\n", ruleArgs)
-				} else {
-					sw.Do("                {ErrorType: $.errorType$},\n", ruleArgs)
-				}
+			paths := make([]string, 0, len(r.Rules))
+			for p := range r.Rules {
+				paths = append(paths, p)
 			}
-			sw.Do("            },\n", nil)
+			slices.Sort(paths)
+			for _, path := range paths {
+				rules := slices.Clone(r.Rules[path])
+				slices.SortFunc(rules, func(a, b rule) int {
+					if c := cmp.Compare(a.ErrorType, b.ErrorType); c != 0 {
+						return c
+					}
+					return cmp.Compare(a.Origin, b.Origin)
+				})
+				sw.Do("            $.path$: {\n", generator.Args{"path": strconv.Quote(path)})
+				for _, r := range rules {
+					ruleArgs := generator.Args{"errorType": strconv.Quote(r.ErrorType)}
+					if r.Origin != "" {
+						ruleArgs["origin"] = strconv.Quote(r.Origin)
+						sw.Do("                {ErrorType: $.errorType$, Origin: $.origin$},\n", ruleArgs)
+					} else {
+						sw.Do("                {ErrorType: $.errorType$},\n", ruleArgs)
+					}
+				}
+				sw.Do("            },\n", nil)
+			}
+			sw.Do("        },\n    )\n", nil)
 		}
-		sw.Do("        },\n    )\n}\n\n", nil)
+		if hasDropRules {
+			sw.Do("    $.drop.RegisterDeclaredDropFields|raw$(\n", args)
+			sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
+			sw.Do("        $.drop.FieldDropRules|raw${\n", args)
+
+			paths := make([]string, 0, len(r.DropRules))
+			for p := range r.DropRules {
+				paths = append(paths, p)
+			}
+			slices.Sort(paths)
+			for _, path := range paths {
+				drs := slices.Clone(r.DropRules[path])
+				slices.SortFunc(drs, func(a, b dropRule) int {
+					if c := cmp.Compare(a.Subresource, b.Subresource); c != 0 {
+						return c
+					}
+					return cmp.Compare(a.FeatureGate, b.FeatureGate)
+				})
+				sw.Do("            $.path$: {\n", generator.Args{"path": strconv.Quote(path)})
+				for _, dr := range drs {
+					drArgs := generator.Args{
+						"subresource": strconv.Quote(dr.Subresource),
+						"gate":        strconv.Quote(dr.FeatureGate),
+					}
+					sw.Do("                {Subresource: $.subresource$, FeatureGate: $.gate$},\n", drArgs)
+				}
+				sw.Do("            },\n", nil)
+			}
+			sw.Do("        },\n    )\n", nil)
+		}
+		if hasGates {
+			sw.Do("    $.gate.RegisterDeclaredFeatureGates|raw$(\n", args)
+			sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
+			sw.Do("        []string{$.gates$},\n    )\n", args)
+		}
+		sw.Do("}\n\n", nil)
 	}
 }
 
@@ -281,10 +353,38 @@ func (g *coverageTestGen) Init(c *generator.Context, w io.Writer) error {
 	return sw.Error()
 }
 
-// collectReports appends a *report into groupKindReports for each
-// Kind in pkg with at least one declared rule. Records all packages; testTargets
-// filters out non-API packages (empty Version) at emit time.
-func collectReports(pkg *types.Package, rootTypes []*types.Type, td *typeDiscoverer, groupKindReports map[schema.GroupKind][]*report) {
+// buildReports builds coverage reports for root types that have rules, drop
+// rules, or feature gates.
+func buildReports(group, version string, rootTypes []*types.Type, td *typeDiscoverer, tagPrefix string, includeDropFields, includeFeatureGates bool) []*report {
+	var reports []*report
+	for _, t := range rootTypes {
+		rules := collectRules(td.typeNodes[t])
+		var dropRules fieldDropRules
+		if includeDropFields {
+			dropRules = collectDropFieldRules(td.typeNodes[t], tagPrefix)
+		}
+		var gates []string
+		if includeFeatureGates {
+			gates = collectFeatureGates(td.typeNodes[t])
+		}
+		if len(rules) == 0 && len(dropRules) == 0 && len(gates) == 0 {
+			continue
+		}
+		reports = append(reports, &report{
+			Group:        group,
+			Version:      version,
+			Kind:         t.Name.Name,
+			Rules:        rules,
+			DropRules:    dropRules,
+			FeatureGates: gates,
+		})
+	}
+	return reports
+}
+
+// collectKindReports appends a report into groupKindReports for each
+// Kind in pkg with at least one declared rule.
+func collectKindReports(pkg *types.Package, rootTypes []*types.Type, td *typeDiscoverer, groupKindReports map[schema.GroupKind][]*report, tagPrefix string, includeDropFields, includeFeatureGates bool) {
 	// Derive (group, version) from the input package:
 	//   group:   the GroupName const if defined (the established API
 	//            convention); otherwise the package path as a fallback.
@@ -301,19 +401,9 @@ func collectReports(pkg *types.Package, rootTypes []*types.Type, td *typeDiscove
 		version = pkg.Name
 	}
 
-	for _, t := range rootTypes {
-		rules := collectRules(td.typeNodes[t])
-		if len(rules) == 0 {
-			continue
-		}
-		kind := t.Name.Name
-		gk := schema.GroupKind{Group: group, Kind: kind}
-		groupKindReports[gk] = append(groupKindReports[gk], &report{
-			Group:   group,
-			Version: version,
-			Kind:    kind,
-			Rules:   rules,
-		})
+	for _, r := range buildReports(group, version, rootTypes, td, tagPrefix, includeDropFields, includeFeatureGates) {
+		gk := schema.GroupKind{Group: group, Kind: r.Kind}
+		groupKindReports[gk] = append(groupKindReports[gk], r)
 	}
 }
 
@@ -494,4 +584,80 @@ func joinPath(base, seg string) string {
 		return base + seg
 	}
 	return base + "." + seg
+}
+
+func collectDropFieldRules(node *typeNode, tagPrefix string) fieldDropRules {
+	if node == nil || node.valueType == nil {
+		return nil
+	}
+	rules := fieldDropRules{}
+	seen := map[*typeNode]bool{}
+
+	supported := supportedSubresourceTags(tagPrefix, node.valueType)
+	sub, isSubresource := isSubresourceTag(tagPrefix, node.valueType)
+	baseSubresource := "/"
+	hasStatusSubresource := false
+	if isSubresource {
+		baseSubresource = sub
+	} else {
+		hasStatusSubresource = supported.Has("/status")
+	}
+
+	var walkNode func(*typeNode, string, string, bool)
+	var walkChild func(*childNode, string, string, bool)
+
+	walkNode = func(n *typeNode, path, subresource string, skipElem bool) {
+		if n == nil || seen[n] || n.valueType == nil || n.typeValidations.OpaqueType {
+			return
+		}
+		seen[n] = true
+		defer delete(seen, n)
+
+		skipElem = skipElem || n.typeValidations.OpaqueValType
+		for _, fld := range n.fields {
+			name := fld.jsonName
+			if name == "" && path == "" {
+				name = fld.name
+			}
+			fldSub := subresource
+			if path == "" && hasStatusSubresource && fld.name == "Status" {
+				fldSub = "/status"
+			}
+			walkChild(fld, joinPath(path, name), fldSub, skipElem)
+		}
+		if n.elem != nil && !skipElem {
+			walkChild(n.elem, joinPath(path, "[*]"), subresource, false)
+		}
+		if n.underlying != nil {
+			walkChild(n.underlying, path, subresource, skipElem)
+		}
+	}
+
+	walkChild = func(c *childNode, path, subresource string, skipElem bool) {
+		if c == nil {
+			return
+		}
+		if c.fieldValidations.DropFieldGate != "" {
+			rules[path] = append(rules[path], dropRule{
+				Subresource: subresource,
+				FeatureGate: c.fieldValidations.DropFieldGate,
+			})
+		}
+		if c.fieldValidations.OpaqueType {
+			return
+		}
+		skipElem = skipElem || c.fieldValidations.OpaqueValType
+		walkNode(c.node, path, subresource, skipElem)
+	}
+
+	walkNode(node, "", baseSubresource, false)
+	return rules
+}
+
+func collectFeatureGates(node *typeNode) []string {
+	gates, _ := reachableFeatureGates(node, map[*typeNode]sets.Set[string]{}, map[*typeNode]bool{})
+	if gates.Len() == 0 {
+		return nil
+	}
+	return sets.List(gates)
 }
