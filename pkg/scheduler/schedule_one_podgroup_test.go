@@ -1951,15 +1951,18 @@ func TestSubmitPodGroupAlgorithmResult(t *testing.T) {
 		// podResultsByPodName maps each pod name to its scheduling algorithm result.
 		// The final podResults slice is built in the order of UnscheduledPods after Pop,
 		// making the test independent of pod ordering within the pod group.
-		podResultsByPodName     map[string]PodScheduledResult
-		status                  *fwk.Status
-		waitingOnPreemption     bool
-		expectBound             sets.Set[string]
-		expectPreempting        map[string]string
-		expectFailed            sets.Set[string]
-		expectPreservedNNN      sets.Set[string]
-		expectCondition         *metav1.Condition
-		expectPodsInActiveQueue sets.Set[string]
+		podResultsByPodName          map[string]PodScheduledResult
+		status                       *fwk.Status
+		podGroupPostFilterStatus     *fwk.Status
+		waitingOnPreemption          bool
+		expectBound                  sets.Set[string]
+		expectPreempting             map[string]string
+		expectFailed                 sets.Set[string]
+		expectPreservedNNN           sets.Set[string]
+		expectCondition              *metav1.Condition
+		expectPodsInActiveQueue      sets.Set[string]
+		expectUnschedulableCount     int
+		expectConsecutiveErrorsCount int
 	}{
 		{
 			name: "All pods feasible",
@@ -1989,6 +1992,24 @@ func TestSubmitPodGroupAlgorithmResult(t *testing.T) {
 				Status:  metav1.ConditionFalse,
 				Reason:  schedulingapi.PodGroupReasonUnschedulable,
 				Message: "not enough capacity for the gang",
+			},
+		},
+		{
+			name:                         "PodGroupPostFilter error uses final status for queue accounting",
+			status:                       fwk.NewStatus(fwk.Unschedulable, "insufficient cpu"),
+			podGroupPostFilterStatus:     fwk.NewStatus(fwk.Error, "postfilter failed"),
+			expectConsecutiveErrorsCount: 1,
+			podResultsByPodName: map[string]PodScheduledResult{
+				"p1": {scheduleResult: ScheduleResult{SuggestedHost: "", nominatingInfo: clearNominatedNode}, status: fwk.NewStatus(fwk.Unschedulable, "insufficient cpu")},
+				"p2": {scheduleResult: ScheduleResult{SuggestedHost: "", nominatingInfo: clearNominatedNode}, status: fwk.NewStatus(fwk.Unschedulable, "insufficient cpu")},
+				"p3": {scheduleResult: ScheduleResult{SuggestedHost: "", nominatingInfo: clearNominatedNode}, status: fwk.NewStatus(fwk.Unschedulable, "insufficient cpu")},
+			},
+			expectFailed: sets.New("p1", "p2", "p3"),
+			expectCondition: &metav1.Condition{
+				Type:    schedulingapi.PodGroupInitiallyScheduled,
+				Status:  metav1.ConditionFalse,
+				Reason:  schedulingapi.PodGroupReasonSchedulerError,
+				Message: "postfilter failed",
 			},
 		},
 		{
@@ -2392,7 +2413,11 @@ func TestSubmitPodGroupAlgorithmResult(t *testing.T) {
 				algorithmResult.podResults = append(algorithmResult.podResults, result)
 			}
 
-			sched.submitPodGroupAlgorithmResult(ctx, schedFwk, podGroupCycleState, podGroupInfo, map[fwk.EntityKey]*PodGroupScheduledResult{algorithmResult.podGroupInfo.GetKey(): &algorithmResult}, time.Now(), tt.status)
+			podGroupResults := map[fwk.EntityKey]*PodGroupScheduledResult{algorithmResult.podGroupInfo.GetKey(): &algorithmResult}
+			if tt.podGroupPostFilterStatus != nil {
+				applyPodGroupPostFilterResult(podGroupResults, nil, tt.podGroupPostFilterStatus)
+			}
+			sched.submitPodGroupAlgorithmResult(ctx, schedFwk, podGroupCycleState, podGroupInfo, podGroupResults, time.Now(), tt.status)
 
 			if err := wait.PollUntilContextTimeout(ctx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
 				lock.Lock()
@@ -2426,6 +2451,19 @@ func TestSubmitPodGroupAlgorithmResult(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.expectPodsInActiveQueue, activePodNames, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("Unexpected pods in active queue (-want, +got):\n%s", diff)
+			}
+
+			if tt.expectUnschedulableCount > 0 || tt.expectConsecutiveErrorsCount > 0 {
+				queuedPGInfo, ok := sched.SchedulingQueue.GetPodGroup("pg", "default")
+				if !ok {
+					t.Fatal("Expected pod group pg to be requeued")
+				}
+				if queuedPGInfo.UnschedulableCount != tt.expectUnschedulableCount {
+					t.Errorf("Expected UnschedulableCount to be %d, got %d", tt.expectUnschedulableCount, queuedPGInfo.UnschedulableCount)
+				}
+				if queuedPGInfo.ConsecutiveErrorsCount != tt.expectConsecutiveErrorsCount {
+					t.Errorf("Expected ConsecutiveErrorsCount to be %d, got %d", tt.expectConsecutiveErrorsCount, queuedPGInfo.ConsecutiveErrorsCount)
+				}
 			}
 
 			// If there were any remaining pods of the podgroup requeued into the active queue, they must preserve their timestamp.
