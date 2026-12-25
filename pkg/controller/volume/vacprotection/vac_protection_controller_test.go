@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/util/protectionutil"
@@ -104,6 +105,10 @@ func TestVACProtectionController(t *testing.T) {
 		// initialObjects.
 		oldPVC     *v1.PersistentVolumeClaim
 		updatedPVC *v1.PersistentVolumeClaim
+
+		// Deliver the oldPV/oldPVC delete wrapped in a tombstone, as the
+		// informer does when it notices the deletion only after a relist.
+		deletedAsTombstone bool
 
 		// List of expected kubeclient actions that should happen during the
 		// test.
@@ -200,6 +205,15 @@ func TestVACProtectionController(t *testing.T) {
 			},
 		},
 		{
+			name:               "pv is deleted as tombstone and deleted VAC with finalizer -> finalizer is removed",
+			initialObjects:     []runtime.Object{vac1TerminatingWithFinalizer},
+			oldPV:              pv1WithVAC1,
+			deletedAsTombstone: true,
+			expectedActions: []clienttesting.Action{
+				clienttesting.NewUpdateAction(vacGVR, "", vac1Terminating),
+			},
+		},
+		{
 			name:            "pv is deleted but other pv still holds terminating vac -> finalizer is not removed",
 			initialObjects:  []runtime.Object{vac1TerminatingWithFinalizer, pv2WithVAC1},
 			oldPV:           pv1WithVAC1,
@@ -235,6 +249,15 @@ func TestVACProtectionController(t *testing.T) {
 			oldPVC:          pvc1WithVAC1,
 			updatedPVC:      pvc1WithVAC2TargetVAC1,
 			expectedActions: []clienttesting.Action{},
+		},
+		{
+			name:               "pvc is deleted as tombstone and deleted VAC with finalizer -> finalizer is removed",
+			initialObjects:     []runtime.Object{vac1TerminatingWithFinalizer},
+			oldPVC:             pvc1WithVAC1,
+			deletedAsTombstone: true,
+			expectedActions: []clienttesting.Action{
+				clienttesting.NewUpdateAction(vacGVR, "", vac1Terminating),
+			},
 		},
 		{
 			name:            "pvc is deleted but other pvc still holds terminating vac -> finalizer is not removed",
@@ -303,12 +326,20 @@ func TestVACProtectionController(t *testing.T) {
 		if test.updatedPV != nil {
 			ctrl.pvUpdated(logger, test.oldPV, test.updatedPV)
 		} else if test.oldPV != nil {
-			ctrl.pvDeleted(logger, test.oldPV)
+			var obj interface{} = test.oldPV
+			if test.deletedAsTombstone {
+				obj = cache.DeletedFinalStateUnknown{Key: cache.MetaObjectToName(test.oldPV).String(), Obj: test.oldPV}
+			}
+			ctrl.pvDeleted(logger, obj)
 		}
 		if test.updatedPVC != nil {
 			ctrl.pvcUpdated(logger, test.oldPVC, test.updatedPVC)
 		} else if test.oldPVC != nil {
-			ctrl.pvcDeleted(logger, test.oldPVC)
+			var obj interface{} = test.oldPVC
+			if test.deletedAsTombstone {
+				obj = cache.DeletedFinalStateUnknown{Key: cache.MetaObjectToName(test.oldPVC).String(), Obj: test.oldPVC}
+			}
+			ctrl.pvcDeleted(logger, obj)
 		}
 
 		// Process the controller queue until we get expected results

@@ -359,6 +359,9 @@ func (c *Controller) vacAddedUpdated(logger klog.Logger, obj interface{}) {
 
 // pvcDeleted reacts to pvc deleted events
 func (c *Controller) pvcDeleted(logger klog.Logger, obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
 	pvc, ok := obj.(*v1.PersistentVolumeClaim)
 	if !ok {
 		utilruntime.HandleError(fmt.Errorf("PVC informer returned non-PVC object: %#v", obj))
@@ -414,6 +417,9 @@ func (c *Controller) pvUpdated(logger klog.Logger, old, new interface{}) {
 
 // pvDeleted reacts to pv deleted events
 func (c *Controller) pvDeleted(logger klog.Logger, obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
 	pv, ok := obj.(*v1.PersistentVolume)
 	if !ok {
 		utilruntime.HandleError(fmt.Errorf("PV informer returned non-PV object: %#v", obj))
