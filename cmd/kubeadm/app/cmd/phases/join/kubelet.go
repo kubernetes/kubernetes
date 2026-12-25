@@ -32,6 +32,7 @@ import (
 	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 	kubeletconfig "k8s.io/kubelet/config/v1beta1"
+	"k8s.io/utils/ptr"
 
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
 	"k8s.io/kubernetes/cmd/kubeadm/app/cmd/options"
@@ -276,7 +277,7 @@ func runKubeletWaitBootstrapPhase(c workflow.RunData) (returnErr error) {
 	if !ok {
 		return errors.New("could not convert the KubeletConfiguration to a typed object")
 	}
-	if err := waiter.WaitForKubelet(kubeletConfigTyped.HealthzBindAddress, *kubeletConfigTyped.HealthzPort); err != nil {
+	if err := waiter.WaitForKubelet(kubeletConfigTyped.HealthzBindAddress, ptr.Deref(kubeletConfigTyped.HealthzPort, kubeadmconstants.KubeletHealthzPort)); err != nil {
 		apiclient.PrintKubeletErrorHelpScreen(data.OutputWriter())
 		return errors.Wrap(err, "failed while waiting for the kubelet to start")
 	}
