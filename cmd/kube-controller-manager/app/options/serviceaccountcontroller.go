@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	serviceaccountconfig "k8s.io/kubernetes/pkg/controller/serviceaccount/config"
@@ -58,5 +59,8 @@ func (o *SAControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentSATokenSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-serviceaccount-token-syncs must be greater than 0, but got %d", o.ConcurrentSATokenSyncs))
+	}
 	return errs
 }
