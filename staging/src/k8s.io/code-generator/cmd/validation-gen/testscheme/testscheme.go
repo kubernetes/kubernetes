@@ -28,6 +28,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -43,24 +44,112 @@ import (
 	"sigs.k8s.io/randfill"
 )
 
+type featureGateInUseFunc struct {
+	gates []string
+	inUse func(op operation.Operation, oldObject interface{}) []string
+}
+
 // Scheme is similar to runtime.Scheme, but for validation testing purposes. Scheme only supports validation,
 // supports registration of any type (not just runtime.Object) and implements Register directly, allowing it
 // to also be used as a scheme builder.
 // Must only be used with tests that perform all registration before calls to validate.
 type Scheme struct {
-	validationFuncs    map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
-	registrationErrors field.ErrorList
+	validationFuncs       map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
+	featureGateInUseFuncs map[reflect.Type]featureGateInUseFunc
+	dropFieldInfoByType   map[reflect.Type]dropFieldInfo
+	registrationErrors    field.ErrorList
+}
+
+type dropFieldInfo struct {
+	options []string
+	drop    func(op operation.Operation, object interface{}) bool
 }
 
 // New creates a new Scheme.
 func New() *Scheme {
-	return &Scheme{validationFuncs: map[reflect.Type]func(ctx context.Context, op operation.Operation, object interface{}, oldObject interface{}) field.ErrorList{}}
+	return &Scheme{
+		validationFuncs:       map[reflect.Type]func(ctx context.Context, op operation.Operation, object interface{}, oldObject interface{}) field.ErrorList{},
+		featureGateInUseFuncs: map[reflect.Type]featureGateInUseFunc{},
+	}
 }
 
 // AddValidationFunc registers a validation function.
 // Last writer wins.
 func (s *Scheme) AddValidationFunc(srcType any, fn func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList) {
 	s.validationFuncs[reflect.TypeOf(srcType)] = fn
+}
+
+// AddFeatureGateInUseFunc registers an in-use detection function for srcType.
+func (s *Scheme) AddFeatureGateInUseFunc(srcType any, gates []string, fn func(op operation.Operation, oldObject interface{}) []string) {
+	s.featureGateInUseFuncs[reflect.TypeOf(srcType)] = featureGateInUseFunc{gates: slices.Clone(gates), inUse: fn}
+}
+
+// FeatureGates returns the feature gates registered for object's type.
+func (s *Scheme) FeatureGates(object any) []string {
+	if object == nil {
+		return nil
+	}
+	return slices.Clone(s.featureGateInUseFuncs[reflect.TypeOf(object)].gates)
+}
+
+// FeatureGatesInUse returns the feature gates in use on oldObject.
+func (s *Scheme) FeatureGatesInUse(oldObject any, subresources ...string) []string {
+	if oldObject == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(oldObject); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	entry, ok := s.featureGateInUseFuncs[reflect.TypeOf(oldObject)]
+	if !ok || entry.inUse == nil {
+		return nil
+	}
+	return entry.inUse(operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}}, oldObject)
+}
+
+// AddDropFieldFuncs registers a field-dropping function for srcType.
+func (s *Scheme) AddDropFieldFuncs(srcType any, options []string, drop func(op operation.Operation, object interface{}) bool) {
+	if s.dropFieldInfoByType == nil {
+		s.dropFieldInfoByType = map[reflect.Type]dropFieldInfo{}
+	}
+	s.dropFieldInfoByType[reflect.TypeOf(srcType)] = dropFieldInfo{options: slices.Clone(options), drop: drop}
+}
+
+// DropFieldOptions returns the field-dropping options registered for the object's type.
+func (s *Scheme) DropFieldOptions(object any) []string {
+	if object == nil {
+		return nil
+	}
+	return slices.Clone(s.dropFieldInfoByType[reflect.TypeOf(object)].options)
+}
+
+// DropDisabledFields runs the registered field-dropping function for the object.
+func (s *Scheme) DropDisabledFields(op operation.Operation, object any) bool {
+	if info, ok := s.dropFieldInfoByType[reflect.TypeOf(object)]; ok && info.drop != nil {
+		return info.drop(op, object)
+	}
+	return false
+}
+
+// ResolveOptions returns options and in-use maps for registered feature gates
+// and drop options. All entries start as false, except gates in use on
+// oldObject, which start as true in inUse. Set any enabled gate to true in both
+// maps before calling validation or field dropping.
+func (s *Scheme) ResolveOptions(object, oldObject any, subresources ...string) (options, inUse map[string]bool) {
+	options = map[string]bool{}
+	inUse = map[string]bool{}
+	for _, gate := range s.FeatureGates(object) {
+		options[gate] = false
+		inUse[gate] = false
+	}
+	for _, option := range s.DropFieldOptions(object) {
+		options[option] = false
+		inUse[option] = false
+	}
+	for _, gate := range s.FeatureGatesInUse(oldObject, subresources...) {
+		inUse[gate] = true
+	}
+	return options, inUse
 }
 
 // Validate validates an object using the registered validation function.
@@ -70,6 +159,17 @@ func (s *Scheme) Validate(ctx context.Context, options map[string]bool, object a
 	}
 	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
 		return fn(ctx, operation.Operation{Type: operation.Create, Request: operation.Request{Subresources: subresources}, Options: options}, object, nil)
+	}
+	return nil
+}
+
+// ValidateOperation validates an object using the registered validation function and op.
+func (s *Scheme) ValidateOperation(ctx context.Context, op operation.Operation, object, oldObject any) field.ErrorList {
+	if len(s.registrationErrors) > 0 {
+		return s.registrationErrors // short circuit with registration errors if any are present
+	}
+	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
+		return fn(ctx, op, object, oldObject)
 	}
 	return nil
 }
@@ -249,6 +349,7 @@ type ValidationTester struct {
 	oldValue     any
 	isUpdate     bool
 	options      map[string]bool
+	inUse        map[string]bool
 	subresources []string
 }
 
@@ -274,6 +375,12 @@ func (v *ValidationTester) OldValueFuzzed(oldValue any) *ValidationTester {
 // Opts sets the ValidationOpts to use.
 func (v *ValidationTester) Opts(options map[string]bool) *ValidationTester {
 	v.options = options
+	return v
+}
+
+// InUse sets the in-use map on the operation.
+func (v *ValidationTester) InUse(inUse map[string]bool) *ValidationTester {
+	v.inUse = inUse
 	return v
 }
 
@@ -375,12 +482,18 @@ func (v *ValidationTester) ExpectMatches(matcher field.ErrorMatcher, expected fi
 }
 
 func (v *ValidationTester) validate() field.ErrorList {
-	var errs field.ErrorList
-	if v.isUpdate {
-		errs = v.s.ValidateUpdate(context.Background(), v.options, v.value, v.oldValue, v.subresources...)
-	} else {
-		errs = v.s.Validate(context.Background(), v.options, v.value, v.subresources...)
+	op := operation.Operation{
+		Type:    operation.Create,
+		Request: operation.Request{Subresources: v.subresources},
+		Options: v.options,
+		InUse:   v.inUse,
 	}
+	var old any
+	if v.isUpdate {
+		op.Type = operation.Update
+		old = v.oldValue
+	}
+	errs := v.s.ValidateOperation(context.Background(), op, v.value, old)
 
 	rt := reflect.TypeOf(v.value)
 	for rt.Kind() == reflect.Pointer {
