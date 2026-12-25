@@ -279,3 +279,59 @@ func TestMetrics(t *testing.T) {
 		t.Errorf("expected %v, got %v", e, a)
 	}
 }
+
+func TestLazyUnfinishedWorkLoopRealClock(t *testing.T) {
+	mp := testMetricsProvider{}
+	ch := make(chan struct{}, 4)
+	mp.unfinished.notifyCh = ch
+	q := newQueueWithConfig[any](QueueConfig{
+		Name:            "lazy-real-clock",
+		MetricsProvider: &mp,
+	}, 5*time.Millisecond)
+	defer q.ShutDown()
+
+	q.cond.L.Lock()
+	runningIdle := q.unfinishedWorkLoopRunning
+	dm := q.metrics.(*defaultQueueMetrics[any])
+	mapsNil := dm.addTimes == nil && dm.processingStartTimes == nil
+	q.cond.L.Unlock()
+	if runningIdle {
+		t.Fatalf("expected unfinishedWorkLoopRunning=false while idle")
+	}
+	if !mapsNil {
+		t.Fatalf("expected addTimes and processingStartTimes to be nil while idle")
+	}
+
+	q.Add("work")
+	item, shutdown := q.Get()
+	if shutdown || item != "work" {
+		t.Fatalf("unexpected Get result (%v, %v)", item, shutdown)
+	}
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for active unfinished work update")
+	}
+	q.Done(item)
+
+	// Wait for loop to perform final zeroing update and exit once processing empties.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		q.cond.L.Lock()
+		running := q.unfinishedWorkLoopRunning
+		q.cond.L.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	q.cond.L.Lock()
+	stillRunning := q.unfinishedWorkLoopRunning
+	q.cond.L.Unlock()
+	if stillRunning {
+		t.Fatalf("expected unfinishedWorkLoop to exit once processing became empty")
+	}
+	if got := mp.unfinished.gaugeValue(); got != 0 {
+		t.Fatalf("expected unfinished gauge zeroed on idle exit, got %v", got)
+	}
+}

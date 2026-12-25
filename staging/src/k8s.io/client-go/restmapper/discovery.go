@@ -24,7 +24,9 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/discovery"
 
 	"k8s.io/klog/v2"
@@ -46,13 +48,9 @@ type APIGroupResources struct {
 //
 // Contextual logging: Use NewDiscoveryRESTMapperWithContext instead.
 func NewDiscoveryRESTMapper(groupResources []*APIGroupResources) meta.RESTMapper {
-	mappers, resourcePriority, kindPriority := newDiscoveryRESTMapper(groupResources)
-	multiMapper := make(meta.MultiRESTMapper, len(mappers))
-	for i, m := range mappers {
-		multiMapper[i] = m
-	}
+	delegate, resourcePriority, kindPriority := newDiscoveryRESTMapper(groupResources)
 	return &meta.PriorityRESTMapper{
-		Delegate:         multiMapper,
+		Delegate:         delegate,
 		ResourcePriority: resourcePriority,
 		KindPriority:     kindPriority,
 	}
@@ -61,20 +59,267 @@ func NewDiscoveryRESTMapper(groupResources []*APIGroupResources) meta.RESTMapper
 // NewDiscoveryRESTMapperWithContext returns a PriorityRESTMapper based on the discovered
 // groups and resources passed in.
 func NewDiscoveryRESTMapperWithContext(groupResources []*APIGroupResources) meta.RESTMapperWithContext {
-	mappers, resourcePriority, kindPriority := newDiscoveryRESTMapper(groupResources)
-	multiMapper := make(meta.MultiRESTMapperWithContext, len(mappers))
-	for i, m := range mappers {
-		multiMapper[i] = m
-	}
+	delegate, resourcePriority, kindPriority := newDiscoveryRESTMapper(groupResources)
 	return &meta.PriorityRESTMapperWithContext{
-		Delegate:         multiMapper,
+		Delegate:         delegate,
 		ResourcePriority: resourcePriority,
 		KindPriority:     kindPriority,
 	}
 }
 
-func newDiscoveryRESTMapper(groupResources []*APIGroupResources) ([]*meta.DefaultRESTMapper, []schema.GroupVersionResource, []schema.GroupVersionKind) {
-	var unionMapper []*meta.DefaultRESTMapper
+// discoveryMultiRESTMapper indexes per-GroupVersion DefaultRESTMappers by
+// Group and GroupVersion so exact lookups avoid scanning unrelated API groups.
+type discoveryMultiRESTMapper struct {
+	all     []*meta.DefaultRESTMapper
+	byGroup map[string][]*meta.DefaultRESTMapper
+	byGV    map[schema.GroupVersion][]*meta.DefaultRESTMapper
+}
+
+var (
+	_ meta.ResettableRESTMapper            = &discoveryMultiRESTMapper{}
+	_ meta.ResettableRESTMapperWithContext = &discoveryMultiRESTMapper{}
+	_ fmt.Stringer                         = &discoveryMultiRESTMapper{}
+)
+
+func (d *discoveryMultiRESTMapper) String() string {
+	nested := make([]string, 0, len(d.all))
+	for _, t := range d.all {
+		currString := fmt.Sprintf("%v", t)
+		splitStrings := strings.Split(currString, "\n")
+		nested = append(nested, strings.Join(splitStrings, "\n\t"))
+	}
+	return fmt.Sprintf("MultiRESTMapperWithContext{\n\t%s\n}", strings.Join(nested, "\n\t"))
+}
+
+func (d *discoveryMultiRESTMapper) Reset()                           {}
+func (d *discoveryMultiRESTMapper) ResetWithContext(context.Context) {}
+
+func (d *discoveryMultiRESTMapper) mappersForGroupKind(gk schema.GroupKind, versions []string) []*meta.DefaultRESTMapper {
+	if len(versions) == 1 && len(versions[0]) > 0 && versions[0] != runtime.APIVersionInternal {
+		return d.byGV[schema.GroupVersion{Group: gk.Group, Version: versions[0]}]
+	}
+	return d.byGroup[gk.Group]
+}
+
+func (d *discoveryMultiRESTMapper) mappersForResource(resource schema.GroupVersionResource) []*meta.DefaultRESTMapper {
+	if len(resource.Resource) > 0 && len(resource.Group) > 0 && len(resource.Version) > 0 && resource.Version != runtime.APIVersionInternal {
+		return d.byGV[schema.GroupVersion{Group: resource.Group, Version: resource.Version}]
+	}
+	return d.all
+}
+
+func (d *discoveryMultiRESTMapper) ResourceSingularizer(resource string) (string, error) {
+	return d.ResourceSingularizerWithContext(context.Background(), resource)
+}
+
+func (d *discoveryMultiRESTMapper) ResourceSingularizerWithContext(ctx context.Context, resource string) (singular string, err error) {
+	for _, t := range d.all {
+		singular, err = t.ResourceSingularizerWithContext(ctx, resource)
+		if err == nil {
+			return
+		}
+	}
+	return
+}
+
+func (d *discoveryMultiRESTMapper) ResourcesFor(resource schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
+	return d.ResourcesForWithContext(context.Background(), resource)
+}
+
+func (d *discoveryMultiRESTMapper) ResourcesForWithContext(ctx context.Context, resource schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
+	mappers := d.mappersForResource(resource)
+	if len(mappers) == 0 {
+		return nil, &meta.NoResourceMatchError{PartialResource: resource}
+	}
+	if len(mappers) == 1 {
+		return mappers[0].ResourcesFor(resource)
+	}
+	var allGVRs []schema.GroupVersionResource
+	for _, t := range mappers {
+		gvrs, err := t.ResourcesFor(resource)
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, curr := range gvrs {
+			found := false
+			for _, existing := range allGVRs {
+				if curr == existing {
+					found = true
+					break
+				}
+			}
+			if !found {
+				allGVRs = append(allGVRs, curr)
+			}
+		}
+	}
+	if len(allGVRs) == 0 {
+		return nil, &meta.NoResourceMatchError{PartialResource: resource}
+	}
+	return allGVRs, nil
+}
+
+func (d *discoveryMultiRESTMapper) KindsFor(resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	return d.KindsForWithContext(context.Background(), resource)
+}
+
+func (d *discoveryMultiRESTMapper) KindsForWithContext(ctx context.Context, resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	mappers := d.mappersForResource(resource)
+	if len(mappers) == 0 {
+		return nil, &meta.NoResourceMatchError{PartialResource: resource}
+	}
+	if len(mappers) == 1 {
+		return mappers[0].KindsFor(resource)
+	}
+	var allGVKs []schema.GroupVersionKind
+	for _, t := range mappers {
+		gvks, err := t.KindsFor(resource)
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, curr := range gvks {
+			found := false
+			for _, existing := range allGVKs {
+				if curr == existing {
+					found = true
+					break
+				}
+			}
+			if !found {
+				allGVKs = append(allGVKs, curr)
+			}
+		}
+	}
+	if len(allGVKs) == 0 {
+		return nil, &meta.NoResourceMatchError{PartialResource: resource}
+	}
+	return allGVKs, nil
+}
+
+func (d *discoveryMultiRESTMapper) ResourceFor(resource schema.GroupVersionResource) (schema.GroupVersionResource, error) {
+	return d.ResourceForWithContext(context.Background(), resource)
+}
+
+func (d *discoveryMultiRESTMapper) ResourceForWithContext(ctx context.Context, resource schema.GroupVersionResource) (schema.GroupVersionResource, error) {
+	resources, err := d.ResourcesForWithContext(ctx, resource)
+	if err != nil {
+		return schema.GroupVersionResource{}, err
+	}
+	if len(resources) == 1 {
+		return resources[0], nil
+	}
+	return schema.GroupVersionResource{}, &meta.AmbiguousResourceError{PartialResource: resource, MatchingResources: resources}
+}
+
+func (d *discoveryMultiRESTMapper) KindFor(resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	return d.KindForWithContext(context.Background(), resource)
+}
+
+func (d *discoveryMultiRESTMapper) KindForWithContext(ctx context.Context, resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	kinds, err := d.KindsForWithContext(ctx, resource)
+	if err != nil {
+		return schema.GroupVersionKind{}, err
+	}
+	if len(kinds) == 1 {
+		return kinds[0], nil
+	}
+	return schema.GroupVersionKind{}, &meta.AmbiguousResourceError{PartialResource: resource, MatchingKinds: kinds}
+}
+
+func (d *discoveryMultiRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	return d.RESTMappingWithContext(context.Background(), gk, versions...)
+}
+
+func (d *discoveryMultiRESTMapper) RESTMappingWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	mappers := d.mappersForGroupKind(gk, versions)
+	if len(mappers) == 0 {
+		return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+	}
+	if len(mappers) == 1 {
+		m, err := mappers[0].RESTMapping(gk, versions...)
+		if meta.IsNoMatchError(err) {
+			return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+		}
+		return m, err
+	}
+	var allMappings []*meta.RESTMapping
+	var errs []error
+	for _, t := range mappers {
+		currMapping, err := t.RESTMapping(gk, versions...)
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		allMappings = append(allMappings, currMapping)
+	}
+	if len(allMappings) == 1 {
+		return allMappings[0], nil
+	}
+	if len(allMappings) > 1 {
+		kinds := make([]schema.GroupVersionKind, len(allMappings))
+		for i, m := range allMappings {
+			kinds[i] = m.GroupVersionKind
+		}
+		return nil, &meta.AmbiguousKindError{PartialKind: gk.WithVersion(""), MatchingKinds: kinds}
+	}
+	if len(errs) > 0 {
+		return nil, utilerrors.NewAggregate(errs)
+	}
+	return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+}
+
+func (d *discoveryMultiRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string) ([]*meta.RESTMapping, error) {
+	return d.RESTMappingsWithContext(context.Background(), gk, versions...)
+}
+
+func (d *discoveryMultiRESTMapper) RESTMappingsWithContext(ctx context.Context, gk schema.GroupKind, versions ...string) ([]*meta.RESTMapping, error) {
+	mappers := d.mappersForGroupKind(gk, versions)
+	if len(mappers) == 0 {
+		return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+	}
+	if len(mappers) == 1 {
+		ms, err := mappers[0].RESTMappings(gk, versions...)
+		if meta.IsNoMatchError(err) {
+			return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+		}
+		return ms, err
+	}
+	var allMappings []*meta.RESTMapping
+	var errs []error
+	for _, t := range mappers {
+		currMappings, err := t.RESTMappings(gk, versions...)
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		allMappings = append(allMappings, currMappings...)
+	}
+	if len(errs) > 0 {
+		return nil, utilerrors.NewAggregate(errs)
+	}
+	if len(allMappings) == 0 {
+		return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+	}
+	return allMappings, nil
+}
+
+func newDiscoveryRESTMapper(groupResources []*APIGroupResources) (*discoveryMultiRESTMapper, []schema.GroupVersionResource, []schema.GroupVersionKind) {
+	delegate := &discoveryMultiRESTMapper{
+		byGroup: make(map[string][]*meta.DefaultRESTMapper, len(groupResources)),
+		byGV:    make(map[schema.GroupVersion][]*meta.DefaultRESTMapper, len(groupResources)),
+	}
 
 	var groupPriority []string
 	// /v1 is special.  It should always come first
@@ -151,7 +396,9 @@ func newDiscoveryRESTMapper(groupResources []*APIGroupResources) ([]*meta.Defaul
 			}
 			// TODO why is this type not in discovery (at least for "v1")
 			versionMapper.Add(gv.WithKind("List"), meta.RESTScopeRoot)
-			unionMapper = append(unionMapper, versionMapper)
+			delegate.all = append(delegate.all, versionMapper)
+			delegate.byGroup[gv.Group] = append(delegate.byGroup[gv.Group], versionMapper)
+			delegate.byGV[gv] = append(delegate.byGV[gv], versionMapper)
 		}
 	}
 
@@ -168,7 +415,7 @@ func newDiscoveryRESTMapper(groupResources []*APIGroupResources) ([]*meta.Defaul
 		})
 	}
 
-	return unionMapper, resourcePriority, kindPriority
+	return delegate, resourcePriority, kindPriority
 }
 
 // GetAPIGroupResources uses the provided discovery client to gather
@@ -216,7 +463,7 @@ func GetAPIGroupResourcesWithContext(ctx context.Context, cl discovery.Discovery
 // initialization of the RESTMapper until the first mapping is
 // requested.
 type DeferredDiscoveryRESTMapper struct {
-	initMu   sync.Mutex
+	initMu   sync.RWMutex
 	delegate meta.RESTMapperWithContext
 	cl       discovery.CachedDiscoveryInterfaceWithContext
 }
@@ -251,6 +498,14 @@ func NewDeferredDiscoveryRESTMapperWithContext(cl discovery.CachedDiscoveryInter
 }
 
 func (d *DeferredDiscoveryRESTMapper) getDelegate(ctx context.Context) (meta.RESTMapperWithContext, error) {
+	d.initMu.RLock()
+	if d.delegate != nil {
+		del := d.delegate
+		d.initMu.RUnlock()
+		return del, nil
+	}
+	d.initMu.RUnlock()
+
 	d.initMu.Lock()
 	defer d.initMu.Unlock()
 
