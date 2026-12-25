@@ -19,6 +19,7 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -125,10 +126,10 @@ func (s *sourceFile) produceWatchEvent(logger klog.Logger, e *fsnotify.Event) er
 	return nil
 }
 
-func (s *sourceFile) consumeWatchEvent(logger klog.Logger, e *watchEvent) error {
+func (s *sourceFile) consumeWatchEvent(ctx context.Context, e *watchEvent) error {
 	switch e.eventType {
 	case podAdd, podModify:
-		pod, err := s.extractFromFile(logger, e.fileName)
+		pod, err := s.extractFromFile(ctx, e.fileName)
 		if err != nil {
 			return fmt.Errorf("can't process config file %q: %v", e.fileName, err)
 		}

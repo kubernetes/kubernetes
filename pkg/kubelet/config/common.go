@@ -125,16 +125,16 @@ var ErrStaticPodTriedToUseResourceClaims = errors.New("static pods may not use R
 // because a rejected mirror pod does not stop the static pod from running. Unlike the API server,
 // it validates fields of disabled features instead of dropping them, since static pods must match
 // the kubelet's feature gates.
-func validateStaticPod(logger klog.Logger, pod *api.Pod) field.ErrorList {
+func validateStaticPod(ctx context.Context, pod *api.Pod) field.ErrorList {
 	opts := validation.GetValidationOptionsFromPodSpecAndMeta(&pod.Spec, nil, &pod.ObjectMeta, nil)
 	errs := validation.ValidatePodCreate(pod, opts)
-	ctx := klog.NewContext(context.Background(), logger)
 	// The pod strategy uses the default config; if it gains options, pass the same ones here.
 	return rest.ValidateDeclarativelyForManifest(ctx, legacyscheme.Scheme, v1.SchemeGroupVersion, pod, errs, rest.DeclarativeValidationConfig{})
 }
 
 // tryDecodeSinglePod takes data and tries to extract valid Pod config information from it.
-func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) (parsed bool, pod *v1.Pod, err error) {
+func tryDecodeSinglePod(ctx context.Context, data []byte, defaultFn defaultFunc) (parsed bool, pod *v1.Pod, err error) {
+	logger := klog.FromContext(ctx)
 	// JSON is valid YAML, so this should work for everything.
 	json, err := utilyaml.ToJSON(data)
 	if err != nil {
@@ -159,7 +159,7 @@ func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) 
 	if err = defaultFn(logger, newPod); err != nil {
 		return true, pod, err
 	}
-	if errs := validateStaticPod(logger, newPod); len(errs) > 0 {
+	if errs := validateStaticPod(ctx, newPod); len(errs) > 0 {
 		return true, pod, fmt.Errorf("invalid pod: %v", errs)
 	}
 	v1Pod := &v1.Pod{}
@@ -185,7 +185,8 @@ func tryDecodeSinglePod(logger klog.Logger, data []byte, defaultFn defaultFunc) 
 	return true, v1Pod, nil
 }
 
-func tryDecodePodList(logger klog.Logger, data []byte, defaultFn defaultFunc) (parsed bool, pods v1.PodList, err error) {
+func tryDecodePodList(ctx context.Context, data []byte, defaultFn defaultFunc) (parsed bool, pods v1.PodList, err error) {
+	logger := klog.FromContext(ctx)
 	obj, err := runtime.Decode(legacyscheme.Codecs.UniversalDecoder(), data)
 	if err != nil {
 		return false, pods, err
@@ -207,7 +208,7 @@ func tryDecodePodList(logger klog.Logger, data []byte, defaultFn defaultFunc) (p
 		if err = defaultFn(logger, newPod); err != nil {
 			return true, pods, err
 		}
-		if errs := validateStaticPod(logger, newPod); len(errs) > 0 {
+		if errs := validateStaticPod(ctx, newPod); len(errs) > 0 {
 			err = fmt.Errorf("invalid pod: %v", errs)
 			return true, pods, err
 		}

@@ -67,6 +67,9 @@ const maxHousekeepingInterval = 15 * time.Second
 const defaultHousekeepingInterval = 10 * time.Second
 const allowDynamicHousekeeping = true
 
+// missingCadvisorFlags are flags not found by init, logged in New.
+var missingCadvisorFlags []string
+
 func init() {
 	// Override cAdvisor flag defaults.
 	flagOverrides := map[string]string{
@@ -81,14 +84,17 @@ func init() {
 			f.DefValue = defaultValue
 			f.Value.Set(defaultValue)
 		} else {
-			ctx := context.Background()
-			klog.FromContext(ctx).Error(nil, "Expected cAdvisor flag not found", "flag", name)
+			missingCadvisorFlags = append(missingCadvisorFlags, name)
 		}
 	}
 }
 
 // New creates a new cAdvisor Interface for linux systems.
 func New(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, rootPath string, cgroupRoots []string, usingLegacyStats, localStorageCapacityIsolation, disableContainerDiscovery bool) (Interface, error) {
+	for _, name := range missingCadvisorFlags {
+		logger.Error(nil, "Expected cAdvisor flag not found", "flag", name)
+	}
+
 	sysFs := sysfs.NewRealSysFs()
 
 	includedMetrics := cadvisormetrics.MetricSet{
