@@ -53,5 +53,9 @@ func validateKubeletOSConfiguration(kc *kubeletconfig.KubeletConfiguration) erro
 		return fmt.Errorf("invalid configuration: defaultPodSysctls is not supported on Windows")
 	}
 
+	if len(kc.MemoryManagerPolicyOptions) > 0 {
+		return fmt.Errorf("invalid configuration: memoryManagerPolicyOptions is not supported on Windows")
+	}
+
 	return nil
 }

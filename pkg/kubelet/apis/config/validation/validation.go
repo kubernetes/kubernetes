@@ -226,6 +226,10 @@ func ValidateKubeletConfiguration(kc *kubeletconfig.KubeletConfiguration, featur
 		allErrors = append(allErrors, fmt.Errorf("invalid configuration: topologyManagerScope (--topology-manager-scope) %q must be one of: %q, or %q", kc.TopologyManagerScope, kubeletconfig.ContainerTopologyManagerScope, kubeletconfig.PodTopologyManagerScope))
 	}
 
+	if len(kc.MemoryManagerPolicyOptions) > 0 && (kc.MemoryManagerPolicy == "" || kc.MemoryManagerPolicy == kubeletconfig.NoneMemoryManagerPolicy) {
+		allErrors = append(allErrors, fmt.Errorf("invalid configuration: memoryManagerPolicyOptions must not be set with memoryManagerPolicy (--memory-manager-policy) %q", kc.MemoryManagerPolicy))
+	}
+
 	if localFeatureGate.Enabled(features.GracefulNodeShutdown) {
 		if kc.ShutdownGracePeriodCriticalPods.Duration > kc.ShutdownGracePeriod.Duration {
 			allErrors = append(allErrors, fmt.Errorf("invalid configuration: shutdownGracePeriodCriticalPods %v must be <= shutdownGracePeriod %v", kc.ShutdownGracePeriodCriticalPods, kc.ShutdownGracePeriod))

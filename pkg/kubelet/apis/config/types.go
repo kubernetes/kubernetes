@@ -74,6 +74,9 @@ const (
 	// PodTopologyManagerScope represents that
 	// topology policy is applied on a per-pod basis.
 	PodTopologyManagerScope = "pod"
+	// NoneMemoryManagerPolicy is a memory manager none policy, under the none policy
+	// the memory manager will not pin containers memory of guaranteed pods
+	NoneMemoryManagerPolicy = "None"
 )
 
 // CertificateKeyAlgorithmType defines the type of key algorithm used for certificate signing requests.
@@ -321,8 +324,12 @@ type KubeletConfiguration struct {
 	// CPU Manager reconciliation period.
 	CPUManagerReconcilePeriod metav1.Duration
 	// MemoryManagerPolicy is the name of the policy to use.
-	// Requires the MemoryManager feature gate to be enabled.
+	// Refer to [Memory Manager policies](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/#policies) doc for more information.
 	MemoryManagerPolicy string
+	// MemoryManagerPolicyOptions is a set of key=value which allows to set extra options
+	// to fine tune the behaviour of the memory manager policies.
+	// Refer to [Memory Manager policy options](https://kubernetes.io/docs/tasks/administer-cluster/memory-manager/#memory-manager-policy-options) doc for more information.
+	MemoryManagerPolicyOptions map[string]string
 	// TopologyManagerPolicy is the name of the policy to use.
 	TopologyManagerPolicy string
 	// TopologyManagerScope represents the scope of topology hint generation
