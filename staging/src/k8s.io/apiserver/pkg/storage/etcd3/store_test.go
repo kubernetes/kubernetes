@@ -1501,7 +1501,7 @@ func TestPrefixStats(t *testing.T) {
 		{
 			name:        "Estimate=true",
 			estimate:    true,
-			expectStats: storage.Stats{ObjectCount: 1, EstimatedAverageObjectSizeBytes: 3},
+			expectStats: storage.Stats{ObjectCount: 1, EstimatedAverageObjectSizeBytes: 3, SizeEstimationEnabled: true},
 		},
 	}
 	for _, tc := range tcs {
