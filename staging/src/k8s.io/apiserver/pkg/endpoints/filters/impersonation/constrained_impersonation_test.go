@@ -614,6 +614,8 @@ func associatedNodeTestCase() []testRequest {
 		Name:   "system:serviceaccount:default:default",
 		Groups: []string{"associate-node-impersonater"},
 		Extra: map[string][]string{
+			serviceaccount.PodNameKey:  {"pod1"},
+			serviceaccount.PodUIDKey:   {"pod1-uid"},
 			serviceaccount.NodeNameKey: {"node1"},
 		},
 	}
@@ -621,6 +623,8 @@ func associatedNodeTestCase() []testRequest {
 		Name:   "system:serviceaccount:default:default",
 		Groups: []string{"associate-node-impersonater"},
 		Extra: map[string][]string{
+			serviceaccount.PodNameKey:  {"pod2"},
+			serviceaccount.PodUIDKey:   {"pod2-uid"},
 			serviceaccount.NodeNameKey: {"node2"},
 		},
 	}
@@ -628,7 +632,11 @@ func associatedNodeTestCase() []testRequest {
 		Name:   "system:serviceaccount:default:default",
 		Groups: []string{"associate-node-impersonater"},
 		Extra: map[string][]string{
-			"authentication.kubernetes.io/associated-node-keys": {"authentication.kubernetes.io/node-name"},
+			"authentication.kubernetes.io/associated-node-keys": {
+				"authentication.kubernetes.io/node-name",
+				"authentication.kubernetes.io/pod-name",
+				"authentication.kubernetes.io/pod-uid",
+			},
 		},
 	}
 	node1FullUserInfo := &user.DefaultInfo{
@@ -647,14 +655,14 @@ func associatedNodeTestCase() []testRequest {
 			"impersonate:associated-node": {
 				outer: map[outerKey]*user.DefaultInfo{
 					outerCacheKey(&user.DefaultInfo{Name: "system:node:*"}, saDefaultOnAnyNode, getSecretRequest,
-						"\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb7\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00c\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00*\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x004\x00\x00\x00\x03get\x01\x00\x00\x00\x03bar\x00\x00\x00\asecrets\x00\x00\x00\x00\x00\x00\x00\x03foo\x00\x00\x00\x00\x00\x00\x00\x02v1\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+						"\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x08\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00\xb4\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00{\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x00%authentication.kubernetes.io/pod-name\x00\x00\x00$authentication.kubernetes.io/pod-uid\x00\x00\x004\x00\x00\x00\x03get\x01\x00\x00\x00\x03bar\x00\x00\x00\asecrets\x00\x00\x00\x00\x00\x00\x00\x03foo\x00\x00\x00\x00\x00\x00\x00\x02v1\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
 					): node1FullUserInfo,
 				},
 				inner: map[innerKey]*user.DefaultInfo{
 					{
 						wantedUser: &user.DefaultInfo{Name: "system:node:*"},
 						requestor:  saDefaultOnAnyNode,
-						rawKey:     "\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb7\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00c\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00*\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x00\"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+						rawKey:     "\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x08\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00\xb4\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00{\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x00%authentication.kubernetes.io/pod-name\x00\x00\x00$authentication.kubernetes.io/pod-uid\x00\x00\x00\"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
 					}: node1FullUserInfo,
 				},
 			},
@@ -666,11 +674,11 @@ func associatedNodeTestCase() []testRequest {
 			"impersonate:associated-node": {
 				outer: map[outerKey]*user.DefaultInfo{
 					outerCacheKey(&user.DefaultInfo{Name: "system:node:*"}, saDefaultOnAnyNode, getSecretRequest,
-						"\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb7\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00c\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00*\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x004\x00\x00\x00\x03get\x01\x00\x00\x00\x03bar\x00\x00\x00\asecrets\x00\x00\x00\x00\x00\x00\x00\x03foo\x00\x00\x00\x00\x00\x00\x00\x02v1\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+						"\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x08\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00\xb4\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00{\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x00%authentication.kubernetes.io/pod-name\x00\x00\x00$authentication.kubernetes.io/pod-uid\x00\x00\x004\x00\x00\x00\x03get\x01\x00\x00\x00\x03bar\x00\x00\x00\asecrets\x00\x00\x00\x00\x00\x00\x00\x03foo\x00\x00\x00\x00\x00\x00\x00\x02v1\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
 					): node1FullUserInfo,
 					// even though this request was made on node2, since the inner cache matched it returned a value for node1
 					outerCacheKey(&user.DefaultInfo{Name: "system:node:*"}, saDefaultOnAnyNode, getPodRequest,
-						"\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb7\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00c\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00*\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x001\x00\x00\x00\x03get\x01\x00\x00\x00\x03bar\x00\x00\x00\x04pods\x00\x00\x00\x00\x00\x00\x00\x03foo\x00\x00\x00\x00\x00\x00\x00\x02v1\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+						"\x00\x00\x00\x1d\x00\x00\x00\rsystem:node:*\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x08\x00\x00\x00%system:serviceaccount:default:default\x00\x00\x00\x00\x00\x00\x00\x1f\x00\x00\x00\x1bassociate-node-impersonater\x00\x00\x00\xb4\x00\x00\x001authentication.kubernetes.io/associated-node-keys\x00\x00\x00{\x00\x00\x00&authentication.kubernetes.io/node-name\x00\x00\x00%authentication.kubernetes.io/pod-name\x00\x00\x00$authentication.kubernetes.io/pod-uid\x00\x00\x001\x00\x00\x00\x03get\x01\x00\x00\x00\x03bar\x00\x00\x00\x04pods\x00\x00\x00\x00\x00\x00\x00\x03foo\x00\x00\x00\x00\x00\x00\x00\x02v1\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
 					): node1FullUserInfo,
 				},
 				inner: cacheWithOnlyNode1Data.modes["impersonate:associated-node"].inner,
@@ -760,6 +768,49 @@ func associatedNodeTestCase() []testRequest {
 			expectedAttemptDecision:      "allowed",
 			expectedAuthorizationMetrics: nil, // full cache hit
 		},
+	}
+}
+
+func TestRequesterAssociatedWithRequestedNodeUsernameRequiresPodBinding(t *testing.T) {
+	testCases := []struct {
+		name      string
+		requestor user.Info
+		expected  bool
+	}{
+		{
+			name: "pod-bound service account",
+			requestor: &user.DefaultInfo{
+				Name: "system:serviceaccount:default:agent",
+				Extra: map[string][]string{
+					serviceaccount.PodNameKey:  {"agent-node1"},
+					serviceaccount.PodUIDKey:   {"pod-uid"},
+					serviceaccount.NodeNameKey: {"node1"},
+					serviceaccount.NodeUIDKey:  {"node-uid"},
+					user.CredentialIDKey:       {"JTI=credential-id"},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "direct Node-bound service account",
+			requestor: &user.DefaultInfo{
+				Name: "system:serviceaccount:default:agent",
+				Extra: map[string][]string{
+					serviceaccount.NodeNameKey: {"node1"},
+					serviceaccount.NodeUIDKey:  {"node-uid"},
+					user.CredentialIDKey:       {"JTI=credential-id"},
+				},
+			},
+			expected: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if actual := requesterAssociatedWithRequestedNodeUsername(tc.requestor, "system:node:node1"); actual != tc.expected {
+				t.Errorf("expected %t, got %t", tc.expected, actual)
+			}
+		})
 	}
 }
 

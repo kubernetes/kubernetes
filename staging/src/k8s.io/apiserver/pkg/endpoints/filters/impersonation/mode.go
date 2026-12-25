@@ -621,6 +621,11 @@ func requesterAssociatedWithRequestedNodeUsername(requestor user.Info, username 
 	if _, _, ok := isServiceAccountUsername(requestor.GetName()); !ok {
 		return false
 	}
+	// A direct Node-bound token identifies a token-lifetime dependency, not a
+	// workload running on that Node.
+	if getExtraValue(requestor, serviceaccount.PodNameKey) == "" || getExtraValue(requestor, serviceaccount.PodUIDKey) == "" {
+		return false
+	}
 	return getExtraValue(requestor, serviceaccount.NodeNameKey) == nodeName
 }
 
