@@ -636,6 +636,10 @@ func (o *GetOptions) watch(f cmdutil.Factory, args []string) error {
 		return err
 	}
 
+	if len(infos) == 0 {
+		return fmt.Errorf("no resources found to watch")
+	}
+
 	info := infos[0]
 	mapping := info.ResourceMapping()
 	outputObjects := ptr.To(!o.WatchOnly)
