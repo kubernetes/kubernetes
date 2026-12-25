@@ -17,6 +17,8 @@ limitations under the License.
 package retry
 
 import (
+	"context"
+	stderrors "errors"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -65,6 +67,42 @@ func OnError(backoff wait.Backoff, retriable func(error) bool, fn func() error) 
 	return err
 }
 
+// OnErrorWithContext is like OnError, but stops retrying when ctx is canceled or its
+// deadline expires. ctx is passed to fn so that fn can use it for its own calls.
+// Cancellation interrupts the wait between attempts; an attempt that is already running
+// is responsible for honoring ctx itself.
+//
+// If ctx is done before an attempt starts or while waiting between attempts, the context
+// error (context.Canceled or context.DeadlineExceeded) is returned, even if an earlier
+// attempt returned a retriable error. If fn returns a non-retriable error, that error is
+// returned immediately. If all attempts return retriable errors, the last retriable error
+// is returned; this includes the case where ctx is canceled during the final attempt and
+// fn still returns a retriable error.
+func OnErrorWithContext(ctx context.Context, backoff wait.Backoff, retriable func(error) bool, fn func(context.Context) error) error {
+	var lastErr, terminalErr error
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		err := fn(ctx)
+		switch {
+		case err == nil:
+			return true, nil
+		case retriable(err):
+			lastErr = err
+			return false, nil
+		default:
+			terminalErr = err
+			return false, err
+		}
+	})
+	// Substitute the last retriable error only when the backoff ran out of steps.
+	// Unlike OnError, this does not use wait.Interrupted: it also matches context errors,
+	// which must stay visible to callers, and errors that fn itself returned.
+	if err != nil && terminalErr == nil && lastErr != nil &&
+		!stderrors.Is(err, context.Canceled) && !stderrors.Is(err, context.DeadlineExceeded) {
+		err = lastErr
+	}
+	return err
+}
+
 // RetryOnConflict is used to make an update to a resource when you have to worry about
 // conflicts caused by other code making unrelated updates to the resource at the same
 // time. fn should fetch the resource to be modified, make appropriate changes to it, try
@@ -102,4 +140,11 @@ func OnError(backoff wait.Backoff, retriable func(error) bool, fn func() error) 
 // TODO: Make Backoff an interface?
 func RetryOnConflict(backoff wait.Backoff, fn func() error) error {
 	return OnError(backoff, errors.IsConflict, fn)
+}
+
+// RetryOnConflictWithContext is like RetryOnConflict, but stops retrying when ctx is
+// canceled or its deadline expires, and passes ctx to fn. See OnErrorWithContext for
+// how errors are returned.
+func RetryOnConflictWithContext(ctx context.Context, backoff wait.Backoff, fn func(context.Context) error) error {
+	return OnErrorWithContext(ctx, backoff, errors.IsConflict, fn)
 }
