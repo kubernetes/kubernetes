@@ -334,6 +334,74 @@ func TestReconcileElectionStep(t *testing.T) {
 			expectedRequeue:        true,
 			expectedError:          false,
 		},
+		{
+			name:    "candidates exist, existing lease has nil HolderIdentity and is not expired",
+			leaseNN: types.NamespacedName{Namespace: "default", Name: "component-A"},
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "component-identity-1",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:        "component-A",
+						EmulationVersion: "1.19.0",
+						BinaryVersion:    "1.19.0",
+						RenewTime:        ptr.To(metav1.NewMicroTime(fakeClock.Now())),
+						Strategy:         v1.OldestEmulationVersion,
+					},
+				},
+			},
+			existingLease: &v1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      "component-A",
+				},
+				Spec: v1.LeaseSpec{
+					LeaseDurationSeconds: ptr.To(int32(10)),
+					RenewTime:            ptr.To(metav1.NewMicroTime(fakeClock.Now())),
+				},
+			},
+			expectLease:            true,
+			expectedHolderIdentity: ptr.To("component-identity-1"),
+			expectedStrategy:       ptr.To[v1.CoordinatedLeaseStrategy]("OldestEmulationVersion"),
+			expectedRequeue:        true,
+			expectedError:          false,
+		},
+		{
+			name:    "candidates exist, existing lease has nil HolderIdentity and is expired",
+			leaseNN: types.NamespacedName{Namespace: "default", Name: "component-A"},
+			candidates: []*v1beta1.LeaseCandidate{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "component-identity-1",
+					},
+					Spec: v1beta1.LeaseCandidateSpec{
+						LeaseName:        "component-A",
+						EmulationVersion: "1.19.0",
+						BinaryVersion:    "1.19.0",
+						RenewTime:        ptr.To(metav1.NewMicroTime(fakeClock.Now())),
+						Strategy:         v1.OldestEmulationVersion,
+					},
+				},
+			},
+			existingLease: &v1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      "component-A",
+				},
+				Spec: v1.LeaseSpec{
+					LeaseDurationSeconds: ptr.To(int32(10)),
+					RenewTime:            ptr.To(metav1.NewMicroTime(fakeClock.Now().Add(-1 * time.Minute))),
+				},
+			},
+			expectLease:            true,
+			expectedHolderIdentity: ptr.To("component-identity-1"),
+			expectedStrategy:       ptr.To[v1.CoordinatedLeaseStrategy]("OldestEmulationVersion"),
+			expectedRequeue:        true,
+			expectedError:          false,
+		},
 	}
 
 	for _, tc := range tests {

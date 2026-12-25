@@ -385,9 +385,9 @@ func (c *Controller) reconcileElectionStep(ctx context.Context, leaseNN types.Na
 
 	isExpired := isLeaseExpired(c.clock, existing)
 	noHolderIdentity := leaderLease.Spec.HolderIdentity != nil && (existing.Spec.HolderIdentity == nil || *existing.Spec.HolderIdentity == "")
-	expiredAndNewHolder := isExpired && leaderLease.Spec.HolderIdentity != nil && *existing.Spec.HolderIdentity != *leaderLease.Spec.HolderIdentity
+	expiredAndNewHolder := isExpired && leaderLease.Spec.HolderIdentity != nil && existing.Spec.HolderIdentity != nil && *existing.Spec.HolderIdentity != *leaderLease.Spec.HolderIdentity
 	strategyChanged := existing.Spec.Strategy == nil || *existing.Spec.Strategy != strategy
-	differentHolder := leaderLease.Spec.HolderIdentity != nil && *leaderLease.Spec.HolderIdentity != *existing.Spec.HolderIdentity
+	differentHolder := leaderLease.Spec.HolderIdentity != nil && existing.Spec.HolderIdentity != nil && *leaderLease.Spec.HolderIdentity != *existing.Spec.HolderIdentity
 
 	// Update lease
 	if strategyChanged {
