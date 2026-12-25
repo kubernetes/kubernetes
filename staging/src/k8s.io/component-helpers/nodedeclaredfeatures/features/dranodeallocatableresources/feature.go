@@ -17,6 +17,7 @@ limitations under the License.
 package dranodeallocatableresources
 
 import (
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/types"
 )
@@ -39,12 +40,16 @@ func (f *draNodeAllocatableResourcesFeature) Name() string {
 }
 
 func (f *draNodeAllocatableResourcesFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(DRANodeAllocatableResourcesFeatureGate)
 }
 
 func (f *draNodeAllocatableResourcesFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{DRANodeAllocatableResourcesFeatureGate},
+		EnabledFeatureGates:       []string{DRANodeAllocatableResourcesFeatureGate},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 

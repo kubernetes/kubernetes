@@ -17,6 +17,7 @@ limitations under the License.
 package draoptionalnodeoperations
 
 import (
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/types"
 )
@@ -37,11 +38,15 @@ func (f *draOptionalNodeOperationsFeature) Name() string {
 
 func (f *draOptionalNodeOperationsFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{DRAOptionalNodeOperationsFeatureGate},
+		EnabledFeatureGates:       []string{DRAOptionalNodeOperationsFeatureGate},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
 func (f *draOptionalNodeOperationsFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(DRAOptionalNodeOperationsFeatureGate)
 }
 

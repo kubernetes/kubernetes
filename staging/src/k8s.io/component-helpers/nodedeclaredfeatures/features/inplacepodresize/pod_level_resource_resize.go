@@ -17,6 +17,7 @@ limitations under the License.
 package inplacepodresize
 
 import (
+	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/types"
@@ -38,12 +39,16 @@ func (f *podLevelResourcesResizeFeature) Name() string {
 }
 
 func (f *podLevelResourcesResizeFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(IPPRPodLevelResourcesFeatureGate)
 }
 
 func (f *podLevelResourcesResizeFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{IPPRPodLevelResourcesFeatureGate},
+		EnabledFeatureGates:       []string{IPPRPodLevelResourcesFeatureGate},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 

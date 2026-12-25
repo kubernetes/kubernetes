@@ -70,6 +70,9 @@ type FeatureRequirements struct {
 	// RequiredRuntimeFeatures lists runtime capabilities that must be true for the
 	// feature to be declared. Nil means the feature has no runtime requirements.
 	RequiredRuntimeFeatures *RuntimeFeatures
+	// SupportedOperatingSystems lists the operating systems (for example, "linux" or "windows")
+	// that the feature supports. Empty or nil means the feature is OS-independent.
+	SupportedOperatingSystems []string
 }
 
 // FeatureGate is an interface that abstracts feature gate checking.
@@ -99,7 +102,19 @@ type RuntimeFeatures struct {
 
 // StaticConfiguration provides a view of a node's static configuration required for feature discovery.
 type StaticConfiguration struct {
-	// Add configuration fields here as required by registered features.
+	// OperatingSystem specifies the node's operating system (for example, "linux" or "windows",
+	// matching runtime.GOOS and node.status.nodeInfo.operatingSystem).
+	// An empty value is treated as "linux" for backward compatibility with callers that do not set it.
+	OperatingSystem string
+}
+
+// EffectiveOperatingSystem returns the configured operating system, defaulting to "linux"
+// when OperatingSystem is empty.
+func (c StaticConfiguration) EffectiveOperatingSystem() string {
+	if c.OperatingSystem == "" {
+		return string(v1.Linux)
+	}
+	return c.OperatingSystem
 }
 
 // NodeConfiguration provides a generic view of a node's static configuration.
