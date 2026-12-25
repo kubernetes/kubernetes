@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/printers"
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/rest/fake"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
@@ -1007,4 +1008,35 @@ func TestDeleteMessageOutput(t *testing.T) {
 		t.Errorf("unexpected output: %s", buf.String())
 	}
 
+}
+
+func TestValidateRawDryRun(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		strategy cmdutil.DryRunStrategy
+		wantErr  string
+	}{
+		{name: "raw", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunNone},
+		{name: "server dry run", strategy: cmdutil.DryRunServer},
+		{name: "raw with client dry run", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunClient, wantErr: "--raw and --dry-run are mutually exclusive"},
+		{name: "raw with server dry run", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunServer, wantErr: "--raw and --dry-run are mutually exclusive"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &DeleteOptions{
+				Raw:            tc.raw,
+				DryRunStrategy: tc.strategy,
+				GracePeriod:    -1,
+				WarningPrinter: printers.NewWarningPrinter(io.Discard, printers.WarningPrinterOptions{}),
+			}
+			var got string
+			if err := o.Validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tc.wantErr {
+				t.Errorf("expected error %q, got %q", tc.wantErr, got)
+			}
+		})
+	}
 }
