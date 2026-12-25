@@ -359,6 +359,14 @@ func (s *serviceAccountProvider) getServiceAccountToken(podNamespace, podName, s
 		return "", err
 	}
 
+	// The token is hashed into the plugin cache key and the singleflight key, so an empty
+	// token would make those keys indistinguishable between distinct service accounts.
+	// A successful TokenRequest always sets the token, so treat an empty one as an error
+	// rather than relying on that invariant holding further down.
+	if len(tr.Status.Token) == 0 {
+		return "", fmt.Errorf("received an empty token for service account %s/%s", podNamespace, serviceAccountName)
+	}
+
 	return tr.Status.Token, nil
 }
 
