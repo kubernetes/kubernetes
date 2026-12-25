@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientset "k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -179,13 +180,27 @@ func (r *Reconciler) reconcileByAddressType(logger klog.Logger, service *corev1.
 	desiredMetaByPortMap := map[endpointsliceutil.PortMapKey]*endpointMeta{}
 	desiredEndpointsByPortMap := map[endpointsliceutil.PortMapKey]endpointsliceutil.EndpointSet{}
 
+	// Numeric target ports resolve to the same port map for every Pod.
+	// A single named target port makes the mapping Pod-specific.
+	portsDependOnPod := false
+	for i := range service.Spec.Ports {
+		if service.Spec.Ports[i].TargetPort.Type != intstr.Int {
+			portsDependOnPod = true
+			break
+		}
+	}
+
+	var endpointPorts []discovery.EndpointPort
+	var epHash endpointsliceutil.PortMapKey
 	for _, pod := range pods {
 		if !endpointsliceutil.ShouldPodBeInEndpoints(pod, true) {
 			continue
 		}
 
-		endpointPorts := getEndpointPorts(logger, service, pod)
-		epHash := endpointsliceutil.NewPortMapKey(endpointPorts)
+		if endpointPorts == nil || portsDependOnPod {
+			endpointPorts = getEndpointPorts(logger, service, pod)
+			epHash = endpointsliceutil.NewPortMapKey(endpointPorts)
+		}
 		if _, ok := desiredEndpointsByPortMap[epHash]; !ok {
 			desiredEndpointsByPortMap[epHash] = endpointsliceutil.EndpointSet{}
 		}
