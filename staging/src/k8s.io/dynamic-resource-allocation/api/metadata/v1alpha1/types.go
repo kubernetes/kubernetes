@@ -93,6 +93,15 @@ type Device struct {
 	// +k8s:format=k8s-short-name
 	Name string `json:"name"`
 
+	// CDIDeviceIDs are the CDI devices that the driver prepared for this
+	// device, as the driver returned them to the kubelet. The CDI device of
+	// the metadata file itself is not included.
+	//
+	// +optional
+	// +k8s:optional
+	// +listType=atomic
+	CDIDeviceIDs []string `json:"cdiDeviceIDs,omitempty"`
+
 	// Attributes contains device attributes in the same format as a ResourceSlice.
 	// Keys are qualified attribute names (e.g., "model", "resource.k8s.io/pciBusID").
 	// There can be at most 32 attributes.

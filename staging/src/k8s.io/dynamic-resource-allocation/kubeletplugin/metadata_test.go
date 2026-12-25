@@ -155,9 +155,10 @@ func expectedRequestMetadata(reqName string, devs []Device) *v1alpha1.DeviceMeta
 	var expectedDevs []v1alpha1.Device
 	for _, d := range devs {
 		ed := v1alpha1.Device{
-			Driver: testDriverName,
-			Pool:   d.PoolName,
-			Name:   d.DeviceName,
+			Driver:       testDriverName,
+			Pool:         d.PoolName,
+			Name:         d.DeviceName,
+			CDIDeviceIDs: d.CDIDeviceIDs,
 		}
 		if d.Metadata != nil {
 			if d.Metadata.Attributes != nil {
@@ -241,6 +242,17 @@ func TestProcessPreparedClaim(t *testing.T) {
 				PoolName:   "node-1",
 				DeviceName: "gpu-0",
 				Metadata:   stringAttrs(map[string]string{"pciBusID": "0000:03:00.0"}),
+			}},
+			wantPaths: map[string]expectedRequestPaths{
+				testRequest: claimPaths(testRequest),
+			},
+		},
+		"with-cdi-device-ids": {
+			devices: []Device{{
+				Requests:     []string{testRequest},
+				PoolName:     "node-1",
+				DeviceName:   "gpu-0",
+				CDIDeviceIDs: []string{"vendor.com/gpu=claim-gpu-0"},
 			}},
 			wantPaths: map[string]expectedRequestPaths{
 				testRequest: claimPaths(testRequest),
@@ -504,6 +516,20 @@ func TestUpdateRequestMetadata(t *testing.T) {
 		},
 	}}
 
+	cdiIDs := []string{"vendor.com/gpu=claim-gpu-0"}
+	devicesWithCDIIDs := []Device{{
+		Requests:     []string{testRequest},
+		PoolName:     "node-1",
+		DeviceName:   "gpu-0",
+		CDIDeviceIDs: cdiIDs,
+	}}
+	devicesWithNewCDIIDs := []Device{{
+		Requests:     []string{testRequest},
+		PoolName:     "node-1",
+		DeviceName:   "gpu-0",
+		CDIDeviceIDs: []string{"vendor.com/gpu=new"},
+	}}
+
 	testcases := map[string]struct {
 		prepareDevices     []Device
 		preUpdates         int
@@ -512,7 +538,25 @@ func TestUpdateRequestMetadata(t *testing.T) {
 		updateDevices      []Device
 		expectError        string
 		expectedGeneration int64
+		// expectedCDIDeviceIDs overrides the IDs expected on the first
+		// device, for updates that keep the IDs from prepare.
+		expectedCDIDeviceIDs []string
 	}{
+		"keeps-cdi-device-ids-from-prepare": {
+			prepareDevices:       devicesWithCDIIDs,
+			claimUID:             testClaimUID,
+			requestName:          testRequest,
+			updateDevices:        devicesWithMetadata,
+			expectedGeneration:   2,
+			expectedCDIDeviceIDs: cdiIDs,
+		},
+		"update-replaces-cdi-device-ids": {
+			prepareDevices:     devicesWithCDIIDs,
+			claimUID:           testClaimUID,
+			requestName:        testRequest,
+			updateDevices:      devicesWithNewCDIIDs,
+			expectedGeneration: 2,
+		},
 		"updates-file-and-generation": {
 			prepareDevices:     devicesWithoutMetadata,
 			claimUID:           testClaimUID,
@@ -586,12 +630,52 @@ func TestUpdateRequestMetadata(t *testing.T) {
 
 			expected := expectedRequestMetadata(tc.requestName, tc.updateDevices)
 			expected.ObjectMeta.Generation = tc.expectedGeneration
+			if tc.expectedCDIDeviceIDs != nil {
+				expected.Requests[0].Devices[0].CDIDeviceIDs = tc.expectedCDIDeviceIDs
+			}
 
 			baseReq := resourceclaim.BaseRequestRef(tc.requestName)
 			metadataPath := filepath.Join(pluginDir, metadataSubDir,
 				testClaimNS+"_"+testClaimName, baseReq, "metadata.json")
 			dm := readMetadataFile(t, metadataPath)
 			if diff := cmp.Diff(expected, dm); diff != "" {
+				t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestKeepCDIDeviceIDs(t *testing.T) {
+	dev := func(name string, ids ...string) metadata.Device {
+		return metadata.Device{Driver: testDriverName, Pool: "node-1", Name: name, CDIDeviceIDs: ids}
+	}
+	meta := func(devs ...metadata.Device) *metadata.DeviceMetadata {
+		return &metadata.DeviceMetadata{Requests: []metadata.DeviceMetadataRequest{{Name: testRequest, Devices: devs}}}
+	}
+
+	testcases := map[string]struct {
+		prev, update, want *metadata.DeviceMetadata
+	}{
+		"missing-ids-are-kept": {
+			prev:   meta(dev("gpu-0", "a"), dev("gpu-1", "b")),
+			update: meta(dev("gpu-0"), dev("gpu-1")),
+			want:   meta(dev("gpu-0", "a"), dev("gpu-1", "b")),
+		},
+		"new-ids-win": {
+			prev:   meta(dev("gpu-0", "a")),
+			update: meta(dev("gpu-0", "new")),
+			want:   meta(dev("gpu-0", "new")),
+		},
+		"unknown-device-stays-empty": {
+			prev:   meta(dev("gpu-0", "a")),
+			update: meta(dev("gpu-9")),
+			want:   meta(dev("gpu-9")),
+		},
+	}
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			keepCDIDeviceIDs(tc.update, tc.prev)
+			if diff := cmp.Diff(tc.want, tc.update); diff != "" {
 				t.Errorf("metadata mismatch (-want +got):\n%s", diff)
 			}
 		})
