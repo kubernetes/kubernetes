@@ -95,7 +95,7 @@ func newDefaultComponentConfig() (*config.KubeSchedulerConfiguration, error) {
 // remove resources after finished.
 // Notes on rate limiter:
 //   - client rate limit is set to 5000.
-func mustSetupCluster(tCtx ktesting.TContext, config *config.KubeSchedulerConfiguration, enabledFeatures map[featuregate.Feature]bool, opts *schedulerPerfOptions) (*scheduler.Scheduler, informers.SharedInformerFactory, <-chan struct{}, ktesting.TContext) {
+func mustSetupCluster(tCtx ktesting.TContext, config *config.KubeSchedulerConfiguration, enabledFeatures map[featuregate.Feature]bool, opts *schedulerPerfOptions) (*scheduler.Scheduler, informers.SharedInformerFactory, ktesting.TContext) {
 	var runtimeConfig []string
 	if enabledFeatures[features.GenericWorkload] {
 		runtimeConfig = append(runtimeConfig, fmt.Sprintf("%s=true", schedulingapiv1beta1.SchemeGroupVersion))
@@ -114,10 +114,12 @@ func mustSetupCluster(tCtx ktesting.TContext, config *config.KubeSchedulerConfig
 	if err != nil {
 		tCtx.Fatalf("start apiserver: %v", err)
 	}
-	// Cleanup will be in reverse order: first the clients by canceling the
-	// child context, then the server.
+	// Cleanup will be in reverse order: first cancel the child context,
+	// wait for the scheduler and controllers to stop, then tear down the server.
 	tCtx.Cleanup(server.TearDownFn)
 	tCtx = tCtx.WithCancel()
+	var wg sync.WaitGroup
+	tCtx.Cleanup(wg.Wait)
 
 	// TODO: client connection configuration, such as QPS or Burst is configurable in theory, this could be derived from the `config`, need to
 	// support this when there is any testcase that depends on such configuration.
@@ -139,6 +141,7 @@ func mustSetupCluster(tCtx ktesting.TContext, config *config.KubeSchedulerConfig
 	// Not all config options will be effective but only those mostly related with scheduler performance will
 	// be applied to start a scheduler, most of them are defined in `scheduler.schedulerOptions`.
 	scheduler, informerFactory, done := util.StartSchedulerWithDone(tCtx, config, opts.outOfTreePluginRegistry)
+	tCtx.Cleanup(informerFactory.Shutdown)
 
 	// The controllers below stand in for kube-controller-manager, which runs in a
 	// separate process from kube-scheduler in a real cluster. Give them their own
@@ -147,8 +150,9 @@ func mustSetupCluster(tCtx ktesting.TContext, config *config.KubeSchedulerConfig
 	// scheduler either).
 	controllerClient := clientset.NewForConfigOrDie(cfg)
 	controllerInformerFactory := informers.NewSharedInformerFactory(controllerClient, 0)
+	tCtx.Cleanup(controllerInformerFactory.Shutdown)
 	startFakePVController(tCtx, controllerClient, controllerInformerFactory)
-	runGC := util.CreateGCController(tCtx, tCtx, *cfg, controllerInformerFactory)
+	runGC := util.CreateBlockingGCController(tCtx, tCtx, *cfg, controllerInformerFactory)
 	runNS := createNamespaceController(tCtx, tCtx, *cfg, controllerInformerFactory)
 	// Testing of DRA with inline resource claims depends on this
 	// controller for creating and removing ResourceClaims.
@@ -158,11 +162,13 @@ func mustSetupCluster(tCtx ktesting.TContext, config *config.KubeSchedulerConfig
 	informerFactory.WaitForCacheSync(tCtx.Done())
 	controllerInformerFactory.Start(tCtx.Done())
 	controllerInformerFactory.WaitForCacheSync(tCtx.Done())
-	go runGC()
-	go runNS()
-	go runResourceClaimController()
+	// done is closed once the scheduler has stopped.
+	wg.Go(func() { <-done })
+	wg.Go(runGC)
+	wg.Go(runNS)
+	wg.Go(runResourceClaimController)
 
-	return scheduler, informerFactory, done, tCtx
+	return scheduler, informerFactory, tCtx
 }
 
 // startFakePVController is a simplified pv controller logic that sets PVC VolumeName and annotation for each PV binding.
@@ -231,7 +237,7 @@ func createNamespaceController(ctx context.Context, tb testutils.TB, restConfig 
 		10*time.Hour,
 		v1.FinalizerKubernetes)
 	return func() {
-		go controller.Run(ctx, 5)
+		controller.Run(ctx, 5)
 	}
 }
 
