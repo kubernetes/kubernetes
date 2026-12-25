@@ -28544,7 +28544,7 @@ func TestValidatePodHostName(t *testing.T) {
 				HostnameOverride: ptr.To(strings.Repeat("a", 65)),
 			},
 			expectedErrs: field.ErrorList{
-				field.TooLong(field.NewPath("spec.hostnameOverride"), "", 64),
+				field.TooLong(field.NewPath("spec.hostnameOverride"), "", 64).WithOrigin("maxBytes"),
 			},
 		},
 		{

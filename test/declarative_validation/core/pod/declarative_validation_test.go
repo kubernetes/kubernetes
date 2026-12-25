@@ -77,6 +77,19 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "tolerations").Index(0).Child("key"), nil, "").WithOrigin("format=k8s-label-key").MarkBeta(),
 				},
 			},
+			"hostnameOverride at the 64 byte limit": {
+				input: podtest.MakePod("foo", func(p *api.Pod) {
+					p.Spec.HostnameOverride = new(strings.Repeat("a", 60) + ".com")
+				}),
+			},
+			"hostnameOverride explicitly empty": {
+				input: podtest.MakePod("foo", func(p *api.Pod) {
+					p.Spec.HostnameOverride = new("")
+				}),
+				expectedErrs: field.ErrorList{
+					field.Invalid(field.NewPath("spec", "hostnameOverride"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				},
+			},
 			"activeDeadlineSeconds valid": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")

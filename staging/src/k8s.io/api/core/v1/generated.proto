@@ -5100,6 +5100,9 @@ message PodSpec {
   //
   // +featureGate=HostnameOverride
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
+  // +k8s:alpha(since: "1.39")=+k8s:maxBytes=64
+  // +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
   optional string hostnameOverride = 41;
 
   // schedulingGroup provides a reference to the immediate scheduling runtime

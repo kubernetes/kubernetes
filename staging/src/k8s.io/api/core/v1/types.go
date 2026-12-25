@@ -4878,6 +4878,9 @@ type PodSpec struct {
 	//
 	// +featureGate=HostnameOverride
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:maxBytes=64
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
 	HostnameOverride *string `json:"hostnameOverride,omitempty" protobuf:"bytes,41,opt,name=hostnameOverride"`
 
 	// WorkloadRef is tombstoned to show why 42 is a reserved protobuf tag.
