@@ -111,7 +111,9 @@ type RuntimeHandlerResolver interface {
 func NamespacesForPod(ctx context.Context, pod *v1.Pod, runtimeHelper kubecontainer.RuntimeHelper, rcManager RuntimeHandlerResolver) (*runtimeapi.NamespaceOption, error) {
 	logger := klog.FromContext(ctx)
 	runtimeHandler := ""
-	if pod != nil && rcManager != nil {
+	// Only pods with hostUsers: false need the handler. Looking it up for other
+	// pods would block container restarts after their RuntimeClass was deleted.
+	if pod != nil && rcManager != nil && pod.Spec.HostUsers != nil && !*pod.Spec.HostUsers {
 		var err error
 		runtimeHandler, err = rcManager.LookupRuntimeHandler(pod.Spec.RuntimeClassName)
 		if err != nil {
