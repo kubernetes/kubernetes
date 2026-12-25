@@ -86,6 +86,10 @@ var (
 
 		The 'top pod' command allows you to see the resource consumption of pods.
 
+		Memory usage is reported as the working set. On Linux this can include
+		active file cache, so it may exceed the memory shown for application
+		processes by tools such as top.
+
 		Due to the metrics pipeline delay, they may be unavailable for a few minutes
 		since pod creation.`))
 
