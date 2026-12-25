@@ -1609,6 +1609,19 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailableAndUnavailableStalePod
 			expectedRemainingOrdinals: []int{0, 1, 2, 3},
 		},
 		{
+			name:                "Parallel/8 replicas partition=3 maxUnavailable=50%: round down over the update range and ignore unavailable pod below partition (#1)",
+			podManagementPolicy: apps.ParallelPodManagement,
+			replicas:            8,
+			partition:           3,
+			maxUnavailable:      intstr.FromString("50%"),
+			unavailableOrdinals: []int{1},
+			makeUnavailable: func(spc *fakeObjectManager, set *apps.StatefulSet, ordinal int, now time.Time) error {
+				_, err := spc.setPodReadyCondition(set, ordinal, false, now)
+				return err
+			},
+			expectedRemainingOrdinals: []int{0, 1, 2, 3, 4, 5},
+		},
+		{
 			name:                "OrderedReady/5 replicas partition=2: unavailable pod in update range (#4) blocks update",
 			podManagementPolicy: apps.OrderedReadyPodManagement,
 			replicas:            5,
