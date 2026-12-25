@@ -18,6 +18,7 @@ package csi
 
 import (
 	"sync"
+	"time"
 
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 )
@@ -26,10 +27,14 @@ import (
 // highest CSI version supported
 type Driver struct {
 	endpoint                string
+	timeout                 time.Duration
 	highestSupportedVersion *utilversion.Version
 	// nodeInfoFromController is true if the CSI controller reports the topology
 	// and volume attachment limit of this driver through ControllerGetNodeInfo.
 	nodeInfoFromController bool
+	// nodeSupportsNodeInfoFromController is true if feature-gate is enabled and
+	// CSI driver supports NODE_INFO_FROM_CONTROLLER
+	nodeSupportsNodeInfoFromController bool
 }
 
 // DriversStore holds a list of CSI Drivers

@@ -22,12 +22,12 @@ import (
 	goerrors "errors"
 	"fmt"
 	"math"
-	"os"
 	"reflect"
 	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/ktesting"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,7 +41,6 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
-	utiltesting "k8s.io/client-go/util/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/apis/core/helper"
 	"k8s.io/kubernetes/pkg/features"
@@ -1155,16 +1154,18 @@ func TestSetMigrationAnnotation(t *testing.T) {
 	}
 
 	for _, tc := range testcases {
-		t.Logf("test case: %s", tc.name)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Logf("test case: %s", tc.name)
 
-		modified := setMigrationAnnotation(tc.migratedPlugins, tc.existingNode)
-		if modified != tc.expectModified {
-			t.Errorf("Expected modified to be %v but got %v instead", tc.expectModified, modified)
-		}
+			modified := setMigrationAnnotation(tc.migratedPlugins, tc.existingNode)
+			if modified != tc.expectModified {
+				t.Errorf("Expected modified to be %v but got %v instead", tc.expectModified, modified)
+			}
 
-		if !reflect.DeepEqual(tc.expectedNode, tc.existingNode) {
-			t.Errorf("Expected CSINode: %v, but got: %v", tc.expectedNode, tc.existingNode)
-		}
+			if !reflect.DeepEqual(tc.expectedNode, tc.existingNode) {
+				t.Errorf("Expected CSINode: %v, but got: %v", tc.expectedNode, tc.existingNode)
+			}
+		})
 	}
 }
 
@@ -1195,51 +1196,47 @@ func TestInstallCSIDriverExistingAnnotation(t *testing.T) {
 	}
 
 	for _, tc := range testcases {
-		t.Logf("test case: %q", tc.name)
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			t.Logf("test case: %q", tc.name)
 
-		// Arrange
-		nodeName := tc.existingNode.Name
-		client := fake.NewSimpleClientset(tc.existingNode)
+			// Arrange
+			nodeName := tc.existingNode.Name
+			client := fake.NewSimpleClientset(tc.existingNode)
 
-		tmpDir, err := utiltesting.MkTmpdir("nodeinfomanager-test")
-		if err != nil {
-			t.Fatalf("can't create temp dir: %v", err)
-		}
-		defer os.RemoveAll(tmpDir)
-		host := volumetest.NewFakeVolumeHostWithCSINodeName(t,
-			tmpDir,
-			client,
-			nil,
-			nodeName,
-			nil,
-			nil,
-		)
+			tmpDir := t.TempDir()
+			host := volumetest.NewFakeVolumeHostWithCSINodeName(t,
+				tmpDir,
+				client,
+				nil,
+				nodeName,
+				nil,
+				nil,
+			)
 
-		nim := NewNodeInfoManager(types.NodeName(nodeName), host, nil)
+			nim := NewNodeInfoManager(types.NodeName(nodeName), host, nil)
 
-		// Act
-		_, err = nim.CreateCSINode()
-		if err != nil {
-			t.Errorf("expected no error from creating CSINodeinfo but got: %v", err)
-			continue
-		}
-		err = nim.InstallCSIDriver(driverName, nodeID, 0 /* maxVolumeLimit */, nil) // TODO test maxVolumeLimit
-		if err != nil {
-			t.Errorf("expected no error from InstallCSIDriver call but got: %v", err)
-			continue
-		}
+			// Act
+			_, err := nim.CreateCSINode(tCtx)
+			if err != nil {
+				t.Fatalf("expected no error from creating CSINodeinfo but got: %v", err)
+			}
+			err = nim.InstallCSIDriver(tCtx, driverName, nodeID, 0 /* maxVolumeLimit */, nil) // TODO test maxVolumeLimit
+			if err != nil {
+				t.Fatalf("expected no error from InstallCSIDriver call but got: %v", err)
+			}
 
-		// Assert
-		nodeInfo, err := client.StorageV1().CSINodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
-		if err != nil {
-			t.Errorf("error getting CSINode: %v", err)
-			continue
-		}
+			// Assert
+			nodeInfo, err := client.StorageV1().CSINodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("error getting CSINode: %v", err)
+			}
 
-		driver := nodeInfo.Spec.Drivers[0]
-		if driver.Name != driverName || driver.NodeID != nodeID {
-			t.Errorf("expected Driver to be %q and NodeID to be %q, but got: %q:%q", driverName, nodeID, driver.Name, driver.NodeID)
-		}
+			driver := nodeInfo.Spec.Drivers[0]
+			if driver.Name != driverName || driver.NodeID != nodeID {
+				t.Fatalf("expected Driver to be %q and NodeID to be %q, but got: %q:%q", driverName, nodeID, driver.Name, driver.NodeID)
+			}
+		})
 	}
 }
 
@@ -1256,89 +1253,90 @@ func getClientSet(existingNode *v1.Node, existingCSINode *storage.CSINode) *fake
 
 func test(t *testing.T, addNodeInfo bool, testcases []testcase) {
 	for _, tc := range testcases {
-		t.Logf("test case: %q", tc.name)
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			t.Logf("test case: %q", tc.name)
 
-		//// Arrange
-		nodeName := tc.existingNode.Name
-		client := getClientSet(tc.existingNode, tc.existingCSINode)
+			//// Arrange
+			nodeName := tc.existingNode.Name
+			client := getClientSet(tc.existingNode, tc.existingCSINode)
 
-		tmpDir, err := utiltesting.MkTmpdir("nodeinfomanager-test")
-		if err != nil {
-			t.Fatalf("can't create temp dir: %v", err)
-		}
-		defer os.RemoveAll(tmpDir)
-		host := volumetest.NewFakeVolumeHostWithCSINodeName(t,
-			tmpDir,
-			client,
-			nil,
-			nodeName,
-			nil,
-			nil,
-		)
-		nim := NewNodeInfoManager(types.NodeName(nodeName), host, tc.migratedPlugins)
+			tmpDir := t.TempDir()
+			host := volumetest.NewFakeVolumeHostWithCSINodeName(t,
+				tmpDir,
+				client,
+				nil,
+				nodeName,
+				nil,
+				nil,
+			)
+			nim := NewNodeInfoManager(types.NodeName(nodeName), host, tc.migratedPlugins)
 
-		//// Act
-		nim.CreateCSINode()
-		if addNodeInfo {
-			err = nim.InstallCSIDriver(tc.driverName, tc.inputNodeID, tc.inputVolumeLimit, tc.inputTopology)
-		} else {
-			err = nim.UninstallCSIDriver(tc.driverName)
-		}
-
-		//// Assert
-		if tc.expectFail {
-			if err == nil {
-				t.Errorf("expected an error from InstallCSIDriver call but got none")
+			//// Act
+			// Some cases start with a CSINode that already exists.
+			if _, err := nim.CreateCSINode(tCtx); err != nil && !errors.IsAlreadyExists(err) {
+				t.Fatalf("expected no error from creating CSINode but got: %v", err)
 			}
-			continue
-		} else if err != nil {
-			t.Errorf("expected no error from InstallCSIDriver call but got: %v", err)
-			continue
-		}
-
-		actions := client.Actions()
-		if tc.specUpdates != nil {
-			assert.Equal(t, *tc.specUpdates, countSpecUpdates(actions), "CSINode spec updates")
-		}
-
-		var node *v1.Node
-		if action := hasPatchAction(actions); action != nil {
-			node, err = applyNodeStatusPatch(tc.existingNode, action.(clienttesting.PatchActionImpl).GetPatch())
-			assert.NoError(t, err)
-		} else {
-			node, err = client.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
-			assert.NoError(t, err)
-		}
-
-		if node == nil {
-			t.Errorf("error getting node: %v", err)
-			continue
-		}
-
-		if !helper.Semantic.DeepEqual(node, tc.expectedNode) {
-			t.Errorf("expected Node %v; got: %v", tc.expectedNode, node)
-		}
-
-		// CSINode validation
-		nodeInfo, err := client.StorageV1().CSINodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
-		if err != nil {
-			if !errors.IsNotFound(err) {
-				t.Errorf("error getting CSINode: %v", err)
+			var err error
+			if addNodeInfo {
+				err = nim.InstallCSIDriver(tCtx, tc.driverName, tc.inputNodeID, tc.inputVolumeLimit, tc.inputTopology)
+			} else {
+				err = nim.UninstallCSIDriver(tCtx, tc.driverName)
 			}
-			continue
-		}
-		if !helper.Semantic.DeepEqual(nodeInfo, tc.expectedCSINode) {
-			t.Errorf("expected CSINode %v; got: %v", tc.expectedCSINode, nodeInfo)
-		}
 
-		if !addNodeInfo && tc.existingCSINode != nil && tc.existingNode != nil {
-			if tc.hasModified && helper.Semantic.DeepEqual(nodeInfo, tc.existingCSINode) {
-				t.Errorf("existing CSINode %v; got: %v", tc.existingCSINode, nodeInfo)
+			//// Assert
+			if tc.expectFail {
+				if err == nil {
+					t.Fatalf("expected an error from InstallCSIDriver call but got none")
+				}
+				return
+			} else if err != nil {
+				t.Fatalf("expected no error from InstallCSIDriver call but got: %v", err)
 			}
-			if !tc.hasModified && !helper.Semantic.DeepEqual(nodeInfo, tc.existingCSINode) {
-				t.Errorf("existing CSINode %v; got: %v", tc.existingCSINode, nodeInfo)
+
+			actions := client.Actions()
+			if tc.specUpdates != nil {
+				assert.Equal(t, *tc.specUpdates, countSpecUpdates(actions), "CSINode spec updates")
 			}
-		}
+
+			var node *v1.Node
+			if action := hasPatchAction(actions); action != nil {
+				node, err = applyNodeStatusPatch(tc.existingNode, action.(clienttesting.PatchActionImpl).GetPatch())
+				assert.NoError(t, err)
+			} else {
+				node, err = client.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
+				assert.NoError(t, err)
+			}
+
+			if node == nil {
+				t.Fatalf("error getting node: %v", err)
+			}
+
+			if !helper.Semantic.DeepEqual(node, tc.expectedNode) {
+				t.Errorf("expected Node %v; got: %v", tc.expectedNode, node)
+			}
+
+			// CSINode validation
+			nodeInfo, err := client.StorageV1().CSINodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
+			if err != nil {
+				if !errors.IsNotFound(err) {
+					t.Fatalf("error getting CSINode: %v", err)
+				}
+				return
+			}
+			if !helper.Semantic.DeepEqual(nodeInfo, tc.expectedCSINode) {
+				t.Errorf("expected CSINode %v; got: %v", tc.expectedCSINode, nodeInfo)
+			}
+
+			if !addNodeInfo && tc.existingCSINode != nil && tc.existingNode != nil {
+				if tc.hasModified && helper.Semantic.DeepEqual(nodeInfo, tc.existingCSINode) {
+					t.Errorf("existing CSINode %v; got: %v", tc.existingCSINode, nodeInfo)
+				}
+				if !tc.hasModified && !helper.Semantic.DeepEqual(nodeInfo, tc.existingCSINode) {
+					t.Errorf("existing CSINode %v; got: %v", tc.existingCSINode, nodeInfo)
+				}
+			}
+		})
 	}
 }
 
@@ -1706,14 +1704,14 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 		gcDeletedOldCSI    bool
 		preCreateNewCSI    bool
 		enableVolumeHealth bool
-		act                func(nim Interface) error
+		act                func(ctx context.Context, nim *NodeInfoManager) error
 		verify             func(t *testing.T, csiNode *storage.CSINode, actions []clienttesting.Action)
 	}{
 		{
 			name:            "InstallCSIDriver after GC deleted predecessor CSINode",
 			gcDeletedOldCSI: true,
-			act: func(nim Interface) error {
-				return nim.InstallCSIDriver(driverName, driverID, 0, nil)
+			act: func(ctx context.Context, nim *NodeInfoManager) error {
+				return nim.InstallCSIDriver(ctx, driverName, driverID, 0, nil)
 			},
 			verify: func(t *testing.T, csiNode *storage.CSINode, _ []clienttesting.Action) {
 				assert.Len(t, csiNode.Spec.Drivers, 1)
@@ -1723,8 +1721,8 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 		{
 			name:            "InstallCSIDriver before GC deleted predecessor CSINode",
 			gcDeletedOldCSI: false,
-			act: func(nim Interface) error {
-				return nim.InstallCSIDriver(driverName, driverID, 0, nil)
+			act: func(ctx context.Context, nim *NodeInfoManager) error {
+				return nim.InstallCSIDriver(ctx, driverName, driverID, 0, nil)
 			},
 			verify: func(t *testing.T, csiNode *storage.CSINode, _ []clienttesting.Action) {
 				// Predecessor driver entry must be gone after replacing the old CSINode.
@@ -1735,8 +1733,8 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 		{
 			name:            "InstallCSIDriverRegistration before GC deleted predecessor CSINode",
 			gcDeletedOldCSI: false,
-			act: func(nim Interface) error {
-				return nim.InstallCSIDriverRegistration(t.Context(), driverName, driverID)
+			act: func(ctx context.Context, nim *NodeInfoManager) error {
+				return nim.InstallCSIDriverRegistration(ctx, driverName, driverID)
 			},
 			verify: func(t *testing.T, csiNode *storage.CSINode, _ []clienttesting.Action) {
 				// Predecessor driver entry must be gone after replacing the old CSINode.
@@ -1747,8 +1745,8 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 		{
 			name:            "UpdateCSIDriver after GC deleted predecessor CSINode",
 			gcDeletedOldCSI: true,
-			act: func(nim Interface) error {
-				return nim.UpdateCSIDriver(driverName, driverID, 16, nil)
+			act: func(ctx context.Context, nim *NodeInfoManager) error {
+				return nim.UpdateCSIDriver(ctx, driverName, driverID, 16, nil)
 			},
 		},
 		{
@@ -1756,8 +1754,8 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 			gcDeletedOldCSI:    true,
 			preCreateNewCSI:    true,
 			enableVolumeHealth: true,
-			act: func(nim Interface) error {
-				return nim.UpdateCSINodeStorageHealth(t.Context(), driverName, healthConds)
+			act: func(ctx context.Context, nim *NodeInfoManager) error {
+				return nim.UpdateCSINodeStorageHealth(ctx, driverName, healthConds)
 			},
 			verify: func(t *testing.T, csiNode *storage.CSINode, actions []clienttesting.Action) {
 				for _, action := range actions {
@@ -1772,6 +1770,7 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			if tc.enableVolumeHealth {
 				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, true)
 			}
@@ -1783,7 +1782,7 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 
 			client := getClientSet(oldNode, oldCSINode)
 			host := volumetest.NewFakeVolumeHostWithCSINodeName(t, t.TempDir(), client, nil, nodeName, nil, nil)
-			nim := NewNodeInfoManager(nodeName, host, nil).(*nodeInfoManager)
+			nim := NewNodeInfoManager(nodeName, host, nil)
 
 			if err := nim.InitializeCSINodeWithAnnotation(); err != nil {
 				t.Fatalf("InitializeCSINodeWithAnnotation failed: %v", err)
@@ -1813,7 +1812,7 @@ func TestNodeRecreatedSameNameRefreshesCSINodeOwnerUID(t *testing.T) {
 
 			// 3. Execute operation with stale nim.nodeID and verify resulting CSINode owns newNodeUID.
 			actionsBefore := len(client.Actions())
-			if err := tc.act(nim); err != nil {
+			if err := tc.act(tCtx, nim); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
@@ -1959,9 +1958,10 @@ func TestUninstallCSIDriverRemovesStorageHealth(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			nim, client, nodeName := newStorageHealthTestManager(t, tc.installed, tc.stored)
 
-			if err := nim.uninstallDriverFromCSINode(driver1); err != nil {
+			if err := nim.uninstallDriverFromCSINode(tCtx, driver1); err != nil {
 				t.Fatalf("uninstallDriverFromCSINode returned error: %v", err)
 			}
 
@@ -1981,6 +1981,7 @@ func TestUninstallCSIDriverRemovesStorageHealth(t *testing.T) {
 }
 
 func TestUninstallCSIDriverRemovesDriverRegistrationAndStorageHealth(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	const (
 		driver1 = "com.example.csi.driver1"
 		driver2 = "com.example.csi.driver2"
@@ -2016,7 +2017,7 @@ func TestUninstallCSIDriverRemovesDriverRegistrationAndStorageHealth(t *testing.
 	host := volumetest.NewFakeVolumeHostWithCSINodeName(t, t.TempDir(), client, nil, csiNode.Name, nil, nil)
 	nim := NewNodeInfoManager(types.NodeName(csiNode.Name), host, nil)
 
-	if err := nim.UninstallCSIDriver(driver1); err != nil {
+	if err := nim.UninstallCSIDriver(tCtx, driver1); err != nil {
 		t.Fatalf("UninstallCSIDriver returned error: %v", err)
 	}
 
@@ -2279,6 +2280,17 @@ func TestUpdateCSIDriver(t *testing.T) {
 			wantSpecUpdates: 0,
 		},
 		{
+			// The update of a periodic NodeGetInfo landed after the driver was uninstalled.
+			name: "driver not installed",
+			stored: storage.CSINodeSpec{
+				DriverRegistrations: []storage.CSINodeDriverRegistration{otherRegistration},
+			},
+			want: storage.CSINodeSpec{
+				DriverRegistrations: []storage.CSINodeDriverRegistration{otherRegistration},
+			},
+			wantSpecUpdates: 0,
+		},
+		{
 			// external-attacher updates the drivers entry.
 			name: "completed driver registration",
 			stored: storage.CSINodeSpec{
@@ -2295,6 +2307,7 @@ func TestUpdateCSIDriver(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			stored := &storage.CSINode{
 				ObjectMeta: getCSINodeObjectMeta(),
 				Spec:       tc.stored,
@@ -2303,7 +2316,7 @@ func TestUpdateCSIDriver(t *testing.T) {
 			host := volumetest.NewFakeVolumeHostWithCSINodeName(t, t.TempDir(), client, nil, nodeName, nil, nil)
 			nim := NewNodeInfoManager(nodeName, host, nil)
 
-			if err := nim.UpdateCSIDriver(driverName, driverID, 20, topology); err != nil {
+			if err := nim.UpdateCSIDriver(tCtx, driverName, driverID, 20, topology); err != nil {
 				t.Fatalf("UpdateCSIDriver returned error: %v", err)
 			}
 
@@ -2338,9 +2351,9 @@ func checkFreshTransitionTimes(t *testing.T, got, want []storage.StorageHealth, 
 	}
 }
 
-// newStorageHealthTestManager returns a nodeInfoManager backed by a fake client
+// newStorageHealthTestManager returns a NodeInfoManager backed by a fake client
 // holding a CSINode with the given drivers installed and the given storage health.
-func newStorageHealthTestManager(t *testing.T, installed []string, stored []storage.StorageHealth) (*nodeInfoManager, *fake.Clientset, string) {
+func newStorageHealthTestManager(t *testing.T, installed []string, stored []storage.StorageHealth) (*NodeInfoManager, *fake.Clientset, string) {
 	t.Helper()
 	node := generateNode(nil, nil, nil)
 	drivers := make([]storage.CSINodeDriver, 0, len(installed))
@@ -2361,7 +2374,7 @@ func newStorageHealthTestManager(t *testing.T, installed []string, stored []stor
 	}
 	client := getClientSet(node, csiNode)
 	host := volumetest.NewFakeVolumeHostWithCSINodeName(t, t.TempDir(), client, nil, node.Name, nil, nil)
-	nim := NewNodeInfoManager(types.NodeName(node.Name), host, nil).(*nodeInfoManager)
+	nim := NewNodeInfoManager(types.NodeName(node.Name), host, nil)
 	nim.nodeID = node.UID
 	return nim, client, node.Name
 }
@@ -2444,4 +2457,33 @@ func conflictOnceReactor(tracker clienttesting.ObjectTracker, update func(*stora
 		}
 		return true, nil, errors.NewConflict(storage.Resource("csinodes"), name, goerrors.New("the object has been modified"))
 	}
+}
+
+func TestRetryDoesNotRetryInvalidError(t *testing.T) {
+	invalidErr := errors.NewInvalid(storage.SchemeGroupVersion.WithKind("CSINode").GroupKind(), "node1", nil)
+	conflictErr := errors.NewConflict(storage.Resource("csinodes"), "node1", goerrors.New("the object has been modified"))
+
+	t.Run("first attempt", func(t *testing.T) {
+		calls := 0
+		err := retry(ktesting.Init(t), func(context.Context) error {
+			calls++
+			return invalidErr
+		})
+		require.ErrorIs(t, err, invalidErr)
+		assert.Equal(t, 1, calls, "attempts")
+	})
+
+	t.Run("after a conflict", func(t *testing.T) {
+		calls := 0
+		err := retry(ktesting.Init(t), func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return conflictErr
+			}
+			return invalidErr
+		})
+		// The retried conflict does not explain the failure, only the invalid error does.
+		require.Equal(t, invalidErr, err)
+		assert.Equal(t, 2, calls, "attempts")
+	})
 }
