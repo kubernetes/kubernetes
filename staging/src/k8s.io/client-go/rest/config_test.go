@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -661,6 +662,78 @@ func TestConfigSprint(t *testing.T) {
 			t.Errorf("fmt.Sprintf(%q, c)\ngot:  %q\nwant: %q\ndiff: %s", f, got, want, cmp.Diff(want, got))
 		}
 	}
+}
+
+func TestCopyConfigExecProviderIsolation(t *testing.T) {
+	newTestConfig := func() (*Config, *runtime.Unknown) {
+		origObj := &runtime.Unknown{
+			Raw: []byte(`{"apiVersion":"group/v1","kind":"PluginConfig","audience":"example"}`),
+		}
+		cfg := &Config{
+			Host: "https://example.com",
+			ExecProvider: &clientcmdapi.ExecConfig{
+				Command:            "my-exec-plugin",
+				Args:               []string{"--flag=a"},
+				Env:                []clientcmdapi.ExecEnvVar{{Name: "K", Value: "V"}},
+				APIVersion:         "client.authentication.k8s.io/v1",
+				ProvideClusterInfo: true,
+				Config:             origObj,
+			},
+		}
+		return cfg, origObj
+	}
+
+	t.Run("CopyConfig does not alias or mutate ExecProvider", func(t *testing.T) {
+		cfg, origObj := newTestConfig()
+		copied := CopyConfig(cfg)
+		if copied.ExecProvider == cfg.ExecProvider {
+			t.Fatalf("CopyConfig aliased ExecProvider pointer")
+		}
+		if cfg.ExecProvider.Config != origObj {
+			t.Fatalf("CopyConfig replaced original ExecProvider.Config pointer")
+		}
+		copied.ExecProvider.Command = "mutated"
+		copied.ExecProvider.Args[0] = "--flag=b"
+		copied.ExecProvider.Env[0].Value = "mutated"
+		if cfg.ExecProvider.Command != "my-exec-plugin" || cfg.ExecProvider.Args[0] != "--flag=a" || cfg.ExecProvider.Env[0].Value != "V" {
+			t.Fatalf("mutating copied ExecProvider modified original: %+v", cfg.ExecProvider)
+		}
+
+		// nil ExecProvider and nil ExecProvider.Config
+		if c := CopyConfig(&Config{Host: "https://example.com"}); c.ExecProvider != nil {
+			t.Fatalf("expected nil ExecProvider, got %+v", c.ExecProvider)
+		}
+		if c := CopyConfig(&Config{ExecProvider: &clientcmdapi.ExecConfig{Command: "cmd"}}); c.ExecProvider == nil || c.ExecProvider.Config != nil {
+			t.Fatalf("unexpected ExecProvider copy: %+v", c.ExecProvider)
+		}
+	})
+
+	t.Run("String and GoString do not corrupt ExecProvider.Config", func(t *testing.T) {
+		cfg, origObj := newTestConfig()
+		_ = fmt.Sprintf("%v", cfg)
+		_ = fmt.Sprintf("%#v", cfg)
+		gotObj, ok := cfg.ExecProvider.Config.(*runtime.Unknown)
+		if !ok {
+			t.Fatalf("Config.String() corrupted ExecProvider.Config: got %T, want *runtime.Unknown", cfg.ExecProvider.Config)
+		}
+		if string(gotObj.Raw) != string(origObj.Raw) {
+			t.Fatalf("Config.String() altered ExecProvider.Config.Raw: got %q, want %q", gotObj.Raw, origObj.Raw)
+		}
+	})
+
+	t.Run("concurrent CopyConfig and String have no data race", func(t *testing.T) {
+		cfg, _ := newTestConfig()
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = CopyConfig(cfg)
+				_ = cfg.String()
+			}()
+		}
+		wg.Wait()
+	})
 }
 
 func TestConfigWarningHandler(t *testing.T) {
