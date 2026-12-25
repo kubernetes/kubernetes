@@ -23,6 +23,7 @@ package nodelifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	appsv1informers "k8s.io/client-go/informers/apps/v1"
@@ -168,20 +170,19 @@ var labelReconcileInfo = []struct {
 type nodeHealthData struct {
 	probeTimestamp           metav1.Time
 	readyTransitionTimestamp metav1.Time
-	status                   *v1.NodeStatus
-	lease                    *coordv1.Lease
+	// status and lease point at immutable objects (informer cache objects or
+	// private copies that are never mutated after being stored), so they can
+	// be shared across copies of nodeHealthData.
+	status *v1.NodeStatus
+	lease  *coordv1.Lease
 }
 
-func (n *nodeHealthData) deepCopy() *nodeHealthData {
+func (n *nodeHealthData) shallowCopy() *nodeHealthData {
 	if n == nil {
 		return nil
 	}
-	return &nodeHealthData{
-		probeTimestamp:           n.probeTimestamp,
-		readyTransitionTimestamp: n.readyTransitionTimestamp,
-		status:                   n.status.DeepCopy(),
-		lease:                    n.lease.DeepCopy(),
-	}
+	c := *n
+	return &c
 }
 
 type nodeHealthMap struct {
@@ -195,12 +196,30 @@ func newNodeHealthMap() *nodeHealthMap {
 	}
 }
 
-// getDeepCopy - returns copy of node health data.
-// It prevents data being changed after retrieving it from the map.
-func (n *nodeHealthMap) getDeepCopy(name string) *nodeHealthData {
+// getCopy returns a copy of the node health data. Reassigning fields of the
+// returned value does not affect the data stored in the map. The referenced
+// status and lease objects are treated as immutable and must not be modified.
+func (n *nodeHealthMap) getCopy(name string) *nodeHealthData {
 	n.lock.RLock()
 	defer n.lock.RUnlock()
-	return n.nodeHealths[name].deepCopy()
+	return n.nodeHealths[name].shallowCopy()
+}
+
+// getReadyConditionStatus returns the status of the stored NodeReady condition
+// without copying the node health data. The second return value is false if
+// there is no health data or no NodeReady condition for the node.
+func (n *nodeHealthMap) getReadyConditionStatus(name string) (v1.ConditionStatus, bool, bool) {
+	n.lock.RLock()
+	defer n.lock.RUnlock()
+	data := n.nodeHealths[name]
+	if data == nil {
+		return "", false, false
+	}
+	_, cond := controllerutil.GetNodeCondition(data.status, v1.NodeReady)
+	if cond == nil {
+		return "", true, false
+	}
+	return cond.Status, true, true
 }
 
 func (n *nodeHealthMap) set(name string, data *nodeHealthData) {
@@ -422,19 +441,41 @@ func NewNodeLifecycleController(ctx context.Context, opts ControllerOptions) (*C
 	nc.nodeLister = opts.NodeInformer.Lister()
 
 	logger.Info("Controller will reconcile labels")
+	// The handlers below only read the node name, so they use the informer
+	// cache objects directly instead of deep copying every Node event.
 	_, _ = opts.NodeInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: controllerutil.CreateAddNodeHandler(func(node *v1.Node) error {
+		AddFunc: func(obj interface{}) {
+			node, ok := obj.(*v1.Node)
+			if !ok {
+				utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type in Node add handler", "type", fmt.Sprintf("%T", obj))
+				return
+			}
 			nc.nodeUpdateQueue.Add(node.Name)
-			return nil
-		}),
-		UpdateFunc: controllerutil.CreateUpdateNodeHandler(func(_, newNode *v1.Node) error {
-			nc.nodeUpdateQueue.Add(newNode.Name)
-			return nil
-		}),
-		DeleteFunc: controllerutil.CreateDeleteNodeHandler(logger, func(node *v1.Node) error {
+		},
+		UpdateFunc: func(_, newObj interface{}) {
+			node, ok := newObj.(*v1.Node)
+			if !ok {
+				utilruntime.HandleErrorWithLogger(logger, nil, "Unexpected object type in Node update handler", "type", fmt.Sprintf("%T", newObj))
+				return
+			}
+			nc.nodeUpdateQueue.Add(node.Name)
+		},
+		DeleteFunc: func(obj interface{}) {
+			node, ok := obj.(*v1.Node)
+			if !ok {
+				tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+				if !ok {
+					utilruntime.HandleErrorWithLogger(logger, nil, "Received unexpected object in Node delete handler", "type", fmt.Sprintf("%T", obj))
+					return
+				}
+				node, ok = tombstone.Obj.(*v1.Node)
+				if !ok {
+					utilruntime.HandleErrorWithLogger(logger, nil, "DeletedFinalStateUnknown contained non-Node object", "type", fmt.Sprintf("%T", tombstone.Obj))
+					return
+				}
+			}
 			nc.nodesToRetry.Delete(node.Name)
-			return nil
-		}),
+		},
 	}, cache.HandlerOptions{Logger: &logger})
 
 	nc.leaseLister = opts.LeaseInformer.Lister()
@@ -571,6 +612,10 @@ func (nc *Controller) doNoScheduleTaintingPass(ctx context.Context, nodeName str
 			Key:    v1.TaintNodeUnschedulable,
 			Effect: v1.TaintEffectNoSchedule,
 		})
+	}
+	// Fast path: nothing is needed and the node has no taints at all.
+	if len(taints) == 0 && len(node.Spec.Taints) == 0 {
+		return nil
 	}
 
 	// Get exist taints of node.
@@ -724,7 +769,9 @@ func (nc *Controller) monitorNodeHealth(ctx context.Context) error {
 
 		var observedReadyCondition v1.NodeCondition
 		var currentReadyCondition *v1.NodeCondition
-		node := nodes[piece].DeepCopy()
+		// tryUpdateNodeHealth copies the node before mutating it, so the
+		// informer cache object can be used directly here.
+		node := nodes[piece]
 
 		if err := wait.PollImmediate(retrySleepTime, retrySleepTime*scheduler.NodeHealthUpdateRetry, func() (bool, error) {
 			var err error
@@ -850,7 +897,7 @@ func isNodeExcludedFromDisruptionChecks(node *v1.Node) bool {
 // tryUpdateNodeHealth checks a given node's conditions and tries to update it. Returns grace period to
 // which given node is entitled, state of current and last observed Ready Condition, and an error if it occurred.
 func (nc *Controller) tryUpdateNodeHealth(ctx context.Context, node *v1.Node) (time.Duration, v1.NodeCondition, *v1.NodeCondition, error) {
-	nodeHealth := nc.nodeHealthMap.getDeepCopy(node.Name)
+	nodeHealth := nc.nodeHealthMap.getCopy(node.Name)
 	defer func() {
 		nc.nodeHealthMap.set(node.Name, nodeHealth)
 	}()
@@ -1010,6 +1057,15 @@ func (nc *Controller) tryUpdateNodeHealth(ctx context.Context, node *v1.Node) (t
 		}
 
 		nowTimestamp := nc.now()
+		// The node may be shared with the informer cache, so make a private
+		// copy before mutating its conditions. Only Status.Conditions is
+		// modified below, so a shallow copy with a cloned conditions slice is
+		// sufficient.
+		oldConditions := node.Status.Conditions
+		nodeCopy := *node
+		nodeCopy.Status.Conditions = make([]v1.NodeCondition, len(oldConditions), len(oldConditions)+len(nodeConditionTypes))
+		copy(nodeCopy.Status.Conditions, oldConditions)
+		node = &nodeCopy
 		for _, nodeConditionType := range nodeConditionTypes {
 			_, currentCondition := controllerutil.GetNodeCondition(&node.Status, nodeConditionType)
 			if currentCondition == nil {
@@ -1037,7 +1093,10 @@ func (nc *Controller) tryUpdateNodeHealth(ctx context.Context, node *v1.Node) (t
 		_, currentReadyCondition = controllerutil.GetNodeCondition(&node.Status, v1.NodeReady)
 
 		if !apiequality.Semantic.DeepEqual(currentReadyCondition, &observedReadyCondition) {
-			if _, err := nc.kubeClient.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil {
+			// Patch only the conditions (with UID and ResourceVersion preconditions) so
+			// that fields which are not cached by the controller (for example status.images)
+			// are never overwritten while stale informer snapshots still conflict on newer heartbeats.
+			if err := patchNodeConditions(ctx, nc.kubeClient, node, oldConditions, node.Status.Conditions); err != nil {
 				logger.Error(err, "Error updating node", "node", klog.KObj(node))
 				return gracePeriod, observedReadyCondition, currentReadyCondition, err
 			}
@@ -1052,6 +1111,34 @@ func (nc *Controller) tryUpdateNodeHealth(ctx context.Context, node *v1.Node) (t
 	}
 
 	return gracePeriod, observedReadyCondition, currentReadyCondition, nil
+}
+
+// patchNodeConditions sends a strategic merge patch for the node status
+// subresource that only contains the difference between oldConditions and
+// newConditions, along with UID and ResourceVersion preconditions so stale
+// informer snapshots return 409 Conflict instead of overwriting newer heartbeats.
+func patchNodeConditions(ctx context.Context, c clientset.Interface, node *v1.Node, oldConditions, newConditions []v1.NodeCondition) error {
+	nodeName := node.Name
+	oldData, err := json.Marshal(&v1.Node{Status: v1.NodeStatus{Conditions: oldConditions}})
+	if err != nil {
+		return fmt.Errorf("failed to marshal old conditions for node %q: %w", nodeName, err)
+	}
+	newData, err := json.Marshal(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:             node.UID,
+			ResourceVersion: node.ResourceVersion,
+		},
+		Status: v1.NodeStatus{Conditions: newConditions},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to marshal new conditions for node %q: %w", nodeName, err)
+	}
+	patchBytes, err := strategicpatch.CreateTwoWayMergePatch(oldData, newData, v1.Node{})
+	if err != nil {
+		return fmt.Errorf("failed to create conditions patch for node %q: %w", nodeName, err)
+	}
+	_, err = c.CoreV1().Nodes().Patch(ctx, nodeName, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}, "status")
+	return err
 }
 
 func (nc *Controller) handleDisruption(ctx context.Context, zoneToNodeConditions map[string][]*v1.NodeCondition, nodes []*v1.Node) {
@@ -1119,7 +1206,7 @@ func (nc *Controller) handleDisruption(ctx context.Context, zoneToNodeConditions
 			// When exiting disruption mode update probe timestamps on all Nodes.
 			now := nc.now()
 			for i := range nodes {
-				v := nc.nodeHealthMap.getDeepCopy(nodes[i].Name)
+				v := nc.nodeHealthMap.getCopy(nodes[i].Name)
 				v.probeTimestamp = now
 				v.readyTransitionTimestamp = now
 				nc.nodeHealthMap.set(nodes[i].Name, v)
@@ -1189,8 +1276,8 @@ func (nc *Controller) processPod(ctx context.Context, podItem podUpdateItem) {
 
 	nodeName := pod.Spec.NodeName
 
-	nodeHealth := nc.nodeHealthMap.getDeepCopy(nodeName)
-	if nodeHealth == nil {
+	readyStatus, haveHealth, haveReady := nc.nodeHealthMap.getReadyConditionStatus(nodeName)
+	if !haveHealth {
 		// Node data is not gathered yet or node has been removed in the meantime.
 		return
 	}
@@ -1202,8 +1289,7 @@ func (nc *Controller) processPod(ctx context.Context, podItem podUpdateItem) {
 		return
 	}
 
-	_, currentReadyCondition := controllerutil.GetNodeCondition(nodeHealth.status, v1.NodeReady)
-	if currentReadyCondition == nil {
+	if !haveReady {
 		// Lack of NodeReady condition may only happen after node addition (or if it will be maliciously deleted).
 		// In both cases, the pod will be handled correctly (evicted if needed) during processing
 		// of the next node update event.
@@ -1211,7 +1297,7 @@ func (nc *Controller) processPod(ctx context.Context, podItem podUpdateItem) {
 	}
 
 	pods := []*v1.Pod{pod}
-	if currentReadyCondition.Status != v1.ConditionTrue {
+	if readyStatus != v1.ConditionTrue {
 		if err := controllerutil.MarkPodsNotReady(ctx, nc.kubeClient, nc.recorder, pods, nodeName); err != nil {
 			logger.Info("Unable to mark pod NotReady on node", "pod", klog.KRef(podItem.namespace, podItem.name), "node", klog.KRef("", nodeName), "err", err)
 			nc.podUpdateQueue.AddRateLimited(podItem)
