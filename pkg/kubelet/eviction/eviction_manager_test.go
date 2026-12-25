@@ -3640,3 +3640,24 @@ func TestLocalStorageCapacityIsolationWithDRA(t *testing.T) {
 		})
 	}
 }
+
+func TestSynchronizeRetriesUnsupportedSplitFilesystem(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeletSeparateDiskGC, false)
+
+	manager := &managerImpl{
+		config: Config{Thresholds: []evictionapi.Threshold{{Signal: evictionapi.SignalMemoryAvailable}}},
+	}
+	diskInfo := &mockDiskInfoProvider{dedicatedImageFs: ptr.To(true), dedicatedContainerFs: ptr.To(true)}
+	activePods := func() []*v1.Pod { return nil }
+
+	for i := 0; i < 2; i++ {
+		_, err := manager.synchronize(tCtx, diskInfo, activePods)
+		if err == nil || err.Error() != "KubeletSeparateDiskGC is turned off but we still have a split filesystem" {
+			t.Fatalf("synchronize attempt %d: expected split filesystem error, got %v", i+1, err)
+		}
+		if manager.dedicatedImageFs != nil {
+			t.Fatalf("synchronize attempt %d: filesystem detection marked complete after an error", i+1)
+		}
+	}
+}
