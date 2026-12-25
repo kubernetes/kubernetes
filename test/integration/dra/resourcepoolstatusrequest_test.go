@@ -350,7 +350,7 @@ func testPartitionSummary(tCtx ktesting.TContext) {
 			Devices: []resourceapi.Device{
 				partitionDevice("full-0", "Full", "80Gi"),
 				partitionDevice("half-0", "Half", "40Gi"),
-				partitionDevice("half-1", "Half", "40Gi"),
+				partitionDevice("half-1", "Half", "42949672960"),
 			},
 		},
 	}

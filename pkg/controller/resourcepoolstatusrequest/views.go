@@ -487,7 +487,9 @@ func consumesCountersKey(cost []resourcev1.DeviceCounterConsumption) string {
 		for _, name := range names {
 			q := cc.Counters[name]
 			quantity := ptr.Deref(q.Value, resource.Quantity{})
-			parts = append(parts, cc.CounterSet+"/"+name+"="+quantity.String())
+			quantity.Format = resource.DecimalSI
+			number, suffix := quantity.CanonicalizeBytes(nil)
+			parts = append(parts, cc.CounterSet+"/"+name+"="+string(number)+string(suffix))
 		}
 	}
 	sort.Strings(parts)
