@@ -59,6 +59,10 @@ var (
 		--port and the exposed resource has multiple ports, all will be re-used by the new service. Also if no
 		labels are specified, the new service will re-use the labels from the resource it exposes.
 
+		When the resource is read from a file with -f, the service is created in the namespace given by --namespace
+		or the current context, not the namespace set in the file. With --dry-run=client, the printed service has no
+		namespace unless --namespace is given. Pass --namespace to create the service in the resource's namespace.
+
 		Possible resources include (case insensitive):
 
 		`) + exposeResources)
@@ -69,6 +73,10 @@ var (
 
 		# Create a service for a replication controller identified by type and name specified in "nginx-controller.yaml", which serves on port 80 and connects to the containers on port 8000
 		kubectl expose -f nginx-controller.yaml --port=80 --target-port=8000
+
+		# Create a service for a deployment in "web.yaml" whose metadata.namespace is team-a
+		# (without -n, the service is created in the current namespace, not team-a)
+		kubectl expose -f web.yaml -n team-a --port=80 --target-port=8080
 
 		# Create a service for a pod valid-pod, which serves on port 444 with the name "frontend"
 		kubectl expose pod valid-pod --port=444 --name=frontend
