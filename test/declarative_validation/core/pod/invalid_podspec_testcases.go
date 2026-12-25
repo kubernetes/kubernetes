@@ -66,6 +66,13 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID:     "nodeName_invalid",
+			Tweaks: []podtest.Tweak{podtest.SetNodeName("Invalid_Node")},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("nodeName"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }
