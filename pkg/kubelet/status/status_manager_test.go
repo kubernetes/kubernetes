@@ -3974,6 +3974,7 @@ func TestPodDeferredResizeDurationSeconds(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
 			metrics.PodDeferredResizeDurationSeconds.Reset()
 			manager := newTestManager(&fake.Clientset{})
 			pod := &v1.Pod{
@@ -4006,7 +4007,7 @@ func TestPodDeferredResizeDurationSeconds(t *testing.T) {
 			case "delete":
 				manager.deletePodStatus(tc.podUID)
 			case "orphan":
-				manager.RemoveOrphanedStatuses(klog.Background(), map[types.UID]bool{})
+				manager.RemoveOrphanedStatuses(logger, map[types.UID]bool{})
 			}
 
 			count, err := testutil.GetHistogramMetricCount(
