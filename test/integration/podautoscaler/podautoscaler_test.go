@@ -18,15 +18,21 @@ package podautoscaler
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/ktesting"
+	clienttesting "k8s.io/client-go/testing"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	"k8s.io/kubernetes/pkg/features"
@@ -171,6 +177,98 @@ func TestHPAScaleToZero(t *testing.T) {
 	}
 	if !foundScaledToZero {
 		t.Fatal("Phase 3: ScaledToZero condition not found on HPA status")
+	}
+}
+
+// TestHPAScaleToZeroInterrupted verifies that a workload is scaled up from zero again when the
+// reconciliation that scaled it to zero was interrupted.
+func TestHPAScaleToZeroInterrupted(t *testing.T) {
+	testCases := []struct {
+		name string
+		// concurrentUpdate updates the HPA while it is being reconciled.
+		concurrentUpdate bool
+		// stopController stops the controller right after it scaled the workload to zero.
+		stopController bool
+	}{
+		{name: "concurrent HPA update", concurrentUpdate: true},
+		{name: "controller stopped after scaling", stopController: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.HPAScaleToZero, true)
+
+			server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+			t.Cleanup(server.TearDownFn)
+			tCtx := ktesting.Init(t).WithRESTConfig(server.ClientConfig)
+
+			clients, metricValue := createClients(tCtx)
+			ns := createTestNamespace(tCtx)
+
+			// The controller gets the metrics after reading the HPA and before updating its status.
+			var updateHPA atomic.Bool
+			clients.externalMetrics.PrependReactor("list", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+				current := metricValue.Load().(resource.Quantity)
+				if current.IsZero() && updateHPA.CompareAndSwap(true, false) {
+					patch := []byte(`{"metadata":{"annotations":{"updated":"true"}}}`)
+					if _, err := tCtx.Client().AutoscalingV2().HorizontalPodAutoscalers(ns.Name).Patch(tCtx, hpaName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+						t.Errorf("Failed to update HPA: %v", err)
+					}
+				}
+				return false, nil, nil
+			})
+
+			controllerCtx := tCtx.WithCancel()
+			controllerClients := clients
+			if tc.stopController {
+				controllerClients.scale = &scaledToZeroNotifier{
+					ScalesGetter: clients.scale,
+					notify:       func() { controllerCtx.Cancel("scaled to zero") },
+				}
+			}
+			metricValue.Store(resource.MustParse("500"))
+			startHPAControllerAndWaitForCaches(controllerCtx, controllerClients)
+
+			deployment := createDeployment(tCtx, ns.Name, 1)
+			createHPA(tCtx, deployment, autoscalingv2.MetricSpec{
+				Type: autoscalingv2.ExternalMetricSourceType,
+				External: &autoscalingv2.ExternalMetricSource{
+					Metric: autoscalingv2.MetricIdentifier{Name: externalMetricName},
+					Target: autoscalingv2.MetricTarget{
+						Type:         autoscalingv2.AverageValueMetricType,
+						AverageValue: new(resource.MustParse("100")),
+					},
+				},
+			}, withHPAMinMaxReplicas(0, 10), withHPABehavior(&autoscalingv2.HorizontalPodAutoscalerBehavior{
+				// Scale to zero in the first reconciliation that gets the new metric value.
+				ScaleDown: &autoscalingv2.HPAScalingRules{StabilizationWindowSeconds: ptr.To[int32](0)},
+			}))
+			if err := waitForDeploymentCondition(tCtx, deployment, atLeastReplicas(5)); err != nil {
+				t.Fatalf("HPA did not scale up: %v", err)
+			}
+
+			updateHPA.Store(tc.concurrentUpdate)
+			metricValue.Store(resource.MustParse("0"))
+			if err := waitForDeploymentCondition(tCtx, deployment, equalReplicas(0)); err != nil {
+				t.Fatalf("HPA did not scale to zero: %v", err)
+			}
+			if updateHPA.Load() {
+				t.Fatal("HPA was not updated during the reconciliation")
+			}
+
+			metricValue.Store(resource.MustParse("500"))
+			if tc.stopController {
+				select {
+				case <-controllerCtx.Done():
+				case <-time.After(wait.ForeverTestTimeout):
+					t.Fatal("Controller was not stopped")
+				}
+				startHPAControllerAndWaitForCaches(tCtx, clients)
+			}
+			if err := waitForDeploymentCondition(tCtx, deployment, atLeastReplicas(1)); err != nil {
+				t.Fatalf("HPA did not scale up from zero: %v", err)
+			}
+		})
 	}
 }
 

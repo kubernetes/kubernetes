@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"sync"
 	"time"
 
@@ -910,6 +911,11 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 	hasObjectOrExtMetrics := hasObjectOrExternalMetrics(hpa)
 	scaledToZeroCondition := scaleToZeroFeatureEnabled && getScaledToZeroConditionStatus(hpa)
 	canScaleFromZero := scaledToZeroCondition && hasObjectOrExtMetrics
+	if scaledToZeroCondition {
+		// Resolve the outcome of an interrupted scale to zero. A condition left behind on a running
+		// workload would also override a later manual scale to zero.
+		setScaledToZeroCondition(hpa, currentReplicas == 0)
+	}
 
 	needsMetricComputation := true
 
@@ -990,6 +996,18 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		rescale = desiredReplicas != currentReplicas
 	}
 	if rescale {
+		scalingToZero := scaleToZeroFeatureEnabled && currentReplicas > 0 && desiredReplicas == 0 && minReplicas == 0 && hasObjectOrExtMetrics
+		if scalingToZero {
+			// The condition is the only thing that tells this apart from a manual scale to zero, which
+			// disables autoscaling. Persist it before scaling, otherwise the workload stays at zero
+			// when the status update after scaling fails or never happens.
+			setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionUnknown, "ScalingToZero", "the HPA controller is scaling the workload to zero")
+			if err := a.updateStatus(ctx, hpa); err != nil {
+				return fmt.Errorf("failed to record scaling %s to zero: %w", reference, err)
+			}
+			hpaStatusOriginal = hpa.Status.DeepCopy()
+		}
+
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			// On each retry, set the desired replicas on the scale object.
 			// A deep copy is not needed here as the 'scale' object was read
@@ -1020,6 +1038,10 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 			// This block executes if retries were exhausted or a non-conflict error occurred.
 			a.eventRecorder.Eventf(hpa, v1.EventTypeWarning, "FailedRescale", "New size: %d; reason: %s; error: %v", desiredReplicas, rescaleReason, err.Error())
 			setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionFalse, "FailedUpdateScale", "the HPA controller was unable to update the target scale: %v", err)
+			// After other errors, like a timeout, the workload may have been scaled nevertheless.
+			if scalingToZero && isRejected(err) {
+				setScaledToZeroCondition(hpa, false)
+			}
 			a.setCurrentReplicasAndMetricsInStatus(hpa, currentReplicas, metricStatuses)
 			if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
 				utilruntime.HandleError(err)
@@ -1039,11 +1061,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 
 		// Set ScaledToZero condition on every rescale so the condition is never stale.
 		if scaleToZeroFeatureEnabled {
-			if currentReplicas > 0 && desiredReplicas == 0 && minReplicas == 0 && hasObjectOrExtMetrics {
-				setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionTrue, "ScaledToZero", "the HPA controller scaled the workload to zero")
-			} else {
-				setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionFalse, "NotScaledToZero", "the HPA controller did not scale the workload to zero")
-			}
+			setScaledToZeroCondition(hpa, scalingToZero)
 		} else {
 			removeCondition(hpa, autoscalingv2.ScaledToZero)
 		}
@@ -1566,6 +1584,8 @@ func (a *HorizontalController) updateStatus(ctx context.Context, hpa *autoscalin
 		horizontalGroupResource,
 		updatedHPA.ResourceVersion,
 	)
+	// Allow another status update during the same reconciliation.
+	hpa.ResourceVersion = updatedHPA.ResourceVersion
 	logger := klog.FromContext(ctx)
 	logger.V(2).Info("Successfully updated status", "HPA", klog.KObj(hpa))
 	return nil
@@ -1617,14 +1637,34 @@ func hasObjectOrExternalMetrics(hpa *autoscalingv2.HorizontalPodAutoscaler) bool
 	return false
 }
 
-// getScaledToZeroConditionStatus returns true if the ScaledToZero condition exists and is True.
+// getScaledToZeroConditionStatus returns true if the ScaledToZero condition exists and is True, or
+// Unknown because the controller was interrupted while scaling the workload to zero.
 func getScaledToZeroConditionStatus(hpa *autoscalingv2.HorizontalPodAutoscaler) bool {
 	for _, condition := range hpa.Status.Conditions {
 		if condition.Type == autoscalingv2.ScaledToZero {
-			return condition.Status == v1.ConditionTrue
+			return condition.Status == v1.ConditionTrue || condition.Status == v1.ConditionUnknown
 		}
 	}
 	return false
+}
+
+func setScaledToZeroCondition(hpa *autoscalingv2.HorizontalPodAutoscaler, scaledToZero bool) {
+	if scaledToZero {
+		setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionTrue, "ScaledToZero", "the HPA controller scaled the workload to zero")
+	} else {
+		setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionFalse, "NotScaledToZero", "the HPA controller did not scale the workload to zero")
+	}
+}
+
+// isRejected returns true if the API server refused the request, so that it had no effect. That isn't
+// certain for a conflict, which can also be caused by an earlier attempt whose response was lost.
+func isRejected(err error) bool {
+	var status k8serrors.APIStatus
+	if k8serrors.IsConflict(err) || !errors.As(err, &status) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError
 }
 
 // setConditionInList sets the specific condition type on the given HPA to the specified value with the given
