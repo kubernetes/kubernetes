@@ -27,6 +27,7 @@ import (
 
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -106,6 +107,28 @@ var (
 	otherNamespaceClaim      = makeClaim(testPodName+"-"+podResourceClaimName, otherNamespace, nil)
 	template                 = makeTemplate(templateName, testNamespace, nil)
 	templateWithAdminAccess  = makeTemplate(templateName, testNamespace, new(true))
+
+	podWithDeletedPodGroupClaim = func() *v1.Pod {
+		pod := testPodWithPodGroupResource.DeepCopy()
+		pod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{
+			{Name: podResourceClaimName, ResourceClaimName: new("deleted")},
+		}
+		return pod
+	}()
+	podGroupWithDeletedClaim = func() *schedulingapi.PodGroup {
+		podGroup := testPodGroupWithResource.DeepCopy()
+		podGroup.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{
+			{Name: podResourceClaimName, ResourceClaimName: new("deleted")},
+		}
+		return podGroup
+	}()
+	podGroupWithNewClaim = func() *schedulingapi.PodGroup {
+		podGroup := testPodGroupWithResource.DeepCopy()
+		podGroup.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{
+			{Name: podResourceClaimName, ResourceClaimName: &templatedTestPodGroupClaim.Name},
+		}
+		return podGroup
+	}()
 
 	testPodWithNodeName = func() *v1.Pod {
 		pod := testPodWithResource.DeepCopy()
@@ -203,21 +226,25 @@ func TestCreateClaimDoesNotMutateTemplate(t *testing.T) {
 }
 func testSyncHandler(tCtx ktesting.TContext) {
 	tests := []struct {
-		name                     string
-		key                      string
-		featureCombinations      []controllerFeatures
-		claims                   []*resourceapi.ResourceClaim
-		claimsInCache            []*resourceapi.ResourceClaim
-		pods                     []*v1.Pod
-		podsLater                []*v1.Pod
-		claimsLater              []*resourceapi.ResourceClaim
-		podGroups                []*schedulingapi.PodGroup
-		templates                []*resourceapi.ResourceClaimTemplate
-		expectedClaims           []resourceapi.ResourceClaim
-		expectedStatuses         map[string][]v1.PodResourceClaimStatus
-		expectedPodGroupStatuses map[string][]schedulingapi.PodGroupResourceClaimStatus
-		expectedError            string
-		expectedMetrics          claimCreateMetrics
+		name                string
+		key                 string
+		featureCombinations []controllerFeatures
+		claims              []*resourceapi.ResourceClaim
+		claimsInCache       []*resourceapi.ResourceClaim
+		pods                []*v1.Pod
+		podsLater           []*v1.Pod
+		claimsLater         []*resourceapi.ResourceClaim
+		podGroups           []*schedulingapi.PodGroup
+		templates           []*resourceapi.ResourceClaimTemplate
+		expectedClaims      []resourceapi.ResourceClaim
+		expectedStatuses    map[string][]v1.PodResourceClaimStatus
+		// expectedAppliedClaimStatuses are the names of the claim statuses in the
+		// only status apply. The fake client doesn't know that the controller owns
+		// the initial statuses, so it wouldn't remove those which are not applied.
+		expectedAppliedClaimStatuses []string
+		expectedPodGroupStatuses     map[string][]schedulingapi.PodGroupResourceClaimStatus
+		expectedError                string
+		expectedMetrics              claimCreateMetrics
 	}{
 		{
 			name:           "create",
@@ -1077,9 +1104,62 @@ func testSyncHandler(tCtx ktesting.TContext) {
 				*makeClaim("claimA-object", testNamespace, makeOwnerReference(testPod, true)),
 				*makeTemplatedClaim("claimB", testPodName+"-claimB-", testNamespace, 1, makeOwnerReference(testPod, true), nil),
 			},
+			expectedAppliedClaimStatuses: []string{"claimA", "claimB"},
 			expectedMetrics: claimCreateMetrics{
 				claimCreateMetricLabels{status: "success", adminAccess: "false", ownerKind: "Pod"}: 1,
 			},
+		},
+		{
+			name:                "recreate-one-of-multiple-for-podgroup",
+			featureCombinations: workloadResourceClaimsEnabled,
+			podGroups: func() []*schedulingapi.PodGroup {
+				podGroup := makePodGroup(testPodGroupName, testNamespace, testPodGroupUID,
+					*makePodGroupResourceClaim("claimA", templateName),
+					*makePodGroupResourceClaim("claimB", templateName),
+				)
+				podGroup.Status.ResourceClaimStatuses = []schedulingapi.PodGroupResourceClaimStatus{
+					{Name: "claimA", ResourceClaimName: new("claimA-object")},
+					{Name: "claimB", ResourceClaimName: new("deleted")},
+				}
+				return []*schedulingapi.PodGroup{podGroup}
+			}(),
+			templates: []*resourceapi.ResourceClaimTemplate{template},
+			claims: []*resourceapi.ResourceClaim{
+				makeClaim("claimA-object", testNamespace, makeOwnerReference(testPodGroup, true)),
+			},
+			key: testPodGroupKey,
+			expectedPodGroupStatuses: map[string][]schedulingapi.PodGroupResourceClaimStatus{
+				testPodGroupName: {
+					{Name: "claimA", ResourceClaimName: new("claimA-object")},
+					{Name: "claimB", ResourceClaimName: new("test-podgroup-claimB--1")},
+				},
+			},
+			expectedAppliedClaimStatuses: []string{"claimA", "claimB"},
+			expectedClaims: []resourceapi.ResourceClaim{
+				*makeClaim("claimA-object", testNamespace, makeOwnerReference(testPodGroup, true)),
+				*makeTemplatedClaim("claimB", testPodGroupName+"-claimB-", testNamespace, 1, makeOwnerReference(testPodGroup, true), nil),
+			},
+			expectedMetrics: claimCreateMetrics{
+				claimCreateMetricLabels{status: "success", adminAccess: "false", ownerGroup: "scheduling.k8s.io", ownerKind: "PodGroup"}: 1,
+			},
+		},
+		{
+			name:                "pod-with-replaced-podgroup-claim",
+			featureCombinations: workloadResourceClaimsEnabled,
+			pods:                []*v1.Pod{podWithDeletedPodGroupClaim},
+			podGroups:           []*schedulingapi.PodGroup{podGroupWithNewClaim},
+			claims:              []*resourceapi.ResourceClaim{templatedTestPodGroupClaim},
+			key:                 testPodKey,
+			expectedStatuses: map[string][]v1.PodResourceClaimStatus{
+				testPodName: {
+					{Name: podResourceClaimName, ResourceClaimName: &templatedTestPodGroupClaim.Name},
+				},
+			},
+			expectedPodGroupStatuses: map[string][]schedulingapi.PodGroupResourceClaimStatus{
+				testPodGroupName: podGroupWithNewClaim.Status.ResourceClaimStatuses,
+			},
+			expectedClaims:  []resourceapi.ResourceClaim{*templatedTestPodGroupClaim},
+			expectedMetrics: claimCreateMetrics{},
 		},
 	}
 
@@ -1110,7 +1190,7 @@ func testSyncHandler(tCtx ktesting.TContext) {
 				}
 			}
 			var appliedPatches []string
-			fakeKubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (handled bool, ret runtime.Object, err error) {
+			fakeKubeClient.PrependReactor("patch", "*", func(action k8stesting.Action) (handled bool, ret runtime.Object, err error) {
 				patchAction := action.(k8stesting.PatchAction)
 				if patchAction.GetSubresource() == "status" {
 					appliedPatches = append(appliedPatches, string(patchAction.GetPatch()))
@@ -1175,10 +1255,11 @@ func testSyncHandler(tCtx ktesting.TContext) {
 			}
 			// keep going to check other side effects
 
-			if tc.name == "flapping-resourceclaim-statuses" {
-				assert.Len(tCtx, appliedPatches, 1, "should have applied status once")
-				assert.Contains(tCtx, appliedPatches[0], `"name":"claimA"`, "patch should contain claimA")
-				assert.Contains(tCtx, appliedPatches[0], `"name":"claimB"`, "patch should contain claimB")
+			if len(tc.expectedAppliedClaimStatuses) > 0 {
+				require.Len(tCtx, appliedPatches, 1, "should have applied status once")
+				for _, name := range tc.expectedAppliedClaimStatuses {
+					assert.Contains(tCtx, appliedPatches[0], fmt.Sprintf(`"name":%q`, name), "patch should contain all claims")
+				}
 			}
 
 			claims, err := fakeKubeClient.ResourceV1().ResourceClaims("").List(tCtx, metav1.ListOptions{})
@@ -1648,6 +1729,31 @@ func testEventHandlers(tCtx ktesting.TContext) {
 				testPodKey + "-1",
 				testPodKey + "-2",
 			},
+			expectedIndexedPodsByResourceClaimTemplate: []string{testNamespace + "/" + templateName},
+		},
+		"podgroup-claim-replaced": {
+			featureCombinations: workloadResourceClaimsEnabled,
+			initialObjects:      []runtime.Object{podGroupWithDeletedClaim, podWithDeletedPodGroupClaim, templatedTestPodGroupClaim},
+			updateObjects:       []object{podGroupWithNewClaim},
+			expectedKeys:        []string{testPodKey},
+			expectedMetrics: map[controllermetrics.NumResourceClaimLabels]float64{
+				{Allocated: "false", AdminAccess: "false", Source: "resource_claim_template"}: 1,
+			},
+			expectedIndexedPodsByResourceClaimTemplate: []string{testNamespace + "/" + templateName},
+		},
+		"podgroup-claim-not-replaced-yet": {
+			featureCombinations: workloadResourceClaimsEnabled,
+			initialObjects:      []runtime.Object{podWithDeletedPodGroupClaim},
+			createObjects:       []object{podGroupWithDeletedClaim},
+			// Syncing the pod must wait for the PodGroup.
+			expectedKeys: []string{testPodGroupKey},
+			expectedIndexedPodsByResourceClaimTemplate: []string{testNamespace + "/" + templateName},
+		},
+		"podgroup-claim-replaced-feature-disabled": {
+			featureCombinations: workloadResourceClaimsDisabledGenericWorkloadEnabled,
+			initialObjects:      []runtime.Object{podGroupWithNewClaim},
+			createObjects:       []object{podWithDeletedPodGroupClaim},
+			expectedKeys:        []string{},
 			expectedIndexedPodsByResourceClaimTemplate: []string{testNamespace + "/" + templateName},
 		},
 		"podgroup-claim-status-update-feature-disabled": {
