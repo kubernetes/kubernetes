@@ -48,7 +48,6 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/klog/v2/ktesting/init"
 	pvtesting "k8s.io/kubernetes/pkg/controller/volume/persistentvolume/testing"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 )
 
 // Allow informer caches to observe API updates on slower CI nodes.
@@ -190,7 +189,6 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 	binder, err := NewVolumeBinder(
 		logger,
 		client,
-		feature.Features{},
 		podInformer,
 		nodeInformer,
 		csiNodeInformer,
@@ -2473,7 +2471,6 @@ func TestVolumeBindingClose(t *testing.T) {
 	binder, err := NewVolumeBinder(
 		logger,
 		client,
-		feature.Features{},
 		factory.Core().V1().Pods(),
 		factory.Core().V1().Nodes(),
 		factory.Storage().V1().CSINodes(),
@@ -2535,7 +2532,6 @@ func TestNewVolumeBinderPartialInitCleanup(t *testing.T) {
 			binder, err := NewVolumeBinder(
 				logger,
 				client,
-				feature.Features{},
 				factory.Core().V1().Pods(),
 				factory.Core().V1().Nodes(),
 				factory.Storage().V1().CSINodes(),

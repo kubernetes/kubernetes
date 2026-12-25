@@ -17,108 +17,12 @@ limitations under the License.
 package persistentvolume
 
 import (
-	"reflect"
 	"testing"
-
-	"github.com/google/go-cmp/cmp"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
-	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/utils/ptr"
 )
-
-func TestDropDisabledFields(t *testing.T) {
-	vacName := ptr.To("vac")
-
-	tests := map[string]struct {
-		oldSpec       *api.PersistentVolumeSpec
-		newSpec       *api.PersistentVolumeSpec
-		expectOldSpec *api.PersistentVolumeSpec
-		expectNewSpec *api.PersistentVolumeSpec
-		vacEnabled    bool
-	}{
-		"disabled vac clears volume attributes class name": {
-			vacEnabled:    false,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(nil),
-			oldSpec:       nil,
-			expectOldSpec: nil,
-		},
-		"enabled vac preserve volume attributes class name": {
-			vacEnabled:    true,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       nil,
-			expectOldSpec: nil,
-		},
-		"enabled vac preserve volume attributes class name when both old and new have it": {
-			vacEnabled:    true,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       specWithVACName(vacName),
-			expectOldSpec: specWithVACName(vacName),
-		},
-		"disabled vac old pv had volume attributes class name": {
-			vacEnabled:    false,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       specWithVACName(vacName),
-			expectOldSpec: specWithVACName(vacName),
-		},
-		"enabled vac preserves volume attributes class name when old pv did not had it": {
-			vacEnabled:    true,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       specWithVACName(nil),
-			expectOldSpec: specWithVACName(nil),
-		},
-		"disabled vac neither new pv nor old pv had volume attributes class name": {
-			vacEnabled:    false,
-			newSpec:       specWithVACName(nil),
-			expectNewSpec: specWithVACName(nil),
-			oldSpec:       specWithVACName(nil),
-			expectOldSpec: specWithVACName(nil),
-		},
-	}
-
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			if !tc.vacEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.vacEnabled)
-
-			DropDisabledSpecFields(tc.newSpec, tc.oldSpec)
-			if !reflect.DeepEqual(tc.newSpec, tc.expectNewSpec) {
-				t.Error(cmp.Diff(tc.newSpec, tc.expectNewSpec))
-			}
-			if !reflect.DeepEqual(tc.oldSpec, tc.expectOldSpec) {
-				t.Error(cmp.Diff(tc.oldSpec, tc.expectOldSpec))
-			}
-		})
-	}
-}
-
-func specWithVACName(vacName *string) *api.PersistentVolumeSpec {
-	pvSpec := &api.PersistentVolumeSpec{
-		PersistentVolumeSource: api.PersistentVolumeSource{
-			CSI: &api.CSIPersistentVolumeSource{
-				Driver:       "com.google.gcepd",
-				VolumeHandle: "foobar",
-			},
-		},
-	}
-
-	if vacName != nil {
-		pvSpec.VolumeAttributesClassName = vacName
-	}
-	return pvSpec
-}
 
 func TestWarnings(t *testing.T) {
 	testcases := []struct {
