@@ -251,7 +251,8 @@ func getJobFromTemplate2(cj *batchv1.CronJob, scheduledTime time.Time) (*batchv1
 		return nil, err
 	}
 	// Append job creation timestamp to the cronJob annotations. The time will be in RFC3339 form.
-	annotations[batchv1.CronJobScheduledTimestampAnnotation] = scheduledTime.In(timeZoneLocation).Format(time.RFC3339)
+	scheduledTimestamp := scheduledTime.In(timeZoneLocation).Format(time.RFC3339)
+	annotations[batchv1.CronJobScheduledTimestampAnnotation] = scheduledTimestamp
 
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
@@ -263,6 +264,7 @@ func getJobFromTemplate2(cj *batchv1.CronJob, scheduledTime time.Time) (*batchv1
 		},
 	}
 	cj.Spec.JobTemplate.Spec.DeepCopyInto(&job.Spec)
+	metav1.SetMetaDataAnnotation(&job.Spec.Template.ObjectMeta, batchv1.CronJobScheduledTimestampAnnotation, scheduledTimestamp)
 	return job, nil
 }
 
