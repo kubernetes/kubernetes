@@ -1702,11 +1702,13 @@ func Test_isSchedulableAfterAssignedPodScaleDown(t *testing.T) {
 
 func Test_isSchedulableAfterNodeChange(t *testing.T) {
 	testcases := map[string]struct {
-		pod            *v1.Pod
-		oldObj, newObj interface{}
-		features       plfeature.Features
-		expectedHint   fwk.QueueingHint
-		expectedErr    bool
+		pod                   *v1.Pod
+		oldObj, newObj        interface{}
+		features              plfeature.Features
+		ignoredResources      []string
+		ignoredResourceGroups []string
+		expectedHint          fwk.QueueingHint
+		expectedErr           bool
 	}{
 		"backoff-wrong-new-object": {
 			pod:          &v1.Pod{},
@@ -1939,12 +1941,100 @@ func Test_isSchedulableAfterNodeChange(t *testing.T) {
 			features:     plfeature.Features{EnableDRANodeAllocatableResources: true},
 			expectedHint: fwk.Queue,
 		},
+		"queue-on-node-add-with-enough-cpu-when-extended-resource-is-ignored": {
+			pod: newResourcePod(framework.Resource{
+				MilliCPU:        1000,
+				ScalarResources: map[v1.ResourceName]int64{extendedResourceA: 1},
+			}),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "2",
+			}).Obj(),
+			ignoredResources: []string{string(extendedResourceA)},
+			expectedHint:     fwk.Queue,
+		},
+		"queue-on-node-add-with-enough-cpu-when-extended-resource-group-is-ignored": {
+			pod: newResourcePod(framework.Resource{
+				MilliCPU:        1000,
+				ScalarResources: map[v1.ResourceName]int64{extendedResourceA: 1},
+			}),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "2",
+			}).Obj(),
+			ignoredResourceGroups: []string{"example.com"},
+			expectedHint:          fwk.Queue,
+		},
+		"queue-on-node-cpu-increase-when-extended-resource-is-ignored": {
+			pod: newResourcePod(framework.Resource{
+				MilliCPU:        1000,
+				ScalarResources: map[v1.ResourceName]int64{extendedResourceA: 1},
+			}),
+			oldObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "500m",
+			}).Obj(),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "2",
+			}).Obj(),
+			ignoredResources: []string{string(extendedResourceA)},
+			expectedHint:     fwk.Queue,
+		},
+		"skip-queue-on-node-add-without-enough-cpu-when-extended-resource-is-ignored": {
+			pod: newResourcePod(framework.Resource{
+				MilliCPU:        1000,
+				ScalarResources: map[v1.ResourceName]int64{extendedResourceA: 1},
+			}),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "500m",
+			}).Obj(),
+			ignoredResources: []string{string(extendedResourceA)},
+			expectedHint:     fwk.QueueSkip,
+		},
+		"skip-queue-on-node-add-missing-non-ignored-extended-resource": {
+			pod: newResourcePod(framework.Resource{
+				MilliCPU:        1000,
+				ScalarResources: map[v1.ResourceName]int64{extendedResourceA: 1, extendedResourceB: 1},
+			}),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "2",
+			}).Obj(),
+			ignoredResources: []string{string(extendedResourceA)},
+			expectedHint:     fwk.QueueSkip,
+		},
+		"skip-queue-on-node-add-missing-kubernetes-io-resource-in-ignored-group": {
+			pod: newResourcePod(framework.Resource{
+				MilliCPU:        1000,
+				ScalarResources: map[v1.ResourceName]int64{kubernetesIOResourceA: 1},
+			}),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "2",
+			}).Obj(),
+			ignoredResourceGroups: []string{"kubernetes.io"},
+			expectedHint:          fwk.QueueSkip,
+		},
+		"queue-nominated-pod-when-nominated-node-cpu-decreases-with-ignored-extended-resource": {
+			pod: st.MakePod().Name("p").Req(map[v1.ResourceName]string{
+				v1.ResourceCPU:    "1",
+				extendedResourceA: "1",
+			}).NominatedNodeName("node-a").Obj(),
+			oldObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "2",
+			}).Obj(),
+			newObj: st.MakeNode().Name("node-a").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU: "500m",
+			}).Obj(),
+			ignoredResources: []string{string(extendedResourceA)},
+			expectedHint:     fwk.Queue,
+		},
 	}
 
 	for name, tc := range testcases {
 		t.Run(name, func(t *testing.T) {
 			logger, ctx := ktesting.NewTestContext(t)
-			p, err := NewFit(ctx, &config.NodeResourcesFitArgs{ScoringStrategy: defaultScoringStrategy}, nil, tc.features)
+			args := &config.NodeResourcesFitArgs{
+				ScoringStrategy:       defaultScoringStrategy,
+				IgnoredResources:      tc.ignoredResources,
+				IgnoredResourceGroups: tc.ignoredResourceGroups,
+			}
+			p, err := NewFit(ctx, args, nil, tc.features)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2177,7 +2267,7 @@ func TestFitsEmptyNode(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			if got := fitsEmptyNode(tc.pod, tc.node, nil, ResourceRequestsOptions{EnablePodLevelResources: tc.podLevelResourcesEnabled}); got != tc.expected {
+			if got := (&Fit{}).fitsEmptyNode(tc.pod, tc.node, nil, ResourceRequestsOptions{EnablePodLevelResources: tc.podLevelResourcesEnabled}); got != tc.expected {
 				t.Errorf("expected: %v, got: %v", tc.expected, got)
 			}
 		})

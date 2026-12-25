@@ -477,7 +477,7 @@ func (f *Fit) isSchedulableAfterNodeChange(logger klog.Logger, pod *v1.Pod, oldO
 	}
 
 	// The node's allocatable is insufficient for the pod regardless of what else runs on it.
-	if !fitsEmptyNode(pod, modifiedNode, draManager, opts) {
+	if !f.fitsEmptyNode(pod, modifiedNode, draManager, opts) {
 		// Check if the pod's nominated node just transitioned from "fitting" to "not fitting"
 		// for native resources (CPU, memory, ephemeral-storage).
 		//
@@ -488,7 +488,7 @@ func (f *Fit) isSchedulableAfterNodeChange(logger klog.Logger, pod *v1.Pod, oldO
 		if pod.Spec.SchedulingGroup == nil &&
 			pod.Status.NominatedNodeName == modifiedNode.Name &&
 			!fitsNativeResourcesOnEmptyNode(pod, modifiedNode, opts) &&
-			fitsEmptyNode(pod, originalNode, draManager, opts) {
+			f.fitsEmptyNode(pod, originalNode, draManager, opts) {
 			logger.V(5).Info("nominated node can no longer accommodate the pod, re-queuing so it can preempt elsewhere", "pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
 			return fwk.Queue, nil
 		}
@@ -585,14 +585,15 @@ func haveAnyRequestedResourcesIncreased(pod *v1.Pod, originalNode, modifiedNode 
 
 // fitsEmptyNode checks whether the pod's resource requests fit within the node's allocatable,
 // ignoring any pods already running on the node.
-func fitsEmptyNode(pod *v1.Pod, node *v1.Node, draManager fwk.SharedDRAManager, opts ResourceRequestsOptions) bool {
+func (f *Fit) fitsEmptyNode(pod *v1.Pod, node *v1.Node, draManager fwk.SharedDRAManager, opts ResourceRequestsOptions) bool {
 	if node == nil {
 		return false
 	}
 	nodeInfo := framework.NewNodeInfo()
 	nodeInfo.SetNode(node)
 
-	return len(Fits(pod, nodeInfo, draManager, opts)) == 0
+	podRequest := helper.ComputePodResourceRequest(pod, opts)
+	return len(helper.FitsRequest(&podRequest, nodeInfo, f.ignoredResources, f.ignoredResourceGroups, draManager, opts, pod)) == 0
 }
 
 // fitsNativeResourcesOnEmptyNode checks whether the pod's native resource requests (CPU, memory,
