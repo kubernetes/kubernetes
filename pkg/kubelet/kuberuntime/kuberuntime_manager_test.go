@@ -4989,6 +4989,8 @@ func TestGetImageVolumes(t *testing.T) {
 		},
 	}
 
+	mountBoth := []v1.Container{{Name: "c", VolumeMounts: []v1.VolumeMount{{Name: volume1}, {Name: volume2}}}}
+
 	for desc, tc := range map[string]struct {
 		pod                      *v1.Pod
 		expectedImageVolumePulls imageVolumePulls
@@ -4999,7 +5001,7 @@ func TestGetImageVolumes(t *testing.T) {
 			expectedImageVolumePulls: imageVolumePulls{},
 		},
 		"multiple volumes": {
-			pod: &v1.Pod{Spec: v1.PodSpec{Volumes: []v1.Volume{
+			pod: &v1.Pod{Spec: v1.PodSpec{Containers: mountBoth, Volumes: []v1.Volume{
 				{Name: volume1, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image1, PullPolicy: v1.PullAlways}}},
 				{Name: volume2, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image2, PullPolicy: v1.PullAlways}}},
 			}}},
@@ -5009,19 +5011,31 @@ func TestGetImageVolumes(t *testing.T) {
 			},
 		},
 		"different than image volumes": {
-			pod: &v1.Pod{Spec: v1.PodSpec{Volumes: []v1.Volume{
+			pod: &v1.Pod{Spec: v1.PodSpec{Containers: mountBoth, Volumes: []v1.Volume{
 				{Name: volume1, VolumeSource: v1.VolumeSource{HostPath: &v1.HostPathVolumeSource{}}},
 			}}},
 			expectedImageVolumePulls: imageVolumePulls{},
 		},
 		"multiple volumes but one failed to pull": {
-			pod: &v1.Pod{Spec: v1.PodSpec{Volumes: []v1.Volume{
+			pod: &v1.Pod{Spec: v1.PodSpec{Containers: mountBoth, Volumes: []v1.Volume{
 				{Name: volume1, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image1, PullPolicy: v1.PullAlways}}},
 				{Name: volume2, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: "image", PullPolicy: v1.PullNever}}}, // fails
 			}}},
 			expectedImageVolumePulls: imageVolumePulls{
 				volume1: imageVolumePullResult{spec: &imageSpec1},
 				volume2: imageVolumePullResult{err: imagetypes.ErrImageNeverPull, msg: `Container image "image" is not present with pull policy of Never`},
+			},
+		},
+		"volumes not mounted by any container are not pulled": {
+			pod: &v1.Pod{Spec: v1.PodSpec{
+				Containers: []v1.Container{{Name: "c", VolumeMounts: []v1.VolumeMount{{Name: volume1}}}},
+				Volumes: []v1.Volume{
+					{Name: volume1, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image1, PullPolicy: v1.PullAlways}}},
+					{Name: volume2, VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image2, PullPolicy: v1.PullAlways}}},
+				},
+			}},
+			expectedImageVolumePulls: imageVolumePulls{
+				volume1: imageVolumePullResult{spec: &imageSpec1},
 			},
 		},
 	} {
@@ -5033,6 +5047,284 @@ func TestGetImageVolumes(t *testing.T) {
 			require.NoError(t, err, desc)
 		}
 		assert.Equal(t, tc.expectedImageVolumePulls, imageVolumePulls)
+	}
+}
+
+// TestGetImageVolumesPullAlwaysOncePerPod verifies that image volumes with a
+// pull policy of Always are only pulled once per pod.
+func TestGetImageVolumesPullAlwaysOncePerPod(t *testing.T) {
+	const (
+		image      = "image-1:latest"
+		otherImage = "image-2:latest"
+	)
+	vol := v1.Volume{Name: "vol", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image, PullPolicy: v1.PullAlways}}}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "pod", Namespace: "ns"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "c", VolumeMounts: []v1.VolumeMount{{Name: vol.Name}}}},
+			Volumes:    []v1.Volume{vol},
+		},
+	}
+	sandboxConfig := &runtimeapi.PodSandboxConfig{
+		Metadata: &runtimeapi.PodSandboxMetadata{Name: pod.Name, Namespace: pod.Namespace, Uid: string(pod.UID)},
+	}
+
+	for desc, tc := range map[string]struct {
+		pulledReference string // empty if the volume was not pulled for the pod yet
+		existingImages  []string
+		expectedPulls   int
+	}{
+		"not pulled for the pod yet, image present on the node": {
+			existingImages: []string{image},
+			expectedPulls:  1,
+		},
+		"already pulled for the pod": {
+			pulledReference: image,
+			existingImages:  []string{image},
+			expectedPulls:   0,
+		},
+		"already pulled for the pod but image removed from the node": {
+			pulledReference: image,
+			expectedPulls:   1,
+		},
+		"pulled for the pod with a different reference": {
+			pulledReference: otherImage,
+			existingImages:  []string{image},
+			expectedPulls:   1,
+		},
+	} {
+		t.Run(desc, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			_, fakeImage, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			fakeImage.SetFakeImages(tc.existingImages)
+			fakeImage.Called = nil
+			if tc.pulledReference != "" {
+				m.pulledImageVolumes.setPulled(pod.UID, vol.Name, tc.pulledReference)
+			}
+
+			pulls, err := m.getImageVolumes(tCtx, pod, sandboxConfig, nil)
+			require.NoError(t, err)
+			require.Contains(t, pulls, vol.Name)
+			require.NoError(t, pulls[vol.Name].err)
+			assert.Equal(t, tc.expectedPulls, countCalls(fakeImage.Called, "PullImage"))
+			assert.True(t, m.pulledImageVolumes.isPulled(pod.UID, vol.Name, image))
+		})
+	}
+}
+
+// TestGetImageVolumesPullAlwaysFailedPull verifies that a failed pull of an
+// image volume with a pull policy of Always is not recorded, so the next sync
+// pulls again instead of using an older copy of the reference on the node.
+func TestGetImageVolumesPullAlwaysFailedPull(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	const image = "image-1:latest"
+	vol := v1.Volume{Name: "vol", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image, PullPolicy: v1.PullAlways}}}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "pod", Namespace: "ns"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "c", VolumeMounts: []v1.VolumeMount{{Name: vol.Name}}}},
+			Volumes:    []v1.Volume{vol},
+		},
+	}
+	sandboxConfig := &runtimeapi.PodSandboxConfig{
+		Metadata: &runtimeapi.PodSandboxMetadata{Name: pod.Name, Namespace: pod.Namespace, Uid: string(pod.UID)},
+	}
+
+	_, fakeImage, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	// An older copy of the reference is present on the node.
+	fakeImage.SetFakeImages([]string{image})
+	fakeImage.InjectError("PullImage", errors.New("registry unavailable"))
+
+	pulls, err := m.getImageVolumes(tCtx, pod, sandboxConfig, nil)
+	require.NoError(t, err)
+	require.Error(t, pulls[vol.Name].err)
+	assert.False(t, m.pulledImageVolumes.isPulled(pod.UID, vol.Name, image))
+
+	// The next sync must not fall back to the older copy on the node. It tries
+	// to pull again with pull policy Always, which is in image pull backoff.
+	pulls, err = m.getImageVolumes(tCtx, pod, sandboxConfig, nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, pulls[vol.Name].err, imagetypes.ErrImagePullBackOff, "failed pull should be retried with pull policy Always")
+	assert.False(t, m.pulledImageVolumes.isPulled(pod.UID, vol.Name, image))
+}
+
+// TestGetImageVolumesPullAlwaysMountedLater verifies that an image volume with a
+// pull policy of Always which was not mounted by any container on pod start is
+// pulled only once it gets mounted, for example by an ephemeral container.
+func TestGetImageVolumesPullAlwaysMountedLater(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	const image = "image-1:latest"
+	vol := v1.Volume{Name: "vol", VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: image, PullPolicy: v1.PullAlways}}}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "pod", Namespace: "ns"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "c"}},
+			Volumes:    []v1.Volume{vol},
+		},
+	}
+	sandboxConfig := &runtimeapi.PodSandboxConfig{
+		Metadata: &runtimeapi.PodSandboxMetadata{Name: pod.Name, Namespace: pod.Namespace, Uid: string(pod.UID)},
+	}
+
+	_, fakeImage, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	fakeImage.SetFakeImages([]string{image})
+	fakeImage.Called = nil
+
+	pulls, err := m.getImageVolumes(tCtx, pod, sandboxConfig, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, pulls, vol.Name)
+	assert.Equal(t, 0, countCalls(fakeImage.Called, "PullImage"), "unmounted image volume should not be pulled")
+
+	pod.Spec.EphemeralContainers = []v1.EphemeralContainer{{
+		EphemeralContainerCommon: v1.EphemeralContainerCommon{Name: "debug", VolumeMounts: []v1.VolumeMount{{Name: vol.Name}}},
+	}}
+	pulls, err = m.getImageVolumes(tCtx, pod, sandboxConfig, nil)
+	require.NoError(t, err)
+	assert.Contains(t, pulls, vol.Name)
+	assert.Equal(t, 1, countCalls(fakeImage.Called, "PullImage"), "newly mounted image volume should be pulled")
+}
+
+// TestSyncPodImageVolumePullAlwaysContainerStartFailure verifies that an image
+// volume which was pulled successfully is not pulled again if creating the
+// container which mounts it fails.
+func TestSyncPodImageVolumePullAlwaysContainerStartFailure(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	const volumeImage = "volume-image:latest"
+	_, fakeImage, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	fakeImage.SetFakeImages(nil)
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "12345678", Name: "foo", Namespace: "new"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name: "app",
+				// The container image is missing, so creating the container fails.
+				Image:           "missing:latest",
+				ImagePullPolicy: v1.PullNever,
+				VolumeMounts:    []v1.VolumeMount{{Name: "vol", MountPath: "/vol"}},
+			}},
+			Volumes: []v1.Volume{{
+				Name:         "vol",
+				VolumeSource: v1.VolumeSource{Image: &v1.ImageVolumeSource{Reference: volumeImage, PullPolicy: v1.PullAlways}},
+			}},
+		},
+	}
+	backOff := flowcontrol.NewBackOff(time.Millisecond, time.Millisecond)
+
+	fakeImage.Called = nil
+	result := m.SyncPod(tCtx, pod, &kubecontainer.PodStatus{}, []v1.Secret{}, backOff, false)
+	require.Error(t, result.Error())
+	assert.Equal(t, 1, countCalls(fakeImage.Called, "PullImage"), "image volume should be pulled on pod start")
+
+	runtimePod, err := m.GetPod(tCtx, pod.UID)
+	require.NoError(t, err)
+	podStatus, err := m.GetPodStatus(tCtx, runtimePod)
+	require.NoError(t, err)
+
+	fakeImage.Called = nil
+	result = m.SyncPod(tCtx, pod, podStatus, []v1.Secret{}, backOff, false)
+	require.Error(t, result.Error())
+	assert.Equal(t, 0, countCalls(fakeImage.Called, "PullImage"), "image volume should not be pulled again")
+}
+
+// TestGarbageCollectPulledImageVolumes verifies that the image volume pull
+// records of removed pods are cleaned up.
+func TestGarbageCollectPulledImageVolumes(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+
+	m.pulledImageVolumes.setPulled("kept", "vol", "image:latest")
+	m.pulledImageVolumes.setPulled("removed", "vol", "image:latest")
+	m.podStateProvider.(*fakePodStateProvider).removed["removed"] = struct{}{}
+
+	require.NoError(t, m.GarbageCollect(tCtx, kubecontainer.GCPolicy{}, true, false))
+	assert.True(t, m.pulledImageVolumes.isPulled("kept", "vol", "image:latest"))
+	assert.False(t, m.pulledImageVolumes.isPulled("removed", "vol", "image:latest"))
+}
+
+// TestSyncPodImageVolumePullAlwaysCrashLoop validates that image volumes with a
+// pull policy of Always must not be pulled again whenever a container of the
+// pod gets restarted.
+func TestSyncPodImageVolumePullAlwaysCrashLoop(t *testing.T) {
+	const (
+		volumeName  = "vol"
+		volumeImage = "volume-image:latest"
+	)
+
+	for desc, tc := range map[string]struct {
+		crashMountsVolume bool
+	}{
+		"volume mounted by healthy container only": {},
+		"volume mounted by crashing container":     {crashMountsVolume: true},
+	} {
+		t.Run(desc, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			fakeRuntime, fakeImage, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			fakeImage.SetFakeImages([]string{"busybox:latest", "alpine:latest"})
+
+			crash := v1.Container{Name: "crash", Image: "alpine:latest", ImagePullPolicy: v1.PullIfNotPresent}
+			if tc.crashMountsVolume {
+				crash.VolumeMounts = []v1.VolumeMount{{Name: volumeName, MountPath: "/vol"}}
+			}
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "12345678", Name: "foo", Namespace: "new"},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name:            "healthy",
+							Image:           "busybox:latest",
+							ImagePullPolicy: v1.PullIfNotPresent,
+							VolumeMounts:    []v1.VolumeMount{{Name: volumeName, MountPath: "/vol"}},
+						},
+						crash,
+					},
+					Volumes: []v1.Volume{{
+						Name: volumeName,
+						VolumeSource: v1.VolumeSource{
+							Image: &v1.ImageVolumeSource{Reference: volumeImage, PullPolicy: v1.PullAlways},
+						},
+					}},
+				},
+			}
+
+			getPodStatus := func() *kubecontainer.PodStatus {
+				runtimePod, err := m.GetPod(tCtx, pod.UID)
+				if err != nil {
+					runtimePod = &kubecontainer.Pod{ID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+				}
+				podStatus, err := m.GetPodStatus(tCtx, runtimePod)
+				require.NoError(t, err)
+				return podStatus
+			}
+
+			// Initial sync: the image volume is pulled exactly once for the pod.
+			backOff := flowcontrol.NewBackOff(time.Millisecond, time.Millisecond)
+			fakeImage.Called = nil
+			result := m.SyncPod(tCtx, pod, getPodStatus(), []v1.Secret{}, backOff, false)
+			require.NoError(t, result.Error())
+			assert.Equal(t, 1, countCalls(fakeImage.Called, "PullImage"), "image volume should be pulled on pod start")
+
+			// Simulate the crash container exiting and being restarted multiple times.
+			sandboxIDs, err := m.getSandboxIDByPodUID(tCtx, pod.UID)
+			require.NoError(t, err)
+			for attempt := range 3 {
+				crashID, err := fakeRuntime.GetContainerID(sandboxIDs[0], crash.Name, uint32(attempt))
+				require.NoError(t, err)
+				require.NoError(t, fakeRuntime.StopContainer(tCtx, crashID, 0))
+
+				fakeImage.Called = nil
+				backOff = flowcontrol.NewBackOff(time.Millisecond, time.Millisecond)
+				result = m.SyncPod(tCtx, pod, getPodStatus(), []v1.Secret{}, backOff, false)
+				require.NoError(t, result.Error())
+				assert.Equal(t, 0, countCalls(fakeImage.Called, "PullImage"), "image volume should not be pulled again on container restart %d", attempt)
+			}
+		})
 	}
 }
 
