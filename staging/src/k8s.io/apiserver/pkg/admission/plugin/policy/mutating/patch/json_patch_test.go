@@ -683,6 +683,20 @@ func TestJSONPatch(t *testing.T) {
 			}),
 		},
 		{
+			name: "jsonPatch with map literals in a list of an object value",
+			expression: `[
+					JSONPatch{op: "add", path: "/spec/template/spec/containers/1", value: Object.spec.template.spec.containers{name: "sidecar", ports: [{"containerPort": 8080}]}},
+				]`,
+			gvr: deploymentGVR,
+			object: makeDeploymentWithContainers([]corev1.Container{
+				{Name: "main-app"},
+			}),
+			expectedResult: makeDeploymentWithContainers([]corev1.Container{
+				{Name: "main-app"},
+				{Name: "sidecar", Ports: []corev1.ContainerPort{{ContainerPort: 8080}}},
+			}),
+		},
+		{
 			name: "jsonPatch with constant complex struct object as value",
 			expression: `[
 					JSONPatch{op: "add", path: "/spec/template/spec/containers/1", value: Object.spec.template.spec.containers{name: "sidecar", image: "busybox:1.36", command: ["sh", "-c", "sleep 3600"], resources: Object.spec.template.spec.containers.resources{limits: {"cpu": "200m", "memory": "256Mi"}}}},
