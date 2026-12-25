@@ -79,6 +79,7 @@ var _ ImageManager = &imageManager{}
 
 // NewImageManager instantiates a new ImageManager object.
 func NewImageManager(
+	ctx context.Context,
 	recorder record.EventRecorder,
 	nodeKeyring credentialprovider.DockerKeyring,
 	imageService kubecontainer.ImageService,
@@ -93,7 +94,7 @@ func NewImageManager(
 
 	newPuller := func(imageService kubecontainer.ImageService) imagePuller {
 		if serialized {
-			return newSerialImagePuller(imageService)
+			return newSerialImagePuller(ctx, imageService)
 		}
 		return newParallelImagePuller(imageService, maxParallelImagePulls)
 	}
@@ -373,9 +374,15 @@ func (m *imageManager) pullImage(ctx context.Context, logPrefix string, objRef *
 	m.logIt(logger, objRef, v1.EventTypeNormal, events.PullingImage, logPrefix, fmt.Sprintf("Pulling image %q", image))
 	startTime := time.Now()
 
-	pullChan := make(chan pullResult)
+	// Buffered so that the puller can always deliver its result, even if we stopped waiting.
+	pullChan := make(chan pullResult, 1)
 	go m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
-	imagePullResult := <-pullChan
+	var imagePullResult pullResult
+	select {
+	case imagePullResult = <-pullChan:
+	case <-ctx.Done():
+		imagePullResult.err = context.Cause(ctx)
+	}
 	if imagePullResult.err != nil {
 		m.logIt(logger, objRef, v1.EventTypeWarning, events.FailedToPullImage, logPrefix, fmt.Sprintf("Failed to pull image %q: %v", image, imagePullResult.err))
 		m.backOff.Next(backOffKey, m.backOff.Clock.Now())

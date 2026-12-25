@@ -304,7 +304,7 @@ func (m *manager) Start(ctx context.Context) {
 	syncTicker := time.NewTicker(syncPeriod).C
 
 	// syncPod and syncBatch share the same go routine to avoid sync races.
-	go wait.Forever(func() {
+	go wait.UntilWithContext(context.WithoutCancel(ctx), func(context.Context) {
 		for {
 			select {
 			case <-m.podStatusChannel:
