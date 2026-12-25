@@ -2454,9 +2454,11 @@ func statusError(logger klog.Logger, err error, kv ...interface{}) *fwk.Status {
 	return fwk.AsStatus(err)
 }
 
+// getAllocatedDeviceStatus returns the status entry for the device and ShareID of deviceRequest, or nil.
 func getAllocatedDeviceStatus(claim *resourceapi.ResourceClaim, deviceRequest *resourceapi.DeviceRequestAllocationResult) *resourceapi.AllocatedDeviceStatus {
 	for _, device := range claim.Status.Devices {
-		if deviceRequest.Device == device.Device && deviceRequest.Driver == device.Driver && deviceRequest.Pool == device.Pool {
+		if deviceRequest.Device == device.Device && deviceRequest.Driver == device.Driver && deviceRequest.Pool == device.Pool &&
+			ptr.Equal((*string)(deviceRequest.ShareID), device.ShareID) {
 			return &device
 		}
 	}
