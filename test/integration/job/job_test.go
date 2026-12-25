@@ -4161,6 +4161,148 @@ func TestSuspendJobWithZeroCompletions(t *testing.T) {
 	}
 }
 
+// TestSuspendJobWithTerminatingPod verifies that a suspended Job is marked as
+// Failed or Complete when its Pod, which was already terminating before the
+// Job was suspended, reaches the terminal phase.
+func TestSuspendJobWithTerminatingPod(t *testing.T) {
+	t.Cleanup(setDurationDuringTest(&jobcontroller.SyncJobBatchPeriod, fastSyncJobBatchPeriod))
+
+	testCases := map[string]struct {
+		backoffLimit     *int32
+		podFailurePolicy *batchv1.PodFailurePolicy
+		// podStatus is the terminal status of the terminating Pod.
+		podStatus  v1.PodStatus
+		wantStatus batchv1.JobStatus
+	}{
+		"Pod fails and backoffLimit is exceeded": {
+			backoffLimit: ptr.To[int32](0),
+			podStatus:    v1.PodStatus{Phase: v1.PodFailed},
+			wantStatus: batchv1.JobStatus{
+				Failed:      1,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+				Conditions: []batchv1.JobCondition{
+					{Type: batchv1.JobSuspended, Status: v1.ConditionTrue, Reason: "JobSuspended"},
+					{Type: batchv1.JobFailureTarget, Status: v1.ConditionTrue, Reason: batchv1.JobReasonBackoffLimitExceeded},
+					{Type: batchv1.JobFailed, Status: v1.ConditionTrue, Reason: batchv1.JobReasonBackoffLimitExceeded},
+				},
+			},
+		},
+		"Pod fails and matches a FailJob rule": {
+			podFailurePolicy: &batchv1.PodFailurePolicy{
+				Rules: []batchv1.PodFailurePolicyRule{
+					{
+						Action: batchv1.PodFailurePolicyActionFailJob,
+						OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+							Operator: batchv1.PodFailurePolicyOnExitCodesOpIn,
+							Values:   []int32{5},
+						},
+					},
+				},
+			},
+			podStatus: v1.PodStatus{
+				Phase: v1.PodFailed,
+				ContainerStatuses: []v1.ContainerStatus{
+					{
+						Name: "foo",
+						State: v1.ContainerState{
+							Terminated: &v1.ContainerStateTerminated{
+								ExitCode: 5,
+							},
+						},
+					},
+				},
+			},
+			wantStatus: batchv1.JobStatus{
+				Failed:      1,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+				Conditions: []batchv1.JobCondition{
+					{Type: batchv1.JobSuspended, Status: v1.ConditionTrue, Reason: "JobSuspended"},
+					{Type: batchv1.JobFailureTarget, Status: v1.ConditionTrue, Reason: batchv1.JobReasonPodFailurePolicy},
+					{Type: batchv1.JobFailed, Status: v1.ConditionTrue, Reason: batchv1.JobReasonPodFailurePolicy},
+				},
+			},
+		},
+		"Pod succeeds and completions are reached": {
+			podStatus: v1.PodStatus{Phase: v1.PodSucceeded},
+			wantStatus: batchv1.JobStatus{
+				Succeeded:   1,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+				Conditions: []batchv1.JobCondition{
+					{Type: batchv1.JobSuspended, Status: v1.ConditionTrue, Reason: "JobSuspended"},
+					{Type: batchv1.JobSuccessCriteriaMet, Status: v1.ConditionTrue, Reason: batchv1.JobReasonCompletionsReached},
+					{Type: batchv1.JobComplete, Status: v1.ConditionTrue, Reason: batchv1.JobReasonCompletionsReached},
+				},
+			},
+		},
+	}
+	closeFn, restConfig, clientSet, ns := setup(t, "suspended-with-terminating-pod")
+	t.Cleanup(closeFn)
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := startJobControllerAndWaitForCaches(t, restConfig)
+			t.Cleanup(cancel)
+
+			jobObj, err := createJobWithDefaults(ctx, clientSet, ns.Name, &batchv1.Job{
+				Spec: batchv1.JobSpec{
+					Parallelism:  ptr.To[int32](1),
+					Completions:  ptr.To[int32](1),
+					BackoffLimit: tc.backoffLimit,
+					// The terminating Pod is counted only once it reaches the terminal phase.
+					PodReplacementPolicy: new(batchv1.Failed),
+					PodFailurePolicy:     tc.podFailurePolicy,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Failed to create Job: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := cleanUp(ctx, clientSet, jobObj, []string{batchv1.JobTrackingFinalizer}); err != nil {
+					t.Errorf("Failed cleanup: %v", err)
+				}
+			})
+			validateJobPodsStatus(ctx, t, clientSet, jobObj, "", podsByStatus{
+				Active:      1,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](0),
+			})
+
+			// Not deleted by the Job controller, so the Pod keeps the tracking finalizer.
+			deletePods(ctx, t, clientSet, ns.Name)
+			validateJobsPodsStatusOnly(ctx, t, clientSet, jobObj, "after deleting the Pod", podsByStatus{
+				Active:      0,
+				Ready:       ptr.To[int32](0),
+				Terminating: ptr.To[int32](1),
+			})
+
+			jobClient := clientSet.BatchV1().Jobs(ns.Name)
+			if _, err := updateJob(ctx, jobClient, jobObj.Name, func(j *batchv1.Job) {
+				j.Spec.Suspend = new(true)
+			}); err != nil {
+				t.Fatalf("Failed to suspend Job: %v", err)
+			}
+			// Wait for the Job controller to process the suspension, which clears status.startTime.
+			validateJobCondition(ctx, t, clientSet, jobObj, batchv1.JobSuspended)
+
+			finishTerminatingPod := func(p *v1.Pod) bool {
+				if p.DeletionTimestamp == nil {
+					return false
+				}
+				p.Status = tc.podStatus
+				return true
+			}
+			if _, err := updateJobPodsStatus(ctx, clientSet, jobObj, finishTerminatingPod, 1); err != nil {
+				t.Fatalf("Failed to update the status of the terminating Pod: %v", err)
+			}
+
+			validateJobStatus(ctx, t, clientSet, jobObj, "Terminal", tc.wantStatus)
+			validateNoOrphanPodsWithFinalizers(ctx, t, clientSet, jobObj)
+		})
+	}
+}
+
 func TestSuspendJobControllerRestart(t *testing.T) {
 	closeFn, restConfig, clientSet, ns := setup(t, "suspend")
 	t.Cleanup(closeFn)
