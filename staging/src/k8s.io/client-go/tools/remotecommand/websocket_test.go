@@ -1122,6 +1122,111 @@ func TestWebSocketClient_HeartbeatSucceeds(t *testing.T) {
 	wg.Wait()
 }
 
+// blockingWriter blocks its first Write until "release" is closed. The buffer is
+// not embedded, because io.Copy would then use its ReadFrom and skip Write.
+type blockingWriter struct {
+	data    bytes.Buffer
+	once    sync.Once
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.blocked)
+		<-w.release
+	})
+	return w.data.Write(p)
+}
+
+// TestWebSocketClient_HeartbeatSurvivesBlockedStdout verifies that a STDOUT consumer which
+// stops reading for longer than the heartbeat deadline does not fail the stream. Pong
+// messages are not processed while the reading loop waits for the consumer, so the
+// time spent waiting must not count against the other websocket endpoint.
+func TestWebSocketClient_HeartbeatSurvivesBlockedStdout(t *testing.T) {
+	const (
+		heartbeatPeriod   = 50 * time.Millisecond
+		heartbeatDeadline = 500 * time.Millisecond
+	)
+	first := bytes.Repeat([]byte("a"), 1024)
+	second := bytes.Repeat([]byte("b"), 1024)
+	last := bytes.Repeat([]byte("c"), 1024)
+
+	stdout := &blockingWriter{blocked: make(chan struct{}), release: make(chan struct{})}
+	// Closed once the client is reading again, with the heartbeat deadline long gone.
+	clientResumed := make(chan struct{})
+	websocketServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conns, err := webSocketServerStreams(req, w, streamOptionsFromRequest(req))
+		if err != nil {
+			t.Errorf("error on webSocketServerStreams: %v", err)
+			return
+		}
+		defer conns.conn.Close()
+		// The client hands the first message to the blocked STDOUT consumer and
+		// then gets stuck on the second one, which stalls its reading loop.
+		for _, data := range [][]byte{first, second} {
+			if _, err := conns.stdoutStream.Write(data); err != nil {
+				t.Errorf("error writing to STDOUT: %v", err)
+				return
+			}
+		}
+		select {
+		case <-clientResumed:
+		case <-time.After(wait.ForeverTestTimeout):
+			t.Errorf("timed out waiting for the client to resume reading")
+			return
+		}
+		// This message is not in any client buffer yet, so the client has to
+		// read the connection again to get it.
+		if _, err := conns.stdoutStream.Write(last); err != nil {
+			t.Errorf("error writing to STDOUT: %v", err)
+		}
+	}))
+	defer websocketServer.Close()
+
+	websocketServer.URL = websocketServer.URL + "?" + "stdout=true"
+	websocketLocation, err := url.Parse(websocketServer.URL)
+	if err != nil {
+		t.Fatalf("Unable to parse WebSocket server URL: %s", websocketServer.URL)
+	}
+	exec, err := NewWebSocketExecutor(&rest.Config{Host: websocketLocation.Host}, "GET", websocketServer.URL)
+	if err != nil {
+		t.Fatalf("unexpected error creating websocket executor: %v", err)
+	}
+	streamExec := exec.(*wsStreamExecutor)
+	streamExec.heartbeatPeriod = heartbeatPeriod
+	streamExec.heartbeatDeadline = heartbeatDeadline
+
+	errorChan := make(chan error, 1)
+	go func() {
+		errorChan <- streamExec.StreamWithContext(context.Background(), StreamOptions{Stdout: stdout})
+	}()
+
+	select {
+	case <-stdout.blocked:
+	case err := <-errorChan:
+		t.Fatalf("stream ended before STDOUT was written: %v", err)
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatalf("timed out waiting for STDOUT to be written")
+	}
+	// Keep the consumer blocked until the heartbeat deadline has certainly passed.
+	time.Sleep(3 * heartbeatDeadline)
+	close(stdout.release)
+	close(clientResumed)
+
+	select {
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatalf("expect stream to be closed after connection is closed.")
+	case err := <-errorChan:
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if expected := bytes.Join([][]byte{first, second, last}, nil); !bytes.Equal(expected, stdout.data.Bytes()) {
+		t.Errorf("unexpected STDOUT data: received %d bytes, sent %d bytes", stdout.data.Len(), len(expected))
+	}
+}
+
 func TestLateStreamCreation(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	c := newWSStreamCreator(logger, nil)
