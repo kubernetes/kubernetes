@@ -153,7 +153,7 @@ func (om *realStatefulPodControlObjectManager) UpdateClaim(claim *v1.PersistentV
 
 func (spc *StatefulPodControl) CreateStatefulPod(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod) error {
 	// Create the Pod's PVCs prior to creating the Pod
-	if err := spc.createPersistentVolumeClaims(set, pod); err != nil {
+	if err := spc.createPersistentVolumeClaims(ctx, set, pod); err != nil {
 		spc.recordPodEvent("create", set, pod, err)
 		return err
 	}
@@ -173,7 +173,18 @@ func (spc *StatefulPodControl) CreateStatefulPod(ctx context.Context, set *apps.
 }
 
 func (spc *StatefulPodControl) UpdateStatefulPod(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod) error {
+	return spc.updateStatefulPod(ctx, set, pod, false)
+}
+
+// updateStatefulPod is UpdateStatefulPod for callers that already reconciled pod's claims in
+// this sync (claimsReconciled). The claim lister lags those writes, so re-checking claims here
+// would re-issue the create or ownerRef update and fail with AlreadyExists or Conflict.
+func (spc *StatefulPodControl) updateStatefulPod(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod, claimsReconciled bool) error {
 	attemptedUpdate := false
+	// Claim writes are tracked across attempts for the same reason: a Pod update conflict
+	// must not repeat them against the same lagged lister.
+	claimsCreated := claimsReconciled
+	retentionReconciled := claimsReconciled
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		// assume the Pod is consistent
 		consistent := true
@@ -187,22 +198,28 @@ func (spc *StatefulPodControl) UpdateStatefulPod(ctx context.Context, set *apps.
 		if !storageMatches(set, pod) {
 			updateStorage(set, pod)
 			consistent = false
-			if err := spc.createPersistentVolumeClaims(set, pod); err != nil {
-				spc.recordPodEvent("update", set, pod, err)
-				return err
+			if !claimsCreated {
+				if err := spc.createPersistentVolumeClaims(ctx, set, pod); err != nil {
+					spc.recordPodEvent("update", set, pod, err)
+					return err
+				}
+				claimsCreated = true
 			}
 		}
 		// if the Pod's PVCs are not consistent with the StatefulSet's PVC deletion policy, update the PVC
 		// and dirty the pod.
-		if match, err := spc.ClaimsMatchRetentionPolicy(ctx, set, pod); err != nil {
-			spc.recordPodEvent("update", set, pod, err)
-			return err
-		} else if !match {
-			if err := spc.UpdatePodClaimForRetentionPolicy(ctx, set, pod); err != nil {
+		if !retentionReconciled {
+			if match, err := spc.ClaimsMatchRetentionPolicy(ctx, set, pod); err != nil {
 				spc.recordPodEvent("update", set, pod, err)
 				return err
+			} else if !match {
+				if err := spc.UpdatePodClaimForRetentionPolicy(ctx, set, pod); err != nil {
+					spc.recordPodEvent("update", set, pod, err)
+					return err
+				}
+				consistent = false
 			}
-			consistent = false
+			retentionReconciled = true
 		}
 
 		// if the Pod is not dirty, do nothing
@@ -363,7 +380,7 @@ func (spc *StatefulPodControl) recordClaimEvent(verb string, set *apps.StatefulS
 
 // createMissingPersistentVolumeClaims creates all of the required PersistentVolumeClaims for pod, and updates its retention policy
 func (spc *StatefulPodControl) createMissingPersistentVolumeClaims(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod) error {
-	if err := spc.createPersistentVolumeClaims(set, pod); err != nil {
+	if err := spc.createPersistentVolumeClaims(ctx, set, pod); err != nil {
 		return err
 	}
 	// Set PVC policy as much as is possible at this point.
@@ -377,13 +394,20 @@ func (spc *StatefulPodControl) createMissingPersistentVolumeClaims(ctx context.C
 // createPersistentVolumeClaims creates all of the required PersistentVolumeClaims for pod, which must be a member of
 // set. If all of the claims for Pod are successfully created, the returned error is nil. If creation fails, this method
 // may be called again until no error is returned, indicating the PersistentVolumeClaims for pod are consistent with
-// set's Spec.
-func (spc *StatefulPodControl) createPersistentVolumeClaims(set *apps.StatefulSet, pod *v1.Pod) error {
+// set's Spec. Owner references required by set's retention policy are stamped onto each new PVC at creation time,
+// so a PVC is never left without its StatefulSet owner if a later retention update fails.
+func (spc *StatefulPodControl) createPersistentVolumeClaims(ctx context.Context, set *apps.StatefulSet, pod *v1.Pod) error {
+	logger := klog.FromContext(ctx)
 	var errs []error
 	for _, claim := range getPersistentVolumeClaims(set, pod) {
 		pvc, err := spc.objectMgr.GetClaim(claim.Namespace, claim.Name)
 		switch {
 		case apierrors.IsNotFound(err):
+			// Only in-range Pods: a scaled-down Pod needs a Pod owner ref, which requires a live
+			// Pod UID and is left to UpdatePodClaimForRetentionPolicy.
+			if podInOrdinalRange(pod, set) && !isClaimOwnerUpToDate(logger, &claim, set, pod) {
+				updateClaimOwnerRefForSetAndPod(logger, &claim, set, pod)
+			}
 			err := spc.objectMgr.CreateClaim(&claim, set)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("failed to create PVC %s: %w", claim.Name, err))
