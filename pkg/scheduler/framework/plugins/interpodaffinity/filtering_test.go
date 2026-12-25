@@ -1895,3 +1895,216 @@ func TestFastTrackInterPodAffinity(t *testing.T) {
 		})
 	}
 }
+
+// TestExistingPodsAntiAffinityTopologyCounts exercises both iteration strategies
+// through Filter, including equal sizes, with and without the hostname fast path.
+func TestExistingPodsAntiAffinityTopologyCounts(t *testing.T) {
+	tests := []struct {
+		name   string
+		labels map[string]string
+		counts topologyToMatchedTermCount
+		want   *fwk.Status
+	}{
+		{
+			name:   "empty counts",
+			labels: map[string]string{"zone": "a"},
+		},
+		{
+			name:   "fewer labels with conflict",
+			labels: map[string]string{"zone": "a"},
+			counts: topologyToMatchedTermCount{{key: "zone", value: "a"}: 2, {key: "zone", value: "b"}: 1},
+			want:   fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch),
+		},
+		{
+			name:   "fewer labels without conflict",
+			labels: map[string]string{"zone": "a"},
+			counts: topologyToMatchedTermCount{{key: "zone", value: "b"}: 1, {key: "other", value: "a"}: 1},
+		},
+		{
+			name:   "more labels with conflict",
+			labels: map[string]string{"zone": "a", "region": "r"},
+			counts: topologyToMatchedTermCount{{key: "zone", value: "a"}: 1},
+			want:   fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch),
+		},
+		{
+			name:   "more labels with different values",
+			labels: map[string]string{"zone": "a", "region": "r"},
+			counts: topologyToMatchedTermCount{{key: "zone", value: "r"}: 1},
+		},
+		{
+			name:   "more labels missing topology key with empty value",
+			labels: map[string]string{"zone": "a", "region": "r"},
+			counts: topologyToMatchedTermCount{{key: "missing", value: ""}: 1},
+		},
+		{
+			name:   "equal sizes with empty label value match",
+			labels: map[string]string{"zone": ""},
+			counts: topologyToMatchedTermCount{{key: "zone", value: ""}: 1},
+			want:   fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch),
+		},
+		{
+			name:   "equal sizes with missing topology",
+			labels: map[string]string{"zone": "a"},
+			counts: topologyToMatchedTermCount{{key: "region", value: "a"}: 1},
+		},
+		{
+			name:   "equal sizes zero and negative counts",
+			labels: map[string]string{"zone": "a", "region": "r"},
+			counts: topologyToMatchedTermCount{{key: "zone", value: "a"}: 0, {key: "region", value: "r"}: -1},
+		},
+		{
+			name:   "more labels zero and negative counts",
+			labels: map[string]string{"zone": "a", "region": "r", "rack": "1"},
+			counts: topologyToMatchedTermCount{{key: "zone", value: "a"}: 0, {key: "region", value: "r"}: -1},
+		},
+		{
+			name:   "unlabeled node with empty topology value",
+			counts: topologyToMatchedTermCount{{key: "zone", value: ""}: 1},
+		},
+	}
+	for _, fastPath := range []bool{false, true} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("%s/hostnameFastPath=%v", tc.name, fastPath), func(t *testing.T) {
+				nodeInfo := framework.NewNodeInfo()
+				nodeInfo.SetNode(makeNodeWithLabels("node", tc.labels))
+				state := framework.NewCycleState()
+				state.Write(preFilterStateKey, &preFilterState{
+					existingClusterWideAntiAffinityCounts:  tc.counts,
+					enableInterPodAffinityHostnameFastPath: fastPath,
+				})
+				pl := &InterPodAffinity{}
+				got := pl.Filter(context.Background(), state, &v1.Pod{}, nodeInfo)
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Fatalf("Filter status mismatch (-want,+got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkSatisfyExistingPodsAntiAffinity(b *testing.B) {
+	for _, tc := range []struct{ labels, counts int }{
+		{10, 100},
+		{30, 5},
+		{15, 15},
+		{1000, 5},
+		{100, 1000},
+		{0, 100},
+		{100, 0},
+	} {
+		b.Run(fmt.Sprintf("Labels%d_Counts%d", tc.labels, tc.counts), func(b *testing.B) {
+			nodeLabels := make(map[string]string, tc.labels)
+			for i := 0; i < tc.labels; i++ {
+				nodeLabels[fmt.Sprintf("node-label-%d", i)] = "value"
+			}
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(makeNodeWithLabels("node", nodeLabels))
+			state := &preFilterState{existingClusterWideAntiAffinityCounts: make(topologyToMatchedTermCount, tc.counts)}
+			// No topology keys match: measure the full lookup path, not an
+			// iteration-order-dependent early return.
+			for i := 0; i < tc.counts; i++ {
+				state.existingClusterWideAntiAffinityCounts[topologyPair{key: fmt.Sprintf("anti-affinity-%d", i), value: "value"}] = 1
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if !satisfyExistingPodsAntiAffinity(state, nodeInfo) {
+					b.Fatal("unexpected anti-affinity conflict")
+				}
+			}
+		})
+	}
+}
+
+func TestExistingPodsAntiAffinityTopologySizes(t *testing.T) {
+	for _, fastPath := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hostnameFastPath=%v", fastPath), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InterPodAffinityHostnameFastPath, fastPath)
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			existing := st.MakePod().Name("existing").Namespace(defaultNamespace).Node("source").
+				PodAntiAffinityIn("app", "zone", []string{"incoming"}, st.PodAntiAffinityWithRequiredReq).
+				PodAntiAffinityIn("app", "rack", []string{"incoming"}, st.PodAntiAffinityWithRequiredReq).Obj()
+			incoming := st.MakePod().Name("incoming").Namespace(defaultNamespace).Label("app", "incoming").Obj()
+			tests := []struct {
+				name   string
+				labels map[string]string
+				want   *fwk.Status
+			}{
+				{name: "fewer-conflict", labels: map[string]string{"zone": "a"}, want: fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch)},
+				{name: "fewer-allowed", labels: map[string]string{"zone": "b"}},
+				{name: "equal-conflict", labels: map[string]string{"zone": "b", "rack": "1"}, want: fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch)},
+				{name: "equal-allowed", labels: map[string]string{"zone": "b", "rack": "2"}},
+				{name: "more-conflict", labels: map[string]string{"zone": "a", "rack": "2", "region": "r"}, want: fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch)},
+				{name: "more-allowed", labels: map[string]string{"zone": "b", "rack": "2", "region": "r"}},
+			}
+			nodes := []*v1.Node{makeNodeWithLabels("source", map[string]string{"zone": "a", "rack": "1"})}
+			for _, tc := range tests {
+				nodes = append(nodes, makeNodeWithLabels(tc.name, tc.labels))
+			}
+			snapshot := cache.NewSnapshot([]*v1.Pod{existing}, nodes)
+			nodeInfos, err := snapshot.NodeInfos().List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pl := plugintesting.SetupPluginWithInformers(ctx, t, schedruntime.FactoryAdapter(feature.Features{EnableInterPodAffinityHostnameFastPath: fastPath}, New), &config.InterPodAffinityArgs{}, snapshot, namespaces)
+			state := framework.NewCycleState()
+			_, status := pl.(fwk.PreFilterPlugin).PreFilter(ctx, state, incoming, nodeInfos)
+			if !status.IsSuccess() {
+				t.Fatalf("PreFilter returned %v", status)
+			}
+			s, err := getPreFilterState(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(s.existingClusterWideAntiAffinityCounts) != 2 {
+				t.Fatalf("expected two cluster-wide topology counts, got %v", s.existingClusterWideAntiAffinityCounts)
+			}
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					got := pl.(fwk.FilterPlugin).Filter(ctx, state, incoming, mustGetNodeInfo(t, snapshot, tc.name))
+					if diff := cmp.Diff(tc.want, got); diff != "" {
+						t.Fatalf("Filter status mismatch (-want,+got):\n%s", diff)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestExistingPodsAntiAffinityPreservesHostnameConflict(t *testing.T) {
+	existing := st.MakePod().Name("existing").Namespace("default").Node("node").
+		PodAntiAffinityIn("app", v1.LabelHostname, []string{"incoming"}, st.PodAntiAffinityWithRequiredReq).Obj()
+	nodeInfo := framework.NewNodeInfo(existing)
+	nodeInfo.SetNode(makeNodeWithLabels("node", map[string]string{v1.LabelHostname: "node", "rack": "r", "zone": "a"}))
+
+	for _, countSize := range []int{1, 4} {
+		for _, app := range []string{"incoming", "other"} {
+			t.Run(fmt.Sprintf("counts=%d/app=%s", countSize, app), func(t *testing.T) {
+				incoming := st.MakePod().Name("incoming").Namespace("default").Label("app", app).Obj()
+				podInfo, err := framework.NewPodInfo(incoming)
+				if err != nil {
+					t.Fatal(err)
+				}
+				counts := make(topologyToMatchedTermCount, countSize)
+				for i := 0; i < countSize; i++ {
+					counts[topologyPair{key: "zone", value: fmt.Sprintf("nonmatching-%d", i)}] = 1
+				}
+				state := framework.NewCycleState()
+				state.Write(preFilterStateKey, &preFilterState{
+					podInfo:                                podInfo,
+					existingClusterWideAntiAffinityCounts:  counts,
+					enableInterPodAffinityHostnameFastPath: true,
+				})
+				var want *fwk.Status
+				if app == "incoming" {
+					want = fwk.NewStatus(fwk.Unschedulable, ErrReasonExistingAntiAffinityRulesNotMatch)
+				}
+				pl := &InterPodAffinity{}
+				if diff := cmp.Diff(want, pl.Filter(context.Background(), state, incoming, nodeInfo)); diff != "" {
+					t.Fatalf("Filter status mismatch (-want,+got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
