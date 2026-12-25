@@ -1682,6 +1682,8 @@ rules:
       branch: master
     - repository: cri-api
       branch: master
+    - repository: ktesting
+      branch: master
     source:
       branch: master
       dirs:
