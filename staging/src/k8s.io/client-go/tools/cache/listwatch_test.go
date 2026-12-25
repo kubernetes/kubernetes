@@ -19,6 +19,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -35,6 +36,87 @@ import (
 
 type fakeWatchListClient struct {
 	unSupportedWatchListSemantics bool
+}
+
+func TestToListerWatcher(t *testing.T) {
+	for _, withContext := range []bool{false, true} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("withContext=%t/fail=%t", withContext, fail), func(t *testing.T) {
+				ctx := context.Background()
+				if withContext {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+				}
+				options := metav1.ListOptions{LabelSelector: "app=test", ResourceVersion: "42"}
+				var wantErr error
+				var wantList runtime.Object = &v1.PodList{}
+				var wantWatch watch.Interface = watch.NewEmptyWatch()
+				if fail {
+					wantErr = fmt.Errorf("list/watch failed")
+					wantList, wantWatch = nil, nil
+				}
+				checkCall := func(gotCtx context.Context, gotOptions metav1.ListOptions) {
+					t.Helper()
+					if gotCtx != ctx {
+						t.Errorf("context was not preserved: got %v, want %v", gotCtx, ctx)
+					}
+					if !reflect.DeepEqual(gotOptions, options) {
+						t.Errorf("options = %#v, want %#v", gotOptions, options)
+					}
+				}
+				// Expose only the context-aware interface, as in clients migrating
+				// away from the legacy List and Watch methods.
+				source := struct{ ListerWatcherWithContext }{&ListWatch{
+					ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+						checkCall(ctx, options)
+						return wantList, wantErr
+					},
+					WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+						checkCall(ctx, options)
+						return wantWatch, wantErr
+					},
+				}}
+				adapted := ToListerWatcher(source)
+				list := adapted.List
+				watchFunc := adapted.Watch
+				if withContext {
+					r := NewReflectorWithOptions(adapted, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), ReflectorOptions{})
+					list = func(options metav1.ListOptions) (runtime.Object, error) {
+						return r.listerWatcher.ListWithContext(ctx, options)
+					}
+					watchFunc = func(options metav1.ListOptions) (watch.Interface, error) {
+						return r.listerWatcher.WatchWithContext(ctx, options)
+					}
+				}
+				if got, err := list(options); got != wantList || err != wantErr {
+					t.Errorf("List = (%v, %v), want (%v, %v)", got, err, wantList, wantErr)
+				}
+				if got, err := watchFunc(options); got != wantWatch || err != wantErr {
+					t.Errorf("Watch = (%v, %v), want (%v, %v)", got, err, wantWatch, wantErr)
+				}
+			})
+		}
+	}
+}
+
+func TestToListerWatcherPreservesExistingImplementation(t *testing.T) {
+	lw := &ListWatch{}
+	if got := ToListerWatcher(lw); got != lw {
+		t.Fatalf("ToListerWatcher replaced an existing ListerWatcher: %T", got)
+	}
+}
+
+func TestToListerWatcherPreservesWatchListSemantics(t *testing.T) {
+	for _, unsupported := range []bool{false, true} {
+		source := struct {
+			ListerWatcherWithContext
+			fakeWatchListClient
+		}{&ListWatch{}, fakeWatchListClient{unSupportedWatchListSemantics: unsupported}}
+		if got := watchlist.DoesClientNotSupportWatchListSemantics(ToListerWatcher(source)); got != unsupported {
+			t.Errorf("DoesClientNotSupportWatchListSemantics = %v, want %v", got, unsupported)
+		}
+	}
 }
 
 func (f fakeWatchListClient) IsWatchListSemanticsUnSupported() bool {

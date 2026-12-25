@@ -295,6 +295,9 @@ type ReflectorOptions struct {
 // "yes".  This enables you to use reflectors to periodically process
 // everything as well as incrementally processing the things that
 // change.
+//
+// Use ToListerWatcher to pass an implementation that only provides
+// ListerWatcherWithContext. The reflector preserves the context when calling it.
 func NewReflectorWithOptions(lw ListerWatcher, expectedType interface{}, store ReflectorStore, options ReflectorOptions) *Reflector {
 	reflectorClock := options.Clock
 	if reflectorClock == nil {
