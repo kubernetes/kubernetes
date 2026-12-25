@@ -1113,6 +1113,60 @@ func TestOrderedByPriorityDisk(t *testing.T) {
 	}
 }
 
+// TestRankInodePressureIgnoresEphemeralStorageRequest ensures ephemeral-storage requests don't affect inode ranking.
+func TestRankInodePressureIgnoresEphemeralStorageRequest(t *testing.T) {
+	hog := newPod("inode-hog", defaultPriority, []v1.Container{
+		newContainer("inode-hog", newResourceList("", "", "1Gi"), newResourceList("", "", "1Gi")),
+	}, []v1.Volume{
+		newVolume("local-volume", v1.VolumeSource{
+			EmptyDir: &v1.EmptyDirVolumeSource{},
+		}),
+	})
+	small := newPod("small", defaultPriority, []v1.Container{
+		newContainer("small", newResourceList("", "", ""), newResourceList("", "", "")),
+	}, []v1.Volume{
+		newVolume("local-volume", v1.VolumeSource{
+			EmptyDir: &v1.EmptyDirVolumeSource{},
+		}),
+	})
+	stats := map[*v1.Pod]statsapi.PodStats{
+		hog:   newPodInodeStats(hog, resource.MustParse("1000000"), resource.MustParse("500000"), resource.MustParse("500000")),
+		small: newPodInodeStats(small, resource.MustParse("500"), resource.MustParse("250"), resource.MustParse("250")),
+	}
+	statsFn := func(pod *v1.Pod) (statsapi.PodStats, bool) {
+		result, found := stats[pod]
+		return result, found
+	}
+
+	testCases := []struct {
+		name                  string
+		withImageFs           bool
+		imageContainerSplitFs bool
+		signal                evictionapi.Signal
+	}{
+		{name: "nodefs inodes without imagefs", signal: evictionapi.SignalNodeFsInodesFree},
+		{name: "nodefs inodes with imagefs", withImageFs: true, signal: evictionapi.SignalNodeFsInodesFree},
+		{name: "imagefs inodes with imagefs", withImageFs: true, signal: evictionapi.SignalImageFsInodesFree},
+		{name: "containerfs inodes with imagefs", withImageFs: true, signal: evictionapi.SignalContainerFsInodesFree},
+		{name: "containerfs inodes with split imagefs and containerfs", withImageFs: true, imageContainerSplitFs: true, signal: evictionapi.SignalContainerFsInodesFree},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rank := buildSignalToRankFunc(tc.withImageFs, tc.imageContainerSplitFs)[tc.signal]
+			if rank == nil {
+				t.Fatalf("No rank func for signal %q", tc.signal)
+			}
+			for _, pods := range [][]*v1.Pod{{small, hog}, {hog, small}} {
+				input := []string{pods[0].Name, pods[1].Name}
+				rank(pods, statsFn)
+				if pods[0] != hog {
+					t.Errorf("Input %v: expected pod %q (more inodes) to be evicted first, but got %q", input, hog.Name, pods[0].Name)
+				}
+			}
+		})
+	}
+}
+
 // TestOrderedByPriorityInodes ensures we order pods by priority and then greediest resource consumer
 func TestOrderedByPriorityInodes(t *testing.T) {
 	pod1 := newPod("low-priority-high-usage", lowPriority, []v1.Container{
