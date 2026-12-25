@@ -111,11 +111,8 @@ func (a statusStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Obj
 	errs = append(errs, a.customResourceStrategy.validator.ValidateStatusUpdate(ctx, uNew, uOld, a.scale, options...)...)
 
 	// ratcheting validation of x-kubernetes-list-type value map and set
-	if newErrs := structurallisttype.ValidateListSetsAndMaps(nil, a.structuralSchema, uNew.Object); len(newErrs) > 0 {
-		if oldErrs := structurallisttype.ValidateListSetsAndMaps(nil, a.structuralSchema, uOld.Object); len(oldErrs) == 0 {
-			errs = append(errs, newErrs...)
-		}
-	}
+	// Only lists that were already invalid in the old object are tolerated.
+	errs = append(errs, structurallisttype.ValidateListSetsAndMapsUpdate(nil, a.structuralSchema, uNew.Object, uOld.Object)...)
 
 	// validate x-kubernetes-validations rules
 	if celValidator := a.customResourceStrategy.celValidator; celValidator != nil {
