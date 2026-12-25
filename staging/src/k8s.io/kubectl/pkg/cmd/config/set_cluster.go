@@ -113,7 +113,10 @@ func (o setClusterOptions) run() error {
 	if !exists {
 		startingStanza = clientcmdapi.NewCluster()
 	}
-	cluster := o.modifyCluster(*startingStanza)
+	cluster, err := o.modifyCluster(*startingStanza)
+	if err != nil {
+		return err
+	}
 	config.Clusters[o.name] = &cluster
 
 	if err := clientcmd.ModifyConfig(o.configAccess, *config, true); err != nil {
@@ -123,7 +126,7 @@ func (o setClusterOptions) run() error {
 	return nil
 }
 
-func (o *setClusterOptions) modifyCluster(existingCluster clientcmdapi.Cluster) clientcmdapi.Cluster {
+func (o *setClusterOptions) modifyCluster(existingCluster clientcmdapi.Cluster) (clientcmdapi.Cluster, error) {
 	modifiedCluster := existingCluster
 
 	if o.server.Provided() {
@@ -146,7 +149,11 @@ func (o *setClusterOptions) modifyCluster(existingCluster clientcmdapi.Cluster) 
 	if o.certificateAuthority.Provided() {
 		caPath := o.certificateAuthority.Value()
 		if o.embedCAData.Value() {
-			modifiedCluster.CertificateAuthorityData, _ = os.ReadFile(caPath)
+			caData, err := os.ReadFile(caPath)
+			if err != nil {
+				return modifiedCluster, fmt.Errorf("could not read %s file %s: %w", clientcmd.FlagCAFile, caPath, err)
+			}
+			modifiedCluster.CertificateAuthorityData = caData
 			modifiedCluster.InsecureSkipTLSVerify = false
 			modifiedCluster.CertificateAuthority = ""
 		} else {
@@ -164,7 +171,7 @@ func (o *setClusterOptions) modifyCluster(existingCluster clientcmdapi.Cluster) 
 		modifiedCluster.ProxyURL = o.proxyURL.Value()
 	}
 
-	return modifiedCluster
+	return modifiedCluster, nil
 }
 
 func (o *setClusterOptions) complete(cmd *cobra.Command) error {
