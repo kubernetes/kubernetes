@@ -146,6 +146,120 @@ func TestConditionalProgressRequester(t *testing.T) {
 	}
 }
 
+func setupTestRequestWatchProgress(t *testing.T) {
+	t.Helper()
+	origChecker := etcdfeature.DefaultFeatureSupportChecker
+	checker := &fakeFeatureSupportChecker{}
+	checker.supported.Store(true)
+	etcdfeature.DefaultFeatureSupportChecker = checker
+	t.Cleanup(func() {
+		etcdfeature.DefaultFeatureSupportChecker = origChecker
+	})
+}
+
+func assertRequestsSent(t *testing.T, pr *testConditionalProgressRequester, want int32) {
+	t.Helper()
+	var got int32
+	if err := pollConditionNoChange(pollPeriod, minimalNoChange, pollTimeout, func() bool {
+		got = pr.progressRequestsSentCount.Load()
+		return got == want
+	}); err != nil {
+		t.Fatalf("Failed to wait progress requests, err: %s, want: %d, got: %d", err, want, got)
+	}
+}
+
+func TestConditionalProgressRequesterImmediateOnTransition(t *testing.T) {
+	setupTestRequestWatchProgress(t)
+
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	pr := newTestConditionalProgressRequester(fakeClock)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	go pr.Run(stopCh)
+
+	for !fakeClock.HasWaiters() {
+		time.Sleep(pollPeriod)
+	}
+
+	// First waiter within < progressRequestPeriod of startup triggers immediately.
+	pr.Add()
+	var want int32 = 1
+	assertRequestsSent(t, pr, want)
+	pr.Remove()
+
+	// Sequential Remove() -> Add() within < progressRequestPeriod triggers immediately each time.
+	for range 5 {
+		fakeClock.Step(10 * time.Millisecond)
+		pr.Add()
+		want++
+		assertRequestsSent(t, pr, want)
+		pr.Remove()
+	}
+
+	// An immediate 0 -> 1 transition resets the periodic timer from that request.
+	fakeClock.Step(10 * time.Millisecond)
+	pr.Add()
+	want++
+	assertRequestsSent(t, pr, want)
+
+	// Concurrent waiter (1 -> 2 -> 1) does not trigger another immediate request.
+	pr.Add()
+	assertRequestsSent(t, pr, want)
+	pr.Remove()
+
+	// 90ms after the immediate request, the 100ms period has not elapsed yet.
+	fakeClock.Step(progressRequestPeriod - 10*time.Millisecond)
+	assertRequestsSent(t, pr, want)
+
+	// At 100ms after the immediate request, the periodic retry fires.
+	fakeClock.Step(10 * time.Millisecond)
+	want++
+	assertRequestsSent(t, pr, want)
+
+	pr.Remove()
+	fakeClock.Step(progressRequestPeriod * 2)
+	assertRequestsSent(t, pr, want)
+}
+
+func TestConditionalProgressRequesterInFlightTransition(t *testing.T) {
+	setupTestRequestWatchProgress(t)
+
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	inFlightStarted := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var calls atomic.Int32
+	pr := NewConditionalProgressRequester(func(ctx context.Context) error {
+		if calls.Add(1) == 1 {
+			close(inFlightStarted)
+			<-releaseInFlight
+		}
+		return nil
+	}, fakeClock, nil)
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	go pr.Run(stopCh)
+
+	for !fakeClock.HasWaiters() {
+		time.Sleep(pollPeriod)
+	}
+
+	pr.Add()
+	<-inFlightStarted
+
+	// While request #1 is in flight, waiter 1 finishes and waiter 2 arrives.
+	pr.Remove()
+	pr.Add()
+	close(releaseInFlight)
+
+	if err := wait.PollUntilContextTimeout(context.Background(), pollPeriod, pollTimeout, true, func(ctx context.Context) (bool, error) {
+		return calls.Load() == 2, nil
+	}); err != nil {
+		t.Fatalf("expected follow-up request immediately after in-flight transition, got %d calls: %v", calls.Load(), err)
+	}
+	pr.Remove()
+}
+
 func newTestConditionalProgressRequester(clock clock.WithTicker) *testConditionalProgressRequester {
 	pr := &testConditionalProgressRequester{}
 	pr.ConditionalProgressRequester = NewConditionalProgressRequester(pr.RequestWatchProgress, clock, nil)
