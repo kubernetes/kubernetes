@@ -142,8 +142,9 @@ func (kp *kubeProxyConfig) Default(cfg *kubeadmapi.ClusterConfiguration, localAP
 
 	if kp.config.Mode == "ipvs" {
 		klog.Warningf("The %q field \"mode\" is set to \"ipvs\" which has been deprecated since version v1.35. "+
-			"For newer Linux kernel versions, we recommend using the \"nftables\" mode, which has been GA since v1.33. "+
-			"For older Linux kernel versions, you can use the \"iptables\" mode which is still the default one.", kind)
+			"The KubeProxyIPVS feature gate defaults to false in v1.40, and IPVS mode is planned for removal in v1.43. "+
+			"Migrate to the \"nftables\" mode (GA since v1.33), or explicitly enable the KubeProxyIPVS feature gate if IPVS is still required. "+
+			"For older Linux kernel versions, you can use the \"iptables\" mode.", kind)
 	}
 
 	// kube-proxy throws warnings if the user has not explicitly set the mode.

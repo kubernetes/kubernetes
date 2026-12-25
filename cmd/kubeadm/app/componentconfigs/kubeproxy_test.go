@@ -17,8 +17,10 @@ limitations under the License.
 package componentconfigs
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/lithammer/dedent"
@@ -28,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	componentbaseconfig "k8s.io/component-base/config/v1alpha1"
+	"k8s.io/klog/v2"
 	kubeproxyconfig "k8s.io/kube-proxy/config/v1alpha1"
 
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
@@ -126,6 +129,32 @@ func TestKubeProxyDefault(t *testing.T) {
 				t.Fatalf("Mismatch between expected and got:\nExpected:\n%v\n---\nGot:\n%v", expected, got)
 			}
 		})
+	}
+}
+
+func TestKubeProxyDefaultIPVSWarning(t *testing.T) {
+	var buffer bytes.Buffer
+	klog.SetOutput(&buffer)
+	klog.LogToStderr(false)
+	defer klog.LogToStderr(true)
+
+	cfg := &kubeProxyConfig{
+		configBase: configBase{
+			GroupVersion: kubeproxyconfig.SchemeGroupVersion,
+		},
+		config: kubeproxyconfig.KubeProxyConfiguration{
+			Mode: "ipvs",
+		},
+	}
+	endpoint := kubeadmapi.APIEndpoint{AdvertiseAddress: "1.2.3.4"}
+	cfg.Default(&kubeadmapi.ClusterConfiguration{}, &endpoint, &kubeadmapi.NodeRegistrationOptions{})
+	klog.Flush()
+
+	warning := buffer.String()
+	for _, want := range []string{"KubeProxyIPVS", "v1.40", "v1.43", "nftables"} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("expected IPVS deprecation warning to contain %q, got: %s", want, warning)
+		}
 	}
 }
 
