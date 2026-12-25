@@ -317,7 +317,10 @@ func TestCreateClientBuilders(t *testing.T) {
 					}
 				}
 
-				clientBuilder, rootClientBuilder := createClientBuilders(c.Complete(), gate)
+				clientBuilder, rootClientBuilder, err := createClientBuilders(c.Complete(), gate)
+				if err != nil {
+					t.Fatal(err)
+				}
 
 				// Building a client applies the gate to its transport.
 				rootClientBuilder.ClientOrDie("root")
@@ -403,7 +406,10 @@ func TestClientBuildersFor(t *testing.T) {
 				c := &config.Config{Kubeconfig: kubeconfig, Client: clientset.NewForConfigOrDie(kubeconfig)}
 				c.ComponentConfig.KubeCloudShared.UseServiceAccountCredentials = useServiceAccounts
 				completed := c.Complete()
-				clientBuilder, rootClientBuilder := createClientBuilders(completed, nil)
+				clientBuilder, rootClientBuilder, err := createClientBuilders(completed, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
 				var election *electionRun
 				switch {
 				case tc.recovery:
@@ -412,7 +418,10 @@ func TestClientBuildersFor(t *testing.T) {
 					election = &electionRun{}
 				}
 
-				gotClient, gotRoot := clientBuildersFor(completed, clientBuilder, rootClientBuilder, election)
+				gotClient, gotRoot, err := clientBuildersFor(completed, clientBuilder, rootClientBuilder, election)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if !tc.wantGated && (gotClient != clientBuilder || gotRoot != rootClientBuilder) {
 					t.Fatalf("expected the controller manager's own builders back, got %T and %T", gotClient, gotRoot)
 				}

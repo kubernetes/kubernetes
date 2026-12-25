@@ -276,14 +276,21 @@ func Run(ctx context.Context, c *config.CompletedConfig) error {
 	// writes held back by the elector's write gate in the meantime.
 	recoveryEnabled := leaderElectionRecoveryEnabled(logger)
 
-	clientBuilder, rootClientBuilder := createClientBuilders(c, nil)
+	clientBuilder, rootClientBuilder, err := createClientBuilders(c, nil)
+	if err != nil {
+		return err
+	}
 
 	saTokenControllerDescriptor := newServiceAccountTokenControllerDescriptor()
 
 	// run builds and runs controllerDescriptors. election is the leader
 	// election they run under, or nil without leader election.
 	run := func(ctx context.Context, controllerDescriptors map[string]*ControllerDescriptor, election *electionRun) error {
-		clientBuilder, rootClientBuilder := clientBuildersFor(c, clientBuilder, rootClientBuilder, election)
+		clientBuilder, rootClientBuilder, err := clientBuildersFor(c, clientBuilder, rootClientBuilder, election)
+		if err != nil {
+			logger.Error(err, "Error building client builders")
+			return err
+		}
 		controllerContext, err := CreateControllerContext(ctx, c, rootClientBuilder, clientBuilder)
 		if err != nil {
 			logger.Error(err, "Error building controller context")
@@ -941,7 +948,7 @@ func readCA(file string) ([]byte, error) {
 
 // createClientBuilders creates clientBuilder and rootClientBuilder from the given configuration.
 // With a writeGate, every client they build goes through it.
-func createClientBuilders(c *config.CompletedConfig, writeGate transport.WrapperFunc) (clientBuilder clientbuilder.TypedClientBuilder, rootClientBuilder clientbuilder.TypedClientBuilder) {
+func createClientBuilders(c *config.CompletedConfig, writeGate transport.WrapperFunc) (clientBuilder clientbuilder.TypedClientBuilder, rootClientBuilder clientbuilder.TypedClientBuilder, err error) {
 	rootConfig := c.Kubeconfig
 	if writeGate != nil {
 		rootConfig = restclient.CopyConfig(c.Kubeconfig)
@@ -958,25 +965,32 @@ func createClientBuilders(c *config.CompletedConfig, writeGate transport.Wrapper
 		// The core client stays ungated: the dynamic builder uses it to create
 		// service accounts and refresh their tokens for the per-controller
 		// clients, which must keep working while the gate is closed.
+		// Use a separate client to raise the burst only for the service account and token requests.
+		coreConfig := restclient.CopyConfig(c.Kubeconfig)
+		coreConfig.Burst = max(coreConfig.Burst, 200)
+		coreClient, err := v1core.NewForConfig(coreConfig)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create core client: %w", err)
+		}
 		clientBuilder = clientbuilder.NewDynamicClientBuilder(
 			anonConfig,
-			c.Client.CoreV1(),
+			coreClient,
 			metav1.NamespaceSystem)
 	} else {
 		clientBuilder = rootClientBuilder
 	}
-	return
+	return clientBuilder, rootClientBuilder, nil
 }
 
 // clientBuildersFor returns the builders for the controllers run under
 // election. Without recovery or without an election these are the controller
 // manager's usual builders. With both, they are builders whose clients go
 // through the election's write gate.
-func clientBuildersFor(c *config.CompletedConfig, clientBuilder, rootClientBuilder clientbuilder.TypedClientBuilder, election *electionRun) (clientbuilder.TypedClientBuilder, clientbuilder.TypedClientBuilder) {
+func clientBuildersFor(c *config.CompletedConfig, clientBuilder, rootClientBuilder clientbuilder.TypedClientBuilder, election *electionRun) (clientbuilder.TypedClientBuilder, clientbuilder.TypedClientBuilder, error) {
 	if writeGate := election.writeGate(); writeGate != nil {
 		return createClientBuilders(c, writeGate)
 	}
-	return clientBuilder, rootClientBuilder
+	return clientBuilder, rootClientBuilder, nil
 }
 
 // electionRun is the state of one leader election loop, shared between the

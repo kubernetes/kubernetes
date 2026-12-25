@@ -317,19 +317,31 @@ func getOrCreateServiceAccount(coreClient v1core.CoreV1Interface, namespace, nam
 		return nil, err
 	}
 
-	// Create the namespace if we can't verify it exists.
-	// Tolerate errors, since we don't know whether this component has namespace creation permissions.
-	if _, err := coreClient.Namespaces().Get(context.TODO(), namespace, metav1.GetOptions{}); apierrors.IsNotFound(err) {
-		if _, err = coreClient.Namespaces().Create(context.TODO(), &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			klog.Warningf("create non-exist namespace %s failed:%v", namespace, err)
-		}
+	// Create the service account.
+	// The namespace almost always exists, so look it up only when the create fails.
+	sa, err = createServiceAccount(context.TODO(), coreClient, namespace, name)
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		// The namespace may have appeared since the first attempt.
+		ensureNamespace(context.TODO(), coreClient, namespace)
+		sa, err = createServiceAccount(context.TODO(), coreClient, namespace, name)
 	}
-
-	// Create the service account
-	sa, err = coreClient.ServiceAccounts(namespace).Create(context.TODO(), &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		// If we're racing to init and someone else already created it, re-fetch
 		return coreClient.ServiceAccounts(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	}
 	return sa, err
+}
+
+func createServiceAccount(ctx context.Context, coreClient v1core.CoreV1Interface, namespace, name string) (*v1.ServiceAccount, error) {
+	return coreClient.ServiceAccounts(namespace).Create(ctx, &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}, metav1.CreateOptions{})
+}
+
+// ensureNamespace creates the namespace if it does not exist.
+// Errors are tolerated, since we don't know whether this component has namespace creation permissions.
+func ensureNamespace(ctx context.Context, coreClient v1core.CoreV1Interface, namespace string) {
+	if _, err := coreClient.Namespaces().Get(ctx, namespace, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+		if _, err = coreClient.Namespaces().Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			klog.Warningf("create non-exist namespace %s failed: %v", namespace, err)
+		}
+	}
 }
