@@ -18,6 +18,7 @@ package kubelet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,6 +31,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +64,8 @@ import (
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
+	"k8s.io/kubernetes/pkg/kubelet/cm/dra"
+	drastate "k8s.io/kubernetes/pkg/kubelet/cm/dra/state"
 	cmtesting "k8s.io/kubernetes/pkg/kubelet/cm/testing"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
@@ -11555,4 +11559,283 @@ func TestConvertStatusToAPIStatusFirstStartFailurePreservesVolumeMounts(t *testi
 	require.NotNil(t, unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus)
 	assert.Equal(t, "registry.k8s.io/example@sha256:abcdef", unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus.Image.ImageRef,
 		"in-spec container must preserve oldStatus VolumeStatus.Image.ImageRef across ContainerStateUnknown")
+}
+
+type allocatedResourcesStatusContainerManager struct {
+	*cm.FakeContainerManager
+	updateAllocatedResourcesStatus func(logger klog.Logger, pod *v1.Pod, status *v1.PodStatus)
+}
+
+func (m *allocatedResourcesStatusContainerManager) UpdateAllocatedResourcesStatus(logger klog.Logger, pod *v1.Pod, status *v1.PodStatus) {
+	if m.updateAllocatedResourcesStatus != nil {
+		m.updateAllocatedResourcesStatus(logger, pod, status)
+	}
+}
+
+func Test_generateAPIPodStatus_AllocatedResourcesStatusNoInPlaceMutation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ResourceHealthStatus, true)
+
+	const (
+		containerName = "container1"
+		claimName     = "test-claim"
+		driverName    = "test-driver"
+		poolName      = "test-pool"
+		deviceName    = "test-device"
+		gpuResource   = v1.ResourceName("example.com/gpu")
+	)
+
+	testCases := []struct {
+		name               string
+		hasDRA             bool
+		hasGPU             bool
+		initialAllocated   []v1.ResourceStatus
+		expectedAllocated  []v1.ResourceStatus
+	}{
+		{
+			name:   "DRA claim only",
+			hasDRA: true,
+			initialAllocated: []v1.ResourceStatus{
+				{
+					Name: "claim:claim1",
+					Resources: []v1.ResourceHealth{
+						{ResourceID: "old-device", Health: v1.ResourceHealthStatusUnknown},
+					},
+				},
+			},
+			expectedAllocated: []v1.ResourceStatus{
+				{
+					Name: "claim:claim1",
+					Resources: []v1.ResourceHealth{
+						{
+							ResourceID: v1.ResourceID("test-driver/test-pool=test-device"),
+							Health:     v1.ResourceHealthStatusHealthy,
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "DRA claim and device-plugin GPU",
+			hasDRA: true,
+			hasGPU: true,
+			initialAllocated: []v1.ResourceStatus{
+				{
+					Name: "claim:claim1",
+					Resources: []v1.ResourceHealth{
+						{ResourceID: "old-device", Health: v1.ResourceHealthStatusUnknown},
+					},
+				},
+				{
+					Name: gpuResource,
+					Resources: []v1.ResourceHealth{
+						{ResourceID: "gpu-0", Health: v1.ResourceHealthStatusUnhealthy},
+					},
+				},
+			},
+			expectedAllocated: []v1.ResourceStatus{
+				{
+					Name: "claim:claim1",
+					Resources: []v1.ResourceHealth{
+						{
+							ResourceID: v1.ResourceID("test-driver/test-pool=test-device"),
+							Health:     v1.ResourceHealthStatusHealthy,
+						},
+					},
+				},
+				{
+					Name: gpuResource,
+					Resources: []v1.ResourceHealth{
+						{ResourceID: "gpu-0", Health: v1.ResourceHealthStatusHealthy},
+					},
+				},
+			},
+		},
+		{
+			name:   "device-plugin GPU only",
+			hasGPU: true,
+			initialAllocated: []v1.ResourceStatus{
+				{
+					Name: gpuResource,
+					Resources: []v1.ResourceHealth{
+						{ResourceID: "gpu-0", Health: v1.ResourceHealthStatusUnhealthy},
+					},
+				},
+			},
+			expectedAllocated: []v1.ResourceStatus{
+				{
+					Name: gpuResource,
+					Resources: []v1.ResourceHealth{
+						{ResourceID: "gpu-0", Health: v1.ResourceHealthStatusHealthy},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			// Seed a real DRA manager via its state directory checkpoints.
+			stateDir := t.TempDir()
+			if tc.hasDRA {
+				cp, err := drastate.NewCheckpointer(stateDir, "dra_manager_state")
+				require.NoError(t, err)
+				checkpoint, err := drastate.NewCheckpoint(drastate.ClaimInfoStateList{
+					{
+						ClaimUID:  "claim-uid",
+						ClaimName: claimName,
+						Namespace: "default",
+						DriverState: map[string]drastate.DriverState{
+							driverName: {
+								Devices: []drastate.Device{
+									{
+										PoolName:     poolName,
+										DeviceName:   deviceName,
+										CDIDeviceIDs: []string{"test-driver/test-pool=test-device"},
+									},
+								},
+							},
+						},
+					},
+				})
+				require.NoError(t, err)
+				require.NoError(t, cp.Store(checkpoint))
+
+				healthData, err := json.Marshal(drastate.DevicesHealthMap{
+					driverName: {
+						Devices: map[string]drastate.DeviceHealth{
+							poolName + "/" + deviceName: {
+								PoolName:    poolName,
+								DeviceName:  deviceName,
+								Health:      drastate.DeviceHealthStatusHealthy,
+								LastUpdated: time.Now(),
+							},
+						},
+					},
+				})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(stateDir, "dra_health_state"), healthData, 0600))
+			}
+
+			draManager, err := dra.NewManager(logger, nil, stateDir)
+			require.NoError(t, err)
+			defer draManager.Stop()
+
+			// Run device-plugin update before DRA, matching container_manager_linux.go.
+			kl.containerManager = &allocatedResourcesStatusContainerManager{
+				FakeContainerManager: testKubelet.fakeContainerManager,
+				updateAllocatedResourcesStatus: func(logger klog.Logger, pod *v1.Pod, status *v1.PodStatus) {
+					if tc.hasGPU {
+						for i := range status.ContainerStatuses {
+							if status.ContainerStatuses[i].Name != containerName {
+								continue
+							}
+							resourceStatus := v1.ResourceStatus{
+								Name: gpuResource,
+								Resources: []v1.ResourceHealth{
+									{ResourceID: "gpu-0", Health: v1.ResourceHealthStatusHealthy},
+								},
+							}
+							found := false
+							for j, rs := range status.ContainerStatuses[i].AllocatedResourcesStatus {
+								if rs.Name == resourceStatus.Name {
+									status.ContainerStatuses[i].AllocatedResourcesStatus[j] = resourceStatus
+									found = true
+									break
+								}
+							}
+							if !found {
+								status.ContainerStatuses[i].AllocatedResourcesStatus = append(status.ContainerStatuses[i].AllocatedResourcesStatus, resourceStatus)
+							}
+							slices.SortFunc(status.ContainerStatuses[i].AllocatedResourcesStatus, func(a, b v1.ResourceStatus) int {
+								return strings.Compare(string(a.Name), string(b.Name))
+							})
+						}
+					}
+					draManager.UpdateAllocatedResourcesStatus(logger, pod, status)
+				},
+			}
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-pod",
+					Namespace: "default",
+					UID:       "pod-uid",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{{Name: containerName, Image: "busybox"}},
+				},
+			}
+			if tc.hasDRA {
+				pod.Spec.Containers[0].Resources.Claims = []v1.ResourceClaim{{Name: "claim1"}}
+				pod.Spec.ResourceClaims = []v1.PodResourceClaim{{Name: "claim1", ResourceClaimName: new(claimName)}}
+				pod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{{Name: "claim1", ResourceClaimName: new(claimName)}}
+			}
+
+			oldPodStatus := v1.PodStatus{
+				Phase: v1.PodSucceeded,
+				ContainerStatuses: []v1.ContainerStatus{
+					{
+						Name:  containerName,
+						Image: "busybox",
+						State: v1.ContainerState{
+							Terminated: &v1.ContainerStateTerminated{ExitCode: 0},
+						},
+						AllocatedResourcesStatus: tc.initialAllocated,
+					},
+				},
+			}
+			kl.statusManager.SetPodStatus(logger, pod, oldPodStatus)
+
+			cachedOldStatus, found := kl.statusManager.GetPodStatus(pod.UID)
+			require.True(t, found)
+			snapshot := cachedOldStatus.DeepCopy()
+
+			// The runtime no longer reports the terminated container, so convertToAPIContainerStatuses
+			// preserves the previous terminated status from statusManager.
+			criStatus := &kubecontainer.PodStatus{
+				ID:        pod.UID,
+				Name:      pod.Name,
+				Namespace: pod.Namespace,
+			}
+
+			// Concurrently read the cached oldPodStatus (as statusManager does) while
+			// generateAPIPodStatus builds the new status to catch in-place mutations under -race.
+			start := make(chan struct{})
+			done := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				close(start)
+				for {
+					select {
+					case <-done:
+						return
+					default:
+						for _, cs := range cachedOldStatus.ContainerStatuses {
+							for _, rs := range cs.AllocatedResourcesStatus {
+								_ = rs.Name
+								for _, r := range rs.Resources {
+									_ = r.Health
+								}
+							}
+						}
+					}
+				}
+			})
+			<-start
+
+			newStatus := kl.generateAPIPodStatus(tCtx, pod, criStatus, SyncPod)
+			close(done)
+			wg.Wait()
+
+			assert.Equal(t, snapshot, &cachedOldStatus, "cached oldPodStatus in statusManager must not be mutated")
+			require.Len(t, newStatus.ContainerStatuses, 1)
+			assert.Equal(t, tc.expectedAllocated, newStatus.ContainerStatuses[0].AllocatedResourcesStatus)
+		})
+	}
 }
