@@ -156,3 +156,9 @@ func addCRIPodProcessStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSand
 func (p *criStatsProvider) listContainerNetworkStats(klog.Logger) (map[string]*statsapi.NetworkStats, error) {
 	return nil, nil
 }
+
+// capUsageNanoCores is a no-op on Linux. Windows overrides it to clamp
+// CRI-reported usageNanoCores to the node's CPU capacity.
+func (p *criStatsProvider) capUsageNanoCores(usageNanoCores *uint64) *uint64 {
+	return usageNanoCores
+}

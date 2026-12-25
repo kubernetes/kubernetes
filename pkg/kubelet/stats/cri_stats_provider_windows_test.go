@@ -32,6 +32,7 @@ import (
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	kubecontainertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/kuberuntime"
+	"k8s.io/kubernetes/pkg/kubelet/winstats"
 	"k8s.io/kubernetes/pkg/volume"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -744,5 +745,231 @@ func TestAddCRIPodNetworkStatsWindows(t *testing.T) {
 			addCRIPodNetworkStats(ps, tc.stats)
 			assert.Equal(t, tc.want, ps.Network)
 		})
+	}
+}
+
+func Test_maxWindowsUsageNanoCores(t *testing.T) {
+	want := uint64(winstats.ProcessorCount()) * uint64(time.Second/time.Nanosecond)
+	if got := maxWindowsUsageNanoCores(); got != want {
+		t.Errorf("maxWindowsUsageNanoCores() = %d, want %d", got, want)
+	}
+
+	orig := getWindowsProcessorCount
+	defer func() { getWindowsProcessorCount = orig }()
+
+	tests := []struct {
+		name  string
+		procs int
+		want  uint64
+	}{
+		{name: "zero processors returns 0", procs: 0, want: 0},
+		{name: "negative processors returns 0", procs: -1, want: 0},
+		{name: "custom 4 processors", procs: 4, want: 4_000_000_000},
+		{name: "multi-group 128 processors", procs: 128, want: 128_000_000_000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getWindowsProcessorCount = func() int { return tt.procs }
+			if got := maxWindowsUsageNanoCores(); got != tt.want {
+				t.Errorf("maxWindowsUsageNanoCores() with procs=%d = %d, want %d", tt.procs, got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_capWindowsUsageNanoCores(t *testing.T) {
+	orig := getWindowsProcessorCount
+	defer func() { getWindowsProcessorCount = orig }()
+
+	tests := []struct {
+		name  string
+		procs int
+		in    *uint64
+		want  *uint64
+	}{
+		{name: "nil input is returned unchanged", procs: 4, in: nil, want: nil},
+		{name: "usage under capacity is untouched", procs: 4, in: ptr.To[uint64](1), want: ptr.To[uint64](1)},
+		{name: "usage exactly at capacity is untouched", procs: 4, in: ptr.To[uint64](4_000_000_000), want: ptr.To[uint64](4_000_000_000)},
+		{name: "usage above capacity is capped to node capacity", procs: 4, in: ptr.To[uint64](5_000_000_000), want: ptr.To[uint64](4_000_000_000)},
+		{name: "zero processor count leaves value unclamped", procs: 0, in: ptr.To[uint64](5_000_000_000), want: ptr.To[uint64](5_000_000_000)},
+		{name: "negative processor count leaves value unclamped", procs: -1, in: ptr.To[uint64](5_000_000_000), want: ptr.To[uint64](5_000_000_000)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getWindowsProcessorCount = func() int { return tt.procs }
+			got := capWindowsUsageNanoCores(tt.in)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("capWindowsUsageNanoCores(%v) with procs=%d = %v, want %v", tt.in, tt.procs, got, tt.want)
+			}
+		})
+	}
+}
+
+// Test_criStatsProvider_makeWinContainerStats_capsUsageNanoCores verifies that an
+// implausible usageNanoCores reported by the CRI runtime (larger than the node's total
+// CPU capacity) is clamped before it reaches /stats/summary. See
+// https://github.com/kubernetes/kubernetes/issues/134253.
+func Test_criStatsProvider_makeWinContainerStats_capsUsageNanoCores(t *testing.T) {
+	fakeOS := &kubecontainertest.FakeOS{}
+	fakeHostStatsProvider := NewFakeHostStatsProviderWithData(map[string]*volume.Metrics{}, fakeOS)
+	p := &criStatsProvider{
+		clock:             testingclock.NewFakeClock(time.Time{}),
+		hostStatsProvider: fakeHostStatsProvider,
+	}
+
+	capacity := maxWindowsUsageNanoCores()
+	over := capacity + 1_000_000_000
+
+	inputStats := &runtimeapi.WindowsContainerStats{
+		Attributes: &runtimeapi.ContainerAttributes{
+			Metadata: &runtimeapi.ContainerMetadata{Name: "c0"},
+		},
+		Cpu: &runtimeapi.WindowsCpuUsage{
+			UsageNanoCores: &runtimeapi.UInt64Value{Value: over},
+		},
+		Memory: &runtimeapi.WindowsMemoryUsage{},
+	}
+	inputContainer := &runtimeapi.Container{
+		CreatedAt: time.Now().Unix(),
+		Metadata:  &runtimeapi.ContainerMetadata{Name: "c0"},
+	}
+	inputPodSandboxMetadata := &runtimeapi.PodSandboxMetadata{
+		Namespace: "sb0-ns",
+		Name:      "sb0-name",
+		Uid:       "sb0-uid",
+	}
+
+	logger, _ := ktesting.NewTestContext(t)
+	got, err := p.makeWinContainerStats(logger, inputStats, inputContainer, &cadvisorapi.FsInfo{}, make(map[string]*cadvisorapi.FsInfo), inputPodSandboxMetadata)
+	if err != nil {
+		t.Fatalf("makeWinContainerStats() error = %v, expected no error", err)
+	}
+	if got.CPU == nil || got.CPU.UsageNanoCores == nil {
+		t.Fatalf("makeWinContainerStats() CPU.UsageNanoCores = nil, expected capped value")
+	}
+	if want := capacity; *got.CPU.UsageNanoCores != want {
+		t.Errorf("makeWinContainerStats() CPU.UsageNanoCores = %d, want capped to %d", *got.CPU.UsageNanoCores, want)
+	}
+}
+
+// Test_criStatsProvider_makeWinContainerCPUAndMemoryStats_capsUsageNanoCores verifies
+// that the lightweight resource-metrics path also clamps an implausible
+// usageNanoCores reported by the CRI runtime. See
+// https://github.com/kubernetes/kubernetes/issues/134253.
+func Test_criStatsProvider_makeWinContainerCPUAndMemoryStats_capsUsageNanoCores(t *testing.T) {
+	capacity := maxWindowsUsageNanoCores()
+	over := capacity + 1_000_000_000
+	cs := &runtimeapi.WindowsContainerStats{
+		Attributes: &runtimeapi.ContainerAttributes{
+			Metadata: &runtimeapi.ContainerMetadata{Name: "c0"},
+		},
+		Cpu: &runtimeapi.WindowsCpuUsage{
+			Timestamp:            int64(100),
+			UsageCoreNanoSeconds: &runtimeapi.UInt64Value{Value: uint64(1000)},
+			UsageNanoCores:       &runtimeapi.UInt64Value{Value: over},
+		},
+		Memory: &runtimeapi.WindowsMemoryUsage{},
+	}
+	got := (&criStatsProvider{clock: testingclock.NewFakeClock(time.Time{})}).makeWinContainerCPUAndMemoryStats(cs, time.Unix(0, 0))
+	if got.CPU == nil || got.CPU.UsageNanoCores == nil {
+		t.Fatalf("makeWinContainerCPUAndMemoryStats() CPU.UsageNanoCores = nil, expected capped value")
+	}
+	if *got.CPU.UsageNanoCores != capacity {
+		t.Errorf("makeWinContainerCPUAndMemoryStats() CPU.UsageNanoCores = %d, want %d", *got.CPU.UsageNanoCores, capacity)
+	}
+}
+
+// Test_criStatsProvider_addCRIPodCPUStats_capsUsageNanoCores verifies that pod-level CPU
+// stats produced from the CRI pod sandbox stats also clamp an implausible
+// usageNanoCores. See https://github.com/kubernetes/kubernetes/issues/134253.
+func Test_criStatsProvider_addCRIPodCPUStats_capsUsageNanoCores(t *testing.T) {
+	capacity := maxWindowsUsageNanoCores()
+	over := capacity + 1_000_000_000
+	criPodStat := &runtimeapi.PodSandboxStats{
+		Windows: &runtimeapi.WindowsPodSandboxStats{
+			Cpu: &runtimeapi.WindowsCpuUsage{
+				Timestamp:      int64(100),
+				UsageNanoCores: &runtimeapi.UInt64Value{Value: over},
+			},
+		},
+	}
+	ps := &statsapi.PodStats{}
+	addCRIPodCPUStats(ps, criPodStat)
+	if ps.CPU == nil || ps.CPU.UsageNanoCores == nil {
+		t.Fatalf("addCRIPodCPUStats() CPU.UsageNanoCores = nil, expected capped value")
+	}
+	if *ps.CPU.UsageNanoCores != capacity {
+		t.Errorf("addCRIPodCPUStats() CPU.UsageNanoCores = %d, want %d", *ps.CPU.UsageNanoCores, capacity)
+	}
+}
+
+// Test_criStatsProvider_getContainerUsageNanoCores_capsUsageNanoCores verifies that
+// the default (non-PodAndContainerStatsFromCRI) path clamps an implausible
+// usageNanoCores. makeContainerStats routes the value through
+// getContainerUsageNanoCores, so this closes the gap where the clamp previously
+// only applied on the strict-CRI path.
+func Test_criStatsProvider_getContainerUsageNanoCores_capsUsageNanoCores(t *testing.T) {
+	p := &criStatsProvider{}
+	capacity := maxWindowsUsageNanoCores()
+	over := capacity + 1_000_000_000
+
+	usage := p.getContainerUsageNanoCores(&runtimeapi.ContainerStats{
+		Attributes: &runtimeapi.ContainerAttributes{
+			Id:       "c0",
+			Metadata: &runtimeapi.ContainerMetadata{Name: "c0"},
+		},
+		Cpu: &runtimeapi.CpuUsage{UsageNanoCores: &runtimeapi.UInt64Value{Value: over}},
+	})
+	if usage == nil {
+		t.Fatal("getContainerUsageNanoCores() = nil, want capped value")
+	}
+	if *usage != capacity {
+		t.Errorf("getContainerUsageNanoCores() = %d, want capped to %d", *usage, capacity)
+	}
+}
+
+// Test_criStatsProvider_getAndUpdateContainerUsageNanoCores_capsUsageNanoCores verifies the
+// fresh-update default path clamps too.
+func Test_criStatsProvider_getAndUpdateContainerUsageNanoCores_capsUsageNanoCores(t *testing.T) {
+	p := &criStatsProvider{}
+	capacity := maxWindowsUsageNanoCores()
+	over := capacity + 1_000_000_000
+
+	logger, _ := ktesting.NewTestContext(t)
+	usage := p.getAndUpdateContainerUsageNanoCores(logger, &runtimeapi.ContainerStats{
+		Attributes: &runtimeapi.ContainerAttributes{
+			Id:       "c0",
+			Metadata: &runtimeapi.ContainerMetadata{Name: "c0"},
+		},
+		Cpu: &runtimeapi.CpuUsage{UsageNanoCores: &runtimeapi.UInt64Value{Value: over}},
+	})
+	if usage == nil {
+		t.Fatal("getAndUpdateContainerUsageNanoCores() = nil, want capped value")
+	}
+	if *usage != capacity {
+		t.Errorf("getAndUpdateContainerUsageNanoCores() = %d, want capped to %d", *usage, capacity)
+	}
+}
+
+func Test_criStatsProvider_addPodCPUMemoryStats_capsUsageNanoCores(t *testing.T) {
+	p := &criStatsProvider{}
+	capacity := maxWindowsUsageNanoCores()
+	halfPlus := capacity/2 + 500_000_000
+
+	ps := &statsapi.PodStats{}
+	c1 := &statsapi.ContainerStats{
+		CPU: &statsapi.CPUStats{UsageNanoCores: ptr.To(halfPlus)},
+	}
+	c2 := &statsapi.ContainerStats{
+		CPU: &statsapi.CPUStats{UsageNanoCores: ptr.To(halfPlus)},
+	}
+	p.addPodCPUMemoryStats(ps, "pod-uid", map[string]cadvisorapi.ContainerInfo{}, c1)
+	p.addPodCPUMemoryStats(ps, "pod-uid", map[string]cadvisorapi.ContainerInfo{}, c2)
+
+	if ps.CPU == nil || ps.CPU.UsageNanoCores == nil {
+		t.Fatal("addPodCPUMemoryStats() CPU.UsageNanoCores = nil, want capped value")
+	}
+	if *ps.CPU.UsageNanoCores != capacity {
+		t.Errorf("addPodCPUMemoryStats() CPU.UsageNanoCores = %d, want capped to %d", *ps.CPU.UsageNanoCores, capacity)
 	}
 }

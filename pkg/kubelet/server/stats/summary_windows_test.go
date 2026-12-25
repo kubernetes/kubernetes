@@ -30,6 +30,7 @@ import (
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	statstest "k8s.io/kubernetes/pkg/kubelet/server/stats/testing"
+	"k8s.io/utils/ptr"
 )
 
 func TestSummaryProvider(t *testing.T) {
@@ -108,6 +109,9 @@ func getContainerStats() *statsapi.ContainerStats {
 
 func getPodStats() *statsapi.PodStats {
 	containerStats := getContainerStats()
+	// Keep random UsageNanoCores within any valid node CPU capacity so
+	// TestSummaryProvider verifies normal uncapped aggregation.
+	containerStats.CPU.UsageNanoCores = ptr.To[uint64](1000)
 	podStats := statsapi.PodStats{
 		PodRef:     statsapi.PodReference{Name: "test-pod", Namespace: "test-namespace", UID: "UID_test-pod"},
 		StartTime:  metav1.NewTime(time.Now()),
@@ -117,4 +121,62 @@ func getPodStats() *statsapi.PodStats {
 	}
 
 	return &podStats
+}
+
+func TestGetSystemPodsCPUAndMemoryStatsCapsUsageNanoCores(t *testing.T) {
+	orig := getWindowsProcessorCount
+	defer func() { getWindowsProcessorCount = orig }()
+
+	tests := []struct {
+		name      string
+		procs     int
+		podUsages []uint64
+		wantUsage *uint64
+	}{
+		{
+			name:      "zero usage leaves UsageNanoCores nil",
+			procs:     4,
+			podUsages: []uint64{0},
+			wantUsage: nil,
+		},
+		{
+			name:      "sum below capacity is preserved",
+			procs:     4,
+			podUsages: []uint64{1_000_000_000, 2_000_000_000},
+			wantUsage: ptr.To[uint64](3_000_000_000),
+		},
+		{
+			name:      "sum above capacity is capped to node capacity",
+			procs:     4,
+			podUsages: []uint64{3_000_000_000, 3_000_000_000},
+			wantUsage: ptr.To[uint64](4_000_000_000),
+		},
+		{
+			name:      "zero processor count leaves sum unclamped",
+			procs:     0,
+			podUsages: []uint64{3_000_000_000, 3_000_000_000},
+			wantUsage: ptr.To[uint64](6_000_000_000),
+		},
+		{
+			name:      "negative processor count leaves sum unclamped",
+			procs:     -1,
+			podUsages: []uint64{3_000_000_000, 3_000_000_000},
+			wantUsage: ptr.To[uint64](6_000_000_000),
+		},
+	}
+
+	provider := summaryProviderImpl{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getWindowsProcessorCount = func() int { return tt.procs }
+			var pods []statsapi.PodStats
+			for _, u := range tt.podUsages {
+				pods = append(pods, statsapi.PodStats{
+					CPU: &statsapi.CPUStats{UsageNanoCores: ptr.To(u)},
+				})
+			}
+			got := provider.getSystemPodsCPUAndMemoryStats(cm.NodeConfig{}, pods, false)
+			assert.Equal(t, tt.wantUsage, got.CPU.UsageNanoCores)
+		})
+	}
 }
