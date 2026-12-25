@@ -246,6 +246,11 @@ func TestJSONPatch(t *testing.T) {
 			expectedError:     "the server rejected our request due to an error in our request",
 			expectedErrorType: metav1.StatusReasonInvalid,
 		},
+		// Existing clients may rely on v4 ignoring the first path segment.
+		{
+			name:  "nonempty-leading-segment",
+			patch: `[{"op":"test","value":"podA","path":"ignored/metadata/name"}]`,
+		},
 		{
 			name:  "valid-negative-index-patch",
 			patch: `[{"op": "test", "value": "foo", "path": "/metadata/finalizers/-1"}]`,
