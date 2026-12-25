@@ -35,7 +35,7 @@ func init() {
 	RegisterTagValidator(zeroOrOneOfMemberTagValidator{shared})
 }
 
-func getZeroOrOneOfValidations(shared map[string]unions, context Context) (Validations, error) {
+func getZeroOrOneOfValidations(shared map[string]unions, context Context, unionName string) (Validations, error) {
 	// unions are keyed by ParentPath for struct fields (ScopeField), or Path for others.
 	structPath := context.ParentPath.String()
 
@@ -47,13 +47,18 @@ func getZeroOrOneOfValidations(shared map[string]unions, context Context) (Valid
 		return Validations{}, nil
 	}
 
-	unions := shared[structPath]
-	if len(unions) == 0 {
+	structUnions := shared[structPath]
+	u, ok := structUnions[unionName]
+	if !ok {
 		return Validations{}, nil
 	}
-	delete(shared, structPath)
+	// Delete only this union so gating one union does not affect sibling unions on the same struct.
+	delete(structUnions, unionName)
+	if len(structUnions) == 0 {
+		delete(shared, structPath)
+	}
 
-	result, err := processUnionValidations(context.ParentPath, context.ParentType, unions, zeroOrOneOfVariablePrefix,
+	result, err := processUnionValidations(context.ParentPath, context.ParentType, unions{unionName: u}, zeroOrOneOfVariablePrefix,
 		zeroOrOneOfMemberTagName, zeroOrOneOfUnionValidator, types.Name{},
 		Emission{field.ErrorTypeInvalid, "zeroOrOneOf", ""})
 	return result, err
@@ -87,10 +92,12 @@ func (zmtv zeroOrOneOfMemberTagValidator) GetValidations(context Context, tag co
 	if err != nil {
 		return Validations{}, err
 	}
+	unionArg, _ := tag.NamedArg("union")
+	unionName := unionArg.Value
 	return Validations{
 		Deferred: []DeferredGen{
 			Deferred(ParentContext, func() (Validations, error) {
-				return getZeroOrOneOfValidations(zmtv.shared, context)
+				return getZeroOrOneOfValidations(zmtv.shared, context, unionName)
 			}),
 		},
 	}, nil
