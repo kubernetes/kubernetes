@@ -20,12 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/admission/initializer"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/matching"
@@ -104,6 +106,10 @@ type Plugin[H any] struct {
 	stopCh            <-chan struct{}
 	authorizer        authorizer.UnconditionalAuthorizer
 	enabled           bool
+
+	// cancel stops all background goroutines, wg tracks them.
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 var (
@@ -112,6 +118,7 @@ var (
 	_ initializer.WantsRESTMapper                  = &Plugin[any]{}
 	_ initializer.WantsDynamicClient               = &Plugin[any]{}
 	_ initializer.WantsDrainedNotification         = &Plugin[any]{}
+	_ admission.Destroyer                          = &Plugin[any]{}
 	_ initializer.WantsAPIServerID                 = &Plugin[any]{}
 	_ initializer.WantsUnconditionalAuthorizer     = &Plugin[any]{}
 	_ initializer.WantsExcludedAdmissionResources  = &Plugin[any]{}
@@ -153,6 +160,18 @@ func (c *Plugin[H]) SetDynamicClient(client dynamic.Interface) {
 
 func (c *Plugin[H]) SetDrainedNotification(stopCh <-chan struct{}) {
 	c.stopCh = stopCh
+}
+
+// Destroy stops all background goroutines and waits for them to exit.
+// Safe to call more than once and before ValidateInitialization.
+func (c *Plugin[H]) Destroy() {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.wg.Wait()
+	if d, ok := c.dispatcher.(admission.Destroyer); ok {
+		d.Destroy()
+	}
 }
 
 func (c *Plugin[H]) SetUnconditionalAuthorizer(authorizer authorizer.UnconditionalAuthorizer) {
@@ -244,11 +263,12 @@ func (c *Plugin[H]) ValidateInitialization() error {
 	}
 
 	// Create a shared context tied to server shutdown for all background goroutines.
-	pluginContext, pluginContextCancel := context.WithCancel(context.Background())
-	go func() {
-		defer pluginContextCancel()
-		<-c.stopCh
-	}()
+	pluginContext, pluginContextCancel := context.WithCancel(wait.ContextForChannel(c.stopCh))
+	if prev := c.cancel; prev != nil {
+		c.cancel = func() { prev(); pluginContextCancel() }
+	} else {
+		c.cancel = pluginContextCancel
+	}
 
 	// Construct source once, avoiding overwriting if already set.
 	if c.source == nil {
@@ -268,18 +288,20 @@ func (c *Plugin[H]) ValidateInitialization() error {
 			// for resources that are normally excluded from policy evaluation.
 			c.staticSource = staticSource
 			// Start the file watcher in a background goroutine
-			go staticSource.RunReloadLoop(pluginContext)
+			c.wg.Go(func() {
+				staticSource.RunReloadLoop(pluginContext)
+			})
 		} else {
 			// Use only API-based source
 			c.source = apiSource
 		}
 
-		go func() {
+		c.wg.Go(func() {
 			err := c.source.Run(pluginContext)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				utilruntime.HandleError(fmt.Errorf("policy source context unexpectedly closed: %w", err))
 			}
-		}()
+		})
 
 		c.SetReadyFunc(func() bool {
 			return namespaceInformer.Informer().HasSynced() && c.source.HasSynced()

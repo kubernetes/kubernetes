@@ -156,6 +156,13 @@ const (
 	Connect Operation = "CONNECT"
 )
 
+// Destroyer is an optional interface for admission plugins that start background
+// goroutines. The apiserver calls Destroy on shutdown. It must stop the goroutines,
+// wait for them to exit, and be idempotent.
+type Destroyer interface {
+	Destroy()
+}
+
 // PluginInitializer is used for initialization of shareable resources between admission plugins.
 // After initialization the resources have to be set separately
 type PluginInitializer interface {
