@@ -20,6 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
+
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -239,6 +243,34 @@ func IsInternalError(err error) bool {
 
 func NewInternalError(err error) InternalError {
 	return InternalError{Reason: err.Error(), err: err}
+}
+
+type etcdError interface {
+	Code() grpccodes.Code
+	Error() string
+}
+
+type grpcError interface {
+	GRPCStatus() *grpcstatus.Status
+}
+
+// IsRequestTooLarge returns true if and only if err means that etcd or the
+// etcd client rejected the request because it is too large.
+func IsRequestTooLarge(err error) bool {
+	if err != nil {
+		//nolint:errorlint // moved from the handlers as is
+		if etcdErr, ok := err.(etcdError); ok {
+			if etcdErr.Code() == grpccodes.InvalidArgument && etcdErr.Error() == "etcdserver: request is too large" {
+				return true
+			}
+		}
+		if grpcErr, ok := err.(grpcError); ok {
+			if grpcErr.GRPCStatus().Code() == grpccodes.ResourceExhausted && strings.Contains(grpcErr.GRPCStatus().Message(), "trying to send message larger than max") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var tooLargeResourceVersionCauseMsg = "Too large resource version"
