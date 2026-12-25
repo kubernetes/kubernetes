@@ -4078,23 +4078,11 @@ func describeNodeResource(nodeNonTerminatedPodsList *corev1.PodList, node *corev
 		allocatable = node.Status.Allocatable
 	}
 
-	for _, pod := range nodeNonTerminatedPodsList.Items {
-		req := resourcehelper.PodRequests(&pod, resourcehelper.PodResourcesOptions{SkipPodLevelResources: false, UseStatusResources: true, UseExtraNodeAllocatableResources: true})
-		limit := resourcehelper.PodLimits(&pod, resourcehelper.PodResourcesOptions{SkipPodLevelResources: false, UseStatusResources: true, UseExtraNodeAllocatableResources: true})
-		cpuReq, cpuLimit, memoryReq, memoryLimit := req[corev1.ResourceCPU], limit[corev1.ResourceCPU], req[corev1.ResourceMemory], limit[corev1.ResourceMemory]
-		fractionCpuReq := percentOf(cpuReq.MilliValue(), allocatable.Cpu().MilliValue())
-		fractionCpuLimit := percentOf(cpuLimit.MilliValue(), allocatable.Cpu().MilliValue())
-		fractionMemoryReq := percentOf(memoryReq.Value(), allocatable.Memory().Value())
-		fractionMemoryLimit := percentOf(memoryLimit.Value(), allocatable.Memory().Value())
-		w.Write(LEVEL_1, "%s\t%s\t\t%s (%d%%)\t%s (%d%%)\t%s (%d%%)\t%s (%d%%)\t%s\n", pod.Namespace, pod.Name,
-			cpuReq.String(), fractionCpuReq, cpuLimit.String(), fractionCpuLimit,
-			memoryReq.String(), fractionMemoryReq, memoryLimit.String(), fractionMemoryLimit, translateTimestampSince(pod.CreationTimestamp))
-	}
+	reqs, limits := describeNodePods(nodeNonTerminatedPodsList.Items, allocatable, w)
 
 	w.Write(LEVEL_0, "Allocated resources:\n  (Total limits may be over 100 percent, i.e., overcommitted.)\n")
 	w.Write(LEVEL_1, "Resource\tRequests\tLimits\n")
 	w.Write(LEVEL_1, "--------\t--------\t------\n")
-	reqs, limits := getPodsTotalRequestsAndLimits(nodeNonTerminatedPodsList)
 	cpuReqs, cpuLimits, memoryReqs, memoryLimits, ephemeralstorageReqs, ephemeralstorageLimits :=
 		reqs[corev1.ResourceCPU], limits[corev1.ResourceCPU], reqs[corev1.ResourceMemory], limits[corev1.ResourceMemory], reqs[corev1.ResourceEphemeralStorage], limits[corev1.ResourceEphemeralStorage]
 	w.Write(LEVEL_1, "%s\t%s (%d%%)\t%s (%d%%)\n",
@@ -4129,31 +4117,37 @@ func describeNodeResource(nodeNonTerminatedPodsList *corev1.PodList, node *corev
 	}
 }
 
-func getPodsTotalRequestsAndLimits(podList *corev1.PodList) (reqs map[corev1.ResourceName]resource.Quantity, limits map[corev1.ResourceName]resource.Quantity) {
-	reqs, limits = map[corev1.ResourceName]resource.Quantity{}, map[corev1.ResourceName]resource.Quantity{}
-	for _, pod := range podList.Items {
-		// Use the same accounting as the per-pod rows above so that the totals
-		// agree with them while a pod is being resized in place.
-		podReqs := resourcehelper.PodRequests(&pod, resourcehelper.PodResourcesOptions{SkipPodLevelResources: false, UseStatusResources: true, UseExtraNodeAllocatableResources: true})
-		podLimits := resourcehelper.PodLimits(&pod, resourcehelper.PodResourcesOptions{SkipPodLevelResources: false, UseStatusResources: true, UseExtraNodeAllocatableResources: true})
-		for podReqName, podReqValue := range podReqs {
-			if value, ok := reqs[podReqName]; !ok {
-				reqs[podReqName] = podReqValue.DeepCopy()
-			} else {
-				value.Add(podReqValue)
-				reqs[podReqName] = value
-			}
-		}
-		for podLimitName, podLimitValue := range podLimits {
-			if value, ok := limits[podLimitName]; !ok {
-				limits[podLimitName] = podLimitValue.DeepCopy()
-			} else {
-				value.Add(podLimitValue)
-				limits[podLimitName] = value
-			}
+// describeNodePods returns the totals of the requests and limits used for the per-pod rows.
+func describeNodePods(pods []corev1.Pod, allocatable corev1.ResourceList, w PrefixWriter) (corev1.ResourceList, corev1.ResourceList) {
+	reqs, limits := corev1.ResourceList{}, corev1.ResourceList{}
+	opts := resourcehelper.PodResourcesOptions{UseStatusResources: true, UseExtraNodeAllocatableResources: true}
+	for i := range pods {
+		pod := &pods[i]
+		req := resourcehelper.PodRequests(pod, opts)
+		limit := resourcehelper.PodLimits(pod, opts)
+		addResourceList(reqs, req)
+		addResourceList(limits, limit)
+		cpuReq, cpuLimit, memoryReq, memoryLimit := req[corev1.ResourceCPU], limit[corev1.ResourceCPU], req[corev1.ResourceMemory], limit[corev1.ResourceMemory]
+		fractionCpuReq := percentOf(cpuReq.MilliValue(), allocatable.Cpu().MilliValue())
+		fractionCpuLimit := percentOf(cpuLimit.MilliValue(), allocatable.Cpu().MilliValue())
+		fractionMemoryReq := percentOf(memoryReq.Value(), allocatable.Memory().Value())
+		fractionMemoryLimit := percentOf(memoryLimit.Value(), allocatable.Memory().Value())
+		w.Write(LEVEL_1, "%s\t%s\t\t%s (%d%%)\t%s (%d%%)\t%s (%d%%)\t%s (%d%%)\t%s\n", pod.Namespace, pod.Name,
+			cpuReq.String(), fractionCpuReq, cpuLimit.String(), fractionCpuLimit,
+			memoryReq.String(), fractionMemoryReq, memoryLimit.String(), fractionMemoryLimit, translateTimestampSince(pod.CreationTimestamp))
+	}
+	return reqs, limits
+}
+
+func addResourceList(total, resources corev1.ResourceList) {
+	for name, quantity := range resources {
+		if value, ok := total[name]; ok {
+			value.Add(quantity)
+			total[name] = value
+		} else {
+			total[name] = quantity.DeepCopy()
 		}
 	}
-	return
 }
 
 func DescribeEvents(el *corev1.EventList, w PrefixWriter) {
