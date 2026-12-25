@@ -1436,7 +1436,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 		patchError             error
 		deleteError            error
 		expectedResult         bool
-		expectedActions        int
+		expectedActions        []string
 		testSavedNode          bool
 		getOnForbiddenDisabled bool
 		savedNodeIndex         int
@@ -1446,7 +1446,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			name:            "success case - new node",
 			newNode:         &v1.Node{},
 			expectedResult:  true,
-			expectedActions: 1,
+			expectedActions: []string{"create"},
 		},
 		{
 			name:            "success case - existing node - no change in CMAD",
@@ -1454,7 +1454,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			createError:     alreadyExists,
 			existingNode:    newNode(true),
 			expectedResult:  true,
-			expectedActions: 2,
+			expectedActions: []string{"create", "get"},
 		},
 		{
 			name:            "success case - existing node - create forbidden - no change in CMAD",
@@ -1462,7 +1462,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			createError:     forbidden,
 			existingNode:    newNode(true),
 			expectedResult:  true,
-			expectedActions: 2,
+			expectedActions: []string{"create", "get"},
 		},
 		{
 			name:            "success case - existing node - create forbidden - CMAD disabled",
@@ -1470,7 +1470,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			createError:     forbidden,
 			existingNode:    newNode(true),
 			expectedResult:  true,
-			expectedActions: 3,
+			expectedActions: []string{"create", "get", "patch"},
 			testSavedNode:   true,
 			savedNodeIndex:  2,
 			savedNodeCMAD:   false,
@@ -1481,7 +1481,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			createError:     alreadyExists,
 			existingNode:    newNode(true),
 			expectedResult:  true,
-			expectedActions: 3,
+			expectedActions: []string{"create", "get", "patch"},
 			testSavedNode:   true,
 			savedNodeIndex:  2,
 			savedNodeCMAD:   false,
@@ -1492,7 +1492,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			createError:     alreadyExists,
 			existingNode:    newNode(false),
 			expectedResult:  true,
-			expectedActions: 3,
+			expectedActions: []string{"create", "get", "patch"},
 			testSavedNode:   true,
 			savedNodeIndex:  2,
 			savedNodeCMAD:   true,
@@ -1502,7 +1502,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			newNode:         newNode(false),
 			createError:     conflict,
 			expectedResult:  false,
-			expectedActions: 1,
+			expectedActions: []string{"create"},
 		},
 		{
 			name:                   "create failed with forbidden - get-on-forbidden feature is disabled",
@@ -1510,7 +1510,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			getOnForbiddenDisabled: true,
 			createError:            forbidden,
 			expectedResult:         false,
-			expectedActions:        1,
+			expectedActions:        []string{"create"},
 		},
 		{
 			name:            "get existing node failed",
@@ -1518,7 +1518,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			createError:     alreadyExists,
 			getError:        conflict,
 			expectedResult:  false,
-			expectedActions: 2,
+			expectedActions: []string{"create", "get"},
 		},
 		{
 			name:            "update existing node failed",
@@ -1527,7 +1527,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			existingNode:    newNode(true),
 			patchError:      conflict,
 			expectedResult:  false,
-			expectedActions: 3,
+			expectedActions: []string{"create", "get", "patch"},
 		},
 	}
 
@@ -1563,8 +1563,14 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			result := kubelet.tryRegisterWithAPIServer(tCtx, tc.newNode)
 			require.Equal(t, tc.expectedResult, result, "test [%s]", tc.name)
 
+			// Assert exact verb order: "create" must intentionally precede "get"
+			// to help prevent stale node adoption when a node is recreated.
 			actions := kubeClient.Actions()
-			assert.Len(t, actions, tc.expectedActions, "test [%s]", tc.name)
+			actualVerbs := make([]string, len(actions))
+			for i, action := range actions {
+				actualVerbs[i] = action.GetVerb()
+			}
+			assert.Equal(t, tc.expectedActions, actualVerbs, "test [%s]", tc.name)
 
 			if tc.testSavedNode {
 				var savedNode *v1.Node
