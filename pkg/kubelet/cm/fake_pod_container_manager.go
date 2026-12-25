@@ -32,6 +32,8 @@ type FakePodContainerManager struct {
 	Cgroups         map[types.UID]CgroupName
 	// PodCgroupConfigs is returned by GetPodCgroupConfig, keyed by resource name.
 	PodCgroupConfigs map[v1.ResourceName]*ResourceConfig
+	// PodCgroupMissing makes Exists report that the pod cgroup does not exist.
+	PodCgroupMissing bool
 }
 
 var _ PodContainerManager = &FakePodContainerManager{}
@@ -52,7 +54,7 @@ func (m *FakePodContainerManager) Exists(_ *v1.Pod) bool {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "Exists")
-	return true
+	return !m.PodCgroupMissing
 }
 
 func (m *FakePodContainerManager) EnsureExists(_ klog.Logger, _ *v1.Pod) error {
