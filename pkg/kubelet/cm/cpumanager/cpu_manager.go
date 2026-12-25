@@ -67,7 +67,9 @@ type Manager interface {
 	// Called to trigger the allocation of CPUs to a container. This must be
 	// called at some point prior to the AddContainer() call for a container,
 	// e.g. at pod admission time.
-	Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission of an update, see
+	// topologymanager.HintProvider.
+	Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error
 
 	// AddContainer adds the mapping between container ID to pod UID and the container name
 	// The mapping used to remove the CPU allocation during the container removal
@@ -100,7 +102,9 @@ type Manager interface {
 	GetPodTopologyHints(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) map[string][]topologymanager.TopologyHint
 
 	// AllocatePod is called to trigger the allocation of CPUs to a pod.
-	AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission of an update, see
+	// topologymanager.HintProvider.
+	AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) error
 
 	// GetAllocatableCPUs returns the total set of CPUs available for allocation.
 	GetAllocatableCPUs() cpuset.CPUSet
@@ -280,7 +284,7 @@ func (m *manager) Start(ctx context.Context, activePods ActivePodsFunc, sourcesR
 	return nil
 }
 
-func (m *manager) Allocate(ctx context.Context, p *v1.Pod, c *v1.Container, operation lifecycle.Operation) error {
+func (m *manager) Allocate(ctx context.Context, p *v1.Pod, c *v1.Container, operation lifecycle.Operation, dryRun bool) error {
 	logger := klog.FromContext(ctx)
 
 	// Garbage collect any stranded resources before allocating CPUs.
@@ -290,7 +294,7 @@ func (m *manager) Allocate(ctx context.Context, p *v1.Pod, c *v1.Container, oper
 	defer m.Unlock()
 
 	// Call down into the policy to assign this container CPUs if required.
-	err := m.policy.Allocate(logger, m.admissionStateLocked(logger, p, operation), p, c, operation)
+	err := m.policy.Allocate(logger, m.admissionStateLocked(logger, p, operation), p, c, operation, dryRun)
 	if err != nil {
 		logger.Error(err, "policy error")
 		return err
@@ -299,7 +303,7 @@ func (m *manager) Allocate(ctx context.Context, p *v1.Pod, c *v1.Container, oper
 	return nil
 }
 
-func (m *manager) AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) error {
+func (m *manager) AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, _ bool) error {
 	// Garbage collect any stranded resources before allocating CPUs.
 	m.removeStaleState(logger)
 
@@ -307,6 +311,10 @@ func (m *manager) AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecyc
 	defer m.Unlock()
 
 	// Call down into the policy to assign this container CPUs if required.
+	// The policies do not need to know about a dry run: the Topology Manager
+	// calls AllocatePod only for pods with pod-level resources, and the
+	// policies allocate nothing for an update of such a pod. A dry run is only
+	// run for an update.
 	if err := m.policy.AllocatePod(logger, m.admissionStateLocked(logger, pod, operation), pod, operation); err != nil {
 		logger.Error(err, "AllocatePod error", "pod", klog.KObj(pod))
 		return err

@@ -55,7 +55,7 @@ type resizingPolicy struct {
 	hintStates []state.Reader
 }
 
-func (p *resizingPolicy) Allocate(_ klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, _ lifecycle.Operation) error {
+func (p *resizingPolicy) Allocate(_ klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, _ lifecycle.Operation, _ bool) error {
 	target, ok := p.resized[container.Name]
 	if !ok {
 		return nil
@@ -277,7 +277,7 @@ func TestResizeAdmitTransaction(t *testing.T) {
 
 			for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
 				m.GetTopologyHints(logger, pod, container, lifecycle.UpdateOperation)
-				require.NoError(t, m.Allocate(ctx, pod, container, lifecycle.UpdateOperation))
+				require.NoError(t, m.Allocate(ctx, pod, container, lifecycle.UpdateOperation, false))
 			}
 			c1, _ := m.State().GetCPUSet(string(pod.UID), "c1")
 			require.True(t, c1.Equals(cpuset.New(1, 2)), "the resize must not change the state before it is committed, c1 is %s", c1)
@@ -353,7 +353,7 @@ func TestResizeAdmitTransactionPodLevel(t *testing.T) {
 			m.state.SetDefaultCPUSet(cpuset.New(5, 6))
 
 			m.GetPodTopologyHints(logger, pod, lifecycle.UpdateOperation)
-			require.NoError(t, m.AllocatePod(logger, pod, lifecycle.UpdateOperation))
+			require.NoError(t, m.AllocatePod(logger, pod, lifecycle.UpdateOperation, false))
 			podSet, _ := m.State().GetPodCPUSet(string(pod.UID))
 			require.True(t, podSet.Equals(cpuset.New(1, 2, 3, 4)), "the resize must not change the state before it is committed, the pod has %s", podSet)
 			require.Len(t, policy.hintStates, 1, "GetPodTopologyHints must reach the policy")
@@ -475,9 +475,9 @@ func TestResizeAdmitTransactionContainerRemoved(t *testing.T) {
 				m.state.SetDefaultCPUSet(cpuset.New(5, 6))
 			}
 
-			require.NoError(t, m.AllocatePod(logger, pod, lifecycle.UpdateOperation))
+			require.NoError(t, m.AllocatePod(logger, pod, lifecycle.UpdateOperation, false))
 			for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
-				require.NoError(t, m.Allocate(ctx, pod, container, lifecycle.UpdateOperation))
+				require.NoError(t, m.Allocate(ctx, pod, container, lifecycle.UpdateOperation, false))
 			}
 			require.NotNil(t, m.pendingResize, "the resize must be prepared")
 
@@ -564,9 +564,9 @@ func TestResizeAdmitTransactionDeletedAssignment(t *testing.T) {
 				m.state.SetDefaultCPUSet(cpuset.New(5, 6))
 			}
 
-			require.NoError(t, m.AllocatePod(logger, pod, lifecycle.UpdateOperation))
+			require.NoError(t, m.AllocatePod(logger, pod, lifecycle.UpdateOperation, false))
 			for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
-				require.NoError(t, m.Allocate(ctx, pod, container, lifecycle.UpdateOperation))
+				require.NoError(t, m.Allocate(ctx, pod, container, lifecycle.UpdateOperation, false))
 			}
 			require.NotNil(t, m.pendingResize, "the resize must be prepared")
 			tc.deleteAssignment(m.pendingResize.scratch, podUID)
@@ -592,7 +592,7 @@ func TestCompleteAdmitEndsTransaction(t *testing.T) {
 			policy := &resizingPolicy{resized: map[string]cpuset.CPUSet{"c1": cpuset.New(1, 2, 4)}}
 			m := newResizeTestManager(logger, policy, pod)
 			m.GetTopologyHints(logger, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation)
-			require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation))
+			require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation, false))
 			m.CompleteAdmit(ctx, pod, lifecycle.UpdateOperation, result)
 
 			m.GetTopologyHints(logger, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation)
@@ -618,9 +618,9 @@ func TestResizeAdmitTransactionOfAnotherPod(t *testing.T) {
 			another := newResizeTestPod("another")
 			m := newResizeTestManager(logger, &resizingPolicy{resized: map[string]cpuset.CPUSet{"c1": cpuset.New(1, 2, 4)}}, pod, another)
 
-			require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation))
+			require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.UpdateOperation, false))
 			// The transaction of pod is never completed, so the one of another replaces it.
-			require.NoError(t, m.Allocate(ctx, another, &another.Spec.Containers[1], lifecycle.UpdateOperation))
+			require.NoError(t, m.Allocate(ctx, another, &another.Spec.Containers[1], lifecycle.UpdateOperation, false))
 			require.Equal(t, string(another.UID), m.pendingResize.podUID)
 
 			// The transaction of another is never completed either, so completing
@@ -649,7 +649,7 @@ func TestAddAdmitWithoutTransaction(t *testing.T) {
 	for _, s := range policy.hintStates {
 		require.Same(t, m.State(), s, "the hints of an added pod must be computed on the state")
 	}
-	require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+	require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 	require.Nil(t, m.pendingResize)
 	c1, _ := m.state.GetCPUSet(string(pod.UID), "c1")
 	require.True(t, c1.Equals(cpuset.New(1, 2, 4)), "the allocation must be applied to the state, c1 is %s", c1)
@@ -717,14 +717,14 @@ func TestResizeWithStaticPolicy(t *testing.T) {
 				activePods:      func() []*v1.Pod { return []*v1.Pod{pod} },
 			}
 			require.NoError(t, policy.Start(logger, m.state))
-			require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation))
+			require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation, false))
 			c1, _ := m.State().GetCPUSet("pod", "c1")
 			require.Equal(t, 2, c1.Size(), "the pod must get exclusive CPUs, c1 is %s", c1)
 			before := cloneState(logger, m.State())
 
 			resized := makePod("pod", "c1", "4", "4")
 			m.GetTopologyHints(logger, resized, &resized.Spec.Containers[0], lifecycle.UpdateOperation)
-			require.NoError(t, m.Allocate(ctx, resized, &resized.Spec.Containers[0], lifecycle.UpdateOperation))
+			require.NoError(t, m.Allocate(ctx, resized, &resized.Spec.Containers[0], lifecycle.UpdateOperation, false))
 			require.Equal(t, before.GetCPUAssignments(), m.State().GetCPUAssignments(), "the resize must not change the state before it is committed")
 			m.CompleteAdmit(ctx, resized, lifecycle.UpdateOperation, tc.result)
 
@@ -766,7 +766,7 @@ func TestResizeWithStaticPolicyPartialFailure(t *testing.T) {
 	}
 	require.NoError(t, policy.Start(logger, m.state))
 	for i := range pod.Spec.Containers {
-		require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[i], lifecycle.AddOperation))
+		require.NoError(t, m.Allocate(ctx, pod, &pod.Spec.Containers[i], lifecycle.AddOperation, false))
 	}
 	before := cloneState(logger, m.State())
 	free := before.GetDefaultCPUSet().Difference(cpuset.New(0))
@@ -778,8 +778,8 @@ func TestResizeWithStaticPolicyPartialFailure(t *testing.T) {
 	for i := range resized.Spec.Containers {
 		m.GetTopologyHints(logger, resized, &resized.Spec.Containers[i], lifecycle.UpdateOperation)
 	}
-	require.NoError(t, m.Allocate(ctx, resized, &resized.Spec.Containers[0], lifecycle.UpdateOperation))
-	require.Error(t, m.Allocate(ctx, resized, &resized.Spec.Containers[1], lifecycle.UpdateOperation))
+	require.NoError(t, m.Allocate(ctx, resized, &resized.Spec.Containers[0], lifecycle.UpdateOperation, false))
+	require.Error(t, m.Allocate(ctx, resized, &resized.Spec.Containers[1], lifecycle.UpdateOperation, false))
 	require.Equal(t, before.GetCPUAssignments(), m.State().GetCPUAssignments(), "the resize must not change the state before it is committed")
 	m.CompleteAdmit(ctx, resized, lifecycle.UpdateOperation, lifecycle.AdmitFailure)
 

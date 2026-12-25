@@ -154,11 +154,16 @@ type HintProvider interface {
 	// concrete resource allocations per Pod in terms of NUMA locality hints.
 	GetPodTopologyHints(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) map[string][]TopologyHint
 	// AllocatePod is called to trigger the allocation of resources to a pod.
-	AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission, see Allocate.
+	AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) error
 	// Allocate triggers resource allocation to occur on the HintProvider after
 	// all hints have been gathered and the aggregated Hint is available via a
 	// call to Store.GetAffinity().
-	Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error
+	// dryRun is set in a dry run of the admission, which the Topology Manager
+	// runs only for an AdmitTransactionalHintProvider and an update. The
+	// provider prepares the assignment as in a real admission, but must not
+	// count it in the metrics of the admission attempts.
+	Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error
 }
 
 // AdmitTransactionalHintProvider is an optional extension of HintProvider for providers
@@ -175,8 +180,10 @@ type AdmitTransactionalHintProvider interface {
 	// an inconsistency found here is an implementation bug, which the
 	// provider logs. On lifecycle.AdmitFailure, it must do nothing if nothing
 	// was prepared for the pod, also when the Topology Manager did not get
-	// the hints of the pod or did not call Allocate and AllocatePod for it,
-	// as in a dry run.
+	// the hints of the pod or did not call Allocate and AllocatePod for it.
+	// In a dry run of an update, the Topology Manager calls Allocate and
+	// AllocatePod with dryRun set; the dry run always ends with
+	// lifecycle.AdmitFailure.
 	CompleteAdmit(ctx context.Context, pod *v1.Pod, operation lifecycle.Operation, result lifecycle.AdmitResult)
 }
 
@@ -337,13 +344,19 @@ func (m *manager) RemoveContainer(logger klog.Logger, containerID string) error 
 func (m *manager) Admit(ctx context.Context, attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
 	logger := klog.FromContext(ctx)
 	logger.V(4).Info("Topology manager admission check", "pod", klog.KObj(attrs.Pod))
-	metrics.TopologyManagerAdmissionRequestsTotal.Inc()
+	// The admission metrics are not counted in dry run: another admit handler already
+	// rejected the pod, so the dry run is not an admission request of its own.
+	if !attrs.DryRun {
+		metrics.TopologyManagerAdmissionRequestsTotal.Inc()
+	}
 
 	startTime := time.Now()
 	// In dry run, the hint providers still garbage collect the state of inactive pods when
-	// generating hints, but no hints are stored and no resources are allocated.
+	// generating hints, and the providers for which skipAllocationInDryRun holds do not allocate.
 	podAdmitResult := m.scope.Admit(ctx, attrs.Pod, attrs.Operation, attrs.DryRun)
-	metrics.TopologyManagerAdmissionDuration.Observe(float64(time.Since(startTime).Milliseconds()))
+	if !attrs.DryRun {
+		metrics.TopologyManagerAdmissionDuration.Observe(float64(time.Since(startTime).Milliseconds()))
+	}
 
 	logger.V(4).Info("Pod Admit Result", "Message", podAdmitResult.Message, "pod", klog.KObj(attrs.Pod))
 	return podAdmitResult
