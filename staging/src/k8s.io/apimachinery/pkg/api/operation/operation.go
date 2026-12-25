@@ -31,10 +31,8 @@ type Operation struct {
 	Type Type
 
 	// Options are the validation options in effect for this operation, mapping
-	// option name to whether it is enabled. Option names typically match
-	// feature gates, but an option may be enabled even when its feature gate
-	// is off — e.g. when the feature is already in use by the object being
-	// updated. Set by the resource strategy and read-only during validation.
+	// option name to whether it is enabled. Option names typically match raw
+	// feature gate states. For feature gate in-use state, use the InUse field.
 	//
 	// Every option a validation tag references must be defined in Options or
 	// OptionGetter; any option that is not defined is an error (see HasOption).
@@ -46,6 +44,12 @@ type Operation struct {
 	// the value).  If an option is not defined in Options, OptionGetter will
 	// be checked (as long as it is not nil).
 	OptionGetter OptionGetter
+
+	// InUse maps feature gate names to whether each gate is in use for this
+	// operation. A gate is in use when it is enabled or already used on the
+	// stored object. Every gate referenced by an in-use check must be defined
+	// here (see HasInUse).
+	InUse map[string]bool
 
 	// Request provides information about the request being validated.
 	Request Request
@@ -68,6 +72,13 @@ func (o Operation) HasOption(option string) (enabled, defined bool) {
 		return o.OptionGetter.Get(option)
 	}
 	return false, false
+}
+
+// HasInUse returns whether the named feature gate is in use. If the in-use
+// state has not been set, defined is returned as false.
+func (o Operation) HasInUse(gate string) (inUse, defined bool) {
+	inUse, defined = o.InUse[gate]
+	return inUse, defined
 }
 
 // Request provides information about the request being validated.
