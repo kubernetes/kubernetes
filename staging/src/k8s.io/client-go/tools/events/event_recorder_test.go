@@ -238,3 +238,24 @@ func TestEventf(t *testing.T) {
 		})
 	}
 }
+
+func TestTruncateNote(t *testing.T) {
+	testCases := []struct {
+		desc     string
+		note     string
+		expected string
+	}{
+		{desc: "empty"},
+		{desc: "at the limit", note: strings.Repeat("a", 1024), expected: strings.Repeat("a", 1024)},
+		{desc: "one byte over the limit", note: strings.Repeat("a", 1025), expected: strings.Repeat("a", 1020) + " ..."},
+		{desc: "does not split a character", note: "a" + strings.Repeat("é", 600), expected: "a" + strings.Repeat("é", 509) + " ..."},
+		{desc: "invalid UTF-8", note: strings.Repeat("\x80", 1025), expected: " ..."},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			if diff := cmp.Diff(tc.expected, truncateNote(tc.note)); diff != "" {
+				t.Errorf("unexpected note (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
