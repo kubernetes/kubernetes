@@ -1454,7 +1454,8 @@ func calculateScaleUpLimitWithScalingRules(currentReplicas int32, scaleUpEvents,
 			proposed = periodStartReplicas + policy.Value
 		} else if policy.Type == autoscalingv2.PercentScalingPolicy {
 			// the proposal has to be rounded up because the proposed change might not increase the replica count causing the target to never scale up
-			proposed = ceilToInt32(float64(periodStartReplicas) * (1 + float64(policy.Value)/100))
+			// a percentage of zero is zero, so always allow one replica, otherwise the target never scales up from zero
+			proposed = max(1, ceilToInt32(float64(periodStartReplicas)*(1+float64(policy.Value)/100)))
 		}
 		result = selectPolicyFn(result, proposed)
 	}
