@@ -1050,6 +1050,82 @@ func setupPodManagementPolicy(podManagementPolicy apps.PodManagementPolicyType, 
 	return set
 }
 
+func TestStatefulSetControlRollingUpdateDeletesTerminalPodOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		phase               v1.PodPhase
+		staleReady          bool
+		maxUnavailable      int32
+		wantDeletes         int
+		wantCurrentReplicas int32
+	}{
+		{name: "feature disabled", phase: v1.PodFailed, wantDeletes: 1, wantCurrentReplicas: 2},
+		{name: "feature disabled with stale Ready", phase: v1.PodFailed, staleReady: true, wantDeletes: 1, wantCurrentReplicas: 2},
+		{name: "budget exhausted", phase: v1.PodSucceeded, maxUnavailable: 1, wantDeletes: 1, wantCurrentReplicas: 2},
+		{name: "budget exhausted with stale Ready", phase: v1.PodFailed, staleReady: true, maxUnavailable: 1, wantDeletes: 1, wantCurrentReplicas: 2},
+		{name: "budget remaining", phase: v1.PodFailed, maxUnavailable: 2, wantDeletes: 2, wantCurrentReplicas: 1},
+		{name: "budget remaining with stale Ready", phase: v1.PodFailed, staleReady: true, maxUnavailable: 2, wantDeletes: 2, wantCurrentReplicas: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, tc.maxUnavailable > 0)
+			set := burst(newStatefulSet(2))
+			if tc.maxUnavailable > 0 {
+				set.Spec.UpdateStrategy.RollingUpdate = &apps.RollingUpdateStatefulSetStrategy{
+					Partition:      ptr.To(int32(0)),
+					MaxUnavailable: ptr.To(intstr.FromInt32(tc.maxUnavailable)),
+				}
+			}
+			current := newRevisionOrDie(set, 1)
+			current.Namespace = set.Namespace
+			set.Status.CurrentRevision = current.Name
+			om, _, ssc := setupController(fake.NewSimpleClientset(set))
+			if err := om.revisionsIndexer.Add(current); err != nil {
+				t.Fatal(err)
+			}
+
+			pods := []*v1.Pod{newStatefulSetPod(set, 0), newStatefulSetPod(set, 1)}
+			pods[0].Status.Phase = v1.PodRunning
+			pods[0].Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			pods[1].Status.Phase = tc.phase
+			if tc.staleReady {
+				pods[1].Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			}
+			for _, pod := range pods {
+				setPodRevision(pod, current.Name)
+				if err := om.podsIndexer.Add(pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			set.Spec.Template.Spec.Containers[0].Image = "nginx-new"
+			status, err := ssc.UpdateStatefulSet(t.Context(), set, pods, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.CurrentRevision == status.UpdateRevision {
+				t.Fatalf("expected a rollout, both revisions are %q", status.CurrentRevision)
+			}
+			// Only rolling-update deletions decrement the count from the observed Pod snapshot.
+			if got := status.CurrentReplicas; got != tc.wantCurrentReplicas {
+				t.Errorf("got %d current replicas, want %d", got, tc.wantCurrentReplicas)
+			}
+			if got := om.deletePodTracker.requests; got != tc.wantDeletes {
+				t.Errorf("got %d delete requests, want %d", got, tc.wantDeletes)
+			}
+			remaining, err := om.podsLister.Pods(set.Namespace).List(labels.Everything())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := len(remaining), len(pods)-tc.wantDeletes; got != want {
+				t.Errorf("got %d remaining pods, want %d", got, want)
+			}
+			if findPodByOrdinal(remaining, 1) != nil {
+				t.Errorf("terminal pod %s was not deleted", pods[1].Name)
+			}
+		})
+	}
+}
+
 func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)
 
