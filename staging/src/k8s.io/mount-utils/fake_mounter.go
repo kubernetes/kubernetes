@@ -17,6 +17,7 @@ limitations under the License.
 package mount
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -145,6 +146,36 @@ func (f *FakeMounter) MountSensitiveWithoutSystemd(source string, target string,
 func (f *FakeMounter) MountSensitiveWithoutSystemdWithMountFlags(source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
 	return f.MountSensitive(source, target, fstype, options, nil /* sensitiveOptions */)
 }
+
+func (f *FakeMounter) MountContext(ctx context.Context, source string, target string, fstype string, options []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.Mount(source, target, fstype, options)
+}
+
+func (f *FakeMounter) MountSensitiveContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.MountSensitive(source, target, fstype, options, sensitiveOptions)
+}
+
+func (f *FakeMounter) MountSensitiveWithoutSystemdContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.MountSensitiveWithoutSystemd(source, target, fstype, options, sensitiveOptions)
+}
+
+func (f *FakeMounter) MountSensitiveWithoutSystemdWithMountFlagsContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.MountSensitiveWithoutSystemdWithMountFlags(source, target, fstype, options, sensitiveOptions, mountFlags)
+}
+
+var _ ContextMounter = &FakeMounter{}
 
 // Unmount records the unmount event and updates the in-memory mount points for FakeMounter
 func (f *FakeMounter) Unmount(target string) error {

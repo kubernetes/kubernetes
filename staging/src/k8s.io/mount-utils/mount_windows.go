@@ -19,6 +19,7 @@ limitations under the License.
 package mount
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -68,6 +69,30 @@ func (mounter *Mounter) MountSensitiveWithoutSystemd(source string, target strin
 // Windows not supported systemd mount, this function degrades to MountSensitive().
 func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlags(source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
 	return mounter.MountSensitive(source, target, fstype, options, sensitiveOptions /* sensitiveOptions */)
+}
+
+// MountContext is like Mount but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountContext(ctx context.Context, source string, target string, fstype string, options []string) error {
+	return mounter.MountSensitiveContext(ctx, source, target, fstype, options, nil /* sensitiveOptions */)
+}
+
+// MountSensitiveContext is like MountSensitive but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountSensitiveContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return mounter.MountSensitive(source, target, fstype, options, sensitiveOptions)
+}
+
+// MountSensitiveWithoutSystemdContext is like MountSensitiveWithoutSystemd but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountSensitiveWithoutSystemdContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	return mounter.MountSensitiveContext(ctx, source, target, fstype, options, sensitiveOptions)
+}
+
+// MountSensitiveWithoutSystemdWithMountFlagsContext is like MountSensitiveWithoutSystemdWithMountFlags
+// but honors ctx cancellation/deadline.
+func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlagsContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
+	return mounter.MountSensitiveContext(ctx, source, target, fstype, options, sensitiveOptions)
 }
 
 // MountSensitive is the same as Mount() but this method allows
