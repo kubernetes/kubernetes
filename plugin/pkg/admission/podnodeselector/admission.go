@@ -224,11 +224,9 @@ func (p *Plugin) ValidateInitialization() error {
 }
 
 func (p *Plugin) defaultGetNamespace(name string) (*corev1.Namespace, error) {
-	namespace, err := p.client.CoreV1().Namespaces().Get(context.TODO(), name, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("namespace %s does not exist", name)
-	}
-	return namespace, nil
+	// Return the error unchanged so that callers can tell NotFound apart from
+	// other failures, such as a timeout reaching the API server.
+	return p.client.CoreV1().Namespaces().Get(context.TODO(), name, metav1.GetOptions{})
 }
 
 func (p *Plugin) getNodeSelectorMap(namespace *corev1.Namespace) (labels.Set, error) {
