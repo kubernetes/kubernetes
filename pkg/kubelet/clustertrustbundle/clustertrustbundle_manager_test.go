@@ -814,6 +814,50 @@ func TestLazyInformerManager_ensureManagerSet(t *testing.T) {
 	}
 }
 
+func TestGetTrustAnchorsBySigner_StableOrder(t *testing.T) {
+	tCtx := ktesting.Init(t)
+
+	var objects []runtime.Object
+	for i := range 8 {
+		objects = append(objects, mustMakeGACTB(
+			fmt.Sprintf("ctb-%d", i),
+			"foo.bar/signer",
+			map[string]string{"env": "test"},
+			mustMakeRoot(t, fmt.Sprintf("root-%d", i)),
+		))
+	}
+
+	fakeDisc := fakeDiscovery{
+		gvResources: map[string]*metav1.APIResourceList{
+			"certificates.k8s.io/v1": {
+				APIResources: []metav1.APIResource{
+					{Name: "clustertrustbundles"},
+				},
+			},
+		},
+	}
+	cs := &fakeDiscoveryClientSet{
+		Clientset:    fake.NewClientset(objects...),
+		DiscoveryObj: &fakeDisc,
+	}
+
+	m := NewLazyInformerManager(tCtx, cs, 128)
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"env": "test"}}
+
+	first, err := m.GetTrustAnchorsBySigner(tCtx, "foo.bar/signer", selector, false)
+	require.NoError(t, err)
+
+	// Wait briefly so initial informer Add events flush the cache entry.
+	time.Sleep(50 * time.Millisecond)
+
+	second, err := m.GetTrustAnchorsBySigner(tCtx, "foo.bar/signer", selector, false)
+	require.NoError(t, err)
+
+	if !bytes.Equal(first, second) {
+		t.Fatalf("trust anchor ordering changed between lookups on the same manager")
+	}
+}
+
 // fakeDiscovery inherits DiscoveryInterface(via FakeDiscovery) with some methods serving testing data.
 type fakeDiscovery struct {
 	fakediscovery.FakeDiscovery
