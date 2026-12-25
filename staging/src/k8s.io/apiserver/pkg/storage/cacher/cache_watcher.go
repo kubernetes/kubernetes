@@ -107,10 +107,10 @@ type cacheWatcher struct {
 	requiredResourceVersion   uint64
 	matchedValues             []storage.MatchValue
 	dispatchedResourceVersion uint64
-	// syncedResourceVersion is the resourceVersion of the watch cache when the
-	// watcher was registered or last resynced. The watcher got the events up to
-	// it from the watch cache, and the dispatcher can still have them in its queue.
-	syncedResourceVersion uint64
+	// The initial interval ends at a resourceVersion. A resync can stop
+	// between events of the same etcd transaction, so it needs an index.
+	initialResourceVersion uint64
+	nextHistoryIndex       int
 }
 
 func newCacheWatcher(
@@ -203,6 +203,9 @@ func (c *cacheWatcher) nonblockingAddWithResync(event *watchCacheEvent, resyncCh
 		c.dispatchedResourceVersion = max(c.dispatchedResourceVersion, event.ResourceVersion)
 		return true
 	default:
+		if event.Type != watch.Bookmark {
+			c.nextHistoryIndex = event.historyIndex
+		}
 		if event.ResourceVersion > 0 {
 			// Safe to advance to event.ResourceVersion - 1: callers ensure no events
 			// after dispatchedResourceVersion were compacted, all earlier matching

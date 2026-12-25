@@ -1521,7 +1521,8 @@ func testEventsAfterLocked(t *testing.T, capacity int, eventRVs []uint64, afterR
 	}
 
 	var gotRVs []uint64
-	for event := range store.history.eventsAfterLocked(afterRV) {
+	start := store.history.firstIndexAfterLocked(afterRV)
+	for event := range store.history.eventsFromLocked(start) {
 		gotRVs = append(gotRVs, event.ResourceVersion)
 		if stopAfter > 0 && len(gotRVs) == stopAfter {
 			break
