@@ -1430,6 +1430,7 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 	cases := []struct {
 		name                   string
 		newNode                *v1.Node
+		createdNode            *v1.Node
 		existingNode           *v1.Node
 		createError            error
 		getError               error
@@ -1441,12 +1442,65 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 		getOnForbiddenDisabled bool
 		savedNodeIndex         int
 		savedNodeCMAD          bool
+		expectedLabels         map[string]string
 	}{
 		{
 			name:            "success case - new node",
 			newNode:         &v1.Node{},
 			expectedResult:  true,
 			expectedActions: 1,
+		},
+		{
+			name:            "success case - new node - no drift",
+			newNode:         newNode(true),
+			createdNode:     newNode(true),
+			expectedResult:  true,
+			expectedActions: 1,
+		},
+		{
+			name:            "success case - new node - drift in CMAD",
+			newNode:         newNode(true),
+			createdNode:     newNode(false),
+			expectedResult:  true,
+			expectedActions: 2,
+			testSavedNode:   true,
+			savedNodeIndex:  1,
+			savedNodeCMAD:   true,
+		},
+		{
+			name:            "success case - new node - drift in CMAD disabled",
+			newNode:         newNode(false),
+			createdNode:     newNode(true),
+			expectedResult:  true,
+			expectedActions: 2,
+			testSavedNode:   true,
+			savedNodeIndex:  1,
+			savedNodeCMAD:   false,
+		},
+		{
+			name:    "success case - new node - drift in default labels",
+			newNode: newNode(true),
+			createdNode: func() *v1.Node {
+				n := newNode(true)
+				n.Labels[v1.LabelOSStable] = "mutated-os"
+				return n
+			}(),
+			expectedResult:  true,
+			expectedActions: 2,
+			testSavedNode:   true,
+			savedNodeIndex:  1,
+			savedNodeCMAD:   true,
+			expectedLabels: map[string]string{
+				v1.LabelOSStable: goruntime.GOOS,
+			},
+		},
+		{
+			name:            "update created node failed",
+			newNode:         newNode(true),
+			createdNode:     newNode(false),
+			patchError:      conflict,
+			expectedResult:  false,
+			expectedActions: 2,
 		},
 		{
 			name:            "success case - existing node - no change in CMAD",
@@ -1543,7 +1597,13 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			kubeClient := testKubelet.fakeKubeClient
 
 			kubeClient.AddReactor("create", "nodes", func(action core.Action) (bool, runtime.Object, error) {
-				return true, nil, tc.createError
+				if tc.createError != nil {
+					return true, nil, tc.createError
+				}
+				if tc.createdNode != nil {
+					return true, tc.createdNode, nil
+				}
+				return true, tc.newNode, nil
 			})
 			kubeClient.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
 				// Return an existing (matching) node on get.
@@ -1579,8 +1639,18 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 				} else if action.GetVerb() == "patch" {
 					patchAction := action.(core.PatchActionImpl)
 					var err error
-					savedNode, err = applyNodeStatusPatch(tc.existingNode, patchAction.GetPatch())
+					baseNode := tc.existingNode
+					if baseNode == nil {
+						baseNode = tc.createdNode
+					}
+					savedNode, err = applyNodeStatusPatch(baseNode, patchAction.GetPatch())
 					require.NoError(t, err)
+				}
+
+				if tc.expectedLabels != nil {
+					for k, v := range tc.expectedLabels {
+						assert.Equal(t, v, savedNode.Labels[k], "test [%s] label [%s]", tc.name, k)
+					}
 				}
 
 				actualCMAD, _ := strconv.ParseBool(savedNode.Annotations[util.ControllerManagedAttachAnnotation])
