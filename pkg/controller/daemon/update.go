@@ -149,6 +149,7 @@ func (dsc *DaemonSetsController) rollingUpdate(ctx context.Context, ds *apps.Dae
 	var allowedNewNodes []string
 	var numSurge int
 	var numAvailable int
+	var unavailableNewPods []*v1.Pod
 
 	// The daemon pod tolerations and the parsed required node affinity are
 	// the same for every node; build them once instead of once per node.
@@ -222,12 +223,19 @@ func (dsc *DaemonSetsController) rollingUpdate(ctx context.Context, ds *apps.Dae
 			if !podutil.IsPodAvailable(newPod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
 				// we're waiting to go available here
 				numSurge++
+				unavailableNewPods = append(unavailableNewPods, newPod)
 				continue
 			}
 			// we're available, delete the old pod
 			logger.V(5).Info("DaemonSet pod on node is available, remove old pod", "daemonset", klog.KObj(ds), "newPod", klog.KObj(newPod), "node", nodeName, "oldPod", klog.KObj(oldPod))
 			oldPodsToDelete = append(oldPodsToDelete, oldPod.Name)
 		}
+	}
+
+	// A pod becomes available with no event, so requeue for the earliest availability of the surged pods.
+	// The requeue in updatePod is not enough, the queue keeps one time for the whole DaemonSet.
+	if next := controller.FindMinNextPodAvailabilityCheck(unavailableNewPods, ds.Spec.MinReadySeconds, now, dsc.failedPodsBackoff.Clock); next != nil {
+		dsc.enqueueDaemonSetAfter(ds, *next)
 	}
 
 	// use any of the candidates we can, including the allowedNewNodes
