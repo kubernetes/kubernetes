@@ -348,6 +348,7 @@ func run(tCtx ktesting.TContext, whatRE string) {
 				runSubTest(tCtx, "DRANodeAllocatableResources", func(tCtx ktesting.TContext) { testNodeAllocatableResources(tCtx, true) })
 				runSubTest(tCtx, "PodGroup", testPodGroup)
 				runSubTest(tCtx, "WorkloadResourceClaims", func(tCtx ktesting.TContext) { testWorkloadResourceClaims(tCtx, true, true) })
+				runSubTest(tCtx, "WorkloadResourceClaimsRecreate", testWorkloadResourceClaimsRecreate)
 			},
 		},
 	} {

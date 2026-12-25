@@ -211,3 +211,116 @@ func testWorkloadResourceClaims(tCtx ktesting.TContext, workloadAPIEnabled, work
 		)
 	}
 }
+
+// testWorkloadResourceClaimsRecreate deletes one of two ResourceClaims of a
+// PodGroup while a Pod is waiting for them. The controller must replace it, keep
+// the other one in the PodGroup status and update the Pod so that it can be
+// scheduled.
+func testWorkloadResourceClaimsRecreate(tCtx ktesting.TContext) {
+	tCtx.Parallel()
+
+	namespace := createTestNamespace(tCtx, nil)
+
+	startScheduler(tCtx)
+	startClaimController(tCtx)
+
+	controllerTimeout := 15 * time.Second
+
+	class, driverName := createTestClass(tCtx, namespace)
+
+	templateName := "template"
+	podGroup := &schedulingapi.PodGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "podgroup", Namespace: namespace},
+		Spec: schedulingapi.PodGroupSpec{
+			SchedulingPolicy: schedulingapi.PodGroupSchedulingPolicy{
+				Basic: &schedulingapi.BasicSchedulingPolicy{},
+			},
+			ResourceClaims: []schedulingapi.PodGroupResourceClaim{
+				{Name: "claim-a", ResourceClaimTemplateName: &templateName},
+				{Name: "claim-b", ResourceClaimTemplateName: &templateName},
+			},
+		},
+	}
+	podGroup, err := tCtx.Client().SchedulingV1beta1().PodGroups(namespace).Create(tCtx, podGroup, metav1.CreateOptions{FieldValidation: "Strict"})
+	tCtx.ExpectNoError(err, "create PodGroup")
+
+	// The controller adopts these claims. It cannot create them itself because
+	// the template does not exist yet. This matters because a claim created by
+	// the controller may still be in its mutation cache when it gets deleted
+	// and then would not be replaced until that cache entry expires.
+	claimSpec := claim.Spec.DeepCopy()
+	claimSpec.Devices.Requests[0].Exactly.DeviceClassName = class.Name
+	oldNames := make(map[string]string)
+	for _, podGroupClaim := range podGroup.Spec.ResourceClaims {
+		oldNames[podGroupClaim.Name] = "old-" + podGroupClaim.Name
+		_, err := tCtx.Client().ResourceV1().ResourceClaims(namespace).Create(tCtx, &resourceapi.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            oldNames[podGroupClaim.Name],
+				Namespace:       namespace,
+				Annotations:     map[string]string{resourceapi.PodResourceClaimAnnotation: podGroupClaim.Name},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(podGroup, schedulingapi.SchemeGroupVersion.WithKind("PodGroup"))},
+			},
+			Spec: *claimSpec,
+		}, metav1.CreateOptions{FieldValidation: "Strict"})
+		tCtx.ExpectNoError(err, "create ResourceClaim")
+	}
+
+	pod := podWithClaimName.DeepCopy()
+	pod.Name = "pod"
+	pod.Namespace = namespace
+	pod.Spec.SchedulingGroup = &v1.PodSchedulingGroup{PodGroupName: &podGroup.Name}
+	pod.Spec.ResourceClaims = nil
+	pod.Spec.Containers[0].Resources.Claims = nil
+	for _, podGroupClaim := range podGroup.Spec.ResourceClaims {
+		pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, v1.PodResourceClaim{Name: podGroupClaim.Name, ResourceClaimTemplateName: &templateName})
+		pod.Spec.Containers[0].Resources.Claims = append(pod.Spec.Containers[0].Resources.Claims, v1.ResourceClaim{Name: podGroupClaim.Name})
+	}
+	// There are no devices yet, so the Pod stays pending.
+	_, err = tCtx.Client().CoreV1().Pods(namespace).Create(tCtx, pod, metav1.CreateOptions{FieldValidation: "Strict"})
+	tCtx.ExpectNoError(err, "create Pod")
+
+	podGroupClaimNames := func(tCtx ktesting.TContext) map[string]string {
+		podGroup, err := tCtx.Client().SchedulingV1beta1().PodGroups(namespace).Get(tCtx, podGroup.Name, metav1.GetOptions{})
+		tCtx.ExpectNoError(err, "get PodGroup")
+		names := make(map[string]string)
+		for _, status := range podGroup.Status.ResourceClaimStatuses {
+			names[status.Name] = *status.ResourceClaimName
+		}
+		return names
+	}
+	podClaimNames := func(tCtx ktesting.TContext) map[string]string {
+		pod, err := tCtx.Client().CoreV1().Pods(namespace).Get(tCtx, pod.Name, metav1.GetOptions{})
+		tCtx.ExpectNoError(err, "get Pod")
+		names := make(map[string]string)
+		for _, status := range pod.Status.ResourceClaimStatuses {
+			names[status.Name] = *status.ResourceClaimName
+		}
+		return names
+	}
+	tCtx.Eventually(podGroupClaimNames).WithTimeout(controllerTimeout).Should(gomega.Equal(oldNames), "PodGroup should have both claims.")
+	tCtx.Eventually(podClaimNames).WithTimeout(controllerTimeout).Should(gomega.Equal(oldNames), "Pod should have both claims.")
+
+	tCtx.Log("Deleting one claim")
+	template := &resourceapi.ResourceClaimTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: templateName, Namespace: namespace},
+		Spec:       resourceapi.ResourceClaimTemplateSpec{Spec: *claimSpec},
+	}
+	_, err = tCtx.Client().ResourceV1().ResourceClaimTemplates(namespace).Create(tCtx, template, metav1.CreateOptions{FieldValidation: "Strict"})
+	tCtx.ExpectNoError(err, "create ResourceClaimTemplate")
+	err = tCtx.Client().ResourceV1().ResourceClaims(namespace).Delete(tCtx, oldNames["claim-a"], metav1.DeleteOptions{})
+	tCtx.ExpectNoError(err, "delete ResourceClaim")
+
+	haveReplacedClaim := gomega.And(
+		gomega.HaveLen(2),
+		gomega.HaveKeyWithValue("claim-a", gomega.Not(gomega.Equal(oldNames["claim-a"]))),
+		gomega.HaveKeyWithValue("claim-b", oldNames["claim-b"]),
+	)
+	tCtx.Eventually(podGroupClaimNames).WithTimeout(controllerTimeout).Should(haveReplacedClaim, "PodGroup should have the new and the remaining claim.")
+	newNames := podGroupClaimNames(tCtx)
+	tCtx.Eventually(podClaimNames).WithTimeout(controllerTimeout).Should(gomega.Equal(newNames), "Pod should have the same claims as the PodGroup.")
+	tCtx.Consistently(podGroupClaimNames).WithTimeout(2*time.Second).WithPolling(50*time.Millisecond).Should(gomega.Equal(newNames), "PodGroup status should be stable.")
+
+	tCtx.Log("Adding devices")
+	createSlice(tCtx, st.MakeResourceSlice("worker-0", driverName).Devices(device1, device2).Obj())
+	waitForPodScheduled(tCtx, namespace, pod.Name)
+}
