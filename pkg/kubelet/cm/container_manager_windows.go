@@ -305,6 +305,10 @@ func (cm *containerManagerImpl) Updates() <-chan resourceupdates.Update {
 	return cm.deviceManager.Updates()
 }
 
+func (cm *containerManagerImpl) NodeStatusUpdates() <-chan struct{} {
+	return cm.deviceManager.CapacityUpdates()
+}
+
 func (cm *containerManagerImpl) UpdatePluginResources(node *schedulerframework.NodeInfo, attrs *lifecycle.PodAdmitAttributes) error {
 	return cm.deviceManager.UpdatePluginResources(node, attrs)
 }

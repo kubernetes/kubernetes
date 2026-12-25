@@ -98,6 +98,11 @@ type Manager interface {
 	// Updates returns a channel that receives an Update when the device changed its status.
 	Updates() <-chan resourceupdates.Update
 
+	// CapacityUpdates returns a channel that receives a signal when the number of
+	// healthy or unhealthy devices of a resource changes, so that the change can be
+	// reported in the node status sooner. A nil channel means no signals are sent.
+	CapacityUpdates() <-chan struct{}
+
 	// CanAllocateExclusively reports whether the manager knows the device resource
 	// and supports exclusive assignment of its device IDs, regardless of free or healthy capacity.
 	CanAllocateExclusively(res v1.ResourceName) bool

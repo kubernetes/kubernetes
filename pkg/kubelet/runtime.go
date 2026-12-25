@@ -61,6 +61,14 @@ func (s *runtimeState) setRuntimeSync(t time.Time) {
 	s.lastBaseRuntimeSync = t
 }
 
+// runtimeSynced reports whether a container runtime status check has
+// succeeded at least once.
+func (s *runtimeState) runtimeSynced() bool {
+	s.RLock()
+	defer s.RUnlock()
+	return !s.lastBaseRuntimeSync.IsZero()
+}
+
 func (s *runtimeState) setNetworkState(err error) {
 	s.Lock()
 	defer s.Unlock()
