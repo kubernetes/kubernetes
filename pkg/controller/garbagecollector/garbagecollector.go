@@ -491,6 +491,17 @@ func ownerRefsToUIDs(refs []metav1.OwnerReference) []types.UID {
 	return ret
 }
 
+func hasUIDCollision(solid, toDelete []metav1.OwnerReference) bool {
+	for _, s := range solid {
+		for _, d := range toDelete {
+			if s.UID == d.UID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // attemptToDeleteItem looks up the live API object associated with the node,
 // and issues a delete IFF the uid matches, the item is not blocked on deleting dependents,
 // and all owner references are dangling.
@@ -581,13 +592,29 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 		// waitingForDependentsDeletion needs to be deleted from the
 		// ownerReferences, otherwise the referenced objects will be stuck with
 		// the FinalizerDeletingDependents and never get deleted.
-		ownerUIDs := append(ownerRefsToUIDs(dangling), ownerRefsToUIDs(waitingForDependentsDeletion)...)
+		toDelete := make([]metav1.OwnerReference, 0, len(dangling)+len(waitingForDependentsDeletion))
+		toDelete = append(toDelete, dangling...)
+		toDelete = append(toDelete, waitingForDependentsDeletion...)
+
+		// StrategicMergePatch keys ownerReferences by uid only, so if a solid
+		// ownerReference shares a UID with a reference being deleted, use a
+		// coordinate-aware JSON merge patch directly to avoid removing the solid one.
+		if hasUIDCollision(solid, toDelete) {
+			patch, err := gc.deleteOwnerRefsJSONMergePatch(item, toDelete...)
+			if err != nil {
+				return err
+			}
+			_, err = gc.patchObject(item.identity, patch, types.MergePatchType)
+			return err
+		}
+
+		ownerUIDs := ownerRefsToUIDs(toDelete)
 		p, err := c.GenerateDeleteOwnerRefStrategicMergeBytes(item.identity.UID, ownerUIDs)
 		if err != nil {
 			return err
 		}
 		_, err = gc.patch(item, p, func(n *node) ([]byte, error) {
-			return gc.deleteOwnerRefJSONMergePatch(n, ownerUIDs...)
+			return gc.deleteOwnerRefsJSONMergePatch(n, toDelete...)
 		})
 		return err
 	case len(waitingForDependentsDeletion) != 0 && item.dependentsLength() != 0:
