@@ -3327,6 +3327,52 @@ func TestPrepareUnprepareResourcesSkipNodeOperations(t *testing.T) {
 			require.NoError(t, err, "UnprepareResources must succeed during rollback even if feature gate is disabled")
 			assert.Equal(t, uint32(0), draServerInfo.server.unprepareResourceCalls.Load(), "NodeUnprepareResources must be skipped for SkipNodeOperationAll")
 		})
+
+		t.Run("Restored checkpoint without SkipNodeOperations refreshes on prepare", func(t *testing.T) {
+			const claimName = "claim-skip-all-restored-checkpoint"
+			pod := genTestPodWithClaims(claimName)
+			claim := genTestClaimWithSkip(claimName, driverName, deviceName, string(pod.ObjectMeta.UID), resourceapi.SkipNodeOperationAll)
+			claim.Status.ReservedFor = append(claim.Status.ReservedFor, resourceapi.ResourceClaimConsumerReference{UID: pod.ObjectMeta.UID})
+			_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			// Seed a checkpoint without SkipNodeOperations, as produced when an
+			// N-1 kubelet writes or rewrites dra_manager_state.
+			stateDir := t.TempDir()
+			checkpointer, err := state.NewCheckpointer(stateDir, draManagerStateFileName)
+			require.NoError(t, err)
+			cp, err := state.NewCheckpoint(state.ClaimInfoStateList{
+				{
+					ClaimUID:  claim.UID,
+					ClaimName: claim.Name,
+					Namespace: claim.Namespace,
+					PodUIDs:   sets.New(string(pod.UID)),
+					DriverState: map[string]state.DriverState{
+						driverName: {},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, checkpointer.Store(cp))
+
+			restoredManager, err := NewManager(logger, fakeKubeClient, stateDir)
+			require.NoError(t, err)
+			restoredManager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+			defer restoredManager.Stop()
+
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAOptionalNodeOperations, true)
+
+			// No DRA plugin is registered on restoredManager: PrepareResources
+			// must refresh SkipNodeOperations from the API claim instead of
+			// dereferencing a nil plugin, and UnprepareResources must also skip.
+			require.NoError(t, restoredManager.PrepareResources(tCtx, pod))
+
+			cached, exists := restoredManager.cache.get(claim.Name, claim.Namespace)
+			require.True(t, exists)
+			assert.Equal(t, []resourceapi.SkipNodeOperation{resourceapi.SkipNodeOperationAll}, cached.DriverState[driverName].SkipNodeOperations)
+
+			require.NoError(t, restoredManager.UnprepareResources(tCtx, pod))
+		})
 	})
 
 	t.Run("SkipNodeOperationNodeUnprepareResources", func(t *testing.T) {
@@ -3370,6 +3416,49 @@ func TestPrepareUnprepareResourcesSkipNodeOperations(t *testing.T) {
 			err = manager.UnprepareResources(tCtx, pod)
 			require.NoError(t, err, "UnprepareResources must succeed during rollback even if feature gate is disabled")
 			assert.Equal(t, uint32(0), draServerInfo.server.unprepareResourceCalls.Load(), "NodeUnprepareResources must be skipped for SkipNodeOperationNodeUnprepareResources")
+		})
+
+		t.Run("Restored checkpoint without SkipNodeOperations refreshes on prepare", func(t *testing.T) {
+			const claimName = "claim-skip-unprepare-restored-checkpoint"
+			pod := genTestPodWithClaims(claimName)
+			claim := genTestClaimWithSkip(claimName, driverName, deviceName, string(pod.ObjectMeta.UID), resourceapi.SkipNodeOperationNodeUnprepareResources)
+			claim.Status.ReservedFor = append(claim.Status.ReservedFor, resourceapi.ResourceClaimConsumerReference{UID: pod.ObjectMeta.UID})
+			_, err = fakeKubeClient.ResourceV1().ResourceClaims(namespace).Create(tCtx, claim, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			stateDir := t.TempDir()
+			checkpointer, err := state.NewCheckpointer(stateDir, draManagerStateFileName)
+			require.NoError(t, err)
+			cp, err := state.NewCheckpoint(state.ClaimInfoStateList{
+				{
+					ClaimUID:  claim.UID,
+					ClaimName: claim.Name,
+					Namespace: claim.Namespace,
+					PodUIDs:   sets.New(string(pod.UID)),
+					DriverState: map[string]state.DriverState{
+						driverName: {},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.NoError(t, checkpointer.Store(cp))
+
+			restoredManager, err := NewManager(logger, fakeKubeClient, stateDir)
+			require.NoError(t, err)
+			restoredManager.initDRAPluginManager(tCtx, getFakeNode, time.Second)
+			defer restoredManager.Stop()
+			require.NoError(t, restoredManager.GetWatcherHandler().RegisterPlugin(tCtx, driverName, draServerInfo.socketName, []string{drapb.DRAPluginService}, nil))
+
+			draServerInfo.server.prepareResourcesResponse = genPrepareResourcesResponse(claim.UID)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAOptionalNodeOperations, true)
+
+			prepareCallsBefore := draServerInfo.server.prepareResourceCalls.Load()
+			unprepareCallsBefore := draServerInfo.server.unprepareResourceCalls.Load()
+			require.NoError(t, restoredManager.PrepareResources(tCtx, pod))
+			assert.Equal(t, prepareCallsBefore+1, draServerInfo.server.prepareResourceCalls.Load(), "NodePrepareResources must be called for SkipNodeOperationNodeUnprepareResources")
+
+			require.NoError(t, restoredManager.UnprepareResources(tCtx, pod))
+			assert.Equal(t, unprepareCallsBefore, draServerInfo.server.unprepareResourceCalls.Load(), "NodeUnprepareResources must be skipped after refreshing SkipNodeOperations")
 		})
 	})
 }
