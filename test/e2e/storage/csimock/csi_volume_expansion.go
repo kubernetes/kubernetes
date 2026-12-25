@@ -796,6 +796,15 @@ func validateRecoveryBehaviour(ctx context.Context, pvc *v1.PersistentVolumeClai
 		framework.ExpectNoError(err, "While waiting for resize status to be set")
 	}
 
+	// For a final (not infeasible) controller error the resize status stays at
+	// ControllerResizeInProgress, which the resizer sets before it calls the
+	// driver. Wait until the failure is recorded before recovering.
+	if test.simulatedCSIDriverError == expansionFailedOnControllerWithFinalError {
+		ginkgo.By("Waiting for resizer to record the controller expansion error")
+		err = waitForControllerResizeError(ctx, pvc, m.cs)
+		framework.ExpectNoError(err, "While waiting for controller expansion error condition")
+	}
+
 	ginkgo.By("Recover pvc size")
 	newPVC, err := testsuites.ExpandPVCSize(ctx, pvc, test.recoverySize, m.cs)
 	framework.ExpectNoError(err, "While updating pvc for more size")
@@ -849,6 +858,14 @@ func validateExpansionSuccess(ctx context.Context, pvc *v1.PersistentVolumeClaim
 	var err error
 	ginkgo.By(fmt.Sprintf("Waiting for PV %s to be expanded to %s", pvc.Spec.VolumeName, test.recoverySize.String()))
 	err = testsuites.WaitForControllerVolumeResize(ctx, pvc, m.cs, csiResizeWaitPeriod)
+	if err != nil {
+		latest, getErr := m.cs.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+		if getErr != nil {
+			framework.Logf("Could not fetch PVC %s after resize timeout: %v", pvc.Name, getErr)
+		} else {
+			framework.Logf("PVC %s after resize timeout: spec.resources=%v status=%+v", latest.Name, latest.Spec.Resources.Requests, latest.Status)
+		}
+	}
 	framework.ExpectNoError(err, "While waiting for PV resize to finish")
 
 	ginkgo.By(fmt.Sprintf("Waiting for PVC %s to be expanded to %s", pvc.Name, test.recoverySize.String()))
@@ -884,6 +901,27 @@ func waitForResizeStatus(ctx context.Context, pvc *v1.PersistentVolumeClaim, c c
 	})
 	if waitErr != nil {
 		return fmt.Errorf("error while waiting for resize status to sync to %v, actualStatus %s: %w", expectedState, actualResizeStatus, waitErr)
+	}
+	return nil
+}
+
+func waitForControllerResizeError(ctx context.Context, pvc *v1.PersistentVolumeClaim, c clientset.Interface) error {
+	var conditions []v1.PersistentVolumeClaimCondition
+	waitErr := wait.PollUntilContextTimeout(ctx, resizePollInterval, csiResizeWaitPeriod, true, func(pollContext context.Context) (bool, error) {
+		updatedPVC, err := c.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(pollContext, pvc.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("error fetching pvc %q for checking for resize error: %w", pvc.Name, err)
+		}
+		conditions = updatedPVC.Status.Conditions
+		for _, condition := range conditions {
+			if condition.Type == v1.PersistentVolumeClaimControllerResizeError && condition.Status == v1.ConditionTrue {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if waitErr != nil {
+		return fmt.Errorf("error while waiting for controller resize error, conditions %+v: %w", conditions, waitErr)
 	}
 	return nil
 }
