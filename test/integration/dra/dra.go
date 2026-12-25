@@ -478,7 +478,7 @@ func createNodes(tCtx ktesting.TContext) []*v1.Node {
 	return createdNodes
 }
 
-func createNode(tCtx ktesting.TContext, nodeName string) *v1.Node {
+func createNode(tCtx ktesting.TContext, nodeName string, taints ...v1.Taint) *v1.Node {
 	tCtx.Helper()
 	node := &v1.Node{
 		ObjectMeta: metav1.ObjectMeta{
@@ -486,6 +486,9 @@ func createNode(tCtx ktesting.TContext, nodeName string) *v1.Node {
 			Labels: map[string]string{
 				"kubernetes.io/hostname": nodeName,
 			},
+		},
+		Spec: v1.NodeSpec{
+			Taints: taints,
 		},
 	}
 	node, err := tCtx.Client().CoreV1().Nodes().Create(tCtx, node, metav1.CreateOptions{FieldValidation: "Strict"})
@@ -513,10 +516,11 @@ func createNode(tCtx ktesting.TContext, nodeName string) *v1.Node {
 	node, err = tCtx.Client().CoreV1().Nodes().UpdateStatus(tCtx, node, metav1.UpdateOptions{})
 	tCtx.ExpectNoError(err, "setting status of node "+nodeName)
 
-	// Remove taint added by TaintNodesByCondition admission check.
-	node.Spec.Taints = nil
+	// Replace the not-ready taint added by the TaintNodesByCondition
+	// admission plugin with the requested taints.
+	node.Spec.Taints = taints
 	node, err = tCtx.Client().CoreV1().Nodes().Update(tCtx, node, metav1.UpdateOptions{})
-	tCtx.ExpectNoError(err, "removing node taint from "+nodeName)
+	tCtx.ExpectNoError(err, "setting taints on node "+nodeName)
 	return node
 }
 
