@@ -439,6 +439,22 @@ func (dsc *DaemonSetsController) enqueueDaemonSetAfter(obj interface{}, after ti
 	dsc.queue.AddAfter(key, after)
 }
 
+// enqueueIfExpectationsUnsatisfied ensures a DaemonSet with pending expectations is
+// re-queued when those expectations expire, so watch events lost across an informer
+// relist cannot stall reconciliation until the periodic resync.
+func (dsc *DaemonSetsController) enqueueIfExpectationsUnsatisfied(logger klog.Logger, ds *apps.DaemonSet, dsKey string) {
+	delay, pending := controller.RemainingExpectationDuration(dsc.expectations, dsKey)
+	if !pending {
+		return
+	}
+	logger.V(4).Info("Requeuing DaemonSet for unfulfilled expectations", "daemonSet", klog.KObj(ds), "delay", delay)
+	if delay > 0 {
+		dsc.enqueueDaemonSetAfter(ds, delay)
+		return
+	}
+	dsc.enqueueDaemonSet(ds)
+}
+
 // getDaemonSetsForPod returns a list of DaemonSets that potentially match the pod.
 func (dsc *DaemonSetsController) getDaemonSetsForPod(pod *v1.Pod) []*apps.DaemonSet {
 	sets, err := dsc.dsLister.GetPodDaemonSets(pod)
@@ -1361,7 +1377,11 @@ func (dsc *DaemonSetsController) syncDaemonSet(ctx context.Context, key string) 
 
 	if !dsc.expectations.SatisfiedExpectations(logger, dsKey) {
 		// Only update status. Don't raise observedGeneration since controller didn't process object of that generation.
-		return dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, false)
+		if err := dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, false); err != nil {
+			return err
+		}
+		dsc.enqueueIfExpectationsUnsatisfied(logger, ds, dsKey)
+		return nil
 	}
 
 	err = dsc.updateDaemonSet(ctx, ds, nodeList, hash, dsKey, old)
@@ -1378,6 +1398,7 @@ func (dsc *DaemonSetsController) syncDaemonSet(ctx context.Context, key string) 
 		return statusErr
 	}
 
+	dsc.enqueueIfExpectationsUnsatisfied(logger, ds, dsKey)
 	return nil
 }
 

@@ -868,6 +868,262 @@ func TestDaemonSetPodCreateExpectationsError(t *testing.T) {
 	}
 }
 
+type addAfterCall struct {
+	key   string
+	delay time.Duration
+}
+
+type recordingRateLimitingQueue struct {
+	workqueue.TypedRateLimitingInterface[string]
+	addAfterCh chan addAfterCall
+}
+
+func (q *recordingRateLimitingQueue) AddAfter(item string, duration time.Duration) {
+	// Enqueue first so readyAt is stamped before the test reads addAfterCh and steps fakeClock.
+	q.TypedRateLimitingInterface.AddAfter(item, duration)
+	q.addAfterCh <- addAfterCall{key: item, delay: duration}
+}
+
+func newRecordingQueue(fakeClock *testingclock.FakeClock, name string) *recordingRateLimitingQueue {
+	return &recordingRateLimitingQueue{
+		TypedRateLimitingInterface: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{
+				Clock: fakeClock,
+				Name:  name,
+			},
+		),
+		addAfterCh: make(chan addAfterCall, 10),
+	}
+}
+
+func TestDaemonSetRecoversFromLostWatchEventsAfterExpectationsTimeout(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	maxUnavailable := intstr.FromString("100%")
+	ds := newDaemonSet("foo")
+	ds.Generation = 2
+	ds.Spec.UpdateStrategy = apps.DaemonSetUpdateStrategy{
+		Type: apps.RollingUpdateDaemonSetStrategyType,
+		RollingUpdate: &apps.RollingUpdateDaemonSet{
+			MaxUnavailable: &maxUnavailable,
+		},
+	}
+	ds.Spec.Template.Spec.Containers[0].Image = "foo/bar:v2"
+	ds.Status = apps.DaemonSetStatus{
+		DesiredNumberScheduled: 4,
+		CurrentNumberScheduled: 4,
+		NumberReady:            4,
+		NumberAvailable:        4,
+		ObservedGeneration:     2,
+	}
+
+	v1DS := ds.DeepCopy()
+	v1DS.Spec.Template.Spec.Containers[0].Image = "foo/bar:v1"
+
+	manager, podControl, clientset, err := newTestController(ctx, ds)
+	if err != nil {
+		t.Fatalf("error creating DaemonSets controller: %v", err)
+	}
+	manager.burstReplicas = 2
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	manager.expectations = controller.NewControllerExpectationsWithClock(fakeClock)
+	recQueue := newRecordingQueue(fakeClock, "daemon-expectations-recovery-test")
+	manager.queue = recQueue
+	defer manager.queue.ShutDown()
+
+	addNodes(manager.nodeStore, 0, 4, nil)
+	if err := manager.dsStore.Add(ds); err != nil {
+		t.Fatal(err)
+	}
+	seededPods := make(map[string]*v1.Pod, 4)
+	for i := range 4 {
+		nodeName := fmt.Sprintf("node-%d", i)
+		pod := newPod(fmt.Sprintf("%s-", nodeName), nodeName, simpleDaemonSetLabel, v1DS)
+		markPodReady(pod)
+		if err := manager.podStore.Add(pod); err != nil {
+			t.Fatal(err)
+		}
+		podControl.podIDMap[pod.Name] = pod
+		seededPods[pod.Name] = pod
+	}
+
+	var statusUpdates int
+	clientset.PrependReactor("update", "daemonsets", func(action core.Action) (handled bool, ret runtime.Object, err error) {
+		if action.GetSubresource() == "status" {
+			statusUpdates++
+		}
+		return false, nil, nil
+	})
+
+	dsKey, err := controller.KeyFunc(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate lost delete watch events: podControl records deletes on the fake API
+	// without removing pods from manager.podStore or decrementing manager.expectations.
+	podControl.podStore = cache.NewStore(cache.DeletionHandlingMetaNamespaceKeyFunc)
+	podControl.expectations = controller.NewControllerExpectations()
+
+	if err := manager.syncDaemonSet(ctx, dsKey); err != nil {
+		t.Fatalf("initial syncDaemonSet() error = %v", err)
+	}
+	if statusUpdates != 0 {
+		t.Fatalf("expected steady-state status to skip update, got %d status updates", statusUpdates)
+	}
+	if got := len(podControl.DeletePodName); got != 2 {
+		t.Fatalf("deleted %d pods, want 2 (burstReplicas)", got)
+	}
+	if manager.expectations.SatisfiedExpectations(logger, dsKey) {
+		t.Fatalf("expected unsatisfied delete expectations after lost watch events")
+	}
+	if got := manager.queue.Len(); got != 0 {
+		t.Fatalf("queue length = %d immediately after sync, want 0", got)
+	}
+
+	wantInitialDelay := controller.ExpectationsTimeout + time.Nanosecond
+	select {
+	case call := <-recQueue.addAfterCh:
+		if call.key != dsKey || call.delay != wantInitialDelay {
+			t.Fatalf("initial AddAfter = (%q, %v), want (%q, %v)", call.key, call.delay, dsKey, wantInitialDelay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial delayed requeue")
+	}
+
+	// Simulate snapshot relist (WatchList/Replace): cache reflects the deletions
+	// without triggering per-Pod delete events to decrement expectations.
+	deletedNames := append([]string(nil), podControl.DeletePodName...)
+	for _, podName := range deletedNames {
+		if err := manager.podStore.Delete(seededPods[podName]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Use a fresh queue when exercising the intermediate !SatisfiedExpectations path
+	// so delaying queue deduplication cannot mask an over-long delay.
+	fakeClock.Step(2 * time.Minute)
+	manager.queue.ShutDown()
+	recQueue = newRecordingQueue(fakeClock, "daemon-expectations-remaining-test")
+	manager.queue = recQueue
+	defer manager.queue.ShutDown()
+
+	if err := manager.syncDaemonSet(ctx, dsKey); err != nil {
+		t.Fatalf("intermediate syncDaemonSet() error = %v", err)
+	}
+	if got := len(podControl.DeletePodName); got != 2 {
+		t.Fatalf("expected no additional deletes while waiting on expectations, got %d", got)
+	}
+	if got := len(podControl.Templates); got != 0 {
+		t.Fatalf("expected no creates while waiting on expectations, got %d", got)
+	}
+	if statusUpdates != 1 {
+		t.Fatalf("expected status update during intermediate sync, got %d", statusUpdates)
+	}
+
+	wantRemainingDelay := controller.ExpectationsTimeout - 2*time.Minute + time.Nanosecond
+	select {
+	case call := <-recQueue.addAfterCh:
+		if call.key != dsKey || call.delay != wantRemainingDelay {
+			t.Fatalf("intermediate AddAfter = (%q, %v), want (%q, %v)", call.key, call.delay, dsKey, wantRemainingDelay)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for intermediate delayed requeue")
+	}
+
+	// Advance to exactly ExpectationsTimeout: must remain queued behind the final 1ns.
+	fakeClock.Step(3 * time.Minute)
+	if got := manager.queue.Len(); got != 0 {
+		t.Fatalf("queue length = %d at exact ExpectationsTimeout, want 0", got)
+	}
+
+	fakeClock.Step(time.Nanosecond)
+	if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, time.Second, true, func(context.Context) (bool, error) {
+		return manager.queue.Len() == 1, nil
+	}); err != nil {
+		t.Fatalf("waiting for DaemonSet requeue past ExpectationsTimeout: %v", err)
+	}
+	key, shutdown := manager.queue.Get()
+	if shutdown {
+		t.Fatal("queue shut down unexpectedly")
+	}
+	manager.queue.Done(key)
+	if key != dsKey {
+		t.Fatalf("queued key = %q, want %q", key, dsKey)
+	}
+
+	// Restore normal event delivery and verify the DaemonSet converges to v2 on all 4 nodes.
+	podControl.podStore = manager.podStore
+	podControl.expectations = manager.expectations
+	resetCounters(manager)
+
+	for step := range 4 {
+		if err := manager.syncDaemonSet(ctx, dsKey); err != nil {
+			t.Fatalf("recovery sync %d failed: %v", step, err)
+		}
+		markPodsReady(manager.podStore)
+	}
+
+	updatedCount := 0
+	for _, obj := range manager.podStore.List() {
+		pod := obj.(*v1.Pod)
+		if pod.Spec.Containers[0].Image == "foo/bar:v2" {
+			updatedCount++
+		}
+	}
+	if updatedCount != 4 {
+		t.Fatalf("expected all 4 nodes to converge to v2 pods after timeout recovery, got %d", updatedCount)
+	}
+}
+
+func TestDaemonSetUnsatisfiedExpectationsPreservesStatusError(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ds := newDaemonSet("foo")
+	manager, _, clientset, err := newTestController(ctx, ds)
+	if err != nil {
+		t.Fatalf("error creating DaemonSets controller: %v", err)
+	}
+	if err := manager.dsStore.Add(ds); err != nil {
+		t.Fatal(err)
+	}
+	addNodes(manager.nodeStore, 0, 1, nil)
+
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	manager.expectations = controller.NewControllerExpectationsWithClock(fakeClock)
+	recQueue := newRecordingQueue(fakeClock, "daemon-expectations-status-err-test")
+	manager.queue = recQueue
+	defer manager.queue.ShutDown()
+
+	statusErr := errors.New("status update failed")
+	clientset.PrependReactor("update", "daemonsets", func(action core.Action) (handled bool, ret runtime.Object, err error) {
+		if action.GetSubresource() == "status" {
+			return true, nil, statusErr
+		}
+		return false, nil, nil
+	})
+
+	dsKey, err := controller.KeyFunc(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.expectations.ExpectCreations(logger, dsKey, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	err = manager.syncDaemonSet(ctx, dsKey)
+	if !errors.Is(err, statusErr) {
+		t.Fatalf("syncDaemonSet() error = %v, want wrapping %v", err, statusErr)
+	}
+	select {
+	case call := <-recQueue.addAfterCh:
+		t.Fatalf("unexpected AddAfter call %+v when status update failed", call)
+	default:
+	}
+	if got := manager.queue.Len(); got != 0 {
+		t.Fatalf("queue length = %d, want 0", got)
+	}
+}
+
 func TestSimpleDaemonSetUpdatesStatusAfterLaunchingPods(t *testing.T) {
 	for _, strategy := range updateStrategies() {
 		ds := newDaemonSet("foo")
