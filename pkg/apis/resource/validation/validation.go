@@ -1128,7 +1128,7 @@ func validateDevice(device resource.Device, fldPath *field.Path) field.ErrorList
 		}, fldPath.Child("consumesCounters"), sizeCovered, uniquenessCovered)...)
 
 	allErrs = append(allErrs, validateDeviceBindingParameters(device.BindingConditions, device.BindingFailureConditions, fldPath, sizeCovered)...)
-	allErrs = append(allErrs, validateNodeAllocatableResources(device.NodeAllocatableResources, device.Capacity, fldPath.Child("nodeAllocatableResources"))...)
+	allErrs = append(allErrs, validateNodeAllocatableResources(device.NodeAllocatableResources, device.Capacity, allowMultipleAllocations, fldPath.Child("nodeAllocatableResources"))...)
 
 	return allErrs
 }
@@ -1176,7 +1176,7 @@ func validateDeviceNodeSelection(device resource.Device, perDeviceNodeSelection 
 	return allErrs
 }
 
-func validateNodeAllocatableResources(mappings map[corev1.ResourceName]resource.NodeAllocatableResource, capacities map[resource.QualifiedName]resource.DeviceCapacity, fldPath *field.Path) field.ErrorList {
+func validateNodeAllocatableResources(mappings map[corev1.ResourceName]resource.NodeAllocatableResource, capacities map[resource.QualifiedName]resource.DeviceCapacity, allowMultipleAllocations bool, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	for resourceName, mapping := range mappings {
 		keyPath := fldPath.Key(string(resourceName))
@@ -1188,7 +1188,7 @@ func validateNodeAllocatableResources(mappings map[corev1.ResourceName]resource.
 			allErrs = append(allErrs, field.Required(keyPath, "at least one of mapping or overhead must be set"))
 		}
 		if mapping.Mapping != nil {
-			allErrs = append(allErrs, validateNodeAllocatableMapping(mapping.Mapping, capacities, keyPath.Child("mapping"))...)
+			allErrs = append(allErrs, validateNodeAllocatableMapping(mapping.Mapping, capacities, allowMultipleAllocations, keyPath.Child("mapping"))...)
 		}
 		if mapping.Overhead != nil {
 			allErrs = append(allErrs, validateNodeAllocatableOverheadMapping(mapping.Overhead, keyPath.Child("overhead"))...)
@@ -1198,10 +1198,13 @@ func validateNodeAllocatableResources(mappings map[corev1.ResourceName]resource.
 }
 
 // validateNodeAllocatableMapping validates a mapped node allocatable resource configuration
-func validateNodeAllocatableMapping(mapping *resource.NodeAllocatableMapping, capacities map[resource.QualifiedName]resource.DeviceCapacity, fldPath *field.Path) field.ErrorList {
+func validateNodeAllocatableMapping(mapping *resource.NodeAllocatableMapping, capacities map[resource.QualifiedName]resource.DeviceCapacity, allowMultipleAllocations bool, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 	if mapping.CapacityKey != nil {
 		keyPath := fldPath.Child("capacityKey")
+		if !allowMultipleAllocations {
+			allErrs = append(allErrs, field.Forbidden(keyPath, "allowMultipleAllocations must be true"))
+		}
 		if *mapping.CapacityKey == "" {
 			allErrs = append(allErrs, field.Invalid(keyPath, "", "capacityKey must not be an empty string"))
 		} else if nameErrs := validateQualifiedName(*mapping.CapacityKey, keyPath); len(nameErrs) > 0 {
