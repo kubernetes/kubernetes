@@ -18,6 +18,7 @@ limitations under the License.
 package reconcilers
 
 import (
+	"context"
 	"net"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,12 +38,12 @@ func (r *noneEndpointReconciler) ValidateIP(ip net.IP) error {
 }
 
 // ReconcileEndpoints noop reconcile
-func (r *noneEndpointReconciler) ReconcileEndpoints(serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
+func (r *noneEndpointReconciler) ReconcileEndpoints(_ context.Context, serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
 	return nil
 }
 
 // RemoveEndpoints noop reconcile
-func (r *noneEndpointReconciler) RemoveEndpoints(serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort) error {
+func (r *noneEndpointReconciler) RemoveEndpoints(_ context.Context, serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort) error {
 	return nil
 }
 
