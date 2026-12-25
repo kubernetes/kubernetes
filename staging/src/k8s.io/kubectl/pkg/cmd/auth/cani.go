@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -133,7 +132,7 @@ func NewCmdCanI(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Co
 				allowed, err = o.RunAccessCheck()
 				if err == nil {
 					if !allowed {
-						os.Exit(1)
+						cmdutil.CheckErr(cmdutil.ErrExit)
 					}
 				}
 			}
