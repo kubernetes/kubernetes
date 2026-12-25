@@ -1419,6 +1419,7 @@ func TestUnreserveSharedPendingAllocation(t *testing.T) {
 		EnableDRADeviceBindingConditions:   true,
 		EnableDRAResourceClaimDeviceStatus: true,
 		EnableDRASchedulerFilterTimeout:    true,
+		EnableDynamicResourceAllocation:    true,
 		EnableDRAWorkloadResourceClaims:    true,
 	}
 	args := getDefaultDynamicResourcesArgs()
@@ -1432,7 +1433,7 @@ func TestUnreserveSharedPendingAllocation(t *testing.T) {
 	podGroupCycleState := framework.NewCycleState()
 	for i, pod := range pods {
 		states[i] = framework.NewCycleState()
-		states[i].SetPodGroupCycleState(podGroupCycleState)
+		states[i].SetPodGroupSchedulingCycle(podGroupCycleState)
 		_, status := testCtx.p.PreFilter(tCtx, states[i], pod, testCtx.nodeInfos)
 		require.True(tCtx, status.IsSuccess(), "PreFilter %s: %v", pod.Name, status.AsError())
 		status = testCtx.p.Filter(tCtx, states[i], pod, testCtx.nodeInfos[0])
@@ -1442,7 +1443,7 @@ func TestUnreserveSharedPendingAllocation(t *testing.T) {
 	}
 	for _, state := range states {
 		// PodGroup cycle state is cleared before asynchronous binding.
-		state.SetPodGroupCycleState(nil)
+		state.SetPodGroupSchedulingCycle(nil)
 	}
 	claimBeforePreBind, err := testCtx.client.ResourceV1().ResourceClaims(namespace).Get(tCtx, claimName, metav1.GetOptions{})
 	tCtx.ExpectNoError(err, "get claim before PreBind")
@@ -1484,6 +1485,7 @@ func TestUnreserveExtendedResourceClaimAfterAllocationInPreBind(t *testing.T) {
 		EnableDRADeviceBindingConditions:   true,
 		EnableDRAResourceClaimDeviceStatus: true,
 		EnableDRASchedulerFilterTimeout:    true,
+		EnableDynamicResourceAllocation:    true,
 		EnableDRAExtendedResource:          true,
 	}
 	failFinalizerRemoval := &cgotesting.SimpleReactor{
