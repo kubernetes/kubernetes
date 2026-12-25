@@ -74,6 +74,9 @@ func parseIntoEnvVar(spec []string, defaultReader io.Reader, envVarType string) 
 			if err != nil {
 				return nil, nil, usedStdin, err
 			}
+			for _, e := range fileEnv {
+				exists.Insert(e.Name)
+			}
 			env = append(env, fileEnv...)
 			usedStdin = true
 		case strings.Contains(envSpec, "="):

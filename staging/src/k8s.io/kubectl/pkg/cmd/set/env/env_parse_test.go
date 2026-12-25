@@ -147,3 +147,54 @@ func TestParseEnvWithHashInStdin(t *testing.T) {
 		})
 	}
 }
+
+func TestParseEnvModifyAndRemoveConflict(t *testing.T) {
+	testCases := []struct {
+		name      string
+		spec      []string
+		stdin     string
+		expectErr bool
+	}{
+		{
+			name:      "added by argument",
+			spec:      []string{"FOO=bar", "FOO-"},
+			expectErr: true,
+		},
+		{
+			name:      "added by stdin",
+			spec:      []string{"-", "FOO-"},
+			stdin:     "FOO=bar\n",
+			expectErr: true,
+		},
+		{
+			name:      "added by stdin after the removal argument",
+			spec:      []string{"FOO-", "-"},
+			stdin:     "OTHER=value\nFOO=bar\n",
+			expectErr: true,
+		},
+		{
+			name:  "stdin adds a different variable",
+			spec:  []string{"-", "FOO-"},
+			stdin: "OTHER=value\n",
+		},
+		{
+			name:  "variable is commented out in stdin",
+			spec:  []string{"-", "FOO-"},
+			stdin: "#FOO=bar\n",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := ParseEnv(tc.spec, strings.NewReader(tc.stdin))
+			if tc.expectErr {
+				if err == nil || !strings.Contains(err.Error(), "can not both modify and remove") {
+					t.Fatalf("expected a modify and remove conflict, got: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
