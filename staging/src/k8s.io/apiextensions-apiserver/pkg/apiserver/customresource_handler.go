@@ -984,7 +984,7 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 			MaxRequestBodyBytes: r.maxRequestBodyBytes,
 		}
 
-		resetFields := storages[v.Name].CustomResource.GetResetFields()
+		resetFields := fieldpath.NewExcludeFilterSetMap(storages[v.Name].CustomResource.GetResetFields())
 		reqScope, err = scopeWithFieldManager(
 			typeConverter,
 			reqScope,
@@ -1075,23 +1075,22 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 	return ret, nil
 }
 
-// getStatusResetFields returns the reset fields which include all versions for the status subresource of the CRD.
-func getStatusResetFields(crd *apiextensionsv1.CustomResourceDefinition, storages map[string]customresource.CustomResourceStorage) map[fieldpath.APIVersion]*fieldpath.Set {
-	var statusResetFields = make(map[fieldpath.APIVersion]*fieldpath.Set)
-	for _, value := range crd.Spec.Versions {
-		if storages[value.Name].Status == nil {
+// getStatusResetFields returns the status field filters for all served versions.
+func getStatusResetFields(crd *apiextensionsv1.CustomResourceDefinition, storages map[string]customresource.CustomResourceStorage) map[fieldpath.APIVersion]fieldpath.Filter {
+	filters := make(map[fieldpath.APIVersion]fieldpath.Filter)
+	for _, version := range crd.Spec.Versions {
+		if storages[version.Name].Status == nil {
 			continue
 		}
-		resetField := storages[value.Name].Status.GetResetFields()
-		for apiVersion, set := range resetField {
-			statusResetFields[apiVersion] = set
+		for apiVersion, filter := range storages[version.Name].Status.GetResetFieldsFilter() {
+			filters[apiVersion] = filter
 		}
 	}
-	return statusResetFields
+	return filters
 }
 
 // setStatusScope sets the status scope for each version of the CRD.
-func setStatusScope(crd *apiextensionsv1.CustomResourceDefinition, requestScopes map[string]*handlers.RequestScope, typeConverter managedfields.TypeConverter, resetFields map[fieldpath.APIVersion]*fieldpath.Set, statusScopes map[string]*handlers.RequestScope) (map[string]*handlers.RequestScope, error) {
+func setStatusScope(crd *apiextensionsv1.CustomResourceDefinition, requestScopes map[string]*handlers.RequestScope, typeConverter managedfields.TypeConverter, resetFields map[fieldpath.APIVersion]fieldpath.Filter, statusScopes map[string]*handlers.RequestScope) (map[string]*handlers.RequestScope, error) {
 	for _, v := range crd.Spec.Versions {
 		clusterScoped := crd.Spec.Scope == apiextensionsv1.ClusterScoped
 		if requestScopes[v.Name] == nil {
@@ -1126,7 +1125,7 @@ func setStatusScope(crd *apiextensionsv1.CustomResourceDefinition, requestScopes
 
 }
 
-func scopeWithFieldManager(typeConverter managedfields.TypeConverter, reqScope handlers.RequestScope, resetFields map[fieldpath.APIVersion]*fieldpath.Set, subresource string) (handlers.RequestScope, error) {
+func scopeWithFieldManager(typeConverter managedfields.TypeConverter, reqScope handlers.RequestScope, resetFields map[fieldpath.APIVersion]fieldpath.Filter, subresource string) (handlers.RequestScope, error) {
 	fieldManager, err := managedfields.NewDefaultCRDFieldManager(
 		typeConverter,
 		reqScope.Convertor,
@@ -1135,7 +1134,7 @@ func scopeWithFieldManager(typeConverter managedfields.TypeConverter, reqScope h
 		reqScope.Kind,
 		reqScope.HubGroupVersion,
 		subresource,
-		fieldpath.NewExcludeFilterSetMap(resetFields),
+		resetFields,
 	)
 	if err != nil {
 		return handlers.RequestScope{}, err

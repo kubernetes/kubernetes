@@ -18,6 +18,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -259,4 +260,79 @@ func mkObjectSchema(nullable, subfieldRequired bool) apiextensionsv1.JSONSchemaP
 		s.Required = []string{"a", "b"}
 	}
 	return s
+}
+
+func TestStatusApplyDoesNotOwnOtherRootFields(t *testing.T) {
+	tearDown, config, _, err := fixtures.StartDefaultServer(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tearDown()
+
+	extensions, err := clientset.NewForConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := dynamic.NewForConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	crd := fixtures.NewNoxuV1CustomResourceDefinition(apiextensionsv1.ClusterScoped)
+	crd.Spec.Versions = crd.Spec.Versions[:1]
+	version := &crd.Spec.Versions[0]
+	version.Subresources = &apiextensionsv1.CustomResourceSubresources{Status: &apiextensionsv1.CustomResourceSubresourceStatus{}}
+	version.Schema = &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+		Type: "object",
+		Properties: map[string]apiextensionsv1.JSONSchemaProps{
+			"settings": {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{"desired": {Type: "string"}}},
+			"status":   {Type: "object", Properties: map[string]apiextensionsv1.JSONSchemaProps{"observed": {Type: "string"}}},
+		},
+	}}
+	crd, err = fixtures.CreateNewV1CustomResourceDefinition(crd, extensions, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resource := client.Resource(schema.GroupVersionResource{Group: crd.Spec.Group, Version: version.Name, Resource: crd.Spec.Names.Plural})
+	obj := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": crd.Spec.Group + "/" + version.Name,
+		"kind":       crd.Spec.Names.Kind,
+		"metadata":   map[string]interface{}{"name": "example"},
+		"settings":   map[string]interface{}{"desired": "one"},
+	}}
+	ctx := context.Background()
+	options := metav1.ApplyOptions{FieldManager: "manager"}
+	if _, err := resource.Apply(ctx, obj.GetName(), obj, options); err != nil {
+		t.Fatal(err)
+	}
+	status := obj.DeepCopy()
+	status.Object["status"] = map[string]interface{}{"observed": "ready"}
+	result, err := resource.ApplyStatus(ctx, obj.GetName(), status, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range result.GetManagedFields() {
+		if entry.Manager != options.FieldManager || entry.Subresource != "status" {
+			continue
+		}
+		found = true
+		var fields map[string]interface{}
+		if err := json.Unmarshal([]byte(entry.FieldsV1.GetRawString()), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fields["f:settings"]; ok {
+			t.Errorf("status manager owns settings: %s", entry.FieldsV1.GetRawString())
+		}
+		if _, ok := fields["f:status"]; !ok {
+			t.Errorf("status manager does not own status: %s", entry.FieldsV1.GetRawString())
+		}
+	}
+	if !found {
+		t.Fatal("missing status manager")
+	}
+	obj.Object["settings"] = map[string]interface{}{"desired": "two"}
+	if _, err := resource.Apply(ctx, obj.GetName(), obj, options); err != nil {
+		t.Fatalf("changing settings after status apply: %v", err)
+	}
 }
