@@ -191,6 +191,10 @@ func NodeSchedulingPropertiesChange(newNode *v1.Node, oldNode *v1.Node) (events 
 		nodeChangeExtracters = append(nodeChangeExtracters, extractNodeFeaturesChange)
 	}
 
+	if utilfeature.DefaultFeatureGate.Enabled(features.NodeSysctlAllowlist) {
+		nodeChangeExtracters = append(nodeChangeExtracters, extractNodeSysctlAllowlistChange)
+	}
+
 	for _, fn := range nodeChangeExtracters {
 		if event := fn(newNode, oldNode); event != fwk.None {
 			events = append(events, fwk.ClusterEvent{Resource: fwk.Node, ActionType: event})
@@ -266,6 +270,14 @@ func extractNodeFeaturesChange(newNode *v1.Node, oldNode *v1.Node) fwk.ActionTyp
 	// DeclaredFeatures is maintained in a sorted order, so slice comparison is safe.
 	if !slices.Equal(oldNode.Status.DeclaredFeatures, newNode.Status.DeclaredFeatures) {
 		return fwk.UpdateNodeDeclaredFeature
+	}
+	return fwk.None
+}
+
+func extractNodeSysctlAllowlistChange(newNode *v1.Node, oldNode *v1.Node) fwk.ActionType {
+	// SysctlAllowlist is maintained in a sorted order, so slice comparison is safe.
+	if !slices.Equal(oldNode.Status.SysctlAllowlist, newNode.Status.SysctlAllowlist) {
+		return fwk.UpdateNodeSysctlAllowlist
 	}
 	return fwk.None
 }

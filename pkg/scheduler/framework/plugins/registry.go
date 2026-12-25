@@ -31,6 +31,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodename"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeports"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodesysctls"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeunschedulable"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodevolumelimits"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/podgrouppodscount"
@@ -58,6 +59,7 @@ func NewInTreeRegistry() runtime.Registry {
 		nodeports.Name:                       runtime.FactoryAdapter(fts, nodeports.New),
 		nodeaffinity.Name:                    runtime.FactoryAdapter(fts, nodeaffinity.New),
 		nodedeclaredfeatures.Name:            runtime.FactoryAdapter(fts, nodedeclaredfeatures.New),
+		nodesysctls.Name:                     runtime.FactoryAdapter(fts, nodesysctls.New),
 		podtopologyspread.Name:               runtime.FactoryAdapter(fts, podtopologyspread.New),
 		deferredpodscheduling.Name:           runtime.FactoryAdapter(fts, deferredpodscheduling.New),
 		nodeunschedulable.Name:               runtime.FactoryAdapter(fts, nodeunschedulable.New),

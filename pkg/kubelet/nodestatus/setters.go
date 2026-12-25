@@ -446,6 +446,18 @@ func NodeFeatures(featuresGetter func() *kubecontainer.RuntimeFeatures) Setter {
 	}
 }
 
+// SysctlAllowlist returns a Setter that sets the node's sysctl allowlist.
+func SysctlAllowlist(allowlist []string) Setter {
+	return func(ctx context.Context, node *v1.Node) error {
+		if utilfeature.DefaultFeatureGate.Enabled(features.NodeSysctlAllowlist) {
+			node.Status.SysctlAllowlist = append([]string(nil), allowlist...)
+		} else {
+			node.Status.SysctlAllowlist = nil
+		}
+		return nil
+	}
+}
+
 // RuntimeHandlers returns a Setter that sets RuntimeHandlers on the node.
 func RuntimeHandlers(fn func() []kubecontainer.RuntimeHandler) Setter {
 	return func(ctx context.Context, node *v1.Node) error {

@@ -747,6 +747,7 @@ func (kl *Kubelet) defaultNodeStatusFuncs() []func(context.Context, *v1.Node) er
 		nodestatus.GoRuntime(),
 		nodestatus.RuntimeHandlers(kl.runtimeState.runtimeHandlers),
 		nodestatus.NodeFeatures(kl.runtimeState.runtimeFeatures),
+		nodestatus.SysctlAllowlist(kl.sysctlAllowlist),
 	)
 
 	setters = append(setters,

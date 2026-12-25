@@ -7513,6 +7513,12 @@ type NodeStatus struct {
 	// +optional
 	// +listType=atomic
 	DeclaredFeatures []string `json:"declaredFeatures,omitempty" protobuf:"bytes,14,rep,name=declaredFeatures"`
+	// SysctlAllowlist is the allowlist of sysctls and sysctl patterns supported by the node.
+	// The kubelet populates this field based on its configuration.
+	// +featureGate=NodeSysctlAllowlist
+	// +optional
+	// +listType=atomic
+	SysctlAllowlist []string `json:"sysctlAllowlist,omitempty" protobuf:"bytes,15,rep,name=sysctlAllowlist"`
 }
 
 type UniqueVolumeName string

@@ -1194,6 +1194,9 @@ func NewMainKubelet(ctx context.Context,
 	// Safe, allowed sysctls can always be used as unsafe sysctls in the spec.
 	// Hence, we concatenate those two lists.
 	safeAndUnsafeSysctls := append(sysctl.SafeSysctlAllowlist(ctx), allowedUnsafeSysctls...)
+	sort.Strings(safeAndUnsafeSysctls)
+	safeAndUnsafeSysctls = slices.Compact(safeAndUnsafeSysctls)
+	klet.sysctlAllowlist = append([]string(nil), safeAndUnsafeSysctls...)
 	sysctlsAllowlist, err := sysctl.NewAllowlist(safeAndUnsafeSysctls)
 	if err != nil {
 		return nil, err
@@ -1494,6 +1497,10 @@ type Kubelet struct {
 	nodeDeclaredFeaturesSet ndf.FeatureSet
 	// nodeDeclaredFeaturesFramework provides the shared logic for feature discovery and pod requirement inference.
 	nodeDeclaredFeaturesFramework *ndf.Framework
+
+	// sysctlAllowlist is the static allowlist of sysctls and sysctl patterns
+	// supported by this node, reported in node status.
+	sysctlAllowlist []string
 
 	// kubelet version
 	version *versionutil.Version

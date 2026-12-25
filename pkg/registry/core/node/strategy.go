@@ -112,6 +112,10 @@ func dropDisabledFields(node *api.Node, oldNode *api.Node) {
 		node.Status.DeclaredFeatures = nil
 	}
 
+	if !utilfeature.DefaultFeatureGate.Enabled(features.NodeSysctlAllowlist) && !nodeSysctlAllowlistInUse(oldNode) {
+		node.Status.SysctlAllowlist = nil
+	}
+
 	if !utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) && !nodePodPreemptionPolicyInUse(oldNode) {
 		node.Spec.PodPreemptionPolicy = nil
 	}
@@ -353,6 +357,11 @@ func nodeWarnings(obj runtime.Object) []string {
 // nodeDeclaredFeaturesInUse returns true if the node.status has DeclaredFeatures
 func nodeDeclaredFeaturesInUse(node *api.Node) bool {
 	return node != nil && node.Status.DeclaredFeatures != nil
+}
+
+// nodeSysctlAllowlistInUse returns true if the node.status has SysctlAllowlist
+func nodeSysctlAllowlistInUse(node *api.Node) bool {
+	return node != nil && node.Status.SysctlAllowlist != nil
 }
 
 // nodePodPreemptionPolicyInUse returns true if the node.spec has PodPreemptionPolicy
