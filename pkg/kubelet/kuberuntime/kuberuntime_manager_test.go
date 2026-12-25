@@ -8436,17 +8436,34 @@ func TestDoPodResizeAction_PodCgroupLimits(t *testing.T) {
 		memoryQoS, dynamicContainers bool
 		before, after                podResources
 		memoryUsage                  uint64
+		initialMemoryHigh            string
 		expectedWrites               []string
 		expectErr                    bool
 		// containersFirst is whether the resized container has its new limits when the pod limits
 		// are written, if checkOrder is set.
 		checkOrder, containersFirst bool
 	}{{
-		name:           "memory request increase with MemoryQoS writes memory.low and memory.high",
-		memoryQoS:      true,
-		before:         podResources{pod: new(res("", "100Mi", "", "250Mi")), containers: []v1.ResourceRequirements{{}, {}}},
-		after:          podResources{pod: new(res("", "150Mi", "", "250Mi")), containers: []v1.ResourceRequirements{{}, {}}},
-		expectedWrites: []string{"memory.high=209715200 memory.low=157286400"},
+		name:              "memory request increase with MemoryQoS writes memory.low and memory.high",
+		memoryQoS:         true,
+		before:            podResources{pod: new(res("", "100Mi", "", "250Mi")), containers: []v1.ResourceRequirements{{}, {}}},
+		after:             podResources{pod: new(res("", "150Mi", "", "250Mi")), containers: []v1.ResourceRequirements{{}, {}}},
+		initialMemoryHigh: "183500800", // 175Mi
+		expectedWrites:    []string{"memory.high=209715200 memory.low=157286400"},
+	}, {
+		name:              "raising only the pod memory request to its limit clears stale memory.high",
+		memoryQoS:         true,
+		before:            podResources{pod: new(res("100m", "128Mi", "200m", "256Mi")), containers: []v1.ResourceRequirements{{}, {}}},
+		after:             podResources{pod: new(res("100m", "256Mi", "200m", "256Mi")), containers: []v1.ResourceRequirements{{}, {}}},
+		initialMemoryHigh: "201326592", // 192Mi
+		expectedWrites:    []string{"memory.high=max memory.low=268435456"},
+	}, {
+		name:              "lowering only the pod memory limit to its request clears stale memory.high",
+		memoryQoS:         true,
+		before:            podResources{pod: new(res("100m", "128Mi", "200m", "256Mi")), containers: []v1.ResourceRequirements{{}, {}}},
+		after:             podResources{pod: new(res("100m", "128Mi", "200m", "128Mi")), containers: []v1.ResourceRequirements{{}, {}}},
+		memoryUsage:       64 << 20,
+		initialMemoryHigh: "201326592", // 192Mi
+		expectedWrites:    []string{"memory=134217728 memory.high=max memory.low=134217728"},
 	}, {
 		name:   "memory request increase without MemoryQoS writes nothing",
 		before: podResources{pod: new(res("", "100Mi", "", "250Mi")), containers: []v1.ResourceRequirements{{}, {}}},
@@ -8531,6 +8548,10 @@ func TestDoPodResizeAction_PodCgroupLimits(t *testing.T) {
 
 			// The pod cgroup starts out as configured for the pod before the resize.
 			cgroup := cm.ResourceConfigForPod(beforePod, true, uint64(m.cpuCFSQuotaPeriod.Duration/time.Microsecond), m.isMemoryQoSEnforced(), m.memoryReservationPolicy)
+			if tc.memoryQoS {
+				m.applyPodLevelMemoryHigh(beforePod, cgroup)
+				require.Equal(t, tc.initialMemoryHigh, cgroup.Unified["memory.high"])
+			}
 			if cgroup.Memory == nil {
 				cgroup.Memory = new(unlimitedCgroupLimit)
 			}

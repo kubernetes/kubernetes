@@ -166,7 +166,7 @@ const (
 	// Cgroup2MaxSwapFilename (linux-only) for code shared across platforms.
 	Cgroup2SwapMaxFile = "memory.swap.max"
 	// Cgroup2Unlimited is the value cgroup v2 reports for an unset limit. Mirrors
-	// Cgroup2MaxSwapLimit (linux-only) for code shared across platforms.
+	// Cgroup2Max (linux-only) for code shared across platforms.
 	Cgroup2Unlimited = "max"
 )
 
