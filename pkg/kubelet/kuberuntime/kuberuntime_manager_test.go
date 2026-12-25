@@ -7317,6 +7317,50 @@ func TestIsPodResizeInProgress(t *testing.T) {
 	}
 }
 
+func TestMutableProbeBackoff(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.ContainerScopedProbes:  true,
+		features.DynamicContainers:      true,
+		features.MutableContainerProbes: true,
+	})
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	clock := testingclock.NewFakeClock(time.Now())
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "pod", Namespace: "ns"},
+		Spec: v1.PodSpec{Containers: []v1.Container{{
+			Name: "app", Image: "image",
+			LivenessProbe: &v1.Probe{TimeoutSeconds: 1},
+			StartupProbe:  &v1.Probe{TimeoutSeconds: 1},
+		}}},
+	}
+	status := &kubecontainer.PodStatus{ContainerStatuses: []*kubecontainer.Status{{
+		Name: "app", State: kubecontainer.ContainerStateExited, FinishedAt: clock.Now(),
+	}}}
+	for _, tc := range []struct {
+		name        string
+		change      func(*v1.Container)
+		wantBackoff bool
+	}{
+		{"unchanged", func(*v1.Container) {}, true},
+		{"readiness added", func(c *v1.Container) { c.ReadinessProbe = &v1.Probe{TimeoutSeconds: 1} }, true},
+		{"liveness changed", func(c *v1.Container) { c.LivenessProbe.TimeoutSeconds++ }, false},
+		{"startup changed", func(c *v1.Container) { c.StartupProbe.TimeoutSeconds++ }, false},
+		{"startup removed", func(c *v1.Container) { c.StartupProbe = nil }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backoff := flowcontrol.NewFakeBackOff(time.Second, time.Minute, clock)
+			backoff.Next(GetBackoffKey(pod, &pod.Spec.Containers[0]), clock.Now())
+			updated := pod.DeepCopy()
+			container := &updated.Spec.Containers[0]
+			tc.change(container)
+			blocked, _, _ := m.doBackOff(tCtx, updated, container, status, backoff)
+			assert.Equal(t, tc.wantBackoff, blocked)
+		})
+	}
+}
+
 func TestDoBackOff(t *testing.T) {
 	fakeClock := testingclock.NewFakeClock(time.Now())
 	tests := []struct {
