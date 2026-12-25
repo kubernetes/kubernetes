@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1046,6 +1047,185 @@ func TestWebSocketClient_ExecutorErrors(t *testing.T) {
 		if !strings.Contains(err.Error(), "nil Context") {
 			t.Errorf("expected nil context error, got (%s)", err)
 		}
+	}
+}
+
+// blockingContextWriter is a ContextWriter whose WriteContext stays in
+// progress after the context is cancelled, until release is closed.
+type blockingContextWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	inWrite atomic.Bool
+}
+
+func (w *blockingContextWriter) Write(p []byte) (int, error) {
+	return w.WriteContext(context.Background(), p)
+}
+
+func (w *blockingContextWriter) WriteContext(ctx context.Context, p []byte) (int, error) {
+	w.inWrite.Store(true)
+	defer w.inWrite.Store(false)
+
+	w.once.Do(func() { close(w.started) })
+
+	select {
+	case <-ctx.Done():
+	case <-w.release:
+		return len(p), nil
+	}
+
+	<-w.release
+	return 0, ctx.Err()
+}
+
+func TestWebSocketStreamWithContextWaitsForStdoutWrite(t *testing.T) {
+	stop := make(chan struct{})
+	upgrader := gwebsocket.Upgrader{Subprotocols: []string{remotecommand.StreamProtocolV5Name}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := conn.WriteMessage(gwebsocket.BinaryMessage, []byte{remotecommand.StreamStdOut, 'x'}); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	defer close(stop)
+
+	exec, err := NewWebSocketExecutor(&rest.Config{Host: server.URL}, "GET", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStreamWithContextWaitsForStdoutWrite(t, exec)
+}
+
+// blockingPlainWriter blocks in Write until release is closed and does not
+// implement ContextWriter.
+type blockingPlainWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	inWrite atomic.Bool
+}
+
+func (w *blockingPlainWriter) Write(p []byte) (int, error) {
+	w.inWrite.Store(true)
+	defer w.inWrite.Store(false)
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return len(p), nil
+}
+
+func TestWebSocketStreamWithContextDoesNotWaitForPlainWriter(t *testing.T) {
+	stop := make(chan struct{})
+	upgrader := gwebsocket.Upgrader{Subprotocols: []string{remotecommand.StreamProtocolV5Name}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := conn.WriteMessage(gwebsocket.BinaryMessage, []byte{remotecommand.StreamStdOut, 'x'}); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	defer close(stop)
+
+	exec, err := NewWebSocketExecutor(&rest.Config{Host: server.URL}, "GET", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stdout := &blockingPlainWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(stdout.release)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- exec.StreamWithContext(ctx, StreamOptions{Stdout: stdout})
+	}()
+
+	<-stdout.started
+	cancel()
+
+	select {
+	case err := <-done:
+		if !stdout.inWrite.Load() {
+			t.Fatal("expected Write to still be in progress")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("StreamWithContext err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StreamWithContext blocked on a plain io.Writer")
+	}
+}
+
+// assertStreamWithContextWaitsForStdoutWrite cancels once WriteContext has
+// started and checks that StreamWithContext stays inside that write until the
+// writer finishes.
+func assertStreamWithContextWaitsForStdoutWrite(t *testing.T, exec Executor) {
+	t.Helper()
+
+	stdout := &blockingContextWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(stdout.release) })
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- exec.StreamWithContext(ctx, StreamOptions{Stdout: stdout})
+	}()
+
+	<-stdout.started
+	cancel()
+
+	select {
+	case err := <-done:
+		t.Fatalf("StreamWithContext returned %v while WriteContext was still in progress", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if !stdout.inWrite.Load() {
+		t.Fatal("expected WriteContext to still be in progress after cancel")
+	}
+
+	release()
+	err := <-done
+	if stdout.inWrite.Load() {
+		t.Errorf("StreamWithContext returned %v while a Write to Stdout was still in progress", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("StreamWithContext err = %v, want context.Canceled", err)
 	}
 }
 
