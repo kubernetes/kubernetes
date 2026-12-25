@@ -23,9 +23,12 @@ import (
 	"slices"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/code-generator/cmd/validation-gen/args"
+	"k8s.io/code-generator/cmd/validation-gen/util"
 	"k8s.io/code-generator/cmd/validation-gen/validators"
 	"k8s.io/code-generator/pkg/apidefinitions"
 	"k8s.io/gengo/v2"
@@ -84,11 +87,9 @@ const (
 )
 
 var (
-	runtimePkg           = "k8s.io/apimachinery/pkg/runtime"
-	schemeType           = types.Name{Package: runtimePkg, Name: "Scheme"}
+	schemeType           = util.TypeNameFor[runtime.Scheme]()
 	defaultDeepEqualFunc = types.Name{Package: "k8s.io/apimachinery/pkg/api/validate", Name: "SemanticDeepEqual"}
-	metav1Pkg            = "k8s.io/apimachinery/pkg/apis/meta/v1"
-	listMetaType         = types.Name{Package: metav1Pkg, Name: "ListMeta"}
+	listMetaType         = util.TypeNameFor[metav1.ListMeta]()
 )
 
 // extractAndParseTag extracts all the values for a given tag, according to the
