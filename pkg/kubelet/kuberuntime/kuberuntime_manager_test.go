@@ -1457,13 +1457,14 @@ func TestComputePodActions(t *testing.T) {
 				status.ContainerStatuses[0].State = kubecontainer.ContainerStateExited
 				status.ContainerStatuses[0].ExitCode = 0
 
-				// The second container was created, but never started.
+				// The second container was created, but never started. Its init
+				// process is alive, so it is killed before the replacement starts.
 				status.ContainerStatuses[1].State = kubecontainer.ContainerStateCreated
 			},
 			actions: podActions{
 				SandboxID:         baseStatus.SandboxStatuses[0].Id,
 				ContainersToStart: []int{1},
-				ContainersToKill:  getKillMap(basePod, baseStatus, []int{}),
+				ContainersToKill:  getKillMap(basePod, baseStatus, []int{1}),
 			},
 		},
 		"don't restart containers if RestartPolicy == Never": {
@@ -1642,14 +1643,16 @@ func TestComputePodActions(t *testing.T) {
 				ContainersToStart: []int{1},
 			},
 		},
-		"Restart the container if the container is in created state": {
+		"Kill and recreate the container if the container is in created state": {
 			mutatePodFn: func(pod *v1.Pod) { pod.Spec.RestartPolicy = v1.RestartPolicyNever },
 			mutateStatusFn: func(status *kubecontainer.PodStatus) {
+				// A container created but never started still has a live init
+				// process, so it is killed before the replacement starts.
 				status.ContainerStatuses[1].State = kubecontainer.ContainerStateCreated
 			},
 			actions: podActions{
 				SandboxID:         baseStatus.SandboxStatuses[0].Id,
-				ContainersToKill:  map[kubecontainer.ContainerID]containerToKillInfo{},
+				ContainersToKill:  getKillMap(basePod, baseStatus, []int{1}),
 				ContainersToStart: []int{1},
 			},
 		},
@@ -1715,6 +1718,47 @@ func TestComputePodActionsRemovedContainers(t *testing.T) {
 			}
 			actions := m.computePodActions(tCtx, pod, status, false)
 			verifyActions(t, &expected, &actions, test.name)
+		})
+	}
+}
+
+// TestComputePodActionsCreatedContainerKillReason checks that a container left in the created
+// state is killed with the reason that skips the pod's termination grace period. Its init process
+// is parked in the runtime before exec, so it cannot act on the stop signal and waiting for it
+// would block the sync until the runtime gives up.
+func TestComputePodActionsCreatedContainerKillReason(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name  string
+		setup func() (*v1.Pod, *kubecontainer.PodStatus, int)
+	}{
+		{
+			name: "regular container",
+			setup: func() (*v1.Pod, *kubecontainer.PodStatus, int) {
+				pod, status := makeBasePodAndStatus()
+				return pod, status, 1
+			},
+		},
+		{
+			name: "init container",
+			setup: func() (*v1.Pod, *kubecontainer.PodStatus, int) {
+				pod, status := makeBasePodAndStatusWithInitContainers()
+				return pod, status, 2
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pod, status, idx := test.setup()
+			status.ContainerStatuses[idx].State = kubecontainer.ContainerStateCreated
+
+			actions := m.computePodActions(tCtx, pod, status, false)
+
+			killInfo, ok := actions.ContainersToKill[status.ContainerStatuses[idx].ID]
+			require.True(t, ok, "a created container must be killed before it is restarted")
+			assert.Equal(t, reasonCreatedNeverStarted, killInfo.reason)
 		})
 	}
 }
@@ -2471,6 +2515,8 @@ func TestComputePodActionsWithInitContainers(t *testing.T) {
 		"an init container is in the created state due to an unknown error when starting container; restart it": {
 			mutatePodFn: func(pod *v1.Pod) { pod.Spec.RestartPolicy = v1.RestartPolicyAlways },
 			mutateStatusFn: func(status *kubecontainer.PodStatus) {
+				// The created container's init process is alive, so it is killed
+				// before the replacement starts.
 				status.ContainerStatuses[2].State = kubecontainer.ContainerStateCreated
 			},
 			actions: podActions{
@@ -2478,7 +2524,7 @@ func TestComputePodActionsWithInitContainers(t *testing.T) {
 				SandboxID:             baseStatus.SandboxStatuses[0].Id,
 				InitContainersToStart: []int{2},
 				ContainersToStart:     []int{},
-				ContainersToKill:      getKillMapWithInitContainers(basePod, baseStatus, []int{}),
+				ContainersToKill:      getKillMapWithInitContainers(basePod, baseStatus, []int{2}),
 			},
 		},
 		"resize request exists on a not yet running non-sidecar init container; start it": {
@@ -2706,13 +2752,15 @@ func TestComputePodActionsWithRestartableInitContainers(t *testing.T) {
 		"an init container is stuck in the created state; restart it": {
 			mutatePodFn: func(pod *v1.Pod) { pod.Spec.RestartPolicy = v1.RestartPolicyAlways },
 			mutateStatusFn: func(pod *v1.Pod, status *kubecontainer.PodStatus) {
+				// The created container's init process is alive, so it is killed
+				// before the replacement starts.
 				status.ContainerStatuses[2].State = kubecontainer.ContainerStateCreated
 			},
 			actions: podActions{
 				SandboxID:             baseStatus.SandboxStatuses[0].Id,
 				InitContainersToStart: []int{2},
 				ContainersToStart:     []int{},
-				ContainersToKill:      getKillMapWithInitContainers(basePod, baseStatus, []int{}),
+				ContainersToKill:      getKillMapWithInitContainers(basePod, baseStatus, []int{2}),
 			},
 		},
 		"restartable init container has started; start the next": {
@@ -3278,6 +3326,15 @@ func TestComputePodActionsWithContainerRestartRules(t *testing.T) {
 	// Creating a pair reference pod and status for the test cases to refer
 	// the specific fields.
 	basePod, baseStatus := makeBasePodAndStatus()
+
+	// A kill map holds a pointer to the container spec, so an expectation for a
+	// case that sets container-level restart policies has to be built from a
+	// pod carrying those same policies.
+	onFailurePod, _ := makeBasePodAndStatus()
+	onFailurePod.Spec.RestartPolicy = v1.RestartPolicyNever
+	onFailurePod.Spec.Containers[0].RestartPolicy = &containerRestartPolicyOnFailure
+	onFailurePod.Spec.Containers[1].RestartPolicy = &containerRestartPolicyOnFailure
+
 	noAction := podActions{
 		SandboxID:         baseStatus.SandboxStatuses[0].Id,
 		ContainersToStart: []int{},
@@ -3343,13 +3400,14 @@ func TestComputePodActionsWithContainerRestartRules(t *testing.T) {
 				status.ContainerStatuses[0].State = kubecontainer.ContainerStateExited
 				status.ContainerStatuses[0].ExitCode = 0
 
-				// The second container was created, but never started.
+				// The second container was created, but never started. Its init
+				// process is alive, so it is killed before the replacement starts.
 				status.ContainerStatuses[1].State = kubecontainer.ContainerStateCreated
 			},
 			actions: podActions{
 				SandboxID:         baseStatus.SandboxStatuses[0].Id,
 				ContainersToStart: []int{1},
-				ContainersToKill:  getKillMap(basePod, baseStatus, []int{}),
+				ContainersToKill:  getKillMap(onFailurePod, baseStatus, []int{1}),
 			},
 		},
 		"don't restart containers if RestartPolicy == Never": {

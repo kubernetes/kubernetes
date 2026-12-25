@@ -1247,7 +1247,15 @@ func (m *kubeGenericRuntimeManager) computeInitContainerActions(ctx context.Cont
 			// in one step. If the init container is in the 'created' state,
 			// it is likely that the container runtime failed to start it. To
 			// prevent the container from getting stuck in the 'created' state,
-			// restart it.
+			// restart it. The created container has a live init process that the
+			// runtime is holding at the start gate, so kill it first; otherwise it
+			// outlives every reference to it and nothing ever reclaims it.
+			changes.ContainersToKill[status.ID] = containerToKillInfo{
+				name:      container.Name,
+				container: container,
+				message:   fmt.Sprintf("Init container %s is in the created state", container.Name),
+				reason:    reasonCreatedNeverStarted,
+			}
 			changes.InitContainersToStart = append(changes.InitContainersToStart, i)
 
 		case kubecontainer.ContainerStateRunning:
@@ -1546,6 +1554,13 @@ func (m *kubeGenericRuntimeManager) DeleteContainer(ctx context.Context, contain
 func setTerminationGracePeriod(ctx context.Context, pod *v1.Pod, containerSpec *v1.Container, containerName string, containerID kubecontainer.ContainerID, reason containerKillReason) int64 {
 	gracePeriod := int64(minimumGracePeriodInSeconds)
 	switch {
+	case reason == reasonCreatedNeverStarted:
+		// The container was created but never started, so its init process is
+		// parked in the runtime before exec: it cannot act on the stop signal and
+		// has no workload to drain. Honouring the pod's grace period here would
+		// just block the sync until the runtime gives up and sends SIGKILL, which
+		// is what actually reclaims the container.
+		return gracePeriod
 	case pod.DeletionGracePeriodSeconds != nil:
 		return *pod.DeletionGracePeriodSeconds
 	case pod.Spec.TerminationGracePeriodSeconds != nil:
