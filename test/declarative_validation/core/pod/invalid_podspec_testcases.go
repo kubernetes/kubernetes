@@ -66,6 +66,24 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID: "preemptionPolicy_notSupported",
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				pod.Spec.PreemptionPolicy = new(core.PreemptionPolicy("Invalid"))
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("preemptionPolicy"), core.PreemptionPolicy("Invalid"), []core.PreemptionPolicy{}).MarkAlpha(),
+			},
+		},
+		{
+			ID: "preemptionPolicy_empty",
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				pod.Spec.PreemptionPolicy = new(core.PreemptionPolicy(""))
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("preemptionPolicy"), core.PreemptionPolicy(""), []core.PreemptionPolicy{}).MarkAlpha(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

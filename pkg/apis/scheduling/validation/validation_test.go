@@ -73,6 +73,16 @@ func TestValidatePriorityClass(t *testing.T) {
 			Value:         spcs[0].Value,
 			GlobalDefault: spcs[0].GlobalDefault,
 		},
+		"empty preemptionPolicy": {
+			ObjectMeta:       metav1.ObjectMeta{Name: "tier1", Namespace: ""},
+			Value:            100,
+			PreemptionPolicy: new(core.PreemptionPolicy("")),
+		},
+		"unknown preemptionPolicy": {
+			ObjectMeta:       metav1.ObjectMeta{Name: "tier1", Namespace: ""},
+			Value:            100,
+			PreemptionPolicy: new(core.PreemptionPolicy("Invalid")),
+		},
 	}
 
 	for k, v := range errorCases {

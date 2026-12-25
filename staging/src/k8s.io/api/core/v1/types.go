@@ -3133,7 +3133,7 @@ type ContainerResizePolicy struct {
 
 // PreemptionPolicy describes a policy for if/when to preempt a pod.
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.38")=+k8s:enum
 type PreemptionPolicy string
 
 const (
@@ -4750,6 +4750,7 @@ type PodSpec struct {
 	// this field. The admission controller populates this field from PriorityClassName.
 	// Defaults to PreemptLowerPriority if unset.
 	// +optional
+	// +k8s:alpha(since: "1.38")=+k8s:optional
 	PreemptionPolicy *PreemptionPolicy `json:"preemptionPolicy,omitempty" protobuf:"bytes,31,opt,name=preemptionPolicy"`
 	// overhead represents the resource overhead associated with running a pod for a given RuntimeClass.
 	// This field will be autopopulated at admission time by the RuntimeClass admission controller. If

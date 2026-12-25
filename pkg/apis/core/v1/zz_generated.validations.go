@@ -1576,7 +1576,37 @@ func Validate_PodSpec(
 	// field corev1.PodSpec.ReadinessGates has no validation
 	// field corev1.PodSpec.RuntimeClassName has no validation
 	// field corev1.PodSpec.EnableServiceLinks has no validation
-	// field corev1.PodSpec.PreemptionPolicy has no validation
+
+	{ // field corev1.PodSpec.PreemptionPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PreemptionPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PreemptionPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *corev1.PreemptionPolicy {
+				return oldObj.PreemptionPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("preemptionPolicy"), obj.PreemptionPolicy, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.Overhead has no validation
 	// field corev1.PodSpec.TopologySpreadConstraints has no validation
 	// field corev1.PodSpec.SetHostnameAsFQDN has no validation
@@ -1969,6 +1999,21 @@ func Validate_PodVolumeStatus(
 				return &oldObj.HostPhase
 			})
 		errs = append(errs, fn(fldPath.Child("hostPhase"), &obj.HostPhase, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
+var symbolsForPreemptionPolicy = sets.New(corev1.PreemptLowerPriority, corev1.PreemptNever)
+
+// Validate_PreemptionPolicy validates an instance of PreemptionPolicy according
+// to declarative validation rules in the API schema.
+func Validate_PreemptionPolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PreemptionPolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForPreemptionPolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
 	}
 
 	return errs
