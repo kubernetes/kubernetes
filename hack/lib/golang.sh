@@ -610,6 +610,57 @@ kube::golang::setup_env() {
   # This may try to download our specific Go version.  Do it last so it uses
   # the above-configured environment.
   kube::golang::internal::verify_go_version
+  kube::golang::setup_runtime_overlay
+}
+
+kube::golang::setup_runtime_overlay() {
+  local patch_file="${KUBE_ROOT}/hack/go-runtime-sweep.patch"
+  if [[ ! -f "${patch_file}" ]]; then
+    return 0
+  fi
+
+  local goroot
+  goroot="$(go env GOROOT)"
+  if [[ -n "${GOMODCACHE:-}" && "${goroot}" == "${GOMODCACHE}"* ]]; then
+    rm -f "${KUBE_GOPATH}/goroot"
+    ln -s "${goroot}" "${KUBE_GOPATH}/goroot"
+    goroot="${KUBE_GOPATH}/goroot"
+    export GOROOT="${goroot}"
+    export PATH="${goroot}/bin:${PATH}"
+  fi
+
+  local overlay_dir="${KUBE_GOPATH}/runtime-overlay"
+  local overlay_json="${KUBE_GOPATH}/go-runtime-overlay.json"
+
+  if [[ -f "${overlay_json}" && "${overlay_json}" -nt "${patch_file}" && -f "${overlay_dir}/src/runtime/mgcsweep.go" ]]; then
+    export KUBE_GO_RUNTIME_OVERLAY="${overlay_json}"
+    return 0
+  fi
+
+  rm -rf "${overlay_dir}"
+  mkdir -p "${overlay_dir}/src/runtime"
+  cp "${goroot}/src/runtime/gc_test.go" \
+     "${goroot}/src/runtime/mgc.go" \
+     "${goroot}/src/runtime/mgcsweep.go" \
+     "${goroot}/src/runtime/proc.go" \
+     "${goroot}/src/runtime/runtime2.go" \
+     "${overlay_dir}/src/runtime/"
+  chmod u+w "${overlay_dir}/src/runtime/"*.go
+
+  (cd "${overlay_dir}" && patch -p1 --silent < "${patch_file}")
+
+  cat <<EOF > "${overlay_json}"
+{
+  "Replace": {
+    "${goroot}/src/runtime/gc_test.go": "${overlay_dir}/src/runtime/gc_test.go",
+    "${goroot}/src/runtime/mgc.go": "${overlay_dir}/src/runtime/mgc.go",
+    "${goroot}/src/runtime/mgcsweep.go": "${overlay_dir}/src/runtime/mgcsweep.go",
+    "${goroot}/src/runtime/proc.go": "${overlay_dir}/src/runtime/proc.go",
+    "${goroot}/src/runtime/runtime2.go": "${overlay_dir}/src/runtime/runtime2.go"
+  }
+}
+EOF
+  export KUBE_GO_RUNTIME_OVERLAY="${overlay_json}"
 }
 
 # kube::golang::hack_tools_gotoolchain outputs the value to use for $GOTOOLCHAIN,
@@ -927,6 +978,9 @@ kube::golang::build_binaries() {
   local goflags goldflags gogcflags gotags
 
   goflags=()
+  if [[ -n "${KUBE_GO_RUNTIME_OVERLAY:-}" ]]; then
+    goflags+=("-overlay=${KUBE_GO_RUNTIME_OVERLAY}")
+  fi
   gogcflags="${GOGCFLAGS:-}"
   goldflags="all=$(kube::version::ldflags) ${GOLDFLAGS:-}"
 
