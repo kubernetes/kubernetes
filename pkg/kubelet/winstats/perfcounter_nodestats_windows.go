@@ -41,6 +41,12 @@ import (
 const (
 	bootIdRegistry = `SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters`
 	bootIdKey      = `BootId`
+
+	// machineIDRegistry is the stable per-OS-install GUID backing
+	// NodeInfo.MachineID. Like Linux's /etc/machine-id it is stable across
+	// reboots and host renames but changes on OS reinstall.
+	machineIDRegistry = `SOFTWARE\Microsoft\Cryptography`
+	machineIDKey      = `MachineGuid`
 )
 
 // MemoryStatusEx is the same as Windows structure MEMORYSTATUSEX
@@ -163,10 +169,7 @@ func (p *perfCounterNodeStatsClient) startMonitoring(logger klog.Logger) error {
 }
 
 func (p *perfCounterNodeStatsClient) getMachineInfo(logger klog.Logger) (*cadvisorapi.MachineInfo, error) {
-	hostname, err := os.Hostname()
-	if err != nil {
-		return nil, err
-	}
+	machineID := getMachineID(logger)
 
 	systemUUID, err := getSystemUUID()
 	if err != nil {
@@ -181,7 +184,7 @@ func (p *perfCounterNodeStatsClient) getMachineInfo(logger klog.Logger) (*cadvis
 	mi := &cadvisorapi.MachineInfo{
 		NumCores:       ProcessorCount(),
 		MemoryCapacity: p.nodeInfo.memoryPhysicalCapacityBytes,
-		MachineID:      hostname,
+		MachineID:      machineID,
 		SystemUUID:     systemUUID,
 		BootID:         bootId,
 	}
@@ -295,6 +298,63 @@ func (p *perfCounterNodeStatsClient) getCPUUsageNanoCores() uint64 {
 	perfCounterUpdatePeriodSeconds := uint64(perfCounterUpdatePeriod / time.Second)
 	cpuUsageNanoCores := ((p.cpuUsageCoreNanoSecondsCache.latestValue - p.cpuUsageCoreNanoSecondsCache.previousValue) * perfCounterUpdatePeriodSeconds) / cachePeriodSeconds
 	return cpuUsageNanoCores
+}
+
+var readMachineGuid = getMachineGuid
+
+// getMachineGuid reads the stable per-OS-install identifier stored by
+// Windows at HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid and returns it
+// normalized as a lower-case hyphenated UUID string without surrounding braces.
+func getMachineGuid() (string, error) {
+	// Always read the 64-bit registry view so a 32-bit process on 64-bit
+	// Windows is not redirected to WOW6432Node, where MachineGuid is absent.
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, machineIDRegistry, registry.QUERY_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return "", fmt.Errorf("failed to open registry key HKLM\\%s: %w", machineIDRegistry, err)
+	}
+	defer k.Close()
+
+	guid, _, err := k.GetStringValue(machineIDKey)
+	if err != nil {
+		return "", fmt.Errorf("failed to read registry value %s from key HKLM\\%s: %w", machineIDKey, machineIDRegistry, err)
+	}
+	normalized, err := normalizeMachineGuid(guid)
+	if err != nil {
+		return "", fmt.Errorf("invalid registry value %s in key HKLM\\%s: %w", machineIDKey, machineIDRegistry, err)
+	}
+	return normalized, nil
+}
+
+func normalizeMachineGuid(guid string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(guid), "{}")))
+	if normalized == "" {
+		return "", errors.New("machine GUID is empty")
+	}
+	return normalized, nil
+}
+
+// getMachineID returns the stable unique machine identifier used for
+// NodeInfo.MachineID on Windows. Unlike the hostname it is preserved across
+// host renames, which matches the documented contract that MachineID be a
+// stable unique identifier for the node. If the registry lookup fails or is
+// empty we fall back to the hostname so node identity still resolves and a
+// transient registry error does not prevent the kubelet from starting.
+func getMachineID(logger klog.Logger) string {
+	machineID, err := readMachineGuid()
+	if err != nil {
+		logger.Error(err, "failed to read machine ID from registry, using hostname")
+	} else if machineID == "" {
+		logger.Info("machine ID from registry is empty, using hostname")
+	} else {
+		return machineID
+	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		logger.Error(err, "failed to get hostname as machine ID fallback")
+		return ""
+	}
+	return hostname
 }
 
 func getSystemUUID() (string, error) {
