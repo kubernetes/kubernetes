@@ -505,8 +505,11 @@ func (h *kmsv2PluginProbe) isKMSv2ProviderHealthyAndMaybeRotateDEK(ctx context.C
 		errs = append(errs, fmt.Errorf("got invalid KMSv2 KeyID hash %q: %w", envelopekmsv2.GetHashIfNotEmpty(response.KeyID), err))
 	} else {
 		envelopemetrics.RecordKeyIDFromStatus(h.name, response.KeyID, h.apiServerID)
-		// unconditionally append as we filter out nil errors below
-		errs = append(errs, h.rotateDEKOnKeyIDChange(ctx, response.KeyID, string(uuid.NewUUID())))
+		// only extend or rotate the write DEK when the Status response had no errors
+		if len(errs) == 0 {
+			// unconditionally append as we filter out nil errors below
+			errs = append(errs, h.rotateDEKOnKeyIDChange(ctx, response.KeyID, string(uuid.NewUUID())))
+		}
 	}
 
 	if err := utilerrors.Reduce(utilerrors.NewAggregate(errs)); err != nil {
