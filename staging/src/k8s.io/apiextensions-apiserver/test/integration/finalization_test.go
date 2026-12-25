@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
-	apiextensionshelpers "k8s.io/apiextensions-apiserver/pkg/apihelpers"
 	"k8s.io/apiextensions-apiserver/test/integration/fixtures"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -185,20 +184,6 @@ func TestApplyCRDuringCRDFinalization(t *testing.T) {
 	err = apiExtensionClient.ApiextensionsV1().CustomResourceDefinitions().Delete(t.Context(), noxuDefinition.Name, metav1.DeleteOptions{})
 	require.NoError(t, err)
 
-	// Wait for the CRD to have the Terminating condition set to True.
-	// The handler checks IsCRDConditionTrue(crd, apiextensionsv1.Terminating) to block
-	// CR creation, and this condition is set asynchronously by the CRD finalizer controller
-	// after it observes the DeletionTimestamp. Without this wait, the Apply could succeed
-	// if it races ahead of the controller setting the condition.
-	err = wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
-		crd, err := apiExtensionClient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, noxuDefinition.Name, metav1.GetOptions{})
-		if err != nil {
-			return false, err
-		}
-		return apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Terminating), nil
-	})
-	require.NoError(t, err, "timed out waiting for CRD Terminating condition to be set")
-
 	// Try to create a CR using SSA. This should fail due to the CRD validation
 	ns := testNamespace
 	name := "foo123"
@@ -207,9 +192,9 @@ func TestApplyCRDuringCRDFinalization(t *testing.T) {
 	wantErr := `create not allowed while custom resource definition is terminating`
 	var applyErr error
 	instance := fixtures.NewNoxuInstance(ns, name)
-	// The CRD handler uses its informer cache to decide whether creates are blocked.
-	// The CRD GET above can observe deletion before that cache does, so wait
-	// through the same dry-run apply path that this test is validating.
+	// The CRD handler blocks creates once its informer cache observes the CRD's
+	// deletionTimestamp, so retry until then. Don't wait for the Terminating condition:
+	// it goes back to False as soon as the finalizer controller has removed all instances.
 	err = wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
 		_, applyErr = noxuResourceClient.Apply(ctx, name, instance, metav1.ApplyOptions{DryRun: []string{"All"}, FieldManager: "manager"})
 		if applyErr == nil {
