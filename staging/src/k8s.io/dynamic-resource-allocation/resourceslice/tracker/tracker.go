@@ -56,14 +56,17 @@ type Tracker struct {
 	enableDeviceTaintRules bool
 	logger                 klog.Logger
 
-	resourceSliceLister   draapi.ResourceSliceLister
-	resourceSlices        draapi.ResourceSliceIndexInformer
-	resourceSlicesHandle  cache.ResourceEventHandlerRegistration
-	deviceTaints          resourceinformers.DeviceTaintRuleIndexInformer
-	deviceTaintsHandle    cache.ResourceEventHandlerRegistration
-	patchedResourceSlices cache.Store
-	broadcaster           record.EventBroadcaster
-	recorder              record.EventRecorder
+	resourceSliceLister    draapi.ResourceSliceLister
+	resourceSlices         draapi.ResourceSliceIndexInformer
+	resourceSlicesHandle   cache.ResourceEventHandlerRegistration
+	deviceTaints           resourceinformers.DeviceTaintRuleIndexInformer
+	deviceTaintsHandle     cache.ResourceEventHandlerRegistration
+	patchedResourceSlices  cache.Store
+	patchedSlicesListMu    sync.Mutex
+	patchedSlicesList      []*draapi.ResourceSlice
+	patchedSlicesListValid bool
+	broadcaster            record.EventBroadcaster
+	recorder               record.EventRecorder
 	// handleError usually refers to [utilruntime.HandleErrorWithContext] but
 	// may be overridden in tests.
 	handleError func(context.Context, error, string, ...any)
@@ -284,7 +287,20 @@ func (t *Tracker) ListPatchedResourceSlices() ([]*draapi.ResourceSlice, error) {
 		return t.resourceSliceLister.List(labels.Everything())
 	}
 
-	return typedSlice[*draapi.ResourceSlice](t.patchedResourceSlices.List()), nil
+	t.patchedSlicesListMu.Lock()
+	defer t.patchedSlicesListMu.Unlock()
+	if !t.patchedSlicesListValid {
+		t.patchedSlicesList = slices.Clip(typedSlice[*draapi.ResourceSlice](t.patchedResourceSlices.List()))
+		t.patchedSlicesListValid = true
+	}
+	return slices.Clone(t.patchedSlicesList), nil
+}
+
+func (t *Tracker) invalidatePatchedSlicesList() {
+	t.patchedSlicesListMu.Lock()
+	t.patchedSlicesList = nil
+	t.patchedSlicesListValid = false
+	t.patchedSlicesListMu.Unlock()
 }
 
 // AddEventHandler adds an event handler to the tracker. Events to a
@@ -521,6 +537,7 @@ func (t *Tracker) syncSlice(ctx context.Context, name string, sendEvent bool) {
 			t.handleError(ctx, err, "failed to delete cached patched resource slice", "resourceslice", name)
 			return
 		}
+		t.invalidatePatchedSlicesList()
 		t.pushEvent(oldPatchedObj, nil)
 		logger.V(5).Info("patched ResourceSlice deleted")
 		return
@@ -571,6 +588,7 @@ func (t *Tracker) syncSlice(ctx context.Context, name string, sendEvent bool) {
 		t.handleError(ctx, err, "failed to add patched resource slice to cache", "resourceslice", klog.KObj(patchedSlice))
 		return
 	}
+	t.invalidatePatchedSlicesList()
 	if sendEvent {
 		t.pushEvent(oldPatchedObj, patchedSlice)
 	}
