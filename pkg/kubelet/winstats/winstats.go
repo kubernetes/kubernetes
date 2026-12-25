@@ -25,6 +25,7 @@ import (
 	"unsafe"
 
 	cadvisorapi "github.com/google/cadvisor/lib/model"
+	"golang.org/x/sys/windows"
 
 	"k8s.io/klog/v2"
 )
@@ -181,8 +182,27 @@ func (c *StatsClient) GetDirFsInfo(path string) (cadvisorapi.FsInfo, error) {
 
 	return cadvisorapi.FsInfo{
 		Timestamp: time.Now(),
+		Device:    getDirDevice(path),
 		Capacity:  uint64(totalNumberOfBytes),
 		Available: uint64(freeBytesAvailable),
 		Usage:     uint64(totalNumberOfBytes - freeBytesAvailable),
 	}, nil
+}
+
+func getDirDevice(path string) string {
+	utf16Path, err := windows.UTF16FromString(path)
+	if err != nil {
+		return ""
+	}
+	// Reserve one extra UTF-16 code unit in case GetVolumePathName appends a trailing backslash.
+	bufLen := max(len(utf16Path)+1, windows.MAX_PATH+1)
+	volPath := make([]uint16, bufLen)
+	if err := windows.GetVolumePathName(&utf16Path[0], &volPath[0], uint32(len(volPath))); err != nil {
+		return ""
+	}
+	var volName [windows.MAX_PATH + 1]uint16
+	if err := windows.GetVolumeNameForVolumeMountPoint(&volPath[0], &volName[0], uint32(len(volName))); err != nil {
+		return ""
+	}
+	return windows.UTF16ToString(volName[:])
 }
