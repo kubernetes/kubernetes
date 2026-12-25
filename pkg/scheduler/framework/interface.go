@@ -24,6 +24,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -507,6 +508,11 @@ type Framework interface {
 
 	// WillWaitOnPermit returns whether this pod will wait on permit by checking if the pod is a waiting pod.
 	WillWaitOnPermit(ctx context.Context, pod *v1.Pod) bool
+
+	// MarkPodBindingFailed marks the pod's binding attempt as failed before its assumption is released.
+	// A non-prebound entry is canceled so delayed preemption avoids deleting a pending victim.
+	// An entry that was marked as prebound is removed instead, so that preemption deletes the pod.
+	MarkPodBindingFailed(uid types.UID, cause error)
 
 	// WaitOnPermit will block, if the pod is a waiting pod, until the waiting pod is rejected or allowed.
 	WaitOnPermit(ctx context.Context, pod *v1.Pod) *fwk.Status

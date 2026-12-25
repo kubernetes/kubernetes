@@ -402,6 +402,15 @@ func (sched *Scheduler) deletePodFromSchedulingQueue(pod *v1.Pod, inBinding bool
 
 	logger.V(3).Info("Delete event for unscheduled pod", "pod", klog.KObj(pod))
 	sched.SchedulingQueue.Delete(logger, pod)
+	isDeferredResize := utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) && resource.IsPodResizeDeferred(pod)
+	if !isDeferredResize {
+		// The pod is not pending anymore: it was deleted or it got bound. Either way, its
+		// PodInPreBind entry must go. A canceled entry that outlived the pod would leak, and
+		// one on a bound pod would stop preemption from deleting the pod.
+		if fwk, err := sched.frameworkForPod(pod); err == nil {
+			fwk.RemovePodInPreBind(pod.UID)
+		}
+	}
 	if inBinding {
 		// In the case of a binding, the rest can be skipped because it is not really a pod removal operation, but a binding.
 		// Any necessary notifications will be sent by the binding process, unless it was an unlikely external binding.
@@ -409,7 +418,7 @@ func (sched *Scheduler) deletePodFromSchedulingQueue(pod *v1.Pod, inBinding bool
 		// once the https://github.com/kubernetes/kubernetes/issues/134859 is fixed.
 		return
 	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) && resource.IsPodResizeDeferred(pod) {
+	if isDeferredResize {
 		// Deferred resize pods are assigned: the assigned-pod cache path owns their pod group membership.
 		return
 	}

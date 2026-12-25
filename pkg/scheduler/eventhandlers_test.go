@@ -917,12 +917,16 @@ func TestUpdatePod(t *testing.T) {
 		expectInPodGroupStateAssumed     bool
 		expectInPodGroupStateAssigned    bool
 		expectPodGroupStateDeleted       bool
+		trackPodInPreBind                bool
+		expectPodInPreBind               bool
 	}{
 		{
-			name:          "update unscheduled pod",
-			oldPod:        pod,
-			newPod:        updatedPod,
-			expectInQueue: updatedPod,
+			name:               "update unscheduled pod",
+			oldPod:             pod,
+			newPod:             updatedPod,
+			expectInQueue:      updatedPod,
+			trackPodInPreBind:  true,
+			expectPodInPreBind: true,
 		},
 		{
 			name:   "update unscheduled pod with other scheduler name",
@@ -949,10 +953,11 @@ func TestUpdatePod(t *testing.T) {
 			expectInCache: updatedOtherScheduledPod,
 		},
 		{
-			name:          "bind unscheduled pod",
-			oldPod:        pod,
-			newPod:        scheduledPod,
-			expectInCache: scheduledPod,
+			name:              "bind unscheduled pod",
+			oldPod:            pod,
+			newPod:            scheduledPod,
+			expectInCache:     scheduledPod,
+			trackPodInPreBind: true,
 		},
 		{
 			name:          "bind unscheduled pod with other scheduler name",
@@ -1131,6 +1136,7 @@ func TestUpdatePod(t *testing.T) {
 				registerPluginFuncs,
 				"supported-scheduler",
 				frameworkruntime.WithWaitingPods(waitingPods),
+				frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 			)
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
@@ -1165,7 +1171,13 @@ func TestUpdatePod(t *testing.T) {
 				sched.addPod(tt.oldPod)
 			}
 
+			if tt.trackPodInPreBind {
+				schedFramework.AddPodInPreBind(tt.oldPod.UID, nil)
+			}
 			sched.updatePod(tt.oldPod, tt.newPod)
+			if got := schedFramework.GetPodInPreBind(tt.oldPod.UID) != nil; got != tt.expectPodInPreBind {
+				t.Errorf("PodInPreBind entry present = %v, want %v", got, tt.expectPodInPreBind)
+			}
 
 			if tt.waitingOnPermit {
 				err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 1*time.Second, true, func(ctx context.Context) (bool, error) {
@@ -1274,11 +1286,13 @@ func TestDeletePod(t *testing.T) {
 		genericWorkloadEnabled       bool
 		expectInCache                bool
 		expectInPodGroupStateAssumed bool
+		trackPodInPreBind            bool
 	}{
 		{
-			name:        "delete unscheduled pod",
-			initialPod:  pod,
-			podToDelete: pod,
+			name:              "delete unscheduled pod",
+			initialPod:        pod,
+			podToDelete:       pod,
+			trackPodInPreBind: true,
 		},
 		{
 			name:        "delete unscheduled pod with other scheduler name",
@@ -1286,9 +1300,10 @@ func TestDeletePod(t *testing.T) {
 			podToDelete: otherPod,
 		},
 		{
-			name:        "delete unscheduled pod with unknown state",
-			initialPod:  pod,
-			podToDelete: cache.DeletedFinalStateUnknown{Obj: pod},
+			name:              "delete unscheduled pod with unknown state",
+			initialPod:        pod,
+			podToDelete:       cache.DeletedFinalStateUnknown{Obj: pod},
+			trackPodInPreBind: true,
 		},
 		{
 			name:        "delete assumed pod",
@@ -1367,6 +1382,7 @@ func TestDeletePod(t *testing.T) {
 				registerPluginFuncs,
 				"supported-scheduler",
 				frameworkruntime.WithWaitingPods(waitingPods),
+				frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 			)
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
@@ -1401,7 +1417,13 @@ func TestDeletePod(t *testing.T) {
 				sched.addPod(tt.initialPod)
 			}
 
+			if tt.trackPodInPreBind {
+				schedFramework.AddPodInPreBind(tt.initialPod.UID, nil)
+			}
 			sched.deletePod(tt.podToDelete)
+			if schedFramework.GetPodInPreBind(tt.initialPod.UID) != nil {
+				t.Errorf("Expected PodInPreBind entry to be removed on pod deletion")
+			}
 
 			if tt.waitingOnPermit {
 				err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 1*time.Second, true, func(ctx context.Context) (bool, error) {
