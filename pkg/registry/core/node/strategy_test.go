@@ -38,6 +38,43 @@ import (
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 )
 
+func TestNodeStatusDeclaredFeaturesOnKubeletDowngrade(t *testing.T) {
+	declaredFeatures := []string{"RestartAllContainersOnContainerExits"}
+	tests := []struct {
+		name       string
+		oldVersion string
+		newVersion string
+		features   []string
+		want       []string
+	}{
+		{"downgrade to alpha", "v1.37.0", "v1.35.11", declaredFeatures, nil},
+		{"downgrade to beta", "v1.37.0", "v1.36.7", declaredFeatures, nil},
+		{"downgrade before field existed", "v1.37.0", "v1.34.0", declaredFeatures, nil},
+		{"downgrade to GA", "v1.38.0", "v1.37.0", declaredFeatures, declaredFeatures},
+		{"same version", "v1.36.7", "v1.36.7", declaredFeatures, declaredFeatures},
+		{"upgrade", "v1.35.11", "v1.36.7", declaredFeatures, declaredFeatures},
+		{"invalid version", "v1.37.0", "unknown", declaredFeatures, declaredFeatures},
+		{"changed declarations", "v1.37.0", "v1.36.7", []string{"OtherFeature"}, []string{"OtherFeature"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldNode := &api.Node{Status: api.NodeStatus{
+				NodeInfo:         api.NodeSystemInfo{KubeletVersion: tt.oldVersion},
+				DeclaredFeatures: declaredFeatures,
+			}}
+			newNode := oldNode.DeepCopy()
+			newNode.Status.NodeInfo.KubeletVersion = tt.newVersion
+			newNode.Status.DeclaredFeatures = tt.features
+
+			StatusStrategy.PrepareForUpdate(context.Background(), newNode, oldNode)
+
+			if diff := cmp.Diff(tt.want, newNode.Status.DeclaredFeatures); diff != "" {
+				t.Errorf("unexpected declared features (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestMatchNode(t *testing.T) {
 	testFieldMap := map[bool][]fields.Set{
 		true: {
