@@ -151,6 +151,9 @@ func init() {
 			"template.spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"template.spec.priorityClassName": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
+			},
 			"template.spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},
