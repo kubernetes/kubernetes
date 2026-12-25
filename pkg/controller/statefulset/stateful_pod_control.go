@@ -24,6 +24,7 @@ import (
 	"golang.org/x/text/language"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,6 +32,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientset "k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	consistencyutil "k8s.io/client-go/util/consistency"
 	"k8s.io/client-go/util/retry"
@@ -46,6 +48,10 @@ type StatefulPodControlObjectManager interface {
 	DeletePod(pod *v1.Pod) error
 	CreateClaim(claim *v1.PersistentVolumeClaim, ss *apps.StatefulSet) error
 	GetClaim(namespace, claimName string) (*v1.PersistentVolumeClaim, error)
+	// GetLiveClaim gets a claim from the API server.
+	GetLiveClaim(ctx context.Context, namespace, claimName string) (*v1.PersistentVolumeClaim, error)
+	// GetClaimsByOwner gets the claims that have an ownerRef with ownerUID.
+	GetClaimsByOwner(ownerUID types.UID) ([]*v1.PersistentVolumeClaim, error)
 	UpdateClaim(claim *v1.PersistentVolumeClaim, ss *apps.StatefulSet) error
 }
 
@@ -59,15 +65,16 @@ type StatefulPodControl struct {
 }
 
 // NewStatefulPodControl constructs a StatefulPodControl using a realStatefulPodControlObjectManager with the given
-// clientset, listers and EventRecorder.
+// clientset, listers and EventRecorder. claimIndexer must have the claimOwnerIndex.
 func NewStatefulPodControl(
 	client clientset.Interface,
 	podLister corelisters.PodLister,
 	claimLister corelisters.PersistentVolumeClaimLister,
+	claimIndexer cache.Indexer,
 	recorder record.EventRecorder,
 	consistencyStore consistencyutil.ConsistencyStore,
 ) *StatefulPodControl {
-	return &StatefulPodControl{&realStatefulPodControlObjectManager{client, podLister, claimLister, consistencyStore}, recorder}
+	return &StatefulPodControl{&realStatefulPodControlObjectManager{client, podLister, claimLister, claimIndexer, consistencyStore}, recorder}
 }
 
 // NewStatefulPodControlFromManager creates a StatefulPodControl using the given StatefulPodControlObjectManager and recorder.
@@ -80,6 +87,7 @@ type realStatefulPodControlObjectManager struct {
 	client           clientset.Interface
 	podLister        corelisters.PodLister
 	claimLister      corelisters.PersistentVolumeClaimLister
+	claimIndexer     cache.Indexer
 	consistencyStore consistencyutil.ConsistencyStore
 }
 
@@ -135,6 +143,24 @@ func (om *realStatefulPodControlObjectManager) CreateClaim(claim *v1.PersistentV
 
 func (om *realStatefulPodControlObjectManager) GetClaim(namespace, claimName string) (*v1.PersistentVolumeClaim, error) {
 	return om.claimLister.PersistentVolumeClaims(namespace).Get(claimName)
+}
+
+func (om *realStatefulPodControlObjectManager) GetLiveClaim(ctx context.Context, namespace, claimName string) (*v1.PersistentVolumeClaim, error) {
+	return om.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+}
+
+func (om *realStatefulPodControlObjectManager) GetClaimsByOwner(ownerUID types.UID) ([]*v1.PersistentVolumeClaim, error) {
+	objs, err := om.claimIndexer.ByIndex(claimOwnerIndex, string(ownerUID))
+	if err != nil {
+		return nil, err
+	}
+	claims := make([]*v1.PersistentVolumeClaim, 0, len(objs))
+	for _, obj := range objs {
+		if claim, ok := obj.(*v1.PersistentVolumeClaim); ok {
+			claims = append(claims, claim)
+		}
+	}
+	return claims, nil
 }
 
 func (om *realStatefulPodControlObjectManager) UpdateClaim(claim *v1.PersistentVolumeClaim, ss *apps.StatefulSet) error {
@@ -299,6 +325,83 @@ func (spc *StatefulPodControl) UpdatePodClaimForRetentionPolicy(ctx context.Cont
 			}
 		}
 	}
+	return nil
+}
+
+// releaseRetainedClaims removes the ownerRefs to set and its pods from the PVCs that the PVC deletion policy of
+// set says to retain, so that they aren't garbage collected together with the set or a pod.
+//
+// UpdatePodClaimForRetentionPolicy only gets called when a pod is processed. This doesn't happen for the PVCs of
+// pods which were scaled down, and a pod that isn't ready prevents it for itself and for the pods after it.
+func (spc *StatefulPodControl) releaseRetainedClaims(ctx context.Context, set *apps.StatefulSet, pods []*v1.Pod) error {
+	if len(set.Spec.VolumeClaimTemplates) == 0 {
+		return nil
+	}
+	policy := getPersistentVolumeClaimRetentionPolicy(set)
+	var errs []error
+	if policy.WhenDeleted != apps.DeletePersistentVolumeClaimRetentionPolicyType {
+		errs = append(errs, spc.updateOwnedClaims(ctx, set, set.UID, func(claim *v1.PersistentVolumeClaim) {
+			claim.SetOwnerReferences(removeRefs(claim.GetOwnerReferences(), func(ref *metav1.OwnerReference) bool {
+				return ref.UID == set.UID
+			}))
+		}))
+	}
+	logger := klog.FromContext(ctx)
+	for _, pod := range pods {
+		if policy.WhenScaled == apps.DeletePersistentVolumeClaimRetentionPolicyType && !podInOrdinalRange(pod, set) {
+			continue
+		}
+		errs = append(errs, spc.updateOwnedClaims(ctx, set, pod.UID, func(claim *v1.PersistentVolumeClaim) {
+			// The set may have to become the owner instead of the pod.
+			if hasOwnerRef(claim, pod) && !isClaimOwnerUpToDate(logger, claim, set, pod) {
+				updateClaimOwnerRefForSetAndPod(logger, claim, set, pod)
+			}
+		}))
+	}
+	err := errorutils.NewAggregate(errs)
+	if err != nil {
+		spc.recorder.Eventf(set, v1.EventTypeWarning, "FailedUpdate", "update Claims in StatefulSet %s for the retention policy failed error: %s", set.Name, err)
+	}
+	return err
+}
+
+// updateOwnedClaims calls update for all PVCs which were created from the volumeClaimTemplates of set and have an
+// ownerRef with ownerUID, and stores those for which it changed the ownerRefs.
+func (spc *StatefulPodControl) updateOwnedClaims(ctx context.Context, set *apps.StatefulSet, ownerUID types.UID, update func(claim *v1.PersistentVolumeClaim)) error {
+	claims, err := spc.objectMgr.GetClaimsByOwner(ownerUID)
+	if err != nil {
+		return fmt.Errorf("could not retrieve claims owned by %s: %w", ownerUID, err)
+	}
+	var errs []error
+	for _, cached := range claims {
+		if cached.Namespace != set.Namespace || cached.DeletionTimestamp != nil || !isClaimOf(set, cached) {
+			continue
+		}
+		if err := spc.updateLiveClaim(ctx, set, cached.Name, update); err != nil {
+			errs = append(errs, fmt.Errorf("could not update claim %s for delete policy ownerRefs: %w", cached.Name, err))
+		}
+	}
+	return errorutils.NewAggregate(errs)
+}
+
+func (spc *StatefulPodControl) updateLiveClaim(ctx context.Context, set *apps.StatefulSet, name string, update func(claim *v1.PersistentVolumeClaim)) error {
+	// The cached PVC may be outdated, in particular when its pod was processed right before this.
+	claim, err := spc.objectMgr.GetLiveClaim(ctx, set.Namespace, name)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	oldRefs := claim.GetOwnerReferences()
+	update(claim)
+	if claim.DeletionTimestamp != nil || apiequality.Semantic.DeepEqual(oldRefs, claim.GetOwnerReferences()) {
+		return nil
+	}
+	if err := spc.objectMgr.UpdateClaim(claim, set); err != nil {
+		return err
+	}
+	klog.FromContext(ctx).V(2).Info("Updated ownerRefs of retained PVC", "statefulSet", klog.KObj(set), "PVC", klog.KObj(claim))
 	return nil
 }
 

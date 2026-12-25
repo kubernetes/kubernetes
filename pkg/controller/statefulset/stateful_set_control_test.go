@@ -3401,6 +3401,25 @@ func (om *fakeObjectManager) GetClaim(namespace, claimName string) (*v1.Persiste
 	return om.claimsLister.PersistentVolumeClaims(namespace).Get(claimName)
 }
 
+func (om *fakeObjectManager) GetLiveClaim(_ context.Context, namespace, claimName string) (*v1.PersistentVolumeClaim, error) {
+	claim, err := om.GetClaim(namespace, claimName)
+	return claim.DeepCopy(), err
+}
+
+func (om *fakeObjectManager) GetClaimsByOwner(ownerUID types.UID) ([]*v1.PersistentVolumeClaim, error) {
+	all, err := om.claimsLister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	var claims []*v1.PersistentVolumeClaim
+	for _, claim := range all {
+		if slices.ContainsFunc(claim.OwnerReferences, func(ref metav1.OwnerReference) bool { return ref.UID == ownerUID }) {
+			claims = append(claims, claim)
+		}
+	}
+	return claims, nil
+}
+
 func (om *fakeObjectManager) UpdateClaim(claim *v1.PersistentVolumeClaim, ss *apps.StatefulSet) error {
 	// Validate ownerRefs.
 	refs := claim.GetOwnerReferences()
