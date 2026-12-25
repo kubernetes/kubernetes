@@ -149,9 +149,10 @@ var baseOpts = []VersionedOptions{
 			ext.Sets(),
 		},
 	},
-	// IP Library
+	// IP Library (replaced by ext.Network in 1.39)
 	{
 		IntroducedVersion: version.MajorMinor(1, 30),
+		RemovedVersion:    version.MajorMinor(1, 39),
 		EnvOptions: []cel.EnvOption{
 			UnversionedLib(library.IP),
 		},
@@ -205,11 +206,19 @@ var baseOpts = []VersionedOptions{
 			library.Lists(library.ListsVersion(1)),
 		},
 	},
-	// CIDR Library v1
+	// CIDR Library v1 (replaced by ext.Network in 1.39)
 	{
 		IntroducedVersion: version.MajorMinor(1, 38),
+		RemovedVersion:    version.MajorMinor(1, 39),
 		EnvOptions: []cel.EnvOption{
 			library.CIDR(library.CIDRVersion(1)),
+		},
+	},
+	// Network Library (IP and CIDR)
+	{
+		IntroducedVersion: version.MajorMinor(1, 39),
+		EnvOptions: []cel.EnvOption{
+			ext.Network(ext.NetworkVersion(1)),
 		},
 	},
 	StrictCostOpt,
@@ -272,7 +281,7 @@ var (
 	baseEnvsSingleflight = &singleflight.Group{}
 )
 
-// UnversionedLib wraps library initialization calls like ext.Sets() or library.IP()
+// UnversionedLib wraps library initialization calls like ext.Sets() or library.URLs()
 // to force compilation errors if the call evolves to include a varadic variable option.
 //
 // This provides automatic detection of a problem that is hard to catch in review--
