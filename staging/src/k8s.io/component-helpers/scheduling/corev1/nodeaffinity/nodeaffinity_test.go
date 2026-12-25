@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/diff"
@@ -1053,4 +1054,206 @@ func TestPodMatchesNodeSelectorAndAffinityTerms(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamingAndMatchLabelsParity(t *testing.T) {
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-1",
+			Labels: map[string]string{
+				"topology.kubernetes.io/zone": "us-central1-a",
+				"kubernetes.io/arch":          "amd64",
+				"tier":                        "5",
+			},
+		},
+	}
+	selectors := []struct {
+		name string
+		ns   v1.NodeSelector
+	}{
+		{
+			name: "matching In expression",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchExpressions: []v1.NodeSelectorRequirement{{
+					Key: "topology.kubernetes.io/zone", Operator: v1.NodeSelectorOpIn, Values: []string{"us-central1-a", "us-central1-b"},
+				}},
+			}}},
+		},
+		{
+			name: "non-matching In expression",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchExpressions: []v1.NodeSelectorRequirement{{
+					Key: "topology.kubernetes.io/zone", Operator: v1.NodeSelectorOpIn, Values: []string{"us-east1-b"},
+				}},
+			}}},
+		},
+		{
+			name: "NotIn Exists DoesNotExist Gt Lt",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchExpressions: []v1.NodeSelectorRequirement{
+					{Key: "kubernetes.io/arch", Operator: v1.NodeSelectorOpNotIn, Values: []string{"arm64"}},
+					{Key: "topology.kubernetes.io/zone", Operator: v1.NodeSelectorOpExists},
+					{Key: "missing-label", Operator: v1.NodeSelectorOpDoesNotExist},
+					{Key: "tier", Operator: v1.NodeSelectorOpGt, Values: []string{"3"}},
+					{Key: "tier", Operator: v1.NodeSelectorOpLt, Values: []string{"10"}},
+				},
+			}}},
+		},
+		{
+			name: "matchFields metadata.name",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchFields: []v1.NodeSelectorRequirement{{
+					Key: metav1.ObjectNameField, Operator: v1.NodeSelectorOpIn, Values: []string{"node-1"},
+				}},
+			}}},
+		},
+		{
+			name: "invalid first term OR valid second term",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
+				{MatchExpressions: []v1.NodeSelectorRequirement{{Key: "bad//key", Operator: v1.NodeSelectorOpIn, Values: []string{"v"}}}},
+				{MatchExpressions: []v1.NodeSelectorRequirement{{Key: "kubernetes.io/arch", Operator: v1.NodeSelectorOpIn, Values: []string{"amd64"}}}},
+			}},
+		},
+		{
+			name: "only invalid term returns identical error",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{
+				{MatchExpressions: []v1.NodeSelectorRequirement{{Key: "bad//key", Operator: v1.NodeSelectorOpIn, Values: []string{"-bad-"}}}},
+			}},
+		},
+		{
+			name: "non-matching expression before invalid expression in same term",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchExpressions: []v1.NodeSelectorRequirement{
+					{Key: "topology.kubernetes.io/zone", Operator: v1.NodeSelectorOpIn, Values: []string{"us-east1-b"}},
+					{Key: "bad//key", Operator: v1.NodeSelectorOpIn, Values: []string{"v"}},
+				},
+			}}},
+		},
+		{
+			name: "invalid matchFields operator and values",
+			ns: v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchFields: []v1.NodeSelectorRequirement{
+					{Key: metav1.ObjectNameField, Operator: v1.NodeSelectorOpExists},
+					{Key: metav1.ObjectNameField, Operator: v1.NodeSelectorOpIn, Values: []string{"a", "b"}},
+				},
+			}}},
+		},
+		{
+			name: "empty term",
+			ns:   v1.NodeSelector{NodeSelectorTerms: []v1.NodeSelectorTerm{{}}},
+		},
+	}
+
+	if gotMatch, gotErr := MatchNodeSelectorTerms(node, nil); gotMatch || gotErr != nil {
+		t.Fatalf("MatchNodeSelectorTerms(node, nil) = (%v, %v), want (false, nil)", gotMatch, gotErr)
+	}
+	if gotMatch, gotErr := MatchNodeLabels(node.Labels, nil); gotMatch || gotErr != nil {
+		t.Fatalf("MatchNodeLabels(labels, nil) = (%v, %v), want (false, nil)", gotMatch, gotErr)
+	}
+	if gotMatch, gotErr := NewLazyErrorNodeSelector(nil).Match(node); gotMatch || gotErr != nil {
+		t.Fatalf("NewLazyErrorNodeSelector(nil).Match(node) = (%v, %v), want (false, nil)", gotMatch, gotErr)
+	}
+	if gotMatch, gotErr := NewLazyErrorNodeSelector(nil).MatchLabels(labels.Set(node.Labels)); gotMatch || gotErr != nil {
+		t.Fatalf("NewLazyErrorNodeSelector(nil).MatchLabels(labels) = (%v, %v), want (false, nil)", gotMatch, gotErr)
+	}
+
+	for _, tc := range selectors {
+		t.Run(tc.name, func(t *testing.T) {
+			wantMatch, wantErr := NewLazyErrorNodeSelector(&tc.ns).Match(node)
+			gotMatch, gotErr := MatchNodeSelectorTerms(node, &tc.ns)
+			if gotMatch != wantMatch || !reflect.DeepEqual(gotErr, wantErr) {
+				t.Errorf("MatchNodeSelectorTerms() = (%v, %v), want (%v, %v)", gotMatch, gotErr, wantMatch, wantErr)
+			}
+
+			// Verify MatchNodeLabels and LazyErrorNodeSelector.MatchLabels match an unnamed node with same labels.
+			unnamedNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: node.Labels}}
+			wantLblMatch, wantLblErr := NewLazyErrorNodeSelector(&tc.ns).Match(unnamedNode)
+			gotStreamMatch, gotStreamErr := MatchNodeLabels(node.Labels, &tc.ns)
+			if gotStreamMatch != wantLblMatch || !reflect.DeepEqual(gotStreamErr, wantLblErr) {
+				t.Errorf("MatchNodeLabels() = (%v, %v), want (%v, %v)", gotStreamMatch, gotStreamErr, wantLblMatch, wantLblErr)
+			}
+			precompiled := NewLazyErrorNodeSelector(&tc.ns)
+			lblSet := labels.Set(node.Labels)
+			gotLazyMatch, gotLazyErr := precompiled.MatchLabels(lblSet)
+			if gotLazyMatch != wantLblMatch || !reflect.DeepEqual(gotLazyErr, wantLblErr) {
+				t.Errorf("LazyErrorNodeSelector.MatchLabels() = (%v, %v), want (%v, %v)", gotLazyMatch, gotLazyErr, wantLblMatch, wantLblErr)
+			}
+
+			if wantErr == nil && wantLblErr == nil {
+				if allocs := testing.AllocsPerRun(100, func() {
+					_, _ = MatchNodeSelectorTerms(node, &tc.ns)
+					_, _ = MatchNodeLabels(node.Labels, &tc.ns)
+					_, _ = precompiled.MatchLabels(lblSet)
+				}); allocs != 0 {
+					t.Errorf("expected 0 allocs on valid inputs, got %v", allocs)
+				}
+			}
+		})
+	}
+}
+
+func FuzzIsValidLabelKeyAndValue(f *testing.F) {
+	for _, seed := range []string{"", "zone", "topology.kubernetes.io/zone", "a/b/c", "/zone", "zone/", "-bad", "bad-", "Example.com/zone", "a..b/zone", "a\u00e9"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		wantKey := len(content.IsLabelKey(s)) == 0
+		if gotKey := isValidLabelKey(s); gotKey != wantKey {
+			t.Fatalf("isValidLabelKey(%q) = %v, want %v", s, gotKey, wantKey)
+		}
+		wantVal := len(content.IsLabelValue(s)) == 0
+		if gotVal := isValidLabelValue(s); gotVal != wantVal {
+			t.Fatalf("isValidLabelValue(%q) = %v, want %v", s, gotVal, wantVal)
+		}
+	})
+}
+
+func BenchmarkMatchNodeSelectorTerms(b *testing.B) {
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-1",
+			Labels: map[string]string{
+				"topology.kubernetes.io/zone": "us-central1-a",
+				"kubernetes.io/arch":          "amd64",
+			},
+		},
+	}
+	ns := &v1.NodeSelector{
+		NodeSelectorTerms: []v1.NodeSelectorTerm{{
+			MatchExpressions: []v1.NodeSelectorRequirement{{
+				Key:      "topology.kubernetes.io/zone",
+				Operator: v1.NodeSelectorOpIn,
+				Values:   []string{"us-central1-a"},
+			}},
+		}},
+	}
+	b.Run("Streaming", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			ok, err := MatchNodeSelectorTerms(node, ns)
+			if err != nil || !ok {
+				b.Fatalf("unexpected result: %v, %v", ok, err)
+			}
+		}
+	})
+	b.Run("LazySelectorCompileAndMatch", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			ok, err := NewLazyErrorNodeSelector(ns).Match(node)
+			if err != nil || !ok {
+				b.Fatalf("unexpected result: %v, %v", ok, err)
+			}
+		}
+	})
+	b.Run("LazySelectorPrecompiledMatchLabels", func(b *testing.B) {
+		sel := NewLazyErrorNodeSelector(ns)
+		lbls := labels.Set(node.Labels)
+		b.ReportAllocs()
+		for b.Loop() {
+			ok, err := sel.MatchLabels(lbls)
+			if err != nil || !ok {
+				b.Fatalf("unexpected result: %v, %v", ok, err)
+			}
+		}
+	})
 }
