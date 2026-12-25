@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/onsi/gomega"
 
@@ -50,6 +51,25 @@ type ExecOptions struct {
 	Quiet              bool
 }
 
+// lockedBuffer can be read while it is still being written to. The executor
+// does not wait for its output goroutines when the context ends.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // Exec executes a command in the specified container,
 // returning stdout, stderr and error. `options` allowed for
 // additional parameters to be passed.
@@ -74,7 +94,7 @@ func Exec(tCtx ktesting.TContext, options ExecOptions) (string, string, error) {
 		TTY:       tty,
 	}, scheme.ParameterCodec)
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr lockedBuffer
 	tCtx.Logf("Exec: execute(%s)", req.URL())
 	executor := exec.DefaultRemoteExecutor{}
 	err := executor.ExecuteWithContext(tCtx, req.URL(), tCtx.RESTConfig(), options.Stdin, &stdout, &stderr, tty, nil)
