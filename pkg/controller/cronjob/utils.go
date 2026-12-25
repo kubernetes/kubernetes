@@ -222,6 +222,23 @@ func nextScheduleTime(logger klog.Logger, cj *batchv1.CronJob, now time.Time, sc
 	return mostRecentTime, err
 }
 
+// missedScheduleTime returns the most recent unmet schedule time when it is already
+// past startingDeadlineSeconds, or nil. nextScheduleTime can't report such a time
+// because it only searches inside the deadline window.
+func missedScheduleTime(cj *batchv1.CronJob, now time.Time, schedule cron.Schedule) *time.Time {
+	if cj.Spec.StartingDeadlineSeconds == nil {
+		return nil
+	}
+	_, mostRecentTime, _, err := mostRecentScheduleTime(cj, now, schedule, false)
+	if err != nil || mostRecentTime == nil {
+		return nil
+	}
+	if !mostRecentTime.Add(time.Second * time.Duration(*cj.Spec.StartingDeadlineSeconds)).Before(now) {
+		return nil
+	}
+	return mostRecentTime
+}
+
 func copyLabels(template *batchv1.JobTemplateSpec) labels.Set {
 	l := make(labels.Set)
 	for k, v := range template.Labels {
