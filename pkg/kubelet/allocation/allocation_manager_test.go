@@ -509,7 +509,7 @@ func testUpdatePodFromAllocationFieldClassification(t *testing.T, dynamicContain
 // TestUpdatePodFromAllocationMigratedFromV1 follows a pod that is only known from a V1 checkpoint,
 // which only has resources, until it is added again and stored as a whole.
 //
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove in v1.41 when the oldest supported kubelet version (v1.38) understands V2.
 func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
@@ -616,7 +616,7 @@ func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 // conditions. That does not depend on the feature gates either: the admit handlers reject a resize
 // that is not allowed.
 //
-// TODO: Remove the checks of the overlay in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove the checks of the overlay in v1.41 when the oldest supported kubelet version (v1.38) understands V2.
 func TestUpdatePodFromAllocationPending(t *testing.T) {
 	cpu := func(quantity string) v1.ResourceRequirements {
 		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(quantity)}}
@@ -3918,8 +3918,8 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 			ipprPLRFeatureGate: true,
 		},
 		{
-			name:                           "PLR IPPR Disabled - request different from current allocation. Admission fails. Allocated resources not updated.",
-			initialAllocatedResourcesState: map[types.UID]resourceState{pod1UID: {containerResources: cpu1Mem1G}},
+			name:                           "PLR IPPR Disabled - request different from current allocation. Pod still admitted based on existing allocation, and allocated resources remain unchanged.",
+			initialAllocatedResourcesState: map[types.UID]resourceState{pod1UID: {containerResources: cpu1Mem1G, podResources: cpu1Mem1G}},
 			currentActivePods:              []*v1.Pod{pod1SmallWithPLR},
 			podToAdd:                       pod1LargeWithPLR,
 			admitFunc: func(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
@@ -3934,12 +3934,10 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 				return lifecycle.PodAdmitResult{Admit: true}
 			},
 			// pod is still admitted as allocated resources are considered during admission.
-			expectAdmit:             false,
-			admissionFailureReason:  "OutOfcpu",
-			admissionFailureMessage: "not enough CPUs available for pod ns1/pod1, requested: 2, available:1",
+			expectAdmit: true,
 			// allocated Resources state must not be updated.
 			expectedAllocatedResourcesState: map[types.UID]resourceState{
-				pod1UID: {containerResources: cpu1Mem1G},
+				pod1UID: {containerResources: cpu1Mem1G, podResources: cpu1Mem1G},
 			},
 			ipprPLRFeatureGate: false,
 		},
@@ -3956,7 +3954,7 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 
 			podForAllocation := func(uid types.UID, resources resourceState) *v1.Pod {
 				pod := &v1.Pod{
-					ObjectMeta: metav1.ObjectMeta{UID: uid},
+					ObjectMeta: metav1.ObjectMeta{UID: uid, Name: string(uid)},
 					Spec: v1.PodSpec{
 						Containers: []v1.Container{{
 							Name:      containerName,
@@ -7122,6 +7120,79 @@ func TestGetAllocatedPod(t *testing.T) {
 	assert.Len(t, got.Spec.Volumes, 1, "gated volumes should come from allocated pod")
 	assert.True(t, cpu100m.Equal(got.Spec.Containers[0].Resources.Requests[v1.ResourceCPU]), "gated resources should come from allocated pod")
 	assert.Equal(t, storedSnapshot, storedBefore, "GetAllocatedPod must not mutate stored read-only pod")
+}
+
+// TestGetAllocatedPod_NamelessEntryOverlaysResources checks that an incomplete nameless entry
+// migrated from a V1 checkpoint preserves the API pod's volumes, command, mounts, restart policy,
+// and init containers while keeping the saved allocated resources so a running pod with an
+// unaccepted resize (e.g. a DaemonSet pod after a skip-version upgrade) stays admitted at its
+// allocated resources rather than failing admission.
+func TestGetAllocatedPod_NamelessEntryOverlaysResources(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	st := state.NewStateMemory(logger, nil, nil)
+	cpu1 := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("1")}}
+	cpu16 := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("16")}}
+
+	// Simulate an incomplete V1-migrated entry: no pod Name, sidecar flattened into Containers,
+	// with 1 CPU allocated.
+	require.NoError(t, st.SetPod(logger, &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid1"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{Name: "c1", Resources: cpu1},
+				{Name: "sidecar", Resources: cpu1},
+			},
+		},
+	}))
+
+	m := &manager{allocated: st}
+	// Simulate an 8-CPU node that rejects any container requesting > 8 CPUs.
+	m.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{
+		&testPodAdmitHandler{
+			admitFunc: func(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
+				if attrs.Pod.Spec.Containers[0].Resources.Requests.Cpu().Value() > 8 {
+					return lifecycle.PodAdmitResult{Admit: false, Reason: "OutOfcpu", Message: "not enough CPUs"}
+				}
+				return lifecycle.PodAdmitResult{Admit: true}
+			},
+		},
+	})
+
+	always := v1.ContainerRestartPolicyAlways
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid1", Name: "p", Namespace: "ns"},
+		Spec: v1.PodSpec{
+			NodeName:           "n1",
+			RestartPolicy:      v1.RestartPolicyAlways,
+			ServiceAccountName: "sa",
+			Volumes:            []v1.Volume{{Name: "v", VolumeSource: v1.VolumeSource{HostPath: &v1.HostPathVolumeSource{Path: "/d"}}}},
+			InitContainers:     []v1.Container{{Name: "sidecar", Image: "i", RestartPolicy: &always, Resources: cpu1}},
+			Containers: []v1.Container{{
+				Name:         "c1",
+				Image:        "i",
+				Command:      []string{"run"},
+				VolumeMounts: []v1.VolumeMount{{Name: "v", MountPath: "/d"}},
+				Resources:    cpu16,
+			}},
+		},
+	}
+
+	expectedSpec := *pod.Spec.DeepCopy()
+	expectedSpec.Containers[0].Resources = cpu1
+
+	// Before re-admission, GetAllocatedPod overlays the 1 CPU allocation onto the full API spec.
+	got, gen := m.GetAllocatedPod(pod)
+	assert.Equal(t, int64(0), gen)
+	assert.Equal(t, expectedSpec, got.Spec)
+
+	// Re-admission admits the pod at 1 CPU (does not fail with OutOfcpu) and stores the full spec
+	// with 1 CPU allocated so the 16 CPU resize stays pending.
+	admitted, reason, msg := m.AddPod(ctx, nil, pod)
+	require.True(t, admitted, "expected pod to remain admitted at 1 CPU, got %s: %s", reason, msg)
+	got, _ = m.GetAllocatedPod(pod)
+	assert.Equal(t, expectedSpec, got.Spec)
+	_, resizePending := m.UpdatePodFromAllocation(pod)
+	assert.True(t, resizePending, "unaccepted 16 CPU resize should remain pending")
 }
 
 func BenchmarkGetAllocatedPod(b *testing.B) {

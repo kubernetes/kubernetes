@@ -947,13 +947,13 @@ func (m *kubeGenericRuntimeManager) computePodResizeAction(ctx context.Context, 
 
 // TODO: Move InitializeActuatedPod, UpdateActuatedPodLevelResources, and IsPodResizeInProgress
 // out of the runtime now that actuatedState is owned by the Kubelet.
-func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod, podStatus *kubecontainer.PodStatus) {
+func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod) {
 	stored, hasPod := m.actuatedState.GetPod(allocatedPod.UID)
-	// TODO: In v1.39, when the V1 checkpoint format is no longer supported, we will still need to
-	// check stored.Name == "" (and preserve stored.Spec.Resources and stored.Spec.Volumes below)
-	// because SyncPod calls UpdateActuatedPodLevelResources and WaitForAttachAndMount before
-	// InitializeActuatedPod, which creates a nameless pod entry.
-	if hasPod && !state.IsMigratedFromV1(stored) {
+	// SyncPod calls UpdateActuatedPodLevelResources and WaitForAttachAndMount before
+	// InitializeActuatedPod, which can create a nameless pod entry (as can a V1 checkpoint
+	// migration); initialize it here while preserving stored container resources,
+	// stored.Spec.Resources, and stored.Spec.Volumes.
+	if hasPod && stored.Name != "" {
 		return
 	}
 	// If there is no actuated checkpoint for the pod, seed it with the allocated pod.
@@ -962,14 +962,13 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 	// which depend on which containers are running.
 	actuatedPod := *allocatedPod.DeepCopy()
 	for c := range podutil.ContainerIter(&actuatedPod.Spec, podutil.InitContainers|podutil.Containers) {
-		c.Resources = actuatedContainerResources(allocatedPod, c)
-	}
-	if hasPod {
-		// TODO: Remove V1 overlay in v1.39 when the V1 checkpoint format is no longer supported,
-		// while still preserving stored.Spec.Resources set by UpdateActuatedPodLevelResources.
-		if updatedPod, updated := state.UpdatePodFromV1(&actuatedPod, stored); updated {
-			actuatedPod = *updatedPod
+		if hasPod {
+			if storedCtr := findContainerInPodSpec(&stored.Spec, c.Name, podutil.InitContainers|podutil.Containers); storedCtr != nil {
+				c.Resources = *storedCtr.Resources.DeepCopy()
+				continue
+			}
 		}
+		c.Resources = actuatedContainerResources(allocatedPod, c)
 	}
 	if hasPod && stored.Spec.Resources != nil {
 		actuatedPod.Spec.Resources = withPodSwapLimit(cm.ResizableResources(stored.Spec.Resources), stored.Spec.Resources)
@@ -979,10 +978,9 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 	if err := m.actuatedState.SetPod(logger, &actuatedPod); err != nil {
 		logger.Error(err, "Failed to initialize actuated pod resource info checkpoint", "pod", klog.KObj(&actuatedPod))
 	}
-	m.backfillActuatedFromV1(logger, allocatedPod, &actuatedPod, podStatus)
 	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) && hasPod {
 		for _, vol := range stored.Spec.Volumes {
-			if !allocation.VolHasMemoryBackedEmptyDir(&vol) {
+			if !allocation.VolHasMemoryBackedEmptyDir(&vol) || vol.EmptyDir.SizeLimit != nil {
 				continue
 			}
 			effectiveLimit, err := m.runtimeHelper.EffectiveEphemeralVolumeLimit(&actuatedPod, vol.Name)
@@ -990,7 +988,7 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 				logger.Error(err, "Failed to calculate effective emptyDir volume limit", "pod", klog.KObj(&actuatedPod), "volume", vol.Name)
 				continue
 			}
-			if vol.EmptyDir.SizeLimit != nil && effectiveLimit != nil && vol.EmptyDir.SizeLimit.Equal(*effectiveLimit) {
+			if effectiveLimit == nil {
 				continue
 			}
 			actuatedEmptyDir := &v1.EmptyDirVolumeSource{
@@ -999,46 +997,6 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 			}
 			if err := m.actuatedState.SetEmptyDirVolumeLimit(logger, allocatedPod.UID, vol.Name, actuatedEmptyDir); err != nil {
 				logger.Error(err, "Failed to initialize actuated emptyDir volume limit checkpoint", "pod", klog.KObj(&actuatedPod), "volume", vol.Name)
-			}
-		}
-	}
-}
-
-// backfillActuatedFromV1 populates actuated container specs and mounted OCI Image volumes for
-// containers that had already been created when no complete V2 actuated checkpoint exists yet
-// (e.g. upgrading from a V1 checkpoint or initializing a BestEffort pod that had no V1 entry).
-// It runs after SetPod rather than inside state.UpdatePodFromV1 because SetPod applies
-// KeepOnlyResourceValues and requires runtime podStatus.
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
-func (m *kubeGenericRuntimeManager) backfillActuatedFromV1(logger klog.Logger, allocatedPod, actuatedPod *v1.Pod, podStatus *kubecontainer.PodStatus) {
-	dynamicVolumesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes)
-	if podStatus == nil || (!dynamicVolumesEnabled && !utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers)) {
-		return
-	}
-	hasRegularCreated := HasAnyRegularContainerCreated(allocatedPod, podStatus)
-	for specCtr, cType := range podutil.ContainerIter(&allocatedPod.Spec, podutil.AllContainers) {
-		cs := podStatus.FindContainerStatusByName(specCtr.Name)
-		if cs == nil && (cType != podutil.InitContainers || !hasRegularCreated) {
-			continue
-		}
-		backfilled := *specCtr.DeepCopy()
-		if actCtr := findContainerInPodSpec(&actuatedPod.Spec, specCtr.Name, cType); actCtr != nil {
-			backfilled.Resources = actCtr.Resources
-		} else {
-			backfilled.Resources = actuatedContainerResources(allocatedPod, specCtr)
-		}
-		if err := m.actuatedState.SetContainer(logger, allocatedPod.UID, cType, backfilled); err != nil {
-			logger.Error(err, "Failed to backfill actuated container spec from V1 checkpoint", "pod", klog.KObj(actuatedPod), "containerName", specCtr.Name)
-		}
-		if dynamicVolumesEnabled {
-			for _, vm := range backfilled.VolumeMounts {
-				volIdx := slices.IndexFunc(allocatedPod.Spec.Volumes, func(v v1.Volume) bool { return v.Name == vm.Name })
-				if volIdx < 0 || allocatedPod.Spec.Volumes[volIdx].Image == nil {
-					continue
-				}
-				if err := m.actuatedState.SetPodVolume(logger, allocatedPod.UID, allocatedPod.Spec.Volumes[volIdx]); err != nil {
-					logger.Error(err, "Failed to backfill actuated image volume from V1 checkpoint", "pod", klog.KObj(actuatedPod), "volumeName", vm.Name)
-				}
 			}
 		}
 	}

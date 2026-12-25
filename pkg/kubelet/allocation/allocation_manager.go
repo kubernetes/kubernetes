@@ -498,8 +498,11 @@ func (m *manager) getAllocatedPod(pod *v1.Pod) (*v1.Pod, int64) {
 		return pod, 0
 	}
 
-	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported (see migrateV1ToV2).
-	if state.IsMigratedFromV1(allocated) {
+	// Entries migrated from a legacy V1 checkpoint carry only resources and have no pod name until
+	// the pod is admitted again. Merge their saved resources onto the API pod spec rather than
+	// discarding them (which would lose pending resizes) or replacing the full spec.
+	// TODO: Remove in v1.41 when the oldest supported kubelet version (v1.38) understands V2 (see migrateV1ToV2).
+	if allocated.Name == "" {
 		updated, _ := state.UpdatePodFromV1(pod, allocated)
 		return updated, allocated.Generation
 	}
