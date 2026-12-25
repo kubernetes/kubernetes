@@ -24,12 +24,13 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
+
 	api "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	utiltesting "k8s.io/client-go/util/testing"
@@ -40,6 +41,7 @@ import (
 // TestCSI_VolumeAll runs a close approximation of volume workflow
 // based on operations from the volume manager/reconciler/operation executor
 func TestCSI_VolumeAll(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	defaultFSGroupPolicy := storage.ReadWriteOnceWithFSTypeFSGroupPolicy
 
 	tests := []struct {
@@ -227,10 +229,9 @@ func TestCSI_VolumeAll(t *testing.T) {
 			}
 			defer os.RemoveAll(tmpDir)
 
-			var driverInfo *storage.CSIDriver
 			objs := []runtime.Object{}
 			if test.driverSpec != nil {
-				driverInfo = &storage.CSIDriver{
+				driverInfo := &storage.CSIDriver{
 					ObjectMeta: meta.ObjectMeta{
 						Name: test.driver,
 					},
@@ -248,22 +249,22 @@ func TestCSI_VolumeAll(t *testing.T) {
 			client := fakeclient.NewSimpleClientset(objs...)
 
 			factory := informers.NewSharedInformerFactory(client, time.Hour /* disable resync */)
-			csiDriverInformer := factory.Storage().V1().CSIDrivers()
-			volumeAttachmentInformer := factory.Storage().V1().VolumeAttachments()
-			if driverInfo != nil {
-				csiDriverInformer.Informer().GetStore().Add(driverInfo)
+			// Request both informers before starting the factory so Attach sees status updates.
+			driverLister := factory.Storage().V1().CSIDrivers().Lister()
+			attachmentLister := factory.Storage().V1().VolumeAttachments().Lister()
+			t.Cleanup(factory.Shutdown)
+			factory.StartWithContext(t.Context())
+			if err := factory.WaitForCacheSyncWithContext(t.Context()).AsError(); err != nil {
+				t.Fatal(err)
 			}
-
-			factory.Start(wait.NeverStop)
-			factory.WaitForCacheSync(wait.NeverStop)
 
 			attachDetachVolumeHost := volumetest.NewFakeAttachDetachVolumeHostWithCSINodeName(t,
 				tmpDir,
 				client,
 				ProbeVolumePlugins(),
 				"fakeNode",
-				csiDriverInformer.Lister(),
-				volumeAttachmentInformer.Lister(),
+				driverLister,
+				attachmentLister,
 			)
 			attachDetachPlugMgr := attachDetachVolumeHost.GetPluginMgr()
 			csiClient := setupClient(t, true)
@@ -297,25 +298,24 @@ func TestCSI_VolumeAll(t *testing.T) {
 			if attachPlug != nil {
 				t.Log("csiTest.VolumeAll attacher.Attach starting")
 
-				var volAttacher volume.Attacher
-
 				volAttacher, err := attachPlug.NewAttacher()
 				if err != nil {
 					t.Fatal("csiTest.VolumeAll failed to create new attacher: ", err)
 				}
 
-				// creates VolumeAttachment and blocks until it is marked attached (done by external attacher)
+				attacher := getCsiAttacherFromVolumeAttacher(volAttacher, test.watchTimeout)
+				attachDone := make(chan error, 1)
 				go func() {
-					attachID, err := volAttacher.Attach(volSpec, attachDetachVolumeHost.GetNodeName())
-					if err != nil {
-						t.Errorf("csiTest.VolumeAll attacher.Attach failed: %s", err)
-						return
-					}
-					t.Logf("csiTest.VolumeAll got attachID %s", attachID)
+					_, err := attacher.Attach(volSpec, attachDetachVolumeHost.GetNodeName())
+					attachDone <- err
 				}()
 
 				// Simulates external-attacher and marks VolumeAttachment.Status.Attached = true
 				markVolumeAttached(t, attachDetachVolumeHost.GetKubeClient(), nil, attachName, storage.VolumeAttachmentStatus{Attached: true})
+
+				if err := <-attachDone; err != nil {
+					t.Fatalf("csiTest.VolumeAll attacher.Attach failed: %v", err)
+				}
 
 				// Observe attach on this node.
 				devicePath, err = volAttacher.WaitForAttach(volSpec, "", pod, 500*time.Millisecond)
@@ -341,8 +341,8 @@ func TestCSI_VolumeAll(t *testing.T) {
 				client,
 				ProbeVolumePlugins(),
 				"fakeNode",
-				csiDriverInformer.Lister(),
-				volumeAttachmentInformer.Lister(),
+				driverLister,
+				attachmentLister,
 			)
 			kubeletPlugMgr := kubeletVolumeHost.GetPluginMgr()
 
