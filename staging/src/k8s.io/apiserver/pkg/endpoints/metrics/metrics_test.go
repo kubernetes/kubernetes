@@ -19,9 +19,14 @@ package metrics
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	restful "github.com/emicklei/go-restful/v3"
 
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	"k8s.io/apimachinery/pkg/fields"
@@ -524,6 +529,48 @@ func TestCleanListScope(t *testing.T) {
 			if actualScope != scenario.expectedScope {
 				t.Errorf("unexpected scope = %s, expected = %s", actualScope, scenario.expectedScope)
 			}
+		})
+	}
+}
+
+func TestInstrumentRouteRequestDuration(t *testing.T) {
+	Register()
+	for _, tc := range []struct {
+		name, query, dryRun string
+	}{
+		{"persisted", "", ""},
+		{"dry run", "?dryRun=All", "All"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			Reset()
+			t.Cleanup(Reset)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := request.WithReceivedTimestamp(t.Context(), time.Now().Add(-1500*time.Millisecond))
+
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/apis/apps/v1/namespaces/ns/deployments"+tc.query, nil)
+				handler := InstrumentRouteFunc("POST", "apps", "v1", "deployments", "", "resource", APIServerComponent, false, "",
+					func(_ *restful.Request, resp *restful.Response) { resp.WriteHeader(http.StatusCreated) })
+				handler(restful.NewRequest(req), restful.NewResponse(httptest.NewRecorder()))
+
+				labels := map[string]string{
+					"group": "apps", "version": "v1", "resource": "deployments", "subresource": "",
+					"verb": "POST", "scope": "resource", "component": "apiserver", "dry_run": tc.dryRun,
+				}
+				const name = "apiserver_request_duration_seconds"
+				vec, err := testutil.GetHistogramVecFromGatherer(legacyregistry.DefaultGatherer, name, labels)
+				if err != nil {
+					t.Fatalf("gather %s with labels %v: %v", name, labels, err)
+				}
+				if len(vec) != 1 {
+					t.Fatalf("%s with labels %v: got %d matching histograms, want 1", name, labels, len(vec))
+				}
+				if got := vec[0].GetSampleCount(); got != 1 {
+					t.Errorf("%s sample count = %d, want 1", name, got)
+				}
+				if got := vec[0].GetSampleSum(); got != 1.5 {
+					t.Errorf("%s sample sum = %g seconds, want 1.5", name, got)
+				}
+			})
 		})
 	}
 }
