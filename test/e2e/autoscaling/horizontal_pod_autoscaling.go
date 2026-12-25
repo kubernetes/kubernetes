@@ -471,7 +471,7 @@ func (st *HPAPodResourceScaleTest) run(ctx context.Context, name string, kind sc
 	const timeToWait = 15 * time.Minute
 	resourceType := cpuResource
 	rc := e2eautoscaling.NewDynamicResourceConsumer(ctx, name, f.Namespace.Name,
-		kind, st.initPods, st.initCPUTotal, 0, 0, st.perContainerCPURequest,
+		kind, st.initPods, 0, 0, 0, st.perContainerCPURequest,
 		st.perContainerMemRequest, f.ClientSet, f.ScalesGetter, e2eautoscaling.Disable,
 		e2eautoscaling.Idle, st.perPodRequests)
 	ginkgo.DeferCleanup(rc.CleanUp)
@@ -484,10 +484,14 @@ func (st *HPAPodResourceScaleTest) run(ctx context.Context, name string, kind sc
 		st.targetValue, st.minPods, st.maxPods)
 	ginkgo.DeferCleanup(e2eautoscaling.DeleteHorizontalPodAutoscaler, rc, hpa.Name)
 
+	// Load sent through the Service can move between pods, causing usage spikes
+	// that keep resetting the HPA's downscale stabilization window. Address the
+	// pods directly to keep the load even.
+	rc.ConsumeCPUPerPod(st.initCPUTotal)
 	rc.WaitForReplicas(ctx, st.firstScale, timeToWait)
 
 	if st.cpuBurst > 0 && st.secondScale > 0 {
-		rc.ConsumeCPU(st.cpuBurst)
+		rc.ConsumeCPUPerPod(st.cpuBurst)
 		rc.WaitForReplicas(ctx, int(st.secondScale), timeToWait)
 	}
 }
