@@ -197,6 +197,24 @@ func Test_isSchedulableAfterAssignedPodChange(t *testing.T) {
 			expectedHint: fwk.QueueSkip,
 		},
 		{
+			name: "label update releases the zone but still blocks the host",
+			pod: st.MakePod().Name("p").
+				PodAntiAffinityExists("app", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).
+				PodAntiAffinityExists("service", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).Obj(),
+			oldPod:       st.MakePod().Node("node").Label("app", "web").Label("service", "api").Obj(),
+			newPod:       st.MakePod().Node("node").Label("app", "web").Obj(),
+			expectedHint: fwk.Queue,
+		},
+		{
+			name: "label update drops the hostname match but still blocks the zone",
+			pod: st.MakePod().Name("p").
+				PodAntiAffinityExists("app", v1.LabelHostname, st.PodAntiAffinityWithRequiredReq).
+				PodAntiAffinityExists("service", v1.LabelTopologyZone, st.PodAntiAffinityWithRequiredReq).Obj(),
+			oldPod:       st.MakePod().Node("node").Label("app", "web").Label("service", "api").Obj(),
+			newPod:       st.MakePod().Node("node").Label("service", "api").Obj(),
+			expectedHint: fwk.Queue,
+		},
+		{
 			name: "delete a pod which matches only one of target pod's anti-affinity terms",
 			pod: st.MakePod().UID("p").Name("p").
 				PodAntiAffinityIn("service", "region", []string{"securityscan"}, st.PodAntiAffinityWithRequiredReq).
