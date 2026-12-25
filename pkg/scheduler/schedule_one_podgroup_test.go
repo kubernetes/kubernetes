@@ -2324,7 +2324,7 @@ func TestSubmitPodGroupAlgorithmResult(t *testing.T) {
 			informerFactory.WaitForCacheSyncWithContext(ctx)
 
 			fakeClock := testingclock.NewFakeClock(time.Now())
-			schedulingQueue := internalqueue.NewTestQueue(ctx, schedFwk.QueueSortFunc(), internalqueue.WithClock(fakeClock))
+			schedulingQueue := internalqueue.NewTestQueueWithObjects(ctx, schedFwk.QueueSortFunc(), []runtime.Object{p1, p2, p3}, internalqueue.WithClock(fakeClock))
 			schedFwk.SetPodNominator(schedulingQueue)
 			sched := &Scheduler{
 				client:           client,
@@ -4680,7 +4680,13 @@ func TestCPGHierarchicalScheduling(t *testing.T) {
 				tf.RegisterPlacementFeasiblePlugin(gangscheduling.Name, gangPluginFactory),
 			}
 
-			schedulingQueue := internalqueue.NewTestQueue(ctx, nil, internalqueue.WithPodMaxBackoffDuration(0))
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			podStore := informerFactory.Core().V1().Pods().Informer().GetStore()
+			recorder := metrics.NewMetricsAsyncRecorder(10, 20*time.Microsecond, ctx.Done())
+			schedulingQueue := internalqueue.NewTestQueueWithInformerFactory(ctx, nil, informerFactory,
+				internalqueue.WithMetricsRecorder(recorder),
+				internalqueue.WithPodMaxBackoffDuration(0),
+			)
 			schedFwk, err := tf.NewFramework(ctx, registry, "test-scheduler",
 				frameworkruntime.WithSnapshotSharedLister(snapshot),
 				frameworkruntime.WithPodNominator(schedulingQueue),
@@ -4707,6 +4713,9 @@ func TestCPGHierarchicalScheduling(t *testing.T) {
 							filterStatus[podName] = fwk.NewStatus(fwk.Unschedulable, "unschedulable")
 						}
 
+						if err := podStore.Add(pod); err != nil {
+							t.Fatalf("Failed to add pod %q to informer store: %v", podName, err)
+						}
 						cache.AddPodGroupMember(pod)
 						schedulingQueue.Add(ctx, pod)
 					}
