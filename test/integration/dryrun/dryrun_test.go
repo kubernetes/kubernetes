@@ -18,6 +18,7 @@ package dryrun
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -206,6 +207,61 @@ func DryRunDeleteTest(t *testing.T, rsc dynamic.ResourceInterface, name string) 
 	}
 }
 
+func dryRunDeploymentStatusTest(t *testing.T, rsc dynamic.ResourceInterface, name string) {
+	t.Helper()
+	ctx := t.Context()
+
+	original, err := rsc.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get deployment before dry run: %v", err)
+	}
+	originalReplicas, originalFound, err := unstructured.NestedInt64(original.Object, "status", "replicas")
+	if err != nil {
+		t.Fatalf("read original status.replicas: %v", err)
+	}
+	wantReplicas := originalReplicas + 1
+
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T) (*unstructured.Unstructured, error)
+	}{
+		{
+			name: "patch",
+			run: func(t *testing.T) (*unstructured.Unstructured, error) {
+				patch := []byte(fmt.Sprintf(`{"status":{"replicas":%d}}`, wantReplicas))
+				return rsc.Patch(t.Context(), name, types.MergePatchType, patch, metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}}, "status")
+			},
+		},
+		{
+			name: "update",
+			run: func(t *testing.T) (*unstructured.Unstructured, error) {
+				deployment := original.DeepCopy()
+				if err := unstructured.SetNestedField(deployment.Object, wantReplicas, "status", "replicas"); err != nil {
+					t.Fatalf("set status.replicas: %v", err)
+				}
+				return rsc.UpdateStatus(t.Context(), deployment, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := tc.run(t)
+			if err != nil {
+				t.Fatalf("dry-run deployment status %s: %v", tc.name, err)
+			}
+			if replicas, found, err := unstructured.NestedInt64(result.Object, "status", "replicas"); err != nil || !found || replicas != wantReplicas {
+				t.Fatalf("dry-run status.replicas = %d (found: %v, err: %v), want %d", replicas, found, err, wantReplicas)
+			}
+			persisted, err := rsc.Get(t.Context(), name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get deployment after dry run: %v", err)
+			}
+			if replicas, found, err := unstructured.NestedInt64(persisted.Object, "status", "replicas"); err != nil || found != originalFound || replicas != originalReplicas {
+				t.Fatalf("persisted status.replicas = %d (found: %v, err: %v), want %d (found: %v)", replicas, found, err, originalReplicas, originalFound)
+			}
+		})
+	}
+}
+
 // TestDryRun tests dry-run on all types.
 func TestDryRun(t *testing.T) {
 
@@ -287,6 +343,9 @@ func TestDryRun(t *testing.T) {
 			DryRunPatchTest(t, rsc, name)
 			DryRunScalePatchTest(t, rsc, name)
 			DryRunScaleUpdateTest(t, rsc, name)
+			if gvResource == gvr("apps", "v1", "deployments") {
+				t.Run("status", func(t *testing.T) { dryRunDeploymentStatusTest(t, rsc, name) })
+			}
 			if resourceToTest.HasDeleteCollection {
 				DryRunDeleteCollectionTest(t, rsc, name)
 			}
