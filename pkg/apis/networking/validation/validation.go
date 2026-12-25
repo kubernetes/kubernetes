@@ -86,13 +86,20 @@ func ValidateNetworkPolicyPort(port *networking.NetworkPolicyPort, portPath *fie
 					allErrs = append(allErrs, field.Invalid(portPath.Child("endPort"), *port.EndPort, msg))
 				}
 			}
-		} else {
+		} else if port.Port.Type == intstr.String {
 			if port.EndPort != nil {
 				allErrs = append(allErrs, field.Invalid(portPath.Child("endPort"), *port.EndPort, "may not be specified when `port` is non-numeric"))
 			}
 			for _, msg := range validation.IsValidPortName(port.Port.StrVal) {
 				allErrs = append(allErrs, field.Invalid(portPath.Child("port"), port.Port.StrVal, msg))
 			}
+		} else {
+			// Only the protobuf decoder can produce a Type outside Int and String: it copies
+			// the wire value without range-checking it, while the JSON and CBOR decoders
+			// always set one of the two. Branching two ways here would validate such an
+			// object as if it were a string, letting it reach code that relies on the
+			// invariant. ValidatePortNumOrName rejects the same case the same way.
+			allErrs = append(allErrs, field.InternalError(portPath.Child("port"), fmt.Errorf("unknown type: %v", port.Port.Type)))
 		}
 	} else {
 		if port.EndPort != nil {

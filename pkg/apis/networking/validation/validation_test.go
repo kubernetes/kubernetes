@@ -3054,3 +3054,34 @@ func TestAllowRelaxedServiceNameValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateNetworkPolicyPortUnknownIntOrStringType(t *testing.T) {
+	protocolTCP := api.ProtocolTCP
+	// The protobuf decoder copies the wire value into Type without range-checking it, so an
+	// object reaching validation can hold a Type that is neither Int nor String. Such a port
+	// must be rejected rather than validated as if it were a string.
+	port := &networking.NetworkPolicyPort{
+		Protocol: &protocolTCP,
+		Port:     &intstr.IntOrString{Type: intstr.Type(7), StrVal: "http"},
+	}
+	errs := ValidateNetworkPolicyPort(port, field.NewPath("spec", "ingress").Index(0).Child("ports").Index(0))
+	if len(errs) != 1 {
+		t.Fatalf("expected exactly one error for an out-of-range Type, got %d: %v", len(errs), errs)
+	}
+	if errs[0].Type != field.ErrorTypeInternal {
+		t.Errorf("expected an internal error, got %v: %v", errs[0].Type, errs[0])
+	}
+}
+
+func TestValidateNetworkPolicyPortNamedPortStillAccepted(t *testing.T) {
+	protocolTCP := api.ProtocolTCP
+	// Negative control: a genuine named port must keep validating cleanly, so the check above
+	// is shown to reject the out-of-range Type rather than named ports in general.
+	port := &networking.NetworkPolicyPort{
+		Protocol: &protocolTCP,
+		Port:     &intstr.IntOrString{Type: intstr.String, StrVal: "http"},
+	}
+	if errs := ValidateNetworkPolicyPort(port, field.NewPath("spec", "ingress").Index(0).Child("ports").Index(0)); len(errs) != 0 {
+		t.Errorf("expected no errors for a named port, got %v", errs)
+	}
+}
