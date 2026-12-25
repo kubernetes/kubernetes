@@ -29,13 +29,36 @@ import (
 
 // rolloutRolling implements the logic for rolling a new replica set.
 func (dc *DeploymentController) rolloutRolling(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet) error {
-	newRS, oldRSs, err := dc.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, true)
+	existingNewRS, oldRSs := deploymentutil.PartitionReplicaSets(d, rsList)
+	newRS, updatedD, err := dc.syncNewReplicaSet(ctx, d, existingNewRS, oldRSs, true)
 	if err != nil {
 		return err
 	}
-	allRSs := append(oldRSs, newRS)
+	return dc.rolloutRollingWithSyncedReplicaSets(ctx, updatedD, newRS, oldRSs)
+}
 
-	err = dc.reconcileRollingReplicaSets(ctx, d, allRSs, oldRSs, newRS)
+func (dc *DeploymentController) rolloutRollingWithReplicaSets(ctx context.Context, d *apps.Deployment, newRS *apps.ReplicaSet, oldRSs []*apps.ReplicaSet) error {
+	if newRS == nil {
+		var err error
+		newRS, d, err = dc.syncNewReplicaSet(ctx, d, nil, oldRSs, true)
+		if err != nil {
+			return err
+		}
+	}
+	return dc.rolloutRollingWithSyncedReplicaSets(ctx, d, newRS, oldRSs)
+}
+
+func (dc *DeploymentController) rolloutRollingWithSyncedReplicaSets(ctx context.Context, d *apps.Deployment, newRS *apps.ReplicaSet, oldRSs []*apps.ReplicaSet) error {
+	var oneRS [1]*apps.ReplicaSet
+	var allRSs []*apps.ReplicaSet
+	if len(oldRSs) == 0 {
+		oneRS[0] = newRS
+		allRSs = oneRS[:]
+	} else {
+		allRSs = append(oldRSs, newRS)
+	}
+
+	err := dc.reconcileRollingReplicaSets(ctx, d, allRSs, oldRSs, newRS)
 	return dc.syncRolloutStatusAfter(ctx, err, allRSs, newRS, d)
 }
 
@@ -47,13 +70,15 @@ func (dc *DeploymentController) reconcileRollingReplicaSets(ctx context.Context,
 	}
 
 	// Scale down, if we can.
-	scaledDown, err := dc.reconcileOldReplicaSets(ctx, allRSs, controller.FilterActiveReplicaSets(oldRSs), newRS, d)
-	if err != nil || scaledDown {
-		return err
-	}
+	if len(oldRSs) > 0 {
+		scaledDown, err := dc.reconcileOldReplicaSets(ctx, allRSs, controller.FilterActiveReplicaSets(oldRSs), newRS, d)
+		if err != nil || scaledDown {
+			return err
+		}
 
-	if deploymentutil.DeploymentComplete(d, &d.Status) {
-		return dc.cleanupDeployment(ctx, oldRSs, d)
+		if deploymentutil.DeploymentComplete(d, &d.Status) {
+			return dc.cleanupDeployment(ctx, oldRSs, d)
+		}
 	}
 
 	return nil
@@ -86,7 +111,7 @@ func (dc *DeploymentController) reconcileOldReplicaSets(ctx context.Context, all
 	}
 	allPodsCount := deploymentutil.GetReplicaCountForReplicaSets(allRSs)
 	logger.V(4).Info("New replica set", "replicaSet", klog.KObj(newRS), "availableReplicas", newRS.Status.AvailableReplicas)
-	maxUnavailable := deploymentutil.MaxUnavailable(*deployment)
+	maxUnavailable := deploymentutil.MaxUnavailableForDeployment(deployment)
 
 	// Check if we can scale down. We can scale down in the following 2 cases:
 	// * Some old replica sets have unhealthy replicas, we could safely scale down those unhealthy replicas since that won't further
@@ -186,7 +211,7 @@ func (dc *DeploymentController) cleanupUnhealthyReplicas(ctx context.Context, ol
 // Need check maxUnavailable to ensure availability
 func (dc *DeploymentController) scaleDownOldReplicaSetsForRollingUpdate(ctx context.Context, allRSs []*apps.ReplicaSet, oldRSs []*apps.ReplicaSet, deployment *apps.Deployment) (int32, error) {
 	logger := klog.FromContext(ctx)
-	maxUnavailable := deploymentutil.MaxUnavailable(*deployment)
+	maxUnavailable := deploymentutil.MaxUnavailableForDeployment(deployment)
 
 	// Check if we can scale down.
 	minAvailable := *(deployment.Spec.Replicas) - maxUnavailable

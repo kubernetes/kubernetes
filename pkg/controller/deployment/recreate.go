@@ -28,15 +28,31 @@ import (
 // rolloutRecreate implements the logic for recreating a replica set.
 func (dc *DeploymentController) rolloutRecreate(ctx context.Context, d *apps.Deployment, rsList []*apps.ReplicaSet, podMap map[types.UID][]*v1.Pod) error {
 	// Don't create a new RS if not already existed, so that we avoid scaling up before scaling down.
-	newRS, oldRSs, err := dc.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, false)
+	existingNewRS, oldRSs := util.PartitionReplicaSets(d, rsList)
+	newRS, updatedD, err := dc.syncNewReplicaSet(ctx, d, existingNewRS, oldRSs, false)
 	if err != nil {
 		return err
 	}
-	allRSs := append(oldRSs, newRS)
-	activeOldRSs := controller.FilterActiveReplicaSets(oldRSs)
+	return dc.rolloutRecreateWithReplicaSets(ctx, updatedD, newRS, oldRSs, podMap)
+}
 
-	// scale down old replica sets.
-	scaledDown, err := dc.scaleDownOldReplicaSetsForRecreate(ctx, activeOldRSs, d)
+func (dc *DeploymentController) rolloutRecreateWithReplicaSets(ctx context.Context, d *apps.Deployment, newRS *apps.ReplicaSet, oldRSs []*apps.ReplicaSet, podMap map[types.UID][]*v1.Pod) error {
+	var oneRS [1]*apps.ReplicaSet
+	var allRSs []*apps.ReplicaSet
+	if len(oldRSs) == 0 {
+		oneRS[0] = newRS
+		allRSs = oneRS[:]
+	} else {
+		allRSs = append(oldRSs, newRS)
+	}
+
+	var scaledDown bool
+	var err error
+	if len(oldRSs) > 0 {
+		activeOldRSs := controller.FilterActiveReplicaSets(oldRSs)
+		// scale down old replica sets.
+		scaledDown, err = dc.scaleDownOldReplicaSetsForRecreate(ctx, activeOldRSs, d)
+	}
 	// Old pods must be gone before the new RS is scaled up.
 	if err != nil || scaledDown || oldPodsRunning(newRS, oldRSs, podMap) {
 		return dc.syncRolloutStatusAfter(ctx, err, allRSs, newRS, d)
@@ -44,16 +60,21 @@ func (dc *DeploymentController) rolloutRecreate(ctx context.Context, d *apps.Dep
 
 	// If we need to create a new RS, create it now.
 	if newRS == nil {
-		newRS, oldRSs, err = dc.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, true)
+		newRS, d, err = dc.syncNewReplicaSet(ctx, d, nil, oldRSs, true)
 		if err != nil {
 			return err
 		}
-		allRSs = append(oldRSs, newRS)
+		if len(oldRSs) == 0 {
+			oneRS[0] = newRS
+			allRSs = oneRS[:]
+		} else {
+			allRSs = append(oldRSs, newRS)
+		}
 	}
 
 	// scale up new replica set.
 	_, err = dc.scaleUpNewReplicaSetForRecreate(ctx, newRS, d)
-	if err == nil && util.DeploymentComplete(d, &d.Status) {
+	if err == nil && len(oldRSs) > 0 && util.DeploymentComplete(d, &d.Status) {
 		if err := dc.cleanupDeployment(ctx, oldRSs, d); err != nil {
 			return err
 		}

@@ -71,7 +71,7 @@ func (dc *DeploymentController) enqueueDeploymentForWorkload(obj interface{}) {
 			return
 		}
 	}
-	controllerRef := metav1.GetControllerOf(workload)
+	controllerRef := metav1.GetControllerOfNoCopy(workload)
 	if controllerRef == nil {
 		return
 	}
