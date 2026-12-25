@@ -637,7 +637,7 @@ func TestGeneralPredicates(t *testing.T) {
 				}
 				return test.syncNode, nil
 			}}
-			reasons := w.generalFilter(tCtx, test.pod, test.nodeInfo)
+			reasons := w.generalFilter(tCtx, test.pod, test.nodeInfo, false)
 			if diff := cmp.Diff(test.reasons, reasons); diff != "" {
 				t.Errorf("unexpected failure reasons (-want, +got):\n%s", diff)
 			}
@@ -672,7 +672,7 @@ func TestGeneralPredicatesDRANodeAllocatableResources(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{features.DRANodeAllocatableResources: tt.enabled})
 			nodeInfo := schedulerframework.NewNodeInfo()
 			nodeInfo.SetNode(node)
-			if diff := cmp.Diff(tt.want, generalFilter(tCtx.Logger(), pod, nodeInfo)); diff != "" {
+			if diff := cmp.Diff(tt.want, generalFilter(tCtx.Logger(), pod, nodeInfo, false)); diff != "" {
 				t.Errorf("unexpected failure reasons (-want, +got):\n%s", diff)
 			}
 		})
@@ -906,6 +906,8 @@ func TestPredicateAdmitHandlerRejectionType(t *testing.T) {
 
 	nodeSelectorPod := fittingPod.DeepCopy()
 	nodeSelectorPod.Spec.NodeSelector = map[string]string{"pool": "a"}
+	oversizedSelectorPod := oversizedPod.DeepCopy()
+	oversizedSelectorPod.Spec.NodeSelector = nodeSelectorPod.Spec.NodeSelector
 
 	osSelectorMismatchPod := fittingPod.DeepCopy()
 	osSelectorMismatchPod.Labels = map[string]string{v1.LabelOSStable: "dummyOS"}
@@ -923,6 +925,7 @@ func TestPredicateAdmitHandlerRejectionType(t *testing.T) {
 		pod               *v1.Pod
 		node              *v1.Node
 		operation         Operation
+		skipNodeAffinity  bool
 		getNodeErr        error
 		pluginErr         error
 		preemptionErr     error
@@ -988,6 +991,17 @@ func TestPredicateAdmitHandlerRejectionType(t *testing.T) {
 		wantReason:        nodename.Name,
 		wantRejectionType: RejectionInfeasible,
 	}, {
+		name:             "node affinity mismatch on restart",
+		pod:              nodeSelectorPod,
+		skipNodeAffinity: true,
+		wantAdmit:        true,
+	}, {
+		name:              "resource shortage and node affinity mismatch on restart",
+		pod:               oversizedSelectorPod,
+		skipNodeAffinity:  true,
+		wantReason:        OutOfCPU,
+		wantRejectionType: RejectionResourceShortage,
+	}, {
 		name:              "node affinity mismatch on update",
 		pod:               nodeSelectorPod,
 		operation:         UpdateOperation,
@@ -1021,7 +1035,7 @@ func TestPredicateAdmitHandlerRejectionType(t *testing.T) {
 					return tc.pluginErr
 				},
 			)
-			attrs := &PodAdmitAttributes{Pod: tc.pod, Operation: AddOperation}
+			attrs := &PodAdmitAttributes{Pod: tc.pod, Operation: AddOperation, SkipNodeAffinity: tc.skipNodeAffinity}
 			if tc.operation == UpdateOperation {
 				attrs.Operation = UpdateOperation
 				attrs.Update = &PodUpdate{AllocatedPod: fittingPod, Resize: true}

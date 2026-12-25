@@ -117,6 +117,10 @@ type Manager interface {
 
 	// GetAllocatedPods returns all active pods with their allocated resources.
 	GetAllocatedPods() []*v1.Pod
+
+	// GetCheckpointedPods returns independent copies of all checkpointed pods, including
+	// pods not yet known to the pod provider during startup.
+	GetCheckpointedPods() []*v1.Pod
 }
 
 // PodProvider is the subset of Kubelet methods the allocation manager depends on.
@@ -572,10 +576,12 @@ func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod)
 
 	// Check if we can admit the pod; if so, update the allocation.
 	allocatedPods := slices.DeleteFunc(m.getAllocatedPods(activePods), func(p *v1.Pod) bool { return p.UID == pod.UID })
+	allocated, found := m.allocated.GetPodReadOnly(pod.UID)
 	result := m.canAdmitPod(ctx, &lifecycle.PodAdmitAttributes{
-		Pod:       pod,
-		OtherPods: allocatedPods,
-		Operation: lifecycle.AddOperation,
+		Pod:              pod,
+		OtherPods:        allocatedPods,
+		Operation:        lifecycle.AddOperation,
+		SkipNodeAffinity: found && !state.IsMigratedFromV1(allocated) && utilfeature.DefaultFeatureGate.Enabled(features.NotEvictPodOnKubeletRestart),
 	})
 
 	if result.Admit {
@@ -583,7 +589,7 @@ func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod)
 		// it was allocated at rather than that of a newer change that may still be pending. If that
 		// generation wasn't recorded and a change is pending, it stays unknown.
 		var generation int64
-		if allocated, ok := m.allocated.GetPodReadOnly(pod.UID); ok {
+		if found {
 			generation = allocated.Generation
 		}
 		if generation == 0 && !pending {
@@ -805,6 +811,16 @@ func (m *manager) getAllocatedPods(activePods []*v1.Pod) []*v1.Pod {
 
 func (m *manager) GetAllocatedPods() []*v1.Pod {
 	return m.getAllocatedPods(m.podProvider.GetActivePods())
+}
+
+func (m *manager) GetCheckpointedPods() []*v1.Pod {
+	var pods []*v1.Pod
+	for _, uid := range m.allocated.GetPodUIDs() {
+		if pod, ok := m.allocated.GetPod(uid); ok {
+			pods = append(pods, pod)
+		}
+	}
+	return pods
 }
 
 func IsResizableContainer(container *v1.Container, containerType podutil.ContainerType) bool {
