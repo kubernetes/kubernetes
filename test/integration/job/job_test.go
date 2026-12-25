@@ -1268,7 +1268,7 @@ func TestBackoffLimitPerIndex_DelayedPodDeletion(t *testing.T) {
 		t.Fatal("Failed trying to fail pod with index 0")
 	}
 	// Delete the failed pod
-	pod, err := getJobPodForIndex(ctx, clientSet, jobObj, 0, func(_ *v1.Pod) bool { return true })
+	pod, err := getJobPodForIndex(ctx, clientSet, jobObj, 0, func(p *v1.Pod) bool { return p.Status.Phase == v1.PodFailed })
 	if err != nil {
 		t.Fatalf("failed to get terminal pod for index: %v", 0)
 	}
