@@ -261,8 +261,11 @@ func (c *PodClient) mungeSpec(pod *v1.Pod) {
 	gomega.Expect(pod.Spec.NodeName).To(gomega.Or(gomega.BeZero(), gomega.Equal(framework.TestContext.NodeName)), "Test misconfigured")
 	pod.Spec.NodeName = framework.TestContext.NodeName
 	// Node e2e does not support the default DNSClusterFirst policy. Set
-	// the policy to DNSDefault, which is configured per node.
-	pod.Spec.DNSPolicy = v1.DNSDefault
+	// the policy to DNSDefault, which is configured per node, unless the
+	// test explicitly opted out with DNSNone.
+	if pod.Spec.DNSPolicy != v1.DNSNone {
+		pod.Spec.DNSPolicy = v1.DNSDefault
+	}
 
 	// PrepullImages only works for node e2e now. For cluster e2e, image prepull is not enforced,
 	// we should not munge ImagePullPolicy for cluster e2e pods.
