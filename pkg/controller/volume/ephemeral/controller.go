@@ -156,6 +156,9 @@ func (ec *ephemeralController) enqueuePod(obj interface{}) {
 }
 
 func (ec *ephemeralController) onPVCDelete(obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
 	pvc, ok := obj.(*v1.PersistentVolumeClaim)
 	if !ok {
 		return
