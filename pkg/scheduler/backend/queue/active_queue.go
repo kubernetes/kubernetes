@@ -586,7 +586,12 @@ func (aq *activeQueue) close() {
 	aq.closed = true
 }
 
-// broadcast notifies the pop() operation that new pod(s) was added to the activeQueue.
+// broadcast wakes Pop when an entity is enqueued or the queue is closed.
+// Callers must not hold the activeQueue lock.
 func (aq *activeQueue) broadcast() {
+	// Prevent a notification between unlockedPop's backoffQ length check and Wait.
+	aq.cond.L.Lock()
+	defer aq.cond.L.Unlock()
+
 	aq.cond.Broadcast()
 }
