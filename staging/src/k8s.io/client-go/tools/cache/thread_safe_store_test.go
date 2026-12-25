@@ -413,3 +413,33 @@ func BenchmarkIndexer(b *testing.B) {
 		})
 	}
 }
+
+func TestThreadSafeStoreGetIndexersWhileAddingIndexers(t *testing.T) {
+	store := NewThreadSafeStore(Indexers{}, Indices{})
+	indexFunc := func(obj any) ([]string, error) { return []string{obj.(string)}, nil }
+
+	const n = 100
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range n {
+			if err := store.AddIndexers(Indexers{fmt.Sprintf("indexer-%d", i): indexFunc}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+
+	for {
+		// Reads the indexers while AddIndexers writes them. The race detector reports it if the live map is returned.
+		_ = len(store.GetIndexers())
+		select {
+		case <-done:
+			if got := len(store.GetIndexers()); got != n {
+				t.Errorf("got %d indexers, want %d", got, n)
+			}
+			return
+		default:
+		}
+	}
+}
