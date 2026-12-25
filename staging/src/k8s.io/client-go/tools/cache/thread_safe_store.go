@@ -103,41 +103,38 @@ func (i *storeIndex) reset() {
 	i.indices = Indices{}
 }
 
-func (i *storeIndex) getKeysFromIndex(indexName string, obj interface{}) (sets.Set[string], error) {
+func (i *storeIndex) getKeysFromIndex(indexName string, obj interface{}) (keySet, error) {
 	indexFunc := i.indexers[indexName]
 	if indexFunc == nil {
-		return nil, fmt.Errorf("Index with name %s does not exist", indexName)
+		return keySet{}, fmt.Errorf("Index with name %s does not exist", indexName)
 	}
 
 	indexedValues, err := indexFunc(obj)
 	if err != nil {
-		return nil, err
+		return keySet{}, err
 	}
 	index := i.indices[indexName]
 
-	var storeKeySet sets.Set[string]
 	if len(indexedValues) == 1 {
 		// In majority of cases, there is exactly one value matching.
 		// Optimize the most common path - deduping is not needed here.
-		storeKeySet = index[indexedValues[0]]
-	} else {
-		// Need to de-dupe the return list.
-		// Since multiple keys are allowed, this can happen.
-		storeKeySet = sets.Set[string]{}
-		for _, indexedValue := range indexedValues {
-			for key := range index[indexedValue] {
-				storeKeySet.Insert(key)
-			}
+		return index[indexedValues[0]], nil
+	}
+	// Need to de-dupe the return list.
+	// Since multiple keys are allowed, this can happen.
+	var storeKeySet keySet
+	for _, indexedValue := range indexedValues {
+		for key := range index[indexedValue].all {
+			storeKeySet = storeKeySet.insert(key)
 		}
 	}
-
 	return storeKeySet, nil
 }
 
-func (i *storeIndex) getKeysByIndex(indexName, indexedValue string) (sets.Set[string], error) {
+func (i *storeIndex) getKeysByIndex(indexName, indexedValue string) (keySet, error) {
 	indexFunc := i.indexers[indexName]
 	if indexFunc == nil {
-		return nil, fmt.Errorf("Index with name %s does not exist", indexName)
+		return keySet{}, fmt.Errorf("Index with name %s does not exist", indexName)
 	}
 
 	index := i.indices[indexName]
@@ -231,26 +228,19 @@ func (i *storeIndex) updateIndices(oldObj interface{}, newObj interface{}, key s
 }
 
 func (i *storeIndex) addKeyToIndex(key, indexValue string, index index) {
-	set := index[indexValue]
-	if set == nil {
-		set = sets.Set[string]{}
-		index[indexValue] = set
-	}
-	set.Insert(key)
+	index[indexValue] = index[indexValue].insert(key)
 }
 
 func (i *storeIndex) deleteKeyFromIndex(key, indexValue string, index index) {
-	set := index[indexValue]
-	if set == nil {
-		return
-	}
-	set.Delete(key)
+	set := index[indexValue].delete(key)
 	// If we don't delete the set when zero, indices with high cardinality
 	// short lived resources can cause memory to increase over time from
 	// unused empty sets. See `kubernetes/kubernetes/issues/84959`.
-	if len(set) == 0 {
+	if set.len() == 0 {
 		delete(index, indexValue)
+		return
 	}
+	index[indexValue] = set
 }
 
 // threadSafeMap implements ThreadSafeStore
@@ -429,8 +419,8 @@ func (c *threadSafeMap) Index(indexName string, obj interface{}) ([]interface{},
 		return nil, err
 	}
 
-	list := make([]interface{}, 0, storeKeySet.Len())
-	for storeKey := range storeKeySet {
+	list := make([]interface{}, 0, storeKeySet.len())
+	for storeKey := range storeKeySet.all {
 		list = append(list, c.items[storeKey])
 	}
 	return list, nil
@@ -471,8 +461,8 @@ func (c *threadSafeMap) ByIndex(indexName, indexedValue string) ([]interface{}, 
 	if err != nil {
 		return nil, err
 	}
-	list := make([]interface{}, 0, set.Len())
-	for key := range set {
+	list := make([]interface{}, 0, set.len())
+	for key := range set.all {
 		list = append(list, c.items[key])
 	}
 
@@ -489,7 +479,7 @@ func (c *threadSafeMap) IndexKeys(indexName, indexedValue string) ([]string, err
 	if err != nil {
 		return nil, err
 	}
-	return sets.List(set), nil
+	return set.list(), nil
 }
 
 func (c *threadSafeMap) ListIndexFuncValues(indexName string) []string {

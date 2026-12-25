@@ -91,7 +91,91 @@ func MetaNamespaceIndexFunc(obj interface{}) ([]string, error) {
 }
 
 // Index maps the indexed value to a set of keys in the store that match on that value
-type index map[string]sets.Set[string]
+type index map[string]keySet
+
+// keySet is the set of store keys that match one indexed value. Most indexed
+// values match a single key, so a keySet keeps one key inline and only
+// allocates a set once it holds a second key. The zero keySet is empty.
+type keySet struct {
+	// key is the only key while set is nil. The empty key is always kept in
+	// set, so that a zero keySet stays empty.
+	key string
+	set sets.Set[string]
+}
+
+func (s keySet) len() int {
+	if s.set != nil {
+		return len(s.set)
+	}
+	if s.key != "" {
+		return 1
+	}
+	return 0
+}
+
+// all yields the keys in s in no particular order, for use with range.
+func (s keySet) all(yield func(string) bool) {
+	if s.set == nil {
+		if s.key != "" {
+			yield(s.key)
+		}
+		return
+	}
+	for key := range s.set {
+		if !yield(key) {
+			return
+		}
+	}
+}
+
+// list returns the keys in s, sorted.
+func (s keySet) list() []string {
+	if s.set == nil && s.key != "" {
+		return []string{s.key}
+	}
+	return sets.List(s.set)
+}
+
+// insert returns s with key added. Callers must store the result back in the
+// index, since s is a value.
+func (s keySet) insert(key string) keySet {
+	switch {
+	case s.set != nil:
+		s.set.Insert(key)
+	case s.key == "" && key != "":
+		s.key = key
+	case s.key == "":
+		s.set = sets.New(key)
+	case s.key != key:
+		s.set = sets.New(s.key, key)
+		s.key = ""
+	}
+	return s
+}
+
+// delete returns s without key. Once a single key is left, it moves back
+// inline, so that a value briefly shared by several objects does not keep its
+// set for good.
+func (s keySet) delete(key string) keySet {
+	if s.set == nil {
+		if s.key == key {
+			return keySet{}
+		}
+		return s
+	}
+	s.set.Delete(key)
+	switch len(s.set) {
+	case 0:
+		return keySet{}
+	case 1:
+		for k := range s.set {
+			if k != "" {
+				return keySet{key: k}
+			}
+		}
+	}
+	return s
+}
 
 // Indexers maps a name to an IndexFunc
 type Indexers map[string]IndexFunc
