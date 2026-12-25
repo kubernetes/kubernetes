@@ -345,7 +345,30 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 
 	// Now that we have everything that we need, we can update the claim info cache.
 	// Almost nothing can go wrong anymore at this point.
-	err = m.cache.withLock(logger, func() error {
+	err = m.cache.withLock(logger, func() (finalErr error) {
+		// Checkpoint to ensure all claims we plan to prepare are tracked.
+		// If something goes wrong and the newly referenced pod gets
+		// deleted without a successful prepare call, we will catch
+		// that in the reconcile loop and take the appropriate action.
+		// This is done once for all claims, also on an early return.
+		referenced := false
+		var newClaims, newReferences []*ClaimInfo
+		defer func() {
+			// Do not skip after a failed write, it may have lost prepared devices.
+			if !referenced || (len(newReferences) == 0 && !m.cache.syncFailed) {
+				return
+			}
+			if err := m.cache.syncToCheckpoint(); err != nil {
+				// NodePrepareResources was not called yet, so drop what this call added.
+				for _, claimInfo := range newReferences {
+					claimInfo.deletePodReference(pod.UID)
+				}
+				for _, claimInfo := range newClaims {
+					m.cache.delete(claimInfo.ClaimName, claimInfo.Namespace)
+				}
+				finalErr = errors.Join(finalErr, fmt.Errorf("checkpoint ResourceClaim cache: %w", err))
+			}
+		}()
 		for i := range podResourceClaims {
 			resourceClaim := infos[i].resourceClaim
 			podClaim := infos[i].podClaim
@@ -359,6 +382,7 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 			if !exists {
 				claimInfo = infos[i].claimInfo
 				m.cache.add(claimInfo)
+				newClaims = append(newClaims, claimInfo)
 				logger.V(6).Info("Created new claim info cache entry", "podClaim", podClaim.Name, "claim", klog.KObj(resourceClaim), "claimInfoEntry", claimInfo)
 			} else {
 				if claimInfo.ClaimUID != resourceClaim.UID {
@@ -374,15 +398,11 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 			}
 
 			// Add a reference to the current pod in the claim info.
-			claimInfo.addPodReference(pod.UID)
-
-			// Checkpoint to ensure all claims we plan to prepare are tracked.
-			// If something goes wrong and the newly referenced pod gets
-			// deleted without a successful prepare call, we will catch
-			// that in the reconcile loop and take the appropriate action.
-			if err := m.cache.syncToCheckpoint(); err != nil {
-				return fmt.Errorf("checkpoint ResourceClaim cache: %w", err)
+			if !claimInfo.hasPodReference(pod.UID) {
+				claimInfo.addPodReference(pod.UID)
+				newReferences = append(newReferences, claimInfo)
 			}
+			referenced = true
 
 			// If this claim is already prepared, continue preparing for any remaining claims.
 			if claimInfo.isPrepared() {
@@ -469,6 +489,11 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 		if unfinished != 0 {
 			return fmt.Errorf("NodePrepareResources skipped %d ResourceClaims", unfinished)
 		}
+	}
+
+	// All claims of the pod were prepared already, so there is nothing new to write.
+	if len(resourceClaims) == 0 {
+		return nil
 	}
 
 	// Atomically perform some operations on the claimInfo cache.

@@ -56,6 +56,8 @@ type claimInfoCache struct {
 	sync.RWMutex
 	checkpointer state.Checkpointer
 	claimInfo    map[string]*ClaimInfo
+	// syncFailed is true if the last syncToCheckpoint failed, so the checkpoint may be outdated.
+	syncFailed bool
 }
 
 // newClaimInfoFromClaim creates a new claim info from a resource claim.
@@ -354,9 +356,12 @@ func (cache *claimInfoCache) syncToCheckpoint() error {
 	}
 	checkpoint, err := state.NewCheckpoint(claimInfoStateList)
 	if err != nil {
+		cache.syncFailed = true
 		return err
 	}
-	return cache.checkpointer.Store(checkpoint)
+	err = cache.checkpointer.Store(checkpoint)
+	cache.syncFailed = err != nil
+	return err
 }
 
 // claimsInUse computes the the current counter vector for DRAResourceClaimsInUse.
