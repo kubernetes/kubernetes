@@ -90,11 +90,7 @@ const allProcessorGroups = 0xFFFF
 
 // NewPerfCounterClient creates a client using perf counters
 func NewPerfCounterClient(logger klog.Logger) (Client, error) {
-	// Initialize the cache
-	initCache := cpuUsageCoreNanoSecondsCache{0, 0}
-	return newClient(logger, &perfCounterNodeStatsClient{
-		cpuUsageCoreNanoSecondsCache: initCache,
-	})
+	return newClient(logger, &perfCounterNodeStatsClient{})
 }
 
 // perfCounterNodeStatsClient is a client that provides Windows Stats via PerfCounters
@@ -102,8 +98,9 @@ type perfCounterNodeStatsClient struct {
 	nodeMetrics
 	mu sync.RWMutex // mu protects nodeMetrics
 	nodeInfo
-	// cpuUsageCoreNanoSecondsCache caches the cpu usage for nodes.
-	cpuUsageCoreNanoSecondsCache
+	// Only the collection goroutine accesses this total. A later counter
+	// failure must not discard CPU time already consumed from PDH.
+	cpuTotal uint64
 }
 
 func (p *perfCounterNodeStatsClient) startMonitoring(logger klog.Logger) error {
@@ -145,19 +142,8 @@ func (p *perfCounterNodeStatsClient) startMonitoring(logger klog.Logger) error {
 	}
 
 	go wait.Forever(func() {
-		p.collectMetricsData(logger, cpuCounter, memWorkingSetCounter, memCommittedBytesCounter, networkAdapterCounter)
+		p.collectMetricsData(logger, cpuCounter.getCPUSample, memWorkingSetCounter, memCommittedBytesCounter, networkAdapterCounter)
 	}, perfCounterUpdatePeriod)
-
-	// Cache the CPU usage every defaultCachePeriod
-	go wait.Forever(func() {
-		newValue := p.nodeMetrics.cpuUsageCoreNanoSeconds
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.cpuUsageCoreNanoSecondsCache = cpuUsageCoreNanoSecondsCache{
-			previousValue: p.cpuUsageCoreNanoSecondsCache.latestValue,
-			latestValue:   newValue,
-		}
-	}, defaultCachePeriod)
 
 	return nil
 }
@@ -244,13 +230,14 @@ func (p *perfCounterNodeStatsClient) getNodeInfo() nodeInfo {
 	return p.nodeInfo
 }
 
-func (p *perfCounterNodeStatsClient) collectMetricsData(logger klog.Logger, cpuCounter, memWorkingSetCounter, memCommittedBytesCounter perfCounter, networkAdapterCounter *networkCounter) {
-	cpuValue, err := cpuCounter.getData()
-	cpuCores := ProcessorCount()
+func (p *perfCounterNodeStatsClient) collectMetricsData(logger klog.Logger, getCPU func() (cpuSample, error), memWorkingSetCounter, memCommittedBytesCounter perfCounter, networkAdapterCounter *networkCounter) {
+	cpu, err := getCPU()
 	if err != nil {
 		logger.Error(err, "Unable to get cpu perf counter data")
 		return
 	}
+	delta, nanoCores := cpu.usage(ProcessorCount())
+	p.cpuTotal += delta
 
 	memWorkingSetValue, err := memWorkingSetCounter.getData()
 	if err != nil {
@@ -273,28 +260,20 @@ func (p *perfCounterNodeStatsClient) collectMetricsData(logger klog.Logger, cpuC
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.nodeMetrics = nodeMetrics{
-		cpuUsageCoreNanoSeconds:   p.convertCPUValue(cpuCores, cpuValue),
-		cpuUsageNanoCores:         p.getCPUUsageNanoCores(),
+		cpuUsageCoreNanoSeconds:   p.cpuTotal,
+		cpuUsageNanoCores:         nanoCores,
 		memoryPrivWorkingSetBytes: memWorkingSetValue,
 		memoryCommittedBytes:      memCommittedBytesValue,
 		interfaceStats:            networkAdapterStats,
-		timeStamp:                 time.Now(),
+		timeStamp:                 cpu.end,
 	}
 }
 
-func (p *perfCounterNodeStatsClient) convertCPUValue(cpuCores int, cpuValue uint64) uint64 {
-	// This converts perf counter data which is cpu percentage for all cores into nanoseconds.
-	// The formula is (cpuPercentage / 100.0) * #cores * 1e+9 (nano seconds). More info here:
-	// https://github.com/kubernetes/heapster/issues/650
-	newValue := p.nodeMetrics.cpuUsageCoreNanoSeconds + uint64((float64(cpuValue)/100.0)*float64(cpuCores)*1e9)
-	return newValue
-}
-
-func (p *perfCounterNodeStatsClient) getCPUUsageNanoCores() uint64 {
-	cachePeriodSeconds := uint64(defaultCachePeriod / time.Second)
-	perfCounterUpdatePeriodSeconds := uint64(perfCounterUpdatePeriod / time.Second)
-	cpuUsageNanoCores := ((p.cpuUsageCoreNanoSecondsCache.latestValue - p.cpuUsageCoreNanoSecondsCache.previousValue) * perfCounterUpdatePeriodSeconds) / cachePeriodSeconds
-	return cpuUsageNanoCores
+func (s cpuSample) usage(cpuCores int) (coreNanoSeconds, nanoCores uint64) {
+	// Processor(_Total) reports average utilization across logical processors
+	// over the last two PDH collections, not cumulative CPU time.
+	cores := s.percent * float64(cpuCores) / 100
+	return uint64(cores * float64(s.end.Sub(s.start))), uint64(cores * float64(time.Second))
 }
 
 func getSystemUUID() (string, error) {
