@@ -861,6 +861,14 @@ func (dc *DisruptionController) getExpectedPodCount(ctx context.Context, pdb *po
 	// handled the same way for integer and percentage minAvailable
 
 	if pdb.Spec.MaxUnavailable != nil {
+		// Jobs do not expose a scale subresource. With zero allowed
+		// disruptions, no selected Job pod should be evicted, regardless of
+		// the Job's desired parallelism.
+		if pdb.Spec.MaxUnavailable.Type == intstr.Int && pdb.Spec.MaxUnavailable.IntVal == 0 && allPodsControlledByJobs(pods) {
+			expectedCount = int32(len(pods))
+			desiredHealthy = expectedCount
+			return
+		}
 		expectedCount, unmanagedPods, err = dc.getExpectedScale(ctx, pods)
 		if err != nil {
 			return
@@ -893,6 +901,19 @@ func (dc *DisruptionController) getExpectedPodCount(ctx context.Context, pdb *po
 		}
 	}
 	return
+}
+
+func allPodsControlledByJobs(pods []*v1.Pod) bool {
+	if len(pods) == 0 {
+		return false
+	}
+	for _, pod := range pods {
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != "Job" || owner.APIVersion != "batch/v1" {
+			return false
+		}
+	}
+	return true
 }
 
 func (dc *DisruptionController) getExpectedScale(ctx context.Context, pods []*v1.Pod) (expectedCount int32, unmanagedPods []string, err error) {
