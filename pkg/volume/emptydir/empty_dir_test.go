@@ -1174,6 +1174,8 @@ func TestTmpfsMountOptions(t *testing.T) {
 	testCases := map[string]struct {
 		tmpfsNoswapSupported bool
 		sizeLimit            resource.Quantity
+		mode                 *int32
+		expectedModeOption   string
 	}{
 		"default bahavior": {},
 		"tmpfs noswap is supported": {
@@ -1186,12 +1188,31 @@ func TestTmpfsMountOptions(t *testing.T) {
 			tmpfsNoswapSupported: true,
 			sizeLimit:            subQuantity,
 		},
+		"mode 0700": {
+			mode:               ptr.To[int32](0o700),
+			expectedModeOption: "mode=700",
+		},
+		"mode 01777 keeps the sticky bit": {
+			mode:               ptr.To[int32](0o1777),
+			expectedModeOption: "mode=1777",
+		},
+		"mode 0000": {
+			mode:               ptr.To[int32](0),
+			expectedModeOption: "mode=0",
+		},
+		"mode with tmpfs noswap and size limit": {
+			tmpfsNoswapSupported: true,
+			sizeLimit:            subQuantity,
+			mode:                 ptr.To[int32](0o750),
+			expectedModeOption:   "mode=750",
+		},
 	}
 
 	for testCaseName, testCase := range testCases {
 		t.Run(testCaseName, func(t *testing.T) {
 			emptyDirObj := emptyDir{
 				sizeLimit: &testCase.sizeLimit,
+				mode:      testCase.mode,
 			}
 
 			options := emptyDirObj.generateTmpfsMountOptions(testCase.tmpfsNoswapSupported)
@@ -1208,6 +1229,13 @@ func TestTmpfsMountOptions(t *testing.T) {
 			}
 			if expectedOption := fmt.Sprintf("size=%d", testCase.sizeLimit.Value()); !testCase.sizeLimit.IsZero() && !doesStringArrayContainSubstring(options, expectedOption) {
 				t.Errorf("size option is not expected when is zero. options: %v", options)
+			}
+
+			if testCase.mode == nil && doesStringArrayContainSubstring(options, "mode=") {
+				t.Errorf("mode option is not expected when mode is unset. options: %v", options)
+			}
+			if testCase.mode != nil && !doesStringArrayContainSubstring(options, testCase.expectedModeOption) {
+				t.Errorf("expected %q in options: %v", testCase.expectedModeOption, options)
 			}
 		})
 	}
@@ -1375,9 +1403,12 @@ func TestEmptyDirVolumeMode(t *testing.T) {
 
 	testCases := []struct {
 		name         string
+		medium       v1.StorageMedium
 		mode         *int32
 		expectedPerm os.FileMode
 		expectSticky bool
+		// For medium Memory: the mode= option the tmpfs mount must get, or "" for none.
+		expectedTmpfsModeOption string
 	}{
 		{
 			name:         "mode 0750",
@@ -1392,6 +1423,19 @@ func TestEmptyDirVolumeMode(t *testing.T) {
 		},
 		{
 			name:         "nil mode defaults to 0777",
+			mode:         nil,
+			expectedPerm: os.FileMode(0o777),
+		},
+		{
+			name:                    "medium Memory passes mode 0750 to the tmpfs mount",
+			medium:                  v1.StorageMediumMemory,
+			mode:                    ptr.To[int32](0o750),
+			expectedPerm:            os.FileMode(0o750),
+			expectedTmpfsModeOption: "mode=750",
+		},
+		{
+			name:         "medium Memory with nil mode adds no mode option",
+			medium:       v1.StorageMediumMemory,
 			mode:         nil,
 			expectedPerm: os.FileMode(0o777),
 		},
@@ -1410,7 +1454,7 @@ func TestEmptyDirVolumeMode(t *testing.T) {
 			spec := &v1.Volume{
 				Name: "test-volume",
 				VolumeSource: v1.VolumeSource{
-					EmptyDir: &v1.EmptyDirVolumeSource{Mode: tc.mode},
+					EmptyDir: &v1.EmptyDirVolumeSource{Medium: tc.medium, Mode: tc.mode},
 				},
 			}
 
@@ -1420,10 +1464,11 @@ func TestEmptyDirVolumeMode(t *testing.T) {
 				},
 			}
 
+			fakeMounter := mount.NewFakeMounter(nil)
 			mounter, err := plug.(*emptyDirPlugin).newMounterInternal(
 				volume.NewSpecFromVolume(spec),
 				pod,
-				mount.NewFakeMounter(nil),
+				fakeMounter,
 				&fakeMountDetector{},
 			)
 			if err != nil {
@@ -1447,6 +1492,32 @@ func TestEmptyDirVolumeMode(t *testing.T) {
 			if tc.expectSticky {
 				if fileinfo.Mode()&os.ModeSticky == 0 {
 					t.Errorf("expected sticky bit to be set, got mode %v", fileinfo.Mode())
+				}
+			}
+
+			// The tmpfs mount covers the chmod-ed directory, so for Memory the mode must reach the mount call.
+			if tc.medium == v1.StorageMediumMemory {
+				var tmpfsOpts []string
+				found := false
+				for _, mp := range fakeMounter.MountPoints {
+					if mp.Path == volPath && mp.Type == "tmpfs" {
+						tmpfsOpts, found = mp.Opts, true
+					}
+				}
+				if !found {
+					t.Fatalf("expected a tmpfs mount at %s, got %+v", volPath, fakeMounter.MountPoints)
+				}
+				var modeOpts []string
+				for _, opt := range tmpfsOpts {
+					if strings.HasPrefix(opt, "mode=") {
+						modeOpts = append(modeOpts, opt)
+					}
+				}
+				if tc.expectedTmpfsModeOption == "" && len(modeOpts) != 0 {
+					t.Errorf("expected no mode option on the tmpfs mount, got %v", tmpfsOpts)
+				}
+				if tc.expectedTmpfsModeOption != "" && (len(modeOpts) != 1 || modeOpts[0] != tc.expectedTmpfsModeOption) {
+					t.Errorf("expected tmpfs mount option %q, got %v", tc.expectedTmpfsModeOption, tmpfsOpts)
 				}
 			}
 		})
