@@ -27,8 +27,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
@@ -208,7 +210,13 @@ func TestControllerManagerNativeHistogramMetrics(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	controllerManagerServer, err := kubecontrollermanagertesting.StartTestServer(
 		t, ctx,
-		[]string{"--kubeconfig", kubeConfigFile, "--leader-elect=false", "--authentication-skip-lookup=true", "--authorization-always-allow-paths=/metrics"},
+		[]string{
+			"--kubeconfig", kubeConfigFile,
+			"--controllers=cronjob-controller", // the only controller needed for this test
+			"--leader-elect=false",
+			"--authentication-skip-lookup=true",
+			"--authorization-always-allow-paths=/metrics",
+		},
 	)
 	if err != nil {
 		t.Fatalf("Failed to start kube-controller-manager server: %v", err)
@@ -235,16 +243,21 @@ func TestControllerManagerNativeHistogramMetrics(t *testing.T) {
 		},
 	}
 
+	// The server is up before the controller registers its metrics.
 	histogramMetric := "cronjob_controller_job_creation_skew_duration_seconds"
-	metrics, err := testutil.ScrapeMetricsProto(url+"/metrics", httpClient)
+	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true, func(context.Context) (bool, error) {
+		metrics, err := testutil.ScrapeMetricsProto(url+"/metrics", httpClient)
+		if err != nil {
+			return false, fmt.Errorf("failed to scrape metrics: %w", err)
+		}
+		mf, ok := metrics[histogramMetric]
+		if !ok {
+			return false, nil
+		}
+		testutil.AssertHasNativeHistogram(t, mf, nil)
+		return true, nil
+	})
 	if err != nil {
-		t.Fatalf("failed to scrape metrics: %v", err)
+		t.Fatalf("failed to get metric %q: %v", histogramMetric, err)
 	}
-
-	mf, ok := metrics[histogramMetric]
-	if !ok {
-		t.Fatalf("metric %q not found", histogramMetric)
-	}
-
-	testutil.AssertHasNativeHistogram(t, mf, nil)
 }
