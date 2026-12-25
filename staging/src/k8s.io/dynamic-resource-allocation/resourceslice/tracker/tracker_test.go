@@ -773,10 +773,7 @@ func TestListPatchedResourceSlices(t *testing.T) {
 }
 
 func TestPatchChangedDeviceList(t *testing.T) {
-	testPatchChangedDeviceList(ktesting.Init(t))
-}
-
-func testPatchChangedDeviceList(tCtx ktesting.TContext) {
+	_, tCtx := ktesting.NewTestContext(t)
 	kubeClient := fake.NewSimpleClientset()
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, 10*time.Minute)
 	tracker, err := newTracker(tCtx, Options{
@@ -785,7 +782,7 @@ func testPatchChangedDeviceList(tCtx ktesting.TContext) {
 		TaintInformer:          informerFactory.Resource().V1().DeviceTaintRules(),
 		KubeClient:             kubeClient,
 	})
-	tCtx.ExpectNoError(err)
+	require.NoError(t, err)
 
 	var handlerEvents []handlerEvent
 	_, err = tracker.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -799,28 +796,28 @@ func testPatchChangedDeviceList(tCtx ktesting.TContext) {
 			handlerEvents = append(handlerEvents, handlerEvent{event: handlerEventDelete, oldObj: obj.(*resourceapi.ResourceSlice)})
 		},
 	})
-	tCtx.ExpectNoError(err)
+	require.NoError(t, err)
 
 	// The tracker starts with a slice that has one device.
 	store := tracker.resourceSlices.GetStore()
-	tCtx.ExpectNoError(store.Add(slice1))
+	require.NoError(t, store.Add(slice1))
 	tracker.resourceSliceAdd(tCtx)(slice1)
 
 	// The slice then grows to three devices. Only the informer store is
 	// updated here, which is the state that other event handlers can see
 	// before the ResourceSlice handler runs.
-	tCtx.ExpectNoError(store.Update(sliceWithDevices(slice1, threeDevices)))
-	tCtx.ExpectNoError(tracker.deviceTaints.GetStore().Add(taintDevice1Rule))
+	require.NoError(t, store.Update(sliceWithDevices(slice1, threeDevices)))
+	require.NoError(t, tracker.deviceTaints.GetStore().Add(taintDevice1Rule))
 	tracker.deviceTaintAdd(tCtx)(taintDevice1Rule)
 
 	patchedSlices, err := tracker.ListPatchedResourceSlices()
-	tCtx.ExpectNoError(err)
-	tCtx.Expect(patchedSlices).To(g.Equal([]*resourceapi.ResourceSlice{sliceWithDevices(slice1, threeDevicesOneTainted)}))
+	require.NoError(t, err)
+	assert.Equal(t, []*resourceapi.ResourceSlice{sliceWithDevices(slice1, threeDevicesOneTainted)}, patchedSlices)
 	// A changed device list must be reported to listeners.
-	tCtx.Expect(handlerEvents).To(g.Equal([]handlerEvent{
+	assert.Equal(t, []handlerEvent{
 		{event: handlerEventAdd, newObj: slice1},
 		{event: handlerEventUpdate, oldObj: slice1, newObj: sliceWithDevices(slice1, threeDevicesOneTainted)},
-	}))
+	}, handlerEvents)
 }
 
 func BenchmarkEventHandlers(b *testing.B) {
