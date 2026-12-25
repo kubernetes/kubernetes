@@ -3233,7 +3233,11 @@ func (m *kubeGenericRuntimeManager) isContainerResourceResizeInProgress(allocate
 				return true
 			}
 
-			actuatedResources, _ := m.actuatedState.GetContainerResources(allocatedPod.UID, allocatedContainer.Name)
+			actuatedResources, found := m.actuatedState.GetContainerResources(allocatedPod.UID, allocatedContainer.Name)
+			if !found {
+				// No actuation checkpoint yet.
+				return true
+			}
 			allocatedResources := allocatedContainer.Resources
 			if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources) {
 				allocatedResources.Limits = kubeutil.GetLimits(&kubeutil.ResourceOpts{PodResources: allocatedPod.Spec.Resources, ContainerResources: &allocatedContainer.Resources})
