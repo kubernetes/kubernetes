@@ -140,6 +140,12 @@ func (p *staticPolicy) validatePodScopeResources(logger klog.Logger, pod *v1.Pod
 				// shared pool, that pool is not empty. An empty pool would occur if the pod
 				// budget is fully consumed by sidecars.
 				for resourceName, poolSize := range podTotalMemory {
+					// Container-only hugepage requests are not required by shared containers.
+					if pod.Spec.Resources != nil {
+						if _, ok := pod.Spec.Resources.Requests[resourceName]; !ok {
+							continue
+						}
+					}
 					if sumOfLongRunningExclusiveMemory[resourceName] >= poolSize {
 						return fmt.Errorf("pod rejected, pod has shared init containers but no %s available for them", resourceName)
 					}
@@ -178,6 +184,12 @@ func (p *staticPolicy) validatePodScopeResources(logger klog.Logger, pod *v1.Pod
 	// fully consumed by sidecars and main containers with exclusive resources.
 	if hasSharedLongRunningContainers {
 		for resourceName, totalPodResource := range podTotalMemory {
+			// Container-only hugepage requests are not required by shared containers.
+			if pod.Spec.Resources != nil {
+				if _, ok := pod.Spec.Resources.Requests[resourceName]; !ok {
+					continue
+				}
+			}
 			if sumOfLongRunningExclusiveMemory[resourceName] >= totalPodResource {
 				return fmt.Errorf("pod rejected, sum of exclusive container %s requests equals pod budget, leaving no memory for shared containers", resourceName)
 			}
@@ -286,6 +298,9 @@ func (p *staticPolicy) AllocatePod(logger klog.Logger, s state.State, pod *v1.Po
 		// minus what's already taken by sidecars.
 		runnablePool := make(map[v1.ResourceName]uint64)
 		for resourceName, total := range podTotalMemory {
+			if sidecarMemory[resourceName] > total {
+				return fmt.Errorf("[memorymanager] sidecar %s request (%d) exceeds pod budget (%d)", resourceName, sidecarMemory[resourceName], total)
+			}
 			runnablePool[resourceName] = total - sidecarMemory[resourceName]
 		}
 
@@ -338,6 +353,9 @@ func (p *staticPolicy) AllocatePod(logger klog.Logger, s state.State, pod *v1.Po
 	// This is the total pod budget minus what all sidecars are using.
 	appContainerPool := make(map[v1.ResourceName]uint64)
 	for resourceName, total := range podTotalMemory {
+		if sidecarMemory[resourceName] > total {
+			return fmt.Errorf("[memorymanager] sidecar %s request (%d) exceeds pod budget (%d)", resourceName, sidecarMemory[resourceName], total)
+		}
 		appContainerPool[resourceName] = total - sidecarMemory[resourceName]
 	}
 
@@ -359,6 +377,9 @@ func (p *staticPolicy) AllocatePod(logger klog.Logger, s state.State, pod *v1.Po
 		blocks := []state.Block{}
 		for resourceName, req := range reqs {
 			if req > 0 {
+				if req > appContainerPool[resourceName] {
+					return fmt.Errorf("[memorymanager] container %q %s request (%d) exceeds remaining pod budget (%d)", c.Name, resourceName, req, appContainerPool[resourceName])
+				}
 				blocks = append(blocks, state.Block{
 					NUMAAffinity: maskBits,
 					Size:         req,
@@ -761,7 +782,8 @@ func regenerateHints(logger klog.Logger, machineState state.NUMANodeMap, pod *v1
 }
 
 func getPodRequestedResources(logger klog.Logger, pod *v1.Pod) (map[v1.ResourceName]uint64, error) {
-	// If pod-level resources are set, use them directly.
+	// If pod-level resources are set, use them directly and supplement with
+	// container-level hugepage requests not specified at pod level.
 	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) {
 		requestedResources := make(map[v1.ResourceName]uint64)
 		for resourceName, quantity := range pod.Spec.Resources.Requests {
@@ -777,16 +799,54 @@ func getPodRequestedResources(logger klog.Logger, pod *v1.Pod) (map[v1.ResourceN
 			}
 			requestedResources[resourceName] = uint64(requestedSize)
 		}
+
+		containerHugePages, err := aggregateContainerRequestedResources(logger, pod, true)
+		if err != nil {
+			return nil, err
+		}
+		for resourceName, qty := range containerHugePages {
+			if _, exists := pod.Spec.Resources.Requests[resourceName]; !exists && qty > 0 {
+				requestedResources[resourceName] = qty
+			}
+		}
 		return requestedResources, nil
 	}
 
-	// Maximun resources requested by init containers at any given time.
+	return aggregateContainerRequestedResources(logger, pod, false)
+}
+
+func getContainerHugePageRequests(container *v1.Container) (map[v1.ResourceName]uint64, error) {
+	requestedResources := map[v1.ResourceName]uint64{}
+	for resourceName, quantity := range container.Resources.Requests {
+		if !corehelper.IsHugePageResourceName(resourceName) {
+			continue
+		}
+		requestedSize, succeed := quantity.AsInt64()
+		if !succeed {
+			return nil, fmt.Errorf("[memorymanager] failed to represent quantity as int64")
+		}
+		if requestedSize <= 0 {
+			continue
+		}
+		requestedResources[resourceName] = uint64(requestedSize)
+	}
+	return requestedResources, nil
+}
+
+func aggregateContainerRequestedResources(logger klog.Logger, pod *v1.Pod, hugePagesOnly bool) (map[v1.ResourceName]uint64, error) {
+	getReqs := func(ctr *v1.Container) (map[v1.ResourceName]uint64, error) {
+		if hugePagesOnly {
+			return getContainerHugePageRequests(ctr)
+		}
+		return getContainerRequestedResources(logger, pod, ctr)
+	}
+
+	// Maximum resources requested by init containers at any given time.
 	reqRsrcsByInitCtrs := make(map[v1.ResourceName]uint64)
 	// Total resources requested by restartable init containers.
 	reqRsrcsByRestartableInitCtrs := make(map[v1.ResourceName]uint64)
 	for _, ctr := range pod.Spec.InitContainers {
-		reqRsrcs, err := getContainerRequestedResources(logger, pod, &ctr)
-
+		reqRsrcs, err := getReqs(&ctr)
 		if err != nil {
 			return nil, err
 		}
@@ -807,8 +867,7 @@ func getPodRequestedResources(logger klog.Logger, pod *v1.Pod) (map[v1.ResourceN
 
 	reqRsrcsByAppCtrs := make(map[v1.ResourceName]uint64)
 	for _, ctr := range pod.Spec.Containers {
-		reqRsrcs, err := getContainerRequestedResources(logger, pod, &ctr)
-
+		reqRsrcs, err := getReqs(&ctr)
 		if err != nil {
 			return nil, err
 		}
@@ -1007,12 +1066,13 @@ func (p *staticPolicy) calculateHints(machineState state.NUMANodeMap, pod *v1.Po
 				if _, ok := totalFreeSize[resourceName]; !ok {
 					totalFreeSize[resourceName] = 0
 				}
-				totalFreeSize[resourceName] += machineState[nodeID].MemoryMap[resourceName].Free
-
 				if _, ok := totalAllocatableSize[resourceName]; !ok {
 					totalAllocatableSize[resourceName] = 0
 				}
-				totalAllocatableSize[resourceName] += machineState[nodeID].MemoryMap[resourceName].Allocatable
+				if memTable, ok := machineState[nodeID].MemoryMap[resourceName]; ok && memTable != nil {
+					totalFreeSize[resourceName] += memTable.Free
+					totalAllocatableSize[resourceName] += memTable.Allocatable
+				}
 			}
 		}
 
