@@ -26,6 +26,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	resourcehelper "k8s.io/component-helpers/resource"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
@@ -580,6 +581,19 @@ func podLocalVolumeUsage(volumeNames []string, podStats statsapi.PodStats) v1.Re
 		v1.ResourceEphemeralStorage: disk,
 		resourceInodes:              inodes,
 	}
+}
+
+// diskUsagePerPodLocalVolume returns the disk usage for each named local volume present in podStats.
+func diskUsagePerPodLocalVolume(volumeNames []string, podStats statsapi.PodStats) map[string]resource.Quantity {
+	allowed := sets.New(volumeNames...)
+	usage := make(map[string]resource.Quantity, len(allowed))
+	for i := range podStats.VolumeStats {
+		name := podStats.VolumeStats[i].Name
+		if allowed.Has(name) {
+			usage[name] = *diskUsage(&podStats.VolumeStats[i].FsStats)
+		}
+	}
+	return usage
 }
 
 // podDiskUsage aggregates pod disk usage and inode consumption for the specified stats to measure.
@@ -1267,6 +1281,10 @@ func evictionMessage(resourceToReclaim v1.ResourceName, pod *v1.Pod, stats stats
 	// they will always be blamed for resource overuse when an eviction occurs.
 	// That’s why only regular, init and restartable init containers are considered
 	// for the eviction message.
+	var podLocalVolumeDiskUsages map[string]resource.Quantity
+	if resourceToReclaim == v1.ResourceEphemeralStorage {
+		podLocalVolumeDiskUsages = diskUsagePerPodLocalVolume(localVolumeNames(pod), podStats)
+	}
 	for _, containerStats := range podStats.Containers {
 		for container := range podutil.ContainerIter(&pod.Spec, podutil.InitContainers|podutil.Containers) {
 			if container.Name == containerStats.Name {
@@ -1282,6 +1300,21 @@ func evictionMessage(resourceToReclaim v1.ResourceName, pod *v1.Pod, stats stats
 				case v1.ResourceEphemeralStorage:
 					if containerStats.Rootfs != nil && containerStats.Rootfs.UsedBytes != nil && containerStats.Logs != nil && containerStats.Logs.UsedBytes != nil {
 						usage = resource.NewQuantity(int64(*containerStats.Rootfs.UsedBytes+*containerStats.Logs.UsedBytes), resource.BinarySI)
+					}
+					if len(podLocalVolumeDiskUsages) > 0 {
+						seenVolumes := sets.New[string]()
+						for _, volumeMount := range container.VolumeMounts {
+							if seenVolumes.Has(volumeMount.Name) {
+								continue
+							}
+							if localVolumeUsage, found := podLocalVolumeDiskUsages[volumeMount.Name]; found {
+								seenVolumes.Insert(volumeMount.Name)
+								if usage == nil {
+									usage = resource.NewQuantity(0, resource.BinarySI)
+								}
+								usage.Add(localVolumeUsage)
+							}
+						}
 					}
 				case v1.ResourceMemory:
 					if containerStats.Memory != nil && containerStats.Memory.WorkingSetBytes != nil {
