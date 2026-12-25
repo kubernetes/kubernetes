@@ -1887,7 +1887,8 @@ var _ = SIGDescribe("CPU Manager with InPlacePodVerticalScalingExclusiveCPUs ena
 
 	// The resize of exclusive CPUs is admitted as a transaction: the CPU manager allocates the CPUs of the
 	// resize on a scratch state, and commits them only once the resize is admitted and its allocation is
-	// persisted. A rejected resize must leave the CPUs of the pod and the shared pool as they were before it.
+	// persisted. A rejected resize must leave the CPUs of the pod and the shared pool as they were before it, and
+	// a kubelet restart must keep the CPUs of the allocated resources of the pod.
 	ginkgo.When("admitting a resize of exclusive CPUs as a transaction", ginkgo.Label("resize admission transaction", "exclusive-cpus"), func() {
 		ginkgo.DescribeTable("", func(ctx context.Context, resizedCPUCount int, expectedDeferred bool) {
 			// The CPU manager reserves the kube-reserved CPU rounded up to whole CPUs, and which CPUs it
@@ -2049,6 +2050,293 @@ var _ = SIGDescribe("CPU Manager with InPlacePodVerticalScalingExclusiveCPUs ena
 			ginkgo.Entry("should keep the CPUs as before a resize deferred for the node allocatable CPU after the CPU manager allocated CPUs for it", 4, true),
 			ginkgo.Entry("should resize the CPUs when the node allocatable CPU left fits the resize", 3, false),
 		)
+
+		// Each case creates a test pod, leaves a given number of CPUs free for exclusive allocation, and resizes the
+		// test pod. The CPUs of the pods are checked from their cgroups only. At the end a new pod requests all the
+		// CPUs left free, which it gets only if the resize attempt leaked none of them.
+		ginkgo.DescribeTable("", func(ctx context.Context, tc resizeTransactionTestCase) {
+			reservedCPUs = cpuset.New(0)
+			podClient := e2epod.PodClientNS(f, f.Namespace.Name)
+			createCPUCounts := containerCPUCounts(tc.CreateInfo)
+			skipIfAllocatableCPUsLessThan(getLocalNode(ctx, f), max(totalCPUCount(createCPUCounts), totalCPUCount(containerCPUCounts(tc.ResizeInfo))))
+
+			updateKubeletConfigIfNeeded(ctx, f, configureCPUManagerInKubelet(oldCfg, &cpuManagerKubeletArguments{
+				policyName:         string(cpumanager.PolicyStatic),
+				reservedSystemCPUs: reservedCPUs,
+				enableInPlacePodVerticalScalingExclusiveCPUs: true,
+				topologyManagerPolicy:                        "none",
+			}))
+			ginkgo.By("waiting for the node allocatable CPU to account for the reserved CPUs")
+			gomega.Eventually(ctx, func(g gomega.Gomega) {
+				node := getLocalNode(ctx, f)
+				capacity := node.Status.Capacity[v1.ResourceCPU]
+				allocatable := node.Status.Allocatable[v1.ResourceCPU]
+				g.Expect(allocatable.MilliValue()).To(gomega.Equal(capacity.MilliValue() - int64(reservedCPUs.Size())*1000))
+			}).WithTimeout(time.Minute).WithPolling(f.Timeouts.Poll).Should(gomega.Succeed())
+
+			allocatableMemory := getLocalNode(ctx, f).Status.Allocatable[v1.ResourceMemory]
+			resizedMemory := totalMemory(tc.ResizeInfo)
+			// The API server rejects a resize beyond the node allocatable memory.
+			if allocatableMemory.Cmp(resizedMemory) < 0 {
+				e2eskipper.Skipf("Skipping test: %s of node allocatable memory, the resized pod needs %s", allocatableMemory.String(), resizedMemory.String())
+			}
+			if tc.HasMemFiller {
+				// The memory filler pod leaves memoryLeftByFiller of the node allocatable memory to the other pods,
+				// so a resize of the test pod beyond it is deferred.
+				fillerMemory := allocatableMemory
+				fillerMemory.Sub(resource.MustParse(memoryLeftByFiller))
+				ginkgo.By(fmt.Sprintf("creating a burstable pod requesting %s of the %s allocatable memory", fillerMemory.String(), allocatableMemory.String()))
+				memoryFillerPod := makeCPUManagerBEPod("memory-filler-pod", []ctnAttribute{
+					{
+						ctnName:    "memory-filler-container",
+						ctnCommand: "sleep 1d",
+					},
+				})
+				memoryFillerPod.Spec.Containers[0].Resources.Requests = v1.ResourceList{
+					v1.ResourceMemory: fillerMemory,
+				}
+				createPodSync(ctx, memoryFillerPod)
+			}
+
+			// The best-effort pod uses no exclusive CPUs, its container runs on the shared pool. It's used for verifying shared pool in the test.
+			ginkgo.By("creating a best-effort pod running on the shared CPU pool")
+			sharedPoolPod := createPodSync(ctx, makeCPUManagerBEPod("shared-pool-pod", []ctnAttribute{
+				{
+					ctnName:    sharedPoolContainerName,
+					ctnCommand: "sleep 1d",
+				},
+			}))
+
+			ginkgo.By("creating the test pod")
+			testPod := podresize.MakePodWithResizableContainers(f.Namespace.Name, "testpod", strconv.Itoa(time.Now().Nanosecond()), tc.CreateInfo, nil)
+			testPod = e2epod.MustMixinRestrictedPodSecurity(testPod)
+			testPod = createPodSync(ctx, testPod)
+			podresize.VerifyPodResources(testPod, tc.CreateInfo, nil)
+
+			checkEnv := resizeCheckEnv{
+				f:             f,
+				testPod:       testPod,
+				sharedPoolPod: sharedPoolPod,
+				reservedCPUs:  reservedCPUs,
+			}
+			ginkgo.By("verifying the cpusets of the test pod")
+			cpuState := checkAllocatedCPUsForResize(ctx, checkEnv, nil, containerCPUInfos(tc.CreateInfo, createCPUCounts))
+
+			// The shared pool holds the reserved CPUs and the CPUs free for exclusive allocation.
+			freeCPUs := func() (cpuset.CPUSet, error) {
+				sharedCPUs, err := getContainerAllowedCPUs(sharedPoolPod, sharedPoolContainerName, false)
+				if err != nil {
+					return cpuset.New(), err
+				}
+				return sharedCPUs.Difference(reservedCPUs), nil
+			}
+
+			free, err := freeCPUs()
+			framework.ExpectNoError(err, "failed to get the CPUs of the shared pool")
+			blockerCPUCount := free.Size() - tc.LeaveFreeCPUs
+			if blockerCPUCount < 0 {
+				e2eskipper.Skipf("Skipping test: %d CPUs %s free for exclusive allocation, the test needs at least %d", free.Size(), free, tc.LeaveFreeCPUs)
+			}
+			if blockerCPUCount > 0 {
+				ginkgo.By(fmt.Sprintf("creating a guaranteed pod taking %d of the free CPUs %s, to leave %d of them free", blockerCPUCount, free, tc.LeaveFreeCPUs))
+				blockerPod := createPodSync(ctx, makeCPUManagerPod("blocker-pod", []ctnAttribute{
+					{
+						ctnName:    "blocker-container",
+						cpuRequest: strconv.Itoa(blockerCPUCount),
+						cpuLimit:   strconv.Itoa(blockerCPUCount),
+					},
+				}))
+				ginkgo.By("verifying the cpusets of the blocker pod")
+				checkAllocatedCPUsForResize(ctx, resizeCheckEnv{
+					f:             f,
+					testPod:       blockerPod,
+					sharedPoolPod: sharedPoolPod,
+					reservedCPUs:  reservedCPUs,
+				}, nil, []containerCPUInfo{
+					{
+						Name:     "blocker-container",
+						cpuCount: blockerCPUCount,
+					},
+				})
+				free, err = freeCPUs()
+				framework.ExpectNoError(err, "failed to get the CPUs of the shared pool")
+				gomega.Expect(free.Size()).To(gomega.Equal(tc.LeaveFreeCPUs), "the blocker pod must leave %d CPUs free for exclusive allocation, got %s", tc.LeaveFreeCPUs, free)
+			}
+
+			// expectResizeResult waits for the result of the resize of the test pod to the desired containers.
+			expectResizeResult := func(ctx context.Context, result expectedResizeResult, desired []podresize.ResizableContainerInfo) {
+				ginkgo.GinkgoHelper()
+				switch result.Outcome {
+				case resizeOK:
+					ginkgo.By("waiting for the resize to be complete and the pod to become ready")
+					resizedPod := podresize.WaitForPodResizeActuation(ctx, f, podClient, testPod, nil)
+					podresize.VerifyPodResources(resizedPod, desired, nil)
+				case resizeDeferred, resizeInfeasible:
+					ginkgo.By(fmt.Sprintf("waiting for the resize to be %s", result.Outcome))
+					if result.Outcome == resizeDeferred {
+						WaitForPodResizeDeferred(ctx, f, testPod)
+					} else {
+						WaitForPodResizeInfeasible(ctx, f, testPod)
+					}
+					pod, err := podClient.Get(ctx, testPod.Name, metav1.GetOptions{})
+					framework.ExpectNoError(err, "failed to get the test pod")
+					gomega.Expect(pod).To(HaveStatusConditionsMatchingRegex(string(result.Outcome) + ".*" + result.MessageRegex))
+				default:
+					framework.Failf("unexpected resize outcome %q", result.Outcome)
+				}
+			}
+
+			ginkgo.By("resizing the test pod")
+			_, err = podClient.Patch(ctx, testPod.Name, apimachinerytypes.StrategicMergePatchType,
+				podresize.MakeResizePatch(tc.CreateInfo, tc.ResizeInfo, nil, nil), metav1.PatchOptions{}, "resize")
+			framework.ExpectNoError(err, "failed to patch the test pod for resize")
+			expectResizeResult(ctx, tc.ExpectedResizeResult, tc.ResizeInfo)
+
+			ginkgo.By("verifying the cpusets of the test pod after the resize attempt")
+			cpuState = checkAllocatedCPUsForResize(ctx, checkEnv, cpuState, containerCPUInfos(tc.CreateInfo, tc.ExpectedResizeResult.CPUCounts))
+
+			finalInfo, finalResult := tc.ResizeInfo, tc.ExpectedResizeResult
+			if tc.RevertResize {
+				ginkgo.By("reverting the resize")
+				_, err = podClient.Patch(ctx, testPod.Name, apimachinerytypes.StrategicMergePatchType,
+					podresize.MakeResizePatch(tc.ResizeInfo, tc.CreateInfo, nil, nil), metav1.PatchOptions{}, "resize")
+				framework.ExpectNoError(err, "failed to patch the test pod to revert the resize")
+				finalInfo = tc.CreateInfo
+				finalResult = expectedResizeResult{
+					Outcome:   resizeOK,
+					CPUCounts: createCPUCounts,
+				}
+				expectResizeResult(ctx, finalResult, finalInfo)
+			}
+
+			if tc.KubeletRestart {
+				restartKubeletWithRunningPod(ctx, f, testPod)
+				expectResizeResult(ctx, finalResult, finalInfo)
+			}
+
+			ginkgo.By("verifying the cpusets of the test pod after the revert or the kubelet restart")
+			cpuState = checkAllocatedCPUsForResize(ctx, checkEnv, cpuState, containerCPUInfos(tc.CreateInfo, finalResult.CPUCounts))
+
+			expectedFreeCPUCount := tc.LeaveFreeCPUs - (totalCPUCount(finalResult.CPUCounts) - totalCPUCount(createCPUCounts))
+			ginkgo.By(fmt.Sprintf("verifying %d CPUs are free for exclusive allocation", expectedFreeCPUCount))
+			// CPUManagerReconcilePeriod is set to 1 second during tests,
+			// to reduce flakiness this check includes a 5 second timeout.
+			gomega.Eventually(ctx, func(g gomega.Gomega) {
+				free, err = freeCPUs()
+				g.Expect(err).To(gomega.Succeed(), "failed to get the CPUs of the shared pool")
+				g.Expect(free.Size()).To(gomega.Equal(expectedFreeCPUCount), "unexpected CPUs %s free for exclusive allocation", free)
+			}).WithTimeout(5 * time.Second).WithPolling(f.Timeouts.Poll).Should(gomega.Succeed())
+			if expectedFreeCPUCount == 0 {
+				return
+			}
+
+			ginkgo.By(fmt.Sprintf("creating a guaranteed pod requesting all the free CPUs %s", free))
+			freeCPUsPod := createPodSync(ctx, makeCPUManagerPod("free-cpus-pod", []ctnAttribute{
+				{
+					ctnName:    "free-cpus-container",
+					cpuRequest: strconv.Itoa(expectedFreeCPUCount),
+					cpuLimit:   strconv.Itoa(expectedFreeCPUCount),
+				},
+			}))
+			ginkgo.By("verifying the cpusets of the pod requesting all the free CPUs")
+			checkAllocatedCPUsForResize(ctx, resizeCheckEnv{
+				f:             f,
+				testPod:       freeCPUsPod,
+				sharedPoolPod: sharedPoolPod,
+				reservedCPUs:  reservedCPUs,
+			}, nil, []containerCPUInfo{
+				{
+					Name:     "free-cpus-container",
+					cpuCount: expectedFreeCPUCount,
+				},
+			})
+
+			ginkgo.By("verifying the test pod keeps its CPUs")
+			checkAllocatedCPUsForResize(ctx, checkEnv, cpuState, containerCPUInfos(tc.CreateInfo, finalResult.CPUCounts))
+		},
+			ginkgo.Entry("should keep the CPUs as before a resize deferred after the CPU manager allocated CPUs for it", resizeTransactionTestCase{
+				CreateInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "2000m", "200Mi"),
+				},
+				// The CPU manager allocates the CPU of the resize, but the resized memory doesn't fit the memory
+				// the memory filler pod leaves.
+				ResizeInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "3000m", "2Gi"),
+				},
+				HasMemFiller:  true,
+				LeaveFreeCPUs: 1,
+				ExpectedResizeResult: expectedResizeResult{
+					Outcome:      resizeDeferred,
+					MessageRegex: "Node didn't have enough resource: memory",
+					CPUCounts:    map[string]int{"gu-container-1": 2},
+				},
+			}),
+			ginkgo.Entry("should keep the CPUs of the first container as before a resize rejected for the second container", resizeTransactionTestCase{
+				CreateInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "1000m", "200Mi"),
+					guaranteedContainerInfo("gu-container-2", "1000m", "200Mi"),
+				},
+				// The CPU manager allocates the CPU the first container needs, but not the 2 CPUs the second one needs.
+				ResizeInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "2000m", "200Mi"),
+					guaranteedContainerInfo("gu-container-2", "3000m", "200Mi"),
+				},
+				LeaveFreeCPUs: 2,
+				ExpectedResizeResult: expectedResizeResult{
+					Outcome:      resizeInfeasible,
+					MessageRegex: "Unable to resize container exclusively allocated pool.*containerName = gu-container-2",
+					CPUCounts:    map[string]int{"gu-container-1": 1, "gu-container-2": 1},
+				},
+			}),
+			ginkgo.Entry("should leave nothing of a rejected resize when the resize is reverted", resizeTransactionTestCase{
+				CreateInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "1000m", "200Mi"),
+					guaranteedContainerInfo("gu-container-2", "1000m", "200Mi"),
+				},
+				ResizeInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "2000m", "200Mi"),
+					guaranteedContainerInfo("gu-container-2", "3000m", "200Mi"),
+				},
+				LeaveFreeCPUs: 2,
+				RevertResize:  true,
+				ExpectedResizeResult: expectedResizeResult{
+					Outcome:      resizeInfeasible,
+					MessageRegex: "Unable to resize container exclusively allocated pool.*containerName = gu-container-2",
+					CPUCounts:    map[string]int{"gu-container-1": 1, "gu-container-2": 1},
+				},
+			}),
+			ginkgo.Entry("should admit the pod again with its original CPUs after a kubelet restart following a rejected resize", resizeTransactionTestCase{
+				CreateInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "1000m", "200Mi"),
+					guaranteedContainerInfo("gu-container-2", "1000m", "200Mi"),
+				},
+				ResizeInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "2000m", "200Mi"),
+					guaranteedContainerInfo("gu-container-2", "3000m", "200Mi"),
+				},
+				LeaveFreeCPUs:  2,
+				KubeletRestart: true,
+				ExpectedResizeResult: expectedResizeResult{
+					Outcome:      resizeInfeasible,
+					MessageRegex: "Unable to resize container exclusively allocated pool.*containerName = gu-container-2",
+					CPUCounts:    map[string]int{"gu-container-1": 1, "gu-container-2": 1},
+				},
+			}),
+			ginkgo.Entry("should keep the resized CPUs after a kubelet restart following an admitted resize", resizeTransactionTestCase{
+				CreateInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "2000m", "200Mi"),
+				},
+				ResizeInfo: []podresize.ResizableContainerInfo{
+					guaranteedContainerInfo("gu-container-1", "3000m", "200Mi"),
+				},
+				LeaveFreeCPUs:  2,
+				KubeletRestart: true,
+				ExpectedResizeResult: expectedResizeResult{
+					Outcome:   resizeOK,
+					CPUCounts: map[string]int{"gu-container-1": 3},
+				},
+			}),
+		)
 	})
 })
 
@@ -2062,6 +2350,113 @@ func WaitForPodResizeInfeasible(ctx context.Context, f *framework.Framework, tes
 	framework.ExpectNoError(e2epod.WaitForPodCondition(ctx, f.ClientSet, testPod.Namespace, testPod.Name, "display pod resize status as infeasible", f.Timeouts.PodStart, func(pod *v1.Pod) (bool, error) {
 		return helpers.IsPodResizeInfeasible(pod), nil
 	}))
+}
+
+// resizeOutcome is how the kubelet handles a resize.
+type resizeOutcome string
+
+const (
+	resizeOK         resizeOutcome = "OK"
+	resizeDeferred   resizeOutcome = "Deferred"
+	resizeInfeasible resizeOutcome = "Infeasible"
+)
+
+// memoryLeftByFiller is the node allocatable memory the memory filler pod leaves to the other pods.
+const memoryLeftByFiller = "1Gi"
+
+type expectedResizeResult struct {
+	Outcome resizeOutcome
+	// MessageRegex matches the message of the condition of a deferred or an infeasible resize.
+	MessageRegex string
+	// CPUCounts are the exclusive CPU counts of the containers of the test pod after the resize attempt.
+	CPUCounts map[string]int
+}
+
+type resizeTransactionTestCase struct {
+	// CreateInfo are the containers of the test pod when it is created.
+	CreateInfo []podresize.ResizableContainerInfo
+	// ResizeInfo are the containers of the test pod the resize asks for.
+	ResizeInfo []podresize.ResizableContainerInfo
+	// HasMemFiller adds a pod requesting all the node allocatable memory but memoryLeftByFiller.
+	HasMemFiller bool
+	// LeaveFreeCPUs is the number of CPUs a blocker pod leaves free for exclusive allocation before the resize.
+	LeaveFreeCPUs int
+	// RevertResize reverts the resize to CreateInfo after its result.
+	RevertResize bool
+	// KubeletRestart restarts the kubelet after the resize, or after its revert.
+	KubeletRestart bool
+	// ExpectedResizeResult is the result of the resize to ResizeInfo.
+	ExpectedResizeResult expectedResizeResult
+}
+
+// guaranteedContainerInfo returns a container with equal requests and limits.
+func guaranteedContainerInfo(name, cpu, memory string) podresize.ResizableContainerInfo {
+	return podresize.ResizableContainerInfo{
+		Name:      name,
+		Resources: &cgroups.ContainerResources{CPUReq: cpu, CPULim: cpu, MemReq: memory, MemLim: memory},
+	}
+}
+
+// containerCPUCounts returns the exclusive CPU count of each container, from its CPU request.
+func containerCPUCounts(infos []podresize.ResizableContainerInfo) map[string]int {
+	counts := make(map[string]int, len(infos))
+	for _, info := range infos {
+		cpu := resource.MustParse(info.Resources.CPUReq)
+		counts[info.Name] = int(cpu.Value())
+	}
+	return counts
+}
+
+func totalCPUCount(counts map[string]int) int {
+	total := 0
+	for _, count := range counts {
+		total += count
+	}
+	return total
+}
+
+func totalMemory(infos []podresize.ResizableContainerInfo) resource.Quantity {
+	var total resource.Quantity
+	for _, info := range infos {
+		total.Add(resource.MustParse(info.Resources.MemReq))
+	}
+	return total
+}
+
+// containerCPUInfos returns the expected CPU counts of the containers, in the order of the containers in infos.
+func containerCPUInfos(infos []podresize.ResizableContainerInfo, counts map[string]int) []containerCPUInfo {
+	cpuInfos := make([]containerCPUInfo, 0, len(infos))
+	for _, info := range infos {
+		cpuInfos = append(cpuInfos, containerCPUInfo{
+			Name:     info.Name,
+			cpuCount: counts[info.Name],
+		})
+	}
+	return cpuInfos
+}
+
+// restartKubeletWithRunningPod restarts the kubelet, and checks that the pod is admitted again and keeps running
+// without restarting its containers.
+func restartKubeletWithRunningPod(ctx context.Context, f *framework.Framework, pod *v1.Pod) {
+	ginkgo.GinkgoHelper()
+	ginkgo.By("restarting the kubelet")
+	startKubelet := mustStopKubelet(ctx, f)
+	startKubelet(ctx)
+
+	ginkgo.By("verifying the pod is not rejected during re-admission and keeps running after kubelet restart")
+	gomega.Consistently(ctx, func(ctx context.Context) (v1.PodPhase, error) {
+		p, err := e2epod.NewPodClient(f).Get(ctx, pod.Name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return p.Status.Phase, nil
+	}).WithTimeout(30*time.Second).WithPolling(f.Timeouts.Poll).Should(gomega.Equal(v1.PodRunning), "pod should stay running after kubelet restart, not be rejected during re-admission")
+
+	restartedPod, err := e2epod.NewPodClient(f).Get(ctx, pod.Name, metav1.GetOptions{})
+	framework.ExpectNoError(err, "failed to get pod after kubelet restart")
+	for _, status := range restartedPod.Status.ContainerStatuses {
+		gomega.Expect(status.RestartCount).To(gomega.BeZero(), "container %s must not restart", status.Name)
+	}
 }
 
 func HaveStatusConditionsMatchingRegex(expr string) types.GomegaMatcher {
