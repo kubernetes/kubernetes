@@ -55,6 +55,8 @@ type PodValidationOptions struct {
 	// Indicates whether InPlacePodVerticalScalingMemoryBackedVolumes feature is enabled
 	// or disabled.
 	InPlacePodVerticalScalingMemoryBackedVolumesEnabled bool
+	// Indicates whether WindowsInPlacePodResize feature is enabled or disabled.
+	WindowsInPlacePodResizeEnabled bool
 	// Indicates whether DynamicContainers feature is enabled or disabled.
 	DynamicContainersEnabled bool
 	// Indicates whether DynamicNodeLocalEphemeralVolumes feature is enabled or disabled.
@@ -212,6 +214,7 @@ func GetValidationOptionsFromPodSpecAndMeta(podSpec, oldPodSpec *core.PodSpec, p
 		AllowMatchLabelKeysInPodTopologySpreadSelectorMerge: utilfeature.DefaultFeatureGate.Enabled(features.MatchLabelKeysInPodTopologySpreadSelectorMerge),
 		InPlacePodLevelResourcesVerticalScalingEnabled:      utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling),
 		InPlacePodVerticalScalingMemoryBackedVolumesEnabled: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes),
+		WindowsInPlacePodResizeEnabled:                      utilfeature.DefaultFeatureGate.Enabled(features.WindowsInPlacePodResize),
 		DynamicContainersEnabled:                            utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers),
 		DynamicNodeLocalEphemeralVolumesEnabled:             utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes),
 		OldPodViolatesMatchLabelKeysValidation:              false,

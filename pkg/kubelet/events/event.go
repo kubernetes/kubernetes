@@ -45,6 +45,10 @@ const (
 	// but the node cannot honor it (NoSwap, cgroup v1, or no swap controller), or
 	// when the LimitedSwap limit of the pod cgroup caps a container's limit.
 	SwapLimitNotEnforced = "SwapLimitNotEnforced"
+	// WindowsMemoryLimitApplied is emitted when a Windows container's memory limit is
+	// updated in place; the new Job object limit applies to new allocations rather
+	// than reclaiming existing pages.
+	WindowsMemoryLimitApplied = "WindowsMemoryLimitApplied"
 )
 
 // Image event reason list

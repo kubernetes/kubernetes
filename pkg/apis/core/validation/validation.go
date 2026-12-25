@@ -6684,8 +6684,8 @@ func ValidatePodResize(newPod, oldPod *core.Pod, opts PodValidationOptions) fiel
 		return field.ErrorList{field.Forbidden(field.NewPath(""), "static pods cannot be resized")}
 	}
 
-	// windows pods are not supported.
-	if oldPod.Spec.OS != nil && oldPod.Spec.OS.Name == core.Windows {
+	// windows pods require the WindowsInPlacePodResize feature gate.
+	if !opts.WindowsInPlacePodResizeEnabled && oldPod.Spec.OS != nil && oldPod.Spec.OS.Name == core.Windows {
 		return field.ErrorList{field.Forbidden(field.NewPath(""), "windows pods cannot be resized")}
 	}
 
@@ -6892,7 +6892,8 @@ func ValidatePodDynamicUpdate(newPod, oldPod *core.Pod, opts PodValidationOption
 		if _, ok := oldPod.Annotations[core.MirrorPodAnnotationKey]; ok {
 			return field.ErrorList{field.Forbidden(field.NewPath(""), "static pods cannot be resized or have containers added or removed or volumes modified")}
 		}
-		if oldPod.Spec.OS != nil && oldPod.Spec.OS.Name == core.Windows {
+		if oldPod.Spec.OS != nil && oldPod.Spec.OS.Name == core.Windows &&
+			(containersChanged || volumesChanged || !opts.WindowsInPlacePodResizeEnabled) {
 			return field.ErrorList{field.Forbidden(field.NewPath(""), "windows pods cannot be resized or have containers added or removed or volumes modified")}
 		}
 	}
