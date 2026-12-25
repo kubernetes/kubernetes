@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/kubernetes/pkg/features"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -201,6 +202,45 @@ var _ = SIGDescribe("Network Isolated Pods", feature.NetworkIsolatedPodsSupport,
 			gomega.Consistently(ctx, func(ctx context.Context) (string, error) {
 				return containerIDOf(ctx, pod.Name)
 			}).WithTimeout(30 * time.Second).WithPolling(2 * time.Second).Should(gomega.Equal(containerID))
+		})
+
+		ginkgo.It("should reject a running isolated pod when restarted with NetworkIsolatedPods disabled", func(ctx context.Context) {
+			ginkgo.By("Creating a network isolated pod")
+			pod := podClient.CreateSync(ctx, networkIsolatedPod("isolated-disable-gate"))
+
+			oldCfg, err := getCurrentKubeletConfig(ctx)
+			framework.ExpectNoError(err)
+			ginkgo.DeferCleanup(func(ctx context.Context) {
+				updateKubeletConfig(ctx, f, oldCfg, true)
+				gomega.Eventually(ctx, func(ctx context.Context) []string {
+					return getLocalNode(ctx, f).Status.DeclaredFeatures
+				}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(gomega.ContainElement(networkIsolatedPodsFeature), "node status must declare the feature again after restoring kubelet config")
+			})
+
+			ginkgo.By("Restarting the kubelet with NetworkIsolatedPods disabled")
+			newCfg := oldCfg.DeepCopy()
+			if newCfg.FeatureGates == nil {
+				newCfg.FeatureGates = map[string]bool{}
+			}
+			newCfg.FeatureGates[string(features.NetworkIsolatedPods)] = false
+			updateKubeletConfig(ctx, f, newCfg, true)
+
+			ginkgo.By("Verifying the node stops declaring the feature")
+			gomega.Eventually(ctx, func(ctx context.Context) []string {
+				return getLocalNode(ctx, f).Status.DeclaredFeatures
+			}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).ShouldNot(gomega.ContainElement(networkIsolatedPodsFeature), "node status must stop declaring the feature")
+
+			// On restart, canAdmitPod re-runs for existing pods on the node;
+			// the running isolated pod must transition to Failed instead of
+			// continuing to run with the gate disabled.
+			ginkgo.By("Verifying the running isolated pod is rejected with PodFeatureUnsupported")
+			err = e2epod.WaitForPodFailedReason(ctx, f.ClientSet, pod, lifecycle.PodFeatureUnsupported, framework.PodStartShortTimeout)
+			framework.ExpectNoError(err, "expected the running isolated pod to fail with reason %s", lifecycle.PodFeatureUnsupported)
+
+			rejected, err := podClient.Get(ctx, pod.Name, metav1.GetOptions{})
+			framework.ExpectNoError(err)
+			gomega.Expect(rejected.Status.Message).To(gomega.ContainSubstring(networkIsolatedPodsFeature), "the kubelet must name the missing feature")
+			gomega.Expect(rejected.Status.PodIP).To(gomega.BeEmpty(), "a rejected pod must not get a pod IP")
 		})
 	})
 })
