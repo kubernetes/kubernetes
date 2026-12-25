@@ -256,6 +256,67 @@ func TestApplyPatchesToConfig(t *testing.T) {
 	}
 }
 
+func TestApplyPatchesToConfigRemovesFields(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileName string
+		patch    string
+	}{
+		{
+			name:     "strategic merge patch",
+			fileName: "kubeletconfiguration.yaml",
+			patch: "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\n" +
+				"healthzBindAddress: null\nhealthzPort: null\n",
+		},
+		{
+			name:     "json patch",
+			fileName: "kubeletconfiguration+json.yaml",
+			patch: "[\n" +
+				"  {\"op\": \"remove\", \"path\": \"/healthzBindAddress\"},\n" +
+				"  {\"op\": \"remove\", \"path\": \"/healthzPort\"}\n" +
+				"]\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			kc := &kubeletconfig.KubeletConfiguration{
+				HealthzBindAddress: "foobar",
+				HealthzPort:        ptr.To[int32](1234),
+			}
+			cfg := &kubeadmapi.ClusterConfiguration{
+				ComponentConfigs: kubeadmapi.ComponentConfigMap{},
+			}
+			componentconfigs.Default(cfg, &kubeadmapi.APIEndpoint{}, &kubeadmapi.NodeRegistrationOptions{})
+			cfg.ComponentConfigs[componentconfigs.KubeletGroup].Set(kc)
+			cfg.ComponentConfigs[componentconfigs.KubeletGroup].SetUserSupplied(true)
+
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tc.fileName), []byte(tc.patch), 0644); err != nil {
+				t.Fatalf("could not write patch file: %v", err)
+			}
+
+			if err := ApplyPatchesToConfig(cfg, dir); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			newTyped, ok := cfg.ComponentConfigs[componentconfigs.KubeletGroup].Get().(*kubeletconfig.KubeletConfiguration)
+			if !ok {
+				t.Fatal("could not cast kubelet config")
+			}
+			if newTyped.HealthzBindAddress != "" {
+				t.Fatalf("expected empty healthzBindAddress, got: %s", newTyped.HealthzBindAddress)
+			}
+			if newTyped.HealthzPort != nil {
+				t.Fatalf("expected nil healthzPort, got: %d", *newTyped.HealthzPort)
+			}
+			if !cfg.ComponentConfigs[componentconfigs.KubeletGroup].IsUserSupplied() {
+				t.Fatal("expected userSupplied to be preserved")
+			}
+		})
+	}
+}
+
 type mutatingComponentConfig struct {
 	value string
 }

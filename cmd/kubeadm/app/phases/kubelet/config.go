@@ -114,9 +114,15 @@ func ApplyPatchesToConfig(cfg *kubeadmapi.ClusterConfiguration, patchesDir strin
 	if err != nil {
 		return err
 	}
-	if err := kubeletCfg.Unmarshal(gvkmap); err != nil {
+
+	// Decode into a fresh config so fields removed by patches do not retain
+	// their previous in-memory values.
+	newKubeletCfg := kubeletCfg.DeepCopy()
+	newKubeletCfg.Set(&kubeletconfig.KubeletConfiguration{})
+	if err := newKubeletCfg.Unmarshal(gvkmap); err != nil {
 		return err
 	}
+	cfg.ComponentConfigs[componentconfigs.KubeletGroup] = newKubeletCfg
 
 	return nil
 }
