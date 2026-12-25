@@ -1929,18 +1929,16 @@ var CoreResourceEnqueueTestCases = []*CoreResourceEnqueueTestCase{
 		WantRequeuedPods: sets.New("pod1"),
 	},
 	{
-		Name:          "Pod rejected with node by the VolumeBinding plugin is requeued when the CSIDriver's StorageCapacity gets disabled",
+		Name:          "VolumeBinding requeues a Pod when its PVC's provisioner disables storage capacity tracking",
 		EnablePlugins: []string{names.VolumeBinding},
-		InitialNodes:  []*v1.Node{st.MakeNode().Name("fake-node").Label("node", "fake-node").Obj()},
-		InitialPVs: []*v1.PersistentVolume{
-			st.MakePersistentVolume().Name("pv1").
-				AccessModes([]v1.PersistentVolumeAccessMode{v1.ReadWriteMany}).
-				Capacity(v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Mi")}).
-				HostPathVolumeSource(&v1.HostPathVolumeSource{Path: "/tmp", Type: ptr.To(v1.HostPathDirectoryOrCreate)}).
-				Obj()},
+		InitialNodes:  []*v1.Node{st.MakeNode().Name("fake-node").Obj()},
+		InitialStorageClasses: []*storagev1.StorageClass{
+			st.MakeStorageClass().Name("sc1").Provisioner("csidriver").VolumeBindingMode(storagev1.VolumeBindingWaitForFirstConsumer).Obj(),
+		},
 		InitialPVCs: []*v1.PersistentVolumeClaim{
 			st.MakePersistentVolumeClaim().
 				Name("pvc1").
+				StorageClassName(new("sc1")).
 				AccessModes([]v1.PersistentVolumeAccessMode{v1.ReadWriteMany}).
 				Resources(v1.VolumeResourceRequirements{Requests: v1.ResourceList{v1.ResourceStorage: resource.MustParse("1Mi")}}).
 				Obj(),
@@ -1949,16 +1947,8 @@ var CoreResourceEnqueueTestCases = []*CoreResourceEnqueueTestCase{
 			st.MakeCSIDriver().Name("csidriver").StorageCapacity(ptr.To(true)).Obj(),
 		},
 		Pods: []*v1.Pod{
-			st.MakePod().Name("pod1").Container("image").PVC("pvc1").Volume(
-				v1.Volume{
-					Name: "volume",
-					VolumeSource: v1.VolumeSource{
-						CSI: &v1.CSIVolumeSource{
-							Driver: "csidriver",
-						},
-					},
-				},
-			).Obj(),
+			// No CSIStorageCapacity has been published for sc1.
+			st.MakePod().Name("pod1").Container("image").PVC("pvc1").Obj(),
 		},
 		TriggerFn: func(testCtx *schedulerutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
 			// When updating CSIDrivers by using MakeCSIDriver, an error occurs because the resourceVersion is not specified. Therefore, the actual CSIDrivers is retrieved.
