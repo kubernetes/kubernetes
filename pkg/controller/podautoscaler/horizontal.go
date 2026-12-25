@@ -76,6 +76,18 @@ var (
 	horizontalGroupResource = autoscalingv2.Resource("horizontalpodautoscalers")
 )
 
+// hpaHistory holds what the controller remembers about an HPA between syncs.
+type hpaHistory struct {
+	// uid is the UID of the HPA object that this history belongs to. An HPA
+	// recreated with the same namespace and name must not inherit it.
+	uid types.UID
+	// Latest unstabilized recommendations.
+	recommendations []timestampedRecommendation
+	// Latest scale events.
+	scaleUpEvents   []timestampedScaleEvent
+	scaleDownEvents []timestampedScaleEvent
+}
+
 type timestampedRecommendation struct {
 	recommendation int32
 	timestamp      time.Time
@@ -116,15 +128,9 @@ type HorizontalController struct {
 	// Controllers that need to be synced
 	queue workqueue.TypedRateLimitingInterface[string]
 
-	// Latest unstabilized recommendations for each autoscaler.
-	recommendations     map[string][]timestampedRecommendation
-	recommendationsLock sync.Mutex
-
-	// Latest autoscaler events
-	scaleUpEvents       map[string][]timestampedScaleEvent
-	scaleUpEventsLock   sync.RWMutex
-	scaleDownEvents     map[string][]timestampedScaleEvent
-	scaleDownEventsLock sync.RWMutex
+	// Recommendations and scale events of each autoscaler, keyed by namespace/name.
+	histories   map[string]*hpaHistory
+	historyLock sync.Mutex
 
 	// this tracks HPAs and their selectors. The exact
 	// implementation is selected by the HPAOptimizedSelectorStore feature gate.
@@ -179,14 +185,9 @@ func NewHorizontalController(
 				Name:   "horizontalpodautoscaler",
 			},
 		),
-		mapper:              mapper,
-		recommendations:     map[string][]timestampedRecommendation{},
-		recommendationsLock: sync.Mutex{},
-		scaleUpEvents:       map[string][]timestampedScaleEvent{},
-		scaleUpEventsLock:   sync.RWMutex{},
-		scaleDownEvents:     map[string][]timestampedScaleEvent{},
-		scaleDownEventsLock: sync.RWMutex{},
-		consistencyStore:    consistencyStore,
+		mapper:           mapper,
+		histories:        map[string]*hpaHistory{},
+		consistencyStore: consistencyStore,
 	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.HPAOptimizedSelectorStore) {
@@ -573,17 +574,9 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 		a.consistencyStore.Clear(hpaNamespacedName, "")
 		logger.Info("Horizontal Pod Autoscaler has been deleted", "HPA", klog.KRef(namespace, name))
 
-		a.recommendationsLock.Lock()
-		delete(a.recommendations, key)
-		a.recommendationsLock.Unlock()
-
-		a.scaleUpEventsLock.Lock()
-		delete(a.scaleUpEvents, key)
-		a.scaleUpEventsLock.Unlock()
-
-		a.scaleDownEventsLock.Lock()
-		delete(a.scaleDownEvents, key)
-		a.scaleDownEventsLock.Unlock()
+		a.historyLock.Lock()
+		delete(a.histories, key)
+		a.historyLock.Unlock()
 
 		return true, nil
 	}
@@ -592,6 +585,17 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 	}
 
 	return false, a.reconcileAutoscaler(ctx, hpa, key)
+}
+
+// history returns the stored history for key, adding an empty one if there is none.
+// The caller must hold a.historyLock.
+func (a *HorizontalController) history(key string) *hpaHistory {
+	h, ok := a.histories[key]
+	if !ok {
+		h = &hpaHistory{}
+		a.histories[key] = h
+	}
+	return h
 }
 
 // computeStatusForObjectMetric computes the desired number of replicas for the specified metric of type ObjectMetricSourceType.
@@ -802,10 +806,11 @@ func (a *HorizontalController) computeStatusForExternalMetric(specReplicas, stat
 }
 
 func (a *HorizontalController) recordInitialRecommendation(currentReplicas int32, key string) {
-	a.recommendationsLock.Lock()
-	defer a.recommendationsLock.Unlock()
-	if a.recommendations[key] == nil {
-		a.recommendations[key] = []timestampedRecommendation{{currentReplicas, time.Now()}}
+	a.historyLock.Lock()
+	defer a.historyLock.Unlock()
+	h := a.history(key)
+	if h.recommendations == nil {
+		h.recommendations = []timestampedRecommendation{{currentReplicas, time.Now()}}
 	}
 }
 
@@ -839,6 +844,15 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 
 		a.monitor.ObserveReconciliationResult(actionLabel, errorLabel, time.Since(start))
 	}()
+
+	// A delete followed by a create between two syncs, or a delete that the informer
+	// missed, never reaches the NotFound branch of reconcileKey. Start a new history
+	// here so that a recreated HPA does not inherit the history of the deleted one.
+	a.historyLock.Lock()
+	if h, ok := a.histories[key]; !ok || h.uid != hpaShared.UID {
+		a.histories[key] = &hpaHistory{uid: hpaShared.UID}
+	}
+	a.historyLock.Unlock()
 
 	// make a copy so that we never mutate the shared informer cache (conversion can mutate the object)
 	hpa := hpaShared.DeepCopy()
@@ -1088,9 +1102,10 @@ func (a *HorizontalController) stabilizeRecommendation(key string, prenormalized
 	oldSampleIndex := 0
 	cutoff := time.Now().Add(-a.downscaleStabilisationWindow)
 
-	a.recommendationsLock.Lock()
-	defer a.recommendationsLock.Unlock()
-	for i, rec := range a.recommendations[key] {
+	a.historyLock.Lock()
+	defer a.historyLock.Unlock()
+	h := a.history(key)
+	for i, rec := range h.recommendations {
 		if rec.timestamp.Before(cutoff) {
 			foundOldSample = true
 			oldSampleIndex = i
@@ -1099,9 +1114,9 @@ func (a *HorizontalController) stabilizeRecommendation(key string, prenormalized
 		}
 	}
 	if foundOldSample {
-		a.recommendations[key][oldSampleIndex] = timestampedRecommendation{prenormalizedDesiredReplicas, time.Now()}
+		h.recommendations[oldSampleIndex] = timestampedRecommendation{prenormalizedDesiredReplicas, time.Now()}
 	} else {
-		a.recommendations[key] = append(a.recommendations[key], timestampedRecommendation{prenormalizedDesiredReplicas, time.Now()})
+		h.recommendations = append(h.recommendations, timestampedRecommendation{prenormalizedDesiredReplicas, time.Now()})
 	}
 	return maxRecommendation
 }
@@ -1212,14 +1227,15 @@ func (a *HorizontalController) storeScaleEvent(behavior *autoscalingv2.Horizonta
 	var oldSampleIndex int
 	var longestPolicyPeriod int32
 	foundOldSample := false
+	a.historyLock.Lock()
+	defer a.historyLock.Unlock()
+	h := a.history(key)
 	if newReplicas > prevReplicas {
 		longestPolicyPeriod = getLongestPolicyPeriod(behavior.ScaleUp)
 
-		a.scaleUpEventsLock.Lock()
-		defer a.scaleUpEventsLock.Unlock()
-		markScaleEventsOutdated(a.scaleUpEvents[key], longestPolicyPeriod)
+		markScaleEventsOutdated(h.scaleUpEvents, longestPolicyPeriod)
 		replicaChange := newReplicas - prevReplicas
-		for i, event := range a.scaleUpEvents[key] {
+		for i, event := range h.scaleUpEvents {
 			if event.outdated {
 				foundOldSample = true
 				oldSampleIndex = i
@@ -1227,18 +1243,16 @@ func (a *HorizontalController) storeScaleEvent(behavior *autoscalingv2.Horizonta
 		}
 		newEvent := timestampedScaleEvent{replicaChange, time.Now(), false}
 		if foundOldSample {
-			a.scaleUpEvents[key][oldSampleIndex] = newEvent
+			h.scaleUpEvents[oldSampleIndex] = newEvent
 		} else {
-			a.scaleUpEvents[key] = append(a.scaleUpEvents[key], newEvent)
+			h.scaleUpEvents = append(h.scaleUpEvents, newEvent)
 		}
 	} else {
 		longestPolicyPeriod = getLongestPolicyPeriod(behavior.ScaleDown)
 
-		a.scaleDownEventsLock.Lock()
-		defer a.scaleDownEventsLock.Unlock()
-		markScaleEventsOutdated(a.scaleDownEvents[key], longestPolicyPeriod)
+		markScaleEventsOutdated(h.scaleDownEvents, longestPolicyPeriod)
 		replicaChange := prevReplicas - newReplicas
-		for i, event := range a.scaleDownEvents[key] {
+		for i, event := range h.scaleDownEvents {
 			if event.outdated {
 				foundOldSample = true
 				oldSampleIndex = i
@@ -1246,9 +1260,9 @@ func (a *HorizontalController) storeScaleEvent(behavior *autoscalingv2.Horizonta
 		}
 		newEvent := timestampedScaleEvent{replicaChange, time.Now(), false}
 		if foundOldSample {
-			a.scaleDownEvents[key][oldSampleIndex] = newEvent
+			h.scaleDownEvents[oldSampleIndex] = newEvent
 		} else {
-			a.scaleDownEvents[key] = append(a.scaleDownEvents[key], newEvent)
+			h.scaleDownEvents = append(h.scaleDownEvents, newEvent)
 		}
 	}
 }
@@ -1271,9 +1285,10 @@ func (a *HorizontalController) stabilizeRecommendationWithBehaviors(args Normali
 	downCutoff := now.Add(-time.Second * time.Duration(downDelaySeconds))
 
 	// Calculate the upper and lower stabilization limits.
-	a.recommendationsLock.Lock()
-	defer a.recommendationsLock.Unlock()
-	for i, rec := range a.recommendations[args.Key] {
+	a.historyLock.Lock()
+	defer a.historyLock.Unlock()
+	h := a.history(args.Key)
+	for i, rec := range h.recommendations {
 		if rec.timestamp.After(upCutoff) {
 			upRecommendation = min(rec.recommendation, upRecommendation)
 		}
@@ -1297,9 +1312,9 @@ func (a *HorizontalController) stabilizeRecommendationWithBehaviors(args Normali
 
 	// Record the unstabilized recommendation.
 	if foundOldSample {
-		a.recommendations[args.Key][oldSampleIndex] = timestampedRecommendation{args.DesiredReplicas, time.Now()}
+		h.recommendations[oldSampleIndex] = timestampedRecommendation{args.DesiredReplicas, time.Now()}
 	} else {
-		a.recommendations[args.Key] = append(a.recommendations[args.Key], timestampedRecommendation{args.DesiredReplicas, time.Now()})
+		h.recommendations = append(h.recommendations, timestampedRecommendation{args.DesiredReplicas, time.Now()})
 	}
 
 	// Determine a human-friendly message.
@@ -1320,11 +1335,10 @@ func (a *HorizontalController) convertDesiredReplicasWithBehaviorRate(args Norma
 	var possibleLimitingReason, possibleLimitingMessage string
 
 	if args.DesiredReplicas > args.CurrentReplicas {
-		a.scaleUpEventsLock.RLock()
-		defer a.scaleUpEventsLock.RUnlock()
-		a.scaleDownEventsLock.RLock()
-		defer a.scaleDownEventsLock.RUnlock()
-		scaleUpLimit := calculateScaleUpLimitWithScalingRules(args.CurrentReplicas, a.scaleUpEvents[args.Key], a.scaleDownEvents[args.Key], args.ScaleUpBehavior)
+		a.historyLock.Lock()
+		defer a.historyLock.Unlock()
+		h := a.history(args.Key)
+		scaleUpLimit := calculateScaleUpLimitWithScalingRules(args.CurrentReplicas, h.scaleUpEvents, h.scaleDownEvents, args.ScaleUpBehavior)
 
 		if scaleUpLimit < args.CurrentReplicas {
 			// We shouldn't scale up further until the scaleUpEvents will be cleaned up
@@ -1343,11 +1357,10 @@ func (a *HorizontalController) convertDesiredReplicasWithBehaviorRate(args Norma
 			return maximumAllowedReplicas, possibleLimitingReason, possibleLimitingMessage
 		}
 	} else if args.DesiredReplicas < args.CurrentReplicas {
-		a.scaleUpEventsLock.RLock()
-		defer a.scaleUpEventsLock.RUnlock()
-		a.scaleDownEventsLock.RLock()
-		defer a.scaleDownEventsLock.RUnlock()
-		scaleDownLimit := calculateScaleDownLimitWithBehaviors(args.CurrentReplicas, a.scaleUpEvents[args.Key], a.scaleDownEvents[args.Key], args.ScaleDownBehavior)
+		a.historyLock.Lock()
+		defer a.historyLock.Unlock()
+		h := a.history(args.Key)
+		scaleDownLimit := calculateScaleDownLimitWithBehaviors(args.CurrentReplicas, h.scaleUpEvents, h.scaleDownEvents, args.ScaleDownBehavior)
 
 		if scaleDownLimit > args.CurrentReplicas {
 			// We shouldn't scale down further until the scaleDownEvents will be cleaned up
