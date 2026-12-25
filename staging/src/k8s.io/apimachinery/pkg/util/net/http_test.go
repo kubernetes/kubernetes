@@ -1,4 +1,4 @@
-//go:build go1.8
+//go:build go1.24
 
 /*
 Copyright 2016 The Kubernetes Authors.
@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	netutils "k8s.io/utils/net"
@@ -936,6 +937,22 @@ func TestPingTimeoutSeconds(t *testing.T) {
 	t.Setenv("HTTP2_PING_TIMEOUT_SECONDS", "illegal value")
 	if e, a := 15, pingTimeoutSeconds(); e != a {
 		t.Errorf("expected %d, got %d", e, a)
+	}
+}
+
+func TestSetTransportDefaultsHTTP2HealthCheckSurvivesClone(t *testing.T) {
+	t.Setenv("HTTP2_READ_IDLE_TIMEOUT_SECONDS", "20")
+	t.Setenv("HTTP2_PING_TIMEOUT_SECONDS", "10")
+
+	clone := SetTransportDefaults(&http.Transport{}).Clone()
+	if clone.HTTP2 == nil {
+		t.Fatal("expected HTTP2 config on the cloned transport")
+	}
+	if e, a := 20*time.Second, clone.HTTP2.SendPingTimeout; e != a {
+		t.Errorf("expected SendPingTimeout %v, got %v", e, a)
+	}
+	if e, a := 10*time.Second, clone.HTTP2.PingTimeout; e != a {
+		t.Errorf("expected PingTimeout %v, got %v", e, a)
 	}
 }
 
