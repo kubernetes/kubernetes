@@ -54,12 +54,15 @@ func newActivation(compositionCtx CompositionContext, versionedAttr *admission.V
 	for _, o := range options {
 		o(opts)
 	}
-	if opts.useSchemalessTypeRef && versionedAttr != nil {
+	if versionedAttr != nil {
+		// Always set the flag, including to false, because versionedAttr is shared by all evaluations of a request
+		// (e.g. matchConditions and mutations of a MutatingAdmissionPolicy), and a value left over from a previous
+		// evaluation must not change the representation of object and oldObject seen by this one.
 		// SA1019: admission.LazyObject.UseSchemalessTypeRef is deprecated: This field is temporary and will be removed when schemaless becomes the default.
 		//nolint:staticcheck
-		versionedAttr.VersionedObject.UseSchemalessTypeRef = true
+		versionedAttr.VersionedObject.UseSchemalessTypeRef = opts.useSchemalessTypeRef
 		//nolint:staticcheck
-		versionedAttr.VersionedOldObject.UseSchemalessTypeRef = true
+		versionedAttr.VersionedOldObject.UseSchemalessTypeRef = opts.useSchemalessTypeRef
 	}
 
 	celOldObjVal, err := versionedAttr.VersionedOldObject.CELValue()

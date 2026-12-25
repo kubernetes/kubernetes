@@ -121,6 +121,9 @@ type LazyObject struct {
 	// Deprecated: This field is temporary and will be removed when schemaless becomes the default.
 	UseSchemalessTypeRef bool
 	celVal               ref.Val
+	// schemalessCelVal caches the value built when UseSchemalessTypeRef is set, separately from celVal,
+	// so that the representation chosen by one evaluation does not leak into another evaluation of the same object.
+	schemalessCelVal ref.Val
 }
 
 // NewLazyObject returns a new LazyObject wrapping the provided runtime.Object.
@@ -136,22 +139,27 @@ func (l *LazyObject) Object() runtime.Object {
 func (l *LazyObject) Set(obj runtime.Object) {
 	l.object = obj
 	l.celVal = nil
+	l.schemalessCelVal = nil
 }
 
 func (l *LazyObject) CELValue() (ref.Val, error) {
-	if l.celVal != nil {
-		return l.celVal, nil
-	}
 	if l.object == nil {
 		return nil, nil
 	}
 	if u, ok := l.object.(*unstructured.Unstructured); ok {
-		l.celVal = types.DefaultTypeAdapter.NativeToValue(u.Object)
+		if l.celVal == nil {
+			l.celVal = types.DefaultTypeAdapter.NativeToValue(u.Object)
+		}
 		return l.celVal, nil
 	}
 	// TODO: use SchemalessTypeRef always.
 	if l.UseSchemalessTypeRef {
-		l.celVal = common.SchemalessTypedToVal(l.object)
+		if l.schemalessCelVal == nil {
+			l.schemalessCelVal = common.SchemalessTypedToVal(l.object)
+		}
+		return l.schemalessCelVal, nil
+	}
+	if l.celVal != nil {
 		return l.celVal, nil
 	}
 
