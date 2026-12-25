@@ -199,6 +199,7 @@ const (
 	AdmissionRejectionsTotalKey = "admission_rejections_total"
 
 	// Image Volume metrics
+	ImageVolumeDigestMissingKey       = "image_volume_digest_missing"
 	ImageVolumeRequestedTotalKey      = "image_volume_requested_total"
 	ImageVolumeMountedSucceedTotalKey = "image_volume_mounted_succeed_total"
 	ImageVolumeMountedErrorsTotalKey  = "image_volume_mounted_errors_total"
@@ -1314,6 +1315,17 @@ var (
 		[]string{"reason"},
 	)
 
+	// ImageVolumeDigestMissing tracks the number of image volume mounts of running containers for which
+	// the kubelet reports no image digest.
+	ImageVolumeDigestMissing = metrics.NewGauge(
+		&metrics.GaugeOpts{
+			Subsystem:      KubeletSubsystem,
+			Name:           ImageVolumeDigestMissingKey,
+			Help:           "Number of image volume mounts of running containers for which the kubelet reports no image digest.",
+			StabilityLevel: metrics.ALPHA,
+		},
+	)
+
 	// ImageVolumeRequestedTotal tracks the number of requested image volumes.
 	ImageVolumeRequestedTotal = metrics.NewCounter(
 		&metrics.CounterOpts{
@@ -1675,6 +1687,10 @@ func Register() {
 			legacyregistry.MustRegister(ImageVolumeRequestedTotal)
 			legacyregistry.MustRegister(ImageVolumeMountedSucceedTotal)
 			legacyregistry.MustRegister(ImageVolumeMountedErrorsTotal)
+		}
+
+		if utilfeature.DefaultFeatureGate.Enabled(features.ImageVolumeWithDigest) {
+			legacyregistry.MustRegister(ImageVolumeDigestMissing)
 		}
 
 		legacyregistry.MustRegister(ContainerRequestedResizes)
