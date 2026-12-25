@@ -4951,6 +4951,8 @@ message PodSpec {
   // empty definition that uses the default runtime handler.
   // More info: https://git.k8s.io/enhancements/keps/sig-node/585-runtime-class
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
+  // +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
   optional string runtimeClassName = 29;
 
   // enableServiceLinks indicates whether information about services should be injected into pod's

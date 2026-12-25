@@ -362,7 +362,7 @@ var ValidatePodGroupName = apimachineryvalidation.NameIsDNSSubdomain
 func ValidateRuntimeClassName(name string, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 	for _, msg := range apimachineryvalidation.NameIsDNSSubdomain(name, false) {
-		allErrs = append(allErrs, field.Invalid(fldPath, name, msg))
+		allErrs = append(allErrs, field.Invalid(fldPath, name, msg).WithOrigin("format=k8s-long-name").MarkCoveredByDeclarative())
 	}
 	return allErrs
 }
