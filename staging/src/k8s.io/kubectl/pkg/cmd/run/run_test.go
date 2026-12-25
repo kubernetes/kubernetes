@@ -17,15 +17,28 @@ limitations under the License.
 package run
 
 import (
+	"io"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
-
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/rest/fake"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/kubectl/pkg/polymorphichelpers"
+	"k8s.io/kubectl/pkg/scheme"
 )
 
 func TestGetRestartPolicy(t *testing.T) {
@@ -742,5 +755,70 @@ func TestParseEnv(t *testing.T) {
 				t.Errorf("\nexpected:\n%#v\nsaw:\n%#v (%s)", tt.expected, envs, tt.test)
 			}
 		})
+	}
+}
+
+func TestRunRemoveReportsDeleteError(t *testing.T) {
+	oldLogsFn := polymorphichelpers.LogsForObjectFn
+	defer func() { polymorphichelpers.LogsForObjectFn = oldLogsFn }()
+	polymorphichelpers.LogsForObjectFn = func(genericclioptions.RESTClientGetter, runtime.Object, runtime.Object, time.Duration, bool) (map[corev1.ObjectReference]rest.ResponseWrapper, error) {
+		return nil, nil
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test", ResourceVersion: "1"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "foo", Image: "busybox"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
+	deleteCalled := false
+	httpClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		path := strings.TrimPrefix(req.URL.Path, "/api/v1")
+		ok := func(obj runtime.Object) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, obj)}, nil
+		}
+		switch {
+		case req.Method == http.MethodPost && path == "/namespaces/test/pods":
+			return ok(pod)
+		case req.Method == http.MethodGet && path == "/namespaces/test/pods" && req.URL.Query().Get("watch") == "true":
+			return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(strings.NewReader(""))}, nil
+		case req.Method == http.MethodGet && path == "/namespaces/test/pods":
+			return ok(&corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}, Items: []corev1.Pod{*pod}})
+		case req.Method == http.MethodGet && path == "/namespaces/test/pods/foo":
+			return ok(pod)
+		case req.Method == http.MethodDelete && path == "/namespaces/test/pods/foo":
+			deleteCalled = true
+			status := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "foo", nil).ErrStatus
+			return &http.Response{StatusCode: http.StatusForbidden, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, &status)}, nil
+		}
+		t.Errorf("unexpected request: %s %s", req.Method, req.URL)
+		return nil, nil
+	})
+
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+	tf.Client = &fake.RESTClient{NegotiatedSerializer: scheme.Codecs.WithoutConversion(), Client: httpClient}
+	tf.UnstructuredClient = tf.Client
+	tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+	tf.ClientConfigVal.Transport = httpClient.Transport
+
+	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+	cmd := NewCmdRun(tf, streams)
+	(&cobra.Command{Use: "kubectl"}).AddCommand(cmd)
+	cmd.Flags().Set("image", "busybox")          // nolint:errcheck
+	cmd.Flags().Set("attach", "true")            // nolint:errcheck
+	cmd.Flags().Set("rm", "true")                // nolint:errcheck
+	cmd.Flags().Set("restart", "Never")          // nolint:errcheck
+	cmd.Flags().Set("pod-running-timeout", "5s") // nolint:errcheck
+
+	var fatalMsg string
+	cmdutil.BehaviorOnFatal(func(msg string, code int) { fatalMsg = msg })
+	defer cmdutil.DefaultBehaviorOnFatal()
+	cmd.Run(cmd, []string{"foo"})
+	if !deleteCalled {
+		t.Fatalf("expected the pod to be deleted, kubectl run returned %q", fatalMsg)
+	}
+	if !strings.Contains(fatalMsg, "forbidden") {
+		t.Errorf("expected kubectl run to fail with the delete error, got %q", fatalMsg)
 	}
 }

@@ -323,7 +323,7 @@ func (o *RunOptions) Validate(args []string) error {
 	return nil
 }
 
-func (o *RunOptions) Run(f cmdutil.Factory, cmd *cobra.Command, args []string) error {
+func (o *RunOptions) Run(f cmdutil.Factory, cmd *cobra.Command, args []string) (retErr error) {
 	name := args[0]
 	arguments := []string{}
 	if len(args) > 1 {
@@ -357,7 +357,15 @@ func (o *RunOptions) Run(f cmdutil.Factory, cmd *cobra.Command, args []string) e
 
 	if o.Attach {
 		if o.Remove {
-			defer o.removeCreatedObjects(f, createdObjects)
+			defer func() {
+				if err := o.removeCreatedObjects(f, createdObjects); err != nil {
+					if retErr == nil {
+						retErr = err
+					} else {
+						fmt.Fprintf(o.ErrOut, "error: %v\n", err)
+					}
+				}
+			}()
 		}
 
 		opts := &attach.AttachOptions{
