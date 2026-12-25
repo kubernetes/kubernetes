@@ -90,6 +90,7 @@ type allocatedDevices struct {
 	mutex                           sync.RWMutex
 	revision                        int64
 	ids                             sets.Set[structured.DeviceID]
+	claimIDs                        map[structured.DeviceID]sets.Set[types.UID]
 	shareIDs                        sets.Set[structured.SharedDeviceID]
 	capacities                      structured.ConsumedCapacityCollection
 	invalidCapacities               map[types.UID]error
@@ -102,6 +103,7 @@ func newAllocatedDevices(logger klog.Logger) *allocatedDevices {
 	return &allocatedDevices{
 		logger:                          logger,
 		ids:                             sets.New[structured.DeviceID](),
+		claimIDs:                        make(map[structured.DeviceID]sets.Set[types.UID]),
 		shareIDs:                        sets.New[structured.SharedDeviceID](),
 		capacities:                      structured.NewConsumedCapacityCollection(),
 		invalidCapacities:               make(map[types.UID]error),
@@ -187,6 +189,14 @@ func (a *allocatedDevices) onUpdate(oldObj, newObj any) {
 	}
 
 	switch {
+	case originalClaim.UID != modifiedClaim.UID:
+		// The claim was deleted and created again, and both changes arrived as one update.
+		if originalClaim.Status.Allocation != nil {
+			a.removeDevices(originalClaim)
+		}
+		if modifiedClaim.Status.Allocation != nil {
+			a.addDevices(modifiedClaim)
+		}
 	case originalClaim.Status.Allocation == nil && modifiedClaim.Status.Allocation != nil:
 		a.addDevices(modifiedClaim)
 	case originalClaim.Status.Allocation != nil && modifiedClaim.Status.Allocation == nil:
@@ -253,6 +263,7 @@ func (a *allocatedDevices) addDevices(claim *resourceapi.ResourceClaim) {
 		},
 	)
 	foreachConsumedCounters(claim.Status.Allocation, counterCallback)
+	sharedIDs := a.sharedDedicatedIDs(claim.Status.Allocation)
 
 	if len(deviceIDs) == 0 && len(shareIDs) == 0 && len(deviceCapacities) == 0 && capacityErr == nil && len(counters) == 0 {
 		return
@@ -263,6 +274,14 @@ func (a *allocatedDevices) addDevices(claim *resourceapi.ResourceClaim) {
 	a.revision++
 	for _, deviceID := range deviceIDs {
 		a.ids.Insert(deviceID)
+	}
+	for _, deviceID := range sharedIDs {
+		claims := a.claimIDs[deviceID]
+		if claims == nil {
+			claims = sets.New[types.UID]()
+			a.claimIDs[deviceID] = claims
+		}
+		claims.Insert(claim.UID)
 	}
 	for _, shareID := range shareIDs {
 		a.shareIDs.Insert(shareID)
@@ -331,6 +350,13 @@ func (a *allocatedDevices) removeDevices(claim *resourceapi.ResourceClaim) {
 	defer a.mutex.Unlock()
 	a.revision++
 	for _, deviceID := range deviceIDs {
+		if claims := a.claimIDs[deviceID]; claims != nil {
+			claims.Delete(claim.UID)
+			if len(claims) > 0 {
+				continue
+			}
+			delete(a.claimIDs, deviceID)
+		}
 		a.ids.Delete(deviceID)
 	}
 	for _, shareID := range shareIDs {
@@ -346,4 +372,20 @@ func (a *allocatedDevices) removeDevices(claim *resourceapi.ResourceClaim) {
 		a.counters = nil
 	}
 	delete(a.invalidCapacities, claim.UID)
+}
+
+// sharedDedicatedIDs returns the devices of shares that are counted as dedicated
+// allocations because DRAConsumableCapacity is disabled. Only these can have
+// more than one holder.
+func (a *allocatedDevices) sharedDedicatedIDs(allocation *resourceapi.AllocationResult) []structured.DeviceID {
+	if a.enabledConsumableCapacity || allocation == nil {
+		return nil
+	}
+	var ids []structured.DeviceID
+	for _, result := range allocation.Devices.Results {
+		if result.ShareID != nil && !ptr.Deref(result.AdminAccess, false) {
+			ids = append(ids, structured.MakeDeviceID(result.Driver, result.Pool, result.Device))
+		}
+	}
+	return ids
 }
