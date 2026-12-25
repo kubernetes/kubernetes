@@ -158,7 +158,9 @@ func TestDeleteResourceAuditLogRequestObject(t *testing.T) {
 // For issue https://github.com/kubernetes/kubernetes/issues/132359
 func TestDeleteResourceDeleteOptions(t *testing.T) {
 	ctx := t.Context()
-	fakeDeleterFn := func(ctx context.Context, _ rest.ValidateObjectFunc, _ *metav1.DeleteOptions) (runtime.Object, bool, error) {
+	var receivedOptions *metav1.DeleteOptions
+	fakeDeleterFn := func(ctx context.Context, _ rest.ValidateObjectFunc, options *metav1.DeleteOptions) (runtime.Object, bool, error) {
+		receivedOptions = options.DeepCopy()
 		return nil, false, nil
 	}
 	js := jsonserializer.NewSerializerWithOptions(jsonserializer.DefaultMetaFactory, nil, nil, jsonserializer.SerializerOptions{})
@@ -171,14 +173,32 @@ func TestDeleteResourceDeleteOptions(t *testing.T) {
 	handler := DeleteResource(fakeDeleterFunc(fakeDeleterFn), true, scope, nil)
 
 	tests := []struct {
-		name       string
-		body       string
-		expectCode int
+		name        string
+		body        string
+		expectCode  int
+		gracePeriod *int64
 	}{
 		{
 			name:       "valid delete options",
 			body:       "{}",
 			expectCode: 200,
+		},
+		{
+			name:        "unknown fields are ignored for compatibility",
+			body:        `{"gracePeriodSeconds":17,"futureOption":true}`,
+			expectCode:  200,
+			gracePeriod: ptr.To[int64](17),
+		},
+		{
+			name:        "explicit meta version",
+			body:        `{"apiVersion":"meta.k8s.io/v1","kind":"DeleteOptions","gracePeriodSeconds":23}`,
+			expectCode:  200,
+			gracePeriod: ptr.To[int64](23),
+		},
+		{
+			name:       "invalid grace period type",
+			body:       `{"gracePeriodSeconds":"17"}`,
+			expectCode: 400,
 		},
 		{
 			name:       "orphanDependents invalid Go type",
@@ -199,6 +219,7 @@ func TestDeleteResourceDeleteOptions(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			receivedOptions = nil
 			req, err := http.NewRequestWithContext(ctx, request.MethodDelete, "/api/v1/namespaces/default/pods/testpod", strings.NewReader(test.body))
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
@@ -211,6 +232,9 @@ func TestDeleteResourceDeleteOptions(t *testing.T) {
 			gotCode := recorder.Code
 			if gotCode != test.expectCode {
 				t.Fatalf("expected status %v but got %v", test.expectCode, gotCode)
+			}
+			if test.gracePeriod != nil && (receivedOptions == nil || receivedOptions.GracePeriodSeconds == nil || *receivedOptions.GracePeriodSeconds != *test.gracePeriod) {
+				t.Fatalf("expected grace period %d, got %#v", *test.gracePeriod, receivedOptions)
 			}
 		})
 	}
