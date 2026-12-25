@@ -67,15 +67,16 @@ func TestCustomResourceController_Sync(t *testing.T) {
 					{Name: "v2", Storage: storageVersion == "v2"},
 				},
 			},
+			Status: apiextensionsv1.CustomResourceDefinitionStatus{
+				StoredVersions: []string{"v1", "v2"},
+			},
 		}
 	}
 
 	newCRDPatchAction := func(name string, conditions []apiextensionsv1.CustomResourceDefinitionCondition, storedVersions []string) k8stesting.PatchAction {
 		statusMap := map[string]interface{}{
-			"conditions": conditions,
-		}
-		if storedVersions != nil {
-			statusMap["storedVersions"] = storedVersions
+			"conditions":     conditions,
+			"storedVersions": storedVersions,
 		}
 		patchObj := map[string]interface{}{
 			"status": statusMap,
@@ -146,7 +147,7 @@ func TestCustomResourceController_Sync(t *testing.T) {
 							Message: "Migration test-svm is running",
 						},
 					},
-					nil,
+					[]string{"v1", "v2"},
 				),
 			},
 		},
@@ -214,7 +215,18 @@ func TestCustomResourceController_Sync(t *testing.T) {
 					Status: metav1.ConditionTrue,
 				},
 			)},
-			crd:       newCRD("widgets.example.com", 2, "v2"),
+			crd: func() *apiextensionsv1.CustomResourceDefinition {
+				c := newCRD("widgets.example.com", 2, "v2")
+				c.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{
+					{
+						Type:               apiextensionsv1.StorageMigrating,
+						Status:             apiextensionsv1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             "MigrationRunning",
+					},
+				}
+				return c
+			}(),
 			expectErr: false,
 			expectCRDActions: []k8stesting.Action{
 				newCRDPatchAction(
@@ -227,7 +239,7 @@ func TestCustomResourceController_Sync(t *testing.T) {
 							Message: "The migration has succeeded but the stored versions have not been updated due to a generation mismatch",
 						},
 					},
-					nil,
+					[]string{"v1", "v2"},
 				),
 			},
 		},
@@ -267,9 +279,56 @@ func TestCustomResourceController_Sync(t *testing.T) {
 							Message: "The migration has failed",
 						},
 					},
-					nil,
+					[]string{"v1", "v2"},
 				),
 			},
+		},
+		{
+			// The first attempt kept the stored versions because of a generation
+			// mismatch and recorded the new generation, then failed to update the SVM.
+			name: "Migration succeeded: CRD already finished by an earlier attempt",
+			svms: []*svmv1.StorageVersionMigration{newSVM("test-svm", "example.com", "widgets",
+				metav1.Condition{
+					Type:   string(svmv1.MigrationSucceeded),
+					Status: metav1.ConditionTrue,
+				},
+				metav1.Condition{
+					Type:   string(svmv1.MigrationRunning),
+					Status: metav1.ConditionTrue,
+				},
+			)},
+			crd: func() *apiextensionsv1.CustomResourceDefinition {
+				c := newCRD("widgets.example.com", 2, "v2")
+				c.Status.Conditions = []apiextensionsv1.CustomResourceDefinitionCondition{
+					{
+						Type:               apiextensionsv1.StorageMigrating,
+						Status:             apiextensionsv1.ConditionFalse,
+						ObservedGeneration: 2,
+						Reason:             "MigrationSucceeded",
+					},
+				}
+				return c
+			}(),
+			expectErr: false,
+			expectKubeActions: []k8stesting.Action{
+				k8stesting.NewUpdateSubresourceAction(
+					svmv1.SchemeGroupVersion.WithResource("storageversionmigrations"),
+					"status",
+					"",
+					newSVM("test-svm", "example.com", "widgets",
+						metav1.Condition{
+							Type:   string(svmv1.MigrationSucceeded),
+							Status: metav1.ConditionTrue,
+						},
+						metav1.Condition{
+							Type:   string(svmv1.MigrationRunning),
+							Status: metav1.ConditionFalse,
+							Reason: "MigrationCompleted",
+						},
+					),
+				),
+			},
+			expectCRDActions: []k8stesting.Action{},
 		},
 		{
 			name: "Cleanup admission updates SVM condition",
@@ -292,6 +351,41 @@ func TestCustomResourceController_Sync(t *testing.T) {
 					"status",
 					"",
 					newSVM("test-svm", "example.com", "widgets",
+						metav1.Condition{
+							Type:   string(svmv1.MigrationSucceeded),
+							Status: metav1.ConditionTrue,
+						},
+						metav1.Condition{
+							Type:   string(svmv1.MigrationRunning),
+							Status: metav1.ConditionFalse,
+							Reason: "MigrationCompleted",
+						},
+					),
+				),
+			},
+		},
+		{
+			name: "Cleanup of a finished SVM doesn't promote a waiting one yet",
+			svms: []*svmv1.StorageVersionMigration{
+				newSVM("test-svm-finished", "example.com", "widgets",
+					metav1.Condition{
+						Type:   string(svmv1.MigrationSucceeded),
+						Status: metav1.ConditionTrue,
+					},
+					metav1.Condition{
+						Type:   string(svmv1.MigrationRunning),
+						Status: metav1.ConditionTrue,
+					},
+				),
+				newSVM("test-svm-waiting", "example.com", "widgets"),
+			},
+			expectErr: false,
+			expectKubeActions: []k8stesting.Action{
+				k8stesting.NewUpdateSubresourceAction(
+					svmv1.SchemeGroupVersion.WithResource("storageversionmigrations"),
+					"status",
+					"",
+					newSVM("test-svm-finished", "example.com", "widgets",
 						metav1.Condition{
 							Type:   string(svmv1.MigrationSucceeded),
 							Status: metav1.ConditionTrue,
