@@ -385,7 +385,37 @@ func Validate_Container(
 	// field corev1.Container.Lifecycle has no validation
 	// field corev1.Container.TerminationMessagePath has no validation
 	// field corev1.Container.TerminationMessagePolicy has no validation
-	// field corev1.Container.ImagePullPolicy has no validation
+
+	{ // field corev1.Container.ImagePullPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PullPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PullPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.Container) *corev1.PullPolicy {
+				return &oldObj.ImagePullPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("imagePullPolicy"), &obj.ImagePullPolicy, oldVal, oldObj != nil)...)
+	}
 
 	{ // field corev1.Container.SecurityContext
 		fn := func(
@@ -516,7 +546,37 @@ func Validate_EphemeralContainerCommon(
 	// field corev1.EphemeralContainerCommon.Lifecycle has no validation
 	// field corev1.EphemeralContainerCommon.TerminationMessagePath has no validation
 	// field corev1.EphemeralContainerCommon.TerminationMessagePolicy has no validation
-	// field corev1.EphemeralContainerCommon.ImagePullPolicy has no validation
+
+	{ // field corev1.EphemeralContainerCommon.ImagePullPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PullPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PullPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.EphemeralContainerCommon) *corev1.PullPolicy {
+				return &oldObj.ImagePullPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("imagePullPolicy"), &obj.ImagePullPolicy, oldVal, oldObj != nil)...)
+	}
 
 	{ // field corev1.EphemeralContainerCommon.SecurityContext
 		fn := func(
@@ -749,6 +809,48 @@ func Validate_ExtraNodeAllocatableResource(
 				return oldObj.Limits
 			})
 		errs = append(errs, fn(fldPath.Child("limits"), obj.Limits, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
+// Validate_ImageVolumeSource validates an instance of ImageVolumeSource according
+// to declarative validation rules in the API schema.
+func Validate_ImageVolumeSource(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.ImageVolumeSource) (errs field.ErrorList) {
+
+	// field corev1.ImageVolumeSource.Reference has no validation
+
+	{ // field corev1.ImageVolumeSource.PullPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PullPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PullPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.ImageVolumeSource) *corev1.PullPolicy {
+				return &oldObj.PullPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("pullPolicy"), &obj.PullPolicy, oldVal, oldObj != nil)...)
 	}
 
 	return errs
@@ -1354,7 +1456,37 @@ func Validate_PodSpec(
 		errs = append(errs, e...)
 	}
 
-	// field corev1.PodSpec.Volumes has no validation
+	{ // field corev1.PodSpec.Volumes
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.Volume,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_Volume); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) []corev1.Volume {
+				return oldObj.Volumes
+			})
+		errs = append(errs, fn(fldPath.Child("volumes"), obj.Volumes, oldVal, oldObj != nil)...)
+	}
 
 	{ // field corev1.PodSpec.InitContainers
 		fn := func(
@@ -1969,6 +2101,21 @@ func Validate_PodVolumeStatus(
 				return &oldObj.HostPhase
 			})
 		errs = append(errs, fn(fldPath.Child("hostPhase"), &obj.HostPhase, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
+var symbolsForPullPolicy = sets.New(corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever)
+
+// Validate_PullPolicy validates an instance of PullPolicy according
+// to declarative validation rules in the API schema.
+func Validate_PullPolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PullPolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForPullPolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
 	}
 
 	return errs
@@ -2729,6 +2876,39 @@ func Validate_Toleration(
 	return errs
 }
 
+// Validate_Volume validates an instance of Volume according
+// to declarative validation rules in the API schema.
+func Validate_Volume(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.Volume) (errs field.ErrorList) {
+
+	// field corev1.Volume.Name has no validation
+
+	{ // field corev1.Volume.VolumeSource
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.VolumeSource,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_VolumeSource(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.Volume) *corev1.VolumeSource {
+				return &oldObj.VolumeSource
+			})
+		errs = append(errs, fn(safe.Value(fldPath, func() *field.Path { return fldPath.Child("corev1.VolumeSource") }), &obj.VolumeSource, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_VolumeHealthCondition validates an instance of VolumeHealthCondition according
 // to declarative validation rules in the API schema.
 func Validate_VolumeHealthCondition(
@@ -2898,6 +3078,75 @@ func Validate_VolumeHealthStatusType(
 
 	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForVolumeHealthStatusType, nil); len(e) != 0 {
 		errs = append(errs, e...)
+	}
+
+	return errs
+}
+
+// Validate_VolumeSource validates an instance of VolumeSource according
+// to declarative validation rules in the API schema.
+func Validate_VolumeSource(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.VolumeSource) (errs field.ErrorList) {
+
+	// field corev1.VolumeSource.HostPath has no validation
+	// field corev1.VolumeSource.EmptyDir has no validation
+	// field corev1.VolumeSource.GCEPersistentDisk has no validation
+	// field corev1.VolumeSource.AWSElasticBlockStore has no validation
+	// field corev1.VolumeSource.GitRepo has no validation
+	// field corev1.VolumeSource.Secret has no validation
+	// field corev1.VolumeSource.NFS has no validation
+	// field corev1.VolumeSource.ISCSI has no validation
+	// field corev1.VolumeSource.Glusterfs has no validation
+	// field corev1.VolumeSource.PersistentVolumeClaim has no validation
+	// field corev1.VolumeSource.RBD has no validation
+	// field corev1.VolumeSource.FlexVolume has no validation
+	// field corev1.VolumeSource.Cinder has no validation
+	// field corev1.VolumeSource.CephFS has no validation
+	// field corev1.VolumeSource.Flocker has no validation
+	// field corev1.VolumeSource.DownwardAPI has no validation
+	// field corev1.VolumeSource.FC has no validation
+	// field corev1.VolumeSource.AzureFile has no validation
+	// field corev1.VolumeSource.ConfigMap has no validation
+	// field corev1.VolumeSource.VsphereVolume has no validation
+	// field corev1.VolumeSource.Quobyte has no validation
+	// field corev1.VolumeSource.AzureDisk has no validation
+	// field corev1.VolumeSource.PhotonPersistentDisk has no validation
+	// field corev1.VolumeSource.Projected has no validation
+	// field corev1.VolumeSource.PortworxVolume has no validation
+	// field corev1.VolumeSource.ScaleIO has no validation
+	// field corev1.VolumeSource.StorageOS has no validation
+	// field corev1.VolumeSource.CSI has no validation
+	// field corev1.VolumeSource.Ephemeral has no validation
+
+	{ // field corev1.VolumeSource.Image
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.ImageVolumeSource,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_ImageVolumeSource(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.VolumeSource) *corev1.ImageVolumeSource {
+				return oldObj.Image
+			})
+		errs = append(errs, fn(fldPath.Child("image"), obj.Image, oldVal, oldObj != nil)...)
 	}
 
 	return errs
