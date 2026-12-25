@@ -7826,3 +7826,90 @@ func TestNew_PodResourceClaimIndex(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkPreFilter(b *testing.B) {
+	const nodeCount = 100
+	nodes := make([]*v1.Node, nodeCount)
+	for i := range nodes {
+		nodes[i] = st.MakeNode().Name(fmt.Sprintf("node-%d", i)).Obj()
+	}
+	for _, count := range []int{1000, 10000, 50000} {
+		b.Run(fmt.Sprintf("slices=%d", count), func(b *testing.B) {
+			tCtx := ktesting.Init(b)
+			objects := make([]apiruntime.Object, count)
+			for i := range objects {
+				node := nodes[i%nodeCount].Name
+				pool := fmt.Sprintf("pool-%d", i)
+				slice := st.MakeResourceSlice(node, "gpu.example.com")
+				if i%1000 == 999 {
+					slice = st.MakeResourceSliceWithAllNodes(pool, "gpu.example.com")
+				}
+				slice.Name = fmt.Sprintf("slice-%d", i)
+				slice.Spec.Pool.Name = pool
+				objects[i] = slice.Device("gpu-0").Obj()
+			}
+			fts := feature.Features{
+				EnableDRAConsumableCapacity:        true,
+				EnableDRADeviceBindingConditions:   true,
+				EnableDRAResourceClaimDeviceStatus: true,
+				EnableDRASchedulerFilterTimeout:    true,
+			}
+			tc := setup(tCtx, nil, nodes,
+				[]*resourceapi.ResourceClaim{claim.DeepCopy()},
+				[]*resourceapi.DeviceClass{deviceClass.DeepCopy()},
+				nil, objects, fts, false, nil)
+			pod := podWithClaimName.DeepCopy()
+			slices, err := tc.draManager.ResourceSlices().ListWithDeviceTaintRules()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(slices) != count {
+				b.Fatalf("got %d ResourceSlices, want %d", len(slices), count)
+			}
+			_, status := tc.p.PreFilter(tCtx, tc.state, pod, tc.nodeInfos)
+			if !status.IsSuccess() {
+				b.Fatalf("PreFilter: %v", status)
+			}
+			state, err := getStateData(tc.state)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if state.allocator == nil {
+				b.Fatal("PreFilter did not create an allocator")
+			}
+
+			b.Run("Full", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_, status := tc.p.PreFilter(tCtx, framework.NewCycleState(), pod, tc.nodeInfos)
+					if !status.IsSuccess() {
+						b.Fatalf("PreFilter: %v", status)
+					}
+				}
+			})
+			b.Run("ListWithDeviceTaintRules", func(b *testing.B) {
+				lister := tc.draManager.ResourceSlices()
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := lister.ListWithDeviceTaintRules(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("NewAllocator", func(b *testing.B) {
+				allocated, err := tc.draManager.ResourceClaims().GatherAllocatedState()
+				if err != nil {
+					b.Fatal(err)
+				}
+				classes := tc.draManager.DeviceClasses()
+				allocatorFeatures := AllocatorFeatures(fts)
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := structured.NewAllocator(tCtx, allocatorFeatures, *allocated, classes, slices, tc.p.celCache); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}
