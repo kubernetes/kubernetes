@@ -46,6 +46,17 @@ func (s *DryRunnableStorage) Create(ctx context.Context, key string, obj, out ru
 	return s.Storage.Create(ctx, key, obj, out, ttl)
 }
 
+func (s *DryRunnableStorage) createWithExisting(ctx context.Context, key string, obj, out runtime.Object, ttl uint64, dryRun bool) (runtime.Object, error) {
+	if dryRun {
+		err := s.Create(ctx, key, obj, out, ttl, true)
+		if storage.IsExist(err) {
+			return out, err
+		}
+		return nil, err
+	}
+	return storage.CreateWithExisting(ctx, s.Storage, key, obj, out, ttl)
+}
+
 func (s *DryRunnableStorage) Delete(ctx context.Context, key string, out runtime.Object, preconditions *storage.Preconditions, deleteValidation storage.ValidateObjectFunc, dryRun bool, cachedExistingObject runtime.Object, opts storage.DeleteOptions) error {
 	if dryRun {
 		if err := s.Storage.Get(ctx, key, storage.GetOptions{}, out); err != nil {
