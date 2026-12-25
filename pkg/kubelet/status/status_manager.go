@@ -1624,6 +1624,10 @@ func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 // not owned by kubelet and to ensure terminal phase transition only happens after all
 // running containers have terminated. This method does not modify the old status.
 func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldHaveRunningContainers, dropSEC bool) v1.PodStatus {
+	// newPodStatus may share its Conditions backing array with the status cache
+	// (syncPod passes status.status directly), which can be read concurrently via
+	// GetPodStatus. Copy it before updateLastTransitionTime writes to it below.
+	newPodStatus.Conditions = slices.Clone(newPodStatus.Conditions)
 	podConditions := make([]v1.PodCondition, 0, len(oldPodStatus.Conditions)+len(newPodStatus.Conditions))
 
 	for _, c := range oldPodStatus.Conditions {

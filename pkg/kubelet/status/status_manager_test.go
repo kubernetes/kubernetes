@@ -2938,6 +2938,30 @@ func TestMergePodStatus(t *testing.T) {
 	}
 }
 
+func TestMergePodStatusDoesNotMutateInputConditions(t *testing.T) {
+	oldPodStatus := getPodStatus()
+	newPodStatus := getPodStatus()
+	newPodStatus.Phase = v1.PodFailed
+	newPodStatus.Conditions = append(newPodStatus.Conditions, v1.PodCondition{
+		Type:   v1.DisruptionTarget,
+		Status: v1.ConditionTrue,
+		Reason: "TerminationByKubelet",
+	})
+	// syncPod passes a PodStatus whose Conditions slice is shared with the
+	// status cache. Mutating it in place races with readers of GetPodStatus.
+	original := newPodStatus.DeepCopy()
+
+	pod := &v1.Pod{Status: oldPodStatus}
+	merged := mergePodStatus(pod, oldPodStatus, newPodStatus, false, false)
+
+	if !reflect.DeepEqual(newPodStatus, *original) {
+		t.Fatalf("mergePodStatus modified the new pod status it was given: %s", cmp.Diff(*original, newPodStatus))
+	}
+	if _, c := podutil.GetPodCondition(&merged, v1.DisruptionTarget); c == nil || c.LastTransitionTime.IsZero() {
+		t.Fatalf("expected merged status to contain DisruptionTarget with a transition time, got %+v", merged.Conditions)
+	}
+}
+
 func TestContainerTerminationMetric(t *testing.T) {
 	logger, tCtx := ktesting.NewTestContext(t)
 	metrics.Register()
