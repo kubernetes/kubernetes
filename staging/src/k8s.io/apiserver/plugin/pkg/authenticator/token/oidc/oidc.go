@@ -76,6 +76,10 @@ var synchronizeTokenIDVerifierForTest = false
 
 const (
 	wellKnownEndpointPath = "/.well-known/openid-configuration"
+
+	// maxOIDCResponseBytes bounds HTTP response bodies read from OIDC endpoints
+	// (JWKS and distributed claims) to prevent unbounded memory allocation.
+	maxOIDCResponseBytes int64 = 4 << 20 // 4 MiB
 )
 
 type Options struct {
@@ -547,12 +551,12 @@ func (m *metricsRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimitedBody(resp.Body, maxOIDCResponseBytes)
 	if err != nil {
 		if m.shouldRecordMetrics() {
 			recordJWKSFetchKeySetFailure(m.jwtIssuer, m.apiServerID)
 		}
-		return resp, fmt.Errorf("error reading JWKS response: %w", err)
+		return nil, fmt.Errorf("error reading JWKS response: %w", err)
 	}
 
 	// This check has been copied from https://github.com/coreos/go-oidc/blob/0fe98873951208147e6d412602432038c91cda54/oidc/jwks.go#L263-L267
@@ -1198,14 +1202,13 @@ func getCredentialID(c claims) string {
 // TODO: Allow passing in JSON hints to the IDP.
 func getClaimJWT(ctx context.Context, client *http.Client, url, accessToken string) (string, error) {
 	// TODO: Allow passing request body with configurable information.
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", fmt.Errorf("while calling %v: %v", url, err)
 	}
 	if accessToken != "" {
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %v", accessToken))
 	}
-	req = req.WithContext(ctx)
 	response, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -1215,11 +1218,24 @@ func getClaimJWT(ctx context.Context, client *http.Client, url, accessToken stri
 	if response.StatusCode < http.StatusOK || response.StatusCode > http.StatusIMUsed {
 		return "", fmt.Errorf("error while getting distributed claim JWT: %v", response.Status)
 	}
-	responseBytes, err := io.ReadAll(response.Body)
+	responseBytes, err := readLimitedBody(response.Body, maxOIDCResponseBytes)
 	if err != nil {
-		return "", fmt.Errorf("could not decode distributed claim response")
+		return "", fmt.Errorf("could not read distributed claim response: %w", err)
 	}
 	return string(responseBytes), nil
+}
+
+// readLimitedBody reads up to limit bytes from body, returning an error if the
+// response exceeds limit.
+func readLimitedBody(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds maximum allowed size of %d bytes", limit)
+	}
+	return data, nil
 }
 
 type stringOrArray []string
