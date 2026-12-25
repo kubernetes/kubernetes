@@ -518,6 +518,13 @@ func (p *Plugin) admitNode(nodeName string, a admission.Attributes) error {
 			return admission.NewForbidden(a, fmt.Errorf("node %q is not allowed to create pods with a non-nil configSource", nodeName))
 		}
 
+		// Don't allow a node to register with podPreemptionPolicy set.
+		// The field is only consumed by the scheduler, so a node has no need to set it,
+		// and allowing it would let a node influence scheduling decisions about itself.
+		if node.Spec.PodPreemptionPolicy != nil {
+			return admission.NewForbidden(a, fmt.Errorf("node %q is not allowed to create a node with a non-nil podPreemptionPolicy", nodeName))
+		}
+
 		// Don't allow a node to register with labels outside the allowed set.
 		// This would allow a node to add or modify its labels in a way that would let it steer privileged workloads to itself.
 		modifiedLabels := getModifiedLabels(node.Labels, nil)
@@ -547,6 +554,14 @@ func (p *Plugin) admitNode(nodeName string, a admission.Attributes) error {
 		// taints in a way that would let it steer disallowed workloads to itself.
 		if !apiequality.Semantic.DeepEqual(node.Spec.Taints, oldNode.Spec.Taints) {
 			return admission.NewForbidden(a, fmt.Errorf("node %q is not allowed to modify taints", nodeName))
+		}
+
+		// Don't allow a node to update its own podPreemptionPolicy. Like taints, the field is
+		// only consumed by the scheduler and never written by the kubelet, so a node has no
+		// need to change it, and allowing it would let a node influence scheduling decisions
+		// about itself.
+		if !apiequality.Semantic.DeepEqual(node.Spec.PodPreemptionPolicy, oldNode.Spec.PodPreemptionPolicy) {
+			return admission.NewForbidden(a, fmt.Errorf("node %q is not allowed to modify podPreemptionPolicy", nodeName))
 		}
 
 		// Don't allow a node to update its own ownerReferences.
