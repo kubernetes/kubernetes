@@ -228,6 +228,10 @@ func newCmdTokenGenerate(out io.Writer) *cobra.Command {
 
 // RunCreateToken generates a new bootstrap token and stores it as a secret on the server.
 func RunCreateToken(out io.Writer, client clientset.Interface, cfgPath string, initCfg *kubeadmapiv1.InitConfiguration, printJoinCommand bool, certificateKey string, kubeConfigFile string) error {
+	if certificateKey != "" && !printJoinCommand {
+		return errors.New("cannot use --certificate-key without --print-join-command")
+	}
+
 	// ClusterConfiguration is needed just for the call to LoadOrDefaultInitConfiguration
 	clusterCfg := &kubeadmapiv1.ClusterConfiguration{
 		// KubernetesVersion is not used, but we set this explicitly to avoid
@@ -274,9 +278,6 @@ func RunCreateToken(out io.Writer, client clientset.Interface, cfgPath string, i
 			fmt.Fprintln(out, joinCommand)
 		}
 	} else {
-		if certificateKey != "" {
-			return errors.New("cannot use --certificate-key without --print-join-command")
-		}
 		fmt.Fprintln(out, internalcfg.BootstrapTokens[0].Token.String())
 	}
 
