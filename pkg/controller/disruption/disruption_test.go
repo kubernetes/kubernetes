@@ -1609,6 +1609,14 @@ func getQueuedPDBKeys(t *testing.T, dc *disruptionController) []string {
 	return keys
 }
 
+// drainPodEvents runs the pod namespace worker until no namespace is queued, so
+// the PDBs matching every pod event handled so far are in dc.queue.
+func drainPodEvents(ctx context.Context, dc *disruptionController) {
+	for dc.podNamespaceQueue.Len() > 0 {
+		dc.processNextPodNamespaceWorkItem(ctx)
+	}
+}
+
 func pdbKey(t *testing.T, pdb *policy.PodDisruptionBudget) string {
 	t.Helper()
 	key, err := controller.KeyFunc(pdb)
@@ -1643,6 +1651,7 @@ func TestUpdatePodEnqueuesPreviouslyMatchingPDB(t *testing.T) {
 	curPod.Labels = map[string]string{"app": "new"}
 
 	dc.updatePod(logger, oldPod, curPod)
+	drainPodEvents(ctx, dc)
 
 	got := getQueuedPDBKeys(t, dc)
 	want := []string{oldKey, newKey}
@@ -1670,6 +1679,7 @@ func TestAddPodEnqueuesAllMatchingPDBs(t *testing.T) {
 
 	pod, _ := newPod(t, "pod") // labels foo=bar; both PDBs use that selector
 	dc.addPod(logger, pod)
+	drainPodEvents(ctx, dc)
 
 	got := getQueuedPDBKeys(t, dc)
 	want := []string{keyA, keyB}
@@ -1677,7 +1687,7 @@ func TestAddPodEnqueuesAllMatchingPDBs(t *testing.T) {
 		t.Fatalf("enqueued PDB keys mismatch (-want,+got):\n%s", diff)
 	}
 
-	// FakeRecorder is synchronous; the event is already on the channel after addPod.
+	// FakeRecorder is synchronous; the event is already on the channel after the namespace pass.
 	wantEvent := fmt.Sprintf(
 		`%s %s Pod %q/%q matches multiple PodDisruptionBudgets %q. Overlapping PDBs are unsupported for eviction.`,
 		v1.EventTypeWarning, "MultiplePodDisruptionBudgets", pod.Namespace, pod.Name, []string{"pdb-a", "pdb-b"},
@@ -1720,10 +1730,271 @@ func TestUpdatePodDoesNotWarnForOldPodMultiplePDBs(t *testing.T) {
 	curPod.Labels = map[string]string{"app": "new"}
 
 	dc.updatePod(logger, oldPod, curPod)
+	drainPodEvents(ctx, dc)
 
 	events := dc.recorder.(*record.FakeRecorder).Events
 	if len(events) != 0 {
 		t.Fatalf("unexpected event for old-pod overlap: %v", <-events)
+	}
+}
+
+// Pod event handlers run on the informer's delivery goroutine, so they must only
+// record the pod; matching it to PDBs happens in the pod namespace worker.
+func TestPodEventsMatchPDBsInNamespaceWorker(t *testing.T) {
+	testCases := map[string]struct {
+		selector     *metav1.LabelSelector
+		podLabels    map[string]string
+		podNamespace string
+		event        string
+		wantMatch    bool
+	}{
+		"add, matchLabels": {
+			selector:  newSel(map[string]string{"app": "foo"}),
+			podLabels: map[string]string{"app": "foo", "tier": "web"},
+			event:     "add",
+			wantMatch: true,
+		},
+		"update, matchExpressions": {
+			selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"foo"}},
+			}},
+			podLabels: map[string]string{"app": "foo"},
+			event:     "update",
+			wantMatch: true,
+		},
+		"delete": {
+			selector:  newSel(map[string]string{"app": "foo"}),
+			podLabels: map[string]string{"app": "foo"},
+			event:     "delete",
+			wantMatch: true,
+		},
+		"delete, tombstone": {
+			selector:  newSel(map[string]string{"app": "foo"}),
+			podLabels: map[string]string{"app": "foo"},
+			event:     "tombstone",
+			wantMatch: true,
+		},
+		"empty selector matches every pod": {
+			selector:  &metav1.LabelSelector{},
+			event:     "add",
+			wantMatch: true,
+		},
+		"nil selector matches no pods": {
+			podLabels: map[string]string{"app": "foo"},
+			event:     "add",
+		},
+		"invalid selector matches no pods": {
+			selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "app", Operator: "bogus"},
+			}},
+			podLabels: map[string]string{"app": "foo"},
+			event:     "add",
+		},
+		"pod in another namespace": {
+			selector:     newSel(map[string]string{"app": "foo"}),
+			podLabels:    map[string]string{"app": "foo"},
+			podNamespace: "other",
+			event:        "add",
+		},
+	}
+
+	for tn, tc := range testCases {
+		t.Run(tn, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			dc, _ := newFakeDisruptionController(ctx)
+
+			pdb, _ := newMinAvailablePodDisruptionBudget(t, intstr.FromInt32(1))
+			pdb.Spec.Selector = tc.selector
+			add(t, dc.pdbStore, pdb)
+
+			pod, _ := newPod(t, "pod")
+			pod.Labels = tc.podLabels
+			if tc.podNamespace != "" {
+				pod.Namespace = tc.podNamespace
+			}
+
+			switch tc.event {
+			case "add":
+				dc.addPod(logger, pod)
+			case "update":
+				dc.updatePod(logger, pod, pod)
+			case "delete":
+				dc.deletePod(logger, pod)
+			case "tombstone":
+				dc.deletePod(logger, cache.DeletedFinalStateUnknown{Key: "default/pod", Obj: pod})
+			default:
+				t.Fatalf("Unknown event %q", tc.event)
+			}
+
+			if got := getQueuedPDBKeys(t, dc); len(got) != 0 {
+				t.Fatalf("Pod event handler enqueued PDBs %v, matching must happen in the pod namespace worker", got)
+			}
+
+			drainPodEvents(ctx, dc)
+
+			var want []string
+			if tc.wantMatch {
+				want = []string{pdbKey(t, pdb)}
+			}
+			if diff := cmp.Diff(want, getQueuedPDBKeys(t, dc)); diff != "" {
+				t.Fatalf("enqueued PDB keys mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Pending pod events are bounded by distinct label sets per namespace, not by
+// the number of events, so a backlog cannot grow memory without bound.
+func TestPodEventsCoalesceByLabelSet(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	dc, _ := newFakeDisruptionController(ctx)
+
+	for i := range 1000 {
+		pod, _ := newPod(t, fmt.Sprintf("replica-%d", i))
+		dc.updatePod(logger, pod, pod)
+	}
+	other, _ := newPod(t, "other")
+	other.Labels = map[string]string{"foo": "baz"}
+	dc.addPod(logger, other)
+
+	if got := dc.podNamespaceQueue.Len(); got != 1 {
+		t.Errorf("Expected 1 queued namespace, got %d", got)
+	}
+	pending := dc.pendingPodLabels.popNamespace(metav1.NamespaceDefault)
+	if len(pending) != 2 {
+		t.Fatalf("Expected 2 pending label sets for 1001 events, got %d", len(pending))
+	}
+	if got := pending["foo=bar"].pod.Name; got != "replica-999" {
+		t.Errorf("Expected the latest pod replica-999 for label set foo=bar, got %q", got)
+	}
+}
+
+// A pod event that arrives while its namespace is being processed must be
+// picked up by a later pass, not lost.
+func TestPodEventDuringNamespaceSyncIsNotLost(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	dc, _ := newFakeDisruptionController(ctx)
+
+	fooPDB, _ := newMinAvailablePodDisruptionBudget(t, intstr.FromInt32(1))
+	fooPDB.Name = "foo-pdb"
+
+	bazPDB, _ := newMinAvailablePodDisruptionBudget(t, intstr.FromInt32(1))
+	bazPDB.Name = "baz-pdb"
+	bazPDB.Spec.Selector = newSel(map[string]string{"foo": "baz"})
+
+	add(t, dc.pdbStore, fooPDB)
+	add(t, dc.pdbStore, bazPDB)
+
+	fooPod, _ := newPod(t, "foo-pod")
+	dc.addPod(logger, fooPod)
+
+	namespace, _ := dc.podNamespaceQueue.Get()
+	if err := dc.syncPodNamespace(ctx, namespace); err != nil {
+		t.Fatalf("Unexpected error syncing namespace %q: %v", namespace, err)
+	}
+	bazPod, _ := newPod(t, "baz-pod")
+	bazPod.Labels = map[string]string{"foo": "baz"}
+	dc.addPod(logger, bazPod)
+	dc.podNamespaceQueue.Done(namespace)
+
+	if got := dc.podNamespaceQueue.Len(); got != 1 {
+		t.Fatalf("Expected namespace to be requeued after an event during its sync, queue length %d", got)
+	}
+	drainPodEvents(ctx, dc)
+
+	got := getQueuedPDBKeys(t, dc)
+	want := []string{pdbKey(t, fooPDB), pdbKey(t, bazPDB)}
+	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Fatalf("enqueued PDB keys mismatch (-want,+got):\n%s", diff)
+	}
+}
+
+// Converted PDB selectors are reused until the PDB's generation changes, which
+// the apiserver does on every spec change, and dropped once the PDB is gone.
+func TestPodEventsUseUpdatedPDBSelector(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	dc, _ := newFakeDisruptionController(ctx)
+
+	pdb, pdbName := newMinAvailablePodDisruptionBudget(t, intstr.FromInt32(1))
+	add(t, dc.pdbStore, pdb)
+
+	pod, _ := newPod(t, "pod")
+	pod.Labels = map[string]string{"foo": "baz"}
+	dc.addPod(logger, pod)
+	drainPodEvents(ctx, dc)
+	if got := getQueuedPDBKeys(t, dc); len(got) != 0 {
+		t.Fatalf("Expected no PDBs to select the pod before the selector change, got %v", got)
+	}
+
+	pdb = pdb.DeepCopy()
+	pdb.Spec.Selector = newSel(map[string]string{"foo": "baz"})
+	pdb.Generation++
+	update(t, dc.pdbStore, pdb)
+	dc.updatePod(logger, pod, pod)
+	drainPodEvents(ctx, dc)
+	if diff := cmp.Diff([]string{pdbName}, getQueuedPDBKeys(t, dc)); diff != "" {
+		t.Fatalf("enqueued PDB keys mismatch (-want,+got):\n%s", diff)
+	}
+
+	if err := dc.pdbStore.Delete(pdb); err != nil {
+		t.Fatalf("Failed to delete PDB: %v", err)
+	}
+	dc.updatePod(logger, pod, pod)
+	drainPodEvents(ctx, dc)
+	if _, ok := dc.pdbSelectors.byNamespace[metav1.NamespaceDefault]; ok {
+		t.Errorf("Expected cached selectors for namespace %q to be dropped once it has no PDBs", metav1.NamespaceDefault)
+	}
+}
+
+// Old labels from a pod update must not displace a live pod with the same
+// labels, or the MultiplePodDisruptionBudgets warning would be skipped for it.
+func TestPendingPodLabelsKeepsLivePodOverOldLabels(t *testing.T) {
+	live, _ := newPod(t, "live")
+	relabeled, _ := newPod(t, "relabeled")
+
+	testCases := map[string]struct {
+		first, second         *v1.Pod
+		firstWarn, secondWarn bool
+	}{
+		"live pod first":   {first: live, firstWarn: true, second: relabeled, secondWarn: false},
+		"old labels first": {first: relabeled, firstWarn: false, second: live, secondWarn: true},
+	}
+
+	for tn, tc := range testCases {
+		t.Run(tn, func(t *testing.T) {
+			p := newPendingPodLabels()
+			p.add(tc.first, tc.firstWarn)
+			p.add(tc.second, tc.secondWarn)
+
+			got := p.popNamespace(metav1.NamespaceDefault)["foo=bar"]
+			if got.pod.Name != "live" || !got.warnOnOverlap {
+				t.Errorf("Expected pending pod %q with warnOnOverlap, got pod %q with warnOnOverlap=%v", "live", got.pod.Name, got.warnOnOverlap)
+			}
+		})
+	}
+}
+
+// Label sets restored after a failed sync must not overwrite pod events that
+// arrived in the meantime.
+func TestPendingPodLabelsRestoreKeepsNewerEvents(t *testing.T) {
+	older, _ := newPod(t, "older")
+	newer, _ := newPod(t, "newer")
+	other, _ := newPod(t, "other")
+	other.Labels = map[string]string{"foo": "baz"}
+
+	p := newPendingPodLabels()
+	p.add(older, true)
+	popped := p.popNamespace(metav1.NamespaceDefault)
+	p.add(newer, true)
+	p.add(other, true)
+	p.restore(metav1.NamespaceDefault, popped)
+
+	got := p.popNamespace(metav1.NamespaceDefault)
+	if len(got) != 2 {
+		t.Fatalf("Expected 2 pending label sets, got %d", len(got))
+	}
+	if name := got["foo=bar"].pod.Name; name != "newer" {
+		t.Errorf("Expected restore to keep the newer pod %q, got %q", "newer", name)
 	}
 }
 
