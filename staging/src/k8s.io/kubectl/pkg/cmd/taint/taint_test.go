@@ -238,6 +238,64 @@ func TestTaint(t *testing.T) {
 			expectFatal: true,
 			expectTaint: false,
 		},
+		{
+			description: "taints a node given in type/name form",
+			newTaints: []corev1.Taint{{
+				Key:    "foo",
+				Value:  "bar",
+				Effect: "NoSchedule",
+			}},
+			args:        []string{"node/node-name", "foo=bar:NoSchedule"},
+			expectFatal: false,
+			expectTaint: true,
+		},
+		{
+			description: "removes a taint from a node given in type/name form",
+			oldTaints: []corev1.Taint{{
+				Key:    "foo",
+				Value:  "bar",
+				Effect: "NoSchedule",
+			}},
+			args:        []string{"nodes/node-name", "foo:NoSchedule-"},
+			expectFatal: false,
+			expectTaint: true,
+		},
+		{
+			description: "rejects a non-node resource in type/name form",
+			args:        []string{"pod/node-name", "foo=bar:NoSchedule"},
+			expectFatal: true,
+			expectTaint: false,
+		},
+		{
+			description: "rejects a non-node resource after a node in type/name form",
+			args:        []string{"node/node-name", "pod/node-name", "foo=bar:NoSchedule"},
+			expectFatal: true,
+			expectTaint: false,
+		},
+		{
+			description: "rejects mixing type/name form with a bare name",
+			args:        []string{"node/node-name", "node-name", "foo=bar:NoSchedule"},
+			expectFatal: true,
+			expectTaint: false,
+		},
+		{
+			description: "rejects type/name form without a name",
+			args:        []string{"node/", "foo=bar:NoSchedule"},
+			expectFatal: true,
+			expectTaint: false,
+		},
+		{
+			description: "rejects type/name form with --all",
+			args:        []string{"node/node-name", "foo=bar:NoSchedule", "--all"},
+			expectFatal: true,
+			expectTaint: false,
+		},
+		{
+			description: "rejects type/name form with a selector",
+			args:        []string{"node/node-name", "foo=bar:NoSchedule", "-l", "myLabel=X"},
+			expectFatal: true,
+			expectTaint: false,
+		},
 	}
 
 	for _, test := range tests {
