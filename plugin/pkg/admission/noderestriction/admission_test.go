@@ -2921,3 +2921,126 @@ func (s saAuthorizerBuilder) build() *fakeAuthorizer {
 		err:      s.err,
 	}
 }
+
+// newStatusAttributes builds admission.Attributes for a pods/status update
+// from oldPod to newPod, issued by the given node.
+func newStatusAttributes(nodeName, podName, ns string, oldPod, newPod *api.Pod) admission.Attributes {
+	return admission.NewAttributesRecord(
+		newPod,
+		oldPod,
+		api.Kind("Pod").WithVersion("v1"),
+		ns, podName,
+		api.Resource("pods").WithVersion("v1"),
+		"status",
+		admission.Update,
+		nil,
+		false,
+		nil,
+	)
+}
+
+func basePod(nodeName, name string) *api.Pod {
+	return &api.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         "default",
+			UID:               "uid-123",
+			ResourceVersion:   "1",
+			CreationTimestamp: metav1.Now(),
+		},
+		Spec: api.PodSpec{
+			NodeName: nodeName,
+		},
+		Status: api.PodStatus{
+			Phase: api.PodRunning,
+		},
+	}
+}
+
+// TestAdmitPodStatusRejectsAnnotationChange reproduz o Cenário 1 do relatório:
+// um node comprometido tenta adicionar annotations arbitrárias via pods/status.
+func TestAdmitPodStatusRejectsAnnotationChange(t *testing.T) {
+	p := &Plugin{}
+	oldPod := basePod("target-node", "victim-pod")
+	newPod := oldPod.DeepCopy()
+	newPod.Annotations = map[string]string{
+		"malicious-controller": "true",
+		"fake-iam-role":        "admin",
+	}
+
+	err := p.admitPodStatus("target-node", newStatusAttributes("target-node", "victim-pod", "default", oldPod, newPod))
+	if err == nil {
+		t.Fatalf("esperado: admitPodStatus rejeita mudanças de annotation via pods/status; obteve: nil")
+	}
+}
+
+// TestAdmitPodStatusRejectsFinalizerChange reproduz o Cenário 2: node adiciona
+// finalizer para impedir a deleção do pod (DoS de recurso).
+func TestAdmitPodStatusRejectsFinalizerChange(t *testing.T) {
+	p := &Plugin{}
+	oldPod := basePod("target-node", "victim-pod")
+	newPod := oldPod.DeepCopy()
+	newPod.Finalizers = []string{"kubernetes.io/do-not-delete-me"}
+
+	err := p.admitPodStatus("target-node", newStatusAttributes("target-node", "victim-pod", "default", oldPod, newPod))
+	if err == nil {
+		t.Fatalf("esperado: admitPodStatus rejeita mudanças de finalizer via pods/status; obteve: nil")
+	}
+}
+
+// TestAdmitPodStatusRejectsManagedFieldsChange cobre managedFields (server-side apply).
+func TestAdmitPodStatusRejectsManagedFieldsChange(t *testing.T) {
+	p := &Plugin{}
+	oldPod := basePod("target-node", "victim-pod")
+	newPod := oldPod.DeepCopy()
+	newPod.ManagedFields = []metav1.ManagedFieldsEntry{
+		{Manager: "malicious-controller", Operation: metav1.ManagedFieldsOperationUpdate},
+	}
+
+	err := p.admitPodStatus("target-node", newStatusAttributes("target-node", "victim-pod", "default", oldPod, newPod))
+	if err == nil {
+		t.Fatalf("esperado: admitPodStatus rejeita mudanças de managedFields via pods/status; obteve: nil")
+	}
+}
+
+// TestAdmitPodStatusRejectsResourceVersionChange cobre resourceVersion.
+func TestAdmitPodStatusRejectsResourceVersionChange(t *testing.T) {
+	p := &Plugin{}
+	oldPod := basePod("target-node", "victim-pod")
+	newPod := oldPod.DeepCopy()
+	newPod.ResourceVersion = "999"
+
+	err := p.admitPodStatus("target-node", newStatusAttributes("target-node", "victim-pod", "default", oldPod, newPod))
+	if err == nil {
+		t.Fatalf("esperado: admitPodStatus rejeita mudanças de resourceVersion via pods/status; obteve: nil")
+	}
+}
+
+// TestAdmitPodStatusAllowsLegitimateStatusChange garante que mudanças legítimas
+// de status (a finalidade do subresource) continuam funcionando.
+func TestAdmitPodStatusAllowsLegitimateStatusChange(t *testing.T) {
+	p := &Plugin{}
+	oldPod := basePod("target-node", "victim-pod")
+	newPod := oldPod.DeepCopy()
+	newPod.Status.Phase = api.PodSucceeded
+	newPod.Status.Message = "completed successfully"
+
+	err := p.admitPodStatus("target-node", newStatusAttributes("target-node", "victim-pod", "default", oldPod, newPod))
+	if err != nil {
+		t.Fatalf("esperado: admitPodStatus permite mudança legítima de status; obteve: %v", err)
+	}
+}
+
+// TestAdmitPodStatusRejectsOtherNode garante que um node não pode atualizar
+// status de pod vinculado a outro node.
+func TestAdmitPodStatusRejectsOtherNode(t *testing.T) {
+	p := &Plugin{}
+	oldPod := basePod("target-node", "victim-pod")
+	newPod := oldPod.DeepCopy()
+	newPod.Status.Phase = api.PodSucceeded
+
+	err := p.admitPodStatus("attacker-node", newStatusAttributes("target-node", "victim-pod", "default", oldPod, newPod))
+	if err == nil {
+		t.Fatalf("esperado: admitPodStatus rejeita atualização de pod vinculado a outro node; obteve: nil")
+	}
+}

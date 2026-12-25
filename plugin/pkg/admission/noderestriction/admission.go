@@ -365,6 +365,25 @@ func (p *Plugin) admitPodStatus(nodeName string, a admission.Attributes) error {
 		if !extendedResourceClaimStatusEqual(oldPod.Status.ExtendedResourceClaimStatus, newPod.Status.ExtendedResourceClaimStatus) {
 			return admission.NewForbidden(a, fmt.Errorf("node %q cannot update extended resource claim status", nodeName))
 		}
+		// Nodes must not be able to modify any other pod metadata through
+		// the status subresource. Annotations can be abused to mislead
+		// controllers and admission webhooks, finalizers can be abused to
+		// block pod deletion (resource denial of service), and
+		// managedFields/resourceVersion can be used to confuse server-side
+		// apply and change detection. This mirrors the protection already
+		// applied to PVC status (admitPVCStatus).
+		if !apiequality.Semantic.DeepEqual(oldPod.Annotations, newPod.Annotations) {
+			return admission.NewForbidden(a, fmt.Errorf("node %q cannot update annotations through pod status", nodeName))
+		}
+		if !apiequality.Semantic.DeepEqual(oldPod.Finalizers, newPod.Finalizers) {
+			return admission.NewForbidden(a, fmt.Errorf("node %q cannot update finalizers through pod status", nodeName))
+		}
+		if !apiequality.Semantic.DeepEqual(oldPod.ManagedFields, newPod.ManagedFields) {
+			return admission.NewForbidden(a, fmt.Errorf("node %q cannot update managedFields through pod status", nodeName))
+		}
+		if oldPod.ResourceVersion != newPod.ResourceVersion {
+			return admission.NewForbidden(a, fmt.Errorf("node %q cannot update resourceVersion through pod status", nodeName))
+		}
 		return nil
 
 	default:
