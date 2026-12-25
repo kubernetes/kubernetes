@@ -68,6 +68,10 @@ type Args struct {
 	// project adds to the built-in ones. Empty means the built-in ones only.
 	ExtensionsFiles []string
 
+	// FeatureGateOutputFile is the filename for generated feature gate in-use
+	// detection code. When empty, no file is generated.
+	FeatureGateOutputFile string
+
 	apidefinitions.LintArgs
 }
 
@@ -82,6 +86,8 @@ func New() *Args {
 func (args *Args) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&args.OutputFile, "output-file", "generated.validations.go",
 		"the name of the file to be generated")
+	fs.StringVar(&args.FeatureGateOutputFile, "featuregate-output-file", "",
+		"if non-empty, also emit +k8s:featureGate in-use detection support to this file")
 	fs.StringSliceVar(&args.ReadOnlyPkgs, "readonly-pkg", args.ReadOnlyPkgs,
 		"the import path of a package whose validation can be used by generated code, but is not being generated for")
 	fs.StringVar(&args.GoHeaderFile, "go-header-file", "",

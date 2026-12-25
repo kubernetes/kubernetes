@@ -1179,3 +1179,201 @@ func TestToOpenAPIDefinitionName(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemeFeatureGatesInUse(t *testing.T) {
+	scheme := runtime.NewScheme()
+
+	obj := &runtimetesting.ExternalComplex{}
+	if gates := slices.Collect(scheme.FeatureGates(obj)); len(gates) != 0 {
+		t.Fatalf("expected empty FeatureGates before registration, got %v", gates)
+	}
+	if inUse := scheme.FeatureGatesInUse(obj); inUse != nil {
+		t.Fatalf("expected nil FeatureGatesInUse before registration, got %v", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(obj, "status"); inUse != nil {
+		t.Fatalf("expected nil FeatureGatesInUse for subresource before registration, got %v", inUse)
+	}
+
+	var gotOps []operation.Operation
+	registeredGates := []string{"SpecGate", "StatusGate"}
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalComplex)(nil), registeredGates,
+		func(op operation.Operation, oldObject interface{}) []string {
+			gotOps = append(gotOps, op)
+			old := oldObject.(*runtimetesting.ExternalComplex)
+			var inUse []string
+			if old.String != "" {
+				inUse = append(inUse, "SpecGate")
+			}
+			if op.Request.SubresourcePath() == "/status" && old.Integer != 0 {
+				inUse = append(inUse, "StatusGate")
+			}
+			return inUse
+		})
+	registeredGates[0] = "Mutated"
+
+	wantGates := []string{"SpecGate", "StatusGate"}
+	if gates := slices.Collect(scheme.FeatureGates(obj)); !slices.Equal(gates, wantGates) {
+		t.Fatalf("FeatureGates(obj) = %v, want %v", gates, wantGates)
+	}
+	if gates := slices.Collect(scheme.FeatureGates((*runtimetesting.ExternalComplex)(nil))); !slices.Equal(gates, wantGates) {
+		t.Fatalf("FeatureGates(typed nil) = %v, want %v", gates, wantGates)
+	}
+	if gates := slices.Collect(scheme.FeatureGates(nil)); len(gates) != 0 {
+		t.Fatalf("FeatureGates(nil) = %v, want empty", gates)
+	}
+	if gates := slices.Collect(scheme.FeatureGates(&runtimetesting.ExternalSimple{})); len(gates) != 0 {
+		t.Fatalf("FeatureGates(unregistered) = %v, want empty", gates)
+	}
+
+	both := &runtimetesting.ExternalComplex{String: "x", Integer: 1}
+	if inUse := scheme.FeatureGatesInUse(both); !slices.Equal(inUse, []string{"SpecGate"}) {
+		t.Fatalf("FeatureGatesInUse(both) = %v, want [SpecGate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(both, "status"); !slices.Equal(inUse, []string{"SpecGate", "StatusGate"}) {
+		t.Fatalf("FeatureGatesInUse(both, status) = %v, want [SpecGate StatusGate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(both, "scale"); !slices.Equal(inUse, []string{"SpecGate"}) {
+		t.Fatalf("FeatureGatesInUse(both, scale) = %v, want [SpecGate]", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(both, "status", "extra"); !slices.Equal(inUse, []string{"SpecGate"}) {
+		t.Fatalf("FeatureGatesInUse(both, status, extra) = %v, want [SpecGate]", inUse)
+	}
+	wantPaths := []string{"/", "/status", "/scale", "/status/extra"}
+	if len(gotOps) != len(wantPaths) {
+		t.Fatalf("recorded %d ops, want %d", len(gotOps), len(wantPaths))
+	}
+	for i, wantPath := range wantPaths {
+		if gotOps[i].Type != operation.Update {
+			t.Fatalf("call %d: op.Type = %v, want Update", i, gotOps[i].Type)
+		}
+		if gotPath := gotOps[i].Request.SubresourcePath(); gotPath != wantPath {
+			t.Fatalf("call %d: SubresourcePath() = %q, want %q", i, gotPath, wantPath)
+		}
+	}
+
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalComplex{Integer: 1}); len(inUse) != 0 {
+		t.Fatalf("status only: FeatureGatesInUse got %v, want empty", inUse)
+	}
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalComplex{}); len(inUse) != 0 {
+		t.Fatalf("nothing set: got %v, want empty", inUse)
+	}
+	for _, subresources := range [][]string{nil, {"status"}} {
+		if inUse := scheme.FeatureGatesInUse(nil, subresources...); inUse != nil {
+			t.Fatalf("FeatureGatesInUse(nil, %v) = %v, want nil", subresources, inUse)
+		}
+		if inUse := scheme.FeatureGatesInUse((*runtimetesting.ExternalComplex)(nil), subresources...); inUse != nil {
+			t.Fatalf("FeatureGatesInUse(typed nil, %v) = %v, want nil", subresources, inUse)
+		}
+		if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalSimple{}, subresources...); inUse != nil {
+			t.Fatalf("FeatureGatesInUse(unregistered, %v) = %v, want nil", subresources, inUse)
+		}
+	}
+
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalSimple)(nil), []string{"Gate"}, nil)
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalSimple{}); inUse != nil {
+		t.Fatalf("FeatureGatesInUse with nil func = %v, want nil", inUse)
+	}
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalSimple)(nil), []string{"Gate"},
+		func(operation.Operation, interface{}) []string { return []string{"Gate"} })
+	if inUse := scheme.FeatureGatesInUse(&runtimetesting.ExternalSimple{}); !slices.Equal(inUse, []string{"Gate"}) {
+		t.Fatalf("FeatureGatesInUse after replacement = %v, want [Gate]", inUse)
+	}
+}
+
+func TestValidateOperation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if errs := scheme.ValidateOperation(t.Context(), operation.Operation{}, &runtimetesting.ExternalSimple{}, nil); errs != nil {
+		t.Fatalf("unregistered type: got %v, want nil", errs)
+	}
+	var gotOp operation.Operation
+	scheme.AddValidationFunc((*runtimetesting.ExternalSimple)(nil), func(_ context.Context, op operation.Operation, _, _ interface{}) field.ErrorList {
+		gotOp = op
+		return nil
+	})
+	wantOp := operation.Operation{
+		Type:    operation.Update,
+		Options: map[string]bool{"Gate": false},
+		InUse:   map[string]bool{"Gate": true},
+		Request: operation.Request{Subresources: []string{"status"}},
+	}
+	if errs := scheme.ValidateOperation(t.Context(), wantOp, &runtimetesting.ExternalSimple{}, &runtimetesting.ExternalSimple{}); errs != nil {
+		t.Fatalf("ValidateOperation: got %v, want nil", errs)
+	}
+	if !reflect.DeepEqual(gotOp, wantOp) {
+		t.Fatalf("got op = %+v, want %+v", gotOp, wantOp)
+	}
+}
+
+func TestSchemeDropFields(t *testing.T) {
+	gvk := schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Simple")
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(gvk, &runtimetesting.ExternalSimple{})
+
+	if scheme.HasDropFields(gvk) {
+		t.Fatal("HasDropFields should be false before registration")
+	}
+
+	scheme.AddDropFieldFuncs((*runtimetesting.ExternalSimple)(nil),
+		[]string{"Gate"},
+		func(op operation.Operation, object interface{}) bool {
+			obj := object.(*runtimetesting.ExternalSimple)
+			if inUse, defined := op.HasInUse("Gate"); defined && !inUse && obj.TestString != "" {
+				obj.TestString = ""
+				return true
+			}
+			return false
+		})
+
+	if !scheme.HasDropFields(gvk) {
+		t.Fatal("HasDropFields should be true after registration")
+	}
+	if gates := slices.Collect(scheme.DropFieldOptions(gvk)); !slices.Equal(gates, []string{"Gate"}) {
+		t.Fatalf("DropFieldOptions = %v, want [Gate]", gates)
+	}
+	if gates := slices.Collect(scheme.DropFieldOptions(schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Unknown"))); len(gates) != 0 {
+		t.Fatalf("DropFieldOptions for unregistered kind = %v, want empty", gates)
+	}
+
+	obj := &runtimetesting.ExternalSimple{TestString: "set"}
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Create, InUse: map[string]bool{"Gate": false}}, obj); !dropped {
+		t.Fatal("DropFields should report true when a field was dropped")
+	}
+	if obj.TestString != "" {
+		t.Fatalf("DropFields should clear TestString when the gate is not in use, got %q", obj.TestString)
+	}
+
+	alreadyUnset := &runtimetesting.ExternalSimple{}
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Create, InUse: map[string]bool{"Gate": false}}, alreadyUnset); dropped {
+		t.Fatal("DropFields should report false when disabled field is already unset")
+	}
+
+	kept := &runtimetesting.ExternalSimple{TestString: "set"}
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Update, InUse: map[string]bool{"Gate": true}}, kept); dropped {
+		t.Fatal("DropFields should report false when gate is in use")
+	}
+	if kept.TestString != "set" {
+		t.Fatalf("DropFields should keep TestString when the gate is in use, got %q", kept.TestString)
+	}
+
+	if dropped := scheme.DropFields(operation.Operation{Type: operation.Create}, &runtimetesting.ExternalComplex{}); dropped {
+		t.Fatal("DropFields should report false for an unregistered type")
+	}
+}
+
+func TestSchemeGateSlicesAreCopied(t *testing.T) {
+	gvk := schema.GroupVersion{Group: "test", Version: "v1"}.WithKind("Simple")
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(gvk, &runtimetesting.ExternalSimple{})
+
+	gates := []string{"Gate"}
+	scheme.AddFeatureGateInUseFunc((*runtimetesting.ExternalSimple)(nil), gates, func(operation.Operation, interface{}) []string { return nil })
+	scheme.AddDropFieldFuncs((*runtimetesting.ExternalSimple)(nil), gates, func(operation.Operation, interface{}) bool { return false })
+	gates[0] = "Changed"
+
+	if got := slices.Collect(scheme.FeatureGates(&runtimetesting.ExternalSimple{})); !slices.Equal(got, []string{"Gate"}) {
+		t.Fatalf("FeatureGates = %v after mutating the caller's slice, want [Gate]", got)
+	}
+	if got := slices.Collect(scheme.DropFieldOptions(gvk)); !slices.Equal(got, []string{"Gate"}) {
+		t.Fatalf("DropFieldOptions = %v after mutating the caller's slice, want [Gate]", got)
+	}
+}

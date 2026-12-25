@@ -220,7 +220,8 @@ function kube::codegen::gen_helpers() {
         kube::codegen::internal::findz \
             "${in_dir}" \
             -type f \
-            -name zz_generated.validations.go \
+            \( -name zz_generated.validations.go \
+               -o -name zz_generated.featuregate.go \) \
             | xargs -0 rm -f
 
         local readonly_args=()
@@ -230,6 +231,7 @@ function kube::codegen::gen_helpers() {
         "${GOBIN}/validation-gen" \
             -v "${v}" \
             --output-file zz_generated.validations.go \
+            --featuregate-output-file zz_generated.featuregate.go \
             "${readonly_args[@]}" \
             --go-header-file "${boilerplate}" \
             "${lint_args[@]:+"${lint_args[@]}"}" \

@@ -18,6 +18,7 @@ package validators
 
 import (
 	"fmt"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -351,13 +352,17 @@ type Validations struct {
 	// validators). Deferred callbacks may return further deferred validations,
 	// which will be processed iteratively until exhaustion.
 	Deferred []DeferredGen
+
+	// FeatureGates lists the feature gates declared on a field for in-use detection.
+	FeatureGates []string
 }
 
 func (v *Validations) Empty() bool {
 	return !v.HasEmitable() &&
 		!v.OpaqueType &&
 		!v.OpaqueKeyType &&
-		!v.OpaqueValType
+		!v.OpaqueValType &&
+		len(v.FeatureGates) == 0
 }
 
 func (v *Validations) HasEmitable() bool {
@@ -388,6 +393,11 @@ func (v *Validations) Add(o Validations) {
 	v.OpaqueType = v.OpaqueType || o.OpaqueType
 	v.OpaqueKeyType = v.OpaqueKeyType || o.OpaqueKeyType
 	v.OpaqueValType = v.OpaqueValType || o.OpaqueValType
+	for _, gate := range o.FeatureGates {
+		if !slices.Contains(v.FeatureGates, gate) {
+			v.FeatureGates = append(v.FeatureGates, gate)
+		}
+	}
 }
 
 // Clone returns a copy of v with new slices for its slice fields.
@@ -408,6 +418,9 @@ func (v Validations) Clone() Validations {
 	if v.Deferred != nil {
 		res.Deferred = make([]DeferredGen, len(v.Deferred))
 		copy(res.Deferred, v.Deferred)
+	}
+	if v.FeatureGates != nil {
+		res.FeatureGates = slices.Clone(v.FeatureGates)
 	}
 	return res
 }
