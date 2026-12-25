@@ -18,6 +18,7 @@ package dra
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -3002,6 +3004,30 @@ func TestTruncateHealthMessage(t *testing.T) {
 			input:    string(make([]byte, v1.ResourceHealthMessageMaxLength)) + " extra content",
 			expected: string(make([]byte, v1.ResourceHealthMessageMaxLength-3)) + "...",
 		},
+		"2-byte character split by the cut is dropped": {
+			input:    strings.Repeat("a", v1.ResourceHealthMessageMaxLength-4) + "°" + strings.Repeat("b", 10),
+			expected: strings.Repeat("a", v1.ResourceHealthMessageMaxLength-4) + "...",
+		},
+		"3-byte character split by the cut is dropped": {
+			input:    strings.Repeat("a", v1.ResourceHealthMessageMaxLength-5) + "温" + strings.Repeat("b", 10),
+			expected: strings.Repeat("a", v1.ResourceHealthMessageMaxLength-5) + "...",
+		},
+		"4-byte character split by the cut is dropped": {
+			input:    strings.Repeat("a", v1.ResourceHealthMessageMaxLength-6) + "🔥" + strings.Repeat("b", 10),
+			expected: strings.Repeat("a", v1.ResourceHealthMessageMaxLength-6) + "...",
+		},
+		"character ending right at the cut is kept": {
+			input:    strings.Repeat("a", v1.ResourceHealthMessageMaxLength-5) + "°" + strings.Repeat("b", 10),
+			expected: strings.Repeat("a", v1.ResourceHealthMessageMaxLength-5) + "°...",
+		},
+		"message of only 3-byte characters": {
+			input:    strings.Repeat("温", 400),
+			expected: strings.Repeat("温", 340) + "...",
+		},
+		"multi-byte message at exactly max length is unchanged": {
+			input:    strings.Repeat("温", 341) + "a",
+			expected: strings.Repeat("温", 341) + "a",
+		},
 	}
 
 	for name, tc := range testCases {
@@ -3012,10 +3038,52 @@ func TestTruncateHealthMessage(t *testing.T) {
 			assert.LessOrEqual(t, len(result), v1.ResourceHealthMessageMaxLength)
 			// Verify that if truncation occurred, it ends with "..."
 			if len(tc.input) > v1.ResourceHealthMessageMaxLength {
-				assert.Len(t, result, v1.ResourceHealthMessageMaxLength)
 				assert.Equal(t, "...", result[len(result)-3:])
 			}
+			assert.True(t, utf8.ValidString(result), "result must be valid UTF-8")
 		})
+	}
+
+	// gRPC rejects invalid UTF-8, so this only guards the loop's lower bound.
+	assert.NotPanics(t, func() {
+		result := truncateHealthMessage(strings.Repeat("\x80", v1.ResourceHealthMessageMaxLength+1))
+		assert.LessOrEqual(t, len(result), v1.ResourceHealthMessageMaxLength)
+	})
+}
+
+// TestTruncateHealthMessageCharacterAtCut places 2-, 3- and 4-byte characters
+// at every offset around the cut, which includes every way of splitting them.
+func TestTruncateHealthMessageCharacterAtCut(t *testing.T) {
+	cut := v1.ResourceHealthMessageMaxLength - 3
+	for _, char := range []string{"°", "温", "🔥"} {
+		for start := cut - len(char); start <= cut+1; start++ {
+			t.Run(fmt.Sprintf("%d-byte character at byte %d", len(char), start), func(t *testing.T) {
+				input := strings.Repeat("a", start) + char + strings.Repeat("b", 10)
+				// range visits the first byte of each character, so this finds
+				// the last character boundary at or before the cut without
+				// relying on the code under test.
+				boundary := 0
+				for i := range input {
+					if i > cut {
+						break
+					}
+					boundary = i
+				}
+
+				result := truncateHealthMessage(input)
+				assert.Equal(t, input[:boundary]+"...", result)
+
+				// The kubelet sends pod status as JSON, which replaces each
+				// invalid byte with a 3-byte U+FFFD and pushes the message past
+				// the apiserver's byte limit.
+				data, err := json.Marshal(result)
+				require.NoError(t, err)
+				var decoded string
+				require.NoError(t, json.Unmarshal(data, &decoded))
+				assert.Equal(t, result, decoded)
+				assert.LessOrEqual(t, len(decoded), v1.ResourceHealthMessageMaxLength)
+			})
+		}
 	}
 }
 
@@ -3228,6 +3296,13 @@ func TestBuildDeviceHealth(t *testing.T) {
 			wantHealth:     state.DeviceHealthStatusUnknown,
 			wantTimeout:    DefaultHealthTimeout,
 			wantMessage:    truncateHealthMessage(longMessage),
+		},
+		"long message with a multi-byte character at the cut": {
+			health:      drahealthv1.HealthStatus_UNHEALTHY,
+			message:     strings.Repeat("a", v1.ResourceHealthMessageMaxLength-4) + "°C" + strings.Repeat("b", 10),
+			wantHealth:  state.DeviceHealthStatusUnhealthy,
+			wantTimeout: DefaultHealthTimeout,
+			wantMessage: strings.Repeat("a", v1.ResourceHealthMessageMaxLength-4) + "...",
 		},
 	}
 
