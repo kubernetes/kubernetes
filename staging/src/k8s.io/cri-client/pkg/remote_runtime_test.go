@@ -19,8 +19,11 @@ package cri
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,4 +327,115 @@ func TestNewRemoteRuntimeServiceUnixSocketEndpoint(t *testing.T) {
 	version, err := rtSvc.Version(ctx, apitest.FakeVersion)
 	require.NoError(t, err)
 	assert.Equal(t, apitest.FakeVersion, version.Version)
+}
+
+// countingListener counts the connections a server accepts and how many of
+// them it has closed since. A gRPC server closes its end once the client
+// closes, so accepted - closed is the number of client connections still open.
+type countingListener struct {
+	net.Listener
+	accepted atomic.Int64
+	closed   atomic.Int64
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted.Add(1)
+	return &countingConn{Conn: conn, closed: &l.closed}, nil
+}
+
+type countingConn struct {
+	net.Conn
+	once   sync.Once
+	closed *atomic.Int64
+}
+
+func (c *countingConn) Close() error {
+	c.once.Do(func() { c.closed.Add(1) })
+	return c.Conn.Close()
+}
+
+// newSocketPath returns a unix socket path in a new temporary directory.
+// Nothing listens on it yet.
+func newSocketPath(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test is not applicable on windows")
+	}
+	// Not t.TempDir or $TMPDIR: a long temporary directory can exceed the
+	// unix socket path limit (104 bytes on macOS).
+	dir, err := os.MkdirTemp("/tmp", "cri-client")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "cri.sock")
+}
+
+// serveWithoutCRI serves gRPC on socket without registering the CRI
+// services, so every CRI call fails with Unimplemented.
+func serveWithoutCRI(t *testing.T, socket string) *countingListener {
+	t.Helper()
+	l, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	listener := &countingListener{Listener: l}
+	server := grpc.NewServer()
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	return listener
+}
+
+// startServerWithoutCRI serves gRPC without the CRI services on a new unix
+// socket and returns its endpoint.
+func startServerWithoutCRI(t *testing.T) (string, *countingListener) {
+	t.Helper()
+	socket := newSocketPath(t)
+	return "unix://" + socket, serveWithoutCRI(t, socket)
+}
+
+// requireAllConnectionsClosed fails unless the server accepted a connection
+// and has seen every accepted connection closed by the client.
+func requireAllConnectionsClosed(t *testing.T, listener *countingListener) {
+	t.Helper()
+	require.Positive(t, listener.accepted.Load(), "no connection was made")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		accepted, closed := listener.accepted.Load(), listener.closed.Load()
+		assert.Equal(c, accepted, closed, "connections left open: accepted=%d closed=%d", accepted, closed)
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+// requireNoReconnect starts serving on socket after Build failed there with
+// nothing listening, and fails if a client connects within 2s. A ClientConn
+// that was not closed keeps reconnecting with backoff and connects well within
+// that time.
+func requireNoReconnect(t *testing.T, socket string) {
+	t.Helper()
+	listener := serveWithoutCRI(t, socket)
+	require.Never(t, func() bool { return listener.accepted.Load() > 0 }, 2*time.Second, 10*time.Millisecond,
+		"a client reconnected after Build failed")
+}
+
+func TestRuntimeServiceBuildClosesConnectionWhenValidationFails(t *testing.T) {
+	endpoint, listener := startServerWithoutCRI(t)
+
+	rtSvc, err := NewRemoteRuntimeServiceBuilder().
+		WithEndpoint(endpoint).
+		WithConnectionTimeout(defaultConnectionTimeout).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, rtSvc)
+	requireAllConnectionsClosed(t, listener)
+}
+
+func TestRuntimeServiceBuildStopsReconnectingWhenNothingListens(t *testing.T) {
+	socket := newSocketPath(t)
+
+	rtSvc, err := NewRemoteRuntimeServiceBuilder().
+		WithEndpoint("unix://" + socket).
+		WithConnectionTimeout(200 * time.Millisecond).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, rtSvc)
+	requireNoReconnect(t, socket)
 }
