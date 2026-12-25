@@ -1884,6 +1884,9 @@ func sliceElementType(slices ...[]interface{}) (reflect.Type, error) {
 		// Go through elements of all given slices and make sure they are all the same type.
 		for _, v := range s {
 			currentType := reflect.TypeOf(v)
+			if currentType == nil {
+				return nil, fmt.Errorf("list contains a null element: %v", fmt.Sprint(slices))
+			}
 			if prevType == nil {
 				prevType = currentType
 				// We don't support lists of lists yet.

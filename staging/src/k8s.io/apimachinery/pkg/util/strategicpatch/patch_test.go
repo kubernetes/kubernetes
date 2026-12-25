@@ -7059,3 +7059,36 @@ func TestUnknownField(t *testing.T) {
 		})
 	}
 }
+
+func TestNullListElement(t *testing.T) {
+	testCases := []struct {
+		description string
+		original    string
+		patch       string
+	}{
+		{
+			description: "merging list of maps, empty in original",
+			original:    `{"mergingList":[]}`,
+			patch:       `{"mergingList":[null]}`,
+		},
+		{
+			description: "setElementOrder directive, list missing from original",
+			original:    `{}`,
+			patch:       `{"$setElementOrder/mergingIntList":[],"mergingIntList":[null]}`,
+		},
+		{
+			description: "merging list of maps, not empty in original",
+			original:    `{"mergingList":[{"name":"a"}]}`,
+			patch:       `{"mergingList":[null]}`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			_, err := StrategicMergePatch([]byte(tc.original), []byte(tc.patch), mergeItem)
+			if err == nil {
+				t.Errorf("expected an error for a null list element, got none")
+			}
+		})
+	}
+}
