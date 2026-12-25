@@ -155,8 +155,7 @@ func TestReScheduling(t *testing.T) {
 				return err
 			},
 			wantScheduled: true,
-			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins are still requeued immediately.
-			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			// Permit plugins are not invoked for PodGroup pods.
 			skipScheduleAsPodGroup: true,
 		},
 		{
@@ -168,8 +167,7 @@ func TestReScheduling(t *testing.T) {
 				return err
 			},
 			wantScheduled: false,
-			// TODO(#143568): If PodGroup scheduling succeeds, Pods rejected by per-pod Permit plugins are still requeued immediately.
-			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			// Permit plugins are not invoked for PodGroup pods.
 			skipScheduleAsPodGroup: true,
 		},
 		{
@@ -181,8 +179,7 @@ func TestReScheduling(t *testing.T) {
 			},
 			wantFirstSchedulingError: true,
 			wantError:                true,
-			// TODO(#143568): If PodGroup scheduling succeeds, Pods failed by per-pod Permit plugins are still requeued immediately.
-			// To check whether to enable this case for PodGroups after revisiting the behavior.
+			// Permit plugins are not invoked for PodGroup pods.
 			skipScheduleAsPodGroup: true,
 		},
 		{
