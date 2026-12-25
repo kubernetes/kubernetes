@@ -420,24 +420,61 @@ func (c *containerLogManager) compressLog(log string) error {
 	return nil
 }
 
+// copyFile copies src to dst preserving file mode.
+func (c *containerLogManager) copyFile(src, dst string) error {
+	srcInfo, err := c.osInterface.Stat(src)
+	if err != nil {
+		return fmt.Errorf("failed to stat log file %q: %w", src, err)
+	}
+	r, err := c.osInterface.Open(src)
+	if err != nil {
+		return fmt.Errorf("failed to open log %q: %w", src, err)
+	}
+	defer r.Close()
+
+	f, err := c.osInterface.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, srcInfo.Mode())
+	if err != nil {
+		return fmt.Errorf("failed to create temporary log %q: %w", dst, err)
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		return fmt.Errorf("failed to copy %q to %q: %w", src, dst, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("failed to close %q: %w", dst, err)
+	}
+	return nil
+}
+
 // rotateLatestLog rotates latest log without compression, so that container can still write
 // and fluentd can finish reading.
 func (c *containerLogManager) rotateLatestLog(ctx context.Context, id, log string) error {
 	logger := klog.FromContext(ctx)
 	timestamp := c.clock.Now().Format(timestampFormat)
 	rotated := fmt.Sprintf("%s.%s", log, timestamp)
+	tmpLog := rotated + tmpSuffix
+
+	// Copy the log to a temporary file before renaming so the original log content
+	// is not lost if kubelet restarts or a rename fails mid-rotation.
+	if err := c.copyFile(log, tmpLog); err != nil {
+		c.osInterface.Remove(tmpLog)
+		return fmt.Errorf("failed to copy log %q to %q: %w", log, tmpLog, err)
+	}
+	defer func() {
+		// Best effort cleanup of tmpLog.
+		c.osInterface.Remove(tmpLog)
+	}()
+
 	if err := c.osInterface.Rename(log, rotated); err != nil {
 		return fmt.Errorf("failed to rotate log %q to %q: %w", log, rotated, err)
 	}
 	if err := c.runtimeService.ReopenContainerLog(ctx, id); err != nil {
 		// Rename the rotated log back, so that we can try rotating it again
-		// next round.
-		// If kubelet gets restarted at this point, we'll lose original log.
+		// next round. Fall back to the temporary copy if restoring rotated fails.
 		if renameErr := c.osInterface.Rename(rotated, log); renameErr != nil {
-			// This shouldn't happen.
-			// Report an error if this happens, because we will lose original
-			// log.
-			logger.Error(renameErr, "Failed to rename rotated log", "rotatedLog", rotated, "newLog", log, "containerID", id)
+			if fallbackErr := c.osInterface.Rename(tmpLog, log); fallbackErr != nil {
+				logger.Error(renameErr, "Failed to rename rotated log", "rotatedLog", rotated, "newLog", log, "containerID", id)
+			}
 		}
 		return fmt.Errorf("failed to reopen container log %q: %w", id, err)
 	}
