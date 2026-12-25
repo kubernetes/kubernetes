@@ -611,8 +611,9 @@ func defaultLogBatchConfig() pluginbuffered.BatchConfig {
 	return pluginbuffered.BatchConfig{
 		BufferSize: defaultBatchBufferSize,
 		// Batching is not useful for the log-file backend.
-		// MaxBatchWait ignored.
-		MaxBatchSize:   1,
+		MaxBatchSize: 1,
+		// Only used when the max batch size is raised above 1.
+		MaxBatchWait:   defaultBatchMaxWait,
 		ThrottleEnable: false,
 		// Asynchronous log threads just create lock contention.
 		AsyncDelegate: false,
