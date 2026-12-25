@@ -825,10 +825,11 @@ func (s ActivePods) Less(i, j int) bool {
 //     comes before the older pod.
 //
 // In 6 and 8, times are compared in a logarithmic scale. This allows a level
-// of randomness among equivalent Pods when sorting. If two pods have the same
-// logarithmic rank, they are sorted by UUID to provide a pseudorandom order.
+// of randomness among equivalent Pods when sorting. Two times with the same
+// logarithmic rank are treated as equal and the next rule applies.
 //
-// If none of these rules matches, the second pod comes before the first pod.
+// If none of these rules matches, the pods are sorted by UID to provide a
+// pseudorandom order.
 //
 // The intention of this ordering is to put pods that should be preferred for
 // deletion first in the list.
@@ -900,11 +901,9 @@ func (s ActivePodsWithRanks) Less(i, j int) bool {
 			if s.Now.IsZero() || readyTime1.IsZero() || readyTime2.IsZero() {
 				return afterOrZero(readyTime1, readyTime2)
 			}
-			rankDiff := logarithmicRankDiff(*readyTime1, *readyTime2, s.Now)
-			if rankDiff == 0 {
-				return s.Pods[i].UID < s.Pods[j].UID
+			if rankDiff := logarithmicRankDiff(*readyTime1, *readyTime2, s.Now); rankDiff != 0 {
+				return rankDiff < 0
 			}
-			return rankDiff < 0
 		}
 	}
 	// 7. Pods with containers with higher restart counts < lower restart counts
@@ -916,13 +915,12 @@ func (s ActivePodsWithRanks) Less(i, j int) bool {
 		if s.Now.IsZero() || s.Pods[i].CreationTimestamp.IsZero() || s.Pods[j].CreationTimestamp.IsZero() {
 			return afterOrZero(&s.Pods[i].CreationTimestamp, &s.Pods[j].CreationTimestamp)
 		}
-		rankDiff := logarithmicRankDiff(s.Pods[i].CreationTimestamp, s.Pods[j].CreationTimestamp, s.Now)
-		if rankDiff == 0 {
-			return s.Pods[i].UID < s.Pods[j].UID
+		if rankDiff := logarithmicRankDiff(s.Pods[i].CreationTimestamp, s.Pods[j].CreationTimestamp, s.Now); rankDiff != 0 {
+			return rankDiff < 0
 		}
-		return rankDiff < 0
 	}
-	return false
+	// Break remaining ties by UID last so Less stays transitive and same-rank ready times still reach 7 and 8.
+	return s.Pods[i].UID < s.Pods[j].UID
 }
 
 // afterOrZero checks if time t1 is after time t2; if one of them
