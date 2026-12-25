@@ -17,11 +17,16 @@ limitations under the License.
 package portforward
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"k8s.io/streaming/pkg/httpstream"
+	"k8s.io/streaming/pkg/httpstream/spdy"
 )
 
 func TestHTTPStreamReceived(t *testing.T) {
@@ -263,4 +268,190 @@ func (s *fakeHTTPStream) Headers() http.Header {
 
 func (s *fakeHTTPStream) Identifier() uint32 {
 	return s.id
+}
+
+type funcPortForwarder struct {
+	fn func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error
+}
+
+func (f *funcPortForwarder) PortForward(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+	return f.fn(ctx, name, uid, port, stream)
+}
+
+func TestServePortForwardCancelsContextOnConnectionClose(t *testing.T) {
+	ctxCanceled := make(chan struct{})
+	pfStarted := make(chan struct{})
+	forwarder := &funcPortForwarder{
+		fn: func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+			close(pfStarted)
+			<-ctx.Done()
+			close(ctxCanceled)
+			return nil
+		},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ServePortForward(w, req, forwarder, "pod", "uid", nil, 0, 10*time.Second, SupportedProtocols)
+	}))
+	defer server.Close()
+
+	rt, err := spdy.NewRoundTripper(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(httpstream.HeaderProtocolVersion, ProtocolV1Name)
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	conn, err := rt.NewConnection(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	headers := http.Header{}
+	headers.Set(StreamType, StreamTypeError)
+	headers.Set(PortHeader, "8080")
+	headers.Set(PortForwardRequestIDHeader, "1")
+	errStream, err := conn.CreateStream(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = errStream.Close()
+
+	headers.Set(StreamType, StreamTypeData)
+	dataStream, err := conn.CreateStream(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dataStream.Close()
+
+	select {
+	case <-pfStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PortForward to start")
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-ctxCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PortForward context cancellation on connection close")
+	}
+}
+
+func TestServePortForwardPeerResetDoesNotWriteErrorStream(t *testing.T) {
+	writeFailed := make(chan error, 1)
+	firstSent := make(chan struct{})
+	forwarder := &funcPortForwarder{
+		fn: func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+			if _, err := io.ReadAll(stream); err != nil {
+				return err
+			}
+			if _, err := stream.Write([]byte("chunk1")); err != nil {
+				return err
+			}
+			close(firstSent)
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := stream.Write([]byte("chunk2")); err != nil {
+					writeFailed <- err
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			return errors.New("timed out waiting for stream write to fail after peer reset")
+		},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ServePortForward(w, req, forwarder, "pod", "uid", nil, 0, 10*time.Second, SupportedProtocols)
+	}))
+	defer server.Close()
+
+	rt, err := spdy.NewRoundTripper(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(httpstream.HeaderProtocolVersion, ProtocolV1Name)
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	conn, err := rt.NewConnection(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	headers := http.Header{}
+	headers.Set(StreamType, StreamTypeError)
+	headers.Set(PortHeader, "8080")
+	headers.Set(PortForwardRequestIDHeader, "1")
+	errStream, err := conn.CreateStream(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = errStream.Close()
+
+	headers.Set(StreamType, StreamTypeData)
+	dataStream, err := conn.CreateStream(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Half-close client write side.
+	_ = dataStream.Close()
+
+	select {
+	case <-firstSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first chunk")
+	}
+
+	buf := make([]byte, len("chunk1"))
+	if _, err := io.ReadFull(dataStream, buf); err != nil {
+		t.Fatalf("failed reading first chunk: %v", err)
+	}
+
+	// Reset half-closed stream before remote sends FIN.
+	if err := dataStream.Reset(); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+
+	select {
+	case err := <-writeFailed:
+		if err == nil {
+			t.Fatal("expected non-nil write error after peer reset")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server write to fail after peer reset")
+	}
+
+	errMsg, err := io.ReadAll(errStream)
+	if err != nil {
+		t.Fatalf("failed reading error stream: %v", err)
+	}
+	if len(errMsg) > 0 {
+		t.Fatalf("expected empty error stream after peer reset, got %q", string(errMsg))
+	}
 }

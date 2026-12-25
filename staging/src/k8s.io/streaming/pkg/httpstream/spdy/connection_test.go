@@ -331,3 +331,149 @@ func TestConnectionRemoveStreams(t *testing.T) {
 	}
 
 }
+
+func TestStreamResetAfterCloseSendsResetToPeer(t *testing.T) {
+	timeout := time.After(10 * time.Second)
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	type serverResult struct {
+		readData     string
+		eofSeen      bool
+		writeErr     error
+		resetByPeer  bool
+		acceptErr    error
+		unexpectedOp error
+	}
+	srvResCh := make(chan serverResult, 1)
+	firstWriteDone := make(chan struct{})
+
+	go func() {
+		srvConn, err := listener.Accept()
+		if err != nil {
+			srvResCh <- serverResult{acceptErr: err}
+			return
+		}
+		defer srvConn.Close()
+
+		streamCh := make(chan httpstream.Stream, 1)
+		spdyConn, err := NewServerConnection(srvConn, func(stream httpstream.Stream, replySent <-chan struct{}) error {
+			streamCh <- stream
+			return nil
+		})
+		if err != nil {
+			srvResCh <- serverResult{acceptErr: err}
+			return
+		}
+		defer spdyConn.Close()
+
+		var stream httpstream.Stream
+		select {
+		case stream = <-streamCh:
+		case <-timeout:
+			srvResCh <- serverResult{unexpectedOp: fmt.Errorf("timed out waiting for server stream")}
+			return
+		}
+
+		// Read until half-close EOF from client.
+		data, err := io.ReadAll(stream)
+		if err != nil {
+			srvResCh <- serverResult{unexpectedOp: fmt.Errorf("server ReadAll failed: %v", err)}
+			return
+		}
+
+		// First write on half-closed stream must succeed.
+		if _, err := stream.Write([]byte("first")); err != nil {
+			srvResCh <- serverResult{unexpectedOp: fmt.Errorf("server first write failed: %v", err)}
+			return
+		}
+		close(firstWriteDone)
+
+		// Poll Write until the client's RST_STREAM arrives and fails the write.
+		var writeErr error
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			_, writeErr = stream.Write([]byte("second"))
+			if writeErr != nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		srvResCh <- serverResult{
+			readData:    string(data),
+			eofSeen:     true,
+			writeErr:    writeErr,
+			resetByPeer: stream.(*spdyStream).ResetByPeer(),
+		}
+	}()
+
+	clConn, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clConn.Close()
+
+	clSPDYConn, err := NewClientConnection(clConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clSPDYConn.Close()
+
+	clStream, err := clSPDYConn.CreateStream(http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := clStream.Write([]byte("hello")); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+	// Half-close write side only.
+	if err := clStream.Close(); err != nil {
+		t.Fatalf("client close failed: %v", err)
+	}
+
+	// Wait for first reply chunk and read it.
+	select {
+	case <-firstWriteDone:
+	case <-timeout:
+		t.Fatal("timed out waiting for server first write")
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(clStream, buf); err != nil {
+		t.Fatalf("client read failed: %v", err)
+	}
+	if string(buf) != "first" {
+		t.Fatalf("expected %q, got %q", "first", string(buf))
+	}
+
+	// Reset before remote sends FIN: must deliver RST_STREAM to peer.
+	if err := clStream.Reset(); err != nil {
+		t.Fatalf("client reset failed: %v", err)
+	}
+
+	select {
+	case res := <-srvResCh:
+		if res.acceptErr != nil {
+			t.Fatalf("server accept/setup error: %v", res.acceptErr)
+		}
+		if res.unexpectedOp != nil {
+			t.Fatal(res.unexpectedOp)
+		}
+		if res.readData != "hello" || !res.eofSeen {
+			t.Fatalf("expected server to read %q with EOF, got %q (eof=%v)", "hello", res.readData, res.eofSeen)
+		}
+		if res.writeErr == nil {
+			t.Fatal("expected server write after client Reset to fail, got nil")
+		}
+		if !res.resetByPeer {
+			t.Fatal("expected server stream ResetByPeer() to be true")
+		}
+	case <-timeout:
+		t.Fatal("timed out waiting for server result")
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -189,6 +190,8 @@ type Conn struct {
 	channels         []*websocketChannel
 	codec            codecType
 	ready            chan struct{}
+	closeOnce        sync.Once
+	closeChan        chan struct{}
 	ws               *websocket.Conn
 	timeout          time.Duration
 }
@@ -203,6 +206,7 @@ type Conn struct {
 func NewConn(protocols map[string]ChannelProtocolConfig) *Conn {
 	return &Conn{
 		ready:     make(chan struct{}),
+		closeChan: make(chan struct{}),
 		protocols: protocols,
 	}
 }
@@ -304,6 +308,11 @@ func (conn *Conn) resetTimeout() {
 // closeNonThreadSafe cleans up by closing streams and the websocket
 // connection *without* waiting for the "ready" channel.
 func (conn *Conn) closeNonThreadSafe() error {
+	if conn.closeChan != nil {
+		conn.closeOnce.Do(func() {
+			close(conn.closeChan)
+		})
+	}
 	for _, s := range conn.channels {
 		s.Close()
 	}
@@ -312,6 +321,11 @@ func (conn *Conn) closeNonThreadSafe() error {
 		err = conn.ws.Close()
 	}
 	return err
+}
+
+// CloseChan returns a channel that is closed when the connection is closed.
+func (conn *Conn) CloseChan() <-chan struct{} {
+	return conn.closeChan
 }
 
 // Close is only valid after Open has been called
