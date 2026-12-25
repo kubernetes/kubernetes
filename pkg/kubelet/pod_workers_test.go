@@ -909,7 +909,9 @@ func TestCompleteWork_Enqueue(t *testing.T) {
 
 	defaultBackoff := 10 * time.Second
 	resyncInterval := 20 * time.Second
-	clock := clocktesting.NewFakePassiveClock(time.Unix(1, 0))
+	clock := clocktesting.NewFakeClock(time.Unix(1, 0))
+	kl := &Kubelet{clock: clock, serviceHasSynced: func() bool { return false }}
+	unsyncedServices := kubecontainer.PodSyncResult{SyncError: kl.CheckPodServiceEnvVars(&v1.Pod{})}
 
 	testCases := []struct {
 		name            string
@@ -987,6 +989,12 @@ func TestCompleteWork_Enqueue(t *testing.T) {
 		{
 			name:         "NetworkNotReadyError uses backOffOnTransientErrorPeriod",
 			syncErr:      errors.New(NetworkNotReadyErrorMsg),
+			expectedMin:  backOffOnTransientErrorPeriod,
+			jitterFactor: workerBackOffPeriodJitterFactor,
+		},
+		{
+			name:         "pending Service cache sync uses backOffOnTransientErrorPeriod",
+			syncErr:      unsyncedServices.Error(),
 			expectedMin:  backOffOnTransientErrorPeriod,
 			jitterFactor: workerBackOffPeriodJitterFactor,
 		},
