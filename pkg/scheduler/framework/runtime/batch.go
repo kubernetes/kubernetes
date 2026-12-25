@@ -52,7 +52,6 @@ type OpportunisticBatch struct {
 	lastCycle   schedulingCycle
 	handle      batchHandle
 	maxBatchAge time.Duration
-	disabled    bool
 
 	// ranksInvalidated tells that a plugin reported changed node ranks since the last hint.
 	// Unlike the rest of the batch it is atomic, because plugins may report from binding cycles.
@@ -60,7 +59,7 @@ type OpportunisticBatch struct {
 
 	// Used primarily for tests, count the total pods we
 	// have successfully batched.
-	batchedPods int64
+	batchedPods atomic.Int64
 
 	genericWorkloadEnabled bool
 }
@@ -85,20 +84,6 @@ const (
 	// DefaultMaxBatchAge defines the default maximum duration a batch state is considered valid.
 	DefaultMaxBatchAge = 500 * time.Millisecond
 )
-
-// SetDisabled disables or re-enables opportunistic batching and clears any cached batch state.
-func (b *OpportunisticBatch) SetDisabled(disabled bool) {
-	if b == nil {
-		return
-	}
-	b.disabled = disabled
-	b.flush()
-}
-
-// IsDisabled reports whether opportunistic batching is currently disabled.
-func (b *OpportunisticBatch) IsDisabled() bool {
-	return b == nil || b.disabled
-}
 
 // flush drops the cached results without counting a flush in the metrics. It is meant for
 // callers whose cluster view changes (such as switching placements) or that revert tentative
@@ -129,7 +114,7 @@ func (b *OpportunisticBatch) InvalidateNodeRanks() {
 // every cached candidate is left out as well, because the cache may lack feasible nodes that rank ahead of it. Returns
 // "" and drops the state when it can't be used.
 func (b *OpportunisticBatch) GetNodeHint(ctx context.Context, pod *v1.Pod, signature fwk.PodSignature, state fwk.CycleState, cycleCount int64) string {
-	if b.disabled {
+	if b == nil {
 		return ""
 	}
 	logger := klog.FromContext(ctx)
@@ -178,7 +163,7 @@ func (b *OpportunisticBatch) GetNodeHint(ctx context.Context, pod *v1.Pod, signa
 
 // StoreScheduleResults stores results from scheduling for use as a batch later.
 func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes framework.SortedScoredNodes, cycleCount int64) {
-	if b.disabled {
+	if b == nil {
 		return
 	}
 	logger := klog.FromContext(ctx)
@@ -199,7 +184,7 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, signature
 		logger.V(4).Info("OpportunisticBatch skipping set state because hint was provided",
 			"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "chosenNode", chosenNode)
 		metrics.BatchAttemptStats.WithLabelValues(b.handle.ProfileName(), metrics.BatchAttemptHintUsed).Inc()
-		b.batchedPods++
+		b.batchedPods.Add(1)
 		return
 	}
 
