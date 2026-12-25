@@ -789,3 +789,101 @@ func TestQuotaPodLevelResourceConstraints(t *testing.T) {
 		v1.ResourceLimitsMemory:   resource.MustParse("2Gi"),
 	})
 }
+
+func TestQuotaPeriodicResyncDoesNotDropInFlightUsage(t *testing.T) {
+	ctx := ktesting.Init(t)
+
+	_, kubeConfig, tearDownFn := framework.StartTestServer(ctx, t, framework.TestServerSetup{
+		ModifyServerRunOptions: func(opts *options.ServerRunOptions) {
+			opts.Admission.GenericAdmission.DisablePlugins = []string{"ServiceAccount"}
+		},
+	})
+	defer tearDownFn()
+
+	cs := clientset.NewForConfigOrDie(kubeConfig)
+	informers := informers.NewSharedInformerFactory(cs, controller.NoResyncPeriodFunc())
+	rm := replicationcontroller.NewReplicationManager(
+		ctx,
+		informers.Core().V1().Pods(),
+		informers.Core().V1().ReplicationControllers(),
+		cs,
+		replicationcontroller.BurstReplicas,
+	)
+	go rm.Run(ctx, 3)
+
+	discoveryFunc := cs.Discovery().ServerPreferredNamespacedResources
+	listerFuncForResource := generic.ListerFuncForResourceFunc(informers.ForResource)
+	qc, err := quotainstall.NewQuotaConfigurationForControllers(listerFuncForResource, informers)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	informersStarted := make(chan struct{})
+	rqc, err := resourcequotacontroller.NewController(ctx, &resourcequotacontroller.ControllerOptions{
+		QuotaClient:               cs.CoreV1(),
+		ResourceQuotaInformer:     informers.Core().V1().ResourceQuotas(),
+		ResyncPeriod:              func() time.Duration { return 5 * time.Millisecond },
+		InformerFactory:           informers,
+		ReplenishmentResyncPeriod: controller.NoResyncPeriodFunc,
+		DiscoveryFunc:             discoveryFunc,
+		IgnoredResourcesFunc:      qc.IgnoredResources,
+		InformersStarted:          informersStarted,
+		Registry:                  generic.NewRegistry(qc.Evaluators()),
+		UpdateFilter:              quotainstall.DefaultUpdateFilter(),
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	go rqc.Run(ctx, 2)
+	go rqc.Sync(ctx, discoveryFunc, 30*time.Second)
+
+	informers.Start(ctx.Done())
+	close(informersStarted)
+
+	for i := range 10 {
+		ns := framework.CreateNamespaceOrDie(cs, fmt.Sprintf("quota-race-%d", i), t)
+		rq := &v1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "condition-test", Namespace: ns.Name},
+			Spec:       v1.ResourceQuotaSpec{Hard: v1.ResourceList{v1.ResourcePods: resource.MustParse("2")}},
+		}
+		waitForQuota(t, rq, cs)
+
+		rc := &v1.ReplicationController{
+			ObjectMeta: metav1.ObjectMeta{Name: "condition-test", Namespace: ns.Name},
+			Spec: v1.ReplicationControllerSpec{
+				Replicas: new(int32(3)),
+				Selector: map[string]string{"name": "condition-test"},
+				Template: &v1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"name": "condition-test"}},
+					Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "c", Image: "busybox"}}},
+				},
+			},
+		}
+		createdRC, err := cs.CoreV1().ReplicationControllers(ns.Name).Create(ctx, rc, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("create rc: %v", err)
+		}
+
+		err = wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+			cur, err := cs.CoreV1().ReplicationControllers(ns.Name).Get(ctx, createdRC.Name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			if cur.Status.ObservedGeneration < createdRC.Generation {
+				return false, nil
+			}
+			return replicationcontroller.GetCondition(cur.Status, v1.ReplicationControllerReplicaFailure) != nil, nil
+		})
+		if err != nil {
+			pods, _ := cs.CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{})
+			t.Fatalf("iteration %d: expected ReplicaFailure condition, got err %v (pods=%d)", i, err, len(pods.Items))
+		}
+		pods, err := cs.CoreV1().Pods(ns.Name).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list pods: %v", err)
+		}
+		if len(pods.Items) > 2 {
+			t.Fatalf("iteration %d: quota exceeded! created %d pods despite pods=2 quota", i, len(pods.Items))
+		}
+		framework.DeleteNamespaceOrDie(cs, ns, t)
+	}
+}
