@@ -1698,7 +1698,8 @@ function prepare-kube-proxy-manifest-variables {
         conntrack_module="nf_conntrack_ipv4"
       fi
 
-      if ! sudo modprobe -a ip_vs ip_vs_rr ip_vs_wrr ip_vs_sh ${conntrack_module}; then
+      # Preload br_netfilter as well to avoid deadlocks with some kernels. https://issues.k8s.io/145109
+      if ! sudo modprobe -a ip_vs ip_vs_rr ip_vs_wrr ip_vs_sh ${conntrack_module} br_netfilter; then
         # If IPVS modules are not present, make sure the node does not come up as
         # healthy.
         exit 1
