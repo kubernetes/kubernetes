@@ -1029,6 +1029,33 @@ var CoreResourceEnqueueTestCases = []*CoreResourceEnqueueTestCase{
 		WantRequeuedPods: sets.New("pod5", "pod6", "pod9"),
 	},
 	{
+		Name:          "A node leaving the selected pool removes an empty zone from the skew calculation",
+		EnablePlugins: []string{names.PodTopologySpread, names.NodeAffinity, names.NodeUnschedulable},
+		InitialNodes: []*v1.Node{
+			st.MakeNode().Name("node1").Label("zone", "a").Label("pool", "blue").Obj(),
+			st.MakeNode().Name("node2").Label("zone", "b").Label("pool", "blue").Unschedulable(true).Obj(),
+		},
+		InitialPods: []*v1.Pod{
+			st.MakePod().Name("existing").Node("node1").Label("app", "web").Container("image").Obj(),
+		},
+		Pods: []*v1.Pod{
+			// Zone b counts towards skew even though its only node is cordoned.
+			st.MakePod().Name("honor").Label("app", "web").Container("image").NodeSelector(map[string]string{"pool": "blue"}).
+				SpreadConstraint(1, "zone", v1.DoNotSchedule, st.MakeLabelSelector().Exists("app").Obj(), nil, nil, nil, nil).Obj(),
+			st.MakePod().Name("ignore").Label("app", "web").Container("image").NodeSelector(map[string]string{"pool": "blue"}).
+				SpreadConstraint(1, "zone", v1.DoNotSchedule, st.MakeLabelSelector().Exists("app").Obj(), nil, new(v1.NodeInclusionPolicyIgnore), nil, nil).Obj(),
+		},
+		TriggerFn: func(testCtx *schedulerutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
+			node := st.MakeNode().Name("node2").Label("zone", "b").Label("pool", "green").Unschedulable(true).Obj()
+			if _, err := testCtx.Client().CoreV1().Nodes().Update(testCtx, node, metav1.UpdateOptions{}); err != nil {
+				return nil, err
+			}
+			return map[fwk.ClusterEvent]uint64{{Resource: fwk.Node, ActionType: fwk.UpdateNodeLabel}: 1}, nil
+		},
+		WantRequeuedPods:  sets.New("honor"),
+		WantScheduledPods: sets.New("honor"),
+	},
+	{
 		Name:          "Pods with PodTopologySpread should be requeued when a Node with a topology label is deleted",
 		EnablePlugins: []string{names.PodTopologySpread},
 		InitialNodes: []*v1.Node{
