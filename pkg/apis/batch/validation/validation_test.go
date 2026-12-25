@@ -5460,3 +5460,39 @@ func TestValidateScheduleFormatNormalCases(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatePodTemplateUpdateMessage(t *testing.T) {
+	cases := map[string]struct {
+		suspend bool
+		opts    JobValidationOptions
+		want    string
+	}{
+		"running": {
+			want: "spec.template: Invalid value: field is immutable",
+		},
+		"suspended": {
+			suspend: true,
+			want:    "spec.template: Invalid value: field is immutable",
+		},
+		"suspended with mutable pod resources": {
+			suspend: true,
+			opts:    JobValidationOptions{AllowMutablePodResources: true},
+			want:    "spec.template.spec: Invalid value: field is immutable",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			oldSpec := batch.JobSpec{Suspend: &tc.suspend, Template: getValidPodTemplateSpecForGenerated(getValidGeneratedSelector())}
+			newSpec := *oldSpec.DeepCopy()
+			newSpec.Template.Spec.DNSPolicy = api.DNSClusterFirstWithHostNet
+
+			errs := validatePodTemplateUpdate(newSpec, oldSpec, field.NewPath("spec"), tc.opts)
+			if len(errs) != 1 {
+				t.Fatalf("expected one error, got %v", errs)
+			}
+			if got := errs[0].Error(); got != tc.want {
+				t.Errorf("expected message %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
