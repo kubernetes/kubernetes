@@ -146,7 +146,7 @@ var _ = SIGDescribe("Container Manager Misc", framework.WithSerial(), func() {
 
 					podClient := e2epod.NewPodClient(f)
 					podName := "besteffort" + string(uuid.NewUUID())
-					testPod = podClient.Create(ctx, &v1.Pod{
+					testPod = podClient.CreateSync(ctx, &v1.Pod{
 						ObjectMeta: metav1.ObjectMeta{
 							Name: podName,
 						},

@@ -79,8 +79,6 @@ type RealFsInfo struct {
 	// Map from label to block device path.
 	// Labels are intent-specific tags that are auto-detected.
 	labels map[string]string
-	// Map from mountpoint to mount information.
-	mounts map[string]mount.Info
 	// fsUUIDToDeviceName is a map from the filesystem UUID to its device name.
 	fsUUIDToDeviceName map[string]string
 }
@@ -105,12 +103,7 @@ func NewFsInfo(context Context) (FsInfo, error) {
 	fsInfo := &RealFsInfo{
 		partitions:         processMounts(mounts, nil),
 		labels:             make(map[string]string),
-		mounts:             make(map[string]mount.Info),
 		fsUUIDToDeviceName: fsUUIDToDeviceName,
-	}
-
-	for _, mnt := range mounts {
-		fsInfo.mounts[mnt.Mountpoint] = *mnt
 	}
 
 	fsInfo.addDockerImagesLabel(context, mounts)
@@ -556,26 +549,6 @@ func (i *RealFsInfo) GetDeviceInfoByFsUUID(uuid string) (*DeviceInfo, error) {
 	return &DeviceInfo{deviceName, p.major, p.minor}, nil
 }
 
-func (i *RealFsInfo) mountInfoFromDir(dir string) (*mount.Info, bool) {
-	mnt, found := i.mounts[dir]
-	// try the parent dir if not found until we reach the root dir
-	// this is an issue on btrfs systems where the directory is not
-	// the subvolume
-	for !found {
-		pathdir, _ := filepath.Split(dir)
-		// break when we reach root
-		if pathdir == "/" {
-			mnt, found = i.mounts["/"]
-			break
-		}
-		// trim "/" from the new parent path otherwise the next possible
-		// filepath.Split in the loop will not split the string any further
-		dir = strings.TrimSuffix(pathdir, "/")
-		mnt, found = i.mounts[dir]
-	}
-	return &mnt, found
-}
-
 func (i *RealFsInfo) GetDirFsDevice(dir string) (*DeviceInfo, error) {
 	buf := new(syscall.Stat_t)
 	err := syscall.Stat(dir, buf)
@@ -592,8 +565,14 @@ func (i *RealFsInfo) GetDirFsDevice(dir string) (*DeviceInfo, error) {
 		}
 	}
 
-	mnt, found := i.mountInfoFromDir(dir)
-	if found && strings.HasPrefix(mnt.Source, "/dev/") {
+	// Use the current mount information (rather than the one collected
+	// at startup), since dir may be on a filesystem mounted later.
+	mnt, err := mount.MountOf(dir)
+	if err != nil {
+		return nil, fmt.Errorf("with major: %d, minor: %d: %w: %w", major, minor, ErrDeviceNotInPartitionsMap, err)
+	}
+
+	if strings.HasPrefix(mnt.Source, "/dev/") {
 		major, minor := mnt.Major, mnt.Minor
 
 		if mnt.FSType == "btrfs" && major == 0 {

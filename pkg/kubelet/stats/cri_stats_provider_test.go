@@ -1948,3 +1948,69 @@ func TestListPodStatsStrictlyFromCRINetworkStats(t *testing.T) {
 		})
 	}
 }
+
+// A pod with no infra container gets its network stats from a container.
+func TestCRIListPodStatsNetworkFromContainer(t *testing.T) {
+	const imageFsMountpoint = "/test/mount/point"
+
+	tests := []struct {
+		name          string
+		hasInterfaces bool
+	}{
+		{name: "container with interfaces", hasInterfaces: true},
+		{name: "container without interfaces"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			sandbox := makeFakePodSandbox("sandbox0-name", "sandbox0-uid", "sandbox0-ns", false)
+			container := makeFakeContainer(sandbox, cName0, 0, false)
+			info := getTestContainerInfo(seedContainer0, pName0, sandbox.PodSandboxStatus.Metadata.Namespace, cName0)
+			want := info.Stats[0].Network
+			if !tc.hasInterfaces {
+				info.Stats[0].Network = &cadvisorapi.NetworkStats{}
+			}
+
+			mockCadvisor := cadvisortest.NewMockInterface(t)
+			mockCadvisor.EXPECT().ContainerInfoV2("/", cadvisorapi.RequestOptions{
+				IdType:    cadvisorapi.TypeName,
+				Count:     2,
+				Recursive: true,
+			}).Return(map[string]cadvisorapi.ContainerInfo{
+				"/":                          getTestContainerInfo(seedRoot, "", "", ""),
+				container.ContainerStatus.Id: info,
+			}, nil)
+			mockCadvisor.EXPECT().RootFsInfo().Return(getTestFsInfo(1000), nil)
+			mockCadvisor.EXPECT().GetDirFsInfo(imageFsMountpoint).Return(getTestFsInfo(2000), nil)
+
+			runtimeService := critest.NewFakeRuntimeService()
+			runtimeService.SetFakeSandboxes([]*critest.FakePodSandbox{sandbox})
+			runtimeService.SetFakeContainers([]*critest.FakeContainer{container})
+			runtimeService.SetFakeContainerStats([]*runtimeapi.ContainerStats{
+				makeFakeContainerStats(container, imageFsMountpoint),
+			})
+
+			provider := newCRIStatsProvider(
+				mockCadvisor,
+				new(fakeResourceAnalyzer),
+				runtimeService,
+				nil,
+				NewFakeHostStatsProvider(&kubecontainertest.FakeOS{}),
+				false,
+				false,
+				nil,
+			)
+
+			pods, err := provider.ListPodStats(tCtx)
+			require.NoError(t, err)
+			require.Len(t, pods, 1)
+			if tc.hasInterfaces {
+				require.NotNil(t, pods[0].Network)
+				checkCRINetworkStats(assert.New(t), pods[0].Network, want)
+			} else {
+				assert.Nil(t, pods[0].Network)
+			}
+		})
+	}
+}

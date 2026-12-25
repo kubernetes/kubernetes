@@ -1861,6 +1861,86 @@ func TestNetworkErrorsWithoutHostNetwork(t *testing.T) {
 	}
 }
 
+// cgroupV2ContainerManager is a container manager of a cgroup v2 node with
+// cgroupRoot as the cgroup mount point.
+type cgroupV2ContainerManager struct {
+	cm.ContainerManager
+	cgroupRoot string
+}
+
+func (m *cgroupV2ContainerManager) GetNodeConfig() cm.NodeConfig {
+	return cm.NodeConfig{CgroupVersion: 2}
+}
+
+func (m *cgroupV2ContainerManager) GetMountedSubsystems() *cm.CgroupSubsystems {
+	return &cm.CgroupSubsystems{MountPoints: map[string]string{"memory": m.cgroupRoot}}
+}
+
+func (m *cgroupV2ContainerManager) NewPodContainerManager() cm.PodContainerManager {
+	return &invalidPodCgroupManager{cm.NewFakePodContainerManager()}
+}
+
+// invalidPodCgroupManager has pod cgroups that do not pass the Exists check.
+type invalidPodCgroupManager struct {
+	*cm.FakePodContainerManager
+}
+
+func (m *invalidPodCgroupManager) Exists(*v1.Pod) bool {
+	return false
+}
+
+func (m *invalidPodCgroupManager) GetPodContainerName(pod *v1.Pod) (cm.CgroupName, string) {
+	return nil, "pod" + string(pod.UID)
+}
+
+func TestSyncPodKillsRunningPodWithoutPodCgroup(t *testing.T) {
+	tests := []struct {
+		name          string
+		podCgroupDir  bool
+		wantKilledPod []string
+	}{
+		{
+			name:         "pod cgroup is present with a controller disabled",
+			podCgroupDir: true,
+		},
+		{
+			name:          "pod has no cgroup",
+			wantKilledPod: []string{"12345678"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kubelet := testKubelet.kubelet
+
+			pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
+				Containers: []v1.Container{{Name: "bar"}},
+			})
+			podStatus := &kubecontainer.PodStatus{
+				ID:                pod.UID,
+				Name:              pod.Name,
+				Namespace:         pod.Namespace,
+				ContainerStatuses: []*kubecontainer.Status{{Name: "bar", State: kubecontainer.ContainerStateRunning}},
+			}
+			cgroupRoot := t.TempDir()
+			if tt.podCgroupDir {
+				require.NoError(t, os.Mkdir(filepath.Join(cgroupRoot, "pod12345678"), 0o755))
+			}
+			kubelet.containerManager = &cgroupV2ContainerManager{
+				ContainerManager: kubelet.containerManager,
+				cgroupRoot:       cgroupRoot,
+			}
+			kubelet.podManager.SetPods([]*v1.Pod{pod})
+
+			_, _, err := kubelet.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, podStatus, 0)
+			require.NoError(t, err)
+			testKubelet.fakeRuntime.AssertKilledPods(tt.wantKilledPod)
+		})
+	}
+}
+
 func TestFilterOutInactivePods(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
