@@ -71,6 +71,7 @@ var _ = utils.SIGDescribe("NFSPersistentVolumes", framework.WithDisruptive(), fr
 		// Start the NFS server pod.
 		_, nfsServerPod, nfsServerHost = e2evolume.NewNFSServer(ctx, c, ns, []string{"-G", "777", "/exports"})
 		ginkgo.DeferCleanup(e2epod.DeletePodWithWait, c, nfsServerPod)
+		e2evolume.EnsureNFSServerRunning(ctx, f, nfsServerPod)
 		nfsPVconfig = e2epv.PersistentVolumeConfig{
 			NamePrefix: "nfs-",
 			Labels:     volLabel,
