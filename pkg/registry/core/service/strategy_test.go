@@ -146,6 +146,19 @@ func TestServiceStatusStrategy(t *testing.T) {
 	if len(warnings) != 1 {
 		t.Errorf("Did not get warning for bad IP")
 	}
+	newService.Status.Conditions = []metav1.Condition{{Type: "Example", Status: metav1.ConditionTrue, Reason: "Example"}}
+	want := append(warnings, "status.conditions[0].lastTransitionTime: Required value")
+	if diff := cmp.Diff(want, StatusStrategy.WarningsOnUpdate(ctx, newService, oldService)); diff != "" {
+		t.Errorf("Unexpected warnings (-want +got):\n%s", diff)
+	}
+	newService.Status.LoadBalancer.Ingress[0].IP = "127.0.0.2"
+	if errs := StatusStrategy.ValidateUpdate(ctx, newService, oldService); len(errs) != 0 {
+		t.Fatalf("Condition warnings must not reject the update: %v", errs)
+	}
+	oldService.Status.Conditions = newService.Status.Conditions
+	if warnings := StatusStrategy.WarningsOnUpdate(ctx, newService, oldService); len(warnings) != 0 {
+		t.Errorf("Unchanged conditions must not produce warnings: %v", warnings)
+	}
 }
 
 func makeServiceWithConditions(conditions []metav1.Condition) *api.Service {

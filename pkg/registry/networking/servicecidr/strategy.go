@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -103,7 +104,8 @@ func (serviceCIDRStrategy) AllowCreateOnUpdate(ctx context.Context) bool {
 
 // WarningsOnCreate returns warnings for the creation of the given object.
 func (serviceCIDRStrategy) WarningsOnCreate(ctx context.Context, obj runtime.Object) []string {
-	return nil
+	cidr := obj.(*networking.ServiceCIDR)
+	return metav1validation.GetWarningsForConditions(cidr.Status.Conditions, nil, field.NewPath("status", "conditions"))
 }
 
 // ValidateUpdate is the default update validation for an end user.
@@ -121,7 +123,9 @@ func (serviceCIDRStrategy) AllowUnconditionalUpdate(ctx context.Context) bool {
 
 // WarningsOnUpdate returns warnings for the given update.
 func (serviceCIDRStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
-	return nil
+	cidr := obj.(*networking.ServiceCIDR)
+	oldCIDR := old.(*networking.ServiceCIDR)
+	return metav1validation.GetWarningsForConditions(cidr.Status.Conditions, oldCIDR.Status.Conditions, field.NewPath("status", "conditions"))
 }
 
 type serviceCIDRStatusStrategy struct {
@@ -163,5 +167,7 @@ func (serviceCIDRStatusStrategy) ValidateUpdate(ctx context.Context, obj, old ru
 
 // WarningsOnUpdate returns warnings for the given update.
 func (serviceCIDRStatusStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
-	return nil
+	cidr := obj.(*networking.ServiceCIDR)
+	oldCIDR := old.(*networking.ServiceCIDR)
+	return metav1validation.GetWarningsForConditions(cidr.Status.Conditions, oldCIDR.Status.Conditions, field.NewPath("status", "conditions"))
 }

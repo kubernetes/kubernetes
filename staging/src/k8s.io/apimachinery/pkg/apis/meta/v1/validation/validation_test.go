@@ -18,8 +18,10 @@ package validation
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -527,6 +529,105 @@ func TestValidateConditions(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			errs := ValidateConditions(test.conditions, field.NewPath("status").Child("conditions"))
 			test.validateErrs(t, errs)
+			var wantWarnings []string
+			for _, err := range errs {
+				wantWarnings = append(wantWarnings, err.Error())
+			}
+			warnings := GetWarningsForConditions(test.conditions, nil, field.NewPath("status", "conditions"))
+			if diff := cmp.Diff(wantWarnings, warnings); diff != "" {
+				t.Errorf("Unexpected warnings (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestGetWarningsForConditions(t *testing.T) {
+	valid := metav1.Condition{
+		Type: "Ready", Status: metav1.ConditionTrue, Reason: "Example",
+		LastTransitionTime: metav1.NewTime(time.Unix(1, 0).UTC()),
+	}
+	invalid := valid
+	invalid.LastTransitionTime = metav1.Time{}
+	changed := invalid
+	changed.Message = "updated"
+	other := valid
+	other.Type = "Other"
+	invalidReason := valid
+	invalidReason.Reason = ""
+	differentTimeZone := invalidReason
+	differentTimeZone.LastTransitionTime = metav1.NewTime(valid.LastTransitionTime.In(time.FixedZone("offset", 3600)))
+	tests := []struct {
+		name          string
+		conditions    []metav1.Condition
+		oldConditions []metav1.Condition
+		warnings      []string
+	}{
+		{
+			name:          "changed invalid condition",
+			conditions:    []metav1.Condition{changed},
+			oldConditions: []metav1.Condition{invalid},
+			warnings:      []string{"status.conditions[0].lastTransitionTime: Required value"},
+		},
+		{
+			name:          "corrected invalid condition",
+			conditions:    []metav1.Condition{valid},
+			oldConditions: []metav1.Condition{invalid},
+		},
+		{
+			name:          "removed invalid condition",
+			oldConditions: []metav1.Condition{invalid},
+		},
+		{
+			name:          "reordered conditions",
+			conditions:    []metav1.Condition{other, invalid},
+			oldConditions: []metav1.Condition{invalid, other},
+		},
+		{
+			name:          "invalid addition preserves field index",
+			conditions:    []metav1.Condition{other, invalid},
+			oldConditions: []metav1.Condition{other},
+			warnings:      []string{"status.conditions[1].lastTransitionTime: Required value"},
+		},
+		{
+			name:          "duplicate inserted before unchanged condition",
+			conditions:    []metav1.Condition{invalid, valid},
+			oldConditions: []metav1.Condition{valid},
+			warnings: []string{
+				"status.conditions[0].lastTransitionTime: Required value",
+				`status.conditions[1]: Duplicate value: "Ready"`,
+			},
+		},
+		{
+			name:          "unchanged invalid duplicates reordered",
+			conditions:    []metav1.Condition{valid, invalid},
+			oldConditions: []metav1.Condition{invalid, valid},
+		},
+		{
+			name:          "additional invalid duplicate",
+			conditions:    []metav1.Condition{invalid, invalid},
+			oldConditions: []metav1.Condition{invalid},
+			warnings: []string{
+				`status.conditions[1]: Duplicate value: "Ready"`,
+				"status.conditions[1].lastTransitionTime: Required value",
+			},
+		},
+		{
+			name:          "equivalent transition time",
+			conditions:    []metav1.Condition{differentTimeZone},
+			oldConditions: []metav1.Condition{invalidReason},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conditions := append([]metav1.Condition(nil), test.conditions...)
+			oldConditions := append([]metav1.Condition(nil), test.oldConditions...)
+			warnings := GetWarningsForConditions(test.conditions, test.oldConditions, field.NewPath("status", "conditions"))
+			if diff := cmp.Diff(test.warnings, warnings); diff != "" {
+				t.Errorf("Unexpected warnings (-want +got):\n%s", diff)
+			}
+			if !slices.Equal(conditions, test.conditions) || !slices.Equal(oldConditions, test.oldConditions) {
+				t.Error("GetWarningsForConditions mutated its inputs")
+			}
 		})
 	}
 }
