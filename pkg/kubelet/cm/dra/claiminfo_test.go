@@ -22,6 +22,7 @@ import (
 	"path"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -998,4 +999,27 @@ func TestCheckpointVersionCompatibility(t *testing.T) {
 	assert.Equal(t, "claim-1", olderState[0].ClaimName)
 	assert.Equal(t, "default", olderState[0].Namespace)
 	assert.Contains(t, olderState[0].DriverState, "gpu.com")
+}
+
+func TestMatchesAllocation(t *testing.T) {
+	ts := func(sec int64) *metav1.Time { return &metav1.Time{Time: time.Unix(sec, 0)} }
+	for name, tc := range map[string]struct {
+		stored, current *metav1.Time
+		wantMatch       bool
+		wantRewrite     bool
+	}{
+		"same timestamp":              {stored: ts(1000), current: ts(1000), wantMatch: true},
+		"different timestamp":         {stored: ts(1000), current: ts(1001), wantMatch: false},
+		"no stored timestamp":         {stored: nil, current: ts(1000), wantMatch: true, wantRewrite: true},
+		"no current timestamp":        {stored: ts(1000), current: nil, wantMatch: true},
+		"no timestamp on either side": {stored: nil, current: nil, wantMatch: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			info := &ClaimInfo{ClaimInfoState: state.ClaimInfoState{AllocationTimestamp: tc.stored}}
+			match, rewrite := info.matchesAllocation(tc.current)
+			assert.Equal(t, tc.wantMatch, match)
+			assert.Equal(t, tc.wantRewrite, rewrite)
+			assert.Equal(t, tc.stored, info.AllocationTimestamp, "matchesAllocation must not modify the entry")
+		})
+	}
 }

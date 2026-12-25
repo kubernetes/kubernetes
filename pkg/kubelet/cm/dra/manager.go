@@ -364,11 +364,26 @@ func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 				if claimInfo.ClaimUID != resourceClaim.UID {
 					return fmt.Errorf("old ResourceClaim with same name %s and different UID %s still exists (previous pod force-deleted?!)", resourceClaim.Name, claimInfo.ClaimUID)
 				}
+				// The claim can be deallocated and allocated again without
+				// getting a new UID (pod force-deleted, ReservedFor cleaned up
+				// while kubelet still has it prepared). The cached entry then
+				// describes devices that are no longer allocated.
+				newTimestamp := infos[i].claimInfo.AllocationTimestamp
+				match, rewriteTimestamp := claimInfo.matchesAllocation(newTimestamp)
+				if !match {
+					return fmt.Errorf("ResourceClaim %s was allocated again while still cached for a previous allocation (previous pod force-deleted?!)", resourceClaim.Name)
+				}
 				// Reject attaching a new pod to a claim if unprepareResources
 				// has already started as cache entry will be deleted when resources
 				// are fully unprepared.
 				if claimInfo.isUnpreparing() {
 					return fmt.Errorf("ResourceClaim %s is being unprepared", resourceClaim.Name)
+				}
+				if rewriteTimestamp {
+					// Entry without a timestamp (checkpoint from an older
+					// kubelet, or allocated before the scheduler set one).
+					// Adopt the current one, it gets checkpointed below.
+					claimInfo.AllocationTimestamp = newTimestamp.DeepCopy()
 				}
 				logger.V(6).Info("Found existing claim info cache entry", "podClaim", podClaim.Name, "claim", klog.KObj(resourceClaim), "claimInfoEntry", claimInfo)
 			}
