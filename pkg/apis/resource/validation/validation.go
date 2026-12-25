@@ -113,10 +113,9 @@ func ValidateResourceClaim(resourceClaim *resource.ResourceClaim) field.ErrorLis
 func ValidateResourceClaimUpdate(resourceClaim, oldClaim *resource.ResourceClaim) field.ErrorList {
 	allErrs := corevalidation.ValidateObjectMeta(&resourceClaim.ObjectMeta, true, corevalidation.ValidateResourceClaimName, field.NewPath("metadata"))
 	allErrs = append(allErrs, corevalidation.ValidateObjectMetaUpdate(&resourceClaim.ObjectMeta, &oldClaim.ObjectMeta, field.NewPath("metadata"))...)
-	// The spec is immutable. On update, we only check for immutability.
+	// The spec is immutable, which is handled by declarative validation.
 	// Re-validating other fields is skipped because the user cannot change them;
 	// the only actionable error is for the immutability violation.
-	allErrs = append(allErrs, apimachineryvalidation.ValidateImmutableField(resourceClaim.Spec, oldClaim.Spec, field.NewPath("spec")).WithOrigin("immutable").MarkCoveredByDeclarative()...)
 	return allErrs
 }
 
@@ -204,22 +203,20 @@ func validateDeviceClaim(deviceClaim *resource.DeviceClaim, oldSpec *resource.Re
 		totalDerivedAttrCost: &totalDerivedAttrCost,
 		constraintAttributes: gatherConstraintAttributes(deviceClaim.Constraints),
 	}
-	allErrs = append(allErrs, validateSet(deviceClaim.Requests, resource.DeviceRequestsMaxSize,
+	// The size and uniqueness of requests, and the sizes of constraints and
+	// config, are handled by declarative validation.
+	allErrs = append(allErrs, validateSlice(deviceClaim.Requests, resource.DeviceRequestsMaxSize,
 		func(request resource.DeviceRequest, fldPath *field.Path) field.ErrorList {
 			return validateDeviceRequest(request, oldDeviceRequest(oldSpec, request.Name), fldPath, opts)
-		},
-		func(request resource.DeviceRequest) string {
-			return request.Name
-		},
-		fldPath.Child("requests"), sizeCovered, uniquenessCovered)...)
+		}, fldPath.Child("requests"), sizeDeclarative)...)
 	allErrs = append(allErrs, validateSlice(deviceClaim.Constraints, resource.DeviceConstraintsMaxSize,
 		func(constraint resource.DeviceConstraint, fldPath *field.Path) field.ErrorList {
 			return validateDeviceConstraint(constraint, fldPath, requestNames)
-		}, fldPath.Child("constraints"), sizeCovered)...)
+		}, fldPath.Child("constraints"), sizeDeclarative)...)
 	allErrs = append(allErrs, validateSlice(deviceClaim.Config, resource.DeviceConfigMaxSize,
 		func(config resource.DeviceClaimConfiguration, fldPath *field.Path) field.ErrorList {
 			return validateDeviceClaimConfiguration(config, fldPath, requestNames, stored)
-		}, fldPath.Child("config"), sizeCovered)...)
+		}, fldPath.Child("config"), sizeDeclarative)...)
 	if totalDerivedAttrCost > resource.DeviceClaimDerivedAttributeCELMaxCost {
 		allErrs = append(allErrs, field.Forbidden(fldPath, "too complex, total cost of derived attribute CEL expressions in the claim exceeds cost limit"))
 	}
@@ -328,14 +325,11 @@ func validateDeviceRequest(request resource.DeviceRequest, oldRequest *resource.
 	case numDeviceRequestType > 1:
 		allErrs = append(allErrs, field.Invalid(fldPath, nil, "exactly one of `exactly` or `firstAvailable` is required, but multiple fields are set"))
 	case hasFirstAvailable:
-		allErrs = append(allErrs, validateSet(request.FirstAvailable, resource.FirstAvailableDeviceRequestMaxSize,
+		// The size and uniqueness of firstAvailable are handled by declarative validation.
+		allErrs = append(allErrs, validateSlice(request.FirstAvailable, resource.FirstAvailableDeviceRequestMaxSize,
 			func(subRequest resource.DeviceSubRequest, fldPath *field.Path) field.ErrorList {
 				return validateDeviceSubRequest(subRequest, oldSubRequestCapacity(oldRequest, subRequest.Name), fldPath, opts, request.Name)
-			},
-			func(subRequest resource.DeviceSubRequest) string {
-				return subRequest.Name
-			},
-			fldPath.Child("firstAvailable"), sizeCovered, uniquenessCovered)...)
+			}, fldPath.Child("firstAvailable"), sizeDeclarative)...)
 	case hasExactly:
 		allErrs = append(allErrs, validateExactDeviceRequest(*request.Exactly, oldExactCapacity(oldRequest), fldPath.Child("exactly"), opts, request.Name)...)
 	}
@@ -344,7 +338,7 @@ func validateDeviceRequest(request resource.DeviceRequest, oldRequest *resource.
 
 func validateDeviceSubRequest(subRequest resource.DeviceSubRequest, oldCapacity *resource.CapacityRequirements, fldPath *field.Path, opts deviceValidationOptions, parentRequestName string) field.ErrorList {
 	allErrs := validateRequestName(subRequest.Name, fldPath.Child("name"))
-	allErrs = append(allErrs, validateDeviceClass(subRequest.DeviceClassName, fldPath.Child("deviceClassName")).MarkCoveredByDeclarative()...)
+	// deviceClassName is handled by declarative validation.
 	allErrs = append(allErrs, validateSelectorSlice(subRequest.Selectors, fldPath.Child("selectors"), opts)...)
 	allErrs = append(allErrs, validateDeviceDerivedAttributes(subRequest.DerivedAttributes, fldPath.Child("derivedAttributes"), opts, parentRequestName+"/"+subRequest.Name)...)
 	allErrs = append(allErrs, validateDeviceAllocationMode(subRequest.AllocationMode, subRequest.Count, fldPath.Child("allocationMode"), fldPath.Child("count"))...)
@@ -398,11 +392,13 @@ func validateDeviceAllocationMode(deviceAllocationMode resource.DeviceAllocation
 		if count <= 0 {
 			allErrs = append(allErrs, field.Invalid(countFldPath, count, "must be greater than zero"))
 		}
-	default:
+	case "":
 		// NOTE: Declarative validation does not (yet) enforce the real requiredness of this field
 		// because v1beta1 uses a bespoke form of union which makes this field truly optional
 		// in some cases and truly required in others. DO NOT REMOVE THIS CODE UNLESS THAT IS RESOLVED.
-		allErrs = append(allErrs, field.NotSupported(allocModeFldPath, deviceAllocationMode, []resource.DeviceAllocationMode{resource.DeviceAllocationModeAll, resource.DeviceAllocationModeExactCount}).MarkCoveredByDeclarative())
+		allErrs = append(allErrs, field.NotSupported(allocModeFldPath, deviceAllocationMode, []resource.DeviceAllocationMode{resource.DeviceAllocationModeAll, resource.DeviceAllocationModeExactCount}))
+	default:
+		// Unknown values are handled by declarative validation.
 	}
 	return allErrs
 }
@@ -418,11 +414,12 @@ func validateDeviceClass(deviceClass string, fldPath *field.Path) field.ErrorLis
 }
 
 func validateSelectorSlice(selectors []resource.DeviceSelector, fldPath *field.Path, opts deviceValidationOptions) field.ErrorList {
+	// The size is handled by declarative validation.
 	return validateSlice(selectors, resource.DeviceSelectorsMaxSize,
 		func(selector resource.DeviceSelector, fldPath *field.Path) field.ErrorList {
 			return validateSelector(selector, fldPath, opts)
 		},
-		fldPath, sizeCovered)
+		fldPath, sizeDeclarative)
 }
 
 func validateSelector(selector resource.DeviceSelector, fldPath *field.Path, opts deviceValidationOptions) field.ErrorList {
@@ -544,29 +541,29 @@ func validateDeviceDerivedAttribute(attr resource.DeviceDerivedAttribute, fldPat
 
 func validateDeviceConstraint(constraint resource.DeviceConstraint, fldPath *field.Path, requestNames requestNames) field.ErrorList {
 	var allErrs field.ErrorList
-	allErrs = append(allErrs, validateSet(constraint.Requests, resource.DeviceRequestsMaxSize,
+	// The size and uniqueness of requests, and the format of matchAttribute
+	// and distinctAttribute, are handled by declarative validation.
+	allErrs = append(allErrs, validateSlice(constraint.Requests, resource.DeviceRequestsMaxSize,
 		func(name string, fldPath *field.Path) field.ErrorList {
 			return validateRequestNameRef(name, fldPath, requestNames)
-		},
-		stringKey, fldPath.Child("requests"), sizeCovered, uniquenessCovered)...)
-	if constraint.MatchAttribute != nil {
-		allErrs = append(allErrs, validateFullyQualifiedName(*constraint.MatchAttribute, fldPath.Child("matchAttribute")).MarkCoveredByDeclarative()...)
-	} else if constraint.DistinctAttribute != nil {
-		allErrs = append(allErrs, validateFullyQualifiedName(*constraint.DistinctAttribute, fldPath.Child("distinctAttribute")).MarkCoveredByDeclarative()...)
-	} else if utilfeature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity) {
-		allErrs = append(allErrs, field.Required(fldPath, `exactly one of "matchAttribute" or "distinctAttribute" is required, but multiple fields are set`))
-	} else {
-		allErrs = append(allErrs, field.Required(fldPath.Child("matchAttribute"), ""))
+		}, fldPath.Child("requests"), sizeDeclarative)...)
+	if constraint.MatchAttribute == nil && constraint.DistinctAttribute == nil {
+		if utilfeature.DefaultFeatureGate.Enabled(features.DRAConsumableCapacity) {
+			allErrs = append(allErrs, field.Required(fldPath, `exactly one of "matchAttribute" or "distinctAttribute" is required, but multiple fields are set`))
+		} else {
+			allErrs = append(allErrs, field.Required(fldPath.Child("matchAttribute"), ""))
+		}
 	}
 	return allErrs
 }
 
 func validateDeviceClaimConfiguration(config resource.DeviceClaimConfiguration, fldPath *field.Path, requestNames requestNames, stored bool) field.ErrorList {
 	var allErrs field.ErrorList
-	allErrs = append(allErrs, validateSet(config.Requests, resource.DeviceRequestsMaxSize,
+	// The size and uniqueness of requests are handled by declarative validation.
+	allErrs = append(allErrs, validateSlice(config.Requests, resource.DeviceRequestsMaxSize,
 		func(name string, fldPath *field.Path) field.ErrorList {
 			return validateRequestNameRef(name, fldPath, requestNames)
-		}, stringKey, fldPath.Child("requests"), sizeCovered, uniquenessCovered)...)
+		}, fldPath.Child("requests"), sizeDeclarative)...)
 	allErrs = append(allErrs, validateDeviceConfiguration(config.DeviceConfiguration, fldPath, stored)...)
 	return allErrs
 }
@@ -1809,11 +1806,6 @@ func validateSet[T any, K comparable](slice []T, maxSize int, validateItem func(
 	return allErrs
 }
 
-// stringKey uses the item itself as a key for validateSet.
-func stringKey(item string) string {
-	return item
-}
-
 // quantityKeyAsDec uses the canonical DecimalSI form of the item
 // as a key for validateSet.
 func quantityKeyAsDec(item apiresource.Quantity) string {
@@ -1977,7 +1969,6 @@ func validateDeviceTaintSelector(filter, oldFilter *resource.DeviceTaintSelector
 	return allErrs
 }
 
-var validDeviceTolerationOperators = []resource.DeviceTolerationOperator{resource.DeviceTolerationOpEqual, resource.DeviceTolerationOpExists}
 var validDeviceTaintEffects = sets.New(resource.DeviceTaintEffectNoSchedule, resource.DeviceTaintEffectNoExecute, resource.DeviceTaintEffectNone)
 
 func validateDeviceTaint(taint resource.DeviceTaint, oldTaint *resource.DeviceTaint, fldPath *field.Path) field.ErrorList {
@@ -2002,9 +1993,7 @@ func validateDeviceTaint(taint resource.DeviceTaint, oldTaint *resource.DeviceTa
 func validateDeviceToleration(toleration resource.DeviceToleration, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 
-	if toleration.Key != "" {
-		allErrs = append(allErrs, metav1validation.ValidateLabelName(toleration.Key, fldPath.Child("key")).MarkCoveredByDeclarative()...)
-	}
+	// key and operator are handled by declarative validation.
 	switch toleration.Operator {
 	case resource.DeviceTolerationOpExists:
 		if toleration.Value != "" {
@@ -2012,10 +2001,6 @@ func validateDeviceToleration(toleration resource.DeviceToleration, fldPath *fie
 		}
 	case resource.DeviceTolerationOpEqual:
 		allErrs = append(allErrs, validateLabelValue(toleration.Value, fldPath.Child("value"))...)
-	case "":
-		allErrs = append(allErrs, field.Required(fldPath.Child("operator"), "").MarkCoveredByDeclarative())
-	default:
-		allErrs = append(allErrs, field.NotSupported(fldPath.Child("operator"), toleration.Operator, validDeviceTolerationOperators).MarkCoveredByDeclarative())
 	}
 	switch {
 	case toleration.Effect == "":
