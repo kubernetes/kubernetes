@@ -151,6 +151,13 @@ func init() {
 			"spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.schedulingGates[*]": {
+				{ErrorType: "FieldValueDuplicate"},
+			},
+			"spec.schedulingGates[*].name": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},

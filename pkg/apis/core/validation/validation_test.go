@@ -25113,8 +25113,7 @@ func TestValidateSchedulingGates(t *testing.T) {
 			{Name: ""},
 		},
 		wantFieldErrors: field.ErrorList{
-			field.Invalid(fieldPath.Index(1), "", "name part must be non-empty"),
-			field.Invalid(fieldPath.Index(1), "", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"),
+			field.Required(fieldPath.Index(1).Child("name"), "").MarkCoveredByDeclarative(),
 		},
 	}, {
 		name: "legal gates",
@@ -25129,7 +25128,7 @@ func TestValidateSchedulingGates(t *testing.T) {
 			{Name: "foo"},
 			{Name: "\nbar"},
 		},
-		wantFieldErrors: []*field.Error{field.Invalid(fieldPath.Index(1), "\nbar", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')")},
+		wantFieldErrors: []*field.Error{field.Invalid(fieldPath.Index(1).Child("name"), "\nbar", "name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')").MarkCoveredByDeclarative()},
 	}, {
 		name: "duplicated gates (single duplication)",
 		schedulingGates: []core.PodSchedulingGate{
@@ -25137,7 +25136,7 @@ func TestValidateSchedulingGates(t *testing.T) {
 			{Name: "bar"},
 			{Name: "bar"},
 		},
-		wantFieldErrors: []*field.Error{field.Duplicate(fieldPath.Index(2), "bar")},
+		wantFieldErrors: []*field.Error{field.Duplicate(fieldPath.Index(2), "bar").MarkCoveredByDeclarative()},
 	}, {
 		name: "duplicated gates (multiple duplications)",
 		schedulingGates: []core.PodSchedulingGate{
@@ -25149,9 +25148,9 @@ func TestValidateSchedulingGates(t *testing.T) {
 			{Name: "bar"},
 		},
 		wantFieldErrors: field.ErrorList{
-			field.Duplicate(fieldPath.Index(2), "foo"),
-			field.Duplicate(fieldPath.Index(4), "foo"),
-			field.Duplicate(fieldPath.Index(5), "bar"),
+			field.Duplicate(fieldPath.Index(2), "foo").MarkCoveredByDeclarative(),
+			field.Duplicate(fieldPath.Index(4), "foo").MarkCoveredByDeclarative(),
+			field.Duplicate(fieldPath.Index(5), "bar").MarkCoveredByDeclarative(),
 		},
 	},
 	}
