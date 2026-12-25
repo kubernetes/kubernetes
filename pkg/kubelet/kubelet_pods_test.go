@@ -9485,6 +9485,212 @@ func TestKubelet_HandlePodCleanups(t *testing.T) {
 				`,
 			},
 		},
+		{
+			name:    "finished pod in config with lingering runtime pod has runtime pod killed while preserving pod sync status",
+			wantErr: false,
+			pods: []*v1.Pod{
+				withPhase(simplePod(), v1.PodSucceeded),
+			},
+			runtimePods: []*containertest.FakePod{
+				{
+					Pod: runtimePod(simplePod()),
+				},
+			},
+			terminatingErr: errors.New("unable to terminate"),
+			prepareWorker: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				// Drive pod through Create -> Kill -> Terminated -> Finished before terminatingErr
+				// takes effect on HandlePodCleanups's runtime-only kill.
+				pod := simplePod()
+				w.UpdatePod(tCtx, UpdatePodOptions{
+					UpdateType: kubetypes.SyncPodCreate,
+					Pod:        pod,
+				})
+				drainAllWorkers(w)
+				if funcs, ok := w.podSyncer.(*podSyncerFuncs); ok {
+					savedTerminating := funcs.syncTerminatingPod
+					funcs.syncTerminatingPod = func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) error {
+						records[pod.UID] = append(records[pod.UID], syncPodRecord{name: pod.Name, updateType: kubetypes.SyncPodKill})
+						return nil
+					}
+					w.UpdatePod(tCtx, UpdatePodOptions{
+						UpdateType: kubetypes.SyncPodKill,
+						Pod:        pod,
+					})
+					drainAllWorkers(w)
+					funcs.syncTerminatingPod = savedTerminating
+				}
+			},
+			wantWorker: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				uid := types.UID("1")
+				s, ok := w.podSyncStatuses[uid]
+				if !ok || !s.IsFinished() || s.IsWorking() || s.IsDeleted() {
+					t.Fatalf("expected finished non-deleted pod status to remain intact, got: %#v", s)
+				}
+				if w.ShouldPodContentBeRemoved(uid) {
+					t.Fatalf("expected ShouldPodContentBeRemoved to remain false for non-deleted finished pod")
+				}
+				if !w.IsPodKnownTerminated(uid) {
+					t.Fatalf("expected IsPodKnownTerminated to remain true for finished pod")
+				}
+				expectedRunningPod := runtimePod(simplePod())
+				if actual, expected := records[uid], []syncPodRecord{
+					{name: "pod1", updateType: kubetypes.SyncPodCreate},
+					{name: "pod1", updateType: kubetypes.SyncPodKill},
+					{name: "pod1", terminated: true},
+					{name: "pod1", updateType: kubetypes.SyncPodKill, runningPod: expectedRunningPod},
+				}; !reflect.DeepEqual(expected, actual) {
+					t.Fatalf("unexpected pod sync records: %s", cmp.Diff(expected, actual, cmp.AllowUnexported(syncPodRecord{})))
+				}
+			},
+			wantWorkerAfterRetry: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				uid := types.UID("1")
+				s, ok := w.podSyncStatuses[uid]
+				if !ok || !s.IsFinished() || s.IsWorking() || s.IsDeleted() {
+					t.Fatalf("expected finished non-deleted pod status to remain intact after retry, got: %#v", s)
+				}
+				if w.ShouldPodContentBeRemoved(uid) {
+					t.Fatalf("expected ShouldPodContentBeRemoved to remain false after retry")
+				}
+				expectedRunningPod := runtimePod(simplePod())
+				if actual, expected := records[uid], []syncPodRecord{
+					{name: "pod1", updateType: kubetypes.SyncPodCreate},
+					{name: "pod1", updateType: kubetypes.SyncPodKill},
+					{name: "pod1", terminated: true},
+					{name: "pod1", updateType: kubetypes.SyncPodKill, runningPod: expectedRunningPod},
+					{name: "pod1", updateType: kubetypes.SyncPodKill, runningPod: expectedRunningPod},
+				}; !reflect.DeepEqual(expected, actual) {
+					t.Fatalf("unexpected pod sync records after retry: %s", cmp.Diff(expected, actual, cmp.AllowUnexported(syncPodRecord{})))
+				}
+			},
+			expectMetrics: map[string]string{
+				metrics.OrphanedRuntimePodTotal.FQName(): `# HELP kubelet_orphaned_runtime_pods_total [ALPHA] Number of pods that have been detected in the container runtime without being already known to the pod worker. This typically indicates the kubelet was restarted while a pod was force deleted in the API or in the local configuration, which is unusual.
+				# TYPE kubelet_orphaned_runtime_pods_total counter
+				kubelet_orphaned_runtime_pods_total 0
+				`,
+				metrics.WorkingPodCount.FQName(): `# HELP kubelet_working_pods [ALPHA] Number of pods the kubelet is actually running, broken down by lifecycle phase, whether the pod is desired, orphaned, or runtime only (also orphaned), and whether the pod is static. An orphaned pod has been removed from local configuration or force deleted in the API and consumes resources that are not otherwise visible.
+				# TYPE kubelet_working_pods gauge
+				kubelet_working_pods{config="desired",lifecycle="sync",static=""} 0
+				kubelet_working_pods{config="desired",lifecycle="sync",static="true"} 0
+				kubelet_working_pods{config="desired",lifecycle="terminated",static=""} 0
+				kubelet_working_pods{config="desired",lifecycle="terminated",static="true"} 0
+				kubelet_working_pods{config="desired",lifecycle="terminating",static=""} 1
+				kubelet_working_pods{config="desired",lifecycle="terminating",static="true"} 0
+				kubelet_working_pods{config="orphan",lifecycle="sync",static=""} 0
+				kubelet_working_pods{config="orphan",lifecycle="sync",static="true"} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminated",static=""} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminated",static="true"} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminating",static=""} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminating",static="true"} 0
+				kubelet_working_pods{config="runtime_only",lifecycle="sync",static="unknown"} 0
+				kubelet_working_pods{config="runtime_only",lifecycle="terminated",static="unknown"} 0
+				kubelet_working_pods{config="runtime_only",lifecycle="terminating",static="unknown"} 0
+				`,
+			},
+			expectMetricsAfterRetry: map[string]string{
+				metrics.OrphanedRuntimePodTotal.FQName(): `# HELP kubelet_orphaned_runtime_pods_total [ALPHA] Number of pods that have been detected in the container runtime without being already known to the pod worker. This typically indicates the kubelet was restarted while a pod was force deleted in the API or in the local configuration, which is unusual.
+				# TYPE kubelet_orphaned_runtime_pods_total counter
+				kubelet_orphaned_runtime_pods_total 0
+				`,
+				metrics.WorkingPodCount.FQName(): `# HELP kubelet_working_pods [ALPHA] Number of pods the kubelet is actually running, broken down by lifecycle phase, whether the pod is desired, orphaned, or runtime only (also orphaned), and whether the pod is static. An orphaned pod has been removed from local configuration or force deleted in the API and consumes resources that are not otherwise visible.
+				# TYPE kubelet_working_pods gauge
+				kubelet_working_pods{config="desired",lifecycle="sync",static=""} 0
+				kubelet_working_pods{config="desired",lifecycle="sync",static="true"} 0
+				kubelet_working_pods{config="desired",lifecycle="terminated",static=""} 0
+				kubelet_working_pods{config="desired",lifecycle="terminated",static="true"} 0
+				kubelet_working_pods{config="desired",lifecycle="terminating",static=""} 1
+				kubelet_working_pods{config="desired",lifecycle="terminating",static="true"} 0
+				kubelet_working_pods{config="orphan",lifecycle="sync",static=""} 0
+				kubelet_working_pods{config="orphan",lifecycle="sync",static="true"} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminated",static=""} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminated",static="true"} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminating",static=""} 0
+				kubelet_working_pods{config="orphan",lifecycle="terminating",static="true"} 0
+				kubelet_working_pods{config="runtime_only",lifecycle="sync",static="unknown"} 0
+				kubelet_working_pods{config="runtime_only",lifecycle="terminated",static="unknown"} 0
+				kubelet_working_pods{config="runtime_only",lifecycle="terminating",static="unknown"} 0
+				`,
+			},
+		},
+		{
+			name:    "finished terminal pod with deletion timestamp waiting on finalizer does not trigger respawn loop",
+			wantErr: false,
+			pods: []*v1.Pod{
+				func() *v1.Pod {
+					p := withPhase(simplePod(), v1.PodSucceeded)
+					p.DeletionTimestamp = &deleted
+					p.Finalizers = []string{"example.com/finalizer"}
+					return p
+				}(),
+			},
+			prepareWorker: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				p := simplePod()
+				w.UpdatePod(tCtx, UpdatePodOptions{
+					UpdateType: kubetypes.SyncPodCreate,
+					Pod:        p,
+				})
+				drainAllWorkers(w)
+				p = withPhase(simplePod(), v1.PodSucceeded)
+				p.DeletionTimestamp = &deleted
+				p.Finalizers = []string{"example.com/finalizer"}
+				w.UpdatePod(tCtx, UpdatePodOptions{
+					UpdateType: kubetypes.SyncPodKill,
+					Pod:        p,
+				})
+				drainAllWorkers(w)
+			},
+			wantWorker: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				uid := types.UID("1")
+				s, ok := w.podSyncStatuses[uid]
+				if !ok || !s.IsFinished() || s.IsWorking() || !s.IsDeleted() {
+					t.Fatalf("expected finished deleted pod status to remain intact, got: %#v", s)
+				}
+				// HandlePodCleanups must not re-trigger SyncPodKill via filterTerminalPodsToDelete.
+				if actual, expected := records[uid], []syncPodRecord{
+					{name: "pod1", updateType: kubetypes.SyncPodCreate},
+					{name: "pod1", updateType: kubetypes.SyncPodKill, gracePeriod: &one},
+					{name: "pod1", terminated: true},
+				}; !reflect.DeepEqual(expected, actual) {
+					t.Fatalf("unexpected pod sync records: %s", cmp.Diff(expected, actual, cmp.AllowUnexported(syncPodRecord{})))
+				}
+			},
+		},
+		{
+			name:    "finished static pod in non-terminal phase is not restarted by cleanup",
+			wantErr: false,
+			pods: []*v1.Pod{
+				withPhase(staticPod(), v1.PodPending),
+			},
+			prepareWorker: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				p := withPhase(staticPod(), v1.PodPending)
+				w.UpdatePod(tCtx, UpdatePodOptions{
+					UpdateType: kubetypes.SyncPodCreate,
+					Pod:        p,
+				})
+				drainAllWorkers(w)
+				w.UpdatePod(tCtx, UpdatePodOptions{
+					UpdateType: kubetypes.SyncPodKill,
+					Pod:        p,
+				})
+				drainAllWorkers(w)
+			},
+			wantWorker: func(t *testing.T, w *podWorkers, records map[types.UID][]syncPodRecord) {
+				uid := types.UID("1")
+				s, ok := w.podSyncStatuses[uid]
+				if !ok || !s.IsFinished() || s.IsWorking() || s.IsDeleted() {
+					t.Fatalf("expected finished static pod status to remain intact, got: %#v", s)
+				}
+				if w.ShouldPodContentBeRemoved(uid) {
+					t.Fatalf("expected ShouldPodContentBeRemoved to remain false for non-deleted static pod")
+				}
+				if actual, expected := records[uid], []syncPodRecord{
+					{name: "pod1", updateType: kubetypes.SyncPodCreate},
+					{name: "pod1", updateType: kubetypes.SyncPodKill, gracePeriod: &one},
+					{name: "pod1", terminated: true},
+				}; !reflect.DeepEqual(expected, actual) {
+					t.Fatalf("unexpected pod sync records (static pod must not be restarted): %s", cmp.Diff(expected, actual, cmp.AllowUnexported(syncPodRecord{})))
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
