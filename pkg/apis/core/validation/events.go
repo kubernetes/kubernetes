@@ -118,8 +118,10 @@ func validateV1EventSeries(event *core.Event) field.ErrorList {
 	allErrs := field.ErrorList{}
 	zeroTime := time.Time{}
 	if event.Series != nil {
-		if event.Series.Count < 2 {
-			allErrs = append(allErrs, field.Invalid(field.NewPath("series.count"), "", "should be at least 2"))
+		if event.Series.Count == 0 {
+			allErrs = append(allErrs, field.Required(field.NewPath("series", "count"), "").MarkCoveredByDeclarative())
+		} else if event.Series.Count < 2 {
+			allErrs = append(allErrs, field.Invalid(field.NewPath("series", "count"), "", "should be at least 2").WithOrigin("minimum").MarkCoveredByDeclarative())
 		}
 		if event.Series.LastObservedTime.Time == zeroTime {
 			allErrs = append(allErrs, field.Required(field.NewPath("series.lastObservedTime"), ""))
