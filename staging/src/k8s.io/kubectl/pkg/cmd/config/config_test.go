@@ -76,14 +76,71 @@ func Example_view() {
 }
 
 func TestCurrentContext(t *testing.T) {
-	startingConfig := newRedFederalCowHammerConfig()
-	test := configCommandTest{
-		args:            []string{"current-context"},
-		startingConfig:  startingConfig,
-		expectedConfig:  startingConfig,
-		expectedOutputs: []string{startingConfig.CurrentContext},
+	tests := []struct {
+		name           string
+		currentContext string
+		args           []string
+		wantOutput     string
+		wantError      string
+	}{
+		{
+			name:           "stored context",
+			currentContext: "federal-context",
+			args:           []string{"current-context"},
+			wantOutput:     "federal-context\n",
+		},
+		{
+			name:           "empty override",
+			currentContext: "federal-context",
+			args:           []string{"current-context", "--context="},
+			wantOutput:     "federal-context\n",
+		},
+		{
+			name:           "override stored context",
+			currentContext: "federal-context",
+			args:           []string{"--context=other", "current-context"},
+			wantOutput:     "other\n",
+		},
+		{
+			name:       "override without a stored context",
+			args:       []string{"current-context", "--context=other"},
+			wantOutput: "other\n",
+		},
+		{
+			name:           "unknown override",
+			currentContext: "federal-context",
+			args:           []string{"current-context", "--context=missing"},
+			wantError:      "error: cannot locate context missing",
+		},
 	}
-	test.run(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := newRedFederalCowHammerConfig()
+			config.Contexts["other"] = clientcmdapi.NewContext()
+			config.CurrentContext = tt.currentContext
+			test := configCommandTest{
+				args:           tt.args,
+				startingConfig: config,
+				expectedConfig: config,
+			}
+
+			var gotError string
+			cmdutil.BehaviorOnFatal(func(msg string, code int) {
+				gotError = msg
+				if code != 1 {
+					t.Errorf("exit code = %d, want 1", code)
+				}
+			})
+			t.Cleanup(cmdutil.DefaultBehaviorOnFatal)
+
+			if got := test.run(t); got != tt.wantOutput {
+				t.Errorf("output = %q, want %q", got, tt.wantOutput)
+			}
+			if gotError != tt.wantError {
+				t.Errorf("error = %q, want %q", gotError, tt.wantError)
+			}
+		})
+	}
 }
 
 func TestSetCurrentContext(t *testing.T) {
