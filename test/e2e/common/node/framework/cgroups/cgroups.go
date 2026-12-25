@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,27 +248,24 @@ func getExpectedMemLimitString(memLimit *resource.Quantity, podOnCgroupv2 bool) 
 	return expectedMemLimitString
 }
 
-func verifyContainerCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
-	cpuWeightCgPath := getCgroupCPURequestPath(cgroupFsPath, podOnCgroupv2)
-	cpuReq := expectedResources.Requests.Cpu()
-	// Bug - Skip comparing cpu.weight if cpu requests are not set for pod with only
-	// pod-level limits. There's a bug in calculation of cpu.weight when containers without
-	// limits are resized and then restarted because of pod-level limits resize.
-	// Check for cpu.weight when the bug is fixed - https://github.com/kubernetes/kubernetes/issues/135260
-	if cpuReq.IsZero() && pod.Spec.Resources != nil {
-		return nil
+// limitsWithPodFallback returns the CPU and memory limits expected for the
+// container, taking the pod-level limit for any the container does not set.
+func limitsWithPodFallback(pod *v1.Pod, expected *v1.ResourceRequirements) (cpu, mem *resource.Quantity) {
+	cpu, mem = expected.Limits.Cpu(), expected.Limits.Memory()
+	if pod.Spec.Resources != nil {
+		if cpu.IsZero() {
+			cpu = pod.Spec.Resources.Limits.Cpu()
+		}
+		if mem.IsZero() {
+			mem = pod.Spec.Resources.Limits.Memory()
+		}
 	}
-
-	_, err := retrieveCgroupValueInt(ctx, f, pod.Name, containerName, cpuWeightCgPath, true)
-	return err
+	return cpu, mem
 }
 
 func VerifyContainerCPULimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
 	cpuLimCgPath := getCgroupCPULimitPath(cgroupFsPath, podOnCgroupv2)
-	cpuLim := expectedResources.Limits.Cpu()
-	if cpuLim.IsZero() && pod.Spec.Resources != nil {
-		cpuLim = pod.Spec.Resources.Limits.Cpu()
-	}
+	cpuLim, _ := limitsWithPodFallback(pod, expectedResources)
 	expectedCPULimits := getCPULimitCgroupExpectations(cpuLim, podOnCgroupv2)
 	if err := VerifyCgroupValue(ctx, f, pod, containerName, cpuLimCgPath, expectedCPULimits...); err != nil {
 		return fmt.Errorf("failed to verify cpu limit cgroup value: %w", err)
@@ -277,10 +275,7 @@ func VerifyContainerCPULimit(ctx context.Context, f *framework.Framework, pod *v
 
 func VerifyContainerMemoryLimit(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
 	memLimCgPath := getCgroupMemLimitPath(cgroupFsPath, podOnCgroupv2)
-	memLim := expectedResources.Limits.Memory()
-	if memLim.IsZero() && pod.Spec.Resources != nil {
-		memLim = pod.Spec.Resources.Limits.Memory()
-	}
+	_, memLim := limitsWithPodFallback(pod, expectedResources)
 	expectedMemLim := getExpectedMemLimitString(memLim, podOnCgroupv2)
 	if expectedMemLim == "0" {
 		return nil
@@ -291,12 +286,95 @@ func VerifyContainerMemoryLimit(ctx context.Context, f *framework.Framework, pod
 	return nil
 }
 
+// VerifyContainerCgroupValues checks the container's memory and CPU limits and
+// that its CPU weight is positive, with one exec per attempt.
 func VerifyContainerCgroupValues(ctx context.Context, f *framework.Framework, pod *v1.Pod, tc *v1.Container, podOnCgroupv2 bool) error {
+	return verifyCgroupExpectations(ctx, f, pod, tc.Name, containerCgroupExpectations(pod, tc, podOnCgroupv2))
+}
+
+// containerCgroupExpectations returns the cgroup files that
+// VerifyContainerCgroupValues reads and the values each may hold.
+func containerCgroupExpectations(pod *v1.Pod, tc *v1.Container, podOnCgroupv2 bool) []cgroupExpectation {
+	cpuLim, memLim := limitsWithPodFallback(pod, &tc.Resources)
+	var checks []cgroupExpectation
+	if want := getExpectedMemLimitString(memLim, podOnCgroupv2); want != "0" {
+		checks = append(checks, cgroupExpectation{path: getCgroupMemLimitPath(cgroupFsPath, podOnCgroupv2), values: []string{want}})
+	}
+	cpuLimits := getCPULimitCgroupExpectations(cpuLim, podOnCgroupv2)
+	checks = append(checks, cgroupExpectation{path: getCgroupCPULimitPath(cgroupFsPath, podOnCgroupv2), values: cpuLimits})
+	// Skip comparing cpu.weight if cpu requests are not set for pod with only
+	// pod-level limits. There's a bug in calculation of cpu.weight when containers without
+	// limits are resized and then restarted because of pod-level limits resize.
+	// TODO(#135260): Check for cpu.weight when the bug is fixed.
+	if !tc.Resources.Requests.Cpu().IsZero() || pod.Spec.Resources == nil {
+		checks = append(checks, cgroupExpectation{path: getCgroupCPURequestPath(cgroupFsPath, podOnCgroupv2)})
+	}
+	return checks
+}
+
+// cgroupExpectation is a cgroup file and the values its first line may hold.
+// No values means any positive integer.
+type cgroupExpectation struct {
+	path   string
+	values []string
+}
+
+func (c cgroupExpectation) check(value, cName string) error {
+	if len(c.values) == 0 {
+		v, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("cgroup value %q for container %q was not an integer: %w", c.path, cName, err)
+		}
+		if v <= 0 {
+			return fmt.Errorf("cgroup value %q for container %q was %d; expected > 0", c.path, cName, v)
+		}
+		return nil
+	}
+	if !slices.Contains(c.values, value) {
+		return fmt.Errorf("value of cgroup %q for container %q was %q; expected one of %q", c.path, cName, value, c.values)
+	}
+	return nil
+}
+
+func (c cgroupExpectation) String() string {
+	if len(c.values) == 0 {
+		return c.path + " > 0"
+	}
+	return fmt.Sprintf("%s in %q", c.path, c.values)
+}
+
+// readCgroupScript prints each file's first line, or exits 1.
+const readCgroupScript = `for p; do head -n 1 "$p" || exit 1; done`
+
+// checkCgroupValues compares line i of out with checks[i].
+func checkCgroupValues(out string, checks []cgroupExpectation, cName string) error {
+	values := strings.Split(out, "\n")
+	// Without one line per file, the lines cannot be matched to checks.
+	if len(values) != len(checks) {
+		return fmt.Errorf("expected a line for each of %v in container %q, got %q", checks, cName, out)
+	}
 	var errs []error
-	errs = append(errs, VerifyContainerMemoryLimit(ctx, f, pod, tc.Name, &tc.Resources, podOnCgroupv2))
-	errs = append(errs, VerifyContainerCPULimit(ctx, f, pod, tc.Name, &tc.Resources, podOnCgroupv2))
-	errs = append(errs, verifyContainerCPUWeight(ctx, f, pod, tc.Name, &tc.Resources, podOnCgroupv2))
-	return utilerrors.NewAggregate(errs)
+	for i, c := range checks {
+		errs = append(errs, c.check(values[i], cName))
+	}
+	return errors.Join(errs...)
+}
+
+// verifyCgroupExpectations retries until every file can be read, then fails
+// at once if a value is wrong.
+func verifyCgroupExpectations(ctx context.Context, f *framework.Framework, pod *v1.Pod, cName string, checks []cgroupExpectation) error {
+	args := []string{"/bin/sh", "-c", readCgroupScript, "sh"} // "sh" is $0
+	for _, c := range checks {
+		args = append(args, c.path)
+	}
+	framework.Logf("Namespace %s Pod %s Container %s - checking cgroup values %v", pod.Namespace, pod.Name, cName, checks)
+	return framework.Gomega().Eventually(ctx, framework.HandleRetry(func(ctx context.Context) (error, error) {
+		out, stderr, err := e2epod.ExecCommandInContainerWithFullOutput(f, pod.Name, cName, args...)
+		if err != nil {
+			return fmt.Errorf("failed to read cgroup values for container %q (stderr: %q): %w", cName, stderr, err), nil
+		}
+		return nil, checkCgroupValues(out, checks, cName)
+	})).WithTimeout(framework.PollShortTimeout).Should(gomega.Succeed())
 }
 
 func verifyPodCPUWeight(ctx context.Context, f *framework.Framework, pod *v1.Pod, expectedResources *v1.ResourceRequirements, podOnCgroupv2 bool) error {
