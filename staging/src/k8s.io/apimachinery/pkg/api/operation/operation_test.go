@@ -127,3 +127,52 @@ func TestHasOption(t *testing.T) {
 		})
 	}
 }
+
+func TestHasInUse(t *testing.T) {
+	testCases := []struct {
+		name            string
+		op              Operation
+		gate            string
+		expectedInUse   bool
+		expectedDefined bool
+	}{{
+		name:            "nil map",
+		op:              Operation{},
+		gate:            "GateA",
+		expectedInUse:   false,
+		expectedDefined: false,
+	}, {
+		name:            "missing key",
+		op:              Operation{InUse: map[string]bool{"Other": true}},
+		gate:            "GateA",
+		expectedInUse:   false,
+		expectedDefined: false,
+	}, {
+		name:            "false entry",
+		op:              Operation{InUse: map[string]bool{"GateA": false}},
+		gate:            "GateA",
+		expectedInUse:   false,
+		expectedDefined: true,
+	}, {
+		name:            "true entry",
+		op:              Operation{InUse: map[string]bool{"GateA": true}},
+		gate:            "GateA",
+		expectedInUse:   true,
+		expectedDefined: true,
+	}, {
+		name:            "independent from Options",
+		op:              Operation{Options: map[string]bool{"GateA": true}},
+		gate:            "GateA",
+		expectedInUse:   false,
+		expectedDefined: false,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			inUse, defined := tc.op.HasInUse(tc.gate)
+			if inUse != tc.expectedInUse || defined != tc.expectedDefined {
+				t.Errorf("HasInUse(%q) = (%v, %v), want (%v, %v)", tc.gate, inUse, defined, tc.expectedInUse, tc.expectedDefined)
+			}
+		})
+	}
+}
