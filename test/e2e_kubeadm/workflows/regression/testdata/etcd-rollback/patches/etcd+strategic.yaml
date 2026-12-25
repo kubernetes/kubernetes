@@ -1,0 +1,21 @@
+spec:
+  initContainers:
+  - name: fail-etcd-upgrade
+    image: localhost/kinder/busybox:rollback
+    imagePullPolicy: Never
+    command:
+    - /bin/sh
+    - -ec
+    - |
+      cd /var/lib/etcd
+      # Block the old manifest from restarting etcd without a data restore.
+      # Leave the displaced database intact and refuse to inject twice.
+      test -d member
+      test ! -e member.failed-upgrade
+      mv member member.failed-upgrade
+      touch member
+      touch member.failed-upgrade/fault-injected
+      exit 1
+    volumeMounts:
+    - name: etcd-data
+      mountPath: /var/lib/etcd

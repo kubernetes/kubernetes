@@ -1,0 +1,87 @@
+version: 1
+vars:
+  cluster: 'reg-etcd-{{ .env.KINDER_RUN_ID }}'
+tasks:
+- import: ../common/create.yaml
+- import: ../common/init.yaml
+- name: install-rollback-fixtures
+  cmd: docker
+  args:
+  - cp
+  - '{{ .env.KUBE_ROOT }}/test/e2e_kubeadm/workflows/regression/testdata/etcd-rollback'
+  - '{{ .vars.cluster }}-control-plane-1:/kinder/rollback'
+- name: load-busybox
+  cmd: bash
+  args:
+  - -euc
+  - |
+    set -o pipefail
+    docker save "$KINDER_BUSYBOX_IMAGE" | docker exec -i "$1" ctr -n k8s.io images import -
+    # Give the static patch a stable image name, including on offline runs.
+    docker exec "$1" ctr -n k8s.io images tag "$KINDER_BUSYBOX_IMAGE" localhost/kinder/busybox:rollback
+  - load
+  - '{{ .vars.cluster }}-control-plane-1'
+- name: prepare-rollback-test
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - bash
+  - -euc
+  - |
+    export KUBECONFIG=/etc/kubernetes/admin.conf
+    cd /kinder/rollback
+    cp /etc/kubernetes/manifests/etcd.yaml etcd-before.yaml
+    kubectl create configmap rollback-test --from-literal=value=before-upgrade \
+      -o jsonpath='{.metadata.uid}:{.data.value}' > object-before
+- name: fail-etcd-upgrade
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - bash
+  - -euc
+  - |
+    if /kind/candidate upgrade apply phase control-plane "$(cat /kind/version)" \
+        --config /kinder/rollback/upgrade.yaml --v=2; then
+      echo 'Expected the etcd upgrade to fail' >&2
+      exit 1
+    fi
+    if [[ ! -f /var/lib/etcd/member.failed-upgrade/fault-injected ]]; then
+      echo 'Upgrade failed before the init container injected the fault' >&2
+      exit 1
+    fi
+  timeout: 15m
+- name: verify-etcd-data-rollback
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - bash
+  - -euc
+  - |
+    cmp /kinder/rollback/etcd-before.yaml /etc/kubernetes/manifests/etcd.yaml
+    if [[ ! -s /var/lib/etcd/member/snap/db ]]; then
+      echo 'Restored etcd member database is missing or empty' >&2
+      exit 1
+    fi
+  timeout: 1m
+- name: verify-api-recovery
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - bash
+  - -euc
+  - |
+    export KUBECONFIG=/etc/kubernetes/admin.conf
+    cd /kinder/rollback
+    until kubectl --request-timeout=5s get --raw=/readyz >/dev/null 2>&1; do
+      sleep 2
+    done
+    kubectl --request-timeout=10s get configmap rollback-test \
+      -o jsonpath='{.metadata.uid}:{.data.value}' > object-after
+    cmp object-before object-after
+    kubectl --request-timeout=10s annotate configmap rollback-test recovered=true
+  timeout: 4m
+- import: ../common/cleanup.yaml

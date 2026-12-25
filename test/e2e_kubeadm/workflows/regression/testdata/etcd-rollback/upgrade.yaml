@@ -1,0 +1,11 @@
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: UpgradeConfiguration
+apply:
+  etcdUpgrade: true
+  certificateRenewal: false
+  patches:
+    directory: /kinder/rollback/patches
+# Bound the repeated health checks while etcd is deliberately unavailable.
+timeouts:
+  upgradeManifests: 2m
+  etcdAPICall: 5s
