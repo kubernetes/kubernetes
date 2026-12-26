@@ -680,11 +680,11 @@ type closeable interface {
 	Close() error
 }
 
-// Proxier implements proxy.Provider
-var _ proxy.Provider = &Proxier{}
+// Proxier implements proxy.Proxier
+var _ proxy.Proxier = &Proxier{}
 
-// NewProxier returns a new single-stack winkernel proxier.
-func NewProxier(
+// newProxier returns a new single-stack winkernel proxier.
+func newProxier(
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipFamily v1.IPFamily,
 	nodeName string,
@@ -835,22 +835,21 @@ func newProxierInternal(
 	return proxier, nil
 }
 
-func NewDualStackProxier(
+func newDualStackProxier(
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	nodeName string,
 	nodeIPs map[v1.IPFamily]net.IP,
 	recorder events.EventRecorder,
 	healthzServer *healthcheck.ProxyHealthServer,
-) (proxy.Provider, error) {
-
+) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := NewProxier(config, v1.IPv4Protocol,
+	ipv4Proxier, err := newProxier(config, v1.IPv4Protocol,
 		nodeName, nodeIPs[v1.IPv4Protocol], recorder, healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv4 proxier: %v, nodeName: %s, nodeIP:%v", err, nodeName, nodeIPs[v1.IPv4Protocol])
 	}
 
-	ipv6Proxier, err := NewProxier(config, v1.IPv6Protocol,
+	ipv6Proxier, err := newProxier(config, v1.IPv6Protocol,
 		nodeName, nodeIPs[v1.IPv6Protocol], recorder, healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv6 proxier: %v, nodeName: %s, nodeIP:%v", err, nodeName, nodeIPs[v1.IPv6Protocol])
