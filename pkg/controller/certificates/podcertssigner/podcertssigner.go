@@ -122,7 +122,7 @@ type KubeServiceCATemplateMapper struct {
 	clusterDomain string
 
 	missingServicesLock sync.RWMutex
-	missingServices     map[types.NamespacedName][]types.NamespacedName
+	missingServices     map[types.NamespacedName]sets.Set[types.NamespacedName]
 }
 
 type PodCertsSignerController struct {
@@ -201,8 +201,25 @@ func NewPodCertificatesSigner(
 	certTemplateMapper.HookEvents(c.queue)
 
 	_, _ = podCertRequestsInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		// PCR objects are immutable so we only really ever care about them being added
+		// PCR objects are immutable so we only really ever care about them being added or deleted
 		AddFunc: func(obj any) { c.enqueue(obj) },
+		DeleteFunc: func(obj any) {
+			if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = d.Obj
+			}
+			pcr, ok := obj.(*certv1.PodCertificateRequest)
+			if !ok {
+				return
+			}
+			if cleaner, ok := c.certTemplateMapper.(interface {
+				ForgetPodCertificateRequest(types.NamespacedName)
+			}); ok {
+				cleaner.ForgetPodCertificateRequest(types.NamespacedName{
+					Namespace: pcr.Namespace,
+					Name:      pcr.Name,
+				})
+			}
+		},
 	})
 
 	return c, nil
@@ -407,7 +424,7 @@ func NewKubeServiceCATemplateMapper(
 		clusterDomain:   clusterDomain,
 
 		missingServicesLock: sync.RWMutex{},
-		missingServices:     map[types.NamespacedName][]types.NamespacedName{},
+		missingServices:     map[types.NamespacedName]sets.Set[types.NamespacedName]{},
 	}
 }
 
@@ -442,10 +459,22 @@ func (m *KubeServiceCATemplateMapper) enqueueForService(q workqueue.TypedRateLim
 	if !ok {
 		return
 	}
-	for _, pcrKey := range pcrs {
+	for pcrKey := range pcrs {
 		q.AddRateLimited(pcrKey)
 	}
 	delete(m.missingServices, svcKey)
+}
+
+func (m *KubeServiceCATemplateMapper) ForgetPodCertificateRequest(pcrKey types.NamespacedName) {
+	m.missingServicesLock.Lock()
+	defer m.missingServicesLock.Unlock()
+
+	for svcKey, pcrs := range m.missingServices {
+		pcrs.Delete(pcrKey)
+		if pcrs.Len() == 0 {
+			delete(m.missingServices, svcKey)
+		}
+	}
 }
 
 func (m *KubeServiceCATemplateMapper) WaitUntilReady(ctx context.Context) error {
@@ -521,7 +550,10 @@ func (m *KubeServiceCATemplateMapper) checkServiceForPod(ctx context.Context, na
 	defer func() {
 		if event != nil && err == nil {
 			key := types.NamespacedName{Namespace: namespace, Name: svcName}
-			m.missingServices[key] = append(m.missingServices[key], types.NamespacedName{Namespace: namespace, Name: pcrName})
+			if m.missingServices[key] == nil {
+				m.missingServices[key] = sets.New[types.NamespacedName]()
+			}
+			m.missingServices[key].Insert(types.NamespacedName{Namespace: namespace, Name: pcrName})
 		}
 	}()
 

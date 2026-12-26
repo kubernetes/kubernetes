@@ -890,3 +890,30 @@ func signStubCSR(t *testing.T, key crypto.Signer) []byte {
 	}
 	return csr
 }
+
+func TestMissingServicesDedupAndCleanup(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	factory := informers.NewSharedInformerFactory(client, 0)
+	svcInformer := factory.Core().V1().Services()
+	mapper := NewKubeServiceCATemplateMapper(client.CoreV1(), svcInformer.Informer(), svcInformer.Lister(), "cluster.local")
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}}
+	svcKey := types.NamespacedName{Namespace: "default", Name: "missing-svc"}
+	pcrKey := types.NamespacedName{Namespace: "default", Name: "pcr-1"}
+
+	for range 3 {
+		ev, err := mapper.checkServiceForPod(context.Background(), "default", "missing-svc", "pcr-1", pod)
+		if err != nil || ev == nil {
+			t.Fatalf("expected ServiceNotFound event, got ev=%v err=%v", ev, err)
+		}
+	}
+
+	if got := mapper.missingServices[svcKey].Len(); got != 1 {
+		t.Fatalf("expected 1 deduplicated PCR entry, got %d", got)
+	}
+
+	mapper.ForgetPodCertificateRequest(pcrKey)
+	if _, exists := mapper.missingServices[svcKey]; exists {
+		t.Fatalf("expected missingServices[%v] to be deleted after ForgetPodCertificateRequest", svcKey)
+	}
+}
