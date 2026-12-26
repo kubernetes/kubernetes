@@ -19,7 +19,6 @@ package env
 import (
 	"context"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -216,31 +215,53 @@ func extractContainerResourceValue(fs *corev1.ResourceFieldSelector, container *
 	return "", fmt.Errorf("Unsupported container resource : %v", fs.Resource)
 }
 
+// ceilDiv returns the ceiling of value/divisor.
+//
+// These conversions used to divide as float64, which cannot represent every
+// int64: a 9007199254740993 byte limit over a 1Ki divisor was rounded down to
+// 9007199254740992 before the division and reported 8796093022208, one short of
+// the exact ceiling. Integer arithmetic has no such step.
+//
+// Every caller coerces an unset divisor to 1, so the zero check only keeps a
+// direct call from panicking.
+func ceilDiv(value, divisor int64) int64 {
+	if divisor == 0 {
+		return 0
+	}
+	quotient := value / divisor
+	// Go truncates toward zero, so a like-signed remainder is a ceiling short
+	// by one. An opposite-signed remainder already truncated upward.
+	if value%divisor != 0 && (value < 0) == (divisor < 0) {
+		quotient++
+	}
+	return quotient
+}
+
 // convertResourceCPUToString converts cpu value to the format of divisor and returns
 // ceiling of the value.
 func convertResourceCPUToString(cpu *resource.Quantity, divisor resource.Quantity) (string, error) {
-	c := int64(math.Ceil(float64(cpu.MilliValue()) / float64(divisor.MilliValue())))
+	c := ceilDiv(cpu.MilliValue(), divisor.MilliValue())
 	return strconv.FormatInt(c, 10), nil
 }
 
 // convertResourceMemoryToString converts memory value to the format of divisor and returns
 // ceiling of the value.
 func convertResourceMemoryToString(memory *resource.Quantity, divisor resource.Quantity) (string, error) {
-	m := int64(math.Ceil(float64(memory.Value()) / float64(divisor.Value())))
+	m := ceilDiv(memory.Value(), divisor.Value())
 	return strconv.FormatInt(m, 10), nil
 }
 
 // convertResourceHugePagesToString converts hugepages value to the format of divisor and returns
 // ceiling of the value.
 func convertResourceHugePagesToString(hugePages *resource.Quantity, divisor resource.Quantity) (string, error) {
-	m := int64(math.Ceil(float64(hugePages.Value()) / float64(divisor.Value())))
+	m := ceilDiv(hugePages.Value(), divisor.Value())
 	return strconv.FormatInt(m, 10), nil
 }
 
 // convertResourceEphemeralStorageToString converts ephemeral storage value to the format of divisor and returns
 // ceiling of the value.
 func convertResourceEphemeralStorageToString(ephemeralStorage *resource.Quantity, divisor resource.Quantity) (string, error) {
-	m := int64(math.Ceil(float64(ephemeralStorage.Value()) / float64(divisor.Value())))
+	m := ceilDiv(ephemeralStorage.Value(), divisor.Value())
 	return strconv.FormatInt(m, 10), nil
 }
 
