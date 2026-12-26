@@ -26,7 +26,7 @@ package v1
 type ProbeApplyConfiguration struct {
 	// The action taken to determine the health of a container
 	ProbeHandlerApplyConfiguration `json:""`
-	// initialDelaySeconds is the number of seconds after the container has started before liveness probes are initiated.
+	// initialDelaySeconds is the number of seconds after the container has started before the probe is initiated.
 	// More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes
 	InitialDelaySeconds *int32 `json:"initialDelaySeconds,omitempty"`
 	// timeoutSeconds is the number of seconds after which the probe times out.

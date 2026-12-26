@@ -11481,7 +11481,7 @@
           "description": "httpGet specifies an HTTP GET request to perform."
         },
         "initialDelaySeconds": {
-          "description": "initialDelaySeconds is the number of seconds after the container has started before liveness probes are initiated. More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes",
+          "description": "initialDelaySeconds is the number of seconds after the container has started before the probe is initiated. More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes",
           "format": "int32",
           "type": "integer"
         },

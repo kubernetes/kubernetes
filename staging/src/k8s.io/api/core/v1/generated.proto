@@ -5523,7 +5523,7 @@ message Probe {
   // The action taken to determine the health of a container
   optional ProbeHandler handler = 1;
 
-  // initialDelaySeconds is the number of seconds after the container has started before liveness probes are initiated.
+  // initialDelaySeconds is the number of seconds after the container has started before the probe is initiated.
   // More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes
   // +optional
   optional int32 initialDelaySeconds = 2;
