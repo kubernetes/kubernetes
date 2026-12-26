@@ -33,6 +33,7 @@ import (
 
 	v1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/features"
@@ -99,9 +100,8 @@ func TestPeerProxiedRequest(t *testing.T) {
 
 	// List jobs using ServerB
 	// This request should be proxied to ServerA since ServerB does not have batch API enabled
-	jobsB, err := kubeClientSetB.BatchV1().Jobs("default").List(context.Background(), metav1.ListOptions{})
+	jobsB := waitForJobs(t, kubeClientSetB)
 	klog.Infof("\nServerB has retrieved jobs list of length %v \n\n", len(jobsB.Items))
-	require.NoError(t, err)
 	assert.NotEmpty(t, jobsB)
 	assert.Equal(t, job.Name, jobsB.Items[0].Name)
 }
@@ -253,8 +253,7 @@ egressSelections:
 	require.NoError(t, err)
 
 	// List jobs using ServerB (should be proxied to ServerA, hitting our dialer)
-	jobsB, err := kubeClientSetB.BatchV1().Jobs("default").List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
+	jobsB := waitForJobs(t, kubeClientSetB)
 	assert.NotEmpty(t, jobsB)
 	assert.Equal(t, job.Name, jobsB.Items[0].Name)
 
@@ -262,6 +261,23 @@ egressSelections:
 	if atomic.LoadInt32(dialerHit) == 0 {
 		t.Errorf("expected egress dialer to be used, but it was not hit")
 	}
+}
+
+// waitForJobs lists jobs, retrying until the server has discovered a peer that serves them.
+func waitForJobs(t *testing.T, client kubernetes.Interface) *v1.JobList {
+	t.Helper()
+	var jobs *v1.JobList
+	err := wait.PollUntilContextTimeout(t.Context(), time.Second, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		var err error
+		jobs, err = client.BatchV1().Jobs("default").List(ctx, metav1.ListOptions{})
+		if apierrors.IsNotFound(err) {
+			t.Logf("error trying to list jobs: %v", err)
+			return false, nil
+		}
+		return err == nil, err
+	})
+	require.NoError(t, err)
+	return jobs
 }
 
 func createProxyCertContent() (kastesting.ProxyCA, error) {
