@@ -23,6 +23,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
 )
 
@@ -107,4 +108,24 @@ func TestWarnWordSepNormalizeFunc(t *testing.T) {
 			assert.Equal(t, "", fakeLogger.errorBuffer.String())
 		})
 	}
+}
+
+func TestPrintFlags(t *testing.T) {
+	t.Cleanup(klog.CaptureState().Restore)
+	var level klog.Level
+	require.NoError(t, level.Set("1"))
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	fs.String("public", "public-value", "")
+	fs.String("secret", "secret-value", "")
+	require.NoError(t, fs.SetAnnotation("secret", "classified", []string{"true"}))
+
+	fakeLogger := &FakeLogger{}
+	klog.SetLogger(logr.New(fakeLogger))
+	PrintFlags(fs)
+
+	output := fakeLogger.infoBuffer.String()
+	assert.Contains(t, output, `FLAG: --public="public-value"`)
+	assert.Contains(t, output, `FLAG: --secret="CLASSIFIED"`)
+	assert.NotContains(t, output, "secret-value")
 }
