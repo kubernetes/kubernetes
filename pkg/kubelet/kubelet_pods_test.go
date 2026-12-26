@@ -69,6 +69,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/network/dns"
 	"k8s.io/kubernetes/pkg/kubelet/prober"
 	"k8s.io/kubernetes/pkg/kubelet/prober/results"
+	"k8s.io/kubernetes/pkg/kubelet/runtimeclass"
 	"k8s.io/kubernetes/pkg/kubelet/secret"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/volume"
@@ -11555,4 +11556,42 @@ func TestConvertStatusToAPIStatusFirstStartFailurePreservesVolumeMounts(t *testi
 	require.NotNil(t, unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus)
 	assert.Equal(t, "registry.k8s.io/example@sha256:abcdef", unknownImgStatus.ContainerStatuses[0].VolumeMounts[0].VolumeStatus.Image.ImageRef,
 		"in-spec container must preserve oldStatus VolumeStatus.Image.ImageRef across ContainerStateUnknown")
+}
+
+func TestGenerateRunContainerOptionsDeletedRuntimeClass(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rro       *v1.RecursiveReadOnlyMode
+		expectErr bool
+	}{
+		{name: "unset"},
+		{name: "Disabled", rro: new(v1.RecursiveReadOnlyDisabled)},
+		{name: "IfPossible", rro: new(v1.RecursiveReadOnlyIfPossible), expectErr: true},
+		{name: "Enabled", rro: new(v1.RecursiveReadOnlyEnabled), expectErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+			// No RuntimeClass exists, as if it was deleted after the pod was created.
+			kl.runtimeClassManager = runtimeclass.NewManager(testKubelet.fakeKubeClient)
+			kl.dnsConfigurer = createDNSConfigurer()
+
+			pod := podWithUIDNameNs("12345678", "foo", "new")
+			pod.Spec.RuntimeClassName = new("deleted")
+			pod.Spec.EnableServiceLinks = new(false)
+			pod.Spec.Containers = []v1.Container{{
+				Name:         "app",
+				VolumeMounts: []v1.VolumeMount{{Name: "vol", MountPath: "/v", ReadOnly: true, RecursiveReadOnly: tc.rro}},
+			}}
+			_, _, err := kl.GenerateRunContainerOptions(tCtx, pod, &pod.Spec.Containers[0], "", nil, nil)
+			if tc.expectErr {
+				require.ErrorContains(t, err, "failed to look up the runtime handler for recursive read-only mounts")
+				return
+			}
+			// Past the lookup, it fails because the test does not mount the volume.
+			require.ErrorContains(t, err, "cannot find volume")
+		})
+	}
 }

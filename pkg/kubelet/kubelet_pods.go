@@ -713,7 +713,11 @@ func (kl *Kubelet) GenerateRunContainerOptions(ctx context.Context, pod *v1.Pod,
 	if err := kl.checkCgroupNamespaceSupport(pod, container); err != nil {
 		return nil, nil, err
 	}
-	supportsRRO := kl.runtimeClassSupportsRecursiveReadOnlyMounts(logger, pod)
+	supportsRRO, err := kl.runtimeClassSupportsRecursiveReadOnlyMounts(logger, pod)
+	if err != nil && requestsRecursiveReadOnly(container) {
+		// Without the handler, IfPossible would silently turn into a weaker mount.
+		return nil, nil, fmt.Errorf("failed to look up the runtime handler for recursive read-only mounts: %w", err)
+	}
 
 	opts, err := kl.containerManager.GetResources(ctx, pod, container)
 	if err != nil {
@@ -2514,7 +2518,7 @@ func logPodCgroupReadError(logger klog.Logger, err error, msg string, pod *v1.Po
 // statuses into API container statuses.
 func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, previousStatus []v1.ContainerStatus, containers []v1.Container, imageVolumeNames sets.Set[string], hasInitContainers bool, containerType podutil.ContainerType, podRestarting bool) []v1.ContainerStatus {
 	logger := klog.FromContext(ctx)
-	supportsRRO := kl.runtimeClassSupportsRecursiveReadOnlyMounts(logger, pod)
+	supportsRRO, _ := kl.runtimeClassSupportsRecursiveReadOnlyMounts(logger, pod) // already logged
 	specContainers := make(map[string]*v1.Container, len(containers))
 	for i := range containers {
 		specContainers[containers[i].Name] = &containers[i]
@@ -3208,17 +3212,27 @@ func (kl *Kubelet) cleanupOrphanedPodCgroups(logger klog.Logger, pcm cm.PodConta
 	}
 }
 
-func (kl *Kubelet) runtimeClassSupportsRecursiveReadOnlyMounts(logger klog.Logger, pod *v1.Pod) bool {
+// requestsRecursiveReadOnly returns whether any mount of the container asks for recursive read-only, if possible or strictly.
+func requestsRecursiveReadOnly(container *v1.Container) bool {
+	for _, m := range container.VolumeMounts {
+		if m.RecursiveReadOnly != nil && *m.RecursiveReadOnly != v1.RecursiveReadOnlyDisabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (kl *Kubelet) runtimeClassSupportsRecursiveReadOnlyMounts(logger klog.Logger, pod *v1.Pod) (bool, error) {
 	if kl.runtimeClassManager == nil {
-		return false
+		return false, nil
 	}
 	runtimeHandlerName, err := kl.runtimeClassManager.LookupRuntimeHandler(pod.Spec.RuntimeClassName)
 	if err != nil {
 		logger.Error(err, "failed to look up the runtime handler", "runtimeClassName", pod.Spec.RuntimeClassName)
-		return false
+		return false, err
 	}
 	runtimeHandlers := kl.runtimeState.runtimeHandlers()
-	return runtimeHandlerSupportsRecursiveReadOnlyMounts(logger, runtimeHandlerName, runtimeHandlers)
+	return runtimeHandlerSupportsRecursiveReadOnlyMounts(logger, runtimeHandlerName, runtimeHandlers), nil
 }
 
 // runtimeHandlerSupportsRecursiveReadOnlyMounts checks whether the runtime handler supports recursive read-only mounts.
