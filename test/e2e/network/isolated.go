@@ -131,15 +131,18 @@ var _ = common.SIGDescribe("Network Isolated Pods", feature.NetworkIsolatedPodsS
 		ginkgo.By("Creating a network isolated pod")
 		pod := podClient.CreateSync(ctx, isolatedPod("isolated-netns"))
 
-		ginkgo.By("Listing the network interfaces inside the container")
-		stdout := e2epod.ExecShellInPod(ctx, f, pod.Name, "ip -o link show")
+		ginkgo.By("Listing the active network interfaces inside the container")
+		stdout := e2epod.ExecShellInPod(ctx, f, pod.Name, "ip -o link show up")
+		var lines int
 		for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
 				continue
 			}
-			gomega.Expect(line).To(gomega.ContainSubstring(" lo: "), "unexpected network interface in isolated sandbox: %s", line)
+			lines++
+			gomega.Expect(line).To(gomega.ContainSubstring(" lo: "), "unexpected network interface up in isolated sandbox: %s", line)
 		}
+		gomega.Expect(lines).To(gomega.Equal(1), "expected only loopback interface up in isolated sandbox, got: %s", stdout)
 	})
 
 	ginkgo.It("should accept connections on loopback", func(ctx context.Context) {
@@ -347,8 +350,9 @@ var _ = common.SIGDescribe("Network Isolated Pods", feature.NetworkIsolatedPodsS
 		jobTemplate.Spec.RestartPolicy = v1.RestartPolicyNever
 		jobTemplate.Spec.Containers[0].ReadinessProbe = nil
 		jobTemplate.Spec.Containers[0].Args = nil
-		// Succeeds only if loopback is the single interface in the sandbox.
-		jobTemplate.Spec.Containers[0].Command = []string{"sh", "-c", "test \"$(ip -o link show | wc -l)\" -eq 1"}
+		// Succeeds only if loopback is the single UP interface in the sandbox.
+		// Down fallback devices (such as kernel tunl0@NONE) are ignored.
+		jobTemplate.Spec.Containers[0].Command = []string{"sh", "-c", "ip -o link show up | grep -q ' lo: ' && test \"$(ip -o link show up | wc -l)\" -eq 1"}
 		_, err = cs.BatchV1().Jobs(f.Namespace.Name).Create(ctx, &batchv1.Job{
 			ObjectMeta: metav1.ObjectMeta{Name: "isolated-job"},
 			Spec:       batchv1.JobSpec{Template: jobTemplate},

@@ -110,15 +110,18 @@ var _ = SIGDescribe("Network Isolated Pods", feature.NetworkIsolatedPodsSupport,
 			gomega.HaveField("Status", v1.ConditionTrue),
 		)), "PodReadyToStartContainers must be true without a pod IP")
 
-		ginkgo.By("Verifying only the loopback interface exists in the sandbox")
-		stdout := e2epod.ExecShellInPod(ctx, f, pod.Name, "ip -o link show")
+		ginkgo.By("Verifying only the loopback interface is up in the sandbox")
+		stdout := e2epod.ExecShellInPod(ctx, f, pod.Name, "ip -o link show up")
+		var lines int
 		for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
 				continue
 			}
-			gomega.Expect(line).To(gomega.ContainSubstring(" lo: "), "unexpected network interface in isolated sandbox: %s", line)
+			lines++
+			gomega.Expect(line).To(gomega.ContainSubstring(" lo: "), "unexpected network interface up in isolated sandbox: %s", line)
 		}
+		gomega.Expect(lines).To(gomega.Equal(1), "expected only loopback interface up in isolated sandbox, got: %s", stdout)
 
 		ginkgo.By("Verifying the server in the pod is reachable over loopback")
 		// The readiness probe already dials it; this makes the check explicit.
