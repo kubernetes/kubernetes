@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/spf13/pflag"
 
+	"k8s.io/apiserver/pkg/server/flagz"
 	cliflag "k8s.io/component-base/cli/flag"
 	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig"
 )
@@ -193,4 +194,20 @@ func TestValidateKubeletFlags(t *testing.T) {
 		})
 	}
 
+}
+
+// TestManifestURLHeaderClassified ensures that /flagz does not show the headers,
+// which may contain credentials.
+func TestManifestURLHeaderClassified(t *testing.T) {
+	var fss cliflag.NamedFlagSets
+	fs := fss.FlagSet("kubelet")
+	newKubeletServerOrDie().AddFlags(fs)
+	if err := fs.Parse([]string{"--manifest-url-header=Authorization:Bearer secret"}); err != nil {
+		t.Fatal(err)
+	}
+
+	flags := flagz.NamedFlagSetsReader{FlagSets: fss}.GetFlagz()
+	if got := flags["manifest-url-header"]; got != "CLASSIFIED" {
+		t.Errorf("expected manifest-url-header to be CLASSIFIED, got %q", got)
+	}
 }

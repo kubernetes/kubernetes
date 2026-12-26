@@ -58,9 +58,13 @@ func InitFlags() {
 	})
 }
 
-// PrintFlags logs the flags in the flagset
+// PrintFlags logs the flags in the flagset, hiding the values of classified flags
 func PrintFlags(flags *pflag.FlagSet) {
 	flags.VisitAll(func(flag *pflag.Flag) {
-		klog.V(1).Infof("FLAG: --%s=%q", flag.Name, flag.Value)
+		value := flag.Value.String()
+		if set, ok := flag.Annotations["classified"]; ok && len(set) > 0 {
+			value = "CLASSIFIED"
+		}
+		klog.V(1).Infof("FLAG: --%s=%q", flag.Name, value)
 	})
 }
