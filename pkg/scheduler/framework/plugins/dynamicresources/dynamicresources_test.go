@@ -2184,7 +2184,7 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			// the scheduler got interrupted.
 			pod: podWithClaimName,
 			claims: func() []*resourceapi.ResourceClaim {
-				claim := pendingClaim
+				claim := pendingClaim.DeepCopy()
 				claim.Finalizers = allocatedClaim.Finalizers
 				return []*resourceapi.ResourceClaim{claim}
 			}(),
@@ -2217,7 +2217,7 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			// removed before the scheduler reaches PreBind.
 			pod: podWithClaimName,
 			claims: func() []*resourceapi.ResourceClaim {
-				claim := pendingClaim
+				claim := pendingClaim.DeepCopy()
 				claim.Finalizers = allocatedClaim.Finalizers
 				return []*resourceapi.ResourceClaim{claim}
 			}(),
@@ -2372,6 +2372,7 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
+								claim.Finalizers = allocatedClaim.Finalizers
 								claim.Status = inUseClaim.Status
 								claim = addAllocationTimestamp(claim)
 							}
@@ -2712,7 +2713,7 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					inFlightClaims: []metav1.Object{allocatedClaim},
 				},
 				prebind: result{
-					inFlightClaims: []metav1.Object{addAllocationTimestamp(allocatedClaim)},
+					inFlightClaims: []metav1.Object{allocatedClaim},
 					status:         fwk.NewStatus(fwk.Error, `claim bind error`),
 				},
 				unreserveAfterBindFailure: &result{},
@@ -5838,11 +5839,11 @@ func update(objects []metav1.Object, updates change) []metav1.Object {
 		switch in := obj.(type) {
 		case *resourceapi.ResourceClaim:
 			if updates.claim != nil {
-				obj = updates.claim(in)
+				obj = updates.claim(in.DeepCopy())
 			}
 		case *v1.Pod:
 			if updates.pod != nil {
-				obj = updates.pod(in)
+				obj = updates.pod(in.DeepCopy())
 			}
 		}
 		updated = append(updated, obj)
