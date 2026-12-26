@@ -595,7 +595,7 @@ func testReleaseLease(t *testing.T, objectType string) {
 	for i := range tests {
 		test := &tests[i]
 		t.Run(test.name, func(t *testing.T) {
-			logger, ctx := ktesting.NewTestContext(t)
+			_, ctx := ktesting.NewTestContext(t)
 
 			// OnNewLeader is called async so we have to wait for it.
 			var wg sync.WaitGroup
@@ -658,7 +658,7 @@ func testReleaseLease(t *testing.T, objectType string) {
 			wg.Wait()
 			wg.Add(1)
 
-			if test.expectSuccess != le.release(logger) {
+			if test.expectSuccess != le.release(ctx) {
 				t.Errorf("unexpected result of release: [succeeded=%v]", !test.expectSuccess)
 			}
 
@@ -693,7 +693,7 @@ func TestReleaseLeaseLeases(t *testing.T) {
 
 // TestReleaseMethodCallsGet test release method calls Get
 func TestReleaseMethodCallsGet(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, ctx := ktesting.NewTestContext(t)
 	objectType := "leases"
 	getCalled := false
 
@@ -738,7 +738,7 @@ func TestReleaseMethodCallsGet(t *testing.T) {
 		metrics:           globalMetricsFactory.newLeaderMetrics(),
 	}
 
-	le.release(logger)
+	le.release(ctx)
 
 	if !getCalled {
 		t.Errorf("release method does not call Get")
@@ -749,7 +749,7 @@ func TestReleaseMethodCallsGet(t *testing.T) {
 // alone when the server says someone else holds it, even if this elector's
 // cached record still names it as the holder, as it can after an outage.
 func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, ctx := ktesting.NewTestContext(t)
 	objectType := "leases"
 
 	lockMeta := metav1.ObjectMeta{Namespace: "foo", Name: "bar"}
@@ -786,7 +786,7 @@ func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
 		metrics:        globalMetricsFactory.newLeaderMetrics(),
 	}
 
-	if !le.release(logger) {
+	if !le.release(ctx) {
 		t.Errorf("expected release to report success without touching the lease")
 	}
 }
@@ -794,7 +794,7 @@ func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
 // TestReleaseRetriesOnConflict verifies that release retries when the
 // Update call returns a conflict error (e.g. from an inflight renew).
 func TestReleaseRetriesOnConflict(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, ctx := ktesting.NewTestContext(t)
 	objectType := "leases"
 	var conflicted bool
 
@@ -842,7 +842,7 @@ func TestReleaseRetriesOnConflict(t *testing.T) {
 		metrics:           globalMetricsFactory.newLeaderMetrics(),
 	}
 
-	if !le.release(logger) {
+	if !le.release(ctx) {
 		t.Error("release should have succeeded after retrying on conflict")
 	}
 	if !conflicted {
