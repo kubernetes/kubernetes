@@ -3246,6 +3246,8 @@ type Container struct {
 	// name of the container specified as a DNS_LABEL.
 	// Each container in a pod must have a unique name (DNS_LABEL).
 	// Cannot be updated.
+	// +k8s:alpha(since: "1.39")=+k8s:required
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-short-name
 	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
 	// image is the container image name.
 	// More info: https://kubernetes.io/docs/concepts/containers/images
@@ -5645,6 +5647,8 @@ type HostIP struct {
 type EphemeralContainerCommon struct {
 	// name of the ephemeral container specified as a DNS_LABEL.
 	// This name must be unique among all containers, init containers and ephemeral containers.
+	// +k8s:alpha(since: "1.39")=+k8s:required
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-short-name
 	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
 	// image is the container image name.
 	// More info: https://kubernetes.io/docs/concepts/containers/images
