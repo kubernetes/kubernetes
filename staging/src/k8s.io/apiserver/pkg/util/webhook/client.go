@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apiserver/pkg/features"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/util/x509metrics"
@@ -214,6 +215,24 @@ func (cm *ClientManager) hookClientConfig(cc ClientConfig) (*rest.Config, error)
 				return delegateDialer(ctx, network, addr)
 			}
 		} else {
+			proxy := cfg.Proxy
+			if proxy == nil {
+				// Same as the default of the transport.
+				proxy = utilnet.NewProxierWithNoProxyCIDR(http.ProxyFromEnvironment)
+			}
+			// The URL only has the resolved address here, but NO_PROXY may
+			// have the service name, for example as ".svc".
+			cfg.Proxy = func(req *http.Request) (*url.URL, error) {
+				if req.Host == host {
+					serviceReq := req.Clone(req.Context())
+					serviceReq.URL.Host = host
+					if proxyURL, err := proxy(serviceReq); err == nil && proxyURL == nil {
+						return nil, nil
+					}
+				}
+				return proxy(req)
+			}
+
 			// Use a custom roundtripper since http transport caches
 			// the connections by the URL. Host. The service resolver
 			// provides the actual endpoint address, if we use a custom
