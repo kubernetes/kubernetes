@@ -4005,9 +4005,9 @@ func validateContainerCommon(ctr *core.Container, volumes map[string]core.Volume
 
 	namePath := path.Child("name")
 	if len(ctr.Name) == 0 {
-		allErrs = append(allErrs, field.Required(namePath, ""))
+		allErrs = append(allErrs, field.Required(namePath, "").MarkCoveredByDeclarative())
 	} else {
-		allErrs = append(allErrs, ValidateDNS1123Label(ctr.Name, namePath)...)
+		allErrs = append(allErrs, ValidateDNS1123Label(ctr.Name, namePath).MarkCoveredByDeclarative()...)
 	}
 
 	// TODO: do not validate leading and trailing whitespace to preserve backward compatibility.

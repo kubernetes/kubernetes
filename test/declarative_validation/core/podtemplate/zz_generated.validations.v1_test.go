@@ -73,6 +73,10 @@ func init() {
 			"template.spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"template.spec.containers[*].name": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"template.spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -92,6 +96,10 @@ func init() {
 				{ErrorType: "FieldValueTooLong", Origin: "maxLength"},
 			},
 			"template.spec.containers[*].securityContext.seccompProfile.type": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"template.spec.ephemeralContainers[*].name": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
@@ -125,6 +133,10 @@ func init() {
 			"template.spec.evictionResponders[*].priority": {
 				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"template.spec.initContainers[*].name": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-short-name"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"template.spec.initContainers[*].securityContext.cgroupOptions.mountMode": {
