@@ -2291,6 +2291,68 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				},
 			},
 		},
+		"with-resources-claim-gets-replaced": {
+			// The claim gets deleted and created again with the same name
+			// before the scheduler reaches PreBind. The fake client allows
+			// an update to change the UID, which has the same effect.
+			pod: podWithClaimName,
+			claims: func() []*resourceapi.ResourceClaim {
+				claim := pendingClaim.DeepCopy()
+				claim.Finalizers = allocatedClaim.Finalizers
+				return []*resourceapi.ResourceClaim{claim}
+			}(),
+			classes: []*resourceapi.DeviceClass{deviceClass},
+			objs:    []apiruntime.Object{workerNodeSlice},
+			prepare: prepare{
+				prebind: change{
+					claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
+						claim = claim.DeepCopy()
+						claim.UID = "replaced-claim-uid"
+						return claim
+					},
+				},
+			},
+			want: want{
+				reserve: result{
+					inFlightClaims: []metav1.Object{allocatedClaim},
+				},
+				prebind: result{
+					inFlightClaims: []metav1.Object{addAllocationTimestamp(allocatedClaim)},
+					status:         fwk.AsStatus(fmt.Errorf("claim %s got replaced in the meantime", klog.KObj(pendingClaim))),
+				},
+				unreserveAfterBindFailure: &result{},
+			},
+		},
+		"with-resources-claim-gets-replaced-before-finalizer": {
+			// As before, but without the finalizer, so the conflict happens when PreBind adds it.
+			pod: podWithClaimName,
+			claims: func() []*resourceapi.ResourceClaim {
+				claim := pendingClaim.DeepCopy()
+				claim.Finalizers = nil
+				return []*resourceapi.ResourceClaim{claim}
+			}(),
+			classes: []*resourceapi.DeviceClass{deviceClass},
+			objs:    []apiruntime.Object{workerNodeSlice},
+			prepare: prepare{
+				prebind: change{
+					claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
+						claim = claim.DeepCopy()
+						claim.UID = "replaced-claim-uid"
+						return claim
+					},
+				},
+			},
+			want: want{
+				reserve: result{
+					inFlightClaims: []metav1.Object{allocatedClaim},
+				},
+				prebind: result{
+					inFlightClaims: []metav1.Object{allocatedClaim},
+					status:         fwk.AsStatus(fmt.Errorf("claim %s got replaced in the meantime", klog.KObj(pendingClaim))),
+				},
+				unreserveAfterBindFailure: &result{},
+			},
+		},
 		"skip-bind": {
 			pod:     podWithClaimName,
 			claims:  []*resourceapi.ResourceClaim{pendingClaim},

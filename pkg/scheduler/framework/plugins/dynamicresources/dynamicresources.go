@@ -2219,6 +2219,9 @@ func (pl *DynamicResources) bindClaim(ctx context.Context, state *stateData, ind
 			if err != nil {
 				return fmt.Errorf("get updated claim %s after conflict: %w", klog.KObj(claim), err)
 			}
+			if updatedClaim.UID != claim.UID {
+				return fmt.Errorf("claim %s got replaced in the meantime", klog.KObj(claim))
+			}
 			logger.V(5).Info("retrying update after conflict", "claim", klog.KObj(claim))
 			claim = updatedClaim
 		} else {
