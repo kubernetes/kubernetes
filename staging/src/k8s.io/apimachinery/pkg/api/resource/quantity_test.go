@@ -1994,6 +1994,12 @@ func TestQuantityMutate(t *testing.T) {
 				func(q *Quantity, _ Quantity) { q.CmpInt64(7) },
 			},
 		},
+		"CmpProduct": {
+			calls: []func(q *Quantity, y Quantity){
+				func(q *Quantity, y Quantity) { q.CmpProduct(y, y) },
+				func(q *Quantity, y Quantity) { y.CmpProduct(*q, y) },
+			},
+		},
 		"DeepCopy": {
 			calls: []func(q *Quantity, y Quantity){
 				func(q *Quantity, _ Quantity) {

@@ -17,6 +17,7 @@ limitations under the License.
 package resource
 
 import (
+	"cmp"
 	"math"
 	"math/big"
 	"strconv"
@@ -248,29 +249,37 @@ func decimalExponentBounds(bitLen int, s widenedScale) (lo, hi widenedScale) {
 	return n/4 + s, n/3 + 1 + s
 }
 
-// cmpDec compares x and y. inf.Dec.Cmp aligns the two scales by writing their
-// difference out in digits, and a parsed exponent sets that difference, so
-// settle what the magnitudes already decide before reaching it.
+// cmpDec compares x and y.
 func cmpDec(x, y *inf.Dec) int {
+	return cmpScaled(x.UnscaledBig(), widenInfScale(x.Scale()), y.UnscaledBig(), widenInfScale(y.Scale()))
+}
+
+// cmpScaled compares x*10^xs with y*10^ys. Aligning the scales writes their
+// difference out in digits, and a parsed exponent sets that difference, so
+// settle what the magnitudes already decide before aligning them.
+func cmpScaled(x *big.Int, xs widenedScale, y *big.Int, ys widenedScale) int {
 	xSign, ySign := x.Sign(), y.Sign()
 	switch {
 	case xSign != ySign:
-		if xSign > ySign {
-			return 1
-		}
-		return -1
+		return cmp.Compare(xSign, ySign)
 	case xSign == 0:
 		return 0
 	}
-	xLo, xHi := decimalExponentBounds(x.UnscaledBig().BitLen(), widenInfScale(x.Scale()))
-	yLo, yHi := decimalExponentBounds(y.UnscaledBig().BitLen(), widenInfScale(y.Scale()))
+	xLo, xHi := decimalExponentBounds(x.BitLen(), xs)
+	yLo, yHi := decimalExponentBounds(y.BitLen(), ys)
 	switch {
 	case xLo > yHi:
 		return xSign
 	case xHi < yLo:
 		return -xSign
+	case xs == ys:
+		return x.Cmp(y)
+	case xs < ys:
+		return -cmpScaled(y, ys, x, xs)
 	}
-	return x.Cmp(y)
+	// The bounds overlap, so xs-ys is at most y.BitLen()/3+1.
+	t := new(big.Int).Exp(bigTen, big.NewInt(int64(xs-ys)), nil)
+	return t.Mul(t, x).Cmp(y)
 }
 
 // maxScaleGap bounds how many orders of magnitude may be between a non-zero
