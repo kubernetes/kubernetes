@@ -68,6 +68,7 @@ func newTerminationOrdering(pod *v1.Pod, runningContainerNames []string) *termin
 	}
 
 	var previousSidecarName string
+	var laterRegularInitChannels []chan struct{}
 	for i := range pod.Spec.InitContainers {
 		// get the init containers in reverse order
 		ic := pod.Spec.InitContainers[len(pod.Spec.InitContainers)-i-1]
@@ -77,19 +78,24 @@ func newTerminationOrdering(pod *v1.Pod, runningContainerNames []string) *termin
 
 		// if it's not a running container, pre-close the channel so nothing
 		// waits on it
-		if _, isRunning := runningContainers[ic.Name]; !isRunning {
+		_, isRunning := runningContainers[ic.Name]
+		if !isRunning {
 			close(channel)
 		}
 
 		if podutil.IsRestartableInitContainer(&ic) {
-			// sidecars need to wait for all main containers to exit
+			// sidecars must outlive main containers and any later regular init containers
+			// that depend on them during pod deletion
 			to.prereqs[ic.Name] = append(to.prereqs[ic.Name], mainContainerChannels...)
+			to.prereqs[ic.Name] = append(to.prereqs[ic.Name], laterRegularInitChannels...)
 
 			// if there is a later sidecar, this container needs to wait for it to finish
 			if previousSidecarName != "" {
 				to.prereqs[ic.Name] = append(to.prereqs[ic.Name], to.terminated[previousSidecarName])
 			}
 			previousSidecarName = ic.Name
+		} else if isRunning {
+			laterRegularInitChannels = append(laterRegularInitChannels, channel)
 		}
 	}
 	return to
