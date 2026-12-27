@@ -70,7 +70,7 @@ func WaitForSchema(client *http.Client, url string, pollInterval, pollTimeout ti
 			lastMsg = fmt.Sprintf("failed to get OpenAPI spec: %v", err)
 			return false, nil
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode == http.StatusNotModified {
 			spec = etagSpec
 		} else if resp.StatusCode != http.StatusOK {
