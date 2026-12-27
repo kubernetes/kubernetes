@@ -514,7 +514,7 @@ func (b *Builder) LabelSelector(selector string) *Builder {
 }
 
 // FieldSelectorParam defines a selector that should be applied to the object types to load.
-// This will not affect files loaded from disk or URL. If the parameter is empty it is
+// It cannot be combined with files, URLs or stdin as input. If the parameter is empty it is
 // a no-op - to select all resources.
 func (b *Builder) FieldSelectorParam(s string) *Builder {
 	s = strings.TrimSpace(s)
@@ -1140,6 +1140,10 @@ func (b *Builder) visitByPaths() *Result {
 	}
 	if len(b.resourceTuples) != 0 {
 		return result.withError(fmt.Errorf("resource/name arguments cannot be provided when a path is specified"))
+	}
+	// Field selectors are evaluated by the server, so they cannot filter objects read from a path.
+	if b.fieldSelector != nil {
+		return result.withError(fmt.Errorf("field selector %q cannot be used when a path is specified", *b.fieldSelector))
 	}
 
 	var visitors Visitor
