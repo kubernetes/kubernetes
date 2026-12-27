@@ -191,6 +191,33 @@ func TestIsSuperset(t *testing.T) {
 	}
 }
 
+func TestIsSupersetEmptyOperator(t *testing.T) {
+	eqBar := api.Toleration{Key: "foo", Operator: api.TolerationOpEqual, Value: "bar"}
+	emptyBar := api.Toleration{Key: "foo", Operator: "", Value: "bar"}
+	emptyBarNoSched := api.Toleration{Key: "foo", Operator: "", Value: "bar", Effect: api.TaintEffectNoSchedule}
+	emptyBaz := api.Toleration{Key: "foo", Operator: "", Value: "baz"}
+	exists := api.Toleration{Key: "foo", Operator: api.TolerationOpExists}
+
+	tests := []struct {
+		name     string
+		ss, t    api.Toleration
+		expected bool
+	}{
+		{"Equal covers empty operator", eqBar, emptyBar, true},
+		{"empty operator covers empty operator with narrower effect", emptyBar, emptyBarNoSched, true},
+		{"empty operator covers identical empty operator", emptyBar, emptyBar, true},
+		{"empty operator covers Equal", emptyBar, eqBar, true},
+		{"Equal rejects empty operator with different value", eqBar, emptyBaz, false},
+		{"Equal rejects Exists", eqBar, exists, false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, isSuperset(test.ss, test.t))
+		})
+	}
+}
+
 func TestVerifyAgainstWhitelist(t *testing.T) {
 	tests := []struct {
 		testName  string

@@ -97,7 +97,7 @@ func isSuperset(ss, t api.Toleration) bool {
 
 	switch ss.Operator {
 	case api.TolerationOpEqual, "": // empty operator means Equal
-		return t.Operator == api.TolerationOpEqual && t.Value == ss.Value
+		return (t.Operator == api.TolerationOpEqual || t.Operator == "") && t.Value == ss.Value
 	case api.TolerationOpExists:
 		return true
 	default:
