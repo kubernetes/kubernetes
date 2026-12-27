@@ -1013,7 +1013,9 @@ func (tc *Controller) Run(ctx context.Context, numWorkers int) error {
 			tc.handleSliceChange(oldSlice, newSlice)
 		},
 		DeleteFunc: func(obj any) {
-			// No need to check for DeletedFinalStateUnknown here, the resourceslicetracker doesn't use that.
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
 			slice, ok := obj.(*resourceapi.ResourceSlice)
 			if !ok {
 				logger.Error(nil, "Expected ResourceSlice", "actual", fmt.Sprintf("%T", obj))
