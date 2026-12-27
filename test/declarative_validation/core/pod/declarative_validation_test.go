@@ -54,6 +54,12 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"whitespace-only image": {
+				input: podtest.MakePod("foo", podtest.SetContainers(podtest.MakeContainer("app", podtest.SetContainerImage(" ")))),
+				expectedErrs: field.ErrorList{
+					field.Invalid(field.NewPath("spec", "containers").Index(0).Child("image"), " ", "").MarkFromImperative(),
+				},
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

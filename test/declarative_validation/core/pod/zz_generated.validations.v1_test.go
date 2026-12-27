@@ -73,6 +73,9 @@ func init() {
 			"spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.containers[*].image": {
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -92,6 +95,9 @@ func init() {
 				{ErrorType: "FieldValueTooLong", Origin: "maxLength"},
 			},
 			"spec.containers[*].securityContext.seccompProfile.type": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.ephemeralContainers[*].image": {
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
@@ -125,6 +131,9 @@ func init() {
 			"spec.evictionResponders[*].priority": {
 				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.initContainers[*].image": {
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.initContainers[*].securityContext.cgroupOptions.mountMode": {

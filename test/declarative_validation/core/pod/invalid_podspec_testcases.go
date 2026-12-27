@@ -35,6 +35,22 @@ type PodSpecTestcase struct {
 func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 	testcases := []PodSpecTestcase{
 		{
+			ID: "image_required",
+			Tweaks: []podtest.Tweak{
+				podtest.SetContainers(podtest.MakeContainer("app", podtest.SetContainerImage(""))),
+				podtest.SetInitContainers(podtest.MakeContainer("init", podtest.SetContainerImage(""))),
+				podtest.SetEphemeralContainers(core.EphemeralContainer{
+					EphemeralContainerCommon: core.EphemeralContainerCommon(podtest.MakeContainer("debug", podtest.SetContainerImage(""))),
+				}),
+			},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("containers").Index(0).Child("image"), "").MarkAlpha(),
+				field.Required(fldPath.Child("initContainers").Index(0).Child("image"), "").MarkAlpha(),
+				field.Required(fldPath.Child("ephemeralContainers").Index(0).Child("image"), "").MarkAlpha(),
+				field.Forbidden(fldPath.Child("ephemeralContainers"), "").MarkFromImperative(),
+			},
+		},
+		{
 			ID:     "containers_required",
 			Tweaks: []podtest.Tweak{podtest.SetContainers()},
 			ExpectedErrs: field.ErrorList{
