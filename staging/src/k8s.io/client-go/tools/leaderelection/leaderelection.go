@@ -381,6 +381,7 @@ func (le *LeaderElector) acquire(ctx context.Context) bool {
 // renew loops calling tryAcquireOrRenew and returns immediately when tryAcquireOrRenew fails or ctx signals done.
 func (le *LeaderElector) renew(ctx context.Context) {
 	defer le.config.Lock.RecordEvent("stopped leading")
+	runCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	logger := klog.FromContext(ctx)
@@ -408,8 +409,12 @@ func (le *LeaderElector) renew(ctx context.Context) {
 		cancel()
 	}, le.config.RetryPeriod)
 
-	// if we hold the lease, give it up
-	if le.config.ReleaseOnCancel {
+	// If the run context was cancelled, give the lease up so a standby can
+	// take over right away. Do not try to release it after failing to renew
+	// within RenewDeadline: the lease is already expiring or has changed
+	// hands, and release() would wait for another RenewDeadline before Run
+	// could return and tell this leader to stop.
+	if le.config.ReleaseOnCancel && runCtx.Err() != nil {
 		le.release(ctx)
 	}
 }

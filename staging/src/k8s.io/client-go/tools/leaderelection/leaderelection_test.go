@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1137,6 +1138,124 @@ func testReleaseOnCancellation(t *testing.T, objectType string) {
 			wg.Wait()
 			assertEqualEvents(t, test.expectedEvents, recorder.Events)
 		})
+	}
+}
+
+// blockingLock blocks API calls until their context is cancelled while block
+// is set, simulating an API server that stops answering requests.
+type blockingLock struct {
+	rl.Interface
+	block   atomic.Bool
+	blocked chan struct{}
+	once    sync.Once
+}
+
+func (l *blockingLock) wait(ctx context.Context) error {
+	if !l.block.Load() {
+		return nil
+	}
+	l.once.Do(func() { close(l.blocked) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (l *blockingLock) Get(ctx context.Context) (*rl.LeaderElectionRecord, []byte, error) {
+	if err := l.wait(ctx); err != nil {
+		return nil, nil, err
+	}
+	return l.Interface.Get(ctx)
+}
+
+func (l *blockingLock) Create(ctx context.Context, ler rl.LeaderElectionRecord) error {
+	if err := l.wait(ctx); err != nil {
+		return err
+	}
+	return l.Interface.Create(ctx, ler)
+}
+
+func (l *blockingLock) Update(ctx context.Context, ler rl.LeaderElectionRecord) error {
+	if err := l.wait(ctx); err != nil {
+		return err
+	}
+	return l.Interface.Update(ctx, ler)
+}
+
+// TestReleaseOnCancelDoesNotDelayStoppingAfterRenewFailure verifies that when
+// the API server becomes unreachable and renewal fails for RenewDeadline, Run
+// returns and stops leading without spending another RenewDeadline trying to
+// release the lease.
+func TestReleaseOnCancelDoesNotDelayStoppingAfterRenewFailure(t *testing.T) {
+	const (
+		leaseDuration = 15 * time.Second
+		renewDeadline = time.Second
+		retryPeriod   = 100 * time.Millisecond
+	)
+
+	client := fake.NewSimpleClientset()
+	baseLock, err := rl.New("leases", "foo", "bar", client.CoreV1(), client.CoordinationV1(), rl.ResourceLockConfig{Identity: "baz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := &blockingLock{Interface: baseLock, blocked: make(chan struct{})}
+	started := make(chan context.Context, 1)
+	stopped := make(chan struct{}, 1)
+	elector, err := NewLeaderElector(LeaderElectionConfig{
+		Lock:            lock,
+		LeaseDuration:   leaseDuration,
+		RenewDeadline:   renewDeadline,
+		RetryPeriod:     retryPeriod,
+		ReleaseOnCancel: true,
+		Callbacks: LeaderCallbacks{
+			OnStartedLeading: func(ctx context.Context) { started <- ctx },
+			OnStoppedLeading: func() { stopped <- struct{}{} },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		elector.Run(ctx)
+	}()
+
+	var leadingCtx context.Context
+	select {
+	case leadingCtx = <-started:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("failed to become the leader")
+	}
+
+	lock.block.Store(true)
+	select {
+	case <-lock.blocked:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("no renewal was attempted after the API server became unreachable")
+	}
+	renewFailureStarted := time.Now()
+
+	select {
+	case <-done:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("Run did not return after renewal failed")
+	}
+	// Without the fix, release() adds a fresh RenewDeadline timeout, so Run
+	// cannot return before 2*RenewDeadline have passed since the blocked
+	// renewal started.
+	if elapsed := time.Since(renewFailureStarted); elapsed >= 2*renewDeadline-100*time.Millisecond {
+		t.Errorf("Run returned %v after renewal failed, want less than %v; releasing the lease must not add another RenewDeadline", elapsed, 2*renewDeadline-100*time.Millisecond)
+	}
+	if leadingCtx.Err() == nil {
+		t.Error("OnStartedLeading context was not cancelled when Run returned")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("OnStoppedLeading was not called")
 	}
 }
 
