@@ -18,6 +18,7 @@ package create
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -501,5 +502,42 @@ func setupBinaryFile(data []byte) func(*testing.T, *ConfigMapOptions) func() {
 				os.Remove(f)
 			}
 		}
+	}
+}
+
+func TestCreateConfigMapFromFileDirectorySkipsInvalidKeys(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "valid-key"), []byte("valid"), 0644); err != nil {
+		t.Fatalf("failed to write valid file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "invalid key"), []byte("invalid"), 0644); err != nil {
+		t.Fatalf("failed to write invalid file: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0755); err != nil {
+		t.Fatalf("failed to create subdirectory: %v", err)
+	}
+
+	options := ConfigMapOptions{
+		Name:        "foo",
+		FileSources: []string{dir},
+	}
+	configMap, err := options.createConfigMap()
+	require.NoError(t, err)
+
+	expected := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "ConfigMap",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "foo",
+		},
+		Data: map[string]string{
+			"valid-key": "valid",
+		},
+		BinaryData: map[string][]byte{},
+	}
+	if !apiequality.Semantic.DeepEqual(configMap, expected) {
+		t.Errorf("\nexpected:\n%#v\ngot:\n%#v", expected, configMap)
 	}
 }

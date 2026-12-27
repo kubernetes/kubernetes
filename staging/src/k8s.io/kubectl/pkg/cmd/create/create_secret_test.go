@@ -18,6 +18,7 @@ package create
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -576,5 +577,41 @@ func setupSecretBinaryFile(data []byte) func(*testing.T, *CreateSecretOptions) f
 				os.RemoveAll(f)
 			}
 		}
+	}
+}
+
+func TestCreateSecretFromFileDirectorySkipsInvalidKeys(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "valid-key"), []byte("valid"), 0644); err != nil {
+		t.Fatalf("failed to write valid file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "invalid key"), []byte("invalid"), 0644); err != nil {
+		t.Fatalf("failed to write invalid file: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0755); err != nil {
+		t.Fatalf("failed to create subdirectory: %v", err)
+	}
+
+	options := CreateSecretOptions{
+		Name:        "foo",
+		FileSources: []string{dir},
+	}
+	secret, err := options.createSecret()
+	require.NoError(t, err)
+
+	expected := &corev1.Secret{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "Secret",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "foo",
+		},
+		Data: map[string][]byte{
+			"valid-key": []byte("valid"),
+		},
+	}
+	if !apiequality.Semantic.DeepEqual(secret, expected) {
+		t.Errorf("\nexpected:\n%#v\ngot:\n%#v", expected, secret)
 	}
 }
