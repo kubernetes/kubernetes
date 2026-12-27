@@ -27,7 +27,9 @@ import (
 	"github.com/spf13/cobra"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/resource"
@@ -276,6 +278,111 @@ func TestCertificates(t *testing.T) {
 				t.Logf("stdout:\n%s", buf.String())
 				t.Logf("stderr:\n%s", errbuf.String())
 				t.Errorf("expected\n%s\ngot\n%s", strings.Join(tc.expectActions, "\n"), strings.Join(actions, "\n"))
+			}
+		})
+	}
+}
+
+func TestModifyCertificateConditionTypeErrors(t *testing.T) {
+	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
+	existingV1 := &certificatesv1.CertificateSigningRequest{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "certificates.k8s.io/v1", Kind: "CertificateSigningRequest"},
+		ObjectMeta: metav1.ObjectMeta{Name: "existing"},
+	}
+
+	t.Run("non-unstructured info object reports actual type", func(t *testing.T) {
+		tf := cmdtesting.NewTestFactory().WithNamespace("test")
+		defer tf.Cleanup()
+
+		fakeClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, existingV1)}, nil
+		})
+		tf.UnstructuredClientForMappingFunc = func(gv schema.GroupVersion) (resource.RESTClient, error) {
+			return &fake.RESTClient{
+				VersionedAPIPath:     "/apis/" + gv.Group + "/" + gv.Version,
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				Client:               fakeClient,
+			}, nil
+		}
+		tf.ClientConfigVal.Transport = fakeClient.Transport
+
+		streams, _, _, _ := genericiooptions.NewTestIOStreams()
+		o := NewCertificateOptions(streams, "approved")
+		cmd := NewCmdCertificateApprove(tf, streams)
+		if err := o.Complete(tf, cmd, []string{"existing"}); err != nil {
+			t.Fatalf("unexpected Complete error: %v", err)
+		}
+
+		err := o.RunCertificateApprove(false)
+		want := "expected *unstructured.Unstructured, got *v1.CertificateSigningRequest"
+		if err == nil || err.Error() != want {
+			t.Fatalf("expected error %q, got %v", want, err)
+		}
+	})
+
+	tests := []struct {
+		name    string
+		modify  func(runtime.Object) (runtime.Object, bool, error)
+		wantErr string
+	}{
+		{
+			name: "non-CSR object returned by modify",
+			modify: func(_ runtime.Object) (runtime.Object, bool, error) {
+				return &corev1.Pod{}, false, nil
+			},
+			wantErr: "can only handle certificates.k8s.io CertificateSigningRequest objects, got *v1.Pod",
+		},
+		{
+			name: "nil object returned by modify",
+			modify: func(_ runtime.Object) (runtime.Object, bool, error) {
+				return nil, false, nil
+			},
+			wantErr: "can only handle certificates.k8s.io CertificateSigningRequest objects, got <nil>",
+		},
+		{
+			name: "typed nil CSR returned by modify",
+			modify: func(_ runtime.Object) (runtime.Object, bool, error) {
+				var csr *certificatesv1.CertificateSigningRequest
+				return csr, false, nil
+			},
+			wantErr: "can only handle certificates.k8s.io CertificateSigningRequest objects, got *v1.CertificateSigningRequest",
+		},
+		{
+			name: "addConditionIfNeeded preserves non-CSR object instead of returning typed nil",
+			modify: func(_ runtime.Object) (runtime.Object, bool, error) {
+				return addConditionIfNeeded("", string(certificatesv1.CertificateApproved), "r", "m")(&corev1.Pod{})
+			},
+			wantErr: "can only handle certificates.k8s.io CertificateSigningRequest objects, got *v1.Pod",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			defer tf.Cleanup()
+
+			fakeClient := fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, existingV1)}, nil
+			})
+			tf.UnstructuredClientForMappingFunc = func(gv schema.GroupVersion) (resource.RESTClient, error) {
+				return &fake.RESTClient{
+					VersionedAPIPath:     "/apis/" + gv.Group + "/" + gv.Version,
+					NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+					Client:               fakeClient,
+				}, nil
+			}
+			tf.ClientConfigVal.Transport = fakeClient.Transport
+
+			streams, _, _, _ := genericiooptions.NewTestIOStreams()
+			o := NewCertificateOptions(streams, "approved")
+			cmd := NewCmdCertificateApprove(tf, streams)
+			if err := o.Complete(tf, cmd, []string{"existing"}); err != nil {
+				t.Fatalf("unexpected Complete error: %v", err)
+			}
+
+			err := o.modifyCertificateCondition(o.builder, false, tc.modify)
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("expected error %q, got %v", tc.wantErr, err)
 			}
 		})
 	}

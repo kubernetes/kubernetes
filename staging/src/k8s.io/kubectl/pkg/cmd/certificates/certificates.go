@@ -228,7 +228,7 @@ func (o *CertificateOptions) modifyCertificateCondition(builder *resource.Builde
 		for i := 0; ; i++ {
 			obj, ok := info.Object.(*unstructured.Unstructured)
 			if !ok {
-				return fmt.Errorf("expected *unstructured.Unstructured, got %T", obj)
+				return fmt.Errorf("expected *unstructured.Unstructured, got %T", info.Object)
 			}
 			if want, got := certificatesv1.Kind("CertificateSigningRequest"), obj.GetObjectKind().GroupVersionKind().GroupKind(); want != got {
 				return fmt.Errorf("can only handle %s objects, got %s", want.String(), got.String())
@@ -248,10 +248,10 @@ func (o *CertificateOptions) modifyCertificateCondition(builder *resource.Builde
 				return err
 			}
 			if !hasCondition || force {
-				if mCSR, ok := modifiedCSR.(*certificatesv1.CertificateSigningRequest); ok {
+				if mCSR, ok := modifiedCSR.(*certificatesv1.CertificateSigningRequest); ok && mCSR != nil {
 					_, err = o.certificatesV1Client.CertificateSigningRequests().UpdateApproval(context.TODO(), mCSR.Name, mCSR, metav1.UpdateOptions{})
 				} else {
-					return fmt.Errorf("can only handle certificates.k8s.io CertificateSigningRequest objects, got %T", mCSR)
+					return fmt.Errorf("can only handle certificates.k8s.io CertificateSigningRequest objects, got %T", modifiedCSR)
 				}
 
 				if apierrors.IsConflict(err) && i < 10 {
@@ -278,7 +278,7 @@ func (o *CertificateOptions) modifyCertificateCondition(builder *resource.Builde
 
 func addConditionIfNeeded(mustNotHaveConditionType, conditionType, reason, message string) func(runtime.Object) (runtime.Object, bool, error) {
 	return func(obj runtime.Object) (runtime.Object, bool, error) {
-		if csr, ok := obj.(*certificatesv1.CertificateSigningRequest); ok {
+		if csr, ok := obj.(*certificatesv1.CertificateSigningRequest); ok && csr != nil {
 			var alreadyHasCondition bool
 			for _, c := range csr.Status.Conditions {
 				if string(c.Type) == mustNotHaveConditionType {
@@ -299,8 +299,7 @@ func addConditionIfNeeded(mustNotHaveConditionType, conditionType, reason, messa
 				LastUpdateTime: metav1.Now(),
 			})
 			return csr, false, nil
-		} else {
-			return csr, false, nil
 		}
+		return obj, false, nil
 	}
 }
