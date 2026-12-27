@@ -331,8 +331,6 @@ func (j *JSONPath) evalArray(input []reflect.Value, node *ArrayNode) ([]reflect.
 			return result, nil
 		}
 
-		value = value.Slice(params[0].Value, params[1].Value)
-
 		step := 1
 		if params[2].Known {
 			if params[2].Value <= 0 {
@@ -340,8 +338,10 @@ func (j *JSONPath) evalArray(input []reflect.Value, node *ArrayNode) ([]reflect.
 			}
 			step = params[2].Value
 		}
-		for i := 0; i < value.Len(); i += step {
-			result = append(result, value.Index(i))
+		// Index directly because reflect.Value.Slice panics on unaddressable arrays.
+		start, end := params[0].Value, params[1].Value
+		for offset := 0; offset < end-start; offset += step {
+			result = append(result, value.Index(start+offset))
 		}
 	}
 	return result, nil

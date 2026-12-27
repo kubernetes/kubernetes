@@ -110,6 +110,7 @@ func testFailJSONPath(tests []jsonpathTest, t *testing.T) {
 
 func TestTypesInput(t *testing.T) {
 	types := map[string]interface{}{
+		"array":      [6]int{1, 2, 3, 4, 5, 6},
 		"bools":      []bool{true, false, true, false},
 		"integers":   []int{1, 2, 3, 4},
 		"floats":     []float64{1.0, 2.2, 3.3, 4.0},
@@ -134,6 +135,9 @@ func TestTypesInput(t *testing.T) {
 	}
 
 	sliceTests := []jsonpathTest{
+		// fixed-size array tests
+		{"arrayIndexReverse", `{ .array[-1] }`, types, `6`, false},
+		{"arraySubSliceStep2", `{ .array[1:4:2] }`, types, `2 4`, false},
 		// boolean slice tests
 		{"boolSlice", `{ .bools }`, types, `[true,false,true,false]`, false},
 		{"boolSliceIndex", `{ .bools[0] }`, types, `true`, false},
