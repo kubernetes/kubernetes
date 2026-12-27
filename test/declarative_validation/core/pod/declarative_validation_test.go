@@ -501,3 +501,74 @@ func resources(namesAndQuantities ...string) api.ResourceList {
 	}
 	return list
 }
+
+func TestDeclarativeValidateStatusUpdateNominatedNodeName(t *testing.T) {
+	for _, apiVersion := range apiVersions {
+		ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
+			APIPrefix:         "api",
+			APIGroup:          "",
+			APIVersion:        apiVersion,
+			Resource:          "pods",
+			Subresource:       "status",
+			Name:              "foo",
+			IsResourceRequest: true,
+			Verb:              "update",
+		})
+		nominatedNodeNamePath := field.NewPath("status", "nominatedNodeName")
+		tooLongName := strings.Repeat("a", 254)
+		// The old and new values must differ, because declarative validation
+		// does not revalidate unchanged data.
+		tests := map[string]struct {
+			oldName      string
+			newName      string
+			expectedErrs field.ErrorList
+		}{
+			"valid nominatedNodeName": {
+				oldName: "",
+				newName: "node-1.example.com",
+			},
+			"clear nominatedNodeName": {
+				oldName: "node-1",
+				newName: "",
+			},
+			"uppercase nominatedNodeName": {
+				oldName: "",
+				newName: "Node1",
+				expectedErrs: field.ErrorList{
+					field.Invalid(nominatedNodeNamePath, "Node1", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				},
+			},
+			"invalid character in nominatedNodeName": {
+				oldName: "",
+				newName: "node_1",
+				expectedErrs: field.ErrorList{
+					field.Invalid(nominatedNodeNamePath, "node_1", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				},
+			},
+			"leading hyphen in nominatedNodeName": {
+				oldName: "",
+				newName: "-node1",
+				expectedErrs: field.ErrorList{
+					field.Invalid(nominatedNodeNamePath, "-node1", "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				},
+			},
+			"too long nominatedNodeName": {
+				oldName: "",
+				newName: tooLongName,
+				expectedErrs: field.ErrorList{
+					field.Invalid(nominatedNodeNamePath, tooLongName, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				},
+			},
+		}
+		for name, tc := range tests {
+			t.Run(apiVersion+"/"+name, func(t *testing.T) {
+				oldObj := podtest.MakePod("foo")
+				oldObj.ResourceVersion = "1"
+				oldObj.Status.NominatedNodeName = tc.oldName
+				updateObj := oldObj.DeepCopy()
+				updateObj.Status.NominatedNodeName = tc.newName
+				apitesting.VerifyUpdateValidationEquivalence(t, ctx, updateObj, oldObj, registry.StatusStrategy, tc.expectedErrs, apitesting.WithSubResources("status"))
+			})
+		}
+	}
+}

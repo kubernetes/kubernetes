@@ -181,6 +181,9 @@ func init() {
 			"status.extraNodeAllocatableResources[*].limits": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"status.nominatedNodeName": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
+			},
 			"status.volumeStatuses[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},
