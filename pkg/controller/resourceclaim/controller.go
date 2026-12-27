@@ -1493,12 +1493,13 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 				switch {
 				case err != nil && !apierrors.IsNotFound(err):
 					return err
-				case err != nil:
+				case err != nil || pod.UID != reservedFor.UID:
 					// We might not have it in our informer cache
-					// yet. Removing the pod while the scheduler is
-					// scheduling it would be bad. We have to be
-					// absolutely sure and thus have to check with
-					// the API server.
+					// yet, or the cache might still have an older
+					// pod with the same name. Removing the pod while
+					// the scheduler is scheduling it would be bad. We
+					// have to be absolutely sure and thus have to
+					// check with the API server.
 					pod, err := ec.kubeClient.CoreV1().Pods(claim.Namespace).Get(ctx, reservedFor.Name, metav1.GetOptions{})
 					if err != nil && !apierrors.IsNotFound(err) {
 						return err
@@ -1507,9 +1508,6 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 						logger.V(6).Info("Remove reservation because pod is gone or got replaced", "pod", klog.KObj(pod), "claim", klog.KRef(namespace, name))
 						keepEntry = false
 					}
-				case pod.UID != reservedFor.UID:
-					logger.V(6).Info("Remove reservation because pod got replaced with new instance", "pod", klog.KObj(pod), "claim", klog.KRef(namespace, name))
-					keepEntry = false
 				case isPodDone(pod):
 					logger.V(6).Info("Remove reservation because pod will not run anymore", "pod", klog.KObj(pod), "claim", klog.KRef(namespace, name))
 					keepEntry = false
@@ -1546,12 +1544,13 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 				switch {
 				case err != nil && !apierrors.IsNotFound(err):
 					return err
-				case err != nil:
+				case err != nil || podGroup.UID != reservedFor.UID:
 					// We might not have it in our informer cache
-					// yet. Removing the PodGroup while the scheduler is
-					// scheduling its Pods would be bad. We have to be
-					// absolutely sure and thus have to check with
-					// the API server.
+					// yet, or the cache might still have an older
+					// PodGroup with the same name. Removing the
+					// PodGroup while the scheduler is scheduling its
+					// Pods would be bad. We have to be absolutely
+					// sure and thus have to check with the API server.
 					podGroup, err := ec.kubeClient.SchedulingV1beta1().PodGroups(claim.Namespace).Get(ctx, reservedFor.Name, metav1.GetOptions{})
 					if err != nil && !apierrors.IsNotFound(err) {
 						return err
@@ -1560,9 +1559,6 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 						logger.V(6).Info("Remove reservation because PodGroup is gone or got replaced", "podgroup", klog.KObj(podGroup), "claim", klog.KRef(namespace, name))
 						keepEntry = false
 					}
-				case podGroup.UID != reservedFor.UID:
-					logger.V(6).Info("Remove reservation because PodGroup got replaced with new instance", "podgroup", klog.KObj(podGroup), "claim", klog.KRef(namespace, name))
-					keepEntry = false
 				}
 			}
 
@@ -1660,6 +1656,10 @@ func (ec *Controller) syncClaim(ctx context.Context, namespace, name string) err
 		podName, podUID := owningPod(claim)
 		if podName != "" {
 			pod, err := ec.podLister.Pods(claim.Namespace).Get(podName)
+			if err == nil && pod.UID != podUID {
+				// The cache might still have an older pod with the same name.
+				pod, err = ec.kubeClient.CoreV1().Pods(claim.Namespace).Get(ctx, podName, metav1.GetOptions{})
+			}
 			switch {
 			case err == nil:
 				// Pod already replaced or not going to run?
