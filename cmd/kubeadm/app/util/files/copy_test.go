@@ -208,6 +208,36 @@ func TestCopyDir(t *testing.T) {
 		}
 	})
 
+	t.Run("source is a symlink to a directory", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "src")
+		link := filepath.Join(tmp, "link")
+		dst := filepath.Join(tmp, "dst")
+		file := filepath.Join("member", "db")
+
+		if err := os.MkdirAll(filepath.Join(src, "member"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, file), []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(src, link); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := CopyDir(link, dst); err != nil {
+			t.Fatalf("CopyDir failed: %v", err)
+		}
+
+		content, err := os.ReadFile(filepath.Join(dst, file))
+		if err != nil {
+			t.Fatalf("expected the contents of the symlinked src to be copied into dst: %v", err)
+		}
+		if string(content) != "data" {
+			t.Errorf("expected %q, got %q", "data", string(content))
+		}
+	})
+
 	t.Run("source does not exist", func(t *testing.T) {
 		tmp := t.TempDir()
 		if err := CopyDir(filepath.Join(tmp, "noexist"), filepath.Join(tmp, "dst")); err == nil {
