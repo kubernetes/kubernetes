@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -201,6 +203,70 @@ func TestCreateClaimDoesNotMutateTemplate(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateClaimGenerateName(t *testing.T) {
+	longName := strings.Repeat("c", 63)
+	for _, tc := range []struct {
+		name             string
+		ownerName        string
+		claimName        string
+		wantGenerateName string
+	}{
+		{"short", "test-pod", "acme-resource", "test-pod-acme-resource-"},
+		{"truncated", strings.Repeat("p", 63), "acme-resource", strings.Repeat("p", 46) + "-acme-reso"},
+		{"truncated-after-dot", strings.Repeat("p", 12) + ".abcdefg", longName, strings.Repeat("p", 12) + "-" + longName[:42]},
+		{"one-character-owner", "p", longName[:60], "p-" + longName[:54]},
+	} {
+		for _, ownerKind := range []string{"pod", "podGroup"} {
+			t.Run(tc.name+"-"+ownerKind, func(t *testing.T) {
+				tCtx := ktesting.Init(t)
+
+				var owner runtime.Object
+				var key string
+				var features controllerFeatures
+				switch ownerKind {
+				case "pod":
+					pod := makePod(tc.ownerName, testNamespace, testPodUID, *makePodResourceClaim(tc.claimName, templateName))
+					owner, key = pod, podKey(pod)
+				case "podGroup":
+					podGroup := makePodGroup(tc.ownerName, testNamespace, testPodGroupUID, *makePodGroupResourceClaim(tc.claimName, templateName))
+					owner, key = podGroup, podGroupKey(podGroup)
+					features = controllerFeatures{GenericWorkload: true, WorkloadResourceClaims: true}
+				}
+				fakeKubeClient := createTestClient(owner, makeTemplate(templateName, testNamespace, nil))
+				informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
+				setupMetrics()
+				ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient,
+					informerFactory.Core().V1().Pods(),
+					informerFactory.Scheduling().V1beta1().PodGroups(),
+					informerFactory.Resource().V1().ResourceClaims(),
+					informerFactory.Resource().V1().ResourceClaimTemplates(),
+					features)
+				tCtx.ExpectNoError(err, "create controller")
+				informerFactory.StartWithContext(tCtx)
+				defer func() {
+					tCtx.Cancel("stopping informers")
+					informerFactory.Shutdown()
+				}()
+				informerFactory.WaitForCacheSyncWithContext(tCtx)
+
+				tCtx.ExpectNoError(ec.syncHandler(tCtx, key), "sync")
+				claims, err := fakeKubeClient.ResourceV1().ResourceClaims(testNamespace).List(tCtx, metav1.ListOptions{})
+				tCtx.ExpectNoError(err, "list claims")
+				if len(claims.Items) != 1 {
+					tCtx.Fatalf("expected one claim, got %d", len(claims.Items))
+				}
+				generateName := claims.Items[0].GenerateName
+				// The apiserver rejects the claim if this is not a valid prefix.
+				for _, msg := range apimachineryvalidation.NameIsDNSSubdomain(generateName, true) {
+					tCtx.Errorf("invalid GenerateName %q: %s", generateName, msg)
+				}
+				assert.Equal(tCtx, tc.wantGenerateName, generateName)
+			})
+		}
+	}
+}
+
 func testSyncHandler(tCtx ktesting.TContext) {
 	tests := []struct {
 		name                     string

@@ -1097,21 +1097,9 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 				annotations = make(map[string]string)
 			}
 			annotations[resourceapi.PodResourceClaimAnnotation] = podClaim.Name
-			generateName := pod.Name + "-" + podClaim.Name + "-"
-			maxBaseLen := 57 // Leave space for hyphen and 5 random characters in a name with 63 characters.
-			if len(generateName) > maxBaseLen {
-				// We could leave truncation to the apiserver, but as
-				// it removes at the end, we would loose everything
-				// from the pod claim name when the pod name is long.
-				// We can do better and truncate both strings,
-				// proportional to their length.
-				generateName = pod.Name[0:len(pod.Name)*maxBaseLen/len(generateName)] +
-					"-" +
-					podClaim.Name[0:len(podClaim.Name)*maxBaseLen/len(generateName)]
-			}
 			claim = &resourceapi.ResourceClaim{
 				ObjectMeta: metav1.ObjectMeta{
-					GenerateName: generateName,
+					GenerateName: claimGenerateName(pod.Name, podClaim.Name),
 					OwnerReferences: []metav1.OwnerReference{
 						{
 							APIVersion: "v1",
@@ -1148,6 +1136,23 @@ func (ec *Controller) handleClaim(ctx context.Context, pod *v1.Pod, podGroup *sc
 	}
 
 	return nil
+}
+
+// claimGenerateName returns the GenerateName for a ResourceClaim created
+// for a pod or PodGroup claim, with <owner name>-<claim name> as base.
+func claimGenerateName(ownerName, claimName string) string {
+	generateName := ownerName + "-" + claimName + "-"
+	maxBaseLen := 57 // Leave space for hyphen and 5 random characters in a name with 63 characters.
+	if len(generateName) > maxBaseLen {
+		// Truncate both names proportionally: the apiserver would cut only
+		// the end and lose the claim name. The owner part needs at least one
+		// character and no trailing dot to stay a valid DNS subdomain.
+		ownerLen := max(1, len(ownerName)*maxBaseLen/len(generateName))
+		generateName = strings.TrimSuffix(ownerName[0:ownerLen], ".") +
+			"-" +
+			claimName[0:len(claimName)*maxBaseLen/len(generateName)]
+	}
+	return generateName
 }
 
 func needsAdminAccess(claimTemplate *resourceapi.ResourceClaimTemplate) bool {
@@ -1339,21 +1344,9 @@ func (ec *Controller) handlePodGroupClaim(ctx context.Context, podGroup *schedul
 			annotations = make(map[string]string)
 		}
 		annotations[resourceapi.PodResourceClaimAnnotation] = podGroupClaim.Name
-		generateName := podGroup.Name + "-" + podGroupClaim.Name + "-"
-		maxBaseLen := 57 // Leave space for hyphen and 5 random characters in a name with 63 characters.
-		if len(generateName) > maxBaseLen {
-			// We could leave truncation to the apiserver, but as
-			// it removes at the end, we would loose everything
-			// from the pod group claim name when the pod group name is long.
-			// We can do better and truncate both strings,
-			// proportional to their length.
-			generateName = podGroup.Name[0:len(podGroup.Name)*maxBaseLen/len(generateName)] +
-				"-" +
-				podGroupClaim.Name[0:len(podGroupClaim.Name)*maxBaseLen/len(generateName)]
-		}
 		claim = &resourceapi.ResourceClaim{
 			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: generateName,
+				GenerateName: claimGenerateName(podGroup.Name, podGroupClaim.Name),
 				OwnerReferences: []metav1.OwnerReference{
 					{
 						APIVersion: schedulingapi.SchemeGroupVersion.String(),
