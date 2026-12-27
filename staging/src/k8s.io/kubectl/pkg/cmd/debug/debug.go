@@ -516,8 +516,11 @@ func (o *DebugOptions) debugByEphemeralContainer(ctx context.Context, pod *corev
 	if err != nil {
 		// The apiserver will return a 404 when the EphemeralContainers feature is disabled because the `/ephemeralcontainers` subresource
 		// is missing. Unlike the 404 returned by a missing pod, the status details will be empty.
-		if serr, ok := err.(*errors.StatusError); ok && serr.Status().Reason == metav1.StatusReasonNotFound && serr.ErrStatus.Details.Name == "" {
-			return nil, "", fmt.Errorf("ephemeral containers are disabled for this cluster (error from server: %q)", err)
+		if serr, ok := err.(*errors.StatusError); ok {
+			status := serr.Status()
+			if status.Reason == metav1.StatusReasonNotFound && (status.Details == nil || status.Details.Name == "") {
+				return nil, "", fmt.Errorf("ephemeral containers are disabled for this cluster (error from server: %q)", err)
+			}
 		}
 
 		return nil, "", err
@@ -956,10 +959,17 @@ func (o *DebugOptions) waitForContainer(ctx context.Context, ns, podName, contai
 			}
 			return false, nil
 		})
-		if ev != nil {
-			result = ev.Object.(*corev1.Pod)
+		if err != nil {
+			return err
 		}
-		return err
+		if ev != nil {
+			p, ok := ev.Object.(*corev1.Pod)
+			if !ok {
+				return fmt.Errorf("watch did not return a pod: %v", ev.Object)
+			}
+			result = p
+		}
+		return nil
 	})
 
 	return result, err

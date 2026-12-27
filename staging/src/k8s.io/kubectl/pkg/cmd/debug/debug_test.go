@@ -19,6 +19,7 @@ package debug
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -28,8 +29,11 @@ import (
 	"github.com/spf13/cobra"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
@@ -3215,4 +3219,143 @@ func TestDebugByCopyReplace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDebugByEphemeralContainerNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		patchErr     error
+		wantDisabled bool
+	}{
+		{
+			name: "NotFound StatusError with nil Details returns disabled message instead of panicking",
+			patchErr: &apierrors.StatusError{
+				ErrStatus: metav1.Status{
+					Status: metav1.StatusFailure,
+					Code:   http.StatusNotFound,
+					Reason: metav1.StatusReasonNotFound,
+				},
+			},
+			wantDisabled: true,
+		},
+		{
+			name: "NotFound StatusError with empty Details returns disabled message",
+			patchErr: &apierrors.StatusError{
+				ErrStatus: metav1.Status{
+					Status:  metav1.StatusFailure,
+					Code:    http.StatusNotFound,
+					Reason:  metav1.StatusReasonNotFound,
+					Details: &metav1.StatusDetails{},
+				},
+			},
+			wantDisabled: true,
+		},
+		{
+			name:         "NotFound StatusError with pod name returns original error",
+			patchErr:     apierrors.NewNotFound(corev1.Resource("pods"), "target"),
+			wantDisabled: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					SecurityContext: &corev1.PodSecurityContext{},
+					Containers:      []corev1.Container{{Name: "app", Image: "app"}},
+				},
+			}
+			client := fake.NewClientset(target)
+			client.PrependReactor("patch", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.patchErr
+			})
+
+			opts := &DebugOptions{
+				Container: "debugger",
+				Image:     "busybox",
+				Profile:   ProfileGeneral,
+				podClient: client.CoreV1(),
+				IOStreams: genericiooptions.NewTestIOStreamsDiscard(),
+			}
+			var err error
+			opts.Applier, err = NewProfileApplier(opts.Profile, KeepFlags{})
+			if err != nil {
+				t.Fatalf("failed to create profile applier: %v", err)
+			}
+
+			_, _, err = opts.debugByEphemeralContainer(context.Background(), target)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			isDisabledErr := strings.Contains(err.Error(), "ephemeral containers are disabled for this cluster")
+			if isDisabledErr != tc.wantDisabled {
+				t.Fatalf("unexpected error: %v (wantDisabled=%t)", err, tc.wantDisabled)
+			}
+		})
+	}
+}
+
+func TestWaitForContainer(t *testing.T) {
+	t.Run("returns running pod when container enters Running state", func(t *testing.T) {
+		target := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", ResourceVersion: "1"},
+		}
+		runningPod := target.DeepCopy()
+		runningPod.ResourceVersion = "2"
+		runningPod.Status.EphemeralContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: "debugger",
+				State: corev1.ContainerState{
+					Running: &corev1.ContainerStateRunning{},
+				},
+			},
+		}
+
+		client := fake.NewClientset(target)
+		client.PrependWatchReactor("pods", func(action clienttesting.Action) (bool, watch.Interface, error) {
+			w := watch.NewFakeWithChanSize(1, false)
+			w.Modify(runningPod)
+			return true, w, nil
+		})
+
+		opts := &DebugOptions{
+			Quiet:     true,
+			podClient: client.CoreV1(),
+			IOStreams: genericiooptions.NewTestIOStreamsDiscard(),
+		}
+
+		pod, err := opts.waitForContainer(context.Background(), "default", "target", "debugger")
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if pod == nil || pod.Name != "target" {
+			t.Fatalf("expected target pod, got %#v", pod)
+		}
+	})
+
+	t.Run("returns NotFound error and nil pod when pod is deleted", func(t *testing.T) {
+		target := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", ResourceVersion: "1"},
+		}
+
+		client := fake.NewClientset(target)
+		client.PrependWatchReactor("pods", func(action clienttesting.Action) (bool, watch.Interface, error) {
+			w := watch.NewFakeWithChanSize(1, false)
+			w.Delete(target)
+			return true, w, nil
+		})
+
+		opts := &DebugOptions{
+			Quiet:     true,
+			podClient: client.CoreV1(),
+			IOStreams: genericiooptions.NewTestIOStreamsDiscard(),
+		}
+
+		pod, err := opts.waitForContainer(context.Background(), "default", "target", "debugger")
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected NotFound error, got %v", err)
+		}
+		if pod != nil {
+			t.Fatalf("expected nil pod on error, got %#v", pod)
+		}
+	})
 }
