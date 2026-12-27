@@ -328,10 +328,7 @@ func verifyEmptyMetrics(o TopPodOptions, labelSelector labels.Selector, fieldSel
 			return err
 		}
 	} else {
-		pods, err := o.PodClient.Pods(o.Namespace).List(context.TODO(), metav1.ListOptions{
-			LabelSelector: labelSelector.String(),
-			FieldSelector: fieldSelector.String(),
-		})
+		pods, err := o.listPods(labelSelector, fieldSelector)
 		if err != nil {
 			return err
 		}
@@ -358,16 +355,20 @@ func checkPodAge(pod *corev1.Pod) error {
 	}
 }
 
-func filterPodMetricsByFieldSelector(o TopPodOptions, metrics *metricsapi.PodMetricsList, labelSelector labels.Selector, fieldSelector fields.Selector) (*metricsapi.PodMetricsList, error) {
+func (o TopPodOptions) listPods(labelSelector labels.Selector, fieldSelector fields.Selector) (*corev1.PodList, error) {
 	ns := metav1.NamespaceAll
 	if !o.AllNamespaces {
 		ns = o.Namespace
 	}
 
-	pods, err := o.PodClient.Pods(ns).List(context.TODO(), metav1.ListOptions{
+	return o.PodClient.Pods(ns).List(context.TODO(), metav1.ListOptions{
 		LabelSelector: labelSelector.String(),
 		FieldSelector: fieldSelector.String(),
 	})
+}
+
+func filterPodMetricsByFieldSelector(o TopPodOptions, metrics *metricsapi.PodMetricsList, labelSelector labels.Selector, fieldSelector fields.Selector) (*metricsapi.PodMetricsList, error) {
+	pods, err := o.listPods(labelSelector, fieldSelector)
 	if err != nil {
 		return nil, err
 	}

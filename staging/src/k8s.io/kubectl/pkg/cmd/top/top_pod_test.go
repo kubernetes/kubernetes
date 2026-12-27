@@ -222,6 +222,15 @@ func TestTopPod(t *testing.T) {
 			nonExpectedInOutput: []string{"pod2", "pod3"},
 		},
 		{
+			name:                "pod with field selector filtering metrics in all namespaces",
+			options:             &TopPodFlags{AllNamespaces: true, FieldSelector: "spec.nodeName=node-a"},
+			namespaces:          []string{testNS, "secondtestns", "thirdtestns"},
+			listsNamespaces:     true,
+			extraPaths:          onlyPod1ListResponse,
+			expectedInOutput:    []string{"pod1"},
+			nonExpectedInOutput: []string{"pod2", "pod3"},
+		},
+		{
 			name:           "no resources found in all namespaces",
 			options:        &TopPodFlags{AllNamespaces: true},
 			extraPaths:     emptyPodListResponse,
@@ -431,7 +440,18 @@ func runTopPodTest(t *testing.T, opts runTopPodOpts) (stdout string, stderr stri
 				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(apibody)))}, nil
 			case "/apis":
 				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(opts.apisBody)))}, nil
+			case "/api/v1/pods":
+				if opts.options == nil || !opts.options.AllNamespaces {
+					t.Fatalf("unexpected cluster-wide pod list request without --all-namespaces: %s", req.URL)
+				}
+				if opts.extraPaths != nil {
+					return opts.extraPaths(req)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, defaultPodList())}, nil
 			case "/api/v1/namespaces/" + testNS + "/pods":
+				if opts.options != nil && opts.options.AllNamespaces {
+					t.Fatalf("unexpected namespaced pod list request with --all-namespaces: %s", req.URL)
+				}
 				if opts.extraPaths != nil {
 					return opts.extraPaths(req)
 				}
@@ -575,5 +595,79 @@ func testPodMetricsData() []metricsapi.PodMetrics {
 				},
 			},
 		},
+	}
+}
+
+func TestTopPodEmptyMetricsAllNamespaces(t *testing.T) {
+	cmdtesting.InitTestErrorHandler(t)
+	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
+	ns := scheme.Codecs.WithoutConversion()
+
+	for _, version := range metricsAPIVersions {
+		t.Run(version.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory().WithNamespace(testNS)
+			defer tf.Cleanup()
+
+			requestedAllNamespacesPods := false
+			tf.Client = &fake.RESTClient{
+				NegotiatedSerializer: ns,
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					switch req.URL.Path {
+					case "/api":
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(apibody)))}, nil
+					case "/apis":
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(version.apisBody)))}, nil
+					case "/api/v1/pods":
+						requestedAllNamespacesPods = true
+						pods := &v1.PodList{
+							Items: []v1.Pod{
+								{
+									ObjectMeta: metav1.ObjectMeta{
+										Name:              "old-pod",
+										Namespace:         "other-ns",
+										CreationTimestamp: metav1.NewTime(time.Now().Add(-5 * time.Minute)),
+									},
+								},
+							},
+						}
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, pods)}, nil
+					default:
+						t.Fatalf("unexpected request: %#v\nGot URL: %#v", req, req.URL)
+						return nil, nil
+					}
+				}),
+			}
+			tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+
+			metricsList, _ := versionedPodMetricsList(t, version.name, &metricsapi.PodMetricsList{
+				ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+			})
+			fakemetricsClientset := &metricsfake.Clientset{}
+			fakemetricsClientset.AddReactor("list", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				return true, metricsList, nil
+			})
+
+			streams, _, _, _ := genericiooptions.NewTestIOStreams()
+			cmdFlags := &TopPodFlags{
+				AllNamespaces: true,
+				IOStreams:     streams,
+			}
+			cmdOptions, err := cmdFlags.ToOptions(tf, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmdOptions.MetricsClient = fakemetricsClientset
+			if err := cmdOptions.Validate(); err != nil {
+				t.Fatal(err)
+			}
+
+			err = cmdOptions.RunTopPod()
+			if !requestedAllNamespacesPods {
+				t.Fatal("expected /api/v1/pods request when checking empty metrics with --all-namespaces")
+			}
+			if err == nil || !strings.Contains(err.Error(), "Metrics not available for pod other-ns/old-pod") {
+				t.Fatalf("expected missing metrics error for other-ns/old-pod, got: %v", err)
+			}
+		})
 	}
 }
