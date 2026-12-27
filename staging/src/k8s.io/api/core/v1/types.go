@@ -4811,6 +4811,7 @@ type PodSpec struct {
 	// - spec.containers[*].securityContext.runAsGroup
 	// - spec.containers[*].securityContext.cgroupOptions
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	OS *PodOS `json:"os,omitempty" protobuf:"bytes,36,opt,name=os"`
 
 	// hostUsers specifies whether to use the host's user namespace.
@@ -5070,6 +5071,7 @@ type PodOS struct {
 	// Additional value may be defined in future and can be one of:
 	// https://github.com/opencontainers/runtime-spec/blob/master/config.md#platform-specific-configuration
 	// Clients should expect to handle additional values and treat unrecognized values in this field as os: null
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	Name OSName `json:"name" protobuf:"bytes,1,opt,name=name"`
 }
 
