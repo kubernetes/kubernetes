@@ -17,6 +17,7 @@ limitations under the License.
 package set
 
 import (
+	"io"
 	"reflect"
 	"testing"
 
@@ -421,6 +422,35 @@ func TestAddSubject(t *testing.T) {
 			t.Errorf("%q. addSubjects() failed", tt.Name)
 			t.Errorf("Got: %v", got)
 			t.Errorf("Want: %v", want)
+		}
+	}
+}
+
+func TestSetSubjectLocalPrintsUnchangedBindings(t *testing.T) {
+	alice := rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "alice"}
+	bob := rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "bob"}
+	var printed [][]rbacv1.Subject
+	o := SubjectOptions{
+		Local: true,
+		Users: []string{"alice"},
+		Infos: []*resource.Info{
+			{Object: &rbacv1.RoleBinding{Subjects: []rbacv1.Subject{alice}}},
+			{Object: &rbacv1.RoleBinding{Subjects: []rbacv1.Subject{bob}}},
+		},
+		PrintObj: func(obj runtime.Object, _ io.Writer) error {
+			printed = append(printed, obj.(*rbacv1.RoleBinding).Subjects)
+			return nil
+		},
+	}
+
+	want := [][]rbacv1.Subject{{alice}, {bob, alice}}
+	for run := 1; run <= 2; run++ {
+		printed = nil
+		if err := o.Run(addSubjects); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(printed, want) {
+			t.Fatalf("run %d: printed subjects %v, want %v", run, printed, want)
 		}
 	}
 }
