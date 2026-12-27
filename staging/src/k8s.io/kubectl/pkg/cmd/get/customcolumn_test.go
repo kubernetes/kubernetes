@@ -17,7 +17,10 @@ limitations under the License.
 package get
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -236,6 +239,102 @@ func TestNewColumnPrinterFromTemplate(t *testing.T) {
 
 			if !reflect.DeepEqual(test.expectedColumns, printer.Columns) {
 				t.Errorf("[%s]\nexpected:\n%v\nsaw:\n%v\n", test.name, test.expectedColumns, printer.Columns)
+			}
+		})
+	}
+}
+
+type templateReadChunk struct {
+	data string
+	err  error
+}
+
+type chunkedTemplateReader struct {
+	chunks []templateReadChunk
+	idx    int
+	offset int
+}
+
+func (r *chunkedTemplateReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.chunks) {
+		return 0, io.EOF
+	}
+	chunk := r.chunks[r.idx]
+	n := copy(p, chunk.data[r.offset:])
+	r.offset += n
+	if r.offset < len(chunk.data) {
+		return n, nil
+	}
+	r.idx++
+	r.offset = 0
+	return n, chunk.err
+}
+
+func TestNewCustomColumnsPrinterFromTemplateScannerErrors(t *testing.T) {
+	readErr := errors.New("read failed")
+	oversizedLine := strings.Repeat("a", bufio.MaxScanTokenSize+1)
+
+	tests := []struct {
+		name        string
+		chunks      []templateReadChunk
+		expectedErr error
+		errContains string
+	}{
+		{
+			name:        "read error before header line",
+			chunks:      []templateReadChunk{{err: readErr}},
+			expectedErr: readErr,
+		},
+		{
+			name: "read error before spec line",
+			chunks: []templateReadChunk{
+				{data: "NAME\n"},
+				{err: readErr},
+			},
+			expectedErr: readErr,
+		},
+		{
+			name: "read error alongside unterminated spec line",
+			chunks: []templateReadChunk{
+				{data: "NAME\n"},
+				{data: "{.metadata.name}", err: readErr},
+			},
+			expectedErr: readErr,
+		},
+		{
+			name:        "header line exceeds scanner token limit",
+			chunks:      []templateReadChunk{{data: oversizedLine}},
+			expectedErr: bufio.ErrTooLong,
+		},
+		{
+			name:        "spec line exceeds scanner token limit",
+			chunks:      []templateReadChunk{{data: "NAME\n" + oversizedLine}},
+			expectedErr: bufio.ErrTooLong,
+		},
+		{
+			name:        "eof before header line still reports missing header",
+			chunks:      nil,
+			errContains: "missing header line",
+		},
+		{
+			name:        "eof before spec line still reports missing spec",
+			chunks:      []templateReadChunk{{data: "NAME\n"}},
+			errContains: "missing spec line",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reader := &chunkedTemplateReader{chunks: test.chunks}
+			_, err := NewCustomColumnsPrinterFromTemplate(reader, decoder)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if test.expectedErr != nil && !errors.Is(err, test.expectedErr) {
+				t.Fatalf("expected error %v, got %v", test.expectedErr, err)
+			}
+			if test.errContains != "" && !strings.Contains(err.Error(), test.errContains) {
+				t.Fatalf("expected error containing %q, got %v", test.errContains, err)
 			}
 		})
 	}
