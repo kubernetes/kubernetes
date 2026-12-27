@@ -76,6 +76,7 @@ func autoConvert_v1alpha1_PodSecurityConfiguration_To_api_PodSecurityConfigurati
 	if err := Convert_v1alpha1_PodSecurityExemptions_To_api_PodSecurityExemptions(&in.Exemptions, &out.Exemptions, s); err != nil {
 		return err
 	}
+	out.AssumeSeccompDefault = in.AssumeSeccompDefault
 	return nil
 }
 
@@ -91,6 +92,7 @@ func autoConvert_api_PodSecurityConfiguration_To_v1alpha1_PodSecurityConfigurati
 	if err := Convert_api_PodSecurityExemptions_To_v1alpha1_PodSecurityExemptions(&in.Exemptions, &out.Exemptions, s); err != nil {
 		return err
 	}
+	out.AssumeSeccompDefault = in.AssumeSeccompDefault
 	return nil
 }
 

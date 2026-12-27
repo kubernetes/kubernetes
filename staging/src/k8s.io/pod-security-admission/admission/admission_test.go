@@ -1237,6 +1237,165 @@ func TestValidatePodAndController(t *testing.T) {
 	}
 }
 
+func TestAssumeSeccompDefault(t *testing.T) {
+	const nsName = "test-ns"
+
+	profile := func(profileType corev1.SeccompProfileType) *corev1.SeccompProfile {
+		return &corev1.SeccompProfile{Type: profileType}
+	}
+	unset := func(*corev1.PodSpec) {}
+
+	tests := []struct {
+		name          string
+		assume        bool
+		enforce       api.Level
+		mutate        func(*corev1.PodSpec)
+		expectAllowed bool
+		expectMessage string
+		expectAudit   bool   // whether an audit violation is expected
+		expectAssumed string // expected assumed-seccomp-default annotation, empty if absent
+	}{
+		{
+			name:          "disabled: omitted profile forbidden",
+			enforce:       api.LevelRestricted,
+			mutate:        unset,
+			expectMessage: "seccompProfile",
+			expectAudit:   true,
+		},
+		{
+			name:          "omitted profile allowed",
+			assume:        true,
+			enforce:       api.LevelRestricted,
+			mutate:        unset,
+			expectAllowed: true,
+			expectAssumed: "enforce,audit",
+		},
+		{
+			name:    "omitted profile and nil pod security context allowed",
+			assume:  true,
+			enforce: api.LevelRestricted,
+			mutate: func(spec *corev1.PodSpec) {
+				spec.SecurityContext = nil
+				spec.InitContainers[0].SecurityContext.RunAsNonRoot = ptr.To(true)
+				spec.Containers[0].SecurityContext.RunAsNonRoot = ptr.To(true)
+			},
+			expectAllowed: true,
+			expectAssumed: "enforce,audit",
+		},
+		{
+			name:          "baseline enforcement only relies on the assumption for audit",
+			assume:        true,
+			enforce:       api.LevelBaseline,
+			mutate:        unset,
+			expectAllowed: true,
+			expectAssumed: "audit",
+		},
+		{
+			name:    "explicit pod profile does not rely on the assumption",
+			assume:  true,
+			enforce: api.LevelRestricted,
+			mutate: func(spec *corev1.PodSpec) {
+				spec.SecurityContext.SeccompProfile = profile(corev1.SeccompProfileTypeRuntimeDefault)
+			},
+			expectAllowed: true,
+		},
+		{
+			name:    "unconfined pod forbidden",
+			assume:  true,
+			enforce: api.LevelRestricted,
+			mutate: func(spec *corev1.PodSpec) {
+				spec.SecurityContext.SeccompProfile = profile(corev1.SeccompProfileTypeUnconfined)
+			},
+			expectMessage: `pod must not set securityContext.seccompProfile.type to "Unconfined"`,
+			expectAudit:   true,
+		},
+		{
+			name:    "unconfined container next to a container omitting the profile forbidden",
+			assume:  true,
+			enforce: api.LevelRestricted,
+			mutate: func(spec *corev1.PodSpec) {
+				unconfined := spec.Containers[0].DeepCopy()
+				unconfined.Name = "unconfined"
+				unconfined.SecurityContext.SeccompProfile = profile(corev1.SeccompProfileTypeUnconfined)
+				spec.Containers = append(spec.Containers, *unconfined)
+			},
+			expectMessage: `container "unconfined" must not set securityContext.seccompProfile.type to "Unconfined"`,
+			expectAudit:   true,
+		},
+		{
+			name:          "other violations still forbidden",
+			assume:        true,
+			enforce:       api.LevelRestricted,
+			mutate:        func(spec *corev1.PodSpec) { spec.HostNetwork = true },
+			expectMessage: "host namespaces",
+			expectAudit:   true,
+			expectAssumed: "enforce,audit",
+		},
+	}
+
+	evaluator, err := policy.NewEvaluator(policy.DefaultChecks(), nil)
+	require.NoError(t, err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+
+			pod, err := test.GetMinimalValidPod(api.LevelRestricted, api.MajorMinorVersion(1, 25))
+			require.NoError(t, err)
+			pod.Name = "test-pod"
+			pod.Namespace = nsName
+			pod.Spec.SecurityContext.SeccompProfile = nil
+			tc.mutate(&pod.Spec)
+			original := pod.DeepCopy()
+
+			config, err := load.LoadFromData(nil)
+			require.NoError(t, err)
+			config.AssumeSeccompDefault = tc.assume
+
+			a := &Admission{
+				PodLister:     &testPodLister{pods: []*corev1.Pod{pod}},
+				Evaluator:     evaluator,
+				Configuration: config,
+				Metrics:       &FakeRecorder{},
+				NamespaceGetter: testNamespaceGetter{nsName: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+					Name: nsName,
+					Labels: map[string]string{
+						api.EnforceLevelLabel: string(tc.enforce),
+						api.AuditLevelLabel:   string(api.LevelRestricted),
+						api.WarnLevelLabel:    string(api.LevelRestricted),
+					},
+				}}},
+			}
+			require.NoError(t, a.CompleteConfiguration())
+			require.NoError(t, a.ValidateConfiguration())
+
+			response := a.Validate(ctx, &api.AttributesRecord{
+				Name:      pod.Name,
+				Namespace: nsName,
+				Kind:      corev1.SchemeGroupVersion.WithKind("Pod"),
+				Resource:  corev1.SchemeGroupVersion.WithResource("pods"),
+				Operation: admissionv1.Create,
+				Object:    pod,
+				Username:  "test-user",
+			})
+
+			assert.Equal(t, tc.expectAllowed, response.Allowed)
+			if !tc.expectAllowed && assert.NotNil(t, response.Result) {
+				assert.Contains(t, response.Result.Message, tc.expectMessage)
+			}
+			assert.Empty(t, response.Warnings)
+			_, audited := response.AuditAnnotations[api.AuditViolationsAnnotationKey]
+			assert.Equal(t, tc.expectAudit, audited, "audit violation")
+			assert.Equal(t, tc.expectAssumed, response.AuditAnnotations[api.AssumedSeccompDefaultAnnotationKey])
+			assert.Equal(t, original, pod, "evaluation must not mutate the pod")
+
+			// Tightening a namespace must agree with pod admission about existing pods.
+			nsWarnings := a.EvaluatePodsInNamespace(ctx, nsName, api.LevelVersion{Level: tc.enforce, Version: api.LatestVersion()})
+			assert.Equal(t, tc.expectAllowed, len(nsWarnings) == 0, "namespace warnings: %v", nsWarnings)
+		})
+	}
+}
+
 type FakeRecorder struct {
 	evaluations []MetricsRecord
 	exemptions  []MetricsRecord

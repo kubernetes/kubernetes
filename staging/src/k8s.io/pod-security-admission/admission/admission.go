@@ -471,12 +471,16 @@ func (a *Admission) EvaluatePod(ctx context.Context, nsPolicy api.Policy, nsPoli
 	if klogV := logger.V(5); klogV.Enabled() {
 		klogV.Info("PodSecurity evaluation", "policy", fmt.Sprintf("%v", nsPolicy), "op", attrs.GetOperation(), "resource", attrs.GetResource(), "namespace", attrs.GetNamespace(), "name", attrs.GetName())
 	}
-	cachedResults := make(map[api.LevelVersion]policy.AggregateCheckResult)
+	cachedResults := make(map[api.LevelVersion]evaluationResult)
+	var assumedSeccompDefaultModes []string
 	response := allowedResponse()
 	if enforce {
 		auditAnnotations[api.EnforcedPolicyAnnotationKey] = nsPolicy.Enforce.String()
 
-		result := policy.AggregateCheckResults(a.Evaluator.EvaluatePod(nsPolicy.Enforce, podMetadata, podSpec))
+		result := a.evaluate(nsPolicy.Enforce, podMetadata, podSpec)
+		if result.assumedSeccompDefault {
+			assumedSeccompDefaultModes = append(assumedSeccompDefaultModes, string(metrics.ModeEnforce))
+		}
 		if !result.Allowed {
 			response = forbiddenResponse(attrs, fmt.Errorf(
 				"violates PodSecurity %q: %s",
@@ -494,8 +498,14 @@ func (a *Admission) EvaluatePod(ctx context.Context, nsPolicy api.Policy, nsPoli
 
 	auditResult, ok := cachedResults[nsPolicy.Audit]
 	if !ok {
-		auditResult = policy.AggregateCheckResults(a.Evaluator.EvaluatePod(nsPolicy.Audit, podMetadata, podSpec))
+		auditResult = a.evaluate(nsPolicy.Audit, podMetadata, podSpec)
 		cachedResults[nsPolicy.Audit] = auditResult
+	}
+	if auditResult.assumedSeccompDefault {
+		assumedSeccompDefaultModes = append(assumedSeccompDefaultModes, string(metrics.ModeAudit))
+	}
+	if len(assumedSeccompDefaultModes) > 0 {
+		auditAnnotations[api.AssumedSeccompDefaultAnnotationKey] = strings.Join(assumedSeccompDefaultModes, ",")
 	}
 	if !auditResult.Allowed {
 		auditAnnotations[api.AuditViolationsAnnotationKey] = fmt.Sprintf(
@@ -511,7 +521,7 @@ func (a *Admission) EvaluatePod(ctx context.Context, nsPolicy api.Policy, nsPoli
 		// reuse previous evaluation if warn level+version is the same as audit or enforce level+version
 		warnResult, ok := cachedResults[nsPolicy.Warn]
 		if !ok {
-			warnResult = policy.AggregateCheckResults(a.Evaluator.EvaluatePod(nsPolicy.Warn, podMetadata, podSpec))
+			warnResult = a.evaluate(nsPolicy.Warn, podMetadata, podSpec)
 		}
 		if !warnResult.Allowed {
 			// TODO: Craft a better user-facing warning message
@@ -526,6 +536,40 @@ func (a *Admission) EvaluatePod(ctx context.Context, nsPolicy api.Policy, nsPoli
 
 	response.AuditAnnotations = auditAnnotations
 	return response
+}
+
+type evaluationResult struct {
+	policy.AggregateCheckResult
+	// assumedSeccompDefault is true if a violation was dropped because of Configuration.AssumeSeccompDefault.
+	assumedSeccompDefault bool
+}
+
+// evaluate runs the policy checks for the given level and version, honoring Configuration.AssumeSeccompDefault.
+func (a *Admission) evaluate(lv api.LevelVersion, podMetadata *metav1.ObjectMeta, podSpec *corev1.PodSpec) evaluationResult {
+	result := evaluationResult{AggregateCheckResult: policy.AggregateCheckResults(a.Evaluator.EvaluatePod(lv, podMetadata, podSpec))}
+	if result.Allowed || !a.Configuration.AssumeSeccompDefault {
+		return result
+	}
+	if podSpec.SecurityContext != nil && podSpec.SecurityContext.SeccompProfile != nil {
+		// The kubelet default only applies when neither the container nor the pod sets a profile.
+		return result
+	}
+
+	// Evaluating the spec as the kubelet would run it, rather than skipping the seccomp check,
+	// keeps explicitly disallowed container profiles forbidden.
+	// Shallow copies suffice because only the pod-level seccompProfile pointer is replaced.
+	defaultedSpec := *podSpec
+	defaultedSpec.SecurityContext = &corev1.PodSecurityContext{}
+	if podSpec.SecurityContext != nil {
+		*defaultedSpec.SecurityContext = *podSpec.SecurityContext
+	}
+	defaultedSpec.SecurityContext.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+
+	defaulted := policy.AggregateCheckResults(a.Evaluator.EvaluatePod(lv, podMetadata, &defaultedSpec))
+	return evaluationResult{
+		AggregateCheckResult:  defaulted,
+		assumedSeccompDefault: len(defaulted.ForbiddenReasons) < len(result.ForbiddenReasons),
+	}
 }
 
 // podCount is used to track the number of pods sharing identical warnings when validating a namespace
@@ -571,7 +615,7 @@ func (a *Admission) EvaluatePodsInNamespace(ctx context.Context, namespace strin
 
 	checkedPods := len(prioritizedPods)
 	for i, pod := range prioritizedPods {
-		r := policy.AggregateCheckResults(a.Evaluator.EvaluatePod(enforce, &pod.ObjectMeta, &pod.Spec))
+		r := a.evaluate(enforce, &pod.ObjectMeta, &pod.Spec)
 		if !r.Allowed {
 			warning := r.ForbiddenReason()
 			c, seen := podWarningsToCount[warning]

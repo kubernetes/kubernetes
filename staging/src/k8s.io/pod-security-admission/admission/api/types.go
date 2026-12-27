@@ -26,6 +26,15 @@ type PodSecurityConfiguration struct {
 	metav1.TypeMeta
 	Defaults   PodSecurityDefaults
 	Exemptions PodSecurityExemptions
+
+	// AssumeSeccompDefault asserts that every node in the cluster runs containers that omit
+	// seccompProfile with the RuntimeDefault profile (kubelet --seccomp-default=true).
+	// When true, an omitted seccompProfile is evaluated as RuntimeDefault. Explicitly set profiles
+	// are evaluated as usual.
+	// Admission does not verify this assertion. If any node does not default seccomp, pods running
+	// unconfined on that node can be admitted at the restricted level.
+	// Defaults to false.
+	AssumeSeccompDefault bool
 }
 
 type PodSecurityDefaults struct {

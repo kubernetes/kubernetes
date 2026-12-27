@@ -47,4 +47,7 @@ const (
 	ExemptionReasonAnnotationKey = "exempt"
 	AuditViolationsAnnotationKey = "audit-violations"
 	EnforcedPolicyAnnotationKey  = "enforce-policy"
+	// AssumedSeccompDefaultAnnotationKey lists the modes whose result relied on the administrator's
+	// unverified assertion that nodes default seccomp to RuntimeDefault.
+	AssumedSeccompDefaultAnnotationKey = "assumed-seccomp-default"
 )
