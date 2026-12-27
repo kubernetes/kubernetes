@@ -20,8 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -41,10 +39,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/resourceversion"
-	"k8s.io/apimachinery/pkg/util/wait"
 	k8sclientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/kube-openapi/pkg/validation/spec"
+	"k8s.io/kubernetes/test/e2e/apimachinery/internal/openapi"
 	apimachineryutils "k8s.io/kubernetes/test/e2e/common/apimachinery"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
@@ -591,23 +589,6 @@ func cleanupCRD(ctx context.Context, f *framework.Framework, crd *crd.TestCrd) e
 	return nil
 }
 
-const waitSuccessThreshold = 10
-
-// mustSucceedMultipleTimes calls f multiple times on success and only returns true if all calls are successful.
-// This is necessary to avoid flaking tests where one call might hit a good apiserver while in HA other apiservers
-// might be lagging behind. Calling f multiple times reduces the chance exponentially.
-func mustSucceedMultipleTimes(n int, f func() (bool, error)) func() (bool, error) {
-	return func() (bool, error) {
-		for range n {
-			ok, err := f()
-			if err != nil || !ok {
-				return ok, err
-			}
-		}
-		return true, nil
-	}
-}
-
 // waitForDefinition waits for given definition showing up in swagger with given schema.
 // If schema is nil, only the existence of the given name is checked.
 func waitForDefinition(c k8sclientset.Interface, name string, schema []byte) error {
@@ -653,54 +634,7 @@ func waitForDefinitionCleanup(c k8sclientset.Interface, name string) error {
 func waitForOpenAPISchema(c k8sclientset.Interface, pred func(*spec.Swagger) (bool, string)) error {
 	client := c.Discovery().RESTClient().(*rest.RESTClient).Client
 	url := c.Discovery().RESTClient().Get().AbsPath("openapi", "v2").URL().String()
-	return waitForOpenAPISchemaWithClient(client, url, 500*time.Millisecond, 60*time.Second, pred)
-}
-
-func waitForOpenAPISchemaWithClient(client *http.Client, url string, pollInterval, pollTimeout time.Duration, pred func(*spec.Swagger) (bool, string)) error {
-	ctx, cancel := context.WithTimeout(context.Background(), pollTimeout)
-	defer cancel()
-
-	lastMsg := ""
-	etag := ""
-	var etagSpec *spec.Swagger
-	condition := mustSucceedMultipleTimes(waitSuccessThreshold, func() (bool, error) {
-		// download spec with etag support
-		spec := &spec.Swagger{}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return false, err
-		}
-		req.Close = true // enforce a new connection to hit different HA API servers
-		if len(etag) > 0 {
-			req.Header.Set("If-None-Match", fmt.Sprintf(`"%s"`, etag))
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastMsg = fmt.Sprintf("failed to get OpenAPI spec: %v", err)
-			return false, nil
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotModified {
-			spec = etagSpec
-		} else if resp.StatusCode != http.StatusOK {
-			return false, fmt.Errorf("unexpected response: %d", resp.StatusCode)
-		} else if bs, err := io.ReadAll(resp.Body); err != nil {
-			return false, err
-		} else if err := json.Unmarshal(bs, spec); err != nil {
-			return false, err
-		} else {
-			etag = strings.Trim(resp.Header.Get("ETag"), `"`)
-			etagSpec = spec
-		}
-
-		var ok bool
-		ok, lastMsg = pred(spec)
-		return ok, nil
-	})
-	if err := wait.PollUntilContextCancel(ctx, pollInterval, false, wait.ConditionFunc(condition).WithContext()); err != nil {
-		return fmt.Errorf("failed to wait for OpenAPI spec validating condition: %w; lastMsg: %s", err, lastMsg)
-	}
-	return nil
+	return openapi.WaitForSchema(client, url, 500*time.Millisecond, 60*time.Second, pred)
 }
 
 // convertJSONSchemaProps converts JSONSchemaProps in YAML to spec.Schema

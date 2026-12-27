@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package apimachinery
+package openapi
 
 import (
 	"context"
@@ -60,11 +60,11 @@ func TestWaitForOpenAPISchemaRetriesRequestErrors(t *testing.T) {
 		}, nil
 	})}
 
-	err := waitForOpenAPISchemaWithClient(client, "https://example.com/openapi/v2", time.Millisecond, time.Second, func(*spec.Swagger) (bool, string) {
+	err := WaitForSchema(client, "https://example.com/openapi/v2", time.Millisecond, time.Second, func(*spec.Swagger) (bool, string) {
 		return true, ""
 	})
 	if err != nil {
-		t.Fatalf("waitForOpenAPISchemaWithClient returned an error: %v", err)
+		t.Fatalf("WaitForSchema returned an error: %v", err)
 	}
 	if want := waitSuccessThreshold + 1; requestCount != want {
 		t.Fatalf("expected %d requests, got %d", want, requestCount)
@@ -91,7 +91,7 @@ func TestWaitForOpenAPISchemaCancelsBlockedRequests(t *testing.T) {
 			client := server.Client()
 			client.Timeout = 5 * time.Second // Bound the test if request cancellation regresses.
 			start := time.Now()
-			err := waitForOpenAPISchemaWithClient(client, server.URL, time.Millisecond, 250*time.Millisecond, func(*spec.Swagger) (bool, string) {
+			err := WaitForSchema(client, server.URL, time.Millisecond, 250*time.Millisecond, func(*spec.Swagger) (bool, string) {
 				return true, ""
 			})
 			if !errors.Is(err, context.DeadlineExceeded) {
@@ -113,7 +113,7 @@ func TestWaitForOpenAPISchemaRequestErrorTimeout(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("temporary network failure")
 	})}
-	err := waitForOpenAPISchemaWithClient(client, "https://example.com/openapi/v2", time.Millisecond, 25*time.Millisecond, func(*spec.Swagger) (bool, string) {
+	err := WaitForSchema(client, "https://example.com/openapi/v2", time.Millisecond, 25*time.Millisecond, func(*spec.Swagger) (bool, string) {
 		t.Error("predicate called after a failed request")
 		return true, ""
 	})
