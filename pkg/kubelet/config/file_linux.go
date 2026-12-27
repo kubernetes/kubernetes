@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -70,8 +69,9 @@ func (s *sourceFile) doWatch(logger klog.Logger) error {
 		if !os.IsNotExist(err) {
 			return err
 		}
-		// Emit an update with an empty PodList to allow FileSource to be marked as seen
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
+		if err := s.replaceStore(); err != nil {
+			return err
+		}
 		return &retryableError{"path does not exist, ignoring"}
 	}
 
