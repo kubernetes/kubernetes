@@ -17,6 +17,7 @@ limitations under the License.
 package phases
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -206,6 +207,79 @@ func TestConfigDirCleaner(t *testing.T) {
 			}
 
 			os.RemoveAll(tmpDir)
+		})
+	}
+}
+
+func TestIsDirEmpty(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(t *testing.T) string
+		wantEmpty bool
+		wantErr   error
+		expectErr bool
+	}{
+		{
+			name: "empty directory",
+			setup: func(t *testing.T) string {
+				return t.TempDir()
+			},
+			wantEmpty: true,
+		},
+		{
+			name: "non-empty directory",
+			setup: func(t *testing.T) string {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "file"), []byte("data"), 0600); err != nil {
+					t.Fatalf("failed to create file in directory: %v", err)
+				}
+				return dir
+			},
+			wantEmpty: false,
+		},
+		{
+			name: "non-existent path",
+			setup: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "missing")
+			},
+			wantErr:   os.ErrNotExist,
+			expectErr: true,
+		},
+		{
+			name: "regular file instead of directory",
+			setup: func(t *testing.T) string {
+				filePath := filepath.Join(t.TempDir(), "not-a-dir")
+				if err := os.WriteFile(filePath, []byte("data"), 0600); err != nil {
+					t.Fatalf("failed to create file: %v", err)
+				}
+				return filePath
+			},
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.setup(t)
+			empty, err := IsDirEmpty(path)
+			if tc.expectErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (empty=%v)", empty)
+				}
+				if empty {
+					t.Errorf("expected empty=false on error, got true")
+				}
+				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+					t.Errorf("expected error %v, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if empty != tc.wantEmpty {
+				t.Errorf("expected empty=%t, got %t", tc.wantEmpty, empty)
+			}
 		})
 	}
 }

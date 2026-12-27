@@ -218,5 +218,5 @@ func IsDirEmpty(dir string) (bool, error) {
 	if err == io.EOF {
 		return true, nil
 	}
-	return false, nil
+	return false, err
 }
