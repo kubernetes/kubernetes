@@ -135,7 +135,7 @@ func WithBuiltinTemplateFuncs(tmpl *template.Template) *template.Template {
 				if key, ok := keysAndValues[i].(string); ok {
 					res[key] = keysAndValues[i+1]
 				} else {
-					return nil, fmt.Errorf("key of type %T is not a string as expected", key)
+					return nil, fmt.Errorf("key of type %T is not a string as expected", keysAndValues[i])
 				}
 			}
 

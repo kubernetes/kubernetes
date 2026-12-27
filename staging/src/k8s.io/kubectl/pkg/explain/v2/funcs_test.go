@@ -185,6 +185,24 @@ func TestFuncs(t *testing.T) {
 			Expect:   `{"key1":1,"key2":"val2","key3":{"key1":"val1"}}`,
 		},
 		{
+			Name:     "NonStringKey",
+			FuncName: "dict",
+			Source:   `{{dict 1 "val" | toJson}}`,
+			Error:    `key of type int is not a string as expected`,
+		},
+		{
+			Name:     "NilKey",
+			FuncName: "dict",
+			Source:   `{{dict nil "val" | toJson}}`,
+			Error:    `key of type <nil> is not a string as expected`,
+		},
+		{
+			Name:     "BoolKeySecondPair",
+			FuncName: "dict",
+			Source:   `{{dict "key1" "val1" true "val2" | toJson}}`,
+			Error:    `key of type bool is not a string as expected`,
+		},
+		{
 			Name:     "nil",
 			FuncName: "contains",
 			Source:   `{{contains . "value"}}`,
