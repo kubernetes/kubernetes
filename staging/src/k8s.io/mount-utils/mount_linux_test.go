@@ -114,19 +114,37 @@ func TestFormatProbeStderr(t *testing.T) {
 	}
 }
 
+func TestFormatProbeStderrWithSignature(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "disk")
+	require.NoError(t, os.WriteFile(source, make([]byte, 4096), 0600))
+	fsck := &testexec.FakeCmd{CombinedOutputScript: []testexec.FakeAction{makeFakeOutput("", nil)}}
+	fakeExec := &testexec.FakeExec{ExactOrder: true, CommandScript: []testexec.FakeCommandAction{
+		fakeBlkid(source, func() ([]byte, []byte, error) {
+			return []byte("DEVNAME=" + source + "\nTYPE=ext4\n"), []byte("blkid: unexpected warning\n"), nil
+		}),
+		makeFakeCmd(fsck, "fsck", "-a", source),
+	}}
+	fakeMount := NewFakeMounter(nil)
+	err := NewSafeFormatAndMount(fakeMount, fakeExec).FormatAndMount(source, t.TempDir(), "ext4", nil)
+	require.NoError(t, err)
+	require.Len(t, fakeMount.MountPoints, 1)
+	require.Equal(t, len(fakeExec.CommandScript), fakeExec.CommandCalls)
+}
+
 func TestFormatDeviceChangesDuringProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		initialSize int
 		change      func(string) error
+		wantErr     string
 	}{
-		{"zero capacity", 0, nil},
+		{"zero capacity", 0, nil, "capacity is zero"},
 		{"path replaced", 4096, func(path string) error {
 			if err := os.Rename(path, path+".old"); err != nil {
 				return err
 			}
 			return os.WriteFile(path, make([]byte, 4096), 0600)
-		}},
+		}, "identity changed during probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "disk")
@@ -145,7 +163,7 @@ func TestFormatDeviceChangesDuringProbe(t *testing.T) {
 					return blank()
 				}))
 			}
-			require.Error(t, checkFormatRefused(t, path, exec))
+			require.ErrorContains(t, checkFormatRefused(t, path, exec), tc.wantErr)
 		})
 	}
 }

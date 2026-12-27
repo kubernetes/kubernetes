@@ -19,7 +19,6 @@ limitations under the License.
 package mount
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -572,21 +571,11 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 	options = append(options, "defaults")
 	mountErrorValue := UnknownMountError
 
-	// We need to probe the device before we format, because formatting might be queued via `WithMaxConcurrentFormat`
-	var original os.FileInfo
-	if !readOnly {
-		var err error
-		original, err = os.Stat(source)
-		if err != nil {
-			return NewMountError(GetDiskFormatFailed, "cannot confirm %s is unformatted, initial stat failed: %v", source, err)
-		}
-	}
-
-	probe := probeDiskFormat(mounter.Exec, source)
-	if err := probe.validateForMount(); err != nil {
+	guard, err := newFormatGuard(source, mounter.Exec, readOnly)
+	if err != nil {
 		return NewMountError(GetDiskFormatFailed, "failed to get disk format of disk %s: %v", source, err)
 	}
-	existingFormat := probe.format
+	existingFormat := guard.format
 
 	// Use 'ext4' as the default
 	if len(fstype) == 0 {
@@ -614,7 +603,7 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 		}
 		args = append(formatOptions, args...)
 
-		output, err := mounter.format(source, original, fstype, args)
+		output, err := mounter.format(guard, fstype, args)
 		if err != nil {
 			var mountErr MountError
 			if errors.As(err, &mountErr) && mountErr.Type == GetDiskFormatFailed {
@@ -653,7 +642,7 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 	return nil
 }
 
-func (mounter *SafeFormatAndMount) format(devicePath string, original os.FileInfo, fstype string, args []string) ([]byte, error) {
+func (mounter *SafeFormatAndMount) format(guard *formatGuard, fstype string, args []string) ([]byte, error) {
 	if mounter.formatSem != nil {
 		done := make(chan struct{})
 		defer close(done)
@@ -674,103 +663,15 @@ func (mounter *SafeFormatAndMount) format(devicePath string, original os.FileInf
 	}
 
 	// The device or its contents may have changed while waiting for a slot.
-	if err := mounter.confirmUnformatted(devicePath, original); err != nil {
-		return nil, NewMountError(GetDiskFormatFailed, "cannot confirm %s is unformatted: %v", devicePath, err)
+	if err := guard.confirm(); err != nil {
+		return nil, NewMountError(GetDiskFormatFailed, "cannot confirm %s is unformatted: %v", guard.path, err)
 	}
-	klog.Infof("Disk %q appears to be unformatted, attempting to format as type: %q with options: %v", devicePath, fstype, args)
+	klog.Infof("Disk %q appears to be unformatted, attempting to format as type: %q with options: %v", guard.path, fstype, args)
 	return mounter.Exec.Command("mkfs."+fstype, args...).CombinedOutput()
 }
 
-type diskProbe struct {
-	format string
-	status int
-	output string
-	stderr string
-	err    error
-}
-
-func (probe diskProbe) validateForMount() error {
-	// blkid can exit 2 both when it finds no signature and when it fails
-	// to open the device. In the latter case stderr may be the only clue.
-	if probe.stderr != "" {
-		diagnostic := strings.TrimSuffix(probe.stderr, "\n")
-		if probe.err != nil {
-			return fmt.Errorf("%w (blkid stderr: %q)", probe.err, diagnostic)
-		}
-		return fmt.Errorf("blkid stderr: %q", diagnostic)
-	}
-
-	// if status was anything other than 2 , we should not
-	// consider device as unformatted.
-	if probe.err != nil && probe.status != 2 {
-		return probe.err
-	}
-
-	// For a single device, util-linux blkid -p should
-	// never return output as nonempty with error code of 2
-	if probe.status == 2 && probe.output != "" {
-		return fmt.Errorf("blkid returned output with status 2")
-	}
-	return nil
-}
-
-func probeDiskFormat(exec utilexec.Interface, disk string) diskProbe {
-	args := []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", disk}
-	klog.V(4).Infof("Attempting to determine if disk %q is formatted using blkid with args: (%v)", disk, args)
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("blkid", args...)
-	cmd.SetStdout(&stdout)
-	cmd.SetStderr(&stderr)
-	err := cmd.Run()
-	result := diskProbe{output: stdout.String(), stderr: stderr.String(), err: err}
-	klog.V(4).Infof("Output: %q", result.output)
-	if err != nil {
-		if exit, ok := err.(utilexec.ExitError); ok {
-			result.status = exit.ExitStatus()
-		} else {
-			result.status = -1
-		}
-		return result
-	}
-
-	tags := make(map[string]string)
-	for l := range strings.SplitSeq(result.output, "\n") {
-		if l == "" {
-			continue
-		}
-		key, value, ok := strings.Cut(l, "=")
-		if !ok || strings.Contains(value, "=") || key == "" || value == "" {
-			result.err = fmt.Errorf("blkid returned invalid output")
-			return result
-		}
-		if key != "TYPE" && key != "PTTYPE" && key != "DEVNAME" && !strings.HasPrefix(key, "PART_ENTRY_") {
-			result.err = fmt.Errorf("blkid returned an unexpected tag %q", key)
-			return result
-		}
-		if previous, found := tags[key]; found && previous != value {
-			result.err = fmt.Errorf("blkid returned conflicting %s tags", key)
-			return result
-		}
-		tags[key] = value
-	}
-	if pttype := tags["PTTYPE"]; pttype != "" {
-		klog.V(4).Infof("Disk %s detected partition table type: %s", disk, pttype)
-		result.format = "unknown data, probably partitions"
-	} else {
-		result.format = tags["TYPE"]
-	}
-	return result
-}
-
-func getDiskFormat(exec utilexec.Interface, disk string) (string, error) {
-	probe := probeDiskFormat(exec, disk)
-	if probe.status == 2 {
-		return "", nil
-	}
-	return probe.format, probe.err
-}
-
-// GetDiskFormat uses 'blkid' to see if the given disk is unformatted
+// GetDiskFormat returns the format detected by blkid. An empty string with
+// no error can mean the disk is unformatted, missing, or unavailable.
 func (mounter *SafeFormatAndMount) GetDiskFormat(disk string) (string, error) {
 	return getDiskFormat(mounter.Exec, disk)
 }
