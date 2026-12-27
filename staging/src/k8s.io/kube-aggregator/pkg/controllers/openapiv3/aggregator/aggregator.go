@@ -151,7 +151,28 @@ func getGroupVersionStringFromAPIService(apiService v1.APIService) string {
 	if apiService.Spec.Group == "" && apiService.Spec.Version == "" {
 		return ""
 	}
+	if apiService.Spec.Group == "" {
+		return "api/" + apiService.Spec.Version
+	}
 	return "apis/" + apiService.Spec.Group + "/" + apiService.Spec.Version
+}
+
+// filterDiscoveryToAPIService restricts an APIService's OpenAPI v3 discovery
+// document to its own group-version path so shared paths (e.g. "apis",
+// "version") advertised by extension API servers do not collide across
+// APIServices. Local delegates have empty Group and Version and stay unfiltered.
+func filterDiscoveryToAPIService(discovery *handler3.OpenAPIV3Discovery, apiService v1.APIService) *handler3.OpenAPIV3Discovery {
+	gvPath := getGroupVersionStringFromAPIService(apiService)
+	if gvPath == "" || discovery == nil {
+		return discovery
+	}
+	filtered := &handler3.OpenAPIV3Discovery{
+		Paths: make(map[string]handler3.OpenAPIV3DiscoveryGroupVersion),
+	}
+	if entry, ok := discovery.Paths[gvPath]; ok {
+		filtered.Paths[gvPath] = entry
+	}
+	return filtered
 }
 
 // UpdateAPIServiceSpec updates all the OpenAPI v3 specs that the APIService serves.
@@ -176,7 +197,7 @@ func (s *specProxier) updateAPIServiceSpecLocked(apiServiceName string) error {
 		if httpStatus == http.StatusNotFound {
 			apiService.isLegacyAPIService = true
 		} else {
-			s.apiServiceInfo[apiServiceName].discovery = gv
+			s.apiServiceInfo[apiServiceName].discovery = filterDiscoveryToAPIService(gv, apiService.apiService)
 			return nil
 		}
 	}

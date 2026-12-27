@@ -297,14 +297,222 @@ apiserver_request_total{code="200",component="",dry_run="",group="",resource="",
 
 }
 
+type testDelegateTarget struct {
+	genericapiserver.DelegationTarget
+	handler http.Handler
+}
+
+func (d testDelegateTarget) UnprotectedHandler() http.Handler {
+	return d.handler
+}
+
+type testMultiPathV3Handler struct {
+	discovery *handler3.OpenAPIV3Discovery
+	specs     map[string][]byte
+}
+
+func (h testMultiPathV3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/openapi/v3" {
+		j, _ := json.Marshal(h.discovery)
+		w.Write(j)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/openapi/v3/") {
+		gvPath := strings.TrimPrefix(r.URL.Path, "/openapi/v3/")
+		if spec, ok := h.specs[gvPath]; ok {
+			w.Write(spec)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func TestV3APIServiceDiscoveryFiltering(t *testing.T) {
+	localSpecAPIs := []byte(`{"openapi":"3.0.0","info":{"title":"Kubernetes","version":"unversioned"}}`)
+	localSpecVersion := []byte(`{"openapi":"3.0.0","info":{"title":"Kubernetes","version":"v1.36.0"}}`)
+	localSpecCoreV1 := []byte(`{"openapi":"3.0.0","info":{"title":"Kubernetes Core","version":"v1"}}`)
+	delegate := testDelegateTarget{
+		DelegationTarget: genericapiserver.NewEmptyDelegate(),
+		handler: testMultiPathV3Handler{
+			discovery: &handler3.OpenAPIV3Discovery{
+				Paths: map[string]handler3.OpenAPIV3DiscoveryGroupVersion{
+					"apis":    {ServerRelativeURL: "/openapi/v3/apis?hash=local-apis"},
+					"version": {ServerRelativeURL: "/openapi/v3/version?hash=local-version"},
+					"api/v1":  {ServerRelativeURL: "/openapi/v3/api/v1?hash=local-core"},
+				},
+			},
+			specs: map[string][]byte{
+				"apis":    localSpecAPIs,
+				"version": localSpecVersion,
+				"api/v1":  localSpecCoreV1,
+			},
+		},
+	}
+
+	pathHandler := mux.NewPathRecorderMux("aggregator_test")
+	var serveHandler http.Handler = pathHandler
+	specProxier, err := BuildAndRegisterAggregator(Downloader{}, delegate, nil, nil, pathHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	metricsSpec := []byte(`{"openapi":"3.0.0","info":{"title":"Kubernetes metrics-server","version":"v0.7.1"}}`)
+	metricsHandler := testMultiPathV3Handler{
+		discovery: &handler3.OpenAPIV3Discovery{
+			Paths: map[string]handler3.OpenAPIV3DiscoveryGroupVersion{
+				"apis":                        {ServerRelativeURL: "/openapi/v3/apis?hash=metrics-apis"},
+				"version":                     {ServerRelativeURL: "/openapi/v3/version?hash=metrics-version"},
+				"apis/metrics.k8s.io/v1beta1": {ServerRelativeURL: "/openapi/v3/apis/metrics.k8s.io/v1beta1?hash=metrics"},
+				"apis/extra.example.com/v1":   {ServerRelativeURL: "/openapi/v3/apis/extra.example.com/v1?hash=extra"},
+			},
+		},
+		specs: map[string][]byte{
+			"apis":                        metricsSpec,
+			"version":                     metricsSpec,
+			"apis/metrics.k8s.io/v1beta1": metricsSpec,
+			"apis/extra.example.com/v1":   metricsSpec,
+		},
+	}
+	metricsAPIService := &v1.APIService{
+		Spec: v1.APIServiceSpec{
+			Group:   "metrics.k8s.io",
+			Version: "v1beta1",
+			Service: &v1.ServiceReference{Name: "metrics-server", Namespace: "kube-system"},
+		},
+	}
+	metricsAPIService.Name = "v1beta1.metrics.k8s.io"
+	specProxier.AddUpdateAPIService(metricsHandler, metricsAPIService)
+	if err := specProxier.UpdateAPIServiceSpec(metricsAPIService.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	missingHandler := testMultiPathV3Handler{
+		discovery: &handler3.OpenAPIV3Discovery{
+			Paths: map[string]handler3.OpenAPIV3DiscoveryGroupVersion{
+				"apis":    {ServerRelativeURL: "/openapi/v3/apis?hash=missing-apis"},
+				"version": {ServerRelativeURL: "/openapi/v3/version?hash=missing-version"},
+			},
+		},
+		specs: map[string][]byte{
+			"apis":    []byte(`{"openapi":"3.0.0","info":{"title":"wrong"}}`),
+			"version": []byte(`{"openapi":"3.0.0","info":{"title":"wrong"}}`),
+		},
+	}
+	missingAPIService := &v1.APIService{
+		Spec: v1.APIServiceSpec{
+			Group:   "missing.example.com",
+			Version: "v1",
+			Service: &v1.ServiceReference{Name: "missing", Namespace: "default"},
+		},
+	}
+	missingAPIService.Name = "v1.missing.example.com"
+	specProxier.AddUpdateAPIService(missingHandler, missingAPIService)
+	if err := specProxier.UpdateAPIServiceSpec(missingAPIService.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeat across multiple iterations to catch nondeterministic Go map iteration order.
+	for i := 0; i < 25; i++ {
+		data := sendReq(t, serveHandler, "/openapi/v3")
+		var discovery handler3.OpenAPIV3Discovery
+		if err := json.Unmarshal(data, &discovery); err != nil {
+			t.Fatal(err)
+		}
+
+		expectedDiscovery := map[string]string{
+			"apis":                        "/openapi/v3/apis?hash=local-apis",
+			"version":                     "/openapi/v3/version?hash=local-version",
+			"api/v1":                      "/openapi/v3/api/v1?hash=local-core",
+			"apis/metrics.k8s.io/v1beta1": "/openapi/v3/apis/metrics.k8s.io/v1beta1?hash=metrics",
+		}
+		for gvPath, expectedURL := range expectedDiscovery {
+			got, ok := discovery.Paths[gvPath]
+			if !ok {
+				t.Fatalf("iteration %d: expected %q in discovery paths", i, gvPath)
+			}
+			if got.ServerRelativeURL != expectedURL {
+				t.Fatalf("iteration %d: discovery[%q] = %q, want %q", i, gvPath, got.ServerRelativeURL, expectedURL)
+			}
+		}
+		for _, unexpected := range []string{"apis/extra.example.com/v1", "apis/missing.example.com/v1"} {
+			if _, ok := discovery.Paths[unexpected]; ok {
+				t.Fatalf("iteration %d: unexpected path %q in discovery", i, unexpected)
+			}
+		}
+
+		specTests := []struct {
+			path     string
+			wantCode int
+			wantBody []byte
+		}{
+			{"/openapi/v3/apis", http.StatusOK, localSpecAPIs},
+			{"/openapi/v3/version", http.StatusOK, localSpecVersion},
+			{"/openapi/v3/api/v1", http.StatusOK, localSpecCoreV1},
+			{"/openapi/v3/apis/metrics.k8s.io/v1beta1", http.StatusOK, metricsSpec},
+			{"/openapi/v3/apis/extra.example.com/v1", http.StatusNotFound, nil},
+			{"/openapi/v3/apis/missing.example.com/v1", http.StatusNotFound, nil},
+		}
+		for _, tc := range specTests {
+			code, body := sendReqWithStatus(t, serveHandler, tc.path)
+			if code != tc.wantCode {
+				t.Fatalf("iteration %d: GET %s status = %d, want %d", i, tc.path, code, tc.wantCode)
+			}
+			if tc.wantBody != nil && !bytes.Equal(body, tc.wantBody) {
+				t.Fatalf("iteration %d: GET %s body = %s, want %s", i, tc.path, body, tc.wantBody)
+			}
+		}
+	}
+}
+
+func TestGetGroupVersionStringFromAPIService(t *testing.T) {
+	tests := []struct {
+		name       string
+		apiService v1.APIService
+		want       string
+	}{
+		{
+			name:       "empty group and version",
+			apiService: v1.APIService{},
+			want:       "",
+		},
+		{
+			name: "core group",
+			apiService: v1.APIService{
+				Spec: v1.APIServiceSpec{Version: "v1"},
+			},
+			want: "api/v1",
+		},
+		{
+			name: "named group",
+			apiService: v1.APIService{
+				Spec: v1.APIServiceSpec{Group: "metrics.k8s.io", Version: "v1beta1"},
+			},
+			want: "apis/metrics.k8s.io/v1beta1",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := getGroupVersionStringFromAPIService(tc.apiService); got != tc.want {
+				t.Errorf("getGroupVersionStringFromAPIService() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func sendReq(t *testing.T, handler http.Handler, path string) []byte {
+	_, body := sendReqWithStatus(t, handler, path)
+	return body
+}
+
+func sendReqWithStatus(t *testing.T, handler http.Handler, path string) (int, []byte) {
+	t.Helper()
 	req, err := http.NewRequest("GET", path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writer := responsewriter.NewInMemoryResponseWriter()
 	handler.ServeHTTP(writer, req)
-	return writer.Data()
+	return writer.RespCode(), writer.Data()
 }
 
 func getTestAPIServiceOpenAPIDefinitions(_ openapicommon.ReferenceCallback) map[string]openapicommon.OpenAPIDefinition {
