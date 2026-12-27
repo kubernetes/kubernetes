@@ -17,6 +17,7 @@ limitations under the License.
 package set
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -856,4 +857,170 @@ func TestSetEnvDoubleStdinUsage(t *testing.T) {
 	assert.NoError(t, err)
 	err = opts.RunEnv()
 	assert.ErrorIs(t, err, resource.StdinMultiUseError)
+}
+
+// patchEnvOps lists the environment changes a strategic merge patch makes, as
+// "<verb> <name>[=<value>]" strings.
+func patchEnvOps(t *testing.T, patch string) []string {
+	t.Helper()
+
+	var body struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Env []struct {
+							Name  string  `json:"name"`
+							Value *string `json:"value"`
+							Patch string  `json:"$patch"`
+						} `json:"env"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(patch), &body); err != nil {
+		t.Fatalf("unable to decode patch %s: %v", patch, err)
+	}
+
+	var ops []string
+	for _, c := range body.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			switch {
+			case e.Patch == "delete":
+				ops = append(ops, "delete "+e.Name)
+			case e.Value != nil:
+				ops = append(ops, fmt.Sprintf("set %s=%s", e.Name, *e.Value))
+			default:
+				ops = append(ops, "touch "+e.Name)
+			}
+		}
+	}
+	return ops
+}
+
+func TestSetEnvPrefixOnRemovals(t *testing.T) {
+	tests := []struct {
+		name        string
+		existingEnv []corev1.EnvVar
+		// prefix holds what --prefix puts on the options. envArgs holds the
+		// variable arguments, which go through the same parse path whether they
+		// are passed with -e or positionally.
+		prefix  string
+		envArgs []string
+		// expected lists the environment changes the patch must contain.
+		expected []string
+	}{
+		{
+			name: "prefix applies to a removed variable",
+			existingEnv: []corev1.EnvVar{
+				{Name: "PRE_FOO", Value: "9"},
+				{Name: "FOO", Value: "1"},
+			},
+			prefix:   "PRE_",
+			envArgs:  []string{"FOO-"},
+			expected: []string{"delete PRE_FOO"},
+		},
+		{
+			name: "prefix applies to a set and a remove in the same call",
+			existingEnv: []corev1.EnvVar{
+				{Name: "PRE_FOO", Value: "1"},
+				{Name: "PRE_BAR", Value: "2"},
+			},
+			prefix:   "PRE_",
+			envArgs:  []string{"FOO-", "BAR=3"},
+			expected: []string{"delete PRE_FOO", "set PRE_BAR=3"},
+		},
+		{
+			name: "without a prefix the named variable is removed",
+			existingEnv: []corev1.EnvVar{
+				{Name: "FOO", Value: "1"},
+				{Name: "PRE_FOO", Value: "9"},
+			},
+			envArgs:  []string{"FOO-"},
+			expected: []string{"delete FOO"},
+		},
+		{
+			name: "prefix still applies to a set",
+			existingEnv: []corev1.EnvVar{
+				{Name: "PRE_FOO", Value: "1"},
+			},
+			prefix:   "PRE_",
+			envArgs:  []string{"FOO=9"},
+			expected: []string{"set PRE_FOO=9"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "nginx"},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name:  "nginx",
+									Image: "nginx",
+									Env:   tt.existingEnv,
+								},
+							},
+						},
+					},
+				},
+			}
+			path := "/namespaces/test/deployments/nginx"
+
+			var patches []string
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			defer tf.Cleanup()
+
+			tf.Client = &fake.RESTClient{
+				GroupVersion:         appsv1.SchemeGroupVersion,
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					switch p, m := req.URL.Path, req.Method; {
+					case p == path && m == http.MethodGet:
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(deployment)}, nil
+					case p == path && m == http.MethodPatch:
+						stream, err := req.GetBody()
+						if err != nil {
+							return nil, err
+						}
+						body, err := io.ReadAll(stream)
+						if err != nil {
+							return nil, err
+						}
+						patches = append(patches, string(body))
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(deployment)}, nil
+					default:
+						t.Errorf("unexpected request: %s %#v", req.Method, req.URL)
+						return nil, fmt.Errorf("unexpected request")
+					}
+				}),
+			}
+
+			streams := genericiooptions.NewTestIOStreamsDiscard()
+			opts := NewEnvOptions(streams)
+			opts.PrintFlags = genericclioptions.NewPrintFlags("").WithDefaultOutput("yaml").WithTypeSetter(scheme.Scheme)
+			opts.Prefix = tt.prefix
+
+			args := append([]string{"deployment", "nginx"}, tt.envArgs...)
+			if err := opts.Complete(tf, NewCmdEnv(tf, streams), args); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := opts.Validate(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err := opts.RunEnv(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(patches) != 1 {
+				t.Fatalf("expected 1 patch, got %d: %v", len(patches), patches)
+			}
+			ops := patchEnvOps(t, patches[0])
+			assert.ElementsMatch(t, tt.expected, ops, "patch: %s", patches[0])
+		})
+	}
 }
