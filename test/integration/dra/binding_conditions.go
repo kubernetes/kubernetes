@@ -49,6 +49,7 @@ var (
 func testDeviceBindingConditions(tCtx ktesting.TContext, enabled bool) {
 	tCtx.Run("BasicFlow", func(tCtx ktesting.TContext) { testDeviceBindingConditionsBasicFlow(tCtx, enabled) })
 	if enabled {
+		tCtx.Run("AllocatedWithoutTimestamp", func(tCtx ktesting.TContext) { testDeviceBindingConditionsAllocatedWithoutTimestamp(tCtx) })
 		tCtx.Run("FailureTaints", func(tCtx ktesting.TContext) { testDeviceBindingFailureConditionsReschedule(tCtx, true) })
 		tCtx.Run("FailureRemove", func(tCtx ktesting.TContext) { testDeviceBindingFailureConditionsReschedule(tCtx, false) })
 		tCtx.Run("TimeoutReached", func(tCtx ktesting.TContext) { testDeviceBindingConditionsTimeoutReached(tCtx) })
@@ -226,6 +227,65 @@ func testDeviceBindingConditionsBasicFlow(tCtx ktesting.TContext, enabled bool) 
 	})
 	tCtx.ExpectNoError(err, "add binding condition to second claim")
 	waitForPodScheduled(tCtx, namespace, pod.Name)
+}
+
+// testDeviceBindingConditionsAllocatedWithoutTimestamp verifies that a pod can use a claim
+// which was allocated without a time stamp, for example while the feature was off.
+// The allocation cannot be modified anymore, so the scheduler must not add one.
+func testDeviceBindingConditionsAllocatedWithoutTimestamp(tCtx ktesting.TContext) {
+	tCtx.Parallel()
+
+	namespace := createTestNamespace(tCtx, nil)
+	class, driverName := createTestClass(tCtx, namespace)
+	slice := &resourceapi.ResourceSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: namespace + "-",
+		},
+		Spec: resourceapi.ResourceSliceSpec{
+			NodeName: &nodeName,
+			Pool: resourceapi.ResourcePool{
+				Name:               poolWithoutBinding,
+				ResourceSliceCount: 1,
+			},
+			Driver:  driverName,
+			Devices: []resourceapi.Device{{Name: "without-binding"}},
+		},
+	}
+	_, err := tCtx.Client().ResourceV1().ResourceSlices().Create(tCtx, slice, metav1.CreateOptions{FieldValidation: "Strict"})
+	tCtx.ExpectNoError(err, "create slice")
+
+	allocatedClaim := createClaim(tCtx, namespace, "", class, claim)
+	allocatedClaim.Finalizers = append(allocatedClaim.Finalizers, resourceapi.Finalizer)
+	allocatedClaim, err = tCtx.Client().ResourceV1().ResourceClaims(namespace).Update(tCtx, allocatedClaim, metav1.UpdateOptions{})
+	tCtx.ExpectNoError(err, "add finalizer")
+	allocatedClaim.Status.Allocation = &resourceapi.AllocationResult{
+		Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{{
+				Request: allocatedClaim.Spec.Devices.Requests[0].Name,
+				Driver:  driverName,
+				Pool:    poolWithoutBinding,
+				Device:  "without-binding",
+			}},
+		},
+		NodeSelector: &v1.NodeSelector{
+			NodeSelectorTerms: []v1.NodeSelectorTerm{{
+				MatchFields: []v1.NodeSelectorRequirement{{Key: "metadata.name", Operator: v1.NodeSelectorOpIn, Values: []string{nodeName}}},
+			}},
+		},
+	}
+	allocatedClaim, err = tCtx.Client().ResourceV1().ResourceClaims(namespace).UpdateStatus(tCtx, allocatedClaim, metav1.UpdateOptions{})
+	tCtx.ExpectNoError(err, "allocate claim without time stamp")
+
+	startScheduler(tCtx)
+	pod := createPod(tCtx, namespace, "", podWithClaimName, allocatedClaim)
+	waitForPodScheduled(tCtx, namespace, pod.Name)
+	waitForClaim(tCtx, namespace, allocatedClaim.Name, schedulingTimeout,
+		gomega.And(
+			gomega.HaveField("Status.ReservedFor", gomega.ContainElement(gomega.HaveField("Name", pod.Name))),
+			gomega.HaveField("Status.Allocation.AllocationTimestamp", gomega.BeNil()),
+		),
+		"claim should be reserved for the pod and still have no time stamp",
+	)
 }
 
 // testBindingFailureReschedule verifies scheduling behavior when device preparation fails on a node.
