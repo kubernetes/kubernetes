@@ -1536,6 +1536,12 @@ func testEventHandlers(tCtx ktesting.TContext) {
 
 	extendedResourceClaimKey := claimKeyPrefix + testNamespace + "/" + extendedResourceClaimName
 
+	// Same name, different UID: a relist turns delete + create into an update.
+	recreatedPod := testPodWithResource.DeepCopy()
+	recreatedPod.UID += "-new"
+	recreatedPodGroup := testPodGroupWithResource.DeepCopy()
+	recreatedPodGroup.UID += "-new"
+
 	tests := map[string]struct {
 		featureCombinations []controllerFeatures
 		initialObjects      []runtime.Object
@@ -1712,6 +1718,15 @@ func testEventHandlers(tCtx ktesting.TContext) {
 				otherNamespace + "/" + templateName,
 			},
 		},
+		"recreated-pod": {
+			initialObjects: []runtime.Object{testPodWithNodeName},
+			updateObjects:  []object{recreatedPod},
+			// The claim of the old pod and the new pod.
+			expectedKeys: []string{templatedTestClaimKey, testPodKey},
+			expectedIndexedPodsByResourceClaimTemplate: []string{
+				testNamespace + "/" + templateName,
+			},
+		},
 		"pod-without-resource-claims": {
 			createObjects: []object{testPod},
 			expectedKeys:  []string{},
@@ -1764,6 +1779,13 @@ func testEventHandlers(tCtx ktesting.TContext) {
 			expectedMetrics: map[controllermetrics.NumResourceClaimLabels]float64{
 				{Allocated: "false", AdminAccess: "false"}: 1,
 			},
+		},
+		"recreated-podgroup": {
+			featureCombinations: workloadResourceClaimsEnabled,
+			initialObjects:      []runtime.Object{testPodGroupWithResourceInStatus},
+			updateObjects:       []object{recreatedPodGroup},
+			// The claim of the old PodGroup and the new PodGroup.
+			expectedKeys: []string{testClaimKey, testPodGroupKey},
 		},
 		"new-template-for-podgroup": {
 			featureCombinations: workloadResourceClaimsEnabled,

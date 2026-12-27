@@ -254,6 +254,13 @@ func newControllerWithFeatures(
 			ec.enqueuePod(logger, obj, false)
 		},
 		UpdateFunc: func(old, updated any) {
+			// A relist can merge the deletion of a pod and the creation
+			// of another pod with the same name into one update.
+			oldPod, ok1 := old.(*v1.Pod)
+			newPod, ok2 := updated.(*v1.Pod)
+			if ok1 && ok2 && oldPod.UID != newPod.UID {
+				ec.enqueuePod(logger, old, true)
+			}
 			ec.enqueuePod(logger, updated, false)
 		},
 		DeleteFunc: func(obj any) {
@@ -316,6 +323,12 @@ func newControllerWithFeatures(
 			},
 			UpdateFunc: func(old, updated any) {
 				logger.V(6).Info("Updated PodGroup", "podGroupDump", updated)
+				// A relist can also merge a PodGroup deletion and creation.
+				oldPodGroup, ok1 := old.(*schedulingapi.PodGroup)
+				newPodGroup, ok2 := updated.(*schedulingapi.PodGroup)
+				if ok1 && ok2 && oldPodGroup.UID != newPodGroup.UID {
+					ec.enqueuePodGroup(logger, old, true)
+				}
 				ec.enqueuePodGroup(logger, updated, false)
 			},
 			DeleteFunc: func(obj any) {
