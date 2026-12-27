@@ -319,6 +319,9 @@ func handleConfigMapFromFileSources(configMap *corev1.ConfigMap, fileSources []s
 			for _, item := range fileList {
 				itemPath := filepath.Join(filePath, item.Name())
 				if item.Type().IsRegular() {
+					if len(validation.IsConfigMapKey(item.Name())) != 0 {
+						continue
+					}
 					keyName = item.Name()
 					err = addKeyFromFileToConfigMap(configMap, keyName, itemPath)
 					if err != nil {

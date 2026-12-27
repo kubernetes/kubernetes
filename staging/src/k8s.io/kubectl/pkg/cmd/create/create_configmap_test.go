@@ -18,6 +18,7 @@ package create
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -457,6 +458,16 @@ func TestCreateConfigMap(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigMapFromFileDirectorySkipsInvalidKeys(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "good"), []byte("ok"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bad key"), []byte("bad"), 0600))
+
+	configMap := &corev1.ConfigMap{Data: map[string]string{}, BinaryData: map[string][]byte{}}
+	require.NoError(t, handleConfigMapFromFileSources(configMap, []string{dir}))
+	require.Equal(t, map[string]string{"good": "ok"}, configMap.Data)
 }
 
 func setupEnvFile(lines [][]string) func(*testing.T, *ConfigMapOptions) func() {

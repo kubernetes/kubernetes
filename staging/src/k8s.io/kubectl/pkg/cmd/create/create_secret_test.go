@@ -18,6 +18,7 @@ package create
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -532,6 +533,16 @@ func TestCreateSecretGeneric(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSecretFromFileDirectorySkipsInvalidKeys(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "good"), []byte("ok"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bad key"), []byte("bad"), 0600))
+
+	secret := &corev1.Secret{Data: map[string][]byte{}}
+	require.NoError(t, handleSecretFromFileSources(secret, []string{dir}))
+	require.Equal(t, map[string][]byte{"good": []byte("ok")}, secret.Data)
 }
 
 func setupSecretEnvFile(lines [][]string) func(*testing.T, *CreateSecretOptions) func() {
