@@ -114,3 +114,9 @@ func TestDecodeEmptyPreference(t *testing.T) {
 	require.NoError(t, err, "unexpected error")
 	require.Nil(t, actual, "unexpected preferences")
 }
+
+func TestLoadEmptyPreference(t *testing.T) {
+	actual, err := LoadPreference(filepath.Join("..", "..", "testdata", "kuberc", "empty.kuberc"))
+	require.NoError(t, err, "unexpected error")
+	require.Nil(t, actual, "unexpected preferences")
+}

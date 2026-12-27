@@ -23,6 +23,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
@@ -136,6 +137,15 @@ func (o *ViewOptions) Run() error {
 		pref = kuberc.CreateDefaultPreference()
 		if err := kuberc.SavePreference(pref, o.KubeRCFile, o.Out); err != nil {
 			return err
+		}
+	}
+
+	if pref == nil {
+		pref = &v1.Preference{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: v1.SchemeGroupVersion.String(),
+				Kind:       "Preference",
+			},
 		}
 	}
 

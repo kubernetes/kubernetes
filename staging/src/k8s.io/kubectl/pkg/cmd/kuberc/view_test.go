@@ -147,6 +147,34 @@ kind: Preference
 		}
 	})
 
+	t.Run("existing empty kuberc file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		kubercPath := filepath.Join(tmpDir, "kuberc")
+		if err := os.WriteFile(kubercPath, nil, 0644); err != nil {
+			t.Fatalf("failed to write empty kuberc file: %v", err)
+		}
+
+		streams, _, out, _ := genericiooptions.NewTestIOStreams()
+		o := &ViewOptions{
+			KubeRCFile: kubercPath,
+			PrintFlags: genericclioptions.NewPrintFlags("").WithDefaultOutput("yaml"),
+			IOStreams:  streams,
+		}
+
+		if err := o.Run(); err != nil {
+			t.Fatalf("Run() unexpected error = %v", err)
+		}
+
+		expectedOutput := `aliases: []
+apiVersion: kubectl.config.k8s.io/v1
+defaults: []
+kind: Preference
+`
+		if diff := cmp.Diff(expectedOutput, out.String()); diff != "" {
+			t.Errorf("output mismatch (-expected +got):\n%s", diff)
+		}
+	})
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tmpDir, err := os.MkdirTemp("", "kuberc-test-")

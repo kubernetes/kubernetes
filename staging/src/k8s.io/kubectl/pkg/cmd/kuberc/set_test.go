@@ -442,6 +442,61 @@ defaults:
 			}
 		})
 	}
+
+	t.Run("existing empty kuberc file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		kubercPath := filepath.Join(tmpDir, "kuberc")
+		if err := os.WriteFile(kubercPath, nil, 0644); err != nil {
+			t.Fatalf("failed to write empty kuberc file: %v", err)
+		}
+
+		streams, _, out, _ := genericiooptions.NewTestIOStreams()
+		o := SetOptions{
+			KubeRCFile: kubercPath,
+			Section:    sectionDefaults,
+			Command:    "get",
+			Options:    []string{"output=wide"},
+			IOStreams:  streams,
+		}
+
+		if err := o.Run(); err != nil {
+			t.Fatalf("Run() unexpected error = %v", err)
+		}
+
+		data, err := os.ReadFile(kubercPath)
+		if err != nil {
+			t.Fatalf("failed to read written kuberc file: %v", err)
+		}
+
+		var actualPref v1.Preference
+		if err := yaml.Unmarshal(data, &actualPref); err != nil {
+			t.Fatalf("failed to unmarshal actual output: %v", err)
+		}
+
+		expectedPref := &v1.Preference{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: "kubectl.config.k8s.io/v1",
+				Kind:       "Preference",
+			},
+			Defaults: []v1.CommandDefaults{
+				{
+					Command: "get",
+					Options: []v1.CommandOptionDefault{
+						{
+							Name:    "output",
+							Default: "wide",
+						},
+					},
+				},
+			},
+		}
+		if diff := cmp.Diff(expectedPref, &actualPref); diff != "" {
+			t.Errorf("Run() output mismatch (-expected +got):\n%s", diff)
+		}
+		if !strings.Contains(out.String(), "Updated") {
+			t.Errorf("expected output to contain 'Updated', got: %s", out.String())
+		}
+	})
 }
 
 func TestSetOptions_Run_Aliases(t *testing.T) {

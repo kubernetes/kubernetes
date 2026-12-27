@@ -116,6 +116,9 @@ func LoadPreference(kubercFile string) (*v1.Preference, error) {
 	if err != nil {
 		return nil, err
 	}
+	if internal == nil {
+		return nil, nil
+	}
 	prefs, err := scheme.Scheme.ConvertToVersion(internal, v1.SchemeGroupVersion)
 	if err != nil {
 		return nil, fmt.Errorf("error converting Preferences to v1.Preferences: %w", err)
