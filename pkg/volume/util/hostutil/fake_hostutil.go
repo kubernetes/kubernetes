@@ -93,6 +93,11 @@ func (hu *FakeHostUtil) PathExists(pathname string) (bool, error) {
 	return false, nil
 }
 
+// PathExistsNoFollow checks if pathname exists.
+func (hu *FakeHostUtil) PathExistsNoFollow(pathname string) (bool, error) {
+	return hu.PathExists(pathname)
+}
+
 // EvalHostSymlinks returns the path name after evaluating symlinks.
 // No-op for testing
 func (hu *FakeHostUtil) EvalHostSymlinks(pathname string) (string, error) {

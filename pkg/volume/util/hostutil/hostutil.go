@@ -58,6 +58,10 @@ type HostUtils interface {
 	// PathExists tests if the given path already exists
 	// Error is returned on any other error than "file not found".
 	PathExists(pathname string) (bool, error)
+	// PathExistsNoFollow tests if the given path already exists without
+	// following the final symlink. Error is returned on any other error
+	// than "file not found".
+	PathExistsNoFollow(pathname string) (bool, error)
 	// EvalHostSymlinks returns the path name after evaluating symlinks.
 	EvalHostSymlinks(pathname string) (string, error)
 	// GetOwner returns the integer ID for the user and group of the given path

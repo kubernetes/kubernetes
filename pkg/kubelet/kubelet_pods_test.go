@@ -10871,6 +10871,107 @@ func TestRecordPodLevelResourcesAdmission(t *testing.T) {
 	}
 }
 
+// subPathProbeHostUtil lets a test separate a follow-symlink existence check
+// from a check that only looks at the path itself.
+type subPathProbeHostUtil struct {
+	*hostutil.FakeHostUtil
+	followErr      error
+	noFollowExists bool
+	noFollowErr    error
+}
+
+func (hu *subPathProbeHostUtil) PathExists(pathname string) (bool, error) {
+	if hu.followErr != nil {
+		return false, hu.followErr
+	}
+	return hu.FakeHostUtil.PathExists(pathname)
+}
+
+func (hu *subPathProbeHostUtil) PathExistsNoFollow(pathname string) (bool, error) {
+	if hu.noFollowErr != nil {
+		return false, hu.noFollowErr
+	}
+	return hu.noFollowExists, nil
+}
+
+func (hu *subPathProbeHostUtil) GetMode(pathname string) (os.FileMode, error) {
+	return 0755, nil
+}
+
+type countingSubpath struct {
+	trackingSubpath
+	makeDirCalls int
+}
+
+func (cs *countingSubpath) SafeMakeDir(pathname string, base string, perm os.FileMode) error {
+	cs.makeDirCalls++
+	return cs.trackingSubpath.SafeMakeDir(pathname, base, perm)
+}
+
+func TestMakeMountsSubPathSymlinkExists(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+
+	podDir := t.TempDir()
+	volPath := filepath.Join(podDir, "volumes", "projected")
+	require.NoError(t, os.MkdirAll(volPath, 0755))
+	subPath := filepath.Join(volPath, "ca.crt")
+
+	tests := []struct {
+		name             string
+		hu               *subPathProbeHostUtil
+		wantMakeDirCalls int
+	}{
+		{
+			name: "symlink exists even when following it is denied",
+			hu: &subPathProbeHostUtil{
+				FakeHostUtil:   hostutil.NewFakeHostUtil(nil),
+				followErr:      os.ErrPermission,
+				noFollowExists: true,
+			},
+		},
+		{
+			name: "missing subPath is created",
+			hu: &subPathProbeHostUtil{
+				FakeHostUtil:   hostutil.NewFakeHostUtil(nil),
+				noFollowExists: false,
+			},
+			wantMakeDirCalls: 1,
+		},
+		{
+			name: "existence check error skips create",
+			hu: &subPathProbeHostUtil{
+				FakeHostUtil: hostutil.NewFakeHostUtil(nil),
+				noFollowErr:  os.ErrPermission,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			subpather := &countingSubpath{}
+			container := v1.Container{
+				VolumeMounts: []v1.VolumeMount{
+					{MountPath: "/var/run/secrets/ca.crt", Name: "projected", SubPath: "ca.crt"},
+				},
+			}
+			podVolumes := kubecontainer.VolumeMap{
+				"projected": kubecontainer.VolumeInfo{Mounter: &stubVolume{path: volPath}},
+			}
+			pod := v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "test-pod-uid"},
+			}
+
+			_, _, err := makeMounts(logger, &pod, podDir, &container, "fakepod", "", []string{""}, podVolumes, tc.hu, subpather, nil, false, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMakeDirCalls, subpather.makeDirCalls)
+			if tc.wantMakeDirCalls == 0 {
+				_, statErr := os.Lstat(subPath)
+				require.Error(t, statErr)
+			}
+		})
+	}
+}
+
 func TestMakeMountsBindMountOptions(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 

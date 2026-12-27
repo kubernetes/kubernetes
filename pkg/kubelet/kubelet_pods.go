@@ -396,8 +396,11 @@ func makeMounts(logger klog.Logger, pod *v1.Pod, podDir string, container *v1.Co
 				volumePath := hostPath
 				hostPath = filepath.Join(volumePath, subPath)
 
-				if subPathExists, err := hu.PathExists(hostPath); err != nil {
-					logger.Error(nil, "Could not determine if subPath exists, will not attempt to change its permissions", "path", hostPath)
+				// Check the subPath itself rather than its symlink target.
+				// Projected volume files are symlinks owned by the pod user, and
+				// fs.protected_symlinks makes a root stat of those links fail.
+				if subPathExists, err := hu.PathExistsNoFollow(hostPath); err != nil {
+					logger.Error(err, "Could not determine if subPath exists, will not attempt to change its permissions", "path", hostPath)
 				} else if !subPathExists {
 					// Create the sub path now because if it's auto-created later when referenced, it may have an
 					// incorrect ownership and mode. For example, the sub path directory must have at least g+rwx

@@ -24,6 +24,38 @@ import (
 	"testing"
 )
 
+func TestPathExistsNoFollowSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	if err := os.WriteFile(target, []byte("ok"), 0644); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("remove target: %v", err)
+	}
+
+	hu := NewHostUtil()
+	exists, err := hu.PathExists(link)
+	if err != nil {
+		t.Fatalf("PathExists returned error: %v", err)
+	}
+	if exists {
+		t.Fatalf("PathExists(%q) = true, want false for a dangling symlink", link)
+	}
+
+	exists, err = hu.PathExistsNoFollow(link)
+	if err != nil {
+		t.Fatalf("PathExistsNoFollow returned error: %v", err)
+	}
+	if !exists {
+		t.Fatalf("PathExistsNoFollow(%q) = false, want true for the symlink itself", link)
+	}
+}
+
 func TestIsSharedSuccess(t *testing.T) {
 	successMountInfo :=
 		`62 0 253:0 / / rw,relatime shared:1 - ext4 /dev/mapper/ssd-root rw,seclabel,data=ordered

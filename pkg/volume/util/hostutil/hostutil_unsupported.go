@@ -77,6 +77,11 @@ func (hu *HostUtil) PathExists(pathname string) (bool, error) {
 	return true, errUnsupported
 }
 
+// PathExistsNoFollow always returns an error on unsupported platforms
+func (hu *HostUtil) PathExistsNoFollow(pathname string) (bool, error) {
+	return true, errUnsupported
+}
+
 // EvalHostSymlinks always returns an error on unsupported platforms
 func (hu *HostUtil) EvalHostSymlinks(pathname string) (string, error) {
 	return "", errUnsupported
