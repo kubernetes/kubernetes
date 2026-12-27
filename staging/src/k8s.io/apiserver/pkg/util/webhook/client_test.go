@@ -55,28 +55,28 @@ func TestWebhookClientConfig(t *testing.T) {
 			url:              "https://webhook.example.com",
 			expectAllowHTTP2: false,
 			expectHost:       "https://webhook.example.com",
-			expectPath:       "",
+			expectPath:       "/",
 		},
 		{
 			name:             "allow http2 for localhost",
 			url:              "https://localhost",
 			expectAllowHTTP2: true,
 			expectHost:       "https://localhost",
-			expectPath:       "",
+			expectPath:       "/",
 		},
 		{
 			name:             "allow http2 for 127.0.0.1",
 			url:              "https://127.0.0.1",
 			expectAllowHTTP2: true,
 			expectHost:       "https://127.0.0.1",
-			expectPath:       "",
+			expectPath:       "/",
 		},
 		{
 			name:             "allow http2 for [::1]:0",
 			url:              "https://[::1]",
 			expectAllowHTTP2: true,
 			expectHost:       "https://[::1]",
-			expectPath:       "",
+			expectPath:       "/",
 		},
 		{
 			name:       "trailing slash omitted from host",
@@ -88,13 +88,13 @@ func TestWebhookClientConfig(t *testing.T) {
 			name:       "encoded host re-encoded",
 			url:        "https://[::ffff:1.1.1.1%25.zone]",
 			expectHost: "https://[::ffff:1.1.1.1%25.zone]",
-			expectPath: "",
+			expectPath: "/",
 		},
 		{
 			name:       "encoded host re-encoded with port",
 			url:        "https://[::ffff:1.1.1.1%25.zone]:443",
 			expectHost: "https://[::ffff:1.1.1.1%25.zone]:443",
-			expectPath: "",
+			expectPath: "/",
 		},
 		{
 			name:       "encoded host re-encoded with port and path",
@@ -114,6 +114,12 @@ func TestWebhookClientConfig(t *testing.T) {
 			expectHost: "https://example.com",
 			expectPath: "/path%20with%20spaces",
 		},
+		{
+			name:       "escaped percent sign re-escaped",
+			url:        "https://example.com/100%25",
+			expectHost: "https://example.com",
+			expectPath: "/100%25",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,8 +137,13 @@ func TestWebhookClientConfig(t *testing.T) {
 			if tc.expectHost != cfg.Host {
 				t.Errorf("expected host %s, got: %s", tc.expectHost, cfg.Host)
 			}
-			if tc.expectPath != cfg.APIPath {
-				t.Errorf("expected apiPath %s, got: %s", tc.expectPath, cfg.APIPath)
+
+			client, err := cm.HookClient(cc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if requestPath := client.Post().URL().EscapedPath(); tc.expectPath != requestPath {
+				t.Errorf("expected request path %s, got: %s", tc.expectPath, requestPath)
 			}
 		})
 	}
