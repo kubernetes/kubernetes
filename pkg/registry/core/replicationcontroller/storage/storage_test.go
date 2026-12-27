@@ -491,3 +491,77 @@ func TestScalePatchConflicts(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
+
+type fakeScaleCopyObject struct {
+	runtime.Object
+	copied runtime.Object
+}
+
+func (f fakeScaleCopyObject) DeepCopyObject() runtime.Object {
+	return f.copied
+}
+
+func TestScaleUpdatedObjectInfoErrors(t *testing.T) {
+	validExisting := &api.ReplicationController{
+		ObjectMeta: metav1.ObjectMeta{Name: name, ResourceVersion: "1"},
+		Spec:       api.ReplicationControllerSpec{Replicas: ptr.To[int32](1)},
+	}
+
+	testCases := []struct {
+		name       string
+		oldObj     runtime.Object
+		reqObjInfo rest.UpdatedObjectInfo
+		wantErr    string
+	}{
+		{
+			name:    "nil existing object",
+			oldObj:  nil,
+			wantErr: "nil existing object passed to Scale",
+		},
+		{
+			name:    "typed nil existing object",
+			oldObj:  (*api.ReplicationController)(nil),
+			wantErr: "expected existing object type to be ReplicationController, got <nil>",
+		},
+		{
+			name:    "typed nil copied existing object",
+			oldObj:  fakeScaleCopyObject{copied: (*api.ReplicationController)(nil)},
+			wantErr: "expected existing object type to be ReplicationController, got *core.ReplicationController",
+		},
+		{
+			name:    "unexpected existing object type",
+			oldObj:  &api.Pod{},
+			wantErr: "expected existing object type to be ReplicationController, got *core.Pod",
+		},
+		{
+			name:   "typed nil scale update",
+			oldObj: validExisting,
+			reqObjInfo: rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, _, _ runtime.Object) (runtime.Object, error) {
+				var s *autoscaling.Scale
+				return s, nil
+			}),
+			wantErr: "nil update passed to Scale",
+		},
+		{
+			name:   "unexpected scale update type",
+			oldObj: validExisting,
+			reqObjInfo: rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, _, _ runtime.Object) (runtime.Object, error) {
+				return &api.Pod{}, nil
+			}),
+			wantErr: "expected input object type to be Scale, but *core.Pod",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &scaleUpdatedObjectInfo{name: name, reqObjInfo: tc.reqObjInfo}
+			_, err := info.UpdatedObject(context.Background(), tc.oldObj)
+			if !errors.IsBadRequest(err) {
+				t.Fatalf("expected BadRequest error, got %v", err)
+			}
+			if err.Error() != tc.wantErr {
+				t.Fatalf("expected error %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}

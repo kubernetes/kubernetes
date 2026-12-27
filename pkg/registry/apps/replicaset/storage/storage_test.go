@@ -516,3 +516,77 @@ func TestScalePatchConflicts(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
+
+type fakeScaleCopyObject struct {
+	runtime.Object
+	copied runtime.Object
+}
+
+func (f fakeScaleCopyObject) DeepCopyObject() runtime.Object {
+	return f.copied
+}
+
+func TestScaleUpdatedObjectInfoErrors(t *testing.T) {
+	const testName = "foo"
+	validExisting := &apps.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: testName, ResourceVersion: "1"},
+	}
+
+	testCases := []struct {
+		name       string
+		oldObj     runtime.Object
+		reqObjInfo rest.UpdatedObjectInfo
+		wantErr    string
+	}{
+		{
+			name:    "nil existing object",
+			oldObj:  nil,
+			wantErr: "nil existing object passed to Scale",
+		},
+		{
+			name:    "typed nil existing object",
+			oldObj:  (*apps.ReplicaSet)(nil),
+			wantErr: "expected existing object type to be ReplicaSet, got <nil>",
+		},
+		{
+			name:    "typed nil copied existing object",
+			oldObj:  fakeScaleCopyObject{copied: (*apps.ReplicaSet)(nil)},
+			wantErr: "expected existing object type to be ReplicaSet, got *apps.ReplicaSet",
+		},
+		{
+			name:    "unexpected existing object type",
+			oldObj:  &api.Pod{},
+			wantErr: "expected existing object type to be ReplicaSet, got *core.Pod",
+		},
+		{
+			name:   "typed nil scale update",
+			oldObj: validExisting,
+			reqObjInfo: rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, _, _ runtime.Object) (runtime.Object, error) {
+				var s *autoscaling.Scale
+				return s, nil
+			}),
+			wantErr: "nil update passed to Scale",
+		},
+		{
+			name:   "unexpected scale update type",
+			oldObj: validExisting,
+			reqObjInfo: rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, _, _ runtime.Object) (runtime.Object, error) {
+				return &api.Pod{}, nil
+			}),
+			wantErr: "expected input object type to be Scale, but *core.Pod",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &scaleUpdatedObjectInfo{name: testName, reqObjInfo: tc.reqObjInfo}
+			_, err := info.UpdatedObject(context.Background(), tc.oldObj)
+			if !apierrors.IsBadRequest(err) {
+				t.Fatalf("expected BadRequest error, got %v", err)
+			}
+			if err.Error() != tc.wantErr {
+				t.Fatalf("expected error %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}

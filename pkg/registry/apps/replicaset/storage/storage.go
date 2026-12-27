@@ -301,9 +301,13 @@ func (i *scaleUpdatedObjectInfo) Preconditions() *metav1.Preconditions {
 }
 
 func (i *scaleUpdatedObjectInfo) UpdatedObject(ctx context.Context, oldObj runtime.Object) (runtime.Object, error) {
-	replicaset, ok := oldObj.DeepCopyObject().(*apps.ReplicaSet)
-	if !ok {
-		return nil, errors.NewBadRequest(fmt.Sprintf("expected existing object type to be ReplicaSet, got %T", replicaset))
+	if oldObj == nil {
+		return nil, errors.NewBadRequest("nil existing object passed to Scale")
+	}
+	copiedObj := oldObj.DeepCopyObject()
+	replicaset, ok := copiedObj.(*apps.ReplicaSet)
+	if !ok || replicaset == nil {
+		return nil, errors.NewBadRequest(fmt.Sprintf("expected existing object type to be ReplicaSet, got %T", copiedObj))
 	}
 	// if zero-value, the existing object does not exist
 	if len(replicaset.ResourceVersion) == 0 {
@@ -349,6 +353,9 @@ func (i *scaleUpdatedObjectInfo) UpdatedObject(ctx context.Context, oldObj runti
 	scale, ok := newScaleObj.(*autoscaling.Scale)
 	if !ok {
 		return nil, errors.NewBadRequest(fmt.Sprintf("expected input object type to be Scale, but %T", newScaleObj))
+	}
+	if scale == nil {
+		return nil, errors.NewBadRequest("nil update passed to Scale")
 	}
 
 	// validate
