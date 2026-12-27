@@ -300,6 +300,106 @@ func testTerminationOrderingObeysGrace(t *testing.T) {
 	}
 }
 
+func TestTerminationOrderingWithRegularInitContainers(t *testing.T) {
+	restartPolicy := v1.ContainerRestartPolicyAlways
+	sidecar := func(name string) v1.Container {
+		return v1.Container{Name: name, Image: "busybox", RestartPolicy: &restartPolicy}
+	}
+	regular := func(name string) v1.Container {
+		return v1.Container{Name: name, Image: "busybox"}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		initContainers []v1.Container
+		running        []string
+		gracePeriod    int64
+		sleepByName    map[string]time.Duration
+		expectedDelays map[string]int64
+	}{
+		{
+			name:           "earlier sidecars wait for running regular init then stop in reverse order",
+			initContainers: []v1.Container{sidecar("sc1"), sidecar("sc2"), regular("init1"), sidecar("sc3")},
+			running:        []string{"sc1", "sc2", "init1"},
+			gracePeriod:    30,
+			expectedDelays: map[string]int64{
+				"init1": 0,
+				"sc2":   1,
+				"sc1":   2,
+			},
+		},
+		{
+			name:           "sidecar after regular init does not wait for it",
+			initContainers: []v1.Container{regular("init1"), sidecar("sc1")},
+			running:        []string{"init1", "sc1"},
+			gracePeriod:    30,
+			expectedDelays: map[string]int64{
+				"init1": 0,
+				"sc1":   0,
+			},
+		},
+		{
+			name:           "sidecar does not wait for non-running regular init",
+			initContainers: []v1.Container{sidecar("sc1"), regular("init1")},
+			running:        []string{"sc1"},
+			gracePeriod:    30,
+			expectedDelays: map[string]int64{
+				"sc1": 0,
+			},
+		},
+		{
+			name:           "waiting on running regular init obeys grace period",
+			initContainers: []v1.Container{sidecar("sc1"), regular("init1")},
+			running:        []string{"sc1", "init1"},
+			gracePeriod:    2,
+			sleepByName: map[string]time.Duration{
+				"init1": 5 * time.Second,
+			},
+			expectedDelays: map[string]int64{
+				"init1": 0,
+				"sc1":   2,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pod := &v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{UID: "12345678", Name: "bar", Namespace: "new"},
+					Spec: v1.PodSpec{
+						InitContainers: tc.initContainers,
+						Containers:     []v1.Container{regular("main")},
+					},
+				}
+				to := newTerminationOrdering(pod, tc.running)
+
+				var wg sync.WaitGroup
+				var delays sync.Map
+				for _, name := range tc.running {
+					sleepDur := time.Second
+					if d, ok := tc.sleepByName[name]; ok {
+						sleepDur = d
+					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						delay := int64(to.waitForTurn(context.Background(), name, tc.gracePeriod))
+						delays.Store(name, delay)
+						time.Sleep(sleepDur)
+						to.containerTerminated(name)
+					}()
+				}
+				wg.Wait()
+
+				for name, want := range tc.expectedDelays {
+					got, ok := delays.Load(name)
+					require.True(t, ok, "missing delay for container %s", name)
+					assert.Equal(t, want, got.(int64), "unexpected delay for container %s", name)
+				}
+			})
+		})
+	}
+}
+
 func TestTerminationOrderingPod(t *testing.T) {
 	restartPolicy := v1.ContainerRestartPolicyAlways
 	pod := &v1.Pod{
