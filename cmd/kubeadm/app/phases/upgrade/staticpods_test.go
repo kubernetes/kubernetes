@@ -1179,3 +1179,24 @@ spec:
 		t.Errorf("unexpected result:\n\tgot: %q\n\texpected: %q", got, expectedEtcdVersion)
 	}
 }
+
+func TestCanRollbackEtcdData(t *testing.T) {
+	tests := []struct {
+		name        string
+		memberCount int
+		want        bool
+	}{
+		{name: "no members", memberCount: 0, want: false},
+		{name: "single member", memberCount: 1, want: true},
+		{name: "multiple members", memberCount: 2, want: false},
+		{name: "three members", memberCount: 3, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := canRollbackEtcdData(tt.memberCount); got != tt.want {
+				t.Errorf("canRollbackEtcdData(%d) = %t, want %t", tt.memberCount, got, tt.want)
+			}
+		})
+	}
+}

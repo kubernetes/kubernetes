@@ -320,6 +320,13 @@ func CheckEtcdDowngrade(cfg *kubeadmapi.InitConfiguration, manifestDir string) (
 	return false, nil
 }
 
+// canRollbackEtcdData reports whether an old etcd data directory can be restored safely.
+// Restoring it while other members keep acknowledging writes can lose committed data,
+// so automatic restore is limited to single-member clusters.
+func canRollbackEtcdData(memberCount int) bool {
+	return memberCount == 1
+}
+
 // performEtcdStaticPodUpgrade performs upgrade of etcd, it returns bool which indicates fatal error or not and the actual error.
 func performEtcdStaticPodUpgrade(certsRenewMgr *renewal.Manager, client clientset.Interface, waiter apiclient.Waiter, pathMgr StaticPodPathManager, cfg *kubeadmapi.InitConfiguration, recoverManifests map[string]string, oldEtcdClient, newEtcdClient etcdutil.ClusterInterrogator) (bool, error) {
 	// Add etcd static pod spec only if external etcd is not configured
@@ -332,6 +339,12 @@ func performEtcdStaticPodUpgrade(certsRenewMgr *renewal.Manager, client clientse
 	if err != nil {
 		return true, errors.Wrap(err, "etcd cluster is not healthy")
 	}
+
+	members, err := oldEtcdClient.ListMembers()
+	if err != nil {
+		return true, errors.Wrap(err, "failed to get etcd cluster members")
+	}
+	rollbackDataAllowed := canRollbackEtcdData(len(members))
 
 	// Backing up etcd data store
 	backupEtcdDir := pathMgr.BackupEtcdDir()
@@ -388,6 +401,10 @@ func performEtcdStaticPodUpgrade(certsRenewMgr *renewal.Manager, client clientse
 		fmt.Println("[upgrade/etcd] Waiting for previous etcd to become available")
 		if _, err := oldEtcdClient.WaitForClusterAvailable(retries, retryInterval); err != nil {
 			fmt.Printf("[upgrade/etcd] Failed to healthcheck previous etcd: %v\n", err)
+			if !rollbackDataAllowed {
+				fmt.Printf("[upgrade/etcd] Skipping etcd data rollback because the etcd cluster has %d members; the backup is stored at %s\n", len(members), backupEtcdDir)
+				return true, errors.Wrapf(err, "fatal error when trying to upgrade the etcd cluster, rolled the manifests back to pre-upgrade state; automatic etcd data rollback was skipped, the backup is stored at %s", backupEtcdDir)
+			}
 
 			// At this point we know that etcd cluster is dead and it is safe to copy backup datastore and to rollback old etcd manifest
 			fmt.Println("[upgrade/etcd] Rolling back etcd data")
@@ -427,15 +444,19 @@ func performEtcdStaticPodUpgrade(certsRenewMgr *renewal.Manager, client clientse
 	if _, err = newEtcdClient.WaitForClusterAvailable(retries, retryInterval); err != nil {
 		fmt.Printf("[upgrade/etcd] Failed to healthcheck etcd: %v\n", err)
 		// Despite the fact that upgradeComponent was successful, there is something wrong with the etcd cluster
-		// First step is to restore back up of datastore
-		fmt.Println("[upgrade/etcd] Rolling back etcd data")
-		if err := rollbackEtcdData(cfg, pathMgr); err != nil {
-			// Even copying back datastore failed, no options for recovery left, bailing out
-			return true, errors.Wrapf(err, "fatal error rolling back local etcd cluster datadir, the backup of etcd database is stored here:(%s)", backupEtcdDir)
+		// Restore the old datastore only for a single-member cluster. With multiple members,
+		// other members may have acknowledged writes that are not in the backup.
+		if rollbackDataAllowed {
+			fmt.Println("[upgrade/etcd] Rolling back etcd data")
+			if err := rollbackEtcdData(cfg, pathMgr); err != nil {
+				// Even copying back datastore failed, no options for recovery left, bailing out
+				return true, errors.Wrapf(err, "fatal error rolling back local etcd cluster datadir, the backup of etcd database is stored here:(%s)", backupEtcdDir)
+			}
+			fmt.Println("[upgrade/etcd] Etcd data rollback successful")
+		} else {
+			fmt.Printf("[upgrade/etcd] Skipping etcd data rollback because the etcd cluster has %d members; the backup is stored at %s\n", len(members), backupEtcdDir)
 		}
-		fmt.Println("[upgrade/etcd] Etcd data rollback successful")
 
-		// Old datastore has been copied, rolling back old manifests
 		fmt.Println("[upgrade/etcd] Rolling back etcd manifest")
 		rollbackOldManifests(recoverManifests, err, pathMgr, true)
 		// rollbackOldManifests() always returns an error -- ignore it and continue
