@@ -787,7 +787,9 @@ func TestSetImageResolver(t *testing.T) {
 		return "custom", nil
 	}
 
+	previous := ImageResolver
 	ImageResolver = f
+	t.Cleanup(func() { ImageResolver = previous })
 
 	out, err := ImageResolver("my-image")
 	if err != nil {
