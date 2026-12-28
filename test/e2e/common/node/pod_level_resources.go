@@ -473,16 +473,16 @@ func podLevelResourcesTests(f *framework.Framework, verifyCgroups bool) {
 func verifyContainersCgroupLimits(ctx context.Context, f *framework.Framework, pod *v1.Pod) error {
 	var errs []error
 	for _, container := range pod.Spec.Containers {
-		if pod.Spec.Resources != nil && pod.Spec.Resources.Limits.Memory() != nil &&
-			container.Resources.Limits.Memory() == nil {
+		if pod.Spec.Resources != nil && !pod.Spec.Resources.Limits.Memory().IsZero() &&
+			container.Resources.Limits.Memory().IsZero() {
 			err := cgroups.VerifyContainerMemoryLimit(ctx, f, pod, container.Name, &container.Resources, true)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("failed to verify memory limit cgroup value: %w", err))
 			}
 		}
 
-		if pod.Spec.Resources != nil && pod.Spec.Resources.Limits.Cpu() != nil &&
-			container.Resources.Limits.Cpu() == nil {
+		if pod.Spec.Resources != nil && !pod.Spec.Resources.Limits.Cpu().IsZero() &&
+			container.Resources.Limits.Cpu().IsZero() {
 			err := cgroups.VerifyContainerCPULimit(ctx, f, pod, container.Name, &container.Resources, true)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("failed to verify cpu limit cgroup value: %w", err))
