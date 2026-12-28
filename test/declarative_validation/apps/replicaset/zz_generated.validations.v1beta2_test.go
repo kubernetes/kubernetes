@@ -73,6 +73,30 @@ func init() {
 			"spec.template.spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.template.spec.containers[*].livenessProbe.failureThreshold": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].livenessProbe.initialDelaySeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].livenessProbe.periodSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].livenessProbe.timeoutSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].readinessProbe.failureThreshold": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].readinessProbe.initialDelaySeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].readinessProbe.periodSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].readinessProbe.timeoutSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"spec.template.spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -93,6 +117,18 @@ func init() {
 			},
 			"spec.template.spec.containers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.containers[*].startupProbe.failureThreshold": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].startupProbe.initialDelaySeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].startupProbe.periodSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.template.spec.containers[*].startupProbe.timeoutSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 			},
 			"spec.template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
 				{ErrorType: "FieldValueInvalid", Origin: "union"},

@@ -67,5 +67,43 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 	}
+	probe := core.Probe{
+		ProbeHandler:        core.ProbeHandler{Exec: &core.ExecAction{Command: []string{"true"}}},
+		InitialDelaySeconds: -1,
+		TimeoutSeconds:      -1,
+		PeriodSeconds:       -1,
+		FailureThreshold:    -1,
+		SuccessThreshold:    1,
+	}
+	container := podtest.MakeContainer("app", podtest.SetContainerLivenessProbe(probe), podtest.SetContainerReadinessProbe(probe), podtest.SetContainerStartupProbe(probe))
+	sidecar := *container.DeepCopy()
+	sidecar.Name = "sidecar"
+	sidecar.RestartPolicy = new(core.ContainerRestartPolicyAlways)
+	for _, tc := range []struct {
+		field string
+		tweak podtest.Tweak
+	}{
+		{"containers", podtest.SetContainers(container)},
+		{"initContainers", podtest.SetInitContainers(sidecar)},
+	} {
+		var errs field.ErrorList
+		for _, probe := range []string{"livenessProbe", "readinessProbe", "startupProbe"} {
+			path := fldPath.Child(tc.field).Index(0).Child(probe)
+			for _, name := range []string{"initialDelaySeconds", "timeoutSeconds", "periodSeconds", "failureThreshold"} {
+				err := field.Invalid(path.Child(name), int32(-1), "").WithOrigin("minimum")
+				if tc.field == "containers" {
+					err.MarkAlpha()
+				} else {
+					err.MarkFromImperative()
+				}
+				errs = append(errs, err)
+			}
+		}
+		testcases = append(testcases, PodSpecTestcase{
+			ID:           "probe_negative_values_" + tc.field,
+			Tweaks:       []podtest.Tweak{tc.tweak},
+			ExpectedErrs: errs,
+		})
+	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

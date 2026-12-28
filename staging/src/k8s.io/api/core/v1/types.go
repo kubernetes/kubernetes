@@ -4567,6 +4567,18 @@ type PodSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	// +k8s:alpha(since: "1.38")=+k8s:required
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(livenessProbe)=+k8s:subfield(initialDelaySeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(livenessProbe)=+k8s:subfield(timeoutSeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(livenessProbe)=+k8s:subfield(periodSeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(livenessProbe)=+k8s:subfield(failureThreshold)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(readinessProbe)=+k8s:subfield(initialDelaySeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(readinessProbe)=+k8s:subfield(timeoutSeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(readinessProbe)=+k8s:subfield(periodSeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(readinessProbe)=+k8s:subfield(failureThreshold)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(startupProbe)=+k8s:subfield(initialDelaySeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(startupProbe)=+k8s:subfield(timeoutSeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(startupProbe)=+k8s:subfield(periodSeconds)=+k8s:minimum=0
+	// +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(startupProbe)=+k8s:subfield(failureThreshold)=+k8s:minimum=0
 	Containers []Container `json:"containers" patchStrategy:"merge" patchMergeKey:"name" protobuf:"bytes,2,rep,name=containers"`
 	// ephemeralContainers is the list of ephemeral containers run in this pod. Ephemeral containers may be run in an existing
 	// pod to perform user-initiated actions such as debugging. This list cannot be specified when
