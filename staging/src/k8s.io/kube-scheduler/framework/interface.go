@@ -26,8 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-cmp/cmp"         //nolint:depguard
-	"github.com/google/go-cmp/cmp/cmpopts" //nolint:depguard
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -223,13 +221,14 @@ func (s *Status) Equal(x *Status) bool {
 	if s.code != x.code {
 		return false
 	}
-	if !cmp.Equal(s.err, x.err, cmpopts.EquateErrors()) {
+	if !errors.Is(s.err, x.err) && !errors.Is(x.err, s.err) {
 		return false
 	}
-	if !cmp.Equal(s.reasons, x.reasons) {
+	// Unlike slices.Equal, Status.Equal distinguishes nil and empty reasons.
+	if (s.reasons == nil) != (x.reasons == nil) {
 		return false
 	}
-	return cmp.Equal(s.plugin, x.plugin)
+	return slices.Equal(s.reasons, x.reasons) && s.plugin == x.plugin
 }
 
 func (s *Status) String() string {
