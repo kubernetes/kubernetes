@@ -148,10 +148,13 @@ func (s *specProxier) AddUpdateAPIService(handler http.Handler, apiservice *v1.A
 }
 
 func getGroupVersionStringFromAPIService(apiService v1.APIService) string {
-	if apiService.Spec.Group == "" && apiService.Spec.Version == "" {
-		return ""
+	if apiService.Spec.Group != "" {
+		return "apis/" + apiService.Spec.Group + "/" + apiService.Spec.Version
 	}
-	return "apis/" + apiService.Spec.Group + "/" + apiService.Spec.Version
+	if apiService.Spec.Version != "" {
+		return "api/" + apiService.Spec.Version
+	}
+	return ""
 }
 
 // UpdateAPIServiceSpec updates all the OpenAPI v3 specs that the APIService serves.
@@ -176,7 +179,17 @@ func (s *specProxier) updateAPIServiceSpecLocked(apiServiceName string) error {
 		if httpStatus == http.StatusNotFound {
 			apiService.isLegacyAPIService = true
 		} else {
-			s.apiServiceInfo[apiServiceName].discovery = gv
+			// Aggregated servers may also advertise shared paths like "apis" and
+			// "version". Only local delegates should serve those paths.
+			if apiService.apiService.Spec.Service != nil {
+				groupVersion := getGroupVersionStringFromAPIService(apiService.apiService)
+				for path := range gv.Paths {
+					if path != groupVersion {
+						delete(gv.Paths, path)
+					}
+				}
+			}
+			apiService.discovery = gv
 			return nil
 		}
 	}
