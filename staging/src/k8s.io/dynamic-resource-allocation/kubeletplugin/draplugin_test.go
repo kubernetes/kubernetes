@@ -533,6 +533,51 @@ func TestNodePrepareResourcesMetadata(t *testing.T) {
 				"nic": {"shared-0"},
 			},
 		},
+		"empty-requests-multi-request-shared-device": {
+			requests: []resourceapi.DeviceRequest{
+				{Name: "gpu"},
+				{Name: "nic"},
+			},
+			allocResults: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "gpu/high", Driver: driverName, Pool: "pool", Device: "shared-0", ShareID: new(types.UID("share-1"))},
+				{Request: "nic", Driver: driverName, Pool: "pool", Device: "shared-0", ShareID: new(types.UID("share-1"))},
+			},
+			prepareDevices: []Device{
+				{
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CDIDeviceIDs: []string{driverName + "/device=shared-0"},
+					ShareID:      new(types.UID("share-1")),
+				},
+			},
+			wantDevices: []*drapbv1.Device{
+				{
+					RequestNames: []string{},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/device=shared-0"},
+					ShareId:      new("share-1"),
+				},
+				{
+					RequestNames: []string{"gpu"},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_gpu"},
+					ShareId:      new("share-1"),
+				},
+				{
+					RequestNames: []string{"nic"},
+					PoolName:     "pool",
+					DeviceName:   "shared-0",
+					CdiDeviceIds: []string{driverName + "/metadata=" + string(claimUID) + "_nic"},
+					ShareId:      new("share-1"),
+				},
+			},
+			wantMetaFiles: map[string][]string{
+				"gpu": {"shared-0"},
+				"nic": {"shared-0"},
+			},
+		},
 		"mixed-base-and-subrequest": {
 			requests: []resourceapi.DeviceRequest{
 				{Name: "gpu"},
