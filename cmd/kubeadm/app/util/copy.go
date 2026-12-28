@@ -57,7 +57,13 @@ func CopyFile(src, dest string) error {
 }
 
 // CopyDir copies the content of a folder to dest, which is created if needed.
+// If src is a symlink to a folder, the content of that folder is copied.
 func CopyDir(src, dest string) error {
+	// WalkDir does not follow a symlink passed as the root.
+	src, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
