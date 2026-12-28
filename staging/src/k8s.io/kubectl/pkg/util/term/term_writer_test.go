@@ -18,6 +18,7 @@ package term
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 )
@@ -57,6 +58,45 @@ func TestWordWrapWriter(t *testing.T) {
 			if !strings.Contains(word, "Kube") {
 				t.Errorf("%s: Unexpected broken word: %q", k, word)
 			}
+		}
+	}
+}
+
+func TestWordWrapWriterReportsInputBytes(t *testing.T) {
+	const input = "hello  world"
+	var out bytes.Buffer
+	n, err := io.Copy(NewWordWrapWriter(&out, 8), strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(len(input)) {
+		t.Errorf("copied %d bytes, want %d", n, len(input))
+	}
+	if got, want := out.String(), "hello\nworld"; got != want {
+		t.Errorf("wrapped output = %q, want %q", got, want)
+	}
+}
+
+type partialWriter struct {
+	err error
+}
+
+func (w partialWriter) Write(p []byte) (int, error) {
+	return len(p) / 2, w.err
+}
+
+func TestWordWrapWriterShortWrite(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want error
+	}{
+		{nil, io.ErrShortWrite},
+		{io.ErrClosedPipe, io.ErrClosedPipe},
+	} {
+		writer := NewWordWrapWriter(partialWriter{tc.err}, 8)
+		n, err := writer.Write([]byte("hello  world"))
+		if n != 5 || err != tc.want {
+			t.Errorf("Write returned (%d, %v), want (5, %v)", n, err, tc.want)
 		}
 	}
 }

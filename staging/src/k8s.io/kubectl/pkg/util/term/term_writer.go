@@ -100,5 +100,14 @@ func (w wordWrapWriter) Write(p []byte) (nn int, err error) {
 	}
 	original := string(p)
 	wrapped := wordwrap.WrapString(original, w.limit)
-	return w.writer.Write([]byte(wrapped))
+	n, err := w.writer.Write([]byte(wrapped))
+	if n == len(wrapped) {
+		// Wrapping can replace multiple spaces with one newline. Report
+		// the bytes consumed from p, not the size of the formatted output.
+		return len(p), err
+	}
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	return min(n, len(p)), err
 }
