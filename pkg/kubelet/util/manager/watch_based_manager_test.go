@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -524,6 +525,53 @@ func TestReflectorNotStoppedOnSlowInitialization(t *testing.T) {
 	assert.True(t, reflectorRunning())
 
 	obj, _ := store.Get("ns", "name")
+	assert.True(t, apiequality.Semantic.DeepEqual(secret, obj))
+}
+
+// The node authorizer graph can lag a pod's binding by a few hundred
+// milliseconds, so the kubelet's first reads of that pod's secrets and
+// configmaps are denied and then allowed. Get must ride out that window
+// instead of failing with "failed to sync": that failure surfaces as a
+// FailedMount warning on a pod that then starts normally.
+func TestGetSucceedsAfterTransientForbiddenOnInitialList(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+	secret := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "name",
+			Namespace:       "ns",
+			ResourceVersion: "200",
+		},
+	}
+
+	fakeClient := &fake.Clientset{}
+	var lock sync.Mutex
+	lists := 0
+	fakeClient.AddReactor("list", "secrets", func(a core.Action) (bool, runtime.Object, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		lists++
+		// The first two lists are denied, as when the node authorizer has
+		// not yet seen the pod that references the secret.
+		if lists <= 2 {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("secrets"), "name",
+				fmt.Errorf("no relationship found between node 'node' and this object"))
+		}
+		return true, &v1.SecretList{
+			ListMeta: metav1.ListMeta{ResourceVersion: "200"},
+			Items:    []v1.Secret{*secret},
+		}, nil
+	})
+	fakeWatch := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
+	fakeClient.AddWatchReactor("secrets", core.DefaultWatchReactor(fakeWatch, nil))
+	store := newSecretCache(tCtx, fakeClient, clock.RealClock{}, time.Minute)
+	defer store.DeleteReference("ns", "name", "pod")
+
+	store.AddReference("ns", "name", "pod")
+	obj, err := store.Get("ns", "name")
+	if err != nil {
+		t.Fatalf("Get after two denied lists: %v", err)
+	}
 	assert.True(t, apiequality.Semantic.DeepEqual(secret, obj))
 }
 
