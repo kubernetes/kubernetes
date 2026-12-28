@@ -80,7 +80,7 @@ Usage:
 
 ### connect
 
-Tries to open a TCP or SCTP connection to the given host and port. On error it
+Tests TCP, UDP, or SCTP connectivity to the given host and port. On error it
 prints an error message prefixed with a specific fixed string that
 test cases can check for:
 
@@ -100,8 +100,20 @@ Usage:
     kubectl exec test-agnhost -- /agnhost connect [--timeout=<duration>] [--protocol=<protocol>] <host>:<port>
 ```
 
-The optional `--protocol` parameter can be set to `sctp` to test SCTP
-connections. The default value is `tcp`.
+Use `--protocol` to select `tcp` (the default), `udp`, or `sctp`.
+For UDP, `connect` sends `hostname` by default and waits for a non-empty
+reply. Use `--udp-data` to change the payload and set a positive `--timeout`
+to avoid waiting indefinitely for a reply.
+
+The following examples test TCP on port 80 and UDP against an `agnhost netexec`
+server listening on UDP port 8081. Replace the example addresses with the
+target IPs. Enclose IPv6 addresses in square brackets to separate the address
+from the port.
+
+```console
+    kubectl exec test-agnhost -- /agnhost connect --timeout=5s 192.0.2.1:80
+    kubectl exec test-agnhost -- /agnhost connect --protocol=udp --udp-data=hostname --timeout=5s '[2001:db8::1]:8081'
+```
 
 ### crd-conversion-webhook
 
