@@ -9866,7 +9866,7 @@ func validateMinDomains(fldPath *field.Path, minDomains *int32, action core.Unsa
 		return nil
 	}
 	var allErrs field.ErrorList
-	allErrs = append(allErrs, ValidatePositiveField(int64(*minDomains), fldPath)...)
+	allErrs = append(allErrs, ValidatePositiveField(int64(*minDomains), fldPath).MarkCoveredByDeclarative()...)
 	// When MinDomains is non-nil, whenUnsatisfiable must be DoNotSchedule.
 	if action != core.DoNotSchedule {
 		allErrs = append(allErrs, field.Invalid(fldPath, minDomains, fmt.Sprintf("can only use minDomains if whenUnsatisfiable=%s, not %s", core.DoNotSchedule, action)).WithOrigin("dependsOn"))

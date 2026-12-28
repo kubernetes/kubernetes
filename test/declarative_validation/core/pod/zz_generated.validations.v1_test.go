@@ -175,6 +175,9 @@ func init() {
 			"spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},
+			"spec.topologySpreadConstraints[*].minDomains": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"status.extraNodeAllocatableResources[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},

@@ -77,6 +77,21 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "tolerations").Index(0).Child("key"), nil, "").WithOrigin("format=k8s-label-key").MarkBeta(),
 				},
 			},
+			"minDomains omitted or at minimum": {
+				input: podtest.MakePod("foo", podtest.SetTopologySpreadConstraints(
+					api.TopologySpreadConstraint{MaxSkew: 1, TopologyKey: "zone", WhenUnsatisfiable: api.ScheduleAnyway},
+					api.TopologySpreadConstraint{MaxSkew: 1, TopologyKey: "region", WhenUnsatisfiable: api.DoNotSchedule, MinDomains: new(int32(1))},
+				)),
+			},
+			"negative minDomains with ScheduleAnyway": {
+				input: podtest.MakePod("foo", podtest.SetTopologySpreadConstraints(api.TopologySpreadConstraint{
+					MaxSkew: 1, TopologyKey: "zone", WhenUnsatisfiable: api.ScheduleAnyway, MinDomains: new(int32(-1)),
+				})),
+				expectedErrs: field.ErrorList{
+					field.Invalid(field.NewPath("spec", "topologySpreadConstraints").Index(0).Child("minDomains"), nil, "").WithOrigin("minimum").MarkAlpha(),
+					field.Invalid(field.NewPath("spec", "topologySpreadConstraints").Index(0).Child("minDomains"), nil, "").WithOrigin("dependsOn").MarkFromImperative(),
+				},
+			},
 			"activeDeadlineSeconds valid": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")

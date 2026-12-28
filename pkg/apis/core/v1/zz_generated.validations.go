@@ -1578,7 +1578,39 @@ func Validate_PodSpec(
 	// field corev1.PodSpec.EnableServiceLinks has no validation
 	// field corev1.PodSpec.PreemptionPolicy has no validation
 	// field corev1.PodSpec.Overhead has no validation
-	// field corev1.PodSpec.TopologySpreadConstraints has no validation
+
+	{ // field corev1.PodSpec.TopologySpreadConstraints
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.TopologySpreadConstraint,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_TopologySpreadConstraint); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) []corev1.TopologySpreadConstraint {
+				return oldObj.TopologySpreadConstraints
+			})
+		errs = append(errs, fn(fldPath.Child("topologySpreadConstraints"), obj.TopologySpreadConstraints, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.SetHostnameAsFQDN has no validation
 	// field corev1.PodSpec.OS has no validation
 	// field corev1.PodSpec.HostUsers has no validation
@@ -2726,6 +2758,54 @@ func Validate_Toleration(
 	// field corev1.Toleration.Value has no validation
 	// field corev1.Toleration.Effect has no validation
 	// field corev1.Toleration.TolerationSeconds has no validation
+	return errs
+}
+
+// Validate_TopologySpreadConstraint validates an instance of TopologySpreadConstraint according
+// to declarative validation rules in the API schema.
+func Validate_TopologySpreadConstraint(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.TopologySpreadConstraint) (errs field.ErrorList) {
+
+	// field corev1.TopologySpreadConstraint.MaxSkew has no validation
+	// field corev1.TopologySpreadConstraint.TopologyKey has no validation
+	// field corev1.TopologySpreadConstraint.WhenUnsatisfiable has no validation
+	// field corev1.TopologySpreadConstraint.LabelSelector has no validation
+
+	{ // field corev1.TopologySpreadConstraint.MinDomains
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int32,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.Minimum(ctx, op, fldPath, obj, oldObj, 1).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.TopologySpreadConstraint) *int32 {
+				return oldObj.MinDomains
+			})
+		errs = append(errs, fn(fldPath.Child("minDomains"), obj.MinDomains, oldVal, oldObj != nil)...)
+	}
+
+	// field corev1.TopologySpreadConstraint.NodeAffinityPolicy has no validation
+	// field corev1.TopologySpreadConstraint.NodeTaintsPolicy has no validation
+	// field corev1.TopologySpreadConstraint.MatchLabelKeys has no validation
 	return errs
 }
 
