@@ -23,6 +23,7 @@ import (
 	"hash/fnv"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"k8s.io/klog/v2"
 
@@ -281,17 +282,31 @@ func ExpandContainerCommandAndArgs(container *v1.Container, envs []EnvVar) (comm
 
 	if len(container.Command) != 0 {
 		for _, cmd := range container.Command {
-			command = append(command, expansion.Expand(cmd, mapping))
+			command = append(command, toValidUTF8(expansion.Expand(cmd, mapping)))
 		}
 	}
 
 	if len(container.Args) != 0 {
 		for _, arg := range container.Args {
-			args = append(args, expansion.Expand(arg, mapping))
+			args = append(args, toValidUTF8(expansion.Expand(arg, mapping)))
 		}
 	}
 
 	return command, args
+}
+
+// toValidUTF8 replaces each invalid UTF-8 byte in s with U+FFFD.
+//
+// Environment variables can hold arbitrary bytes from a Secret, but command and args
+// are strings in the CRI API, and a request with an invalid string can't be sent.
+// The environment gets the same replacement when a runtime like containerd encodes the
+// OCI runtime spec as JSON, so the process sees the same value in both places.
+func toValidUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	// strings.ToValidUTF8 would replace a run of invalid bytes with a single U+FFFD.
+	return string([]rune(s))
 }
 
 // FilterEventRecorder creates an event recorder to record object's event except implicitly required container's, like infra container.
