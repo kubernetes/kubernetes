@@ -29,6 +29,8 @@ import (
 
 	jsonpatch "gopkg.in/evanphx/json-patch.v4"
 
+	policyv1 "k8s.io/api/policy/v1"
+	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/meta/testrestmapper"
@@ -164,6 +166,27 @@ func (o objectTrackerReact) Create(action CreateActionImpl) (runtime.Object, err
 		oldObj, getOldObjErr := o.tracker.Get(gvr, ns, objMeta.GetName(), metav1.GetOptions{})
 		if getOldObjErr != nil {
 			return nil, getOldObjErr
+		}
+		if action.GetSubresource() == "eviction" && gvr.Resource == "pods" {
+			// Evicting a pod deletes it, like the API server does. Honor the
+			// delete options carried by the Eviction object, including dry-run.
+			deleteOptions := metav1.DeleteOptions{}
+			switch eviction := action.GetObject().(type) {
+			case *policyv1.Eviction:
+				if eviction.DeleteOptions != nil {
+					deleteOptions = *eviction.DeleteOptions
+				}
+			case *policyv1beta1.Eviction:
+				if eviction.DeleteOptions != nil {
+					deleteOptions = *eviction.DeleteOptions
+				}
+			}
+			if !slices.Contains(deleteOptions.DryRun, metav1.DryRunAll) {
+				if err := o.tracker.Delete(gvr, ns, objMeta.GetName(), deleteOptions); err != nil {
+					return nil, err
+				}
+			}
+			return action.GetObject(), nil
 		}
 		// Check whether the existing historical object type is the same as the current operation object type that needs to be updated, and if it is the same, perform the update operation.
 		if reflect.TypeOf(oldObj) == reflect.TypeOf(action.GetObject()) {
