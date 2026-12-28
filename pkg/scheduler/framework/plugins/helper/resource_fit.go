@@ -122,7 +122,8 @@ func Fits(pod *v1.Pod, nodeInfo fwk.NodeInfo, draManager fwk.SharedDRAManager, o
 // FitsRequest checks if the node has enough resources for an already computed pod
 // request, skipping the ignored extended resources and the resources DRA provides.
 func FitsRequest(podRequest *framework.Resource, nodeInfo fwk.NodeInfo, ignoredExtendedResources, ignoredResourceGroups sets.Set[string], draManager fwk.SharedDRAManager, opts ResourceRequestsOptions, pod *v1.Pod) []InsufficientResource {
-	insufficientResources := make([]InsufficientResource, 0, 4)
+	// Allocated lazily: the common case is that the pod fits.
+	var insufficientResources []InsufficientResource
 
 	// A deferred resize pod on its node is already counted in nodeInfo at max(desired, allocated, actual),
 	// so it adds nothing and we only check whether the node is overcommitted. This relies on
@@ -133,13 +134,14 @@ func FitsRequest(podRequest *framework.Resource, nodeInfo fwk.NodeInfo, ignoredE
 		added = &framework.Resource{}
 	}
 
-	allowedPodNumber := nodeInfo.GetAllocatable().GetAllowedPodNumber()
-	if !alreadyCounted && len(nodeInfo.GetPods()) >= allowedPodNumber {
+	allocatable := nodeInfo.GetAllocatable()
+	allowedPodNumber := allocatable.GetAllowedPodNumber()
+	if numPods := len(nodeInfo.GetPods()); !alreadyCounted && numPods >= allowedPodNumber {
 		insufficientResources = append(insufficientResources, InsufficientResource{
 			ResourceName: v1.ResourcePods,
 			Reason:       "Too many pods",
 			Requested:    1,
-			Used:         int64(len(nodeInfo.GetPods())),
+			Used:         int64(numPods),
 			Capacity:     int64(allowedPodNumber),
 		})
 	}
@@ -156,38 +158,40 @@ func FitsRequest(podRequest *framework.Resource, nodeInfo fwk.NodeInfo, ignoredE
 		requested = effectiveRequestedForResize(nodeInfo, pod)
 	}
 
-	if podRequest.MilliCPU > 0 && added.MilliCPU > (nodeInfo.GetAllocatable().GetMilliCPU()-requested.GetMilliCPU()) {
+	if podRequest.MilliCPU > 0 && added.MilliCPU > (allocatable.GetMilliCPU()-requested.GetMilliCPU()) {
 		insufficientResources = append(insufficientResources, InsufficientResource{
 			ResourceName: v1.ResourceCPU,
 			Reason:       "Insufficient cpu",
 			Requested:    podRequest.MilliCPU,
 			Used:         requested.GetMilliCPU(),
-			Capacity:     nodeInfo.GetAllocatable().GetMilliCPU(),
-			Unresolvable: podRequest.MilliCPU > nodeInfo.GetAllocatable().GetMilliCPU(),
+			Capacity:     allocatable.GetMilliCPU(),
+			Unresolvable: podRequest.MilliCPU > allocatable.GetMilliCPU(),
 		})
 	}
-	if podRequest.Memory > 0 && added.Memory > (nodeInfo.GetAllocatable().GetMemory()-requested.GetMemory()) {
+	if podRequest.Memory > 0 && added.Memory > (allocatable.GetMemory()-requested.GetMemory()) {
 		insufficientResources = append(insufficientResources, InsufficientResource{
 			ResourceName: v1.ResourceMemory,
 			Reason:       "Insufficient memory",
 			Requested:    podRequest.Memory,
 			Used:         requested.GetMemory(),
-			Capacity:     nodeInfo.GetAllocatable().GetMemory(),
-			Unresolvable: podRequest.Memory > nodeInfo.GetAllocatable().GetMemory(),
+			Capacity:     allocatable.GetMemory(),
+			Unresolvable: podRequest.Memory > allocatable.GetMemory(),
 		})
 	}
 	if podRequest.EphemeralStorage > 0 &&
-		added.EphemeralStorage > (nodeInfo.GetAllocatable().GetEphemeralStorage()-requested.GetEphemeralStorage()) {
+		added.EphemeralStorage > (allocatable.GetEphemeralStorage()-requested.GetEphemeralStorage()) {
 		insufficientResources = append(insufficientResources, InsufficientResource{
 			ResourceName: v1.ResourceEphemeralStorage,
 			Reason:       "Insufficient ephemeral-storage",
 			Requested:    podRequest.EphemeralStorage,
 			Used:         requested.GetEphemeralStorage(),
-			Capacity:     nodeInfo.GetAllocatable().GetEphemeralStorage(),
-			Unresolvable: podRequest.GetEphemeralStorage() > nodeInfo.GetAllocatable().GetEphemeralStorage(),
+			Capacity:     allocatable.GetEphemeralStorage(),
+			Unresolvable: podRequest.GetEphemeralStorage() > allocatable.GetEphemeralStorage(),
 		})
 	}
 
+	allocatableScalarResources := allocatable.GetScalarResources()
+	requestedScalarResources := requested.GetScalarResources()
 	for rName, rQuant := range podRequest.ScalarResources {
 		// Skip in case request quantity is zero
 		if rQuant == 0 {
@@ -209,14 +213,14 @@ func FitsRequest(podRequest *framework.Resource, nodeInfo fwk.NodeInfo, ignoredE
 		if ShouldDelegateResourceToDRA(rName, nodeInfo, draManager, opts) {
 			continue
 		}
-		if added.ScalarResources[rName] > (nodeInfo.GetAllocatable().GetScalarResources()[rName] - requested.GetScalarResources()[rName]) {
+		if added.ScalarResources[rName] > (allocatableScalarResources[rName] - requestedScalarResources[rName]) {
 			insufficientResources = append(insufficientResources, InsufficientResource{
 				ResourceName: rName,
 				Reason:       fmt.Sprintf("Insufficient %v", rName),
 				Requested:    rQuant,
-				Used:         requested.GetScalarResources()[rName],
-				Capacity:     nodeInfo.GetAllocatable().GetScalarResources()[rName],
-				Unresolvable: rQuant > nodeInfo.GetAllocatable().GetScalarResources()[rName],
+				Used:         requestedScalarResources[rName],
+				Capacity:     allocatableScalarResources[rName],
+				Unresolvable: rQuant > allocatableScalarResources[rName],
 			})
 		}
 	}
