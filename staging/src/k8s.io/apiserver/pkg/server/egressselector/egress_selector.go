@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,7 +113,27 @@ func lookupServiceName(name string) (EgressType, error) {
 	return -1, fmt.Errorf("unrecognized service name %s", name)
 }
 
+func validateConnectAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid CONNECT target address %q: %w", addr, err)
+	}
+	if host == "" || port == "" {
+		return fmt.Errorf("invalid CONNECT target address %q: host and port are required", addr)
+	}
+	for i := 0; i < len(addr); i++ {
+		if addr[i] <= 0x20 || addr[i] == 0x7f {
+			return fmt.Errorf("invalid CONNECT target address %q: contains whitespace or control character", addr)
+		}
+	}
+	return nil
+}
+
 func tunnelHTTPConnect(proxyConn net.Conn, proxyAddress, addr string) (net.Conn, error) {
+	if err := validateConnectAddr(addr); err != nil {
+		_ = proxyConn.Close()
+		return nil, err
+	}
 	if _, err := fmt.Fprintf(proxyConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", addr, "127.0.0.1"); err != nil {
 		_ = proxyConn.Close()
 		return nil, fmt.Errorf("writing CONNECT to %s via proxy %s failed: %w", addr, proxyAddress, err)
@@ -241,10 +262,19 @@ type tcpHTTPConnectConnector struct {
 }
 
 func (t *tcpHTTPConnectConnector) connect(ctx context.Context) (proxier, error) {
-	d := tls.Dialer{
-		Config: t.tlsConfig,
+	var (
+		conn net.Conn
+		err  error
+	)
+	if t.tlsConfig != nil {
+		d := tls.Dialer{
+			Config: t.tlsConfig,
+		}
+		conn, err = d.DialContext(ctx, "tcp", t.proxyAddress)
+	} else {
+		var d net.Dialer
+		conn, err = d.DialContext(ctx, "tcp", t.proxyAddress)
 	}
-	conn, err := d.DialContext(ctx, "tcp", t.proxyAddress)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +373,9 @@ func (d *dialerCreator) createDialer() utilnet.DialFunc {
 }
 
 func getTLSConfig(t *apiserver.TLSConfig) (*tls.Config, error) {
+	if t == nil {
+		return nil, fmt.Errorf("TLS config must not be nil")
+	}
 	clientCert := t.ClientCert
 	clientKey := t.ClientKey
 	caCert := t.CABundle
@@ -371,18 +404,47 @@ func getTLSConfig(t *apiserver.TLSConfig) (*tls.Config, error) {
 	}, nil
 }
 
-func getProxyAddress(urlString string) (string, error) {
+func parseProxyURL(urlString string) (string, string, error) {
 	proxyURL, err := url.Parse(urlString)
 	if err != nil {
-		return "", fmt.Errorf("invalid proxy server url %q: %v", urlString, err)
+		return "", "", fmt.Errorf("invalid proxy server url %q: %w", urlString, err)
 	}
-	return proxyURL.Host, nil
+	if proxyURL.Scheme != "http" && proxyURL.Scheme != "https" {
+		return "", "", fmt.Errorf("invalid proxy server url %q: scheme must be http or https", urlString)
+	}
+	if proxyURL.User != nil {
+		return "", "", fmt.Errorf("invalid proxy server url %q: userinfo is not allowed", urlString)
+	}
+	if proxyURL.RawQuery != "" || proxyURL.ForceQuery {
+		return "", "", fmt.Errorf("invalid proxy server url %q: query is not allowed", urlString)
+	}
+	if proxyURL.Fragment != "" {
+		return "", "", fmt.Errorf("invalid proxy server url %q: fragment is not allowed", urlString)
+	}
+	if proxyURL.Path != "" && proxyURL.Path != "/" {
+		return "", "", fmt.Errorf("invalid proxy server url %q: path is not allowed", urlString)
+	}
+	host, portStr, err := net.SplitHostPort(proxyURL.Host)
+	if err != nil || host == "" {
+		return "", "", fmt.Errorf("invalid proxy server url %q: host and port are required", urlString)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", "", fmt.Errorf("invalid proxy server url %q: port must be between 1 and 65535", urlString)
+	}
+	return proxyURL.Scheme, proxyURL.Host, nil
 }
 
 func connectionToDialerCreator(c apiserver.Connection) (*dialerCreator, error) {
 	switch c.ProxyProtocol {
 
 	case apiserver.ProtocolHTTPConnect:
+		if c.Transport == nil {
+			return nil, fmt.Errorf("transport must be specified for HTTPConnect")
+		}
+		if c.Transport.TCP != nil && c.Transport.UDS != nil {
+			return nil, fmt.Errorf("TCP and UDS transports cannot both be set")
+		}
 		if c.Transport.UDS != nil {
 			return &dialerCreator{
 				connector: &udsHTTPConnectConnector{
@@ -394,13 +456,24 @@ func connectionToDialerCreator(c apiserver.Connection) (*dialerCreator, error) {
 				},
 			}, nil
 		} else if c.Transport.TCP != nil {
-			tlsConfig, err := getTLSConfig(c.Transport.TCP.TLSConfig)
+			scheme, proxyAddress, err := parseProxyURL(c.Transport.TCP.URL)
 			if err != nil {
 				return nil, err
 			}
-			proxyAddress, err := getProxyAddress(c.Transport.TCP.URL)
-			if err != nil {
-				return nil, err
+			var tlsConfig *tls.Config
+			if scheme == "http" {
+				if c.Transport.TCP.TLSConfig != nil {
+					return nil, fmt.Errorf("TLS config must not be set for http proxy url %q", c.Transport.TCP.URL)
+				}
+			} else {
+				// Fail closed instead of dialing plaintext when an https proxy omits TLSConfig.
+				if c.Transport.TCP.TLSConfig == nil {
+					return nil, fmt.Errorf("TLS config must be set for https proxy url %q", c.Transport.TCP.URL)
+				}
+				tlsConfig, err = getTLSConfig(c.Transport.TCP.TLSConfig)
+				if err != nil {
+					return nil, err
+				}
 			}
 			return &dialerCreator{
 				connector: &tcpHTTPConnectConnector{
@@ -416,6 +489,12 @@ func connectionToDialerCreator(c apiserver.Connection) (*dialerCreator, error) {
 			return nil, fmt.Errorf("Either a TCP or UDS transport must be specified")
 		}
 	case apiserver.ProtocolGRPC:
+		if c.Transport == nil {
+			return nil, fmt.Errorf("transport must be specified for GRPC")
+		}
+		if c.Transport.TCP != nil {
+			return nil, fmt.Errorf("TCP transport is not supported for GRPC")
+		}
 		if c.Transport.UDS != nil {
 			return &dialerCreator{
 				connector: &udsGRPCConnector{
@@ -450,6 +529,9 @@ func NewEgressSelector(config *apiserver.EgressSelectorConfiguration) (*EgressSe
 		name, err := lookupServiceName(service.Name)
 		if err != nil {
 			return nil, err
+		}
+		if _, exists := cs.egressToDialer[name]; exists {
+			return nil, fmt.Errorf("duplicate egressSelection %q", name)
 		}
 		dialerCreator, err := connectionToDialerCreator(service.Connection)
 		if err != nil {
