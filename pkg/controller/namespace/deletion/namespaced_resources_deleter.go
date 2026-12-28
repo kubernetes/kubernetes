@@ -533,7 +533,7 @@ func (d *namespacedResourcesDeleter) deleteAllContent(ctx context.Context, ns *v
 		gvrDeletionMetadata, err := d.deleteAllContentForGroupVersionResource(ctx, podsGVR, namespace, namespaceDeletedAt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to delete pods for namespace: %s, err: %w", namespace, err))
-			conditionUpdater.ProcessDeleteContentErr(err)
+			conditionUpdater.ProcessDeleteContentErr(fmt.Errorf("%s: %w", podsGVR.GroupResource(), err))
 		}
 		if gvrDeletionMetadata.finalizerEstimateSeconds > estimate {
 			estimate = gvrDeletionMetadata.finalizerEstimateSeconds
@@ -571,7 +571,7 @@ func (d *namespacedResourcesDeleter) deleteAllContent(ctx context.Context, ns *v
 			// If there is an error, hold on to it but proceed with all the remaining
 			// groupVersionResources.
 			errs = append(errs, err)
-			conditionUpdater.ProcessDeleteContentErr(err)
+			conditionUpdater.ProcessDeleteContentErr(fmt.Errorf("%s: %w", gvr.GroupResource(), err))
 		}
 		if gvrDeletionMetadata.finalizerEstimateSeconds > estimate {
 			estimate = gvrDeletionMetadata.finalizerEstimateSeconds
