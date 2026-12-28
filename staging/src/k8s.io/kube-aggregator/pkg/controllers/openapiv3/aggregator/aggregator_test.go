@@ -189,6 +189,52 @@ func TestV3APIService(t *testing.T) {
 	assert.ElementsMatch(t, []string{openAPIV2Converter, apiService.Name}, apiServiceNames)
 }
 
+func TestV3APIServiceServesOnlyOwnGroupVersion(t *testing.T) {
+	pathHandler := mux.NewPathRecorderMux("aggregator_test")
+	specProxier, err := BuildAndRegisterAggregator(Downloader{}, genericapiserver.NewEmptyDelegate(), nil, nil, pathHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Servers built on the generic apiserver list more than their own group version.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/openapi/v3" {
+			w.Write([]byte(`{"openapi":"3.0.0","info":{"title":"aggregated"}}`))
+			return
+		}
+		json.NewEncoder(w).Encode(handler3.OpenAPIV3Discovery{
+			Paths: map[string]handler3.OpenAPIV3DiscoveryGroupVersion{
+				"apis":                      {ServerRelativeURL: "/openapi/v3/apis"},
+				"version":                   {ServerRelativeURL: "/openapi/v3/version"},
+				"apis/group.example.com/v1": {ServerRelativeURL: "/openapi/v3/apis/group.example.com/v1"},
+			},
+		})
+	})
+	apiService := &v1.APIService{
+		Spec: v1.APIServiceSpec{
+			Group:   "group.example.com",
+			Version: "v1",
+		},
+	}
+	apiService.Name = "v1.group.example.com"
+	specProxier.AddUpdateAPIService(handler, apiService)
+	if err := specProxier.UpdateAPIServiceSpec(apiService.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	groupVersionList := handler3.OpenAPIV3Discovery{}
+	if err := json.Unmarshal(sendReq(t, pathHandler, "/openapi/v3"), &groupVersionList); err != nil {
+		t.Fatal(err)
+	}
+	assert.Len(t, groupVersionList.Paths, 1)
+	assert.Contains(t, groupVersionList.Paths, "apis/group.example.com/v1")
+
+	assert.Contains(t, string(sendReq(t, pathHandler, "/openapi/v3/apis/group.example.com/v1")), "aggregated")
+	for _, path := range []string{"/openapi/v3/apis", "/openapi/v3/version"} {
+		assert.Empty(t, sendReq(t, pathHandler, path), path)
+	}
+}
+
 func TestV3RootAPIService(t *testing.T) {
 	ws := new(restful.WebService)
 	{
