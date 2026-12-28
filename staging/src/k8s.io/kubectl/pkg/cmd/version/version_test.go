@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
@@ -52,5 +54,19 @@ func TestNewCmdVersionClientVersion(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "Client Version") {
 		t.Errorf("unexpected output: %s", buf.String())
+	}
+}
+
+func TestClientOnlyRejectsExtraArgs(t *testing.T) {
+	o := NewOptions(genericiooptions.NewTestIOStreamsDiscard())
+	o.ClientOnly = true
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("warnings-as-errors", false, "")
+
+	if err := o.Complete(nil, cmd, []string{"extra"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Validate(); err == nil {
+		t.Fatal("expected extra arguments error")
 	}
 }

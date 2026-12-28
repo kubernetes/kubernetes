@@ -96,6 +96,7 @@ func (o *Options) Complete(f cmdutil.Factory, cmd *cobra.Command, args []string)
 	var err error
 
 	o.WarningsAsErrors = cmd.Flags().Lookup("warnings-as-errors").Value.String() == "true"
+	o.args = args
 
 	if o.ClientOnly {
 		return nil
@@ -107,7 +108,6 @@ func (o *Options) Complete(f cmdutil.Factory, cmd *cobra.Command, args []string)
 		return err
 	}
 
-	o.args = args
 	return nil
 }
 
