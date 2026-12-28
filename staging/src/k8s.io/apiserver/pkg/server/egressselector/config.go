@@ -18,7 +18,10 @@ package egressselector
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -74,8 +77,8 @@ func ValidateEgressSelectorConfiguration(config *apiserver.EgressSelectorConfigu
 	if config == nil {
 		return allErrs // Treating a nil configuration as valid
 	}
-	for _, service := range config.EgressSelections {
-		fldPath := field.NewPath("service", "connection")
+	for i, service := range config.EgressSelections {
+		fldPath := field.NewPath("egressSelections").Index(i).Child("connection")
 		switch service.Connection.ProxyProtocol {
 		case apiserver.ProtocolDirect:
 			allErrs = append(allErrs, validateDirectConnection(service.Connection, fldPath)...)
@@ -98,10 +101,10 @@ func ValidateEgressSelectorConfiguration(config *apiserver.EgressSelectorConfigu
 	seen := sets.String{}
 	for i, service := range config.EgressSelections {
 		canonicalName := strings.ToLower(service.Name)
-		fldPath := field.NewPath("service", "connection")
+		fldPath := field.NewPath("egressSelections").Index(i).Child("name")
 		// no duplicate check
 		if seen.Has(canonicalName) {
-			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i), canonicalName))
+			allErrs = append(allErrs, field.Duplicate(fldPath, canonicalName))
 			continue
 		}
 		seen.Insert(canonicalName)
@@ -150,6 +153,12 @@ func validateGRPCTransport(transport *apiserver.Transport, fldPath *field.Path) 
 		return allErrs
 	}
 
+	if transport.TCP != nil {
+		allErrs = append(allErrs, field.Invalid(
+			fldPath.Child("tcp"),
+			transport.TCP,
+			"TCP transport is not supported with GRPC"))
+	}
 	if transport.UDS != nil {
 		allErrs = append(allErrs, validateUDSConnection(transport.UDS, fldPath)...)
 	} else {
@@ -185,21 +194,51 @@ func validateUDSConnection(udsConfig *apiserver.UDSTransport, fldPath *field.Pat
 
 func validateTCPConnection(tcpConfig *apiserver.TCPTransport, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
+	urlPath := fldPath.Child("url")
 
-	if strings.HasPrefix(tcpConfig.URL, "http://") {
+	u, err := url.Parse(tcpConfig.URL)
+	if err != nil {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, err.Error()))
+		return allErrs
+	}
+
+	if u.Scheme != "http" && u.Scheme != "https" {
+		allErrs = append(allErrs, field.Invalid(
+			urlPath,
+			tcpConfig.URL,
+			"supported connection protocols are http:// and https://"))
+		return allErrs
+	}
+
+	if u.User != nil {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, "URL must not contain userinfo"))
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, "URL must not contain a query"))
+	}
+	if u.Fragment != "" {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, "URL must not contain a fragment"))
+	}
+	if u.Path != "" && u.Path != "/" {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, "URL must not contain a path"))
+	}
+
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, "URL must include a valid host and port"))
+	} else if port, err := strconv.Atoi(portStr); err != nil || port < 1 || port > 65535 {
+		allErrs = append(allErrs, field.Invalid(urlPath, tcpConfig.URL, "port must be between 1 and 65535"))
+	}
+
+	if u.Scheme == "http" {
 		if tcpConfig.TLSConfig != nil {
 			allErrs = append(allErrs, field.Invalid(
 				fldPath.Child("tlsConfig"),
-				"nil",
+				tcpConfig.TLSConfig,
 				"config must not be present when using HTTP"))
 		}
-	} else if strings.HasPrefix(tcpConfig.URL, "https://") {
-		return validateTLSConfig(tcpConfig.TLSConfig, fldPath)
 	} else {
-		allErrs = append(allErrs, field.Invalid(
-			fldPath.Child("url"),
-			tcpConfig.URL,
-			"supported connection protocols are http:// and https://"))
+		allErrs = append(allErrs, validateTLSConfig(tcpConfig.TLSConfig, fldPath)...)
 	}
 	return allErrs
 }
@@ -236,7 +275,7 @@ func validateTLSConfig(tlsConfig *apiserver.TLSConfig, fldPath *field.Path) fiel
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("tlsConfig", "clientKey"),
 			"nil",
-			"Using TLS requires requires clientKey"))
+			"Using TLS requires clientKey"))
 	} else if exists, err := path.Exists(path.CheckFollowSymlink, tlsConfig.ClientKey); !exists || err != nil {
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("tlsConfig", "clientKey"),
