@@ -39,7 +39,7 @@ type containerKey struct {
 	containerName string
 }
 
-// probeMetricLabels contains metadata required to delete Prometheus metric series for a probe.
+// probeMetricLabels contains metadata shared by the result and duration metrics for a probe.
 type probeMetricLabels struct {
 	podUID        types.UID
 	podName       string
@@ -207,6 +207,10 @@ func (m *containerBoundManager) removeContainerLocked(key containerKey, state *c
 // called from the container runtime once CRI StartContainer has succeeded, and
 // is idempotent for a given container ID.
 func (m *containerBoundManager) StartProbes(ctx context.Context, pod *v1.Pod, container *v1.Container, containerID kubecontainer.ContainerID, podIPs []string, startedAt time.Time) {
+	if !hasProbe(container) {
+		return
+	}
+
 	target := probeTarget{
 		pod:         pod,
 		container:   *container,
@@ -389,22 +393,20 @@ func (m *containerBoundManager) removePodWorkers(match func(types.UID) bool) {
 	}
 }
 
+func (l probeMetricLabels) prometheusLabels() (result, duration metrics.Labels) {
+	duration = metrics.Labels{
+		"probe_type": l.probeType.String(),
+		"container":  l.containerName,
+		"pod":        l.podName,
+		"namespace":  l.podNamespace,
+	}
+	result = deepCopyPrometheusLabels(duration)
+	result["pod_uid"] = string(l.podUID)
+	return result, duration
+}
+
 func deleteMetricSeries(l probeMetricLabels) {
-	basicLabels := metrics.Labels{
-		"probe_type": l.probeType.String(),
-		"container":  l.containerName,
-		"pod":        l.podName,
-		"namespace":  l.podNamespace,
-		"pod_uid":    string(l.podUID),
-	}
-
-	proberDurationLabels := metrics.Labels{
-		"probe_type": l.probeType.String(),
-		"container":  l.containerName,
-		"pod":        l.podName,
-		"namespace":  l.podNamespace,
-	}
-
+	basicLabels, proberDurationLabels := l.prometheusLabels()
 	for _, result := range []string{probeResultSuccessful, probeResultFailed, probeResultUnknown} {
 		lbls := deepCopyPrometheusLabels(basicLabels)
 		lbls["result"] = result

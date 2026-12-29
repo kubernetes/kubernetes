@@ -514,6 +514,9 @@ func TestContainerBoundManagerRestartStorm(t *testing.T) {
 			pod.Spec.Containers = append(pod.Spec.Containers, container)
 		}
 
+		// A container without probes must not add a tracked instance on either start.
+		pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{Name: "unprobed"})
+
 		start := func(generation string) {
 			for i := range pod.Spec.Containers {
 				c := &pod.Spec.Containers[i]
