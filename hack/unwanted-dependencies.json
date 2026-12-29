@@ -114,7 +114,6 @@
         "github.com/json-iterator/go",
         "github.com/prometheus/common",
         "github.com/sirupsen/logrus",
-        "github.com/stretchr/testify",
         "go.etcd.io/bbolt",
         "go.etcd.io/etcd/api/v3",
         "go.etcd.io/etcd/client/pkg/v3",
@@ -126,12 +125,8 @@
         "go.opentelemetry.io/contrib/instrumentation/github.com/emicklei/go-restful/otelrestful",
         "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
         "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
-        "go.opentelemetry.io/otel",
         "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
         "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
-        "go.opentelemetry.io/otel/metric",
-        "go.opentelemetry.io/otel/sdk",
-        "go.opentelemetry.io/otel/trace",
         "go.uber.org/goleak",
         "go.uber.org/multierr",
         "go.uber.org/zap",
@@ -204,7 +199,6 @@
         "github.com/grpc-ecosystem/go-grpc-middleware/v2",
         "github.com/prometheus/common",
         "github.com/sirupsen/logrus",
-        "github.com/stretchr/testify",
         "go.etcd.io/bbolt",
         "go.etcd.io/etcd/api/v3",
         "go.etcd.io/etcd/client/pkg/v3",
@@ -216,12 +210,8 @@
         "go.opentelemetry.io/contrib/instrumentation/github.com/emicklei/go-restful/otelrestful",
         "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
         "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
-        "go.opentelemetry.io/otel",
         "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
         "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
-        "go.opentelemetry.io/otel/metric",
-        "go.opentelemetry.io/otel/sdk",
-        "go.opentelemetry.io/otel/trace",
         "go.uber.org/goleak",
         "go.uber.org/multierr",
         "go.uber.org/zap",
@@ -239,8 +229,7 @@
       "github.com/json-iterator/go",
       "github.com/modern-go/concurrent",
       "github.com/modern-go/reflect2",
-      "golang.org/x/exp",
-      "gopkg.in/yaml.v3"
+      "golang.org/x/exp"
     ]
   }
 }
