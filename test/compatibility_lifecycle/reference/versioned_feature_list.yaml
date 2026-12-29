@@ -294,6 +294,10 @@
     lockToDefault: false
     preRelease: Alpha
     version: "1.38"
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "1.39"
 - name: ContainerStopSignals
   versionedSpecs:
   - default: false
