@@ -940,6 +940,8 @@ func (asw *actualStateOfWorld) AddPodToVolume(markVolumeOpts operationexecutor.M
 		}
 		if err := asw.actuatedState.SetPodVolume(logger, podUID, volToRecord); err != nil {
 			logger.Error(err, "Failed to record pod volume in actuated state", "podUID", podUID, "volumeName", volumeSpec.Name())
+		} else if err := asw.actuatedState.Flush(logger); err != nil {
+			logger.Error(err, "Failed to flush actuated state after recording pod volume", "podUID", podUID, "volumeName", volumeSpec.Name())
 		}
 	}
 

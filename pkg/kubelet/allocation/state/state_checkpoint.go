@@ -58,9 +58,10 @@ func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, mas
 // NewActuatedStateCheckpoint is NewStateCheckpoint for the actuated state, whose pod-level
 // resources are the effective resources of the pod cgroup. A kubelet that only reads the legacy V1
 // representation would take them for explicit pod-level resources, so they are left out of it.
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+// Writes are kept in memory until Flush is called so multi-mutation paths can batch disk writes.
+// TODO: Remove omitV1PodLevelResources in v1.39 when the V1 checkpoint format is no longer supported.
 func NewActuatedStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true /* omitV1PodLevelResources */, false /* deferWrites */)
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true /* omitV1PodLevelResources */, true /* deferWrites */)
 }
 
 func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources, deferWrites bool) (State, error) {

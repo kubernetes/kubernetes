@@ -17,11 +17,14 @@ limitations under the License.
 package kuberuntime
 
 import (
+	"errors"
 	goruntime "runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
@@ -36,7 +39,9 @@ import (
 	"k8s.io/ktesting"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
+	cmtesting "k8s.io/kubernetes/pkg/kubelet/cm/testing"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
@@ -626,4 +631,219 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 	gateOffMounts, found := m.actuatedState.GetContainerVolumeMounts(gateOffV1Pod.UID, "running-v1")
 	require.True(t, found)
 	assert.Empty(t, gateOffMounts, "gate-off InitializeActuatedPod must leave V1 container records resource-only")
+}
+
+type trackingActuatedState struct {
+	state.State
+	flushCount atomic.Int32
+	flushErr   error
+}
+
+func (t *trackingActuatedState) Flush(logger klog.Logger) error {
+	t.flushCount.Add(1)
+	if t.flushErr != nil {
+		return t.flushErr
+	}
+	return t.State.Flush(logger)
+}
+
+func newTestDurabilityPod() *v1.Pod {
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "pod-durability", Name: "pod-durability", Namespace: "default"},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:  "c1",
+					Image: "busybox:latest",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("100m"), v1.ResourceMemory: resource.MustParse("128Mi")},
+						Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m"), v1.ResourceMemory: resource.MustParse("256Mi")},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestActuatedState_DurabilityBoundaries(t *testing.T) {
+	writeErr := errors.New("checkpoint write failed")
+
+	tests := []struct {
+		name               string
+		flushErr           error
+		act                func(t *testing.T, tCtx ktesting.TContext, m *kubeGenericRuntimeManager, pod *v1.Pod) error
+		wantErr            error
+		wantFlushCount     int32
+		wantContainers     int
+		wantPersistedImage string
+	}{
+		{
+			name: "UpdateActuatedPodLevelResources flushes immediately",
+			act: func(t *testing.T, tCtx ktesting.TContext, m *kubeGenericRuntimeManager, pod *v1.Pod) error {
+				return m.UpdateActuatedPodLevelResources(tCtx.Logger(), pod)
+			},
+			wantFlushCount: 1,
+		},
+		{
+			name: "InitializeActuatedPod stays in memory without flushing",
+			act: func(t *testing.T, tCtx ktesting.TContext, m *kubeGenericRuntimeManager, pod *v1.Pod) error {
+				m.InitializeActuatedPod(tCtx.Logger(), pod, nil)
+				return nil
+			},
+			wantFlushCount: 0,
+		},
+		{
+			name:     "startContainer aborts before CreateContainer when Flush fails",
+			flushErr: writeErr,
+			act: func(t *testing.T, tCtx ktesting.TContext, m *kubeGenericRuntimeManager, pod *v1.Pod) error {
+				backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
+				syncRes := m.SyncPod(tCtx, pod, &kubecontainer.PodStatus{}, nil, backOff, false)
+				return syncRes.Error()
+			},
+			wantErr:        ErrCreateContainerConfig,
+			wantFlushCount: 1,
+			wantContainers: 0,
+		},
+		{
+			name: "startContainer flushes container spec before CreateContainer",
+			act: func(t *testing.T, tCtx ktesting.TContext, m *kubeGenericRuntimeManager, pod *v1.Pod) error {
+				backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
+				syncRes := m.SyncPod(tCtx, pod, &kubecontainer.PodStatus{}, nil, backOff, false)
+				return syncRes.Error()
+			},
+			wantFlushCount:     1,
+			wantContainers:     1,
+			wantPersistedImage: "busybox:latest",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			logger := tCtx.Logger()
+			stateDir := t.TempDir()
+
+			baseState, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+			require.NoError(t, err)
+			tracked := &trackingActuatedState{State: baseState, flushErr: tc.flushErr}
+
+			fakeRuntime, _, m, err := createTestRuntimeManager(tCtx)
+			require.NoError(t, err)
+			m.actuatedState = tracked
+
+			pod := newTestDurabilityPod()
+			err = tc.act(t, tCtx, m, pod)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tc.wantFlushCount, tracked.flushCount.Load())
+			assert.Len(t, fakeRuntime.Containers, tc.wantContainers)
+
+			if tc.wantPersistedImage != "" {
+				restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+				require.NoError(t, err)
+				gotCtr, ok := restored.GetContainer(pod.UID, "c1", podutil.Containers)
+				require.True(t, ok)
+				assert.Equal(t, tc.wantPersistedImage, gotCtr.Image)
+			}
+		})
+	}
+}
+
+func TestActuatedState_DoPodResizeActionDefersFlush(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("cm.ResourceConfigForPod is only supported on linux")
+	}
+
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
+	stateDir := t.TempDir()
+
+	baseState, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+	tracked := &trackingActuatedState{State: baseState}
+
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.actuatedState = tracked
+
+	pod := newTestDurabilityPod()
+	backOff := flowcontrol.NewBackOff(time.Second, time.Minute)
+	syncRes := m.SyncPod(tCtx, pod, &kubecontainer.PodStatus{}, nil, backOff, false)
+	require.NoError(t, syncRes.Error())
+
+	pods, err := m.GetPods(tCtx, true)
+	require.NoError(t, err)
+	require.Len(t, pods, 1)
+	podStatus, err := m.GetPodStatus(tCtx, pods[0])
+	require.NoError(t, err)
+	require.Len(t, podStatus.ContainerStatuses, 1)
+
+	mem256 := resource.MustParse("256Mi")
+	mem512 := resource.MustParse("512Mi")
+
+	mockCM := cmtesting.NewMockContainerManager(t)
+	mockCM.EXPECT().PodHasExclusiveCPUs(logger, mock.Anything).Return(false).Maybe()
+	mockCM.EXPECT().ContainerHasExclusiveCPUs(logger, mock.Anything, mock.Anything).Return(false).Maybe()
+	mockPCM := cmtesting.NewMockPodContainerManager(t)
+	mockCM.EXPECT().NewPodContainerManager().Return(mockPCM).Maybe()
+	mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceMemory).Return(&cm.ResourceConfig{
+		Memory: new(mem256.Value()),
+	}, nil).Maybe()
+	mockPCM.EXPECT().GetPodCgroupConfig(mock.Anything, v1.ResourceCPU).Return(&cm.ResourceConfig{
+		CPUShares: new(cm.MilliCPUToShares(100)),
+		CPUQuota:  new(cm.MilliCPUToQuota(200, cm.QuotaPeriod)),
+	}, nil).Maybe()
+	mockPCM.EXPECT().GetPodCgroupMemoryUsage(mock.Anything).Return(0, nil).Maybe()
+	mockPCM.EXPECT().SetPodCgroupConfig(logger, mock.Anything, mock.Anything).Return(nil).Maybe()
+	m.containerManager = mockCM
+
+	resizedPod := pod.DeepCopy()
+	resizedPod.Spec.Containers[0].Resources.Limits[v1.ResourceMemory] = mem512
+	resizedPod.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = mem256
+
+	changes := podActions{
+		SandboxID:                  podStatus.SandboxStatuses[0].Id,
+		PodCgroupResourcesToUpdate: sets.New(v1.ResourceMemory),
+		ContainersToUpdate: map[v1.ResourceName][]containerToUpdateInfo{
+			v1.ResourceMemory: {
+				{
+					container:                 &resizedPod.Spec.Containers[0],
+					containerType:             podutil.Containers,
+					kubeContainerID:           podStatus.ContainerStatuses[0].ID,
+					currentContainerResources: &resourceRequirements{memoryLimit: mem256.Value()},
+					desiredContainerResources: resourceRequirements{memoryLimit: mem512.Value()},
+				},
+			},
+		},
+	}
+
+	flushesBeforeResize := tracked.flushCount.Load()
+	res := m.doPodResizeAction(tCtx, resizedPod, podStatus, changes)
+	require.NoError(t, res.Error)
+	assert.Equal(t, flushesBeforeResize, tracked.flushCount.Load(), "doPodResizeAction must defer checkpoint flushing to SyncPod")
+
+	// In-memory state reflects the resize immediately, while disk retains the prior checkpoint until Flush.
+	inMemRes, ok := tracked.GetContainerResources(pod.UID, "c1")
+	require.True(t, ok)
+	assert.True(t, inMemRes.Limits.Memory().Equal(mem512))
+
+	restoredBeforeFlush, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+	diskResBeforeFlush, ok := restoredBeforeFlush.GetContainerResources(pod.UID, "c1")
+	require.True(t, ok)
+	assert.True(t, diskResBeforeFlush.Limits.Memory().Equal(mem256))
+
+	// Flushing once (as kl.SyncPod's defer does) persists all resize updates to disk.
+	require.NoError(t, tracked.Flush(logger))
+	assert.Equal(t, flushesBeforeResize+1, tracked.flushCount.Load())
+
+	restored, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", KeepOnlyResourceValues)
+	require.NoError(t, err)
+	gotRes, ok := restored.GetContainerResources(pod.UID, "c1")
+	require.True(t, ok)
+	assert.True(t, gotRes.Limits.Memory().Equal(mem512))
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
@@ -1674,4 +1675,130 @@ func TestActualStateOfWorld_ActuatedVolumes_RecordsEffectiveMemoryBackedLimit(t 
 	require.True(t, ok)
 	require.NotNil(t, withinRecorded)
 	require.True(t, smallerLimit.Equal(*withinRecorded), "expected within-limit volume effective limit %s, got %s", smallerLimit.String(), withinRecorded.String())
+}
+
+func TestActualStateOfWorld_ActuatedVolumes_PersistsToCheckpoint(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DynamicNodeLocalEphemeralVolumes, true)
+
+	cmVol := v1.Volume{
+		Name: "cm-vol",
+		VolumeSource: v1.VolumeSource{
+			ConfigMap: &v1.ConfigMapVolumeSource{
+				LocalObjectReference: v1.LocalObjectReference{Name: "my-cm"},
+			},
+		},
+	}
+	orphanVol := v1.Volume{
+		Name: "orphan-vol",
+		VolumeSource: v1.VolumeSource{
+			ConfigMap: &v1.ConfigMapVolumeSource{
+				LocalObjectReference: v1.LocalObjectReference{Name: "orphan-cm"},
+			},
+		},
+	}
+
+	tests := []struct {
+		name                  string
+		act                   func(t *testing.T, logger klog.Logger, asw ActualStateOfWorld, actuatedState state.State, pod *v1.Pod, podName volumetypes.UniquePodName, volName v1.UniqueVolumeName, mounter volume.Mounter, volSpec *volume.Spec) error
+		wantErr               bool
+		wantInMemAfterAct     []v1.Volume
+		wantOnDiskBeforeFlush []v1.Volume
+		wantOnDiskAfterFlush  []v1.Volume
+	}{
+		{
+			name: "AddPodToVolume flushes mounted volume immediately to disk",
+			act: func(t *testing.T, logger klog.Logger, asw ActualStateOfWorld, actuatedState state.State, pod *v1.Pod, podName volumetypes.UniquePodName, volName v1.UniqueVolumeName, mounter volume.Mounter, volSpec *volume.Spec) error {
+				return asw.AddPodToVolume(operationexecutor.MarkVolumeOpts{
+					PodName:          podName,
+					PodUID:           pod.UID,
+					VolumeName:       volName,
+					Mounter:          mounter,
+					VolumeSpec:       volSpec,
+					VolumeMountState: operationexecutor.VolumeMounted,
+				})
+			},
+			wantInMemAfterAct:     []v1.Volume{cmVol},
+			wantOnDiskBeforeFlush: []v1.Volume{cmVol},
+			wantOnDiskAfterFlush:  []v1.Volume{cmVol},
+		},
+		{
+			name: "DeletePodFromVolume mounted path updates in memory and defers disk write until Flush",
+			act: func(t *testing.T, logger klog.Logger, asw ActualStateOfWorld, actuatedState state.State, pod *v1.Pod, podName volumetypes.UniquePodName, volName v1.UniqueVolumeName, mounter volume.Mounter, volSpec *volume.Spec) error {
+				require.NoError(t, asw.AddPodToVolume(operationexecutor.MarkVolumeOpts{
+					PodName:          podName,
+					PodUID:           pod.UID,
+					VolumeName:       volName,
+					Mounter:          mounter,
+					VolumeSpec:       volSpec,
+					VolumeMountState: operationexecutor.VolumeMounted,
+				}))
+				return asw.DeletePodFromVolume(podName, volName)
+			},
+			wantOnDiskBeforeFlush: []v1.Volume{cmVol},
+		},
+		{
+			name: "DeletePodFromVolume orphan path updates in memory and defers disk write until Flush",
+			act: func(t *testing.T, logger klog.Logger, asw ActualStateOfWorld, actuatedState state.State, pod *v1.Pod, podName volumetypes.UniquePodName, volName v1.UniqueVolumeName, mounter volume.Mounter, volSpec *volume.Spec) error {
+				require.NoError(t, actuatedState.SetPodVolume(logger, pod.UID, orphanVol))
+				require.NoError(t, actuatedState.Flush(logger))
+				return asw.DeletePodFromVolume(volumetypes.UniquePodName(pod.UID), v1.UniqueVolumeName(orphanVol.Name))
+			},
+			wantErr:               true,
+			wantOnDiskBeforeFlush: []v1.Volume{orphanVol},
+		},
+	}
+
+	assertVolumes := func(t *testing.T, st state.State, podUID types.UID, want []v1.Volume, msg string) {
+		t.Helper()
+		vols, ok := st.GetPodVolumes(podUID)
+		if len(want) == 0 {
+			require.False(t, ok, msg)
+			return
+		}
+		require.True(t, ok, msg)
+		require.Equal(t, want, vols, msg)
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			stateDir := t.TempDir()
+			actuatedState, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+			require.NoError(t, err)
+
+			volumePluginMgr, plugin := volumetesting.GetTestKubeletVolumePluginMgr(t)
+			asw := NewActualStateOfWorld("mynode", volumePluginMgr, actuatedState)
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: "pod1uid"},
+				Spec:       v1.PodSpec{Volumes: []v1.Volume{cmVol}},
+			}
+			volSpec := &volume.Spec{Volume: &pod.Spec.Volumes[0]}
+			volName, err := util.GetUniqueVolumeNameFromSpec(plugin, volSpec)
+			require.NoError(t, err)
+			require.NoError(t, asw.MarkVolumeAsAttached(logger, emptyVolumeName, volSpec, "", "fake/device/path"))
+
+			podName := util.GetUniquePodName(pod)
+			mounter, err := plugin.NewMounter(volSpec, pod)
+			require.NoError(t, err)
+
+			err = tc.act(t, logger, asw, actuatedState, pod, podName, volName, mounter, volSpec)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assertVolumes(t, actuatedState, pod.UID, tc.wantInMemAfterAct, "in-memory state after action")
+
+			reloadedBefore, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+			require.NoError(t, err)
+			assertVolumes(t, reloadedBefore, pod.UID, tc.wantOnDiskBeforeFlush, "disk checkpoint before Flush")
+
+			require.NoError(t, actuatedState.Flush(logger))
+			reloadedAfter, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", nil)
+			require.NoError(t, err)
+			assertVolumes(t, reloadedAfter, pod.UID, tc.wantOnDiskAfterFlush, "disk checkpoint after Flush")
+		})
+	}
 }
