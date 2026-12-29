@@ -37,7 +37,7 @@ import (
 )
 
 const (
-	newestMinorVersionToTest            = 38
+	newestMinorVersionToTest            = 39
 	podOSBasedRestrictionEnabledVersion = 29
 )
 
