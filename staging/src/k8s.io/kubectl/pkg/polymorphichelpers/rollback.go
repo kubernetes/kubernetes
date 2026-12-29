@@ -20,17 +20,23 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	appsv1 "k8s.io/api/apps/v1"
+	appsv1beta1 "k8s.io/api/apps/v1beta1"
+	appsv1beta2 "k8s.io/api/apps/v1beta2"
 	corev1 "k8s.io/api/core/v1"
+	extensionsv1beta1 "k8s.io/api/extensions/v1beta1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/kubectl/pkg/apps"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
@@ -289,12 +295,21 @@ func (r *DaemonSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations ma
 		return "", revisionNotFoundErr(toRevision)
 	}
 
+	// The revision patch was written for the API version recorded in the
+	// controller owner reference; restore it through that version.
+	gvk, err := controllerRevisionGVK(toHistory, "DaemonSet")
+	if err != nil {
+		return "", err
+	}
+
 	patch, err := getTemplatePatch(toHistory)
 	if err != nil {
 		return "", err
 	}
 
 	if dryRunStrategy == cmdutil.DryRunClient {
+		// The patch only replaces spec.template, so the result is the same
+		// regardless of the API version that recorded the revision.
 		appliedDS, err := applyDaemonSetHistory(ds, patch)
 		if err != nil {
 			return "", err
@@ -315,9 +330,20 @@ func (r *DaemonSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations ma
 	if dryRunStrategy == cmdutil.DryRunServer {
 		patchOptions.DryRun = []string{metav1.DryRunAll}
 	}
-	// Restore revision
-	if _, err = r.c.AppsV1().DaemonSets(accessor.GetNamespace()).Patch(context.TODO(), accessor.GetName(), types.StrategicMergePatchType, patch, patchOptions); err != nil {
-		return "", fmt.Errorf("failed restoring revision %d: %v", toRevision, err)
+	ctx := context.TODO()
+	stableClient := r.c.AppsV1().DaemonSets(ds.Namespace)
+	switch gvk.GroupVersion() {
+	case appsv1.SchemeGroupVersion:
+		_, err = stableClient.Patch(ctx, ds.Name, types.StrategicMergePatchType, patch, patchOptions)
+	case appsv1beta2.SchemeGroupVersion:
+		err = patchRecordedVersion[*appsv1beta2.DaemonSet, *appsv1.DaemonSet](ctx, r.c.Discovery(), r.c.AppsV1beta2().DaemonSets(ds.Namespace), stableClient, ds, gvk, "daemonsets", patch, patchOptions)
+	case extensionsv1beta1.SchemeGroupVersion:
+		err = patchRecordedVersion[*extensionsv1beta1.DaemonSet, *appsv1.DaemonSet](ctx, r.c.Discovery(), r.c.ExtensionsV1beta1().DaemonSets(ds.Namespace), stableClient, ds, gvk, "daemonsets", patch, patchOptions)
+	default:
+		return "", unsupportedRollbackVersion(toHistory, gvk)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed restoring revision %d: %w", toRevision, err)
 	}
 
 	return rollbackSuccess, nil
@@ -349,12 +375,21 @@ func (r *StatefulSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations 
 		return "", revisionNotFoundErr(toRevision)
 	}
 
+	// The revision patch was written for the API version recorded in the
+	// controller owner reference; restore it through that version.
+	gvk, err := controllerRevisionGVK(toHistory, "StatefulSet")
+	if err != nil {
+		return "", err
+	}
+
 	patch, err := getTemplatePatch(toHistory)
 	if err != nil {
 		return "", err
 	}
 
 	if dryRunStrategy == cmdutil.DryRunClient {
+		// The patch only replaces spec.template, so the result is the same
+		// regardless of the API version that recorded the revision.
 		appliedSS, err := applyStatefulSetHistory(sts, patch)
 		if err != nil {
 			return "", err
@@ -375,12 +410,104 @@ func (r *StatefulSetRollbacker) Rollback(obj runtime.Object, updatedAnnotations 
 	if dryRunStrategy == cmdutil.DryRunServer {
 		patchOptions.DryRun = []string{metav1.DryRunAll}
 	}
-	// Restore revision
-	if _, err = r.c.AppsV1().StatefulSets(sts.Namespace).Patch(context.TODO(), sts.Name, types.StrategicMergePatchType, patch, patchOptions); err != nil {
-		return "", fmt.Errorf("failed restoring revision %d: %v", toRevision, err)
+	ctx := context.TODO()
+	stableClient := r.c.AppsV1().StatefulSets(sts.Namespace)
+	switch gvk.GroupVersion() {
+	case appsv1.SchemeGroupVersion:
+		_, err = stableClient.Patch(ctx, sts.Name, types.StrategicMergePatchType, patch, patchOptions)
+	case appsv1beta1.SchemeGroupVersion:
+		err = patchRecordedVersion[*appsv1beta1.StatefulSet, *appsv1.StatefulSet](ctx, r.c.Discovery(), r.c.AppsV1beta1().StatefulSets(sts.Namespace), stableClient, sts, gvk, "statefulsets", patch, patchOptions)
+	case appsv1beta2.SchemeGroupVersion:
+		err = patchRecordedVersion[*appsv1beta2.StatefulSet, *appsv1.StatefulSet](ctx, r.c.Discovery(), r.c.AppsV1beta2().StatefulSets(sts.Namespace), stableClient, sts, gvk, "statefulsets", patch, patchOptions)
+	default:
+		return "", unsupportedRollbackVersion(toHistory, gvk)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed restoring revision %d: %w", toRevision, err)
 	}
 
 	return rollbackSuccess, nil
+}
+
+// controllerRevisionGVK returns the GroupVersionKind recorded in the revision's
+// controller owner reference. The API version in that reference is the only
+// record of which API version the revision patch was written for.
+func controllerRevisionGVK(revision *appsv1.ControllerRevision, kind string) (schema.GroupVersionKind, error) {
+	owner := metav1.GetControllerOfNoCopy(revision)
+	if owner == nil || owner.Kind != kind {
+		return schema.GroupVersionKind{}, fmt.Errorf("controller revision %q does not reference a %s controller", revision.Name, kind)
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil {
+		return schema.GroupVersionKind{}, fmt.Errorf("controller revision %q has invalid controller API version %q: %w", revision.Name, owner.APIVersion, err)
+	}
+	return gv.WithKind(owner.Kind), nil
+}
+
+func unsupportedRollbackVersion(revision *appsv1.ControllerRevision, gvk schema.GroupVersionKind) error {
+	return fmt.Errorf("controller revision %q was recorded for %s API version %q, which kubectl cannot roll back to", revision.Name, gvk.Kind, gvk.GroupVersion())
+}
+
+// rollbackWorkload is a DaemonSet or StatefulSet in any API version.
+type rollbackWorkload interface {
+	runtime.Object
+	metav1.Object
+}
+
+// rollbackClient is the subset of a typed workload client that rollback uses.
+type rollbackClient[T rollbackWorkload] interface {
+	Get(context.Context, string, metav1.GetOptions) (T, error)
+	Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (T, error)
+}
+
+// patchRecordedVersion restores a revision through the API version recorded in
+// its controller owner reference. When that version is no longer served, the
+// patch is sent through apps/v1 instead: rollback patches only replace
+// spec.template, which is a core/v1 PodTemplateSpec in every API version of
+// these workloads.
+func patchRecordedVersion[T, S rollbackWorkload](
+	ctx context.Context,
+	discoveryClient discovery.DiscoveryInterface,
+	recordedClient rollbackClient[T],
+	stableClient rollbackClient[S],
+	workload S,
+	gvk schema.GroupVersionKind,
+	resource string,
+	patch []byte,
+	patchOptions metav1.PatchOptions,
+) error {
+	version := gvk.GroupVersion().String()
+	served, err := isServed(ctx, discoveryClient, version, resource)
+	if err != nil {
+		return fmt.Errorf("cannot check whether API version %q is still served: %w", version, err)
+	}
+	if !served {
+		_, err := stableClient.Patch(ctx, workload.GetName(), types.StrategicMergePatchType, patch, patchOptions)
+		return err
+	}
+	current, err := recordedClient.Get(ctx, workload.GetName(), metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to retrieve %s %q using API version %q: %w", gvk.Kind, workload.GetName(), version, err)
+	}
+	if current.GetUID() != workload.GetUID() {
+		return fmt.Errorf("%s %q has a different UID than the workload that owns the revision; refusing to roll back through API version %q", gvk.Kind, workload.GetName(), version)
+	}
+	_, err = recordedClient.Patch(ctx, workload.GetName(), types.StrategicMergePatchType, patch, patchOptions)
+	return err
+}
+
+// isServed reports whether resource is served at the given group/version.
+func isServed(ctx context.Context, discoveryClient discovery.DiscoveryInterface, version, resource string) (bool, error) {
+	resources, err := discovery.ToServerResourcesInterfaceWithContext(discoveryClient).ServerResourcesForGroupVersionWithContext(ctx, version)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return slices.ContainsFunc(resources.APIResources, func(r metav1.APIResource) bool {
+		return r.Name == resource
+	}), nil
 }
 
 // templateMatches checks if the pod template of the given DaemonSet or

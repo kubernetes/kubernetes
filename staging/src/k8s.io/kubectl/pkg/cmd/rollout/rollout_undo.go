@@ -57,7 +57,12 @@ type UndoOptions struct {
 
 var (
 	undoLong = templates.LongDesc(i18n.T(`
-		Roll back to a previous rollout.`))
+		Roll back to a previous rollout.
+
+		For DaemonSets and StatefulSets, the rollback is applied through the API
+		version recorded in the revision's controller owner reference. If that
+		version is no longer served, revisions that only replace the pod template
+		are restored through apps/v1 instead.`))
 
 	undoExample = templates.Examples(`
 		# Roll back to the previous deployment
