@@ -8,9 +8,14 @@ other types of resources through the Kubernetes API.
 
 ## Running this example
 
-Make sure you have a Kubernetes cluster and `kubectl` is configured:
+The example uses the `default` namespace regardless of the namespace in
+your current context. Use the same kubeconfig for the application and
+`kubectl`. Before you start, check that the name is available.
 
-    kubectl get nodes
+    kubectl -n default get deployment demo-deployment
+
+Expect `NotFound`. If the Deployment exists, use a different test cluster
+to avoid interfering with an existing workload.
 
 Compile this example on your workstation:
 
@@ -30,16 +35,18 @@ Now, run this application on your workstation with your local kubeconfig file:
 Running this command will execute the following operations on your cluster:
 
 1. **Create Deployment:** This will create a 2 replica Deployment. Verify with
-   `kubectl get pods`.
+   `kubectl -n default get deployment demo-deployment`.
 2. **Update Deployment:** This will update the Deployment resource created in
    previous step by setting the replica count to 1 and changing the container
    image to `nginx:1.13`. You are encouraged to inspect the retry loop that
    handles conflicts. Verify the new replica count and container image with
-   `kubectl describe deployment demo`.
+   `kubectl -n default describe deployment demo-deployment`.
 3. **List Deployments:** This will retrieve Deployments in the `default`
    namespace and print their names and replica counts.
 4. **Delete Deployment:** This will delete the Deployment object and its
-   dependent ReplicaSet resource. Verify with `kubectl get deployments`.
+   dependent ReplicaSet resource. Verify with
+   `kubectl -n default get deployment demo-deployment`. Once deletion
+   finishes, the API returns `NotFound`.
 
 Each step is separated by an interactive prompt. You must hit the
 <kbd>Return</kbd> key to proceed to the next step. You can use these prompts as
@@ -67,11 +74,11 @@ Deleted deployment.
 
 ## Cleanup
 
-Successfully running this program will clean the created artifacts. If you
-terminate the program without completing, you can clean up the created
-deployment with:
+The application deletes the Deployment on completion. If you interrupted
+the example after it created the Deployment, remove it with the same
+kubeconfig the application used.
 
-    kubectl delete deploy demo-deployment
+    kubectl -n default delete deployment demo-deployment
 
 ## Troubleshooting
 
