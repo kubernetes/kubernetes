@@ -19,6 +19,7 @@ package queue
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,7 @@ import (
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
 // nominator is a structure that stores pods nominated to run on nodes.
@@ -316,6 +318,28 @@ type podRef struct {
 	namespace       string
 	uid             types.UID
 	schedulingGroup *v1.PodSchedulingGroup
+	// calculated is shared by all copies of this podRef.
+	calculated *atomic.Pointer[framework.PodInfo]
+}
+
+// withResources returns a PodInfo with the content of pInfo and with its
+// resources already calculated, which copies of it keep. Filtering asks for
+// the nominated pods of every node in every scheduling cycle, so the PodInfo is
+// reused until the pod object is replaced. It is shared by concurrent readers:
+// callers must copy it before they hand it out.
+//
+// The resources are not calculated in pInfo itself, because concurrent readers
+// use it, and because an assumed pod is copied from it and may need others.
+//
+// The caller must hold the locks that protect pInfo.
+func (np podRef) withResources(pInfo *framework.PodInfo) *framework.PodInfo {
+	if calculated := np.calculated.Load(); calculated != nil && calculated.Pod == pInfo.Pod {
+		return calculated
+	}
+	calculated := *pInfo
+	calculated.CalculateResource()
+	np.calculated.Store(&calculated)
+	return &calculated
 }
 
 func podToRef(pod *v1.Pod) podRef {
@@ -324,6 +348,7 @@ func podToRef(pod *v1.Pod) podRef {
 		namespace:       pod.Namespace,
 		uid:             pod.UID,
 		schedulingGroup: pod.Spec.SchedulingGroup,
+		calculated:      &atomic.Pointer[framework.PodInfo]{},
 	}
 }
 

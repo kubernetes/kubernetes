@@ -31,6 +31,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	v1 "k8s.io/api/core/v1"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -109,6 +110,7 @@ var (
 	nominatorCmpOpts = []cmp.Option{
 		cmp.AllowUnexported(nominator{}, podRef{}),
 		cmpopts.IgnoreFields(nominator{}, "podLister", "nLock", "draPreemption", "genericWorkload", "changes"),
+		cmpopts.IgnoreFields(podRef{}, "calculated"),
 	}
 
 	queueHintReturnQueue = func(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
@@ -3479,6 +3481,70 @@ func TestPriorityQueue_NominatedPodsForNode(t *testing.T) {
 	}
 	if len(q.NominatedPodsForNode(logger, "node2")) != 0 {
 		t.Error("Expected list of nominated Pods for node2 to be empty.")
+	}
+}
+
+// TestPriorityQueue_NominatedPodsForNodeResources checks that the resources of
+// nominated pods follow updates of the pod, and that callers can't change the
+// pods or the resources that others get.
+func TestPriorityQueue_NominatedPodsForNodeResources(t *testing.T) {
+	withCPU := func(cpu string) *v1.Pod {
+		return st.MakePod().Name("p").Namespace("ns").UID("p").Priority(highPriority).NominatedNodeName("node1").
+			Req(map[v1.ResourceName]string{v1.ResourceCPU: cpu}).Obj()
+	}
+	pod, updatedPod := withCPU("1"), withCPU("2")
+	logger, ctx := ktesting.NewTestContext(t)
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), []runtime.Object{pod})
+	check := func(want *v1.Pod, wantCPU int64) fwk.PodInfo {
+		t.Helper()
+		podInfos := q.NominatedPodsForNode(logger, "node1")
+		if len(podInfos) != 1 {
+			t.Fatalf("Nominated pods of node1: got %d, want 1", len(podInfos))
+		}
+		if diff := cmp.Diff(want, podInfos[0].GetPod()); diff != "" {
+			t.Errorf("Unexpected nominated pod (-want, +got):\n%s", diff)
+		}
+		if got := podInfos[0].CalculateResource().Resource.GetMilliCPU(); got != wantCPU {
+			t.Errorf("CPU request of the nominated pod: got %d, want %d", got, wantCPU)
+		}
+		return podInfos[0]
+	}
+
+	q.Add(ctx, pod)
+	podInfo := check(pod.DeepCopy(), 1000)
+	podInfo.GetPod().Labels = map[string]string{"foo": "bar"}
+	podInfo.GetPod().Spec.Containers[0].Name = "changed"
+	podInfo.CalculateResource().Resource.SetMaxResource(v1.ResourceList{v1.ResourceCPU: resource.MustParse("8")})
+	check(withCPU("1"), 1000)
+
+	q.Update(ctx, pod, updatedPod)
+	check(withCPU("2"), 2000)
+}
+
+func BenchmarkNominatedPodsForNode(b *testing.B) {
+	const nodes = 100
+	logger, ctx := ktesting.NewTestContext(b)
+	var objs []runtime.Object
+	for i := range nodes {
+		name := fmt.Sprintf("p%d", i)
+		objs = append(objs, st.MakePod().Name(name).Namespace("ns").UID(name).Priority(highPriority).
+			Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
+			NominatedNodeName(fmt.Sprintf("node%d", i)).Obj())
+	}
+	q := NewTestQueueWithObjects(ctx, newDefaultQueueSort(), objs)
+	for _, obj := range objs {
+		q.Add(ctx, obj.(*v1.Pod))
+	}
+	nodeNames := make([]string, nodes)
+	for i := range nodeNames {
+		nodeNames[i] = fmt.Sprintf("node%d", i)
+	}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		// What filtering does with the result.
+		for _, pi := range q.NominatedPodsForNode(logger, nodeNames[i%nodes]) {
+			pi.CalculateResource()
+		}
 	}
 }
 
