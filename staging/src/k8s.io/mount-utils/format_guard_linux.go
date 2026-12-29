@@ -20,6 +20,7 @@ package mount
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -239,8 +240,8 @@ func getDiskFormat(exec utilexec.Interface, disk string) (string, error) {
 // blkid can't read the device or device is not available
 // same exit code is returned.
 func deviceFormatNotFound(err error) bool {
-	exit, ok := err.(utilexec.ExitError)
-	return ok && exit.ExitStatus() == 2
+	var exit utilexec.ExitError
+	return errors.As(err, &exit) && exit.ExitStatus() == 2
 }
 
 func runBlkid(exec utilexec.Interface, disk string) (string, string, error) {
