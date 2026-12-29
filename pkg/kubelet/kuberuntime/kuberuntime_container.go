@@ -997,8 +997,7 @@ func (m *kubeGenericRuntimeManager) killContainer(ctx context.Context, pod *v1.P
 	logger.V(3).Info("Container exited normally", "pod", klog.KObj(pod), "podUID", pod.UID,
 		"containerName", containerName, "containerID", containerID.String())
 
-	// Container has stopped: stop the remaining readiness probe and drop all
-	// cached probe results.
+	// Stop the remaining readiness probe now that the container has stopped.
 	m.probeLifecycle.StopProbes(containerID, kubecontainer.AllProbes)
 
 	if ordering != nil {

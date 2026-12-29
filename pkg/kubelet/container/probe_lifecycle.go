@@ -54,8 +54,8 @@ func (t ProbeType) String() string {
 // ContainerProbeLifecycle notifies the probe manager of container start and stop
 // events to bind probe lifecycles directly to container instances.
 type ContainerProbeLifecycle interface {
-	// StartProbes starts probing a container instance once CRI StartContainer
-	// succeeds. Must be idempotent for a given container ID.
+	// StartProbes starts probing a container instance after the container starts
+	// and any PostStart hook succeeds. Must be idempotent for a given container ID.
 	StartProbes(ctx context.Context, pod *v1.Pod, container *v1.Container, containerID ContainerID, podIPs []string, startedAt time.Time)
 
 	// StopProbes stops the specified probes for a container instance. Cached

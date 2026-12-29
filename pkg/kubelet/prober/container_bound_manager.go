@@ -203,9 +203,8 @@ func (m *containerBoundManager) removeContainerLocked(key containerKey, state *c
 	delete(m.containers, key)
 }
 
-// StartProbes starts probing a container instance that has just started. It is
-// called from the container runtime once CRI StartContainer has succeeded, and
-// is idempotent for a given container ID.
+// StartProbes starts probing a container instance after the runtime starts it
+// and any PostStart hook succeeds. It is idempotent for a given container ID.
 func (m *containerBoundManager) StartProbes(ctx context.Context, pod *v1.Pod, container *v1.Container, containerID kubecontainer.ContainerID, podIPs []string, startedAt time.Time) {
 	if !hasProbe(container) {
 		return
