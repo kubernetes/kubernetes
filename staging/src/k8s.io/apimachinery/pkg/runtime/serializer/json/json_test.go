@@ -640,6 +640,42 @@ func TestDecode(t *testing.T) {
 			yaml:   true,
 			strict: true,
 		},
+		// Non-strict decode into unstructured replaces its content.
+		{
+			data:        []byte(`{"kind":"Custom","apiVersion":"other/v1","int":1,"float":1.0,"null":null,"items":["a",{"b":true}]}`),
+			into:        &unstructured.Unstructured{Object: map[string]interface{}{"kind": "Old", "old": "value"}},
+			typer:       &mockTyper{gvk: &schema.GroupVersionKind{Kind: "Test", Group: "other", Version: "blah"}},
+			expectedGVK: &schema.GroupVersionKind{Kind: "Custom", Group: "other", Version: "v1"},
+			expectedObject: &unstructured.Unstructured{Object: map[string]interface{}{
+				"kind":       "Custom",
+				"apiVersion": "other/v1",
+				"int":        int64(1),
+				"float":      float64(1),
+				"null":       nil,
+				"items":      []interface{}{"a", map[string]interface{}{"b": true}},
+			}},
+		},
+		// Non-strict decode into a created unstructured requires a kind in the data, even with a default.
+		{
+			data:        []byte(`{"apiVersion":"other/v1"}`),
+			defaultGVK:  &schema.GroupVersionKind{Kind: "Test", Group: "other", Version: "blah"},
+			creater:     &mockCreater{obj: &unstructured.Unstructured{}},
+			expectedGVK: &schema.GroupVersionKind{Kind: "Test", Group: "other", Version: "v1"},
+			errFn:       func(err error) bool { return strings.Contains(err.Error(), "Object 'Kind' is missing in") },
+		},
+		// Non-strict decode into an unstructured list infers the kind of the items.
+		{
+			data:        []byte(`{"kind":"CustomList","apiVersion":"other/v1","items":[{"value":1}]}`),
+			into:        &unstructured.UnstructuredList{},
+			typer:       &mockTyper{gvk: &schema.GroupVersionKind{Kind: "Test", Group: "other", Version: "blah"}},
+			expectedGVK: &schema.GroupVersionKind{Kind: "CustomList", Group: "other", Version: "v1"},
+			expectedObject: &unstructured.UnstructuredList{
+				Object: map[string]interface{}{"kind": "CustomList", "apiVersion": "other/v1"},
+				Items: []unstructured.Unstructured{
+					{Object: map[string]interface{}{"kind": "Custom", "apiVersion": "other/v1", "value": int64(1)}},
+				},
+			},
+		},
 		// Duplicate fields should return an error from the strict JSON deserializer for unstructured.
 		{
 			data:        []byte(`{"kind":"Custom","value":1,"value":1}`),
@@ -1087,5 +1123,43 @@ func TestRoundtripUnstructuredFractionlessFloat64(t *testing.T) {
 
 	if diff := cmp.Diff(expected, final); diff != "" {
 		t.Fatalf("unexpected diff:\n%s", diff)
+	}
+}
+
+func BenchmarkDecodeUnstructured(b *testing.B) {
+	env := make([]interface{}, 100)
+	for i := range env {
+		env[i] = map[string]interface{}{"name": fmt.Sprintf("ENV_%d", i), "value": "some-value"}
+	}
+	s := json.NewSerializerWithOptions(json.DefaultMetaFactory, nil, &mockTyper{gvk: &schema.GroupVersionKind{}}, json.SerializerOptions{})
+
+	for _, tc := range []struct {
+		name string
+		obj  map[string]interface{}
+	}{
+		{"many-fields", map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"spec":       map[string]interface{}{"containers": []interface{}{map[string]interface{}{"name": "c", "env": env}}},
+		}},
+		{"large-string", map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"data":       map[string]interface{}{"key": strings.Repeat("a", 50_000)},
+		}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data, err := runtime.Encode(s, &unstructured.Unstructured{Object: tc.obj})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				if _, _, err := s.Decode(data, nil, &unstructured.Unstructured{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
