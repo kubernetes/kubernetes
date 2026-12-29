@@ -46,11 +46,13 @@ type stateCheckpoint struct {
 	// omitV1PodLevelResources leaves the pod-level resources out of the legacy V1 representation.
 	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
 	omitV1PodLevelResources bool
+	// deferWrites keeps state mutators in memory until Flush is called.
+	deferWrites bool
 }
 
 // NewStateCheckpoint creates new State for keeping track of pod resource information with checkpoint backend
 func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, false)
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, false /* omitV1PodLevelResources */, false /* deferWrites */)
 }
 
 // NewActuatedStateCheckpoint is NewStateCheckpoint for the actuated state, whose pod-level
@@ -58,15 +60,18 @@ func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, mas
 // representation would take them for explicit pod-level resources, so they are left out of it.
 // TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
 func NewActuatedStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
-	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true)
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true /* omitV1PodLevelResources */, false /* deferWrites */)
 }
 
-func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources bool) (State, error) {
+func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources, deferWrites bool) (State, error) {
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager for pod resource information tracking: %w", err)
 	}
+	return newStateCheckpointWithManager(logger, stateDir, checkpointManager, checkpointName, maskFn, omitV1PodLevelResources, deferWrites)
+}
 
+func newStateCheckpointWithManager(logger klog.Logger, stateDir string, checkpointManager checkpointmanager.CheckpointManager, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources, deferWrites bool) (State, error) {
 	pods, checksum, migrated, err := restoreState(logger, checkpointManager, checkpointName)
 	if err != nil {
 		//lint:ignore ST1005 user-facing error message
@@ -80,6 +85,7 @@ func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, mas
 		checkpointName:          checkpointName,
 		lastChecksum:            checksum,
 		omitV1PodLevelResources: omitV1PodLevelResources,
+		deferWrites:             deferWrites,
 	}
 
 	if migrated {
@@ -146,6 +152,21 @@ func (sc *stateCheckpoint) storeState(logger klog.Logger) error {
 	return nil
 }
 
+func (sc *stateCheckpoint) maybeStoreState(logger klog.Logger) error {
+	if sc.deferWrites {
+		return nil
+	}
+	return sc.storeState(logger)
+}
+
+// Flush persists the current in-memory state to the checkpoint file when writes are deferred.
+func (sc *stateCheckpoint) Flush(logger klog.Logger) error {
+	if !sc.deferWrites {
+		return nil
+	}
+	return sc.storeState(logger)
+}
+
 // GetContainerResources returns current resources information to a pod's container
 func (sc *stateCheckpoint) GetContainerResources(podUID types.UID, containerName string) (v1.ResourceRequirements, bool) {
 	return sc.cache.GetContainerResources(podUID, containerName)
@@ -203,7 +224,7 @@ func (sc *stateCheckpoint) SetContainer(logger klog.Logger, podUID types.UID, co
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // SetContainerResources sets resources information for a pod's container
@@ -212,7 +233,7 @@ func (sc *stateCheckpoint) SetContainerResources(logger klog.Logger, podUID type
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // RemoveContainers removes the named containers of the given type
@@ -221,7 +242,7 @@ func (sc *stateCheckpoint) RemoveContainers(logger klog.Logger, podUID types.UID
 	if err != nil || !removed {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // SetPodLevelResources sets resources information for a pod's resources at pod-level.
@@ -230,7 +251,7 @@ func (sc *stateCheckpoint) SetPodLevelResources(logger klog.Logger, podUID types
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // SetEmptyDirVolumeLimit sets the size limit for a pod's emptyDir volume.
@@ -239,7 +260,7 @@ func (sc *stateCheckpoint) SetEmptyDirVolumeLimit(logger klog.Logger, podUID typ
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // SetPodVolume sets volume information for a pod
@@ -248,7 +269,7 @@ func (sc *stateCheckpoint) SetPodVolume(logger klog.Logger, podUID types.UID, vo
 	if err != nil || !changed {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // RemovePodVolume removes volume information for a pod
@@ -257,7 +278,7 @@ func (sc *stateCheckpoint) RemovePodVolume(logger klog.Logger, podUID types.UID,
 	if err != nil || !changed {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // SetPod sets pod allocation information
@@ -266,14 +287,14 @@ func (sc *stateCheckpoint) SetPod(logger klog.Logger, pod *v1.Pod) error {
 	if err != nil {
 		return err
 	}
-	return sc.storeState(logger)
+	return sc.maybeStoreState(logger)
 }
 
 // Delete deletes resource information for specified pod
 func (sc *stateCheckpoint) RemovePod(logger klog.Logger, podUID types.UID) error {
 	// Skip writing the checkpoint for pod deletion, since there is no side effect to
 	// keeping a deleted pod. Deleted pods will eventually be cleaned up by RemoveOrphanedPods.
-	// The deletion will be stored the next time a non-delete update is made.
+	// The deletion will be stored on the next non-delete update (or next Flush when writes are deferred).
 	return sc.cache.RemovePod(logger, podUID)
 }
 
@@ -367,3 +388,7 @@ func (sc *noopStateCheckpoint) RemovePod(_ klog.Logger, _ types.UID) error {
 }
 
 func (sc *noopStateCheckpoint) RemoveOrphanedPods(_ sets.Set[types.UID]) {}
+
+func (sc *noopStateCheckpoint) Flush(_ klog.Logger) error {
+	return nil
+}
