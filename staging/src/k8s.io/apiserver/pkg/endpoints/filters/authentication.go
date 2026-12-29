@@ -24,8 +24,8 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/authenticatorfactory"
 	"k8s.io/apiserver/pkg/authentication/request/headerrequest"
@@ -139,14 +139,13 @@ func Unauthorized(s runtime.NegotiatedSerializer) http.Handler {
 			w.Header().Set("Connection", "close")
 		}
 		ctx := req.Context()
-		requestInfo, found := genericapirequest.RequestInfoFrom(ctx)
-		if !found {
+		if _, found := genericapirequest.RequestInfoFrom(ctx); !found {
 			responsewriters.InternalError(w, req, errors.New("no RequestInfo found in the context"))
 			return
 		}
 
-		gv := schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}
-		responsewriters.ErrorNegotiated(apierrors.NewUnauthorized("Unauthorized"), s, gv, w, req)
+		// Status is unversioned: the encoder must not depend on the group and version of the request path.
+		responsewriters.ErrorNegotiated(apierrors.NewUnauthorized("Unauthorized"), s, metav1.Unversioned, w, req)
 	})
 }
 
