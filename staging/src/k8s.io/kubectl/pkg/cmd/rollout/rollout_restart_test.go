@@ -99,8 +99,8 @@ func TestRolloutRestartError(t *testing.T) {
 	}
 
 	streams, _, bufOut, _ := genericiooptions.NewTestIOStreams()
-	opt := NewRolloutRestartOptions(streams)
-	err := opt.Complete(tf, nil, []string{deploymentName})
+	flags := NewRolloutRestartFlags(streams)
+	opt, err := flags.ToOptions(tf, []string{deploymentName})
 	assert.NoError(t, err)
 	err = opt.Validate()
 	assert.NoError(t, err)
