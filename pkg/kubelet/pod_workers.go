@@ -264,6 +264,14 @@ type PodWorkers interface {
 	// deleting a terminating static pod from the apiserver before the pod is shut
 	// down.
 	IsPodForMirrorPodTerminatingByFullName(podFullname string) bool
+	// IsStaticPodBlockedByOtherInstance returns true if another static pod with
+	// the same full name has started and has not yet finished cleanup. The pod
+	// workers let at most one static pod per full name run at a time, and keep
+	// that pod recorded until its SyncTerminatedPod has finished, which includes
+	// waiting for its volumes to be unmounted. The volume manager uses this to
+	// hold back the volumes of a replacement static pod until the previous
+	// instance with the same name is fully cleaned up.
+	IsStaticPodBlockedByOtherInstance(uid types.UID, podFullName string) bool
 }
 
 // podRelistSuspender suspends PLEG relist observations for a pod while the pod worker syncs it.
@@ -745,6 +753,13 @@ func (p *podWorkers) ShouldPodContentBeRemoved(uid types.UID) bool {
 	// a pod that hasn't been sent to the pod worker yet should have no content on disk once we have
 	// synced all content.
 	return p.podsSynced
+}
+
+func (p *podWorkers) IsStaticPodBlockedByOtherInstance(uid types.UID, podFullName string) bool {
+	p.podLock.Lock()
+	defer p.podLock.Unlock()
+	startedUID, started := p.startedStaticPodsByFullname[podFullName]
+	return started && startedUID != uid
 }
 
 func (p *podWorkers) IsPodForMirrorPodTerminatingByFullName(podFullName string) bool {

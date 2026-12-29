@@ -42,6 +42,8 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	"k8s.io/kubernetes/pkg/kubelet/config"
+	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	kubelettypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/csimigration"
@@ -75,6 +77,7 @@ type DesiredStateOfWorldPopulator interface {
 type PodStateProvider interface {
 	ShouldPodContainersBeTerminating(types.UID) bool
 	ShouldPodRuntimeBeRemoved(types.UID) bool
+	IsStaticPodBlockedByOtherInstance(types.UID, string) bool
 }
 
 // PodManager is the subset of methods the manager needs to observe the actual state of the kubelet.
@@ -190,6 +193,18 @@ func (dswp *desiredStateOfWorldPopulator) findAndAddNewPods(ctx context.Context)
 		// Keep consistency of adding pod during reconstruction
 		if dswp.hasAddedPods && dswp.podStateProvider.ShouldPodContainersBeTerminating(pod.UID) {
 			// Do not (re)add volumes for pods that can't also be starting containers
+			continue
+		}
+
+		// A replacement static pod is added to the pod manager before the pod
+		// workers let it start, and the check above only looks at the pod's own
+		// UID. Hold its volumes back while the previous instance with the same
+		// name is still started, terminating, or unmounting its volumes, so the
+		// two instances are not processed at the same time. This is skipped
+		// during reconstruction, which must record volumes that may still be
+		// mounted before the reconciler starts unmounting anything.
+		if dswp.hasAddedPods && kubelettypes.IsStaticPod(pod) &&
+			dswp.podStateProvider.IsStaticPodBlockedByOtherInstance(pod.UID, kubecontainer.BuildPodFullName(pod.Name, pod.Namespace)) {
 			continue
 		}
 

@@ -498,6 +498,10 @@ func (p *fakePodStateProvider) ShouldPodContainersBeTerminating(uid kubetypes.UI
 	return ok
 }
 
+func (p *fakePodStateProvider) IsStaticPodBlockedByOtherInstance(uid kubetypes.UID, podFullName string) bool {
+	return false
+}
+
 func newTestVolumeManager(t *testing.T, tmpDir string, podManager kubepod.Manager, kubeClient clientset.Interface, node *v1.Node) VolumeManager {
 	attachablePlug := &volumetest.FakeVolumePlugin{
 		PluginName: "fake",
