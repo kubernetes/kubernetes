@@ -54,6 +54,18 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"distinct mount and device paths": {
+				input: podtest.MakePod("foo",
+					podtest.SetVolumes(podtest.MakeEmptyVolume("data"), api.Volume{
+						Name: "block", VolumeSource: api.VolumeSource{
+							PersistentVolumeClaim: &api.PersistentVolumeClaimVolumeSource{ClaimName: "claim"},
+						},
+					}),
+					podtest.SetContainers(podtest.MakeContainer("app", func(c *api.Container) {
+						c.VolumeMounts = []api.VolumeMount{{Name: "data", MountPath: "/data"}}
+						c.VolumeDevices = []api.VolumeDevice{{Name: "block", DevicePath: "/dev/block"}}
+					}))),
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

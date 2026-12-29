@@ -67,5 +67,45 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 	}
+	for _, tc := range []struct {
+		list, path string
+		volume     core.Volume
+		tweak      podtest.TweakContainer
+	}{
+		{
+			list: "volumeMounts", path: "mountPath",
+			volume: podtest.MakeEmptyVolume("data"),
+			tweak: func(c *core.Container) {
+				c.VolumeMounts = []core.VolumeMount{{Name: "data"}}
+			},
+		},
+		{
+			list: "volumeDevices", path: "devicePath",
+			volume: core.Volume{Name: "data", VolumeSource: core.VolumeSource{
+				PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: "claim"},
+			}},
+			tweak: func(c *core.Container) {
+				c.VolumeDevices = []core.VolumeDevice{{Name: "data"}}
+			},
+		},
+	} {
+		errs := field.ErrorList{field.Forbidden(fldPath.Child("ephemeralContainers"), "").MarkFromImperative()}
+		for _, list := range []string{"containers", "initContainers", "ephemeralContainers"} {
+			path := fldPath.Child(list).Index(0).Child(tc.list).Index(0).Child(tc.path)
+			errs = append(errs, field.Required(path, "").MarkAlpha())
+		}
+		testcases = append(testcases, PodSpecTestcase{
+			ID: tc.path + "_required",
+			Tweaks: []podtest.Tweak{
+				podtest.SetVolumes(tc.volume),
+				podtest.SetContainers(podtest.MakeContainer("app", tc.tweak)),
+				podtest.SetInitContainers(podtest.MakeContainer("init", tc.tweak)),
+				podtest.SetEphemeralContainers(core.EphemeralContainer{
+					EphemeralContainerCommon: core.EphemeralContainerCommon(podtest.MakeContainer("debug", tc.tweak)),
+				}),
+			},
+			ExpectedErrs: errs,
+		})
+	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

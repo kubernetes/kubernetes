@@ -3195,7 +3195,7 @@ func ValidateVolumeMounts(mounts []core.VolumeMount, voldevices map[string]strin
 			allErrs = append(allErrs, field.NotFound(idxPath.Child("name"), mnt.Name))
 		}
 		if len(mnt.MountPath) == 0 {
-			allErrs = append(allErrs, field.Required(idxPath.Child("mountPath"), ""))
+			allErrs = append(allErrs, field.Required(idxPath.Child("mountPath"), "").MarkCoveredByDeclarative())
 		}
 		if mountpoints.Has(mnt.MountPath) {
 			allErrs = append(allErrs, field.Invalid(idxPath.Child("mountPath"), mnt.MountPath, "must be unique"))
@@ -3284,7 +3284,7 @@ func ValidateVolumeDevices(devices []core.VolumeDevice, volmounts map[string]str
 			allErrs = append(allErrs, field.NotFound(idxPath.Child("name"), devName))
 		}
 		if len(devPath) == 0 {
-			allErrs = append(allErrs, field.Required(idxPath.Child("devicePath"), ""))
+			allErrs = append(allErrs, field.Required(idxPath.Child("devicePath"), "").MarkCoveredByDeclarative())
 		}
 		if devicepath.Has(devPath) {
 			allErrs = append(allErrs, field.Invalid(idxPath.Child("devicePath"), devPath, "must be unique"))
