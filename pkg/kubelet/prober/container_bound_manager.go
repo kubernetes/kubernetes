@@ -48,17 +48,29 @@ type probeMetricLabels struct {
 	probeType     kubecontainer.ProbeType
 }
 
+// Keep the instance ID after the last worker exits so reconciliation can
+// distinguish a completed probe from a container that needs adoption.
+type containerProbeState struct {
+	containerID kubecontainer.ContainerID
+	workers     map[kubecontainer.ProbeType]*containerBoundWorker
+}
+
+func (s *containerProbeState) stopWorkers(probeTypes kubecontainer.ProbeType) {
+	for probeType, w := range s.workers {
+		if probeType&probeTypes != 0 {
+			w.cancel()
+			delete(s.workers, probeType)
+		}
+	}
+}
+
 // containerBoundManager binds each worker to one container ID so stale lifecycle
 // events cannot affect a replacement container.
 type containerBoundManager struct {
-	// mu guards workers, containers, and probedMetrics.
+	// mu guards containers, their workers, and probedMetrics.
 	mu sync.Mutex
 
-	// Workers can exit before the container, after a terminal probe result.
-	workers map[probeKey]*containerBoundWorker
-
-	// Keep container IDs after workers exit to evict results on restart or removal.
-	containers map[containerKey]kubecontainer.ContainerID
+	containers map[containerKey]*containerProbeState
 
 	// Keep labels after workers exit to delete metric series on pod removal.
 	probedMetrics map[probeKey]probeMetricLabels
@@ -84,8 +96,7 @@ func NewContainerBoundManager(
 	return &containerBoundManager{
 		ctx:              ctx,
 		prober:           newProber(runner, recorder),
-		workers:          make(map[probeKey]*containerBoundWorker),
-		containers:       make(map[containerKey]kubecontainer.ContainerID),
+		containers:       make(map[containerKey]*containerProbeState),
 		probedMetrics:    make(map[probeKey]probeMetricLabels),
 		readinessManager: readinessManager,
 		livenessManager:  livenessManager,
@@ -110,14 +121,15 @@ func (m *containerBoundManager) SyncPod(ctx context.Context, pod *v1.Pod, podSta
 	}
 	for key := range m.containers {
 		if key.podUID == pod.UID && !wanted.Has(key.containerName) {
-			m.stopContainerWorkersLocked(ctx, pod.UID, key.containerName)
+			m.stopContainerWorkersLocked(ctx, key)
 		}
 	}
 
 	for _, container := range containers {
+		key := containerKey{pod.UID, container.Name}
 		status := runningContainerStatus(podStatus, container.Name)
 		if status == nil {
-			m.stopContainerWorkersLocked(ctx, pod.UID, container.Name)
+			m.stopContainerWorkersLocked(ctx, key)
 			continue
 		}
 
@@ -129,7 +141,7 @@ func (m *containerBoundManager) SyncPod(ctx context.Context, pod *v1.Pod, podSta
 			startedAt:   status.StartedAt,
 		}
 
-		if m.tracksContainerLocked(pod.UID, container.Name, status.ID) {
+		if state := m.containers[key]; state != nil && state.containerID == status.ID {
 			m.startProbesLocked(ctx, target, false /* adopted */)
 			continue
 		}
@@ -173,32 +185,22 @@ func (m *containerBoundManager) adoptLocked(ctx context.Context, target probeTar
 	m.startProbesLocked(ctx, target, true /* adopted */)
 }
 
-func (m *containerBoundManager) tracksContainerLocked(podUID types.UID, containerName string, containerID kubecontainer.ContainerID) bool {
-	ck := containerKey{podUID: podUID, containerName: containerName}
-	id, ok := m.containers[ck]
-	return ok && id == containerID
+func (m *containerBoundManager) stopContainerWorkersLocked(ctx context.Context, key containerKey) {
+	state := m.containers[key]
+	if state == nil {
+		return
+	}
+	for probeType, w := range state.workers {
+		klog.FromContext(ctx).V(4).Info("Stopping probe worker for a container that is no longer running",
+			"probeType", probeType, "podUID", key.podUID, "containerName", key.containerName, "containerID", w.containerID.String())
+	}
+	m.removeContainerLocked(key, state)
 }
 
-// stopContainerWorkersLocked stops every worker for one container of a pod,
-// whichever instance they are bound to, and forgets their results.
-func (m *containerBoundManager) stopContainerWorkersLocked(ctx context.Context, podUID types.UID, containerName string) {
-	ck := containerKey{podUID: podUID, containerName: containerName}
-	if id, ok := m.containers[ck]; ok {
-		m.removeResults(id)
-		delete(m.containers, ck)
-	}
-
-	key := probeKey{podUID: podUID, containerName: containerName}
-	for probeType := kubecontainer.LivenessProbe; probeType <= kubecontainer.StartupProbe; probeType <<= 1 {
-		key.probeType = probeType
-		w, ok := m.workers[key]
-		if !ok {
-			continue
-		}
-		klog.FromContext(ctx).V(4).Info("Stopping probe worker for a container that is no longer running",
-			"probeType", key.probeType, "podUID", podUID, "containerName", containerName, "containerID", w.containerID.String())
-		m.stopWorkerLocked(key, w)
-	}
+func (m *containerBoundManager) removeContainerLocked(key containerKey, state *containerProbeState) {
+	state.stopWorkers(kubecontainer.AllProbes)
+	m.removeResults(state.containerID)
+	delete(m.containers, key)
 }
 
 // StartProbes starts probing a container instance that has just started. It is
@@ -219,38 +221,33 @@ func (m *containerBoundManager) StartProbes(ctx context.Context, pod *v1.Pod, co
 }
 
 func (m *containerBoundManager) startProbesLocked(ctx context.Context, target probeTarget, adopted bool) {
-	ck := containerKey{podUID: target.pod.UID, containerName: target.container.Name}
-	if oldID, ok := m.containers[ck]; ok && oldID != target.containerID {
-		m.removeResults(oldID)
+	key := containerKey{target.pod.UID, target.container.Name}
+	state := m.containers[key]
+	if state == nil || state.containerID != target.containerID {
+		if state != nil {
+			for probeType, w := range state.workers {
+				klog.FromContext(ctx).V(4).Info("Stopping probe worker for a replaced container", "probeType", probeType,
+					"podUID", key.podUID, "containerName", key.containerName, "staleContainerID", w.containerID.String(), "containerID", target.containerID.String())
+			}
+			m.removeContainerLocked(key, state)
+		}
+		state = &containerProbeState{containerID: target.containerID}
+		m.containers[key] = state
 	}
-	m.evictStaleWorkersLocked(ctx, target.pod.UID, target.container.Name, target.containerID)
 
-	m.containers[ck] = target.containerID
 	if target.container.StartupProbe != nil && !m.startupSucceeded(target.containerID) {
 		// Gate readiness and liveness workers on startup probe completion.
-		m.ensureWorkerLocked(ctx, kubecontainer.StartupProbe, target, adopted)
+		m.ensureWorkerLocked(ctx, state, kubecontainer.StartupProbe, target, adopted)
 		return
 	}
 
-	m.ensureWorkerLocked(ctx, kubecontainer.ReadinessProbe, target, adopted)
-	m.ensureWorkerLocked(ctx, kubecontainer.LivenessProbe, target, adopted)
+	m.ensureWorkerLocked(ctx, state, kubecontainer.ReadinessProbe, target, adopted)
+	m.ensureWorkerLocked(ctx, state, kubecontainer.LivenessProbe, target, adopted)
 }
 
-func (m *containerBoundManager) ensureWorkerLocked(ctx context.Context, probeType kubecontainer.ProbeType, target probeTarget, adopted bool) {
-	spec := probeSpec(probeType, &target.container)
-	if spec == nil {
+func (m *containerBoundManager) ensureWorkerLocked(ctx context.Context, state *containerProbeState, probeType kubecontainer.ProbeType, target probeTarget, adopted bool) {
+	if probeSpec(probeType, &target.container) == nil || state.workers[probeType] != nil {
 		return
-	}
-
-	key := probeKey{target.pod.UID, target.container.Name, probeType}
-	if w, ok := m.workers[key]; ok {
-		if w.containerID == target.containerID {
-			// Both the start hook and reconciliation can reach this instance.
-			return
-		}
-		// Stale workers are evicted before we get here, but a slot bound to a
-		// different container must never be silently overwritten.
-		m.stopWorkerLocked(key, w)
 	}
 
 	resultsManager := m.resultsManager(probeType)
@@ -278,6 +275,7 @@ func (m *containerBoundManager) ensureWorkerLocked(ctx context.Context, probeTyp
 		opts.onStartupSucceeded = m.onStartupSucceeded
 	}
 
+	key := probeKey{target.pod.UID, target.container.Name, probeType}
 	m.probedMetrics[key] = probeMetricLabels{
 		podUID:        target.pod.UID,
 		podName:       target.pod.Name,
@@ -287,26 +285,13 @@ func (m *containerBoundManager) ensureWorkerLocked(ctx context.Context, probeTyp
 	}
 
 	w := newContainerBoundWorker(m.ctx, opts)
-	m.workers[key] = w
+	if state.workers == nil {
+		state.workers = make(map[kubecontainer.ProbeType]*containerBoundWorker)
+	}
+	state.workers[probeType] = w
 	klog.FromContext(ctx).V(4).Info("Starting probe worker", "probeType", probeType, "pod", klog.KObj(target.pod),
 		"podUID", target.pod.UID, "containerName", target.container.Name, "containerID", target.containerID.String())
 	go w.run()
-}
-
-// evictStaleWorkersLocked stops every worker for this container name that is
-// bound to some other container instance.
-func (m *containerBoundManager) evictStaleWorkersLocked(ctx context.Context, podUID types.UID, containerName string, current kubecontainer.ContainerID) {
-	key := probeKey{podUID: podUID, containerName: containerName}
-	for probeType := kubecontainer.LivenessProbe; probeType <= kubecontainer.StartupProbe; probeType <<= 1 {
-		key.probeType = probeType
-		w, ok := m.workers[key]
-		if !ok || w.containerID == current {
-			continue
-		}
-		klog.FromContext(ctx).V(4).Info("Stopping probe worker for a replaced container", "probeType", key.probeType,
-			"podUID", podUID, "containerName", containerName, "staleContainerID", w.containerID.String(), "containerID", current.String())
-		m.stopWorkerLocked(key, w)
-	}
 }
 
 // onStartupSucceeded runs on the startup worker's goroutine before it exits.
@@ -314,14 +299,14 @@ func (m *containerBoundManager) onStartupSucceeded(w *containerBoundWorker) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	key := probeKey{w.pod.UID, w.container.Name, kubecontainer.StartupProbe}
-	if current, ok := m.workers[key]; !ok || current != w {
+	state := m.containers[containerKey{w.pod.UID, w.container.Name}]
+	if state == nil || state.workers[kubecontainer.StartupProbe] != w {
 		// Skip if container was stopped or replaced while the startup probe was in flight.
 		return
 	}
 
-	m.ensureWorkerLocked(m.ctx, kubecontainer.ReadinessProbe, w.probeTarget, w.adopted)
-	m.ensureWorkerLocked(m.ctx, kubecontainer.LivenessProbe, w.probeTarget, w.adopted)
+	m.ensureWorkerLocked(m.ctx, state, kubecontainer.ReadinessProbe, w.probeTarget, w.adopted)
+	m.ensureWorkerLocked(m.ctx, state, kubecontainer.LivenessProbe, w.probeTarget, w.adopted)
 }
 
 // StopProbes stops the specified probe types bound to this container instance.
@@ -330,40 +315,27 @@ func (m *containerBoundManager) StopProbes(containerID kubecontainer.ContainerID
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.stopMatchingWorkersLocked(func(key probeKey, w *containerBoundWorker) bool {
-		return key.probeType&probeTypes != 0 && w.containerID == containerID
-	})
-}
-
-func (m *containerBoundManager) stopMatchingWorkersLocked(match func(probeKey, *containerBoundWorker) bool) {
-	for key, w := range m.workers {
-		if match(key, w) {
-			m.stopWorkerLocked(key, w)
+	for _, state := range m.containers {
+		if state.containerID == containerID {
+			state.stopWorkers(probeTypes)
+			return
 		}
 	}
 }
 
-func (m *containerBoundManager) stopWorkerLocked(key probeKey, w *containerBoundWorker) {
-	w.cancel()
-	delete(m.workers, key)
-}
-
-// onWorkerExit removes an exiting worker only if its slot has not been reassigned
-// to a newer container instance.
 func (m *containerBoundManager) onWorkerExit(w *containerBoundWorker) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	key := probeKey{w.pod.UID, w.container.Name, w.probeType}
-	if m.workers[key] == w {
-		delete(m.workers, key)
-	}
-	// A cancelled probe may finish after teardown removed its cached result.
-	// Keep terminal results only while their container instance is still tracked.
-	if !m.tracksContainerLocked(w.pod.UID, w.container.Name, w.containerID) {
+	state := m.containers[containerKey{w.pod.UID, w.container.Name}]
+	if state == nil || state.containerID != w.containerID {
+		// A cancelled probe may finish after teardown removed its cached result.
 		w.resultsManager.Remove(w.containerID)
+	} else if state.workers[w.probeType] == w {
+		delete(state.workers, w.probeType)
 	}
 	// This worker may have published metrics after pod removal cancelled it.
+	key := probeKey{w.pod.UID, w.container.Name, w.probeType}
 	if _, tracked := m.probedMetrics[key]; !tracked {
 		deleteMetricSeries(probeMetricLabels{w.pod.UID, w.pod.Name, w.pod.Namespace, w.container.Name, w.probeType})
 	}
@@ -375,9 +347,11 @@ func (m *containerBoundManager) StopLivenessAndStartup(pod *v1.Pod) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.stopMatchingWorkersLocked(func(key probeKey, w *containerBoundWorker) bool {
-		return key.podUID == pod.UID && key.probeType != kubecontainer.ReadinessProbe
-	})
+	for key, state := range m.containers {
+		if key.podUID == pod.UID {
+			state.stopWorkers(kubecontainer.LivenessProbe | kubecontainer.StartupProbe)
+		}
+	}
 }
 
 // RemovePod stops all of the pod's probes and forgets their results.
@@ -398,14 +372,10 @@ func (m *containerBoundManager) removePodWorkers(match func(types.UID) bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.stopMatchingWorkersLocked(func(key probeKey, w *containerBoundWorker) bool { return match(key.podUID) })
-
-	for ck, id := range m.containers {
-		if !match(ck.podUID) {
-			continue
+	for key, state := range m.containers {
+		if match(key.podUID) {
+			m.removeContainerLocked(key, state)
 		}
-		m.removeResults(id)
-		delete(m.containers, ck)
 	}
 
 	// Metric series are scoped by pod and container name rather than container instance.
@@ -544,7 +514,11 @@ func (m *containerBoundManager) isContainerReady(logger klog.Logger, containerSt
 func (m *containerBoundManager) workerCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.workers)
+	count := 0
+	for _, state := range m.containers {
+		count += len(state.workers)
+	}
+	return count
 }
 
 // probedContainers returns all regular and restartable init containers with defined probes.

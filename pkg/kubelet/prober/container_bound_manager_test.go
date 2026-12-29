@@ -137,7 +137,11 @@ func testID(id string) kubecontainer.ContainerID {
 func getContainerBoundWorker(m *containerBoundManager, podUID types.UID, containerName string, probeType probeType) (*containerBoundWorker, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	w, ok := m.workers[probeKey{podUID, containerName, probeType}]
+	state := m.containers[containerKey{podUID, containerName}]
+	if state == nil {
+		return nil, false
+	}
+	w, ok := state.workers[probeType]
 	return w, ok
 }
 
