@@ -605,7 +605,7 @@ func (m *manager) handlePodResourcesResize(pod *v1.Pod) (bool, error) {
 		m.statusManager.SetPodResizeInProgressCondition(pod.UID, "", "", pod.Generation)
 
 		msg := events.PodResizeStartedMsg(allocatedPod, pod.Generation)
-		m.recorder.Eventf(pod, v1.EventTypeNormal, events.ResizeStarted, msg)
+		m.recorder.Eventf(pod, v1.EventTypeNormal, events.ResizeStarted, "%s", msg)
 
 		return true, nil
 	}
@@ -617,7 +617,7 @@ func (m *manager) handlePodResourcesResize(pod *v1.Pod) (bool, error) {
 				eventType = events.ResizeInfeasible
 			}
 			msg := events.PodResizePendingMsg(pod, reason, message, pod.Generation)
-			m.recorder.Eventf(pod, v1.EventTypeWarning, eventType, msg)
+			m.recorder.Eventf(pod, v1.EventTypeWarning, eventType, "%s", msg)
 		}
 	}
 
