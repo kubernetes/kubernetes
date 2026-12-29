@@ -850,6 +850,64 @@ func TestReleaseRetriesOnConflict(t *testing.T) {
 	}
 }
 
+type releaseContextKey struct{}
+
+// contextCheckingLock runs checkContext on the context of every Get and Update.
+type contextCheckingLock struct {
+	rl.Interface
+	record       rl.LeaderElectionRecord
+	checkContext func(ctx context.Context, method string)
+}
+
+func (l *contextCheckingLock) Get(ctx context.Context) (*rl.LeaderElectionRecord, []byte, error) {
+	l.checkContext(ctx, "Get")
+	return &l.record, nil, nil
+}
+
+func (l *contextCheckingLock) Update(ctx context.Context, _ rl.LeaderElectionRecord) error {
+	l.checkContext(ctx, "Update")
+	return nil
+}
+
+func (l *contextCheckingLock) Identity() string { return "baz" }
+
+func (l *contextCheckingLock) Describe() string { return "foo/bar" }
+
+// TestReleasePreservesContextValues verifies that releasing with a canceled
+// context still reaches the lock with a usable context that carries the
+// values of the original one, e.g. a tracing span.
+func TestReleasePreservesContextValues(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, releaseContextKey{}, "value"))
+	cancel()
+
+	held := rl.LeaderElectionRecord{HolderIdentity: "baz"}
+	lock := &contextCheckingLock{
+		record: held,
+		checkContext: func(ctx context.Context, method string) {
+			if err := ctx.Err(); err != nil {
+				t.Errorf("%s called with a finished context: %v", method, err)
+			}
+			if got := ctx.Value(releaseContextKey{}); got != "value" {
+				t.Errorf("%s called with context value %v, want %q", method, got, "value")
+			}
+		},
+	}
+	le := &LeaderElector{
+		config: LeaderElectionConfig{
+			Lock:          lock,
+			LeaseDuration: 10 * time.Second,
+			RenewDeadline: 5 * time.Second,
+		},
+		observedRecord: held,
+		observedTime:   time.Now(),
+		clock:          clock.RealClock{},
+		metrics:        globalMetricsFactory.newLeaderMetrics(),
+	}
+
+	le.release(ctx)
+}
+
 func TestReleaseOnCancellation_Leases(t *testing.T) {
 	testReleaseOnCancellation(t, "leases")
 }
