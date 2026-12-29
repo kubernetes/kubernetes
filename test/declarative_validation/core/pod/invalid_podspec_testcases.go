@@ -66,6 +66,17 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID:     "deprecatedServiceAccount_invalid",
+			Tweaks: []podtest.Tweak{podtest.SetDeprecatedServiceAccount("InvalidName")},
+			ExpectedErrs: field.ErrorList{
+				// Declarative validation of the deprecated field's format.
+				field.Invalid(fldPath.Child("serviceAccount"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				// Handwritten sync check: the deprecated field must match
+				// serviceAccountName; it is not covered by declarative validation.
+				field.Invalid(fldPath.Child("deprecatedServiceAccount"), nil, "").MarkFromImperative(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

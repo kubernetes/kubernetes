@@ -4906,6 +4906,11 @@ func ValidatePodSpec(spec *core.PodSpec, podMeta *metav1.ObjectMeta, fldPath *fi
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("serviceAccountName"), spec.ServiceAccountName, msg))
 		}
 	}
+	if len(spec.DeprecatedServiceAccount) > 0 { //nolint:staticcheck // SA1019 validate the deprecated alias's format; the sync check with serviceAccountName below remains handwritten
+		for _, msg := range ValidateServiceAccountName(spec.DeprecatedServiceAccount, false) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("serviceAccount"), spec.DeprecatedServiceAccount, msg).WithOrigin("format=k8s-long-name").MarkCoveredByDeclarative())
+		}
+	}
 	if deprecatedServiceAccount := spec.DeprecatedServiceAccount; deprecatedServiceAccount != spec.ServiceAccountName { //nolint:staticcheck // SA1019 enforce the deprecated field stays in sync
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("deprecatedServiceAccount"), deprecatedServiceAccount, fmt.Sprintf("must be the same as serviceAccountName: %q", spec.ServiceAccountName)))
 	}
