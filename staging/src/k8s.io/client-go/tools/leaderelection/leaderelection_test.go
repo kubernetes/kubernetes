@@ -595,7 +595,7 @@ func testReleaseLease(t *testing.T, objectType string) {
 	for i := range tests {
 		test := &tests[i]
 		t.Run(test.name, func(t *testing.T) {
-			logger, ctx := ktesting.NewTestContext(t)
+			_, ctx := ktesting.NewTestContext(t)
 
 			// OnNewLeader is called async so we have to wait for it.
 			var wg sync.WaitGroup
@@ -658,7 +658,7 @@ func testReleaseLease(t *testing.T, objectType string) {
 			wg.Wait()
 			wg.Add(1)
 
-			if test.expectSuccess != le.release(logger) {
+			if test.expectSuccess != le.release(ctx) {
 				t.Errorf("unexpected result of release: [succeeded=%v]", !test.expectSuccess)
 			}
 
@@ -693,7 +693,7 @@ func TestReleaseLeaseLeases(t *testing.T) {
 
 // TestReleaseMethodCallsGet test release method calls Get
 func TestReleaseMethodCallsGet(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, ctx := ktesting.NewTestContext(t)
 	objectType := "leases"
 	getCalled := false
 
@@ -738,7 +738,7 @@ func TestReleaseMethodCallsGet(t *testing.T) {
 		metrics:           globalMetricsFactory.newLeaderMetrics(),
 	}
 
-	le.release(logger)
+	le.release(ctx)
 
 	if !getCalled {
 		t.Errorf("release method does not call Get")
@@ -749,7 +749,7 @@ func TestReleaseMethodCallsGet(t *testing.T) {
 // alone when the server says someone else holds it, even if this elector's
 // cached record still names it as the holder, as it can after an outage.
 func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, ctx := ktesting.NewTestContext(t)
 	objectType := "leases"
 
 	lockMeta := metav1.ObjectMeta{Namespace: "foo", Name: "bar"}
@@ -786,7 +786,7 @@ func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
 		metrics:        globalMetricsFactory.newLeaderMetrics(),
 	}
 
-	if !le.release(logger) {
+	if !le.release(ctx) {
 		t.Errorf("expected release to report success without touching the lease")
 	}
 }
@@ -794,7 +794,7 @@ func TestReleaseDoesNotClearAnotherHolder(t *testing.T) {
 // TestReleaseRetriesOnConflict verifies that release retries when the
 // Update call returns a conflict error (e.g. from an inflight renew).
 func TestReleaseRetriesOnConflict(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
+	_, ctx := ktesting.NewTestContext(t)
 	objectType := "leases"
 	var conflicted bool
 
@@ -842,12 +842,70 @@ func TestReleaseRetriesOnConflict(t *testing.T) {
 		metrics:           globalMetricsFactory.newLeaderMetrics(),
 	}
 
-	if !le.release(logger) {
+	if !le.release(ctx) {
 		t.Error("release should have succeeded after retrying on conflict")
 	}
 	if !conflicted {
 		t.Error("expected conflict to have occurred")
 	}
+}
+
+type releaseContextKey struct{}
+
+// contextCheckingLock runs checkContext on the context of every Get and Update.
+type contextCheckingLock struct {
+	rl.Interface
+	record       rl.LeaderElectionRecord
+	checkContext func(ctx context.Context, method string)
+}
+
+func (l *contextCheckingLock) Get(ctx context.Context) (*rl.LeaderElectionRecord, []byte, error) {
+	l.checkContext(ctx, "Get")
+	return &l.record, nil, nil
+}
+
+func (l *contextCheckingLock) Update(ctx context.Context, _ rl.LeaderElectionRecord) error {
+	l.checkContext(ctx, "Update")
+	return nil
+}
+
+func (l *contextCheckingLock) Identity() string { return "baz" }
+
+func (l *contextCheckingLock) Describe() string { return "foo/bar" }
+
+// TestReleasePreservesContextValues verifies that releasing with a canceled
+// context still reaches the lock with a usable context that carries the
+// values of the original one, e.g. a tracing span.
+func TestReleasePreservesContextValues(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, releaseContextKey{}, "value"))
+	cancel()
+
+	held := rl.LeaderElectionRecord{HolderIdentity: "baz"}
+	lock := &contextCheckingLock{
+		record: held,
+		checkContext: func(ctx context.Context, method string) {
+			if err := ctx.Err(); err != nil {
+				t.Errorf("%s called with a finished context: %v", method, err)
+			}
+			if got := ctx.Value(releaseContextKey{}); got != "value" {
+				t.Errorf("%s called with context value %v, want %q", method, got, "value")
+			}
+		},
+	}
+	le := &LeaderElector{
+		config: LeaderElectionConfig{
+			Lock:          lock,
+			LeaseDuration: 10 * time.Second,
+			RenewDeadline: 5 * time.Second,
+		},
+		observedRecord: held,
+		observedTime:   time.Now(),
+		clock:          clock.RealClock{},
+		metrics:        globalMetricsFactory.newLeaderMetrics(),
+	}
+
+	le.release(ctx)
 }
 
 func TestReleaseOnCancellation_Leases(t *testing.T) {

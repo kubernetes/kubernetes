@@ -410,7 +410,7 @@ func (le *LeaderElector) renew(ctx context.Context) {
 
 	// if we hold the lease, give it up
 	if le.config.ReleaseOnCancel {
-		le.release(logger)
+		le.release(ctx)
 	}
 }
 
@@ -482,7 +482,7 @@ func (le *LeaderElector) renewWithRecovery(ctx context.Context) {
 		// Stop gated writes before the lease is handed back, the deferred
 		// close in Run is only a backstop.
 		le.writeGate.close()
-		le.release(logger)
+		le.release(ctx)
 	}
 }
 
@@ -618,8 +618,8 @@ func (le *LeaderElector) tryRecover(ctx context.Context) (renewed, lost bool) {
 // races with an inflight renew() operation. The client will see a ctx
 // cancellation error while the apiserver completes the update and bumps
 // the resource version.
-func (le *LeaderElector) release(logger klog.Logger) bool {
-	ctx := klog.NewContext(context.Background(), logger)
+func (le *LeaderElector) release(ctx context.Context) bool {
+	ctx = context.WithoutCancel(ctx)
 	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, le.config.RenewDeadline)
 	defer timeoutCancel()
 	return le.tryRelease(timeoutCtx)
