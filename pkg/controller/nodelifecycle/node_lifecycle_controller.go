@@ -969,15 +969,17 @@ func (nc *Controller) tryUpdateNodeHealth(ctx context.Context, node *v1.Node) (t
 
 	if nc.now().After(nodeHealth.probeTimestamp.Add(gracePeriod)) {
 		if utilfeature.DefaultFeatureGate.Enabled(features.NodeControllerLeaseCircuitBreaker) {
-			var nodeHealthLeaseRV string
-			if nodeHealth.lease != nil {
-				nodeHealthLeaseRV = nodeHealth.lease.ResourceVersion
+			// Compare with the lease in the cache, not with nodeHealth.lease: a lease update without a
+			// later renew time doesn't replace that one, so it can stay behind a cache that is up to date.
+			var observedLeaseRV string
+			if observedLease != nil {
+				observedLeaseRV = observedLease.ResourceVersion
 			}
 			// The lease instance in the informer cache indicates it is expired.
 			// Double-check the live lease is actually expired in case our informer cache is stale.
 			liveLease, err := nc.kubeClient.CoordinationV1().Leases(v1.NamespaceNodeLease).Get(ctx, node.Name, metav1.GetOptions{})
 			if err == nil {
-				if liveLease.ResourceVersion != nodeHealthLeaseRV {
+				if liveLease.ResourceVersion != observedLeaseRV {
 					nc.consistencyStore.WroteAt(
 						// This is a controller wide consistency check, if the lease cache is stale
 						// we need to wait for the cache to catch up before processing any nodes.
@@ -987,7 +989,7 @@ func (nc *Controller) tryUpdateNodeHealth(ctx context.Context, node *v1.Node) (t
 						liveLease.ResourceVersion,
 					)
 					return 0, v1.NodeCondition{}, nil, shortCircuitError{&consistencyutil.ConsistencyError{
-						ReadRV:        nodeHealthLeaseRV,
+						ReadRV:        observedLeaseRV,
 						WroteRV:       liveLease.ResourceVersion,
 						GroupResource: leaseResource,
 					}}
