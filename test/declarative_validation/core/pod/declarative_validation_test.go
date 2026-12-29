@@ -476,6 +476,67 @@ func TestDeclarativeValidateStatusUpdate(t *testing.T) {
 	}
 }
 
+func TestDeclarativeValidateStatusUpdateQOSClass(t *testing.T) {
+	for _, apiVersion := range apiVersions {
+		ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
+			APIPrefix:         "api",
+			APIGroup:          "",
+			APIVersion:        apiVersion,
+			Resource:          "pods",
+			Subresource:       "status",
+			Name:              "foo",
+			IsResourceRequest: true,
+			Verb:              "update",
+		})
+		qosClassPath := field.NewPath("status", "qosClass")
+		tests := map[string]struct {
+			oldQOSClass  api.PodQOSClass
+			newQOSClass  api.PodQOSClass
+			expectedErrs field.ErrorList
+		}{
+			"qosClass unchanged": {
+				oldQOSClass: api.PodQOSBurstable,
+				newQOSClass: api.PodQOSBurstable,
+			},
+			"qosClass empty unchanged": {
+				oldQOSClass: "",
+				newQOSClass: "",
+			},
+			"qosClass changed": {
+				oldQOSClass: api.PodQOSGuaranteed,
+				newQOSClass: api.PodQOSBurstable,
+				expectedErrs: field.ErrorList{
+					field.Invalid(qosClassPath, api.PodQOSBurstable, "field is immutable").WithOrigin("immutable").MarkAlpha(),
+				},
+			},
+			"qosClass set from empty": {
+				oldQOSClass: "",
+				newQOSClass: api.PodQOSBestEffort,
+				expectedErrs: field.ErrorList{
+					field.Invalid(qosClassPath, api.PodQOSBestEffort, "field is immutable").WithOrigin("immutable").MarkAlpha(),
+				},
+			},
+			"qosClass cleared": {
+				oldQOSClass: api.PodQOSGuaranteed,
+				newQOSClass: "",
+				expectedErrs: field.ErrorList{
+					field.Invalid(qosClassPath, api.PodQOSClass(""), "field is immutable").WithOrigin("immutable").MarkAlpha(),
+				},
+			},
+		}
+		for name, tc := range tests {
+			t.Run(apiVersion+"/"+name, func(t *testing.T) {
+				oldObj := podtest.MakePod("foo")
+				oldObj.ResourceVersion = "1"
+				oldObj.Status.QOSClass = tc.oldQOSClass
+				updateObj := oldObj.DeepCopy()
+				updateObj.Status.QOSClass = tc.newQOSClass
+				apitesting.VerifyUpdateValidationEquivalence(t, ctx, updateObj, oldObj, registry.StatusStrategy, tc.expectedErrs, apitesting.WithSubResources("status"))
+			})
+		}
+	}
+}
+
 func makePodVolumeHealthConditions(count int) []api.VolumeHealthCondition {
 	conditions := make([]api.VolumeHealthCondition, count)
 	for i := range conditions {
