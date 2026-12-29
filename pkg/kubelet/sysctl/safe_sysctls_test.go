@@ -81,6 +81,7 @@ func Test_getSafeSysctlAllowlist(t *testing.T) {
 				"net.ipv4.tcp_wmem",
 				"net.ipv4.tcp_slow_start_after_idle",
 				"net.ipv4.tcp_notsent_lowat",
+				"net.ipv4.tcp_mtu_probing",
 			},
 		},
 	}
