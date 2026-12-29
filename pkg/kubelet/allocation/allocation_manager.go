@@ -498,7 +498,7 @@ func (m *manager) getAllocatedPod(pod *v1.Pod) (*v1.Pod, int64) {
 		return pod, 0
 	}
 
-	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported (see migrateV1ToV2).
+	// TODO: Remove in v1.41 when the V1 checkpoint format is no longer supported (see migrateV1ToV2).
 	if state.IsMigratedFromV1(allocated) {
 		updated, _ := state.UpdatePodFromV1(pod, allocated)
 		return updated, allocated.Generation

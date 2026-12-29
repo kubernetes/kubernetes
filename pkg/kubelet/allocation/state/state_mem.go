@@ -256,7 +256,7 @@ func (s *stateMemory) updateContainer(podUID types.UID, containerName string, co
 		}
 
 		// Remove the container from any other list before appending it to the list for containerType.
-		// TODO: Remove the move between lists in v1.39, with the V1 checkpoint format.
+		// TODO: Remove the move between lists in v1.41, with the V1 checkpoint format.
 		switch containerType {
 		case podutil.InitContainers, podutil.Containers, podutil.EphemeralContainers:
 			pod.Spec.InitContainers = slices.DeleteFunc(pod.Spec.InitContainers, func(c v1.Container) bool { return c.Name == containerName })

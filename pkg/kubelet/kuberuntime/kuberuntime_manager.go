@@ -949,7 +949,7 @@ func (m *kubeGenericRuntimeManager) computePodResizeAction(ctx context.Context, 
 // out of the runtime now that actuatedState is owned by the Kubelet.
 func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, allocatedPod *v1.Pod, podStatus *kubecontainer.PodStatus) {
 	stored, hasPod := m.actuatedState.GetPod(allocatedPod.UID)
-	// TODO: In v1.39, when the V1 checkpoint format is no longer supported, we will still need to
+	// TODO: In v1.41, when the V1 checkpoint format is no longer supported, we will still need to
 	// check stored.Name == "" (and preserve stored.Spec.Resources and stored.Spec.Volumes below)
 	// because SyncPod calls UpdateActuatedPodLevelResources and WaitForAttachAndMount before
 	// InitializeActuatedPod, which creates a nameless pod entry.
@@ -965,7 +965,7 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 		c.Resources = actuatedContainerResources(allocatedPod, c)
 	}
 	if hasPod {
-		// TODO: Remove V1 overlay in v1.39 when the V1 checkpoint format is no longer supported,
+		// TODO: Remove V1 overlay in v1.41 when the V1 checkpoint format is no longer supported,
 		// while still preserving stored.Spec.Resources set by UpdateActuatedPodLevelResources.
 		if updatedPod, updated := state.UpdatePodFromV1(&actuatedPod, stored); updated {
 			actuatedPod = *updatedPod
@@ -1009,7 +1009,7 @@ func (m *kubeGenericRuntimeManager) InitializeActuatedPod(logger klog.Logger, al
 // (e.g. upgrading from a V1 checkpoint or initializing a BestEffort pod that had no V1 entry).
 // It runs after SetPod rather than inside state.UpdatePodFromV1 because SetPod applies
 // KeepOnlyResourceValues and requires runtime podStatus.
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove in v1.41 when the V1 checkpoint format is no longer supported.
 func (m *kubeGenericRuntimeManager) backfillActuatedFromV1(logger klog.Logger, allocatedPod, actuatedPod *v1.Pod, podStatus *kubecontainer.PodStatus) {
 	dynamicVolumesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes)
 	if podStatus == nil || (!dynamicVolumesEnabled && !utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers)) {

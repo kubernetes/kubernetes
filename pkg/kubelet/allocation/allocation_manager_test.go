@@ -509,7 +509,7 @@ func testUpdatePodFromAllocationFieldClassification(t *testing.T, dynamicContain
 // TestUpdatePodFromAllocationMigratedFromV1 follows a pod that is only known from a V1 checkpoint,
 // which only has resources, until it is added again and stored as a whole.
 //
-// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove in v1.41 when the V1 checkpoint format is no longer supported.
 func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
@@ -616,7 +616,7 @@ func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 // conditions. That does not depend on the feature gates either: the admit handlers reject a resize
 // that is not allowed.
 //
-// TODO: Remove the checks of the overlay in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove the checks of the overlay in v1.41 when the V1 checkpoint format is no longer supported.
 func TestUpdatePodFromAllocationPending(t *testing.T) {
 	cpu := func(quantity string) v1.ResourceRequirements {
 		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(quantity)}}
