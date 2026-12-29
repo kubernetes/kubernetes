@@ -293,6 +293,7 @@ func (g *genericDescriber) Describe(namespace, name string, describerSettings De
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", obj.GetName())
 		w.Write(LEVEL_0, "Namespace:\t%s\n", obj.GetNamespace())
+		describeTermination(w, obj)
 		printLabelsMultiline(w, "Labels", obj.GetLabels())
 		printAnnotationsMultiline(w, "Annotations", obj.GetAnnotations())
 		printUnstructuredContent(w, LEVEL_0, obj.UnstructuredContent(), "", ".metadata.managedFields", ".metadata.name",
@@ -302,6 +303,29 @@ func (g *genericDescriber) Describe(namespace, name string, describerSettings De
 		}
 		return nil
 	})
+}
+
+func describeTermination(w PrefixWriter, obj metav1.Object) {
+	timestamp := obj.GetDeletionTimestamp()
+	if timestamp.IsZero() {
+		return
+	}
+
+	finalizers := sets.New(obj.GetFinalizers()...)
+	if namespace, ok := obj.(*corev1.Namespace); ok {
+		// Namespaces also have finalizers stored in spec.
+		for _, finalizer := range namespace.Spec.Finalizers {
+			finalizers.Insert(string(finalizer))
+		}
+	}
+
+	deletionTime := timestamp.UTC().Format(time.RFC3339)
+	if len(finalizers) == 0 {
+		w.Write(LEVEL_0, "Terminating:\tYes (deletion timestamp: %s)\n", deletionTime)
+		return
+	}
+	w.Write(LEVEL_0, "Terminating:\tWaiting for finalizers [%s] (deletion timestamp: %s)\n",
+		strings.Join(sets.List(finalizers), ", "), deletionTime)
 }
 
 func printUnstructuredContent(w PrefixWriter, level int, content map[string]interface{}, skipPrefix string, skip ...string) {
@@ -497,6 +521,7 @@ func describeNamespace(namespace *corev1.Namespace, resourceQuotaList *corev1.Re
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", namespace.Name)
+		describeTermination(w, namespace)
 		printLabelsMultiline(w, "Labels", namespace.Labels)
 		printAnnotationsMultiline(w, "Annotations", namespace.Annotations)
 		w.Write(LEVEL_0, "Status:\t%s\n", string(namespace.Status.Phase))
@@ -668,6 +693,7 @@ func describeLimitRange(limitRange *corev1.LimitRange) (string, error) {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", limitRange.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", limitRange.Namespace)
+		describeTermination(w, limitRange)
 		w.Write(LEVEL_0, "Type\tResource\tMin\tMax\tDefault Request\tDefault Limit\tMax Limit/Request Ratio\n")
 		w.Write(LEVEL_0, "----\t--------\t---\t---\t---------------\t-------------\t-----------------------\n")
 		describeLimitRangeSpec(limitRange.Spec, "", w)
@@ -708,6 +734,7 @@ func describeQuota(resourceQuota *corev1.ResourceQuota) (string, error) {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", resourceQuota.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", resourceQuota.Namespace)
+		describeTermination(w, resourceQuota)
 		if len(resourceQuota.Spec.Scopes) > 0 {
 			scopes := make([]string, 0, len(resourceQuota.Spec.Scopes))
 			for _, scope := range resourceQuota.Spec.Scopes {
@@ -778,6 +805,7 @@ func describePod(pod *corev1.Pod, events *corev1.EventList) (string, error) {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", pod.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", pod.Namespace)
+		describeTermination(w, pod)
 		if pod.Spec.Priority != nil {
 			w.Write(LEVEL_0, "Priority:\t%d\n", *pod.Spec.Priority)
 		}
@@ -1559,6 +1587,7 @@ func describePersistentVolume(pv *corev1.PersistentVolume, events *corev1.EventL
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", pv.Name)
+		describeTermination(w, pv)
 		printLabelsMultiline(w, "Labels", pv.ObjectMeta.Labels)
 		printAnnotationsMultiline(w, "Annotations", pv.ObjectMeta.Annotations)
 		w.Write(LEVEL_0, "Finalizers:\t%v\n", pv.ObjectMeta.Finalizers)
@@ -1747,6 +1776,7 @@ func printPersistentVolumeClaim(w PrefixWriter, pvc *corev1.PersistentVolumeClai
 	if isFullPVC {
 		w.Write(LEVEL_0, "Name:\t%s\n", pvc.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", pvc.Namespace)
+		describeTermination(w, pvc)
 	}
 	w.Write(LEVEL_0, "StorageClass:\t%s\n", storageutil.GetPersistentVolumeClaimClass(pvc))
 	if isFullPVC {
@@ -2194,6 +2224,7 @@ func describeReplicationController(controller *corev1.ReplicationController, eve
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", controller.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", controller.Namespace)
+		describeTermination(w, controller)
 		w.Write(LEVEL_0, "Selector:\t%s\n", labels.FormatLabels(controller.Spec.Selector))
 		printLabelsMultiline(w, "Labels", controller.Labels)
 		printAnnotationsMultiline(w, "Annotations", controller.Annotations)
@@ -2275,6 +2306,7 @@ func describeReplicaSet(rs *appsv1.ReplicaSet, events *corev1.EventList, running
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", rs.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", rs.Namespace)
+		describeTermination(w, rs)
 		w.Write(LEVEL_0, "Selector:\t%s\n", metav1.FormatLabelSelector(rs.Spec.Selector))
 		printLabelsMultiline(w, "Labels", rs.Labels)
 		printAnnotationsMultiline(w, "Annotations", rs.Annotations)
@@ -2327,6 +2359,7 @@ func describeJob(job *batchv1.Job, events *corev1.EventList) (string, error) {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", job.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", job.Namespace)
+		describeTermination(w, job)
 		if selector, err := metav1.LabelSelectorAsSelector(job.Spec.Selector); err == nil {
 			w.Write(LEVEL_0, "Selector:\t%s\n", selector)
 		} else {
@@ -2425,6 +2458,7 @@ func describeCronJob(cronJob *batchv1.CronJob, events *corev1.EventList) (string
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", cronJob.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", cronJob.Namespace)
+		describeTermination(w, cronJob)
 		printLabelsMultiline(w, "Labels", cronJob.Labels)
 		printAnnotationsMultiline(w, "Annotations", cronJob.Annotations)
 		w.Write(LEVEL_0, "Schedule:\t%s\n", cronJob.Spec.Schedule)
@@ -2540,6 +2574,7 @@ func describeDaemonSet(daemon *appsv1.DaemonSet, selector labels.Selector, event
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", daemon.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", daemon.Namespace)
+		describeTermination(w, daemon)
 		w.Write(LEVEL_0, "Selector:\t%s\n", selector)
 		w.Write(LEVEL_0, "Node-Selector:\t%s\n", labels.FormatLabels(daemon.Spec.Template.Spec.NodeSelector))
 		printLabelsMultiline(w, "Labels", daemon.Labels)
@@ -2577,6 +2612,7 @@ func describeSecret(secret *corev1.Secret) (string, error) {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", secret.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", secret.Namespace)
+		describeTermination(w, secret)
 		printLabelsMultiline(w, "Labels", secret.Labels)
 		printAnnotationsMultiline(w, "Annotations", secret.Annotations)
 
@@ -2654,6 +2690,7 @@ func (i *IngressDescriber) describeIngressV1(ing *networkingv1.Ingress, events *
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%v\n", ing.Name)
+		describeTermination(w, ing)
 		printLabelsMultiline(w, "Labels", ing.Labels)
 		w.Write(LEVEL_0, "Namespace:\t%v\n", ing.Namespace)
 		w.Write(LEVEL_0, "Address:\t%v\n", ingressLoadBalancerStatusStringerV1(ing.Status.LoadBalancer, true))
@@ -2733,6 +2770,7 @@ func (i *IngressClassDescriber) describeIngressClassV1(ic *networkingv1.IngressC
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", ic.Name)
+		describeTermination(w, ic)
 		printLabelsMultiline(w, "Labels", ic.Labels)
 		printAnnotationsMultiline(w, "Annotations", ic.Annotations)
 		w.Write(LEVEL_0, "Controller:\t%v\n", ic.Spec.Controller)
@@ -2782,6 +2820,7 @@ func (c *ServiceCIDRDescriber) describeServiceCIDRV1(svc *networkingv1.ServiceCI
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%v\n", svc.Name)
+		describeTermination(w, svc)
 		printLabelsMultiline(w, "Labels", svc.Labels)
 		printAnnotationsMultiline(w, "Annotations", svc.Annotations)
 
@@ -2813,6 +2852,7 @@ func (c *ServiceCIDRDescriber) describeServiceCIDRV1beta1(svc *networkingv1beta1
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%v\n", svc.Name)
+		describeTermination(w, svc)
 		printLabelsMultiline(w, "Labels", svc.Labels)
 		printAnnotationsMultiline(w, "Annotations", svc.Annotations)
 
@@ -2870,6 +2910,7 @@ func (c *IPAddressDescriber) describeIPAddressV1(ip *networkingv1.IPAddress, eve
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%v\n", ip.Name)
+		describeTermination(w, ip)
 		printLabelsMultiline(w, "Labels", ip.Labels)
 		printAnnotationsMultiline(w, "Annotations", ip.Annotations)
 
@@ -2892,6 +2933,7 @@ func (c *IPAddressDescriber) describeIPAddressV1beta1(ip *networkingv1beta1.IPAd
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%v\n", ip.Name)
+		describeTermination(w, ip)
 		printLabelsMultiline(w, "Labels", ip.Labels)
 		printAnnotationsMultiline(w, "Annotations", ip.Annotations)
 
@@ -2955,6 +2997,7 @@ func describeService(service *corev1.Service, endpointSlices []discoveryv1.Endpo
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", service.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", service.Namespace)
+		describeTermination(w, service)
 		printLabelsMultiline(w, "Labels", service.Labels)
 		printAnnotationsMultiline(w, "Annotations", service.Annotations)
 		w.Write(LEVEL_0, "Selector:\t%s\n", labels.FormatLabels(service.Spec.Selector))
@@ -3063,6 +3106,7 @@ func describeEndpoints(ep *corev1.Endpoints, events *corev1.EventList) (string, 
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", ep.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", ep.Namespace)
+		describeTermination(w, ep)
 		printLabelsMultiline(w, "Labels", ep.Labels)
 		printAnnotationsMultiline(w, "Annotations", ep.Annotations)
 
@@ -3135,6 +3179,7 @@ func describeEndpointSliceV1(eps *discoveryv1.EndpointSlice, events *corev1.Even
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", eps.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", eps.Namespace)
+		describeTermination(w, eps)
 		printLabelsMultiline(w, "Labels", eps.Labels)
 		printAnnotationsMultiline(w, "Annotations", eps.Annotations)
 
@@ -3236,6 +3281,7 @@ func describeServiceAccount(serviceAccount *corev1.ServiceAccount, events *corev
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", serviceAccount.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", serviceAccount.Namespace)
+		describeTermination(w, serviceAccount)
 		printLabelsMultiline(w, "Labels", serviceAccount.Labels)
 		printAnnotationsMultiline(w, "Annotations", serviceAccount.Annotations)
 
@@ -3299,6 +3345,7 @@ func (d *RoleDescriber) Describe(namespace, name string, describerSettings Descr
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", role.Name)
+		describeTermination(w, role)
 		printLabelsMultiline(w, "Labels", role.Labels)
 		printAnnotationsMultiline(w, "Annotations", role.Annotations)
 
@@ -3338,6 +3385,7 @@ func (d *ClusterRoleDescriber) Describe(namespace, name string, describerSetting
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", role.Name)
+		describeTermination(w, role)
 		printLabelsMultiline(w, "Labels", role.Labels)
 		printAnnotationsMultiline(w, "Annotations", role.Annotations)
 
@@ -3383,6 +3431,7 @@ func (d *RoleBindingDescriber) Describe(namespace, name string, describerSetting
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", binding.Name)
+		describeTermination(w, binding)
 		printLabelsMultiline(w, "Labels", binding.Labels)
 		printAnnotationsMultiline(w, "Annotations", binding.Annotations)
 
@@ -3415,6 +3464,7 @@ func (d *ClusterRoleBindingDescriber) Describe(namespace, name string, describer
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", binding.Name)
+		describeTermination(w, binding)
 		printLabelsMultiline(w, "Labels", binding.Labels)
 		printAnnotationsMultiline(w, "Annotations", binding.Annotations)
 
@@ -3504,6 +3554,7 @@ func describeNode(node *corev1.Node, nodeNonTerminatedPodsList *corev1.PodList, 
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", node.Name)
+		describeTermination(w, node)
 		if roles := findNodeRoles(node); len(roles) > 0 {
 			w.Write(LEVEL_0, "Roles:\t%s\n", strings.Join(roles, ","))
 		} else {
@@ -3705,6 +3756,7 @@ func describeStatefulSet(ps *appsv1.StatefulSet, selector labels.Selector, event
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", ps.ObjectMeta.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", ps.ObjectMeta.Namespace)
+		describeTermination(w, ps)
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", ps.CreationTimestamp.Time.Format(time.RFC1123Z))
 		w.Write(LEVEL_0, "Selector:\t%s\n", selector)
 		printLabelsMultiline(w, "Labels", ps.Labels)
@@ -3798,6 +3850,7 @@ func describeCertificateSigningRequest(csr metav1.ObjectMeta, signerName string,
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", csr.Name)
+		describeTermination(w, &csr)
 		w.Write(LEVEL_0, "Labels:\t%s\n", labels.FormatLabels(csr.Labels))
 		w.Write(LEVEL_0, "Annotations:\t%s\n", labels.FormatLabels(csr.Annotations))
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", csr.CreationTimestamp.Time.Format(time.RFC1123Z))
@@ -3880,6 +3933,7 @@ func describeHorizontalPodAutoscalerV2(hpa *autoscalingv2.HorizontalPodAutoscale
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", hpa.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", hpa.Namespace)
+		describeTermination(w, hpa)
 		printLabelsMultiline(w, "Labels", hpa.Labels)
 		printAnnotationsMultiline(w, "Annotations", hpa.Annotations)
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", hpa.CreationTimestamp.Time.Format(time.RFC1123Z))
@@ -4027,6 +4081,7 @@ func describeHorizontalPodAutoscalerV1(hpa *autoscalingv1.HorizontalPodAutoscale
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", hpa.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", hpa.Namespace)
+		describeTermination(w, hpa)
 		printLabelsMultiline(w, "Labels", hpa.Labels)
 		printAnnotationsMultiline(w, "Annotations", hpa.Annotations)
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", hpa.CreationTimestamp.Time.Format(time.RFC1123Z))
@@ -4232,6 +4287,7 @@ func describeDeployment(d *appsv1.Deployment, oldRSs []*appsv1.ReplicaSet, newRS
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", d.ObjectMeta.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", d.ObjectMeta.Namespace)
+		describeTermination(w, d)
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", d.CreationTimestamp.Time.Format(time.RFC1123Z))
 		printLabelsMultiline(w, "Labels", d.Labels)
 		printAnnotationsMultiline(w, "Annotations", d.Annotations)
@@ -4334,6 +4390,7 @@ func (d *ConfigMapDescriber) Describe(namespace, name string, describerSettings 
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", configMap.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", configMap.Namespace)
+		describeTermination(w, configMap)
 		printLabelsMultiline(w, "Labels", configMap.Labels)
 		printAnnotationsMultiline(w, "Annotations", configMap.Annotations)
 
@@ -4383,6 +4440,7 @@ func describeNetworkPolicy(networkPolicy *networkingv1.NetworkPolicy) (string, e
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", networkPolicy.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", networkPolicy.Namespace)
+		describeTermination(w, networkPolicy)
 		w.Write(LEVEL_0, "Created on:\t%s\n", networkPolicy.CreationTimestamp)
 		printLabelsMultiline(w, "Labels", networkPolicy.Labels)
 		printAnnotationsMultiline(w, "Annotations", networkPolicy.Annotations)
@@ -4549,6 +4607,7 @@ func describeStorageClass(sc *storagev1.StorageClass, events *corev1.EventList) 
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", sc.Name)
+		describeTermination(w, sc)
 		w.Write(LEVEL_0, "IsDefaultClass:\t%s\n", storageutil.IsDefaultAnnotationText(sc.ObjectMeta))
 		w.Write(LEVEL_0, "Annotations:\t%s\n", labels.FormatLabels(sc.Annotations))
 		w.Write(LEVEL_0, "Provisioner:\t%s\n", sc.Provisioner)
@@ -4601,6 +4660,7 @@ func describeVolumeAttributesClass(vac *storagev1.VolumeAttributesClass, events 
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", vac.Name)
+		describeTermination(w, vac)
 		w.Write(LEVEL_0, "Annotations:\t%s\n", labels.FormatLabels(vac.Annotations))
 		w.Write(LEVEL_0, "DriverName:\t%s\n", vac.DriverName)
 		w.Write(LEVEL_0, "Parameters:\t%s\n", labels.FormatLabels(vac.Parameters))
@@ -4635,6 +4695,7 @@ func describeCSINode(csi *storagev1.CSINode, events *corev1.EventList) (output s
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", csi.GetName())
+		describeTermination(w, csi)
 		printLabelsMultiline(w, "Labels", csi.GetLabels())
 		printAnnotationsMultiline(w, "Annotations", csi.GetAnnotations())
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", csi.CreationTimestamp.Time.Format(time.RFC1123Z))
@@ -4719,6 +4780,7 @@ func describePodDisruptionBudgetV1(pdb *policyv1.PodDisruptionBudget, events *co
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", pdb.Name)
 		w.Write(LEVEL_0, "Namespace:\t%s\n", pdb.Namespace)
+		describeTermination(w, pdb)
 
 		if pdb.Spec.MinAvailable != nil {
 			w.Write(LEVEL_0, "Min available:\t%s\n", pdb.Spec.MinAvailable.String())
@@ -4767,6 +4829,7 @@ func describePriorityClass(pc *schedulingv1.PriorityClass, events *corev1.EventL
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", pc.Name)
+		describeTermination(w, pc)
 		w.Write(LEVEL_0, "Value:\t%v\n", pc.Value)
 		w.Write(LEVEL_0, "GlobalDefault:\t%v\n", pc.GlobalDefault)
 		w.Write(LEVEL_0, "PreemptionPolicy:\t%s\n", *pc.PreemptionPolicy)
@@ -4804,6 +4867,7 @@ func describeResourcePoolStatusRequest(request *resourcev1alpha3.ResourcePoolSta
 	return tabbedString(func(out io.Writer) error {
 		w := NewPrefixWriter(out)
 		w.Write(LEVEL_0, "Name:\t%s\n", request.Name)
+		describeTermination(w, request)
 		printLabelsMultiline(w, "Labels", request.Labels)
 		printAnnotationsMultiline(w, "Annotations", request.Annotations)
 		w.Write(LEVEL_0, "CreationTimestamp:\t%s\n", request.CreationTimestamp.Time.Format(time.RFC1123Z))
