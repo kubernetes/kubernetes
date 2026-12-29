@@ -506,21 +506,64 @@ func TestApplyDaemonSetHistory(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			patch, err := getDaemonSetPatch(tt.expected)
+			patch, err := getTemplatePatch(tt.expected)
 			if err != nil {
-				t.Errorf("getDaemonSetPatch failed : %v", err)
+				t.Errorf("getTemplatePatch failed : %v", err)
 			}
-			cr := &appsv1.ControllerRevision{
-				Data: runtime.RawExtension{
-					Raw: patch,
-				},
-			}
-			tt.source, err = applyDaemonSetHistory(tt.source, cr)
+			tt.source, err = applyDaemonSetHistory(tt.source, patch)
 			if err != nil {
 				t.Errorf("applyDaemonSetHistory failed : %v", err)
 			}
 			if !apiequality.Semantic.DeepEqual(tt.source, tt.expected) {
 				t.Errorf("expected out [%v]  but get [%v]", tt.expected, tt.source)
+			}
+		})
+	}
+}
+
+func TestHistoryRevisionWithoutPodTemplate(t *testing.T) {
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "sts-uid"},
+		Spec:       appsv1.StatefulSetSpec{Selector: selector, Template: podTemplate("v2")},
+	}
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "ds-uid"},
+		Spec:       appsv1.DaemonSetSpec{Selector: selector, Template: podTemplate("v2")},
+	}
+	noTemplate := rawData(t, map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]interface{}{"injected": "true"}}})
+
+	tests := []struct {
+		name string
+		obj  metav1.Object
+	}{
+		{name: "StatefulSet", obj: sts},
+		{name: "DaemonSet", obj: ds},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			revision := &appsv1.ControllerRevision{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "web-1",
+					Namespace:       tc.obj.GetNamespace(),
+					Labels:          map[string]string{"app": "web"},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(tc.obj, appsv1.SchemeGroupVersion.WithKind(tc.name))},
+				},
+				Data:     runtime.RawExtension{Raw: noTemplate},
+				Revision: 1,
+			}
+			viewer, err := HistoryViewerFor(schema.GroupKind{Group: "apps", Kind: tc.name}, fake.NewClientset(tc.obj.(runtime.Object), revision))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wantViewErr := "unable to parse history web-1"
+			if _, err := viewer.ViewHistory("default", "web", 1); err == nil || err.Error() != wantViewErr {
+				t.Errorf("ViewHistory() error = %v, want %q", err, wantViewErr)
+			}
+			wantGetErr := "revision 1 has no pod template"
+			if _, err := viewer.GetHistory("default", "web"); err == nil || err.Error() != wantGetErr {
+				t.Errorf("GetHistory() error = %v, want %q", err, wantGetErr)
 			}
 		})
 	}
