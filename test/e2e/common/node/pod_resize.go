@@ -47,11 +47,19 @@ const (
 	fakeExtendedResource = "dummy.com/dummy"
 
 	originalCPU       = "20m"
-	originalCPULimit  = "30m"
+	originalCPULimit  = "200m"
 	reducedCPU        = "15m"
-	reducedCPULimit   = "25m"
+	reducedCPULimit   = "150m"
 	increasedCPU      = "25m"
-	increasedCPULimit = "35m"
+	increasedCPULimit = "250m"
+
+	// Guaranteed pods require requests == limits, so they need higher CPU
+	// values to avoid heavy CFS throttling during exec-based cgroup checks.
+	// Burstable requests stay small because pod_level_resources_resize.go runs
+	// many pods concurrently on 2-vCPU e2e_node VMs.
+	originalGuaranteedCPU  = "200m"
+	reducedGuaranteedCPU   = "150m"
+	increasedGuaranteedCPU = "250m"
 
 	originalMem       = "35Mi"
 	originalMemLimit  = "45Mi"
@@ -97,7 +105,7 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 				}
 			}()
 
-			originalContainers := makeGuaranteedContainers(1, cpuPolicy, memPolicy, true, true, originalCPU, originalMem)
+			originalContainers := makeGuaranteedContainers(1, cpuPolicy, memPolicy, true, true, originalGuaranteedCPU, originalMem)
 			expectedContainers := makeGuaranteedContainers(1, cpuPolicy, memPolicy, true, true, desiredCPU, desiredMem)
 			for i, c := range expectedContainers {
 				// If the pod has init containers, but we are not resizing them, keep the original resources.
@@ -108,7 +116,7 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 				}
 				// For containers where the resize policy is "restart", we expect a restart.
 				expectRestart := int32(0)
-				if cpuPolicy == v1.RestartContainer && desiredCPU != originalCPU {
+				if cpuPolicy == v1.RestartContainer && desiredCPU != originalGuaranteedCPU {
 					expectRestart = 1
 				}
 				if memPolicy == v1.RestartContainer && desiredMem != originalMem {
@@ -122,10 +130,10 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 		},
 			// All tests will perform the requested resize, and once completed, will roll back the change.
 			// This results in the coverage of both increase and decrease of resources.
-			ginkgo.Entry("cpu", increasedCPU, originalMem),
-			ginkgo.Entry("mem", originalCPU, increasedMem),
-			ginkgo.Entry("cpu & mem in the same direction", increasedCPU, increasedMem),
-			ginkgo.Entry("cpu & mem in opposite directions", increasedCPU, reducedMem),
+			ginkgo.Entry("cpu", increasedGuaranteedCPU, originalMem),
+			ginkgo.Entry("mem", originalGuaranteedCPU, increasedMem),
+			ginkgo.Entry("cpu & mem in the same direction", increasedGuaranteedCPU, increasedMem),
+			ginkgo.Entry("cpu & mem in opposite directions", increasedGuaranteedCPU, reducedMem),
 		)
 	},
 		ginkgo.Entry("no restart", v1.NotRequired, v1.NotRequired, false),
@@ -140,7 +148,7 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 	// This results in coverage of both the operation as described, and its reverse.
 	ginkgo.Describe("guaranteed pods with multiple containers", func() {
 		ginkgo.It("3 containers - increase cpu & mem on c1, c2, decrease cpu & mem on c3 - net increase [MinimumKubeletVersion:1.34]", func(ctx context.Context) {
-			originalContainers := makeGuaranteedContainers(3, v1.NotRequired, v1.NotRequired, false, false, originalCPU, originalMem)
+			originalContainers := makeGuaranteedContainers(3, v1.NotRequired, v1.NotRequired, false, false, originalGuaranteedCPU, originalMem)
 			for i := range originalContainers {
 				originalContainers[i].CPUPolicy = nil
 				originalContainers[i].MemPolicy = nil
@@ -149,15 +157,15 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 			expectedContainers := []podresize.ResizableContainerInfo{
 				{
 					Name:      "c1",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(0, increasedCPU), CPULim: offsetCPU(0, increasedCPU), MemReq: offsetMemory(0, increasedMem), MemLim: offsetMemory(0, increasedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(0, increasedGuaranteedCPU), CPULim: offsetCPU(0, increasedGuaranteedCPU), MemReq: offsetMemory(0, increasedMem), MemLim: offsetMemory(0, increasedMem)},
 				},
 				{
 					Name:      "c2",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(1, increasedCPU), CPULim: offsetCPU(1, increasedCPU), MemReq: offsetMemory(1, increasedMem), MemLim: offsetMemory(1, increasedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(1, increasedGuaranteedCPU), CPULim: offsetCPU(1, increasedGuaranteedCPU), MemReq: offsetMemory(1, increasedMem), MemLim: offsetMemory(1, increasedMem)},
 				},
 				{
 					Name:      "c3",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(2, reducedCPU), CPULim: offsetCPU(2, reducedCPU), MemReq: offsetMemory(2, reducedMem), MemLim: offsetMemory(2, reducedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(2, reducedGuaranteedCPU), CPULim: offsetCPU(2, reducedGuaranteedCPU), MemReq: offsetMemory(2, reducedMem), MemLim: offsetMemory(2, reducedMem)},
 				},
 			}
 
@@ -165,7 +173,7 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 		})
 
 		ginkgo.It("3 containers - increase cpu & mem on c1, decrease cpu & mem on c2, c3 - net decrease [MinimumKubeletVersion:1.34]", func(ctx context.Context) {
-			originalContainers := makeGuaranteedContainers(3, v1.NotRequired, v1.NotRequired, false, false, originalCPU, originalMem)
+			originalContainers := makeGuaranteedContainers(3, v1.NotRequired, v1.NotRequired, false, false, originalGuaranteedCPU, originalMem)
 			for i := range originalContainers {
 				originalContainers[i].CPUPolicy = nil
 				originalContainers[i].MemPolicy = nil
@@ -174,15 +182,15 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 			expectedContainers := []podresize.ResizableContainerInfo{
 				{
 					Name:      "c1",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(0, increasedCPU), CPULim: offsetCPU(0, increasedCPU), MemReq: offsetMemory(0, increasedMem), MemLim: offsetMemory(0, increasedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(0, increasedGuaranteedCPU), CPULim: offsetCPU(0, increasedGuaranteedCPU), MemReq: offsetMemory(0, increasedMem), MemLim: offsetMemory(0, increasedMem)},
 				},
 				{
 					Name:      "c2",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(1, reducedCPU), CPULim: offsetCPU(1, reducedCPU), MemReq: offsetMemory(1, reducedMem), MemLim: offsetMemory(1, reducedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(1, reducedGuaranteedCPU), CPULim: offsetCPU(1, reducedGuaranteedCPU), MemReq: offsetMemory(1, reducedMem), MemLim: offsetMemory(1, reducedMem)},
 				},
 				{
 					Name:      "c3",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(2, reducedCPU), CPULim: offsetCPU(2, reducedCPU), MemReq: offsetMemory(2, reducedMem), MemLim: offsetMemory(2, reducedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(2, reducedGuaranteedCPU), CPULim: offsetCPU(2, reducedGuaranteedCPU), MemReq: offsetMemory(2, reducedMem), MemLim: offsetMemory(2, reducedMem)},
 				},
 			}
 
@@ -190,7 +198,7 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 		})
 
 		ginkgo.It("3 containers - increase: CPU (c1,c3), memory (c2, c3) ; decrease: CPU (c2) [MinimumKubeletVersion:1.34]", func(ctx context.Context) {
-			originalContainers := makeGuaranteedContainers(3, v1.NotRequired, v1.NotRequired, false, false, originalCPU, originalMem)
+			originalContainers := makeGuaranteedContainers(3, v1.NotRequired, v1.NotRequired, false, false, originalGuaranteedCPU, originalMem)
 			for i := range originalContainers {
 				originalContainers[i].CPUPolicy = nil
 				originalContainers[i].MemPolicy = nil
@@ -199,15 +207,15 @@ func doGuaranteedPodResizeTests(f *framework.Framework) {
 			expectedContainers := []podresize.ResizableContainerInfo{
 				{
 					Name:      "c1",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(0, increasedCPU), CPULim: offsetCPU(0, increasedCPU), MemReq: offsetMemory(0, originalMem), MemLim: offsetMemory(0, originalMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(0, increasedGuaranteedCPU), CPULim: offsetCPU(0, increasedGuaranteedCPU), MemReq: offsetMemory(0, originalMem), MemLim: offsetMemory(0, originalMem)},
 				},
 				{
 					Name:      "c2",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(1, reducedCPU), CPULim: offsetCPU(1, reducedCPU), MemReq: offsetMemory(1, increasedMem), MemLim: offsetMemory(1, increasedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(1, reducedGuaranteedCPU), CPULim: offsetCPU(1, reducedGuaranteedCPU), MemReq: offsetMemory(1, increasedMem), MemLim: offsetMemory(1, increasedMem)},
 				},
 				{
 					Name:      "c3",
-					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(2, increasedCPU), CPULim: offsetCPU(2, increasedCPU), MemReq: offsetMemory(2, increasedMem), MemLim: offsetMemory(2, increasedMem)},
+					Resources: &cgroups.ContainerResources{CPUReq: offsetCPU(2, increasedGuaranteedCPU), CPULim: offsetCPU(2, increasedGuaranteedCPU), MemReq: offsetMemory(2, increasedMem), MemLim: offsetMemory(2, increasedMem)},
 				},
 			}
 
@@ -422,13 +430,13 @@ func doPodResizePatchErrorTests(f *framework.Framework) {
 			[]podresize.ResizableContainerInfo{
 				{
 					Name:      "c1",
-					Resources: &cgroups.ContainerResources{CPUReq: originalCPU, CPULim: originalCPU, MemReq: originalMem, MemLim: originalMem},
+					Resources: &cgroups.ContainerResources{CPUReq: originalGuaranteedCPU, CPULim: originalGuaranteedCPU, MemReq: originalMem, MemLim: originalMem},
 				},
 			},
 			[]podresize.ResizableContainerInfo{
 				{
 					Name:      "c1",
-					Resources: &cgroups.ContainerResources{CPUReq: originalCPU, MemReq: originalMem},
+					Resources: &cgroups.ContainerResources{CPUReq: originalGuaranteedCPU, MemReq: originalMem},
 				},
 			},
 			"resource limits cannot be removed",
@@ -510,21 +518,21 @@ func doPodResizePatchErrorTests(f *framework.Framework) {
 			[]podresize.ResizableContainerInfo{
 				{
 					Name:      "c1-old",
-					Resources: &cgroups.ContainerResources{CPUReq: originalCPU, CPULim: originalCPU, MemReq: originalMem, MemLim: originalMem},
+					Resources: &cgroups.ContainerResources{CPUReq: originalGuaranteedCPU, CPULim: originalGuaranteedCPU, MemReq: originalMem, MemLim: originalMem},
 				},
 				{
 					Name:      "c2-old",
-					Resources: &cgroups.ContainerResources{CPUReq: originalCPU, CPULim: originalCPU, MemReq: originalMem, MemLim: originalMem},
+					Resources: &cgroups.ContainerResources{CPUReq: originalGuaranteedCPU, CPULim: originalGuaranteedCPU, MemReq: originalMem, MemLim: originalMem},
 				},
 			},
 			[]podresize.ResizableContainerInfo{
 				{
 					Name:      "c1-new",
-					Resources: &cgroups.ContainerResources{CPUReq: originalCPU, CPULim: originalCPU, MemReq: originalMem, MemLim: originalMem},
+					Resources: &cgroups.ContainerResources{CPUReq: originalGuaranteedCPU, CPULim: originalGuaranteedCPU, MemReq: originalMem, MemLim: originalMem},
 				},
 				{
 					Name:      "c2-new",
-					Resources: &cgroups.ContainerResources{CPUReq: originalCPU, CPULim: originalCPU, MemReq: originalMem, MemLim: originalMem},
+					Resources: &cgroups.ContainerResources{CPUReq: originalGuaranteedCPU, CPULim: originalGuaranteedCPU, MemReq: originalMem, MemLim: originalMem},
 				},
 			},
 			"spec.containers[0].name: Forbidden: containers may not be renamed or reordered on resize, spec.containers[1].name: Forbidden: containers may not be renamed or reordered on resize",
