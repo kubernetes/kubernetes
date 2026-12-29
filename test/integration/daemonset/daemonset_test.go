@@ -281,9 +281,22 @@ func validateDaemonSetPodsAndMarkReady(
 	numberPods int,
 	t *testing.T,
 ) {
+	t.Helper()
+	validateDaemonSetPodsAndMarkReadyCount(podClient, podInformer, numberPods, numberPods, t)
+}
+
+func validateDaemonSetPodsAndMarkReadyCount(
+	podClient corev1client.PodInterface,
+	podInformer cache.SharedIndexInformer,
+	numberPods int,
+	expectedReadyPods int,
+	t *testing.T,
+) {
+	t.Helper()
 	if err := wait.Poll(time.Second, 60*time.Second, func() (bool, error) {
 		objects := podInformer.GetIndexer().List()
 		nonTerminatedPods := 0
+		readyPods := 0
 
 		for _, object := range objects {
 			pod := object.(*v1.Pod)
@@ -304,7 +317,13 @@ func validateDaemonSetPodsAndMarkReady(
 				continue
 			}
 			nonTerminatedPods++
-			if !podutil.IsPodReady(pod) && len(pod.Spec.NodeName) != 0 {
+			// Only count pods that have been scheduled and marked Ready;
+			// returning early before a pod is bound leaves it unready forever
+			// because there is no kubelet in integration tests.
+			if len(pod.Spec.NodeName) == 0 {
+				continue
+			}
+			if !podutil.IsPodReady(pod) {
 				podCopy := pod.DeepCopy()
 				podCopy.Status = v1.PodStatus{
 					Phase:      v1.PodRunning,
@@ -312,12 +331,16 @@ func validateDaemonSetPodsAndMarkReady(
 				}
 				_, err := podClient.UpdateStatus(context.TODO(), podCopy, metav1.UpdateOptions{})
 				if err != nil {
+					if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+						return false, nil
+					}
 					return false, err
 				}
 			}
+			readyPods++
 		}
 
-		return nonTerminatedPods == numberPods, nil
+		return nonTerminatedPods == numberPods && readyPods == expectedReadyPods, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -645,6 +668,17 @@ func TestSimpleDaemonSetRestartsPodsOnTerminalPhase(t *testing.T) {
 				if _, err := podClient.UpdateStatus(ctx, podCopy, metav1.UpdateOptions{}); err != nil {
 					t.Fatalf("Failed to mark the pod as terminal with phase: %v. Error: %v", tc.phase, err)
 				}
+				// Wait for the pod informer to observe the terminal phase or deletion so
+				// subsequent checks don't match the pre-update Running status.
+				if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 60*time.Second, true, func(ctx context.Context) (bool, error) {
+					obj, exists, err := podInformer.GetIndexer().GetByKey(podToMarkAsTerminal.Namespace + "/" + podToMarkAsTerminal.Name)
+					if err != nil {
+						return false, err
+					}
+					return !exists || podutil.IsPodPhaseTerminal(obj.(*v1.Pod).Status.Phase), nil
+				}); err != nil {
+					t.Fatalf("Timed out waiting for pod informer to observe terminal phase for pod %s: %v", podToMarkAsTerminal.Name, err)
+				}
 				// verify all pods are active. They either continue Running or are Pending after restart
 				validateDaemonSetPodsActive(podClient, podInformer, numNodes, t)
 				validateDaemonSetPodsAndMarkReady(podClient, podInformer, numNodes, t)
@@ -807,7 +841,7 @@ func TestInsufficientCapacityNode(t *testing.T) {
 		}
 
 		// 2 pods are created. But only one of two Pods is scheduled by default scheduler.
-		validateDaemonSetPodsAndMarkReady(podClient, podInformer, 2, t)
+		validateDaemonSetPodsAndMarkReadyCount(podClient, podInformer, 2, 1, t)
 		validateDaemonSetStatus(dsClient, ds.Name, 1, t)
 	})
 }
