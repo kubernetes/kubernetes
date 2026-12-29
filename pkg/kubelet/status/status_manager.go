@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	clientset "k8s.io/client-go/kubernetes"
 
@@ -1571,9 +1572,7 @@ func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 		if c.Terminated != nil {
 			normalizeTimeStamp(&c.Terminated.StartedAt)
 			normalizeTimeStamp(&c.Terminated.FinishedAt)
-			if len(c.Terminated.Message) > bytesPerStatus {
-				c.Terminated.Message = c.Terminated.Message[:bytesPerStatus]
-			}
+			c.Terminated.Message = normalizeTerminationMessage(c.Terminated.Message, bytesPerStatus)
 		}
 	}
 
@@ -1618,6 +1617,22 @@ func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 	}
 
 	return status
+}
+
+// normalizeTerminationMessage returns message as valid UTF-8 of at most maxBytes bytes.
+// The message can hold arbitrary bytes, or start in the middle of a character, because
+// the kubelet reads a limited number of bytes from the end of the termination log or the
+// container log. Status patches are JSON, which can't carry invalid UTF-8, so the API
+// server would store a different message and the status would be reconciled forever.
+func normalizeTerminationMessage(message string, maxBytes int) string {
+	message = strings.ToValidUTF8(message, string(utf8.RuneError))
+	if len(message) <= maxBytes {
+		return message
+	}
+	for maxBytes > 0 && !utf8.RuneStart(message[maxBytes]) {
+		maxBytes--
+	}
+	return message[:maxBytes]
 }
 
 // mergePodStatus merges oldPodStatus and newPodStatus to preserve where pod conditions
