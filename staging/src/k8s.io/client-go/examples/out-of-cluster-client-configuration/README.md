@@ -10,8 +10,11 @@ by the `kubectl` command to authenticate to the clusters.
 
 ## Running this example
 
-Make sure your `kubectl` is configured and pointed to a cluster. Run
-`kubectl get nodes` to confirm.
+The example lists Pods across all namespaces and looks up a single Pod in
+`default`. Check both permissions using the same kubeconfig as the example.
+
+    kubectl --kubeconfig="$HOME/.kube/config" auth can-i list pods --all-namespaces
+    kubectl --kubeconfig="$HOME/.kube/config" auth can-i get pods/example-xxxxx -n default
 
 Run this application with:
 
@@ -24,9 +27,11 @@ cluster, and print the number of pods in the cluster every 10 seconds:
 
     ./app
     There are 3 pods in the cluster
-    There are 3 pods in the cluster
-    There are 3 pods in the cluster
+    Pod example-xxxxx in namespace default not found
     ...
+
+The second line is expected if `example-xxxxx` does not exist. The example
+handles this lookup failure and continues polling.
 
 Press <kbd>Ctrl</kbd>+<kbd>C</kbd> to quit this application.
 
