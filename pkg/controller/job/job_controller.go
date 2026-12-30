@@ -1935,6 +1935,7 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 		// prevented from spamming the API service with the pod create requests
 		// after one of its pods fails.  Conveniently, this also prevents the
 		// event spam that those failures would generate.
+		var namespaceTerminating atomic.Bool
 		for batchSize := min(diff, int32(controller.SlowStartInitialBatchSize)); diff > 0; batchSize = min(2*batchSize, diff) {
 			errorCount := len(errCh)
 			wait.Add(int(batchSize))
@@ -1960,17 +1961,18 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 					defer wait.Done()
 					err := jm.podControl.CreatePodsWithGenerateName(ctx, job.Namespace, template, job, metav1.NewControllerRef(job, controllerKind), generateName)
 					if err != nil {
-						if apierrors.HasStatusCause(err, v1.NamespaceTerminatingCause) {
-							// If the namespace is being torn down, we can safely ignore
-							// this error since all subsequent creations will fail.
-							return
-						}
-
-						defer utilruntime.HandleError(err)
 						// Decrement the expected number of creates because the informer won't observe this pod
 						logger.V(2).Info("Failed creation, decrementing expectations", "job", klog.KObj(job))
 						jm.expectations.CreationObserved(logger, jobKey)
 						atomic.AddInt32(&active, -1)
+						if apierrors.HasStatusCause(err, v1.NamespaceTerminatingCause) {
+							// If the namespace is being torn down, we can safely ignore
+							// this error since all subsequent creations will fail.
+							namespaceTerminating.Store(true)
+							return
+						}
+
+						defer utilruntime.HandleError(err)
 						errCh <- err
 						atomic.AddInt32(&creationsFailed, 1)
 					} else {
@@ -1981,7 +1983,7 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 			wait.Wait()
 			// any skipped pods that we never attempted to start shouldn't be expected.
 			skippedPods := diff - batchSize
-			if errorCount < len(errCh) && skippedPods > 0 {
+			if (errorCount < len(errCh) || namespaceTerminating.Load()) && skippedPods > 0 {
 				logger.V(2).Info("Slow-start failure. Skipping creating pods, decrementing expectations", "skippedCount", skippedPods, "job", klog.KObj(job))
 				active -= skippedPods
 				for i := int32(0); i < skippedPods; i++ {
@@ -1993,6 +1995,12 @@ func (jm *Controller) manageJob(ctx context.Context, job *batch.Job, jobCtx *syn
 				break
 			}
 			diff -= batchSize
+		}
+		if namespaceTerminating.Load() {
+			// The replacement pods can never be created, so stop holding on to the
+			// failed pods. Namespace deletion removes the Job only after all of its
+			// pods are gone, so keeping their finalizers would block it forever.
+			jobCtx.podsWithDelayedDeletionPerIndex = nil
 		}
 		recordJobPodsCreationTotal(job, jobCtx, creationsSucceeded, creationsFailed)
 		return active, metrics.JobSyncActionPodsCreated, errorFromChannel(errCh)
