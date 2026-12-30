@@ -239,10 +239,12 @@ func (cache *EndpointSliceCache) addEndpoints(svcPortName *ServicePortName, port
 		// On the other hand, there maybe also be two *different* Endpoints (i.e.,
 		// with different targetRefs) that point to the same IP, if the pod
 		// network reuses the IP from a terminating pod before the Pod object is
-		// fully deleted. In this case we want to prefer the running pod over the
-		// terminating one. (If there are multiple non-terminating pods with the
-		// same podIP, then the result is undefined.)
-		if _, exists := endpointSet[endpointInfo.String()]; !exists || !terminating {
+		// fully deleted, or keeps a VM's IP on both pods during a live migration.
+		// In this case we want to prefer the running pod over the terminating
+		// one, and then the ready pod over the unready one. (If there are
+		// multiple ready pods with the same podIP, then the result is undefined.)
+		existing, exists := endpointSet[endpointInfo.String()]
+		if !exists || (!terminating && (ready || existing.IsTerminating() || !existing.IsReady())) {
 			endpointSet[endpointInfo.String()] = cache.makeEndpointInfo(endpointInfo, svcPortName)
 		}
 	}
