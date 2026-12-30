@@ -138,6 +138,7 @@ func NewController(leaseInformer coordinationv1informers.LeaseInformer, leaseCan
 		},
 	})
 	if err != nil {
+		c.queue.ShutDown()
 		return nil, err
 	}
 	leaseCandidateSynced, err := leaseCandidateInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -152,6 +153,10 @@ func NewController(leaseInformer coordinationv1informers.LeaseInformer, leaseCan
 		},
 	})
 	if err != nil {
+		if removeErr := leaseInformer.Informer().RemoveEventHandler(leaseSynced); removeErr != nil {
+			klog.Warning("error removing leaseInformer eventhandler")
+		}
+		c.queue.ShutDown()
 		return nil, err
 	}
 	c.leaseRegistration = leaseSynced

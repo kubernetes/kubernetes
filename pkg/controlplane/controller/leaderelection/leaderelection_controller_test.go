@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
+
 	v1 "k8s.io/api/coordination/v1"
 	v1beta1 "k8s.io/api/coordination/v1beta1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -31,7 +33,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
+	coordinationv1informers "k8s.io/client-go/informers/coordination/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 )
@@ -842,4 +846,114 @@ func strOrNil[T any](s *T) string {
 		return "<nil>"
 	}
 	return fmt.Sprintf("%v", *s)
+}
+
+func TestNewControllerStoppedInformerNoLeak(t *testing.T) {
+	t.Run("lease informer stopped", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		informerFactory := informers.NewSharedInformerFactory(client, 0)
+		leaseInformer := informerFactory.Coordination().V1().Leases()
+		lcInformer := informerFactory.Coordination().V1beta1().LeaseCandidates()
+		_ = leaseInformer.Informer()
+		_ = lcInformer.Informer()
+
+		stopCh := make(chan struct{})
+		informerFactory.Start(stopCh)
+		close(stopCh)
+		informerFactory.Shutdown()
+
+		ignoreCurrent := goleak.IgnoreCurrent()
+		_, err := NewController(leaseInformer, lcInformer, client.CoordinationV1(), client.CoordinationV1beta1())
+		if err == nil {
+			t.Fatal("expected error from stopped informer, got nil")
+		}
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	t.Run("leasecandidate informer stopped", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		leaseFactory := informers.NewSharedInformerFactory(client, 0)
+		lcFactory := informers.NewSharedInformerFactory(client, 0)
+		leaseInformer := leaseFactory.Coordination().V1().Leases()
+		lcInformer := lcFactory.Coordination().V1beta1().LeaseCandidates()
+		_ = leaseInformer.Informer()
+		_ = lcInformer.Informer()
+
+		ignoreCurrent := goleak.IgnoreCurrent()
+
+		leaseStopCh := make(chan struct{})
+		leaseFactory.Start(leaseStopCh)
+
+		lcStopCh := make(chan struct{})
+		lcFactory.Start(lcStopCh)
+		close(lcStopCh)
+		lcFactory.Shutdown()
+
+		_, err := NewController(leaseInformer, lcInformer, client.CoordinationV1(), client.CoordinationV1beta1())
+		close(leaseStopCh)
+		leaseFactory.Shutdown()
+		if err == nil {
+			t.Fatal("expected error from stopped leasecandidate informer, got nil")
+		}
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	t.Run("removes lease handler when leasecandidate informer stopped", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		leaseFactory := informers.NewSharedInformerFactory(client, 0)
+		lcFactory := informers.NewSharedInformerFactory(client, 0)
+
+		baseLeaseInformer := leaseFactory.Coordination().V1().Leases()
+		trackedInformer := &trackingSharedInformer{SharedIndexInformer: baseLeaseInformer.Informer()}
+		leaseInformer := &trackingLeaseInformer{
+			LeaseInformer: baseLeaseInformer,
+			informer:      trackedInformer,
+		}
+		lcInformer := lcFactory.Coordination().V1beta1().LeaseCandidates()
+		_ = lcInformer.Informer()
+
+		ignoreCurrent := goleak.IgnoreCurrent()
+
+		lcStopCh := make(chan struct{})
+		lcFactory.Start(lcStopCh)
+		close(lcStopCh)
+		lcFactory.Shutdown()
+
+		_, err := NewController(leaseInformer, lcInformer, client.CoordinationV1(), client.CoordinationV1beta1())
+		if err == nil {
+			t.Fatal("expected error from stopped leasecandidate informer, got nil")
+		}
+		if len(trackedInformer.added) != 1 || len(trackedInformer.removed) != 1 || trackedInformer.removed[0] != trackedInformer.added[0] {
+			t.Fatalf("expected added handler to be removed, added=%v removed=%v", trackedInformer.added, trackedInformer.removed)
+		}
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+}
+
+type trackingSharedInformer struct {
+	cache.SharedIndexInformer
+	added   []cache.ResourceEventHandlerRegistration
+	removed []cache.ResourceEventHandlerRegistration
+}
+
+func (i *trackingSharedInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
+	reg, err := i.SharedIndexInformer.AddEventHandler(handler)
+	if err == nil {
+		i.added = append(i.added, reg)
+	}
+	return reg, err
+}
+
+func (i *trackingSharedInformer) RemoveEventHandler(handle cache.ResourceEventHandlerRegistration) error {
+	i.removed = append(i.removed, handle)
+	return i.SharedIndexInformer.RemoveEventHandler(handle)
+}
+
+type trackingLeaseInformer struct {
+	coordinationv1informers.LeaseInformer
+	informer cache.SharedIndexInformer
+}
+
+func (i *trackingLeaseInformer) Informer() cache.SharedIndexInformer {
+	return i.informer
 }
