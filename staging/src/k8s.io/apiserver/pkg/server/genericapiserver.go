@@ -466,6 +466,9 @@ func (s *GenericAPIServer) PrepareRun() preparedGenericAPIServer {
 		s.OpenAPIV3VersionedService = routes.OpenAPI{
 			V3Config: s.openAPIV3Config,
 		}.InstallV3(s.Handler.GoRestfulContainer, s.Handler.NonGoRestfulMux)
+		// Release startup-only OpenAPI schema definitions so they are not retained
+		// for the lifetime of the server.
+		s.openAPIV3Config.Definitions = nil
 	}
 
 	s.installHealthz()
