@@ -261,8 +261,8 @@ func getRenewSubCommands(out io.Writer, kdir string) []*cobra.Command {
 		renewalFunc := func(handler *renewal.CertificateRenewHandler) func() error {
 			return func() error {
 				// Get cluster configuration (from --config, kubeadm-config ConfigMap, or default as a fallback)
-				client, _ := kubeconfigutil.ClientSetFromFile(flags.kubeconfigPath)
-				internalcfg, err := getInternalCfg(flags.cfgPath, client, flags.cfg, &output.TextPrinter{}, "renew")
+				client, _ := clientSetFromFile(flags.kubeconfigPath)
+				internalcfg, err := getInternalCfg(cmd.Flags(), flags.cfgPath, client, flags.cfg, &output.TextPrinter{}, "renew")
 				if err != nil {
 					return err
 				}
@@ -280,10 +280,10 @@ func getRenewSubCommands(out io.Writer, kdir string) []*cobra.Command {
 		Use:   "all",
 		Short: "Renew all available certificates",
 		Long:  allLongDesc,
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Get cluster configuration (from --config, kubeadm-config ConfigMap, or default as a fallback)
-			client, _ := kubeconfigutil.ClientSetFromFile(flags.kubeconfigPath)
-			internalcfg, err := getInternalCfg(flags.cfgPath, client, flags.cfg, &output.TextPrinter{}, "renew")
+			client, _ := clientSetFromFile(flags.kubeconfigPath)
+			internalcfg, err := getInternalCfg(cmd.Flags(), flags.cfgPath, client, flags.cfg, &output.TextPrinter{}, "renew")
 			if err != nil {
 				return err
 			}
@@ -343,7 +343,7 @@ func renewCert(kdir string, internalcfg *kubeadmapi.InitConfiguration, handler *
 	return nil
 }
 
-func getInternalCfg(cfgPath string, client kubernetes.Interface, cfg kubeadmapiv1.ClusterConfiguration, printer output.Printer, logPrefix string) (*kubeadmapi.InitConfiguration, error) {
+func getInternalCfg(flagSet *pflag.FlagSet, cfgPath string, client kubernetes.Interface, cfg kubeadmapiv1.ClusterConfiguration, printer output.Printer, logPrefix string) (*kubeadmapi.InitConfiguration, error) {
 	// In case the user is not providing a custom config, try to get current config from the cluster.
 	// NB. this operation should not block, because we want to allow certificate renewal also in case of not-working clusters
 	if cfgPath == "" && client != nil {
@@ -355,8 +355,9 @@ func getInternalCfg(cfgPath string, client kubernetes.Interface, cfg kubeadmapiv
 			printer.Println() // add empty line to separate the FetchInitConfigurationFromCluster output from the command output
 			// certificate renewal or expiration checking doesn't depend on a running cluster, which means the CertificatesDir
 			// could be set to a value other than the default value or the value fetched from the cluster.
-			// cfg.CertificatesDir could be empty if the default value is set to empty (not true today).
-			if len(cfg.CertificatesDir) != 0 {
+			// The flag has a default value, so check if the user has set it. Otherwise, the default value would override
+			// the value fetched from the cluster.
+			if flagSet.Changed(options.CertificatesDir) && len(cfg.CertificatesDir) != 0 {
 				klog.V(1).Infof("Overriding the cluster certificate directory with the value from command line flag --%s: %s", options.CertificatesDir, cfg.CertificatesDir)
 				internalcfg.ClusterConfiguration.CertificatesDir = cfg.CertificatesDir
 			}
@@ -452,7 +453,7 @@ func newCmdCertsExpiration(out io.Writer, kdir string) *cobra.Command {
 
 			// Get cluster configuration (from --config, kubeadm-config ConfigMap, or default as a fallback)
 			client, _ := clientSetFromFile(flags.kubeconfigPath)
-			internalcfg, err := getInternalCfg(flags.cfgPath, client, flags.cfg, printer, "check-expiration")
+			internalcfg, err := getInternalCfg(cmd.Flags(), flags.cfgPath, client, flags.cfg, printer, "check-expiration")
 			if err != nil {
 				return err
 			}
