@@ -664,28 +664,10 @@ apiserver_requested_deprecated_apis{group="example.io",removed_release="1.40",re
 					URL:    &url.URL{},
 				}
 
-				MonitorRequest(
-					req,
-					MethodGet,
-					api.group,
-					api.version,
-					api.resource,
-					api.subresource,
-					"resource",
-					APIServerComponent,
-					api.deprecated,
-					api.removedRelease,
-					http.StatusOK,
-					0,
-					time.Millisecond,
-				)
+				MonitorRequest(req, MethodGet, api.group, api.version, api.resource, api.subresource, "resource", APIServerComponent, api.deprecated, api.removedRelease, http.StatusOK, 0, time.Millisecond)
 			}
 
-			if err := testutil.GatherAndCompare(
-				legacyregistry.DefaultGatherer,
-				strings.NewReader(tc.want),
-				metricName,
-			); err != nil {
+			if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(tc.want), metricName); err != nil {
 				t.Fatal(err)
 			}
 		})
