@@ -182,10 +182,21 @@ func (s *stateMemory) SetCPUBaselines(a ContainerCPUBaselines) {
 	s.logger.Info("Updated CPUSet baselines", "baselines", a)
 }
 
-func (s *stateMemory) Delete(podUID string, containerName string) {
+func (s *stateMemory) ReleaseContainer(podUID, containerName string, releasedCPUSet cpuset.CPUSet) {
 	s.Lock()
 	defer s.Unlock()
 
+	s.deleteLocked(podUID, containerName)
+	s.defaultCPUSet = s.defaultCPUSet.Union(releasedCPUSet)
+}
+
+func (s *stateMemory) Delete(podUID string, containerName string) {
+	s.Lock()
+	defer s.Unlock()
+	s.deleteLocked(podUID, containerName)
+}
+
+func (s *stateMemory) deleteLocked(podUID, containerName string) {
 	delete(s.assignments[podUID], containerName)
 	if len(s.assignments[podUID]) == 0 {
 		delete(s.assignments, podUID)

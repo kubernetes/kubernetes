@@ -1256,6 +1256,37 @@ func removeAll(dir string, t *testing.T) {
 	}
 }
 
+type countingCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	writes int
+}
+
+func (c *countingCheckpointManager) CreateCheckpoint(name string, cp checkpointmanager.Checkpoint) error {
+	c.writes++
+	return c.CheckpointManager.CreateCheckpoint(name, cp)
+}
+
+func TestReleaseContainerSingleCheckpoint(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	dir := t.TempDir()
+	s, err := NewCheckpointState(logger, dir, testingCheckpoint, "static", nil)
+	require.NoError(t, err)
+	s.SetDefaultCPUSet(cpuset.New(0))
+	s.SetCPUSet("pod", "init", cpuset.New(1, 2))
+	s.SetCPUSet("pod", "app", cpuset.New(2))
+
+	sc := s.(*stateCheckpoint)
+	manager := &countingCheckpointManager{CheckpointManager: sc.checkpointManager}
+	sc.checkpointManager = manager
+	s.ReleaseContainer("pod", "init", cpuset.New(1))
+	require.Equal(t, 1, manager.writes)
+
+	restored, err := NewCheckpointState(logger, dir, testingCheckpoint, "static", nil)
+	require.NoError(t, err)
+	require.Equal(t, cpuset.New(0, 1), restored.GetDefaultCPUSet())
+	require.Equal(t, ContainerCPUAssignments{"pod": {"app": cpuset.New(2)}}, restored.GetCPUAssignments())
+}
+
 func TestSetPodCPUSet(t *testing.T) {
 	testCases := []struct {
 		description        string

@@ -1235,11 +1235,11 @@ func (p *staticPolicy) RemoveContainer(logger klog.Logger, s state.State, podUID
 	if !ok {
 		return nil
 	}
-	s.Delete(podUID, containerName)
 
 	// Check if this pod is managed with pod-level CPUs.
 	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) {
 		if podCPUSet, isPodLevel := s.GetPodCPUSet(podUID); isPodLevel {
+			s.Delete(podUID, containerName)
 			// If this was the last container for the pod, then release the entire pod-level CPU set.
 			if len(s.GetCPUAssignments()[podUID]) == 0 {
 				updatedCPUSets := s.GetDefaultCPUSet().Union(podCPUSet)
@@ -1255,12 +1255,9 @@ func (p *staticPolicy) RemoveContainer(logger klog.Logger, s state.State, podUID
 	}
 
 	cpusInUse := getAssignedCPUsOfSiblings(s, podUID, containerName)
-	// Mutate the shared pool, adding released cpus.
-	toRelease = toRelease.Difference(cpusInUse)
-	updatedCPUs := s.GetDefaultCPUSet().Union(toRelease)
-	s.SetDefaultCPUSet(updatedCPUs)
+	s.ReleaseContainer(podUID, containerName, toRelease.Difference(cpusInUse))
 	p.updateMetricsFromState(logger, s)
-	logger.Info("RemoveContainer end", "defaultCPUSet", updatedCPUs)
+	logger.Info("RemoveContainer end", "defaultCPUSet", s.GetDefaultCPUSet())
 	return nil
 }
 
