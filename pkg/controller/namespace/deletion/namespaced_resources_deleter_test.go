@@ -18,6 +18,7 @@ package deletion
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -463,5 +464,142 @@ func TestDeleteEncounters404(t *testing.T) {
 			t.Log("ns2", action)
 		}
 		t.Error("ns2: expected delete-collection -> list to verify 0 items")
+	}
+}
+
+func TestDeletePodsRemainingUpdatesStatusConditions(t *testing.T) {
+	podsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+
+	tests := []struct {
+		name                 string
+		pod                  *v1.Pod
+		podMeta              *metav1.PartialObjectMetadata
+		expectContentMsg     string
+		expectFinalizerState v1.ConditionStatus
+		expectFinalizerRsn   string
+		expectFinalizerMsg   string
+	}{
+		{
+			name: "pod remaining with finalizer",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "stuck-pod",
+					Namespace:  "ns-terminating",
+					Finalizers: []string{"batch.kubernetes.io/job-tracking"},
+				},
+			},
+			podMeta: &metav1.PartialObjectMetadata{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "stuck-pod",
+					Namespace:  "ns-terminating",
+					Finalizers: []string{"batch.kubernetes.io/job-tracking"},
+				},
+			},
+			expectContentMsg:     "Some resources are remaining: pods. has 1 resource instances",
+			expectFinalizerState: v1.ConditionTrue,
+			expectFinalizerRsn:   "SomeFinalizersRemain",
+			expectFinalizerMsg:   "Some content in the namespace has finalizers remaining: batch.kubernetes.io/job-tracking in 1 resource instances",
+		},
+		{
+			name: "pod remaining during graceful termination without finalizer",
+			pod: func() *v1.Pod {
+				grace := int64(30)
+				return &v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "terminating-pod",
+						Namespace: "ns-terminating",
+					},
+					Spec: v1.PodSpec{
+						TerminationGracePeriodSeconds: &grace,
+					},
+					Status: v1.PodStatus{
+						Phase: v1.PodRunning,
+					},
+				}
+			}(),
+			podMeta: &metav1.PartialObjectMetadata{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "terminating-pod",
+					Namespace: "ns-terminating",
+				},
+			},
+			expectContentMsg:     "Some resources are remaining: pods. has 1 resource instances",
+			expectFinalizerState: v1.ConditionFalse,
+			expectFinalizerRsn:   "ContentHasNoFinalizers",
+			expectFinalizerMsg:   "All content-preserving finalizers finished",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := metav1.Now()
+			ns := &v1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "ns-terminating",
+					ResourceVersion:   "1",
+					DeletionTimestamp: &now,
+				},
+				Spec: v1.NamespaceSpec{
+					Finalizers: []v1.FinalizerName{"kubernetes"},
+				},
+				Status: v1.NamespaceStatus{
+					Phase: v1.NamespaceTerminating,
+				},
+			}
+
+			scheme := metadatafake.NewTestScheme()
+			scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}, &metav1.PartialObjectMetadata{})
+			mockClient := fake.NewSimpleClientset(ns, tc.pod)
+			mockMetadataClient := metadatafake.NewSimpleMetadataClient(scheme, tc.podMeta)
+			// Keep the pod present after delete-collection to simulate waiting on finalizer/grace period.
+			mockMetadataClient.PrependReactor("delete-collection", "pods", func(action core.Action) (bool, runtime.Object, error) {
+				return true, nil, nil
+			})
+
+			resourcesFn := func() ([]*metav1.APIResourceList, error) {
+				return testResources(), nil
+			}
+			_, ctx := ktesting.NewTestContext(t)
+			d := NewNamespacedResourcesDeleter(ctx, mockClient.CoreV1().Namespaces(), mockMetadataClient, mockClient.CoreV1(), resourcesFn, v1.FinalizerKubernetes)
+
+			err := d.Delete(ctx, ns.Name)
+			var remainingErr *ResourcesRemainingError
+			if !goerrors.As(err, &remainingErr) || remainingErr.Estimate <= 0 {
+				t.Fatalf("expected *ResourcesRemainingError with Estimate > 0, got %v", err)
+			}
+
+			// Confirm early return: non-pod resources must not be touched while pods remain.
+			for _, action := range mockMetadataClient.Actions() {
+				if action.GetResource() != podsGVR {
+					t.Errorf("expected only pods resource to be accessed while pods remain, got action %v", action)
+				}
+			}
+
+			obj, err := mockClient.Tracker().Get(schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, "", ns.Name)
+			if err != nil {
+				t.Fatalf("unexpected error getting namespace: %v", err)
+			}
+			updatedNS := obj.(*v1.Namespace)
+
+			contentCond := getCondition(updatedNS.Status.Conditions, v1.NamespaceContentRemaining)
+			if contentCond == nil {
+				t.Fatalf("missing %s condition", v1.NamespaceContentRemaining)
+			}
+			if contentCond.Status != v1.ConditionTrue || contentCond.Reason != "SomeResourcesRemain" || contentCond.Message != tc.expectContentMsg {
+				t.Errorf("unexpected %s condition: status=%q reason=%q message=%q",
+					v1.NamespaceContentRemaining, contentCond.Status, contentCond.Reason, contentCond.Message)
+			}
+
+			finCond := getCondition(updatedNS.Status.Conditions, v1.NamespaceFinalizersRemaining)
+			if finCond == nil {
+				t.Fatalf("missing %s condition", v1.NamespaceFinalizersRemaining)
+			}
+			if finCond.Status != tc.expectFinalizerState || finCond.Reason != tc.expectFinalizerRsn || finCond.Message != tc.expectFinalizerMsg {
+				t.Errorf("unexpected %s condition: status=%q reason=%q message=%q",
+					v1.NamespaceFinalizersRemaining, finCond.Status, finCond.Reason, finCond.Message)
+			}
+		})
 	}
 }
