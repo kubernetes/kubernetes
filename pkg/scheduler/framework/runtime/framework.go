@@ -1664,11 +1664,6 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 	if err := errCh.Receive(); err != nil {
 		return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
 	}
-	// Parallelizer stops handing out work once ctx is done without reporting it,
-	// which leaves entries of allNodePluginScores and pluginToNodeScores unset.
-	if err := ctx.Err(); err != nil {
-		return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
-	}
 
 	status = f.normalizeScores(ctx, state, pod, plugins, allNodePluginScores, pluginToNodeScores)
 	if !status.IsSuccess() {
@@ -1762,9 +1757,6 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleStat
 		}
 	}, metrics.Score)
 	if err := errCh.Receive(); err != nil {
-		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
-	}
-	if err := ctx.Err(); err != nil {
 		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
 	}
 

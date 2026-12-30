@@ -3404,71 +3404,61 @@ func TestScorePluginsCanceledMidRun(t *testing.T) {
 		st.MakeNode().Name("node2").Obj(),
 	}
 
-	t.Run("RunScorePlugins canceled during Score", func(t *testing.T) {
-		_, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		scoreCtx, scoreCancel := context.WithCancel(ctx)
-		defer scoreCancel()
+	runScoreTests := []struct {
+		name          string
+		cancelOnScore bool
+		cancelOnNorm  bool
+	}{
+		{
+			name:          "RunScorePlugins canceled during Score",
+			cancelOnScore: true,
+		},
+		{
+			name:         "RunScorePlugins canceled during NormalizeScore",
+			cancelOnNorm: true,
+		},
+	}
+	for _, tt := range runScoreTests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			scoreCtx, scoreCancel := context.WithCancel(ctx)
+			defer scoreCancel()
 
-		r := Registry{
-			pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
-				return &cancelScorePlugin{name: pluginName, cancelOnScore: scoreCancel}, nil
-			},
-		}
-		profile := config.KubeSchedulerProfile{
-			Plugins: buildScoreConfigDefaultWeights(pluginName),
-		}
-		f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile)
-		if err != nil {
-			t.Fatalf("Failed to create framework for testing: %v", err)
-		}
-		defer func() { _ = f.Close() }()
+			r := Registry{
+				pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+					pl := &cancelScorePlugin{name: pluginName}
+					if tt.cancelOnScore {
+						pl.cancelOnScore = scoreCancel
+					}
+					if tt.cancelOnNorm {
+						pl.cancelOnNorm = scoreCancel
+					}
+					return pl, nil
+				},
+			}
+			profile := config.KubeSchedulerProfile{
+				Plugins: buildScoreConfigDefaultWeights(pluginName),
+			}
+			f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile)
+			if err != nil {
+				t.Fatalf("Failed to create framework for testing: %v", err)
+			}
+			defer func() { _ = f.Close() }()
 
-		res, status := f.RunScorePlugins(scoreCtx, framework.NewCycleState(), pod, BuildNodeInfos(scoreNodes))
-		if status.IsSuccess() {
-			t.Fatalf("Expected error status, got success")
-		}
-		if !errors.Is(status.AsError(), context.Canceled) {
-			t.Errorf("Expected context.Canceled error, got: %v", status.AsError())
-		}
-		if res != nil {
-			t.Errorf("Expected nil scores on canceled context, got: %v", res)
-		}
-	})
-
-	t.Run("RunScorePlugins canceled during NormalizeScore", func(t *testing.T) {
-		_, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		scoreCtx, scoreCancel := context.WithCancel(ctx)
-		defer scoreCancel()
-
-		r := Registry{
-			pluginName: func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
-				return &cancelScorePlugin{name: pluginName, cancelOnNorm: scoreCancel}, nil
-			},
-		}
-		profile := config.KubeSchedulerProfile{
-			Plugins: buildScoreConfigDefaultWeights(pluginName),
-		}
-		f, err := newFrameworkWithQueueSortAndBind(ctx, r, profile)
-		if err != nil {
-			t.Fatalf("Failed to create framework for testing: %v", err)
-		}
-		defer func() { _ = f.Close() }()
-
-		res, status := f.RunScorePlugins(scoreCtx, framework.NewCycleState(), pod, BuildNodeInfos(scoreNodes))
-		if status.IsSuccess() {
-			t.Fatalf("Expected error status, got success")
-		}
-		if !errors.Is(status.AsError(), context.Canceled) {
-			t.Errorf("Expected context.Canceled error, got: %v", status.AsError())
-		}
-		if res != nil {
-			t.Errorf("Expected nil scores on canceled context, got: %v", res)
-		}
-	})
+			res, status := f.RunScorePlugins(scoreCtx, framework.NewCycleState(), pod, BuildNodeInfos(scoreNodes))
+			if status.IsSuccess() {
+				t.Fatalf("Expected error status, got success")
+			}
+			if !errors.Is(status.AsError(), context.Canceled) {
+				t.Errorf("Expected context.Canceled error, got: %v", status.AsError())
+			}
+			if res != nil {
+				t.Errorf("Expected nil scores on canceled context, got: %v", res)
+			}
+		})
+	}
 
 	t.Run("NormalizeScores canceled during NormalizeScore", func(t *testing.T) {
 		_, ctx := ktesting.NewTestContext(t)
