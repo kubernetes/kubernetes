@@ -107,6 +107,42 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "activeDeadlineSeconds"), int64(2147483648), "").WithOrigin("maximum").MarkAlpha(),
 				},
 			},
+			"fsGroupChangePolicy valid Always": {
+				input: podtest.MakePod("foo", podtest.SetSecurityContext(&api.PodSecurityContext{
+					FSGroupChangePolicy: new(api.FSGroupChangeAlways),
+				})),
+			},
+			"fsGroupChangePolicy valid OnRootMismatch": {
+				input: podtest.MakePod("foo", podtest.SetSecurityContext(&api.PodSecurityContext{
+					FSGroupChangePolicy: new(api.FSGroupChangeOnRootMismatch),
+				})),
+			},
+			"fsGroupChangePolicy nil in non-nil securityContext": {
+				input: podtest.MakePod("foo", podtest.SetSecurityContext(&api.PodSecurityContext{})),
+			},
+			"fsGroupChangePolicy valid on windows pod (handwritten forbidden)": {
+				input: podtest.MakePod("foo",
+					podtest.SetOS(api.Windows),
+					podtest.SetSecurityContext(&api.PodSecurityContext{
+						FSGroupChangePolicy: new(api.FSGroupChangeAlways),
+					}),
+				),
+				expectedErrs: field.ErrorList{
+					field.Forbidden(field.NewPath("spec", "securityContext", "fsGroupChangePolicy"), "").MarkFromImperative(),
+				},
+			},
+			"fsGroupChangePolicy invalid on windows pod (handwritten forbidden + declarative notSupported)": {
+				input: podtest.MakePod("foo",
+					podtest.SetOS(api.Windows),
+					podtest.SetSecurityContext(&api.PodSecurityContext{
+						FSGroupChangePolicy: new(api.PodFSGroupChangePolicy("Invalid")),
+					}),
+				),
+				expectedErrs: field.ErrorList{
+					field.Forbidden(field.NewPath("spec", "securityContext", "fsGroupChangePolicy"), "").MarkFromImperative(),
+					field.NotSupported(field.NewPath("spec", "securityContext", "fsGroupChangePolicy"), api.PodFSGroupChangePolicy("Invalid"), []api.PodFSGroupChangePolicy{}).MarkAlpha(),
+				},
+			},
 		}
 
 		for _, tc := range InvalidPodSpecTestcases(field.NewPath("spec")) {

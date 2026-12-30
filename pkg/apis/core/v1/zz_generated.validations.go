@@ -1265,6 +1265,21 @@ func Validate_Pod(
 	return errs
 }
 
+var symbolsForPodFSGroupChangePolicy = sets.New(corev1.FSGroupChangeAlways, corev1.FSGroupChangeOnRootMismatch)
+
+// Validate_PodFSGroupChangePolicy validates an instance of PodFSGroupChangePolicy according
+// to declarative validation rules in the API schema.
+func Validate_PodFSGroupChangePolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodFSGroupChangePolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForPodFSGroupChangePolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
+	return errs
+}
+
 var symbolsForPodNetwork = sets.New(corev1.PodNetworkDefault, corev1.PodNetworkIsolated)
 
 // Validate_PodNetwork validates an instance of PodNetwork according
@@ -1295,7 +1310,36 @@ func Validate_PodSecurityContext(
 	// field corev1.PodSecurityContext.SupplementalGroupsPolicy has no validation
 	// field corev1.PodSecurityContext.FSGroup has no validation
 	// field corev1.PodSecurityContext.Sysctls has no validation
-	// field corev1.PodSecurityContext.FSGroupChangePolicy has no validation
+
+	{ // field corev1.PodSecurityContext.FSGroupChangePolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodFSGroupChangePolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PodFSGroupChangePolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSecurityContext) *corev1.PodFSGroupChangePolicy {
+				return oldObj.FSGroupChangePolicy
+			})
+		errs = append(errs, fn(fldPath.Child("fsGroupChangePolicy"), obj.FSGroupChangePolicy, oldVal, oldObj != nil)...)
+	}
 
 	{ // field corev1.PodSecurityContext.SeccompProfile
 		fn := func(

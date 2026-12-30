@@ -4369,7 +4369,7 @@ var validFSGroupChangePolicies = sets.New(core.FSGroupChangeOnRootMismatch, core
 func validateFSGroupChangePolicy(fsGroupPolicy *core.PodFSGroupChangePolicy, fldPath *field.Path) field.ErrorList {
 	allErrors := field.ErrorList{}
 	if !validFSGroupChangePolicies.Has(*fsGroupPolicy) {
-		allErrors = append(allErrors, field.NotSupported(fldPath, fsGroupPolicy, sets.List(validFSGroupChangePolicies)))
+		allErrors = append(allErrors, field.NotSupported(fldPath, *fsGroupPolicy, sets.List(validFSGroupChangePolicies)).MarkCoveredByDeclarative())
 	}
 	return allErrors
 }
