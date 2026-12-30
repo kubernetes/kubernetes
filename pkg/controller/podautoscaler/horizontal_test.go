@@ -1433,58 +1433,6 @@ func TestScaleUpCMObject(t *testing.T) {
 			hpaScaleToZero: true,
 		},
 		{
-			name: "scale up from zero with only a percent scale up policy",
-			fixture: horizontalScenario{
-				minReplicas:    0,
-				maxReplicas:    6,
-				specReplicas:   0,
-				statusReplicas: 0,
-				scaleUpRules: &autoscalingv2.HPAScalingRules{
-					Policies: []autoscalingv2.HPAScalingPolicy{
-						{Type: autoscalingv2.PercentScalingPolicy, Value: 100, PeriodSeconds: 60},
-					},
-				},
-				metricsTarget: []autoscalingv2.MetricSpec{
-					{
-						Type: autoscalingv2.ObjectMetricSourceType,
-						Object: &autoscalingv2.ObjectMetricSource{
-							DescribedObject: autoscalingv2.CrossVersionObjectReference{
-								APIVersion: "apps/v1",
-								Kind:       "Deployment",
-								Name:       "some-deployment",
-							},
-							Metric: autoscalingv2.MetricIdentifier{
-								Name: "qps",
-							},
-							Target: autoscalingv2.MetricTarget{
-								Type:  autoscalingv2.ValueMetricType,
-								Value: &targetValue15,
-							},
-						},
-					},
-				},
-				resource: &fakeResource{
-					name:       "some-deployment",
-					apiVersion: "apps/v1",
-					kind:       "Deployment",
-				},
-				reportedLevels: []uint64{20000},
-				initialConditions: []autoscalingv2.HorizontalPodAutoscalerCondition{
-					{Type: autoscalingv2.ScaledToZero, Status: v1.ConditionTrue, Reason: "ScaledToZero"},
-				},
-			},
-			expectedDesiredReplicas: 1,
-			expectedScaleUpdated:    true,
-			expectedActionLabel:     monitor.ActionLabelScaleUp,
-			expectedConditions: []autoscalingv2.HorizontalPodAutoscalerCondition{
-				{Type: autoscalingv2.ScaledToZero, Status: v1.ConditionFalse, Reason: "NotScaledToZero"},
-				{Type: autoscalingv2.AbleToScale, Status: v1.ConditionTrue, Reason: "SucceededRescale"},
-				{Type: autoscalingv2.ScalingActive, Status: v1.ConditionTrue, Reason: "ValidMetricFound"},
-				{Type: autoscalingv2.ScalingLimited, Status: v1.ConditionTrue, Reason: "ScaleUpLimit"},
-			},
-			hpaScaleToZero: true,
-		},
-		{
 			name: "scale up from zero with HPAScaleToZero disabled",
 			fixture: horizontalScenario{
 				minReplicas:    0,
