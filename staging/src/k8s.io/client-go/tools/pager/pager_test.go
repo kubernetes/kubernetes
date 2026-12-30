@@ -250,6 +250,7 @@ func TestListPager_EachListItem(t *testing.T) {
 	}
 	tests := []struct {
 		name                 string
+		options              metav1.ListOptions
 		fields               fields
 		want                 runtime.Object
 		wantErr              bool
@@ -278,6 +279,12 @@ func TestListPager_EachListItem(t *testing.T) {
 			name:   "two pages",
 			fields: fields{PageSize: 10, PageFn: (&testPager{t: t, expectPage: 10, remaining: 11, rv: "rv:20"}).PagedList},
 			want:   list(11, "rv:20"),
+		},
+		{
+			name:    "multiple pages with resource version and match",
+			options: metav1.ListOptions{ResourceVersion: "10", ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan},
+			fields:  fields{PageSize: 10, PageFn: (&testPager{t: t, expectPage: 10, remaining: 21, rv: "rv:20"}).PagedList},
+			want:    list(21, "rv:20"),
 		},
 		{
 			name:   "three pages",
@@ -336,7 +343,7 @@ func TestListPager_EachListItem(t *testing.T) {
 				defer func() {
 					panic = recover()
 				}()
-				err = p.EachListItem(ctx, metav1.ListOptions{}, fn)
+				err = p.EachListItem(ctx, tt.options, fn)
 			}()
 			if (panic != nil) && !tt.wantPanic {
 				t.Errorf(".EachListItem() panic = %v, wantPanic %v", panic, tt.wantPanic)

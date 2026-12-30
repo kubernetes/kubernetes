@@ -155,13 +155,7 @@ func (p *ListPager) list(ctx context.Context, options metav1.ListOptions, allocN
 			return list, paginatedResult, nil
 		}
 
-		// set the next loop up
-		options.Continue = m.GetContinue()
-		// Clear the ResourceVersion(Match) on the subsequent List calls to avoid the
-		// `specifying resource version is not allowed when using continue` error.
-		// See https://github.com/kubernetes/kubernetes/issues/85221#issuecomment-553748143.
-		options.ResourceVersion = ""
-		options.ResourceVersionMatch = ""
+		setContinue(&options, m.GetContinue())
 		// At this point, result is already paginated.
 		paginatedResult = true
 	}
@@ -283,7 +277,14 @@ func (p *ListPager) eachListChunk(ctx context.Context, options metav1.ListOption
 		if len(m.GetContinue()) == 0 {
 			return nil
 		}
-		// set the next loop up
-		options.Continue = m.GetContinue()
+		setContinue(&options, m.GetContinue())
 	}
+}
+
+// setContinue prepares a request for the next page. The continue token identifies
+// the snapshot, so the original resource version constraints must be dropped.
+func setContinue(options *metav1.ListOptions, token string) {
+	options.Continue = token
+	options.ResourceVersion = ""
+	options.ResourceVersionMatch = ""
 }
