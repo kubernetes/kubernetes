@@ -1347,6 +1347,7 @@ func doPodResizeDeferredPreemptionTests(f *framework.Framework) {
 
 var _ = SIGDescribe(framework.WithSerial(), "Pod InPlace Resize Container (scheduler-focused)", func() {
 	f := framework.NewDefaultFramework("pod-resize-scheduler-tests")
+	f.WaitForTerminatingNamespaces = true
 	ginkgo.BeforeEach(func(ctx context.Context) {
 		node, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
 		framework.ExpectNoError(err)
@@ -1359,6 +1360,7 @@ var _ = SIGDescribe(framework.WithSerial(), "Pod InPlace Resize Container (sched
 
 var _ = SIGDescribe(framework.WithSerial(), "Pod InPlace Resize Container (deferred-resizes)", func() {
 	f := framework.NewDefaultFramework("pod-resize-deferred-resize-tests")
+	f.WaitForTerminatingNamespaces = true
 	ginkgo.BeforeEach(func(ctx context.Context) {
 		node, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
 		framework.ExpectNoError(err)
@@ -1399,6 +1401,7 @@ var _ = SIGDescribe(framework.WithSerial(), framework.WithSlow(), "Pod InPlace R
 	framework.WithFeatureGate(features.InPlacePodVerticalScalingSchedulerPreemption),
 	func() {
 		f := framework.NewDefaultFramework("pod-resize-deferred-preemption-tests")
+		f.WaitForTerminatingNamespaces = true
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			node, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
 			framework.ExpectNoError(err)
@@ -1572,6 +1575,7 @@ func doPodResizeMemoryVolumeDeferredTests(f *framework.Framework) {
 
 var _ = SIGDescribe(framework.WithSerial(), "Pod InPlace Resize Memory-Backed Volume (deferred-resizes)", framework.WithFeatureGate(features.InPlacePodVerticalScalingMemoryBackedVolumes), func() {
 	f := framework.NewDefaultFramework("pod-resize-memory-vol-deferred-tests")
+	f.WaitForTerminatingNamespaces = true
 	ginkgo.BeforeEach(func(ctx context.Context) {
 		node, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
 		framework.ExpectNoError(err)
