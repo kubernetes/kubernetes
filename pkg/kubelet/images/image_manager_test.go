@@ -29,6 +29,8 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,6 +48,7 @@ import (
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	ctest "k8s.io/kubernetes/pkg/kubelet/container/testing"
+	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/images/pullmanager"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -1366,6 +1369,150 @@ func TestEvalCRIPullErr(t *testing.T) {
 			t.Parallel()
 			msg, err := evalCRIPullErr("test", testInput)
 			testAssert(msg, err)
+		})
+	}
+}
+
+func TestPullImageCanceled(t *testing.T) {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test_pod",
+			Namespace: "test-ns",
+			UID:       "bar",
+		},
+	}
+	podSandboxConfig := &runtimeapi.PodSandboxConfig{
+		Metadata: &runtimeapi.PodSandboxMetadata{
+			Name:      pod.Name,
+			Namespace: pod.Namespace,
+			Uid:       string(pod.UID),
+		},
+	}
+	// The remote runtime reports a canceled pull as a gRPC status, which does not wrap context.Canceled.
+	canceledErr := grpcstatus.Error(codes.Canceled, "context canceled")
+
+	for _, serialized := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serialized=%v", serialized), func(t *testing.T) {
+			c := pullerTestCase{
+				containerImage: "missing_image",
+				policy:         v1.PullIfNotPresent,
+				pullerErr:      canceledErr,
+			}
+			tCtx := ktesting.Init(t)
+			puller, fakeClock, fakeRuntime, container, _, fakeRecorder := pullerTestEnv(t, c, serialized, nil)
+
+			eventReasons := func() []string {
+				var reasons []string
+				for _, event := range fakeRecorder.Events {
+					reasons = append(reasons, event.Reason)
+				}
+				fakeRecorder.Events = []*v1.Event{}
+				return reasons
+			}
+
+			// Pull canceled by the caller: no warning event, no back-off.
+			canceledCtx, cancel := context.WithCancel(tCtx)
+			cancel()
+			_, msg, err := puller.EnsureImageExists(canceledCtx, &v1.ObjectReference{}, pod, container.Image, nil, podSandboxConfig, "", container.ImagePullPolicy)
+			require.ErrorIs(t, err, ErrImagePullCanceled)
+			assert.Contains(t, msg, "canceled")
+			assert.Equal(t, []string{events.PullingImage}, eventReasons())
+			// Depending on the puller, a canceled pull may or may not reach the runtime.
+			fakeRuntime.CalledFunctions = nil
+
+			// The runtime reports Canceled although the caller did not cancel (e.g. containerd's
+			// image pull progress timeout): the previous canceled pull must not have started a
+			// back-off, so the image is pulled again. This time it is a regular failure, which
+			// emits a warning event and starts the back-off.
+			fakeClock.Step(time.Second)
+			_, msg, err = puller.EnsureImageExists(tCtx, &v1.ObjectReference{}, pod, container.Image, nil, podSandboxConfig, "", container.ImagePullPolicy)
+			require.ErrorIs(t, err, ErrImagePull)
+			assert.Contains(t, msg, "context canceled")
+			assert.Equal(t, []string{events.PullingImage, events.FailedToPullImage}, eventReasons())
+
+			fakeClock.Step(time.Millisecond)
+			_, _, err = puller.EnsureImageExists(tCtx, &v1.ObjectReference{}, pod, container.Image, nil, podSandboxConfig, "", container.ImagePullPolicy)
+			require.ErrorIs(t, err, ErrImagePullBackOff)
+
+			fakeRuntime.AssertCallCounts("PullImage", 1)
+		})
+	}
+}
+
+// TestPullImageFailureRacesCancel covers a pull that fails for a real reason while the
+// caller's ctx gets canceled at the same time (pod deleted mid-pull). The real failure
+// must win: it is reported as ErrImagePull, emits the warning event and starts the
+// back-off, instead of being misreported as canceled.
+func TestPullImageFailureRacesCancel(t *testing.T) {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test_pod",
+			Namespace: "test-ns",
+			UID:       "bar",
+		},
+	}
+	podSandboxConfig := &runtimeapi.PodSandboxConfig{
+		Metadata: &runtimeapi.PodSandboxMetadata{
+			Name:      pod.Name,
+			Namespace: pod.Namespace,
+			Uid:       string(pod.UID),
+		},
+	}
+	realErr := grpcstatus.Error(codes.Unauthenticated, "unauthorized")
+
+	for _, serialized := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serialized=%v", serialized), func(t *testing.T) {
+			c := pullerTestCase{
+				containerImage: "missing_image",
+				policy:         v1.PullIfNotPresent,
+				pullerErr:      realErr,
+			}
+			tCtx := ktesting.Init(t)
+			puller, fakeClock, fakeRuntime, container, _, fakeRecorder := pullerTestEnv(t, c, serialized, nil)
+			// Hold the pull in the runtime until the ctx is canceled, then let it fail with realErr.
+			fakeRuntime.BlockImagePulls = true
+
+			type pullResult struct {
+				msg string
+				err error
+			}
+			ctx, cancel := context.WithCancel(tCtx)
+			defer cancel()
+			done := make(chan pullResult, 1)
+			go func() {
+				_, msg, err := puller.EnsureImageExists(ctx, &v1.ObjectReference{}, pod, container.Image, nil, podSandboxConfig, "", container.ImagePullPolicy)
+				done <- pullResult{msg: msg, err: err}
+			}()
+
+			// Wait until the pull is in flight in the runtime, so the pullers have already
+			// committed to it and cannot bail out early with context.Canceled.
+			require.Eventually(t, func() bool {
+				fakeRuntime.Lock()
+				defer fakeRuntime.Unlock()
+				return slices.Contains(fakeRuntime.CalledFunctions, "PullImage")
+			}, 10*time.Second, 10*time.Millisecond)
+			cancel()
+
+			var res pullResult
+			select {
+			case res = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("EnsureImageExists did not return after the pull was unblocked")
+			}
+			require.ErrorIs(t, res.err, ErrImagePull)
+			assert.Contains(t, res.msg, "Unauthenticated")
+
+			var reasons []string
+			for _, event := range fakeRecorder.Events {
+				reasons = append(reasons, event.Reason)
+			}
+			assert.Equal(t, []string{events.PullingImage, events.FailedToPullImage}, reasons)
+
+			// The real failure must have started the back-off.
+			fakeClock.Step(time.Millisecond)
+			_, _, err := puller.EnsureImageExists(tCtx, &v1.ObjectReference{}, pod, container.Image, nil, podSandboxConfig, "", container.ImagePullPolicy)
+			require.ErrorIs(t, err, ErrImagePullBackOff)
+			fakeRuntime.AssertCallCounts("PullImage", 1)
 		})
 	}
 }

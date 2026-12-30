@@ -57,7 +57,12 @@ func newParallelImagePuller(imageService kubecontainer.ImageService, maxParallel
 
 func (pip *parallelImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
 	if pip.tokens != nil {
-		pip.tokens <- struct{}{}
+		select {
+		case pip.tokens <- struct{}{}:
+		case <-ctx.Done():
+			pullChan <- pullResult{err: ctx.Err()}
+			return
+		}
 		defer func() { <-pip.tokens }()
 	}
 	startTime := time.Now()
@@ -116,12 +121,17 @@ type imagePullRequest struct {
 }
 
 func (sip *serialImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
-	sip.pullRequests <- &imagePullRequest{
+	select {
+	case <-ctx.Done():
+		pullChan <- pullResult{err: ctx.Err()}
+
+	case sip.pullRequests <- &imagePullRequest{
 		ctx:              ctx,
 		spec:             spec,
 		credentials:      credentials,
 		pullChan:         pullChan,
 		podSandboxConfig: podSandboxConfig,
+	}:
 	}
 }
 
