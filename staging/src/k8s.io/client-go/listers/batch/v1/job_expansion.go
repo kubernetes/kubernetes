@@ -21,8 +21,8 @@ import (
 
 	batch "k8s.io/api/batch/v1"
 	"k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/listers/internal"
 )
 
 // JobListerExpansion allows custom methods to be added to
@@ -50,13 +50,9 @@ func (l *jobLister) GetPodJobs(pod *v1.Pod) (jobs []batch.Job, err error) {
 	if err != nil {
 		return
 	}
+	var podLabels labels.Labels = labels.Set(pod.Labels)
 	for _, job := range list {
-		selector, err := metav1.LabelSelectorAsSelector(job.Spec.Selector)
-		if err != nil {
-			// This object has an invalid selector, it does not match the pod
-			continue
-		}
-		if !selector.Matches(labels.Set(pod.Labels)) {
+		if !internal.LabelSelectorMatches(job.Spec.Selector, podLabels) {
 			continue
 		}
 		jobs = append(jobs, *job)
