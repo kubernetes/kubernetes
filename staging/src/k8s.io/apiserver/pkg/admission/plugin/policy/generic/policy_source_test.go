@@ -226,6 +226,7 @@ func TestPolicySourceCoreParamKindSurvivesUnbind(t *testing.T) {
 		makeTestDispatcher,
 		[]runtime.Object{policy, binding},
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	defer testCancel()
