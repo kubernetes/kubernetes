@@ -591,6 +591,9 @@ func (adc *attachDetachController) nodeUpdate(logger klog.Logger, oldObj, newObj
 }
 
 func (adc *attachDetachController) nodeDelete(logger klog.Logger, obj interface{}) {
+	if tombstone, ok := obj.(kcache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
 	node, ok := obj.(*v1.Node)
 	if node == nil || !ok {
 		return
