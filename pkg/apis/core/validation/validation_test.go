@@ -3835,6 +3835,44 @@ func TestValidateVolumes(t *testing.T) {
 				detail: "may not specify more than 1 volume",
 			}},
 		},
+		// more than 1 volume type: the Forbidden error must be reported at the
+		// second volume source's JSON field path
+		{
+			name: "multiple volume types with cephfs",
+			vol: core.Volume{
+				Name: "multi",
+				VolumeSource: core.VolumeSource{
+					EmptyDir: &core.EmptyDirVolumeSource{},
+					CephFS: &core.CephFSVolumeSource{ //nolint:staticcheck // SA1019 exercise deprecated in-tree type path
+						Monitors: []string{"foo"},
+					},
+				},
+			},
+			errs: []verr{{
+				etype:  field.ErrorTypeForbidden,
+				field:  "cephfs",
+				detail: "may not specify more than 1 volume type",
+			}},
+		},
+		{
+			name: "multiple volume types with downwardAPI",
+			vol: core.Volume{
+				Name: "multi",
+				VolumeSource: core.VolumeSource{
+					EmptyDir: &core.EmptyDirVolumeSource{},
+					DownwardAPI: &core.DownwardAPIVolumeSource{
+						Items: []core.DownwardAPIVolumeFile{
+							{Path: "/etc/hostname", FieldRef: &core.ObjectFieldSelector{FieldPath: "metadata.name"}},
+						},
+					},
+				},
+			},
+			errs: []verr{{
+				etype:  field.ErrorTypeForbidden,
+				field:  "downwardAPI",
+				detail: "may not specify more than 1 volume type",
+			}},
+		},
 		// HostPath Default
 		{
 			name: "default HostPath",
@@ -4172,7 +4210,7 @@ func TestValidateVolumes(t *testing.T) {
 			},
 			errs: []verr{{
 				etype: field.ErrorTypeInvalid,
-				field: "iscsi.initiatorname",
+				field: "iscsi.initiatorName",
 			}},
 		}, {
 			name: "empty secret",
@@ -17347,7 +17385,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 		),
 		test:              "should not be allowed to set an empty imageRef",
 		validationOptions: PodValidationOptions{AllowImageVolumeWithDigest: true},
-		err:               `status.containerStatuses[0].volumeMounts[0].volumeStatus.imageVolumeStatus.imageRef: Required value: imageRef must not be empty`,
+		err:               `status.containerStatuses[0].volumeMounts[0].volumeStatus.image.imageRef: Required value: imageRef must not be empty`,
 	}, {
 		old: *podtest.MakePod("foo",
 			podtest.SetStatus(
@@ -17385,7 +17423,7 @@ func TestValidatePodStatusUpdate(t *testing.T) {
 		),
 		test:              "should not be allowed to set an imageRef of len larger than 256",
 		validationOptions: PodValidationOptions{AllowImageVolumeWithDigest: true},
-		err:               `status.containerStatuses[0].volumeMounts[0].volumeStatus.imageVolumeStatus.imageRef: Too long: may not be more than 256`,
+		err:               `status.containerStatuses[0].volumeMounts[0].volumeStatus.image.imageRef: Too long: may not be more than 256`,
 	},
 	}
 
@@ -28166,10 +28204,11 @@ func TestValidateHostUsers(t *testing.T) {
 	trueVar := true
 
 	cases := []struct {
-		name    string
-		success bool
-		spec    *core.PodSpec
-		opts    PodValidationOptions
+		name     string
+		success  bool
+		spec     *core.PodSpec
+		opts     PodValidationOptions
+		errField string
 	}{{
 		name:    "empty",
 		success: true,
@@ -28325,6 +28364,7 @@ func TestValidateHostUsers(t *testing.T) {
 			HostUsers: &falseVar,
 			HostPID:   true,
 		},
+		errField: "spec.hostPID",
 	}, {
 		name:    "hostUsers=false & HostIPC",
 		success: false,
@@ -28332,6 +28372,7 @@ func TestValidateHostUsers(t *testing.T) {
 			HostUsers: &falseVar,
 			HostIPC:   true,
 		},
+		errField: "spec.hostIPC",
 	}, {
 		name:    "hostUsers=false & container volumeDevice",
 		success: false,
@@ -28471,6 +28512,9 @@ func TestValidateHostUsers(t *testing.T) {
 			}
 			if tc.success && len(allErrs) != 0 {
 				t.Errorf("Unexpected error(s): %v", allErrs)
+			}
+			if tc.errField != "" && (len(allErrs) == 0 || allErrs[0].Field != tc.errField) {
+				t.Errorf("Expected error field %q, got %v", tc.errField, allErrs)
 			}
 		})
 	}
