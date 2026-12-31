@@ -30,6 +30,7 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
+	"k8s.io/kubernetes/pkg/kubelet/winstats"
 	"k8s.io/utils/ptr"
 )
 
@@ -48,6 +49,63 @@ func (s networkStats) HNSListEndpointRequest() ([]hnslib.HNSEndpoint, error) {
 
 func (s networkStats) GetHNSEndpointStats(endpointName string) (*hnslib.HNSEndpointStats, error) {
 	return hnslib.GetHNSEndpointStats(endpointName)
+}
+
+// getWindowsProcessorCount is a package-level variable to allow overriding in unit tests.
+var getWindowsProcessorCount = winstats.ProcessorCount
+
+// maxWindowsUsageNanoCores returns the theoretical maximum number of nanocores that
+// any single workload can report on this node during a full utilization interval,
+// i.e. the total CPU capacity of the node expressed in nanocores (100% utilization
+// of every logical processor for the whole interval).
+//
+// usageNanoCores is defined as a ratio of consumed CPU time over wall-clock time,
+// so a single workload can physically never exceed this bound: fully saturating all
+// logical processors for the whole interval would equal the node's CPU count. On
+// Windows, containers with high CPU utilization occasionally report a value larger
+// than this capacity (see https://github.com/kubernetes/kubernetes/issues/134253),
+// which is a measurement artifact of the underlying CRI runtime rather than real
+// utilization. Clamping here prevents physically impossible values from leaking
+// into /stats/summary (and any monitoring or autoscaling consumers reading
+// UsageNanoCores from /stats/summary; /metrics/resource exports cumulative
+// UsageCoreNanoSeconds instead).
+func maxWindowsUsageNanoCores() uint64 {
+	// winstats.ProcessorCount returns the number of logical processors across all
+	// processor groups on the machine (used to populate MachineInfo.NumCores). This
+	// is the node's CPU capacity and is the correct upper bound for usageNanoCores:
+	// a single workload cannot consume more CPU time than exists on the node.
+	// runtime.NumCPU is not used here because it reports only the processors visible
+	// to the kubelet process, which can be narrower than the node when the kubelet
+	// service has a restricted CPU affinity, and it only covers one processor group
+	// on hosts with more than 64 logical processors.
+	procs := getWindowsProcessorCount()
+	if procs <= 0 {
+		return 0
+	}
+	return uint64(procs) * uint64(time.Second/time.Nanosecond)
+}
+
+// capWindowsUsageNanoCores clamps a reported usageNanoCores value so that it can never
+// exceed the node's total CPU capacity. Values above capacity are a runtime
+// measurement artifact (see maxWindowsUsageNanoCores) and are clamped to the
+// node's CPU capacity rather than surfacing impossible spikes. Nil is returned unchanged.
+func capWindowsUsageNanoCores(usageNanoCores *uint64) *uint64 {
+	if usageNanoCores == nil {
+		return nil
+	}
+	if max := maxWindowsUsageNanoCores(); max > 0 && *usageNanoCores > max {
+		capped := max
+		return &capped
+	}
+	return usageNanoCores
+}
+
+// capUsageNanoCores overrides the non-Windows no-op so that usageNanoCores
+// values reported by the Windows CRI runtime (which can exceed the node's CPU
+// capacity due to a measurement artifact, see #134253) are clamped on the
+// default non-PodAndContainerStatsFromCRI path as well.
+func (p *criStatsProvider) capUsageNanoCores(usageNanoCores *uint64) *uint64 {
+	return capWindowsUsageNanoCores(usageNanoCores)
 }
 
 // listContainerNetworkStats returns the network stats of all the running containers.
@@ -127,7 +185,7 @@ func (p *criStatsProvider) makeWinContainerStats(
 			result.CPU.UsageCoreNanoSeconds = &stats.Cpu.UsageCoreNanoSeconds.Value
 		}
 		if stats.Cpu.UsageNanoCores != nil {
-			result.CPU.UsageNanoCores = &stats.Cpu.UsageNanoCores.Value
+			result.CPU.UsageNanoCores = capWindowsUsageNanoCores(&stats.Cpu.UsageNanoCores.Value)
 		}
 	} else {
 		result.CPU.Time = metav1.NewTime(time.Unix(0, time.Now().UnixNano()))
@@ -222,7 +280,7 @@ func addCRIPodCPUStats(ps *statsapi.PodStats, criPodStat *runtimeapi.PodSandboxS
 	criCPU := criPodStat.Windows.Cpu
 	ps.CPU = &statsapi.CPUStats{
 		Time:                 metav1.NewTime(time.Unix(0, criCPU.Timestamp)),
-		UsageNanoCores:       valueOfUInt64Value(criCPU.UsageNanoCores),
+		UsageNanoCores:       capWindowsUsageNanoCores(valueOfUInt64Value(criCPU.UsageNanoCores)),
 		UsageCoreNanoSeconds: valueOfUInt64Value(criCPU.UsageCoreNanoSeconds),
 	}
 }
@@ -318,7 +376,7 @@ func (p *criStatsProvider) makeWinContainerCPUAndMemoryStats(
 		result.CPU = &statsapi.CPUStats{
 			Time:                 metav1.NewTime(time.Unix(0, stats.Cpu.Timestamp)),
 			UsageCoreNanoSeconds: ptr.To(stats.Cpu.UsageCoreNanoSeconds.GetValue()),
-			UsageNanoCores:       ptr.To(stats.Cpu.UsageNanoCores.GetValue()),
+			UsageNanoCores:       capWindowsUsageNanoCores(ptr.To(stats.Cpu.UsageNanoCores.GetValue())),
 		}
 	} else {
 		result.CPU = &statsapi.CPUStats{

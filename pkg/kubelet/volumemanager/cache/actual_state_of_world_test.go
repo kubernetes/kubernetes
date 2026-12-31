@@ -18,6 +18,7 @@ package cache
 
 import (
 	"fmt"
+	goruntime "runtime"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1577,6 +1578,9 @@ func TestActualStateOfWorld_ActuatedVolumes_MemoryBackedOnlyWhenDynamicVolumesDi
 }
 
 func TestActualStateOfWorld_ActuatedVolumes_RecordsEffectiveMemoryBackedLimit(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("in-place resize of memory-backed volumes is only supported on Linux")
+	}
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, true)
 	logger, _ := ktesting.NewTestContext(t)
 	tmpDir := t.TempDir()

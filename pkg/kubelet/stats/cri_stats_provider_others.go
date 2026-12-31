@@ -64,3 +64,9 @@ func (p *criStatsProvider) addCRIPodContainerCPUAndMemoryStats(
 	*statsapi.PodStats,
 	map[string]*runtimeapi.Container) {
 }
+
+// capUsageNanoCores is a no-op on non-Windows platforms. Windows overrides it
+// to clamp CRI-reported usageNanoCores to the node's CPU capacity.
+func (p *criStatsProvider) capUsageNanoCores(usageNanoCores *uint64) *uint64 {
+	return usageNanoCores
+}

@@ -29,6 +29,9 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/winstats"
 )
 
+// getWindowsProcessorCount is a package-level variable to allow overriding in unit tests.
+var getWindowsProcessorCount = winstats.ProcessorCount
+
 func (sp *summaryProviderImpl) GetSystemContainersStats(_ context.Context, nodeConfig cm.NodeConfig, podStats []statsapi.PodStats, updateStats bool) (stats []statsapi.ContainerStats) {
 	stats = append(stats, sp.getSystemPodsCPUAndMemoryStats(nodeConfig, podStats, updateStats))
 	stats = append(stats, sp.getSystemWindowsGlobalmemoryStats())
@@ -86,6 +89,14 @@ func (sp *summaryProviderImpl) getSystemPodsCPUAndMemoryStats(nodeConfig cm.Node
 		podsSummary.CPU.UsageCoreNanoSeconds = &usageCoreNanoSeconds
 	}
 	if usageNanoCores != 0 {
+		// Summing per-pod usageNanoCores across independent measurement windows
+		// can exceed the node's total CPU capacity; clamp to node capacity.
+		if procs := getWindowsProcessorCount(); procs > 0 {
+			maxUsageNanoCores := uint64(procs) * uint64(time.Second/time.Nanosecond)
+			if usageNanoCores > maxUsageNanoCores {
+				usageNanoCores = maxUsageNanoCores
+			}
+		}
 		podsSummary.CPU.UsageNanoCores = &usageNanoCores
 	}
 	if availableBytes != 0 {
