@@ -59,6 +59,15 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID: "topologySpreadConstraints_minDomains_below_minimum",
+			Tweaks: []podtest.Tweak{podtest.SetTopologySpreadConstraints(core.TopologySpreadConstraint{
+				MaxSkew: 1, TopologyKey: "zone", WhenUnsatisfiable: core.DoNotSchedule, MinDomains: new(int32(0)),
+			})},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("topologySpreadConstraints").Index(0).Child("minDomains"), nil, "").WithOrigin("minimum").MarkAlpha(),
+			},
+		},
+		{
 			ID:     "podNetwork_unsupported_value",
 			Tweaks: []podtest.Tweak{podtest.SetPodNetwork(core.PodNetwork("Bridge"))},
 			ExpectedErrs: field.ErrorList{

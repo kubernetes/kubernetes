@@ -240,6 +240,9 @@ func init() {
 			"spec.template.spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},
+			"spec.template.spec.topologySpreadConstraints[*].minDomains": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"spec.ttlSecondsAfterFinished": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 			},
