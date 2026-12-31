@@ -317,6 +317,16 @@ func TestJSONInput(t *testing.T) {
 	testJSONPath(pointsTests, false, t)
 }
 
+func TestFilterNullList(t *testing.T) {
+	const filter = `{[*][?(@=="match")]}`
+	tests := []jsonpathTest{
+		{"null list", filter, []interface{}{nil}, "", false},
+		{"null before matches", filter, []interface{}{nil, []string{"other", "match"}}, "match", false},
+		{"non-list value", filter, []interface{}{"other"}, "", true},
+	}
+	testJSONPath(tests, false, t)
+}
+
 // TestKubernetes tests some use cases from kubernetes
 func TestKubernetes(t *testing.T) {
 	var input = []byte(`{
