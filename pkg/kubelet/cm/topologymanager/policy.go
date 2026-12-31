@@ -520,6 +520,15 @@ func (m HintMerger) compare(compareNUMAAffinityMasks numaAffinityComparator, cur
 
 }
 
+func maskBits(m bitmask.BitMask) (bits uint64) {
+	for i := range 64 {
+		if m.IsSet(i) {
+			bits |= uint64(1) << i
+		}
+	}
+	return bits
+}
+
 func (m HintMerger) Merge(logger klog.Logger) TopologyHint {
 	defaultAffinity := m.NUMAInfo.DefaultAffinityMask()
 
@@ -537,24 +546,75 @@ func (m HintMerger) Merge(logger klog.Logger) TopologyHint {
 		utilfeature.DefaultFeatureGate.Enabled(kubefeatures.TopologyManagerPolicyAlphaOptions)
 	var displacedHint *TopologyHint
 
-	var bestHint *TopologyHint
-	iterateAllProviderTopologyHints(m.Hints, func(permutation []TopologyHint) {
-		// Get the NUMANodeAffinity from each hint in the permutation and see if any
-		// of them encode unpreferred allocations.
-		//
-		// The permutation is built from m.Hints, so permutation[i] is drawn from
-		// m.Hints[i] and the aggregation can weight each hint by the resource it
-		// came from without the two ever being able to fall out of step.
-		mergedHint := m.mergePermutation(logger, defaultAffinity, permutation)
-
-		// Compare the current bestHint with the candidate mergedHint and
-		// update bestHint if appropriate.
-		bestHint = m.compare(m.CompareNUMAAffinityMasks, bestHint, &mergedHint)
-
-		if trackDisplacedHint {
-			displacedHint = m.compare(m.CompareNUMAAffinityMasksWithoutStrategy, displacedHint, &mergedHint)
+	// Deduplicate equivalent prefixes only when no allocation strategy is set:
+	// scored comparisons can depend on unscored ties, so every non-empty
+	// continuation must be evaluated when a strategy is active.
+	dedupe := m.AllocationStrategy == NUMAAllocationStrategyNone
+	type mergeState struct {
+		affinity      uint64
+		firstAffinity uint64
+		preferred     bool
+	}
+	var seen []map[mergeState]struct{}
+	if dedupe {
+		seen = make([]map[mergeState]struct{}, len(m.Hints)+1)
+	}
+	defaultMask := maskBits(defaultAffinity)
+	hintMasks := make([][]uint64, len(m.Hints))
+	for dim, oneResource := range m.Hints {
+		hintMasks[dim] = make([]uint64, len(oneResource.hints))
+		for i, hint := range oneResource.hints {
+			if hint.NUMANodeAffinity != nil {
+				hintMasks[dim][i] = maskBits(hint.NUMANodeAffinity)
+			}
 		}
-	})
+	}
+	permutation := make([]TopologyHint, len(m.Hints))
+	var bestHint *TopologyHint
+	var iterate func(int, uint64, uint64, bool)
+	iterate = func(dim int, affinity, firstAffinity uint64, preferred bool) {
+		if dedupe && dim > 0 {
+			state := mergeState{affinity: affinity, preferred: preferred}
+			if preferred && dim < len(m.Hints) {
+				state.firstAffinity = firstAffinity
+			}
+			if seen[dim] == nil {
+				seen[dim] = make(map[mergeState]struct{})
+			} else if _, ok := seen[dim][state]; ok {
+				return
+			}
+			seen[dim][state] = struct{}{}
+		}
+		if dim == len(m.Hints) {
+			mergedHint := m.mergePermutation(logger, defaultAffinity, permutation)
+			bestHint = m.compare(m.CompareNUMAAffinityMasks, bestHint, &mergedHint)
+			if trackDisplacedHint {
+				displacedHint = m.compare(m.CompareNUMAAffinityMasksWithoutStrategy, displacedHint, &mergedHint)
+			}
+			return
+		}
+		for i, hint := range m.Hints[dim].hints {
+			nextAffinity, nextFirstAffinity := affinity, firstAffinity
+			nextPreferred := preferred && hint.Preferred
+			if hint.NUMANodeAffinity != nil {
+				hintMask := hintMasks[dim][i]
+				nextAffinity = affinity & hintMask
+				if nextAffinity == 0 {
+					continue
+				}
+				if firstAffinity == 0 {
+					nextFirstAffinity = hintMask
+				} else if firstAffinity != hintMask {
+					nextPreferred = false
+				}
+			}
+			permutation[dim] = hint
+			iterate(dim+1, nextAffinity, nextFirstAffinity, nextPreferred)
+		}
+	}
+	if defaultMask != 0 {
+		iterate(0, defaultMask, 0, true)
+	}
 
 	if bestHint == nil {
 		bestHint = &TopologyHint{NUMANodeAffinity: defaultAffinity, Preferred: false}
@@ -639,47 +699,4 @@ func (m HintMerger) mergePreferred(logger klog.Logger) (TopologyHint, bool) {
 		return TopologyHint{}, false
 	}
 	return *bestHint, true
-}
-
-// Iterate over all permutations of hints in 'allProviderHints []resourceHints'.
-//
-// This procedure is implemented as a recursive function over the set of hints
-// in 'allproviderHints[i].hints'. It applies the function 'callback' to each
-// permutation as it is found. It is the equivalent of:
-//
-// for i := 0; i < len(providerHints[0].hints); i++
-//
-//	for j := 0; j < len(providerHints[1].hints); j++
-//	    for k := 0; k < len(providerHints[2].hints); k++
-//	        ...
-//	        for z := 0; z < len(providerHints[-1].hints); z++
-//	            permutation := []TopologyHint{
-//	                providerHints[0].hints[i],
-//	                providerHints[1].hints[j],
-//	                providerHints[2].hints[k],
-//	                ...
-//	                providerHints[-1].hints[z]
-//	            }
-//	            callback(permutation)
-//
-// The permutation is positional: its i-th element is drawn from
-// allProviderHints[i], so the caller can name the resource a given element came
-// from without the names being carried in the permutation itself.
-func iterateAllProviderTopologyHints(allProviderHints []resourceHints, callback func([]TopologyHint)) {
-	// Internal helper function to accumulate the permutation before calling the callback.
-	var iterate func(i int, accum []TopologyHint)
-	iterate = func(i int, accum []TopologyHint) {
-		// Base case: we have looped through all providers and have a full permutation.
-		if i == len(allProviderHints) {
-			callback(accum)
-			return
-		}
-
-		// Loop through all hints for provider 'i', and recurse to build the
-		// permutation of this hint with all hints from providers 'i++'.
-		for j := range allProviderHints[i].hints {
-			iterate(i+1, append(accum, allProviderHints[i].hints[j]))
-		}
-	}
-	iterate(0, []TopologyHint{})
 }
