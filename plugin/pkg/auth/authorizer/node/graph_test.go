@@ -147,8 +147,8 @@ func TestDeleteEdgesLocked(t *testing.T) {
 		t.Run(c.desc, func(t *testing.T) {
 			c.start.deleteEdgesLocked(c.fromType, c.toType, c.toNamespace, c.toName)
 
-			// Note: We assert on substructures (graph.Nodes(), graph.Edges()) because the graph tracks
-			// freed IDs for reuse, which results in an irrelevant inequality between start and expect.
+			// Note: We assert on substructures (graph.Nodes(), graph.Edges()) because the graph's next ID
+			// counts deleted nodes too, which results in an irrelevant inequality between start and expect.
 
 			// sort the nodes by ID
 			// (the slices we get back are from map iteration, where order is not guaranteed)
