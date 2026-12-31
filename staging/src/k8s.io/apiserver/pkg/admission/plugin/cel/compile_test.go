@@ -19,6 +19,7 @@ package cel
 import (
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 
 	celgo "cel.dev/cel-go/cel"
@@ -291,3 +292,172 @@ func (v *fakeAuditAnnotationCondition) GetExpression() string {
 func (v *fakeAuditAnnotationCondition) ReturnTypes() []*celgo.Type {
 	return []*celgo.Type{celgo.StringType, celgo.NullType}
 }
+
+func countInitializedSlots(c *compiler) int {
+	n := 0
+	for i := range c.envs.slots {
+		if c.envs.slots[i].env != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCompilerLazyInitialization(t *testing.T) {
+	base := environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion())
+	c := NewCompiler(base).(*compiler)
+
+	if got := countInitializedSlots(c); got != 0 {
+		t.Fatalf("expected 0 initialized env slots before first compile, got %d", got)
+	}
+
+	// Verify all 8 OptionalVariableDeclarations combinations map to unique slots 0..7
+	// and are initialized strictly on demand with the expected declarations.
+	seenIndices := make(map[int]bool, 8)
+	expectedInit := 0
+	for _, hasParams := range []bool{false, true} {
+		for _, hasAuthorizer := range []bool{false, true} {
+			for _, hasPatchTypes := range []bool{false, true} {
+				opts := OptionalVariableDeclarations{
+					HasParams:     hasParams,
+					HasAuthorizer: hasAuthorizer,
+					HasPatchTypes: hasPatchTypes,
+				}
+				idx := envSlotIndex(opts)
+				if idx < 0 || idx >= len(c.envs.slots) {
+					t.Fatalf("envSlotIndex(%+v) = %d, out of range [0, %d)", opts, idx, len(c.envs.slots))
+				}
+				if seenIndices[idx] {
+					t.Fatalf("duplicate envSlotIndex %d for %+v", idx, opts)
+				}
+				seenIndices[idx] = true
+
+				res := c.CompileCELExpression(&fakeValidationCondition{Expression: "object.metadata.name == 'test'"}, opts, environment.NewExpressions)
+				if res.Error != nil {
+					t.Fatalf("unexpected compile error for %+v: %v", opts, res.Error)
+				}
+				expectedInit++
+				if got := countInitializedSlots(c); got != expectedInit {
+					t.Fatalf("after compiling %+v, expected %d initialized slots, got %d", opts, expectedInit, got)
+				}
+				firstEnv := c.envs.slots[idx].env
+				if firstEnv == nil {
+					t.Fatalf("expected slot %d to be initialized for %+v", idx, opts)
+				}
+
+				// Re-compiling with the same options (including through a value copy) must reuse the cached EnvSet.
+				cCopy := *c
+				res = cCopy.CompileCELExpression(&fakeValidationCondition{Expression: "request.operation == 'CREATE'"}, opts, environment.StoredExpressions)
+				if res.Error != nil {
+					t.Fatalf("unexpected second compile error for %+v: %v", opts, res.Error)
+				}
+				if c.envs.slots[idx].env != firstEnv {
+					t.Fatalf("expected slot %d to reuse cached EnvSet for %+v", idx, opts)
+				}
+
+				// Verify params, authorizer, and patch-type declarations match opts.
+				paramRes := c.CompileCELExpression(&fakeValidationCondition{Expression: "params.x == 1"}, opts, environment.NewExpressions)
+				if hasParams && paramRes.Error != nil {
+					t.Errorf("expected params to be declared for %+v, got error: %v", opts, paramRes.Error)
+				}
+				if !hasParams && paramRes.Error == nil {
+					t.Errorf("expected params to be undeclared for %+v", opts)
+				}
+
+				authRes := c.CompileCELExpression(&fakeValidationCondition{Expression: "authorizer.group('') != null"}, opts, environment.NewExpressions)
+				if hasAuthorizer && authRes.Error != nil {
+					t.Errorf("expected authorizer to be declared for %+v, got error: %v", opts, authRes.Error)
+				}
+				if !hasAuthorizer && authRes.Error == nil {
+					t.Errorf("expected authorizer to be undeclared for %+v", opts)
+				}
+
+				patchRes := c.CompileCELExpression(&fakeValidationCondition{Expression: "jsonpatch.escapeKey('a/b') == 'a~1b'"}, opts, environment.NewExpressions)
+				if hasPatchTypes && patchRes.Error != nil {
+					t.Errorf("expected jsonpatch to be declared for %+v, got error: %v", opts, patchRes.Error)
+				}
+				if !hasPatchTypes && patchRes.Error == nil {
+					t.Errorf("expected jsonpatch to be undeclared for %+v", opts)
+				}
+			}
+		}
+	}
+}
+
+func TestCompilerCompositedLazyInitialization(t *testing.T) {
+	base := environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion())
+	cc, err := NewCompositedCompiler(base)
+	if err != nil {
+		t.Fatalf("NewCompositedCompiler() failed: %v", err)
+	}
+	c := cc.Compiler.(*compiler)
+	if got := countInitializedSlots(c); got != 0 {
+		t.Fatalf("expected 0 initialized slots after NewCompositedCompiler, got %d", got)
+	}
+
+	opts := OptionalVariableDeclarations{HasParams: false, HasAuthorizer: true, HasPatchTypes: false}
+	cc.CompileAndStoreVariable(&fakeNamedExpression{name: "name", expr: "object.metadata.name"}, opts, environment.NewExpressions)
+	cc.CompileCondition([]ExpressionAccessor{
+		&fakeValidationCondition{Expression: "variables.name == 'test'"},
+	}, opts, environment.NewExpressions)
+
+	if got := countInitializedSlots(c); got != 1 {
+		t.Fatalf("expected exactly 1 initialized slot for single-option composited policy, got %d", got)
+	}
+}
+
+func TestCompilerConcurrentAccess(t *testing.T) {
+	base := environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion())
+	c := NewCompiler(base)
+
+	var combos []OptionalVariableDeclarations
+	for _, hasParams := range []bool{false, true} {
+		for _, hasAuthorizer := range []bool{false, true} {
+			for _, hasPatchTypes := range []bool{false, true} {
+				combos = append(combos, OptionalVariableDeclarations{
+					HasParams:     hasParams,
+					HasAuthorizer: hasAuthorizer,
+					HasPatchTypes: hasPatchTypes,
+				})
+			}
+		}
+	}
+
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 16; i++ {
+				opts := combos[(id+i)%len(combos)]
+				envType := environment.NewExpressions
+				if i%2 == 1 {
+					envType = environment.StoredExpressions
+				}
+				res := c.CompileCELExpression(&fakeValidationCondition{Expression: "object.metadata.name == 'ok'"}, opts, envType)
+				if res.Error != nil {
+					t.Errorf("concurrent compile failed for %+v (%v): %v", opts, envType, res.Error)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func TestCompilerNilBaseEnv(t *testing.T) {
+	c := NewCompiler(nil)
+	res := c.CompileCELExpression(&fakeValidationCondition{Expression: "true"}, OptionalVariableDeclarations{}, environment.NewExpressions)
+	if res.Error == nil {
+		t.Fatal("expected error when compiling with nil base environment")
+	}
+}
+
+type fakeNamedExpression struct {
+	name string
+	expr string
+}
+
+func (e *fakeNamedExpression) GetName() string            { return e.name }
+func (e *fakeNamedExpression) GetExpression() string      { return e.expr }
+func (e *fakeNamedExpression) ReturnTypes() []*celgo.Type { return []*celgo.Type{celgo.AnyType} }
