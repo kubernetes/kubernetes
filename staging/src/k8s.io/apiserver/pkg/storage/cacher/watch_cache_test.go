@@ -1579,7 +1579,12 @@ func TestHistogramCacheReadWait(t *testing.T) {
 					}
 				}()
 
-				time.Sleep(10 * time.Millisecond)
+				// Wait until WaitUntilFreshAndGet has recorded startTime and registered its timer.
+				if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+					return fakeClock.HasWaiters(), nil
+				}); err != nil {
+					t.Fatalf("timed out waiting for watch cache read waiter: %v", err)
+				}
 
 				fakeClock.Step(1 * time.Second)
 
