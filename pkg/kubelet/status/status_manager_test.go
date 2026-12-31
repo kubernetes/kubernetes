@@ -842,6 +842,38 @@ func TestStatusNormalizationEnforcesMaxBytes(t *testing.T) {
 	}
 }
 
+func TestNormalizeTerminationMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		message  string
+		maxBytes int
+		expected string
+	}{
+		{name: "empty", message: "", maxBytes: 4, expected: ""},
+		{name: "ASCII within the limit", message: "abcd", maxBytes: 4, expected: "abcd"},
+		{name: "ASCII over the limit", message: "abcde", maxBytes: 4, expected: "abcd"},
+		{name: "multi-byte within the limit", message: "süre", maxBytes: 5, expected: "süre"},
+		{name: "cut inside a 2-byte character", message: "abcş", maxBytes: 4, expected: "abc"},
+		{name: "cut inside a 3-byte character", message: "ab温", maxBytes: 4, expected: "ab"},
+		{name: "cut inside a 4-byte character", message: "a😀", maxBytes: 4, expected: "a"},
+		{name: "cut right after a character", message: "abşc", maxBytes: 4, expected: "abş"},
+		{name: "limit smaller than the first character", message: "温", maxBytes: 2, expected: ""},
+		{name: "starts inside a character", message: "ş"[1:] + "abc", maxBytes: 10, expected: "\uFFFDabc"},
+		{name: "invalid byte", message: "a\xffb", maxBytes: 10, expected: "a\uFFFDb"},
+		{name: "replacement goes over the limit", message: "abc\xff", maxBytes: 4, expected: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := normalizeTerminationMessage(tc.message, tc.maxBytes)
+			if actual != tc.expected {
+				t.Errorf("expected %q, got %q", tc.expected, actual)
+			}
+			if again := normalizeTerminationMessage(actual, tc.maxBytes); again != actual {
+				t.Errorf("not idempotent: %q became %q", actual, again)
+			}
+		})
+	}
+}
+
 func TestStatusNormalizationBudgetsRemovedContainers(t *testing.T) {
 	message := strings.Repeat("x", kubecontainer.MaxPodTerminationMessageLogLength)
 	terminated := func(name string) v1.ContainerStatus {
@@ -2346,6 +2378,57 @@ func TestReconcilePodStatus(t *testing.T) {
 	syncer.SetPodStatus(logger, testPod, changedPodStatus)
 	syncer.syncBatch(ctx, true)
 	verifyActions(t, syncer, []core.Action{getAction(), patchAction()})
+}
+
+// The API server only sees termination messages after a JSON round trip, which replaces
+// invalid UTF-8. The kubelet must not treat that as a status to reconcile.
+func TestReconcilePodStatusTerminationMessage(t *testing.T) {
+	limit := kubecontainer.MaxContainerTerminationMessageLength
+	multiByte := strings.Repeat("ş", limit) + "x"
+	for _, tc := range []struct {
+		name       string
+		message    string
+		containers int
+	}{
+		{name: "ASCII", message: "connection timed out", containers: 1},
+		{name: "multi-byte", message: "bağlantı süresi aşıldı", containers: 1},
+		{name: "tail starts inside a character", message: multiByte[len(multiByte)-limit:], containers: 1},
+		{name: "invalid byte", message: "failed: \xff", containers: 1},
+		{name: "per-container limit falls inside a character", message: "x" + strings.Repeat("温", limit/3-1), containers: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			testPod := getTestPod()
+			status := v1.PodStatus{Phase: v1.PodFailed}
+			for i := range tc.containers {
+				name := fmt.Sprintf("container%d", i)
+				testPod.Spec.Containers = append(testPod.Spec.Containers, v1.Container{Name: name})
+				status.ContainerStatuses = append(status.ContainerStatuses, v1.ContainerStatus{
+					Name:  name,
+					State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 1, Message: tc.message}},
+				})
+			}
+			client := fake.NewSimpleClientset(testPod)
+			syncer := newTestManager(client)
+			syncer.podManager.(mutablePodManager).UpdatePod(testPod)
+			syncer.SetPodStatus(logger, testPod, status)
+			syncer.syncBatch(ctx, true)
+
+			// Deliver the stored pod back to the kubelet, as its watch would.
+			storedPod, err := client.CoreV1().Pods(testPod.Namespace).Get(ctx, testPod.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(storedPod.Status.ContainerStatuses) != tc.containers {
+				t.Fatalf("expected %d container statuses to be stored, got %d", tc.containers, len(storedPod.Status.ContainerStatuses))
+			}
+			syncer.podManager.(mutablePodManager).UpdatePod(storedPod)
+			client.ClearActions()
+
+			syncer.syncBatch(ctx, true)
+			verifyActions(t, syncer, []core.Action{})
+		})
+	}
 }
 
 func expectPodStatus(t *testing.T, m *manager, pod *v1.Pod) v1.PodStatus {
