@@ -176,8 +176,7 @@ func pingTimeoutSeconds() int {
 }
 
 func configureHTTP2Transport(t *http.Transport) error {
-	t2, err := http2.ConfigureTransports(t)
-	if err != nil {
+	if _, err := http2.ConfigureTransports(t); err != nil {
 		return err
 	}
 	// The following enables the HTTP/2 connection health check added in
@@ -188,8 +187,11 @@ func configureHTTP2Transport(t *http.Transport) error {
 	// by default, which caused
 	// https://github.com/kubernetes/client-go/issues/374 and
 	// https://github.com/kubernetes/kubernetes/issues/87615.
-	t2.ReadIdleTimeout = time.Duration(readIdleTimeoutSeconds()) * time.Second
-	t2.PingTimeout = time.Duration(pingTimeoutSeconds()) * time.Second
+	if t.HTTP2 == nil {
+		t.HTTP2 = &http.HTTP2Config{}
+	}
+	t.HTTP2.SendPingTimeout = time.Duration(readIdleTimeoutSeconds()) * time.Second
+	t.HTTP2.PingTimeout = time.Duration(pingTimeoutSeconds()) * time.Second
 	return nil
 }
 
