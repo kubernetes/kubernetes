@@ -31,6 +31,7 @@ import (
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/printers"
 	"k8s.io/cli-runtime/pkg/resource"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 )
 
 func TestUpdateSelectorForObjectTypes(t *testing.T) {
@@ -339,5 +340,16 @@ func TestSelectorTest(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "service/cassandra") {
 		t.Errorf("did not set selector: %s", buf.String())
+	}
+}
+
+func TestSetSelectorLocalServerDryRun(t *testing.T) {
+	o := NewSelectorOptions(genericiooptions.NewTestIOStreamsDiscard())
+	*o.ResourceBuilderFlags.Local = true
+	o.dryRunStrategy = cmdutil.DryRunServer
+	o.selector = &metav1.LabelSelector{}
+
+	if err := o.Validate(); err == nil {
+		t.Fatal("expected --local and --dry-run=server to be rejected")
 	}
 }
