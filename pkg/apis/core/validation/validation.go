@@ -4388,7 +4388,12 @@ const (
 func validateReadinessGates(readinessGates []core.PodReadinessGate, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 	for i, value := range readinessGates {
-		allErrs = append(allErrs, ValidateQualifiedName(string(value.ConditionType), fldPath.Index(i).Child("conditionType"))...)
+		conditionTypePath := fldPath.Index(i).Child("conditionType")
+		if len(value.ConditionType) == 0 {
+			allErrs = append(allErrs, field.Required(conditionTypePath, "").MarkCoveredByDeclarative())
+		} else {
+			allErrs = append(allErrs, ValidateQualifiedName(string(value.ConditionType), conditionTypePath).WithOrigin("format=k8s-label-key").MarkCoveredByDeclarative()...)
+		}
 	}
 	return allErrs
 }

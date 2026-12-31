@@ -161,6 +161,10 @@ func init() {
 			"spec.template.spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.template.spec.readinessGates[*].conditionType": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.template.spec.restartPolicy": {
 				{ErrorType: "FieldValueNotSupported"},
 			},

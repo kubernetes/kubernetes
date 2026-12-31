@@ -1280,6 +1280,47 @@ func Validate_PodNetwork(
 	return errs
 }
 
+// Validate_PodReadinessGate validates an instance of PodReadinessGate according
+// to declarative validation rules in the API schema.
+func Validate_PodReadinessGate(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodReadinessGate) (errs field.ErrorList) {
+
+	{ // field corev1.PodReadinessGate.ConditionType
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodConditionType,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.LabelKey(ctx, op, fldPath, obj, oldObj).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodReadinessGate) *corev1.PodConditionType {
+				return &oldObj.ConditionType
+			})
+		errs = append(errs, fn(fldPath.Child("conditionType"), &obj.ConditionType, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_PodSecurityContext validates an instance of PodSecurityContext according
 // to declarative validation rules in the API schema.
 func Validate_PodSecurityContext(
@@ -1573,7 +1614,39 @@ func Validate_PodSpec(
 	// field corev1.PodSpec.PriorityClassName has no validation
 	// field corev1.PodSpec.Priority has no validation
 	// field corev1.PodSpec.DNSConfig has no validation
-	// field corev1.PodSpec.ReadinessGates has no validation
+
+	{ // field corev1.PodSpec.ReadinessGates
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.PodReadinessGate,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_PodReadinessGate); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) []corev1.PodReadinessGate {
+				return oldObj.ReadinessGates
+			})
+		errs = append(errs, fn(fldPath.Child("readinessGates"), obj.ReadinessGates, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.RuntimeClassName has no validation
 	// field corev1.PodSpec.EnableServiceLinks has no validation
 	// field corev1.PodSpec.PreemptionPolicy has no validation

@@ -4526,6 +4526,8 @@ const (
 // PodReadinessGate contains the reference to a pod condition
 type PodReadinessGate struct {
 	// conditionType refers to a condition in the pod's condition list with matching type.
+	// +k8s:alpha(since: "1.39")=+k8s:required
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-label-key
 	ConditionType PodConditionType `json:"conditionType" protobuf:"bytes,1,opt,name=conditionType,casttype=PodConditionType"`
 }
 
@@ -4731,6 +4733,7 @@ type PodSpec struct {
 	// More info: https://git.k8s.io/enhancements/keps/sig-network/580-pod-readiness-gates
 	// +optional
 	// +listType=atomic
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	ReadinessGates []PodReadinessGate `json:"readinessGates,omitempty" protobuf:"bytes,28,opt,name=readinessGates"`
 	// runtimeClassName refers to a RuntimeClass object in the node.k8s.io group, which should be used
 	// to run this pod.  If no RuntimeClass resource matches the named class, the pod will not be run.

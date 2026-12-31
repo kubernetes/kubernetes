@@ -77,6 +77,14 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "tolerations").Index(0).Child("key"), nil, "").WithOrigin("format=k8s-label-key").MarkBeta(),
 				},
 			},
+			"readinessGates valid": {
+				input: podtest.MakePod("foo", func(pod *api.Pod) {
+					pod.Spec.ReadinessGates = []api.PodReadinessGate{
+						{ConditionType: "simple"},
+						{ConditionType: "example.com/condition"},
+					}
+				}),
+			},
 			"activeDeadlineSeconds valid": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")
