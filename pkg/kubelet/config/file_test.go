@@ -74,6 +74,76 @@ func TestExtractFromEmptyDir(t *testing.T) {
 	}
 }
 
+func TestListConfigClearsStoreWhenManifestsDisappear(t *testing.T) {
+	const podManifest = `apiVersion: v1
+kind: Pod
+metadata:
+  name: first-pod
+spec:
+  containers:
+  - name: test
+    image: test
+`
+	for _, tc := range []struct {
+		name       string
+		removePath bool
+		wantErr    bool
+	}{
+		{name: "empty directory"},
+		{name: "missing path", removePath: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirName, err := mkTempDir("file-test")
+			if err != nil {
+				t.Fatalf("unable to create temp dir: %v", err)
+			}
+			defer removeAll(dirName, t)
+
+			manifestPath := filepath.Join(dirName, "pod.yaml")
+			if err := os.WriteFile(manifestPath, []byte(podManifest), 0600); err != nil {
+				t.Fatalf("unable to write pod manifest: %v", err)
+			}
+
+			logger, _ := ktesting.NewTestContext(t)
+			ch := make(chan sourceUpdate, 10)
+			lw := newSourceFile(dirName, "localhost", time.Hour, ch)
+
+			if err := lw.listConfig(logger); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			update := <-ch
+			if len(update.Pods) != 1 {
+				t.Fatalf("expected 1 pod, got %d", len(update.Pods))
+			}
+
+			if tc.removePath {
+				if err := os.RemoveAll(dirName); err != nil {
+					t.Fatalf("unable to remove dir: %v", err)
+				}
+			} else {
+				if err := os.Remove(manifestPath); err != nil {
+					t.Fatalf("unable to remove pod manifest: %v", err)
+				}
+			}
+
+			err = lw.listConfig(logger)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			update = <-ch
+			if len(update.Pods) != 0 {
+				t.Fatalf("expected empty update, got %d pods", len(update.Pods))
+			}
+			if objects := lw.store.List(); len(objects) != 0 {
+				t.Fatalf("expected empty store, got %d objects", len(objects))
+			}
+		})
+	}
+}
+
 func mkTempDir(prefix string) (string, error) {
 	return os.MkdirTemp(os.TempDir(), prefix)
 }

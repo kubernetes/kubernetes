@@ -124,8 +124,9 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 		if !os.IsNotExist(err) {
 			return err
 		}
-		// Emit an update with an empty PodList to allow FileSource to be marked as seen
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
+		if err := s.replaceStore(); err != nil {
+			return err
+		}
 		return fmt.Errorf("path does not exist, ignoring")
 	}
 
@@ -134,11 +135,6 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 		pods, err := s.extractFromDir(logger, path)
 		if err != nil {
 			return err
-		}
-		if len(pods) == 0 {
-			// Emit an update with an empty PodList to allow FileSource to be marked as seen
-			s.updates <- sourceUpdate{Pods: pods}
-			return nil
 		}
 		return s.replaceStore(pods...)
 
