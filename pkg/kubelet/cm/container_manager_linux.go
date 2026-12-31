@@ -56,7 +56,6 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/cm/devicemanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/dra"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager"
-	memorymanagerstate "k8s.io/kubernetes/pkg/kubelet/cm/memorymanager/state"
 	cmqos "k8s.io/kubernetes/pkg/kubelet/cm/qos"
 	"k8s.io/kubernetes/pkg/kubelet/cm/resourceupdates"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
@@ -1115,28 +1114,6 @@ func (cm *containerManagerImpl) ShouldResetExtendedResourceCapacity() bool {
 
 func (cm *containerManagerImpl) UpdateAllocatedDevices(logger klog.Logger) {
 	cm.deviceManager.UpdateAllocatedDevices(logger)
-}
-
-func containerMemoryFromBlock(blocks []memorymanagerstate.Block) []*podresourcesapi.ContainerMemory {
-	var containerMemories []*podresourcesapi.ContainerMemory
-
-	for _, b := range blocks {
-		containerMemory := podresourcesapi.ContainerMemory{
-			MemoryType: string(b.Type),
-			Size:       b.Size,
-			Topology: &podresourcesapi.TopologyInfo{
-				Nodes: []*podresourcesapi.NUMANode{},
-			},
-		}
-
-		for _, numaNodeID := range b.NUMAAffinity {
-			containerMemory.Topology.Nodes = append(containerMemory.Topology.Nodes, &podresourcesapi.NUMANode{ID: int64(numaNodeID)})
-		}
-
-		containerMemories = append(containerMemories, &containerMemory)
-	}
-
-	return containerMemories
 }
 
 func (cm *containerManagerImpl) PrepareDynamicResources(ctx context.Context, pod *v1.Pod) error {
