@@ -75,14 +75,14 @@ var _ = SIGDescribe("CustomResourceValidationRules [Privileged:ClusterAdmin]", f
 			 "x-kubernetes-validations":[
 			   { "rule":"self.x + self.y > 0" },
 			   { "rule":"self.firstArray.isSorted() && self.secondArray.isSorted() && ((self.firstArray.sum() + self.secondArray.sum()) % 2 == 0)" },
-			   { "rule":"self.largeArray.all(x, self.largeArray.all(y, y == x))" }
+			   { "rule":"self.largeArray.all(x, x in self.largeArray)" }
 	         ],
 			 "properties":{
 				"x":{ "type":"integer" },
 				"y":{ "type":"integer" },
 				"firstArray":{ "type":"array", "maxItems": 1000, "items":{ "type": "integer"} },
 				"secondArray":{ "type":"array", "maxItems": 1000, "items":{ "type": "integer"} },
-				"largeArray":{ "type":"array", "maxItems": 725, "items":{ "type": "integer"} }
+				"largeArray":{ "type":"array", "maxItems": 1200, "items":{ "type": "integer"} }
 			 }
 		  },
 		  "status":{
@@ -258,7 +258,9 @@ var _ = SIGDescribe("CustomResourceValidationRules [Privileged:ClusterAdmin]", f
 				"namespace": f.Namespace.Name,
 			},
 			"spec": map[string]interface{}{
-				"largeArray": genLargeArray(725, 20),
+				// CEL charges each membership test for the full list length, but
+				// identical values let the search stop at the first element.
+				"largeArray": genLargeArray(1200, 20),
 			},
 		}}, metav1.CreateOptions{})
 		gomega.Expect(err).To(gomega.HaveOccurred(), "custom resource creation should be prohibited by runtime cost limit")
