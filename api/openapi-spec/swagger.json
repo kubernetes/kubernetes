@@ -9714,6 +9714,14 @@
           "type": "array",
           "x-kubernetes-list-type": "atomic"
         },
+        "sysctlAllowlist": {
+          "description": "SysctlAllowlist is the allowlist of sysctls and sysctl patterns supported by the node. The kubelet populates this field based on its configuration.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-kubernetes-list-type": "atomic"
+        },
         "volumesAttached": {
           "description": "List of volumes that are attached to the node.",
           "items": {

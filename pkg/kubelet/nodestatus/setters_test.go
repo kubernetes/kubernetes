@@ -1987,3 +1987,38 @@ func TestRuntimeHandlersCgroupNamespaces(t *testing.T) {
 		})
 	}
 }
+
+func TestSysctlAllowlist(t *testing.T) {
+	allowlist := []string{"kernel.msgmax", "net.ipv4.ip_local_port_range"}
+	tests := []struct {
+		name    string
+		enabled bool
+		initial []string
+		want    []string
+	}{
+		{
+			name:    "feature enabled",
+			enabled: true,
+			want:    allowlist,
+		},
+		{
+			name:    "feature disabled",
+			enabled: false,
+			initial: []string{"kernel.sem"},
+			want:    nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeSysctlAllowlist, tc.enabled)
+			node := &v1.Node{}
+			node.Status.SysctlAllowlist = append([]string(nil), tc.initial...)
+			if err := SysctlAllowlist(allowlist)(context.Background(), node); err != nil {
+				t.Fatalf("SysctlAllowlist() returned unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, node.Status.SysctlAllowlist); diff != "" {
+				t.Errorf("unexpected sysctl allowlist (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

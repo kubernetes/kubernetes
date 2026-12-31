@@ -124,6 +124,8 @@ status:
       recursiveReadOnlyMounts: true
       userNamespaces: true
     name: nameValue
+  sysctlAllowlist:
+  - sysctlAllowlistValue
   volumesAttached:
   - devicePath: devicePathValue
     name: nameValue

@@ -6172,6 +6172,10 @@ type NodeStatus struct {
 	// +featureGate=NodeDeclaredFeatures
 	// +optional
 	DeclaredFeatures []string
+	// SysctlAllowlist is the allowlist of sysctls and sysctl patterns supported by the node.
+	// +featureGate=NodeSysctlAllowlist
+	// +optional
+	SysctlAllowlist []string
 }
 
 // UniqueVolumeName defines the name of attached volume

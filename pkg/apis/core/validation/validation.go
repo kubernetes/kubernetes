@@ -68,6 +68,7 @@ import (
 	"k8s.io/kubernetes/pkg/apis/core/helper/qos"
 	podshelper "k8s.io/kubernetes/pkg/apis/core/pods"
 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
+	sysctlutil "k8s.io/kubernetes/pkg/util/sysctl"
 
 	"k8s.io/kubernetes/pkg/capabilities"
 	"k8s.io/kubernetes/pkg/features"
@@ -5761,13 +5762,13 @@ func podSpecHasContainer(spec *core.PodSpec, containerName string) bool {
 
 const (
 	// a sysctl segment regex, concatenated with dots to form a sysctl name
-	SysctlSegmentFmt string = "[a-z0-9]([-_a-z0-9]*[a-z0-9])?"
+	SysctlSegmentFmt string = sysctlutil.SegmentFmt
 
 	// a sysctl name regex with slash allowed
-	SysctlContainSlashFmt string = "(" + SysctlSegmentFmt + "[\\./])*" + SysctlSegmentFmt
+	SysctlContainSlashFmt string = sysctlutil.ContainSlashFmt
 
 	// the maximal length of a sysctl name
-	SysctlMaxLength int = 253
+	SysctlMaxLength int = sysctlutil.MaxLength
 )
 
 var sysctlContainSlashRegexp = regexp.MustCompile("^" + SysctlContainSlashFmt + "$")
@@ -8115,6 +8116,25 @@ func validateNodeDeclaredFeatureName(featureName string) error {
 	return nil
 }
 
+func validateNodeSysctlAllowlist(sysctls []string, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	seen := sets.New[string]()
+	for i, sysctl := range sysctls {
+		if !sysctlutil.IsValidPattern(sysctl) {
+			allErrs = append(allErrs, field.Invalid(fldPath.Index(i), sysctl, "must be a valid sysctl name or pattern"))
+		}
+		if seen.Has(sysctl) {
+			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i), sysctl))
+		} else {
+			seen.Insert(sysctl)
+		}
+		if i > 0 && sysctls[i-1] > sysctl {
+			allErrs = append(allErrs, field.Invalid(fldPath.Index(i), sysctl, "list must be sorted alphabetically"))
+		}
+	}
+	return allErrs
+}
+
 func validateNodeDeclaredFeatures(nodeFeatures []string, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 	// We do not need to check feature gate again here as we do it in dropDisabledFields() (pkg/registry/core/node/strategy.go)
@@ -8151,6 +8171,7 @@ func ValidateNode(node *core.Node) field.ErrorList {
 	allErrs = append(allErrs, validateNodeSwapStatus(node.Status.NodeInfo.Swap, fldPath.Child("nodeSwapStatus"))...)
 	statusField := field.NewPath("status")
 	allErrs = append(allErrs, validateNodeDeclaredFeatures(node.Status.DeclaredFeatures, statusField.Child("declaredFeatures"))...)
+	allErrs = append(allErrs, validateNodeSysctlAllowlist(node.Status.SysctlAllowlist, statusField.Child("sysctlAllowlist"))...)
 
 	// validate PodCIDRS only if we need to
 	if len(node.Spec.PodCIDRs) > 0 {
@@ -8209,6 +8230,7 @@ func ValidateNodeUpdate(node, oldNode *core.Node) field.ErrorList {
 	// TODO: dedup the validation checks in ValidateNode() and ValidateNodeUpdate() since both these functions get called during node update.
 	statusField := field.NewPath("status")
 	allErrs = append(allErrs, validateNodeDeclaredFeatures(node.Status.DeclaredFeatures, statusField.Child("declaredFeatures"))...)
+	allErrs = append(allErrs, validateNodeSysctlAllowlist(node.Status.SysctlAllowlist, statusField.Child("sysctlAllowlist"))...)
 
 	// Validate no duplicate addresses in node status.
 	addresses := make(map[core.NodeAddress]bool)

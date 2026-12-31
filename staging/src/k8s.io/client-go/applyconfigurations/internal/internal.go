@@ -6545,6 +6545,12 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             namedType: io.k8s.api.core.v1.NodeRuntimeHandler
           elementRelationship: atomic
+    - name: sysctlAllowlist
+      type:
+        list:
+          elementType:
+            scalar: string
+          elementRelationship: atomic
     - name: volumesAttached
       type:
         list:

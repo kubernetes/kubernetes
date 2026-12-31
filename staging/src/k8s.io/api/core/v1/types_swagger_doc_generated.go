@@ -1438,6 +1438,7 @@ var map_NodeStatus = map[string]string{
 	"runtimeHandlers":  "The available runtime handlers.",
 	"features":         "Features describes the set of features implemented by the CRI implementation.",
 	"declaredFeatures": "DeclaredFeatures represents the features related to feature gates that are declared by the node.",
+	"sysctlAllowlist":  "SysctlAllowlist is the allowlist of sysctls and sysctl patterns supported by the node. The kubelet populates this field based on its configuration.",
 }
 
 func (NodeStatus) SwaggerDoc() map[string]string {

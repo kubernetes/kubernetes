@@ -3319,6 +3319,11 @@ func (in *NodeStatus) DeepCopyInto(out *NodeStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.SysctlAllowlist != nil {
+		in, out := &in.SysctlAllowlist, &out.SysctlAllowlist
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	return
 }
 

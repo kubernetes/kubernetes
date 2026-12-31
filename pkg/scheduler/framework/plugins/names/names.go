@@ -26,6 +26,7 @@ const (
 	InterPodAffinity                = "InterPodAffinity"
 	NodeAffinity                    = "NodeAffinity"
 	NodeDeclaredFeatures            = "NodeDeclaredFeatures"
+	NodeSysctls                     = "NodeSysctls"
 	NodeName                        = "NodeName"
 	NodePorts                       = "NodePorts"
 	NodeResourcesBalancedAllocation = "NodeResourcesBalancedAllocation"
