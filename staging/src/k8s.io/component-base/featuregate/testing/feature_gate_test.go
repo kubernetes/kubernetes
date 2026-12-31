@@ -17,7 +17,9 @@ limitations under the License.
 package testing
 
 import (
+	"fmt"
 	"maps"
+	"strings"
 	gotest "testing"
 
 	"github.com/stretchr/testify/assert"
@@ -554,6 +556,40 @@ func TestDetectEmulationVersionLeakToOtherSubtest(t *gotest.T) {
 		SetFeatureGateEmulationVersionDuringTest(fakeT, gate, originalEmulationVersion)
 		assert.True(t, fakeT.fatalRecorded)
 	})
+}
+
+type logRecordingT struct {
+	*gotest.T
+	logs *strings.Builder
+}
+
+func (t *logRecordingT) Logf(format string, args ...any) {
+	fmt.Fprintf(t.logs, format, args...)
+}
+
+func TestSetFeatureGateEmulationVersionDuringTestWarnings(t *gotest.T) {
+	t.Cleanup(cleanup)
+	gate := featuregate.NewVersionedFeatureGate(version.MustParse("1.31"))
+	const feature featuregate.Feature = "TestFeature"
+	require.NoError(t, gate.AddVersioned(map[featuregate.Feature]featuregate.VersionedSpecs{
+		feature: {
+			{Version: version.MustParse("1.29"), Default: false, PreRelease: featuregate.Alpha},
+			{Version: version.MustParse("1.31"), Default: true, PreRelease: featuregate.Beta},
+		},
+	}))
+
+	const warning = "will change already queried feature"
+	require.True(t, gate.Enabled(feature))
+	var logs strings.Builder
+	t.Run("override", func(t *gotest.T) {
+		recorder := &logRecordingT{T: t, logs: &logs}
+		SetFeatureGateEmulationVersionDuringTest(recorder, gate, version.MustParse("1.30"))
+		require.Contains(t, logs.String(), warning)
+		logs.Reset()
+		require.False(t, gate.Enabled(feature))
+	})
+	assert.True(t, gate.Enabled(feature))
+	assert.NotContains(t, logs.String(), warning)
 }
 
 func TestSetFeatureGateVersionsInTest(t *gotest.T) {

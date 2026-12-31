@@ -246,7 +246,9 @@ func SetFeatureGateVersionsDuringTest(tb TB, gate featuregate.FeatureGate, emuVe
 	tb.Cleanup(func() {
 		tb.Helper()
 		detectParallelOverrideCleanup()
-		if err := setEmulationVersionAndMinCompatibilityVersion(logger, gate, originalEmuVer, originalMinCompatVer); err != nil {
+		// Restoring the original versions may change features queried by the test.
+		// This is expected during cleanup, so discard the warnings.
+		if err := setEmulationVersionAndMinCompatibilityVersion(klog.Logger{}, gate, originalEmuVer, originalMinCompatVer); err != nil {
 			tb.Fatalf("failed to restore versions (emu=%s, min=%s) during test: %v", originalEmuVer.String(), originalMinCompatVer.String(), err)
 		}
 	})
