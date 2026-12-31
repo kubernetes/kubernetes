@@ -25,10 +25,12 @@ package node
 import (
 	"context"
 	"fmt"
+	"path"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -190,6 +192,10 @@ var _ = SIGDescribe("Security Context", func() {
 		testPodSELinuxLabeling(ctx, f, false, false)
 	})
 
+	f.It("should recursively relabel a ConfigMap volume for the pod SELinux context", feature.SELinux, f.WithLabel("LinuxOnly"), func(ctx context.Context) {
+		testPodSELinuxVolumeRelabeling(ctx, f)
+	})
+
 	f.It("should support volume SELinux relabeling when using hostIPC", f.WithFlaky(), f.WithLabel("LinuxOnly"), func(ctx context.Context) {
 		testPodSELinuxLabeling(ctx, f, true, false)
 	})
@@ -220,6 +226,80 @@ var _ = SIGDescribe("Security Context", func() {
 		e2eoutput.TestContainerOutput(ctx, f, "seccomp runtime/default", pod, 0, []string{"2"}) // seccomp filtered
 	})
 })
+
+func testPodSELinuxVolumeRelabeling(ctx context.Context, f *framework.Framework) {
+	const (
+		volumeName = "test-volume"
+		mountPath  = "/mounted_volume"
+		filePath   = mountPath + "/nested/data"
+		readerPath = "/mounted_file"
+		content    = "selinux-relabel-test"
+		level      = "s0:c0,c1"
+		otherLevel = "s0:c2,c3"
+	)
+
+	ginkgo.By("Creating a pod that mounts files populated before the container starts")
+	configMap, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Create(ctx, &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "selinux-relabel-"},
+		Data:       map[string]string{"data": content},
+	}, metav1.CreateOptions{})
+	framework.ExpectNoError(err)
+
+	// ConfigMap volumes do not support SELinux mount options. Access to their
+	// pre-populated files therefore exercises the runtime's recursive relabeling.
+	pod := scTestPod(false, false)
+	pod.Spec.SecurityContext.SELinuxOptions = &v1.SELinuxOptions{Level: level}
+	pod.Spec.Volumes = []v1.Volume{{
+		Name: volumeName,
+		VolumeSource: v1.VolumeSource{
+			ConfigMap: &v1.ConfigMapVolumeSource{
+				LocalObjectReference: v1.LocalObjectReference{Name: configMap.Name},
+				Items:                []v1.KeyToPath{{Key: "data", Path: "nested/data"}},
+			},
+		},
+	}}
+	pod.Spec.Containers[0].VolumeMounts = []v1.VolumeMount{{
+		Name: volumeName, MountPath: mountPath, ReadOnly: true,
+	}}
+	pod.Spec.Containers[0].Command = []string{"sleep", "6000"}
+	podClient := e2epod.NewPodClient(f)
+	pod = podClient.CreateSync(ctx, pod)
+	ginkgo.DeferCleanup(func(ctx context.Context) {
+		podClient.DeleteSync(ctx, pod.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
+	})
+
+	containerName := pod.Spec.Containers[0].Name
+	gomega.Expect(e2epod.ExecCommandInContainer(f, pod.Name, containerName, "cat", "/proc/self/attr/current")).To(gomega.ContainSubstring(":" + level))
+	gomega.Expect(e2epod.ExecCommandInContainer(f, pod.Name, containerName, "cat", filePath)).To(gomega.Equal(content))
+
+	// Mount the file directly, so denial cannot be caused solely by its parent
+	// directory label. hostPath does not request relabeling; the readers must
+	// therefore observe the label applied by the producer pod's runtime.
+	hostPath := path.Join(framework.TestContext.KubeletRootDir, "pods", string(pod.UID), "volumes", "kubernetes.io~configmap", volumeName, "nested", "data")
+	makeReader := func(readerLevel string, command []string) *v1.Pod {
+		reader := scTestPod(false, false)
+		reader.Spec.NodeName = pod.Spec.NodeName
+		reader.Spec.SecurityContext.SELinuxOptions = &v1.SELinuxOptions{Level: readerLevel}
+		file := v1.HostPathFile
+		reader.Spec.Volumes = []v1.Volume{{
+			Name: volumeName,
+			VolumeSource: v1.VolumeSource{
+				HostPath: &v1.HostPathVolumeSource{Path: hostPath, Type: &file},
+			},
+		}}
+		reader.Spec.Containers[0].VolumeMounts = []v1.VolumeMount{{Name: volumeName, MountPath: readerPath, ReadOnly: true}}
+		reader.Spec.Containers[0].Command = command
+		return reader
+	}
+
+	ginkgo.By("Checking that a pod with the same SELinux level can read the nested file")
+	reader := makeReader(level, []string{"sh", "-ec", "cat /proc/self/attr/current; echo; cat " + readerPath})
+	e2eoutput.TestContainerOutput(ctx, f, "reading a recursively relabeled volume with the same SELinux level", reader, 0, []string{":" + level, content})
+
+	ginkgo.By("Checking that a pod with a different SELinux level is denied access")
+	reader = makeReader(otherLevel, []string{"sh", "-ec", "cat /proc/self/attr/current; echo; if cat " + readerPath + "; then exit 1; fi"})
+	e2eoutput.TestContainerOutput(ctx, f, "reading a recursively relabeled volume with a different SELinux level", reader, 0, []string{":" + otherLevel, "Permission denied"})
+}
 
 func testPodSELinuxLabeling(ctx context.Context, f *framework.Framework, hostIPC bool, hostPID bool) {
 	// Write and read a file with an empty_dir volume
