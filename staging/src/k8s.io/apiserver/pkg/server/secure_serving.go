@@ -54,6 +54,12 @@ func (s *SecureServingInfo) tlsConfig(stopCh <-chan struct{}) (*tls.Config, erro
 		MinVersion: tls.VersionTLS12,
 		// enable HTTP2 for go's 1.7 HTTP Server
 		NextProtos: []string{"h2", "http/1.1"},
+
+		// Capture metrics on the negotiated connection.
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			metrics.RecordTLSConnectionState(cs)
+			return nil
+		},
 	}
 
 	// these are static aspects of the tls.Config

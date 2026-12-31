@@ -219,6 +219,15 @@ var (
 		},
 		[]string{"result"},
 	)
+
+	transportTLSHandshakes = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name:           "rest_client_transport_tls_handshakes_total",
+			StabilityLevel: k8smetrics.ALPHA,
+			Help:           "Number of completed TLS handshakes, including resumed sessions, partitioned by tls_version, curve_id, and cipher_suite.",
+		},
+		[]string{"tls_version", "curve_id", "cipher_suite"},
+	)
 )
 
 // init installs the adapter pointers (RequestLatency,
@@ -244,6 +253,7 @@ func init() {
 		TransportCAReloads:           &transportCAReloadsAdapter{m: transportCAReloads},
 		TransportCertRotationGCCalls: &transportCertRotationGCCallsAdapter{m: transportCertRotationGCCalls},
 		TransportCacheGCCalls:        &transportCacheGCCallsAdapter{m: transportCacheGCCalls},
+		TransportTLSHandshakes:       &transportTLSHandshakesAdapter{m: transportTLSHandshakes},
 		RegisterFn: func() {
 			legacyregistry.MustRegister(requestLatency)
 			legacyregistry.MustRegister(resolverLatency)
@@ -260,6 +270,7 @@ func init() {
 			legacyregistry.MustRegister(transportCAReloads)
 			legacyregistry.MustRegister(transportCertRotationGCCalls)
 			legacyregistry.MustRegister(transportCacheGCCalls)
+			legacyregistry.MustRegister(transportTLSHandshakes)
 		},
 	})
 }
@@ -388,4 +399,13 @@ type transportCacheGCCallsAdapter struct {
 func (t *transportCacheGCCallsAdapter) Increment(result string) {
 	metrics.EnsureRegistered()
 	t.m.WithLabelValues(result).Inc()
+}
+
+type transportTLSHandshakesAdapter struct {
+	m *k8smetrics.CounterVec
+}
+
+func (t *transportTLSHandshakesAdapter) Increment(tlsVersion, curveID, cipherSuite string) {
+	metrics.EnsureRegistered()
+	t.m.WithLabelValues(tlsVersion, curveID, cipherSuite).Inc()
 }

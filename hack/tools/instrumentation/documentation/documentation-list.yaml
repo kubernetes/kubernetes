@@ -2085,6 +2085,19 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
+- name: tls_handshakes_total
+  subsystem: apiserver
+  help: Number of TLS handshakes, partitioned by tls_version, curve_id, and cipher_suite.
+    Includes resumed sessions and handshakes recorded before final verification completes.
+  type: Counter
+  stabilityLevel: ALPHA
+  labels:
+  - cipher_suite
+  - curve_id
+  - tls_version
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
 - name: declarative_validation_panics_total
   subsystem: validation
   namespace: apiserver
@@ -6470,6 +6483,28 @@
   stabilityLevel: ALPHA
   labels:
   - result
+  componentEndpoints:
+  - component: cloud-controller-manager
+    endpoint: /metrics
+  - component: kube-apiserver
+    endpoint: /metrics
+  - component: kube-controller-manager
+    endpoint: /metrics
+  - component: kube-proxy
+    endpoint: /metrics
+  - component: kube-scheduler
+    endpoint: /metrics
+  - component: kubelet
+    endpoint: /metrics
+- name: rest_client_transport_tls_handshakes_total
+  help: Number of completed TLS handshakes, including resumed sessions, partitioned
+    by tls_version, curve_id, and cipher_suite.
+  type: Counter
+  stabilityLevel: ALPHA
+  labels:
+  - cipher_suite
+  - curve_id
+  - tls_version
   componentEndpoints:
   - component: cloud-controller-manager
     endpoint: /metrics

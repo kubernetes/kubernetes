@@ -25,7 +25,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -364,7 +363,9 @@ func TestRestClientTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatalf("timeout error expected")
 	}
-	if !strings.Contains(err.Error(), "deadline exceeded") {
+	// Wrapped RoundTrippers trigger net/http's req.Cancel timeout path, which can
+	// report "request canceled (Client.Timeout exceeded...)" instead of "deadline exceeded".
+	if !utilnet.IsTimeout(err) {
 		t.Fatalf("timeout error expected, received %v", err)
 	}
 }

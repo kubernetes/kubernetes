@@ -30,6 +30,7 @@ import (
 	"golang.org/x/oauth2"
 
 	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/client-go/tools/metrics"
 	"k8s.io/klog/v2"
 )
 
@@ -44,6 +45,7 @@ func HTTPWrappersForConfig(config *Config, rt http.RoundTripper) (http.RoundTrip
 	}
 
 	rt = DebugWrappers(rt)
+	rt = newTLSHandshakeMetricsRoundTripper(rt)
 
 	// Set authentication wrappers
 	switch {
@@ -683,6 +685,45 @@ func (h headersMap) MarshalLog() any {
 func (rt *debuggingRoundTripper) WrappedRoundTripper() http.RoundTripper {
 	return rt.delegatedRoundTripper
 }
+
+type tlsHandshakeMetricsRoundTripper struct {
+	rt http.RoundTripper
+}
+
+var _ utilnet.RoundTripperWrapper = &tlsHandshakeMetricsRoundTripper{}
+
+func newTLSHandshakeMetricsRoundTripper(rt http.RoundTripper) http.RoundTripper {
+	return &tlsHandshakeMetricsRoundTripper{rt: rt}
+}
+
+func (rt *tlsHandshakeMetricsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Allocate a fresh ClientTrace per request because httptrace.WithClientTrace
+	// mutates it in place when composing with an existing trace on the context.
+	trace := &httptrace.ClientTrace{
+		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+			if err != nil {
+				return
+			}
+			curveID := ""
+			if cs.CurveID != 0 {
+				curveID = cs.CurveID.String()
+			}
+			metrics.TransportTLSHandshakes.Increment(
+				strings.ReplaceAll(tls.VersionName(cs.Version), " ", "_"),
+				curveID,
+				tls.CipherSuiteName(cs.CipherSuite),
+			)
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	return rt.rt.RoundTrip(req)
+}
+
+func (rt *tlsHandshakeMetricsRoundTripper) CancelRequest(req *http.Request) {
+	tryCancelRequest(rt.WrappedRoundTripper(), req)
+}
+
+func (rt *tlsHandshakeMetricsRoundTripper) WrappedRoundTripper() http.RoundTripper { return rt.rt }
 
 func legalHeaderByte(b byte) bool {
 	return int(b) < len(legalHeaderKeyBytes) && legalHeaderKeyBytes[b]

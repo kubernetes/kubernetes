@@ -292,3 +292,58 @@ func TestTransportCleanupMetrics(t *testing.T) {
 		}
 	})
 }
+
+func TestTransportTLSHandshakesMetric(t *testing.T) {
+	tests := []struct {
+		description string
+		tlsVersion  string
+		curveID     string
+		cipherSuite string
+		want        string
+	}{
+		{
+			description: "TLS 1.3 with X25519MLKEM768",
+			tlsVersion:  "TLS_1.3",
+			curveID:     "X25519MLKEM768",
+			cipherSuite: "TLS_AES_128_GCM_SHA256",
+			want: `
+				# HELP rest_client_transport_tls_handshakes_total [ALPHA] Number of completed TLS handshakes, including resumed sessions, partitioned by tls_version, curve_id, and cipher_suite.
+				# TYPE rest_client_transport_tls_handshakes_total counter
+				rest_client_transport_tls_handshakes_total{cipher_suite="TLS_AES_128_GCM_SHA256",curve_id="X25519MLKEM768",tls_version="TLS_1.3"} 1
+			`,
+		},
+		{
+			description: "TLS 1.2 with CurveP256",
+			tlsVersion:  "TLS_1.2",
+			curveID:     "CurveP256",
+			cipherSuite: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+			want: `
+				# HELP rest_client_transport_tls_handshakes_total [ALPHA] Number of completed TLS handshakes, including resumed sessions, partitioned by tls_version, curve_id, and cipher_suite.
+				# TYPE rest_client_transport_tls_handshakes_total counter
+				rest_client_transport_tls_handshakes_total{cipher_suite="TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",curve_id="CurveP256",tls_version="TLS_1.2"} 1
+			`,
+		},
+		{
+			description: "TLS 1.2 without curve",
+			tlsVersion:  "TLS_1.2",
+			curveID:     "",
+			cipherSuite: "TLS_RSA_WITH_AES_128_GCM_SHA256",
+			want: `
+				# HELP rest_client_transport_tls_handshakes_total [ALPHA] Number of completed TLS handshakes, including resumed sessions, partitioned by tls_version, curve_id, and cipher_suite.
+				# TYPE rest_client_transport_tls_handshakes_total counter
+				rest_client_transport_tls_handshakes_total{cipher_suite="TLS_RSA_WITH_AES_128_GCM_SHA256",curve_id="",tls_version="TLS_1.2"} 1
+			`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.description, func(t *testing.T) {
+			transportTLSHandshakes.Reset()
+			metrics.TransportTLSHandshakes.Increment(test.tlsVersion, test.curveID, test.cipherSuite)
+
+			if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(test.want), "rest_client_transport_tls_handshakes_total"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -24,10 +24,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"sync"
 	"testing"
 
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	clientgofeaturegate "k8s.io/client-go/features"
 	clientfeaturestesting "k8s.io/client-go/features/testing"
+	"k8s.io/client-go/tools/metrics"
 )
 
 const (
@@ -381,6 +385,12 @@ func TestNew(t *testing.T) {
 				return
 			}
 
+			metricsRT, ok := rt.(*tlsHandshakeMetricsRoundTripper)
+			if !ok {
+				t.Fatalf("got %T, expected *tlsHandshakeMetricsRoundTripper", rt)
+			}
+			rt = metricsRT.WrappedRoundTripper()
+
 			switch {
 			case testCase.Default && rt != http.DefaultTransport:
 				t.Fatalf("got %#v, expected the default transport", rt)
@@ -620,4 +630,215 @@ func TestRootCertPoolEmptyData(t *testing.T) {
 			}
 		})
 	}
+}
+
+type tlsHandshakeCall struct {
+	tlsVersion  string
+	curveID     string
+	cipherSuite string
+}
+
+type testTransportTLSHandshakesMetric struct {
+	mu    sync.Mutex
+	calls []tlsHandshakeCall
+}
+
+func (m *testTransportTLSHandshakesMetric) Increment(tlsVersion, curveID, cipherSuite string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, tlsHandshakeCall{
+		tlsVersion:  tlsVersion,
+		curveID:     curveID,
+		cipherSuite: cipherSuite,
+	})
+}
+
+func (m *testTransportTLSHandshakesMetric) snapshot() []tlsHandshakeCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]tlsHandshakeCall(nil), m.calls...)
+}
+
+type testTLSHandshakeTraceRoundTripper struct {
+	state tls.ConnectionState
+	err   error
+}
+
+func (r *testTLSHandshakeTraceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.TLSHandshakeDone != nil {
+		trace.TLSHandshakeDone(r.state, r.err)
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func TestTransportTLSHandshakesMetricEmitted(t *testing.T) {
+	certPEM, keyPEM, caPEM := generateServerCertAndCA(t)
+	_, _, wrongCAPEM := generateServerCertAndCA(t)
+
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("failed to add CA certificate to trust roots")
+	}
+
+	testCases := []struct {
+		name                     string
+		config                   *Config
+		serverVersion            uint16
+		serverCurve              tls.CurveID
+		useDefaultTransportRoots bool
+		wantErr                  bool
+		wantVersion              string
+		wantCurve                string
+	}{
+		{
+			name:          "verified CA TLS 1.3",
+			config:        &Config{TLS: TLSConfig{CAData: caPEM}},
+			serverVersion: tls.VersionTLS13,
+			serverCurve:   tls.X25519,
+			wantVersion:   "TLS_1.3",
+			wantCurve:     "X25519",
+		},
+		{
+			name:          "verified CA TLS 1.2",
+			config:        &Config{TLS: TLSConfig{CAData: caPEM}},
+			serverVersion: tls.VersionTLS12,
+			serverCurve:   tls.CurveP256,
+			wantVersion:   "TLS_1.2",
+			wantCurve:     "CurveP256",
+		},
+		{
+			name:          "insecure skip verify",
+			config:        &Config{TLS: TLSConfig{Insecure: true}},
+			serverVersion: tls.VersionTLS13,
+			serverCurve:   tls.X25519,
+			wantVersion:   "TLS_1.3",
+			wantCurve:     "X25519",
+		},
+		{
+			name:                     "system CA (nil TLSConfigFor)",
+			config:                   &Config{},
+			serverVersion:            tls.VersionTLS13,
+			serverCurve:              tls.X25519,
+			useDefaultTransportRoots: true,
+			wantVersion:              "TLS_1.3",
+			wantCurve:                "X25519",
+		},
+		{
+			name:          "failed handshake",
+			config:        &Config{TLS: TLSConfig{CAData: wrongCAPEM}},
+			serverVersion: tls.VersionTLS13,
+			serverCurve:   tls.X25519,
+			wantErr:       true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Start a fresh server per subtest so cached transports always perform a new handshake.
+			server := newTestServer(t, certPEM, keyPEM)
+			server.TLS.MinVersion = tc.serverVersion
+			server.TLS.MaxVersion = tc.serverVersion
+			server.TLS.CurvePreferences = []tls.CurveID{tc.serverCurve}
+			server.StartTLS()
+			defer server.Close()
+
+			recorder := &testTransportTLSHandshakesMetric{}
+			origMetric := metrics.TransportTLSHandshakes
+			metrics.TransportTLSHandshakes = recorder
+			t.Cleanup(func() { metrics.TransportTLSHandshakes = origMetric })
+
+			if tc.useDefaultTransportRoots {
+				tlsCfg, err := TLSConfigFor(tc.config)
+				if err != nil || tlsCfg != nil {
+					t.Fatalf("TLSConfigFor() = (%v, %v), want (nil, nil)", tlsCfg, err)
+				}
+				// Swap http.DefaultTransport instead of SSL_CERT_FILE because Go caches system roots once per process.
+				origDefault := http.DefaultTransport
+				defaultTR := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+				http.DefaultTransport = defaultTR
+				defer func() {
+					defaultTR.CloseIdleConnections()
+					http.DefaultTransport = origDefault
+				}()
+			}
+
+			rt, err := New(tc.config)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			defer utilnet.CloseIdleConnectionsFor(rt)
+			client := &http.Client{Transport: rt}
+
+			resp, err := client.Get(server.URL)
+			if tc.wantErr {
+				if err == nil {
+					_ = resp.Body.Close()
+					t.Fatal("expected handshake error, got nil")
+				}
+				if calls := recorder.snapshot(); len(calls) != 0 {
+					t.Fatalf("got %d metric calls on failed handshake, want 0: %+v", len(calls), calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GET %s error = %v", server.URL, err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatalf("closing response body: %v", err)
+			}
+			if resp.TLS == nil {
+				t.Fatal("expected non-nil TLS connection state on response")
+			}
+
+			calls := recorder.snapshot()
+			if len(calls) != 1 {
+				t.Fatalf("got %d metric calls, want 1: %+v", len(calls), calls)
+			}
+			want := tlsHandshakeCall{
+				tlsVersion:  tc.wantVersion,
+				curveID:     tc.wantCurve,
+				cipherSuite: tls.CipherSuiteName(resp.TLS.CipherSuite),
+			}
+			if calls[0] != want {
+				t.Errorf("recorded handshake = %+v, want %+v", calls[0], want)
+			}
+		})
+	}
+
+	t.Run("zero curve ID maps to empty label", func(t *testing.T) {
+		recorder := &testTransportTLSHandshakesMetric{}
+		origMetric := metrics.TransportTLSHandshakes
+		metrics.TransportTLSHandshakes = recorder
+		t.Cleanup(func() { metrics.TransportTLSHandshakes = origMetric })
+
+		// RSA key exchange is disabled by default in Go's crypto/tls, so invoke the trace hook directly.
+		rt := newTLSHandshakeMetricsRoundTripper(&testTLSHandshakeTraceRoundTripper{
+			state: tls.ConnectionState{
+				Version:     tls.VersionTLS12,
+				CipherSuite: tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+			},
+		})
+		req, err := http.NewRequest(http.MethodGet, "https://example.invalid", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip() error = %v", err)
+		}
+		_ = resp.Body.Close()
+
+		calls := recorder.snapshot()
+		want := tlsHandshakeCall{
+			tlsVersion:  "TLS_1.2",
+			curveID:     "",
+			cipherSuite: "TLS_RSA_WITH_AES_128_GCM_SHA256",
+		}
+		if len(calls) != 1 || calls[0] != want {
+			t.Errorf("recorded handshakes = %+v, want [%+v]", calls, want)
+		}
+	})
 }
