@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -1825,6 +1826,163 @@ func TestPriorityQueue_Pop(t *testing.T) {
 			if diff := cmp.Diff(tt.wantPods, gotPods); diff != "" {
 				t.Errorf("Unexpected popped pods (-want, +got): %s", diff)
 			}
+		})
+	}
+}
+
+// pausedBackoffQPopper pauses the first length check after reading the real
+// backoff queue, leaving Pop between checking the predicate and waiting.
+type pausedBackoffQPopper struct {
+	backoffQPopper
+	checked chan int
+	resume  chan struct{}
+	paused  bool
+}
+
+func (p *pausedBackoffQPopper) lenBackoff() int {
+	length := p.backoffQPopper.lenBackoff()
+	if !p.paused {
+		p.paused = true
+		p.checked <- length
+		<-p.resume
+	}
+	return length
+}
+
+// notifyingLocker lets the test observe a lock attempt without using a sleep.
+type notifyingLocker struct {
+	sync.Locker
+	attempted chan struct{}
+	once      sync.Once
+}
+
+func (l *notifyingLocker) Lock() {
+	l.once.Do(func() { close(l.attempted) })
+	l.Locker.Lock()
+}
+
+func TestPriorityQueue_PopWakesOnBackoffQAdd(t *testing.T) {
+	for _, usePodGroup := range []bool{false, true} {
+		name := "pod"
+		if usePodGroup {
+			name = "pod group"
+		}
+		t.Run(name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:          usePodGroup,
+				features.SchedulerPopFromBackoffQ: true,
+			})
+			synctest.Test(t, func(t *testing.T) {
+				logger, ctx := ktesting.NewTestContext(t)
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				// Pause Update after it releases activeQueue.lock and before it requeues the entity.
+				hintCalled, resumeUpdate := make(chan struct{}), make(chan struct{})
+				var hintOnce sync.Once
+				hints := QueueingHintMapPerProfile{"": {
+					framework.EventTargetPodUpdate: {{
+						PluginName: "plugin",
+						QueueingHintFn: func(klog.Logger, *v1.Pod, interface{}, interface{}) (fwk.QueueingHint, error) {
+							hintOnce.Do(func() {
+								close(hintCalled)
+								<-resumeUpdate
+							})
+							return fwk.Queue, nil
+						},
+					}},
+				}}
+				q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(time.Now())), WithQueueingHintMapPerProfile(hints))
+
+				pod := st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").Priority(highPriority).Obj()
+				var entity framework.QueuedEntityInfo
+				if usePodGroup {
+					pod = withPodGroupName(pod, "pg1")
+					pg := st.MakePodGroup().Name("pg1").Namespace("ns1").Obj()
+					q.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(pg))
+					pInfo := q.newQueuedPodInfo(ctx, pod, "plugin")
+					pInfo.UnschedulableCount++
+					group := newSingleLevelPodGroupInfo(pInfo, pg)
+					group.UnschedulablePlugins = sets.New("plugin")
+					group.UnschedulableCount++
+					entity = group
+				} else {
+					pInfo := q.newQueuedPodInfo(ctx, pod, "plugin")
+					pInfo.UnschedulableCount++
+					entity = pInfo
+				}
+				q.unschedulableEntities.addOrUpdate(entity, false, framework.EventUnscheduledPodAdd.Label(), nil)
+
+				aq := q.activeQ.(*activeQueue)
+				popper := &pausedBackoffQPopper{
+					backoffQPopper: aq.backoffQPopper,
+					checked:        make(chan int),
+					resume:         make(chan struct{}),
+				}
+				aq.backoffQPopper = popper
+				locker := &notifyingLocker{Locker: aq.cond.L, attempted: make(chan struct{})}
+				aq.cond.L = locker
+				updateResumed, popResumed := false, false
+				defer func() {
+					if !updateResumed {
+						close(resumeUpdate)
+					}
+					if !popResumed {
+						close(popper.resume)
+					}
+					q.Close()
+				}()
+
+				updatedPod := pod.DeepCopy()
+				updatedPod.Labels = map[string]string{"trigger": "true"}
+				updateDone := make(chan struct{})
+				go func() {
+					q.Update(ctx, pod, updatedPod)
+					close(updateDone)
+				}()
+				select {
+				case <-hintCalled:
+				case <-updateDone:
+					t.Fatal("Update did not invoke the queueing hint")
+				}
+
+				type popResult struct {
+					entity framework.QueuedEntityInfo
+					err    error
+				}
+				popped := make(chan popResult, 1)
+				go func() {
+					entity, err := q.Pop(logger)
+					popped <- popResult{entity: entity, err: err}
+				}()
+				if length := <-popper.checked; length != 0 {
+					t.Fatalf("Expected an empty backoffQ before enqueue, got %d", length)
+				}
+
+				// Resume Update while Pop is still between the empty check and Wait.
+				close(resumeUpdate)
+				updateResumed = true
+				select {
+				case <-locker.attempted:
+				case <-updateDone:
+				}
+				close(popper.resume)
+				popResumed = true
+				<-updateDone
+
+				synctest.Wait()
+				select {
+				case result := <-popped:
+					if result.err != nil {
+						t.Fatalf("Pop failed: %v", result.err)
+					}
+					if result.entity != entity {
+						t.Errorf("Pop returned %v, want %v", result.entity, entity)
+					}
+				default:
+					t.Errorf("Pop is still blocked after Update moved an entity to backoffQ (length %d)", popper.backoffQPopper.lenBackoff())
+				}
+			})
 		})
 	}
 }
