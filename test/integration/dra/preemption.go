@@ -104,13 +104,10 @@ func (pt *preemptionTest) devices(tCtx ktesting.TContext, nodeName string, devic
 // so settling victim claims left behind by one subtest never affect another.
 func (pt *preemptionTest) node(tCtx ktesting.TContext, suffix string, taints ...v1.Taint) string {
 	tCtx.Helper()
-	node := createNode(tCtx, pt.namespace+suffix)
+	node := createNode(tCtx, pt.namespace+suffix, taints...)
 	tCtx.CleanupCtx(func(tCtx ktesting.TContext) {
 		tCtx.ExpectNoError(tCtx.Client().CoreV1().Nodes().Delete(tCtx, node.Name, metav1.DeleteOptions{}), "delete node")
 	})
-	if len(taints) > 0 {
-		setTaints(tCtx, node.Name, taints...)
-	}
 	return node.Name
 }
 
