@@ -3252,6 +3252,7 @@ type Container struct {
 	// This field is optional to allow higher level config management to default or override
 	// container images in workload controllers like Deployments and StatefulSets.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	Image string `json:"image,omitempty" protobuf:"bytes,2,opt,name=image"`
 	// command is the entrypoint array. Not executed within a shell.
 	// The container image's ENTRYPOINT is used if this is not provided.
@@ -5648,6 +5649,7 @@ type EphemeralContainerCommon struct {
 	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
 	// image is the container image name.
 	// More info: https://kubernetes.io/docs/concepts/containers/images
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	Image string `json:"image,omitempty" protobuf:"bytes,2,opt,name=image"`
 	// command is the entrypoint array. Not executed within a shell.
 	// The image's ENTRYPOINT is used if this is not provided.

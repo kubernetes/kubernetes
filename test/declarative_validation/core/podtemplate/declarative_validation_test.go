@@ -57,6 +57,9 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: mkPodTemplate(),
 			},
+			"single space as image placeholder": {
+				input: mkPodTemplate(podtest.SetContainers(podtest.MakeContainer("app", podtest.SetContainerImage(" ")))),
+			},
 			"valid toleration key": {
 				input: mkPodTemplate(podtest.SetTolerations(api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists})),
 			},

@@ -8929,7 +8929,7 @@ func TestValidateEphemeralContainers(t *testing.T) {
 		},
 		field.ErrorList{
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].name"},
-			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].image"},
+			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].image", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].terminationMessagePolicy"},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].imagePullPolicy"},
 		},
@@ -9576,7 +9576,7 @@ func TestValidateContainers(t *testing.T) {
 		"zero-length-image",
 		line(),
 		[]core.Container{{Name: "abc", Image: "", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
-		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "containers[0].image"}},
+		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "containers[0].image", CoveredByDeclarative: true}},
 	}, {
 		"name > 63 characters",
 		line(),
@@ -9599,7 +9599,7 @@ func TestValidateContainers(t *testing.T) {
 		"zero-length image",
 		line(),
 		[]core.Container{{Name: "abc", Image: "", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
-		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "containers[0].image"}},
+		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "containers[0].image", CoveredByDeclarative: true}},
 	}, {
 		"host port not unique",
 		line(),

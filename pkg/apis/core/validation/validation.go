@@ -4014,7 +4014,7 @@ func validateContainerCommon(ctr *core.Container, volumes map[string]core.Volume
 	// for example: https://github.com/openshift/origin/issues/14659 image = " " is special token in pod template
 	// others may have done similar
 	if len(ctr.Image) == 0 {
-		allErrs = append(allErrs, field.Required(path.Child("image"), ""))
+		allErrs = append(allErrs, field.Required(path.Child("image"), "").MarkCoveredByDeclarative())
 	}
 
 	switch ctr.TerminationMessagePolicy {
