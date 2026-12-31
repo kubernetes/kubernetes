@@ -19,7 +19,6 @@ package deployment
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -32,7 +31,7 @@ import (
 
 // syncRolloutStatusAfter keeps reconciliation errors from skipping progress deadline checks.
 func (dc *DeploymentController) syncRolloutStatusAfter(ctx context.Context, reconcileErr error, allRSs []*apps.ReplicaSet, newRS *apps.ReplicaSet, d *apps.Deployment) error {
-	statusErr := dc.syncRolloutStatus(ctx, allRSs, newRS, d)
+	statusErr := dc.syncRolloutStatusInternal(ctx, allRSs, newRS, d, true)
 	if reconcileErr == nil {
 		return statusErr
 	}
@@ -47,6 +46,10 @@ func (dc *DeploymentController) syncRolloutStatusAfter(ctx context.Context, reco
 // for example a resync of the deployment after it was scaled up. In those cases,
 // we shouldn't try to estimate any progress.
 func (dc *DeploymentController) syncRolloutStatus(ctx context.Context, allRSs []*apps.ReplicaSet, newRS *apps.ReplicaSet, d *apps.Deployment) error {
+	return dc.syncRolloutStatusInternal(ctx, allRSs, newRS, d, false)
+}
+
+func (dc *DeploymentController) syncRolloutStatusInternal(ctx context.Context, allRSs []*apps.ReplicaSet, newRS *apps.ReplicaSet, d *apps.Deployment, copyDeployment bool) error {
 	newStatus := calculateStatus(allRSs, newRS, d)
 
 	// If there is no progressDeadlineSeconds set, remove any Progressing condition.
@@ -57,7 +60,7 @@ func (dc *DeploymentController) syncRolloutStatus(ctx context.Context, allRSs []
 	// If there is only one replica set that is active then that means we are not running
 	// a new rollout and this is a resync where we don't need to estimate any progress.
 	// In such a case, we should simply not estimate any progress for this deployment.
-	currentCond := util.GetDeploymentCondition(d.Status, apps.DeploymentProgressing)
+	currentCond := util.FindDeploymentCondition(&d.Status, apps.DeploymentProgressing)
 	isCompleteDeployment := newStatus.Replicas == newStatus.UpdatedReplicas && currentCond != nil && currentCond.Reason == util.NewRSAvailableReason
 	// Check for progress only if there is a progress deadline set and the latest rollout
 	// hasn't completed yet.
@@ -118,10 +121,17 @@ func (dc *DeploymentController) syncRolloutStatus(ctx context.Context, allRSs []
 	}
 
 	// Do not update if there is nothing new to add.
-	if reflect.DeepEqual(d.Status, newStatus) {
+	if deploymentStatusEqual(&d.Status, &newStatus) {
 		// Requeue the deployment if required.
 		dc.requeueStuckDeployment(ctx, d, newStatus)
 		return nil
+	}
+
+	if copyDeployment {
+		dCopy := *d
+		dCopy.Status = newStatus
+		_, err := dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
+		return err
 	}
 
 	newDeployment := d
@@ -172,7 +182,7 @@ var nowFn = time.Now
 // will be requeued now, or -1 if it does not need to be requeued.
 func (dc *DeploymentController) requeueStuckDeployment(ctx context.Context, d *apps.Deployment, newStatus apps.DeploymentStatus) time.Duration {
 	logger := klog.FromContext(ctx)
-	currentCond := util.GetDeploymentCondition(d.Status, apps.DeploymentProgressing)
+	currentCond := util.FindDeploymentCondition(&d.Status, apps.DeploymentProgressing)
 	// Can't estimate progress if there is no deadline in the spec or progressing condition in the current status.
 	if !util.HasProgressDeadline(d) || currentCond == nil {
 		return time.Duration(-1)

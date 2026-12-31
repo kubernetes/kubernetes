@@ -23,7 +23,7 @@ package deployment
 import (
 	"context"
 	"fmt"
-	"reflect"
+	"maps"
 	"sync"
 	"time"
 
@@ -61,7 +61,15 @@ const (
 	//
 	// 5ms, 10ms, 20ms, 40ms, 80ms, 160ms, 320ms, 640ms, 1.3s, 2.6s, 5.1s, 10.2s, 20.4s, 41s, 82s
 	maxRetries = 15
+
+	// maxSelectorCacheEntries bounds the validated label-selector cache to prevent unbounded heap growth.
+	maxSelectorCacheEntries = 1024
 )
+
+type cachedDeploymentSelector struct {
+	matchLabels map[string]string
+	selector    labels.Selector
+}
 
 // controllerKind contains the schema.GroupVersionKind for this controller type.
 var controllerKind = apps.SchemeGroupVersion.WithKind("Deployment")
@@ -107,6 +115,10 @@ type DeploymentController struct {
 
 	// Deployments that need to be synced
 	queue workqueue.TypedRateLimitingInterface[string]
+
+	// Bounded cache of validated MatchLabels-only selectors keyed by Deployment UID.
+	selectorCacheMu sync.RWMutex
+	selectorCache   map[types.UID]cachedDeploymentSelector
 }
 
 // NewDeploymentController creates a new DeploymentController.
@@ -247,6 +259,11 @@ func (dc *DeploymentController) deleteDeployment(logger klog.Logger, obj interfa
 			return
 		}
 	}
+	if d.UID != "" {
+		dc.selectorCacheMu.Lock()
+		delete(dc.selectorCache, d.UID)
+		dc.selectorCacheMu.Unlock()
+	}
 	logger.V(4).Info("Deleting deployment", "deployment", klog.KObj(d))
 	dc.enqueueDeployment(d)
 }
@@ -262,7 +279,7 @@ func (dc *DeploymentController) addReplicaSet(logger klog.Logger, obj interface{
 		return
 	}
 	// If it has a ControllerRef, that's all that matters.
-	if controllerRef := metav1.GetControllerOf(rs); controllerRef != nil {
+	if controllerRef := metav1.GetControllerOfNoCopy(rs); controllerRef != nil {
 		d := dc.resolveControllerRef(rs.Namespace, controllerRef)
 		if d == nil {
 			return
@@ -304,6 +321,31 @@ func (dc *DeploymentController) getDeploymentsForReplicaSet(logger klog.Logger, 
 	return deployments
 }
 
+func boolPtrEqual(a, b *bool) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func ownerRefPtrEqual(a, b *metav1.OwnerReference) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.APIVersion == b.APIVersion &&
+		a.Kind == b.Kind &&
+		a.Name == b.Name &&
+		a.UID == b.UID &&
+		boolPtrEqual(a.Controller, b.Controller) &&
+		boolPtrEqual(a.BlockOwnerDeletion, b.BlockOwnerDeletion)
+}
+
 // updateReplicaSet figures out what deployment(s) manage a ReplicaSet when the ReplicaSet
 // is updated and wake them up. If the anything of the ReplicaSets have changed, we need to
 // awaken both the old and new deployments. old and cur must be *apps.ReplicaSet
@@ -317,9 +359,9 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 		return
 	}
 
-	curControllerRef := metav1.GetControllerOf(curRS)
-	oldControllerRef := metav1.GetControllerOf(oldRS)
-	controllerRefChanged := !reflect.DeepEqual(curControllerRef, oldControllerRef)
+	curControllerRef := metav1.GetControllerOfNoCopy(curRS)
+	oldControllerRef := metav1.GetControllerOfNoCopy(oldRS)
+	controllerRefChanged := !ownerRefPtrEqual(curControllerRef, oldControllerRef)
 	if controllerRefChanged && oldControllerRef != nil {
 		// The ControllerRef was changed. Sync the old controller, if any.
 		if d := dc.resolveControllerRef(oldRS.Namespace, oldControllerRef); d != nil {
@@ -339,7 +381,7 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 
 	// Otherwise, it's an orphan. If anything changed, sync matching controllers
 	// to see if anyone wants to adopt it now.
-	labelChanged := !reflect.DeepEqual(curRS.Labels, oldRS.Labels)
+	labelChanged := (curRS.Labels == nil) != (oldRS.Labels == nil) || !maps.Equal(curRS.Labels, oldRS.Labels)
 	if labelChanged || controllerRefChanged {
 		ds := dc.getDeploymentsForReplicaSet(logger, curRS)
 		if len(ds) == 0 {
@@ -375,7 +417,7 @@ func (dc *DeploymentController) deleteReplicaSet(logger klog.Logger, obj interfa
 		}
 	}
 
-	controllerRef := metav1.GetControllerOf(rs)
+	controllerRef := metav1.GetControllerOfNoCopy(rs)
 	if controllerRef == nil {
 		// No controller should care about orphans being deleted.
 		return
@@ -454,7 +496,7 @@ func (dc *DeploymentController) getDeploymentForPod(logger klog.Logger, pod *v1.
 	// Find the owning replica set
 	var rs *apps.ReplicaSet
 	var err error
-	controllerRef := metav1.GetControllerOf(pod)
+	controllerRef := metav1.GetControllerOfNoCopy(pod)
 	if controllerRef == nil {
 		// No controller owns this Pod.
 		return nil
@@ -470,7 +512,7 @@ func (dc *DeploymentController) getDeploymentForPod(logger klog.Logger, pod *v1.
 	}
 
 	// Now find the Deployment that owns that ReplicaSet.
-	controllerRef = metav1.GetControllerOf(rs)
+	controllerRef = metav1.GetControllerOfNoCopy(rs)
 	if controllerRef == nil {
 		return nil
 	}
@@ -540,6 +582,37 @@ func (dc *DeploymentController) handleErr(ctx context.Context, err error, key st
 	dc.queue.Forget(key)
 }
 
+func (dc *DeploymentController) getSelectorForDeployment(d *apps.Deployment) (labels.Selector, error) {
+	sel := d.Spec.Selector
+	cacheable := sel != nil && len(sel.MatchExpressions) == 0 && len(sel.MatchLabels) > 0 && d.UID != ""
+	if cacheable {
+		dc.selectorCacheMu.RLock()
+		entry, ok := dc.selectorCache[d.UID]
+		dc.selectorCacheMu.RUnlock()
+		if ok && maps.Equal(entry.matchLabels, sel.MatchLabels) {
+			return entry.selector, nil
+		}
+	}
+	parsed, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable {
+		dc.selectorCacheMu.Lock()
+		if dc.selectorCache == nil {
+			dc.selectorCache = make(map[types.UID]cachedDeploymentSelector)
+		} else if len(dc.selectorCache) >= maxSelectorCacheEntries {
+			clear(dc.selectorCache)
+		}
+		dc.selectorCache[d.UID] = cachedDeploymentSelector{
+			matchLabels: maps.Clone(sel.MatchLabels),
+			selector:    parsed,
+		}
+		dc.selectorCacheMu.Unlock()
+	}
+	return parsed, nil
+}
+
 // getReplicaSetsForDeployment uses ControllerRefManager to reconcile
 // ControllerRef by adopting and orphaning.
 // It returns the list of ReplicaSets that this Deployment should manage.
@@ -550,7 +623,7 @@ func (dc *DeploymentController) getReplicaSetsForDeployment(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	deploymentSelector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	deploymentSelector, err := dc.getSelectorForDeployment(d)
 	if err != nil {
 		return nil, fmt.Errorf("deployment %s/%s has invalid label selector: %v", d.Namespace, d.Name, err)
 	}
@@ -601,11 +674,13 @@ func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) 
 		return err
 	}
 
-	startTime := time.Now()
-	logger.V(4).Info("Started syncing deployment", "deployment", klog.KRef(namespace, name), "startTime", startTime)
-	defer func() {
-		logger.V(4).Info("Finished syncing deployment", "deployment", klog.KRef(namespace, name), "duration", time.Since(startTime))
-	}()
+	if loggerV := logger.V(4); loggerV.Enabled() {
+		startTime := time.Now()
+		loggerV.Info("Started syncing deployment", "deployment", klog.KRef(namespace, name), "startTime", startTime)
+		defer func() {
+			loggerV.Info("Finished syncing deployment", "deployment", klog.KRef(namespace, name), "duration", time.Since(startTime))
+		}()
+	}
 
 	deployment, err := dc.dLister.Deployments(namespace).Get(name)
 	if errors.IsNotFound(err) {
@@ -616,15 +691,15 @@ func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) 
 		return err
 	}
 
-	// Deep-copy otherwise we are mutating our cache.
-	d := deployment.DeepCopy()
+	// Keep the cached informer object immutable; mutating paths create shallow copies (or DeepCopy on rollback).
+	d := deployment
 
-	everything := metav1.LabelSelector{}
-	if reflect.DeepEqual(d.Spec.Selector, &everything) {
+	if d.Spec.Selector != nil && d.Spec.Selector.MatchLabels == nil && d.Spec.Selector.MatchExpressions == nil {
 		dc.eventRecorder.Eventf(d, v1.EventTypeWarning, "SelectingAll", "This deployment is selecting all pods. A non-empty selector is required.")
 		if d.Status.ObservedGeneration < d.Generation {
-			d.Status.ObservedGeneration = d.Generation
-			dc.client.AppsV1().Deployments(d.Namespace).UpdateStatus(ctx, d, metav1.UpdateOptions{})
+			dCopy := *d
+			dCopy.Status.ObservedGeneration = d.Generation
+			dc.client.AppsV1().Deployments(dCopy.Namespace).UpdateStatus(ctx, &dCopy, metav1.UpdateOptions{})
 		}
 		return nil
 	}
@@ -650,7 +725,8 @@ func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) 
 	// Update deployment conditions with an Unknown condition when pausing/resuming
 	// a deployment. In this way, we can be sure that we won't timeout when a user
 	// resumes a Deployment with a set progressDeadlineSeconds.
-	if err = dc.checkPausedConditions(ctx, d); err != nil {
+	d, err = dc.checkPausedConditionsWithCopy(ctx, d)
+	if err != nil {
 		return err
 	}
 
@@ -662,15 +738,15 @@ func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) 
 	// revision so we should ensure that we won't proceed to update replica sets until we
 	// make sure that the deployment has cleaned up its rollback spec in subsequent enqueues.
 	if getRollbackTo(d) != nil {
-		return dc.rollback(ctx, d, rsList)
+		return dc.rollback(ctx, d.DeepCopy(), rsList)
 	}
 
-	scalingEvent, err := dc.isScalingEvent(ctx, d, rsList)
+	newRS, oldRSs, d, err := dc.resolveReplicaSetsAndSyncRevision(ctx, d, rsList, false)
 	if err != nil {
 		return err
 	}
-	if scalingEvent {
-		return dc.sync(ctx, d, rsList)
+	if dc.isScalingEventForReplicaSets(ctx, d, newRS, oldRSs) {
+		return dc.syncWithReplicaSets(ctx, d, newRS, oldRSs)
 	}
 
 	switch d.Spec.Strategy.Type {
@@ -681,9 +757,9 @@ func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) 
 		if err != nil {
 			return err
 		}
-		return dc.rolloutRecreate(ctx, d, rsList, podMap)
+		return dc.rolloutRecreateWithReplicaSets(ctx, d, newRS, oldRSs, podMap)
 	case apps.RollingUpdateDeploymentStrategyType:
-		return dc.rolloutRolling(ctx, d, rsList)
+		return dc.rolloutRollingWithReplicaSets(ctx, d, newRS, oldRSs)
 	}
 	return fmt.Errorf("unexpected deployment strategy type: %s", d.Spec.Strategy.Type)
 }
