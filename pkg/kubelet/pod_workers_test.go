@@ -146,6 +146,10 @@ func (f *fakePodWorkers) ShouldPodContentBeRemoved(uid types.UID) bool {
 	defer f.statusLock.Unlock()
 	return f.removeContent[uid]
 }
+func (f *fakePodWorkers) IsStaticPodBlockedByOtherInstance(uid types.UID, podFullName string) bool {
+	return false
+}
+
 func (f *fakePodWorkers) IsPodForMirrorPodTerminatingByFullName(podFullname string) bool {
 	f.statusLock.Lock()
 	defer f.statusLock.Unlock()
@@ -2851,4 +2855,48 @@ func TestPodWorkerErrorsMetric(t *testing.T) {
 			))
 		})
 	}
+}
+
+func TestIsStaticPodBlockedByOtherInstance(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	timed, _ := createTimeIncrementingPodWorkers(logger)
+	podWorkers := timed.w
+
+	const fullName = "pod1_test1"
+	pod1 := newNamedPod("1-static", "test1", "pod1", true)
+	pod2 := newNamedPod("2-static", "test1", "pod1", true)
+	require.True(t, kubetypes.IsStaticPod(pod1))
+	require.Equal(t, fullName, kubecontainer.BuildPodFullName(pod1.Name, pod1.Namespace))
+
+	check := func(step string, uid types.UID, name string, want bool) {
+		t.Helper()
+		if got := podWorkers.IsStaticPodBlockedByOtherInstance(uid, name); got != want {
+			t.Errorf("%s: IsStaticPodBlockedByOtherInstance(%s, %s) = %v, want %v", step, uid, name, got, want)
+		}
+	}
+
+	// Nothing has started yet.
+	check("before start", "2-static", fullName, false)
+
+	// pod1 starts and owns the full name.
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{Pod: pod1, UpdateType: kubetypes.SyncPodCreate})
+	timed.drainUnpausedWorkers()
+	check("pod1 running, queried for itself", "1-static", fullName, false)
+	check("pod1 running, queried for replacement", "2-static", fullName, true)
+	check("pod1 running, other full name", "2-static", "pod2_test1", false)
+
+	// pod1 is killed and held while it terminates.
+	timed.PauseWorkers("1-static")
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{Pod: pod1, UpdateType: kubetypes.SyncPodKill})
+	check("pod1 terminating, queried for replacement", "2-static", fullName, true)
+
+	// The replacement is queued but cannot start while pod1 is recorded.
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{Pod: pod2, UpdateType: kubetypes.SyncPodCreate})
+	timed.drainUnpausedWorkers()
+	check("replacement waiting, queried for itself", "2-static", fullName, true)
+
+	// pod1 finishes termination and cleanup, which releases the full name.
+	timed.ReleaseWorkers("1-static")
+	timed.drainUnpausedWorkers()
+	check("pod1 finished, queried for replacement", "2-static", fullName, false)
 }

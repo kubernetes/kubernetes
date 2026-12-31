@@ -179,6 +179,7 @@ type VolumeManager interface {
 type PodStateProvider interface {
 	ShouldPodContainersBeTerminating(k8stypes.UID) bool
 	ShouldPodRuntimeBeRemoved(k8stypes.UID) bool
+	IsStaticPodBlockedByOtherInstance(k8stypes.UID, string) bool
 }
 
 // PodManager is the subset of methods the manager needs to observe the actual state of the kubelet.

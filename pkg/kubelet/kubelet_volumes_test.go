@@ -19,6 +19,7 @@ package kubelet
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,11 +29,27 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
+	csitrans "k8s.io/csi-translation-lib"
+	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
+	"k8s.io/kubernetes/pkg/kubelet/allocation"
+	"k8s.io/kubernetes/pkg/kubelet/config"
+	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
+	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
+	"k8s.io/kubernetes/pkg/kubelet/volumemanager/populator"
 	"k8s.io/kubernetes/pkg/volume"
+	"k8s.io/kubernetes/pkg/volume/csimigration"
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
+	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
 )
 
 func TestListVolumesForPod(t *testing.T) {
@@ -735,4 +752,266 @@ func (f *stubBlockVolume) SupportsMetrics() bool {
 
 func (f *stubBlockVolume) GetMetrics() (*volume.Metrics, error) {
 	return nil, nil
+}
+
+type recordingDesiredStateOfWorld struct {
+	cache.DesiredStateOfWorld
+
+	mu      sync.Mutex
+	addedBy map[types.UID]int
+}
+
+func (r *recordingDesiredStateOfWorld) AddPodToVolume(
+	logger klog.Logger,
+	podName volumetypes.UniquePodName,
+	pod *v1.Pod,
+	volumeSpec *volume.Spec,
+	outerVolumeSpecName string,
+	volumeGIDValue string,
+	seLinuxContainerContexts []*v1.SELinuxOptions,
+) (v1.UniqueVolumeName, error) {
+	r.mu.Lock()
+	if r.addedBy == nil {
+		r.addedBy = make(map[types.UID]int)
+	}
+	r.addedBy[pod.UID]++
+	r.mu.Unlock()
+	return r.DesiredStateOfWorld.AddPodToVolume(logger, podName, pod, volumeSpec, outerVolumeSpecName, volumeGIDValue, seLinuxContainerContexts)
+}
+
+func (r *recordingDesiredStateOfWorld) addCount(uid types.UID) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.addedBy[uid]
+}
+
+// requireNoVolumeAddsDuring observes the recorded AddPodToVolume calls for uid
+// over a window of several populator loops and fails if any call is recorded.
+func requireNoVolumeAddsDuring(t *testing.T, desired *recordingDesiredStateOfWorld, uid types.UID, window time.Duration, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		require.Equal(t, 0, desired.addCount(uid), msg)
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestStaticPodReplacementDoesNotInterleaveVolumeProcessing(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(tCtx)
+	defer cancel()
+
+	const (
+		podName          = "static-pod-foo"
+		unrelatedPodName = "static-pod-bar"
+		uid1             = types.UID("static-uid-1")
+		uid2             = types.UID("static-uid-2")
+		unrelatedUID     = types.UID("unrelated-uid-1")
+	)
+
+	newStaticPodWithVolume := func(uid types.UID, name string) *v1.Pod {
+		pod := newStaticPod(string(uid), name)
+		pod.Spec.Containers = []v1.Container{
+			{
+				Name: "container1",
+				VolumeMounts: []v1.VolumeMount{
+					{Name: "vol1", MountPath: "/mnt/vol1"},
+				},
+			},
+		}
+		pod.Spec.Volumes = []v1.Volume{
+			{
+				Name: "vol1",
+				VolumeSource: v1.VolumeSource{
+					HostPath: &v1.HostPathVolumeSource{Path: "/tmp/vol1"},
+				},
+			},
+		}
+		return pod
+	}
+
+	pod1 := newStaticPodWithVolume(uid1, podName)
+	pod2 := newStaticPodWithVolume(uid2, podName)
+	unrelatedPod := newStaticPodWithVolume(unrelatedUID, unrelatedPodName)
+	require.True(t, kubetypes.IsStaticPod(pod1))
+	require.True(t, kubetypes.IsStaticPod(pod2))
+	require.True(t, kubetypes.IsStaticPod(unrelatedPod))
+
+	pod1Synced := make(chan struct{})
+	pod1InTerminating := make(chan struct{})
+	releasePod1Terminating := make(chan struct{})
+	pod1InTerminated := make(chan struct{})
+	releasePod1Terminated := make(chan struct{})
+	pod2Synced := make(chan struct{})
+
+	var pod1SyncOnce, pod1TermOnce, pod1TermedOnce, pod2SyncOnce sync.Once
+
+	fakeRuntime := &containertest.FakeRuntime{}
+	fakeCache := containertest.NewFakeCache(fakeRuntime)
+	pw := newPodWorkers(
+		&podSyncerFuncs{
+			syncPod: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus, _ int64) (bool, func(), error) {
+				switch pod.UID {
+				case uid1:
+					pod1SyncOnce.Do(func() { close(pod1Synced) })
+				case uid2:
+					pod2SyncOnce.Do(func() { close(pod2Synced) })
+				}
+				return false, nil, nil
+			},
+			syncTerminatingPod: func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) error {
+				if pod.UID == uid1 {
+					pod1TermOnce.Do(func() { close(pod1InTerminating) })
+					select {
+					case <-releasePod1Terminating:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			},
+			syncTerminatingRuntimePod: func(ctx context.Context, runningPod *kubecontainer.Pod) error {
+				return nil
+			},
+			syncTerminatedPod: func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) error {
+				if pod.UID == uid1 {
+					pod1TermedOnce.Do(func() { close(pod1InTerminated) })
+					select {
+					case <-releasePod1Terminated:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			},
+		},
+		&record.FakeRecorder{},
+		&fakeQueue{},
+		time.Second,
+		time.Millisecond,
+		fakeCache,
+		allocation.NewInMemoryManager(logger, nil, nil, nil, nil),
+		nil,
+	).(*podWorkers)
+
+	clientset := &fake.Clientset{}
+	podManager := kubepod.NewBasicPodManager()
+	tmpDir := t.TempDir()
+	fakeVolumeHost := volumetest.NewFakeKubeletVolumeHost(t, tmpDir, clientset, nil)
+	fakeVolumeHost.WithNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "fake"}})
+	fakePlugin := &volumetest.FakeVolumePlugin{
+		PluginName: "kubernetes.io/host-path",
+		CanSupportFn: func(spec *volume.Spec) bool {
+			return spec.Volume != nil && spec.Volume.HostPath != nil
+		},
+	}
+	volumePluginMgr := &volume.VolumePluginMgr{}
+	require.NoError(t, volumePluginMgr.InitPlugins([]volume.VolumePlugin{fakePlugin}, nil, fakeVolumeHost))
+
+	intreeToCSITranslator := csitrans.New()
+	csiMigratedPluginManager := csimigration.NewPluginManager(intreeToCSITranslator)
+	seLinuxTranslator := util.NewSELinuxLabelTranslator()
+
+	desired := &recordingDesiredStateOfWorld{
+		DesiredStateOfWorld: cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator),
+	}
+	actual := cache.NewActualStateOfWorld(types.NodeName("fake"), volumePluginMgr, nil)
+
+	dswPopulator := populator.NewDesiredStateOfWorldPopulator(
+		clientset,
+		10*time.Millisecond,
+		podManager,
+		pw,
+		desired,
+		actual,
+		csiMigratedPluginManager,
+		intreeToCSITranslator,
+		volumePluginMgr,
+		nil,
+	)
+
+	populatorDone := make(chan struct{})
+	go func() {
+		defer close(populatorDone)
+		alwaysReady := config.NewSourcesReady(func(_ sets.Set[string]) bool { return true })
+		dswPopulator.Run(ctx, alwaysReady)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-populatorDone:
+		case <-time.After(wait.ForeverTestTimeout):
+			t.Errorf("timed out waiting for desiredStateOfWorldPopulator to stop")
+		}
+	}()
+
+	// Phase 1: pod-1 starts and its volume is added to desiredStateOfWorld.
+	podManager.AddPod(pod1)
+	pw.UpdatePod(ctx, UpdatePodOptions{Pod: pod1, UpdateType: kubetypes.SyncPodCreate})
+	select {
+	case <-pod1Synced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pod-1 SyncPod")
+	}
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, 5*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return dswPopulator.HasAddedPods() && desired.addCount(uid1) == 1, nil
+	}))
+
+	// Phase 2: pod-1 is removed and enters SyncTerminatingPod (containers stopping).
+	// pod-2 (same static pod fullname) and an unrelated static pod are added to podManager.
+	podManager.RemovePod(pod1)
+	pw.UpdatePod(ctx, UpdatePodOptions{Pod: pod1, UpdateType: kubetypes.SyncPodKill})
+	select {
+	case <-pod1InTerminating:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pod-1 to enter SyncTerminatingPod")
+	}
+
+	podManager.AddPod(pod2)
+	pw.UpdatePod(ctx, UpdatePodOptions{Pod: pod2, UpdateType: kubetypes.SyncPodCreate})
+	podManager.AddPod(unrelatedPod)
+	pw.UpdatePod(ctx, UpdatePodOptions{Pod: unrelatedPod, UpdateType: kubetypes.SyncPodCreate})
+
+	// Unrelated static pod must still have its volumes populated normally.
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, 5*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return desired.addCount(unrelatedUID) == 1, nil
+	}))
+
+	requireNoVolumeAddsDuring(t, desired, uid2, 200*time.Millisecond, "pod-2 volumes must not be added to desiredStateOfWorld while pod-1 is terminating (SyncTerminatingPod)")
+
+	// Phase 3: pod-1 finishes SyncTerminatingPod and enters SyncTerminatedPod
+	// (containers are stopped, ShouldPodRuntimeBeRemoved(uid1)==true, volumes are still unmounting).
+	close(releasePod1Terminating)
+	select {
+	case <-pod1InTerminated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pod-1 to enter SyncTerminatedPod")
+	}
+	require.True(t, pw.ShouldPodRuntimeBeRemoved(uid1))
+
+	// pod-1's volume must be removed from desiredStateOfWorld (no deadlock).
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, 5*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		for _, v := range desired.GetVolumesToMount() {
+			if v.Pod.UID == uid1 {
+				return false, nil
+			}
+		}
+		return true, nil
+	}))
+
+	requireNoVolumeAddsDuring(t, desired, uid2, 200*time.Millisecond, "pod-2 volumes must not be added to desiredStateOfWorld while pod-1 is still in SyncTerminatedPod (unmounting volumes)")
+
+	// Phase 4: pod-1 finishes SyncTerminatedPod (completeTerminated releases startedStaticPodsByFullname).
+	// pod-2 can now start and have its volumes added to desiredStateOfWorld.
+	close(releasePod1Terminated)
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, 5*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return desired.addCount(uid2) == 1, nil
+	}))
+	// Also trigger pod-2's requeued start so it runs SyncPod cleanly.
+	pw.UpdatePod(ctx, UpdatePodOptions{Pod: pod2, UpdateType: kubetypes.SyncPodUpdate})
+	select {
+	case <-pod2Synced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pod-2 SyncPod after pod-1 finished")
+	}
 }

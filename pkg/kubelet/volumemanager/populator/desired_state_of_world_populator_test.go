@@ -40,6 +40,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
+	kubelettypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/configmap"
@@ -1599,6 +1600,9 @@ func createDswpWithVolume(t *testing.T, pv *v1.PersistentVolume, pvc *v1.Persist
 type fakePodStateProvider struct {
 	terminating map[kubetypes.UID]struct{}
 	removed     map[kubetypes.UID]struct{}
+	// blockedStaticPods holds full names of static pods for which another
+	// instance has started and not finished cleanup.
+	blockedStaticPods map[string]bool
 }
 
 func (p *fakePodStateProvider) ShouldPodContainersBeTerminating(uid kubetypes.UID) bool {
@@ -1613,6 +1617,10 @@ func (p *fakePodStateProvider) ShouldPodContainersBeTerminating(uid kubetypes.UI
 func (p *fakePodStateProvider) ShouldPodRuntimeBeRemoved(uid kubetypes.UID) bool {
 	_, ok := p.removed[uid]
 	return ok
+}
+
+func (p *fakePodStateProvider) IsStaticPodBlockedByOtherInstance(uid kubetypes.UID, podFullName string) bool {
+	return p.blockedStaticPods[podFullName]
 }
 
 func createDswpWithVolumeWithCustomPluginMgr(pv *v1.PersistentVolume, pvc *v1.PersistentVolumeClaim,
@@ -1974,4 +1982,66 @@ func TestDynamicVolumesAddAndRemove(t *testing.T) {
 	raceDswp.ReprocessPod(racePodName)
 	require.False(t, raceDswp.markPodProcessedIfUnchanged(racePodName, seq), "stale sequence must not mark pod processed after concurrent ReprocessPod")
 	require.False(t, raceDswp.podPreviouslyProcessed(racePodName))
+}
+
+func TestFindAndAddNewPodsHoldsBackReplacementStaticPod(t *testing.T) {
+	_, tCtx := ktesting.NewTestContext(t)
+	dswp, podManager, _, _, stateProvider := createDswpWithVolume(t, nil, nil)
+	// Reconstruction has finished, so the guard applies.
+	dswp.hasAddedPods = true
+
+	newPod := func(uid, name string, static bool) *v1.Pod {
+		annotations := map[string]string{}
+		if static {
+			annotations[kubelettypes.ConfigSourceAnnotationKey] = kubelettypes.FileSource
+		}
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:         kubetypes.UID(uid),
+				Name:        name,
+				Namespace:   "default",
+				Annotations: annotations,
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{
+					Name:         "c1",
+					VolumeMounts: []v1.VolumeMount{{Name: "vol1", MountPath: "/mnt/vol1"}},
+				}},
+				Volumes: []v1.Volume{{
+					Name:         "vol1",
+					VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}},
+				}},
+			},
+		}
+	}
+	hasVolumes := func(pod *v1.Pod) bool {
+		return len(dswp.desiredStateOfWorld.GetVolumeNamesForPod(util.GetUniquePodName(pod))) > 0
+	}
+
+	replacement := newPod("static-2", "static-pod", true)
+	unrelatedStatic := newPod("other-static", "other-static-pod", true)
+	regular := newPod("regular", "regular-pod", false)
+	for _, pod := range []*v1.Pod{replacement, unrelatedStatic, regular} {
+		podManager.AddPod(pod)
+	}
+
+	// Another instance of static-pod has started and has not finished cleanup.
+	stateProvider.blockedStaticPods = map[string]bool{"static-pod_default": true}
+	dswp.findAndAddNewPods(tCtx)
+	require.False(t, hasVolumes(replacement), "replacement static pod volumes should be held back")
+	require.True(t, hasVolumes(unrelatedStatic), "unrelated static pod volumes should be added")
+	require.True(t, hasVolumes(regular), "regular pod volumes should be added")
+
+	// The previous instance finished cleanup.
+	stateProvider.blockedStaticPods = nil
+	dswp.findAndAddNewPods(tCtx)
+	require.True(t, hasVolumes(replacement), "replacement static pod volumes should be added once the previous instance is finished")
+
+	// During reconstruction the guard does not apply.
+	reconstructed, podManager2, _, _, stateProvider2 := createDswpWithVolume(t, nil, nil)
+	reconstructed.hasAddedPods = false
+	stateProvider2.blockedStaticPods = map[string]bool{"static-pod_default": true}
+	podManager2.AddPod(replacement)
+	reconstructed.findAndAddNewPods(tCtx)
+	require.True(t, len(reconstructed.desiredStateOfWorld.GetVolumeNamesForPod(util.GetUniquePodName(replacement))) > 0, "reconstruction should add volumes of a static pod that may still be mounted")
 }
