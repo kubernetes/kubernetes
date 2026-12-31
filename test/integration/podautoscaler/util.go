@@ -24,11 +24,13 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	memory "k8s.io/client-go/discovery/cached"
 	"k8s.io/client-go/dynamic"
@@ -279,4 +281,27 @@ func waitForDeploymentCondition(tCtx ktesting.TContext, d *appsv1.Deployment,
 		return fmt.Errorf("condition not met: %w (last condition error: %w)", err, condErr)
 	}
 	return nil
+}
+
+// scaledToZeroNotifier calls notify after each successful scale to zero.
+type scaledToZeroNotifier struct {
+	scale.ScalesGetter
+	notify func()
+}
+
+func (n *scaledToZeroNotifier) Scales(namespace string) scale.ScaleInterface {
+	return &scaledToZeroNotifierScales{ScaleInterface: n.ScalesGetter.Scales(namespace), notify: n.notify}
+}
+
+type scaledToZeroNotifierScales struct {
+	scale.ScaleInterface
+	notify func()
+}
+
+func (n *scaledToZeroNotifierScales) Update(ctx context.Context, resource schema.GroupResource, scale *autoscalingv1.Scale, opts metav1.UpdateOptions) (*autoscalingv1.Scale, error) {
+	updated, err := n.ScaleInterface.Update(ctx, resource, scale, opts)
+	if err == nil && updated.Spec.Replicas == 0 {
+		n.notify()
+	}
+	return updated, err
 }
