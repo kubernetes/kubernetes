@@ -126,6 +126,16 @@ func (reg *registry) ExtractValidations(context Context, tags ...codetags.Tag) (
 		panic("registry.init() was not called")
 	}
 
+	for _, tag := range tags {
+		if err := reg.checkNestedDeclarations(tag); err != nil {
+			return Validations{}, err
+		}
+	}
+	tags, err := reg.resolveInferredFeatureGates(context, tags)
+	if err != nil {
+		return Validations{}, err
+	}
+
 	validations, err := reg.ExtractTagValidations(context, tags...)
 	if err != nil {
 		return Validations{}, err
@@ -153,6 +163,9 @@ func (reg *registry) ExtractTagValidations(context Context, tags ...codetags.Tag
 		if err := typeCheck(tag, tv.Docs()); err != nil {
 			return Validations{}, fmt.Errorf("tag %q: %w", tag.Name, err)
 		}
+		if err := reg.checkNestedDeclarations(tag); err != nil {
+			return Validations{}, err
+		}
 		if theseValidations, err := tv.GetValidations(context, tag); err != nil {
 			return Validations{}, fmt.Errorf("tag %q: %w", tag.Name, err)
 		} else {
@@ -160,6 +173,76 @@ func (reg *registry) ExtractTagValidations(context Context, tags ...codetags.Tag
 		}
 	}
 	return accumulatedValidations, nil
+}
+
+// resolveInferredFeatureGates fills in an omitted positional argument on
+// +k8s:ifInUse, +k8s:unlessInUse, +k8s:ifEnabled, and +k8s:ifDisabled tags from
+// a single sibling +k8s:featureGate tag on the same field.
+func (reg *registry) resolveInferredFeatureGates(context Context, tags []codetags.Tag) ([]codetags.Tag, error) {
+	if context.Scope != ScopeField {
+		return tags, nil
+	}
+	var gates []string
+	featureGate := reg.prefix + featureGateTagName
+	for _, tag := range tags {
+		if tag.Name == featureGate && tag.Value != "" && !slices.Contains(gates, tag.Value) {
+			gates = append(gates, tag.Value)
+		}
+	}
+	resolved := make([]codetags.Tag, len(tags))
+	for i, tag := range tags {
+		updated, err := reg.fillInferredFeatureGate(tag, gates)
+		if err != nil {
+			return nil, err
+		}
+		resolved[i] = updated
+	}
+	return resolved, nil
+}
+
+func (reg *registry) fillInferredFeatureGate(tag codetags.Tag, gates []string) (codetags.Tag, error) {
+	isInUse := tag.Name == reg.prefix+ifInUseTag || tag.Name == reg.prefix+unlessInUseTag
+	isOption := tag.Name == reg.prefix+ifEnabledTag || tag.Name == reg.prefix+ifDisabledTag
+	switch {
+	case isInUse || isOption:
+		if _, hasPos := tag.PositionalArg(); !hasPos && len(tag.Args) == 0 && tag.ValueType == codetags.ValueTypeTag && tag.ValueTag != nil {
+			switch len(gates) {
+			case 0:
+				if isInUse {
+					return codetags.Tag{}, fmt.Errorf("+%s without a feature gate argument requires +%s on the same field", tag.Name, reg.prefix+featureGateTagName)
+				}
+				// Leave ifEnabled and ifDisabled unresolved so ifTagValidator
+				// reports the standard missing option argument error.
+			case 1:
+				tag.Args = []codetags.Arg{{Value: gates[0], Type: codetags.ArgTypeString}}
+			default:
+				sorted := slices.Sorted(slices.Values(gates))
+				return codetags.Tag{}, fmt.Errorf("+%s without a feature gate argument cannot be used with multiple +%s tags on the same field (%s); pass the gate name explicitly or gate the field with a single feature gate", tag.Name, reg.prefix+featureGateTagName, strings.Join(sorted, ", "))
+			}
+		}
+	case tag.Name == reg.prefix+"alpha" || tag.Name == reg.prefix+"beta" || tag.Name == reg.prefix+"ifMode":
+	default:
+		return tag, nil
+	}
+	if tag.ValueType == codetags.ValueTypeTag && tag.ValueTag != nil {
+		inner, err := reg.fillInferredFeatureGate(*tag.ValueTag, gates)
+		if err != nil {
+			return codetags.Tag{}, err
+		}
+		tag.ValueTag = &inner
+	}
+	return tag, nil
+}
+
+// checkNestedDeclarations rejects +k8s:featureGate inside wrapper tags.
+func (reg *registry) checkNestedDeclarations(tag codetags.Tag) error {
+	featureGate := reg.prefix + featureGateTagName
+	for outer := tag; outer.ValueType == codetags.ValueTypeTag && outer.ValueTag != nil; outer = *outer.ValueTag {
+		if outer.ValueTag.Name == featureGate {
+			return fmt.Errorf("+%s cannot be nested under +%s", featureGate, outer.Name)
+		}
+	}
+	return nil
 }
 
 func (reg *registry) sortTags(tags []codetags.Tag) []codetags.Tag {

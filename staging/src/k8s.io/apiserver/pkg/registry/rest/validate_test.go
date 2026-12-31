@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apiserver/pkg/features"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/validation"
+	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
@@ -868,4 +870,410 @@ func TestValidateDeclarativelyForManifest(t *testing.T) {
 	if !equalErrorLists(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
+}
+
+func TestValidateDeclarativelyFeatureGateInUse(t *testing.T) {
+	gateFeature := features.DeclarativeValidationBeta
+	gate := string(gateFeature)
+	internalGV := schema.GroupVersion{Group: "", Version: runtime.APIVersionInternal}
+	v1GV := schema.GroupVersion{Group: "", Version: "v1"}
+	ctx := genericapirequest.WithRequestInfo(context.Background(), &genericapirequest.RequestInfo{
+		APIGroup:   "",
+		APIVersion: "v1",
+	})
+	forbiddenErr := field.Forbidden(field.NewPath("spec", "restartPolicy"), "gate disabled")
+
+	newTestScheme := func(t *testing.T, conversions *int, lastEnabled *bool) *runtime.Scheme {
+		t.Helper()
+		s := runtime.NewScheme()
+		s.AddKnownTypes(internalGV, &Pod{})
+		s.AddKnownTypes(v1GV, &v1.Pod{})
+		if err := s.AddConversionFunc(&Pod{}, &v1.Pod{}, func(a, b interface{}, scope conversion.Scope) error {
+			*conversions++
+			in := a.(*Pod)
+			out := b.(*v1.Pod)
+			out.APIVersion = in.APIVersion
+			out.Kind = in.Kind
+			out.Spec.RestartPolicy = v1.RestartPolicy(in.RestartPolicy)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s.AddFeatureGateInUseFunc(&v1.Pod{}, []string{gate}, func(_ operation.Operation, oldObject interface{}) []string {
+			if oldObject.(*v1.Pod).Spec.RestartPolicy != "" {
+				return []string{gate}
+			}
+			return nil
+		})
+		s.AddValidationFunc(&v1.Pod{}, func(ctx context.Context, op operation.Operation, object, oldObject any) field.ErrorList {
+			enabled, defined := op.HasOption(gate)
+			if !defined {
+				return field.ErrorList{field.InternalError(field.NewPath("spec", "restartPolicy"), fmt.Errorf("undefined option %q", gate))}
+			}
+			if lastEnabled != nil {
+				*lastEnabled = enabled
+			}
+			inUse, defined := op.HasInUse(gate)
+			if !defined {
+				return field.ErrorList{field.InternalError(field.NewPath("spec", "restartPolicy"), fmt.Errorf("undefined in-use gate %q", gate))}
+			}
+			if !inUse && object.(*v1.Pod).Spec.RestartPolicy != "" {
+				return field.ErrorList{forbiddenErr}
+			}
+			return nil
+		})
+		return s
+	}
+
+	t.Run("create with gate off rejects gated field with single conversion", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, false)
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{RestartPolicy: "Always"}, nil, &ValidationConfigOption{
+			OpType: operation.Create,
+		})
+		if !equalErrorLists(got, field.ErrorList{forbiddenErr}) {
+			t.Fatalf("got %v, want %v", got, field.ErrorList{forbiddenErr})
+		}
+		if conversions != 1 {
+			t.Fatalf("got %d conversions, want 1", conversions)
+		}
+	})
+
+	t.Run("create with gate on allows gated field", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, true)
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{RestartPolicy: "Always"}, nil, &ValidationConfigOption{
+			OpType: operation.Create,
+		})
+		if len(got) != 0 {
+			t.Fatalf("expected no errors, got %v", got)
+		}
+		if conversions != 1 {
+			t.Fatalf("got %d conversions, want 1", conversions)
+		}
+	})
+
+	t.Run("update with gate off and field not in use rejects field", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, false)
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{RestartPolicy: "Always"}, &Pod{}, &ValidationConfigOption{
+			OpType: operation.Update,
+		})
+		if !equalErrorLists(got, field.ErrorList{forbiddenErr}) {
+			t.Fatalf("got %v, want %v", got, field.ErrorList{forbiddenErr})
+		}
+		if conversions != 2 {
+			t.Fatalf("got %d conversions, want 2 (obj and oldObj once each)", conversions)
+		}
+	})
+
+	t.Run("update with gate off and field in use marks in-use while keeping raw option false", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, false)
+		conversions := 0
+		rawEnabled := true
+		s := newTestScheme(t, &conversions, &rawEnabled)
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{RestartPolicy: "OnFailure"}, &Pod{RestartPolicy: "Always"}, &ValidationConfigOption{
+			OpType: operation.Update,
+		})
+		if len(got) != 0 {
+			t.Fatalf("expected no errors when feature is in use, got %v", got)
+		}
+		if rawEnabled {
+			t.Fatalf("expected raw option %q to stay false when only in use", gate)
+		}
+		if conversions != 2 {
+			t.Fatalf("got %d conversions, want 2 (obj and oldObj once each)", conversions)
+		}
+	})
+
+	t.Run("explicit config option overrides feature gate when not in use", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, true)
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		cfgOpts := map[string]bool{gate: false}
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{RestartPolicy: "Always"}, nil, &ValidationConfigOption{
+			OpType:                      operation.Create,
+			DeclarativeValidationConfig: DeclarativeValidationConfig{Options: cfgOpts},
+		})
+		if !equalErrorLists(got, field.ErrorList{forbiddenErr}) {
+			t.Fatalf("got %v, want %v", got, field.ErrorList{forbiddenErr})
+		}
+		if cfgOpts[gate] {
+			t.Fatalf("expected caller options map to remain unchanged")
+		}
+	})
+
+	t.Run("explicit config option overrides in use", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, false)
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		cfgOpts := map[string]bool{gate: false}
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{RestartPolicy: "OnFailure"}, &Pod{RestartPolicy: "Always"}, &ValidationConfigOption{
+			OpType:                      operation.Update,
+			DeclarativeValidationConfig: DeclarativeValidationConfig{Options: cfgOpts},
+		})
+		if !equalErrorLists(got, field.ErrorList{forbiddenErr}) {
+			t.Fatalf("got %v, want %v", got, field.ErrorList{forbiddenErr})
+		}
+		if cfgOpts[gate] {
+			t.Fatalf("expected caller options map to remain unchanged")
+		}
+	})
+
+	t.Run("unregistered gate is an internal error naming the gate, not a panic", func(t *testing.T) {
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		s.AddFeatureGateInUseFunc(&v1.Pod{}, []string{"NoSuchGateForTesting"}, func(operation.Operation, interface{}) []string { return nil })
+		got := runDeclarativeValidationWithRecover(ctx, s, &Pod{}, nil, &ValidationConfigOption{OpType: operation.Create})
+		if len(got) != 1 || got[0].Type != field.ErrorTypeInternal {
+			t.Fatalf("got %v, want one internal error", got)
+		}
+		if msg := got[0].Error(); !strings.Contains(msg, "NoSuchGateForTesting") || strings.Contains(msg, "panic") {
+			t.Fatalf("got %q, want an error naming the gate that is not a recovered panic", msg)
+		}
+	})
+
+	t.Run("injected feature gate is consulted instead of the default", func(t *testing.T) {
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, gateFeature, true)
+		injected := utilfeature.DefaultFeatureGate.DeepCopy()
+		if err := injected.SetFromMap(map[string]bool{gate: false}); err != nil {
+			t.Fatal(err)
+		}
+		conversions := 0
+		s := newTestScheme(t, &conversions, nil)
+		strategy := DeclarativeValidation{Scheme: s, FeatureGate: injected}
+		got := strategy.ValidateDeclaratively(ctx, &Pod{RestartPolicy: "Always"}, nil, nil, operation.Create, DeclarativeValidationConfig{})
+		if !equalErrorLists(got, field.ErrorList{forbiddenErr}) {
+			t.Fatalf("got %v, want %v", got, field.ErrorList{forbiddenErr})
+		}
+	})
+}
+
+func TestResolveFeatureGateOptions(t *testing.T) {
+	onGate := features.DeclarativeValidationBeta
+	offGate := features.ManifestBasedAdmissionControlConfig
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, onGate, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, offGate, false)
+	on, off := string(onGate), string(offGate)
+	const unknown = "NoSuchGateForTesting"
+	gvk := schema.GroupVersion{Version: "v1"}.WithKind("Pod")
+
+	newScheme := func(gates ...string) *runtime.Scheme {
+		s := runtime.NewScheme()
+		s.AddKnownTypeWithName(gvk, &v1.Pod{})
+		s.AddFeatureGateInUseFunc(&v1.Pod{}, gates,
+			func(op operation.Operation, oldObject interface{}) []string {
+				old := oldObject.(*v1.Pod)
+				var inUse []string
+				if old.Spec.RestartPolicy != "" || (op.Request.SubresourcePath() == "/status" && old.Status.Message != "") {
+					inUse = append(inUse, off)
+				}
+				if old.Spec.Hostname != "" {
+					inUse = append(inUse, on)
+				}
+				return inUse
+			})
+		return s
+	}
+
+	oldSpecInUse := &v1.Pod{Spec: v1.PodSpec{RestartPolicy: "Always"}}
+	oldStatusInUse := &v1.Pod{Status: v1.PodStatus{Message: "ready"}}
+
+	tests := []struct {
+		name         string
+		scheme       *runtime.Scheme
+		gates        featuregate.FeatureGate
+		old          runtime.Object
+		subresources []string
+		explicit     map[string]bool
+		want         map[string]bool
+		wantInUse    map[string]bool
+		wantSameMap  bool
+		wantErr      string
+	}{
+		{
+			name:      "registry defaults",
+			scheme:    newScheme(on, off),
+			want:      map[string]bool{on: true, off: false},
+			wantInUse: map[string]bool{on: true, off: false},
+		},
+		{
+			name:      "explicit wins over the registry",
+			scheme:    newScheme(on, off),
+			explicit:  map[string]bool{on: false},
+			want:      map[string]bool{on: false, off: false},
+			wantInUse: map[string]bool{on: false, off: false},
+		},
+		{
+			name:      "in use in spec marks in-use without changing raw option",
+			scheme:    newScheme(on, off),
+			old:       oldSpecInUse,
+			want:      map[string]bool{on: true, off: false},
+			wantInUse: map[string]bool{on: true, off: true},
+		},
+		{
+			name:      "explicit false wins over in use",
+			scheme:    newScheme(on, off),
+			old:       oldSpecInUse,
+			explicit:  map[string]bool{off: false},
+			want:      map[string]bool{on: true, off: false},
+			wantInUse: map[string]bool{on: true, off: false},
+		},
+		{
+			name:      "in use in status is ignored on the main resource",
+			scheme:    newScheme(on, off),
+			old:       oldStatusInUse,
+			want:      map[string]bool{on: true, off: false},
+			wantInUse: map[string]bool{on: true, off: false},
+		},
+		{
+			name:         "in use in status is ignored on other subresources",
+			scheme:       newScheme(on, off),
+			old:          oldStatusInUse,
+			subresources: []string{"scale"},
+			want:         map[string]bool{on: true, off: false},
+			wantInUse:    map[string]bool{on: true, off: false},
+		},
+		{
+			name:         "in use in status counts on the status subresource",
+			scheme:       newScheme(on, off),
+			old:          oldStatusInUse,
+			subresources: []string{"status"},
+			want:         map[string]bool{on: true, off: false},
+			wantInUse:    map[string]bool{on: true, off: true},
+		},
+		{
+			name:         "in use in spec counts on the status subresource",
+			scheme:       newScheme(on, off),
+			old:          oldSpecInUse,
+			subresources: []string{"status"},
+			want:         map[string]bool{on: true, off: false},
+			wantInUse:    map[string]bool{on: true, off: true},
+		},
+		{
+			name:         "nested status path is not the status subresource",
+			scheme:       newScheme(on, off),
+			old:          oldStatusInUse,
+			subresources: []string{"status", "extra"},
+			want:         map[string]bool{on: true, off: false},
+			wantInUse:    map[string]bool{on: true, off: false},
+		},
+		{
+			name:        "no registered gates returns the explicit map itself",
+			scheme:      newScheme(),
+			old:         oldSpecInUse,
+			explicit:    map[string]bool{"Other": true},
+			want:        map[string]bool{"Other": true},
+			wantInUse:   nil,
+			wantSameMap: true,
+		},
+		{
+			name:        "all gates explicit returns the explicit map itself",
+			scheme:      newScheme(on, off),
+			old:         oldSpecInUse,
+			explicit:    map[string]bool{on: false, off: false},
+			want:        map[string]bool{on: false, off: false},
+			wantInUse:   map[string]bool{on: false, off: false},
+			wantSameMap: true,
+		},
+		{
+			name:      "nil explicit and no gates stays nil",
+			scheme:    newScheme(),
+			want:      nil,
+			wantInUse: nil,
+		},
+		{
+			name:    "unknown gate name is an error naming the gate",
+			scheme:  newScheme(on, unknown),
+			wantErr: unknown,
+		},
+		{
+			name:      "unknown gate name set explicitly is fine",
+			scheme:    newScheme(on, unknown),
+			explicit:  map[string]bool{unknown: true},
+			want:      map[string]bool{on: true, unknown: true},
+			wantInUse: map[string]bool{on: true, unknown: true},
+		},
+		{
+			name:      "injected gate registry is used",
+			scheme:    newScheme(on, off),
+			gates:     gateWith(t, map[string]bool{on: false, off: true}),
+			want:      map[string]bool{on: false, off: true},
+			wantInUse: map[string]bool{on: false, off: true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gates := tc.gates
+			if gates == nil {
+				gates = utilfeature.DefaultFeatureGate
+			}
+			explicitBefore := maps.Clone(tc.explicit)
+			got, gotInUse, err := ResolveFeatureGateOptions(tc.scheme, gates, &v1.Pod{}, tc.old, tc.subresources, tc.explicit)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "panic") {
+					t.Fatalf("got err %v, want one naming %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(got, tc.want) || (got == nil) != (tc.want == nil) {
+				t.Fatalf("options: got %v, want %v", got, tc.want)
+			}
+			if !maps.Equal(gotInUse, tc.wantInUse) || (gotInUse == nil) != (tc.wantInUse == nil) {
+				t.Fatalf("inUse: got %v, want %v", gotInUse, tc.wantInUse)
+			}
+			if tc.wantSameMap && reflect.ValueOf(got).Pointer() != reflect.ValueOf(tc.explicit).Pointer() {
+				t.Fatal("expected the explicit map to be returned unchanged, got a copy")
+			}
+			if !maps.Equal(tc.explicit, explicitBefore) {
+				t.Fatalf("explicit map was mutated: %v, was %v", tc.explicit, explicitBefore)
+			}
+		})
+	}
+
+	t.Run("skips old-object walk when no non-explicit gate is disabled", func(t *testing.T) {
+		calls := 0
+		s := runtime.NewScheme()
+		s.AddKnownTypeWithName(gvk, &v1.Pod{})
+		s.AddFeatureGateInUseFunc(&v1.Pod{}, []string{on, off},
+			func(operation.Operation, interface{}) []string { calls++; return nil },
+		)
+		gates := gateWith(t, map[string]bool{on: true, off: true})
+		if _, _, err := ResolveFeatureGateOptions(s, gates, &v1.Pod{}, oldSpecInUse, []string{"status"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 0 {
+			t.Fatalf("in-use callbacks ran %d times when all gates were enabled, want 0", calls)
+		}
+		gatesOff := gateWith(t, map[string]bool{on: true, off: false})
+		if _, _, err := ResolveFeatureGateOptions(s, gatesOff, &v1.Pod{}, oldSpecInUse, []string{"status"}, map[string]bool{off: false}); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 0 {
+			t.Fatalf("in-use callbacks ran %d times when the only disabled gate was explicit, want 0", calls)
+		}
+	})
+}
+
+func gateWith(t *testing.T, overrides map[string]bool) featuregate.FeatureGate {
+	t.Helper()
+	gates := utilfeature.DefaultFeatureGate.DeepCopy()
+	known := gates.GetAll()
+	for name := range overrides {
+		if _, ok := known[featuregate.Feature(name)]; !ok {
+			if err := gates.Add(map[featuregate.Feature]featuregate.FeatureSpec{featuregate.Feature(name): {PreRelease: featuregate.Alpha}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := gates.SetFromMap(overrides); err != nil {
+		t.Fatal(err)
+	}
+	return gates
 }
