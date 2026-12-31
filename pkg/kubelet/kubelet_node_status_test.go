@@ -170,10 +170,11 @@ func (lcm *localCM) GetCapacity(_ klog.Logger, localStorageCapacityIsolation boo
 
 type delegatingNodeLister struct {
 	client clientset.Interface
+	tCtx   context.Context
 }
 
 func (l delegatingNodeLister) Get(name string) (*v1.Node, error) {
-	return l.client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
+	return l.client.CoreV1().Nodes().Get(l.tCtx, name, metav1.GetOptions{})
 }
 
 func (l delegatingNodeLister) List(selector labels.Selector) (ret []*v1.Node, err error) {
@@ -181,7 +182,7 @@ func (l delegatingNodeLister) List(selector labels.Selector) (ret []*v1.Node, er
 	if selector != nil {
 		opts.LabelSelector = selector.String()
 	}
-	nodeList, err := l.client.CoreV1().Nodes().List(context.Background(), opts)
+	nodeList, err := l.client.CoreV1().Nodes().List(l.tCtx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +241,10 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 			kubeClient := testKubelet.fakeKubeClient
 			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 			kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+			kubelet.nodeLister = delegatingNodeLister{
+				client: kubeClient,
+				tCtx:   tCtx,
+			}
 			machineInfo := &cadvisorapi.MachineInfo{
 				MachineID:      "123",
 				SystemUUID:     "abc",
@@ -421,7 +425,10 @@ func TestUpdateExistingNodeStatus(t *testing.T) {
 		},
 	}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+	kubelet.nodeLister = delegatingNodeLister{
+		client: kubeClient,
+		tCtx:   tCtx,
+	}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -635,7 +642,10 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 	kubeClient := testKubelet.fakeKubeClient
 	existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+	kubelet.nodeLister = delegatingNodeLister{
+		client: kubeClient,
+		tCtx:   tCtx,
+	}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -862,7 +872,10 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	kubeClient := testKubelet.fakeKubeClient
 	existingNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+	kubelet.nodeLister = delegatingNodeLister{
+		client: kubeClient,
+		tCtx:   tCtx,
+	}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -1148,7 +1161,10 @@ func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
 
 			kubeClient := testKubelet.fakeKubeClient
 			kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*tc.existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+			kubelet.nodeLister = delegatingNodeLister{
+				client: kubeClient,
+				tCtx:   tCtx,
+			}
 
 			// Execute
 			require.NoError(t, kubelet.updateNodeStatus(tCtx))
@@ -3218,7 +3234,10 @@ func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
 			kubeClient := testKubelet.fakeKubeClient
 			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 			kubeClient.ReactionChain = fake.NewClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+			kubelet.nodeLister = delegatingNodeLister{
+				client: kubeClient,
+				tCtx:   tCtx,
+			}
 			machineInfo := &cadvisorapi.MachineInfo{}
 			kubelet.setCachedMachineInfo(machineInfo)
 

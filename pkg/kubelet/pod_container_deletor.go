@@ -44,11 +44,11 @@ func (a containerStatusbyCreatedList) Less(i, j int) bool {
 	return a[i].CreatedAt.After(a[j].CreatedAt)
 }
 
-func newPodContainerDeletor(logger klog.Logger, runtime kubecontainer.Runtime, containersToKeep int) *podContainerDeletor {
+func newPodContainerDeletor(ctx context.Context, runtime kubecontainer.Runtime, containersToKeep int) *podContainerDeletor {
 	buffer := make(chan kubecontainer.ContainerID, containerDeletorBufferLimit)
-	// Keep the container deletor worker detached from the main kubelet context tree
-	// while still propagating the caller's logger into DeleteContainer calls.
-	deleteCtx := klog.NewContext(context.TODO(), logger)
+	// Allow queued container deletions to continue during kubelet shutdown.
+	deleteCtx := context.WithoutCancel(ctx)
+	logger := klog.FromContext(ctx)
 	go wait.Until(func() {
 		for {
 			id := <-buffer
