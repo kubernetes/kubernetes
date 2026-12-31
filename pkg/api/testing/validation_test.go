@@ -17,6 +17,7 @@ limitations under the License.
 package testing
 
 import (
+	"maps"
 	"math/rand"
 	"reflect"
 	"sort"
@@ -87,6 +88,7 @@ func TestVersionedValidationByFuzzing(t *testing.T) {
 
 				// TODO: accumulate omitted fields and and set opts
 				allOmittedPaths := authorizationvalidation.OmittedFieldPaths()
+				maps.Copy(allOmittedPaths, EventOmittedFieldPaths())
 				opts = append(opts, WithOmittedFieldPaths(allOmittedPaths))
 
 				if subresource != "" {
