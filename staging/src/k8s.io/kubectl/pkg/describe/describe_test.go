@@ -46,13 +46,16 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -61,6 +64,20 @@ type describeClient struct {
 	Namespace string
 	Err       error
 	kubernetes.Interface
+}
+
+func TestServiceDescriberReturnsEndpointSliceListError(t *testing.T) {
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "test"}}
+	clientset := fake.NewClientset(service)
+	wantErr := apierrors.NewForbidden(schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"}, "svc", fmt.Errorf("RBAC denied"))
+	clientset.PrependReactor("list", "endpointslices", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, wantErr
+	})
+
+	_, err := (&ServiceDescriber{clientset}).Describe("test", "svc", DescriberSettings{})
+	if !apierrors.IsForbidden(err) {
+		t.Fatalf("expected a forbidden error from listing EndpointSlices, got %v", err)
+	}
 }
 
 func TestDescribePod(t *testing.T) {
