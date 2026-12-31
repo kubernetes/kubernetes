@@ -48,7 +48,29 @@ var (
 
 	// set of error we're expecting during port-forwarding
 	networkClosedError = "use of closed network connection"
+
+	// connectionScopedErrors are the errors the remote side reports on the
+	// error stream when the target closed a single forwarded connection
+	// abruptly (ECONNRESET and EPIPE as formatted on Linux nodes). They say
+	// nothing about the pod or about the port-forward connection itself, so
+	// the session is kept open for them. Every other message ends the session.
+	connectionScopedErrors = []string{
+		"connection reset by peer",
+		"broken pipe",
+	}
 )
+
+// isConnectionScopedError returns true if the message received on the error
+// stream of a forwarded connection only concerns that connection.
+func isConnectionScopedError(message string) bool {
+	message = strings.ToLower(message)
+	for _, known := range connectionScopedErrors {
+		if strings.Contains(message, known) {
+			return true
+		}
+	}
+	return false
+}
 
 // PortForwarder knows how to listen for local connections and forward them to
 // a remote pod via an upgraded HTTP request.
@@ -474,6 +496,9 @@ func (pf *PortForwarder) handleConnection(conn net.Conn, port ForwardedPort) {
 	errorStream, err := pf.streamConn.CreateStream(headers)
 	if err != nil {
 		runtime.HandleErrorWithLogger(pf.logger, err, "Error creating error stream", "localPort", port.Local, "remotePort", port.Remote)
+		// The connection to the pod is no longer usable; tear it down so
+		// that ForwardPorts returns instead of accepting further connections.
+		pf.streamConn.Close()
 		return
 	}
 	// we're not writing to this stream
@@ -499,6 +524,9 @@ func (pf *PortForwarder) handleConnection(conn net.Conn, port ForwardedPort) {
 	dataStream, err := pf.streamConn.CreateStream(headers)
 	if err != nil {
 		runtime.HandleErrorWithLogger(pf.logger, err, "Error creating forwarding stream", "localPort", port.Local, "remotePort", port.Remote)
+		// The connection to the pod is no longer usable; tear it down so
+		// that ForwardPorts returns instead of accepting further connections.
+		pf.streamConn.Close()
 		return
 	}
 	defer pf.streamConn.RemoveStreams(dataStream)
@@ -547,7 +575,16 @@ func (pf *PortForwarder) handleConnection(conn net.Conn, port ForwardedPort) {
 		pf.streamConn.Close()
 	case len(errResult.message) > 0:
 		runtime.HandleErrorWithLogger(pf.logger, errors.New(string(errResult.message)), "An error occurred forwarding", "localPort", port.Local, "remotePort", port.Remote)
-		pf.streamConn.Close()
+		// The remote side reports every failure as a message on the error
+		// stream of the affected connection, including the ones that will
+		// repeat for every new connection (for example when the pod is gone).
+		// Creating streams keeps working in that case, so the message is the
+		// only signal we get. Keep the session open only for errors known to
+		// concern a single connection, such as the target resetting the TCP
+		// connection, and tear it down for everything else.
+		if !isConnectionScopedError(string(errResult.message)) {
+			pf.streamConn.Close()
+		}
 	}
 }
 
