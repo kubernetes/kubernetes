@@ -234,6 +234,9 @@ func (o TopNodeOptions) RunTopNode() error {
 		}
 
 		if n.Status.NodeInfo.Swap != nil && n.Status.NodeInfo.Swap.Capacity != nil {
+			if availableResources[n.Name] == nil {
+				availableResources[n.Name] = v1.ResourceList{}
+			}
 			swapCapacity := *n.Status.NodeInfo.Swap.Capacity
 			availableResources[n.Name]["swap"] = *resource.NewQuantity(swapCapacity, resource.BinarySI)
 		} else {
