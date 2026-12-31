@@ -85,6 +85,9 @@ func TestDeclarativeValidate(t *testing.T) {
 					return p
 				}(),
 			},
+			"serviceAccountName valid": {
+				input: podtest.MakePod("foo", podtest.SetServiceAccountName("valid-sa")),
+			},
 			"activeDeadlineSeconds minimum boundary violation": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")

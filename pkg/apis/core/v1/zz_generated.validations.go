@@ -1492,7 +1492,38 @@ func Validate_PodSpec(
 
 	// field corev1.PodSpec.DNSPolicy has no validation
 	// field corev1.PodSpec.NodeSelector has no validation
-	// field corev1.PodSpec.ServiceAccountName has no validation
+
+	{ // field corev1.PodSpec.ServiceAccountName
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.LongName(ctx, op, fldPath, obj, oldObj).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *string {
+				return &oldObj.ServiceAccountName
+			})
+		errs = append(errs, fn(fldPath.Child("serviceAccountName"), &obj.ServiceAccountName, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.DeprecatedServiceAccount has no validation
 	// field corev1.PodSpec.AutomountServiceAccountToken has no validation
 	// field corev1.PodSpec.NodeName has no validation
