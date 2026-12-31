@@ -1489,6 +1489,144 @@ func TestFinishRequestLocked(t *testing.T) {
 	}
 }
 
+func TestExecutingSeatsMetric(t *testing.T) {
+	metrics.Register()
+	t.Cleanup(metrics.Reset)
+
+	newQueueSet := func(t *testing.T, clk *testeventclock.Fake, priorityLevel string, desiredNumQueues, concurrencyLimit int) fq.QueueSet {
+		t.Helper()
+		qCfg := fq.QueuingConfig{
+			Name:             priorityLevel,
+			DesiredNumQueues: desiredNumQueues,
+			QueueLengthLimit: 10,
+			HandSize:         1,
+		}
+		qsc, err := newTestableQueueSetFactory(clk, ordinaryPromiseFactoryFactory).BeginConstruction(qCfg, newGaugePair(clk), newExecSeatsGauge(clk), fq.NewNamedIntegrator(clk, qCfg.Name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return qsComplete(qsc, concurrencyLimit)
+	}
+	start := func(t *testing.T, qs fq.QueueSet, flowSchema string, workEstimate *fcrequest.WorkEstimate) fq.Request {
+		t.Helper()
+		req, idle := qs.StartRequest(context.Background(), workEstimate, 0, "", flowSchema, "test", "request", func(inQueue bool) {})
+		if req == nil {
+			t.Fatal("request was rejected")
+		}
+		if idle {
+			t.Error("QueueSet reported idle with a request in flight")
+		}
+		return req
+	}
+	assertMetric := func(t *testing.T, lines ...string) {
+		t.Helper()
+		var b strings.Builder
+		b.WriteString("# HELP apiserver_flowcontrol_current_executing_seats [BETA] Concurrency (number of seats) occupied by the currently executing (initial stage for a WATCH, any stage otherwise) requests in the API Priority and Fairness subsystem\n")
+		b.WriteString("# TYPE apiserver_flowcontrol_current_executing_seats gauge\n")
+		for _, line := range lines {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		if err := metrics.GatherAndCompare(b.String(), "apiserver_flowcontrol_current_executing_seats"); err != nil {
+			t.Error(err)
+		}
+	}
+
+	t.Run("queueless accumulation and release", func(t *testing.T) {
+		metrics.Reset()
+		clk, _ := testeventclock.NewFake(time.Now(), 0, nil)
+		qs := newQueueSet(t, clk, "priority-a", 0, 10)
+
+		reqA := start(t, qs, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 3})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 3`)
+
+		reqB := start(t, qs, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 2})
+		reqC := start(t, qs, "schema-b", &fcrequest.WorkEstimate{InitialSeats: 4})
+		assertMetric(t,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 5`,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-b",priority_level="priority-a"} 4`,
+		)
+
+		reqA.Finish(func() {
+			assertMetric(t,
+				`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 5`,
+				`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-b",priority_level="priority-a"} 4`,
+			)
+		})
+		assertMetric(t,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 2`,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-b",priority_level="priority-a"} 4`,
+		)
+
+		reqB.Finish(func() {})
+		assertMetric(t,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 0`,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-b",priority_level="priority-a"} 4`,
+		)
+
+		reqC.Finish(func() {})
+		assertMetric(t,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 0`,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-b",priority_level="priority-a"} 0`,
+		)
+	})
+
+	t.Run("queued request counted only once dispatched", func(t *testing.T) {
+		metrics.Reset()
+		clk, _ := testeventclock.NewFake(time.Now(), 0, nil)
+		qs := newQueueSet(t, clk, "priority-a", 1, 3)
+
+		reqA := start(t, qs, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 3})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 3`)
+
+		reqB := start(t, qs, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 2})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 3`)
+
+		reqA.Finish(func() {})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 2`)
+
+		reqB.Finish(func() {})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 0`)
+	})
+
+	t.Run("seats held for additional latency", func(t *testing.T) {
+		metrics.Reset()
+		now := time.Now()
+		clk, _ := testeventclock.NewFake(now, 0, nil)
+		qs := newQueueSet(t, clk, "priority-a", 0, 10)
+
+		req := start(t, qs, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 2, FinalSeats: 5, AdditionalLatency: 3 * time.Second})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 5`)
+
+		req.Finish(func() {})
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 5`)
+
+		clk.SetTime(now.Add(3 * time.Second))
+		assertMetric(t, `apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 0`)
+	})
+
+	t.Run("label isolation across priority levels", func(t *testing.T) {
+		metrics.Reset()
+		clk, _ := testeventclock.NewFake(time.Now(), 0, nil)
+		qsA := newQueueSet(t, clk, "priority-a", 0, 10)
+		qsB := newQueueSet(t, clk, "priority-b", 0, 10)
+
+		reqA := start(t, qsA, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 3})
+		reqB := start(t, qsB, "schema-a", &fcrequest.WorkEstimate{InitialSeats: 7})
+		assertMetric(t,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 3`,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-b"} 7`,
+		)
+
+		reqA.Finish(func() {})
+		reqB.Finish(func() {})
+		assertMetric(t,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-a"} 0`,
+			`apiserver_flowcontrol_current_executing_seats{flow_schema="schema-a",priority_level="priority-b"} 0`,
+		)
+	})
+}
+
 func TestRequestSeats(t *testing.T) {
 	qs := &queueSet{estimatedServiceDuration: time.Second}
 	tests := []struct {
