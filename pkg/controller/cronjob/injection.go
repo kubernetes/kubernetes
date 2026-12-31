@@ -55,6 +55,8 @@ func (c *realCJControl) UpdateStatus(ctx context.Context, cj *batchv1.CronJob) (
 type fakeCJControl struct {
 	CronJob *batchv1.CronJob
 	Updates []batchv1.CronJob
+	// UpdateErr, if set, is returned by UpdateStatus after recording the update.
+	UpdateErr error
 }
 
 func (c *fakeCJControl) GetCronJob(ctx context.Context, namespace, name string) (*batchv1.CronJob, error) {
@@ -71,6 +73,9 @@ var _ cjControlInterface = &fakeCJControl{}
 
 func (c *fakeCJControl) UpdateStatus(ctx context.Context, cj *batchv1.CronJob) (*batchv1.CronJob, error) {
 	c.Updates = append(c.Updates, *cj)
+	if c.UpdateErr != nil {
+		return nil, c.UpdateErr
+	}
 	return cj, nil
 }
 
