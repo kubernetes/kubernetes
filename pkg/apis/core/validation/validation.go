@@ -4943,7 +4943,7 @@ func ValidatePodSpec(spec *core.PodSpec, podMeta *metav1.ObjectMeta, fldPath *fi
 
 	if len(spec.PriorityClassName) > 0 {
 		for _, msg := range ValidatePriorityClassName(spec.PriorityClassName, false) {
-			allErrs = append(allErrs, field.Invalid(fldPath.Child("priorityClassName"), spec.PriorityClassName, msg))
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("priorityClassName"), spec.PriorityClassName, msg).WithOrigin("format=k8s-long-name").MarkCoveredByDeclarative())
 		}
 	}
 

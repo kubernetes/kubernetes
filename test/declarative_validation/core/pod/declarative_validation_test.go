@@ -85,6 +85,9 @@ func TestDeclarativeValidate(t *testing.T) {
 					return p
 				}(),
 			},
+			"priorityClassName valid": {
+				input: podtest.MakePod("foo", podtest.SetPriorityClassName("valid-priority-class")),
+			},
 			"activeDeadlineSeconds minimum boundary violation": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")
