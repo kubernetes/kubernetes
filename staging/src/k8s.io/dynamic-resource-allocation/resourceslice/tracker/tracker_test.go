@@ -23,6 +23,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -845,6 +847,126 @@ func testPatchChangedDeviceList(tCtx ktesting.TContext) {
 		{event: handlerEventAdd, newObj: apiSlice(slice1)},
 		{event: handlerEventUpdate, oldObj: apiSlice(slice1), newObj: apiSlice(sliceWithDevices(slice1, threeDevicesOneTainted))},
 	}))
+}
+
+type countingSliceStore struct {
+	cache.Store
+	calls atomic.Int32
+}
+
+func (s *countingSliceStore) List() []any {
+	s.calls.Add(1)
+	return s.Store.List()
+}
+
+func TestListPatchedResourceSlicesCache(t *testing.T) {
+	testListPatchedResourceSlicesCache(ktesting.Init(t))
+}
+
+func testListPatchedResourceSlicesCache(tCtx ktesting.TContext) {
+	kubeClient := fake.NewSimpleClientset()
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, 10*time.Minute)
+	sliceInformer := draapi.NewInformerForResourceSlice(informerFactory)
+	tracker, err := newTracker(tCtx, Options{
+		EnableDeviceTaintRules: true,
+		SliceLister:            draapi.NewResourceSliceLister(sliceInformer.GetIndexer()),
+		SliceInformer:          sliceInformer,
+		TaintInformer:          informerFactory.Resource().V1().DeviceTaintRules(),
+		KubeClient:             kubeClient,
+	})
+	tCtx.ExpectNoError(err)
+
+	store := tracker.resourceSlices.GetStore()
+	tCtx.ExpectNoError(store.Add(apiSlice(slice1)))
+	tracker.resourceSliceAdd(tCtx)(apiSlice(slice1))
+	tCtx.ExpectNoError(store.Add(apiSlice(slice2)))
+	tracker.resourceSliceAdd(tCtx)(apiSlice(slice2))
+
+	byName := func(list []*draapi.ResourceSlice) map[string]*draapi.ResourceSlice {
+		result := make(map[string]*draapi.ResourceSlice, len(list))
+		for _, slice := range list {
+			result[slice.Name] = slice
+		}
+		return result
+	}
+	taintCount := func(list []*draapi.ResourceSlice) int {
+		count := 0
+		for _, slice := range list {
+			for _, device := range slice.Spec.Devices {
+				count += len(device.Taints)
+			}
+		}
+		return count
+	}
+
+	counted := &countingSliceStore{Store: tracker.patchedResourceSlices}
+	tracker.patchedResourceSlices = counted
+	expected := []*draapi.ResourceSlice{apiSlice(slice1), apiSlice(slice2)}
+
+	first, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.ElementsMatch(tCtx, expected, first)
+	first[0] = nil
+
+	second, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.ElementsMatch(tCtx, expected, second)
+	require.Equal(tCtx, int32(1), counted.calls.Load())
+
+	updatedSlice1 := sliceWithDevices(slice1, threeDevices)
+	tCtx.ExpectNoError(store.Update(apiSlice(updatedSlice1)))
+	tracker.resourceSliceUpdate(tCtx)(apiSlice(slice1), apiSlice(updatedSlice1))
+	afterUpdate, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.Equal(tCtx, int32(2), counted.calls.Load())
+	require.Len(tCtx, byName(afterUpdate)[slice1.Name].Spec.Devices, 3)
+	require.Equal(tCtx, 0, taintCount(afterUpdate))
+
+	tCtx.ExpectNoError(tracker.deviceTaints.GetStore().Add(taintAllDevicesRule))
+	tracker.deviceTaintAdd(tCtx)(taintAllDevicesRule)
+	afterTaintAdd, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.Equal(tCtx, int32(3), counted.calls.Load())
+	require.Equal(tCtx, 4, taintCount(afterTaintAdd))
+
+	tCtx.ExpectNoError(tracker.deviceTaints.GetStore().Delete(taintAllDevicesRule))
+	tracker.deviceTaintDelete(tCtx)(resourceinformers.DeletedDeviceTaintRule{OptionalObj: taintAllDevicesRule})
+	afterTaintDelete, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.Equal(tCtx, int32(4), counted.calls.Load())
+	require.Equal(tCtx, 0, taintCount(afterTaintDelete))
+	require.Len(tCtx, byName(afterTaintDelete)[slice1.Name].Spec.Devices, 3)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 200 {
+				list, err := tracker.ListPatchedResourceSlices()
+				if err != nil || len(list) != 2 || list[0] == nil || list[1] == nil {
+					tCtx.Errorf("concurrent ListPatchedResourceSlices() = %v, err %v", list, err)
+					return
+				}
+			}
+		})
+	}
+	for range 50 {
+		tCtx.ExpectNoError(store.Update(apiSlice(updatedSlice1)))
+		tracker.resourceSliceUpdate(tCtx)(apiSlice(updatedSlice1), apiSlice(updatedSlice1))
+	}
+	wg.Wait()
+
+	tCtx.ExpectNoError(store.Delete(apiSlice(slice2)))
+	tracker.resourceSliceDelete(tCtx)(draapi.DeletedResourceSlice{OptionalObj: apiSlice(slice2)})
+	afterDelete, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.Len(tCtx, afterDelete, 1)
+	require.Equal(tCtx, slice1.Name, afterDelete[0].Name)
+	require.Len(tCtx, afterDelete[0].Spec.Devices, 3)
+	require.Equal(tCtx, 0, taintCount(afterDelete))
+
+	final, err := tracker.ListPatchedResourceSlices()
+	tCtx.ExpectNoError(err)
+	require.Equal(tCtx, afterDelete, final)
 }
 
 func BenchmarkEventHandlers(b *testing.B) { benchmarkEventHandlers(ktesting.Init(b)) }
