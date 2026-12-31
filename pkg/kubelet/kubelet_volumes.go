@@ -17,6 +17,7 @@ limitations under the License.
 package kubelet
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/kubernetes/pkg/util/removeall"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
+	"k8s.io/mount-utils"
 )
 
 // ListVolumesForPod returns a map of the mounted volumes for the given pod.
@@ -143,8 +145,14 @@ func (kl *Kubelet) removeOrphanedPodVolumeDirs(logger klog.Logger, uid types.UID
 	}
 	if len(subpathVolumePaths) > 0 {
 		for _, subpathVolumePath := range subpathVolumePaths {
-			// Remove both files and empty directories here, as the subpath may have been a bind-mount of a file or a directory.
-			if err := os.Remove(subpathVolumePath); err != nil {
+			err := kl.os.Remove(subpathVolumePath)
+			if errors.Is(err, syscall.EBUSY) {
+				// hostPath leaves no entry under volumes/ for the volume manager
+				// to reconstruct. Its subPath bind mounts can outlive a pod
+				// force-deleted while the kubelet was down.
+				err = mount.CleanupMountPoint(subpathVolumePath, kl.mounter, true)
+			}
+			if err != nil {
 				orphanVolumeErrors = append(orphanVolumeErrors, fmt.Errorf("orphaned pod %q found, but failed to remove subpath at path %v: %w", uid, subpathVolumePath, err))
 			} else {
 				logger.Info("Cleaned up orphaned volume subpath from pod", "podUID", uid, "path", subpathVolumePath)
