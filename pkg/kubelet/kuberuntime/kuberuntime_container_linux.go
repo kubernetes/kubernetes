@@ -474,9 +474,9 @@ func (m *kubeGenericRuntimeManager) generateContainerResources(ctx context.Conte
 }
 
 // generateUpdatePodSandboxResourcesRequest generates platform specific (linux) podsandox resources config for runtime
-func (m *kubeGenericRuntimeManager) generateUpdatePodSandboxResourcesRequest(sandboxID string, pod *v1.Pod, podResources *cm.ResourceConfig) *runtimeapi.UpdatePodSandboxResourcesRequest {
+func (m *kubeGenericRuntimeManager) generateUpdatePodSandboxResourcesRequest(sandboxID string, pod *v1.Pod, podResources *cm.ResourceConfig, cpuResources *v1.ResourceRequirements) *runtimeapi.UpdatePodSandboxResourcesRequest {
 
-	podResourcesWithoutOverhead := subtractOverheadFromResourceConfig(podResources, pod)
+	podResourcesWithoutOverhead := subtractOverheadFromResourceConfig(podResources, pod, cpuResources)
 	return &runtimeapi.UpdatePodSandboxResourcesRequest{
 		PodSandboxId: sandboxID,
 		Overhead:     m.convertOverheadToLinuxResources(pod),

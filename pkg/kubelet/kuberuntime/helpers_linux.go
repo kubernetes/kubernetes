@@ -23,7 +23,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 )
 
-func subtractOverheadFromResourceConfig(resCfg *cm.ResourceConfig, pod *v1.Pod) *cm.ResourceConfig {
+func subtractOverheadFromResourceConfig(resCfg *cm.ResourceConfig, pod *v1.Pod, cpuResources *v1.ResourceRequirements) *cm.ResourceConfig {
 	if resCfg == nil {
 		return nil
 	}
@@ -32,15 +32,30 @@ func subtractOverheadFromResourceConfig(resCfg *cm.ResourceConfig, pod *v1.Pod) 
 
 	if pod.Spec.Overhead != nil {
 		if cpu, found := pod.Spec.Overhead[v1.ResourceCPU]; found {
-			if rc.CPUPeriod != nil {
+			if rc.CPUPeriod != nil && rc.CPUQuota != nil && *rc.CPUQuota > 0 {
 				cpuPeriod := int64(*rc.CPUPeriod)
-				cpuQuota := *rc.CPUQuota - cm.MilliCPUToQuota(cpu.MilliValue(), cpuPeriod)
+				cpuQuota := *rc.CPUQuota
+				if cpuResources != nil && cpuResources.Limits != nil {
+					cpuQuota = cm.MilliCPUToQuota(cpuResources.Limits.Cpu().MilliValue(), cpuPeriod)
+				} else if overheadQuota := cm.MilliCPUToQuota(cpu.MilliValue(), cpuPeriod); overheadQuota != -1 {
+					// The minimum applies to the sandbox quota, not to overhead alone.
+					if overheadQuota == cm.MinQuotaPeriod {
+						overheadQuota = cpu.MilliValue() * cpuPeriod / cm.MilliCPUToCPU
+					}
+					cpuQuota = max(cm.MinQuotaPeriod, cpuQuota-overheadQuota)
+				}
 				rc.CPUQuota = &cpuQuota
 			}
 
 			if rc.CPUShares != nil {
-				totalCPUMilli := cm.SharesToMilliCPU(int64(*rc.CPUShares))
-				cpuShares := cm.MilliCPUToShares(totalCPUMilli - cpu.MilliValue())
+				var cpuShares uint64
+				// Reversing shares loses rounding and any request above MaxShares.
+				if cpuResources != nil && cpuResources.Requests != nil {
+					cpuShares = cm.MilliCPUToShares(cpuResources.Requests.Cpu().MilliValue())
+				} else {
+					totalCPUMilli := cm.SharesToMilliCPU(int64(*rc.CPUShares))
+					cpuShares = cm.MilliCPUToShares(totalCPUMilli - cpu.MilliValue())
+				}
 				rc.CPUShares = &cpuShares
 			}
 		}
