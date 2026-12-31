@@ -594,8 +594,8 @@ func (pm *DRAPluginManager) validateSupportedServices(_ string, supportedService
 
 	// Pick most recent version if available.
 	chosenService := ""
-	for _, service := range supportedServices {
-		if slices.Contains(servicesSupportedByKubelet, service) {
+	for _, service := range servicesSupportedByKubelet {
+		if slices.Contains(supportedServices, service) {
 			chosenService = service
 			break
 		}
