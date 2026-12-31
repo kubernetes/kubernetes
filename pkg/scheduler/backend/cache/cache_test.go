@@ -2610,6 +2610,13 @@ func TestSchedulerCache_UpdateSnapshot(t *testing.T) {
 			}
 		}
 	}
+	removeNodeAgain := func(i int) operation {
+		return func(t *testing.T) {
+			if err := cache.RemoveNode(logger, nodes[i]); err == nil {
+				t.Errorf("expected removing already removed node %s to return an error", nodes[i].Name)
+			}
+		}
+	}
 	updateNode := func(i int) operation {
 		return func(t *testing.T) {
 			cache.UpdateNode(logger, nodes[i], updatedNodes[i])
@@ -3017,6 +3024,80 @@ func TestSchedulerCache_UpdateSnapshot(t *testing.T) {
 			},
 			expected:              []*v1.Node{nodes[1]},
 			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc1": 2, "test-ns/test-pvc2": 3},
+		},
+		{
+			name: "Keep PVC ref count when a pod on a ghost node is removed",
+			operations: []operation{
+				addNode(0), addNode(1), addPodWithPVC(0, 0, 0), updateSnapshot(),
+				removeNode(0), addPodWithPVC(1, 1, 0), updateSnapshot(),
+				removePodWithPVC(0, 0, 0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[1]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Do not count a pod added to a ghost node",
+			operations: []operation{
+				addNode(0), addNode(1), addPodWithPVC(0, 0, 0), updateSnapshot(),
+				removeNode(0), updateSnapshot(), addPodWithPVC(1, 0, 0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[1]},
+			expectedUsedPVCCounts: map[string]int{},
+		},
+		{
+			name: "Restore PVC ref counts when a ghost node becomes live",
+			operations: []operation{
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(),
+				removeNode(0), addNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Count a PVC added while a node is a ghost once it becomes live",
+			operations: []operation{
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(),
+				removeNode(0), addPodWithPVC(1, 0, 1), addNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1, "test-ns/test-pvc1": 1},
+		},
+		{
+			name: "Restore PVC ref counts when a ghost node receives an update",
+			operations: []operation{
+				// Artificial event ordering: node updates do not normally arrive
+				// while the removed node is still tracked as a ghost. This covers
+				// the defensive Node() == nil branch in UpdateNode.
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(),
+				removeNode(0), updateNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Updating a live node does not double-count PVC ref counts",
+			operations: []operation{
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(), updateNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Adding a live node again does not double-count PVC ref counts",
+			operations: []operation{
+				addNode(0), addPodWithPVC(0, 0, 0), updateSnapshot(), addNode(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[0]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
+		},
+		{
+			name: "Removing an already removed node does not double-decrement PVC ref counts",
+			operations: []operation{
+				addNode(0), addNode(1), addPodWithPVC(0, 0, 0), addPodWithPVC(1, 1, 0), updateSnapshot(),
+				removeNode(0), updateSnapshot(), removeNodeAgain(0), updateSnapshot(),
+			},
+			expected:              []*v1.Node{nodes[1]},
+			expectedUsedPVCCounts: map[string]int{"test-ns/test-pvc0": 1},
 		},
 		{
 			name: "Add then Remove pod with PVC and add same pod again",
