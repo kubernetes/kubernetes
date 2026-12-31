@@ -280,6 +280,7 @@ type podToMake struct {
 	rootFsInodesUsed         string
 	perLocalVolumeUsed       string
 	perLocalVolumeInodesUsed string
+	volumes                  []v1.Volume
 }
 
 func TestMemoryPressure_VerifyPodStatus(t *testing.T) {
@@ -499,6 +500,34 @@ func TestDiskPressureNodeFs_VerifyPodStatus(t *testing.T) {
 				{name: "above-requests", requests: newResourceList("", "", "100Mi"), limits: newResourceList("", "", "1Gi"), rootFsUsed: "700Mi"},
 			},
 		},
+		"eviction due to disk pressure with emptyDir volume usage; no image fs": {
+			dedicatedImageFs: ptr.To(false),
+			nodeFsStats:      "1.5Gi",
+			imageFsStats:     "10Gi",
+			containerFsStats: "10Gi",
+			thresholdToMonitor: evictionapi.Threshold{
+				Signal:   evictionapi.SignalNodeFsAvailable,
+				Operator: evictionapi.OpLessThan,
+				Value: evictionapi.ThresholdValue{
+					Quantity: quantityMustParse("2Gi"),
+				},
+			},
+			evictionMessage: "The node was low on resource: ephemeral-storage. Threshold quantity: 2Gi, available: 1536Mi. Container above-requests was using 600Mi, request is 100Mi, has larger consumption of ephemeral-storage. ",
+			podToMakes: []podToMake{
+				{name: "below-requests", requests: newResourceList("", "", "1Gi"), limits: newResourceList("", "", "1Gi"), rootFsUsed: "200Mi"},
+				{
+					name:               "above-requests",
+					requests:           newResourceList("", "", "100Mi"),
+					limits:             newResourceList("", "", "1Gi"),
+					rootFsUsed:         "50Mi",
+					logsFsUsed:         "50Mi",
+					perLocalVolumeUsed: "500Mi",
+					volumes: []v1.Volume{
+						newVolume("scratch", v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}),
+					},
+				},
+			},
+		},
 		"eviction due to image disk pressure; image fs": {
 			dedicatedImageFs: ptr.To(true),
 			nodeFsStats:      "1Gi",
@@ -573,7 +602,10 @@ func TestDiskPressureNodeFs_VerifyPodStatus(t *testing.T) {
 		pods := []*v1.Pod{}
 		podStats := map[*v1.Pod]statsapi.PodStats{}
 		for _, podToMake := range podsToMake {
-			pod, podStat := podMaker(podToMake.name, podToMake.priority, podToMake.requests, podToMake.limits, podToMake.rootFsUsed, podToMake.logsFsUsed, podToMake.perLocalVolumeUsed, nil)
+			pod, podStat := podMaker(podToMake.name, podToMake.priority, podToMake.requests, podToMake.limits, podToMake.rootFsUsed, podToMake.logsFsUsed, podToMake.perLocalVolumeUsed, podToMake.volumes)
+			for _, vol := range podToMake.volumes {
+				pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, v1.VolumeMount{Name: vol.Name, MountPath: "/" + vol.Name})
+			}
 			pods = append(pods, pod)
 			podStats[pod] = podStat
 		}

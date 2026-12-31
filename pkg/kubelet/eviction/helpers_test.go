@@ -3799,3 +3799,136 @@ func TestEvictionMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestEvictionMessageEphemeralStorageVolumes(t *testing.T) {
+	qtyPtr := func(s string) *uint64 {
+		q := resource.MustParse(s)
+		v := uint64(q.Value())
+		return &v
+	}
+	containerWithMounts := func(name, req string, mounts ...v1.VolumeMount) v1.Container {
+		c := newContainer(name, newResourceList("", "", req), newResourceList("", "", ""))
+		c.VolumeMounts = mounts
+		return c
+	}
+	containerDiskStats := func(name, rootfs, logs string) statsapi.ContainerStats {
+		return statsapi.ContainerStats{
+			Name:   name,
+			Rootfs: &statsapi.FsStats{UsedBytes: qtyPtr(rootfs)},
+			Logs:   &statsapi.FsStats{UsedBytes: qtyPtr(logs)},
+		}
+	}
+	volStat := func(name, used string) statsapi.VolumeStats {
+		return statsapi.VolumeStats{Name: name, FsStats: statsapi.FsStats{UsedBytes: qtyPtr(used)}}
+	}
+
+	emptyDirVol := newVolume("scratch", v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}})
+	memEmptyDirVol := newVolume("tmpfs", v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{Medium: v1.StorageMediumMemory}})
+	baseMsg := fmt.Sprintf(nodeLowMessageFmt, v1.ResourceEphemeralStorage)
+
+	testCases := []struct {
+		name                    string
+		containers              []v1.Container
+		volumes                 []v1.Volume
+		containerStats          []statsapi.ContainerStats
+		volumeStats             []statsapi.VolumeStats
+		wantMessage             string
+		wantOffendingContainers string
+		wantOffendingUsage      string
+	}{
+		{
+			name:                    "container with emptyDir volume includes volume usage",
+			containers:              []v1.Container{containerWithMounts("app", "100Mi", v1.VolumeMount{Name: "scratch", MountPath: "/scratch"})},
+			volumes:                 []v1.Volume{emptyDirVol},
+			containerStats:          []statsapi.ContainerStats{containerDiskStats("app", "20Mi", "10Mi")},
+			volumeStats:             []statsapi.VolumeStats{volStat("scratch", "150Mi")},
+			wantMessage:             baseMsg + fmt.Sprintf(containerMessageFmt, "app", "180Mi", "100Mi", v1.ResourceEphemeralStorage),
+			wantOffendingContainers: "app",
+			wantOffendingUsage:      "180Mi",
+		},
+		{
+			name: "same emptyDir mounted twice with subPaths is not double-counted",
+			containers: []v1.Container{containerWithMounts("app", "100Mi",
+				v1.VolumeMount{Name: "scratch", MountPath: "/a", SubPath: "a"},
+				v1.VolumeMount{Name: "scratch", MountPath: "/b", SubPath: "b"},
+			)},
+			volumes:                 []v1.Volume{emptyDirVol},
+			containerStats:          []statsapi.ContainerStats{containerDiskStats("app", "20Mi", "10Mi")},
+			volumeStats:             []statsapi.VolumeStats{volStat("scratch", "150Mi")},
+			wantMessage:             baseMsg + fmt.Sprintf(containerMessageFmt, "app", "180Mi", "100Mi", v1.ResourceEphemeralStorage),
+			wantOffendingContainers: "app",
+			wantOffendingUsage:      "180Mi",
+		},
+		{
+			name:           "memory-backed emptyDir is excluded from ephemeral storage usage",
+			containers:     []v1.Container{containerWithMounts("app", "100Mi", v1.VolumeMount{Name: "tmpfs", MountPath: "/tmpfs"})},
+			volumes:        []v1.Volume{memEmptyDirVol},
+			containerStats: []statsapi.ContainerStats{containerDiskStats("app", "20Mi", "10Mi")},
+			volumeStats:    []statsapi.VolumeStats{volStat("tmpfs", "200Mi")},
+			wantMessage:    baseMsg,
+		},
+		{
+			name:                    "nil rootfs and logs still reports emptyDir usage exceeding request",
+			containers:              []v1.Container{containerWithMounts("app", "100Mi", v1.VolumeMount{Name: "scratch", MountPath: "/scratch"})},
+			volumes:                 []v1.Volume{emptyDirVol},
+			containerStats:          []statsapi.ContainerStats{{Name: "app"}},
+			volumeStats:             []statsapi.VolumeStats{volStat("scratch", "150Mi")},
+			wantMessage:             baseMsg + fmt.Sprintf(containerMessageFmt, "app", "150Mi", "100Mi", v1.ResourceEphemeralStorage),
+			wantOffendingContainers: "app",
+			wantOffendingUsage:      "150Mi",
+		},
+		{
+			name:           "nil rootfs and logs with zero emptyDir usage does not report offending container",
+			containers:     []v1.Container{containerWithMounts("app", "0", v1.VolumeMount{Name: "scratch", MountPath: "/scratch"})},
+			volumes:        []v1.Volume{emptyDirVol},
+			containerStats: []statsapi.ContainerStats{{Name: "app"}},
+			volumeStats:    []statsapi.VolumeStats{volStat("scratch", "0")},
+			wantMessage:    baseMsg,
+		},
+		{
+			name: "only container mounting emptyDir is attributed its usage",
+			containers: []v1.Container{
+				containerWithMounts("writer", "100Mi", v1.VolumeMount{Name: "scratch", MountPath: "/scratch"}),
+				containerWithMounts("sidecar", "100Mi"),
+			},
+			volumes: []v1.Volume{emptyDirVol},
+			containerStats: []statsapi.ContainerStats{
+				containerDiskStats("writer", "10Mi", "10Mi"),
+				containerDiskStats("sidecar", "10Mi", "10Mi"),
+			},
+			volumeStats:             []statsapi.VolumeStats{volStat("scratch", "150Mi")},
+			wantMessage:             baseMsg + fmt.Sprintf(containerMessageFmt, "writer", "170Mi", "100Mi", v1.ResourceEphemeralStorage),
+			wantOffendingContainers: "writer",
+			wantOffendingUsage:      "170Mi",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := newPod("pod-ephemeral-eviction-message", defaultPriority, tc.containers, tc.volumes)
+			podStats := statsapi.PodStats{
+				PodRef:      statsapi.PodReference{Name: pod.Name, Namespace: pod.Namespace, UID: string(pod.UID)},
+				Containers:  tc.containerStats,
+				VolumeStats: tc.volumeStats,
+			}
+			statsFn := func(p *v1.Pod) (statsapi.PodStats, bool) {
+				return podStats, p.UID == pod.UID
+			}
+
+			msg, annotations := evictionMessage(v1.ResourceEphemeralStorage, pod, statsFn, nil, signalObservations{})
+
+			if msg != tc.wantMessage {
+				t.Errorf("unexpected eviction message:\n got: %q\nwant: %q", msg, tc.wantMessage)
+			}
+			if got := annotations[OffendingContainersKey]; got != tc.wantOffendingContainers {
+				t.Errorf("unexpected %s annotation: got %q, want %q", OffendingContainersKey, got, tc.wantOffendingContainers)
+			}
+			if got := annotations[OffendingContainersUsageKey]; got != tc.wantOffendingUsage {
+				t.Errorf("unexpected %s annotation: got %q, want %q", OffendingContainersUsageKey, got, tc.wantOffendingUsage)
+			}
+			if got := annotations[StarvedResourceKey]; got != string(v1.ResourceEphemeralStorage) {
+				t.Errorf("unexpected %s annotation: got %q, want %q", StarvedResourceKey, got, v1.ResourceEphemeralStorage)
+			}
+		})
+	}
+}
