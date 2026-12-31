@@ -29,6 +29,7 @@ import (
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -3671,5 +3672,71 @@ func TestShouldIgnoreNodeUpdate(t *testing.T) {
 		if result != c.expectedResult {
 			t.Errorf("[%s] unexpected results: %v", c.name, result)
 		}
+	}
+}
+
+func TestDaemonSetNamespaceTerminatingExpectations(t *testing.T) {
+	nsTerminatingErr := &apierrors.StatusError{
+		ErrStatus: metav1.Status{
+			Status: metav1.StatusFailure,
+			Code:   403,
+			Reason: metav1.StatusReasonForbidden,
+			Details: &metav1.StatusDetails{
+				Causes: []metav1.StatusCause{
+					{
+						Type:    v1.NamespaceTerminatingCause,
+						Message: "namespace default is being terminated",
+						Field:   "metadata.namespace",
+					},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		name            string
+		nodeCount       int
+		wantCreateCalls int
+	}{
+		{
+			name:            "single node pod creation rejected during namespace termination",
+			nodeCount:       1,
+			wantCreateCalls: 1,
+		},
+		{
+			name:            "multi-batch slow-start stops and clears remaining expectations",
+			nodeCount:       5,
+			wantCreateCalls: controller.SlowStartInitialBatchSize,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ds := newDaemonSet("foo")
+			manager, podControl, _, err := newTestController(ctx, ds)
+			if err != nil {
+				t.Fatalf("newTestController() error = %v", err)
+			}
+			podControl.FakePodControl.Err = nsTerminatingErr
+			addNodes(manager.nodeStore, 0, tc.nodeCount, nil)
+			if err := manager.dsStore.Add(ds); err != nil {
+				t.Fatalf("adding daemonset to store: %v", err)
+			}
+
+			dsKey, err := controller.KeyFunc(ds)
+			if err != nil {
+				t.Fatalf("KeyFunc() error = %v", err)
+			}
+			if err := manager.syncHandler(ctx, dsKey); err != nil {
+				t.Fatalf("syncHandler() unexpected error = %v, want nil", err)
+			}
+			if !manager.expectations.SatisfiedExpectations(logger, dsKey) {
+				t.Fatalf("expected daemonset creation expectations to be satisfied after NamespaceTerminatingCause")
+			}
+			if podControl.FakePodControl.CreateCallCount != tc.wantCreateCalls {
+				t.Errorf("CreateCallCount = %d, want %d", podControl.FakePodControl.CreateCallCount, tc.wantCreateCalls)
+			}
+		})
 	}
 }

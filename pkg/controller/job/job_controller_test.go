@@ -8736,3 +8736,79 @@ func setDurationDuringTest(val *time.Duration, newVal time.Duration) func() {
 		*val = origVal
 	}
 }
+
+func TestManageJobNamespaceTerminatingExpectations(t *testing.T) {
+	nsTerminatingErr := &apierrors.StatusError{
+		ErrStatus: metav1.Status{
+			Status: metav1.StatusFailure,
+			Code:   403,
+			Reason: metav1.StatusReasonForbidden,
+			Details: &metav1.StatusDetails{
+				Causes: []metav1.StatusCause{
+					{
+						Type:    v1.NamespaceTerminatingCause,
+						Message: "namespace default is being terminated",
+						Field:   "metadata.namespace",
+					},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		name            string
+		parallelism     int32
+		completions     int32
+		wantCreateCalls int
+	}{
+		{
+			name:            "single pod creation rejected during namespace termination",
+			parallelism:     1,
+			completions:     1,
+			wantCreateCalls: 1,
+		},
+		{
+			name:            "multi-batch slow-start stops and clears remaining expectations",
+			parallelism:     5,
+			completions:     5,
+			wantCreateCalls: controller.SlowStartInitialBatchSize,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			client := clientset.NewForConfigOrDie(&restclient.Config{Host: "", ContentConfig: restclient.ContentConfig{GroupVersion: &schema.GroupVersion{Group: "", Version: "v1"}}})
+			manager, sharedInformerFactory := newControllerFromClient(ctx, t, client, controller.NoResyncPeriodFunc)
+			fakePodControl := &controller.FakePodControl{Err: nsTerminatingErr}
+			manager.podControl = fakePodControl
+			manager.podStoreSynced = alwaysReady
+			manager.jobStoreSynced = alwaysReady
+
+			var updatedJob *batch.Job
+			manager.updateStatusHandler = func(_ context.Context, job *batch.Job) (*batch.Job, error) {
+				updatedJob = job.DeepCopy()
+				return job, nil
+			}
+
+			job := newJob(tc.parallelism, tc.completions, 6, batch.NonIndexedCompletion)
+			if err := sharedInformerFactory.Batch().V1().Jobs().Informer().GetIndexer().Add(job); err != nil {
+				t.Fatalf("Adding job to indexer: %v", err)
+			}
+			jobKey := testutil.GetKey(job, t)
+
+			if err := manager.syncJob(ctx, jobKey); err != nil {
+				t.Fatalf("syncJob() unexpected error = %v, want nil", err)
+			}
+			if !manager.expectations.SatisfiedExpectations(logger, jobKey) {
+				t.Fatalf("expected job creation expectations to be satisfied after NamespaceTerminatingCause")
+			}
+			if fakePodControl.CreateCallCount != tc.wantCreateCalls {
+				t.Errorf("CreateCallCount = %d, want %d", fakePodControl.CreateCallCount, tc.wantCreateCalls)
+			}
+			if updatedJob != nil && updatedJob.Status.Active != 0 {
+				t.Errorf("job.Status.Active = %d, want 0", updatedJob.Status.Active)
+			}
+		})
+	}
+}
