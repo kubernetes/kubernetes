@@ -251,6 +251,8 @@ func TestStructInput(t *testing.T) {
 		{"plain", "hello jsonpath", nil, "hello jsonpath", false},
 		{"recursive", "{..}", []int{1, 2, 3}, "[1,2,3]", false},
 		{"filter", "{[?(@<5)]}", []int{2, 6, 3, 7}, "2 3", false},
+		{"filter exponent", "{.Book[?(@.Price<9e0)].Author}", storeData, "Nigel Rees Herman Melville", false},
+		{"filter signed exponent", "{[?(@<2.5e+0)]}", []float64{2, 6, 3}, "2", false},
 		{"quote", `{"{"}`, nil, "{", false},
 		{"union", "{[1,3,4]}", []int{0, 1, 2, 3, 4}, "1 3 4", false},
 		{"array", "{[0:2]}", []string{"Monday", "Tudesday"}, "Monday Tudesday", false},

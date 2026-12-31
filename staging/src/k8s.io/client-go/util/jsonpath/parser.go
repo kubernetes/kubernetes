@@ -241,6 +241,18 @@ func (p *Parser) parseNumber(cur *ListNode) error {
 			break
 		}
 	}
+	if r := p.peek(); r == 'e' || r == 'E' {
+		p.next()
+		if r := p.peek(); r == '+' || r == '-' {
+			p.next()
+		}
+		if r := p.peek(); !unicode.IsDigit(r) {
+			return fmt.Errorf("cannot parse number %s", p.consumeText())
+		}
+		for unicode.IsDigit(p.peek()) {
+			p.next()
+		}
+	}
 	value := p.consumeText()
 	i, err := strconv.Atoi(value)
 	if err == nil {
