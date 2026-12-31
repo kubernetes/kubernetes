@@ -24,7 +24,6 @@ import (
 	"math"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -1452,28 +1451,37 @@ func validateValidRequestValues(maxCapacity apiresource.Quantity, policy *resour
 }
 
 func validateRequestPolicyValidValues(defaultValue apiresource.Quantity, maxCapacity apiresource.Quantity, validValues []apiresource.Quantity, fldPath *field.Path) field.ErrorList {
+	// A list that is too long is only reported as such, which also bounds the work below.
+	if len(validValues) > resource.CapacityRequestPolicyDiscreteMaxOptions {
+		return field.ErrorList{field.TooMany(fldPath, len(validValues), resource.CapacityRequestPolicyDiscreteMaxOptions).WithOrigin("maxItems")}
+	}
+
 	var allErrs field.ErrorList
 	foundDefault := false
 
-	// Check if validValues is sorted in ascending order
+	// Strictly ascending also rules out duplicates. Without the gate, options are compared
+	// as integers, like the release before DRAFractionalCapacityRange. RoundUp(0) gives the
+	// same integer as Value() but does not saturate outside the int64 range.
+	less := func(a, b apiresource.Quantity) bool { return a.Cmp(b) < 0 }
+	orderDetail := "values must be sorted in strictly ascending order"
+	if !utilfeature.DefaultFeatureGate.Enabled(features.DRAFractionalCapacityRange) {
+		less = func(a, b apiresource.Quantity) bool {
+			a.RoundUp(0)
+			b.RoundUp(0)
+			return a.Cmp(b) < 0
+		}
+		orderDetail = "values must be sorted in strictly ascending order when compared as integers"
+	}
 	for i := range len(validValues) - 1 {
-		if validValues[i].Cmp(validValues[i+1]) > 0 {
+		if !less(validValues[i], validValues[i+1]) {
 			allErrs = append(allErrs, field.Invalid(
 				fldPath.Index(i+1),
 				validValues[i+1].String(),
-				"values must be sorted in ascending order"))
+				orderDetail))
 		}
 	}
 
-	// Choose the key function based on whether fractional capacity values are
-	// supported. When DRAFractionalCapacityRange is enabled, use decimal precision;
-	// otherwise, use integer-based keys.
-	quantityKeyFunc := quantityKeyInt
-	if utilfeature.DefaultFeatureGate.Enabled(features.DRAFractionalCapacityRange) {
-		quantityKeyFunc = quantityKeyAsDec
-	}
-
-	allErrs = append(allErrs, validateSet(validValues, resource.CapacityRequestPolicyDiscreteMaxOptions,
+	allErrs = append(allErrs, validateItems(validValues,
 		func(option apiresource.Quantity, fldPath *field.Path) field.ErrorList {
 			var allErrs field.ErrorList
 			if option.Cmp(maxCapacity) > 0 {
@@ -1483,7 +1491,7 @@ func validateRequestPolicyValidValues(defaultValue apiresource.Quantity, maxCapa
 				foundDefault = true
 			}
 			return allErrs
-		}, quantityKeyFunc, fldPath)...)
+		}, fldPath)...)
 	if !foundDefault {
 		allErrs = append(allErrs, field.Invalid(fldPath, defaultValue.String(), "default value is not valid according to the requestPolicy"))
 	}
@@ -1812,20 +1820,6 @@ func validateSet[T any, K comparable](slice []T, maxSize int, validateItem func(
 // stringKey uses the item itself as a key for validateSet.
 func stringKey(item string) string {
 	return item
-}
-
-// quantityKeyAsDec uses the canonical DecimalSI form of the item
-// as a key for validateSet.
-func quantityKeyAsDec(item apiresource.Quantity) string {
-	item.Format = apiresource.DecimalSI
-	number, suffix := item.CanonicalizeBytes(nil)
-	return string(number) + string(suffix)
-}
-
-// quantityKeyInt uses base-10 integer of the item itself
-// as a key for validateSet.
-func quantityKeyInt(item apiresource.Quantity) string {
-	return strconv.FormatInt(item.Value(), 10)
 }
 
 // validateMap validates keys, items and the maximum length of a map.
