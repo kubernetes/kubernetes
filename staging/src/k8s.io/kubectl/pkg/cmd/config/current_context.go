@@ -31,11 +31,13 @@ import (
 // CurrentContextOptions holds the command-line options for 'config current-context' sub command
 type CurrentContextOptions struct {
 	ConfigAccess clientcmd.ConfigAccess
+	Context      string
 }
 
 var (
 	currentContextLong = templates.LongDesc(i18n.T(`
-		Display the current-context.`))
+		Display the current-context. If --context is specified, display the named context
+		without changing the current-context in the kubeconfig file.`))
 
 	currentContextExample = templates.Examples(`
 		# Display the current-context
@@ -52,6 +54,9 @@ func NewCmdConfigCurrentContext(out io.Writer, configAccess clientcmd.ConfigAcce
 		Long:    currentContextLong,
 		Example: currentContextExample,
 		Run: func(cmd *cobra.Command, args []string) {
+			if flag := cmd.Flag(clientcmd.FlagContext); flag != nil {
+				options.Context = flag.Value.String()
+			}
 			cmdutil.CheckErr(RunCurrentContext(out, options))
 		},
 	}
@@ -66,11 +71,17 @@ func RunCurrentContext(out io.Writer, options *CurrentContextOptions) error {
 		return err
 	}
 
-	if config.CurrentContext == "" {
-		err = fmt.Errorf("current-context is not set")
-		return err
+	contextName := config.CurrentContext
+	if options.Context != "" {
+		if _, exists := config.Contexts[options.Context]; !exists {
+			return fmt.Errorf("cannot locate context %s", options.Context)
+		}
+		contextName = options.Context
+	}
+	if contextName == "" {
+		return fmt.Errorf("current-context is not set")
 	}
 
-	fmt.Fprintf(out, "%s\n", config.CurrentContext)
-	return nil
+	_, err = fmt.Fprintf(out, "%s\n", contextName)
+	return err
 }
