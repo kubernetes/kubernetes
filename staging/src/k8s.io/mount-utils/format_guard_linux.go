@@ -162,7 +162,7 @@ func readHead(r io.ReaderAt, size int64) error {
 
 // blkid reopens the path, so check that it still names the same device
 // on both sides of the confirmation probe.
-func (g *formatGuard) confirm() (err error) {
+func (g *formatGuard) confirm(disableReadHead bool) (err error) {
 	if g.original == nil {
 		return fmt.Errorf("cannot format a read-only volume")
 	}
@@ -197,8 +197,10 @@ func (g *formatGuard) confirm() (err error) {
 	if size <= 0 {
 		return fmt.Errorf("device capacity is zero")
 	}
-	if err := readHead(file, size); err != nil {
-		return fmt.Errorf("read device failed: %w", err)
+	if !disableReadHead {
+		if err := readHead(file, size); err != nil {
+			return fmt.Errorf("read device failed: %w", err)
+		}
 	}
 
 	format, err := g.probe()

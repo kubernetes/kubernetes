@@ -663,7 +663,7 @@ func (mounter *SafeFormatAndMount) format(guard *formatGuard, fstype string, arg
 	}
 
 	// The device or its contents may have changed while waiting for a slot.
-	if err := guard.confirm(); err != nil {
+	if err := guard.confirm(mounter.disableReadHead); err != nil {
 		return nil, NewMountError(GetDiskFormatFailed, "cannot confirm %s is unformatted: %v", guard.path, err)
 	}
 	klog.Infof("Disk %q appears to be unformatted, attempting to format as type: %q with options: %v", guard.path, fstype, args)

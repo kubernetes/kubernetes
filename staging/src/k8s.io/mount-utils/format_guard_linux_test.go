@@ -34,16 +34,18 @@ func TestFormatGuard(t *testing.T) {
 	blank := makeFakeOutput("", testexec.FakeExitError{Status: 2})
 	formatted := makeFakeOutput("TYPE=ext4\n", nil)
 	for _, tc := range []struct {
-		name          string
-		readOnly      bool
-		first, second testexec.FakeAction
-		wantFormat    string
-		confirmError  string
+		name            string
+		readOnly        bool
+		disableReadHead bool
+		first, second   testexec.FakeAction
+		wantFormat      string
+		confirmError    string
 	}{
 		{name: "blank", first: blank, second: blank},
 		{name: "read-only", readOnly: true, first: blank, confirmError: "read-only"},
 		{name: "already formatted", first: formatted, wantFormat: "ext4", confirmError: "first blkid probe detected"},
 		{name: "formatted between probes", first: blank, second: formatted, confirmError: "second blkid probe detected"},
+		{name: "formatted between probes with head read disabled", disableReadHead: true, first: blank, second: formatted, confirmError: "second blkid probe detected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "disk")
@@ -60,7 +62,7 @@ func TestFormatGuard(t *testing.T) {
 			require.Equal(t, tc.wantFormat, guard.format)
 			require.Equal(t, 1, exec.CommandCalls)
 
-			err = guard.confirm()
+			err = guard.confirm(tc.disableReadHead)
 			if tc.confirmError != "" {
 				require.ErrorContains(t, err, tc.confirmError)
 			} else {
