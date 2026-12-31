@@ -21,6 +21,8 @@ import (
 	"reflect"
 	"testing"
 
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
+
 	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	apiextensionsv1beta1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1beta1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
@@ -384,5 +386,25 @@ func TestStatusStrategyValidateUpdateForLegacyV1beta1(t *testing.T) {
 		if !tc.isValid && len(errs) == 0 {
 			t.Errorf("%v: unexpected non-error", tc.name)
 		}
+	}
+}
+
+func TestStatusResetFieldsFilter(t *testing.T) {
+	strategy := statusStrategy{customResourceStrategy: customResourceStrategy{
+		kind: schema.GroupVersionKind{Group: "example.test", Version: "v1", Kind: "Example"},
+	}}
+	filter := strategy.GetResetFieldsFilter()["example.test/v1"]
+	if filter == nil {
+		t.Fatal("missing reset fields filter for the resource version")
+	}
+	fields := fieldpath.NewSet(
+		fieldpath.MakePathOrDie("metadata", "labels"),
+		fieldpath.MakePathOrDie("spec", "replicas"),
+		fieldpath.MakePathOrDie("settings"),
+		fieldpath.MakePathOrDie("status", "ready"),
+	)
+	want := fieldpath.NewSet(fieldpath.MakePathOrDie("status", "ready"))
+	if got := filter.Filter(fields); !got.Equals(want) {
+		t.Errorf("status filter = %v, want %v", got, want)
 	}
 }

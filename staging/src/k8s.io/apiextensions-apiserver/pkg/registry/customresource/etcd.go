@@ -78,8 +78,8 @@ func NewStorage(resource schema.GroupResource, singularResource schema.GroupReso
 		statusStore := *store
 		statusStrategy := NewStatusStrategy(strategy)
 		statusStore.UpdateStrategy = statusStrategy
-		statusStore.ResetFieldsStrategy = statusStrategy
-		storage.Status = &StatusREST{store: &statusStore}
+		statusStore.ResetFieldsStrategy = nil
+		storage.Status = &StatusREST{store: &statusStore, resetFieldsFilter: statusStrategy.GetResetFieldsFilter()}
 	}
 
 	if scale := strategy.scale; scale != nil {
@@ -117,7 +117,8 @@ func (r *REST) Categories() []string {
 
 // StatusREST implements the REST endpoint for changing the status of a CustomResource
 type StatusREST struct {
-	store *genericregistry.Store
+	store             *genericregistry.Store
+	resetFieldsFilter map[fieldpath.APIVersion]fieldpath.Filter
 }
 
 var _ = rest.Patcher(&StatusREST{})
@@ -142,9 +143,9 @@ func (r *StatusREST) Update(ctx context.Context, name string, objInfo rest.Updat
 	return r.store.Update(ctx, name, objInfo, createValidation, updateValidation, false, options)
 }
 
-// GetResetFields implements rest.ResetFieldsStrategy
-func (r *StatusREST) GetResetFields() map[fieldpath.APIVersion]*fieldpath.Set {
-	return r.store.GetResetFields()
+// GetResetFieldsFilter implements rest.ResetFieldsFilterStrategy.
+func (r *StatusREST) GetResetFieldsFilter() map[fieldpath.APIVersion]fieldpath.Filter {
+	return r.resetFieldsFilter
 }
 
 type ScaleREST struct {
