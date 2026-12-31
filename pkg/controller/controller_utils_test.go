@@ -283,6 +283,53 @@ func TestControllerExpectationsExpiryUsesInjectedClock(t *testing.T) {
 	assert.True(t, fromGlobal.SatisfiedExpectations(logger, rcKey), "NewControllerExpectations must use ExpectationsClock")
 }
 
+func TestRemainingExpectationDuration(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	e := NewControllerExpectationsWithClock(fakeClock)
+	rc := newReplicationController(1)
+	rcKey, err := KeyFunc(rc)
+	require.NoError(t, err)
+
+	delay, pending := RemainingExpectationDuration(e, rcKey)
+	assert.False(t, pending)
+	assert.Zero(t, delay)
+
+	require.NoError(t, e.SetExpectations(logger, rcKey, 1, 0))
+	delay, pending = RemainingExpectationDuration(e, rcKey)
+	assert.True(t, pending)
+	assert.Equal(t, ExpectationsTimeout+time.Nanosecond, delay)
+
+	fakeClock.Step(2 * time.Minute)
+	delay, pending = RemainingExpectationDuration(e, rcKey)
+	assert.True(t, pending)
+	assert.Equal(t, ExpectationsTimeout-2*time.Minute+time.Nanosecond, delay)
+
+	fakeClock.Step(3 * time.Minute)
+	assert.False(t, e.SatisfiedExpectations(logger, rcKey), "expectations must not expire at exactly ExpectationsTimeout")
+	delay, pending = RemainingExpectationDuration(e, rcKey)
+	assert.True(t, pending)
+	assert.Equal(t, time.Nanosecond, delay)
+
+	fakeClock.Step(time.Nanosecond)
+	assert.True(t, e.SatisfiedExpectations(logger, rcKey), "expectations must expire 1ns past ExpectationsTimeout")
+	delay, pending = RemainingExpectationDuration(e, rcKey)
+	assert.True(t, pending)
+	assert.Zero(t, delay)
+
+	e.CreationObserved(logger, rcKey)
+	delay, pending = RemainingExpectationDuration(e, rcKey)
+	assert.False(t, pending)
+	assert.Zero(t, delay)
+
+	uidExp := NewUIDTrackingControllerExpectations(NewControllerExpectationsWithClock(fakeClock))
+	require.NoError(t, uidExp.SetExpectations(logger, rcKey, 0, 1))
+	fakeClock.Step(time.Minute)
+	delay, pending = uidExp.RemainingExpectationDuration(rcKey)
+	assert.True(t, pending)
+	assert.Equal(t, ExpectationsTimeout-time.Minute+time.Nanosecond, delay)
+}
+
 func TestUIDExpectations(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	uidExp := NewUIDTrackingControllerExpectations(NewControllerExpectations())
