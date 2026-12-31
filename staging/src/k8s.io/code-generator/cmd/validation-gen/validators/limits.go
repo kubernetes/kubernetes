@@ -517,9 +517,9 @@ func (mtv maximumTagValidator) Docs() TagDoc {
 }
 
 var (
-	durationType      = types.Name{Package: "time", Name: "Duration"}
-	quantityType      = types.Name{Package: "k8s.io/apimachinery/pkg/api/resource", Name: "Quantity"}
-	resourceMustParse = types.Name{Package: "k8s.io/apimachinery/pkg/api/resource", Name: "MustParse"}
+	durationType      = util.TypeNameFor[time.Duration]()
+	quantityType      = util.TypeNameFor[resource.Quantity]()
+	resourceMustParse = types.Name{Package: quantityType.Package, Name: "MustParse"}
 )
 
 // parseNumericLimit parses a minimum or maximum payload for the field's type.

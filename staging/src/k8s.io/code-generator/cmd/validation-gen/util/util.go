@@ -19,11 +19,21 @@ package util
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 
 	"k8s.io/gengo/v2/parser/tags"
 	"k8s.io/gengo/v2/types"
 )
+
+// TypeNameFor returns the gengo types.Name for the defined Go type T.
+func TypeNameFor[T any]() types.Name {
+	t := reflect.TypeFor[T]()
+	if t.Name() == "" {
+		panic(fmt.Sprintf("TypeNameFor requires a defined type, got %v", t))
+	}
+	return types.Name{Package: t.PkgPath(), Name: t.Name()}
+}
 
 // GetMemberByJSON returns the child member of the type that has the given JSON
 // name. It returns nil if no such member exists.

@@ -17,8 +17,11 @@ limitations under the License.
 package util
 
 import (
+	"context"
 	"reflect"
+	"sort"
 	"testing"
+	"time"
 
 	"k8s.io/gengo/v2/types"
 )
@@ -937,4 +940,55 @@ func TestParseBool(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTypeNameFor(t *testing.T) {
+	type aliasTime = time.Time
+
+	cases := []struct {
+		name string
+		got  types.Name
+		want types.Name
+	}{{
+		name: "interface",
+		got:  TypeNameFor[context.Context](),
+		want: types.Name{Package: "context", Name: "Context"},
+	}, {
+		name: "defined primitive",
+		got:  TypeNameFor[time.Duration](),
+		want: types.Name{Package: "time", Name: "Duration"},
+	}, {
+		name: "struct",
+		got:  TypeNameFor[time.Time](),
+		want: types.Name{Package: "time", Name: "Time"},
+	}, {
+		name: "defined slice",
+		got:  TypeNameFor[sort.StringSlice](),
+		want: types.Name{Package: "sort", Name: "StringSlice"},
+	}, {
+		name: "type alias",
+		got:  TypeNameFor[aliasTime](),
+		want: types.Name{Package: "time", Name: "Time"},
+	}, {
+		name: "builtin",
+		got:  TypeNameFor[int](),
+		want: types.Name{Package: "", Name: "int"},
+	}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got != tc.want {
+				t.Errorf("got %v, want %v", tc.got, tc.want)
+			}
+		})
+	}
+
+	t.Run("unnamed type panics", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Error("expected panic for unnamed type, got none")
+			}
+		}()
+		_ = TypeNameFor[*time.Time]()
+	})
 }
