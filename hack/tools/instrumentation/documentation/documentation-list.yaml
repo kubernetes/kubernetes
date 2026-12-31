@@ -734,37 +734,6 @@
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
-- name: dek_cache_fill_percent
-  subsystem: envelope_encryption
-  namespace: apiserver
-  help: Percent of the cache slots currently occupied by cached DEKs.
-  type: Gauge
-  stabilityLevel: ALPHA
-  componentEndpoints:
-  - component: kube-apiserver
-    endpoint: /metrics
-- name: dek_cache_inter_arrival_time_seconds
-  subsystem: envelope_encryption
-  namespace: apiserver
-  help: Time (in seconds) of inter arrival of transformation requests.
-  type: Histogram
-  stabilityLevel: ALPHA
-  labels:
-  - transformation_type
-  buckets:
-  - 60
-  - 120
-  - 240
-  - 480
-  - 960
-  - 1920
-  - 3840
-  - 7680
-  - 15360
-  - 30720
-  componentEndpoints:
-  - component: kube-apiserver
-    endpoint: /metrics
 - name: dek_source_cache_size
   subsystem: envelope_encryption
   namespace: apiserver
@@ -7803,6 +7772,37 @@
   help: CEL evaluation time in seconds.
   type: Histogram
   stabilityLevel: BETA
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
+- name: dek_cache_fill_percent
+  subsystem: envelope_encryption
+  namespace: apiserver
+  help: Percent of the cache slots currently occupied by cached DEKs.
+  type: Gauge
+  stabilityLevel: BETA
+  componentEndpoints:
+  - component: kube-apiserver
+    endpoint: /metrics
+- name: dek_cache_inter_arrival_time_seconds
+  subsystem: envelope_encryption
+  namespace: apiserver
+  help: Time (in seconds) of inter arrival of transformation requests.
+  type: Histogram
+  stabilityLevel: BETA
+  labels:
+  - transformation_type
+  buckets:
+  - 60
+  - 120
+  - 240
+  - 480
+  - 960
+  - 1920
+  - 3840
+  - 7680
+  - 15360
+  - 30720
   componentEndpoints:
   - component: kube-apiserver
     endpoint: /metrics
