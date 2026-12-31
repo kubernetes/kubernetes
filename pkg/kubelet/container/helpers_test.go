@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/proto"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -131,19 +132,42 @@ func TestExpandCommandAndArgs(t *testing.T) {
 			expectedCommand: []string{"boo--zoo", "foo", "roo"},
 			expectedArgs:    []string{"foo", "zoo", "boo"},
 		},
+		{
+			name: "invalid UTF-8 bytes replaced one by one",
+			container: &v1.Container{
+				Command: []string{"foo", "--password=$(VAR_TEST)"},
+				Args:    []string{"$(VAR_TEST)", "$(VAR_TEST2)"},
+			},
+			envs: []EnvVar{
+				{
+					Name:  "VAR_TEST",
+					Value: "p\xe4\xdfword",
+				},
+				{
+					Name:  "VAR_TEST2",
+					Value: "pässword \uFFFD",
+				},
+			},
+			expectedCommand: []string{"foo", "--password=p\uFFFD\uFFFDword"},
+			expectedArgs:    []string{"p\uFFFD\uFFFDword", "pässword \uFFFD"},
+		},
 	}
 
 	for _, tc := range cases {
 		actualCommand, actualArgs := ExpandContainerCommandAndArgs(tc.container, tc.envs)
 
 		if e, a := tc.expectedCommand, actualCommand; !reflect.DeepEqual(e, a) {
-			t.Errorf("%v: unexpected command; expected %v, got %v", tc.name, e, a)
+			t.Errorf("%v: unexpected command; expected %q, got %q", tc.name, e, a)
 		}
 
 		if e, a := tc.expectedArgs, actualArgs; !reflect.DeepEqual(e, a) {
-			t.Errorf("%v: unexpected args; expected %v, got %v", tc.name, e, a)
+			t.Errorf("%v: unexpected args; expected %q, got %q", tc.name, e, a)
 		}
 
+		// The kubelet can't send a CRI request with a string that isn't valid UTF-8.
+		if _, err := proto.Marshal(&runtimeapi.ContainerConfig{Command: actualCommand, Args: actualArgs}); err != nil {
+			t.Errorf("%v: failed to marshal the CRI container config: %v", tc.name, err)
+		}
 	}
 }
 
