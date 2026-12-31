@@ -4835,6 +4835,9 @@ type PodSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:listType=map
+	// +k8s:alpha(since: "1.39")=+k8s:listMapKey=name
 	SchedulingGates []PodSchedulingGate `json:"schedulingGates,omitempty" patchStrategy:"merge" patchMergeKey:"name" protobuf:"bytes,38,opt,name=schedulingGates"`
 	// resourceClaims defines which ResourceClaims must be allocated
 	// and reserved before the Pod is allowed to start. The resources
@@ -5077,6 +5080,8 @@ type PodOS struct {
 type PodSchedulingGate struct {
 	// name of the scheduling gate.
 	// Each scheduling gate must have a unique name field.
+	// +k8s:alpha(since: "1.39")=+k8s:required
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-label-key
 	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
 }
 

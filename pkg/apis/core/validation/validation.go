@@ -4398,9 +4398,14 @@ func validateSchedulingGates(schedulingGates []core.PodSchedulingGate, fldPath *
 	// There should be no duplicates in the list of scheduling gates.
 	seen := sets.Set[string]{}
 	for i, schedulingGate := range schedulingGates {
-		allErrs = append(allErrs, ValidateQualifiedName(schedulingGate.Name, fldPath.Index(i))...)
+		namePath := fldPath.Index(i).Child("name")
+		if len(schedulingGate.Name) == 0 {
+			allErrs = append(allErrs, field.Required(namePath, "").MarkCoveredByDeclarative())
+		} else {
+			allErrs = append(allErrs, ValidateQualifiedName(schedulingGate.Name, namePath).WithOrigin("format=k8s-label-key").MarkCoveredByDeclarative()...)
+		}
 		if seen.Has(schedulingGate.Name) {
-			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i), schedulingGate.Name))
+			allErrs = append(allErrs, field.Duplicate(fldPath.Index(i), schedulingGate.Name).MarkCoveredByDeclarative())
 		}
 		seen.Insert(schedulingGate.Name)
 	}

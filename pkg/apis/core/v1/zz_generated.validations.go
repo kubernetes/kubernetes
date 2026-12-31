@@ -1280,6 +1280,47 @@ func Validate_PodNetwork(
 	return errs
 }
 
+// Validate_PodSchedulingGate validates an instance of PodSchedulingGate according
+// to declarative validation rules in the API schema.
+func Validate_PodSchedulingGate(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodSchedulingGate) (errs field.ErrorList) {
+
+	{ // field corev1.PodSchedulingGate.Name
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.LabelKey(ctx, op, fldPath, obj, oldObj).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSchedulingGate) *string {
+				return &oldObj.Name
+			})
+		errs = append(errs, fn(fldPath.Child("name"), &obj.Name, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_PodSecurityContext validates an instance of PodSecurityContext according
 // to declarative validation rules in the API schema.
 func Validate_PodSecurityContext(
@@ -1582,7 +1623,45 @@ func Validate_PodSpec(
 	// field corev1.PodSpec.SetHostnameAsFQDN has no validation
 	// field corev1.PodSpec.OS has no validation
 	// field corev1.PodSpec.HostUsers has no validation
-	// field corev1.PodSpec.SchedulingGates has no validation
+
+	{ // field corev1.PodSpec.SchedulingGates
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.PodSchedulingGate,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// lists with map semantics require unique keys
+			if e := validate.ValSliceUnique(ctx, op, fldPath, obj, oldObj,
+				func(a *corev1.PodSchedulingGate, b *corev1.PodSchedulingGate) bool { return a.Name == b.Name }).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj,
+				func(a *corev1.PodSchedulingGate, b *corev1.PodSchedulingGate) bool { return a.Name == b.Name }, validate.DirectEqual, Validate_PodSchedulingGate); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) []corev1.PodSchedulingGate {
+				return oldObj.SchedulingGates
+			})
+		errs = append(errs, fn(fldPath.Child("schedulingGates"), obj.SchedulingGates, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.ResourceClaims has no validation
 	// field corev1.PodSpec.Resources has no validation
 	// field corev1.PodSpec.HostnameOverride has no validation

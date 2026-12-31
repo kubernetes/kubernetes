@@ -164,6 +164,13 @@ func init() {
 			"spec.template.spec.restartPolicy": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.template.spec.schedulingGates[*]": {
+				{ErrorType: "FieldValueDuplicate"},
+			},
+			"spec.template.spec.schedulingGates[*].name": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.template.spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},

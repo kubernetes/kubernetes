@@ -4557,6 +4557,8 @@ message PodResourceClaimStatus {
 message PodSchedulingGate {
   // name of the scheduling gate.
   // Each scheduling gate must have a unique name field.
+  // +k8s:alpha(since: "1.39")=+k8s:required
+  // +k8s:alpha(since: "1.39")=+k8s:format=k8s-label-key
   optional string name = 1;
 }
 
@@ -5054,6 +5056,9 @@ message PodSpec {
   // +listType=map
   // +listMapKey=name
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
+  // +k8s:alpha(since: "1.39")=+k8s:listType=map
+  // +k8s:alpha(since: "1.39")=+k8s:listMapKey=name
   repeated PodSchedulingGate schedulingGates = 38;
 
   // resourceClaims defines which ResourceClaims must be allocated
