@@ -554,6 +554,26 @@ func TestValidateJobCreate(t *testing.T) {
 			},
 			opts: JobValidationOptions{RequirePrefixedLabels: true},
 		},
+		// An Indexed Job with a successPolicy and no completions reports only
+		// the missing completions, and does not panic.
+		`spec.completions: Required value`: {
+			job: batch.Job{
+				ObjectMeta: validJobObjectMeta,
+				Spec: batch.JobSpec{
+					Selector:       validGeneratedSelector,
+					CompletionMode: ptr.To(batch.IndexedCompletion),
+					Parallelism:    ptr.To[int32](2),
+					Template:       validPodTemplateSpecForGeneratedRestartPolicyNever,
+					SuccessPolicy: &batch.SuccessPolicy{
+						Rules: []batch.SuccessPolicyRule{
+							{SucceededIndexes: ptr.To("0")},
+							{SucceededCount: ptr.To[int32](1)},
+						},
+					},
+				},
+			},
+			opts: JobValidationOptions{RequirePrefixedLabels: true},
+		},
 		`spec.successPolicy.rules[0].succeededCount: Invalid value: 6: must be less than or equal to 5 (the number of specified completions)`: {
 			job: batch.Job{
 				ObjectMeta: validJobObjectMeta,
@@ -2272,6 +2292,28 @@ func TestValidateJobUpdate(t *testing.T) {
 			update: func(job *batch.Job) {
 				job.Spec.Completions = nil
 				job.Spec.Parallelism = ptr.To[int32](3)
+			},
+			err: &field.Error{
+				Type:  field.ErrorTypeRequired,
+				Field: "spec.completions",
+			},
+		},
+		"indexed job with successPolicy and completions set updated to nil does not panic": {
+			old: batch.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: metav1.NamespaceDefault},
+				Spec: batch.JobSpec{
+					Selector:       validGeneratedSelector,
+					Template:       validPodTemplateSpecForGeneratedRestartPolicyNever,
+					Completions:    ptr.To[int32](2),
+					Parallelism:    ptr.To[int32](2),
+					CompletionMode: ptr.To(batch.IndexedCompletion),
+					SuccessPolicy: &batch.SuccessPolicy{
+						Rules: []batch.SuccessPolicyRule{{SucceededIndexes: ptr.To("0-1"), SucceededCount: ptr.To[int32](1)}},
+					},
+				},
+			},
+			update: func(job *batch.Job) {
+				job.Spec.Completions = nil
 			},
 			err: &field.Error{
 				Type:  field.ErrorTypeRequired,
