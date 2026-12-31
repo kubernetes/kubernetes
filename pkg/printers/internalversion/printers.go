@@ -1163,6 +1163,18 @@ func hasJobCondition(conditions []batch.JobCondition, conditionType batch.JobCon
 	return false
 }
 
+// getFirstJobCondition returns the first condition of the given type, or nil.
+// The job controller keeps at most one condition per type, so the first match
+// is the only one.
+func getFirstJobCondition(conditions []batch.JobCondition, conditionType batch.JobConditionType) *batch.JobCondition {
+	for i := range conditions {
+		if conditions[i].Type == conditionType {
+			return &conditions[i]
+		}
+	}
+	return nil
+}
+
 func printPodTemplate(obj *api.PodTemplate, options printers.GenerateOptions) ([]metav1.TableRow, error) {
 	row := metav1.TableRow{
 		Object: runtime.RawExtension{Object: obj},
@@ -1302,8 +1314,13 @@ func printJob(obj *batch.Job, options printers.GenerateOptions) ([]metav1.TableR
 		}
 	}
 	var jobDuration string
+	failed := getFirstJobCondition(obj.Status.Conditions, batch.JobFailed)
 	switch {
 	case obj.Status.StartTime == nil:
+	case obj.Status.CompletionTime == nil && failed != nil && failed.Status == api.ConditionTrue && !failed.LastTransitionTime.IsZero():
+		// CompletionTime is only set when a Job succeeds, so for a failed Job
+		// stop counting when the Failed condition was added.
+		jobDuration = duration.HumanDuration(failed.LastTransitionTime.Sub(obj.Status.StartTime.Time))
 	case obj.Status.CompletionTime == nil:
 		jobDuration = duration.HumanDuration(time.Since(obj.Status.StartTime.Time))
 	default:
