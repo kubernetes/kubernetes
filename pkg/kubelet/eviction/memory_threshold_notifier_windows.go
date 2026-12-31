@@ -21,6 +21,7 @@ package eviction
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -31,40 +32,96 @@ import (
 )
 
 type windowsMemoryThresholdNotifier struct {
-	threshold evictionapi.Threshold
-	events    chan struct{}
-	handler   func(string)
+	threshold       evictionapi.Threshold
+	events          chan struct{}
+	handler         func(string)
+	refreshInterval time.Duration
+	getPerfInfo     func() (*winstats.PerformanceInformation, error)
 }
 
 var _ ThresholdNotifier = &windowsMemoryThresholdNotifier{}
 
 func NewMemoryThresholdNotifier(logger klog.Logger, threshold evictionapi.Threshold, cgroupRoot string, factory NotifierFactory, handler func(string)) (ThresholdNotifier, error) {
 	logger.Info("Eviction manager: creating new WindowsMemoryThresholdNotifier")
+	return newWindowsMemoryThresholdNotifier(threshold, handler, notifierRefreshInterval, winstats.GetPerformanceInfo), nil
+}
+
+func newWindowsMemoryThresholdNotifier(
+	threshold evictionapi.Threshold,
+	handler func(string),
+	refreshInterval time.Duration,
+	getPerfInfo func() (*winstats.PerformanceInformation, error),
+) *windowsMemoryThresholdNotifier {
 	return &windowsMemoryThresholdNotifier{
-		threshold: threshold,
-		events:    make(chan struct{}),
-		handler:   handler,
-	}, nil
+		threshold:       threshold,
+		events:          make(chan struct{}),
+		handler:         handler,
+		refreshInterval: refreshInterval,
+		getPerfInfo:     getPerfInfo,
+	}
 }
 
 func (m *windowsMemoryThresholdNotifier) Start(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	logger.Info("Eviction manager: starting windowsMemoryThresholdNotifier", "notifier", m.Description())
+
+	refreshInterval := m.refreshInterval
+	if refreshInterval <= 0 {
+		refreshInterval = notifierRefreshInterval
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		for true {
-			time.Sleep(notifierRefreshInterval)
-			m.checkMemoryUsage(logger)
+		defer wg.Done()
+		ticker := time.NewTicker(refreshInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.checkMemoryUsage(ctx, logger)
+			}
 		}
 	}()
+	defer wg.Wait()
 
-	for range m.events {
-		m.handler(fmt.Sprintf("eviction manager: %s crossed", m.Description()))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.events:
+			m.handler(fmt.Sprintf("eviction manager: %s crossed", m.Description()))
+		}
 	}
 }
 
-func (m *windowsMemoryThresholdNotifier) checkMemoryUsage(logger klog.Logger) {
+func (m *windowsMemoryThresholdNotifier) checkMemoryUsage(ctx context.Context, logger klog.Logger) {
+	select {
+	case <-ctx.Done():
+		return
+	default:
+	}
+
+	getPerfInfo := m.getPerfInfo
+	if getPerfInfo == nil {
+		getPerfInfo = winstats.GetPerformanceInfo
+	}
+
 	// Get global commit limit
-	perfInfo, err := winstats.GetPerformanceInfo()
+	perfInfo, err := getPerfInfo()
 	if err != nil {
 		logger.Error(err, "Eviction manager: error getting global memory status for node")
 		return
@@ -75,10 +132,16 @@ func (m *windowsMemoryThresholdNotifier) checkMemoryUsage(logger klog.Logger) {
 	evictionThresholdQuantity := evictionapi.GetThresholdQuantity(m.threshold.Value, capacity)
 
 	commitTotalBytes := perfInfo.CommitTotalPages * perfInfo.PageSize
-	commitAvailableBytes := commitLimitBytes - commitTotalBytes
+	var commitAvailableBytes uint64
+	if commitLimitBytes > commitTotalBytes {
+		commitAvailableBytes = commitLimitBytes - commitTotalBytes
+	}
 
 	if commitAvailableBytes <= uint64(evictionThresholdQuantity.Value()) {
-		m.events <- struct{}{}
+		select {
+		case m.events <- struct{}{}:
+		case <-ctx.Done():
+		}
 	}
 }
 
