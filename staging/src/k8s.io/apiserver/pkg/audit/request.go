@@ -174,7 +174,19 @@ func LogResponseObject(ctx context.Context, obj runtime.Object, gv schema.GroupV
 	status, _ := obj.(*metav1.Status)
 	if ac.GetEventLevel().Less(auditinternal.LevelMetadata) {
 		return
-	} else if ac.GetEventLevel().Less(auditinternal.LevelRequestResponse) {
+	}
+
+	// An object that is created with generateName is named by the storage. The name is neither
+	// part of the request URL nor of the request object, so it is taken from the response.
+	if objMeta, err := meta.Accessor(obj); err == nil && len(objMeta.GetName()) > 0 {
+		ac.visitEvent(func(ae *auditinternal.Event) {
+			if ae.ObjectRef != nil && len(ae.ObjectRef.Name) == 0 {
+				ae.ObjectRef.Name = objMeta.GetName()
+			}
+		})
+	}
+
+	if ac.GetEventLevel().Less(auditinternal.LevelRequestResponse) {
 		ac.LogResponseObject(status, nil)
 		return
 	}

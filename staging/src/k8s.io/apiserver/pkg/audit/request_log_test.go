@@ -19,6 +19,7 @@ package audit
 import (
 	"context"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -309,6 +310,92 @@ func TestLogResponseObjectLevelCheck(t *testing.T) {
 				}
 			} else if event.ResponseStatus != nil {
 				t.Error("Expected ResponseStatus to be nil")
+			}
+		})
+	}
+}
+
+func TestLogResponseObjectObjectRefName(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod-x7k2p", Namespace: "test-namespace"}}
+
+	testCases := []struct {
+		name string
+		// objectRef is the object reference as it is known from the request
+		objectRef         *auditinternal.ObjectReference
+		level             auditinternal.Level
+		obj               runtime.Object
+		expectedObjectRef *auditinternal.ObjectReference
+	}{
+		{
+			name:              "Metadata level should take the name the request did not carry from the response",
+			objectRef:         &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+			level:             auditinternal.LevelMetadata,
+			obj:               pod,
+			expectedObjectRef: &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", Name: "test-pod-x7k2p", APIVersion: "v1"},
+		},
+		{
+			name:              "RequestResponse level should take the name the request did not carry from the response",
+			objectRef:         &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+			level:             auditinternal.LevelRequestResponse,
+			obj:               pod,
+			expectedObjectRef: &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", Name: "test-pod-x7k2p", APIVersion: "v1"},
+		},
+		{
+			name:              "None level should not take the name from the response",
+			objectRef:         &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+			level:             auditinternal.LevelNone,
+			obj:               pod,
+			expectedObjectRef: &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+		},
+		{
+			name:              "name of the request should not be replaced with the name of the response",
+			objectRef:         &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", Name: "test-pod", APIVersion: "v1"},
+			level:             auditinternal.LevelMetadata,
+			obj:               pod,
+			expectedObjectRef: &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", Name: "test-pod", APIVersion: "v1"},
+		},
+		{
+			name:              "Status response should not name the object",
+			objectRef:         &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+			level:             auditinternal.LevelMetadata,
+			obj:               &metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: 403},
+			expectedObjectRef: &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+		},
+		{
+			name:              "list response should not name the object",
+			objectRef:         &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+			level:             auditinternal.LevelMetadata,
+			obj:               &corev1.PodList{Items: []corev1.Pod{*pod}},
+			expectedObjectRef: &auditinternal.ObjectReference{Resource: "pods", Namespace: "test-namespace", APIVersion: "v1"},
+		},
+		{
+			name:  "request without object reference should not get one from the response",
+			level: auditinternal.LevelMetadata,
+			obj:   pod,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithAuditContext(context.Background())
+			ac := AuditContextFrom(ctx)
+
+			captureSink := &capturingAuditSink{}
+			if err := ac.Init(RequestAuditConfig{Level: tc.level}, captureSink); err != nil {
+				t.Fatalf("Failed to initialize audit context: %v", err)
+			}
+			ac.visitEvent(func(ae *auditinternal.Event) {
+				ae.ObjectRef = tc.objectRef.DeepCopy()
+			})
+
+			LogResponseObject(ctx, tc.obj, schema.GroupVersion{Group: "", Version: "v1"}, &mockNegotiatedSerializer{})
+			ac.ProcessEventStage(ctx, auditinternal.StageResponseComplete)
+
+			if len(captureSink.events) != 1 {
+				t.Fatalf("Expected one audit event to be captured, got %d", len(captureSink.events))
+			}
+			if objectRef := captureSink.events[0].ObjectRef; !reflect.DeepEqual(objectRef, tc.expectedObjectRef) {
+				t.Errorf("Expected ObjectRef to be %+v, got %+v", tc.expectedObjectRef, objectRef)
 			}
 		})
 	}

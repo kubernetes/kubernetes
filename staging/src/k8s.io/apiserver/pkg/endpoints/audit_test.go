@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/apitesting"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -367,6 +369,80 @@ func TestAudit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAuditGeneratedName checks that the audit event of a create request names the created object when the
+// storage generates the name, i.e. when neither the request URL nor the request object carry it.
+func TestAuditGeneratedName(t *testing.T) {
+	ctx := t.Context()
+	generatedName := "generated-x7k2p"
+	storage := &SimpleRESTStorage{
+		injectedFunction: func(obj runtime.Object) (runtime.Object, error) {
+			metadata, err := meta.Accessor(obj)
+			if err != nil {
+				return nil, err
+			}
+			metadata.SetName(generatedName)
+			return obj, nil
+		},
+	}
+	sink := &fakeAuditSink{}
+	handler := handleInternal(map[string]rest.Storage{"simple": storage}, admissionControl, sink)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := http.Client{Timeout: 2 * time.Second}
+
+	simple := &genericapitesting.Simple{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "generated-"},
+		Other:      "foo",
+	}
+	data, err := runtime.Encode(testCodec, simple)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, request.MethodPost, server.URL+"/"+prefix+"/"+testGroupVersion.Group+"/"+testGroupVersion.Version+"/namespaces/default/simple", bytes.NewBuffer(data))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer apitesting.Close(t, response.Body)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("expected http code %d, got %#v", http.StatusCreated, response)
+	}
+
+	expected := []struct {
+		stage auditinternal.Stage
+		name  string
+	}{
+		// the name is not known before the storage has generated it
+		{stage: auditinternal.StageRequestReceived, name: ""},
+		{stage: auditinternal.StageResponseComplete, name: generatedName},
+	}
+
+	var events []*auditinternal.Event
+	err = wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, testTimeout(t), true, func(ctx context.Context) (bool, error) {
+		events = sink.Events()
+		return len(events) >= len(expected), nil
+	})
+	if err != nil {
+		t.Fatalf("timeout waiting for events")
+	}
+	if len(events) != len(expected) {
+		t.Fatalf("expected %d audit events, got %d", len(expected), len(events))
+	}
+	for i := range expected {
+		if events[i].Stage != expected[i].stage {
+			t.Errorf("[%d] expected stage %q, got %q", i, expected[i].stage, events[i].Stage)
+		}
+		if events[i].ObjectRef == nil {
+			t.Errorf("[%d] expected non-nil ObjectRef", i)
+		} else if events[i].ObjectRef.Name != expected[i].name {
+			t.Errorf("[%d] expected ObjectRef.Name %q, got %q", i, expected[i].name, events[i].ObjectRef.Name)
+		}
 	}
 }
 
