@@ -81,6 +81,8 @@ func TestSnapshotListPrefix(t *testing.T) {
 		continueKey string
 		expectKeys  []string
 	}{
+		{name: "all keys", expectKeys: []string{"/pods/ns1/a", "/pods/ns1/b", "/pods/ns1/c", "/pods/ns2/d"}},
+		{name: "all keys with continuation", continueKey: "/pods/ns1/c", expectKeys: []string{"/pods/ns1/c", "/pods/ns2/d"}},
 		{name: "whole range", prefix: "/pods/", expectKeys: []string{"/pods/ns1/a", "/pods/ns1/b", "/pods/ns1/c", "/pods/ns2/d"}},
 		{name: "namespace prefix", prefix: "/pods/ns1/", expectKeys: []string{"/pods/ns1/a", "/pods/ns1/b", "/pods/ns1/c"}},
 		{name: "continue token", prefix: "/pods/ns1/", continueKey: "/pods/ns1/a\x00", expectKeys: []string{"/pods/ns1/b", "/pods/ns1/c"}},
