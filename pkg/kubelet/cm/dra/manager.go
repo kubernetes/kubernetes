@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -514,7 +515,11 @@ func truncateHealthMessage(message string) string {
 	if len(message) <= v1.ResourceHealthMessageMaxLength {
 		return message
 	}
-	return message[:v1.ResourceHealthMessageMaxLength-3] + "..."
+	n := v1.ResourceHealthMessageMaxLength - 3
+	for n > 0 && !utf8.RuneStart(message[n]) {
+		n--
+	}
+	return message[:n] + "..."
 }
 
 // GetResources gets a ContainerInfo object from the claimInfo cache.
