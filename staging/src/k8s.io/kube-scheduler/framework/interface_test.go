@@ -240,6 +240,18 @@ func TestIsStatusEqual(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "nil and empty reasons should not be equal",
+			x:    NewStatus(Unschedulable),
+			y:    NewStatus(Unschedulable, []string{}...),
+			want: false,
+		},
+		{
+			name: "statuses from different plugins should not be equal",
+			x:    NewStatus(Unschedulable, "reason").WithPlugin("a"),
+			y:    NewStatus(Unschedulable, "reason").WithPlugin("b"),
+			want: false,
+		},
+		{
 			name: "wrap error status should be equal with original one",
 			x:    statusWithErr,
 			y:    AsStatus(fmt.Errorf("error: %w", statusWithErr.AsError())),
@@ -255,7 +267,10 @@ func TestIsStatusEqual(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := tt.x.Equal(tt.y); got != tt.want {
-				t.Errorf("cmp.Equal() = %v, want %v", got, tt.want)
+				t.Errorf("x.Equal(y) = %v, want %v", got, tt.want)
+			}
+			if got := tt.y.Equal(tt.x); got != tt.want {
+				t.Errorf("y.Equal(x) = %v, want %v", got, tt.want)
 			}
 		})
 	}
