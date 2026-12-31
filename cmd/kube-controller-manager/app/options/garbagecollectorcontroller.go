@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	garbagecollectorconfig "k8s.io/kubernetes/pkg/controller/garbagecollector/config"
@@ -57,5 +58,8 @@ func (o *GarbageCollectorControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentGCSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-gc-syncs must be greater than 0, but got %d", o.ConcurrentGCSyncs))
+	}
 	return errs
 }

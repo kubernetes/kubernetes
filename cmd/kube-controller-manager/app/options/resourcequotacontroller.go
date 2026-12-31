@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"fmt"
 	"github.com/spf13/pflag"
 
 	resourcequotaconfig "k8s.io/kubernetes/pkg/controller/resourcequota/config"
@@ -56,5 +57,8 @@ func (o *ResourceQuotaControllerOptions) Validate() []error {
 	}
 
 	errs := []error{}
+	if o.ConcurrentResourceQuotaSyncs < 1 {
+		errs = append(errs, fmt.Errorf("concurrent-resource-quota-syncs must be greater than 0, but got %d", o.ConcurrentResourceQuotaSyncs))
+	}
 	return errs
 }
