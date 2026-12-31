@@ -22,14 +22,17 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	mrand "math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -199,6 +202,156 @@ func TestWebSocketClient_DifferentBufferSizes(t *testing.T) {
 			t.Errorf("unexpected data received: %d sent: %d", len(data), len(randomData))
 		}
 	}
+}
+
+func TestWebSocketClient_InitialSetReadDeadlineError(t *testing.T) {
+	injected := errors.New("injected SetReadDeadline failure")
+	err := runReadDeadlineRepro(t, func(c net.Conn) net.Conn {
+		return &setReadDeadlineErrConn{Conn: c, err: injected}
+	})
+	if err == nil {
+		t.Fatalf("expected StreamWithContext to return an error, got nil")
+	}
+	t.Logf("StreamWithContext returned: %v", err)
+}
+
+func TestWebSocketClient_PipeTransportPeerClosedBeforeReadLoop(t *testing.T) {
+	err := runReadDeadlineRepro(t, newStoreAndForwardPipe)
+	t.Logf("StreamWithContext returned: %v", err)
+}
+
+func runReadDeadlineRepro(t *testing.T, wrap func(net.Conn) net.Conn) error {
+	server := readDeadlineReproServer(t)
+	rt := &readDeadlineReproTransport{wrap: wrap}
+	exec := &wsStreamExecutor{
+		transport:         rt,
+		upgrader:          rt,
+		method:            "GET",
+		url:               server.URL + "?stdout=true&stderr=true",
+		protocols:         []string{remotecommand.StreamProtocolV5Name},
+		heartbeatPeriod:   pingPeriod,
+		heartbeatDeadline: pingReadDeadline,
+	}
+
+	var stdout, stderr bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- exec.StreamWithContext(context.Background(), StreamOptions{
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("StreamWithContext did not return within %v; goroutineleak profile:\n\n%s",
+			10*time.Second, goroutineLeakProfile(t))
+		return nil
+	}
+}
+
+func readDeadlineReproServer(t *testing.T) *httptest.Server {
+	upgrader := gwebsocket.Upgrader{
+		CheckOrigin:  func(r *http.Request) bool { return true },
+		Subprotocols: []string{remotecommand.StreamProtocolV5Name},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conn, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			t.Errorf("unable to upgrade: %v", err)
+			return
+		}
+		defer conn.Close() //nolint:errcheck
+		_ = conn.WriteMessage(gwebsocket.BinaryMessage, append([]byte{remotecommand.StreamStdErr}, "hello\n"...))
+		_ = conn.WriteMessage(gwebsocket.BinaryMessage, append([]byte{remotecommand.StreamErr}, `{"metadata":{},"status":"Success"}`...))
+		_ = conn.WriteControl(gwebsocket.CloseMessage,
+			gwebsocket.FormatCloseMessage(gwebsocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+type readDeadlineReproTransport struct {
+	wrap func(net.Conn) net.Conn
+	conn *gwebsocket.Conn
+}
+
+func (rt *readDeadlineReproTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	dialer := gwebsocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return rt.wrap(c), nil
+		},
+		Subprotocols:    req.Header[wsstream.WebSocketProtocolHeader],
+		ReadBufferSize:  rt.DataBufferSize() + 1024,
+		WriteBufferSize: rt.DataBufferSize() + 1024,
+	}
+	u := *req.URL
+	u.Scheme = "ws"
+	conn, resp, err := dialer.DialContext(req.Context(), u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	rt.conn = conn
+	return resp, nil
+}
+
+func (rt *readDeadlineReproTransport) DataBufferSize() int          { return 32 * 1024 }
+func (rt *readDeadlineReproTransport) Connection() *gwebsocket.Conn { return rt.conn }
+
+type setReadDeadlineErrConn struct {
+	net.Conn
+	err error
+}
+
+func (c *setReadDeadlineErrConn) SetReadDeadline(time.Time) error { return c.err }
+
+type storeAndForwardPipe struct {
+	net.Conn
+	peerClosed chan struct{}
+	once       sync.Once
+}
+
+func newStoreAndForwardPipe(tcp net.Conn) net.Conn {
+	local, remote := net.Pipe()
+	p := &storeAndForwardPipe{Conn: local, peerClosed: make(chan struct{})}
+	go func() { _, _ = io.Copy(tcp, remote) }() // client -> server
+	go func() {
+		data, _ := io.ReadAll(tcp)
+		_, _ = remote.Write(data)
+		_ = remote.Close()
+		_ = tcp.Close()
+		close(p.peerClosed)
+	}()
+	return p
+}
+
+func (p *storeAndForwardPipe) SetReadDeadline(t time.Time) error {
+	p.once.Do(func() {
+		select {
+		case <-p.peerClosed:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return p.Conn.SetReadDeadline(t)
+}
+
+func goroutineLeakProfile(t *testing.T) string {
+	t.Helper()
+	p := pprof.Lookup("goroutineleak")
+	if p == nil {
+		return "(goroutineleak profile unavailable: needs Go 1.27+, or Go 1.26 with GOEXPERIMENT=goroutineleakprofile)"
+	}
+	var buf bytes.Buffer
+	if err := p.WriteTo(&buf, 1); err != nil {
+		return fmt.Sprintf("(writing goroutineleak profile: %v)", err)
+	}
+	return buf.String()
 }
 
 // TestWebSocketClient_LoopbackStdinAsPipe uses a pipe to send random data on the STDIN
