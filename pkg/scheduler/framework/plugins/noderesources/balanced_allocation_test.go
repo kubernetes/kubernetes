@@ -279,7 +279,7 @@ func testNodeResourcesBalancedAllocation(tCtx ktesting.TContext) {
 				{Name: extendedResourceName, Weight: 1},
 			}},
 			draObjects: []apiruntime.Object{
-				deviceClassWithExtendResourceName,
+				deviceClassWithSelector(`device.driver == "test-driver"`),
 				st.MakeResourceSlice("node1", "test-driver").Device("device-1").Device("device-2").Device("device-3").Device("device-4").Device("device-5").Device("device-6").Device("device-7").Device("device-8").Obj(),
 			},
 			runPreScore: true,
@@ -323,7 +323,7 @@ func testNodeResourcesBalancedAllocation(tCtx ktesting.TContext) {
 			}
 			featuregatetesting.SetFeatureGateDuringTest(tCtx, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, test.draObjects != nil)
 			snapshot := cache.NewSnapshot(test.existingPods, test.nodes)
-			fh, _ := runtime.NewFramework(tCtx, nil, nil, runtime.WithSnapshotSharedLister(snapshot))
+			fh, _ := runtime.NewFramework(tCtx, nil, nil, runtime.WithSnapshotSharedLister(snapshot), withTestInformerFactory())
 			tCtx.Cleanup(func() {
 				runtime.WaitForShutdown(fh)
 			})
@@ -550,7 +550,7 @@ func testBalancedAllocationSignPod(tCtx ktesting.TContext) {
 
 	for name, test := range tests {
 		tCtx.SyncTest(name, func(tCtx ktesting.TContext) {
-			runOpts := []runtime.Option{}
+			runOpts := []runtime.Option{withTestInformerFactory()}
 			var testDRAManager *dynamicresources.DefaultDRAManager
 			if !test.disableDRAExtendedResource {
 				testDRAManager = newTestDRAManager(tCtx, deviceClassWithExtendResourceName)

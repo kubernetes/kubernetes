@@ -33,6 +33,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -71,6 +73,10 @@ var (
 
 var clusterEventCmpOpts = []cmp.Option{
 	cmpopts.EquateComparable(fwk.ClusterEvent{}),
+}
+
+func withTestInformerFactory() runtime.Option {
+	return runtime.WithInformerFactory(informers.NewSharedInformerFactory(fake.NewClientset(), 0))
 }
 
 func makeResources(milliCPU, memory, pods, extendedA, storage, hugePageA int64) v1.ResourceList {
@@ -752,7 +758,7 @@ func testEnoughRequests(tCtx ktesting.TContext) {
 				test.args.ScoringStrategy = defaultScoringStrategy
 			}
 
-			runOpts := []runtime.Option{}
+			runOpts := []runtime.Option{withTestInformerFactory()}
 			var testDRAManager *dynamicresources.DefaultDRAManager
 			if !test.nilDRAManager && test.draExtendedResourceEnabled {
 				testDRAManager = newTestDRAManager(tCtx, deviceClassWithExtendResourceName)
@@ -1296,7 +1302,7 @@ func testFitScore(tCtx ktesting.TContext) {
 			featuregatetesting.SetFeatureGateDuringTest(tCtx, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, test.draObjects != nil)
 			state := framework.NewCycleState()
 			snapshot := cache.NewSnapshot(test.existingPods, test.nodes)
-			fh, _ := runtime.NewFramework(tCtx, nil, nil, runtime.WithSnapshotSharedLister(snapshot))
+			fh, _ := runtime.NewFramework(tCtx, nil, nil, runtime.WithSnapshotSharedLister(snapshot), withTestInformerFactory())
 			tCtx.Cleanup(func() {
 				runtime.WaitForShutdown(fh)
 			})
@@ -2552,7 +2558,7 @@ func testFitSignPod(tCtx ktesting.TContext) {
 
 	for name, test := range tests {
 		tCtx.SyncTest(name, func(tCtx ktesting.TContext) {
-			runOpts := []runtime.Option{}
+			runOpts := []runtime.Option{withTestInformerFactory()}
 			var testDRAManager *dynamicresources.DefaultDRAManager
 			if !test.disableDRAExtendedResource {
 				testDRAManager = newTestDRAManager(tCtx, deviceClassWithExtendResourceName)

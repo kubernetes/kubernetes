@@ -29,6 +29,8 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	componentmetrics "k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/testutil"
@@ -116,6 +118,7 @@ func newPodGroupBatchHarness(t *testing.T, testRegistry componentmetrics.KubeReg
 	const profileName = "test-scheduler"
 	queue := internalqueue.NewTestQueue(ctx, nil)
 	schedFwk, err := tf.NewFramework(ctx, registrations, profileName,
+		frameworkruntime.WithInformerFactory(informers.NewSharedInformerFactory(fake.NewClientset(), 0)),
 		frameworkruntime.WithSnapshotSharedLister(snapshot),
 		frameworkruntime.WithPodNominator(queue),
 		frameworkruntime.WithParallelism(1),

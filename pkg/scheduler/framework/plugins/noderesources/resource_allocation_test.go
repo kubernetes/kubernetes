@@ -19,9 +19,11 @@ package noderesources
 import (
 	"math"
 	"testing"
+	"testing/synctest"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -692,152 +694,123 @@ func newTestDRAManager(tCtx ktesting.TContext, objects ...apiruntime.Object) *dy
 	return draManager
 }
 
-// getCachedDeviceMatch checks the cache for a DeviceMatches result
-// returns (matches, found)
-func (r *resourceAllocationScorer) getCachedDeviceMatch(expression string, driver string, poolName string, deviceName string) (bool, bool) {
-	key := buildDeviceMatchCacheKey(expression, driver, poolName, deviceName)
-
-	if value, ok := r.deviceMatchCache.Load(key); ok {
-		return value.(bool), true
-	}
-
-	return false, false
+func deviceClassWithSelector(expression string) *resourceapi.DeviceClass {
+	class := deviceClassWithExtendResourceName.DeepCopy()
+	class.Spec.Selectors = []resourceapi.DeviceSelector{{CEL: &resourceapi.CELDeviceSelector{Expression: expression}}}
+	return class
 }
 
-// setCachedDeviceMatch stores a DeviceMatches result in the cache
-func (r *resourceAllocationScorer) setCachedDeviceMatch(expression string, driver string, poolName string, deviceName string, matches bool) {
-	key := buildDeviceMatchCacheKey(expression, driver, poolName, deviceName)
-	r.deviceMatchCache.Store(key, matches)
+func newMatchTestSlice(t testing.TB, uid types.UID, generation int64, enabled bool) *draapi.ResourceSlice {
+	t.Helper()
+	slice := st.MakeResourceSlice("node", "test-driver").Device("gpu", map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
+		"enabled": {BoolValue: &enabled},
+	}).Obj()
+	slice.UID, slice.Generation = uid, generation
+	internal := &draapi.ResourceSlice{}
+	require.NoError(t, draapi.Convert_v1_ResourceSlice_To_api_ResourceSlice(slice, internal, nil))
+	return internal
 }
 
 func TestDeviceMatchCaching(t *testing.T) {
-	// Create a scorer with caching enabled
-	scorer := &resourceAllocationScorer{
-		DRACaches: DRACaches{
-			celCache: cel.NewCache(10, cel.Features{}),
-		},
+	scorer := &resourceAllocationScorer{DRACaches: DRACaches{celCache: cel.NewCache(10, cel.Features{})}}
+	class := deviceClassWithSelector(`device.attributes["test-driver"].enabled`)
+	check := func(slice *draapi.ResourceSlice, want bool) {
+		t.Helper()
+		got, err := scorer.deviceMatchesClass(t.Context(), slice, slice.Spec.Devices[0], class)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "UID %q generation %d", slice.UID, slice.Generation)
 	}
 
-	expression := `device.attributes["example.com"].test_attr == "test-value"`
-	driverName := "example.com/test-driver"
-	poolName := "example-pool"
-	deviceName := "device-1"
+	old := newMatchTestSlice(t, "slice", 1, true)
+	updated := newMatchTestSlice(t, "slice", 2, false)
+	check(old, true)
+	check(updated, false)
+	current, ok := scorer.deviceMatchCache.Load(updated.UID)
+	require.True(t, ok)
 
-	// Test cache operations
-	// Initially, cache should be empty
-	matches, found := scorer.getCachedDeviceMatch(expression, driverName, poolName, deviceName)
-	if found {
-		t.Errorf("Cache should be empty initially, but found an entry")
-	}
-	if matches {
-		t.Errorf("Matches should be false initially, but got true")
-	}
+	// A late score or update notification must not evict the newer generation.
+	check(old, true)
+	scorer.invalidateDeviceMatchCache(old)
+	retained, _ := scorer.deviceMatchCache.Load(updated.UID)
+	assert.Same(t, current, retained)
+	check(newMatchTestSlice(t, "replacement", 2, true), true)
+}
 
-	// Store a result in cache
-	scorer.setCachedDeviceMatch(expression, driverName, poolName, deviceName, true)
+func TestDeviceMatchCacheEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slice := &resourceapi.ResourceSlice{ObjectMeta: metav1.ObjectMeta{Name: "slice", UID: "uid", Generation: 1}}
+		client := fake.NewClientset(slice)
+		factory := informers.NewSharedInformerFactory(client, 0)
+		t.Cleanup(factory.Shutdown)
+		ctx := t.Context()
+		informer := draapi.NewInformerForResourceSlice(factory)
+		c := &DRACaches{}
+		require.NoError(t, c.watchResourceSlices(ctx, informer))
+		factory.StartWithContext(ctx)
+		require.True(t, cache.WaitForCacheSync(ctx.Done(), informer.HasSynced))
 
-	// Retrieve from cache
-	matches, found = scorer.getCachedDeviceMatch(expression, driverName, poolName, deviceName)
-	if !found {
-		t.Errorf("Result should be found in cache, but was not")
-	}
-	if !matches {
-		t.Errorf("Cached result should match what we stored, expected true but got false")
-	}
+		cached := func() bool {
+			_, ok := c.deviceMatchCache.Load(slice.UID)
+			return ok
+		}
+		slices := client.ResourceV1().ResourceSlices()
+		c.matchResultsForSlice(&draapi.ResourceSlice{ObjectMeta: slice.ObjectMeta})
+		require.True(t, cached())
+		slice.Generation++
+		updated, err := slices.Update(ctx, slice, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		synctest.Wait()
+		assert.False(t, cached(), "update should invalidate the old generation")
 
-	// Test caching with error
-	scorer.setCachedDeviceMatch(expression, driverName, poolName, deviceName, false)
+		snapshot := &draapi.ResourceSlice{ObjectMeta: updated.ObjectMeta}
+		c.matchResultsForSlice(snapshot)
+		require.True(t, cached())
+		require.NoError(t, slices.Delete(ctx, slice.Name, metav1.DeleteOptions{}))
+		synctest.Wait()
+		assert.False(t, cached(), "delete should invalidate the slice")
 
-	matches, found = scorer.getCachedDeviceMatch(expression, driverName, poolName, deviceName)
-	if !found {
-		t.Errorf("Result should be found in cache")
-	}
-	if matches {
-		t.Errorf("Cached result should match what we stored, expected false but got true")
-	}
+		c.matchResultsForSlice(snapshot)
+		assert.False(t, cached(), "late publication should not resurrect a deleted slice")
+	})
+}
 
-	// Test that different devices have different cache keys
-	matches, found = scorer.getCachedDeviceMatch(expression, driverName, poolName, "device-2")
-	if found {
-		t.Errorf("Different device should not hit cache")
-	}
-	if matches {
-		t.Errorf("Matches should be false for uncached entry")
-	}
+func TestDeviceMatchCacheObjectlessDelete(t *testing.T) {
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	c := &DRACaches{resourceSliceStore: store}
+	old := &draapi.ResourceSlice{ObjectMeta: metav1.ObjectMeta{Name: "slice", UID: "old"}}
+	require.NoError(t, store.Add(old))
+	previous := c.matchResultsForSlice(old)
 
-	// Test that different pools have different cache keys
-	matches, found = scorer.getCachedDeviceMatch(expression, driverName, "other-pool", deviceName)
-	if found {
-		t.Errorf("Different pool should not hit cache")
-	}
-	if matches {
-		t.Errorf("Matches should be false for uncached entry")
-	}
+	// A name-only delete can arrive after the replacement is already cached.
+	replacement := old.DeepCopy()
+	replacement.UID = "new"
+	require.NoError(t, store.Update(replacement))
+	assert.Same(t, previous, c.matchResultsForSlice(old))
+	current := c.matchResultsForSlice(replacement)
+	c.invalidateDeviceMatchCacheByName(old.Name)
+	_, found := c.deviceMatchCache.Load(old.UID)
+	assert.False(t, found)
+	retained, _ := c.deviceMatchCache.Load(replacement.UID)
+	assert.Same(t, current, retained)
 }
 
 func BenchmarkDeviceMatchCaching(b *testing.B) {
-	expression := `device.attributes["example.com"].test_attr == "test-value"`
-	driverName := "example.com/test-driver"
-	poolName := "example-pool"
-	deviceName := "device-1"
-
-	// Create a scorer with caching enabled
-	scorer := &resourceAllocationScorer{
-		DRACaches: DRACaches{
-			celCache: cel.NewCache(10, cel.Features{}),
-		},
-	}
-
-	b.Run("WithoutCache", func(b *testing.B) {
-		// Disable caching by creating a new scorer each time
-		for i := 0; i < b.N; i++ {
-			freshScorer := &resourceAllocationScorer{
-				DRACaches: DRACaches{
-					celCache: cel.NewCache(10, cel.Features{}),
-				},
+	class := deviceClassWithSelector(`device.attributes["test-driver"].enabled`)
+	for name, uid := range map[string]types.UID{"WithoutCache": "", "WithCache": "slice"} {
+		b.Run(name, func(b *testing.B) {
+			scorer := &resourceAllocationScorer{DRACaches: DRACaches{celCache: cel.NewCache(10, cel.Features{})}}
+			slice := newMatchTestSlice(b, uid, 1, true)
+			for b.Loop() {
+				if _, err := scorer.deviceMatchesClass(b.Context(), slice, slice.Spec.Devices[0], class); err != nil {
+					b.Fatal(err)
+				}
 			}
-
-			// This will always be a cache miss
-			_, _ = freshScorer.getCachedDeviceMatch(expression, driverName, poolName, deviceName)
-		}
-	})
-
-	b.Run("WithCache", func(b *testing.B) {
-		// Pre-warm the cache
-		scorer.setCachedDeviceMatch(expression, driverName, poolName, deviceName, true)
-
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			// This should always be a cache hit
-			_, _ = scorer.getCachedDeviceMatch(expression, driverName, poolName, deviceName)
-		}
-	})
-}
-
-// getCachedNodeMatch checks the cache for a NodeMatches result
-func (r *resourceAllocationScorer) getCachedNodeMatch(nodeName string, nodeNameToMatch string, allNodesMatch bool, nodeSelectorHash string) (bool, bool) {
-	key := buildNodeMatchCacheKey(nodeName, nodeNameToMatch, allNodesMatch, nodeSelectorHash)
-
-	if value, ok := r.nodeMatchCache.Load(key); ok {
-		return value.(bool), true
+		})
 	}
-
-	return false, false
 }
 
-// setCachedNodeMatch stores a NodeMatches result in the cache
-func (r *resourceAllocationScorer) setCachedNodeMatch(nodeName string, nodeNameToMatch string, allNodesMatch bool, nodeSelectorHash string, matches bool) {
-	key := buildNodeMatchCacheKey(nodeName, nodeNameToMatch, allNodesMatch, nodeSelectorHash)
-	r.nodeMatchCache.Store(key, matches)
-}
-
-func TestNodeMatchCaching(t *testing.T) {
-	// Create a scorer with caching enabled
-	scorer := &resourceAllocationScorer{
-		DRACaches: DRACaches{
-			celCache: cel.NewCache(10, cel.Features{}),
-		},
-	}
+func TestNodeMatches(t *testing.T) {
+	scorer := &resourceAllocationScorer{}
 
 	// Create test node
 	testNode := &v1.Node{
@@ -902,30 +875,15 @@ func TestNodeMatchCaching(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			nodeSelectorStr := tc.nodeSelector.String()
-
-			// First call should be a cache miss
-			_, found1 := scorer.getCachedNodeMatch(testNode.Name, tc.nodeNameToMatch, tc.allNodesMatch, nodeSelectorStr)
-			assert.False(t, found1, "Cache should be empty initially")
-
-			// Simulate setting a cached result
-			scorer.setCachedNodeMatch(testNode.Name, tc.nodeNameToMatch, tc.allNodesMatch, nodeSelectorStr, tc.expectedMatch)
-
-			// Second call should be a cache hit
-			matches2, found2 := scorer.getCachedNodeMatch(testNode.Name, tc.nodeNameToMatch, tc.allNodesMatch, nodeSelectorStr)
-			assert.True(t, found2, "Result should be found in cache")
-			assert.Equal(t, tc.expectedMatch, matches2, "Cached result should match expected value")
+			got, err := scorer.nodeMatches(testNode, tc.nodeNameToMatch, tc.allNodesMatch, tc.nodeSelector)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedMatch, got)
 		})
 	}
 }
 
-func TestNodeMatchesCacheHit(t *testing.T) {
-	scorer := &resourceAllocationScorer{
-		DRACaches: DRACaches{
-			celCache: cel.NewCache(1, cel.Features{}),
-		},
-	}
-
+func TestNodeMatchesAfterLabelChange(t *testing.T) {
+	scorer := &resourceAllocationScorer{}
 	node := st.MakeNode().Name("cache-node").Label("zone", "us-east-1a").Obj()
 	selector := &v1.NodeSelector{
 		NodeSelectorTerms: []v1.NodeSelectorTerm{
@@ -949,16 +907,14 @@ func TestNodeMatchesCacheHit(t *testing.T) {
 		t.Fatalf("expected nodeMatches to return true for the selector")
 	}
 
+	node.Labels["zone"] = "us-east-1b"
 	secondMatch, err := scorer.nodeMatches(node, "", false, selector)
-	if err != nil {
-		t.Fatalf("unexpected error while hitting cache: %v", err)
-	}
-	if !secondMatch {
-		t.Fatalf("expected cached nodeMatches to be true")
+	if err != nil || secondMatch {
+		t.Fatalf("after label change: match = %t, err = %v, want false", secondMatch, err)
 	}
 }
 
-func BenchmarkNodeMatchCaching(b *testing.B) {
+func BenchmarkNodeMatches(b *testing.B) {
 	// Create test node
 	testNode := &v1.Node{
 		ObjectMeta: metav1.ObjectMeta{
@@ -989,41 +945,12 @@ func BenchmarkNodeMatchCaching(b *testing.B) {
 		},
 	}
 
-	b.Run("WithoutCache", func(b *testing.B) {
-		nodeSelectorStr := nodeSelector.String()
-
-		// Create a new scorer for each iteration to avoid caching
-		for i := 0; i < b.N; i++ {
-			freshScorer := &resourceAllocationScorer{
-				DRACaches: DRACaches{
-					celCache: cel.NewCache(10, cel.Features{}),
-				},
-			}
-
-			// This will always be a cache miss
-			_, _ = freshScorer.getCachedNodeMatch(testNode.Name, "", false, nodeSelectorStr)
+	scorer := &resourceAllocationScorer{}
+	for b.Loop() {
+		if _, err := scorer.nodeMatches(testNode, "", false, nodeSelector); err != nil {
+			b.Fatal(err)
 		}
-	})
-
-	b.Run("WithCache", func(b *testing.B) {
-		nodeSelectorStr := nodeSelector.String()
-
-		// Create a scorer and pre-warm the cache
-		scorer := &resourceAllocationScorer{
-			DRACaches: DRACaches{
-				celCache: cel.NewCache(10, cel.Features{}),
-			},
-		}
-
-		// Pre-warm the cache
-		scorer.setCachedNodeMatch(testNode.Name, "", false, nodeSelectorStr, true)
-
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			// This should always be a cache hit
-			_, _ = scorer.getCachedNodeMatch(testNode.Name, "", false, nodeSelectorStr)
-		}
-	})
+	}
 }
 
 func TestCalculateNodeAllocatableRequestSaturatesRequested(t *testing.T) {

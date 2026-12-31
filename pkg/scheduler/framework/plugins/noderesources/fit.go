@@ -26,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-helpers/resource"
-	"k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -216,7 +215,7 @@ func getScorer(strategy *config.ScoringStrategy, fts feature.Features) (*resourc
 }
 
 // NewFit initializes a new plugin and returns it.
-func NewFit(_ context.Context, plArgs runtime.Object, h fwk.Handle, fts feature.Features) (fwk.Plugin, error) {
+func NewFit(ctx context.Context, plArgs runtime.Object, h fwk.Handle, fts feature.Features) (fwk.Plugin, error) {
 	args, ok := plArgs.(*config.NodeResourcesFitArgs)
 	if !ok {
 		return nil, fmt.Errorf("want args to be of type NodeResourcesFitArgs, got %T", plArgs)
@@ -231,15 +230,12 @@ func NewFit(_ context.Context, plArgs runtime.Object, h fwk.Handle, fts feature.
 	}
 	scorer.enableDRANodeAllocatableResources = fts.EnableDRANodeAllocatableResources
 	if fts.EnableDRAExtendedResource {
+		if err := scorer.DRACaches.initialize(ctx, h, fts); err != nil {
+			return nil, err
+		}
 		scorer.enableDRAExtendedResource = true
 		scorer.draManager = h.SharedDRAManager()
 		scorer.draFeatures = dynamicresources.AllocatorFeatures(fts)
-		// Create a CEL cache for device class selector compilation
-		// This cache improves performance by avoiding recompilation of the same CEL expressions
-		scorer.DRACaches.celCache = cel.NewCache(10, cel.Features{
-			EnableConsumableCapacity: fts.EnableDRAConsumableCapacity,
-			EnableListTypeAttributes: fts.EnableDRAListTypeAttributes,
-		})
 	}
 
 	pl := &Fit{
