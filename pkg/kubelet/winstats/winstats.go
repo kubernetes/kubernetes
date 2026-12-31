@@ -71,11 +71,6 @@ type nodeInfo struct {
 	startTime time.Time
 }
 
-type cpuUsageCoreNanoSecondsCache struct {
-	latestValue   uint64
-	previousValue uint64
-}
-
 // newClient constructs a Client.
 func newClient(logger klog.Logger, statsNodeClient winNodeStatsClient) (Client, error) {
 	statsClient := new(StatsClient)

@@ -19,6 +19,7 @@ limitations under the License.
 package winstats
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -98,9 +99,9 @@ func TestCollectMetricsData(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	p := perfCounterNodeStatsClient{}
 
-	cpuCounter := &fakePerfCounterImpl{
-		value:      1,
-		raiseError: true,
+	start := time.Now()
+	cpuCounter := func() (cpuSample, error) {
+		return cpuSample{}, errors.New("failed CPU collection")
 	}
 	memWorkingSetCounter := &fakePerfCounterImpl{
 		value:      2,
@@ -118,7 +119,17 @@ func TestCollectMetricsData(t *testing.T) {
 	expectedMetrics := nodeMetrics{}
 	assert.Equal(t, expectedMetrics, metrics)
 
-	cpuCounter.raiseError = false
+	// A failed CPU collection leaves the priming sample in place. Each
+	// successful one advances PDH, even if the snapshot cannot be published.
+	percent := 12.5
+	end := start.Add(20 * time.Second)
+	cpuCounter = func() (cpuSample, error) {
+		sample := cpuSample{percent: percent, start: start, end: end}
+		start = end
+		end = end.Add(10 * time.Second)
+		percent += 12.5
+		return sample, nil
+	}
 	p.collectMetricsData(logger, cpuCounter, memWorkingSetCounter, memCommittedBytesCounter, networkAdapterCounter)
 	metrics, _ = p.getNodeMetrics()
 	assert.Equal(t, expectedMetrics, metrics)
@@ -137,56 +148,44 @@ func TestCollectMetricsData(t *testing.T) {
 	p.collectMetricsData(logger, cpuCounter, memWorkingSetCounter, memCommittedBytesCounter, networkAdapterCounter)
 	metrics, _ = p.getNodeMetrics()
 	expectedMetrics = nodeMetrics{
-		cpuUsageCoreNanoSeconds:   uint64(ProcessorCount()) * 1e7,
-		cpuUsageNanoCores:         0,
+		cpuUsageCoreNanoSeconds:   uint64(ProcessorCount()) * 13.75e9, // 2.5 + 2.5 + 3.75 + 5 core-seconds per processor
+		cpuUsageNanoCores:         uint64(ProcessorCount()) * 5e8,
 		memoryPrivWorkingSetBytes: 2,
 		memoryCommittedBytes:      3,
 		interfaceStats:            networkAdapterCounter.listInterfaceStats(),
+		timeStamp:                 start,
 	}
-	assert.WithinDuration(t, time.Now(), metrics.timeStamp, 20*time.Millisecond)
-	expectedMetrics.timeStamp = metrics.timeStamp
 	assert.Equal(t, expectedMetrics, metrics)
+
+	percent = 0
+	p.collectMetricsData(logger, cpuCounter, memWorkingSetCounter, memCommittedBytesCounter, networkAdapterCounter)
+	idle, _ := p.getNodeMetrics()
+	assert.Equal(t, metrics.cpuUsageCoreNanoSeconds, idle.cpuUsageCoreNanoSeconds)
+	assert.Zero(t, idle.cpuUsageNanoCores)
 }
 
-func TestConvertCPUValue(t *testing.T) {
-	testCases := []struct {
-		cpuValue uint64
-		expected uint64
+func TestNodeCPUAccounting(t *testing.T) {
+	start := time.Now()
+	for _, tc := range []struct {
+		name            string
+		interval        time.Duration
+		percent         float64
+		coreNanoSeconds uint64
+		nanoCores       uint64
 	}{
-		{cpuValue: uint64(50), expected: uint64(2000000000)},
-		{cpuValue: uint64(0), expected: uint64(0)},
-		{cpuValue: uint64(100), expected: uint64(4000000000)},
-	}
-	var cpuCores = 4
-
-	for _, tc := range testCases {
-		p := perfCounterNodeStatsClient{}
-		newValue := p.convertCPUValue(cpuCores, tc.cpuValue)
-		assert.Equal(t, tc.expected, newValue)
-	}
-}
-
-func TestGetCPUUsageNanoCores(t *testing.T) {
-	// Scaled expected unit test values by the frequency the CPU perf counters are polled.
-	perfCounterUpdatePeriodSeconds := uint64(perfCounterUpdatePeriod / time.Second)
-	testCases := []struct {
-		latestValue   uint64
-		previousValue uint64
-		expected      uint64
-	}{
-		{latestValue: uint64(0), previousValue: uint64(0), expected: uint64(0)},
-		{latestValue: uint64(2000000000), previousValue: uint64(0), expected: uint64(200000000 * perfCounterUpdatePeriodSeconds)},
-		{latestValue: uint64(5000000000), previousValue: uint64(2000000000), expected: uint64(300000000 * perfCounterUpdatePeriodSeconds)},
-	}
-
-	for _, tc := range testCases {
-		p := perfCounterNodeStatsClient{}
-		p.cpuUsageCoreNanoSecondsCache = cpuUsageCoreNanoSecondsCache{
-			latestValue:   tc.latestValue,
-			previousValue: tc.previousValue,
-		}
-		cpuUsageNanoCores := p.getCPUUsageNanoCores()
-		assert.Equal(t, tc.expected, cpuUsageNanoCores)
+		{"first short sample", 250 * time.Millisecond, 50, 5e8, 2e9},
+		{"one second", time.Second, 50, 2e9, 2e9},
+		{"ten seconds", 10 * time.Second, 50, 20e9, 2e9},
+		{"delayed sample", 10500 * time.Millisecond, 12.5, 5250e6, 5e8},
+		{"idle", 10 * time.Second, 0, 0, 0},
+		{"full load", 10 * time.Second, 100, 40e9, 4e9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sample := cpuSample{percent: tc.percent, start: start, end: start.Add(tc.interval)}
+			delta, rate := sample.usage(4)
+			assert.Equal(t, tc.coreNanoSeconds, delta)
+			assert.Equal(t, tc.nanoCores, rate)
+		})
 	}
 }
 

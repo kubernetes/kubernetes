@@ -34,10 +34,6 @@ const (
 	// Perf counters are updated 10 seconds. This is the same as the default cadvisor housekeeping interval
 	// set at https://github.com/kubernetes/kubernetes/blob/master/pkg/kubelet/cadvisor/cadvisor_linux.go
 	perfCounterUpdatePeriod = 10 * time.Second
-	// defaultCachePeriod is the default cache period for each cpuUsage.
-	// This matches with the cadvisor setting and the time interval we use for containers.
-	// see https://github.com/kubernetes/kubernetes/blob/master/pkg/kubelet/cadvisor/cadvisor_linux.go#L63
-	defaultCachePeriod = 10 * time.Second
 )
 
 type perfCounter interface {
@@ -48,9 +44,10 @@ type perfCounter interface {
 type perfCounterImpl struct {
 	queryHandle   win_pdh.PDH_HQUERY
 	counterHandle win_pdh.PDH_HCOUNTER
+	lastCollect   time.Time
 }
 
-func newPerfCounter(counter string) (perfCounter, error) {
+func newPerfCounter(counter string) (*perfCounterImpl, error) {
 	var queryHandle win_pdh.PDH_HQUERY
 	var counterHandle win_pdh.PDH_HCOUNTER
 
@@ -72,7 +69,30 @@ func newPerfCounter(counter string) (perfCounter, error) {
 	return &perfCounterImpl{
 		queryHandle:   queryHandle,
 		counterHandle: counterHandle,
+		lastCollect:   time.Now(),
 	}, nil
+}
+
+type cpuSample struct {
+	percent float64
+	start   time.Time
+	end     time.Time
+}
+
+func (p *perfCounterImpl) getCPUSample() (cpuSample, error) {
+	start := p.lastCollect
+	data, count, err := p.getQueriedData()
+	if err != nil {
+		return cpuSample{}, err
+	}
+	if count != 1 {
+		return cpuSample{}, fmt.Errorf("expected one processor total, got %d", count)
+	}
+	value := data[0].FmtValue
+	if value.CStatus != win_pdh.PDH_CSTATUS_VALID_DATA && value.CStatus != win_pdh.PDH_CSTATUS_NEW_DATA {
+		return cpuSample{}, fmt.Errorf("invalid processor time counter status: %x", value.CStatus)
+	}
+	return cpuSample{percent: value.DoubleValue, start: start, end: p.lastCollect}, nil
 }
 
 // getData is used for getting data without * in counter name.
@@ -115,6 +135,8 @@ func (p *perfCounterImpl) getQueriedData() ([]win_pdh.PDH_FMT_COUNTERVALUE_ITEM_
 	if ret != win_pdh.ERROR_SUCCESS {
 		return nil, 0, fmt.Errorf("unable to collect data from counter. Error code is %x", ret)
 	}
+	// PDH advances the sample window on collection, even if formatting fails.
+	p.lastCollect = time.Now()
 
 	var bufSize, bufCount uint32
 	var size = uint32(unsafe.Sizeof(win_pdh.PDH_FMT_COUNTERVALUE_ITEM_DOUBLE{}))
