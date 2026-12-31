@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -77,6 +79,67 @@ func TestSetEnvLocal(t *testing.T) {
 	if !strings.Contains(buf.String(), "replicationcontroller/cassandra") {
 		t.Errorf("did not set env: %s", buf.String())
 	}
+}
+
+func TestSetEnvResolveResourceFieldRef(t *testing.T) {
+	tf := cmdtesting.NewTestFactory()
+	defer tf.Cleanup()
+	tf.Client = &fake.RESTClient{}
+
+	const pod = `apiVersion: v1
+kind: Pod
+metadata:
+  name: example
+spec:
+  initContainers:
+  - name: setup
+    image: busybox
+    resources:
+      limits: {cpu: "3"}
+  containers:
+  - name: app
+    image: busybox
+    resources:
+      limits: {cpu: "2"}
+  - name: observer
+    image: busybox
+    resources:
+      limits: {cpu: "1"}
+    env:
+    - name: APP_CPU
+      valueFrom:
+        resourceFieldRef: {containerName: app, resource: limits.cpu}
+    - name: SETUP_CPU
+      valueFrom:
+        resourceFieldRef: {containerName: setup, resource: limits.cpu}
+    - name: OWN_CPU
+      valueFrom:
+        resourceFieldRef: {resource: limits.cpu}
+    - name: MISSING_CPU
+      valueFrom:
+        resourceFieldRef: {containerName: missing, resource: limits.cpu}
+`
+	filename := filepath.Join(t.TempDir(), "pod.yaml")
+	if err := os.WriteFile(filename, []byte(pod), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	streams, _, out, errOut := genericiooptions.NewTestIOStreams()
+	opts := NewEnvOptions(streams)
+	opts.Filenames = []string{filename}
+	opts.Local, opts.List, opts.Resolve = true, true, true
+	opts.ContainerSelector = "observer"
+	if err := opts.Complete(tf, NewCmdEnv(tf, streams), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := opts.RunEnv(); err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, out.String(), "APP_CPU=2\n")
+	assert.Contains(t, out.String(), "SETUP_CPU=3\n")
+	assert.Contains(t, out.String(), "OWN_CPU=1\n")
+	assert.NotContains(t, out.String(), "MISSING_CPU=")
+	assert.Contains(t, errOut.String(), "container missing not found")
 }
 
 func TestSetEnvLocalNamespace(t *testing.T) {
