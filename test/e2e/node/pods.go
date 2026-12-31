@@ -1015,6 +1015,7 @@ func (v *podStartVerifier) Verify(event watch.Event) error {
 
 		defer func() { v.hasTerminated = true }()
 		contextCanceled := t.ExitCode == 128 && t.Reason == "StartError" && strings.Contains(t.Message, context.Canceled.Error())
+		allowMissingStartTime := contextCanceled
 		switch {
 		case t.ExitCode == 1:
 			// expected
@@ -1024,7 +1025,8 @@ func (v *podStartVerifier) Verify(event watch.Event) error {
 			// that the container failed.
 			framework.Logf("pod %s on node %s failed with the symptoms of https://github.com/kubernetes/kubernetes/issues/135713", pod.Name, pod.Spec.NodeName)
 		case t.ExitCode == 137 && (t.Reason == "ContainerStatusUnknown" || t.Reason == "Error"):
-			// expected, pod was force-killed after grace period
+			// The runtime can kill a created container before it ever starts.
+			allowMissingStartTime = t.Reason == "Error"
 		case t.ExitCode == 128 && (t.Reason == "StartError" || t.Reason == "ContainerCannotRun") && reBug88766.MatchString(t.Message):
 			// pod volume teardown races with container start in CRI, which reports a failure
 			framework.Logf("pod %s on node %s failed with the symptoms of https://github.com/kubernetes/kubernetes/issues/88766", pod.Name, pod.Spec.NodeName)
@@ -1043,8 +1045,7 @@ func (v *podStartVerifier) Verify(event watch.Event) error {
 		case v.duration > time.Hour:
 			// problem with status reporting
 			return fmt.Errorf("pod %s container %s on node %s had very long duration %s: start=%s end=%s", pod.Name, status.Name, pod.Spec.NodeName, v.duration, t.StartedAt, t.FinishedAt)
-		case hasNoStartTime && !contextCanceled:
-			// should never happen unless CRI start was cancelled
+		case hasNoStartTime && !allowMissingStartTime:
 			return fmt.Errorf("pod %s container %s on node %s had finish time but not start time: end=%s", pod.Name, status.Name, pod.Spec.NodeName, t.FinishedAt)
 		}
 	}
