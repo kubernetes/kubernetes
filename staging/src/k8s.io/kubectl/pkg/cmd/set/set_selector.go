@@ -157,6 +157,9 @@ func (o *SetSelectorOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, arg
 
 // Validate basic inputs
 func (o *SetSelectorOptions) Validate() error {
+	if o.dryRunStrategy == cmdutil.DryRunServer && *o.ResourceBuilderFlags.Local {
+		return fmt.Errorf("cannot specify --local and --dry-run=server - did you mean --dry-run=client?")
+	}
 	if o.selector == nil {
 		return fmt.Errorf("one selector is required")
 	}
