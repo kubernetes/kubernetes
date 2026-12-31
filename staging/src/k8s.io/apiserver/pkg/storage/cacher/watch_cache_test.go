@@ -1750,3 +1750,16 @@ func getMaxItemRV(t *testing.T, versioner storage.Versioner, items []*store.Elem
 	}
 	return maxRV
 }
+
+func TestKeySnapshotVersion(t *testing.T) {
+	w := newTestWatchCache(3, DefaultEventFreshDuration, &cache.Indexers{})
+	defer w.Stop()
+	require.NoError(t, w.Add(makeTestPod("foo", 5)))
+	getKeys := storage.KeysFunc(func(ctx context.Context) ([]string, error) {
+		return w.WaitUntilFreshAndGetKeys(ctx, 2)
+	})
+	keys, rv, err := getKeys.WithResourceVersion(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"/prefix/ns/foo"}, keys)
+	require.Equal(t, uint64(5), rv)
+}

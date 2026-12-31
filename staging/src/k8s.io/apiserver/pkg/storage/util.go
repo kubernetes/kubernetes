@@ -17,6 +17,7 @@ limitations under the License.
 package storage
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -112,4 +113,22 @@ func HasInitialEventsEndBookmarkAnnotation(obj runtime.Object) (bool, error) {
 	}
 	objAnnotations := objMeta.GetAnnotations()
 	return objAnnotations[metav1.InitialEventsAnnotationKey] == "true", nil
+}
+
+type keySnapshotVersionKey struct{}
+
+// WithResourceVersion returns the version reported by the key source, or
+// zero for older KeysFunc implementations that only return the keys.
+func (getKeys KeysFunc) WithResourceVersion(ctx context.Context) ([]string, uint64, error) {
+	var version atomic.Uint64
+	keys, err := getKeys(context.WithValue(ctx, keySnapshotVersionKey{}, &version))
+	return keys, version.Load(), err
+}
+
+// RecordKeySnapshotVersion lets a KeysFunc report the revision of the same
+// snapshot as its keys without changing the storage interface.
+func RecordKeySnapshotVersion(ctx context.Context, version uint64) {
+	if v, ok := ctx.Value(keySnapshotVersionKey{}).(*atomic.Uint64); ok {
+		v.Store(version)
+	}
 }

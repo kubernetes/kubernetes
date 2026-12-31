@@ -362,6 +362,7 @@ func (w *watchCache) WaitUntilFreshAndGetKeys(ctx context.Context, resourceVersi
 		}
 		keys = append(keys, elem.Key)
 	}
+	storage.RecordKeySnapshotVersion(ctx, snap.ResourceVersion())
 	span.AddEvent("ListKeys success")
 	return keys, nil
 }

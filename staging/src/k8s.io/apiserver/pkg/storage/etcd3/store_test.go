@@ -1423,7 +1423,7 @@ func BenchmarkStoreStats(b *testing.B) {
 	storagetesting.RunBenchmarkStoreStats(ctx, b, store)
 }
 
-// BenchmarkStatsCacheCleanKeys measures execution time of cleanupKeys which is important for watch latency as blocks watch updates.
+// BenchmarkStatsCacheCleanKeys measures the estimator refresh without fetching keys.
 func BenchmarkStatsCacheCleanKeys(b *testing.B) {
 	klog.SetLogger(logr.Discard())
 	namespaceCount := 50
@@ -1437,21 +1437,32 @@ func BenchmarkStatsCacheCleanKeys(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	if len(store.resourceSizeEstimator.keys) < namespaceCount*podPerNamespaceCount {
-		b.Fatalf("Unexpected number of keys in stats, want: %d, got: %d", namespaceCount*podPerNamespaceCount, len(store.resourceSizeEstimator.keys))
+	estimator := store.resourceSizeEstimator
+	estimator.refreshing <- struct{}{}
+	defer func() { <-estimator.refreshing }()
+	checkSamples := func() {
+		b.Helper()
+		estimator.keysLock.Lock()
+		samples := estimator.samples
+		estimator.keysLock.Unlock()
+		if samples < namespaceCount*podPerNamespaceCount {
+			b.Fatalf("Unexpected number of samples in stats, want: %d, got: %d", namespaceCount*podPerNamespaceCount, samples)
+		}
 	}
-	// Get keys to measure only cleanupKeys time
+	checkSamples()
 	keys, err := store.getKeys(ctx)
 	if err != nil {
 		b.Fatal(err)
 	}
+	getKeys := func(context.Context) ([]string, error) { return keys, nil }
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		store.resourceSizeEstimator.cleanKeys(keys)
+		if _, err := estimator.refresh(ctx, getKeys); err != nil {
+			b.Fatal(err)
+		}
 	}
-	if len(store.resourceSizeEstimator.keys) < namespaceCount*podPerNamespaceCount {
-		b.Fatalf("Unexpected number of keys in stats, want: %d, got: %d", namespaceCount*podPerNamespaceCount, len(store.resourceSizeEstimator.keys))
-	}
+	b.StopTimer()
+	checkSamples()
 }
 
 func TestPrefixGetKeys(t *testing.T) {
@@ -1471,16 +1482,17 @@ func TestPrefixGetKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = c.KV.Put(ctx, "/registry/podskey", "d")
+	last, err := c.KV.Put(ctx, "/registry/podskey", "d")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	gotKeys, err := store.getKeys(ctx)
+	gotKeys, rv, err := storage.KeysFunc(store.getKeys).WithResourceVersion(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	require.Equal(t, uint64(last.Header.Revision), rv)
 	wantKeys := []string{"/registry/pods/key"}
 	if diff := cmp.Diff(wantKeys, gotKeys); diff != "" {
 		t.Errorf("getKeys diff:\n%s", diff)

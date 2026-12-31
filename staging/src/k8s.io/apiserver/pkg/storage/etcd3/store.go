@@ -690,6 +690,7 @@ func (s *store) getKeys(ctx context.Context) ([]string, error) {
 	for _, kv := range resp.Kvs {
 		keys = append(keys, string(kv.Key))
 	}
+	storage.RecordKeySnapshotVersion(ctx, uint64(resp.Header.Revision))
 	return keys, nil
 }
 
