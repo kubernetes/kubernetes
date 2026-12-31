@@ -35,9 +35,6 @@ func (e Edge) To() graph.Node { return e.T }
 // Weight returns the weight of the edge.
 func (e Edge) Weight() float64 { return e.W }
 
-// maxInt is the maximum value of the machine-dependent int type.
-const maxInt int = int(^uint(0) >> 1)
-
 // isSame returns whether two float64 values are the same where NaN values
 // are equalable.
 func isSame(a, b float64) bool {
