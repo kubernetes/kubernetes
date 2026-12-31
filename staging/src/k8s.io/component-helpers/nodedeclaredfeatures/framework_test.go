@@ -167,6 +167,63 @@ func TestDiscoverNodeFeatures(t *testing.T) {
 			},
 			expected: []string{}, // Not published
 		},
+		{
+			name: "operating system filtered by feature",
+			config: &types.NodeConfiguration{
+				FeatureGates: newMockFeatureGate(map[string]bool{
+					string("feature-a"): true,
+					string("feature-b"): true,
+				}),
+				StaticConfig: types.StaticConfiguration{OperatingSystem: string(v1.Windows)},
+			},
+			expected: []string{"FeatureA", "FeatureB"},
+		},
+	}
+
+	linuxOnlyFramework := New([]types.Feature{
+		&mockFeature{
+			name: "LinuxOnlyFeature",
+			discover: func(cfg *types.NodeConfiguration) bool {
+				return cfg.StaticConfig.EffectiveOperatingSystem() == string(v1.Linux) && cfg.FeatureGates.Enabled("feature-a")
+			},
+			requirements: func() *FeatureRequirements {
+				return &FeatureRequirements{
+					EnabledFeatureGates:       []string{"feature-a"},
+					SupportedOperatingSystems: []string{string(v1.Linux)},
+				}
+			},
+		},
+		&mockFeature{
+			name: "CrossPlatformFeature",
+			discover: func(cfg *types.NodeConfiguration) bool {
+				return cfg.FeatureGates.Enabled("feature-b")
+			},
+			requirements: func() *FeatureRequirements {
+				return &FeatureRequirements{
+					EnabledFeatureGates: []string{"feature-b"},
+				}
+			},
+		},
+	})
+
+	for _, tc := range []struct {
+		name     string
+		osName   string
+		expected []string
+	}{
+		{name: "empty defaults to linux", osName: "", expected: []string{"CrossPlatformFeature", "LinuxOnlyFeature"}},
+		{name: "linux includes linux-only feature", osName: string(v1.Linux), expected: []string{"CrossPlatformFeature", "LinuxOnlyFeature"}},
+		{name: "windows excludes linux-only feature", osName: string(v1.Windows), expected: []string{"CrossPlatformFeature"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := linuxOnlyFramework.DiscoverNodeFeatures(&types.NodeConfiguration{
+				FeatureGates: newMockFeatureGate(map[string]bool{"feature-a": true, "feature-b": true}),
+				StaticConfig: types.StaticConfiguration{OperatingSystem: tc.osName},
+			})
+			if !slices.Equal(tc.expected, got) {
+				t.Errorf("expected %#v, got %#v", tc.expected, got)
+			}
+		})
 	}
 
 	for _, tc := range testCases {

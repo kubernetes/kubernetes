@@ -47,10 +47,14 @@ func (f *securityProfileOCIFeature) Requirements() *types.FeatureRequirements {
 		RequiredRuntimeFeatures: &types.RuntimeFeatures{
 			SeccompProfileOCI: true,
 		},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
 func (f *securityProfileOCIFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	// The feature gate must be enabled and the container runtime must
 	// support OCI seccomp profiles.
 	if !cfg.FeatureGates.Enabled(SecurityProfileOCIFeatureGate) {

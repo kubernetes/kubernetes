@@ -17,6 +17,7 @@ limitations under the License.
 package dynamiccontainers
 
 import (
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/types"
 )
@@ -37,12 +38,16 @@ func (f *dynamicContainersFeature) Name() string {
 }
 
 func (f *dynamicContainersFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(DynamicContainersFeatureGate)
 }
 
 func (f *dynamicContainersFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{DynamicContainersFeatureGate},
+		EnabledFeatureGates:       []string{DynamicContainersFeatureGate},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 

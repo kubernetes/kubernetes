@@ -46,10 +46,14 @@ func (f *cgroupOptionsFeature) Requirements() *types.FeatureRequirements {
 		RequiredRuntimeFeatures: &types.RuntimeFeatures{
 			CgroupMountMode: true,
 		},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
 func (f *cgroupOptionsFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	if !cfg.FeatureGates.Enabled(CgroupOptionsFeatureGate) {
 		return false
 	}

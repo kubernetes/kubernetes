@@ -17,6 +17,8 @@ limitations under the License.
 package kubelet
 
 import (
+	goruntime "runtime"
+
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate" // Import for the type conversion
 	"k8s.io/component-helpers/nodedeclaredfeatures"
@@ -36,6 +38,10 @@ func (a FeatureGateAdapter) Enabled(key string) bool {
 
 // discoverNodeDeclaredFeatures determines the final set of node features to be declared by using the discovery library.
 func (kl *Kubelet) discoverNodeDeclaredFeatures() []string {
+	return kl.discoverNodeDeclaredFeaturesForOS(goruntime.GOOS)
+}
+
+func (kl *Kubelet) discoverNodeDeclaredFeaturesForOS(operatingSystem string) []string {
 	adaptedFG := FeatureGateAdapter{FeatureGate: utilfeature.DefaultFeatureGate}
 
 	runtimeFeatures := nodedeclaredfeatures.RuntimeFeatures{}
@@ -51,7 +57,10 @@ func (kl *Kubelet) discoverNodeDeclaredFeatures() []string {
 	runtimeFeatures.CgroupNamespaces = runtimeHandlerSupportsCgroupNamespaces("", kl.runtimeState.runtimeHandlers())
 
 	cfg := &nodedeclaredfeatures.NodeConfiguration{
-		FeatureGates:    adaptedFG,
+		FeatureGates: adaptedFG,
+		StaticConfig: nodedeclaredfeatures.StaticConfiguration{
+			OperatingSystem: operatingSystem,
+		},
 		Version:         kl.version,
 		RuntimeFeatures: runtimeFeatures,
 	}

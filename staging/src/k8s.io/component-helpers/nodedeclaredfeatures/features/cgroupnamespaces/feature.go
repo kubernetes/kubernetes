@@ -47,10 +47,14 @@ func (f *cgroupNamespacesFeature) Requirements() *types.FeatureRequirements {
 		RequiredRuntimeFeatures: &types.RuntimeFeatures{
 			CgroupNamespaces: true,
 		},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
 func (f *cgroupNamespacesFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	// A kubelet without the feature gate ignores hostCgroupNamespace, and so does
 	// a runtime without cgroup namespace support.
 	if !cfg.FeatureGates.Enabled(CgroupNamespacesSupportFeatureGate) {

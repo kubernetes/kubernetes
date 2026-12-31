@@ -602,9 +602,11 @@ func TestExitedRemovedContainerClearsActuatedVolumeMounts(t *testing.T) {
 				Name:         "bad-subpath-ctr",
 				Image:        "busybox",
 				VolumeMounts: []v1.VolumeMount{{Name: "vol-sub", MountPath: "/sub", SubPath: "dir"}},
+				// Linux rejects UID 0; Windows ignores RunAsUser and rejects ContainerAdministrator.
 				SecurityContext: &v1.SecurityContext{
-					RunAsNonRoot: &runAsNonRoot,
-					RunAsUser:    &rootUser,
+					RunAsNonRoot:   &runAsNonRoot,
+					RunAsUser:      &rootUser,
+					WindowsOptions: &v1.WindowsSecurityContextOptions{RunAsUserName: new("ContainerAdministrator")},
 				},
 			}},
 		},

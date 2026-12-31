@@ -38,12 +38,16 @@ func (f *memoryBackedVolumesResizeFeature) Name() string {
 }
 
 func (f *memoryBackedVolumesResizeFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(IPPRMemoryBackedVolumesFeatureGate)
 }
 
 func (f *memoryBackedVolumesResizeFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{IPPRMemoryBackedVolumesFeatureGate},
+		EnabledFeatureGates:       []string{IPPRMemoryBackedVolumesFeatureGate},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 

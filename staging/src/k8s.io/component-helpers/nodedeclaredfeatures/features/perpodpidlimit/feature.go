@@ -39,11 +39,15 @@ func (f *perPodPIDLimitFeature) Name() string {
 
 func (f *perPodPIDLimitFeature) Requirements() *types.FeatureRequirements {
 	return &types.FeatureRequirements{
-		EnabledFeatureGates: []string{PerPodPIDLimitFeatureGate},
+		EnabledFeatureGates:       []string{PerPodPIDLimitFeatureGate},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
 func (f *perPodPIDLimitFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	return cfg.FeatureGates.Enabled(PerPodPIDLimitFeatureGate)
 }
 

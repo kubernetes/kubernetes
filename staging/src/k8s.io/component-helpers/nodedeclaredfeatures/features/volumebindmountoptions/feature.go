@@ -17,6 +17,7 @@ limitations under the License.
 package volumebindmountoptions
 
 import (
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/component-helpers/nodedeclaredfeatures/types"
 )
@@ -42,10 +43,14 @@ func (f *volumeBindMountOptionsFeature) Requirements() *types.FeatureRequirement
 		RequiredRuntimeFeatures: &types.RuntimeFeatures{
 			MountOptions: true,
 		},
+		SupportedOperatingSystems: []string{string(v1.Linux)},
 	}
 }
 
 func (f *volumeBindMountOptionsFeature) Discover(cfg *types.NodeConfiguration) bool {
+	if cfg.StaticConfig.EffectiveOperatingSystem() != string(v1.Linux) {
+		return false
+	}
 	if !cfg.FeatureGates.Enabled(VolumeBindMountOptionsFeatureGate) {
 		return false
 	}
