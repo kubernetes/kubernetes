@@ -644,19 +644,10 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 		return ControllerContext{}, fmt.Errorf("failed to create Kubernetes client for %q: %w", "shared-informers", err)
 	}
 
-	informerName, err := cache.NewInformerName("kube-controller-manager")
-	if err != nil {
-		return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
-	}
-
-	sharedInformers := informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
-
 	metadataClient, err := informerClientBuilder.MetadataClient("metadata-informers")
 	if err != nil {
 		return ControllerContext{}, fmt.Errorf("failed to create metadata client: %w", err)
 	}
-
-	metadataInformers := metadatainformer.NewSharedInformerFactoryWithOptions(metadataClient, ResyncPeriod(s)(), metadatainformer.WithTransform(trim))
 
 	// If apiserver is not running we should wait for some time and fail only then. This is particularly
 	// important when we start apiserver and controller manager at the same time.
@@ -669,6 +660,15 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 	if err != nil {
 		return ControllerContext{}, fmt.Errorf("failed to create discovery client: %w", err)
 	}
+
+	// Reserve the informer name after fallible setup so an error cannot leave it registered.
+	informerName, err := cache.NewInformerName("kube-controller-manager")
+	if err != nil {
+		return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
+	}
+
+	sharedInformers := informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
+	metadataInformers := metadatainformer.NewSharedInformerFactoryWithOptions(metadataClient, ResyncPeriod(s)(), metadatainformer.WithTransform(trim))
 
 	cachedClient := cacheddiscovery.NewMemCacheClientWithContext(discovery.ToDiscoveryInterfaceWithContext(discoveryClient))
 	restMapper := restmapper.NewDeferredDiscoveryRESTMapperWithContext(cachedClient)
