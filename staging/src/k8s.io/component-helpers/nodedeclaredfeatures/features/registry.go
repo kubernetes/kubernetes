@@ -25,6 +25,7 @@ import (
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/dynamicvolumes"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/extendwebsocketstokubelet"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/inplacepodresize"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/mutablecontainerprobes"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/networkisolatedpods"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/perpodpidlimit"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/podcertificatesmldsa"
@@ -56,4 +57,5 @@ var AllFeatures = []types.Feature{
 	networkisolatedpods.Feature,
 	cgroupnamespaces.Feature,
 	dynamicvolumes.Feature,
+	mutablecontainerprobes.Feature,
 }

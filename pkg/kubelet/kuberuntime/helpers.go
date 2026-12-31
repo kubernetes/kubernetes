@@ -18,6 +18,7 @@ package kuberuntime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -204,6 +205,12 @@ func GetBackoffKey(pod *v1.Pod, container *v1.Container) string {
 	}
 	hash := fnv.New64a()
 	hash.Write([]byte(strings.Join(key, "/")))
+	if (container.LivenessProbe != nil || container.StartupProbe != nil) && utilfeature.DefaultFeatureGate.Enabled(features.MutableContainerProbes) {
+		// An in-flight sync with the previous probes can still advance its
+		// backoff after the new allocation resets it. Keep the keys distinct.
+		probes, _ := json.Marshal([2]*v1.Probe{container.LivenessProbe, container.StartupProbe})
+		hash.Write(probes)
+	}
 	return strconv.FormatUint(hash.Sum64(), 16)
 }
 

@@ -161,8 +161,8 @@ func TestContainerBoundWorkerInitialDelayAnchoredToContainerStart(t *testing.T) 
 						if got := f.exec.count(); got != 1 {
 							tCtx.Errorf("probed %d times at the initial deadline, want 1", got)
 						}
-						if got := f.worker.spec.InitialDelaySeconds; got != tc.initialDelaySeconds {
-							tCtx.Errorf("probe spec initial delay changed to %d, want %d", got, tc.initialDelaySeconds)
+						if got := probeSpec(pt, &f.worker.pod.Spec.Containers[0]).InitialDelaySeconds; got != tc.initialDelaySeconds {
+							tCtx.Errorf("pod's probe initial delay changed to %d, want %d", got, tc.initialDelaySeconds)
 						}
 					})
 				})

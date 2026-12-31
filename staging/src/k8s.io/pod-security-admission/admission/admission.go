@@ -628,8 +628,6 @@ func (a *Admission) PolicyToEvaluate(labels map[string]string) (api.Policy, fiel
 }
 
 // isSignificantPodUpdate determines whether a pod update should trigger a policy evaluation.
-// Relevant mutable pod fields as of 1.21 are image annotations:
-// * https://github.com/kubernetes/kubernetes/blob/release-1.21/pkg/apis/core/validation/validation.go#L3947-L3949
 func isSignificantPodUpdate(pod, oldPod *corev1.Pod) bool {
 	// TODO: invert this logic to only allow specific update types.
 	if len(pod.Spec.InitContainers) != len(oldPod.Spec.InitContainers) {
@@ -709,7 +707,10 @@ func isSignificantVolumeUpdate(vol, oldVol *corev1.Volume) bool {
 
 // isSignificantContainerUpdate determines whether a container update should trigger a policy evaluation.
 func isSignificantContainerUpdate(container, oldContainer *corev1.Container) bool {
-	return container.Image != oldContainer.Image
+	return container.Image != oldContainer.Image ||
+		!apiequality.Semantic.DeepEqual(container.LivenessProbe, oldContainer.LivenessProbe) ||
+		!apiequality.Semantic.DeepEqual(container.ReadinessProbe, oldContainer.ReadinessProbe) ||
+		!apiequality.Semantic.DeepEqual(container.StartupProbe, oldContainer.StartupProbe)
 }
 
 func (a *Admission) exemptNamespace(namespace string) bool {

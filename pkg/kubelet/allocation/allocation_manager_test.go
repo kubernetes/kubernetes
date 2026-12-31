@@ -2875,6 +2875,77 @@ func TestRetryPendingResizesDynamicContainers(t *testing.T) {
 	}
 }
 
+func TestMutableProbesDuringPendingAllocation(t *testing.T) {
+	setDynamicContainersGate(t, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ContainerScopedProbes, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MutableContainerProbes, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	stored := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "pod", Namespace: "ns", Generation: 1},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{Name: "resizing", Image: "v1"},
+				{Name: "upgrading", Image: "v1"},
+				{Name: "app", Image: "v1", LivenessProbe: &v1.Probe{TimeoutSeconds: 1}},
+			},
+			InitContainers: []v1.Container{{
+				Name: "sidecar", Image: "v1", RestartPolicy: ptr.To(v1.ContainerRestartPolicyAlways),
+				ReadinessProbe: &v1.Probe{TimeoutSeconds: 1},
+			}},
+		},
+	}
+	desired := stored.DeepCopy()
+	desired.Generation++
+	desired.Spec.Containers[0].Resources.Requests = v1.ResourceList{v1.ResourceCPU: resource.MustParse("10")}
+	desired.Spec.Containers[0].StartupProbe = &v1.Probe{TimeoutSeconds: 5}
+	desired.Spec.Containers[1].Image = "v2"
+	desired.Spec.Containers[1].LivenessProbe = &v1.Probe{TimeoutSeconds: 5}
+	desired.Spec.Containers[2].LivenessProbe.TimeoutSeconds = 5
+	desired.Spec.InitContainers[0].ReadinessProbe = nil
+	slices.Reverse(desired.Spec.Containers)
+	desired.Spec.Containers = append(desired.Spec.Containers, v1.Container{Name: "new", Image: "v1", StartupProbe: &v1.Probe{TimeoutSeconds: 5}})
+
+	m := makeAllocationManager(t, &containertest.FakeRuntime{}, []*v1.Pod{desired}, nil).(*manager)
+	provider := m.podProvider.(*fakePodProvider)
+	require.NoError(t, m.SetAllocatedPod(logger, stored))
+	allowProbes := false
+	m.admitHandlers = lifecycle.PodAdmitHandlers{&testPodAdmitHandler{admitFunc: func(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
+		return lifecycle.PodAdmitResult{Admit: allowProbes && !attrs.Update.Resize, Reason: "Deferred"}
+	}}}
+	m.PushPendingAllocation(logger, desired.UID)
+	m.RetryPendingAllocations(ctx, TriggerReasonPodUpdated)
+	got, _ := m.GetAllocatedPod(desired)
+	assert.Equal(t, stored.Spec, got.Spec, "probe changes must pass admission")
+	assert.Empty(t, provider.backoffResets)
+
+	allowProbes = true
+	m.RetryPendingAllocations(ctx, TriggerReasonPodUpdated)
+	want := stored.DeepCopy()
+	want.Spec.Containers[2].LivenessProbe.TimeoutSeconds = 5
+	want.Spec.InitContainers[0].ReadinessProbe = nil
+	got, generation := m.GetAllocatedPod(desired)
+	assert.Equal(t, want.Spec, got.Spec)
+	assert.Equal(t, []string{"app"}, provider.backoffResets)
+	assert.Equal(t, stored.Generation, generation)
+	assert.True(t, m.HasPendingAllocations())
+	assert.True(t, m.statusManager.IsPodResizeDeferred(desired.UID))
+
+	m.admitHandlers = nil
+	m.RetryPendingAllocations(ctx, TriggerReasonPodUpdated)
+	got, generation = m.GetAllocatedPod(desired)
+	assert.Equal(t, desired.Spec, got.Spec)
+	assert.Equal(t, desired.Generation, generation)
+	assert.ElementsMatch(t, []string{"app", "upgrading", "resizing"}, provider.backoffResets)
+	assert.False(t, m.HasPendingAllocations())
+
+	provider.backoffResets = nil
+	desired.Generation++
+	desired.Spec.Containers[0].LivenessProbe.TimeoutSeconds = 1
+	m.PushPendingAllocation(logger, desired.UID)
+	m.RetryPendingAllocations(ctx, TriggerReasonPodUpdated)
+	assert.Equal(t, []string{"app"}, provider.backoffResets, "reverting a probe must clear the original backoff")
+}
+
 // TestRetryPendingResizesDynamicContainersExclusiveResources checks that adding or removing a
 // container of a Guaranteed pod is subject to the same exclusive CPU and memory limitations as a
 // resize.
@@ -5731,8 +5802,9 @@ func TestAllocationManager_EmptyDirVolumeLimits_RetryPendingResizes(t *testing.T
 }
 
 type fakePodProvider struct {
-	pods        []*v1.Pod
-	getPodByUID func(types.UID) (*v1.Pod, bool)
+	backoffResets []string
+	pods          []*v1.Pod
+	getPodByUID   func(types.UID) (*v1.Pod, bool)
 	// terminating is returned by IsPodTerminatingOrTerminal for every pod.
 	terminating bool
 	syncPodNow  func(context.Context, *v1.Pod)
@@ -5758,6 +5830,10 @@ func (f *fakePodProvider) GetPodByUID(uid types.UID) (*v1.Pod, bool) {
 
 func (f *fakePodProvider) IsPodTerminatingOrTerminal(*v1.Pod) bool {
 	return f.terminating
+}
+
+func (f *fakePodProvider) ResetContainerBackoff(_ *v1.Pod, container *v1.Container) {
+	f.backoffResets = append(f.backoffResets, container.Name)
 }
 
 func (f *fakePodProvider) SyncPodNow(ctx context.Context, pod *v1.Pod) {

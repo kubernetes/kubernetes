@@ -124,6 +124,7 @@ type PodProvider interface {
 	GetActivePods() []*v1.Pod
 	GetPodByUID(types.UID) (*v1.Pod, bool)
 	IsPodTerminatingOrTerminal(*v1.Pod) bool
+	ResetContainerBackoff(*v1.Pod, *v1.Container)
 	SyncPodNow(ctx context.Context, pod *v1.Pod)
 }
 
@@ -456,8 +457,8 @@ func (m *manager) GetPodLevelResourceAllocation(podUID types.UID) (*v1.ResourceR
 // Pod spec fields are either:
 //   - passthrough: they take effect as soon as they change in the pod, e.g. tolerations.
 //   - gated on allocation: they take their allocated value, so that a change only takes effect once it is
-//     allocated (admitted and checkpointed) as a whole. Today the only gated fields that can change
-//     are resources, and with DynamicContainers also the images and the set of main containers.
+//     allocated (admitted and checkpointed). Probe-only changes to a container can be allocated
+//     independently when another container's update is pending.
 //   - immutable fields: they are classified as 'gated on allocation' too, since which value they take then does
 //     not matter, and this requires fewer changes as we make more fields mutable over time.
 //
@@ -620,8 +621,8 @@ func (m *manager) RemoveOrphanedPods(remainingPods sets.Set[types.UID]) {
 // allocation was updated.
 func (m *manager) handlePendingAllocation(ctx context.Context, pod *v1.Pod) (lifecycle.PodAdmitResult, bool, error) {
 	logger := klog.FromContext(ctx)
-	allocatedPod, updated := m.UpdatePodFromAllocation(pod)
-	if !updated {
+	allocatedPod, generation := m.GetAllocatedPod(pod)
+	if apiequality.Semantic.DeepEqual(&pod.Spec, &allocatedPod.Spec) {
 		// Desired resources == allocated resources. Pod allocation does not need to be updated.
 		m.statusManager.ClearPodResizePendingCondition(pod.UID, metrics.DeferredResizeResolutionReverted)
 		return lifecycle.PodAdmitResult{Admit: true}, false, nil
@@ -647,22 +648,11 @@ func (m *manager) handlePendingAllocation(ctx context.Context, pod *v1.Pod) (lif
 			Resize:       resizeRequested,
 		},
 	}
-	// Every path that does not reach the commit point completes the transaction
-	// as failed, including a rejection, which is not an error.
-	committed := false
-	defer func() {
-		if !committed {
-			m.completeAdmit(ctx, attrs, lifecycle.AdmitFailure)
-		}
-	}()
-	result := m.canAdmitPod(ctx, attrs)
+	result, err := m.admitAndCheckpoint(ctx, attrs)
+	if err != nil {
+		return lifecycle.PodAdmitResult{}, false, err
+	}
 	if result.Admit {
-		// Update pod resource allocation checkpoint
-		if err := m.SetAllocatedPod(logger, pod); err != nil {
-			return lifecycle.PodAdmitResult{}, false, err
-		}
-		committed = true
-		m.completeAdmit(ctx, attrs, lifecycle.AdmitSuccess)
 		resolution := metrics.DeferredResizeResolutionAccepted
 		if !resizeRequested {
 			// Any resize that was pending has been reverted, even if other changes were allocated.
@@ -709,7 +699,70 @@ func (m *manager) handlePendingAllocation(ctx context.Context, pod *v1.Pod) (lif
 		}
 	}
 
+	if utilfeature.DefaultFeatureGate.Enabled(features.MutableContainerProbes) {
+		if candidate := independentProbeUpdate(allocatedPod, pod); candidate != nil {
+			// The remaining changes are still pending. Keep the last fully allocated
+			// generation and report the original rejection even if probes can advance.
+			candidate.Generation = generation
+			probes, err := m.admitAndCheckpoint(ctx, &lifecycle.PodAdmitAttributes{
+				Pod:       candidate,
+				OtherPods: allocatedPods,
+				Operation: lifecycle.UpdateOperation,
+				Update:    &lifecycle.PodUpdate{AllocatedPod: allocatedPod},
+			})
+			return result, probes.Admit, err
+		}
+	}
 	return result, false, nil
+}
+
+func (m *manager) admitAndCheckpoint(ctx context.Context, attrs *lifecycle.PodAdmitAttributes) (lifecycle.PodAdmitResult, error) {
+	outcome := lifecycle.AdmitFailure
+	defer func() { m.completeAdmit(ctx, attrs, outcome) }()
+	result := m.canAdmitPod(ctx, attrs)
+	if !result.Admit {
+		return result, nil
+	}
+	if err := m.SetAllocatedPod(klog.FromContext(ctx), attrs.Pod); err != nil {
+		return lifecycle.PodAdmitResult{}, err
+	}
+	outcome = lifecycle.AdmitSuccess
+	if utilfeature.DefaultFeatureGate.Enabled(features.MutableContainerProbes) {
+		for pair := range podutil.ContainerPairs(attrs.Pod, attrs.Update.AllocatedPod, podutil.Containers|podutil.InitContainers) {
+			if pair.Old == nil || pair.New == nil {
+				continue
+			}
+			if !apiequality.Semantic.DeepEqual(pair.New.LivenessProbe, pair.Old.LivenessProbe) ||
+				!apiequality.Semantic.DeepEqual(pair.New.StartupProbe, pair.Old.StartupProbe) {
+				m.podProvider.ResetContainerBackoff(attrs.Pod, pair.New)
+			}
+		}
+	}
+	return result, nil
+}
+
+// independentProbeUpdate keeps probes intended for a pending image or resource
+// change together with that change, without blocking other containers' probes.
+func independentProbeUpdate(allocated, desired *v1.Pod) *v1.Pod {
+	candidate := *allocated
+	candidate.Spec.Containers = slices.Clone(allocated.Spec.Containers)
+	candidate.Spec.InitContainers = slices.Clone(allocated.Spec.InitContainers)
+	for pair := range podutil.ContainerPairs(desired, &candidate, podutil.Containers|podutil.InitContainers) {
+		if pair.Old == nil || pair.New == nil {
+			continue
+		}
+		c := *pair.Old
+		c.LivenessProbe = pair.New.LivenessProbe
+		c.ReadinessProbe = pair.New.ReadinessProbe
+		c.StartupProbe = pair.New.StartupProbe
+		if apiequality.Semantic.DeepEqual(&c, pair.New) {
+			*pair.Old = c
+		}
+	}
+	if apiequality.Semantic.DeepEqual(&candidate.Spec, &allocated.Spec) || apiequality.Semantic.DeepEqual(&candidate.Spec, &desired.Spec) {
+		return nil
+	}
+	return &candidate
 }
 
 func containerHasResources(c *v1.Container) bool {
