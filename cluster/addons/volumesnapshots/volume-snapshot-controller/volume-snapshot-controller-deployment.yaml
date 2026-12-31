@@ -19,7 +19,7 @@ spec:
       labels:
         app: volume-snapshot-controller
     spec:
-      serviceAccount: volume-snapshot-controller
+      serviceAccountName: volume-snapshot-controller
       containers:
         - name: volume-snapshot-controller
           image: registry.k8s.io/sig-storage/snapshot-controller:v8.7.0
