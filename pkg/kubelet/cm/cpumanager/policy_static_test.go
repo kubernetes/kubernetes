@@ -948,6 +948,17 @@ func TestStaticPolicyDoNotReuseCPUs(t *testing.T) {
 func TestStaticPolicyRemove(t *testing.T) {
 	testCases := []staticPolicyTest{
 		{
+			description:   "CPUs reused from an init container stay assigned to the app",
+			topo:          topoSingleSocketHT,
+			podUID:        "pod",
+			containerName: "init",
+			stAssignments: state.ContainerCPUAssignments{
+				"pod": {"init": cpuset.New(1, 2), "app": cpuset.New(2)},
+			},
+			stDefaultCPUSet: cpuset.New(0, 3, 4, 5, 6, 7),
+			expCSet:         cpuset.New(0, 1, 3, 4, 5, 6, 7),
+		},
+		{
 			description:   "SingleSocketHT, DeAllocOneContainer",
 			topo:          topoSingleSocketHT,
 			podUID:        "fakePod",

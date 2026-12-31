@@ -115,6 +115,11 @@ func (s *mockState) SetDefaultCPUSet(cset cpuset.CPUSet) {
 	s.defaultCPUSet = cset
 }
 
+func (s *mockState) ReleaseContainer(podUID, containerName string, releasedCPUSet cpuset.CPUSet) {
+	s.Delete(podUID, containerName)
+	s.defaultCPUSet = s.defaultCPUSet.Union(releasedCPUSet)
+}
+
 func (s *mockState) Delete(podUID string, containerName string) {
 	delete(s.assignments[podUID], containerName)
 	if len(s.assignments[podUID]) == 0 {
@@ -909,6 +914,56 @@ func TestCPUManagerRemove(t *testing.T) {
 	err = mgr.RemoveContainer(logger, containerID)
 	if !reflect.DeepEqual(err, fmt.Errorf("fake error")) {
 		t.Errorf("CPU Manager RemoveContainer() error. expected error: fake error but got: %v", err)
+	}
+}
+
+func TestCPUManagerContainerReleaseCheckpoint(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingExclusiveCPUs, true)
+	for _, path := range []string{"RemoveContainer", "removeStaleState"} {
+		t.Run(path, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			dir := t.TempDir()
+			restore := func() state.State {
+				s, err := state.NewCheckpointState(logger, dir, cpuManagerStateFileName, string(PolicyStatic), nil)
+				require.NoError(t, err)
+				return s
+			}
+			policy, err := NewStaticPolicy(logger, topoSingleSocketHT, 1, cpuset.New(0), topologymanager.NewFakeManager(logger), nil)
+			require.NoError(t, err)
+
+			s := restore()
+			s.SetDefaultCPUSet(cpuset.New(0, 5, 6, 7))
+			s.SetCPUSet("removed", "app", cpuset.New(1, 2))
+			// Keep the baseline distinct from the current assignment so restoring
+			// it from the assignment cannot mask a lost baseline.
+			s.SetCPUSet("active", "app", cpuset.New(3))
+			s.SetCPUSet("active", "app", cpuset.New(3, 4))
+			require.NoError(t, policy.Start(logger, s))
+			recording := &writeRecordingState{State: s}
+			mgr := &manager{
+				policy:          policy,
+				state:           recording,
+				lastUpdateState: state.NewMemoryState(logger),
+				containerMap:    containermap.NewContainerMap(),
+				sourcesReady:    &sourcesReadyStub{},
+				activePods:      func() []*v1.Pod { return []*v1.Pod{makePod("active", "app", "2", "2")} },
+			}
+
+			if path == "RemoveContainer" {
+				mgr.containerMap.Add("removed", "app", "container-id")
+				require.NoError(t, mgr.RemoveContainer(logger, "container-id"))
+			} else {
+				// After a restart a stale assignment may have no container ID.
+				mgr.removeStaleState(logger)
+			}
+			require.Equal(t, []string{"ReleaseContainer"}, recording.writes)
+
+			restored := restore()
+			require.NoError(t, policy.Start(logger, restored))
+			require.Equal(t, cpuset.New(0, 1, 2, 5, 6, 7), restored.GetDefaultCPUSet())
+			require.Equal(t, state.ContainerCPUAssignments{"active": {"app": cpuset.New(3, 4)}}, restored.GetCPUAssignments())
+			require.Equal(t, state.ContainerCPUBaselines{"active": {"app": {Baseline: cpuset.New(3)}}}, restored.GetCPUBaselines())
+		})
 	}
 }
 

@@ -407,6 +407,17 @@ func (sc *stateCheckpoint) SetPodCPUSet(podUID string, cset cpuset.CPUSet) {
 	}
 }
 
+// ReleaseContainer writes a single checkpoint so a restart cannot lose the
+// CPUs between removing the assignment and returning them to the shared pool.
+func (sc *stateCheckpoint) ReleaseContainer(podUID, containerName string, releasedCPUSet cpuset.CPUSet) {
+	sc.mux.Lock()
+	defer sc.mux.Unlock()
+	sc.cache.ReleaseContainer(podUID, containerName, releasedCPUSet)
+	if err := sc.storeState(); err != nil {
+		sc.logger.Error(err, "Failed to store state to checkpoint", "podUID", podUID, "containerName", containerName)
+	}
+}
+
 // Delete deletes assignment for specified pod
 func (sc *stateCheckpoint) Delete(podUID string, containerName string) {
 	sc.mux.Lock()

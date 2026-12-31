@@ -136,6 +136,11 @@ func (s *writeRecordingState) SetCPUAssignments(a state.ContainerCPUAssignments)
 	s.State.SetCPUAssignments(a)
 }
 
+func (s *writeRecordingState) ReleaseContainer(podUID, containerName string, releasedCPUSet cpuset.CPUSet) {
+	s.writes = append(s.writes, "ReleaseContainer")
+	s.State.ReleaseContainer(podUID, containerName, releasedCPUSet)
+}
+
 func (s *writeRecordingState) Delete(podUID string, containerName string) {
 	s.writes = append(s.writes, "Delete")
 	s.State.Delete(podUID, containerName)

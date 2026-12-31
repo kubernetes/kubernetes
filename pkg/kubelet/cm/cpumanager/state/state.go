@@ -199,6 +199,10 @@ type writer interface {
 	SetCPUSet(podUID string, containerName string, cpuset cpuset.CPUSet)
 	SetDefaultCPUSet(cpuset cpuset.CPUSet)
 	SetCPUAssignments(ContainerCPUAssignments)
+	// ReleaseContainer atomically removes the assignment and its baseline
+	// and returns releasedCPUSet to the default CPU set. The caller must
+	// exclude CPUs still assigned to sibling containers.
+	ReleaseContainer(podUID, containerName string, releasedCPUSet cpuset.CPUSet)
 	Delete(podUID string, containerName string)
 	ClearState()
 	// SetPodCPUSet stores pod-level CPU assignments of a pod
