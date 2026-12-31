@@ -77,6 +77,10 @@ var safeSysctls = []sysctl{
 		name:   "net.ipv4.tcp_notsent_lowat",
 		kernel: utilkernel.TCPNotSentLowatNamespacedKernelVersion,
 	},
+	{
+		name:   "net.ipv4.tcp_mtu_probing",
+		kernel: utilkernel.TCPMTUProbingNamespacedKernelVersion,
+	},
 }
 
 // SafeSysctlAllowlist returns the allowlist of safe sysctls and safe sysctl patterns (ending in *).
