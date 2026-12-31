@@ -2,6 +2,7 @@
 
 approvers:
   - enj
+  - michaelasp
   - sig-api-machinery-approvers
 reviewers:
   - michaelasp
