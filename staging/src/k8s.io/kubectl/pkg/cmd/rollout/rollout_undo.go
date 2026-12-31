@@ -142,6 +142,9 @@ func (o *UndoOptions) Validate() error {
 	if len(o.Resources) == 0 && cmdutil.IsFilenameSliceEmpty(o.Filenames, o.Kustomize) {
 		return fmt.Errorf("required resource not specified")
 	}
+	if o.ToRevision < 0 {
+		return fmt.Errorf("revision must be a positive integer: %v", o.ToRevision)
+	}
 	return nil
 }
 
