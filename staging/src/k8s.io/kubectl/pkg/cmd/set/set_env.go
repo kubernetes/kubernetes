@@ -496,6 +496,12 @@ func (o *EnvOptions) RunEnv() error {
 		return nil
 	}
 
+	// make sure arguments to set, replace, or remove environment variables are set
+	// before sending any patches
+	if len(env) == 0 && len(remove) == 0 && len(o.envArgs) == 0 {
+		return fmt.Errorf("at least one environment variable must be provided")
+	}
+
 	allErrs := []error{}
 
 	for _, patch := range patches {
@@ -526,12 +532,6 @@ func (o *EnvOptions) RunEnv() error {
 		if err != nil {
 			allErrs = append(allErrs, fmt.Errorf("failed to patch env update to pod template: %v", err))
 			continue
-		}
-
-		// make sure arguments to set or replace environment variables are set
-		// before returning a successful message
-		if len(env) == 0 && len(o.envArgs) == 0 {
-			return fmt.Errorf("at least one environment variable must be provided")
 		}
 
 		if err := o.PrintObj(actual, o.Out); err != nil {

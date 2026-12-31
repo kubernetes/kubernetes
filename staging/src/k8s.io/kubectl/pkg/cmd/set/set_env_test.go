@@ -857,3 +857,106 @@ func TestSetEnvDoubleStdinUsage(t *testing.T) {
 	err = opts.RunEnv()
 	assert.ErrorIs(t, err, resource.StdinMultiUseError)
 }
+
+func TestSetEnvRemoveMultipleResources(t *testing.T) {
+	tests := []struct {
+		name  string
+		flags []string
+		args  []string
+	}{
+		{
+			name:  "env flag removal",
+			flags: []string{"-e", "FOO-"},
+			args:  []string{"deployment", "a", "b"},
+		},
+		{
+			name: "positional removal",
+			args: []string{"deployment", "a", "b", "FOO-"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			defer tf.Cleanup()
+
+			deployment := func(name string) *appsv1.Deployment {
+				return &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
+					Spec: appsv1.DeploymentSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{
+									{
+										Name:  "nginx",
+										Image: "nginx",
+										Env:   []corev1.EnvVar{{Name: "FOO", Value: "1"}},
+									},
+								},
+							},
+						},
+					},
+				}
+			}
+			objects := map[string]*appsv1.Deployment{
+				"a": deployment("a"),
+				"b": deployment("b"),
+			}
+			patched := map[string]string{}
+
+			tf.Client = &fake.RESTClient{
+				GroupVersion:         appsv1.SchemeGroupVersion,
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					switch p, m := req.URL.Path, req.Method; {
+					case (p == "/namespaces/test/deployments/a" || p == "/namespaces/test/deployments/b") && m == http.MethodGet:
+						name := strings.TrimPrefix(p, "/namespaces/test/deployments/")
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(objects[name])}, nil
+					case (p == "/namespaces/test/deployments/a" || p == "/namespaces/test/deployments/b") && m == http.MethodPatch:
+						stream, err := req.GetBody()
+						if err != nil {
+							return nil, err
+						}
+						body, err := io.ReadAll(stream)
+						if err != nil {
+							return nil, err
+						}
+						name := strings.TrimPrefix(p, "/namespaces/test/deployments/")
+						patched[name] = string(body)
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(objects[name])}, nil
+					default:
+						t.Errorf("unexpected request: %s %#v\n%#v", req.Method, req.URL, req)
+						return nil, fmt.Errorf("unexpected request")
+					}
+				}),
+			}
+
+			streams := genericiooptions.NewTestIOStreamsDiscard()
+			cmd := NewCmdEnv(tf, streams)
+			if err := cmd.Flags().Parse(tt.flags); err != nil {
+				t.Fatal(err)
+			}
+			envParams, err := cmd.Flags().GetStringArray("env")
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := NewEnvOptions(streams)
+			opts.EnvParams = envParams
+			opts.PrintFlags = genericclioptions.NewPrintFlags("").WithDefaultOutput("yaml").WithTypeSetter(scheme.Scheme)
+			if err := opts.Complete(tf, cmd, tt.args); err != nil {
+				t.Fatal(err)
+			}
+			if err := opts.RunEnv(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(patched) != 2 {
+				t.Fatalf("expected PATCH for both deployments, got %d: %v", len(patched), patched)
+			}
+			for name, body := range patched {
+				if !strings.Contains(body, `"env":null`) {
+					t.Errorf("expected removal patch for %s to clear env, got %s", name, body)
+				}
+			}
+		})
+	}
+}
