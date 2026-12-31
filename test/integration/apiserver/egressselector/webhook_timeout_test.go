@@ -178,6 +178,10 @@ func waitForWebhookTimeout(t *testing.T, client kubernetes.Interface) {
 		if !strings.Contains(lastErr.Error(), webhookName) {
 			return false, lastErr
 		}
+		// Keep polling until the apiserver Service informer syncs the webhook Service.
+		if strings.Contains(lastErr.Error(), fmt.Sprintf("service %q not found", webhookServiceName)) {
+			return false, nil
+		}
 		return true, nil
 	})
 	if err != nil {
