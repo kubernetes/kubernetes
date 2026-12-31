@@ -54,6 +54,15 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"dnsPolicy Default": {
+				input: podtest.MakePod("foo", podtest.SetDNSPolicy(api.DNSDefault)),
+			},
+			"dnsPolicy ClusterFirstWithHostNet": {
+				input: podtest.MakePod("foo", podtest.SetDNSPolicy(api.DNSClusterFirstWithHostNet)),
+			},
+			"dnsPolicy None with nameserver": {
+				input: podtest.MakePod("foo", podtest.SetDNSPolicy(api.DNSNone), podtest.SetDNSConfig(&api.PodDNSConfig{Nameservers: []string{"192.0.2.1"}})),
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

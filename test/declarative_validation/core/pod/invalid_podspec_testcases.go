@@ -35,6 +35,20 @@ type PodSpecTestcase struct {
 func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 	testcases := []PodSpecTestcase{
 		{
+			ID:     "dnsPolicy_required",
+			Tweaks: []podtest.Tweak{podtest.SetDNSPolicy("")},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("dnsPolicy"), "").MarkAlpha(),
+			},
+		},
+		{
+			ID:     "dnsPolicy_notSupported",
+			Tweaks: []podtest.Tweak{podtest.SetDNSPolicy("Invalid")},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("dnsPolicy"), core.DNSPolicy("Invalid"), []core.DNSPolicy{core.DNSClusterFirstWithHostNet, core.DNSClusterFirst, core.DNSDefault, core.DNSNone}).MarkAlpha(),
+			},
+		},
+		{
 			ID:     "containers_required",
 			Tweaks: []podtest.Tweak{podtest.SetContainers()},
 			ExpectedErrs: field.ErrorList{

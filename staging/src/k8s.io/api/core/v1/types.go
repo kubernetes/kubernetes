@@ -4107,7 +4107,7 @@ const (
 
 // DNSPolicy defines how a pod's DNS will be configured.
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.39")=+k8s:enum
 type DNSPolicy string
 
 const (
@@ -4610,6 +4610,7 @@ type PodSpec struct {
 	// To have DNS options set along with hostNetwork, you have to specify DNS policy
 	// explicitly to 'ClusterFirstWithHostNet'.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	DNSPolicy DNSPolicy `json:"dnsPolicy,omitempty" protobuf:"bytes,6,opt,name=dnsPolicy,casttype=DNSPolicy"`
 	// nodeSelector is a selector which must be true for the pod to fit on a node.
 	// Selector which must match a node's labels for the pod to be scheduled on that node.
