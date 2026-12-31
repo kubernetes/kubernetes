@@ -23,6 +23,7 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
@@ -87,6 +88,16 @@ func TestLeaderElectionReleaseOnCancel(t *testing.T) {
 		t.Fatalf("timed out waiting for lease to have a holder: %v", err)
 	}
 	t.Logf("lease holder before shutdown: %q", *lease.Spec.HolderIdentity)
+
+	// Wait for the controllers to run. Stopping the KCM while it is still
+	// building them can leak their workqueues.
+	ns, err := client.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "release-"}}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create namespace: %v", err)
+	}
+	if err := waitForDefaultServiceAccount(ctx, client, ns.Name, 30*time.Second); err != nil {
+		t.Fatalf("timed out waiting for default ServiceAccount in %s: %v", ns.Name, err)
+	}
 
 	// Tear down the KCM (cancels its context), which should release the lease.
 	kcm.TearDownFn()
