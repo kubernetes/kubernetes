@@ -30,15 +30,15 @@ import (
 	"sigs.k8s.io/knftables"
 )
 
+func nftablesFamilyFor(ipFamily v1.IPFamily) knftables.Family {
+	if ipFamily == v1.IPv4Protocol {
+		return knftables.IPv4Family
+	}
+	return knftables.IPv6Family
+}
+
 // Create a knftables.Interface and check if we can use the nftables proxy mode on this host.
 func getNFTablesInterface(ipFamily v1.IPFamily) (knftables.Interface, error) {
-	var nftablesFamily knftables.Family
-	if ipFamily == v1.IPv4Protocol {
-		nftablesFamily = knftables.IPv4Family
-	} else {
-		nftablesFamily = knftables.IPv6Family
-	}
-
 	var options []knftables.Option
 	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.NFTablesNetlink) {
 		options = append(options, knftables.UseNetlink)
@@ -52,7 +52,7 @@ func getNFTablesInterface(ipFamily v1.IPFamily) (knftables.Interface, error) {
 	// crash. Thus, if kube-proxy used nft < 1.0.1, it could potentially get locked
 	// out of its rules because of something some other component had done in a
 	// completely different table.
-	nft, err := knftables.New(nftablesFamily, kubeProxyTable, options...)
+	nft, err := knftables.New(nftablesFamilyFor(ipFamily), kubeProxyTable, options...)
 	if err != nil {
 		return nil, err
 	}

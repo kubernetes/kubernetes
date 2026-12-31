@@ -279,6 +279,21 @@ var baseRulesV6 = dedent.Dedent(`
 	add rule ip6 kube-proxy service-endpoints-check ip6 daddr . meta l4proto . th dport vmap @no-endpoint-services
 	`)
 
+func TestTableDumpCommand(t *testing.T) {
+	for _, tc := range []struct {
+		ipFamily  v1.IPFamily
+		nftFamily string
+	}{
+		{ipFamily: v1.IPv4Protocol, nftFamily: "ip"},
+		{ipFamily: v1.IPv6Protocol, nftFamily: "ip6"},
+	} {
+		t.Run(string(tc.ipFamily), func(t *testing.T) {
+			proxier := &Proxier{ipFamily: tc.ipFamily}
+			assert.Equal(t, []string{"nft", "list", "table", tc.nftFamily, "kube-proxy"}, proxier.tableDumpCommand().Args)
+		})
+	}
+}
+
 // TestOverallNFTablesRules creates a variety of services and verifies that the generated
 // rules are exactly as expected.
 func TestOverallNFTablesRules(t *testing.T) {

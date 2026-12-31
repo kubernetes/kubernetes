@@ -1107,13 +1107,16 @@ func (s *nftElementStorage) cleanupLeftoverKeys(tx *knftables.Transaction) {
 	s.resetLeftoverKeys()
 }
 
+func (proxier *Proxier) tableDumpCommand() *exec.Cmd {
+	return exec.Command("nft", "list", "table", string(nftablesFamilyFor(proxier.ipFamily)), kubeProxyTable)
+}
+
 // logFailure logs the transaction and the full table with a rate limit.
 func (proxier *Proxier) logFailure(tx *knftables.Transaction) {
 	if klogV4 := klog.V(4); klogV4.Enabled() && proxier.logRateLimiter.Allow() {
 		klogV4.InfoS("Failed transaction", "transaction", tx.String())
 		// knftables doesn't supporting listing the full table yet, this is a workaround.
-		cmd := exec.Command("nft", "list", "table", kubeProxyTable)
-		out, err := cmd.Output()
+		out, err := proxier.tableDumpCommand().Output()
 		if err != nil {
 			klogV4.InfoS("Listing full table failed", "error", err)
 		} else {
