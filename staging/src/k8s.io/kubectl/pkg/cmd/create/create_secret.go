@@ -352,6 +352,9 @@ func handleSecretFromFileSources(secret *corev1.Secret, fileSources []string) er
 				itemPath := filepath.Join(filePath, item.Name())
 				if item.Type().IsRegular() {
 					keyName = item.Name()
+					if len(validation.IsConfigMapKey(keyName)) > 0 {
+						continue
+					}
 					if err := addKeyFromFileToSecret(secret, keyName, itemPath); err != nil {
 						return err
 					}

@@ -320,6 +320,9 @@ func handleConfigMapFromFileSources(configMap *corev1.ConfigMap, fileSources []s
 				itemPath := filepath.Join(filePath, item.Name())
 				if item.Type().IsRegular() {
 					keyName = item.Name()
+					if len(validation.IsConfigMapKey(keyName)) > 0 {
+						continue
+					}
 					err = addKeyFromFileToConfigMap(configMap, keyName, itemPath)
 					if err != nil {
 						return err
