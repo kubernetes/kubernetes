@@ -573,6 +573,31 @@ func TestLazyObjectCELValue(t *testing.T) {
 		require.Equal(t, "pod-2-schemaless", getMetaName(val2))
 		require.Equal(t, "v1.Pod", reflect.TypeOf(val2.Value()).String())
 	})
+
+	t.Run("cached value follows UseSchemalessTypeRef", func(t *testing.T) {
+		typedObj := &examplev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "example.apiserver.k8s.io/v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-switch"},
+		}
+		l := NewLazyObject(typedObj)
+		l.UseSchemalessTypeRef = true
+
+		val1, err := l.CELValue()
+		require.NoError(t, err)
+		require.Equal(t, "v1.Pod", reflect.TypeOf(val1.Value()).String())
+
+		// Verify the schemaless value cached above is not returned once UseSchemalessTypeRef is unset
+		l.UseSchemalessTypeRef = false
+		val2, err := l.CELValue()
+		require.NoError(t, err)
+		require.Equal(t, "pod-switch", getMetaName(val2))
+		require.Equal(t, "map[string]interface {}", reflect.TypeOf(val2.Value()).String())
+
+		l.UseSchemalessTypeRef = true
+		val3, err := l.CELValue()
+		require.NoError(t, err)
+		require.Equal(t, val1, val3)
+	})
 }
 
 func getMetaName(val ref.Val) string {
