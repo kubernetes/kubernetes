@@ -2814,7 +2814,7 @@ func (kl *Kubelet) convertToAPIContainerStatuses(ctx context.Context, pod *v1.Po
 		oldStatus, found := oldStatuses[container.Name]
 		if found {
 			if oldStatus.State.Terminated != nil {
-				status = &oldStatus
+				status = oldStatus.DeepCopy()
 			} else {
 				// Apply some values from the old statuses as the default values.
 				status.RestartCount = oldStatus.RestartCount
