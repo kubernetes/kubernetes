@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -134,10 +135,21 @@ func CreateResourceClaimController(ctx context.Context, tb testutils.TB, clientS
 	}
 }
 
-// CreateGCController creates a garbage controller and returns a run function
-// for it. The informer factory needs to be started before invoking that
-// function.
+// CreateGCController creates a garbage controller and returns a non-blocking
+// run function for it. The informer factory needs to be started before
+// invoking that function.
 func CreateGCController(ctx context.Context, tb testutils.TB, restConfig restclient.Config, informerSet informers.SharedInformerFactory) func() {
+	runGC := CreateBlockingGCController(ctx, tb, restConfig, informerSet)
+	return func() {
+		go runGC()
+	}
+}
+
+// CreateBlockingGCController creates a garbage controller and returns a
+// blocking run function that returns after ctx is canceled and all GC
+// goroutines have exited. The informer factory needs to be started before
+// invoking that function.
+func CreateBlockingGCController(ctx context.Context, tb testutils.TB, restConfig restclient.Config, informerSet informers.SharedInformerFactory) func() {
 	restclient.AddUserAgent(&restConfig, "gc-controller")
 	clientSet := clientset.NewForConfigOrDie(&restConfig)
 	metadataClient, err := metadata.NewForConfig(&restConfig)
@@ -161,15 +173,22 @@ func CreateGCController(ctx context.Context, tb testutils.TB, restConfig restcli
 	if err != nil {
 		tb.Fatalf("Failed creating garbage collector")
 	}
-	startGC := func() {
+	return func() {
 		syncPeriod := 5 * time.Second
-		go wait.Until(func() {
-			restMapper.Reset()
-		}, syncPeriod, ctx.Done())
-		go gc.Run(ctx, 1, syncPeriod)
-		go gc.Sync(ctx, clientSet.Discovery(), syncPeriod)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			wait.Until(func() {
+				restMapper.Reset()
+			}, syncPeriod, ctx.Done())
+		})
+		wg.Go(func() {
+			gc.Run(ctx, 1, syncPeriod)
+		})
+		wg.Go(func() {
+			gc.Sync(ctx, clientSet.Discovery(), syncPeriod)
+		})
+		wg.Wait()
 	}
-	return startGC
 }
 
 // CleanupNodes cleans all nodes which were created during integration test

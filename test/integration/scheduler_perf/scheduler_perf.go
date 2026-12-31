@@ -652,7 +652,7 @@ func initTestOutput(tb testutils.TB) io.Writer {
 
 var specialFilenameChars = regexp.MustCompile(`[^a-zA-Z0-9-_]`)
 
-func setupTestCase(t ktesting.TB, tc *testCase, featureGates map[featuregate.Feature]bool, workload *Workload, opts *schedulerPerfOptions) (*scheduler.Scheduler, informers.SharedInformerFactory, <-chan struct{}, ktesting.TContext) {
+func setupTestCase(t ktesting.TB, tc *testCase, featureGates map[featuregate.Feature]bool, workload *Workload, opts *schedulerPerfOptions) (*scheduler.Scheduler, informers.SharedInformerFactory, ktesting.TContext) {
 	tCtx := ktesting.Init(t, initoption.PerTestOutput(UseTestingLog))
 	artifacts, doArtifacts := os.LookupEnv("ARTIFACTS")
 	if !UseTestingLog && doArtifacts {
@@ -710,6 +710,10 @@ func setupTestCase(t ktesting.TB, tc *testCase, featureGates map[featuregate.Fea
 			t.Fatalf("Failed to apply the per-test logging configuration: %v", err)
 		}
 	}
+
+	// Reset metrics after workload teardown (scheduler, controllers, and apiserver)
+	// to prevent metrics from carrying over between workloads or racing with shutdown.
+	t.Cleanup(legacyregistry.Reset)
 
 	// Ensure that there are no leaked
 	// goroutines.  They could influence
@@ -810,13 +814,7 @@ func RunBenchmarkPerfScheduling(b *testing.B, configFile string, topicName strin
 					framework.FixBenchmarkJSONOutput(b)
 
 					featureGates := featureGatesMerge(tc.FeatureGates, w.FeatureGates)
-					scheduler, informerFactory, schedulerDone, tCtx := setupTestCase(b, tc, featureGates, w, opts)
-					tCtx.TB().Cleanup(func() {
-						<-schedulerDone
-						// Reset metrics to prevent metrics generated in current workload gets
-						// carried over to the next workload.
-						legacyregistry.Reset()
-					})
+					scheduler, informerFactory, tCtx := setupTestCase(b, tc, featureGates, w, opts)
 
 					err := w.isValid(tc.MetricsCollectorConfig)
 					if err != nil {
@@ -937,13 +935,7 @@ func RunIntegrationPerfScheduling(t *testing.T, configFile string, options ...Sc
 						t.Skipf("disabled by label filter %q", TestSchedulingLabelFilter)
 					}
 					featureGates := featureGatesMerge(tc.FeatureGates, w.FeatureGates)
-					scheduler, informerFactory, schedulerDone, tCtx := setupTestCase(t, tc, featureGates, w, opts)
-					tCtx.TB().Cleanup(func() {
-						<-schedulerDone
-						// Reset metrics to prevent metrics generated in current workload gets
-						// carried over to the next workload.
-						legacyregistry.Reset()
-					})
+					scheduler, informerFactory, tCtx := setupTestCase(t, tc, featureGates, w, opts)
 					err := w.isValid(tc.MetricsCollectorConfig)
 					if err != nil {
 						t.Fatalf("workload %s is not valid: %v", w.Name, err)
@@ -1003,7 +995,7 @@ func unrollWorkloadTemplate(tb testutils.TB, wt []op, w *Workload) []op {
 	return unrolled
 }
 
-func setupClusterForWorkload(tCtx ktesting.TContext, configPath string, featureGates map[featuregate.Feature]bool, opts *schedulerPerfOptions) (*scheduler.Scheduler, informers.SharedInformerFactory, <-chan struct{}, ktesting.TContext) {
+func setupClusterForWorkload(tCtx ktesting.TContext, configPath string, featureGates map[featuregate.Feature]bool, opts *schedulerPerfOptions) (*scheduler.Scheduler, informers.SharedInformerFactory, ktesting.TContext) {
 	var cfg *config.KubeSchedulerConfiguration
 	var err error
 	if configPath != "" {
