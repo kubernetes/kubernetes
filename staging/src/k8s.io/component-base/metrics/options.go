@@ -101,9 +101,9 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 			"e.g. metric1,label1='v1,v2,v3', metric1,label2='v1,v2,v3' metric2,label1='v1,v2,v3'.")
 	fs.StringVar(&o.AllowListMappingManifest, "allow-metric-labels-manifest", o.AllowListMappingManifest,
 		"The path to the manifest file that contains the allow-list mapping. "+
-			"The format of the file is the same as the flag --allow-metric-labels, i.e., \n"+
-			"allowListMapping:\n  \"metric1,label1\": \"value11,value12\"\n  \"metric2,label2\": \"\"\n"+
-			"Note that the flag --allow-metric-labels will override the manifest file.")
+			"The file is a YAML map with the same keys and values as --allow-metric-labels, e.g.: \n"+
+			"\"metric1,label1\": \"value11,value12\"\n\"metric2,label2\": \"\"\n"+
+			"It cannot be used together with --allow-metric-labels.")
 }
 
 // SetShowHidden will enable showing hidden metrics. This will no-opt

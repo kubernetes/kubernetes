@@ -22,8 +22,10 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v2"
 	apimachineryversion "k8s.io/apimachinery/pkg/version"
 )
 
@@ -272,5 +274,22 @@ func TestDisabledMetrics(t *testing.T) {
 `
 	if err := testutil.GatherAndCompare(registry, strings.NewReader(enabledMetricOutput), "should_be_disabled", "should_be_enabled", disabledMetricsTotal.Name); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAllowMetricLabelsManifestHelpExample(t *testing.T) {
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	NewOptions().AddFlags(fs)
+	_, example, found := strings.Cut(fs.Lookup("allow-metric-labels-manifest").Usage, "e.g.: \n")
+	if !found {
+		t.Fatal("no example in the flag help")
+	}
+	example, _, _ = strings.Cut(example, "It cannot")
+	mapping := map[string]string{}
+	if err := yaml.Unmarshal([]byte(example), &mapping); err != nil {
+		t.Fatalf("the example in the flag help does not parse: %v", err)
+	}
+	if mapping["metric1,label1"] != "value11,value12" {
+		t.Errorf("unexpected mapping: %v", mapping)
 	}
 }
