@@ -61,6 +61,14 @@ type watcherInput struct {
 	err      error
 }
 
+// initEventsTimeout is how long we wait for a client to accept a single
+// initial event before terminating its watch.
+//
+// The timer is reset after every event we manage to send, so this bounds how
+// long a watch may make no progress at all, not how long it may take to
+// deliver all of its initial events.
+const initEventsTimeout = 30 * time.Second
+
 // cacheWatcher implements watch.Interface
 // this is not thread-safe
 type cacheWatcher struct {
@@ -460,7 +468,11 @@ func (c *cacheWatcher) convertToWatchEvent(event *watchCacheEvent) *watch.Event 
 }
 
 // NOTE: sendWatchCacheEvent is assumed to not modify <event> !!!
-func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent) (builtAt, sentAt time.Time) {
+//
+// A nil timer means that the send is not bounded by a timeout and will block
+// until the event is delivered or the watcher is stopped. It returns
+// terminated=true if the watcher was closed because the send timed out.
+func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent, timer clock.Timer) (builtAt, sentAt time.Time, terminated bool) {
 	// We need to ensure that if we put event X to the c.result, all
 	// previous events were already put into it before, no matter whether
 	// c.done is close or not.
@@ -475,24 +487,38 @@ func (c *cacheWatcher) sendWatchCacheEvent(event *watchCacheEvent) (builtAt, sen
 	// events.
 	select {
 	case <-c.done:
-		return time.Time{}, time.Time{}
+		return time.Time{}, time.Time{}, false
 	default:
 	}
 
 	watchEvent := c.convertToWatchEvent(event)
 	if watchEvent == nil {
 		// Watcher is not interested in that object.
-		return time.Time{}, time.Time{}
+		return time.Time{}, time.Time{}, false
 	}
 	builtAt = c.clock.Now()
+
+	// Note that receiving from a nil channel blocks forever, which is exactly
+	// the behaviour we want when no timer was given.
+	var timeoutCh <-chan time.Time
+	if timer != nil {
+		timeoutCh = timer.C()
+	}
 
 	select {
 	case c.result <- *watchEvent:
 		c.markBookmarkAfterRvSent(event)
 		sentAt = c.clock.Now()
 	case <-c.done:
+	case <-timeoutCh:
+		// The client is not reading the events we have already sent it, so we
+		// terminate the watcher instead of blocking this goroutine (and
+		// pinning the events it still has to send) indefinitely. The client
+		// can re-establish the watch.
+		klog.V(1).Infof("Forcing %v watcher close due to unresponsiveness while sending initial events: %v. len(c.input) = %v, len(c.result) = %v", c.groupResource.String(), c.identifier, len(c.input), len(c.result))
+		return time.Time{}, time.Time{}, true
 	}
-	return builtAt, sentAt
+	return builtAt, sentAt, false
 }
 
 func (c *cacheWatcher) sendWatchError(err error) {
@@ -531,7 +557,8 @@ func (c *cacheWatcher) process(ctx context.Context) {
 					}
 					return
 				}
-				if err := c.processInitialEvents(item.interval); err != nil {
+				terminated, err := c.processInitialEvents(item.interval)
+				if err != nil || terminated {
 					return
 				}
 				resourceVersion = item.interval.resourceVersion
@@ -577,7 +604,9 @@ func (c *cacheWatcher) process(ctx context.Context) {
 	}
 }
 
-func (c *cacheWatcher) processInitialEvents(cacheInterval *watchCacheInterval) error {
+// processInitialEvents returns terminated=true if the watcher was closed
+// because a send timed out (see sendWatchCacheEvent).
+func (c *cacheWatcher) processInitialEvents(cacheInterval *watchCacheInterval) (bool, error) {
 	// Check how long we are processing initEvents.
 	// As long as these are not processed, we are not processing
 	// any incoming events, so if it takes long, we may actually
@@ -602,6 +631,15 @@ func (c *cacheWatcher) processInitialEvents(cacheInterval *watchCacheInterval) e
 	}
 
 	sendInitialEvents := (c.filter.opts.SendInitialEvents != nil && *c.filter.opts.SendInitialEvents) || (c.filter.opts.SendInitialEvents == nil && c.requiredResourceVersion == 0)
+
+	// A client that stops reading would otherwise block this goroutine (and
+	// pin the events it still has to send) indefinitely. The timeout only
+	// covers initial events: once we are serving incoming ones, the cacher
+	// handles watchers that can't keep up, by resyncing them from the watch
+	// cache or, with WatchCacheStallResume disabled, terminating them in add().
+	timer := c.clock.NewTimer(initEventsTimeout)
+	defer timer.Stop()
+
 	initEventCount := 0
 	for event, err := range cacheInterval.All() {
 		if err != nil {
@@ -620,7 +658,7 @@ func (c *cacheWatcher) processInitialEvents(cacheInterval *watchCacheInterval) e
 			// custom clients, the cost of it is something that we
 			// are fully accepting.
 			klog.Warningf("couldn't retrieve watch event to serve: %#v", err)
-			return err
+			return false, err
 		}
 		if event.ResourceVersion < c.requiredResourceVersion || event.ResourceVersion > cacheInterval.resourceVersion {
 			klog.ErrorS(nil, "Watch cache interval event resourceVersion out of bounds", "resource", c.groupResource, "identifier", c.identifier, "eventResourceVersion", event.ResourceVersion, "requiredResourceVersion", c.requiredResourceVersion, "intervalResourceVersion", cacheInterval.resourceVersion)
@@ -634,7 +672,10 @@ func (c *cacheWatcher) processInitialEvents(cacheInterval *watchCacheInterval) e
 				panic(fmt.Sprintf("Watch cache non-initial interval event resourceVersion (%d) must be greater than requiredResourceVersion (%d), resource: %q, identifier: %q", event.ResourceVersion, c.requiredResourceVersion, c.groupResource, c.identifier))
 			}
 		}
-		c.sendWatchCacheEvent(event)
+		if _, _, terminated := c.sendWatchCacheEvent(event, timer); terminated {
+			return true, nil
+		}
+		resetTimer(timer, initEventsTimeout)
 		initEventCount++
 	}
 
@@ -654,9 +695,11 @@ func (c *cacheWatcher) processInitialEvents(cacheInterval *watchCacheInterval) e
 				panic(fmt.Sprintf("Watch cache initialEventsEndBookmark resourceVersion (%d) must equal interval resourceVersion (%d), resource: %q, identifier: %q", cacheInterval.initialEventsEndBookmark.ResourceVersion, cacheInterval.resourceVersion, c.groupResource, c.identifier))
 			}
 		}
-		c.sendWatchCacheEvent(cacheInterval.initialEventsEndBookmark)
+		if _, _, terminated := c.sendWatchCacheEvent(cacheInterval.initialEventsEndBookmark, timer); terminated {
+			return true, nil
+		}
 	}
-	return nil
+	return false, nil
 }
 
 func (c *cacheWatcher) processEvent(event *watchCacheEvent, resourceVersion uint64) {
@@ -681,7 +724,7 @@ func (c *cacheWatcher) processEvent(event *watchCacheEvent, resourceVersion uint
 				}
 			}
 		}
-		builtAt, sentAt := c.sendWatchCacheEvent(event)
+		builtAt, sentAt, _ := c.sendWatchCacheEvent(event, nil)
 		c.observeDispatchMetrics(event, dequeuedAt, builtAt, sentAt)
 	}
 }
@@ -726,4 +769,14 @@ func (s *notifier) IsNotified() bool {
 	default:
 		return false
 	}
+}
+
+func resetTimer(t clock.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C():
+		default:
+		}
+	}
+	t.Reset(d)
 }
