@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -866,9 +867,6 @@ func (proxier *Proxier) OnTopologyChange(topologyLabels map[string]string) {
 // OnServiceCIDRsChanged is called whenever a change is observed
 // in any of the ServiceCIDRs, and provides complete list of service cidrs.
 func (proxier *Proxier) OnServiceCIDRsChanged(cidrs []string) {
-	proxier.mu.Lock()
-	defer proxier.mu.Unlock()
-
 	cidrsForProxier := make([]string, 0)
 	for _, cidr := range cidrs {
 		isIPv4CIDR := netutils.IsIPv4CIDRString(cidr)
@@ -880,7 +878,19 @@ func (proxier *Proxier) OnServiceCIDRsChanged(cidrs []string) {
 			cidrsForProxier = append(cidrsForProxier, cidr)
 		}
 	}
-	proxier.serviceCIDRs = strings.Join(cidrsForProxier, ",")
+	slices.Sort(cidrsForProxier)
+	serviceCIDRs := strings.Join(cidrsForProxier, ",")
+
+	proxier.mu.Lock()
+	if proxier.serviceCIDRs == serviceCIDRs {
+		proxier.mu.Unlock()
+		return
+	}
+	proxier.serviceCIDRs = serviceCIDRs
+	proxier.needFullSync = true
+	proxier.mu.Unlock()
+	proxier.logger.V(4).Info("Updated proxier service CIDRs", "cidrs", serviceCIDRs)
+	proxier.Sync()
 }
 
 const (

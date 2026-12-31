@@ -5334,16 +5334,26 @@ func Test_servicePortEndpointChainNameBase(t *testing.T) {
 }
 
 func TestProxier_OnServiceCIDRsChanged(t *testing.T) {
-	var proxier *Proxier
-
-	proxier = &Proxier{ipFamily: v1.IPv4Protocol}
+	_, proxier := NewFakeProxier(v1.IPv4Protocol)
+	proxier.needFullSync = false
 	proxier.OnServiceCIDRsChanged([]string{"172.30.0.0/16", "fd00:10:96::/112"})
 	assert.Equal(t, "172.30.0.0/16", proxier.serviceCIDRs)
+	assert.False(t, proxier.needFullSync)
 
 	proxier.OnServiceCIDRsChanged([]string{"172.30.0.0/16", "172.50.0.0/16", "fd00:10:96::/112", "fd00:172:30::/112"})
 	assert.Equal(t, "172.30.0.0/16,172.50.0.0/16", proxier.serviceCIDRs)
+	assert.True(t, proxier.needFullSync)
 
-	proxier = &Proxier{ipFamily: v1.IPv6Protocol}
+	proxier.needFullSync = false
+	proxier.OnServiceCIDRsChanged([]string{"fd00:172:30::/112", "172.50.0.0/16", "172.30.0.0/16"})
+	assert.Equal(t, "172.30.0.0/16,172.50.0.0/16", proxier.serviceCIDRs)
+	assert.False(t, proxier.needFullSync)
+
+	proxier.OnServiceCIDRsChanged([]string{"172.30.0.0/16", "fd00:10:96::/112"})
+	assert.Equal(t, "172.30.0.0/16", proxier.serviceCIDRs)
+	assert.True(t, proxier.needFullSync)
+
+	_, proxier = NewFakeProxier(v1.IPv6Protocol)
 	proxier.OnServiceCIDRsChanged([]string{"172.30.0.0/16", "fd00:10:96::/112"})
 	assert.Equal(t, "fd00:10:96::/112", proxier.serviceCIDRs)
 
