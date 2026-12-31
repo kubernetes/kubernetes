@@ -79,6 +79,7 @@ type fakeDRADriverGRPCServer struct {
 	drahealthv1.UnimplementedDRAResourceHealthServer
 	driverName                 string
 	timeout                    *time.Duration
+	lastPrepareRequest         atomic.Pointer[drapb.NodePrepareResourcesRequest]
 	prepareResourceCalls       atomic.Uint32
 	unprepareResourceCalls     atomic.Uint32
 	watchResourcesCalls        atomic.Uint32
@@ -105,6 +106,7 @@ var gatherWithoutDurations = metricstestutil.GathererFunc(func() ([]*metricstest
 
 func (s *fakeDRADriverGRPCServer) NodePrepareResources(ctx context.Context, req *drapb.NodePrepareResourcesRequest) (*drapb.NodePrepareResourcesResponse, error) {
 	s.prepareResourceCalls.Add(1)
+	s.lastPrepareRequest.Store(req)
 
 	if s.timeout != nil {
 		time.Sleep(*s.timeout)
@@ -876,6 +878,13 @@ func TestPrepareResources(t *testing.T) {
 	anotherClaimUID := types.UID("another-claim-uid")
 	shareUID := types.UID(shareID)
 
+	podWithAliases := genTestPod()
+	podWithAliases.Spec.ResourceClaims = append(podWithAliases.Spec.ResourceClaims, v1.PodResourceClaim{Name: "alias", ResourceClaimName: &claimName})
+	podWithAliases.Spec.Containers = append(podWithAliases.Spec.Containers, v1.Container{
+		Name:      "sidecar",
+		Resources: v1.ResourceRequirements{Claims: []v1.ResourceClaim{{Name: "alias"}}},
+	})
+
 	for _, test := range []struct {
 		description         string
 		driverName          string
@@ -891,6 +900,7 @@ func TestPrepareResources(t *testing.T) {
 		expectedErrMsg         string
 		expectedClaimInfoState state.ClaimInfoState
 		expectedPrepareCalls   uint32
+		expectedPrepareUID     types.UID
 		expectedMetric         string
 	}{
 		{
@@ -1087,12 +1097,13 @@ dra_operations_duration_seconds_count{is_error="true",operation_name="PrepareRes
 `,
 		},
 		{
-			description:            "should prepare resource, claim not in cache",
+			description:            "should prepare an uncached claim only once for two aliases",
 			driverName:             driverName,
-			pod:                    genTestPod(),
+			pod:                    podWithAliases,
 			claim:                  genTestClaim(claimName, driverName, deviceName, podUID),
 			expectedClaimInfoState: genClaimInfoState(cdiID),
 			resp:                   genPrepareResourcesResponse(claimUID),
+			expectedPrepareUID:     claimUID,
 			expectedPrepareCalls:   1,
 			expectedMetric: `# HELP dra_grpc_operations_duration_seconds [ALPHA] Duration in seconds of the DRA gRPC operations
 # TYPE dra_grpc_operations_duration_seconds histogram
@@ -1304,6 +1315,12 @@ dra_operations_duration_seconds_count{is_error="false",operation_name="PrepareRe
 
 			if test.wantResourceSkipped {
 				return // resource skipped so no need to continue
+			}
+
+			if test.expectedPrepareUID != "" {
+				req := draServerInfo.server.lastPrepareRequest.Load()
+				require.Len(t, req.GetClaims(), 1)
+				assert.Equal(t, string(test.expectedPrepareUID), req.Claims[0].Uid)
 			}
 
 			// check the cache contains the expected claim info
