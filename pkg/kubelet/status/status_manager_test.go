@@ -4277,3 +4277,146 @@ func TestSyncPodDropsRemovedContainerStatus(t *testing.T) {
 	}
 	assert.Equal(t, []string{"main"}, names)
 }
+
+type recordedPodUpdate struct {
+	pod     *v1.Pod
+	status  v1.PodStatus
+	isAdded bool
+}
+
+type recordingPodUpdateNotifier struct {
+	updated []recordedPodUpdate
+	removed []*v1.Pod
+}
+
+func (n *recordingPodUpdateNotifier) OnPodUpdated(_ klog.Logger, pod *v1.Pod, status v1.PodStatus, isAdded bool) {
+	n.updated = append(n.updated, recordedPodUpdate{
+		pod:     pod,
+		status:  status,
+		isAdded: isAdded,
+	})
+}
+
+func (n *recordingPodUpdateNotifier) OnPodRemoved(_ klog.Logger, pod *v1.Pod) {
+	n.removed = append(n.removed, pod)
+}
+
+func TestPodUpdateNotifierMetadataUpdates(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	syncer := newTestManager(&fake.Clientset{})
+	notifier := &recordingPodUpdateNotifier{}
+	syncer.AddPodUpdateNotifier(notifier)
+
+	pod := getTestPod()
+	pod.Labels = map[string]string{"app": "v1"}
+	pod.Annotations = map[string]string{"note": "a1"}
+	syncer.podManager.(mutablePodManager).UpdatePod(pod)
+
+	runningStatus := v1.PodStatus{
+		Phase: v1.PodRunning,
+		ContainerStatuses: []v1.ContainerStatus{
+			{
+				Name:        "c1",
+				ContainerID: "containerd://c1",
+				Ready:       false,
+				State:       v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+			},
+		},
+		Conditions: []v1.PodCondition{
+			{Type: v1.PodReady, Status: v1.ConditionFalse},
+			{Type: v1.ContainersReady, Status: v1.ConditionFalse},
+		},
+	}
+
+	// 1. Initial sync notifies ADDED and queues a status update to the API server.
+	_, changed := syncer.SetPodStatus(logger, pod, runningStatus)
+	require.True(t, changed)
+	verifyUpdates(t, syncer, 1)
+	require.Len(t, notifier.updated, 1)
+	assert.True(t, notifier.updated[0].isAdded)
+	assert.Equal(t, map[string]string{"app": "v1"}, notifier.updated[0].pod.Labels)
+	assert.Equal(t, map[string]string{"note": "a1"}, notifier.updated[0].pod.Annotations)
+	initialVersion := syncer.podStatuses[pod.UID].version
+
+	// 2. Unchanged status and metadata emits no notification and no API update.
+	_, changed = syncer.SetPodStatus(logger, pod, runningStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	assert.Len(t, notifier.updated, 1)
+	assert.Equal(t, initialVersion, syncer.podStatuses[pod.UID].version)
+
+	// 3. In-place label mutation is detected without mutating previous notifications or triggering API sync.
+	pod.Labels["app"] = "v2"
+	pod.Labels["env"] = "prod"
+	_, changed = syncer.SetPodStatus(logger, pod, runningStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	assert.Equal(t, initialVersion, syncer.podStatuses[pod.UID].version)
+	require.Len(t, notifier.updated, 2)
+	assert.False(t, notifier.updated[1].isAdded)
+	assert.Equal(t, map[string]string{"app": "v1"}, notifier.updated[0].pod.Labels, "previous notification must not be mutated")
+	assert.Equal(t, map[string]string{"app": "v2", "env": "prod"}, notifier.updated[1].pod.Labels)
+	assert.Equal(t, v1.PodRunning, notifier.updated[1].status.Phase)
+
+	// 4. Annotation update with unchanged status emits MODIFIED without triggering API sync.
+	podWithNewAnn := pod.DeepCopy()
+	podWithNewAnn.Annotations = map[string]string{"note": "a2", "extra": "yes"}
+	_, changed = syncer.SetPodStatus(logger, podWithNewAnn, runningStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	assert.Equal(t, initialVersion, syncer.podStatuses[pod.UID].version)
+	require.Len(t, notifier.updated, 3)
+	assert.False(t, notifier.updated[2].isAdded)
+	assert.Equal(t, map[string]string{"note": "a2", "extra": "yes"}, notifier.updated[2].pod.Annotations)
+
+	// 5. Deleting labels and annotations emits MODIFIED, and nil vs empty map does not emit duplicates.
+	podCleared := podWithNewAnn.DeepCopy()
+	podCleared.Labels = nil
+	podCleared.Annotations = map[string]string{}
+	_, changed = syncer.SetPodStatus(logger, podCleared, runningStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	require.Len(t, notifier.updated, 4)
+	assert.Empty(t, notifier.updated[3].pod.Labels)
+	assert.Empty(t, notifier.updated[3].pod.Annotations)
+
+	podClearedEquiv := podCleared.DeepCopy()
+	podClearedEquiv.Labels = map[string]string{}
+	podClearedEquiv.Annotations = nil
+	_, changed = syncer.SetPodStatus(logger, podClearedEquiv, runningStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	assert.Len(t, notifier.updated, 4, "nil and empty label/annotation maps should be treated as equal")
+
+	// 6. Status change (e.g. SetContainerReadiness) also records latest labels/annotations
+	// so a subsequent SetPodStatus with unchanged status and metadata does not re-notify.
+	podReady := podCleared.DeepCopy()
+	podReady.Labels = map[string]string{"ready-label": "true"}
+	syncer.podManager.(mutablePodManager).UpdatePod(podReady)
+	syncer.SetContainerReadiness(logger, podReady.UID, kubecontainer.ContainerID{Type: "containerd", ID: "c1"}, true)
+	verifyUpdates(t, syncer, 1)
+	require.Len(t, notifier.updated, 5)
+	assert.Equal(t, map[string]string{"ready-label": "true"}, notifier.updated[4].pod.Labels)
+
+	readyStatus, ok := syncer.GetPodStatus(podReady.UID)
+	require.True(t, ok)
+	_, changed = syncer.SetPodStatus(logger, podReady, readyStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	assert.Len(t, notifier.updated, 5, "already-notified metadata should not emit a duplicate notification")
+
+	// 7. After TerminatePod, subsequent label/annotation updates must not emit stray notifications.
+	syncer.TerminatePod(logger, podReady)
+	verifyUpdates(t, syncer, 1)
+	require.Len(t, notifier.removed, 1)
+
+	terminatedStatus, ok := syncer.GetPodStatus(podReady.UID)
+	require.True(t, ok)
+	podAfterTerm := podReady.DeepCopy()
+	podAfterTerm.Labels = map[string]string{"after": "terminate"}
+	_, changed = syncer.SetPodStatus(logger, podAfterTerm, terminatedStatus)
+	assert.False(t, changed)
+	verifyUpdates(t, syncer, 0)
+	assert.Len(t, notifier.updated, 5, "no MODIFIED event should be emitted after TerminatePod")
+	assert.Len(t, notifier.removed, 1, "no duplicate DELETED event should be emitted after TerminatePod")
+}
