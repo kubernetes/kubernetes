@@ -448,6 +448,7 @@ func TestDeclarativeValidate(t *testing.T) {
 				},
 				"valid: node allocatable resource both mapping and overhead set": {
 					input: mkResourceSliceWithDevices(
+						tweakDeviceAllowMultipleAllocations(ptr.To(true)),
 						tweakDeviceCapacity("capacity_1", resource.DeviceCapacity{Value: apiresource.MustParse("100")}),
 						tweakDeviceNodeAllocatableResources(map[v1.ResourceName]resource.NodeAllocatableResource{
 							"cpu": {
@@ -463,14 +464,17 @@ func TestDeclarativeValidate(t *testing.T) {
 					),
 				},
 				"invalid: node allocatable mapping deviceMultiplier set when capacityKey is set": {
-					input: mkResourceSliceWithDevices(tweakDeviceNodeAllocatableResources(map[v1.ResourceName]resource.NodeAllocatableResource{
-						"cpu": {
-							Mapping: &resource.NodeAllocatableMapping{
-								CapacityKey:      &capacityKey1,
-								DeviceMultiplier: new(apiresource.MustParse("1")),
+					input: mkResourceSliceWithDevices(
+						tweakDeviceAllowMultipleAllocations(ptr.To(true)),
+						tweakDeviceNodeAllocatableResources(map[v1.ResourceName]resource.NodeAllocatableResource{
+							"cpu": {
+								Mapping: &resource.NodeAllocatableMapping{
+									CapacityKey:      &capacityKey1,
+									DeviceMultiplier: new(apiresource.MustParse("1")),
+								},
 							},
-						},
-					})),
+						}),
+					),
 					expectedErrs: field.ErrorList{
 						field.NotFound(field.NewPath("spec", "devices").Index(0).Child("nodeAllocatableResources").Key("cpu").Child("mapping", "capacityKey"), "capacity_1").MarkFromImperative(),
 						field.Invalid(field.NewPath("spec", "devices").Index(0).Child("nodeAllocatableResources").Key("cpu").Child("mapping"), "", "").WithOrigin("union"),
@@ -492,6 +496,7 @@ func TestDeclarativeValidate(t *testing.T) {
 				},
 				"invalid: node allocatable mapping both capacityMultiplier and deviceMultiplier set": {
 					input: mkResourceSliceWithDevices(
+						tweakDeviceAllowMultipleAllocations(ptr.To(true)),
 						tweakDeviceCapacity("capacity_1", resource.DeviceCapacity{Value: apiresource.MustParse("10G")}),
 						tweakDeviceNodeAllocatableResources(map[v1.ResourceName]resource.NodeAllocatableResource{
 							"cpu": {
@@ -519,6 +524,7 @@ func TestDeclarativeValidate(t *testing.T) {
 				},
 				"invalid: node allocatable mapping capacityMultiplier negative": {
 					input: mkResourceSliceWithDevices(
+						tweakDeviceAllowMultipleAllocations(ptr.To(true)),
 						tweakDeviceCapacity("capacity_1", resource.DeviceCapacity{Value: apiresource.MustParse("10G")}),
 						tweakDeviceNodeAllocatableResources(map[v1.ResourceName]resource.NodeAllocatableResource{
 							"cpu": {
@@ -1186,6 +1192,12 @@ func consumeCounters(key string) map[string]resource.CounterRequirement {
 func tweakDeviceNodeAllocatableResources(resources map[v1.ResourceName]resource.NodeAllocatableResource) func(*resource.ResourceSlice) {
 	return func(rs *resource.ResourceSlice) {
 		rs.Spec.Devices[0].NodeAllocatableResources = resources
+	}
+}
+
+func tweakDeviceAllowMultipleAllocations(allow *bool) func(*resource.ResourceSlice) {
+	return func(rs *resource.ResourceSlice) {
+		rs.Spec.Devices[0].AllowMultipleAllocations = allow
 	}
 }
 

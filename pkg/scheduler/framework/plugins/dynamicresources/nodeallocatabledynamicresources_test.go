@@ -603,7 +603,8 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 	}
 
 	cpuDeviceCapacity := resourceapi.Device{
-		Name: "cpu0",
+		Name:                     "cpu0",
+		AllowMultipleAllocations: ptr.To(true),
 		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 			v1.ResourceCPU: {
 				Mapping: &resourceapi.NodeAllocatableMapping{
@@ -614,7 +615,8 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 	}
 
 	cpuMemDeviceCapacity := resourceapi.Device{
-		Name: "device1",
+		Name:                     "device1",
+		AllowMultipleAllocations: ptr.To(true),
 		NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 			v1.ResourceCPU: {
 				Mapping: &resourceapi.NodeAllocatableMapping{
@@ -1036,7 +1038,8 @@ func TestBuildNodeAllocatableDRAInfo(t *testing.T) {
 			claims: []*resourceapi.ResourceClaim{makeClaim("claim1", "claim1-uid")},
 			resourceSlices: apiSlices(
 				makeSlice("slice1", resourceapi.Device{
-					Name: "device1",
+					Name:                     "device1",
+					AllowMultipleAllocations: ptr.To(true),
 					NodeAllocatableResources: map[v1.ResourceName]resourceapi.NodeAllocatableResource{
 						v1.ResourceCPU: {
 							Mapping: &resourceapi.NodeAllocatableMapping{
