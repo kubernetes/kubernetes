@@ -70,7 +70,7 @@ func setDesiredConfiguration(initialConfig *kubeletconfig.KubeletConfiguration, 
 	initialConfig.KubeReservedCgroup = kubeReservedCgroup
 	initialConfig.SystemReservedCgroup = systemReservedCgroup
 
-	if initialConfig.CgroupDriver == "systemd" {
+	if cgroupDriver == "systemd" {
 		initialConfig.KubeReservedCgroup = cm.NewCgroupName(cm.RootCgroupName, kubeReservedCgroup).ToSystemd()
 		initialConfig.SystemReservedCgroup = cm.NewCgroupName(cm.RootCgroupName, systemReservedCgroup).ToSystemd()
 	}
@@ -113,6 +113,10 @@ var _ = SIGDescribe("Node Container Manager", framework.WithSerial(), func() {
 				ginkgo.Skip("this test requires cgroups v2")
 			}
 
+			if cgroupDriver != "systemd" {
+				ginkgo.Skip("this test requires the systemd cgroup driver")
+			}
+
 			var err error
 			var oldCfg *kubeletconfig.KubeletConfiguration
 			// Get current kubelet configuration
@@ -135,7 +139,8 @@ var _ = SIGDescribe("Node Container Manager", framework.WithSerial(), func() {
 			newCfg := oldCfg.DeepCopy()
 			// Change existing kubelet configuration
 			newCfg.CPUManagerPolicy = "none"
-			newCfg.CgroupDriver = "systemd"
+			// The cgroup driver is obtained from the container runtime;
+			// the skip above guarantees the node is running with systemd.
 			newCfg.FailCgroupV1 = true // extra safety. We want to avoid false negatives though, so we added the skip check earlier
 
 			// Update the Kubelet configuration.
@@ -270,7 +275,7 @@ func runTest(ctx context.Context, f *framework.Framework) error {
 	}
 
 	// Create a cgroup manager object for manipulating cgroups.
-	cgroupManager := cm.NewCgroupManager(klog.Background(), subsystems, oldCfg.CgroupDriver)
+	cgroupManager := cm.NewCgroupManager(klog.Background(), subsystems, cgroupDriver)
 
 	ginkgo.DeferCleanup(destroyTemporaryCgroupsForReservation, cgroupManager)
 	ginkgo.DeferCleanup(func(ctx context.Context) {
@@ -366,7 +371,7 @@ func runTest(ctx context.Context, f *framework.Framework) error {
 			return fmt.Errorf("Unexpected number of node objects for node e2e. Expects only one node: %+v", nodeList)
 		}
 		cgroupName := nodeAllocatableCgroup
-		if currentConfig.CgroupDriver == "systemd" {
+		if cgroupDriver == "systemd" {
 			cgroupName = nodeAllocatableCgroup + ".slice"
 		}
 
@@ -441,7 +446,7 @@ func runTest(ctx context.Context, f *framework.Framework) error {
 	}, time.Minute, 5*time.Second).Should(gomega.Succeed())
 
 	cgroupPath := ""
-	if currentConfig.CgroupDriver == "systemd" {
+	if cgroupDriver == "systemd" {
 		cgroupPath = cm.NewCgroupName(cm.RootCgroupName, kubeReservedCgroup).ToSystemd()
 	} else {
 		cgroupPath = cgroupManager.Name(cm.NewCgroupName(cm.RootCgroupName, kubeReservedCgroup))
@@ -478,7 +483,7 @@ func runTest(ctx context.Context, f *framework.Framework) error {
 		}
 	}
 
-	if currentConfig.CgroupDriver == "systemd" {
+	if cgroupDriver == "systemd" {
 		cgroupPath = cm.NewCgroupName(cm.RootCgroupName, systemReservedCgroup).ToSystemd()
 	} else {
 		cgroupPath = cgroupManager.Name(cm.NewCgroupName(cm.RootCgroupName, systemReservedCgroup))
@@ -519,7 +524,7 @@ func runTest(ctx context.Context, f *framework.Framework) error {
 	// Verify the QoS cgroup reconciliation cycle (runs every 1 minute) does
 	// not overwrite the kubepods hugepage limits back to unbounded.
 	cgroupName := nodeAllocatableCgroup
-	if currentConfig.CgroupDriver == "systemd" {
+	if cgroupDriver == "systemd" {
 		cgroupName = nodeAllocatableCgroup + ".slice"
 	}
 	alloc := getAllocatableLimits("200m", "200Mi", "1738", hpReserved, capacity)
@@ -566,7 +571,7 @@ func run1GiHugepagesTest(ctx context.Context, f *framework.Framework) error {
 		return err
 	}
 
-	cgroupManager := cm.NewCgroupManager(klog.Background(), subsystems, oldCfg.CgroupDriver)
+	cgroupManager := cm.NewCgroupManager(klog.Background(), subsystems, cgroupDriver)
 
 	ginkgo.DeferCleanup(destroyTemporaryCgroupsForReservation, cgroupManager)
 	ginkgo.DeferCleanup(func(ctx context.Context) {
@@ -631,7 +636,7 @@ func run1GiHugepagesTest(ctx context.Context, f *framework.Framework) error {
 			return fmt.Errorf("expected 1 node, got %d", len(nodeList.Items))
 		}
 		cgroupName := nodeAllocatableCgroup
-		if currentConfig.CgroupDriver == "systemd" {
+		if cgroupDriver == "systemd" {
 			cgroupName = nodeAllocatableCgroup + ".slice"
 		}
 
@@ -664,7 +669,7 @@ func run1GiHugepagesTest(ctx context.Context, f *framework.Framework) error {
 
 	// Verify system-reserved cgroup hugepage limits.
 	var cgroupPath string
-	if currentConfig.CgroupDriver == "systemd" {
+	if cgroupDriver == "systemd" {
 		cgroupPath = cm.NewCgroupName(cm.RootCgroupName, systemReservedCgroup).ToSystemd()
 	} else {
 		cgroupPath = cgroupManager.Name(cm.NewCgroupName(cm.RootCgroupName, systemReservedCgroup))
@@ -680,7 +685,7 @@ func run1GiHugepagesTest(ctx context.Context, f *framework.Framework) error {
 
 	// Verify QoS cgroup reconciliation does not overwrite hugepage limits.
 	cgroupName := nodeAllocatableCgroup
-	if currentConfig.CgroupDriver == "systemd" {
+	if cgroupDriver == "systemd" {
 		cgroupName = nodeAllocatableCgroup + ".slice"
 	}
 	alloc := getAllocatableLimits("200m", "200Mi", "1738", hpReserved, capacity)
@@ -737,7 +742,7 @@ func runHugepagesUpgradeTest(ctx context.Context, f *framework.Framework, mmPoli
 		}
 	})
 
-	cgroupManager := cm.NewCgroupManager(klog.Background(), subsystems, oldCfg.CgroupDriver)
+	cgroupManager := cm.NewCgroupManager(klog.Background(), subsystems, cgroupDriver)
 	if err := createTemporaryCgroupsForReservation(cgroupManager); err != nil {
 		return err
 	}

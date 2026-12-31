@@ -28,6 +28,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
+	"k8s.io/kubernetes/pkg/features"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
@@ -50,18 +51,37 @@ var _ = SIGDescribe("Cgroup Driver From CRI", feature.CriProxy, framework.WithSe
 		})
 
 		ginkgo.It("should only report a metric if CRI is outdated", func(ctx context.Context) {
+			oldCfg, err := getCurrentKubeletConfig(ctx)
+			framework.ExpectNoError(err)
+
+			// Enable LegacyCgroupDriverFallback so kubelet starts with the fallback
+			// cgroup driver and reports the compatibility metric when RuntimeConfig
+			// returns Unimplemented.
+			newCfg := oldCfg.DeepCopy()
+			if newCfg.FeatureGates == nil {
+				newCfg.FeatureGates = map[string]bool{}
+			}
+			newCfg.FeatureGates[string(features.LegacyCgroupDriverFallback)] = true
+			newCfg.CgroupDriver = cgroupDriver
+
+			// Reset the CRI proxy before restoring oldCfg so kubelet can obtain the
+			// cgroup driver from CRI again without LegacyCgroupDriverFallback.
+			ginkgo.DeferCleanup(func(ctx context.Context) {
+				framework.ExpectNoError(resetCRIProxyInjector(e2eCriProxy))
+				updateKubeletConfig(ctx, f, oldCfg, true)
+			})
+
 			expectedErr := status.Error(codes.Unimplemented, "unimplemented")
-			err := addCRIProxyInjector(e2eCriProxy, func(apiName string) error {
+			err = addCRIProxyInjector(e2eCriProxy, func(apiName string) error {
 				if apiName == criproxy.RuntimeConfig {
 					return expectedErr
 				}
 				return nil
 			})
 			framework.ExpectNoError(err)
-			restartKubelet(context.Background(), true)
-			time.Sleep(time.Second * 1)
+			updateKubeletConfig(ctx, f, newCfg, true)
 
-			m, err := e2emetrics.GrabKubeletMetricsWithoutProxy(context.Background(), nodeNameOrIP()+":10255", "/metrics")
+			m, err := e2emetrics.GrabKubeletMetricsWithoutProxy(ctx, nodeNameOrIP()+":10255", "/metrics")
 			framework.ExpectNoError(err)
 			samples := m[kubeletmetrics.KubeletSubsystem+"_"+kubeletmetrics.CRILosingSupportKey]
 

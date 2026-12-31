@@ -170,7 +170,7 @@ var _ = SIGDescribe("CgroupOptions", framework.WithFeatureGate(features.CgroupOp
 					pod = podClient.CreateSync(ctx, pod)
 
 					ginkgo.By("verifying " + limitFile + " on the pod cgroup")
-					cgroupPath := makeCgroupPathForPod(pod, kubeletCfg.CgroupRoot, kubeletCfg.CgroupDriver, true)
+					cgroupPath := makeCgroupPathForPod(pod, kubeletCfg.CgroupRoot, cgroupDriver, true)
 					limit, err := os.ReadFile(filepath.Join(cgroupPath, limitFile))
 					framework.ExpectNoError(err)
 					gomega.Expect(strings.TrimSpace(string(limit))).To(gomega.Equal(strconv.Itoa(expectedLimit)))
@@ -210,7 +210,7 @@ echo "$i"`, expectedLimit, createCgroup)
 				}
 				pod := podClient.CreateSync(ctx, cgroupOptionsPod("cgroup-resize", container))
 
-				cgroupPath := makeCgroupPathForPod(pod, kubeletCfg.CgroupRoot, kubeletCfg.CgroupDriver, true)
+				cgroupPath := makeCgroupPathForPod(pod, kubeletCfg.CgroupRoot, cgroupDriver, true)
 				readPodCgroupFile := func(name string) (string, error) {
 					value, err := os.ReadFile(filepath.Join(cgroupPath, name))
 					return strings.TrimSpace(string(value)), err
