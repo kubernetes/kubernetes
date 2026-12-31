@@ -1375,6 +1375,63 @@ func TestReconcileEndpointSlicesNamedPorts(t *testing.T) {
 	expectUnorderedSlicesWithTopLevelAttrs(t, fetchedSlices, expectedSlices)
 }
 
+func TestReconcileEndpointSlicesMixedTargetPorts(t *testing.T) {
+	client := newClientset()
+	resetMetrics()
+	svc, _ := newServiceAndEndpointMeta("http", "test")
+	svc.Spec.Ports[0].Port = 80
+	svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{
+		Name:       "metrics",
+		Protocol:   corev1.ProtocolTCP,
+		Port:       9090,
+		TargetPort: intstr.FromInt32(9090),
+	})
+	pods := []*corev1.Pod{
+		newPod(1, svc.Namespace, true, 1, false),
+		newPod(2, svc.Namespace, true, 1, false),
+		newPod(3, svc.Namespace, true, 1, false),
+	}
+	for i, port := range []int32{9090, 9191} {
+		pods[i].Spec.Containers[0].Ports = []corev1.ContainerPort{{
+			Name: "metrics", Protocol: corev1.ProtocolTCP, ContainerPort: port,
+		}}
+	}
+
+	portsByName := func(ports []discovery.EndpointPort) map[string]int32 {
+		byName := map[string]int32{}
+		for _, port := range ports {
+			byName[ptr.Deref(port.Name, "")] = ptr.Deref(port.Port, 0)
+		}
+		return byName
+	}
+
+	r := newReconciler(client, []*corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}, defaultMaxEndpointsPerSlice)
+	reconcileHelper(t, r, &svc, pods, nil, time.Now())
+	slices := fetchEndpointSlices(t, client, svc.Namespace)
+	if len(slices) != 1 {
+		t.Fatalf("expected one EndpointSlice for numeric target ports, got %d", len(slices))
+	}
+	assert.Len(t, slices[0].Endpoints, len(pods))
+	assert.Equal(t, map[string]int32{"http": 80, "metrics": 9090}, portsByName(slices[0].Ports))
+
+	// Only the second target port becomes Pod-specific. The third Pod lacks that port.
+	svc.Spec.Ports[1].TargetPort = intstr.FromString("metrics")
+	reconcileHelper(t, r, &svc, pods, []*discovery.EndpointSlice{&slices[0]}, time.Now())
+	slices = fetchEndpointSlices(t, client, svc.Namespace)
+	assert.Len(t, slices, 3)
+	got := map[string]map[string]int32{}
+	for _, slice := range slices {
+		for _, endpoint := range slice.Endpoints {
+			got[endpoint.TargetRef.Name] = portsByName(slice.Ports)
+		}
+	}
+	assert.Equal(t, map[string]map[string]int32{
+		pods[0].Name: {"http": 80, "metrics": 9090},
+		pods[1].Name: {"http": 80, "metrics": 9191},
+		pods[2].Name: {"http": 80},
+	}, got)
+}
+
 // This test ensures that maxEndpointsPerSlice configuration results in
 // appropriate endpoints distribution among slices
 func TestReconcileMaxEndpointsPerSlice(t *testing.T) {
@@ -2482,6 +2539,70 @@ func TestReconcileHeadlessServiceNoPorts(t *testing.T) {
 	expectActions(t, client.Actions(), 1, "list", "endpointslices")
 }
 
+// BenchmarkReconcileTargetPorts measures a steady-state sync of 1,000 Pods.
+func BenchmarkReconcileTargetPorts(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		numPorts  int
+		namedLast bool
+	}{
+		{"Numeric", 1, false},
+		{"Numeric4", 4, false},
+		{"Named", 1, true},
+		{"Mixed", 4, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			svc, _ := newServiceAndEndpointMeta("http", "test")
+			svc.Spec.Ports = make([]corev1.ServicePort, tc.numPorts)
+			for i := range svc.Spec.Ports {
+				port := int32(8080 + i)
+				svc.Spec.Ports[i] = corev1.ServicePort{
+					Name:       fmt.Sprintf("http-%d", i),
+					Protocol:   corev1.ProtocolTCP,
+					Port:       port,
+					TargetPort: intstr.FromInt32(port),
+				}
+			}
+			if tc.namedLast {
+				svc.Spec.Ports[tc.numPorts-1].TargetPort = intstr.FromString("http")
+			}
+			pods := make([]*corev1.Pod, 1000)
+			for i := range pods {
+				pod := newPod(i, svc.Namespace, true, 1, false)
+				pod.Status.PodIP = fmt.Sprintf("10.0.%d.%d", i/250, i%250+1)
+				pod.Status.PodIPs[0].IP = pod.Status.PodIP
+				pod.Spec.Containers[0].Ports = []corev1.ContainerPort{{
+					Name: "http", Protocol: corev1.ProtocolTCP, ContainerPort: int32(9090 + i%2),
+				}}
+				pods[i] = pod
+			}
+
+			client := newClientset()
+			r := newReconciler(client, []*corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}}, defaultMaxEndpointsPerSlice)
+			logger, _ := ktesting.NewTestContext(b)
+			if err := r.Reconcile(logger, &svc, pods, nil, time.Time{}); err != nil {
+				b.Fatal(err)
+			}
+			slices := fetchEndpointSlices(b, client, svc.Namespace)
+			existing := make([]*discovery.EndpointSlice, len(slices))
+			for i := range slices {
+				existing[i] = &slices[i]
+			}
+			client.ClearActions()
+
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := r.Reconcile(logger, &svc, pods, existing, time.Time{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if actions := client.Actions(); len(actions) != 0 {
+				b.Fatalf("expected no client actions during steady-state sync, got %d", len(actions))
+			}
+		})
+	}
+}
+
 // Test Helpers
 
 func newReconciler(client *fake.Clientset, nodes []*corev1.Node, maxEndpointsPerSlice int32) *Reconciler {
@@ -2600,7 +2721,7 @@ func createEndpointSlices(t *testing.T, client *fake.Clientset, namespace string
 	}
 }
 
-func fetchEndpointSlices(t *testing.T, client *fake.Clientset, namespace string) []discovery.EndpointSlice {
+func fetchEndpointSlices(t testing.TB, client *fake.Clientset, namespace string) []discovery.EndpointSlice {
 	t.Helper()
 	fetchedSlices, err := client.DiscoveryV1().EndpointSlices(namespace).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
