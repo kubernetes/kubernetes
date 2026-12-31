@@ -794,6 +794,53 @@ func (s *Snapshot) AddPod(podInfo fwk.PodInfo, nodeName string) error {
 	if s.snapshotBackup == nil {
 		return fmt.Errorf("AddPod() called outside of mutation session")
 	}
+	return s.addPod(podInfo, nodeName)
+}
+
+// AddPodOutsideMutations adds a pod to the snapshot outside of a mutation session.
+// It updates the same state as AddPod, but keeps the Generation number of the NodeInfo, like AssumePod does.
+// The node is taken from pod.Spec.NodeName, so the pod has to be bound.
+// It returns an error if a mutation session is in progress, if the pod has no UID, if the pod is not bound,
+// if its node is not in the snapshot or if the pod is already assumed in the snapshot.
+// The change is not reverted by EndMutations or Cache.UpdateSnapshot.
+// The caller must revert it via RemovePodOutsideMutations before calling Cache.UpdateSnapshot.
+// TODO(#144852): fix ForgetPod. If this function is called between AssumePod and ForgetPod of a pod,
+// ForgetPod can leave the snapshot-wide affinity lists wrong, even when the change is reverted first.
+// NOTE: this function is meant to be used by tests and simulation library ONLY.
+// This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
+func (s *Snapshot) AddPodOutsideMutations(podInfo fwk.PodInfo) error {
+	if s.snapshotBackup != nil {
+		return fmt.Errorf("AddPodOutsideMutations() called inside of mutation session")
+	}
+	pod := podInfo.GetPod()
+	// A pod without a UID could be added, but not removed afterwards.
+	key, err := framework.GetPodKey(pod)
+	if err != nil {
+		return err
+	}
+	// The pod is already on its node, and only ForgetPod can take it out.
+	if _, ok := s.assumedPodStates[key]; ok {
+		return fmt.Errorf("pod %s is already assumed in the snapshot", klog.KObj(pod))
+	}
+	nodeName := pod.Spec.NodeName
+	if nodeName == "" {
+		return fmt.Errorf("pod %s is not bound to a node", klog.KObj(pod))
+	}
+	nodeInfo, ok := s.nodeInfoMap[nodeName]
+	if !ok || nodeInfo.Node() == nil {
+		return fmt.Errorf("node %q not found in the snapshot", nodeName)
+	}
+	// Adding the pod increases the Generation number of the nodeInfo.
+	// Since this operation only affects the snapshot,
+	// we should keep the old number to remain consistent with the cached value.
+	oldGeneration := nodeInfo.Generation
+	err = s.addPod(podInfo, nodeName)
+	nodeInfo.Generation = oldGeneration
+	return err
+}
+
+// addPod adds a pod to the given node and updates the snapshot-wide indexes and the pod group state to match.
+func (s *Snapshot) addPod(podInfo fwk.PodInfo, nodeName string) error {
 	nodeInfo, ok := s.nodeInfoMap[nodeName]
 	if !ok {
 		nodeInfo = framework.NewNodeInfo()
@@ -826,9 +873,7 @@ func (s *Snapshot) AddPod(podInfo fwk.PodInfo, nodeName string) error {
 
 	if s.genericWorkloadEnabled && pod.Spec.SchedulingGroup != nil {
 		pgKey := fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
-		if pgs, ok := s.podGroupStates[pgKey]; ok {
-			pgs.addPod(pod)
-		}
+		s.getOrCreatePodGroupState(pgKey).addPod(pod)
 	}
 
 	return nil
@@ -842,6 +887,53 @@ func (s *Snapshot) RemovePod(logger klog.Logger, pod *v1.Pod, nodeName string) e
 	if s.snapshotBackup == nil {
 		return fmt.Errorf("RemovePod() called outside of mutation session")
 	}
+	return s.removePod(logger, pod, nodeName)
+}
+
+// RemovePodOutsideMutations removes a pod from the snapshot outside of a mutation session.
+// It updates the same state as RemovePod, but keeps the Generation number of the NodeInfo, like ForgetPod does.
+// The node is taken from pod.Spec.NodeName, so the pod has to be bound.
+// It returns an error if a mutation session is in progress, if the pod is not bound,
+// if its node is not in the snapshot or if the pod is assumed in the snapshot (use ForgetPod for it).
+// The change is not reverted by EndMutations or Cache.UpdateSnapshot.
+// The caller must revert it via AddPodOutsideMutations before calling Cache.UpdateSnapshot.
+// TODO(#144852): fix ForgetPod. If this function is called between AssumePod and ForgetPod of a pod,
+// ForgetPod can leave the snapshot-wide affinity lists wrong, even when the change is reverted first.
+// NOTE: this function is meant to be used by tests and simulation library ONLY.
+// This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
+func (s *Snapshot) RemovePodOutsideMutations(logger klog.Logger, pod *v1.Pod) error {
+	if s.snapshotBackup != nil {
+		return fmt.Errorf("RemovePodOutsideMutations() called inside of mutation session")
+	}
+	key, err := framework.GetPodKey(pod)
+	if err != nil {
+		return err
+	}
+	// ForgetPod needs the pod on its node to revert what AssumePod recorded for it.
+	if _, ok := s.assumedPodStates[key]; ok {
+		return fmt.Errorf("pod %s is assumed in the snapshot, use ForgetPod to remove it", klog.KObj(pod))
+	}
+	nodeName := pod.Spec.NodeName
+	if nodeName == "" {
+		return fmt.Errorf("pod %s is not bound to a node", klog.KObj(pod))
+	}
+	nodeInfo, ok := s.nodeInfoMap[nodeName]
+	if !ok || nodeInfo.Node() == nil {
+		return fmt.Errorf("node %q not found in the snapshot", nodeName)
+	}
+	// Removing the pod increases the Generation number of the nodeInfo.
+	// Since this operation only affects the snapshot,
+	// we should keep the old number to remain consistent with the cached value.
+	oldGeneration := nodeInfo.Generation
+	if err := s.removePod(logger, pod, nodeName); err != nil {
+		return err
+	}
+	nodeInfo.Generation = oldGeneration
+	return nil
+}
+
+// removePod removes a pod from the given node and updates the snapshot-wide indexes and the pod group state to match.
+func (s *Snapshot) removePod(logger klog.Logger, pod *v1.Pod, nodeName string) error {
 	nodeInfo, ok := s.nodeInfoMap[nodeName]
 	if !ok {
 		return fmt.Errorf("node %q not found in the snapshot", nodeName)
@@ -879,6 +971,9 @@ func (s *Snapshot) RemovePod(logger klog.Logger, pod *v1.Pod, nodeName string) e
 		pgKey := fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
 		if pgs, ok := s.podGroupStates[pgKey]; ok {
 			pgs.deletePod(pod.UID)
+			if pgs.empty() {
+				delete(s.podGroupStates, pgKey)
+			}
 		}
 	}
 

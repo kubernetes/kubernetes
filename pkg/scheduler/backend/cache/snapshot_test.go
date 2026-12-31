@@ -19,6 +19,7 @@ package cache
 import (
 	"fmt"
 	"maps"
+	"slices"
 
 	"sort"
 	"testing"
@@ -1650,6 +1651,337 @@ func TestSnapshot_AddRemovePodWithoutMutations(t *testing.T) {
 	}
 }
 
+// snapshotContent is a comparable view of the snapshot data that adding and removing a pod maintains.
+type snapshotContent struct {
+	// The lists are sorted, so that the comparison ignores the order but still sees duplicates.
+	podsOnNode                   map[string][]string
+	nodesWithAffinity            []string
+	nodesWithAntiAffinity        []string
+	nodesWithNonHostAntiAffinity []string
+	usedPVCRefCounts             map[string]int
+	scheduledPodGroupPods        map[string][]string
+	nodeGenerations              map[string]int64
+}
+
+func snapshotContentOf(s *Snapshot) snapshotContent {
+	nodeInfoMap, _, affinityList, antiAffinityList, usedPVCRefCounts, pgStates, nonHostScopedAntiAffinityList := simplifySnapshot(s)
+	slices.Sort(affinityList)
+	slices.Sort(antiAffinityList)
+	slices.Sort(nonHostScopedAntiAffinityList)
+	for _, podNames := range nodeInfoMap {
+		slices.Sort(podNames)
+	}
+	content := snapshotContent{
+		podsOnNode:                   nodeInfoMap,
+		nodesWithAffinity:            affinityList,
+		nodesWithAntiAffinity:        antiAffinityList,
+		nodesWithNonHostAntiAffinity: nonHostScopedAntiAffinityList,
+		usedPVCRefCounts:             usedPVCRefCounts,
+		scheduledPodGroupPods:        pgStates,
+		nodeGenerations:              make(map[string]int64),
+	}
+	for nodeName, nodeInfo := range s.nodeInfoMap {
+		content.nodeGenerations[nodeName] = nodeInfo.Generation
+	}
+	return content
+}
+
+// TestSnapshot_AddRemovePodOutsideMutations verifies AddPodOutsideMutations and RemovePodOutsideMutations:
+// the generation of the NodeInfo stays the same, a mutation session that is started afterwards keeps the change,
+// and the opposite operation reverts the change.
+func TestSnapshot_AddRemovePodOutsideMutations(t *testing.T) {
+	pgName := "pg-1"
+	plainPod := st.MakePod().Name("p-plain").Namespace("ns").UID("p-plain").Node("node-1").Obj()
+	podWithAffinity := st.MakePod().Name("p-aff").Namespace("ns").UID("p-aff").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-1").Obj()
+	otherPodWithAffinity := st.MakePod().Name("p-aff-2").Namespace("ns").UID("p-aff-2").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-2").Obj()
+	podWithAntiAffinity := st.MakePod().Name("p-anti").Namespace("ns").UID("p-anti").PodAntiAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAntiAffinityWithRequiredReq).Node("node-1").Obj()
+	podWithPVC := st.MakePod().Name("p-pvc").Namespace("ns").UID("p-pvc").PVC("pvc-1").Node("node-1").Obj()
+	otherPodWithPVC := st.MakePod().Name("p-pvc-2").Namespace("ns").UID("p-pvc-2").PVC("pvc-1").Node("node-2").Obj()
+	podInGroup := st.MakePod().Name("p-pg").Namespace("ns").UID("p-pg").PodGroupName(pgName).Node("node-1").Obj()
+	podInUnknownGroup := st.MakePod().Name("p-pg-unknown").Namespace("ns").UID("p-pg-unknown").PodGroupName("unknown-pg").Node("node-1").Obj()
+	nodes := []*v1.Node{st.MakeNode().Name("node-1").Obj(), st.MakeNode().Name("node-2").Obj()}
+	podGroups := []*schedulingv1beta1.PodGroup{st.MakePodGroup().Name(pgName).Namespace("ns").Obj()}
+
+	tests := []struct {
+		name        string
+		initialPods []*v1.Pod
+		pod         *v1.Pod
+		// removeFirst tells that the pod is one of initialPods: it is removed and then added back.
+		// Otherwise, it is added and then removed.
+		removeFirst bool
+	}{
+		{
+			name:        "remove and add back a plain pod",
+			initialPods: []*v1.Pod{plainPod},
+			pod:         plainPod,
+			removeFirst: true,
+		},
+		{
+			name:        "remove and add back the only pod with affinity on the node",
+			initialPods: []*v1.Pod{plainPod, podWithAffinity},
+			pod:         podWithAffinity,
+			removeFirst: true,
+		},
+		{
+			name:        "remove and add back the only pod with affinity on one of two nodes with affinity",
+			initialPods: []*v1.Pod{podWithAffinity, otherPodWithAffinity},
+			pod:         podWithAffinity,
+			removeFirst: true,
+		},
+		{
+			name:        "remove and add back the only pod with anti-affinity on the node",
+			initialPods: []*v1.Pod{plainPod, podWithAntiAffinity},
+			pod:         podWithAntiAffinity,
+			removeFirst: true,
+		},
+		{
+			name:        "remove and add back the only user of a PVC",
+			initialPods: []*v1.Pod{podWithPVC},
+			pod:         podWithPVC,
+			removeFirst: true,
+		},
+		{
+			name:        "remove and add back one of two users of a PVC",
+			initialPods: []*v1.Pod{podWithPVC, otherPodWithPVC},
+			pod:         podWithPVC,
+			removeFirst: true,
+		},
+		{
+			name:        "remove and add back a pod group member",
+			initialPods: []*v1.Pod{plainPod, podInGroup},
+			pod:         podInGroup,
+			removeFirst: true,
+		},
+		{
+			name:        "add and remove a pod with affinity",
+			initialPods: []*v1.Pod{plainPod},
+			pod:         podWithAffinity,
+		},
+		{
+			name:        "add and remove a pod with anti-affinity",
+			initialPods: []*v1.Pod{plainPod},
+			pod:         podWithAntiAffinity,
+		},
+		{
+			name:        "add and remove a user of a PVC",
+			initialPods: []*v1.Pod{otherPodWithPVC},
+			pod:         podWithPVC,
+		},
+		{
+			name:        "add and remove a pod group member",
+			initialPods: []*v1.Pod{plainPod},
+			pod:         podInGroup,
+		},
+		{
+			name:        "add and remove a pod of a pod group that the snapshot does not have",
+			initialPods: []*v1.Pod{plainPod},
+			pod:         podInUnknownGroup,
+		},
+	}
+
+	for _, fastPathEnabled := range []bool{true, false} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/fastPath=%v", tt.name, fastPathEnabled), func(t *testing.T) {
+				logger, _ := ktesting.NewTestContext(t)
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.GenericWorkload:                  true,
+					features.InterPodAffinityHostnameFastPath: fastPathEnabled,
+				})
+				s := NewTestSnapshotWithPodGroups(tt.initialPods, nodes, podGroups, nil)
+				nodeName := tt.pod.Spec.NodeName
+				podInfo, err := framework.NewPodInfo(tt.pod)
+				if err != nil {
+					t.Fatalf("failed to create pod info: %v", err)
+				}
+				add := func(inSession bool) error {
+					if inSession {
+						return s.AddPod(podInfo, nodeName)
+					}
+					return s.AddPodOutsideMutations(podInfo)
+				}
+				remove := func(inSession bool) error {
+					if inSession {
+						return s.RemovePod(logger, tt.pod, nodeName)
+					}
+					return s.RemovePodOutsideMutations(logger, tt.pod)
+				}
+				change, revert := add, remove
+				if tt.removeFirst {
+					change, revert = remove, add
+				}
+
+				original := snapshotContentOf(s)
+
+				if err := change(false); err != nil {
+					t.Fatalf("unexpected error changing the snapshot outside of a mutation session: %v", err)
+				}
+				changed := snapshotContentOf(s)
+				if diff := cmp.Diff(original.nodeGenerations, changed.nodeGenerations); diff != "" {
+					t.Errorf("NodeInfo generations changed (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(original.podsOnNode, changed.podsOnNode); diff == "" {
+					t.Errorf("expected the pods of node %s to change", nodeName)
+				}
+
+				// A mutation session that is started afterwards works on the changed snapshot.
+				// It restores the changed state, not the original one.
+				if err := s.StartMutations(); err != nil {
+					t.Fatalf("failed to start mutation: %v", err)
+				}
+				if diff := cmp.Diff(changed, snapshotContentOf(s), cmp.AllowUnexported(snapshotContent{})); diff != "" {
+					t.Errorf("snapshot does not match the changed state in the mutation session (-want +got):\n%s", diff)
+				}
+				if err := revert(false); err == nil {
+					t.Errorf("expected an error from the outside-of-session operation in a mutation session, got nil")
+				}
+				if err := revert(true); err != nil {
+					t.Fatalf("unexpected error changing the snapshot in a mutation session: %v", err)
+				}
+				if err := s.EndMutations(); err != nil {
+					t.Fatalf("failed to end mutation: %v", err)
+				}
+				if diff := cmp.Diff(changed, snapshotContentOf(s), cmp.AllowUnexported(snapshotContent{})); diff != "" {
+					t.Errorf("snapshot does not match the changed state after the mutation session (-want +got):\n%s", diff)
+				}
+
+				// The opposite operation reverts the change.
+				if err := revert(false); err != nil {
+					t.Fatalf("unexpected error reverting the change outside of a mutation session: %v", err)
+				}
+				if diff := cmp.Diff(original, snapshotContentOf(s), cmp.AllowUnexported(snapshotContent{})); diff != "" {
+					t.Errorf("snapshot does not match the original state after the revert (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
+// TestSnapshot_AddRemovePodOutsideMutationsErrors verifies that AddPodOutsideMutations and
+// RemovePodOutsideMutations return an error for an input they cannot handle, and leave the snapshot as it was.
+func TestSnapshot_AddRemovePodOutsideMutationsErrors(t *testing.T) {
+	const unknownNode = "unknown-node"
+	makePod := func(name, uid, nodeName string) *v1.Pod {
+		return st.MakePod().Name(name).Namespace("ns").UID(uid).PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).PVC("pvc-1").Node(nodeName).Obj()
+	}
+	podOnUnknownNode := makePod("p-aff", "p-aff", unknownNode)
+
+	tests := []struct {
+		name string
+		// initialPods are the pods of the snapshot. NewSnapshot creates a NodeInfo without a Node
+		// for a pod whose node is not one of the nodes of the snapshot.
+		initialPods []*v1.Pod
+		nodeName    string
+		podToAdd    *v1.Pod
+		// podToRemove is optional.
+		podToRemove *v1.Pod
+	}{
+		{
+			name:        "the snapshot does not have the node",
+			nodeName:    unknownNode,
+			podToAdd:    makePod("p-aff-2", "p-aff-2", unknownNode),
+			podToRemove: podOnUnknownNode,
+		},
+		{
+			name:        "the snapshot has a NodeInfo without a Node",
+			initialPods: []*v1.Pod{podOnUnknownNode},
+			nodeName:    unknownNode,
+			podToAdd:    makePod("p-aff-2", "p-aff-2", unknownNode),
+			podToRemove: podOnUnknownNode,
+		},
+		{
+			// The node comes from the pod, so a pod without one cannot be placed.
+			name:        "the pod is not bound to a node",
+			nodeName:    "node-1",
+			podToAdd:    makePod("p-aff-2", "p-aff-2", ""),
+			podToRemove: makePod("p-aff-3", "p-aff-3", ""),
+		},
+		{
+			// RemovePodOutsideMutations could not remove such a pod afterwards.
+			name:     "the pod to add has no UID",
+			nodeName: "node-1",
+			podToAdd: makePod("p-aff", "", "node-1"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			s := NewSnapshot(tt.initialPods, []*v1.Node{st.MakeNode().Name("node-1").Obj()})
+			// snapshotContentOf cannot be used here, as it needs every NodeInfo to have a Node.
+			podsOnNode := func() int {
+				if nodeInfo, ok := s.nodeInfoMap[tt.nodeName]; ok {
+					return len(nodeInfo.Pods)
+				}
+				return 0
+			}
+			wantNodeInfos, wantPods := len(s.nodeInfoMap), podsOnNode()
+			wantAffinityNodes := len(s.havePodsWithAffinityNodeInfoList)
+			wantUsedPVCRefCounts := maps.Clone(s.usedPVCRefCounts)
+
+			podInfo, err := framework.NewPodInfo(tt.podToAdd)
+			if err != nil {
+				t.Fatalf("failed to create pod info: %v", err)
+			}
+			if err := s.AddPodOutsideMutations(podInfo); err == nil {
+				t.Errorf("expected an error adding a pod, got nil")
+			}
+			if tt.podToRemove != nil {
+				if err := s.RemovePodOutsideMutations(logger, tt.podToRemove); err == nil {
+					t.Errorf("expected an error removing a pod, got nil")
+				}
+			}
+
+			if got := len(s.nodeInfoMap); got != wantNodeInfos {
+				t.Errorf("expected %d NodeInfos in the snapshot, got %d", wantNodeInfos, got)
+			}
+			if got := podsOnNode(); got != wantPods {
+				t.Errorf("expected %d pods on node %s, got %d", wantPods, tt.nodeName, got)
+			}
+			if got := len(s.havePodsWithAffinityNodeInfoList); got != wantAffinityNodes {
+				t.Errorf("expected %d nodes in the affinity list, got %d", wantAffinityNodes, got)
+			}
+			if diff := cmp.Diff(wantUsedPVCRefCounts, s.usedPVCRefCounts); diff != "" {
+				t.Errorf("usedPVCRefCounts changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSnapshot_AddRemoveAssumedPodOutsideMutations verifies that AddPodOutsideMutations and
+// RemovePodOutsideMutations refuse a pod that AssumePod added, so that ForgetPod can still revert it.
+func TestSnapshot_AddRemoveAssumedPodOutsideMutations(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	plainPod := st.MakePod().Name("p-plain").Namespace("ns").UID("p-plain").Node("node-1").Obj()
+	assumedPod := st.MakePod().Name("p-assumed").Namespace("ns").UID("p-assumed").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).PVC("pvc-1").Node("node-1").Obj()
+	s := NewSnapshot([]*v1.Pod{plainPod}, []*v1.Node{st.MakeNode().Name("node-1").Obj()})
+	original := snapshotContentOf(s)
+
+	podInfo, err := framework.NewPodInfo(assumedPod)
+	if err != nil {
+		t.Fatalf("failed to create pod info: %v", err)
+	}
+	if err := s.AssumePod(podInfo); err != nil {
+		t.Fatalf("failed to assume the pod: %v", err)
+	}
+	assumed := snapshotContentOf(s)
+
+	if err := s.AddPodOutsideMutations(podInfo); err == nil {
+		t.Errorf("expected an error adding an assumed pod, got nil")
+	}
+	if err := s.RemovePodOutsideMutations(logger, assumedPod); err == nil {
+		t.Errorf("expected an error removing an assumed pod, got nil")
+	}
+	if diff := cmp.Diff(assumed, snapshotContentOf(s), cmp.AllowUnexported(snapshotContent{})); diff != "" {
+		t.Errorf("snapshot changed after the failed operations (-want +got):\n%s", diff)
+	}
+
+	if err := s.ForgetPod(logger, assumedPod); err != nil {
+		t.Fatalf("failed to forget the pod: %v", err)
+	}
+	if diff := cmp.Diff(original, snapshotContentOf(s), cmp.AllowUnexported(snapshotContent{})); diff != "" {
+		t.Errorf("snapshot does not match the original state after ForgetPod (-want +got):\n%s", diff)
+	}
+}
+
 func TestSnapshot_AddRemovePod(t *testing.T) {
 	podWithAffinity := st.MakePod().Name("p-aff").Namespace("ns").UID("p-aff").PodAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAffinityWithRequiredReq).Node("node-1").Obj()
 	podWithAntiAffinity := st.MakePod().Name("p-anti").Namespace("ns").UID("p-anti").PodAntiAffinity("key", &metav1.LabelSelector{MatchLabels: map[string]string{"key": "value"}}, st.PodAntiAffinityWithRequiredReq).Node("node-1").Obj()
@@ -1676,6 +2008,9 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 		expectedPodsOnNode              map[string][]string
 		expectedMissingNodes            []string
 		expectedPodGroups               map[string][]string
+		// inSessionOnly tells that the operations work only in a mutation session,
+		// because they add a pod to a node that the snapshot does not have.
+		inSessionOnly bool
 	}{
 		{
 			name:                      "AddPod with affinity",
@@ -1814,6 +2149,8 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 			name:         "Node lifecycle: temp node created and deleted",
 			initialNodes: []*v1.Node{st.MakeNode().Name("real-node").Obj()},
 			initialPods:  []*v1.Pod{},
+			// AddPodOutsideMutations returns an error for temp-node, because the snapshot does not have it.
+			inSessionOnly: true,
 			operations: []operation{
 				{opType: "add", pod: st.MakePod().Name("p-real").UID("uid-real").Node("real-node").Obj()},
 				{opType: "add", pod: st.MakePod().Name("p-temp").UID("uid-temp").Node("temp-node").Obj()},
@@ -1885,11 +2222,60 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				"podgroup/ns/pg1": {"p2"},
 			},
 		},
+		{
+			name:         "PodGroup state is created for a pod added before its PodGroup",
+			initialNodes: []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:  []*v1.Pod{},
+			operations: []operation{
+				{opType: "add", pod: st.MakePod().Name("p1").UID("uid-1").Namespace("ns").PodGroupName("pg1").Node("node-1").Obj()},
+			},
+			expectedPodGroups: map[string][]string{
+				"podgroup/ns/pg1": {"p1"},
+			},
+		},
+		{
+			name:         "PodGroup state without a PodGroup is deleted with its last pod",
+			initialNodes: []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:  []*v1.Pod{st.MakePod().Name("p1").UID("uid-1").Namespace("ns").PodGroupName("pg1").Node("node-1").Obj()},
+			operations: []operation{
+				{opType: "remove", pod: st.MakePod().Name("p1").UID("uid-1").Namespace("ns").PodGroupName("pg1").Node("node-1").Obj()},
+			},
+			expectedPodGroups: map[string][]string{},
+		},
+		{
+			name:             "PodGroup state with a PodGroup is kept without pods",
+			initialNodes:     []*v1.Node{st.MakeNode().Name("node-1").Obj()},
+			initialPods:      []*v1.Pod{st.MakePod().Name("p1").UID("uid-1").Namespace("ns").PodGroupName("pg1").Node("node-1").Obj()},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{st.MakePodGroup().Name("pg1").Namespace("ns").Obj()},
+			operations: []operation{
+				{opType: "remove", pod: st.MakePod().Name("p1").UID("uid-1").Namespace("ns").PodGroupName("pg1").Node("node-1").Obj()},
+			},
+			expectedPodGroups: map[string][]string{
+				"podgroup/ns/pg1": nil,
+			},
+		},
 	}
 
-	for _, fastPathEnabled := range []bool{true, false} {
+	type testMode struct {
+		fastPathEnabled bool
+		// inSession tells whether the operations run inside a mutation session, through AddPod and RemovePod,
+		// or outside of it, through AddPodOutsideMutations and RemovePodOutsideMutations.
+		// They have to change the snapshot in the same way in both cases.
+		inSession bool
+	}
+	modes := []testMode{
+		{fastPathEnabled: true, inSession: true},
+		{fastPathEnabled: false, inSession: true},
+		{fastPathEnabled: true, inSession: false},
+		{fastPathEnabled: false, inSession: false},
+	}
+	for _, mode := range modes {
+		fastPathEnabled, inSession := mode.fastPathEnabled, mode.inSession
 		for _, tt := range tests {
-			t.Run(fmt.Sprintf("%s/fastPath=%v", tt.name, fastPathEnabled), func(t *testing.T) {
+			if tt.inSessionOnly && !inSession {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/fastPath=%v/inSession=%v", tt.name, fastPathEnabled, inSession), func(t *testing.T) {
 				logger, _ := ktesting.NewTestContext(t)
 				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 					features.GenericWorkload:                  true,
@@ -1900,9 +2286,10 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 				// Store original state for deep verification
 				origNodeInfoMap, origNodeInfoList, origAffinityList, origAntiAffinityList, origUsedPVCRefCounts, origPGStates, origNonHostScopedAntiAffinityList := simplifySnapshot(s)
 
-				err := s.StartMutations()
-				if err != nil {
-					t.Fatalf("failed to start mutation: %v", err)
+				if inSession {
+					if err := s.StartMutations(); err != nil {
+						t.Fatalf("failed to start mutation: %v", err)
+					}
 				}
 
 				for _, op := range tt.operations {
@@ -1913,7 +2300,12 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 					switch op.opType {
 					case "add":
 						podInfo, _ := framework.NewPodInfo(op.pod)
-						err := s.AddPod(podInfo, nodeName)
+						var err error
+						if inSession {
+							err = s.AddPod(podInfo, nodeName)
+						} else {
+							err = s.AddPodOutsideMutations(podInfo)
+						}
 						if op.expectErr {
 							if err == nil {
 								t.Fatalf("expected error adding pod, got nil")
@@ -1922,7 +2314,12 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 							t.Fatalf("unexpected error adding pod: %v", err)
 						}
 					case "remove":
-						err := s.RemovePod(logger, op.pod, nodeName)
+						var err error
+						if inSession {
+							err = s.RemovePod(logger, op.pod, nodeName)
+						} else {
+							err = s.RemovePodOutsideMutations(logger, op.pod)
+						}
 						if op.expectErr {
 							if err == nil {
 								t.Fatalf("expected error removing pod, got nil")
@@ -2016,8 +2413,12 @@ func TestSnapshot_AddRemovePod(t *testing.T) {
 					}
 				}
 
-				err = s.EndMutations()
-				if err != nil {
+				if !inSession {
+					// Nothing reverts the operations outside of a mutation session.
+					return
+				}
+
+				if err := s.EndMutations(); err != nil {
 					t.Fatalf("failed to end mutation: %v", err)
 				}
 
