@@ -189,6 +189,36 @@ func TestKeyError(t *testing.T) {
 	}
 }
 
+func TestCacheTransactionWithTransformer(t *testing.T) {
+	transformErr := errors.New("invalid value")
+	store := NewIndexer(testStoreKeyFunc, testStoreIndexers(), WithTransformer(func(obj interface{}) (interface{}, error) {
+		item := obj.(testStoreObject)
+		if item.val == "" {
+			return nil, transformErr
+		}
+		item.val = "transformed"
+		return item, nil
+	}))
+
+	txns := []Transaction{
+		{Type: TransactionTypeAdd, Object: testStoreObject{id: "a", val: "raw"}},
+		{Type: TransactionTypeUpdate, Object: testStoreObject{id: "a"}},
+		{Type: TransactionTypeUpdate, Object: testStoreObject{id: "b", val: "raw"}},
+		{Type: TransactionTypeDelete, Object: testStoreObject{id: "c"}},
+	}
+	err := store.(TransactionStore).Transaction(txns...)
+	if err == nil {
+		t.Fatal("expected the update of a to fail")
+	}
+	assert.Equal(t, []int{0, 2, 3}, err.SuccessfulIndices)
+	if assert.Len(t, err.Errors, 1) {
+		assert.ErrorIs(t, err.Errors[0], transformErr)
+	}
+	keys, indexErr := store.IndexKeys("by_val", "transformed")
+	assert.NoError(t, indexErr)
+	assert.ElementsMatch(t, []string{"a", "b"}, keys)
+}
+
 func TestCacheTransactionShouldIndexErrors(t *testing.T) {
 	successObj1 := 1
 	successObj2 := 2

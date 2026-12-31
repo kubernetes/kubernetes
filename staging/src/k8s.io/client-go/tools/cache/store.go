@@ -237,6 +237,13 @@ func (c *cache) Transaction(txns ...Transaction) *TransactionError {
 			errs = append(errs, KeyError{txn.Object, err})
 			continue
 		}
+		if c.transformer != nil && (txn.Type == TransactionTypeAdd || txn.Type == TransactionTypeUpdate) {
+			txn.Object, err = c.transformer(txn.Object)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("transforming: %w", err))
+				continue
+			}
+		}
 		successfulIndices = append(successfulIndices, i)
 		keyedTxns = append(keyedTxns, ThreadSafeStoreTransaction{txn, key})
 	}
