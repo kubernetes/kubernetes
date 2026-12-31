@@ -31,6 +31,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	apiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/apiserver/pkg/server/healthz"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
@@ -38,7 +39,10 @@ import (
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/transport"
+	basecompatibility "k8s.io/component-base/compatibility"
+	"k8s.io/component-base/configz"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/controller-manager/pkg/clientbuilder"
@@ -48,6 +52,25 @@ import (
 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 )
+
+func TestRunUnregistersConfigzOnServingError(t *testing.T) {
+	t.Cleanup(func() { configz.Delete(ConfigzName) })
+
+	ctx := t.Context()
+	cfg := (&config.Config{
+		Client:                   clientset.NewForConfigOrDie(&restclient.Config{Host: "https://localhost"}),
+		EventBroadcaster:         record.NewBroadcaster(record.WithContext(ctx)),
+		ComponentGlobalsRegistry: basecompatibility.NewComponentGlobalsRegistry(),
+		SecureServing:            &apiserver.SecureServingInfo{}, // No listener, so Serve returns an error.
+	}).Complete()
+	if err := Run(ctx, cfg); err == nil || !strings.Contains(err.Error(), "listener must not be nil") {
+		t.Fatalf("Run() error = %v, want a secure serving error", err)
+	}
+
+	if _, err := configz.New(ConfigzName); err != nil {
+		t.Fatalf("configz registration was not released: %v", err)
+	}
+}
 
 func TestControllerNamesConsistency(t *testing.T) {
 	controllerNameRegexp := regexp.MustCompile("^[a-z]([-a-z]*[a-z])?$")
