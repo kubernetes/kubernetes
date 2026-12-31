@@ -19,12 +19,17 @@ package cgroups
 import (
 	"context"
 	"errors"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/client-go/util/exec"
 )
@@ -238,6 +243,173 @@ func TestGetCPULimitCgroupExpectations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			actual := getCPULimitCgroupExpectations(tc.cpuLimit, tc.podOnCgroupv2Node)
 			assert.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestCgroupExpectationCheck(t *testing.T) {
+	cpuLimit := cgroupExpectation{path: "cpu.max", values: []string{"1500 100000", "2000 100000"}}
+	cpuWeight := cgroupExpectation{path: "cpu.weight"} // no values: an integer > 0
+	for _, tc := range []struct {
+		name    string
+		c       cgroupExpectation
+		value   string
+		wantErr bool
+	}{
+		{name: "expected value", c: cpuLimit, value: "1500 100000"},
+		{name: "rounded value", c: cpuLimit, value: "2000 100000"},
+		{name: "wrong value", c: cpuLimit, value: "2500 100000", wantErr: true},
+		{name: "empty value", c: cpuLimit, value: "", wantErr: true},
+		{name: "positive weight", c: cpuWeight, value: "39"},
+		{name: "zero weight", c: cpuWeight, value: "0", wantErr: true},
+		{name: "non-integer weight", c: cpuWeight, value: "x", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.c.check(tc.value, "c")
+			assert.Equal(t, tc.wantErr, err != nil, "err=%v", err)
+		})
+	}
+}
+
+func TestCheckCgroupValues(t *testing.T) {
+	checks := []cgroupExpectation{
+		{path: "memory.max", values: []string{"100"}},
+		{path: "cpu.max", values: []string{"10 100"}},
+		{path: "cpu.weight"},
+	}
+	for _, tc := range []struct {
+		name    string
+		out     string
+		wantErr []string
+	}{
+		{name: "all correct", out: "100\n10 100\n39"},
+		{name: "every wrong value is reported", out: "200\n20 100\n0", wantErr: []string{`was "200"`, `was "20 100"`, "was 0"}},
+		{name: "empty file", out: "100\n39", wantErr: []string{"expected a line"}},
+		{name: "file without a trailing newline", out: "10010 100\n39", wantErr: []string{"expected a line"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkCgroupValues(tc.out, checks, "c")
+			if len(tc.wantErr) == 0 {
+				require.NoError(t, err)
+			}
+			for _, s := range tc.wantErr {
+				require.ErrorContains(t, err, s)
+			}
+		})
+	}
+}
+
+// TestReadCgroupScript runs readCgroupScript with the local /bin/sh.
+func TestReadCgroupScript(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+		return p
+	}
+	run := func(paths ...string) (string, error) {
+		out, err := osexec.CommandContext(t.Context(), "/bin/sh", append([]string{"-c", readCgroupScript, "sh"}, paths...)...).Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	memMax, cpuMax := write("memory.max", "200\n"), write("cpu.max", "max 100000\nsecond line\n")
+
+	out, err := run(memMax, cpuMax)
+	require.NoError(t, err)
+	assert.Equal(t, "200\nmax 100000", out)
+
+	out, err = run(memMax, write("empty", ""), cpuMax)
+	require.NoError(t, err)
+	assert.Equal(t, "200\nmax 100000", out, "an empty file prints no line")
+
+	_, err = run(memMax, filepath.Join(dir, "missing"), cpuMax)
+	require.Error(t, err)
+}
+
+func TestContainerCgroupExpectations(t *testing.T) {
+	memMax := getCgroupMemLimitPath(cgroupFsPath, true)
+	cpuMax := getCgroupCPULimitPath(cgroupFsPath, true)
+	cpuWeight := getCgroupCPURequestPath(cgroupFsPath, true)
+	limits := func(cpu, mem string) v1.ResourceList {
+		l := v1.ResourceList{}
+		if cpu != "" {
+			l[v1.ResourceCPU] = resource.MustParse(cpu)
+		}
+		if mem != "" {
+			l[v1.ResourceMemory] = resource.MustParse(mem)
+		}
+		return l
+	}
+	podWith := func(podLimits v1.ResourceList) *v1.Pod {
+		pod := &v1.Pod{}
+		if podLimits != nil {
+			pod.Spec.Resources = &v1.ResourceRequirements{Limits: podLimits}
+		}
+		return pod
+	}
+	ctr := func(ctrLimits v1.ResourceList, cpuRequest string) *v1.Container {
+		c := &v1.Container{Name: "c", Resources: v1.ResourceRequirements{Limits: ctrLimits}}
+		if cpuRequest != "" {
+			c.Resources.Requests = v1.ResourceList{v1.ResourceCPU: resource.MustParse(cpuRequest)}
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		pod  *v1.Pod
+		ctr  *v1.Container
+		want []cgroupExpectation
+	}{
+		{
+			name: "container limits, no pod-level resources",
+			pod:  podWith(nil),
+			ctr:  ctr(limits("200m", "256Mi"), ""),
+			want: []cgroupExpectation{{memMax, []string{"268435456"}}, {cpuMax, []string{"20000 100000"}}, {path: cpuWeight}},
+		},
+		{
+			name: "pod-level limits only",
+			pod:  podWith(limits("200m", "256Mi")),
+			ctr:  ctr(nil, "100m"),
+			want: []cgroupExpectation{{memMax, []string{"268435456"}}, {cpuMax, []string{"20000 100000"}}, {path: cpuWeight}},
+		},
+		{
+			name: "container CPU limit, pod-level memory limit",
+			pod:  podWith(limits("200m", "256Mi")),
+			ctr:  ctr(limits("100m", ""), "100m"),
+			want: []cgroupExpectation{{memMax, []string{"268435456"}}, {cpuMax, []string{"10000 100000"}}, {path: cpuWeight}},
+		},
+		{
+			name: "container memory limit, pod-level CPU limit",
+			pod:  podWith(limits("200m", "256Mi")),
+			ctr:  ctr(limits("", "128Mi"), "100m"),
+			want: []cgroupExpectation{{memMax, []string{"134217728"}}, {cpuMax, []string{"20000 100000"}}, {path: cpuWeight}},
+		},
+		{
+			name: "container limits win over pod-level limits",
+			pod:  podWith(limits("200m", "256Mi")),
+			ctr:  ctr(limits("100m", "128Mi"), "100m"),
+			want: []cgroupExpectation{{memMax, []string{"134217728"}}, {cpuMax, []string{"10000 100000"}}, {path: cpuWeight}},
+		},
+		{
+			name: "no limits anywhere",
+			pod:  podWith(nil),
+			ctr:  ctr(nil, ""),
+			want: []cgroupExpectation{{memMax, []string{"max"}}, {cpuMax, []string{"max 100000"}}, {path: cpuWeight}},
+		},
+		{
+			name: "pod-level limits, no container CPU request: CPU weight is not checked",
+			pod:  podWith(limits("200m", "256Mi")),
+			ctr:  ctr(nil, ""),
+			want: []cgroupExpectation{{memMax, []string{"268435456"}}, {cpuMax, []string{"20000 100000"}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, ctr := tc.pod.DeepCopy(), tc.ctr.DeepCopy()
+			assert.Equal(t, tc.want, containerCgroupExpectations(pod, ctr, true))
+			assert.Equal(t, tc.pod, pod, "pod modified")
+			assert.Equal(t, tc.ctr, ctr, "container modified")
 		})
 	}
 }
