@@ -29,21 +29,17 @@ import (
 	storage "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	ref "k8s.io/client-go/tools/reference"
 	"k8s.io/client-go/util/retry"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/ktesting"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	persistentvolumecontroller "k8s.io/kubernetes/pkg/controller/volume/persistentvolume"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
@@ -605,37 +601,32 @@ func TestPersistentVolumeClaimVolumeAttirbutesClassName(t *testing.T) {
 	pvcGold.Spec.VolumeAttributesClassName = &classGold
 
 	testCases := []struct {
-		featureEnabled   bool
 		name             string
 		volumes          []*v1.PersistentVolume
 		claim            *v1.PersistentVolumeClaim
 		expectVolumeName string
 	}{
 		{
-			featureEnabled:   true,
 			name:             "claim with nil class bind to a pv",
 			volumes:          []*v1.PersistentVolume{pv, pvGold, pvSilver},
 			claim:            pvc,
 			expectVolumeName: pv.Name,
 		},
 		{
-			featureEnabled:   true,
 			name:             "claim with empty class bind to a pv",
 			volumes:          []*v1.PersistentVolume{pv, pvGold, pvSilver},
 			claim:            pvcEmpty,
 			expectVolumeName: pv.Name,
 		},
 		{
-			featureEnabled:   true,
 			name:             "claim bind to a pv with same class name",
 			volumes:          []*v1.PersistentVolume{pv, pvGold, pvSilver},
 			claim:            pvcGold,
 			expectVolumeName: pvGold.Name,
 		},
 		{
-			featureEnabled: true,
-			name:           "claim bind to a user-asked pv with same class name",
-			volumes:        []*v1.PersistentVolume{pv, pvGold, pv2Gold, pvSilver},
+			name:    "claim bind to a user-asked pv with same class name",
+			volumes: []*v1.PersistentVolume{pv, pvGold, pv2Gold, pvSilver},
 			claim: func() *v1.PersistentVolumeClaim {
 				pvcGoldClone := pvcGold.DeepCopy()
 				pvcGoldClone.Spec.VolumeName = pv2Gold.Name
@@ -643,35 +634,10 @@ func TestPersistentVolumeClaimVolumeAttirbutesClassName(t *testing.T) {
 			}(),
 			expectVolumeName: pv2Gold.Name,
 		},
-		{
-			featureEnabled:   false,
-			name:             "claim bind to a pv due to class name is dropped by kube-apiserver",
-			volumes:          []*v1.PersistentVolume{pvGold},
-			claim:            pvcGold,
-			expectVolumeName: pvGold.Name,
-		},
-		{
-			featureEnabled:   false,
-			name:             "claim with nil class bind to a pv",
-			volumes:          []*v1.PersistentVolume{pv},
-			claim:            pvc,
-			expectVolumeName: pv.Name,
-		},
-		{
-			featureEnabled:   false,
-			name:             "claim with empty class bind to a pv",
-			volumes:          []*v1.PersistentVolume{pv},
-			claim:            pvcEmpty,
-			expectVolumeName: pv.Name,
-		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.featureEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.featureEnabled)
 			s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
 			t.Cleanup(s.TearDownFn)
 
@@ -712,25 +678,10 @@ func TestPersistentVolumeClaimVolumeAttirbutesClassName(t *testing.T) {
 			waitForPersistentVolumeClaimPhase(testClient, tc.claim.Name, ns.Name, watchPVC, v1.ClaimBound)
 			t.Log("claim bound")
 
-			gotClaim, err := testClient.CoreV1().PersistentVolumeClaims(ns.Name).Get(context.TODO(), tc.claim.Name, metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("Unexpected error getting pvc: %v", err)
-			}
-			if !tc.featureEnabled {
-				if gotClaim.Spec.VolumeAttributesClassName != nil || gotClaim.Status.CurrentVolumeAttributesClassName != nil {
-					t.Fatalf("unexpected volume class name on claim %q", gotClaim.Name)
-				}
-			}
-
 			for _, volume := range tc.volumes {
 				gotVolume, err := testClient.CoreV1().PersistentVolumes().Get(context.TODO(), volume.Name, metav1.GetOptions{})
 				if err != nil {
 					t.Fatalf("Unexpected error getting pv: %v", err)
-				}
-				if !tc.featureEnabled {
-					if gotVolume.Spec.VolumeAttributesClassName != nil {
-						t.Fatalf("unexpected volume class name on volume %q", gotVolume.Name)
-					}
 				}
 				if volume.Name == tc.expectVolumeName {
 					if gotVolume.Spec.ClaimRef == nil {

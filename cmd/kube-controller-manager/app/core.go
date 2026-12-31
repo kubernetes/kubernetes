@@ -761,9 +761,6 @@ func newVolumeAttributesClassProtectionControllerDescriptor() *ControllerDescrip
 	return &ControllerDescriptor{
 		name:        names.VolumeAttributesClassProtectionController,
 		constructor: newVolumeAttributesClassProtectionController,
-		requiredFeatureGates: []featuregate.Feature{
-			features.VolumeAttributesClass,
-		},
 	}
 }
 

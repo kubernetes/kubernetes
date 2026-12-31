@@ -188,15 +188,7 @@ func FindMatchingVolume(
 	volumes []*v1.PersistentVolume,
 	node *v1.Node,
 	excludedVolumes map[string]*v1.PersistentVolume,
-	delayBinding bool,
-	vacEnabled bool) (*v1.PersistentVolume, error) {
-
-	if !vacEnabled {
-		claimVAC := ptr.Deref(claim.Spec.VolumeAttributesClassName, "")
-		if claimVAC != "" {
-			return nil, fmt.Errorf("unsupported volumeAttributesClassName is set on claim %s when the feature-gate VolumeAttributesClass is disabled", claimToClaimKey(claim))
-		}
-	}
+	delayBinding bool) (*v1.PersistentVolume, error) {
 
 	var smallestVolume *v1.PersistentVolume
 	var smallestVolumeQty resource.Quantity
@@ -240,11 +232,7 @@ func FindMatchingVolume(
 		volumeVAC := ptr.Deref(volume.Spec.VolumeAttributesClassName, "")
 
 		// filter out mismatching volumeAttributesClassName
-		if vacEnabled && claimVAC != volumeVAC {
-			continue
-		}
-		if !vacEnabled && volumeVAC != "" {
-			// when the feature gate is disabled, the PV object has VAC set, then we should not bind at all.
+		if claimVAC != volumeVAC {
 			continue
 		}
 

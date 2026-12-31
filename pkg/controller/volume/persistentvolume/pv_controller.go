@@ -25,8 +25,6 @@ import (
 	"strings"
 	"time"
 
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/util/slice"
 	"k8s.io/utils/ptr"
 
@@ -278,18 +276,10 @@ func checkVolumeSatisfyClaim(volume *v1.PersistentVolume, claim *v1.PersistentVo
 		return fmt.Errorf("storageClassName does not match")
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.VolumeAttributesClass) {
-		requestedVAC := ptr.Deref(claim.Spec.VolumeAttributesClassName, "")
-		volumeVAC := ptr.Deref(volume.Spec.VolumeAttributesClassName, "")
-		if requestedVAC != volumeVAC {
-			return fmt.Errorf("volumeAttributesClassName does not match")
-		}
-	} else {
-		requestedVAC := ptr.Deref(claim.Spec.VolumeAttributesClassName, "")
-		volumeVAC := ptr.Deref(volume.Spec.VolumeAttributesClassName, "")
-		if requestedVAC != "" || volumeVAC != "" {
-			return fmt.Errorf("volumeAttributesClassName is not supported when the feature-gate VolumeAttributesClass is disabled")
-		}
+	requestedVAC := ptr.Deref(claim.Spec.VolumeAttributesClassName, "")
+	volumeVAC := ptr.Deref(volume.Spec.VolumeAttributesClassName, "")
+	if requestedVAC != volumeVAC {
+		return fmt.Errorf("volumeAttributesClassName does not match")
 	}
 
 	if storagehelpers.CheckVolumeModeMismatches(&claim.Spec, &volume.Spec) {
@@ -822,18 +812,16 @@ func (ctrl *PersistentVolumeController) updateClaimStatus(ctx context.Context, c
 			}
 		}
 
-		if utilfeature.DefaultFeatureGate.Enabled(features.VolumeAttributesClass) {
-			// There are two components to updating the current vac name, this controller and external-resizer.
-			// The controller ensures that the field is set properly when the volume is statically provisioned.
-			// It is safer for the controller to only set this field during binding, but not after. Without this
-			// constraint, there is a potential race condition where the resizer sets the field after the controller
-			// has set it, or vice versa. Afterwards, it should be handled only by the resizer, or if an admin wants
-			// to override.
-			if claim.Status.Phase == v1.ClaimPending && phase == v1.ClaimBound &&
-				!reflect.DeepEqual(claim.Status.CurrentVolumeAttributesClassName, volume.Spec.VolumeAttributesClassName) {
-				claimClone.Status.CurrentVolumeAttributesClassName = volume.Spec.VolumeAttributesClassName
-				dirty = true
-			}
+		// There are two components to updating the current vac name, this controller and external-resizer.
+		// The controller ensures that the field is set properly when the volume is statically provisioned.
+		// It is safer for the controller to only set this field during binding, but not after. Without this
+		// constraint, there is a potential race condition where the resizer sets the field after the controller
+		// has set it, or vice versa. Afterwards, it should be handled only by the resizer, or if an admin wants
+		// to override.
+		if claim.Status.Phase == v1.ClaimPending && phase == v1.ClaimBound &&
+			!reflect.DeepEqual(claim.Status.CurrentVolumeAttributesClassName, volume.Spec.VolumeAttributesClassName) {
+			claimClone.Status.CurrentVolumeAttributesClassName = volume.Spec.VolumeAttributesClassName
+			dirty = true
 		}
 	}
 

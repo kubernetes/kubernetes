@@ -1273,12 +1273,6 @@ const (
 	// Enables user namespace support for stateless pods.
 	UserNamespacesSupport featuregate.Feature = "UserNamespacesSupport"
 
-	// owner: @mattcarry, @sunnylovestiramisu
-	// kep: https://kep.k8s.io/3751
-	//
-	// Enables user specified volume attributes for persistent volumes, like iops and throughput.
-	VolumeAttributesClass featuregate.Feature = "VolumeAttributesClass"
-
 	// owner: @nispriha
 	// kep: https://kep.k8s.io/5855
 	//
@@ -2238,13 +2232,6 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.39.
 	},
 
-	VolumeAttributesClass: {
-		{Version: version.MustParse("1.29"), Default: false, PreRelease: featuregate.Alpha},
-		{Version: version.MustParse("1.31"), Default: false, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.GA},
-		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
-	},
-
 	VolumeBindMountOptions: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
 	},
@@ -2888,8 +2875,6 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	UserNamespacesHostNetworkSupport: {UserNamespacesSupport, NodeDeclaredFeatures},
 
 	UserNamespacesSupport: {},
-
-	VolumeAttributesClass: {},
 
 	VolumeBindMountOptions: {},
 

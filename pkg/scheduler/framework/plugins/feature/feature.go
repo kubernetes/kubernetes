@@ -44,7 +44,6 @@ type Features struct {
 	EnableDRAResourceClaimDeviceStatus                 bool
 	EnableDRASchedulerFilterTimeout                    bool
 	EnableDRAWorkloadResourceClaims                    bool
-	EnableVolumeAttributesClass                        bool
 	EnableVolumeLimitScaling                           bool
 	EnableNodeInclusionPolicyInPodTopologySpread       bool
 	EnableMatchLabelKeysInPodTopologySpread            bool
@@ -82,7 +81,6 @@ func NewSchedulerFeaturesFromGates(featureGate featuregate.FeatureGate) Features
 		EnableDRAResourceClaimDeviceStatus:                 featureGate.Enabled(features.DRAResourceClaimDeviceStatus),
 		EnableDRADeviceBindingConditions:                   featureGate.Enabled(features.DRADeviceBindingConditions),
 		EnableDRAWorkloadResourceClaims:                    featureGate.Enabled(features.DRAWorkloadResourceClaims),
-		EnableVolumeAttributesClass:                        featureGate.Enabled(features.VolumeAttributesClass),
 		EnableVolumeLimitScaling:                           featureGate.Enabled(features.VolumeLimitScaling),
 		EnableNodeInclusionPolicyInPodTopologySpread:       featureGate.Enabled(features.NodeInclusionPolicyInPodTopologySpread),
 		EnableMatchLabelKeysInPodTopologySpread:            featureGate.Enabled(features.MatchLabelKeysInPodTopologySpread),

@@ -115,9 +115,8 @@ func TestValidatePersistentVolumes(t *testing.T) {
 	validMode := core.PersistentVolumeFilesystem
 	invalidMode := core.PersistentVolumeMode("fakeVolumeMode")
 	scenarios := map[string]struct {
-		isExpectedFailure           bool
-		enableVolumeAttributesClass bool
-		volume                      *core.PersistentVolume
+		isExpectedFailure bool
+		volume            *core.PersistentVolume
 	}{
 		"good-volume": {
 			isExpectedFailure: false,
@@ -486,8 +485,7 @@ func TestValidatePersistentVolumes(t *testing.T) {
 				}),
 		},
 		"invalid-volume-attributes-class-name": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
+			isExpectedFailure: true,
 			volume: testVolume("invalid-volume-attributes-class-name", "", core.PersistentVolumeSpec{
 				Capacity: core.ResourceList{
 					core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
@@ -504,8 +502,7 @@ func TestValidatePersistentVolumes(t *testing.T) {
 			}),
 		},
 		"invalid-empty-volume-attributes-class-name": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
+			isExpectedFailure: true,
 			volume: testVolume("invalid-empty-volume-attributes-class-name", "", core.PersistentVolumeSpec{
 				Capacity: core.ResourceList{
 					core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
@@ -521,9 +518,8 @@ func TestValidatePersistentVolumes(t *testing.T) {
 				VolumeAttributesClassName: ptr.To(""),
 			}),
 		},
-		"volume-with-good-volume-attributes-class-and-matched-volume-resource-when-feature-gate-is-on": {
-			isExpectedFailure:           false,
-			enableVolumeAttributesClass: true,
+		"volume-with-good-volume-attributes-class-and-matched-volume-resource": {
+			isExpectedFailure: false,
 			volume: testVolume("foo", "", core.PersistentVolumeSpec{
 				Capacity: core.ResourceList{
 					core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
@@ -539,9 +535,8 @@ func TestValidatePersistentVolumes(t *testing.T) {
 				VolumeAttributesClassName: ptr.To("valid"),
 			}),
 		},
-		"volume-with-good-volume-attributes-class-and-mismatched-volume-resource-when-feature-gate-is-on": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
+		"volume-with-good-volume-attributes-class-and-mismatched-volume-resource": {
+			isExpectedFailure: true,
 			volume: testVolume("foo", "", core.PersistentVolumeSpec{
 				Capacity: core.ResourceList{
 					core.ResourceName(core.ResourceStorage): resource.MustParse("10G"),
@@ -561,11 +556,6 @@ func TestValidatePersistentVolumes(t *testing.T) {
 
 	for name, scenario := range scenarios {
 		t.Run(name, func(t *testing.T) {
-			if !scenario.enableVolumeAttributesClass {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, scenario.enableVolumeAttributesClass)
-
 			opts := ValidationOptionsForPersistentVolume(scenario.volume, nil)
 			errs := ValidatePersistentVolume(scenario.volume, opts)
 			if len(errs) == 0 && scenario.isExpectedFailure {
@@ -985,41 +975,12 @@ func TestValidatePersistentVolumeSourceUpdate(t *testing.T) {
 
 func TestValidationOptionsForPersistentVolume(t *testing.T) {
 	tests := map[string]struct {
-		oldPv                       *core.PersistentVolume
-		enableVolumeAttributesClass bool
-		expectValidationOpts        PersistentVolumeSpecValidationOptions
+		oldPv                *core.PersistentVolume
+		expectValidationOpts PersistentVolumeSpecValidationOptions
 	}{
 		"nil old pv": {
 			oldPv:                nil,
 			expectValidationOpts: PersistentVolumeSpecValidationOptions{},
-		},
-		"nil old pv and feature-gate VolumeAttrributesClass is on": {
-			oldPv:                       nil,
-			enableVolumeAttributesClass: true,
-			expectValidationOpts:        PersistentVolumeSpecValidationOptions{EnableVolumeAttributesClass: true},
-		},
-		"nil old pv and feature-gate VolumeAttrributesClass is off": {
-			oldPv:                       nil,
-			enableVolumeAttributesClass: false,
-			expectValidationOpts:        PersistentVolumeSpecValidationOptions{EnableVolumeAttributesClass: false},
-		},
-		"old pv has volumeAttributesClass and feature-gate VolumeAttrributesClass is on": {
-			oldPv: &core.PersistentVolume{
-				Spec: core.PersistentVolumeSpec{
-					VolumeAttributesClassName: ptr.To("foo"),
-				},
-			},
-			enableVolumeAttributesClass: true,
-			expectValidationOpts:        PersistentVolumeSpecValidationOptions{EnableVolumeAttributesClass: true},
-		},
-		"old pv has volumeAttributesClass and feature-gate VolumeAttrributesClass is off": {
-			oldPv: &core.PersistentVolume{
-				Spec: core.PersistentVolumeSpec{
-					VolumeAttributesClassName: ptr.To("foo"),
-				},
-			},
-			enableVolumeAttributesClass: false,
-			expectValidationOpts:        PersistentVolumeSpecValidationOptions{EnableVolumeAttributesClass: true},
 		},
 		"old pv has invalid label-value in node affinity": {
 			oldPv: &core.PersistentVolume{
@@ -1043,11 +1004,6 @@ func TestValidationOptionsForPersistentVolume(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if !tc.enableVolumeAttributesClass {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.enableVolumeAttributesClass)
-
 			opts := ValidationOptionsForPersistentVolume(nil, tc.oldPv)
 			if opts != tc.expectValidationOpts {
 				t.Errorf("Expected opts: %+v, received: %+v", opts, tc.expectValidationOpts)
@@ -1074,14 +1030,6 @@ func getCSIVolumeWithSecret(pv *core.PersistentVolume, secret *core.SecretRefere
 	return pvCopy
 }
 
-func pvcWithVolumeAttributesClassName(vacName *string) *core.PersistentVolumeClaim {
-	return &core.PersistentVolumeClaim{
-		Spec: core.PersistentVolumeClaimSpec{
-			VolumeAttributesClassName: vacName,
-		},
-	}
-}
-
 func pvcWithDataSource(dataSource *core.TypedLocalObjectReference) *core.PersistentVolumeClaim {
 	return &core.PersistentVolumeClaim{
 		Spec: core.PersistentVolumeClaimSpec{
@@ -1094,14 +1042,6 @@ func pvcWithDataSourceRef(ref *core.TypedObjectReference) *core.PersistentVolume
 	return &core.PersistentVolumeClaim{
 		Spec: core.PersistentVolumeClaimSpec{
 			DataSourceRef: ref,
-		},
-	}
-}
-
-func pvcTemplateWithVolumeAttributesClassName(vacName *string) *core.PersistentVolumeClaimTemplate {
-	return &core.PersistentVolumeClaimTemplate{
-		Spec: core.PersistentVolumeClaimSpec{
-			VolumeAttributesClassName: vacName,
 		},
 	}
 }
@@ -1546,97 +1486,48 @@ func TestValidateVolumeNodeAffinityUpdate(t *testing.T) {
 
 func TestValidatePeristentVolumeAttributesClassUpdate(t *testing.T) {
 	scenarios := map[string]struct {
-		isExpectedFailure           bool
-		enableVolumeAttributesClass bool
-		oldPV                       *core.PersistentVolume
-		newPV                       *core.PersistentVolume
+		isExpectedFailure bool
+		oldPV             *core.PersistentVolume
+		newPV             *core.PersistentVolume
 	}{
 		"nil-nothing-changed": {
-			isExpectedFailure:           false,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(nil),
-			newPV:                       testVolumeWithVolumeAttributesClass(nil),
+			isExpectedFailure: false,
+			oldPV:             testVolumeWithVolumeAttributesClass(nil),
+			newPV:             testVolumeWithVolumeAttributesClass(nil),
 		},
 		"vac-nothing-changed": {
-			isExpectedFailure:           false,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
+			isExpectedFailure: false,
+			oldPV:             testVolumeWithVolumeAttributesClass(new("foo")),
+			newPV:             testVolumeWithVolumeAttributesClass(new("foo")),
 		},
 		"vac-changed": {
-			isExpectedFailure:           false,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("bar")),
+			isExpectedFailure: false,
+			oldPV:             testVolumeWithVolumeAttributesClass(new("foo")),
+			newPV:             testVolumeWithVolumeAttributesClass(new("bar")),
 		},
 		"nil-to-string": {
-			isExpectedFailure:           false,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(nil),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
+			isExpectedFailure: false,
+			oldPV:             testVolumeWithVolumeAttributesClass(nil),
+			newPV:             testVolumeWithVolumeAttributesClass(new("foo")),
 		},
 		"nil-to-empty-string": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(nil),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("")),
+			isExpectedFailure: true,
+			oldPV:             testVolumeWithVolumeAttributesClass(nil),
+			newPV:             testVolumeWithVolumeAttributesClass(new("")),
 		},
 		"string-to-nil": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(nil),
+			isExpectedFailure: true,
+			oldPV:             testVolumeWithVolumeAttributesClass(new("foo")),
+			newPV:             testVolumeWithVolumeAttributesClass(nil),
 		},
 		"string-to-empty-string": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("")),
-		},
-		"vac-nothing-changed-when-feature-gate-is-off": {
-			isExpectedFailure:           false,
-			enableVolumeAttributesClass: false,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-		},
-		"vac-changed-when-feature-gate-is-off": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: false,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("bar")),
-		},
-		"nil-to-string-when-feature-gate-is-off": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: false,
-			oldPV:                       testVolumeWithVolumeAttributesClass(nil),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-		},
-		"nil-to-empty-string-when-feature-gate-is-off": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: false,
-			oldPV:                       testVolumeWithVolumeAttributesClass(nil),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("")),
-		},
-		"string-to-nil-when-feature-gate-is-off": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: false,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(nil),
-		},
-		"string-to-empty-string-when-feature-gate-is-off": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: false,
-			oldPV:                       testVolumeWithVolumeAttributesClass(ptr.To("foo")),
-			newPV:                       testVolumeWithVolumeAttributesClass(ptr.To("")),
+			isExpectedFailure: true,
+			oldPV:             testVolumeWithVolumeAttributesClass(new("foo")),
+			newPV:             testVolumeWithVolumeAttributesClass(new("")),
 		},
 	}
 
 	for name, scenario := range scenarios {
-		if !scenario.enableVolumeAttributesClass {
-			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-		}
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, scenario.enableVolumeAttributesClass)
-
 		originalNewPV := scenario.newPV.DeepCopy()
 		originalOldPV := scenario.oldPV.DeepCopy()
 		opts := ValidationOptionsForPersistentVolume(scenario.newPV, scenario.oldPV)
@@ -1831,9 +1722,8 @@ func testValidatePVC(t *testing.T, ephemeral bool) {
 	ten := int64(10)
 
 	scenarios := map[string]struct {
-		isExpectedFailure           bool
-		enableVolumeAttributesClass bool
-		claim                       *core.PersistentVolumeClaim
+		isExpectedFailure bool
+		claim             *core.PersistentVolumeClaim
 	}{
 		"good-claim": {
 			isExpectedFailure: false,
@@ -2211,8 +2101,7 @@ func testValidatePVC(t *testing.T, ephemeral bool) {
 			}),
 		},
 		"invalid-volume-attributes-class-name": {
-			isExpectedFailure:           true,
-			enableVolumeAttributesClass: true,
+			isExpectedFailure: true,
 			claim: testVolumeClaim(goodName, goodNS, core.PersistentVolumeClaimSpec{
 				Selector: &metav1.LabelSelector{
 					MatchExpressions: []metav1.LabelSelectorRequirement{{
@@ -2236,11 +2125,6 @@ func testValidatePVC(t *testing.T, ephemeral bool) {
 
 	for name, scenario := range scenarios {
 		t.Run(name, func(t *testing.T) {
-			if !scenario.enableVolumeAttributesClass {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, scenario.enableVolumeAttributesClass)
-
 			var errs field.ErrorList
 			if ephemeral {
 				volumes := []core.Volume{{
@@ -2356,7 +2240,6 @@ func TestAlphaPVVolumeModeUpdate(t *testing.T) {
 }
 
 func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
-	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
 	block := core.PersistentVolumeBlock
 	file := core.PersistentVolumeFilesystem
 	invalidAPIGroup := "^invalid"
@@ -2826,10 +2709,9 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 	})
 
 	scenarios := map[string]struct {
-		isExpectedFailure           bool
-		oldClaim                    *core.PersistentVolumeClaim
-		newClaim                    *core.PersistentVolumeClaim
-		enableVolumeAttributesClass bool
+		isExpectedFailure bool
+		oldClaim          *core.PersistentVolumeClaim
+		newClaim          *core.PersistentVolumeClaim
 	}{
 		"valid-update-volumeName-only": {
 			isExpectedFailure: false,
@@ -3030,34 +2912,29 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 			isExpectedFailure: false,
 		},
 		"valid-update-volume-attributes-class-from-nil": {
-			oldClaim:                    validClaimNilVolumeAttributesClass,
-			newClaim:                    validClaimVolumeAttributesClass1,
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           false,
+			oldClaim:          validClaimNilVolumeAttributesClass,
+			newClaim:          validClaimVolumeAttributesClass1,
+			isExpectedFailure: false,
 		},
 		"valid-update-volume-attributes-class-from-empty": {
-			oldClaim:                    validClaimEmptyVolumeAttributesClass,
-			newClaim:                    validClaimVolumeAttributesClass1,
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           false,
+			oldClaim:          validClaimEmptyVolumeAttributesClass,
+			newClaim:          validClaimVolumeAttributesClass1,
+			isExpectedFailure: false,
 		},
 		"valid-update-volume-attributes-class": {
-			oldClaim:                    validClaimVolumeAttributesClass1,
-			newClaim:                    validClaimVolumeAttributesClass2,
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           false,
+			oldClaim:          validClaimVolumeAttributesClass1,
+			newClaim:          validClaimVolumeAttributesClass2,
+			isExpectedFailure: false,
 		},
 		"valid-update-volume-attributes-class-to-nil": {
-			oldClaim:                    validClaimVolumeAttributesClass1,
-			newClaim:                    validClaimNilVolumeAttributesClass,
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           false,
+			oldClaim:          validClaimVolumeAttributesClass1,
+			newClaim:          validClaimNilVolumeAttributesClass,
+			isExpectedFailure: false,
 		},
 		"valid-update-volume-attributes-class-to-empty": {
-			oldClaim:                    validClaimVolumeAttributesClass1,
-			newClaim:                    validClaimEmptyVolumeAttributesClass,
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           false,
+			oldClaim:          validClaimVolumeAttributesClass1,
+			newClaim:          validClaimEmptyVolumeAttributesClass,
+			isExpectedFailure: false,
 		},
 		"invalid-update-volume-attributes-class-to-nil-when-current-vac-set": {
 			oldClaim: func() *core.PersistentVolumeClaim {
@@ -3071,8 +2948,7 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 				clone.Spec.VolumeAttributesClassName = nil
 				return clone
 			}(),
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           true,
+			isExpectedFailure: true,
 		},
 		"invalid-update-volume-attributes-class-to-empty-when-current-vac-set": {
 			oldClaim: func() *core.PersistentVolumeClaim {
@@ -3086,8 +2962,7 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 				clone.Spec.VolumeAttributesClassName = ptr.To("")
 				return clone
 			}(),
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           true,
+			isExpectedFailure: true,
 		},
 		"invalid-update-volume-attributes-class-when-claim-not-bound": {
 			oldClaim: func() *core.PersistentVolumeClaim {
@@ -3100,29 +2975,12 @@ func TestValidatePersistentVolumeClaimUpdate(t *testing.T) {
 				clone.Status.Phase = core.ClaimPending
 				return clone
 			}(),
-			enableVolumeAttributesClass: true,
-			isExpectedFailure:           true,
-		},
-		"invalid-update-volume-attributes-class-to-nil-without-featuregate-enabled": {
-			oldClaim:                    validClaimVolumeAttributesClass1,
-			newClaim:                    validClaimNilVolumeAttributesClass,
-			enableVolumeAttributesClass: false,
-			isExpectedFailure:           true,
-		},
-		"invalid-update-volume-attributes-class-without-featuregate-enabled": {
-			oldClaim:                    validClaimVolumeAttributesClass1,
-			newClaim:                    validClaimVolumeAttributesClass2,
-			enableVolumeAttributesClass: false,
-			isExpectedFailure:           true,
+			isExpectedFailure: true,
 		},
 	}
 
 	for name, scenario := range scenarios {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.VolumeAttributesClass: scenario.enableVolumeAttributesClass,
-			})
-
 			scenario.oldClaim.ResourceVersion = "1"
 			scenario.newClaim.ResourceVersion = "1"
 			opts := ValidationOptionsForPersistentVolumeClaim(scenario.newClaim, scenario.oldClaim)
@@ -3141,15 +2999,12 @@ func TestValidationOptionsForPersistentVolumeClaim(t *testing.T) {
 	invalidAPIGroup := "^invalid"
 
 	tests := map[string]struct {
-		oldPvc                      *core.PersistentVolumeClaim
-		enableVolumeAttributesClass bool
-		expectValidationOpts        PersistentVolumeClaimSpecValidationOptions
+		oldPvc               *core.PersistentVolumeClaim
+		expectValidationOpts PersistentVolumeClaimSpecValidationOptions
 	}{
 		"nil pv": {
-			oldPvc: nil,
-			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableVolumeAttributesClass: false,
-			},
+			oldPvc:               nil,
+			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{},
 		},
 		"invalid apiGroup in dataSource allowed because the old pvc is used": {
 			oldPvc: pvcWithDataSource(&core.TypedLocalObjectReference{APIGroup: &invalidAPIGroup}),
@@ -3163,29 +3018,10 @@ func TestValidationOptionsForPersistentVolumeClaim(t *testing.T) {
 				AllowInvalidAPIGroupInDataSourceOrRef: true,
 			},
 		},
-		"volume attributes class allowed because feature enable": {
-			oldPvc:                      pvcWithVolumeAttributesClassName(ptr.To("foo")),
-			enableVolumeAttributesClass: true,
-			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableVolumeAttributesClass: true,
-			},
-		},
-		"volume attributes class validated because used and feature disabled": {
-			oldPvc:                      pvcWithVolumeAttributesClassName(ptr.To("foo")),
-			enableVolumeAttributesClass: false,
-			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableVolumeAttributesClass: true,
-			},
-		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if !tc.enableVolumeAttributesClass {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.enableVolumeAttributesClass)
-
 			opts := ValidationOptionsForPersistentVolumeClaim(nil, tc.oldPvc)
 			if opts != tc.expectValidationOpts {
 				t.Errorf("Expected opts: %+v, received: %+v", tc.expectValidationOpts, opts)
@@ -3196,30 +3032,17 @@ func TestValidationOptionsForPersistentVolumeClaim(t *testing.T) {
 
 func TestValidationOptionsForPersistentVolumeClaimTemplate(t *testing.T) {
 	tests := map[string]struct {
-		oldPvcTemplate              *core.PersistentVolumeClaimTemplate
-		enableVolumeAttributesClass bool
-		expectValidationOpts        PersistentVolumeClaimSpecValidationOptions
+		oldPvcTemplate       *core.PersistentVolumeClaimTemplate
+		expectValidationOpts PersistentVolumeClaimSpecValidationOptions
 	}{
 		"nil pv": {
 			oldPvcTemplate:       nil,
 			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{},
 		},
-		"volume attributes class allowed because feature enable": {
-			oldPvcTemplate:              pvcTemplateWithVolumeAttributesClassName(ptr.To("foo")),
-			enableVolumeAttributesClass: true,
-			expectValidationOpts: PersistentVolumeClaimSpecValidationOptions{
-				EnableVolumeAttributesClass: true,
-			},
-		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if !tc.enableVolumeAttributesClass {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.enableVolumeAttributesClass)
-
 			opts := ValidationOptionsForPersistentVolumeClaimTemplate(nil, tc.oldPvcTemplate)
 			if opts != tc.expectValidationOpts {
 				t.Errorf("Expected opts: %+v, received: %+v", opts, tc.expectValidationOpts)
@@ -26547,40 +26370,33 @@ func pvcSpecWithVolumeAttributesClassName(vacName *string) *core.PersistentVolum
 
 func TestVolumeAttributesClass(t *testing.T) {
 	testCases := []struct {
-		testName                    string
-		expectedFail                bool
-		enableVolumeAttributesClass bool
-		claimSpec                   *core.PersistentVolumeClaimSpec
+		testName     string
+		expectedFail bool
+		claimSpec    *core.PersistentVolumeClaimSpec
 	}{
 		{
-			testName:                    "Feature gate enabled and valid no volumeAttributesClassName specified",
-			expectedFail:                false,
-			enableVolumeAttributesClass: true,
-			claimSpec:                   pvcSpecWithVolumeAttributesClassName(nil),
+			testName:     "valid no volumeAttributesClassName specified",
+			expectedFail: false,
+			claimSpec:    pvcSpecWithVolumeAttributesClassName(nil),
 		},
 		{
-			testName:                    "Feature gate enabled and an empty volumeAttributesClassName specified",
-			expectedFail:                false,
-			enableVolumeAttributesClass: true,
-			claimSpec:                   pvcSpecWithVolumeAttributesClassName(ptr.To("")),
+			testName:     "an empty volumeAttributesClassName specified",
+			expectedFail: false,
+			claimSpec:    pvcSpecWithVolumeAttributesClassName(new("")),
 		},
 		{
-			testName:                    "Feature gate enabled and valid volumeAttributesClassName specified",
-			expectedFail:                false,
-			enableVolumeAttributesClass: true,
-			claimSpec:                   pvcSpecWithVolumeAttributesClassName(ptr.To("foo")),
+			testName:     "valid volumeAttributesClassName specified",
+			expectedFail: false,
+			claimSpec:    pvcSpecWithVolumeAttributesClassName(new("foo")),
 		},
 		{
-			testName:                    "Feature gate enabled and invalid volumeAttributesClassName specified",
-			expectedFail:                true,
-			enableVolumeAttributesClass: true,
-			claimSpec:                   pvcSpecWithVolumeAttributesClassName(ptr.To("-invalid-")),
+			testName:     "invalid volumeAttributesClassName specified",
+			expectedFail: true,
+			claimSpec:    pvcSpecWithVolumeAttributesClassName(new("-invalid-")),
 		},
 	}
 	for _, tc := range testCases {
-		opts := PersistentVolumeClaimSpecValidationOptions{
-			EnableVolumeAttributesClass: tc.enableVolumeAttributesClass,
-		}
+		opts := PersistentVolumeClaimSpecValidationOptions{}
 		if tc.expectedFail {
 			if errs := ValidatePersistentVolumeClaimSpec(tc.claimSpec, field.NewPath("spec"), opts); len(errs) == 0 {
 				t.Errorf("%s: expected failure: %v", tc.testName, errs)

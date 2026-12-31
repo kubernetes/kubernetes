@@ -441,10 +441,6 @@ var (
 	UserNamespacesSupport = framework.WithFeature(framework.ValidFeatures.Add("UserNamespacesSupport"))
 
 	// Owner: sig-storage
-	// TODO: Remove it once the csi driver is promoted to GA and the manifest is updated.
-	VolumeAttributesClass = framework.WithFeature(framework.ValidFeatures.Add("VolumeAttributesClass"))
-
-	// Owner: sig-storage
 	// Volume group snapshot tests. Tests with this feature require a cluster
 	// with volume group snapshot support, i.e. with the external
 	// snapshot-controller deployed and the VolumeGroupSnapshot CRDs installed.

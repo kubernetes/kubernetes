@@ -40,14 +40,6 @@ func hasFractionalBytes(value resource.Quantity) bool {
 // DropDisabledFields removes disabled fields from the pvc spec.
 // This should be called from PrepareForCreate/PrepareForUpdate for all resources containing a pvc spec.
 func DropDisabledFields(pvcSpec, oldPVCSpec *core.PersistentVolumeClaimSpec) {
-	// Drop the contents of the volumeAttributesClassName if the VolumeAttributesClass
-	// feature gate is disabled.
-	if !utilfeature.DefaultFeatureGate.Enabled(features.VolumeAttributesClass) {
-		if oldPVCSpec == nil || oldPVCSpec.VolumeAttributesClassName == nil {
-			pvcSpec.VolumeAttributesClassName = nil
-		}
-	}
-
 	// Drop the contents of the dataSourceRef field if the CrossNamespaceVolumeDataSource
 	// feature gate is disabled and dataSourceRef.Namespace is specified.
 	if !utilfeature.DefaultFeatureGate.Enabled(features.CrossNamespaceVolumeDataSource) &&
@@ -94,15 +86,6 @@ func EnforceDataSourceBackwardsCompatibility(pvcSpec, oldPVCSpec *core.Persisten
 }
 
 func DropDisabledFieldsFromStatus(pvc, oldPVC *core.PersistentVolumeClaim) {
-	if !utilfeature.DefaultFeatureGate.Enabled(features.VolumeAttributesClass) {
-		if oldPVC == nil || oldPVC.Status.CurrentVolumeAttributesClassName == nil {
-			pvc.Status.CurrentVolumeAttributesClassName = nil
-		}
-		if oldPVC == nil || oldPVC.Status.ModifyVolumeStatus == nil {
-			pvc.Status.ModifyVolumeStatus = nil
-		}
-	}
-
 	if !utilfeature.DefaultFeatureGate.Enabled(features.CSIVolumeHealth) {
 		if oldPVC == nil || oldPVC.Status.HealthStatus == nil {
 			pvc.Status.HealthStatus = nil

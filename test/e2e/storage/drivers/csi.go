@@ -295,17 +295,6 @@ func (h *hostpathCSIDriver) PrepareTest(ctx context.Context, f *framework.Framew
 		DriverContainerArguments: []string{"--enable-controller-modify-volume=true", "--accepted-mutable-parameter-names=e2eVacTest"},
 	})
 
-	// VAC E2E FeatureGate patches
-	// TODO: These can be removed after the VolumeAttributesClass feature is default enabled
-	patches = append(patches, utils.PatchCSIOptions{
-		DriverContainerName:      "csi-provisioner",
-		DriverContainerArguments: []string{"--feature-gates=VolumeAttributesClass=true"},
-	})
-	patches = append(patches, utils.PatchCSIOptions{
-		DriverContainerName:      "csi-resizer",
-		DriverContainerArguments: []string{"--feature-gates=VolumeAttributesClass=true"},
-	})
-
 	// VolumeGroupSnapshot feature E2E patches
 	// It is GA in Kubernetes, just the feature gate is erroneously disabled by default.
 	// TODO: remove this after the feature gate is enabled by default.

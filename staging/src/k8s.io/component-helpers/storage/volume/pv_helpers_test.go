@@ -17,7 +17,6 @@ limitations under the License.
 package volume
 
 import (
-	"fmt"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -202,26 +201,22 @@ func TestFindMatchVolumeWithNode(t *testing.T) {
 
 	scenarios := map[string]struct {
 		expectedMatch   string
-		expectErr       bool
 		claim           *v1.PersistentVolumeClaim
 		node            *v1.Node
 		volumes         []*v1.PersistentVolume
 		excludedVolumes map[string]*v1.PersistentVolume
-		vacEnabled      []bool
 	}{
 		"success-match": {
 			expectedMatch: "affinity-pv",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node1,
-			vacEnabled:    []bool{true, false},
 		},
 		"success-prebound": {
 			expectedMatch: "affinity-prebound",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim02", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node1,
-			vacEnabled:    []bool{true, false},
 		},
 		"success-exclusion": {
 			expectedMatch:   "affinity-pv2",
@@ -229,7 +224,6 @@ func TestFindMatchVolumeWithNode(t *testing.T) {
 			claim:           makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:            node1,
 			excludedVolumes: map[string]*v1.PersistentVolume{"affinity001": nil},
-			vacEnabled:      []bool{true, false},
 		},
 		"fail-exclusion": {
 			expectedMatch:   "",
@@ -237,42 +231,36 @@ func TestFindMatchVolumeWithNode(t *testing.T) {
 			claim:           makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:            node1,
 			excludedVolumes: map[string]*v1.PersistentVolume{"affinity001": nil, "affinity002": nil, "affinity002-vac": nil},
-			vacEnabled:      []bool{true, false},
 		},
 		"fail-accessmode": {
 			expectedMatch: "",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteMany}, nil),
 			node:          node1,
-			vacEnabled:    []bool{true, false},
 		},
 		"fail-nodeaffinity": {
 			expectedMatch: "",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node2,
-			vacEnabled:    []bool{true, false},
 		},
 		"fail-prebound-node-affinity": {
 			expectedMatch: "",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim02", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node3,
-			vacEnabled:    []bool{true, false},
 		},
 		"fail-nonavaliable": {
 			expectedMatch: "",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim04", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node4,
-			vacEnabled:    []bool{true, false},
 		},
 		"success-bad-and-good-node-affinity": {
 			expectedMatch: "affinity-pv3",
 			volumes:       volumes,
 			claim:         makeTestPersistentVolumeClaim("claim03", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node3,
-			vacEnabled:    []bool{true, false},
 		},
 		"success-match-with-vac": {
 			expectedMatch: "affinity-pv",
@@ -280,8 +268,7 @@ func TestFindMatchVolumeWithNode(t *testing.T) {
 			claim: makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, func(pvc *v1.PersistentVolumeClaim) {
 				pvc.Spec.VolumeAttributesClassName = &classGold
 			}),
-			node:       node1,
-			vacEnabled: []bool{true},
+			node: node1,
 		},
 		"fail-vac": { // claim has a given vac and volumes don't have the same vac.
 			expectedMatch: "",
@@ -289,8 +276,7 @@ func TestFindMatchVolumeWithNode(t *testing.T) {
 			claim: makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, func(pvc *v1.PersistentVolumeClaim) {
 				pvc.Spec.VolumeAttributesClassName = &classSilver
 			}),
-			node:       node1,
-			vacEnabled: []bool{true},
+			node: node1,
 		},
 		"fail-prebound-vac": { // claim has a given vac and volume name but the given volume has a different vac.
 			expectedMatch: "",
@@ -298,47 +284,29 @@ func TestFindMatchVolumeWithNode(t *testing.T) {
 			claim: makeTestPersistentVolumeClaim("claim02", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, func(pvc *v1.PersistentVolumeClaim) {
 				pvc.Spec.VolumeAttributesClassName = &classSilver
 			}),
-			node:       node1,
-			vacEnabled: []bool{true},
+			node: node1,
 		},
-		"fail-on-error": { // claim has a given vac when feature-gate is disabled.
-			expectedMatch: "",
-			expectErr:     true,
-			volumes:       volumes,
-			claim: makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, func(pvc *v1.PersistentVolumeClaim) {
-				pvc.Spec.VolumeAttributesClassName = &classGold
-			}),
-			node:       node1,
-			vacEnabled: []bool{false},
-		},
-		"fail-volumes-vac": { // claim has no vac and all volumes have vac when feature-gate is disabled.
+		"fail-volumes-vac": { // claim has no vac and all volumes have vac.
 			expectedMatch: "",
 			volumes:       volumesWithVAC(classGold, volumes),
 			claim:         makeTestPersistentVolumeClaim("claim01", "100G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, nil),
 			node:          node1,
-			vacEnabled:    []bool{false},
 		},
 	}
 
 	for name, scenario := range scenarios {
-		for _, enabled := range scenario.vacEnabled {
-			name := fmt.Sprintf("[VolumeAttributiesClass: %v] %s", enabled, name)
-			volume, err := FindMatchingVolume(scenario.claim, scenario.volumes, scenario.node, scenario.excludedVolumes, true, enabled)
-			if scenario.expectErr && err == nil {
-				t.Errorf("Expected error for scenario: %s", name)
-			}
-			if !scenario.expectErr && err != nil {
-				t.Errorf("Unexpected error matching volume by claim: %v", err)
-			}
-			if len(scenario.expectedMatch) != 0 && volume == nil {
-				t.Errorf("Expected match but received nil volume for scenario: %s", name)
-			}
-			if len(scenario.expectedMatch) != 0 && volume != nil && string(volume.UID) != scenario.expectedMatch {
-				t.Errorf("Expected %s but got volume %s in scenario %s", scenario.expectedMatch, volume.UID, name)
-			}
-			if len(scenario.expectedMatch) == 0 && volume != nil {
-				t.Errorf("Unexpected match for scenario: %s, matched with %s instead", name, volume.UID)
-			}
+		volume, err := FindMatchingVolume(scenario.claim, scenario.volumes, scenario.node, scenario.excludedVolumes, true)
+		if err != nil {
+			t.Errorf("Unexpected error matching volume by claim: %v", err)
+		}
+		if len(scenario.expectedMatch) != 0 && volume == nil {
+			t.Errorf("Expected match but received nil volume for scenario: %s", name)
+		}
+		if len(scenario.expectedMatch) != 0 && volume != nil && string(volume.UID) != scenario.expectedMatch {
+			t.Errorf("Expected %s but got volume %s in scenario %s", scenario.expectedMatch, volume.UID, name)
+		}
+		if len(scenario.expectedMatch) == 0 && volume != nil {
+			t.Errorf("Unexpected match for scenario: %s, matched with %s instead", name, volume.UID)
 		}
 	}
 }

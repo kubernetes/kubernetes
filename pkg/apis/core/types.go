@@ -436,7 +436,6 @@ type PersistentVolumeSpec struct {
 	// after a volume has been updated successfully to a new class.
 	// For an unbound PersistentVolume, the volumeAttributesClassName will be matched with unbound
 	// PersistentVolumeClaims during the binding process.
-	// +featureGate=VolumeAttributesClass
 	// +optional
 	VolumeAttributesClassName *string
 }
@@ -598,7 +597,6 @@ type PersistentVolumeClaimSpec struct {
 	// set to a Pending state, as reflected by the modifyVolumeStatus field, until such as a resource
 	// exists.
 	// More info: https://kubernetes.io/docs/concepts/storage/volume-attributes-classes/
-	// +featureGate=VolumeAttributesClass
 	// +optional
 	VolumeAttributesClassName *string
 }
@@ -627,8 +625,6 @@ type TypedObjectReference struct {
 //
 // The following additional values can be expected:
 //   - "ControllerResizeError", "NodeResizeError"
-//
-// If VolumeAttributesClass feature gate is enabled, then following additional values can be expected:
 //   - "ModifyVolumeError", "ModifyingVolume"
 type PersistentVolumeClaimConditionType string
 
@@ -869,12 +865,10 @@ type PersistentVolumeClaimStatus struct {
 	AllocatedResourceStatuses map[ResourceName]ClaimResourceStatus
 	// currentVolumeAttributesClassName is the current name of the VolumeAttributesClass the PVC is using.
 	// When unset, there is no VolumeAttributeClass applied to this PersistentVolumeClaim
-	// +featureGate=VolumeAttributesClass
 	// +optional
 	CurrentVolumeAttributesClassName *string
 	// ModifyVolumeStatus represents the status object of ControllerModifyVolume operation.
 	// When this is unset, there is no ModifyVolume operation being attempted.
-	// +featureGate=VolumeAttributesClass
 	// +optional
 	ModifyVolumeStatus *ModifyVolumeStatus
 	// healthStatus contains the latest controller-reported health information
