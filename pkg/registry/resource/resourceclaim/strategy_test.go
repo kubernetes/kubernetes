@@ -24,10 +24,12 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/operation"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
@@ -38,6 +40,7 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/resource"
+	_ "k8s.io/kubernetes/pkg/apis/resource/install"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/utils/ptr"
 )
@@ -853,7 +856,7 @@ func TestStrategyCreate(t *testing.T) {
 }
 
 func TestStrategyUpdate(t *testing.T) {
-	ctx := genericapirequest.NewDefaultContext()
+	ctx := ctxWithRequestInfo()
 	testcases := map[string]struct {
 		oldObj                *resource.ResourceClaim
 		newObj                *resource.ResourceClaim
@@ -1160,7 +1163,7 @@ func TestStrategyUpdate(t *testing.T) {
 			newObj.ResourceVersion = "4"
 
 			strategy.PrepareForUpdate(ctx, newObj, oldObj)
-			if errs := strategy.ValidateUpdate(ctx, newObj, oldObj); len(errs) != 0 {
+			if errs := validateUpdate(ctx, strategy, newObj, oldObj); len(errs) != 0 {
 				if tc.expectValidationError == "" {
 					t.Fatalf("unexpected error(s): %v", errs)
 				}
@@ -1249,7 +1252,7 @@ func TestStrategyCreateWithDerivedAttributes(t *testing.T) {
 }
 
 func TestStrategyUpdateWithDerivedAttributes(t *testing.T) {
-	ctx := genericapirequest.NewDefaultContext()
+	ctx := ctxWithRequestInfo()
 	testcases := []struct {
 		name                  string
 		oldObj                *resource.ResourceClaim
@@ -1300,7 +1303,7 @@ func TestStrategyUpdateWithDerivedAttributes(t *testing.T) {
 			newObj.ResourceVersion = "4"
 
 			strategy.PrepareForUpdate(ctx, newObj, oldObj)
-			if errs := strategy.ValidateUpdate(ctx, newObj, oldObj); len(errs) != 0 {
+			if errs := validateUpdate(ctx, strategy, newObj, oldObj); len(errs) != 0 {
 				if tc.expectValidationError == "" {
 					t.Fatalf("unexpected error(s): %v", errs)
 				}
@@ -2229,6 +2232,22 @@ func addStatusDevices(resourceClaim *resource.ResourceClaim, driver string, pool
 	})
 }
 
+func ctxWithRequestInfo() context.Context {
+	return genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
+		APIGroup:          "resource.k8s.io",
+		APIVersion:        "v1",
+		Resource:          "resourceclaims",
+		IsResourceRequest: true,
+	})
+}
+
+// validateUpdate runs declarative validation as well, because spec
+// immutability is only enforced there.
+func validateUpdate(ctx context.Context, strategy *resourceclaimStrategy, newObj, oldObj *resource.ResourceClaim) field.ErrorList {
+	errs := strategy.ValidateUpdate(ctx, newObj, oldObj)
+	return strategy.ValidateDeclaratively(ctx, newObj, oldObj, errs, operation.Update, strategy.DeclarativeValidationConfig(ctx, newObj, oldObj))
+}
+
 type fakeAuthorizer struct {
 	verdict bool
 }
@@ -2254,16 +2273,17 @@ func TestPrepareForUpdateOpaqueParameters(t *testing.T) {
 	updated.Labels = map[string]string{"test": "updated"}
 	updated.Spec.Devices.Config[0].Opaque.Parameters.Raw = []byte(`{"a":"b","z":1}`)
 	strategy := NewStrategy(nil, nil)
-	strategy.PrepareForUpdate(context.Background(), updated, old)
+	ctx := ctxWithRequestInfo()
+	strategy.PrepareForUpdate(ctx, updated, old)
 	if !bytes.Equal(updated.Spec.Devices.Config[0].Opaque.Parameters.Raw, old.Spec.Devices.Config[0].Opaque.Parameters.Raw) {
 		t.Error("PrepareForUpdate did not preserve the original opaque parameters")
 	}
-	if errs := strategy.ValidateUpdate(context.Background(), updated, old); len(errs) != 0 {
+	if errs := validateUpdate(ctx, strategy, updated, old); len(errs) != 0 {
 		t.Fatalf("metadata-only update rejected: %v", errs)
 	}
 	updated.Spec.Devices.Requests[0].Exactly.DeviceClassName = "changed"
-	strategy.PrepareForUpdate(context.Background(), updated, old)
-	if errs := strategy.ValidateUpdate(context.Background(), updated, old); len(errs) == 0 {
+	strategy.PrepareForUpdate(ctx, updated, old)
+	if errs := validateUpdate(ctx, strategy, updated, old); len(errs) == 0 {
 		t.Fatal("expected immutable spec validation to reject changed device class")
 	}
 }

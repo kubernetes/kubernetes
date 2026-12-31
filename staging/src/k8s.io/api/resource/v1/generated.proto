@@ -795,11 +795,11 @@ message DeviceClaim {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   // +k8s:listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:unique=map
-  // +k8s:beta(since: "1.37")=+k8s:listMapKey=name
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:unique=map
+  // +k8s:listMapKey=name
+  // +k8s:maxItems=32
   repeated DeviceRequest requests = 1;
 
   // constraints must be satisfied by the set of devices that get
@@ -807,8 +807,8 @@ message DeviceClaim {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:optional
+  // +k8s:maxItems=32
   repeated DeviceConstraint constraints = 2;
 
   // config holds configuration for multiple potential drivers which
@@ -817,8 +817,8 @@ message DeviceClaim {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:optional
+  // +k8s:maxItems=32
   repeated DeviceClaimConfiguration config = 3;
 }
 
@@ -833,10 +833,10 @@ message DeviceClaimConfiguration {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   // +k8s:listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:unique=set
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:unique=set
+  // +k8s:maxItems=32
   repeated string requests = 1;
 
   optional DeviceConfiguration deviceConfiguration = 2;
@@ -958,10 +958,10 @@ message DeviceConstraint {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   // +k8s:listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:unique=set
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:unique=set
+  // +k8s:maxItems=32
   repeated string requests = 1;
 
   // matchAttribute requires that all devices in question have this
@@ -984,8 +984,8 @@ message DeviceConstraint {
   //
   // +optional
   // +oneOf=ConstraintType
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:format=k8s-resource-fully-qualified-name
+  // +k8s:optional
+  // +k8s:format=k8s-resource-fully-qualified-name
   optional string matchAttribute = 2;
 
   // distinctAttribute requires that all devices in question have this
@@ -1007,8 +1007,8 @@ message DeviceConstraint {
   // +optional
   // +oneOf=ConstraintType
   // +featureGate=DRAConsumableCapacity
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:format=k8s-resource-fully-qualified-name
+  // +k8s:optional
+  // +k8s:format=k8s-resource-fully-qualified-name
   optional string distinctAttribute = 3;
 }
 
@@ -1144,7 +1144,7 @@ message DeviceRequest {
   //
   // +optional
   // +oneOf=deviceRequestType
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   optional ExactDeviceRequest exactly = 2;
 
   // firstAvailable contains subrequests, of which exactly one will be
@@ -1165,11 +1165,11 @@ message DeviceRequest {
   // +oneOf=deviceRequestType
   // +listType=atomic
   // +featureGate=DRAPrioritizedList
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   // +k8s:listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:unique=map
-  // +k8s:beta(since: "1.37")=+k8s:listMapKey=name
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=8
+  // +k8s:unique=map
+  // +k8s:listMapKey=name
+  // +k8s:maxItems=8
   repeated DeviceSubRequest firstAvailable = 3;
 }
 
@@ -1407,8 +1407,8 @@ message DeviceSubRequest {
   // to reference.
   //
   // +required
-  // +k8s:beta(since: "1.37")=+k8s:required
-  // +k8s:beta(since: "1.37")=+k8s:format=k8s-long-name
+  // +k8s:required
+  // +k8s:format=k8s-long-name
   optional string deviceClassName = 2;
 
   // selectors define criteria which must be satisfied by a specific
@@ -1418,8 +1418,8 @@ message DeviceSubRequest {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:optional
+  // +k8s:maxItems=32
   repeated DeviceSelector selectors = 3;
 
   // allocationMode and its related fields define how devices are allocated
@@ -1441,7 +1441,7 @@ message DeviceSubRequest {
   // requests with unknown modes.
   //
   // +optional
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   optional string allocationMode = 4;
 
   // count is used only when the count mode is "ExactCount". Must be greater than zero.
@@ -1472,7 +1472,7 @@ message DeviceSubRequest {
   // +optional
   // +listType=atomic
   // +featureGate=DRADeviceTaints
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   repeated DeviceToleration tolerations = 6;
 
   // capacity define resource requirements against each capacity.
@@ -1706,8 +1706,8 @@ message DeviceToleration {
   // Must be a label name.
   //
   // +optional
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:format=k8s-label-key
+  // +k8s:optional
+  // +k8s:format=k8s-label-key
   optional string key = 1;
 
   // operator represents a key's relationship to the value.
@@ -1717,7 +1717,7 @@ message DeviceToleration {
   //
   // +optional
   // +default="Equal"
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   optional string operator = 2;
 
   // value is the taint value the toleration matches to.
@@ -1731,7 +1731,7 @@ message DeviceToleration {
   // When specified, allowed values are NoSchedule and NoExecute.
   //
   // +optional
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   optional string effect = 4;
 
   // tolerationSeconds represents the period of time the toleration (which must be
@@ -1769,8 +1769,8 @@ message ExactDeviceRequest {
   //
   // +optional
   // +listType=atomic
-  // +k8s:beta(since: "1.37")=+k8s:optional
-  // +k8s:beta(since: "1.37")=+k8s:maxItems=32
+  // +k8s:optional
+  // +k8s:maxItems=32
   repeated DeviceSelector selectors = 2;
 
   // allocationMode and its related fields define how devices are allocated
@@ -1793,7 +1793,7 @@ message ExactDeviceRequest {
   // requests with unknown modes.
   //
   // +optional
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   optional string allocationMode = 3;
 
   // count is used only when the count mode is "ExactCount". Must be greater than zero.
@@ -1837,7 +1837,7 @@ message ExactDeviceRequest {
   // +optional
   // +listType=atomic
   // +featureGate=DRADeviceTaints
-  // +k8s:beta(since: "1.37")=+k8s:optional
+  // +k8s:optional
   repeated DeviceToleration tolerations = 6;
 
   // capacity define resource requirements against each capacity.
@@ -2099,7 +2099,7 @@ message ResourceClaim {
 
   // spec describes what is being requested and how to configure it.
   // The spec is immutable.
-  // +k8s:beta(since: "1.37")=+k8s:immutable
+  // +k8s:immutable
   // +optional
   optional ResourceClaimSpec spec = 2;
 
