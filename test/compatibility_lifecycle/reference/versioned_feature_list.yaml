@@ -1240,6 +1240,12 @@
     lockToDefault: true
     preRelease: GA
     version: "1.39"
+- name: KubeletWatchdogDiagnostics
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "1.39"
 - name: KubeProxyIPVS
   versionedSpecs:
   - default: true
