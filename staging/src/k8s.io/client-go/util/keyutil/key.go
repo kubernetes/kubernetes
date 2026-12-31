@@ -42,9 +42,9 @@ const (
 	PublicKeyBlockType = "PUBLIC KEY"
 )
 
-// MakeEllipticPrivateKeyPEM creates an ECDSA private key
+// MakeEllipticPrivateKeyPEM creates an ECDSA P-384 private key
 func MakeEllipticPrivateKeyPEM() ([]byte, error) {
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
 	if err != nil {
 		return nil, err
 	}

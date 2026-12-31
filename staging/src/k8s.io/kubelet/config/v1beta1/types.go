@@ -138,8 +138,8 @@ const (
 	CertificateKeyAlgorithmMLDSA65 CertificateKeyAlgorithmType = "ML-DSA-65"
 	// CertificateKeyAlgorithmMLDSA87 defines the ML-DSA-87 key algorithm variant.
 	CertificateKeyAlgorithmMLDSA87 CertificateKeyAlgorithmType = "ML-DSA-87"
-	// CertificateKeyAlgorithmDefault is the default key algorithm (ECDSA P-256).
-	CertificateKeyAlgorithmDefault = CertificateKeyAlgorithmECDSAP256
+	// CertificateKeyAlgorithmDefault is the default key algorithm (ECDSA P-384).
+	CertificateKeyAlgorithmDefault = CertificateKeyAlgorithmECDSAP384
 )
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -250,28 +250,32 @@ type KubeletConfiguration struct {
 	// +optional
 	ServerTLSBootstrap bool `json:"serverTLSBootstrap,omitempty"`
 	// clientCertificateKeyAlgorithm specifies the key algorithm to use when generating
-	// client certificate signing requests during certificate rotation.
-	// This field only takes effect when rotateCertificates is true. It controls keys
-	// generated for initial and renewal CSRs; it does not alter supplied static
-	// credentials.
+	// client certificate signing requests.
+	// It applies to the initial CSR made with the bootstrap kubeconfig and, when
+	// rotateCertificates is true, to renewal CSRs. It does not alter supplied static
+	// credentials. An existing client key of a different algorithm is replaced at the
+	// next CSR.
 	// Note: ML-DSA algorithms require TLS 1.3 and peers that support the selected
 	// signature algorithm. Go rejects ML-DSA certificates under TLS 1.2.
 	// Valid values are: "ECDSA-P256", "ECDSA-P384", "RSA-2048", "RSA-3072", "RSA-4096",
 	// "ML-DSA-44", "ML-DSA-65", "ML-DSA-87".
-	// When omitted, defaults to "ECDSA-P256".
+	// When omitted, defaults to "ECDSA-P384".
 	// +optional
 	ClientCertificateKeyAlgorithm *CertificateKeyAlgorithmType `json:"clientCertificateKeyAlgorithm,omitempty"`
 	// serverCertificateKeyAlgorithm specifies the key algorithm to use when generating
-	// server certificate signing requests during certificate rotation.
-	// This field only takes effect when serverTLSBootstrap is true. It is not used
-	// for self-signed serving certificates.
-	// Changing this value does not immediately replace an existing certificate;
-	// the new algorithm takes effect at the next certificate renewal.
+	// the kubelet's serving certificate key.
+	// It applies to certificate signing requests when serverTLSBootstrap is true,
+	// and to the self-signed serving certificate the kubelet generates when
+	// serverTLSBootstrap is false and no tlsCertFile or tlsPrivateKeyFile is set.
+	// Changing this value does not replace an existing certificate. Certificates
+	// obtained through CSRs use the new algorithm from their next rotation. An existing
+	// self-signed kubelet.crt and kubelet.key in the certificate directory are reused
+	// until removed; delete both and restart the kubelet to regenerate them.
 	// Note: ML-DSA algorithms require TLS 1.3 and peers that support the selected
 	// signature algorithm. Go rejects ML-DSA certificates under TLS 1.2.
 	// Valid values are: "ECDSA-P256", "ECDSA-P384", "RSA-2048", "RSA-3072", "RSA-4096",
 	// "ML-DSA-44", "ML-DSA-65", "ML-DSA-87".
-	// When omitted, defaults to "ECDSA-P256".
+	// When omitted, defaults to "ECDSA-P384".
 	// +optional
 	ServerCertificateKeyAlgorithm *CertificateKeyAlgorithmType `json:"serverCertificateKeyAlgorithm,omitempty"`
 	// authentication specifies how requests to the Kubelet's server are authenticated.

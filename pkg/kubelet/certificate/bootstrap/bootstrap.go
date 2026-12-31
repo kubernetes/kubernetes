@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -46,9 +47,15 @@ import (
 	"k8s.io/client-go/util/certificate"
 	"k8s.io/client-go/util/certificate/csr"
 	"k8s.io/client-go/util/keyutil"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/certificate/keyalgorithm"
 )
 
-const tmpPrivateKeyFile = "kubelet-client.key.tmp"
+const legacyTmpPrivateKeyFile = "kubelet-client.key.tmp"
+
+func tmpPrivateKeyFile(algorithm kubeletconfig.CertificateKeyAlgorithmType) string {
+	return "kubelet-client.key." + string(algorithm) + ".tmp"
+}
 
 // LoadClientConfig tries to load the appropriate client config for retrieving certs and for use by users.
 // If bootstrapPath is empty, only kubeconfigPath is checked. If bootstrap path is set and the contents
@@ -106,7 +113,8 @@ func LoadClientConfig(logger klog.Logger, kubeconfigPath, bootstrapPath, certDir
 // The kubeconfig at bootstrapPath is used to request a client certificate from the API server.
 // On success, a kubeconfig file referencing the generated key and obtained certificate is written to kubeconfigPath.
 // The certificate and key file are stored in certDir.
-func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir string, nodeName types.NodeName) error {
+// A new private key is generated with keyAlgorithm; an existing key of a different algorithm is not reused.
+func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir string, nodeName types.NodeName, keyAlgorithm *kubeletconfig.CertificateKeyAlgorithmType) error {
 	logger := klog.FromContext(ctx)
 	// Short-circuit if the kubeconfig file exists and is valid.
 	ok, err := isClientConfigStillValid(kubeconfigPath)
@@ -135,27 +143,9 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 		return fmt.Errorf("unable to build bootstrap cert store")
 	}
 
-	var keyData []byte
-	if cert, err := store.Current(); err == nil {
-		if cert.PrivateKey != nil {
-			keyData, err = keyutil.MarshalPrivateKeyToPEM(cert.PrivateKey)
-			if err != nil {
-				keyData = nil
-			}
-		}
-	}
-	// Cache the private key in a separate file until CSR succeeds. This has to
-	// be a separate file because store.CurrentPath() points to a symlink
-	// managed by the store.
-	privKeyPath := filepath.Join(certDir, tmpPrivateKeyFile)
-	if !verifyKeyData(keyData) {
-		logger.V(2).Info("No valid private key and/or certificate found, reusing existing private key or creating a new one")
-		// Note: always call LoadOrGenerateKeyFile so that private key is
-		// reused on next startup if CSR request fails.
-		keyData, _, err = keyutil.LoadOrGenerateKeyFile(privKeyPath)
-		if err != nil {
-			return err
-		}
+	keyData, err := loadOrGenerateKey(store, certDir, keyAlgorithm)
+	if err != nil {
+		return err
 	}
 
 	if err := waitForServer(ctx, *bootstrapClientConfig, 1*time.Minute); err != nil {
@@ -169,11 +159,28 @@ func LoadClientCert(ctx context.Context, kubeconfigPath, bootstrapPath, certDir 
 	if _, err := store.Update(certData, keyData); err != nil {
 		return err
 	}
-	if err := os.Remove(privKeyPath); err != nil && !os.IsNotExist(err) {
-		logger.V(2).Info("Failed cleaning up private key file", "path", privKeyPath, "err", err)
-	}
+	removeTmpKeyFiles(logger, certDir)
 
 	return writeKubeconfigFromBootstrapping(bootstrapClientConfig, kubeconfigPath, store.CurrentPath())
+}
+
+func removeTmpKeyFiles(logger klog.Logger, certDir string) {
+	// List the exact cache filenames instead of using a wildcard to avoid
+	// deleting unrelated files such as kubelet-client.key.backup.tmp.
+	files := []string{legacyTmpPrivateKeyFile}
+	for _, algorithm := range kubeletconfig.ValidCertificateKeyAlgorithms {
+		files = append(files, tmpPrivateKeyFile(algorithm))
+	}
+	for _, name := range files {
+		path := filepath.Join(certDir, name)
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode().IsRegular() {
+			err = os.Remove(path)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			logger.V(2).Info("Failed cleaning up private key file", "path", path, "err", err)
+		}
+	}
 }
 
 func writeKubeconfigFromBootstrapping(bootstrapClientConfig *restclient.Config, kubeconfigPath, pemPath string) error {
@@ -271,13 +278,59 @@ func isClientConfigStillValid(kubeconfigPath string) (bool, error) {
 	return true, nil
 }
 
-// verifyKeyData returns true if the provided data appears to be a valid private key.
-func verifyKeyData(data []byte) bool {
-	if len(data) == 0 {
+func loadOrGenerateKey(store certificate.Store, certDir string, configured *kubeletconfig.CertificateKeyAlgorithmType) ([]byte, error) {
+	keyAlgorithm := kubeletconfig.CertificateKeyAlgorithmDefault
+	if configured != nil && *configured != "" {
+		keyAlgorithm = *configured
+	}
+	// Only known algorithm names are safe to use as filename components.
+	if !slices.Contains(kubeletconfig.ValidCertificateKeyAlgorithms, keyAlgorithm) {
+		return nil, fmt.Errorf("unsupported key algorithm: %q", keyAlgorithm)
+	}
+	if cert, err := store.Current(); err == nil && keyMatches(keyAlgorithm, cert.PrivateKey) {
+		if data, err := keyutil.MarshalPrivateKeyToPEM(cert.PrivateKey); err == nil {
+			return data, nil
+		}
+	}
+
+	// Cache the key separately from the store's symlink until the CSR succeeds.
+	keyPath := filepath.Join(certDir, tmpPrivateKeyFile(keyAlgorithm))
+	data, err := os.ReadFile(keyPath)
+	if os.IsNotExist(err) {
+		// Older kubelets used a single cache file. Reusing a matching key
+		// preserves the name of a pending CSR across an upgrade.
+		data, err = os.ReadFile(filepath.Join(certDir, legacyTmpPrivateKeyFile))
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("error loading bootstrap key: %w", err)
+	}
+	if err == nil {
+		if key, err := keyutil.ParsePrivateKeyPEM(data); err == nil && keyMatches(keyAlgorithm, key) {
+			return data, nil
+		}
+	}
+
+	key, err := keyalgorithm.KeyGeneratorFunc(&keyAlgorithm)()
+	if err != nil {
+		return nil, fmt.Errorf("error generating key: %w", err)
+	}
+	data, err = keyutil.MarshalPrivateKeyToPEM(key)
+	if err != nil {
+		return nil, fmt.Errorf("error encoding key: %w", err)
+	}
+	if err := keyutil.WriteKey(keyPath, data); err != nil {
+		return nil, fmt.Errorf("error writing key to %s: %w", keyPath, err)
+	}
+	return data, nil
+}
+
+func keyMatches(want kubeletconfig.CertificateKeyAlgorithmType, key crypto.PrivateKey) bool {
+	signer, ok := key.(crypto.Signer)
+	if !ok {
 		return false
 	}
-	_, err := keyutil.ParsePrivateKeyPEM(data)
-	return err == nil
+	got, ok := keyalgorithm.CertificateKeyAlgorithmType(signer.Public())
+	return ok && got == want
 }
 
 func waitForServer(ctx context.Context, cfg restclient.Config, deadline time.Duration) error {

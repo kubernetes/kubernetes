@@ -29,7 +29,7 @@ import (
 )
 
 // KeyGeneratorFunc returns a GenerateKey function for the specified algorithm.
-// If algorithm is nil, defaults to ECDSA P-256.
+// If algorithm is nil, defaults to ECDSA P-384.
 func KeyGeneratorFunc(algorithm *kubeletconfig.CertificateKeyAlgorithmType) func() (crypto.Signer, error) {
 	return func() (crypto.Signer, error) {
 		var algo kubeletconfig.CertificateKeyAlgorithmType
@@ -37,9 +37,9 @@ func KeyGeneratorFunc(algorithm *kubeletconfig.CertificateKeyAlgorithmType) func
 			algo = *algorithm
 		}
 		switch algo {
-		case "", kubeletconfig.CertificateKeyAlgorithmECDSAP256:
+		case kubeletconfig.CertificateKeyAlgorithmECDSAP256:
 			return ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
-		case kubeletconfig.CertificateKeyAlgorithmECDSAP384:
+		case "", kubeletconfig.CertificateKeyAlgorithmECDSAP384:
 			return ecdsa.GenerateKey(elliptic.P384(), cryptorand.Reader)
 		case kubeletconfig.CertificateKeyAlgorithmRSA2048:
 			return rsa.GenerateKey(cryptorand.Reader, 2048)
@@ -57,6 +57,39 @@ func KeyGeneratorFunc(algorithm *kubeletconfig.CertificateKeyAlgorithmType) func
 			return nil, fmt.Errorf("unsupported key algorithm: %s", algo)
 		}
 	}
+}
+
+// CertificateKeyAlgorithmType returns the kubelet key algorithm for pub, or
+// false if the key uses an unsupported algorithm.
+func CertificateKeyAlgorithmType(pub crypto.PublicKey) (kubeletconfig.CertificateKeyAlgorithmType, bool) {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		switch k.Curve {
+		case elliptic.P256():
+			return kubeletconfig.CertificateKeyAlgorithmECDSAP256, true
+		case elliptic.P384():
+			return kubeletconfig.CertificateKeyAlgorithmECDSAP384, true
+		}
+	case *rsa.PublicKey:
+		switch k.N.BitLen() {
+		case 2048:
+			return kubeletconfig.CertificateKeyAlgorithmRSA2048, true
+		case 3072:
+			return kubeletconfig.CertificateKeyAlgorithmRSA3072, true
+		case 4096:
+			return kubeletconfig.CertificateKeyAlgorithmRSA4096, true
+		}
+	case *mldsa.PublicKey:
+		switch k.Parameters() {
+		case mldsa.MLDSA44():
+			return kubeletconfig.CertificateKeyAlgorithmMLDSA44, true
+		case mldsa.MLDSA65():
+			return kubeletconfig.CertificateKeyAlgorithmMLDSA65, true
+		case mldsa.MLDSA87():
+			return kubeletconfig.CertificateKeyAlgorithmMLDSA87, true
+		}
+	}
+	return "", false
 }
 
 // IsMLDSA reports whether algorithm is an ML-DSA variant. TLS only defines the
