@@ -377,8 +377,71 @@ func Validate_Container(
 	// field corev1.Container.ResizePolicy has no validation
 	// field corev1.Container.RestartPolicy has no validation
 	// field corev1.Container.RestartPolicyRules has no validation
-	// field corev1.Container.VolumeMounts has no validation
-	// field corev1.Container.VolumeDevices has no validation
+
+	{ // field corev1.Container.VolumeMounts
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.VolumeMount,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_VolumeMount); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.Container) []corev1.VolumeMount {
+				return oldObj.VolumeMounts
+			})
+		errs = append(errs, fn(fldPath.Child("volumeMounts"), obj.VolumeMounts, oldVal, oldObj != nil)...)
+	}
+
+	{ // field corev1.Container.VolumeDevices
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.VolumeDevice,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_VolumeDevice); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.Container) []corev1.VolumeDevice {
+				return oldObj.VolumeDevices
+			})
+		errs = append(errs, fn(fldPath.Child("volumeDevices"), obj.VolumeDevices, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.Container.LivenessProbe has no validation
 	// field corev1.Container.ReadinessProbe has no validation
 	// field corev1.Container.StartupProbe has no validation
@@ -508,8 +571,71 @@ func Validate_EphemeralContainerCommon(
 	// field corev1.EphemeralContainerCommon.ResizePolicy has no validation
 	// field corev1.EphemeralContainerCommon.RestartPolicy has no validation
 	// field corev1.EphemeralContainerCommon.RestartPolicyRules has no validation
-	// field corev1.EphemeralContainerCommon.VolumeMounts has no validation
-	// field corev1.EphemeralContainerCommon.VolumeDevices has no validation
+
+	{ // field corev1.EphemeralContainerCommon.VolumeMounts
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.VolumeMount,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_VolumeMount); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.EphemeralContainerCommon) []corev1.VolumeMount {
+				return oldObj.VolumeMounts
+			})
+		errs = append(errs, fn(fldPath.Child("volumeMounts"), obj.VolumeMounts, oldVal, oldObj != nil)...)
+	}
+
+	{ // field corev1.EphemeralContainerCommon.VolumeDevices
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.VolumeDevice,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_VolumeDevice); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.EphemeralContainerCommon) []corev1.VolumeDevice {
+				return oldObj.VolumeDevices
+			})
+		errs = append(errs, fn(fldPath.Child("volumeDevices"), obj.VolumeDevices, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.EphemeralContainerCommon.LivenessProbe has no validation
 	// field corev1.EphemeralContainerCommon.ReadinessProbe has no validation
 	// field corev1.EphemeralContainerCommon.StartupProbe has no validation
@@ -2729,6 +2855,46 @@ func Validate_Toleration(
 	return errs
 }
 
+// Validate_VolumeDevice validates an instance of VolumeDevice according
+// to declarative validation rules in the API schema.
+func Validate_VolumeDevice(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.VolumeDevice) (errs field.ErrorList) {
+
+	// field corev1.VolumeDevice.Name has no validation
+
+	{ // field corev1.VolumeDevice.DevicePath
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.VolumeDevice) *string {
+				return &oldObj.DevicePath
+			})
+		errs = append(errs, fn(fldPath.Child("devicePath"), &obj.DevicePath, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_VolumeHealthCondition validates an instance of VolumeHealthCondition according
 // to declarative validation rules in the API schema.
 func Validate_VolumeHealthCondition(
@@ -2900,5 +3066,51 @@ func Validate_VolumeHealthStatusType(
 		errs = append(errs, e...)
 	}
 
+	return errs
+}
+
+// Validate_VolumeMount validates an instance of VolumeMount according
+// to declarative validation rules in the API schema.
+func Validate_VolumeMount(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.VolumeMount) (errs field.ErrorList) {
+
+	// field corev1.VolumeMount.Name has no validation
+	// field corev1.VolumeMount.ReadOnly has no validation
+	// field corev1.VolumeMount.RecursiveReadOnly has no validation
+
+	{ // field corev1.VolumeMount.MountPath
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.VolumeMount) *string {
+				return &oldObj.MountPath
+			})
+		errs = append(errs, fn(fldPath.Child("mountPath"), &obj.MountPath, oldVal, oldObj != nil)...)
+	}
+
+	// field corev1.VolumeMount.SubPath has no validation
+	// field corev1.VolumeMount.MountPropagation has no validation
+	// field corev1.VolumeMount.SubPathExpr has no validation
+	// field corev1.VolumeMount.BindMountOptions has no validation
 	return errs
 }

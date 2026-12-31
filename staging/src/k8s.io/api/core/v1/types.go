@@ -2665,6 +2665,7 @@ type VolumeMount struct {
 	RecursiveReadOnly *RecursiveReadOnlyMode `json:"recursiveReadOnly,omitempty" protobuf:"bytes,7,opt,name=recursiveReadOnly,casttype=RecursiveReadOnlyMode"`
 	// mountPath is the path within the container at which the volume should be mounted.
 	// +required
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	MountPath string `json:"mountPath" protobuf:"bytes,3,opt,name=mountPath"`
 	// subPath is the path within the volume from which the container's volume should be mounted.
 	// Defaults to "" (volume's root).
@@ -2754,6 +2755,7 @@ type VolumeDevice struct {
 	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
 	// devicePath is the path inside of the container that the device will be mapped to.
 	// +required
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	DevicePath string `json:"devicePath" protobuf:"bytes,2,opt,name=devicePath"`
 }
 
@@ -3361,6 +3363,7 @@ type Container struct {
 	// +patchStrategy=merge
 	// +listType=map
 	// +listMapKey=mountPath
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	VolumeMounts []VolumeMount `json:"volumeMounts,omitempty" patchStrategy:"merge" patchMergeKey:"mountPath" protobuf:"bytes,9,rep,name=volumeMounts"`
 	// volumeDevices is the list of block devices to be used by the container.
 	// +patchMergeKey=devicePath
@@ -3368,6 +3371,7 @@ type Container struct {
 	// +listType=map
 	// +listMapKey=devicePath
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	VolumeDevices []VolumeDevice `json:"volumeDevices,omitempty" patchStrategy:"merge" patchMergeKey:"devicePath" protobuf:"bytes,21,rep,name=volumeDevices"`
 	// livenessProbe is the periodic probe of container liveness.
 	// Container will be restarted if the probe fails.
@@ -5729,6 +5733,7 @@ type EphemeralContainerCommon struct {
 	// +patchStrategy=merge
 	// +listType=map
 	// +listMapKey=mountPath
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	VolumeMounts []VolumeMount `json:"volumeMounts,omitempty" patchStrategy:"merge" patchMergeKey:"mountPath" protobuf:"bytes,9,rep,name=volumeMounts"`
 	// volumeDevices is the list of block devices to be used by the container.
 	// +patchMergeKey=devicePath
@@ -5736,6 +5741,7 @@ type EphemeralContainerCommon struct {
 	// +listType=map
 	// +listMapKey=devicePath
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	VolumeDevices []VolumeDevice `json:"volumeDevices,omitempty" patchStrategy:"merge" patchMergeKey:"devicePath" protobuf:"bytes,21,rep,name=volumeDevices"`
 	// livenessProbe is not allowed for ephemeral containers.
 	// +optional
