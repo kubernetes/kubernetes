@@ -113,6 +113,8 @@ func DeleteResource(r rest.GracefulDeleter, allowsOptions bool, scope *RequestSc
 					scope.err(err, w, req)
 					return
 				}
+				// A query dry-run must remain effective when DeleteOptions is in the body.
+				options.DryRun = append(options.DryRun, req.URL.Query()["dryRun"]...)
 				span.AddEvent("Decoded delete options")
 
 				objGV := gvk.GroupVersion()
@@ -290,6 +292,8 @@ func DeleteCollection(r rest.CollectionDeleter, checkBody bool, scope *RequestSc
 					scope.err(err, w, req)
 					return
 				}
+				// A query dry-run must remain effective when DeleteOptions is in the body.
+				options.DryRun = append(options.DryRun, req.URL.Query()["dryRun"]...)
 
 				objGV := gvk.GroupVersion()
 				audit.LogRequestObject(req.Context(), obj, objGV, scope.Resource, scope.Subresource, apihelpers.GetMetaInternalVersionCodecs())

@@ -1343,3 +1343,60 @@ func (p *fakeRegistryWithCorruptObjDeleter) GetCorruptObjDeleter() rest.Graceful
 type fakeAdmitter struct{}
 
 func (f *fakeAdmitter) Handles(_ admission.Operation) bool { return false }
+
+func TestDeleteDryRunQueryWithBody(t *testing.T) {
+	js := jsonserializer.NewSerializerWithOptions(jsonserializer.DefaultMetaFactory, nil, nil, jsonserializer.SerializerOptions{})
+	scope := &RequestScope{
+		Namer:            &mockNamer{},
+		MetaGroupVersion: metav1.SchemeGroupVersion,
+		Serializer: &fakeSerializer{
+			serializer: runtime.NewCodec(js, js),
+		},
+	}
+	for _, collection := range []bool{false, true} {
+		for _, test := range []struct {
+			name       string
+			query      string
+			body       string
+			wantDryRun bool
+			wantCode   int
+		}{
+			{name: "query", query: "?dryRun=All", body: "{}", wantDryRun: true, wantCode: 200},
+			{name: "body", body: `{"dryRun":["All"]}`, wantDryRun: true, wantCode: 200},
+			{name: "both", query: "?dryRun=All", body: `{"dryRun":["All"]}`, wantDryRun: true, wantCode: 200},
+			{name: "invalid query", query: "?dryRun=invalid", body: "{}", wantCode: 422},
+			{name: "invalid body", query: "?dryRun=All", body: `{"dryRun":["invalid"]}`, wantCode: 422},
+			{name: "ordinary delete", body: "{}", wantCode: 200},
+		} {
+			t.Run(fmt.Sprintf("collection=%t/%s", collection, test.name), func(t *testing.T) {
+				called := false
+				check := func(options *metav1.DeleteOptions) {
+					called = true
+					got := len(options.DryRun) > 0
+					if got != test.wantDryRun {
+						t.Errorf("dry run = %t, want %t", got, test.wantDryRun)
+					}
+				}
+				var handler http.Handler
+				if collection {
+					handler = DeleteCollection(fakeCollectionDeleterFunc(func(_ context.Context, _ rest.ValidateObjectFunc, options *metav1.DeleteOptions, _ *metainternalversion.ListOptions) (runtime.Object, error) {
+						check(options)
+						return nil, nil
+					}), true, scope, nil)
+				} else {
+					handler = DeleteResource(fakeDeleterFunc(func(_ context.Context, _ rest.ValidateObjectFunc, options *metav1.DeleteOptions) (runtime.Object, bool, error) {
+						check(options)
+						return nil, false, nil
+					}), true, scope, nil)
+				}
+				req := httptest.NewRequest(http.MethodDelete, "/api/v1/namespaces/default/pods/testpod"+test.query, strings.NewReader(test.body))
+				req.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, req)
+				if recorder.Code != test.wantCode || called != (test.wantCode == 200) {
+					t.Errorf("status = %d, called = %t, want status %d, response = %s", recorder.Code, called, test.wantCode, recorder.Body.String())
+				}
+			})
+		}
+	}
+}
