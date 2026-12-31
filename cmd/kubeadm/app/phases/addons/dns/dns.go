@@ -54,8 +54,12 @@ const (
 // DeployedDNSAddon returns the image tag of the DNS addon currently deployed
 func DeployedDNSAddon(client clientset.Interface) (string, error) {
 	deploymentsClient := client.AppsV1().Deployments(metav1.NamespaceSystem)
-	deployments, err := deploymentsClient.List(context.TODO(), metav1.ListOptions{LabelSelector: "k8s-app=kube-dns"})
-	if err != nil {
+	var deployments *apps.DeploymentList
+	if err := apiclient.Retry(func() error {
+		var err error
+		deployments, err = deploymentsClient.List(context.Background(), metav1.ListOptions{LabelSelector: "k8s-app=kube-dns"})
+		return err
+	}); err != nil {
 		return "", errors.Wrap(err, "couldn't retrieve DNS addon deployments")
 	}
 
@@ -72,8 +76,12 @@ func DeployedDNSAddon(client clientset.Interface) (string, error) {
 // deployedDNSReplicas returns the replica count for the current DNS deployment
 func deployedDNSReplicas(client clientset.Interface, replicas int32) (*int32, error) {
 	deploymentsClient := client.AppsV1().Deployments(metav1.NamespaceSystem)
-	deployments, err := deploymentsClient.List(context.TODO(), metav1.ListOptions{LabelSelector: "k8s-app=kube-dns"})
-	if err != nil {
+	var deployments *apps.DeploymentList
+	if err := apiclient.Retry(func() error {
+		var err error
+		deployments, err = deploymentsClient.List(context.Background(), metav1.ListOptions{LabelSelector: "k8s-app=kube-dns"})
+		return err
+	}); err != nil {
 		return &replicas, errors.Wrap(err, "couldn't retrieve DNS addon deployments")
 	}
 	switch len(deployments.Items) {
@@ -277,20 +285,7 @@ func createDNSService(dnsService *v1.Service, serviceBytes []byte, client client
 		return errors.Wrap(err, "unable to decode the DNS service")
 	}
 
-	// Can't use a generic apiclient helper func here as we have to tolerate more than AlreadyExists.
-	if _, err := client.CoreV1().Services(metav1.NamespaceSystem).Create(context.TODO(), dnsService, metav1.CreateOptions{}); err != nil {
-		// Ignore if the Service is invalid with this error message:
-		// 	Service "kube-dns" is invalid: spec.clusterIP: Invalid value: "10.96.0.10": provided IP is already allocated
-
-		if !apierrors.IsAlreadyExists(err) && !apierrors.IsInvalid(err) {
-			return errors.Wrap(err, "unable to create a new DNS service")
-		}
-
-		if _, err := client.CoreV1().Services(metav1.NamespaceSystem).Update(context.TODO(), dnsService, metav1.UpdateOptions{}); err != nil {
-			return errors.Wrap(err, "unable to create/update the DNS service")
-		}
-	}
-	return nil
+	return apiclient.CreateOrUpdateIgnoringInvalid(client.CoreV1().Services(metav1.NamespaceSystem), dnsService)
 }
 
 // isCoreDNSConfigMapMigrationRequired checks if a migration of the CoreDNS ConfigMap is required.
@@ -333,7 +328,7 @@ func migrateCoreDNSCorefile(client clientset.Interface, cm *v1.ConfigMap, corefi
 	}
 
 	// Take a copy of the existing Corefile data as `Corefile-backup` and update the ConfigMap
-	if _, err := client.CoreV1().ConfigMaps(cm.ObjectMeta.Namespace).Update(context.TODO(), &v1.ConfigMap{
+	if err := apiclient.Update(client.CoreV1().ConfigMaps(cm.ObjectMeta.Namespace), &v1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kubeadmconstants.CoreDNSConfigMap,
 			Namespace: metav1.NamespaceSystem,
@@ -342,7 +337,7 @@ func migrateCoreDNSCorefile(client clientset.Interface, cm *v1.ConfigMap, corefi
 			"Corefile":        updatedCorefile,
 			"Corefile-backup": corefile,
 		},
-	}, metav1.UpdateOptions{}); err != nil {
+	}); err != nil {
 		return errors.Wrap(err, "unable to update the CoreDNS ConfigMap")
 	}
 
@@ -368,7 +363,7 @@ func migrateCoreDNSCorefile(client clientset.Interface, cm *v1.ConfigMap, corefi
 
 // GetCoreDNSInfo gets the current CoreDNS installed and the current Corefile Configuration of CoreDNS.
 func GetCoreDNSInfo(client clientset.Interface) (*v1.ConfigMap, string, string, error) {
-	coreDNSConfigMap, err := client.CoreV1().ConfigMaps(metav1.NamespaceSystem).Get(context.TODO(), kubeadmconstants.CoreDNSConfigMap, metav1.GetOptions{})
+	coreDNSConfigMap, err := apiclient.Get(client.CoreV1().ConfigMaps(metav1.NamespaceSystem), kubeadmconstants.CoreDNSConfigMap)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, "", "", nil
@@ -389,13 +384,16 @@ func GetCoreDNSInfo(client clientset.Interface) (*v1.ConfigMap, string, string, 
 }
 
 func setCorefile(client clientset.Interface, coreDNSCorefileName string) error {
-	dnsDeployment, err := client.AppsV1().Deployments(metav1.NamespaceSystem).Get(context.TODO(), kubeadmconstants.CoreDNSDeploymentName, metav1.GetOptions{})
+	dnsDeployment, err := apiclient.Get(client.AppsV1().Deployments(metav1.NamespaceSystem), kubeadmconstants.CoreDNSDeploymentName)
 	if err != nil {
 		return err
 	}
 	patch := fmt.Sprintf(`{"spec":{"template":{"spec":{"volumes":[{"name": "config-volume", "configMap":{"name": "coredns", "items":[{"key": "%s", "path": "Corefile"}]}}]}}}}`, coreDNSCorefileName)
 
-	if _, err := client.AppsV1().Deployments(dnsDeployment.ObjectMeta.Namespace).Patch(context.TODO(), dnsDeployment.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+	if err := apiclient.Retry(func() error {
+		_, err := client.AppsV1().Deployments(dnsDeployment.ObjectMeta.Namespace).Patch(context.Background(), dnsDeployment.Name, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{})
+		return err
+	}); err != nil {
 		return errors.Wrap(err, "unable to patch the CoreDNS deployment")
 	}
 	return nil
