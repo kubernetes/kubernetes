@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
@@ -126,6 +127,20 @@ func getPodName(set *apps.StatefulSet, ordinal int) string {
 func getPersistentVolumeClaimName(set *apps.StatefulSet, claim *v1.PersistentVolumeClaim, ordinal int) string {
 	// NOTE: This name format is used by the heuristics for zone spreading in ChooseZoneForVolume
 	return fmt.Sprintf("%s-%s-%d", claim.Name, set.Name, ordinal)
+}
+
+// isClaimOf tests if claim was created from one of set's volumeClaimTemplates, based on its name.
+func isClaimOf(set *apps.StatefulSet, claim *v1.PersistentVolumeClaim) bool {
+	for i := range set.Spec.VolumeClaimTemplates {
+		suffix, ok := strings.CutPrefix(claim.Name, set.Spec.VolumeClaimTemplates[i].Name+"-"+set.Name+"-")
+		if !ok {
+			continue
+		}
+		if ordinal, err := strconv.Atoi(suffix); err == nil && ordinal >= 0 && claim.Name == getPersistentVolumeClaimName(set, &set.Spec.VolumeClaimTemplates[i], ordinal) {
+			return true
+		}
+	}
+	return false
 }
 
 // isMemberOf tests if pod is a member of set.

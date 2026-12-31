@@ -531,6 +531,157 @@ func TestAutodeleteOwnerRefs(t *testing.T) {
 	}
 }
 
+// TestRetainedClaimsHaveNoOwner verifies that claims which must be retained don't have an ownerRef to the StatefulSet or
+// a Pod anymore once the controller observed the StatefulSet, also when it doesn't get to process their Pods.
+func TestRetainedClaimsHaveNoOwner(t *testing.T) {
+	const retain, del = appsv1.RetainPersistentVolumeClaimRetentionPolicyType, appsv1.DeletePersistentVolumeClaimRetentionPolicyType
+
+	tCtx, sc, informers, c := scSetup(t)
+	cancel := runControllerAndInformers(tCtx, sc, informers)
+	defer cancel()
+
+	for i, tc := range []struct {
+		name   string
+		policy appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy
+		// scaleDownTo is only temporary if revert is set.
+		scaleDownTo *int32
+		revert      bool
+		notReady    string
+		retain      bool
+		// wantOwners are the kinds of the claim owners.
+		wantOwners [3]string
+	}{
+		{
+			name:       "still deleted with set",
+			policy:     appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: del, WhenScaled: retain},
+			notReady:   "sts-0",
+			wantOwners: [3]string{"StatefulSet", "StatefulSet", "StatefulSet"},
+		},
+		{
+			name:        "retained when scaled to zero",
+			policy:      appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: del, WhenScaled: retain},
+			scaleDownTo: ptr.To[int32](0),
+			retain:      true,
+		},
+		{
+			name:     "retained when a pod is not ready",
+			policy:   appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: del, WhenScaled: retain},
+			notReady: "sts-0",
+			retain:   true,
+		},
+		{
+			name:        "retained when scale down is reverted while a pod is not ready",
+			policy:      appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: retain, WhenScaled: del},
+			scaleDownTo: ptr.To[int32](1),
+			notReady:    "sts-0",
+			revert:      true,
+		},
+		{
+			name:        "deleted only with set when scale down is reverted while a pod is not ready",
+			policy:      appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{WhenDeleted: del, WhenScaled: del},
+			scaleDownTo: ptr.To[int32](1),
+			notReady:    "sts-0",
+			revert:      true,
+			wantOwners:  [3]string{"StatefulSet", "StatefulSet", "StatefulSet"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := framework.CreateNamespaceOrDie(c, fmt.Sprintf("retained-claims-%d", i), t)
+			defer framework.DeleteNamespaceOrDie(c, ns, t)
+			stsClient := c.AppsV1().StatefulSets(ns.Name)
+			podClient := c.CoreV1().Pods(ns.Name)
+			setReady := func(name string, ready v1.ConditionStatus) {
+				updatePodStatus(t, podClient, name, func(pod *v1.Pod) {
+					pod.Status.Phase = v1.PodRunning
+					pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: ready}}
+				})
+			}
+
+			sts := newSTS("sts", ns.Name, 3)
+			sts.Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
+			sts.Spec.PersistentVolumeClaimRetentionPolicy = &tc.policy
+			if tc.revert {
+				// Keep the scale down in progress.
+				sts.Spec.Template.Finalizers = []string{"example.com/block-deletion"}
+				defer func() {
+					for _, pod := range getPods(t, podClient, labelMap()).Items {
+						updatePod(t, podClient, pod.Name, func(pod *v1.Pod) { pod.Finalizers = nil })
+					}
+				}()
+			}
+			sts = createSTSs(t, c, []*appsv1.StatefulSet{sts})[0]
+			for i := range 3 {
+				name := fmt.Sprintf("sts-%d", i)
+				if err := wait.PollUntilContextTimeout(tCtx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+					_, err := podClient.Get(ctx, name, metav1.GetOptions{})
+					return err == nil, nil
+				}); err != nil {
+					t.Fatalf("pod %s was not created: %v", name, err)
+				}
+				setReady(name, v1.ConditionTrue)
+			}
+			waitSTSStable(t, c, sts)
+
+			owners := func() (owners [3]string) {
+				for i, claim := range getStatefulSetPVCs(t, c.CoreV1().PersistentVolumeClaims(ns.Name), newSTS("sts", ns.Name, 3)) {
+					for _, ref := range claim.OwnerReferences {
+						owners[i] += ref.Kind
+					}
+				}
+				return owners
+			}
+			waitForOwners := func(want [3]string) {
+				if err := wait.PollUntilContextTimeout(tCtx, interval, timeout, true, func(context.Context) (bool, error) {
+					return owners() == want, nil
+				}); err != nil {
+					t.Fatalf("expected claim owners %q, got %q: %v", want, owners(), err)
+				}
+			}
+			setOwner := ""
+			if tc.policy.WhenDeleted == del {
+				setOwner = "StatefulSet"
+			}
+			waitForOwners([3]string{setOwner, setOwner, setOwner})
+
+			if tc.scaleDownTo != nil {
+				sts = updateSTS(t, stsClient, sts.Name, func(sts *appsv1.StatefulSet) { sts.Spec.Replicas = tc.scaleDownTo })
+				if tc.revert {
+					waitForOwners([3]string{setOwner, "Pod", "Pod"})
+				} else {
+					waitSTSStable(t, c, sts)
+				}
+			}
+			if tc.notReady != "" {
+				setReady(tc.notReady, v1.ConditionFalse)
+				if err := wait.PollUntilContextTimeout(tCtx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+					sts, err := stsClient.Get(ctx, "sts", metav1.GetOptions{})
+					return err == nil && sts.Status.ReadyReplicas < 3, err
+				}); err != nil {
+					t.Fatalf("controller didn't observe that %s is not ready: %v", tc.notReady, err)
+				}
+			}
+
+			sts = updateSTS(t, stsClient, sts.Name, func(sts *appsv1.StatefulSet) {
+				if tc.retain {
+					sts.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted = retain
+				}
+				if tc.revert {
+					sts.Spec.Replicas = ptr.To[int32](3)
+				}
+			})
+			if err := wait.PollUntilContextTimeout(tCtx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+				current, err := stsClient.Get(ctx, sts.Name, metav1.GetOptions{})
+				return err == nil && current.Status.ObservedGeneration >= sts.Generation, err
+			}); err != nil {
+				t.Fatalf("controller didn't observe the update: %v", err)
+			}
+			if got := owners(); got != tc.wantOwners {
+				t.Errorf("expected claim owners %q, got %q", tc.wantOwners, got)
+			}
+		})
+	}
+}
+
 func TestDeletingPodForRollingUpdatePartition(t *testing.T) {
 	tCtx, rm, informers, c := scSetup(t)
 	ns := framework.CreateNamespaceOrDie(c, "test-deleting-pod-for-rolling-update-partition", t)

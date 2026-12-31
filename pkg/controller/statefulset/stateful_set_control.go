@@ -122,6 +122,13 @@ func (ssc *defaultStatefulSetControl) performUpdate(
 
 	// perform the main update function and get the status
 	currentStatus, err = ssc.updateStatefulSet(ctx, set, currentRevision, updateRevision, collisionCount, pods, now)
+	// Do this even if the update failed or is blocked. It comes after updateStatefulSet, which gets the PVCs from the
+	// cache and would run into conflicts with these changes.
+	if set.DeletionTimestamp == nil {
+		if releaseErr := ssc.podControl.releaseRetainedClaims(ctx, set, pods); releaseErr != nil {
+			err = utilerrors.Flatten(utilerrors.NewAggregate([]error{err, releaseErr}))
+		}
+	}
 	if err != nil && currentStatus == nil {
 		return currentRevision, updateRevision, nil, err
 	}
