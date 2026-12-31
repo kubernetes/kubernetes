@@ -17,6 +17,7 @@ limitations under the License.
 package versioning
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -401,5 +402,34 @@ func BenchmarkIdentifier(b *testing.B) {
 		if id[0] != '{' {
 			b.Errorf("unexpected identifier: %s", id)
 		}
+	}
+}
+
+func TestIdentifierCacheLimit(t *testing.T) {
+	cache := &identifierCache{limit: 3}
+	keys := make([]codecIdentifier, 10)
+	for i := range keys {
+		keys[i] = codecIdentifier{EncodeGV: fmt.Sprintf("group%d/v%d", i, i), Encoder: "mock", Name: "versioning"}
+	}
+
+	for range 2 {
+		for _, key := range keys {
+			want, err := json.Marshal(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cache.get(key); string(got) != string(want) {
+				t.Errorf("identifier for %+v: got %s, want %s", key, got, want)
+			}
+		}
+	}
+
+	stored := 0
+	cache.m.Range(func(_, _ any) bool {
+		stored++
+		return true
+	})
+	if stored != 3 || cache.count.Load() != 3 {
+		t.Errorf("expected the cache to stop at 3 entries, got %d stored, count %d", stored, cache.count.Load())
 	}
 }
