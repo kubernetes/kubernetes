@@ -465,3 +465,39 @@ func TestDeleteEncounters404(t *testing.T) {
 		t.Error("ns2: expected delete-collection -> list to verify 0 items")
 	}
 }
+
+func TestDeleteContentFailureIdentifiesResources(t *testing.T) {
+	now := metav1.Now()
+	ns := &v1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", DeletionTimestamp: &now},
+		Spec:       v1.NamespaceSpec{Finalizers: []v1.FinalizerName{v1.FinalizerKubernetes}},
+		Status:     v1.NamespaceStatus{Phase: v1.NamespaceTerminating},
+	}
+	client := fake.NewSimpleClientset(ns)
+	metadataClient := metadatafake.NewSimpleMetadataClient(metadatafake.NewTestScheme())
+	metadataClient.PrependReactor("delete-collection", "*", func(core.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("deletion denied")
+	})
+	resourcesFn := func() ([]*metav1.APIResourceList, error) {
+		return testResources(), nil
+	}
+	_, ctx := ktesting.NewTestContext(t)
+	d := NewNamespacedResourcesDeleter(ctx, client.CoreV1().Namespaces(), metadataClient, client.CoreV1(), resourcesFn, v1.FinalizerKubernetes)
+	if err := d.Delete(ctx, ns.Name); err == nil {
+		t.Fatal("expected namespace deletion to fail")
+	}
+
+	updated, err := client.CoreV1().Namespaces().Get(ctx, ns.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	condition := getCondition(updated.Status.Conditions, v1.NamespaceDeletionContentFailure)
+	if condition == nil || condition.Status != v1.ConditionTrue {
+		t.Fatalf("expected a content deletion failure, got %#v", condition)
+	}
+	for _, resource := range []string{"pods", "services", "deployments.apps"} {
+		if !strings.Contains(condition.Message, resource+": deletion denied") {
+			t.Errorf("expected deletion error for %s in %q", resource, condition.Message)
+		}
+	}
+}
