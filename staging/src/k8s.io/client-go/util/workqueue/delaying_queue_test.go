@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -210,6 +211,40 @@ func TestCopyShifting(t *testing.T) {
 	if !reflect.DeepEqual(actualThird, first) {
 		t.Errorf("expected %v, got %v", first, actualThird)
 	}
+}
+
+func TestDelayingQueueShutDownWithDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The waiting loop must exit without a heartbeat or a delayed item becoming ready.
+		q := NewTypedDelayingQueueWithConfig(TypedDelayingQueueConfig[string]{
+			Clock: testingclock.NewFakeClock(time.Now()),
+		})
+		q.AddAfter("later", time.Hour)
+		synctest.Wait()
+		q.ShutDownWithDrain()
+	})
+}
+
+func TestDelayingQueueInterruptDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := NewTypedDelayingQueue[string]()
+		q.Add("in-flight")
+		item, _ := q.Get()
+		drained := make(chan struct{})
+		go func() {
+			q.ShutDownWithDrain()
+			close(drained)
+		}()
+		synctest.Wait()
+		select {
+		case <-drained:
+			t.Fatal("drain returned while an item was in flight")
+		default:
+		}
+		q.ShutDown()
+		<-drained
+		q.Done(item)
+	})
 }
 
 func BenchmarkDelayingQueue_AddAfter(b *testing.B) {

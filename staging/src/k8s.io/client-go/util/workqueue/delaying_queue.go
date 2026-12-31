@@ -254,9 +254,20 @@ func (pq waitForPriorityQueue[T]) Peek() interface{} {
 func (q *delayingType[T]) ShutDown() {
 	q.stopOnce.Do(func() {
 		q.TypedInterface.ShutDown()
-		close(q.stopCh)
-		q.heartbeat.Stop()
+		q.stopWaitingLoop()
 	})
+}
+
+// ShutDownWithDrain waits for in-flight items, not future delayed additions.
+func (q *delayingType[T]) ShutDownWithDrain() {
+	// Keep the blocking drain outside stopOnce so ShutDown can interrupt it.
+	q.TypedInterface.ShutDownWithDrain()
+	q.stopOnce.Do(q.stopWaitingLoop)
+}
+
+func (q *delayingType[T]) stopWaitingLoop() {
+	close(q.stopCh)
+	q.heartbeat.Stop()
 }
 
 // pausableDelayingType is the delaying queue returned when the wrapped queue
