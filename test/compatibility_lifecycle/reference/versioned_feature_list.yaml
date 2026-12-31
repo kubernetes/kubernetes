@@ -1240,6 +1240,12 @@
     lockToDefault: true
     preRelease: GA
     version: "1.39"
+- name: KubeProxyHealthCheckNodePortProxyProtocol
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "1.39"
 - name: KubeProxyIPVS
   versionedSpecs:
   - default: true
