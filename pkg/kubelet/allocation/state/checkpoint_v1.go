@@ -30,7 +30,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 )
 
-// TODO: Remove this file in v1.39 when the V1 checkpoint format is no longer supported.
+// TODO: Remove this file in v1.41 when the oldest supported kubelet version (v1.38) understands V2.
 
 // PodResourceInfo stores resource requirements for containers within a pod.
 type PodResourceInfo struct {
@@ -122,48 +122,6 @@ func migrateV1ToV2(data string) (*v1.PodList, error) {
 		podList.Items = append(podList.Items, pod)
 	}
 	return podList, nil
-}
-
-// podListToV1Entries is the inverse of migrateV1ToV2: it derives the V1 representation of the pods
-// so that a kubelet that predates V2 can read the checkpoint after a rollback.
-//
-// The result is a superset of what V1 recorded (V1 skipped, for example, non-resizable containers),
-// which V1 readers tolerate because they only look entries up by name. Non-memory emptyDir volumes
-// and volumes without a size limit are left out, since legacy kubelet only stored sizeLimits for
-// memory-backed volumes and dereferences the stored limit. Pod-level resources are left out if
-// omitPodLevelResources is set.
-func podListToV1Entries(podList *v1.PodList, omitPodLevelResources bool) PodResourceInfoMap {
-	entries := make(PodResourceInfoMap, len(podList.Items))
-	for _, pod := range podList.Items {
-		info := PodResourceInfo{
-			ContainerResources: make(map[string]v1.ResourceRequirements),
-		}
-		for _, c := range pod.Spec.InitContainers {
-			info.ContainerResources[c.Name] = *c.Resources.DeepCopy()
-		}
-		for _, c := range pod.Spec.Containers {
-			info.ContainerResources[c.Name] = *c.Resources.DeepCopy()
-		}
-		for _, c := range pod.Spec.EphemeralContainers {
-			info.ContainerResources[c.Name] = *c.Resources.DeepCopy()
-		}
-		if pod.Spec.Resources != nil && !omitPodLevelResources {
-			info.PodLevelResources = pod.Spec.Resources.DeepCopy()
-		}
-		for _, vol := range pod.Spec.Volumes {
-			// Legacy kubelet only stored sizeLimits for memory-backed emptyDir volumes.
-			if vol.EmptyDir == nil || vol.EmptyDir.Medium != v1.StorageMediumMemory || vol.EmptyDir.SizeLimit == nil || vol.EmptyDir.SizeLimit.IsZero() {
-				continue
-			}
-			if info.EmptyDirVolumeLimits == nil {
-				info.EmptyDirVolumeLimits = make(map[string]*resource.Quantity)
-			}
-			limit := *vol.EmptyDir.SizeLimit
-			info.EmptyDirVolumeLimits[vol.Name] = &limit
-		}
-		entries[pod.UID] = info
-	}
-	return entries
 }
 
 // IsMigratedFromV1 returns whether the stored pod was rebuilt from a V1 checkpoint. Those only
