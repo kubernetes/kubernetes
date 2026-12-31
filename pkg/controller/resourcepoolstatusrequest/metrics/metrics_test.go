@@ -46,18 +46,35 @@ resourcepoolstatusrequest_controller_requests_processed_total{driver_name="unkno
 }
 
 func TestRequestProcessingErrors(t *testing.T) {
-	registry := metrics.NewKubeRegistry()
-	defer registry.Reset()
-	registry.MustRegister(RequestProcessingErrors)
+	for version, enabled := range map[string]bool{
+		"default": false,
+		"1.37.0":  true,
+		"1.38.0":  false,
+	} {
+		t.Run(version, func(t *testing.T) {
+			var registry metrics.KubeRegistry
+			if version == "default" {
+				registry = metrics.NewKubeRegistry()
+			} else {
+				registry = testutil.NewFakeKubeRegistry(version)
+			}
+			defer registry.Reset()
+			registry.MustRegister(RequestProcessingErrors)
+			defer RequestProcessingErrors.ClearState()
 
-	RequestProcessingErrors.WithLabelValues("driver-a.example.com").Inc()
+			RequestProcessingErrors.WithLabelValues("driver-a.example.com").Inc()
 
-	want := `# HELP resourcepoolstatusrequest_controller_request_processing_errors_total [ALPHA] Total number of errors encountered while processing ResourcePoolStatusRequests
+			want := `# HELP resourcepoolstatusrequest_controller_request_processing_errors_total [ALPHA] Total number of errors encountered while processing ResourcePoolStatusRequests
 # TYPE resourcepoolstatusrequest_controller_request_processing_errors_total counter
 resourcepoolstatusrequest_controller_request_processing_errors_total{driver_name="driver-a.example.com"} 1
 `
-	if err := testutil.GatherAndCompare(registry, strings.NewReader(want), "resourcepoolstatusrequest_controller_request_processing_errors_total"); err != nil {
-		t.Errorf("unexpected metric output: %v", err)
+			if !enabled {
+				want = ""
+			}
+			if err := testutil.GatherAndCompare(registry, strings.NewReader(want), "resourcepoolstatusrequest_controller_request_processing_errors_total"); err != nil {
+				t.Errorf("unexpected metric output:\n%v\nwant:\n%s", err, want)
+			}
+		})
 	}
 }
 
