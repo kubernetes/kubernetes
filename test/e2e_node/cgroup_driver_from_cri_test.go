@@ -58,6 +58,15 @@ var _ = SIGDescribe("Cgroup Driver From CRI", feature.CriProxy, framework.WithSe
 				return nil
 			})
 			framework.ExpectNoError(err)
+			ginkgo.DeferCleanup(func(ctx context.Context) error {
+				err := resetCRIProxyInjector(e2eCriProxy)
+				if err != nil {
+					return err
+				}
+				restartKubelet(ctx, true)
+				waitForKubeletToStart(ctx, f)
+				return nil
+			})
 			restartKubelet(context.Background(), true)
 			time.Sleep(time.Second * 1)
 
