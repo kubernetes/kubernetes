@@ -23,7 +23,6 @@ import (
 
 	"google.golang.org/grpc/metadata"
 
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/storage"
 	etcdfeature "k8s.io/apiserver/pkg/storage/feature"
@@ -39,13 +38,12 @@ const (
 )
 
 func NewConditionalProgressRequester(requestWatchProgress WatchProgressRequester, clock TickerFactory, contextMetadata metadata.MD) *ConditionalProgressRequester {
-	pr := &ConditionalProgressRequester{
+	return &ConditionalProgressRequester{
 		clock:                clock,
 		requestWatchProgress: requestWatchProgress,
 		contextMetadata:      contextMetadata,
+		notifyCh:             make(chan struct{}, 1),
 	}
-	pr.cond = sync.NewCond(&pr.mux)
-	return pr
 }
 
 type WatchProgressRequester func(ctx context.Context) error
@@ -61,10 +59,10 @@ type ConditionalProgressRequester struct {
 	requestWatchProgress WatchProgressRequester
 	contextMetadata      metadata.MD
 
-	mux     sync.Mutex
-	cond    *sync.Cond
-	waiting int
-	stopped bool
+	mux              sync.Mutex
+	waiting          int
+	requestImmediate bool
+	notifyCh         chan struct{}
 }
 
 func (pr *ConditionalProgressRequester) Run(stopCh <-chan struct{}) {
@@ -72,62 +70,107 @@ func (pr *ConditionalProgressRequester) Run(stopCh <-chan struct{}) {
 	if pr.contextMetadata != nil {
 		ctx = metadata.NewOutgoingContext(ctx, pr.contextMetadata)
 	}
-	go func() {
-		defer utilruntime.HandleCrashWithContext(ctx)
-		<-stopCh
-		pr.mux.Lock()
-		defer pr.mux.Unlock()
-		pr.stopped = true
-		pr.cond.Signal()
-	}()
 	timer := pr.clock.NewTimer(progressRequestPeriod)
 	defer timer.Stop()
 	for {
-		stopped := func() bool {
-			pr.mux.Lock()
-			defer pr.mux.Unlock()
-			for pr.waiting == 0 && !pr.stopped {
-				pr.cond.Wait()
+		immediate, waiting := pr.claimImmediateRequest()
+		if !waiting {
+			select {
+			case <-pr.notifyCh:
+				continue
+			case <-stopCh:
+				return
 			}
-			return pr.stopped
-		}()
-		if stopped {
-			return
+		}
+
+		if !immediate {
+			select {
+			case <-timer.C():
+			case <-pr.notifyCh:
+				// A 0 -> 1 waiting transition arrived while waiting on the timer;
+				// restart the loop so we request progress immediately instead of
+				// waiting out the remainder of progressRequestPeriod.
+				continue
+			case <-stopCh:
+				return
+			}
+		}
+
+		if !pr.claimPendingRequest() {
+			continue
 		}
 
 		select {
-		case <-timer.C():
-			shouldRequest := func() bool {
-				pr.mux.Lock()
-				defer pr.mux.Unlock()
-				return pr.waiting > 0 && !pr.stopped
-			}()
-			if !shouldRequest {
-				timer.Reset(0)
-				continue
-			}
-			timer.Reset(progressRequestPeriod)
-			if etcdfeature.DefaultFeatureSupportChecker.Supports(storage.RequestWatchProgress) {
-				err := pr.requestWatchProgress(ctx)
-				if err != nil {
-					klog.V(4).InfoS("Error requesting bookmark", "err", err)
-				}
-			}
 		case <-stopCh:
 			return
+		default:
 		}
+
+		resetTimer(timer, progressRequestPeriod)
+		if etcdfeature.DefaultFeatureSupportChecker.Supports(storage.RequestWatchProgress) {
+			err := pr.requestWatchProgress(ctx)
+			if err != nil {
+				klog.V(4).InfoS("Error requesting bookmark", "err", err)
+			}
+		}
+	}
+}
+
+func (pr *ConditionalProgressRequester) claimImmediateRequest() (immediate bool, waiting bool) {
+	pr.mux.Lock()
+	defer pr.mux.Unlock()
+	immediate = pr.requestImmediate
+	pr.requestImmediate = false
+	pr.drainNotifyLocked()
+	return immediate, pr.waiting > 0
+}
+
+func (pr *ConditionalProgressRequester) claimPendingRequest() bool {
+	pr.mux.Lock()
+	defer pr.mux.Unlock()
+	if pr.waiting == 0 {
+		return false
+	}
+	pr.requestImmediate = false
+	pr.drainNotifyLocked()
+	return true
+}
+
+func (pr *ConditionalProgressRequester) drainNotifyLocked() {
+	select {
+	case <-pr.notifyCh:
+	default:
 	}
 }
 
 func (pr *ConditionalProgressRequester) Add() {
 	pr.mux.Lock()
 	defer pr.mux.Unlock()
+	if pr.waiting == 0 {
+		pr.requestImmediate = true
+		select {
+		case pr.notifyCh <- struct{}{}:
+		default:
+		}
+	}
 	pr.waiting += 1
-	pr.cond.Signal()
 }
 
 func (pr *ConditionalProgressRequester) Remove() {
 	pr.mux.Lock()
 	defer pr.mux.Unlock()
 	pr.waiting -= 1
+	if pr.waiting == 0 {
+		pr.requestImmediate = false
+	}
+}
+
+func resetTimer(timer clock.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C():
+		default:
+		}
+	}
+	timer.Reset(d)
 }
