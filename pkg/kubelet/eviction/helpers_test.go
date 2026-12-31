@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -776,7 +777,7 @@ func TestFallbackResourcesUsage(t *testing.T) {
 			description:   "memory usage, fallback value",
 			usageFuncName: "memoryUsage",
 			usageFunc: func() int64 {
-				return memoryUsage(&statsapi.MemoryStats{}).Value()
+				return memoryUsage(&statsapi.PodStats{}).Value()
 			},
 		},
 		{
@@ -828,6 +829,45 @@ func thresholdEqual(a evictionapi.Threshold, b evictionapi.Threshold) bool {
 		a.Signal == b.Signal &&
 		compareThresholdValue(*a.MinReclaim, *b.MinReclaim) &&
 		compareThresholdValue(a.Value, b.Value)
+}
+
+func TestRankMemoryPressureAndEvictionMessage(t *testing.T) {
+	newCandidate := func(name string, commitMi, workingSetMi uint64) (*v1.Pod, statsapi.PodStats) {
+		pod := newPod(name, defaultPriority, []v1.Container{
+			newContainer(name, newResourceList("", "256Mi", ""), nil),
+		}, nil)
+		stats := newPodStats(pod, workingSetMi<<20)
+		commit := commitMi << 20
+		stats.Memory.UsageBytes = &commit
+		stats.Containers = []statsapi.ContainerStats{{Name: name, Memory: stats.Memory}}
+		return pod, stats
+	}
+	committed, committedStats := newCandidate("high-commit", 900, 100)
+	resident, residentStats := newCandidate("high-working-set", 400, 350)
+	stats := cachedStatsFunc([]statsapi.PodStats{committedStats, residentStats})
+
+	want, usage := resident, "350Mi"
+	if runtime.GOOS == "windows" {
+		want, usage = committed, "900Mi"
+	}
+	for _, pods := range [][]*v1.Pod{{committed, resident}, {resident, committed}} {
+		rankMemoryPressure(pods, stats)
+		assert.Equal(t, want.Name, pods[0].Name)
+	}
+	message, annotations := evictionMessage(v1.ResourceMemory, want, stats, nil, nil)
+	assert.Contains(t, message, fmt.Sprintf(containerMessageFmt, want.Name, usage, "256Mi", v1.ResourceMemory))
+	assert.Equal(t, want.Name, annotations[OffendingContainersKey])
+	assert.Equal(t, usage, annotations[OffendingContainersUsageKey])
+
+	// Both pods exceed their requests by either measure. Priority still
+	// takes precedence over the amount above the request.
+	*committedStats.Memory.WorkingSetBytes = 300 << 20
+	pods := []*v1.Pod{resident, committed}
+	rankMemoryPressure(pods, stats)
+	assert.Equal(t, want.Name, pods[0].Name)
+	*want.Spec.Priority = highPriority
+	rankMemoryPressure(pods, stats)
+	assert.Equal(t, want.Name, pods[1].Name)
 }
 
 func TestOrderedByExceedsRequestMemory(t *testing.T) {

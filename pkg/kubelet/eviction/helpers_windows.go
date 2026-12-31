@@ -25,6 +25,28 @@ import (
 	evictionapi "k8s.io/kubernetes/pkg/kubelet/eviction/api"
 )
 
+// Windows memory pressure is based on commit, not the private working set.
+func memoryUsageBytes(memory *statsapi.MemoryStats, containers []statsapi.ContainerStats) *uint64 {
+	if memory == nil {
+		return nil
+	}
+	if memory.UsageBytes == nil {
+		return memory.WorkingSetBytes
+	}
+
+	// Older runtimes may report only the sandbox's commit. A pod total can
+	// include sandbox overhead, but must cover all its measured containers.
+	remaining := *memory.UsageBytes
+	for i := range containers {
+		m := containers[i].Memory
+		if m == nil || m.UsageBytes == nil || *m.UsageBytes > remaining {
+			return memory.WorkingSetBytes
+		}
+		remaining -= *m.UsageBytes
+	}
+	return memory.UsageBytes
+}
+
 func makeMemoryAvailableSignalObservation(logger klog.Logger, summary *statsapi.Summary) *signalObservation {
 	logger.V(4).Info("Eviction manager: building memory signal observations for windows")
 	sysContainer, err := getSysContainer(summary.Node.SystemContainers, statsapi.SystemContainerWindowsGlobalCommitMemory)

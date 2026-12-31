@@ -512,13 +512,12 @@ func inodeUsage(fsStats *statsapi.FsStats) *resource.Quantity {
 	return resource.NewQuantity(usage, resource.DecimalSI)
 }
 
-// memoryUsage converts working set into a resource quantity.
-func memoryUsage(memStats *statsapi.MemoryStats) *resource.Quantity {
-	if memStats == nil || memStats.WorkingSetBytes == nil {
-		return &resource.Quantity{Format: resource.BinarySI}
+// memoryUsage retains the zero fallback for ranking pods with no memory measurement.
+func memoryUsage(stats *statsapi.PodStats) *resource.Quantity {
+	if usage := memoryUsageBytes(stats.Memory, stats.Containers); usage != nil {
+		return resource.NewQuantity(int64(*usage), resource.BinarySI)
 	}
-	usage := int64(*memStats.WorkingSetBytes)
-	return resource.NewQuantity(usage, resource.BinarySI)
+	return &resource.Quantity{Format: resource.BinarySI}
 }
 
 // processUsage converts working set into a process count.
@@ -700,8 +699,8 @@ func exceedMemoryRequests(stats statsFunc) cmpFunc {
 			return cmpBool(!p1Found, !p2Found)
 		}
 
-		p1Memory := memoryUsage(p1Stats.Memory)
-		p2Memory := memoryUsage(p2Stats.Memory)
+		p1Memory := memoryUsage(&p1Stats)
+		p2Memory := memoryUsage(&p2Stats)
 		p1ExceedsRequests := p1Memory.Cmp(v1resource.GetResourceRequestQuantity(p1, v1.ResourceMemory)) == 1
 		p2ExceedsRequests := p2Memory.Cmp(v1resource.GetResourceRequestQuantity(p2, v1.ResourceMemory)) == 1
 		// prioritize evicting the pod which exceeds its requests
@@ -720,11 +719,11 @@ func memory(stats statsFunc) cmpFunc {
 		}
 
 		// adjust p1, p2 usage relative to the request (if any)
-		p1Memory := memoryUsage(p1Stats.Memory)
+		p1Memory := memoryUsage(&p1Stats)
 		p1Request := v1resource.GetResourceRequestQuantity(p1, v1.ResourceMemory)
 		p1Memory.Sub(p1Request)
 
-		p2Memory := memoryUsage(p2Stats.Memory)
+		p2Memory := memoryUsage(&p2Stats)
 		p2Request := v1resource.GetResourceRequestQuantity(p2, v1.ResourceMemory)
 		p2Memory.Sub(p2Request)
 
@@ -1255,7 +1254,7 @@ func evictionMessage(resourceToReclaim v1.ResourceName, pod *v1.Pod, stats stats
 	// Pod level resources will be included in eviction message, along container resources
 	if resourceToReclaim == v1.ResourceMemory && utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources) && pod.Spec.Resources != nil {
 		if podRequest, ok := pod.Spec.Resources.Requests[resourceToReclaim]; ok && podStats.Memory != nil {
-			podUsage := memoryUsage(podStats.Memory)
+			podUsage := memoryUsage(&podStats)
 			message += fmt.Sprintf(podMessageFmt, pod.Name, podUsage.String(), podRequest.String(), resourceToReclaim)
 
 			annotations[OffendingPodKey] = pod.Name
@@ -1284,8 +1283,8 @@ func evictionMessage(resourceToReclaim v1.ResourceName, pod *v1.Pod, stats stats
 						usage = resource.NewQuantity(int64(*containerStats.Rootfs.UsedBytes+*containerStats.Logs.UsedBytes), resource.BinarySI)
 					}
 				case v1.ResourceMemory:
-					if containerStats.Memory != nil && containerStats.Memory.WorkingSetBytes != nil {
-						usage = resource.NewQuantity(int64(*containerStats.Memory.WorkingSetBytes), resource.BinarySI)
+					if bytes := memoryUsageBytes(containerStats.Memory, nil); bytes != nil {
+						usage = resource.NewQuantity(int64(*bytes), resource.BinarySI)
 					}
 				}
 				if usage != nil && usage.Cmp(requests) > 0 {

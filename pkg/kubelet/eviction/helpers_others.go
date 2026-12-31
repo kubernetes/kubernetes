@@ -24,6 +24,13 @@ import (
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 )
 
+func memoryUsageBytes(memory *statsapi.MemoryStats, _ []statsapi.ContainerStats) *uint64 {
+	if memory == nil {
+		return nil
+	}
+	return memory.WorkingSetBytes
+}
+
 func makeMemoryAvailableSignalObservation(logger klog.Logger, summary *statsapi.Summary) *signalObservation {
 	if memory := summary.Node.Memory; memory != nil && memory.AvailableBytes != nil && memory.WorkingSetBytes != nil {
 		return &signalObservation{
