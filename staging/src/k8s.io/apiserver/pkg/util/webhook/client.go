@@ -254,7 +254,8 @@ func (cm *ClientManager) hookClientConfig(cc ClientConfig) (*rest.Config, error)
 
 	cfg := rest.CopyConfig(restConfig)
 	cfg.Host = (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
-	cfg.APIPath = u.EscapedPath()
+	// The REST client escapes APIPath when it builds the request URL, so it must not be escaped here.
+	cfg.APIPath = u.Path
 	if !isLocalHost(u) {
 		cfg.NextProtos = []string{"http/1.1"}
 	}
