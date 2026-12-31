@@ -330,3 +330,41 @@ func TestInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestNewEffectiveVersionClampsMinCompatibilityVersion(t *testing.T) {
+	tests := []struct {
+		name                          string
+		binaryVersion                 string
+		emulationVersionFloor         string
+		minCompatibilityVersionFloor  string
+		expectMinCompatibilityVersion string
+	}{
+		{
+			name:                          "defaults to binary minor - 1 when above floor",
+			binaryVersion:                 "v1.34",
+			emulationVersionFloor:         "v1.31",
+			minCompatibilityVersionFloor:  "v1.31",
+			expectMinCompatibilityVersion: "v1.33",
+		},
+		{
+			name:                          "clamps to floor when binary minor - 1 is below floor",
+			binaryVersion:                 "v1.31",
+			emulationVersionFloor:         "v1.31",
+			minCompatibilityVersionFloor:  "v1.31",
+			expectMinCompatibilityVersion: "v1.31",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			effective := NewEffectiveVersionFromString(test.binaryVersion, test.emulationVersionFloor, test.minCompatibilityVersionFloor)
+			if errs := effective.Validate(); len(errs) > 0 {
+				t.Fatalf("expected no Validate errors, got %+v", errs)
+			}
+			want := version.MustParseGeneric(test.expectMinCompatibilityVersion)
+			if !effective.MinCompatibilityVersion().EqualTo(want) {
+				t.Errorf("expected minCompatibilityVersion %s, got %s", want.String(), effective.MinCompatibilityVersion().String())
+			}
+		})
+	}
+}

@@ -208,11 +208,9 @@ func NewEffectiveVersion(binaryVersion *version.Version, useDefaultBuildBinaryVe
 		emulationVersionFloor:        emulationVersionFloor,
 		minCompatibilityVersionFloor: minCompatibilityVersionFloor,
 	}
-	compatVersion := binaryVersion.SubtractMinor(1)
 	effective.binaryVersion.Store(binaryVersion)
 	effective.useDefaultBuildBinaryVersion.Store(useDefaultBuildBinaryVersion)
 	effective.SetEmulationVersion(binaryVersion)
-	effective.SetMinCompatibilityVersion(compatVersion)
 	return effective
 }
 
