@@ -2297,6 +2297,59 @@ func TestSyncBatchCleanupVersions(t *testing.T) {
 	}
 }
 
+func TestSyncBatchDoesNotModifyGetPodStatusResult(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		synced bool // the latest status was already sent, so only a reconcile sends it again
+		all    bool
+	}{
+		{name: "new status", all: false},
+		{name: "needs update", all: true},
+		{name: "needs reconcile", all: true, synced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+
+			pod := getTestPod()
+			client := fake.NewClientset(pod)
+			syncer := newTestManager(client)
+
+			syncer.SetPodStatus(logger, pod, v1.PodStatus{
+				Phase: v1.PodFailed,
+				Conditions: []v1.PodCondition{{
+					Type:   v1.DisruptionTarget,
+					Status: v1.ConditionTrue,
+				}},
+			})
+
+			if tc.synced {
+				require.Equal(t, 1, syncer.syncBatch(ctx, false))
+			}
+			require.Equal(t, !tc.synced, syncer.needsUpdate(logger, pod.UID, syncer.podStatuses[pod.UID]))
+
+			// Read status and make a copy to compare to after update
+			status, ok := syncer.GetPodStatus(pod.UID)
+			require.True(t, ok)
+			expected := status.DeepCopy()
+
+			updatedPod := pod.DeepCopy()
+			updatedPod.Status = v1.PodStatus{
+				Phase: v1.PodRunning,
+				Conditions: []v1.PodCondition{{
+					Type:               v1.DisruptionTarget,
+					Status:             v1.ConditionTrue,
+					LastTransitionTime: metav1.NewTime(time.Now().Add(time.Minute)),
+				}},
+			}
+			_, err := client.CoreV1().Pods(updatedPod.Namespace).UpdateStatus(ctx, updatedPod, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			require.Equal(t, 1, syncer.syncBatch(ctx, tc.all))
+			require.Equal(t, *expected, status, "syncBatch must not change GetPodStatus result")
+		})
+	}
+}
+
 func TestReconcilePodStatus(t *testing.T) {
 	logger, ctx := ktesting.NewTestContext(t)
 	testPod := getTestPod()
