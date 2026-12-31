@@ -330,15 +330,19 @@ func (o *DrainCmdOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args [
 
 // RunDrain runs the 'drain' command
 func (o *DrainCmdOptions) RunDrain(ctx context.Context) error {
-	if err := o.RunCordonOrUncordon(ctx, true); err != nil {
-		return err
-	}
-
 	drainedNodes := sets.New[string]()
 	var fatal []error
 
 	remainingNodes := []string{}
 	for _, info := range o.nodeInfos {
+		// Cordon each node before draining it: a node that fails to cordon
+		// must not be drained, but must not stop the remaining nodes either.
+		if err := o.cordonOrUncordonNode(ctx, info, true); err != nil {
+			fatal = append(fatal, err)
+			remainingNodes = append(remainingNodes, info.Name)
+			continue
+		}
+
 		if err := o.runDrainWithSignalHandler(ctx, info); err == nil {
 			drainedNodes.Insert(info.Name)
 
@@ -421,65 +425,76 @@ func (o *DrainCmdOptions) runDrainWithSignalHandler(ctx context.Context, nodeInf
 }
 
 // RunCordonOrUncordon runs either Cordon or Uncordon.  The desired value for
-// "Unschedulable" is passed as the first arg.
+// "Unschedulable" is passed as the first arg.  All nodes are attempted even
+// when some fail; the failures are returned as an aggregate error.
 func (o *DrainCmdOptions) RunCordonOrUncordon(ctx context.Context, desired bool) error {
+	var errs []error
+	for _, nodeInfo := range o.nodeInfos {
+		if err := o.cordonOrUncordonNode(ctx, nodeInfo, desired); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return utilerrors.NewAggregate(errs)
+}
+
+// cordonOrUncordonNode cordons or uncordons a single node, printing errors as
+// they occur and returning them to the caller.
+func (o *DrainCmdOptions) cordonOrUncordonNode(ctx context.Context, nodeInfo *resource.Info, desired bool) error {
 	cordonOrUncordon := "cordon"
 	if !desired {
 		cordonOrUncordon = "un" + cordonOrUncordon
 	}
 
-	for _, nodeInfo := range o.nodeInfos {
-		printError := func(err error) {
-			fmt.Fprintf(o.ErrOut, "error: unable to %s node %q: %v\n", cordonOrUncordon, nodeInfo.Name, err)
+	printError := func(err error) {
+		fmt.Fprintf(o.ErrOut, "error: unable to %s node %q: %v\n", cordonOrUncordon, nodeInfo.Name, err)
+	}
+
+	gvk := nodeInfo.ResourceMapping().GroupVersionKind
+	if gvk.Kind == "Node" {
+		c, err := drain.NewCordonHelperFromRuntimeObject(nodeInfo.Object, scheme.Scheme, gvk)
+		if err != nil {
+			printError(err)
+			return err
 		}
 
-		gvk := nodeInfo.ResourceMapping().GroupVersionKind
-		if gvk.Kind == "Node" {
-			c, err := drain.NewCordonHelperFromRuntimeObject(nodeInfo.Object, scheme.Scheme, gvk)
+		if updateRequired := c.UpdateIfRequired(desired); !updateRequired {
+			if !desired {
+				o.reportCondition(ctx, nodeInfo.Name, drain.NodeConditionUncordoned)
+			}
+			printObj, err := o.ToPrinter(already(desired))
 			if err != nil {
-				printError(err)
-				continue
+				fmt.Fprintf(o.ErrOut, "error: %v\n", err)
+				return err
 			}
-
-			if updateRequired := c.UpdateIfRequired(desired); !updateRequired {
-				if !desired {
-					o.reportCondition(ctx, nodeInfo.Name, drain.NodeConditionUncordoned)
-				}
-				printObj, err := o.ToPrinter(already(desired))
-				if err != nil {
-					fmt.Fprintf(o.ErrOut, "error: %v\n", err)
-					continue
-				}
-				printObj(nodeInfo.Object, o.Out)
-			} else {
-				if o.drainer.DryRunStrategy != cmdutil.DryRunClient {
-					err, patchErr := c.PatchOrReplaceWithContext(ctx, o.drainer.Client, o.drainer.DryRunStrategy == cmdutil.DryRunServer)
-					if patchErr != nil {
-						printError(patchErr)
-					}
-					if err != nil {
-						printError(err)
-						continue
-					}
-				}
-				if !desired {
-					o.reportCondition(ctx, nodeInfo.Name, drain.NodeConditionUncordoned)
-				}
-				printObj, err := o.ToPrinter(changed(desired))
-				if err != nil {
-					fmt.Fprintf(o.ErrOut, "%v\n", err)
-					continue
-				}
-				printObj(nodeInfo.Object, o.Out)
-			}
+			printObj(nodeInfo.Object, o.Out)
 		} else {
-			printObj, err := o.ToPrinter("skipped")
+			if o.drainer.DryRunStrategy != cmdutil.DryRunClient {
+				err, patchErr := c.PatchOrReplaceWithContext(ctx, o.drainer.Client, o.drainer.DryRunStrategy == cmdutil.DryRunServer)
+				if patchErr != nil {
+					printError(patchErr)
+				}
+				if err != nil {
+					printError(err)
+					return err
+				}
+			}
+			if !desired {
+				o.reportCondition(ctx, nodeInfo.Name, drain.NodeConditionUncordoned)
+			}
+			printObj, err := o.ToPrinter(changed(desired))
 			if err != nil {
 				fmt.Fprintf(o.ErrOut, "%v\n", err)
-				continue
+				return err
 			}
 			printObj(nodeInfo.Object, o.Out)
 		}
+	} else {
+		printObj, err := o.ToPrinter("skipped")
+		if err != nil {
+			fmt.Fprintf(o.ErrOut, "%v\n", err)
+			return err
+		}
+		printObj(nodeInfo.Object, o.Out)
 	}
 
 	return nil

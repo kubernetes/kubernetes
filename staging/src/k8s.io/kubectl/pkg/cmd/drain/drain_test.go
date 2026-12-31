@@ -1051,6 +1051,51 @@ func TestRunUncordonReportsConditionForNoOp(t *testing.T) {
 	assertRecordedConditions(t, reporter.recordedEvents(), want)
 }
 
+func TestRunCordonReturnsErrorWhenPatchFails(t *testing.T) {
+	reporter := &recordingConditionReporter{}
+	o := newConditionTestOptions(t, reporter, "node")
+	node := o.nodeInfos[0].Object.(*corev1.Node)
+	node.Spec.Unschedulable = false
+
+	o.drainer.Client.(*kubernetesfake.Clientset).PrependReactor("patch", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("nodes \"node\" is forbidden: User \"tester\" cannot patch resource \"nodes\"")
+	})
+
+	err := o.RunCordonOrUncordon(context.Background(), true)
+	if err == nil {
+		t.Fatal("RunCordonOrUncordon() error = nil, want the patch failure returned")
+	}
+	if !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("RunCordonOrUncordon() error = %v, want it to contain the patch failure", err)
+	}
+}
+
+func TestRunDrainSkipsNodeThatFailsToCordon(t *testing.T) {
+	reporter := &recordingConditionReporter{}
+	o := newConditionTestOptions(t, reporter, "node-bad", "node-good")
+	for _, info := range o.nodeInfos {
+		info.Object.(*corev1.Node).Spec.Unschedulable = false
+	}
+
+	o.drainer.Client.(*kubernetesfake.Clientset).PrependReactor("patch", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if pa, ok := action.(clienttesting.PatchAction); ok && pa.GetName() == "node-bad" {
+			return true, nil, errors.New("nodes \"node-bad\" is forbidden: User \"tester\" cannot patch resource \"nodes\"")
+		}
+		return false, nil, nil
+	})
+
+	err := o.RunDrain(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("RunDrain() error = %v, want the cordon failure for node-bad", err)
+	}
+	// node-good must still be drained; node-bad must never start draining.
+	want := []recordedCondition{
+		{node: "node-good", event: drain.NodeConditionDrainStarted},
+		{node: "node-good", event: drain.NodeConditionDrainCompleted},
+	}
+	assertRecordedConditions(t, reporter.recordedEvents(), want)
+}
+
 func newConditionTestOptions(t *testing.T, reporter drain.ConditionReporter, nodeNames ...string) *DrainCmdOptions {
 	t.Helper()
 	objects := make([]runtime.Object, 0, len(nodeNames))
