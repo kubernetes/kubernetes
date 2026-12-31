@@ -197,7 +197,14 @@ func UpdateStoreStats(groupResource schema.GroupResource, stats storage.Stats, e
 	objectCounts.WithLabelValues(groupResource.String()).Set(float64(stats.ObjectCount))
 	newObjectCounts.set(groupResource, stats.ObjectCount)
 	if utilfeature.DefaultFeatureGate.Enabled(features.SizeBasedListCostEstimate) {
-		if stats.ObjectCount == 0 || stats.EstimatedAverageObjectSizeBytes > 0 {
+		switch {
+		case !stats.SizeEstimationEnabled:
+			// The storage has no size estimator for this resource, for example a
+			// resource without a watch cache such as events. The poll cannot
+			// produce a size, so drop the sample instead of keeping a value and
+			// a timestamp from an earlier poll that would never advance.
+			resourceSizeEstimate.delete(groupResource)
+		case stats.ObjectCount == 0 || stats.EstimatedAverageObjectSizeBytes > 0:
 			resourceSizeEstimate.set(groupResource, stats.EstimatedAverageObjectSizeBytes*stats.ObjectCount)
 		}
 	}

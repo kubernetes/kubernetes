@@ -84,7 +84,8 @@ func (sc *resourceSizeEstimator) Stats(ctx context.Context) (storage.Stats, erro
 		return storage.Stats{}, err
 	}
 	stats := storage.Stats{
-		ObjectCount: int64(len(keys)),
+		ObjectCount:           int64(len(keys)),
+		SizeEstimationEnabled: true,
 	}
 	sc.keysLock.Lock()
 	defer sc.keysLock.Unlock()

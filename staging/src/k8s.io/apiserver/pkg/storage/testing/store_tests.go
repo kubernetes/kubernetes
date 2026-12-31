@@ -4821,6 +4821,7 @@ func assertStats(t *testing.T, store storage.Interface, sizeEnabled bool, expect
 		t.Fatalf("store.Stats failed: %v", err)
 	}
 
+	expectStats.SizeEstimationEnabled = sizeEnabled
 	if !sizeEnabled {
 		expectStats.EstimatedAverageObjectSizeBytes = 0
 	}

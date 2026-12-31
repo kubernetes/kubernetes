@@ -380,7 +380,7 @@ apiserver_storage_objects{resource="bar.foo"} 10
 		{
 			desc:     "successful object count and size",
 			resource: schema.GroupResource{Group: "foo", Resource: "bar"},
-			stats:    storage.Stats{ObjectCount: 10, EstimatedAverageObjectSizeBytes: 10},
+			stats:    storage.Stats{ObjectCount: 10, EstimatedAverageObjectSizeBytes: 10, SizeEstimationEnabled: true},
 			want: `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
 # TYPE apiserver_resource_objects gauge
 apiserver_resource_objects{group="foo",resource="bar"} 10 1234567890000
@@ -395,7 +395,7 @@ apiserver_storage_objects{resource="bar.foo"} 10
 		{
 			desc:     "empty object count",
 			resource: schema.GroupResource{Group: "foo", Resource: "bar"},
-			stats:    storage.Stats{ObjectCount: 0, EstimatedAverageObjectSizeBytes: 0},
+			stats:    storage.Stats{ObjectCount: 0, EstimatedAverageObjectSizeBytes: 0, SizeEstimationEnabled: true},
 			want: `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
 # TYPE apiserver_resource_objects gauge
 apiserver_resource_objects{group="foo",resource="bar"} 0 1234567890000
@@ -444,7 +444,7 @@ func TestDeleteStoreStats(t *testing.T) {
 	resourceSizeEstimate.setClock(fakeClock)
 
 	UpdateStoreStats(schema.GroupResource{Group: "foo1", Resource: "bar1"}, storage.Stats{ObjectCount: 10}, nil)
-	UpdateStoreStats(schema.GroupResource{Group: "foo2", Resource: "bar2"}, storage.Stats{ObjectCount: 20, EstimatedAverageObjectSizeBytes: 10}, nil)
+	UpdateStoreStats(schema.GroupResource{Group: "foo2", Resource: "bar2"}, storage.Stats{ObjectCount: 20, EstimatedAverageObjectSizeBytes: 10, SizeEstimationEnabled: true}, nil)
 
 	expectedMetrics := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
 # TYPE apiserver_resource_objects gauge
@@ -509,7 +509,7 @@ func TestStoreStatsPreserved(t *testing.T) {
 	resourceSizeEstimate.setClock(fakeClock)
 
 	gr := schema.GroupResource{Group: "foo", Resource: "bar"}
-	UpdateStoreStats(gr, storage.Stats{ObjectCount: 10, EstimatedAverageObjectSizeBytes: 10}, nil)
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 10, EstimatedAverageObjectSizeBytes: 10, SizeEstimationEnabled: true}, nil)
 
 	wantT1 := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
 # TYPE apiserver_resource_objects gauge
@@ -537,7 +537,7 @@ apiserver_resource_size_estimate_bytes{group="foo",resource="bar"} 100 100000000
 
 	// Successful update at t4 updates values and timestamp.
 	fakeClock.SetTime(t4)
-	UpdateStoreStats(gr, storage.Stats{ObjectCount: 20, EstimatedAverageObjectSizeBytes: 10}, nil)
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 20, EstimatedAverageObjectSizeBytes: 10, SizeEstimationEnabled: true}, nil)
 	wantT4 := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
 # TYPE apiserver_resource_objects gauge
 apiserver_resource_objects{group="foo",resource="bar"} 20 4000000000000
@@ -551,7 +551,7 @@ apiserver_resource_size_estimate_bytes{group="foo",resource="bar"} 200 400000000
 
 	// Update at t5 with ObjectCount > 0 and EstimatedAverageObjectSizeBytes == 0 updates object count but preserves previous size estimate from t4.
 	fakeClock.SetTime(t5)
-	UpdateStoreStats(gr, storage.Stats{ObjectCount: 5, EstimatedAverageObjectSizeBytes: 0}, nil)
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 5, EstimatedAverageObjectSizeBytes: 0, SizeEstimationEnabled: true}, nil)
 	wantT5 := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
 # TYPE apiserver_resource_objects gauge
 apiserver_resource_objects{group="foo",resource="bar"} 5 5000000000000
@@ -561,6 +561,74 @@ apiserver_resource_size_estimate_bytes{group="foo",resource="bar"} 200 400000000
 `
 	if err := testutil.GatherAndCompare(registry, strings.NewReader(wantT5), "apiserver_resource_objects", "apiserver_resource_size_estimate_bytes"); err != nil {
 		t.Fatalf("expected size estimate metric to retain previous value and timestamp when average size is 0: %v", err)
+	}
+}
+
+func TestUpdateStoreStatsWithoutSizeEstimator(t *testing.T) {
+	resetStoreStatsMetrics()
+	defer resetStoreStatsMetrics()
+
+	registry := metrics.NewKubeRegistry()
+	registry.CustomMustRegister(newObjectCounts)
+	registry.CustomMustRegister(resourceSizeEstimate)
+
+	t1 := time.UnixMilli(1000000000000)
+	t2 := time.UnixMilli(2000000000000)
+	t3 := time.UnixMilli(3000000000000)
+	fakeClock := testingclock.NewFakePassiveClock(t1)
+	newObjectCounts.setClock(fakeClock)
+	resourceSizeEstimate.setClock(fakeClock)
+
+	// events has no watch cache by default, so its storage has no size
+	// estimator and a poll cannot produce a size for it.
+	gr := schema.GroupResource{Resource: "events"}
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 0}, nil)
+
+	wantEmpty := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
+# TYPE apiserver_resource_objects gauge
+apiserver_resource_objects{group="",resource="events"} 0 1000000000000
+`
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(wantEmpty), "apiserver_resource_objects", "apiserver_resource_size_estimate_bytes"); err != nil {
+		t.Fatalf("expected no size estimate for a storage without a size estimator: %v", err)
+	}
+
+	// Once the resource has objects, the sample must not be left behind with
+	// the value and the timestamp of the poll that had zero objects.
+	fakeClock.SetTime(t2)
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 3}, nil)
+
+	wantObjects := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
+# TYPE apiserver_resource_objects gauge
+apiserver_resource_objects{group="",resource="events"} 3 2000000000000
+`
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(wantObjects), "apiserver_resource_objects", "apiserver_resource_size_estimate_bytes"); err != nil {
+		t.Fatalf("expected the stale size estimate to be dropped: %v", err)
+	}
+
+	// A storage that does estimate sizes reports a sample.
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 3, EstimatedAverageObjectSizeBytes: 10, SizeEstimationEnabled: true}, nil)
+
+	wantEstimate := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
+# TYPE apiserver_resource_objects gauge
+apiserver_resource_objects{group="",resource="events"} 3 2000000000000
+# HELP apiserver_resource_size_estimate_bytes [BETA] Estimated size of stored objects in database. Estimate is based on sum of last observed sizes of serialized objects.
+# TYPE apiserver_resource_size_estimate_bytes gauge
+apiserver_resource_size_estimate_bytes{group="",resource="events"} 30 2000000000000
+`
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(wantEstimate), "apiserver_resource_objects", "apiserver_resource_size_estimate_bytes"); err != nil {
+		t.Fatalf("expected a size estimate from a storage that estimates sizes: %v", err)
+	}
+
+	// A poll that cannot estimate sizes drops the sample instead of keeping it.
+	fakeClock.SetTime(t3)
+	UpdateStoreStats(gr, storage.Stats{ObjectCount: 3}, nil)
+
+	wantDropped := `# HELP apiserver_resource_objects [ALPHA] Number of stored objects at the time of last check split by kind.
+# TYPE apiserver_resource_objects gauge
+apiserver_resource_objects{group="",resource="events"} 3 3000000000000
+`
+	if err := testutil.GatherAndCompare(registry, strings.NewReader(wantDropped), "apiserver_resource_objects", "apiserver_resource_size_estimate_bytes"); err != nil {
+		t.Fatalf("expected the size estimate to be dropped when the storage stops estimating sizes: %v", err)
 	}
 }
 
