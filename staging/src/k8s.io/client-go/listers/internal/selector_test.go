@@ -97,6 +97,10 @@ func TestLabelSelectorMatches(t *testing.T) {
 			if ref := err == nil && s.Matches(refLabels); ref != tc.want {
 				t.Errorf("LabelSelectorAsSelector().Matches() = %v, want %v", ref, tc.want)
 			}
+			refNonEmpty := err == nil && !s.Empty() && s.Matches(refLabels)
+			if got := NonEmptyLabelSelectorMatches(tc.selector, tc.labels); got != refNonEmpty {
+				t.Errorf("NonEmptyLabelSelectorMatches() = %v, want %v", got, refNonEmpty)
+			}
 		})
 	}
 }
@@ -126,4 +130,16 @@ func TestLabelSelectorMatchesZeroAllocReject(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("NonEmptyLabelSelectorMatches/empty", func(t *testing.T) {
+		empty := &metav1.LabelSelector{}
+		allocs := testing.AllocsPerRun(100, func() {
+			if NonEmptyLabelSelectorMatches(empty, ls) {
+				t.Fatal("expected empty selector not to match")
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("got %v allocs/run, want 0", allocs)
+		}
+	})
 }

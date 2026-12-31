@@ -72,3 +72,14 @@ func LabelSelectorMatches(ps *metav1.LabelSelector, ls labels.Labels) bool {
 	s, err := metav1.LabelSelectorAsSelector(ps)
 	return err == nil && s.Matches(ls)
 }
+
+// NonEmptyLabelSelectorMatches reports whether ps is non-empty and matches ls.
+// The result is the same as converting ps with metav1.LabelSelectorAsSelector
+// and checking !s.Empty() && s.Matches(ls): a nil, empty, or invalid selector
+// matches nothing.
+func NonEmptyLabelSelectorMatches(ps *metav1.LabelSelector, ls labels.Labels) bool {
+	if ps == nil || (len(ps.MatchLabels) == 0 && len(ps.MatchExpressions) == 0) {
+		return false
+	}
+	return LabelSelectorMatches(ps, ls)
+}

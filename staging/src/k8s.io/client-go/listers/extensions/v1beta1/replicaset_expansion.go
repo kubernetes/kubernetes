@@ -21,8 +21,8 @@ import (
 
 	"k8s.io/api/core/v1"
 	extensions "k8s.io/api/extensions/v1beta1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/listers/internal"
 )
 
 // ReplicaSetListerExpansion allows custom methods to be added to
@@ -48,19 +48,14 @@ func (s *replicaSetLister) GetPodReplicaSets(pod *v1.Pod) ([]*extensions.Replica
 		return nil, err
 	}
 
+	var podLabels labels.Labels = labels.Set(pod.Labels)
 	var rss []*extensions.ReplicaSet
 	for _, rs := range list {
 		if rs.Namespace != pod.Namespace {
 			continue
 		}
-		selector, err := metav1.LabelSelectorAsSelector(rs.Spec.Selector)
-		if err != nil {
-			// This object has an invalid selector, it does not match the pod
-			continue
-		}
-
 		// If a ReplicaSet with a nil or empty selector creeps in, it should match nothing, not everything.
-		if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+		if !internal.NonEmptyLabelSelectorMatches(rs.Spec.Selector, podLabels) {
 			continue
 		}
 		rss = append(rss, rs)

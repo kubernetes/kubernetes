@@ -21,8 +21,8 @@ import (
 
 	apps "k8s.io/api/apps/v1beta1"
 	"k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/listers/internal"
 )
 
 // StatefulSetListerExpansion allows custom methods to be added to
@@ -39,7 +39,6 @@ type StatefulSetNamespaceListerExpansion interface{}
 // Only the one specified in the Pod's ControllerRef will actually manage it.
 // Returns an error only if no matching StatefulSets are found.
 func (s *statefulSetLister) GetPodStatefulSets(pod *v1.Pod) ([]*apps.StatefulSet, error) {
-	var selector labels.Selector
 	var ps *apps.StatefulSet
 
 	if len(pod.Labels) == 0 {
@@ -51,20 +50,15 @@ func (s *statefulSetLister) GetPodStatefulSets(pod *v1.Pod) ([]*apps.StatefulSet
 		return nil, err
 	}
 
+	var podLabels labels.Labels = labels.Set(pod.Labels)
 	var psList []*apps.StatefulSet
 	for i := range list {
 		ps = list[i]
 		if ps.Namespace != pod.Namespace {
 			continue
 		}
-		selector, err = metav1.LabelSelectorAsSelector(ps.Spec.Selector)
-		if err != nil {
-			// This object has an invalid selector, it does not match the pod
-			continue
-		}
-
 		// If a StatefulSet with a nil or empty selector creeps in, it should match nothing, not everything.
-		if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+		if !internal.NonEmptyLabelSelectorMatches(ps.Spec.Selector, podLabels) {
 			continue
 		}
 		psList = append(psList, ps)

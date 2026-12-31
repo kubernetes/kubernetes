@@ -22,8 +22,8 @@ import (
 	apps "k8s.io/api/apps/v1beta1"
 	"k8s.io/api/core/v1"
 	"k8s.io/api/extensions/v1beta1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/listers/internal"
 )
 
 // DaemonSetListerExpansion allows custom methods to be added to
@@ -41,7 +41,6 @@ type DaemonSetNamespaceListerExpansion interface{}
 // Only the one specified in the Pod's ControllerRef will actually manage it.
 // Returns an error only if no matching DaemonSets are found.
 func (s *daemonSetLister) GetPodDaemonSets(pod *v1.Pod) ([]*v1beta1.DaemonSet, error) {
-	var selector labels.Selector
 	var daemonSet *v1beta1.DaemonSet
 
 	if len(pod.Labels) == 0 {
@@ -53,20 +52,15 @@ func (s *daemonSetLister) GetPodDaemonSets(pod *v1.Pod) ([]*v1beta1.DaemonSet, e
 		return nil, err
 	}
 
+	var podLabels labels.Labels = labels.Set(pod.Labels)
 	var daemonSets []*v1beta1.DaemonSet
 	for i := range list {
 		daemonSet = list[i]
 		if daemonSet.Namespace != pod.Namespace {
 			continue
 		}
-		selector, err = metav1.LabelSelectorAsSelector(daemonSet.Spec.Selector)
-		if err != nil {
-			// This object has an invalid selector, it does not match the pod
-			continue
-		}
-
 		// If a daemonSet with a nil or empty selector creeps in, it should match nothing, not everything.
-		if selector.Empty() || !selector.Matches(labels.Set(pod.Labels)) {
+		if !internal.NonEmptyLabelSelectorMatches(daemonSet.Spec.Selector, podLabels) {
 			continue
 		}
 		daemonSets = append(daemonSets, daemonSet)
@@ -93,15 +87,11 @@ func (s *daemonSetLister) GetHistoryDaemonSets(history *apps.ControllerRevision)
 		return nil, err
 	}
 
+	var historyLabels labels.Labels = labels.Set(history.Labels)
 	var daemonSets []*v1beta1.DaemonSet
 	for _, ds := range list {
-		selector, err := metav1.LabelSelectorAsSelector(ds.Spec.Selector)
-		if err != nil {
-			// This object has an invalid selector, it does not match the history object
-			continue
-		}
 		// If a DaemonSet with a nil or empty selector creeps in, it should match nothing, not everything.
-		if selector.Empty() || !selector.Matches(labels.Set(history.Labels)) {
+		if !internal.NonEmptyLabelSelectorMatches(ds.Spec.Selector, historyLabels) {
 			continue
 		}
 		daemonSets = append(daemonSets, ds)
