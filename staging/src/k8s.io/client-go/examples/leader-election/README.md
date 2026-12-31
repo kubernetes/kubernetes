@@ -19,4 +19,23 @@ go run main.go -kubeconfig=/path/to/kubeconfig -logtostderr=true -lease-lock-nam
 
 > You can ignore the `-kubeconfig` flag if you are running these commands in the Kubernetes cluster.
 
-Now kill the existing leader. You will see from the terminal outputs that one of the remaining two processes will be elected as the new leader.
+## Observe a leadership change
+
+In a fourth terminal, watch the Lease shared by all three processes. The
+holder identity matches the `-id` of the current leader.
+
+```sh
+kubectl --kubeconfig=/path/to/kubeconfig -n default get lease example --watch \
+  -o custom-columns='HOLDER:.spec.holderIdentity,TRANSITIONS:.spec.leaseTransitions'
+```
+
+Stop the process whose ID matches the holder. Watch for a different ID and
+an increase in the transition count. If the leader exits without releasing
+the Lease, the other candidates must wait for it to expire.
+
+Stop the remaining processes and the watch. If you created the Lease for
+this example, delete it after all candidates have stopped.
+
+```sh
+kubectl --kubeconfig=/path/to/kubeconfig -n default delete lease example
+```
