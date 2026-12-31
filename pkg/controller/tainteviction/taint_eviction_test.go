@@ -1049,3 +1049,70 @@ func TestPodDeletionsLatencyObservedInSeconds(t *testing.T) {
 		t.Errorf("observed latency = %v seconds, want between %v and %v", observed, elapsed.Seconds(), elapsed.Seconds()+1)
 	}
 }
+
+func TestDeletePodHandlerPodNotFound(t *testing.T) {
+	fakeClientset := fake.NewSimpleClientset()
+	handler := deletePodHandler(fakeClientset, nil, "taint-eviction-controller")
+	if err := handler(context.Background(), time.Now(), NewWorkArgs("pod1", "default")); err != nil {
+		t.Errorf("expected no error for an already deleted pod, got %v", err)
+	}
+	if got := len(fakeClientset.Actions()); got != 1 {
+		t.Errorf("expected a single get without retries, got %d actions: %v", got, fakeClientset.Actions())
+	}
+}
+
+func TestPodDeletionTimestampCancelsEviction(t *testing.T) {
+	pod := addToleration(testutil.NewPod("pod", "node"), 1, 300)
+	terminating := pod.DeepCopy()
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	tc, pods, nodes := setupNewController(t.Context(), fake.NewSimpleClientset(terminating))
+	defer tc.taintEvictionQueue.CancelAndWait()
+	node := testutil.NewNode("node")
+	node.Spec.Taints = []corev1.Taint{createNoExecuteTaint(1)}
+	if err := nodes.Add(node); err != nil {
+		t.Fatal(err)
+	}
+	tc.taintedNodes[node.Name] = node.Spec.Taints
+	tc.processPodOnNode(t.Context(), types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, node.Name, pod.Spec.Tolerations, node.Spec.Taints, time.Now())
+	key := types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}.String()
+	if tc.taintEvictionQueue.GetWorkerUnsafe(key) == nil {
+		t.Fatal("expected a scheduled eviction")
+	}
+
+	if err := pods.Add(terminating); err != nil {
+		t.Fatal(err)
+	}
+	tc.PodUpdated(pod, terminating)
+	if got := tc.podUpdateQueue.Len(); got != 0 {
+		t.Fatalf("expected deletion timestamp update to be ignored, got %d queued pod updates", got)
+	}
+	if tc.taintEvictionQueue.GetWorkerUnsafe(key) == nil {
+		t.Fatal("expected eviction to remain scheduled after deletion timestamp update")
+	}
+
+	updated := terminating.DeepCopy()
+	updated.Spec.Tolerations = append(updated.Spec.Tolerations, corev1.Toleration{Key: "additional", Operator: corev1.TolerationOpExists})
+	if err := pods.Update(updated); err != nil {
+		t.Fatal(err)
+	}
+	tc.PodUpdated(terminating, updated)
+	processNextPodUpdate(t, tc)
+	if tc.taintEvictionQueue.GetWorkerUnsafe(key) != nil {
+		t.Error("eviction still scheduled after tolerations changed on a terminating pod")
+	}
+	tc.handleNodeUpdate(t.Context(), nodeUpdateItem{nodeName: node.Name})
+	if tc.taintEvictionQueue.GetWorkerUnsafe(key) != nil {
+		t.Error("node update rescheduled eviction of a terminating pod")
+	}
+}
+
+func processNextPodUpdate(t *testing.T, tc *Controller) {
+	t.Helper()
+	if tc.podUpdateQueue.Len() == 0 {
+		t.Fatal("expected a queued pod update")
+	}
+	item, _ := tc.podUpdateQueue.Get()
+	defer tc.podUpdateQueue.Done(item)
+	tc.handlePodUpdate(t.Context(), item)
+}
