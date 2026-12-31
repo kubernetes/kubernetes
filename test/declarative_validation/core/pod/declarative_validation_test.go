@@ -487,6 +487,55 @@ func makePodVolumeHealthConditions(count int) []api.VolumeHealthCondition {
 	return conditions
 }
 
+func TestDeclarativeValidateStatusUpdateObservedGeneration(t *testing.T) {
+	for _, apiVersion := range apiVersions {
+		ctx := genericapirequest.WithRequestInfo(genericapirequest.NewDefaultContext(), &genericapirequest.RequestInfo{
+			APIPrefix:         "api",
+			APIGroup:          "",
+			APIVersion:        apiVersion,
+			Resource:          "pods",
+			Subresource:       "status",
+			Name:              "foo",
+			IsResourceRequest: true,
+			Verb:              "update",
+		})
+		observedGenerationPath := field.NewPath("status", "observedGeneration")
+		// The old and new values must differ, because declarative validation
+		// does not revalidate unchanged data.
+		tests := map[string]struct {
+			oldGeneration int64
+			newGeneration int64
+			expectedErrs  field.ErrorList
+		}{
+			"observedGeneration positive": {
+				oldGeneration: 0,
+				newGeneration: 3,
+			},
+			"observedGeneration reset to zero": {
+				oldGeneration: 5,
+				newGeneration: 0,
+			},
+			"observedGeneration negative": {
+				oldGeneration: 0,
+				newGeneration: -1,
+				expectedErrs: field.ErrorList{
+					field.Invalid(observedGenerationPath, int64(-1), "").WithOrigin("minimum").MarkAlpha(),
+				},
+			},
+		}
+		for name, tc := range tests {
+			t.Run(apiVersion+"/"+name, func(t *testing.T) {
+				oldObj := podtest.MakePod("foo")
+				oldObj.ResourceVersion = "1"
+				oldObj.Status.ObservedGeneration = tc.oldGeneration
+				updateObj := oldObj.DeepCopy()
+				updateObj.Status.ObservedGeneration = tc.newGeneration
+				apitesting.VerifyUpdateValidationEquivalence(t, ctx, updateObj, oldObj, registry.StatusStrategy, tc.expectedErrs, apitesting.WithSubResources("status"))
+			})
+		}
+	}
+}
+
 func makePodWithExtraNodeAllocatableResources(entries []api.ExtraNodeAllocatableResource) *api.Pod {
 	pod := podtest.MakePod("foo")
 	pod.Status.ExtraNodeAllocatableResources = entries
