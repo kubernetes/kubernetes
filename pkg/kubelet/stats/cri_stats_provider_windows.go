@@ -19,7 +19,9 @@ limitations under the License.
 package stats
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Microsoft/hnslib"
@@ -27,6 +29,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
@@ -59,23 +62,44 @@ func (p *criStatsProvider) listContainerNetworkStats(logger klog.Logger) (map[st
 		return nil, err
 	}
 
+	// hnslib.HNSEndpoint provides no authoritative default-interface metadata,
+	// so sort endpoints by Name then Id for deterministic InterfaceStats
+	// selection and Interfaces ordering regardless of HNS enumeration order.
+	sortedEndpoints := slices.Clone(endpoints)
+	slices.SortFunc(sortedEndpoints, func(a, b hnslib.HNSEndpoint) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Id, b.Id))
+	})
+
 	networkStats := make(map[string]*statsapi.NetworkStats)
-	for _, endpoint := range endpoints {
+	seenInterfaces := make(map[string]sets.Set[string])
+	for _, endpoint := range sortedEndpoints {
+		if len(endpoint.SharedContainers) == 0 {
+			continue
+		}
 		endpointStats, err := networkStatsProvider.GetHNSEndpointStats(endpoint.Id)
 		if err != nil {
 			logger.V(2).Info("Failed to fetch statistics for endpoint, continue to get stats for other endpoints", "endpointId", endpoint.Id, "containers", endpoint.SharedContainers)
 			continue
 		}
+		if endpointStats == nil {
+			continue
+		}
 
-		// only add the interface for each container if not already in the list
+		// Deduplicate interfaces per container across all recorded interfaces
+		// without overwriting previously collected entries.
 		for _, cId := range endpoint.SharedContainers {
 			networkStat, found := networkStats[cId]
-			if found && networkStat.Name != endpoint.Name {
-				iStat := hcsStatToInterfaceStat(endpointStats, endpoint.Name)
-				networkStat.Interfaces = append(networkStat.Interfaces, iStat)
+			if !found {
+				networkStats[cId] = hcsStatsToNetworkStats(p.clock.Now(), endpointStats, endpoint.Name)
+				seenInterfaces[cId] = sets.New(endpoint.Name)
 				continue
 			}
-			networkStats[cId] = hcsStatsToNetworkStats(p.clock.Now(), endpointStats, endpoint.Name)
+			if seenInterfaces[cId].Has(endpoint.Name) {
+				continue
+			}
+			seenInterfaces[cId].Insert(endpoint.Name)
+			iStat := hcsStatToInterfaceStat(endpointStats, endpoint.Name)
+			networkStat.Interfaces = append(networkStat.Interfaces, iStat)
 		}
 	}
 
@@ -190,7 +214,7 @@ func (p *criStatsProvider) makeWinContainerStats(
 	return result, nil
 }
 
-// hcsStatsToNetworkStats converts hnslib.Statistics.Network to statsapi.NetworkStats
+// hcsStatsToNetworkStats converts hnslib.HNSEndpointStats to statsapi.NetworkStats.
 func hcsStatsToNetworkStats(timestamp time.Time, hcsStats *hnslib.HNSEndpointStats, endpointName string) *statsapi.NetworkStats {
 	result := &statsapi.NetworkStats{
 		Time:       metav1.NewTime(timestamp),
@@ -199,7 +223,8 @@ func hcsStatsToNetworkStats(timestamp time.Time, hcsStats *hnslib.HNSEndpointSta
 
 	iStat := hcsStatToInterfaceStat(hcsStats, endpointName)
 
-	// TODO: add support of multiple interfaces for getting default interface.
+	// hnslib.HNSEndpoint has no default-interface indicator; callers sort
+	// endpoints deterministically so the first recorded interface is stable.
 	result.Interfaces = append(result.Interfaces, iStat)
 	result.InterfaceStats = iStat
 
