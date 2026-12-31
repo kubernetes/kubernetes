@@ -476,17 +476,13 @@ func (tc *Controller) processPodOnNode(
 		return
 	}
 
-	startTime := now
-	triggerTime := startTime.Add(minTolerationTime)
+	triggerTime := now.Add(minTolerationTime)
 	scheduledEviction := tc.taintEvictionQueue.GetWorkerUnsafe(podNamespacedName.String())
-	if scheduledEviction != nil {
-		startTime = scheduledEviction.CreatedAt
-		if startTime.Add(minTolerationTime).Before(triggerTime) {
-			return
-		}
-		tc.cancelWorkWithEvent(logger, podNamespacedName)
+	if scheduledEviction != nil && !triggerTime.Before(scheduledEviction.FireAt) {
+		// A scheduled eviction can be brought forward, but never postponed.
+		return
 	}
-	tc.taintEvictionQueue.AddWork(ctx, NewWorkArgs(podNamespacedName.Name, podNamespacedName.Namespace), startTime, triggerTime)
+	tc.taintEvictionQueue.UpdateWork(ctx, NewWorkArgs(podNamespacedName.Name, podNamespacedName.Namespace), now, triggerTime)
 }
 
 func (tc *Controller) handlePodUpdate(ctx context.Context, podUpdate podUpdateItem) {

@@ -1049,3 +1049,77 @@ func TestPodDeletionsLatencyObservedInSeconds(t *testing.T) {
 		t.Errorf("observed latency = %v seconds, want between %v and %v", observed, elapsed.Seconds(), elapsed.Seconds()+1)
 	}
 }
+
+func TestScheduledEvictionIsOnlyBroughtForward(t *testing.T) {
+	taint1 := createNoExecuteTaint(1)
+	taint2 := createNoExecuteTaint(2)
+
+	testCases := []struct {
+		description string
+		// seconds that the pod tolerates taint1 and taint2, before and after the update
+		oldSeconds, newSeconds [2]int64
+		oldTaints, newTaints   []corev1.Taint
+		// wantFireAfter is counted from the first schedule. The update comes 1s later.
+		wantFireAfter time.Duration
+	}{
+		{
+			description:   "added taint with shorter toleration",
+			oldSeconds:    [2]int64{300, 10},
+			newSeconds:    [2]int64{300, 10},
+			oldTaints:     []corev1.Taint{taint1},
+			newTaints:     []corev1.Taint{taint1, taint2},
+			wantFireAfter: 11 * time.Second,
+		},
+		{
+			description:   "added taint with longer toleration",
+			oldSeconds:    [2]int64{10, 300},
+			newSeconds:    [2]int64{10, 300},
+			oldTaints:     []corev1.Taint{taint1},
+			newTaints:     []corev1.Taint{taint1, taint2},
+			wantFireAfter: 10 * time.Second,
+		},
+		{
+			description:   "shortened toleration",
+			oldSeconds:    [2]int64{300, 300},
+			newSeconds:    [2]int64{10, 300},
+			oldTaints:     []corev1.Taint{taint1},
+			newTaints:     []corev1.Taint{taint1},
+			wantFireAfter: 11 * time.Second,
+		},
+		{
+			description:   "lengthened toleration",
+			oldSeconds:    [2]int64{10, 300},
+			newSeconds:    [2]int64{300, 300},
+			oldTaints:     []corev1.Taint{taint1},
+			newTaints:     []corev1.Taint{taint1},
+			wantFireAfter: 10 * time.Second,
+		},
+	}
+
+	for _, item := range testCases {
+		t.Run(item.description, func(t *testing.T) {
+			ctx := t.Context()
+			controller, _, _ := setupNewController(ctx, fake.NewSimpleClientset())
+			defer controller.taintEvictionQueue.CancelAndWait()
+
+			tolerations := func(seconds [2]int64) []corev1.Toleration {
+				return []corev1.Toleration{
+					{Key: taint1.Key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &seconds[0]},
+					{Key: taint2.Key, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &seconds[1]},
+				}
+			}
+			pod := types.NamespacedName{Namespace: "default", Name: "pod1"}
+			start := time.Now()
+			controller.processPodOnNode(ctx, pod, "node1", tolerations(item.oldSeconds), item.oldTaints, start)
+			controller.processPodOnNode(ctx, pod, "node1", tolerations(item.newSeconds), item.newTaints, start.Add(time.Second))
+
+			worker := controller.taintEvictionQueue.GetWorkerUnsafe(pod.String())
+			if worker == nil {
+				t.Fatal("eviction is not scheduled")
+			}
+			if got := worker.FireAt.Sub(start); got != item.wantFireAfter {
+				t.Errorf("eviction fires after %s, want %s", got, item.wantFireAfter)
+			}
+		})
+	}
+}
