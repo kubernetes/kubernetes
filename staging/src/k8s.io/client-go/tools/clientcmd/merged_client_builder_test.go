@@ -18,7 +18,9 @@ package clientcmd
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
+	"time"
 
 	restclient "k8s.io/client-go/rest"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -58,6 +60,145 @@ type testICC struct {
 func (icc *testICC) Possible() bool {
 	icc.called = true
 	return icc.possible
+}
+
+type testInClusterConfig struct {
+	*inClusterClientConfig
+	possible bool
+	checked  bool
+}
+
+func (c *testInClusterConfig) Possible() bool {
+	c.checked = true
+	return c.possible
+}
+
+func TestInClusterConfigWithRequestOverrides(t *testing.T) {
+	const (
+		inClusterHost  = "https://kubernetes.default.svc"
+		explicitHost   = "https://explicit.example.com"
+		proxyURL       = "http://proxy.example.com"
+		inClusterToken = "service-account-token"
+	)
+	kubeconfig := createValidTestConfig()
+	path := filepath.Join(t.TempDir(), "config")
+	if err := WriteToFile(*kubeconfig, path); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name           string
+		timeout        string
+		cluster        clientcmdapi.Cluster
+		explicitPath   string
+		outsideCluster bool
+		wantHost       string
+		wantToken      string
+		wantTimeout    time.Duration
+	}{
+		{
+			name:      "no overrides",
+			wantHost:  inClusterHost,
+			wantToken: inClusterToken,
+		},
+		{
+			name:        "request timeout",
+			timeout:     "5s",
+			wantHost:    inClusterHost,
+			wantToken:   inClusterToken,
+			wantTimeout: 5 * time.Second,
+		},
+		{
+			name:      "disable compression",
+			cluster:   clientcmdapi.Cluster{DisableCompression: true},
+			wantHost:  inClusterHost,
+			wantToken: inClusterToken,
+		},
+		{
+			name:      "proxy",
+			cluster:   clientcmdapi.Cluster{ProxyURL: proxyURL},
+			wantHost:  inClusterHost,
+			wantToken: inClusterToken,
+		},
+		{
+			name:        "combined overrides",
+			timeout:     "5s",
+			cluster:     clientcmdapi.Cluster{DisableCompression: true, ProxyURL: proxyURL},
+			wantHost:    inClusterHost,
+			wantToken:   inClusterToken,
+			wantTimeout: 5 * time.Second,
+		},
+		{
+			name:           "outside cluster retains overrides",
+			timeout:        "5s",
+			cluster:        clientcmdapi.Cluster{DisableCompression: true, ProxyURL: proxyURL},
+			outsideCluster: true,
+			wantHost:       ClusterDefaults.Server,
+			wantTimeout:    5 * time.Second,
+		},
+		{
+			name:        "explicit server takes precedence",
+			timeout:     "5s",
+			cluster:     clientcmdapi.Cluster{Server: explicitHost, DisableCompression: true, ProxyURL: proxyURL},
+			wantHost:    explicitHost,
+			wantTimeout: 5 * time.Second,
+		},
+		{
+			name:         "explicit kubeconfig with request timeout",
+			explicitPath: path,
+			timeout:      "5s",
+			wantHost:     kubeconfig.Clusters["clean"].Server,
+			wantToken:    kubeconfig.AuthInfos["clean"].Token,
+			wantTimeout:  5 * time.Second,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Keep kubectl's defaults, but never search the user's home directory.
+			rules := &ClientConfigLoadingRules{DefaultClientConfig: &DefaultClientConfig, ExplicitPath: tt.explicitPath}
+			overrides := &ConfigOverrides{
+				ClusterDefaults: ClusterDefaults,
+				ClusterInfo:     tt.cluster,
+				Timeout:         tt.timeout,
+			}
+			config := NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).(*DeferredLoadingClientConfig)
+			icc := config.icc.(*inClusterClientConfig)
+			icc.inClusterConfigProvider = func() (*restclient.Config, error) {
+				return &restclient.Config{Host: inClusterHost, BearerToken: inClusterToken}, nil
+			}
+			probe := &testInClusterConfig{inClusterClientConfig: icc, possible: !tt.outsideCluster}
+			config.icc = probe
+
+			got, err := config.ClientConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Host != tt.wantHost {
+				t.Errorf("Host = %q, want %q", got.Host, tt.wantHost)
+			}
+			if want := tt.cluster.Server == "" && tt.explicitPath == ""; probe.checked != want {
+				t.Errorf("in-cluster availability checked = %t, want %t", probe.checked, want)
+			}
+			if got.BearerToken != tt.wantToken {
+				t.Error("unexpected bearer token for selected configuration")
+			}
+			if got.Timeout != tt.wantTimeout {
+				t.Errorf("Timeout = %v, want %v", got.Timeout, tt.wantTimeout)
+			}
+			if got.DisableCompression != tt.cluster.DisableCompression {
+				t.Errorf("DisableCompression = %t, want %t", got.DisableCompression, tt.cluster.DisableCompression)
+			}
+			if tt.cluster.ProxyURL != "" {
+				if got.Proxy == nil {
+					t.Fatal("missing proxy")
+				}
+				proxy, err := got.Proxy(nil)
+				if err != nil || proxy == nil || proxy.String() != tt.cluster.ProxyURL {
+					t.Errorf("proxy = %v, error = %v, want %q", proxy, err, tt.cluster.ProxyURL)
+				}
+			}
+		})
+	}
 }
 
 func TestInClusterConfig(t *testing.T) {

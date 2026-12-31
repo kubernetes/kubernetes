@@ -626,8 +626,7 @@ func (config *inClusterClientConfig) ClientConfig() (*restclient.Config, error) 
 		return nil, err
 	}
 
-	// in-cluster configs only takes a host, token, or CA file
-	// if any of them were individually provided, overwrite anything else
+	// Preserve the service account settings unless explicitly overridden.
 	if config.overrides != nil {
 		if server := config.overrides.ClusterInfo.Server; len(server) > 0 {
 			icc.Host = server
@@ -638,6 +637,25 @@ func (config *inClusterClientConfig) ClientConfig() (*restclient.Config, error) 
 		}
 		if certificateAuthorityFile := config.overrides.ClusterInfo.CertificateAuthority; len(certificateAuthorityFile) > 0 {
 			icc.TLSClientConfig.CAFile = certificateAuthorityFile
+		}
+
+		// Apply the request settings ignored by isDefaultConfigForInClusterFallback.
+		if len(config.overrides.Timeout) > 0 {
+			timeout, err := ParseTimeout(config.overrides.Timeout)
+			if err != nil {
+				return nil, err
+			}
+			icc.Timeout = timeout
+		}
+		if config.overrides.ClusterInfo.DisableCompression {
+			icc.DisableCompression = true
+		}
+		if len(config.overrides.ClusterInfo.ProxyURL) > 0 {
+			proxyURL, err := parseProxyURL(config.overrides.ClusterInfo.ProxyURL)
+			if err != nil {
+				return nil, err
+			}
+			icc.Proxy = http.ProxyURL(proxyURL)
 		}
 	}
 
