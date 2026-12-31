@@ -850,6 +850,16 @@ func TestLogComplete(t *testing.T) {
 			},
 			expected: "only a selector (-l) or a POD name is allowed",
 		},
+		{
+			name: "Two args case",
+			args: []string{"foo", "bar"},
+			opts: func(streams genericiooptions.IOStreams) *LogsOptions {
+				o := NewLogsOptions(streams)
+				o.Selector = "foo"
+				return o
+			},
+			expected: "only a selector (-l) or a POD name is allowed",
+		},
 	}
 	for _, test := range tests {
 		cmd := NewCmdLogs(f, genericiooptions.NewTestIOStreamsDiscard())
