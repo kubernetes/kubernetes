@@ -891,16 +891,24 @@ func validatePodTemplateUpdate(spec, oldSpec batch.JobSpec, fldPath *field.Path,
 	suspended := oldSpec.Suspend != nil && *oldSpec.Suspend
 	if !suspended {
 		// if the job isn't suspended, then we cannot allow any mutation of the template
-		allErrs = append(allErrs, apivalidation.ValidateImmutableField(template, oldTemplate, fldPath.Child("template"))...)
+		allErrs = append(allErrs, validateImmutableOmitValue(template, oldTemplate, fldPath.Child("template"))...)
 	} else {
 		if !opts.AllowMutablePodResources {
-			allErrs = append(allErrs, apivalidation.ValidateImmutableField(template, oldTemplate, fldPath.Child("template"))...)
+			allErrs = append(allErrs, validateImmutableOmitValue(template, oldTemplate, fldPath.Child("template"))...)
 		} else {
 			// Only allow container resource updates when AllowMutablePodResources is true
 			allErrs = append(allErrs, validatePodResourceUpdatesOnly(template.Spec, oldTemplate.Spec, fldPath.Child("template.spec"))...)
 		}
 	}
 	return allErrs
+}
+
+// validateImmutableOmitValue does not put the value in the error. A Pod template would make the message very long.
+func validateImmutableOmitValue(newVal, oldVal any, fldPath *field.Path) field.ErrorList {
+	if apiequality.Semantic.DeepEqual(newVal, oldVal) {
+		return nil
+	}
+	return field.ErrorList{field.Invalid(fldPath, field.OmitValueType{}, apimachineryapivalidation.FieldImmutableErrorMsg)}
 }
 
 // validatePodResourceUpdatesOnly will validate that only container resources are updated.
@@ -929,7 +937,7 @@ func validatePodResourceUpdatesOnly(newPod api.PodSpec, oldPod api.PodSpec, fldP
 
 	// Validate that the modified copy is identical to the new pod spec
 	// This ensures only container resources were changed
-	allErrs = append(allErrs, apivalidation.ValidateImmutableField(newPod, *oldPodCopy, fldPath)...)
+	allErrs = append(allErrs, validateImmutableOmitValue(newPod, *oldPodCopy, fldPath)...)
 
 	return allErrs
 }
