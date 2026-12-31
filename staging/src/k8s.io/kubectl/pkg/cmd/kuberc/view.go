@@ -134,9 +134,12 @@ func (o *ViewOptions) Run() error {
 		}
 
 		pref = kuberc.CreateDefaultPreference()
+		fmt.Fprintf(o.Out, "\nSkipped adding credentialPluginPolicy: DenyAll.\n")                                               //nolint:errcheck
+		fmt.Fprintf(o.Out, "See https://kubernetes.io/docs/reference/kubectl/kuberc/#suggested-defaults for more details.\n\n") //nolint:errcheck
 		if err := kuberc.SavePreference(pref, o.KubeRCFile, o.Out); err != nil {
 			return err
 		}
+
 	}
 
 	if pref.Aliases == nil {
