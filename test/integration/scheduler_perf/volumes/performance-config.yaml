@@ -46,7 +46,7 @@
       measurePods: 1000
   - name: 5000Nodes_10000Pods
     labels: [performance]
-    threshold: 790
+    threshold: "1040 +/- 3%" # covers all 10-run medians (1037-1043) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 1000
@@ -85,7 +85,7 @@
       measurePods: 1000
   - name: 5000Nodes_2000Pods
     labels: [performance]
-    threshold: 290
+    threshold: "416 +/- 3%" # covers all 10-run medians (413-419) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 1000
@@ -133,7 +133,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 100
+    threshold: "212 +/- 3%" # covers all 10-run medians (211-212) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000
@@ -179,7 +179,7 @@
       measurePods: 1000
   - name: 5000Nodes_5000Pods
     labels: [performance]
-    threshold: 100
+    threshold: "347 +/- 3.5%" # covers all 10-run medians (343-352) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000

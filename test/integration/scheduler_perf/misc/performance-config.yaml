@@ -56,7 +56,7 @@
       measurePods: 1000
   - name: 5000Nodes_10000Pods
     labels: [performance]
-    threshold: 680
+    threshold: "1103 +/- 3.1%" # covers all 10-run medians (1091-1114) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 1000
@@ -65,7 +65,7 @@
     featureGates:
       SchedulerAsyncAPICalls: false
     labels: [performance]
-    threshold: 790
+    threshold: "1007 +/- 3%" # covers all 10-run medians (1005-1008) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000
@@ -74,14 +74,14 @@
     featureGates:
       SchedulerAsyncAPICalls: true
     labels: [performance]
-    threshold: 790
+    threshold: "1003 +/- 3%" # covers all 10-run medians (998-1008) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       initPods: 5000
       measurePods: 50000
   - name: 5000Nodes_50000Pods_NodeDeclaredFeaturesDisabled
     labels: [performance]
-    threshold: 790
+    threshold: "1039 +/- 3.1%" # covers all 10-run medians (1029-1050) of the last 20 runs, plus 2% margin
     featureGates:
       NodeDeclaredFeatures: false
     params:
@@ -116,7 +116,7 @@
       measurePods: 10
   - name: 15000Nodes
     labels: [performance]
-    threshold: 1100
+    threshold: "1559 +/- 3.1%" # covers all 10-run medians (1542-1575) of the last 20 runs, plus 2% margin
     params:
       initNodes: 15000
       measurePods: 30000
@@ -154,7 +154,7 @@
       measurePods: 2000
   - name: 5000Nodes_10000Pods
     labels: [performance]
-    threshold: 710
+    threshold: "1084 +/- 3.1%" # covers all 10-run medians (1073-1095) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       measurePods: 10000
@@ -197,7 +197,7 @@
       measurePods: 10
   - name: 1Node_10000GatedPods
     labels: [performance]
-    threshold: 910
+    threshold: "1470 +/- 5.3%" # covers all 10-run medians (1423-1517) of the last 20 runs, plus 2% margin
     params:
       gatedPods: 10000
       deletingPods: 20000
@@ -240,7 +240,7 @@
       measurePods: 1000
   - name: 5000Node_5000DeletingPods
     labels: [performance]
-    threshold: 830
+    threshold: "1468 +/- 4.4%" # covers all 10-run medians (1434-1503) of the last 20 runs, plus 2% margin
     params:
       initNodes: 5000
       deletingPods: 5000
@@ -281,7 +281,7 @@
     featureGates:
       DRAExtendedResource: true
     labels: [performance]
-    threshold: 180
+    threshold: "235 +/- 3%" # covers all 10-run medians (234-235) of the last 20 runs, plus 2% margin
     params:
       nodesWithExtendedResource: 5000
       nodesWithoutExtendedResource: 0
