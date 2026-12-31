@@ -251,6 +251,7 @@ func (m *Manager) PrepareResources(ctx context.Context, pod *v1.Pod) error {
 func (m *Manager) prepareResources(ctx context.Context, pod *v1.Pod) error {
 	var err error
 	logger := klog.FromContext(ctx).WithName("dra-manager")
+	defer m.cache.startPreparing(pod.UID)()
 	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod))
 	batches := make(map[*draplugin.DRAPlugin][]*drapb.Claim)
 	resourceClaims := make(map[types.UID]*resourceapi.ResourceClaim)
@@ -659,15 +660,25 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 	logger := klog.FromContext(ctx).WithName("dra-manager")
 	batches := make(map[string][]*drapb.Claim)
 	claimNamesMap := make(map[types.UID]string)
-	for _, claimName := range claimNames {
-		// Atomically perform some operations on the claimInfo cache.
-		err := m.cache.withLock(logger, func() error {
+	// Atomically perform some operations on the claimInfo cache.
+	err := m.cache.withLock(logger, func() error {
+		// NodePrepareResources runs without the cache lock. If the driver
+		// received NodeUnprepareResources first, it would keep the
+		// prepared state and nothing would unprepare it later. This
+		// gets called again by reconcileLoop. Checking once, under the
+		// same lock as the loop, ensures that either no claim or all
+		// claims get touched.
+		if m.cache.isPreparing(podUID) {
+			return errors.New("resources are still being prepared")
+		}
+
+		for _, claimName := range claimNames {
 			// Get the claim info from the cache
 			claimInfo, exists := m.cache.get(claimName, namespace)
 
 			// Skip calling NodeUnprepareResource if claim info is not cached
 			if !exists {
-				return nil
+				continue
 			}
 
 			// Do nothing if the claimInfo doesn't reference this pod.
@@ -677,7 +688,7 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 			// nothing for us to unprepare. Without this check we could
 			// tear down a claim that is still in use by another pod.
 			if !claimInfo.hasPodReference(podUID) {
-				return nil
+				continue
 			}
 
 			// Skip calling NodeUnprepareResource if other pods are still referencing it
@@ -689,7 +700,7 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 				// is ever restarted before this checkpoint succeeds, we will
 				// simply call into this (idempotent) function again.
 				claimInfo.deletePodReference(podUID)
-				return nil
+				continue
 			}
 
 			// This claimInfo name will be used to update ClaimInfo cache
@@ -717,13 +728,12 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 				}
 				batches[driverName] = append(batches[driverName], claim)
 			}
-
-			return nil
-		})
-		if err != nil {
-			// No wrapping, this is the error above.
-			return err
 		}
+		return nil
+	})
+	if err != nil {
+		// No wrapping, this is the error above.
+		return err
 	}
 
 	// Call NodeUnprepareResources for all claims in each batch.
@@ -759,7 +769,7 @@ func (m *Manager) unprepareResources(ctx context.Context, podUID types.UID, name
 	}
 
 	// Atomically perform some operations on the claimInfo cache.
-	err := m.cache.withLock(logger, func() error {
+	err = m.cache.withLock(logger, func() error {
 		// TODO(#132978): Re-evaluate this logic to support post-mortem health updates.
 		// As of the initial implementation, we immediately delete the claim info upon
 		// unprepare. This means a late-arriving health update for a terminated pod
