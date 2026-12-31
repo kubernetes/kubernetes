@@ -1500,6 +1500,23 @@ func (dsc *DaemonSetsController) processNextNodeUpdate(ctx context.Context) bool
 	return true
 }
 
+// hasCountedDaemonPod reports whether pods include a pod of ds that a sync of ds
+// counts in its status: it is controlled by ds and is not a terminal pod that is
+// being deleted.
+func hasCountedDaemonPod(ds *apps.DaemonSet, pods []*v1.Pod) bool {
+	for _, pod := range pods {
+		controllerRef := metav1.GetControllerOf(pod)
+		if controllerRef == nil || controllerRef.UID != ds.UID {
+			continue
+		}
+		if podutil.IsPodTerminal(pod) && pod.DeletionTimestamp != nil {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (dsc *DaemonSetsController) syncNodeUpdate(ctx context.Context, nodeName string) error {
 	logger := klog.FromContext(ctx)
 
@@ -1551,7 +1568,11 @@ func (dsc *DaemonSetsController) syncNodeUpdate(ctx context.Context, nodeName st
 		// 3. (scheduled && ds.Status.NumberMisscheduled > 0): DaemonSet pod exists and misscheduled count is nonzero.
 		//    - For example: a pod was scheduled before the node became unready and tainted; after the node becomes ready and taints are removed, the pod may now be valid again.
 		//    - Need to recalculate NumberMisscheduled to ensure the DaemonSet status accurately reflects the current scheduling state.
-		if (shouldRun && !scheduled) || (!shouldContinueRunning && scheduled) || (scheduled && ds.Status.NumberMisscheduled > 0) {
+		// 4. (!shouldRun && shouldContinueRunning && the DaemonSet's status counts a pod on the node): Node no longer
+		//    meets requirements but the pod may keep running, e.g. an untolerated NoSchedule taint was added.
+		//    - Need to count the pod as misscheduled. A DaemonSet being deleted no longer updates its status.
+		if (shouldRun && !scheduled) || (!shouldContinueRunning && scheduled) || (scheduled && ds.Status.NumberMisscheduled > 0) ||
+			(!shouldRun && shouldContinueRunning && ds.DeletionTimestamp == nil && hasCountedDaemonPod(ds, daemonPods)) {
 			dsc.enqueueDaemonSet(ds)
 		}
 	}
