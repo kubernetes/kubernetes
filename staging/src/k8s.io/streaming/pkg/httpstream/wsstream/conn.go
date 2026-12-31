@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -64,6 +65,21 @@ const ChannelWebSocketProtocol = "channel.k8s.io"
 const Base64ChannelWebSocketProtocol = "base64.channel.k8s.io"
 
 const streamCloseSignal = 255
+
+// defaultKeepalivePeriod is how often the peer gets an unsolicited pong while
+// the read loop is blocked delivering a frame to a channel. The first one
+// follows between one and two periods after the delivery blocked, which has
+// to stay well below the time a peer waits for an answer to its pings. The
+// client-go remotecommand client waits 61 seconds.
+const defaultKeepalivePeriod = 5 * time.Second
+
+// pongCodec sends an empty, unsolicited pong frame. RFC 6455 section 5.5.3
+// allows those as a unidirectional heartbeat.
+var pongCodec = websocket.Codec{
+	Marshal: func(any) ([]byte, byte, error) {
+		return nil, websocket.PongFrame, nil
+	},
+}
 
 type codecType int
 
@@ -191,6 +207,10 @@ type Conn struct {
 	ready            chan struct{}
 	ws               *websocket.Conn
 	timeout          time.Duration
+	keepalivePeriod  time.Duration
+	// deliveries is incremented before and after the read loop hands a frame
+	// to a channel, so it is odd for as long as one delivery is in progress.
+	deliveries atomic.Uint64
 }
 
 // NewConn creates a WebSocket connection that supports a set of channels. Channels begin each
@@ -202,8 +222,9 @@ type Conn struct {
 // name is used if websocket.Config.Protocol is empty.
 func NewConn(protocols map[string]ChannelProtocolConfig) *Conn {
 	return &Conn{
-		ready:     make(chan struct{}),
-		protocols: protocols,
+		ready:           make(chan struct{}),
+		protocols:       protocols,
+		keepalivePeriod: defaultKeepalivePeriod,
 	}
 }
 
@@ -345,6 +366,10 @@ func (conn *Conn) handle(ws *websocket.Conn) {
 		logger = klog.FromContext(req.Context())
 	}
 
+	stopKeepalive := make(chan struct{})
+	defer close(stopKeepalive)
+	go conn.keepalive(logger, stopKeepalive)
+
 	for {
 		conn.resetTimeout()
 		var data []byte
@@ -381,9 +406,49 @@ func (conn *Conn) handle(ws *websocket.Conn) {
 			logger.V(6).Info("Frame is targeted for a reader that is not valid, possible protocol error", "channel", channel)
 			continue
 		}
-		if _, err := conn.channels[channel].DataFromSocket(data); err != nil {
+		// This blocks until the reader of the channel took the data. The
+		// keepalive goroutine speaks for the read loop in the meantime.
+		conn.deliveries.Add(1)
+		_, err := conn.channels[channel].DataFromSocket(data)
+		conn.deliveries.Add(1)
+		if err != nil {
 			logger.Error(err, "Unable to write frame", "sendLength", len(data), "channel", channel, "err", err)
 			continue
+		}
+	}
+}
+
+// keepalive sends an unsolicited pong to the peer for every period which the
+// read loop spent blocked in one and the same delivery to a channel.
+//
+// Pings are only answered when the read loop reads them off the socket. A
+// channel reader that is slower than the peer, for example a container which
+// does not read its stdin, stalls the read loop, and pings queue up behind the
+// frame it is stuck on. A peer that drops the connection when its pings go
+// unanswered would then give up on a connection which is merely backpressured.
+func (conn *Conn) keepalive(logger klog.Logger, stop <-chan struct{}) {
+	defer runtime.HandleCrashWithLogger(logger)
+	ticker := time.NewTicker(conn.keepalivePeriod)
+	defer ticker.Stop()
+
+	var previous uint64
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		current := conn.deliveries.Load()
+		blocked := current%2 == 1 && current == previous
+		previous = current
+		if !blocked {
+			continue
+		}
+		// The deadline dates from the last frame and may have passed by now.
+		conn.resetTimeout()
+		if err := pongCodec.Send(conn.ws, nil); err != nil {
+			logger.V(4).Info("Unable to send keepalive pong, stopping keepalives", "err", err)
+			return
 		}
 	}
 }

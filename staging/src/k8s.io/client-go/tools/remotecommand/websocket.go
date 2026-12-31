@@ -320,6 +320,14 @@ func (c *wsStreamCreator) readDemuxLoop(bufferSize int, period time.Duration, de
 			if nr > 0 {
 				// Write the data to the stream's pipe. This can block.
 				_, errWrite := s.writePipe.Write(readBuffer[:nr])
+				// Pongs are only handled while this loop reads the connection, so
+				// none were while the write waited for the consumer of the stream,
+				// and the read deadline may have passed without the other endpoint
+				// being at fault. The data which was just read shows that it is alive.
+				if err := c.conn.SetReadDeadline(time.Now().Add(deadline)); err != nil {
+					c.closeAllStreamReaders(fmt.Errorf("set read deadline: %w", err))
+					return
+				}
 				if errWrite != nil {
 					// Pipe must have been closed by the stream user.
 					// Nothing to do, discard the message.
