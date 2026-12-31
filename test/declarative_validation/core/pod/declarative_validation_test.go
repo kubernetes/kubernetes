@@ -54,6 +54,12 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"valid topology spread constraint maxSkew": {
+				input: podtest.MakePod("foo", podtest.SetTopologySpreadConstraints(
+					api.TopologySpreadConstraint{MaxSkew: 1, TopologyKey: "zone", WhenUnsatisfiable: api.DoNotSchedule},
+					api.TopologySpreadConstraint{MaxSkew: 2, TopologyKey: "region", WhenUnsatisfiable: api.ScheduleAnyway},
+				)),
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

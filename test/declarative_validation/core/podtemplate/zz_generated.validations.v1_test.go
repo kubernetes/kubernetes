@@ -175,6 +175,9 @@ func init() {
 			"template.spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},
+			"template.spec.topologySpreadConstraints[*].maxSkew": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 		},
 	)
 }
