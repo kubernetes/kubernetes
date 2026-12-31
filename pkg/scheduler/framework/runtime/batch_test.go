@@ -1078,60 +1078,6 @@ func TestBatchMetricsOtherPaths(t *testing.T) {
 	}
 }
 
-func TestBatchSetDisabled(t *testing.T) {
-	var nilBatch *OpportunisticBatch
-	nilBatch.SetDisabled(true)
-
-	_, ctx := ktesting.NewTestContext(t)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	testFwk, lister, err := newBatchTestFramework(ctx, nil, nil)
-	if err != nil {
-		t.Fatalf("Failed to create framework: %v", err)
-	}
-
-	pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(blockingPodID("1"))}}
-	pod2 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: types.UID(blockingPodID("2"))}}
-	pod3 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod3", UID: types.UID(blockingPodID("3"))}}
-	n3Info := framework.NewNodeInfo(pod1)
-	n3Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n3", UID: "n3"}})
-	lister.nodes = nodeInfoLister{n3Info}
-
-	sig := fwk.PodSignature("sig")
-	batch := newOpportunisticBatch(testFwk, true, time.Minute)
-	state := framework.NewCycleState()
-
-	// Seed batch state in cycle 1.
-	batch.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
-	if batch.state == nil {
-		t.Fatal("expected non-nil batch state before disabling")
-	}
-
-	// Disabling clears existing state and suppresses hints and result storage.
-	batch.SetDisabled(true)
-	if batch.state != nil {
-		t.Fatal("expected nil batch state after SetDisabled(true)")
-	}
-	if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
-		t.Fatalf("expected empty hint while disabled, got %q", hint)
-	}
-	batch.StoreScheduleResults(ctx, sig, "", "n1", newTestNodes([]string{"n2"}), 1)
-	if batch.state != nil {
-		t.Fatal("expected StoreScheduleResults to be ignored while disabled")
-	}
-
-	// Re-enabling starts with clean state and allows subsequent cycles to batch normally.
-	batch.SetDisabled(false)
-	if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
-		t.Fatalf("expected empty hint immediately after SetDisabled(false), got %q", hint)
-	}
-	batch.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1"}), 2)
-	if hint := batch.GetNodeHint(ctx, pod3, sig, state, 2); hint != "n1" {
-		t.Fatalf("expected hint %q after re-enabling, got %q", "n1", hint)
-	}
-}
-
 func TestBatchFlush(t *testing.T) {
 	t.Run("nil receiver is a no-op", func(t *testing.T) {
 		var nilBatch *OpportunisticBatch
@@ -1169,9 +1115,6 @@ func TestBatchFlush(t *testing.T) {
 		if !batch.stateEmpty() {
 			t.Fatal("expected empty batch state after flush")
 		}
-		if batch.IsDisabled() {
-			t.Fatal("expected flush to keep disabled=false")
-		}
 		if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
 			t.Fatalf("expected empty hint after flush, got %q", hint)
 		}
@@ -1191,15 +1134,6 @@ func TestBatchFlush(t *testing.T) {
 		batch.StoreScheduleResults(ctx, sig, "", "n3", newRankedTestNodes([]string{"n1"}), 2)
 		if hint := batch.GetNodeHint(ctx, pod3, sig, pgState, 2); hint != "n1" {
 			t.Fatalf("after flushing rank invalidation: got hint %q, want %q", hint, "n1")
-		}
-	})
-
-	t.Run("preserves disabled state", func(t *testing.T) {
-		batch := newOpportunisticBatch(nil, true, time.Minute)
-		batch.SetDisabled(true)
-		batch.flush()
-		if !batch.IsDisabled() {
-			t.Fatal("expected flush to keep disabled=true")
 		}
 	})
 }
@@ -1615,9 +1549,11 @@ func TestBatchRescoreRanked(t *testing.T) {
 	}
 }
 
+// podGroupPostFilterCallbackPlugin calls the scheduling function it is given a number of times.
 type podGroupPostFilterCallbackPlugin struct {
-	name string
-	fh   fwk.Handle
+	name  string
+	fh    fwk.Handle
+	calls int
 }
 
 func (pl *podGroupPostFilterCallbackPlugin) Name() string {
@@ -1625,112 +1561,133 @@ func (pl *podGroupPostFilterCallbackPlugin) Name() string {
 }
 
 func (pl *podGroupPostFilterCallbackPlugin) PodGroupPostFilter(ctx context.Context, _ fwk.PodGroupCycleState, _ fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
-	if _, status := pgSchedulingFunc(ctx, pl.fh.NewPodGroupCycleState()); !status.IsSuccess() {
-		return nil, status
+	for range pl.calls {
+		if _, status := pgSchedulingFunc(ctx, pl.fh.NewPodGroupCycleState()); !status.IsSuccess() {
+			return nil, status
+		}
+	}
+	if invalidator, ok := pl.fh.(framework.NodeRankInvalidator); ok {
+		// Plugins may also run Reserve/Unreserve after pgSchedulingFunc returns (e.g. victim reprieval).
+		invalidator.InvalidateNodeRanks()
 	}
 	return &fwk.PodGroupPostFilterResult{}, fwk.NewStatus(fwk.Success)
 }
 
+// TestRunPodGroupPostFilterPluginsBatching checks that PodGroupPostFilter and each of its scheduling passes
+// batch on their own: they neither see what was cached or invalidated before them nor leave anything behind,
+// including when no plugin invokes pgSchedulingFunc.
 func TestRunPodGroupPostFilterPluginsBatching(t *testing.T) {
 	for _, opportunisticBatchingEnabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("OpportunisticBatching=%v", opportunisticBatchingEnabled), func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.GenericWorkload:       true,
-				features.OpportunisticBatching: opportunisticBatchingEnabled,
-			})
+		for _, schedulingPasses := range []int{0, 2} {
+			t.Run(fmt.Sprintf("OpportunisticBatching=%v/passes=%d", opportunisticBatchingEnabled, schedulingPasses), func(t *testing.T) {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+					features.GenericWorkload:       true,
+					features.OpportunisticBatching: opportunisticBatchingEnabled,
+				})
 
-			_, ctx := ktesting.NewTestContext(t)
-			ctx, cancel := context.WithCancel(ctx)
-			defer cancel()
+				_, ctx := ktesting.NewTestContext(t)
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
 
-			pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(blockingPodID("1"))}}
-			pod2 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: types.UID(blockingPodID("2"))}}
-			pod3 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod3", UID: types.UID(blockingPodID("3"))}}
-			n3Info := framework.NewNodeInfo(pod1)
-			n3Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n3", UID: "n3"}})
-			lister := &sharedLister{nodes: nodeInfoLister{n3Info}}
+				pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(blockingPodID("1"))}}
+				pod2 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: types.UID(blockingPodID("2"))}}
+				n3Info := framework.NewNodeInfo(pod1)
+				n3Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n3", UID: "n3"}})
+				lister := &sharedLister{nodes: nodeInfoLister{n3Info}}
 
-			const pgPostFilterPluginName = "pgPostFilterCallback"
-			r := Registry{
-				"batchTest":     newBatchTestPlugin,
-				queueSortPlugin: newQueueSortPlugin,
-				bindPlugin:      newBindPlugin,
-				pgPostFilterPluginName: func(_ context.Context, _ runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
-					return &podGroupPostFilterCallbackPlugin{name: pgPostFilterPluginName, fh: fh}, nil
-				},
-			}
-			profile := config.KubeSchedulerProfile{
-				Plugins: &config.Plugins{
-					QueueSort:          config.PluginSet{Enabled: []config.Plugin{{Name: queueSortPlugin}}},
-					Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: bindPlugin}}},
-					Filter:             config.PluginSet{Enabled: []config.Plugin{{Name: "batchTest"}}},
-					PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: pgPostFilterPluginName}}},
-				},
-			}
-
-			f, err := NewFramework(ctx, r, &profile, WithSnapshotSharedLister(lister))
-			if err != nil {
-				t.Fatalf("Failed to create framework: %v", err)
-			}
-			defer func() { _ = f.Close() }()
-
-			fwkImpl := f.(*frameworkImpl)
-			sig := fwk.PodSignature("sig")
-			state := framework.NewCycleState()
-
-			if opportunisticBatchingEnabled {
-				if fwkImpl.batch == nil {
-					t.Fatal("expected non-nil batch when OpportunisticBatching is enabled")
+				const pgPostFilterPluginName = "pgPostFilterCallback"
+				r := Registry{
+					"batchTest":     newBatchTestPlugin,
+					queueSortPlugin: newQueueSortPlugin,
+					bindPlugin:      newBindPlugin,
+					pgPostFilterPluginName: func(_ context.Context, _ runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
+						return &podGroupPostFilterCallbackPlugin{name: pgPostFilterPluginName, fh: fh, calls: schedulingPasses}, nil
+					},
 				}
-				f.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
-				if fwkImpl.batch.state == nil {
-					t.Fatal("expected non-nil batch state before RunPodGroupPostFilterPlugins")
+				profile := config.KubeSchedulerProfile{
+					Plugins: &config.Plugins{
+						QueueSort:          config.PluginSet{Enabled: []config.Plugin{{Name: queueSortPlugin}}},
+						Bind:               config.PluginSet{Enabled: []config.Plugin{{Name: bindPlugin}}},
+						Filter:             config.PluginSet{Enabled: []config.Plugin{{Name: "batchTest"}}},
+						PodGroupPostFilter: config.PluginSet{Enabled: []config.Plugin{{Name: pgPostFilterPluginName}}},
+					},
 				}
-			} else if fwkImpl.batch != nil {
-				t.Fatal("expected nil batch when OpportunisticBatching is disabled")
-			}
 
-			schedulingFuncCalled := false
-			pgSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
-				schedulingFuncCalled = true
+				f, err := NewFramework(ctx, r, &profile, WithSnapshotSharedLister(lister))
+				if err != nil {
+					t.Fatalf("Failed to create framework: %v", err)
+				}
+				defer func() { _ = f.Close() }()
+
+				fwkImpl := f.(*frameworkImpl)
+				sig := fwk.PodSignature("sig")
+				state := framework.NewCycleState()
+				state.SetPodGroupCycleState(framework.NewCycleState())
+
+				// seedBatch behaves like a pod that went to n3 and left the other ranked nodes for the pods after it.
+				seedBatch := func(otherNodes ...string) {
+					f.StoreScheduleResults(ctx, sig, "", "n3", newRankedTestNodes(otherNodes), 1)
+				}
 				if opportunisticBatchingEnabled {
-					if !fwkImpl.batch.disabled {
-						t.Error("expected batch.disabled to be true inside RunPodGroupPostFilterPlugins")
+					seedBatch("n1", "n2")
+					f.InvalidateNodeRanks()
+					if fwkImpl.batch.state == nil {
+						t.Fatal("expected non-nil batch state before RunPodGroupPostFilterPlugins")
 					}
-					if fwkImpl.batch.state != nil {
-						t.Error("expected batch.state to be cleared inside RunPodGroupPostFilterPlugins")
+				} else {
+					if fwkImpl.batch != nil {
+						t.Fatal("expected nil batch when OpportunisticBatching is disabled")
+					}
+					seedBatch("n1", "n2")
+					if got := fwkImpl.TotalBatchedPods(); got != 0 {
+						t.Fatalf("TotalBatchedPods() = %d, want 0 when OpportunisticBatching is disabled", got)
 					}
 					if hint := f.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
-						t.Errorf("expected empty hint inside RunPodGroupPostFilterPlugins, got %q", hint)
+						t.Fatalf("expected empty hint when OpportunisticBatching is disabled, got %q", hint)
 					}
-					f.StoreScheduleResults(ctx, sig, "", "n1", newTestNodes([]string{"n2"}), 1)
+				}
+
+				passes := 0
+				pgSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+					passes++
+					if opportunisticBatchingEnabled {
+						if fwkImpl.batch.state != nil {
+							t.Errorf("pass %d: expected no batch state at the start of the scheduling pass", passes)
+						}
+						// A node that only this pass caches tells its hints from those of the other passes.
+						// Seeding a ranked batch on every pass ensures any leaked invalidation from an earlier
+						// pass (or before RunPodGroupPostFilterPlugins) would flush the batch and fail this check.
+						passNode := fmt.Sprintf("pass%d", passes)
+						seedBatch(passNode)
+						if hint := f.GetNodeHint(ctx, pod2, sig, state, 1); hint != passNode {
+							t.Errorf("pass %d: got hint %q, want %q", passes, hint, passNode)
+						}
+						seedBatch(passNode)
+						f.InvalidateNodeRanks()
+					}
+					return &fwk.PodGroupAssignments{}, fwk.NewStatus(fwk.Success)
+				}
+
+				_, status := f.RunPodGroupPostFilterPlugins(ctx, framework.NewCycleState(), newQueuedPodGroupInfoForTest("default", "pg").PodGroupInfo, pgSchedulingFunc)
+				if !status.IsSuccess() {
+					t.Fatalf("RunPodGroupPostFilterPlugins failed: %v", status)
+				}
+				if passes != schedulingPasses {
+					t.Fatalf("pgSchedulingFunc was called %d times, want %d", passes, schedulingPasses)
+				}
+
+				if opportunisticBatchingEnabled {
 					if fwkImpl.batch.state != nil {
-						t.Error("expected StoreScheduleResults to be ignored inside RunPodGroupPostFilterPlugins")
+						t.Fatal("expected no batch state after RunPodGroupPostFilterPlugins")
+					}
+					// Seed a ranked batch directly (without a preliminary GetNodeHint call that would clear
+					// pending invalidations) to verify invalidations from inside PodGroupPostFilter were cleared.
+					seedBatch("n1")
+					if hint := f.GetNodeHint(ctx, pod2, sig, state, 1); hint != "n1" {
+						t.Fatalf("got hint %q after RunPodGroupPostFilterPlugins, want %q", hint, "n1")
 					}
 				}
-				return &fwk.PodGroupAssignments{}, fwk.NewStatus(fwk.Success)
-			}
-
-			_, status := f.RunPodGroupPostFilterPlugins(ctx, framework.NewCycleState(), newQueuedPodGroupInfoForTest("default", "pg").PodGroupInfo, pgSchedulingFunc)
-			if !status.IsSuccess() {
-				t.Fatalf("RunPodGroupPostFilterPlugins failed: %v", status)
-			}
-			if !schedulingFuncCalled {
-				t.Fatal("expected pgSchedulingFunc to be called")
-			}
-
-			if opportunisticBatchingEnabled {
-				if fwkImpl.batch.disabled {
-					t.Fatal("expected batch.disabled to be restored to false after RunPodGroupPostFilterPlugins")
-				}
-				if hint := f.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
-					t.Fatalf("expected empty hint immediately after RunPodGroupPostFilterPlugins, got %q", hint)
-				}
-				f.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1"}), 2)
-				if hint := f.GetNodeHint(ctx, pod3, sig, state, 2); hint != "n1" {
-					t.Fatalf("expected hint %q after RunPodGroupPostFilterPlugins re-enables batching, got %q", "n1", hint)
-				}
-			}
-		})
+			})
+		}
 	}
 }

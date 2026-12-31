@@ -42,6 +42,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/gangscheduling"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
@@ -78,7 +79,7 @@ func newBatchMetricRegistry() componentmetrics.KubeRegistry {
 	return reg
 }
 
-func newPodGroupBatchHarness(t *testing.T, testRegistry componentmetrics.KubeRegistry, enableTAS, enableCPG bool, nodeNames []string, scoresByNode map[string]int64, extraPlugins ...tf.RegisterPluginFunc) *podGroupBatchHarness {
+func newPodGroupBatchHarness(t *testing.T, testRegistry componentmetrics.KubeRegistry, enableTAS, enableCPG bool, nodeNames []string, ranksByNode map[string]int, scoresByNode map[string]int64, extraPlugins ...tf.RegisterPluginFunc) *podGroupBatchHarness {
 	t.Helper()
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.GenericWorkload:                 true,
@@ -97,9 +98,20 @@ func newPodGroupBatchHarness(t *testing.T, testRegistry componentmetrics.KubeReg
 	}
 	snapshot := internalcache.NewEmptySnapshot()
 
-	scorePlugin := &rankNodesTestPlugin{
-		name:         "NodeScore",
+	rankAndScorePlugin := &rankNodesTestPlugin{
+		name:         names.DefaultPreemption,
+		ranksByNode:  ranksByNode,
 		scoresByNode: scoresByNode,
+	}
+	rankAndScoreFactory := func(_ context.Context, _ runtime.Object, fh fwk.Handle) (fwk.Plugin, error) {
+		if ranksByNode != nil {
+			rankAndScorePlugin.rankInvalidator, _ = fh.(framework.NodeRankInvalidator)
+		}
+		return rankAndScorePlugin, nil
+	}
+	rankAndScoreExtensions := []string{"Score"}
+	if ranksByNode != nil {
+		rankAndScoreExtensions = append(rankAndScoreExtensions, "Reserve", "PodGroupPostFilter")
 	}
 	fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
 	registrations := []tf.RegisterPluginFunc{
@@ -107,9 +119,7 @@ func newPodGroupBatchHarness(t *testing.T, testRegistry componentmetrics.KubeReg
 		tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 		tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "PreFilter", "Filter"),
 		tf.RegisterPluginAsExtensions(gangscheduling.Name, frameworkruntime.FactoryAdapter(fts, gangscheduling.New), "PlacementFeasible"),
-		tf.RegisterScorePlugin(scorePlugin.Name(), func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
-			return scorePlugin, nil
-		}, 1),
+		tf.RegisterPluginAsExtensionsWithWeight(rankAndScorePlugin.Name(), 1, rankAndScoreFactory, rankAndScoreExtensions...),
 	}
 	registrations = append(registrations, extraPlugins...)
 
@@ -378,11 +388,13 @@ func TestPodGroupPlacementOpportunisticBatching(t *testing.T) {
 		compositePodGroup  bool
 		groups             []childGroup
 		nominatedNodes     map[string]string
+		ranksByNode        map[string]int
 		scoresByNode       map[string]int64
 		placements         map[fwk.EntityKey]map[string][]string
 		placementScores    map[fwk.EntityKey]map[string]int64
 		wantHosts          map[string]string
 		wantBatchedPods    int64
+		wantFlushes        map[string]int
 		wantNextPodHost    string
 		wantNextPodBatched bool
 	}{
@@ -400,6 +412,23 @@ func TestPodGroupPlacementOpportunisticBatching(t *testing.T) {
 				pgKey: {"placement1": 10, "placement2": 100},
 			},
 			wantHosts:       map[string]string{"p1": "node4", "p2": "node2"},
+			wantBatchedPods: 2,
+		},
+		{
+			name:         "disjoint placements with ranked nodes flush without recording rank_invalidated",
+			groups:       []childGroup{pgSpec("pg", "p1", "p2")},
+			ranksByNode:  map[string]int{"node1": 0, "node2": 1, "node3": 1, "node4": 0, "node5": 1, "node6": 1},
+			scoresByNode: map[string]int64{"node1": 10, "node2": 90, "node3": 80, "node4": 10, "node5": 90, "node6": 80},
+			placements: map[fwk.EntityKey]map[string][]string{
+				pgKey: {
+					"placement1": {"node1", "node2", "node3"},
+					"placement2": {"node4", "node5", "node6"},
+				},
+			},
+			placementScores: map[fwk.EntityKey]map[string]int64{
+				pgKey: {"placement1": 10, "placement2": 100},
+			},
+			wantHosts:       map[string]string{"p1": "node4", "p2": "node5"},
 			wantBatchedPods: 2,
 		},
 		{
@@ -586,6 +615,37 @@ func TestPodGroupPlacementOpportunisticBatching(t *testing.T) {
 			wantHosts:       map[string]string{"p1": "node1", "p2": "node2", "p3": "node4"},
 			wantBatchedPods: 0,
 		},
+		{
+			// Each composite placement narrows the nodes, so the batch is flushed on its entry
+			// and exit. Within one, pg1's p1 searches the nodes and p2 is batched. Reverting
+			// pg1's reservations invalidates the ranks, and unconstrained sibling pg2 does not
+			// flush on entry: s1 drops pg1's ranked batch as rank_invalidated (once per composite
+			// placement) and searches the nodes itself, while s2 is batched.
+			name:              "CompositePodGroup with ranked nodes flushes across composite placements and on exit while unconstrained siblings drop rank-invalidated batch",
+			compositePodGroup: true,
+			groups:            []childGroup{pgSpec("pg1", "p1", "p2"), pgSpec("pg2", "s1", "s2")},
+			ranksByNode:       map[string]int{"node1": 0, "node2": 0, "node3": 0, "node4": 0, "node5": 0, "node6": 1},
+			scoresByNode:      map[string]int64{"node1": 90, "node2": 40, "node3": 30, "node4": 25, "node5": 20, "node6": 100},
+			placements: map[fwk.EntityKey]map[string][]string{
+				cpgKey: {
+					"cpg-p1": {"node1", "node2", "node3", "node4"},
+					"cpg-p2": {"node2", "node3", "node4", "node5"},
+				},
+				pg1Key: {
+					"all": allNodeNames,
+				},
+				pg2Key: {
+					"all": allNodeNames,
+				},
+			},
+			placementScores: map[fwk.EntityKey]map[string]int64{
+				cpgKey: {"cpg-p1": 100, "cpg-p2": 10},
+			},
+			wantHosts:       map[string]string{"p1": "node1", "p2": "node2", "s1": "node3", "s2": "node4"},
+			wantBatchedPods: 4,
+			wantFlushes:     map[string]int{metrics.BatchFlushRankInvalidated: 2},
+			wantNextPodHost: "node6",
+		},
 	}
 
 	for _, tt := range tests {
@@ -596,7 +656,7 @@ func TestPodGroupPlacementOpportunisticBatching(t *testing.T) {
 				scorePlacementsResult:    tt.placementScores,
 			}
 			orderedPlacementGeneratePlugin := &orderedPlacementPlugin{placementPlugin}
-			h := newPodGroupBatchHarness(t, testRegistry, true, tt.compositePodGroup, allNodeNames, tt.scoresByNode,
+			h := newPodGroupBatchHarness(t, testRegistry, true, tt.compositePodGroup, allNodeNames, tt.ranksByNode, tt.scoresByNode,
 				tf.RegisterPlacementGeneratePlugin(orderedPlacementGeneratePlugin.Name(), func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
 					return orderedPlacementGeneratePlugin, nil
 				}),
@@ -647,7 +707,7 @@ func TestPodGroupPlacementOpportunisticBatching(t *testing.T) {
 			if diff := cmp.Diff(tt.wantHosts, gotHosts); diff != "" {
 				t.Errorf("SuggestedHost mismatch (-want, +got):\n%s", diff)
 			}
-			h.assertBatchStats(tt.wantBatchedPods)
+			h.assertBatchStatsWithFlushes(tt.wantBatchedPods, tt.wantFlushes)
 
 			if tt.wantNextPodHost != "" {
 				h.commitAndAssertNextPodHost(root, results, sig, tt.wantNextPodHost)
@@ -655,7 +715,7 @@ func TestPodGroupPlacementOpportunisticBatching(t *testing.T) {
 				if tt.wantNextPodBatched {
 					wantTotalBatched++
 				}
-				h.assertBatchStats(wantTotalBatched)
+				h.assertBatchStatsWithFlushes(wantTotalBatched, tt.wantFlushes)
 			}
 		})
 	}
@@ -911,7 +971,7 @@ func TestPodGroupRollbackFlushesOpportunisticBatch(t *testing.T) {
 					return tt.rejectFeasible, nil
 				}))
 			}
-			h := newPodGroupBatchHarness(t, testRegistry, tt.enableTAS, tt.enableCPG, nodeNames, scoresByNode, extraPlugins...)
+			h := newPodGroupBatchHarness(t, testRegistry, tt.enableTAS, tt.enableCPG, nodeNames, nil, scoresByNode, extraPlugins...)
 			root := h.setupHierarchy(tt.rootCPG, tt.cpgs, tt.pgs, tt.pods)
 			h.resetMetrics()
 
@@ -1063,7 +1123,7 @@ func TestPodGroupUncommittedHintOpportunisticBatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filterPlugin := &rejectPodFilterPlugin{rejectedPods: tt.rejectFilter}
-			h := newPodGroupBatchHarness(t, testRegistry, tt.enableTAS, tt.enableCPG, nodeNames, scoresByNode,
+			h := newPodGroupBatchHarness(t, testRegistry, tt.enableTAS, tt.enableCPG, nodeNames, nil, scoresByNode,
 				tf.RegisterFilterPlugin(filterPlugin.Name(), func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
 					return filterPlugin, nil
 				}),
