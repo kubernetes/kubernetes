@@ -540,7 +540,7 @@ func setupKernelTunables(logger klog.Logger, option KernelTunableBehavior) error
 	return utilerrors.NewAggregate(errList)
 }
 
-func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods ActivePodsFunc) error {
+func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods ActivePodsFunc, sourcesReady config.SourcesReady) error {
 	logger := klog.FromContext(ctx)
 
 	f, err := validateSystemRequirements(logger, cm.mountUtil)
@@ -563,7 +563,7 @@ func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods Active
 		if err := cm.createNodeAllocatableCgroups(logger); err != nil {
 			return err
 		}
-		err = cm.qosContainerManager.Start(ctx, cm.GetNodeAllocatableAbsolute, activePods)
+		err = cm.qosContainerManager.Start(ctx, cm.GetNodeAllocatableAbsolute, activePods, sourcesReady)
 		if err != nil {
 			return fmt.Errorf("failed to initialize top level QOS containers: %v", err)
 		}
@@ -701,7 +701,7 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 	}
 
 	// Setup the node
-	if err := cm.setupNode(ctx, activePods); err != nil {
+	if err := cm.setupNode(ctx, activePods, sourcesReady); err != nil {
 		return err
 	}
 
