@@ -686,7 +686,9 @@ func PerformStaticPodUpgrade(client clientset.Interface, waiter apiclient.Waiter
 
 // DryRunStaticPodUpgrade fakes an upgrade of the control plane
 func DryRunStaticPodUpgrade(patchesDir string, internalcfg *kubeadmapi.InitConfiguration, etcdUpgrade bool) error {
-	dryRunManifestDir, err := constants.GetDryRunDir(constants.EnvVarUpgradeDryRunDir, "kubeadm-upgrade-dryrun", klog.Warningf)
+	// Always render the manifests in a temporary directory created by kubeadm,
+	// so that the cleanup below never removes a directory set with KUBEADM_UPGRADE_DRYRUN_DIR.
+	dryRunManifestDir, err := constants.CreateTempDir(os.Getenv(constants.EnvVarUpgradeDryRunDir), "kubeadm-upgrade-dryrun")
 	if err != nil {
 		return err
 	}

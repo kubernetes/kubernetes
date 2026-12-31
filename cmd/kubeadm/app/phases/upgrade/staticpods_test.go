@@ -695,6 +695,36 @@ func getTempDir(t *testing.T, name string) (string, func()) {
 	}
 }
 
+func TestDryRunStaticPodUpgradeKeepsUserDir(t *testing.T) {
+	dryRunDir := t.TempDir()
+	t.Setenv(constants.EnvVarUpgradeDryRunDir, dryRunDir)
+
+	userFile := filepath.Join(dryRunDir, "user-file")
+	if err := os.WriteFile(userFile, []byte("data"), 0600); err != nil {
+		t.Fatalf("couldn't write the user file: %v", err)
+	}
+
+	cfg, err := getConfig(constants.CurrentKubernetesVersion.String(), t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatalf("couldn't create config: %v", err)
+	}
+	if err := DryRunStaticPodUpgrade("", cfg, false); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if _, err := os.Stat(userFile); err != nil {
+		t.Errorf("expected the files in the directory set with %s to be kept: %v", constants.EnvVarUpgradeDryRunDir, err)
+	}
+	// The sub-directory of TempDir with the rendered manifests must be deleted.
+	leftovers, err := os.ReadDir(filepath.Join(dryRunDir, constants.TempDir))
+	if err != nil {
+		t.Fatalf("couldn't read the parent of the temporary directory: %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("expected the temporary directory to be deleted, found: %v", leftovers)
+	}
+}
+
 func TestCleanupDirs(t *testing.T) {
 	tests := []struct {
 		name                   string
