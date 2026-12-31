@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingapi "k8s.io/api/scheduling/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -67,6 +69,10 @@ var (
 	testPodWithPodGroupResource = podInPodGroup(testPodWithResource, testPodName, testPodGroupName)
 
 	otherTestPod = makePod(testPodName+"-II", testNamespace, testPodUID+"-II")
+
+	// Older instances with the same name as testPod and testPodGroup.
+	replacedTestPod      = makePod(testPodName, testNamespace, "uidpod0")
+	replacedTestPodGroup = makePodGroup(testPodGroupName, testNamespace, "uidpodgroup0")
 
 	testPodGroup                     = makePodGroup(testPodGroupName, testNamespace, testPodGroupUID)
 	testPodGroupWithResource         = makePodGroup(testPodGroupName, testNamespace, testPodGroupUID, *makePodGroupResourceClaim(podResourceClaimName, templateName))
@@ -201,6 +207,70 @@ func TestCreateClaimDoesNotMutateTemplate(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateClaimGenerateName(t *testing.T) {
+	longName := strings.Repeat("c", 63)
+	for _, tc := range []struct {
+		name             string
+		ownerName        string
+		claimName        string
+		wantGenerateName string
+	}{
+		{"short", "test-pod", "acme-resource", "test-pod-acme-resource-"},
+		{"truncated", strings.Repeat("p", 63), "acme-resource", strings.Repeat("p", 46) + "-acme-reso"},
+		{"truncated-after-dot", strings.Repeat("p", 12) + ".abcdefg", longName, strings.Repeat("p", 12) + "-" + longName[:42]},
+		{"one-character-owner", "p", longName[:60], "p-" + longName[:54]},
+	} {
+		for _, ownerKind := range []string{"pod", "podGroup"} {
+			t.Run(tc.name+"-"+ownerKind, func(t *testing.T) {
+				tCtx := ktesting.Init(t)
+
+				var owner runtime.Object
+				var key string
+				var features controllerFeatures
+				switch ownerKind {
+				case "pod":
+					pod := makePod(tc.ownerName, testNamespace, testPodUID, *makePodResourceClaim(tc.claimName, templateName))
+					owner, key = pod, podKey(pod)
+				case "podGroup":
+					podGroup := makePodGroup(tc.ownerName, testNamespace, testPodGroupUID, *makePodGroupResourceClaim(tc.claimName, templateName))
+					owner, key = podGroup, podGroupKey(podGroup)
+					features = controllerFeatures{GenericWorkload: true, WorkloadResourceClaims: true}
+				}
+				fakeKubeClient := createTestClient(owner, makeTemplate(templateName, testNamespace, nil))
+				informerFactory := informers.NewSharedInformerFactory(fakeKubeClient, controller.NoResyncPeriodFunc())
+				setupMetrics()
+				ec, err := newControllerWithFeatures(tCtx.Logger(), fakeKubeClient,
+					informerFactory.Core().V1().Pods(),
+					informerFactory.Scheduling().V1beta1().PodGroups(),
+					informerFactory.Resource().V1().ResourceClaims(),
+					informerFactory.Resource().V1().ResourceClaimTemplates(),
+					features)
+				tCtx.ExpectNoError(err, "create controller")
+				informerFactory.StartWithContext(tCtx)
+				defer func() {
+					tCtx.Cancel("stopping informers")
+					informerFactory.Shutdown()
+				}()
+				informerFactory.WaitForCacheSyncWithContext(tCtx)
+
+				tCtx.ExpectNoError(ec.syncHandler(tCtx, key), "sync")
+				claims, err := fakeKubeClient.ResourceV1().ResourceClaims(testNamespace).List(tCtx, metav1.ListOptions{})
+				tCtx.ExpectNoError(err, "list claims")
+				if len(claims.Items) != 1 {
+					tCtx.Fatalf("expected one claim, got %d", len(claims.Items))
+				}
+				generateName := claims.Items[0].GenerateName
+				// The apiserver rejects the claim if this is not a valid prefix.
+				for _, msg := range apimachineryvalidation.NameIsDNSSubdomain(generateName, true) {
+					tCtx.Errorf("invalid GenerateName %q: %s", generateName, msg)
+				}
+				assert.Equal(tCtx, tc.wantGenerateName, generateName)
+			})
+		}
+	}
+}
+
 func testSyncHandler(tCtx ktesting.TContext) {
 	tests := []struct {
 		name                     string
@@ -212,6 +282,7 @@ func testSyncHandler(tCtx ktesting.TContext) {
 		podsLater                []*v1.Pod
 		claimsLater              []*resourceapi.ResourceClaim
 		podGroups                []*schedulingapi.PodGroup
+		podGroupsLater           []*schedulingapi.PodGroup
 		templates                []*resourceapi.ResourceClaimTemplate
 		expectedClaims           []resourceapi.ResourceClaim
 		expectedStatuses         map[string][]v1.PodResourceClaimStatus
@@ -919,6 +990,58 @@ func testSyncHandler(tCtx ktesting.TContext) {
 			expectedMetrics: claimCreateMetrics{},
 		},
 		{
+			name: "delete-claim-when-pod-replaced",
+			pods: []*v1.Pod{testPodWithResource},
+			key:  claimKey(testClaimReserved),
+			claims: []*resourceapi.ResourceClaim{
+				reserveClaim(allocateClaim(makeClaim(testClaim.Name, testNamespace, makeOwnerReference(replacedTestPod, true))), replacedTestPod),
+			},
+			expectedClaims:  nil,
+			expectedMetrics: claimCreateMetrics{},
+		},
+		{
+			name:            "stay-reserved-pod-replaced-not-seen",
+			pods:            []*v1.Pod{replacedTestPod},
+			podsLater:       []*v1.Pod{testPodWithResource},
+			key:             claimKey(testClaimReserved),
+			claims:          []*resourceapi.ResourceClaim{structuredParameters(testClaimReserved)},
+			expectedClaims:  []resourceapi.ResourceClaim{*structuredParameters(testClaimReserved)},
+			expectedMetrics: claimCreateMetrics{},
+		},
+		{
+			name:            "keep-claim-pod-replaced-not-seen",
+			pods:            []*v1.Pod{replacedTestPod},
+			podsLater:       []*v1.Pod{testPodWithResource},
+			key:             claimKey(extendedTestClaim),
+			claims:          []*resourceapi.ResourceClaim{extendedTestClaim},
+			expectedClaims:  []resourceapi.ResourceClaim{*extendedTestClaim},
+			expectedMetrics: claimCreateMetrics{},
+		},
+		{
+			name:                "clear-reserved-podgroup-replaced",
+			featureCombinations: workloadResourceClaimsEnabled,
+			podGroups:           []*schedulingapi.PodGroup{testPodGroupWithResource},
+			key:                 claimKey(testClaimReservedForPodGroup),
+			claims:              []*resourceapi.ResourceClaim{structuredParameters(reserveClaim(testClaimAllocated, replacedTestPodGroup))},
+			expectedClaims: func() []resourceapi.ResourceClaim {
+				claim := testClaimAllocated.DeepCopy()
+				claim.Finalizers = []string{}
+				claim.Status.Allocation = nil
+				return []resourceapi.ResourceClaim{*claim}
+			}(),
+			expectedMetrics: claimCreateMetrics{},
+		},
+		{
+			name:                "stay-reserved-podgroup-replaced-not-seen",
+			featureCombinations: workloadResourceClaimsEnabled,
+			podGroups:           []*schedulingapi.PodGroup{replacedTestPodGroup},
+			podGroupsLater:      []*schedulingapi.PodGroup{testPodGroupWithResource},
+			key:                 claimKey(testClaimReservedForPodGroup),
+			claims:              []*resourceapi.ResourceClaim{structuredParameters(testClaimReservedForPodGroup)},
+			expectedClaims:      []resourceapi.ResourceClaim{*structuredParameters(testClaimReservedForPodGroup)},
+			expectedMetrics:     claimCreateMetrics{},
+		},
+		{
 			name: "do not reserve static claim for terminal pre-scheduled pod",
 			pods: func() []*v1.Pod {
 				pod := makePod(testPodName, testNamespace, testPodUID, v1.PodResourceClaim{
@@ -1145,10 +1268,25 @@ func testSyncHandler(tCtx ktesting.TContext) {
 
 			// Simulate race: stop informers, add more objects that the controller doesn't know about.
 			stopInformers()
+			// A pod or PodGroup with the same name gets replaced.
 			for _, pod := range tc.podsLater {
-				_, err := fakeKubeClient.CoreV1().Pods(pod.Namespace).Create(tCtx, pod, metav1.CreateOptions{})
+				err := fakeKubeClient.CoreV1().Pods(pod.Namespace).Delete(tCtx, pod.Name, metav1.DeleteOptions{})
+				if err != nil && !apierrors.IsNotFound(err) {
+					tCtx.Fatalf("unexpected error while deleting pod: %v", err)
+				}
+				_, err = fakeKubeClient.CoreV1().Pods(pod.Namespace).Create(tCtx, pod, metav1.CreateOptions{})
 				if err != nil {
 					tCtx.Fatalf("unexpected error while creating pod: %v", err)
+				}
+			}
+			for _, podGroup := range tc.podGroupsLater {
+				err := fakeKubeClient.SchedulingV1beta1().PodGroups(podGroup.Namespace).Delete(tCtx, podGroup.Name, metav1.DeleteOptions{})
+				if err != nil && !apierrors.IsNotFound(err) {
+					tCtx.Fatalf("unexpected error while deleting PodGroup: %v", err)
+				}
+				_, err = fakeKubeClient.SchedulingV1beta1().PodGroups(podGroup.Namespace).Create(tCtx, podGroup, metav1.CreateOptions{})
+				if err != nil {
+					tCtx.Fatalf("unexpected error while creating PodGroup: %v", err)
 				}
 			}
 			for _, claim := range tc.claimsLater {
@@ -1398,6 +1536,12 @@ func testEventHandlers(tCtx ktesting.TContext) {
 
 	extendedResourceClaimKey := claimKeyPrefix + testNamespace + "/" + extendedResourceClaimName
 
+	// Same name, different UID: a relist turns delete + create into an update.
+	recreatedPod := testPodWithResource.DeepCopy()
+	recreatedPod.UID += "-new"
+	recreatedPodGroup := testPodGroupWithResource.DeepCopy()
+	recreatedPodGroup.UID += "-new"
+
 	tests := map[string]struct {
 		featureCombinations []controllerFeatures
 		initialObjects      []runtime.Object
@@ -1574,6 +1718,15 @@ func testEventHandlers(tCtx ktesting.TContext) {
 				otherNamespace + "/" + templateName,
 			},
 		},
+		"recreated-pod": {
+			initialObjects: []runtime.Object{testPodWithNodeName},
+			updateObjects:  []object{recreatedPod},
+			// The claim of the old pod and the new pod.
+			expectedKeys: []string{templatedTestClaimKey, testPodKey},
+			expectedIndexedPodsByResourceClaimTemplate: []string{
+				testNamespace + "/" + templateName,
+			},
+		},
 		"pod-without-resource-claims": {
 			createObjects: []object{testPod},
 			expectedKeys:  []string{},
@@ -1626,6 +1779,13 @@ func testEventHandlers(tCtx ktesting.TContext) {
 			expectedMetrics: map[controllermetrics.NumResourceClaimLabels]float64{
 				{Allocated: "false", AdminAccess: "false"}: 1,
 			},
+		},
+		"recreated-podgroup": {
+			featureCombinations: workloadResourceClaimsEnabled,
+			initialObjects:      []runtime.Object{testPodGroupWithResourceInStatus},
+			updateObjects:       []object{recreatedPodGroup},
+			// The claim of the old PodGroup and the new PodGroup.
+			expectedKeys: []string{testClaimKey, testPodGroupKey},
 		},
 		"new-template-for-podgroup": {
 			featureCombinations: workloadResourceClaimsEnabled,
