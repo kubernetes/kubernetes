@@ -31,14 +31,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lithammer/dedent"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
@@ -54,6 +52,7 @@ import (
 	configutil "k8s.io/kubernetes/cmd/kubeadm/app/util/config/testing"
 	kubeconfigutil "k8s.io/kubernetes/cmd/kubeadm/app/util/kubeconfig"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/pkiutil"
+	staticpodutil "k8s.io/kubernetes/cmd/kubeadm/app/util/staticpod"
 )
 
 func TestCommandsGenerated(t *testing.T) {
@@ -483,6 +482,102 @@ kubernetesVersion: %s`,
 	}
 }
 
+// fakeClientSetFromFile returns a function that creates a fake clientset for a cluster, which has
+// the given certificatesDir in its ClusterConfiguration.
+func fakeClientSetFromFile(certificatesDir string) func(string) (kubernetes.Interface, error) {
+	clusterConfig := fmt.Sprintf(`
+apiVersion: %s
+kind: ClusterConfiguration
+certificatesDir: %s
+kubernetesVersion: %s`,
+		kubeadmapiv1.SchemeGroupVersion.String(),
+		certificatesDir,
+		kubeadmconstants.MinimumControlPlaneVersion.String())
+
+	// The API server pod is only fetched if the test runs on a control plane node.
+	apiServerPod := staticpodutil.FakeStaticPod{
+		Component: kubeadmconstants.KubeAPIServer,
+		Annotations: map[string]string{
+			kubeadmconstants.KubeAPIServerAdvertiseAddressEndpointAnnotationKey: "1.2.3.4:1234",
+		},
+	}
+
+	return func(string) (kubernetes.Interface, error) {
+		client := fakeclientset.NewSimpleClientset(apiServerPod.Pod(""))
+		client.PrependReactor("get", "configmaps", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, &v1.ConfigMap{
+				Data: map[string]string{
+					kubeadmconstants.ClusterConfigurationConfigMapKey: clusterConfig,
+					// Empty configs for the kubelet and kube-proxy components.
+					kubeadmconstants.KubeletBaseConfigurationConfigMapKey: "",
+					kubeadmconstants.KubeProxyConfigMapKey:                "",
+				},
+			}, nil
+		})
+		client.PrependReactor("get", "nodes", func(clientgotesting.Action) (bool, runtime.Object, error) {
+			return true, &v1.Node{}, nil
+		})
+		return client, nil
+	}
+}
+
+func TestCertsCommandsCertificatesDir(t *testing.T) {
+	defer func() {
+		clientSetFromFile = kubeconfigutil.ClientSetFromFile
+	}()
+
+	// Only create certificates in the directory that the commands are expected to use.
+	cfg := configutil.GetDefaultInternalConfig(t)
+	cfg.CertificatesDir = t.TempDir()
+	caCert, caKey, err := certsphase.KubeadmCertRootCA().CreateAsCA(cfg)
+	require.NoError(t, err)
+	require.NoError(t, certsphase.KubeadmCertAPIServer().CreateFromCA(cfg, caCert, caKey))
+	certPath, _ := pkiutil.PathsForCertAndKey(cfg.CertificatesDir, kubeadmconstants.APIServerCertAndKeyBaseName)
+
+	tests := []struct {
+		name           string
+		clusterCertDir string
+		args           []string
+	}{
+		{
+			name:           "use certificatesDir from the cluster if --cert-dir is not set",
+			clusterCertDir: cfg.CertificatesDir,
+			args:           []string{},
+		},
+		{
+			name:           "use certificatesDir from the cluster if --cert-dir is empty",
+			clusterCertDir: cfg.CertificatesDir,
+			args:           []string{"--cert-dir="},
+		},
+		{
+			name:           "--cert-dir overrides certificatesDir from the cluster",
+			clusterCertDir: t.TempDir(),
+			args:           []string{"--cert-dir=" + cfg.CertificatesDir},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			clientSetFromFile = fakeClientSetFromFile(test.clusterCertDir)
+
+			var output bytes.Buffer
+			expirationCmd := newCmdCertsExpiration(&output, t.TempDir())
+			expirationCmd.SetArgs(test.args)
+			require.NoError(t, expirationCmd.Execute())
+			assert.NotContains(t, output.String(), "!MISSING! apiserver ")
+
+			for _, command := range []string{"all", "apiserver"} {
+				before, err := os.ReadFile(certPath)
+				require.NoError(t, err)
+				require.NoError(t, runSubCommand(t, getRenewSubCommands(io.Discard, t.TempDir()), command, io.Discard, test.args...))
+				after, err := os.ReadFile(certPath)
+				require.NoError(t, err)
+				assert.Falsef(t, bytes.Equal(before, after), "'renew %s' did not renew the certificate", command)
+			}
+		})
+	}
+}
+
 func TestRunCmdCertsExpiration(t *testing.T) {
 	kdir := t.TempDir()
 	defer func() {
@@ -557,29 +652,6 @@ kubernetesVersion: %s`,
 	_, err = f.Write([]byte(kubeadmConfig))
 	require.NoError(t, err)
 
-	// fakeClientSetFromFile returns a fake clientset with kubeadm config map
-	var fakeClientSetFromFile = func(_ string) (kubernetes.Interface, error) {
-		client := fakeclientset.NewSimpleClientset()
-		client.PrependReactor("get", "configmaps", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-			getAction := action.(clientgotesting.GetAction)
-			if getAction.GetNamespace() == metav1.NamespaceSystem && getAction.GetName() == kubeadmconstants.KubeadmConfigConfigMap {
-				cm := &v1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      kubeadmconstants.KubeadmConfigConfigMap,
-						Namespace: metav1.NamespaceSystem,
-					},
-					Data: map[string]string{
-						kubeadmconstants.ClusterConfigurationConfigMapKey: dedent.Dedent(kubeadmConfig),
-					},
-				}
-				return true, cm, nil
-			}
-			// Return an empty config map for kubelet and kube-proxy components.
-			return true, &v1.ConfigMap{}, nil
-		})
-		return client, nil
-	}
-
 	// Select a certificate used to simulate a missing certificate file
 	brokenCertName := kubeadmconstants.APIServerCertAndKeyBaseName
 	brokenCertPath, _ := pkiutil.PathsForCertAndKey(cfg.CertificatesDir, brokenCertName)
@@ -594,13 +666,11 @@ kubernetesVersion: %s`,
 	var runTestCase = func(t *testing.T, tc testCase) {
 		var output bytes.Buffer
 		cmd := newCmdCertsExpiration(&output, kdir)
-		args := []string{
-			fmt.Sprintf("--cert-dir=%s", cfg.CertificatesDir),
-		}
+		args := []string{}
 		if tc.config != "" {
 			args = append(args, fmt.Sprintf("--config=%s", tc.config))
 		} else {
-			clientSetFromFile = fakeClientSetFromFile
+			clientSetFromFile = fakeClientSetFromFile(cfg.CertificatesDir)
 			defer func() {
 				clientSetFromFile = kubeconfigutil.ClientSetFromFile
 			}()
