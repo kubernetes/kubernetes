@@ -44,6 +44,10 @@ import (
 // Realistic value for maximum in-flight requests when processing in parallel mode.
 const MaxBatchSize = 500
 
+// MaxPodsToCreatePerSync is the maximum number of missing Pods a Parallel
+// StatefulSet will build and create in a single sync.
+const MaxPodsToCreatePerSync = 500
+
 // StatefulSetControl implements the control logic for updating StatefulSets and their children Pods. It is implemented
 // as an interface to allow for extensions that provide different semantics. Currently, there is only one implementation.
 type StatefulSetControlInterface interface {
@@ -582,6 +586,117 @@ func (ssc *defaultStatefulSetControl) processCondemnedPods(
 	return runForAll(condemned, processCondemnedFn, monotonic)
 }
 
+func maxReplicasToCreatePerSync(monotonic bool) int {
+	if monotonic {
+		return 1
+	}
+	return MaxPodsToCreatePerSync
+}
+
+// partitionReplicas splits pods into the replicas and condemned slices used by
+// updateStatefulSet.
+//
+// replicas holds, in ascending ordinal order, every Pod whose ordinal is in
+// [start, end], plus a newly built Pod for each of the lowest missing ordinals,
+// up to maxCreate of them. Missing ordinals beyond that limit are not built;
+// their count is returned as pendingReplicas. When pendingReplicas is 0,
+// replicas is dense: len(replicas) == set.Spec.Replicas and replicas[i] has
+// ordinal getStartOrdinal(set)+i.
+//
+// condemned holds every Pod with a valid ordinal outside [start, end], in no
+// particular order. Pods whose ordinal cannot be parsed are ignored.
+func partitionReplicas(
+	set, currentSet, updateSet *apps.StatefulSet,
+	currentRevision, updateRevision *apps.ControllerRevision,
+	pods []*v1.Pod,
+	maxCreate int,
+) (replicas, condemned []*v1.Pod, pendingReplicas int) {
+	start, end := getStartOrdinal(set), getEndOrdinal(set)
+	replicaCount := int(*set.Spec.Replicas)
+	condemned = make([]*v1.Pod, 0, len(pods))
+	newPod := func(ord int) *v1.Pod {
+		return newVersionedStatefulSetPod(currentSet, updateSet, currentRevision.Name, updateRevision.Name, ord)
+	}
+
+	// Fast path when replicaCount is already bounded by len(pods)+maxCreate:
+	// index directly by ordinal to avoid a map allocation and sort on steady-state syncs.
+	if replicaCount-len(pods) <= maxCreate {
+		replicas = make([]*v1.Pod, replicaCount)
+		existingCount := 0
+		for _, pod := range pods {
+			ord := getOrdinal(pod)
+			if ord >= start && ord <= end {
+				if replicas[ord-start] == nil {
+					existingCount++
+				}
+				replicas[ord-start] = pod
+			} else if ord >= 0 {
+				condemned = append(condemned, pod)
+			}
+		}
+
+		missing := replicaCount - existingCount
+		created := 0
+		for idx := 0; idx < replicaCount && created < maxCreate; idx++ {
+			if replicas[idx] == nil {
+				replicas[idx] = newPod(start + idx)
+				created++
+			}
+		}
+		if pending := missing - created; pending > 0 {
+			// Condemned or unparsable Pods can make len(pods) large enough to
+			// enter the fast path even when missing > maxCreate.
+			n := 0
+			for _, pod := range replicas {
+				if pod != nil {
+					replicas[n] = pod
+					n++
+				}
+			}
+			return replicas[:n], condemned, pending
+		}
+		return replicas, condemned, 0
+	}
+
+	existing := make(map[int]*v1.Pod, len(pods))
+	for _, pod := range pods {
+		ord := getOrdinal(pod)
+		if ord >= start && ord <= end {
+			existing[ord] = pod
+		} else if ord >= 0 {
+			condemned = append(condemned, pod)
+		}
+	}
+	existingOrdinals := make([]int, 0, len(existing))
+	for ord := range existing {
+		existingOrdinals = append(existingOrdinals, ord)
+	}
+	sort.Ints(existingOrdinals)
+
+	missing := replicaCount - len(existing)
+	toCreate := min(missing, maxCreate)
+	replicas = make([]*v1.Pod, 0, len(existing)+toCreate)
+
+	// Merge existing Pods with the lowest missing ordinals. Gaps are walked only
+	// while create budget remains, keeping work bounded by len(pods)+maxCreate.
+	created := 0
+	next := start
+	for _, ord := range existingOrdinals {
+		for ; next < ord && created < toCreate; next++ {
+			replicas = append(replicas, newPod(next))
+			created++
+		}
+		replicas = append(replicas, existing[ord])
+		next = ord + 1
+	}
+	for ; next <= end && created < toCreate; next++ {
+		replicas = append(replicas, newPod(next))
+		created++
+	}
+
+	return replicas, condemned, missing - created
+}
+
 func runForAll(pods []*v1.Pod, fn func(i int) (bool, error), monotonic bool) (bool, error) {
 	if monotonic {
 		for i := range pods {
@@ -637,39 +752,13 @@ func (ssc *defaultStatefulSetControl) updateStatefulSet(ctx context.Context, set
 
 	updateStatus(&status, set.Spec.MinReadySeconds, currentRevision, updateRevision, now, pods)
 
-	replicaCount := int(*set.Spec.Replicas)
-	// slice that will contain all Pods such that getStartOrdinal(set) <= getOrdinal(pod) <= getEndOrdinal(set)
-	replicas := make([]*v1.Pod, replicaCount)
-	// slice that will contain all Pods such that getOrdinal(pod) < getStartOrdinal(set) OR getOrdinal(pod) > getEndOrdinal(set)
-	condemned := make([]*v1.Pod, 0, len(pods))
+	monotonic := !allowsBurst(set)
+
+	// Build only the missing ordinals that can be created in this sync so work
+	// and memory stay bounded by len(pods) plus the per-sync create limit.
+	replicas, condemned, pendingReplicas := partitionReplicas(set, currentSet, updateSet, currentRevision, updateRevision, pods, maxReplicasToCreatePerSync(monotonic))
 	unavailable := 0
 	var firstUnavailablePod *v1.Pod
-
-	// First we partition pods into two lists valid replicas and condemned Pods
-	for _, pod := range pods {
-		if podInOrdinalRange(pod, set) {
-			// if the ordinal of the pod is within the range of the current number of replicas,
-			// insert it at the indirection of its ordinal
-			replicas[getOrdinal(pod)-getStartOrdinal(set)] = pod
-		} else if getOrdinal(pod) >= 0 {
-			// if the ordinal is valid, but not within the range add it to the condemned list
-			condemned = append(condemned, pod)
-		}
-		// If the ordinal could not be parsed (ord < 0), ignore the Pod.
-	}
-
-	// for any empty indices in the sequence [0,set.Spec.Replicas) create a new Pod at the correct revision
-	start, end := getStartOrdinal(set), getEndOrdinal(set)
-	for ord := start; ord <= end; ord++ {
-		replicaIdx := ord - start
-		if replicas[replicaIdx] == nil {
-			replicas[replicaIdx] = newVersionedStatefulSetPod(
-				currentSet,
-				updateSet,
-				currentRevision.Name,
-				updateRevision.Name, ord)
-		}
-	}
 
 	// sort the condemned Pods by their ordinals
 	sort.Sort(descendingOrdinal(condemned))
@@ -683,6 +772,7 @@ func (ssc *defaultStatefulSetControl) updateStatefulSet(ctx context.Context, set
 			}
 		}
 	}
+	unavailable += pendingReplicas
 
 	// or the first unhealthy condemned Pod (condemned are sorted in descending order for ease of use)
 	for i := len(condemned) - 1; i >= 0; i-- {
@@ -703,8 +793,6 @@ func (ssc *defaultStatefulSetControl) updateStatefulSet(ctx context.Context, set
 	if set.DeletionTimestamp != nil {
 		return &status, nil
 	}
-
-	monotonic := !allowsBurst(set)
 
 	if set.Spec.UpdateStrategy.Type == apps.RecreateStatefulSetStrategyType {
 		if !utilfeature.DefaultFeatureGate.Enabled(features.StatefulSetRecreateStrategy) {
@@ -759,6 +847,16 @@ func (ssc *defaultStatefulSetControl) updateStatefulSet(ctx context.Context, set
 	if shouldExit, err := runForAll(replicas, processReplicaFn, monotonic); shouldExit || err != nil {
 		updateStatus(&status, set.Spec.MinReadySeconds, currentRevision, updateRevision, now, replicas, condemned)
 		return &status, err
+	}
+
+	// Missing ordinals remain beyond the per-sync creation limit. Return now so
+	// rolling-update logic only runs once replicas is dense and every ordinal in
+	// range is accounted for; informer events for the newly created Pods will
+	// requeue the StatefulSet.
+	if pendingReplicas > 0 {
+		logger.V(4).Info("StatefulSet has Pods remaining to be created", "statefulSet", klog.KObj(set), "pendingReplicas", pendingReplicas)
+		updateStatus(&status, set.Spec.MinReadySeconds, currentRevision, updateRevision, now, replicas, condemned)
+		return &status, nil
 	}
 
 	// Preserve the existing processing order for OrderedReady StatefulSets.
@@ -890,7 +988,7 @@ func updateStatefulSetAfterInvariantEstablished(ctx context.Context, ssc *defaul
 		}
 	}
 
-	// Walk all replicas for UnavailableReplicas (whole StatefulSet). Only pods in the
+	// Walk all replicas for UnavailableReplicas. Only pods in the
 	// update range (ordinals >= partition / updateMin) consume the maxUnavailable budget
 	// (KEP-961); pods below the partition are not rolling-update candidates. Then select
 	// up to (maxUnavailable - unavailable) pods in that range for termination, high ordinal first.
