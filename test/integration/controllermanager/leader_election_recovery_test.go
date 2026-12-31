@@ -413,10 +413,10 @@ func TestKubeControllerManagerLeaderElectionRecovery(t *testing.T) {
 		t.Fatalf("timed out waiting for default ServiceAccount in kcm-recovery-ns-1: %v", err)
 	}
 
-	// Block lease renewals so KCM enters recovery mode. The gate closes once
-	// the renew poll, which starts at most one retry period after the last
-	// successful renewal, has failed for a full renew deadline. Renewals are
-	// blocked, so a renew time that old proves the gate has closed.
+	// Block lease renewals so KCM enters recovery mode. The last renewal can
+	// take up to a renew deadline. The next renew poll starts one retry period
+	// later and closes the gate after failing for another renew deadline, so a
+	// renew time older than that proves the gate has closed.
 	const renewDeadline, retryPeriod = 1500 * time.Millisecond, 200 * time.Millisecond
 	failLeaseRenewals.Store(true)
 	var staleLease *coordinationv1.Lease
@@ -426,7 +426,7 @@ func TestKubeControllerManagerLeaderElectionRecovery(t *testing.T) {
 			return false, nil
 		}
 		staleLease = lease
-		return time.Since(lease.Spec.RenewTime.Time) > renewDeadline+2*retryPeriod, nil
+		return time.Since(lease.Spec.RenewTime.Time) > 2*(renewDeadline+retryPeriod), nil
 	})
 	if err != nil {
 		t.Fatalf("timed out waiting for KCM lease renewals to stop: %v", err)
