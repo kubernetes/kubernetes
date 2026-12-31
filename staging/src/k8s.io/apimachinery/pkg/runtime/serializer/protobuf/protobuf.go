@@ -371,6 +371,18 @@ const rawSerializerIdentifier runtime.Identifier = "raw-protobuf"
 // not fully qualified with kind/version/group, the type of the into will be used to alter the returned gvk. On success or most
 // errors, the method will return the calculated schema kind.
 func (s *RawSerializer) Decode(originalData []byte, gvk *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {
+	return s.decode(originalData, gvk, into, false)
+}
+
+// DecodeZeroCopy behaves like Decode, except that when into implements UnmarshalRawZeroCopy
+// (for example *metav1.WatchEvent), embedded raw bytes are sub-sliced from originalData instead of
+// copied. The returned object must not be retained beyond the lifetime of originalData without
+// cloning any raw byte fields first.
+func (s *RawSerializer) DecodeZeroCopy(originalData []byte, gvk *schema.GroupVersionKind, into runtime.Object) (runtime.Object, *schema.GroupVersionKind, error) {
+	return s.decode(originalData, gvk, into, true)
+}
+
+func (s *RawSerializer) decode(originalData []byte, gvk *schema.GroupVersionKind, into runtime.Object, zeroCopy bool) (runtime.Object, *schema.GroupVersionKind, error) {
 	if into == nil {
 		return nil, nil, fmt.Errorf("this serializer requires an object to decode into: %#v", s)
 	}
@@ -424,7 +436,35 @@ func (s *RawSerializer) Decode(originalData []byte, gvk *schema.GroupVersionKind
 		return nil, actual, runtime.NewMissingVersionErr("<protobuf encoded body - must provide default type>")
 	}
 
+	if zeroCopy {
+		return unmarshalToObjectZeroCopy(s.typer, s.creater, actual, into, data)
+	}
 	return unmarshalToObject(s.typer, s.creater, actual, into, data)
+}
+
+type zeroCopyUnmarshaler interface {
+	Reset()
+	UnmarshalRawZeroCopy([]byte) error
+}
+
+// unmarshalToObjectZeroCopy is like unmarshalToObject but prefers UnmarshalRawZeroCopy when available.
+func unmarshalToObjectZeroCopy(typer runtime.ObjectTyper, creater runtime.ObjectCreater, actual *schema.GroupVersionKind, into runtime.Object, data []byte) (runtime.Object, *schema.GroupVersionKind, error) {
+	obj, err := runtime.UseOrCreateObject(typer, creater, *actual, into)
+	if err != nil {
+		return nil, actual, err
+	}
+	zc, ok := obj.(zeroCopyUnmarshaler)
+	if !ok {
+		return unmarshalToObject(typer, creater, actual, obj, data)
+	}
+	zc.Reset()
+	if err := zc.UnmarshalRawZeroCopy(data); err != nil {
+		return nil, actual, err
+	}
+	if actual != nil {
+		obj.GetObjectKind().SetGroupVersionKind(*actual)
+	}
+	return obj, actual, nil
 }
 
 // unmarshalToObject is the common code between decode in the raw and normal serializer.
