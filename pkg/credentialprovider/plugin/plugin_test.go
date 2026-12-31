@@ -149,7 +149,9 @@ func TestSingleflightProvide(t *testing.T) {
 			}, nil
 		},
 		getServiceAccountTokenFunc: func(namespace, name string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
-			return &authenticationv1.TokenRequest{}, nil
+			// A fixed, non-empty token: the point of this phase is that concurrent calls
+			// share one token and therefore collapse into a single exec plugin call.
+			return &authenticationv1.TokenRequest{Status: authenticationv1.TokenRequestStatus{Token: "token"}}, nil
 		},
 	}
 
@@ -1693,5 +1695,49 @@ func verifyDockerConfig(t *testing.T, config credentialprovider.DockerConfig) {
 
 	if !reflect.DeepEqual(config, expected) {
 		t.Errorf("Docker config mismatch. Got %v, expected %v", config, expected)
+	}
+}
+
+func TestGetServiceAccountTokenRejectsEmptyToken(t *testing.T) {
+	testcases := []struct {
+		name    string
+		token   string
+		wantErr bool
+	}{
+		{
+			name:    "empty token is rejected",
+			token:   "",
+			wantErr: true,
+		},
+		{
+			name:    "non-empty token is returned",
+			token:   "token",
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &serviceAccountProvider{
+				audience: "audience",
+				getServiceAccountTokenFunc: func(namespace, name string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
+					return &authenticationv1.TokenRequest{Status: authenticationv1.TokenRequestStatus{Token: tc.token}}, nil
+				},
+			}
+
+			got, err := s.getServiceAccountToken("pod-namespace", "pod-name", "service-account-name", "service-account-uid", "pod-uid")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error for an empty token, got token %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.token {
+				t.Errorf("got token %q, want %q", got, tc.token)
+			}
+		})
 	}
 }
