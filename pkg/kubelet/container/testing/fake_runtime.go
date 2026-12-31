@@ -93,6 +93,9 @@ type FakeRuntime struct {
 	BlockKillPod   bool
 	SyncPodStarted chan struct{}
 	KillPodStarted chan struct{}
+
+	// UpdateActuatedPodLevelResourcesCalls counts UpdateActuatedPodLevelResources calls.
+	UpdateActuatedPodLevelResourcesCalls int
 }
 
 const FakeHost = "localhost:12345"
@@ -697,6 +700,9 @@ func (f *FakeRuntime) IsPodResizeInProgress(allocatedPod *v1.Pod, podStatus *kub
 }
 
 func (f *FakeRuntime) UpdateActuatedPodLevelResources(logger klog.Logger, allocatedPod *v1.Pod) error {
+	f.Lock()
+	defer f.Unlock()
+	f.UpdateActuatedPodLevelResourcesCalls++
 	return nil
 }
 

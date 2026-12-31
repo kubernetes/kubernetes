@@ -148,6 +148,10 @@ type containerManagerImpl struct {
 	kubeClient clientset.Interface
 	// resourceUpdates is a channel that provides resource updates.
 	resourceUpdates chan resourceupdates.Update
+
+	// cpuHardcappingUnsupported is set when the cpu cgroup has no CFS bandwidth
+	// files (cpu.cfs_quota_us, cpu.cfs_period_us), so CPU quota and period can't be written.
+	cpuHardcappingUnsupported bool
 }
 
 type features struct {
@@ -423,6 +427,7 @@ func (cm *containerManagerImpl) NewPodContainerManager() PodContainerManager {
 			// cpuCFSQuotaPeriod is in microseconds. NodeConfig.CPUCFSQuotaPeriod is time.Duration (measured in nano seconds).
 			// Convert (cm.CPUCFSQuotaPeriod) [nanoseconds] / time.Microsecond (1000) to get cpuCFSQuotaPeriod in microseconds.
 			cpuCFSQuotaPeriod:          uint64(cm.CPUCFSQuotaPeriod / time.Microsecond),
+			cpuHardcappingUnsupported:  cm.cpuHardcappingUnsupported,
 			podContainerManager:        cm,
 			memoryReservationPolicy:    cm.MemoryReservationPolicy,
 			memoryThrottlingFactor:     cm.MemoryThrottlingFactor,
@@ -549,6 +554,7 @@ func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods Active
 	}
 	if !f.cpuHardcapping {
 		cm.status.SoftRequirements = fmt.Errorf("CPU hardcapping unsupported")
+		cm.cpuHardcappingUnsupported = true
 	}
 	b := KernelTunableModify
 	if cm.GetNodeConfig().ProtectKernelDefaults {

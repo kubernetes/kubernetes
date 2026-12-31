@@ -746,3 +746,16 @@ func TestPodHasExclusiveCPUs(t *testing.T) {
 		})
 	}
 }
+
+func TestNewPodContainerManagerPassesCPUHardcapping(t *testing.T) {
+	for _, unsupported := range []bool{true, false} {
+		cm := &containerManagerImpl{
+			NodeConfig:                NodeConfig{CgroupsPerQOS: true},
+			qosContainerManager:       &qosContainerManagerNoop{},
+			cpuHardcappingUnsupported: unsupported,
+		}
+		pcm, ok := cm.NewPodContainerManager().(*podContainerManagerImpl)
+		require.True(t, ok)
+		assert.Equal(t, unsupported, pcm.cpuHardcappingUnsupported)
+	}
+}
