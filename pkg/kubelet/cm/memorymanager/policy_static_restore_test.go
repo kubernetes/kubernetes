@@ -179,7 +179,7 @@ func TestMemoryManagerRestoreState(t *testing.T) {
 
 			// Allocate resources
 			if tc.podLevelResourceManagersEnabled && resourcehelper.IsPodLevelResourcesSet(pod) {
-				err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation)
+				err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation, false)
 				if err != nil {
 					t.Fatalf("could not allocate pod: %v", err)
 				}
@@ -187,7 +187,7 @@ func TestMemoryManagerRestoreState(t *testing.T) {
 				// Add containers (allocates exclusive resources from the pod pool)
 				for i := range pod.Spec.Containers {
 					container := &pod.Spec.Containers[i]
-					err = mgr.Allocate(ctx, pod, container, lifecycle.AddOperation)
+					err = mgr.Allocate(ctx, pod, container, lifecycle.AddOperation, false)
 					if err != nil {
 						t.Fatalf("could not allocate container %s: %v", container.Name, err)
 					}
@@ -266,7 +266,7 @@ func TestMemoryManagerRestoreState(t *testing.T) {
 			}
 
 			if tc.podLevelResourceManagersEnabled && resourcehelper.IsPodLevelResourcesSet(pod) {
-				if err := mgr2.AllocatePod(logger, pod, lifecycle.AddOperation); err != nil {
+				if err := mgr2.AllocatePod(logger, pod, lifecycle.AddOperation, false); err != nil {
 					t.Fatalf("could not allocate restored pod: %v", err)
 				}
 

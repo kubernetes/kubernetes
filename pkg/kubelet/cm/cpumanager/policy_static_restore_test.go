@@ -134,7 +134,7 @@ func TestCPUManagerRestoreState(t *testing.T) {
 
 			// Allocate resources (Pod Scope)
 			if tc.podLevelResourceManagersEnabled && resourcehelper.IsPodLevelResourcesSet(pod) {
-				err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation)
+				err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation, false)
 				if err != nil {
 					t.Fatalf("could not allocate pod: %v", err)
 				}
@@ -142,7 +142,7 @@ func TestCPUManagerRestoreState(t *testing.T) {
 				// Allocate resources (Container Scope / Legacy)
 				for i := range pod.Spec.Containers {
 					container := &pod.Spec.Containers[i]
-					err = mgr.Allocate(tCtx, pod, container, lifecycle.AddOperation)
+					err = mgr.Allocate(tCtx, pod, container, lifecycle.AddOperation, false)
 					if err != nil {
 						t.Fatalf("could not allocate container %s: %v", container.Name, err)
 					}
@@ -287,7 +287,7 @@ func TestPodLevelResourcesReallocationAfterRestart(t *testing.T) {
 			}
 
 			// Initial pod-level allocation
-			err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation)
+			err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation, false)
 			if err != nil {
 				t.Fatalf("initial pod allocation failed: %v", err)
 			}
@@ -330,7 +330,7 @@ func TestPodLevelResourcesReallocationAfterRestart(t *testing.T) {
 
 			// The pod is re-admitted after the restart. This must restore the
 			// checkpointed allocation, not re-allocate it and not fail.
-			err = mgr2.AllocatePod(logger, pod, lifecycle.AddOperation)
+			err = mgr2.AllocatePod(logger, pod, lifecycle.AddOperation, false)
 			if err != nil {
 				t.Fatalf("pod allocation after restart failed: %v", err)
 			}
@@ -1150,7 +1150,7 @@ func TestPodLevelResourcesRestoreCPUIntegrity(t *testing.T) {
 
 	// Allocate all pods
 	for _, pod := range pods {
-		err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation)
+		err = mgr.AllocatePod(logger, pod, lifecycle.AddOperation, false)
 		if err != nil {
 			t.Fatalf("pod allocation failed for %s: %v", pod.Name, err)
 		}
@@ -1186,7 +1186,7 @@ func TestPodLevelResourcesRestoreCPUIntegrity(t *testing.T) {
 
 	// Re-admit all pods
 	for _, pod := range pods {
-		err = mgr2.AllocatePod(logger, pod, lifecycle.AddOperation)
+		err = mgr2.AllocatePod(logger, pod, lifecycle.AddOperation, false)
 		if err != nil {
 			t.Fatalf("pod allocation after restart failed for %s: %v", pod.Name, err)
 		}
@@ -1263,10 +1263,10 @@ func TestMixedScopeRestoreCPUIntegrity(t *testing.T) {
 		t.Fatalf("could not start manager: %v", err)
 	}
 
-	if err := mgr.AllocatePod(logger, podLevelPod, lifecycle.AddOperation); err != nil {
+	if err := mgr.AllocatePod(logger, podLevelPod, lifecycle.AddOperation, false); err != nil {
 		t.Fatalf("pod-level pod allocation failed: %v", err)
 	}
-	if err := mgr.Allocate(tCtx, containerScopePod, containerScopeContainer, lifecycle.AddOperation); err != nil {
+	if err := mgr.Allocate(tCtx, containerScopePod, containerScopeContainer, lifecycle.AddOperation, false); err != nil {
 		t.Fatalf("container-scope pod allocation failed: %v", err)
 	}
 
@@ -1299,10 +1299,10 @@ func TestMixedScopeRestoreCPUIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not start manager 2: %v", err)
 	}
-	if err := mgr2.AllocatePod(logger, podLevelPod, lifecycle.AddOperation); err != nil {
+	if err := mgr2.AllocatePod(logger, podLevelPod, lifecycle.AddOperation, false); err != nil {
 		t.Fatalf("pod-level pod allocation after restart failed: %v", err)
 	}
-	if err := mgr2.Allocate(tCtx, containerScopePod, containerScopeContainer, lifecycle.AddOperation); err != nil {
+	if err := mgr2.Allocate(tCtx, containerScopePod, containerScopeContainer, lifecycle.AddOperation, false); err != nil {
 		t.Fatalf("container-scope pod allocation after restart failed: %v", err)
 	}
 

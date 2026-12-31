@@ -46,8 +46,8 @@ func (m *fakeManager) Policy(logger klog.Logger) Policy {
 	return NewPolicyNone(logger)
 }
 
-func (m *fakeManager) Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation) error {
-	logger := klog.LoggerWithValues(klog.FromContext(ctx), "pod", klog.KObj(pod), "containerName", container.Name, "operation", operation)
+func (m *fakeManager) Allocate(ctx context.Context, pod *v1.Pod, container *v1.Container, operation lifecycle.Operation, dryRun bool) error {
+	logger := klog.LoggerWithValues(klog.FromContext(ctx), "pod", klog.KObj(pod), "containerName", container.Name, "operation", operation, "dryRun", dryRun)
 	logger.Info("Allocate")
 	return nil
 }
@@ -76,8 +76,8 @@ func (m *fakeManager) GetPodTopologyHints(logger klog.Logger, pod *v1.Pod, opera
 	return map[string][]topologymanager.TopologyHint{}
 }
 
-func (m *fakeManager) AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation) error {
-	logger.Info("AllocatePod", "pod", klog.KObj(pod), "operation", operation)
+func (m *fakeManager) AllocatePod(logger klog.Logger, pod *v1.Pod, operation lifecycle.Operation, dryRun bool) error {
+	logger.Info("AllocatePod", "pod", klog.KObj(pod), "operation", operation, "dryRun", dryRun)
 	return nil
 }
 
