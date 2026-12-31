@@ -13,3 +13,8 @@ spec:
   schedulingPolicy:
     gang:
       minCount: {{.podsPerGroup}}
+  {{- with .topologyKey }}
+  schedulingConstraints:
+    topology:
+    - key: {{ . }}
+  {{- end }}
