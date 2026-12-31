@@ -537,6 +537,10 @@ func (r *Reflector) startResync(ctx context.Context, resyncerrc chan error) {
 // watchWithResync runs watch with startResync in the background.
 // It takes ownership of w: watch stops it before returning.
 func (r *Reflector) watchWithResync(ctx context.Context, w watch.Interface) error {
+	if r.resyncPeriod == 0 {
+		// Resync is disabled; avoid spawning an idle startResync goroutine.
+		return r.watch(ctx, w, nil)
+	}
 	resyncerrc := make(chan error, 1)
 	cancelCtx, cancel := context.WithCancel(ctx)
 	// Waiting for completion of the goroutine is relevant for race detector.

@@ -18,6 +18,7 @@ package cache
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
@@ -91,12 +92,21 @@ func WithThreadSafeStoreMetrics(identifier InformerNameAndResource, metricsProvi
 	}
 }
 
+var metaNamespaceIndexFuncPtr = reflect.ValueOf(MetaNamespaceIndexFunc).Pointer()
+
+func isMetaNamespaceIndexFunc(fn IndexFunc) bool {
+	return fn != nil && reflect.ValueOf(fn).Pointer() == metaNamespaceIndexFuncPtr
+}
+
 // storeIndex implements the indexing functionality for Store interface
 type storeIndex struct {
 	// indexers maps a name to an IndexFunc
 	indexers Indexers
 	// indices maps a name to an Index
 	indices Indices
+	// hasMetaNamespaceIndex is true when indexers[NamespaceIndex] is
+	// MetaNamespaceIndexFunc, enabling allocation-free namespace index operations.
+	hasMetaNamespaceIndex bool
 }
 
 func (i *storeIndex) reset() {
@@ -104,6 +114,14 @@ func (i *storeIndex) reset() {
 }
 
 func (i *storeIndex) getKeysFromIndex(indexName string, obj interface{}) (sets.Set[string], error) {
+	if indexName == NamespaceIndex && i.hasMetaNamespaceIndex {
+		acc, err := meta.Accessor(obj)
+		if err != nil {
+			return nil, fmt.Errorf("object has no meta: %v", err)
+		}
+		return i.indices[NamespaceIndex][acc.GetNamespace()], nil
+	}
+
 	indexFunc := i.indexers[indexName]
 	if indexFunc == nil {
 		return nil, fmt.Errorf("Index with name %s does not exist", indexName)
@@ -163,8 +181,45 @@ func (i *storeIndex) addIndexers(newIndexers Indexers) error {
 
 	for k, v := range newIndexers {
 		i.indexers[k] = v
+		if k == NamespaceIndex {
+			i.hasMetaNamespaceIndex = isMetaNamespaceIndexFunc(v)
+		}
 	}
 	return nil
+}
+
+func (i *storeIndex) updateMetaNamespaceIndex(oldObj, newObj interface{}, key string) {
+	var oldNS, newNS string
+	if oldObj != nil {
+		acc, err := meta.Accessor(oldObj)
+		if err != nil {
+			panic(fmt.Errorf("unable to calculate an index entry for key %q on index %q: object has no meta: %v", key, NamespaceIndex, err))
+		}
+		oldNS = acc.GetNamespace()
+	}
+	if newObj != nil {
+		acc, err := meta.Accessor(newObj)
+		if err != nil {
+			panic(fmt.Errorf("unable to calculate an index entry for key %q on index %q: object has no meta: %v", key, NamespaceIndex, err))
+		}
+		newNS = acc.GetNamespace()
+	}
+
+	idx := i.indices[NamespaceIndex]
+	if idx == nil {
+		idx = index{}
+		i.indices[NamespaceIndex] = idx
+	}
+
+	if oldObj != nil && newObj != nil && oldNS == newNS {
+		return
+	}
+	if oldObj != nil {
+		i.deleteKeyFromIndex(key, oldNS, idx)
+	}
+	if newObj != nil {
+		i.addKeyToIndex(key, newNS, idx)
+	}
 }
 
 // updateSingleIndex modifies the objects location in the named index:
@@ -173,6 +228,10 @@ func (i *storeIndex) addIndexers(newIndexers Indexers) error {
 // - for delete you must provide only the oldObj
 // updateSingleIndex must be called from a function that already has a lock on the cache
 func (i *storeIndex) updateSingleIndex(name string, oldObj interface{}, newObj interface{}, key string) {
+	if name == NamespaceIndex && i.hasMetaNamespaceIndex {
+		i.updateMetaNamespaceIndex(oldObj, newObj, key)
+		return
+	}
 	var oldIndexValues, indexValues []string
 	indexFunc, ok := i.indexers[name]
 	if !ok {
@@ -479,6 +538,19 @@ func (c *threadSafeMap) ByIndex(indexName, indexedValue string) ([]interface{}, 
 	return list, nil
 }
 
+// ByIndexCount returns the number of items whose indexed values in the given index include the given indexed value
+// without allocating a result slice.
+func (c *threadSafeMap) ByIndexCount(indexName, indexedValue string) (int, error) {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	set, err := c.index.getKeysByIndex(indexName, indexedValue)
+	if err != nil {
+		return 0, err
+	}
+	return set.Len(), nil
+}
+
 // IndexKeys returns a list of the Store keys of the objects whose indexed values in the given index include the given indexed value.
 // IndexKeys is thread-safe so long as you treat all items as immutable.
 func (c *threadSafeMap) IndexKeys(indexName, indexedValue string) ([]string, error) {
@@ -530,8 +602,9 @@ func NewThreadSafeStore(indexers Indexers, indices Indices, opts ...ThreadSafeSt
 	store := &threadSafeMap{
 		items: map[string]interface{}{},
 		index: &storeIndex{
-			indexers: indexers,
-			indices:  indices,
+			indexers:              indexers,
+			indices:               indices,
+			hasMetaNamespaceIndex: isMetaNamespaceIndexFunc(indexers[NamespaceIndex]),
 		},
 	}
 	for _, opt := range opts {

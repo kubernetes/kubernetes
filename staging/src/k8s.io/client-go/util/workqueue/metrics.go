@@ -96,7 +96,9 @@ func (m *defaultQueueMetrics[T]) add(item T) {
 
 	m.adds.Inc()
 	m.depth.Inc()
-	if _, exists := m.addTimes[item]; !exists {
+	if m.addTimes == nil {
+		m.addTimes = map[T]time.Time{item: m.clock.Now()}
+	} else if _, exists := m.addTimes[item]; !exists {
 		m.addTimes[item] = m.clock.Now()
 	}
 }
@@ -107,7 +109,11 @@ func (m *defaultQueueMetrics[T]) get(item T) {
 	}
 
 	m.depth.Dec()
-	m.processingStartTimes[item] = m.clock.Now()
+	if m.processingStartTimes == nil {
+		m.processingStartTimes = map[T]time.Time{item: m.clock.Now()}
+	} else {
+		m.processingStartTimes[item] = m.clock.Now()
+	}
 	if startTime, exists := m.addTimes[item]; exists {
 		m.latency.Observe(m.sinceInSeconds(startTime))
 		delete(m.addTimes, item)
@@ -226,8 +232,6 @@ func newQueueMetrics[T comparable](mp MetricsProvider, name string, clock clock.
 		workDuration:            mp.NewWorkDurationMetric(name),
 		unfinishedWorkSeconds:   mp.NewUnfinishedWorkSecondsMetric(name),
 		longestRunningProcessor: mp.NewLongestRunningProcessorSecondsMetric(name),
-		addTimes:                map[T]time.Time{},
-		processingStartTimes:    map[T]time.Time{},
 	}
 }
 

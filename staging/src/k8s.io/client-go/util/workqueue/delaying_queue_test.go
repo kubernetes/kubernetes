@@ -248,3 +248,55 @@ func waitForWaitingQueueToFill(q DelayingInterface) error {
 		return false, nil
 	})
 }
+
+func TestDelayingQueueLazyInitAndShutdown(t *testing.T) {
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	q := NewDelayingQueueWithConfig(DelayingQueueConfig{Clock: fakeClock})
+	dt := q.(*pausableDelayingType[any]).delayingType
+
+	if dt.waitingForAddCh != nil {
+		t.Fatalf("expected nil waitingForAddCh before first positive AddAfter")
+	}
+	if fakeClock.HasWaiters() {
+		t.Fatalf("expected no clock waiters before first positive AddAfter")
+	}
+
+	// Zero-duration AddAfter must not initialize waitingLoop.
+	q.AddAfter("immediate", 0)
+	if dt.waitingForAddCh != nil {
+		t.Fatalf("expected nil waitingForAddCh after zero-delay AddAfter")
+	}
+	item, shutdown := q.Get()
+	if shutdown || item != "immediate" {
+		t.Fatalf("expected immediate item, got (%v, %v)", item, shutdown)
+	}
+	q.Done(item)
+
+	// Positive-duration AddAfter initializes waitingLoop lazily.
+	q.AddAfter("delayed", 50*time.Millisecond)
+	if dt.waitingForAddCh == nil {
+		t.Fatalf("expected non-nil waitingForAddCh after positive AddAfter")
+	}
+	if err := waitForWaitingQueueToFill(q); err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	fakeClock.Step(60 * time.Millisecond)
+	if err := waitForAdded(q, 1); err != nil {
+		t.Fatalf("expected delayed item to be added: %v", err)
+	}
+	item, shutdown = q.Get()
+	if shutdown || item != "delayed" {
+		t.Fatalf("expected delayed item, got (%v, %v)", item, shutdown)
+	}
+	q.Done(item)
+	q.ShutDown()
+
+	// ShutDown on an idle delaying queue must succeed without initializing waitingLoop.
+	idle := NewDelayingQueueWithConfig(DelayingQueueConfig{Clock: testingclock.NewFakeClock(time.Now())})
+	idleDT := idle.(*pausableDelayingType[any]).delayingType
+	idle.ShutDown()
+	idle.AddAfter("after-shutdown", time.Second)
+	if idleDT.waitingForAddCh != nil {
+		t.Fatalf("expected nil waitingForAddCh when AddAfter called after ShutDown")
+	}
+}

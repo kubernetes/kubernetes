@@ -413,3 +413,98 @@ func BenchmarkIndexer(b *testing.B) {
 		})
 	}
 }
+
+func TestMetaNamespaceIndexFastPath(t *testing.T) {
+	store := NewThreadSafeStore(Indexers{NamespaceIndex: MetaNamespaceIndexFunc}, Indices{}).(*threadSafeMap)
+	require.True(t, store.index.hasMetaNamespaceIndex)
+
+	obj1 := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "a"}}
+	obj1UpdatedSameNS := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "a", ResourceVersion: "2"}}
+	obj1UpdatedDiffNS := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: "ns2", Name: "a", ResourceVersion: "3"}}
+	obj2 := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "b"}}
+
+	store.Add("ns1/a", obj1)
+	store.Add("ns1/b", obj2)
+
+	got, err := store.ByIndex(NamespaceIndex, "ns1")
+	require.NoError(t, err)
+	assert.Len(t, got, 2)
+
+	// Same-namespace update preserves index without creating extra entries.
+	store.Update("ns1/a", obj1UpdatedSameNS)
+	keys, err := store.IndexKeys(NamespaceIndex, "ns1")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"ns1/a", "ns1/b"}, keys)
+
+	// Cross-namespace update moves key cleanly.
+	store.Update("ns1/a", obj1UpdatedDiffNS)
+	keysNS1, err := store.IndexKeys(NamespaceIndex, "ns1")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"ns1/b"}, keysNS1)
+	keysNS2, err := store.IndexKeys(NamespaceIndex, "ns2")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"ns1/a"}, keysNS2)
+
+	// Index(NamespaceIndex, obj) continues to work identically.
+	indexed, err := store.Index(NamespaceIndex, &metav1.ObjectMeta{Namespace: "ns2"})
+	require.NoError(t, err)
+	assert.Len(t, indexed, 1)
+
+	// Delete removes the empty namespace bucket.
+	store.Delete("ns1/a")
+	_, exists := store.index.indices[NamespaceIndex]["ns2"]
+	assert.False(t, exists)
+
+	// Custom indexer under NamespaceIndex must not enable the MetaNamespaceIndexFunc fast path.
+	customStore := NewThreadSafeStore(Indexers{
+		NamespaceIndex: func(obj interface{}) ([]string, error) {
+			return []string{"custom"}, nil
+		},
+	}, Indices{}).(*threadSafeMap)
+	require.False(t, customStore.index.hasMetaNamespaceIndex)
+	customStore.Add("k1", obj1)
+	customKeys, err := customStore.IndexKeys(NamespaceIndex, "custom")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"k1"}, customKeys)
+}
+
+func TestByIndexCount(t *testing.T) {
+	indexers := Indexers{
+		"byGroup": func(obj interface{}) ([]string, error) {
+			return []string{obj.(string)}, nil
+		},
+	}
+	rawIdx := NewIndexer(func(obj interface{}) (string, error) {
+		return obj.(string), nil
+	}, indexers)
+
+	counter, ok := rawIdx.(interface {
+		ByIndexCount(indexName, indexedValue string) (int, error)
+	})
+	require.True(t, ok, "NewIndexer must implement ByIndexCount")
+	idx := rawIdx.(*cache)
+
+	// Missing index returns error matching ByIndex.
+	if _, err := counter.ByIndexCount("missing", "a"); err == nil {
+		t.Fatalf("expected error for missing index")
+	}
+	if n, err := counter.ByIndexCount("byGroup", "g1"); err != nil || n != 0 {
+		t.Fatalf("expected (0, nil), got (%d, %v)", n, err)
+	}
+
+	store := idx.cacheStorage.(*threadSafeMap)
+	store.Add("k1", "g1")
+	store.Add("k2", "g1")
+	store.Add("k3", "g2")
+
+	if n, err := counter.ByIndexCount("byGroup", "g1"); err != nil || n != 2 {
+		t.Fatalf("expected (2, nil) for g1, got (%d, %v)", n, err)
+	}
+	if n, err := counter.ByIndexCount("byGroup", "g2"); err != nil || n != 1 {
+		t.Fatalf("expected (1, nil) for g2, got (%d, %v)", n, err)
+	}
+	store.Delete("k1")
+	if n, err := counter.ByIndexCount("byGroup", "g1"); err != nil || n != 1 {
+		t.Fatalf("expected (1, nil) for g1 after delete, got (%d, %v)", n, err)
+	}
+}

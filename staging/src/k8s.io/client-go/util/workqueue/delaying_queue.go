@@ -19,6 +19,7 @@ package workqueue
 import (
 	"container/heap"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -158,18 +159,16 @@ func NewDelayingQueueWithCustomClock(clock clock.WithTicker, name string) Delayi
 	})
 }
 
-func newDelayingQueue[T comparable](logger klog.Logger, clock clock.WithTicker, q TypedInterface[T], name string, provider MetricsProvider) *delayingType[T] {
-	ret := &delayingType[T]{
-		TypedInterface:  q,
-		clock:           clock,
-		heartbeat:       clock.NewTicker(maxWait),
-		stopCh:          make(chan struct{}),
-		waitingForAddCh: make(chan *waitFor[T], 1000),
-		metrics:         newRetryMetrics(name, provider),
-	}
+const defaultWaitingForAddChCap = 64
 
-	go ret.waitingLoop(logger)
-	return ret
+func newDelayingQueue[T comparable](logger klog.Logger, clock clock.WithTicker, q TypedInterface[T], name string, provider MetricsProvider) *delayingType[T] {
+	return &delayingType[T]{
+		TypedInterface: q,
+		clock:          clock,
+		logger:         logger,
+		stopCh:         make(chan struct{}),
+		metrics:        newRetryMetrics(name, provider),
+	}
 }
 
 // delayingType wraps an Interface and provides delayed re-enquing
@@ -177,17 +176,25 @@ type delayingType[T comparable] struct {
 	TypedInterface[T]
 
 	// clock tracks time for delayed firing
-	clock clock.Clock
+	clock clock.WithTicker
+
+	logger klog.Logger
 
 	// stopCh lets us signal a shutdown to the waiting loop
 	stopCh chan struct{}
 	// stopOnce guarantees we only signal shutdown a single time
 	stopOnce sync.Once
 
-	// heartbeat ensures we wait no more than maxWait before firing
+	// startMu serializes lazy initialization of heartbeat/waitingForAddCh/waitingLoop
+	// against ShutDown. started is a lock-free fast-path flag set after initialization.
+	startMu sync.Mutex
+	started atomic.Bool
+	stopped bool
+
+	// heartbeat ensures we wait no more than maxWait before firing (lazily created)
 	heartbeat clock.Ticker
 
-	// waitingForAddCh is a buffered channel that feeds waitingForAdd
+	// waitingForAddCh is a buffered channel that feeds waitingForAdd (lazily allocated)
 	waitingForAddCh chan *waitFor[T]
 
 	// metrics counts the number of retries
@@ -255,8 +262,34 @@ func (q *delayingType[T]) ShutDown() {
 	q.stopOnce.Do(func() {
 		q.TypedInterface.ShutDown()
 		close(q.stopCh)
-		q.heartbeat.Stop()
+		q.startMu.Lock()
+		q.stopped = true
+		hb := q.heartbeat
+		q.startMu.Unlock()
+		if hb != nil {
+			hb.Stop()
+		}
 	})
+}
+
+func (q *delayingType[T]) ensureWaitingLoop() bool {
+	if q.started.Load() {
+		return true
+	}
+	q.startMu.Lock()
+	defer q.startMu.Unlock()
+	if q.stopped {
+		return false
+	}
+	if q.waitingForAddCh == nil {
+		hb := q.clock.NewTicker(maxWait)
+		ch := make(chan *waitFor[T], defaultWaitingForAddChCap)
+		q.heartbeat = hb
+		q.waitingForAddCh = ch
+		q.started.Store(true)
+		go q.waitingLoop(q.logger, ch, hb)
+	}
+	return true
 }
 
 // pausableDelayingType is the delaying queue returned when the wrapped queue
@@ -291,6 +324,10 @@ func (q *delayingType[T]) AddAfter(item T, duration time.Duration) {
 		return
 	}
 
+	if !q.ensureWaitingLoop() {
+		return
+	}
+
 	select {
 	case <-q.stopCh:
 		// unblock if ShutDown() is called
@@ -304,7 +341,7 @@ func (q *delayingType[T]) AddAfter(item T, duration time.Duration) {
 const maxWait = 10 * time.Second
 
 // waitingLoop runs until the workqueue is shutdown and keeps a check on the list of items to be added.
-func (q *delayingType[T]) waitingLoop(logger klog.Logger) {
+func (q *delayingType[T]) waitingLoop(logger klog.Logger, waitingForAddCh <-chan *waitFor[T], heartbeat clock.Ticker) {
 	defer utilruntime.HandleCrashWithLogger(logger)
 
 	// Make a placeholder channel to use when there are no items in our list
@@ -312,6 +349,11 @@ func (q *delayingType[T]) waitingLoop(logger klog.Logger) {
 
 	// Make a timer that expires when the item at the head of the waiting queue is ready
 	var nextReadyAtTimer clock.Timer
+	defer func() {
+		if nextReadyAtTimer != nil {
+			nextReadyAtTimer.Stop()
+		}
+	}()
 
 	waitingForQueue := &waitForPriorityQueue[T]{}
 	heap.Init(waitingForQueue)
@@ -352,13 +394,13 @@ func (q *delayingType[T]) waitingLoop(logger klog.Logger) {
 		case <-q.stopCh:
 			return
 
-		case <-q.heartbeat.C():
+		case <-heartbeat.C():
 			// continue the loop, which will add ready items
 
 		case <-nextReadyAt:
 			// continue the loop, which will add ready items
 
-		case waitEntry := <-q.waitingForAddCh:
+		case waitEntry := <-waitingForAddCh:
 			if waitEntry.readyAt.After(q.clock.Now()) {
 				insert(waitingForQueue, waitingEntryByData, waitEntry)
 			} else {
@@ -368,7 +410,7 @@ func (q *delayingType[T]) waitingLoop(logger klog.Logger) {
 			drained := false
 			for !drained {
 				select {
-				case waitEntry := <-q.waitingForAddCh:
+				case waitEntry := <-waitingForAddCh:
 					if waitEntry.readyAt.After(q.clock.Now()) {
 						insert(waitingForQueue, waitingEntryByData, waitEntry)
 					} else {
