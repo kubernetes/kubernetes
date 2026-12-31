@@ -2314,13 +2314,16 @@ func (pl *DynamicResources) isClaimReadyForBinding(claim *resourceapi.ResourceCl
 	if claim.Status.Allocation == nil {
 		return false, nil
 	}
+	// Pending devices do not rule out a failure on a later device.
+	allReady := true
 	for _, deviceRequest := range claim.Status.Allocation.Devices.Results {
 		if len(deviceRequest.BindingConditions) == 0 {
 			continue
 		}
 		deviceStatus := getAllocatedDeviceStatus(claim, &deviceRequest)
 		if deviceStatus == nil {
-			return false, nil
+			allReady = false
+			continue
 		}
 		for _, cond := range deviceRequest.BindingFailureConditions {
 			failedCond := apimeta.FindStatusCondition(deviceStatus.Conditions, cond)
@@ -2334,11 +2337,12 @@ func (pl *DynamicResources) isClaimReadyForBinding(claim *resourceapi.ResourceCl
 		}
 		for _, cond := range deviceRequest.BindingConditions {
 			if !apimeta.IsStatusConditionTrue(deviceStatus.Conditions, cond) {
-				return false, nil
+				allReady = false
+				break
 			}
 		}
 	}
-	return true, nil
+	return allReady, nil
 }
 
 // isClaimTimeout checks whether a given resource claim has
@@ -2370,6 +2374,8 @@ func (pl *DynamicResources) isClaimTimeout(claim *resourceapi.ResourceClaim) boo
 // which includes the case when there are no binding conditions.
 // It returns an error if any binding failure condition is set.
 func (pl *DynamicResources) isPodReadyForBinding(state *stateData) (bool, error) {
+	// Keep checking the other claims when one is pending.
+	allReady := true
 	for claimIndex, claim := range state.claims.all() {
 		claim, err := pl.draManager.ResourceClaims().Get(claim.Namespace, claim.Name)
 		if err != nil {
@@ -2384,10 +2390,10 @@ func (pl *DynamicResources) isPodReadyForBinding(state *stateData) (bool, error)
 			if pl.isClaimTimeout(claim) {
 				return false, fmt.Errorf("%w: claim=%s", ErrDeviceBindingTimeout, claim.Name)
 			}
-			return false, nil
+			allReady = false
 		}
 	}
-	return true, nil
+	return allReady, nil
 }
 
 func (pl *DynamicResources) getPodGroupSnapshot(pod *v1.Pod) (*schedulingapi.PodGroup, error) {

@@ -3802,6 +3802,56 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 				},
 			},
 		},
+		"bound-claim-with-pending-and-failed-devices": {
+			// The first device is still pending and has not timed out.
+			pod: podWithClaimName,
+			claims: func() []*resourceapi.ResourceClaim {
+				claim := allocatedClaim.DeepCopy()
+				claim.Status.Allocation = allocationResultWithBindingConditions.DeepCopy()
+				claim.Status.Allocation.AllocationTimestamp = new(metav1.Now())
+				claim.Status.Allocation.Devices.Results = append(claim.Status.Allocation.Devices.Results, allocationResultWithBindingConditions2.Devices.Results[0])
+				claim.Status.Devices = []resourceapi.AllocatedDeviceStatus{
+					{
+						Driver: driver,
+						Pool:   nodeName,
+						Device: "instance-1",
+						Conditions: []metav1.Condition{
+							{Type: "condition", Status: metav1.ConditionFalse},
+							{Type: "failed", Status: metav1.ConditionFalse},
+						},
+					},
+					{
+						Driver: driver2,
+						Pool:   nodeName,
+						Device: "instance-2",
+						Conditions: []metav1.Condition{
+							{Type: "condition", Status: metav1.ConditionFalse},
+							{Type: "failed", Status: metav1.ConditionTrue},
+						},
+					},
+				}
+				return []*resourceapi.ResourceClaim{claim}
+			}(),
+			objs: []apiruntime.Object{fabricSlice, fabricSlice2},
+			want: want{
+				filter: perNodeResult{
+					workerNode.Name: {
+						status: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, `resourceclaim not available on the node`),
+					},
+				},
+				postfilter: result{
+					changes: change{
+						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
+							return st.FromResourceClaim(in).
+								Allocation(nil).
+								AllocatedDeviceStatuses(nil).
+								Obj()
+						},
+					},
+					status: fwk.NewStatus(fwk.Unschedulable, `deallocation of ResourceClaim completed`),
+				},
+			},
+		},
 		"bound-claim-with-timed-out-binding": {
 			pod: podWithClaimName,
 			claims: func() []*resourceapi.ResourceClaim {
@@ -7824,5 +7874,59 @@ func TestNew_PodResourceClaimIndex(t *testing.T) {
 				t.Errorf("%s index exists = %v, want %v", podResourceClaimIndex, exists, enabled)
 			}
 		})
+	}
+}
+
+// A failure on one device must be visible even while another has yet to
+// publish its status or has a False readiness condition.
+func TestBindingFailureWithPendingDevice(t *testing.T) {
+	pl := &DynamicResources{}
+	for _, pending := range []string{"no-status", "not-ready"} {
+		t.Run(pending, func(t *testing.T) {
+			claim := bindClaim.DeepCopy()
+			devices := &claim.Status.Allocation.Devices
+			devices.Results = append(devices.Results, failedBindingClaim2.Status.Allocation.Devices.Results[0])
+			claim.Status.Devices = slices.Clone(failedBindingClaim2.Status.Devices)
+			if pending == "not-ready" {
+				status := boundClaim.DeepCopy().Status.Devices[0]
+				status.Conditions[0].Status = metav1.ConditionFalse
+				claim.Status.Devices = append(claim.Status.Devices, status)
+			}
+			for _, order := range []string{"pending-first", "failed-first"} {
+				t.Run(order, func(t *testing.T) {
+					ready, err := pl.isClaimReadyForBinding(claim)
+					if ready || !errors.Is(err, ErrDeviceBindingFailed) {
+						t.Errorf("got (%v, %v), want (false, ErrDeviceBindingFailed)", ready, err)
+					}
+				})
+				slices.Reverse(devices.Results)
+			}
+		})
+	}
+}
+
+// Exercise one PreBind poll after the failure becomes visible in the cache.
+// Fresh timestamps prevent a timeout from affecting the result.
+func TestBindingFailureWithPendingClaim(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	feats := feature.Features{
+		EnableDRADeviceBindingConditions:   true,
+		EnableDRASchedulerFilterTimeout:    true,
+		EnableDRAResourceClaimDeviceStatus: true,
+	}
+	claims := []*resourceapi.ResourceClaim{bindClaim.DeepCopy(), failedBindingClaim2.DeepCopy()}
+	for _, claim := range claims {
+		claim.Status.Allocation.AllocationTimestamp = new(metav1.Now())
+	}
+	tc := setup(tCtx, nil, nil, claims, nil, nil, nil, feats, false, nil)
+	for _, order := range []string{"pending-first", "failed-first"} {
+		t.Run(order, func(t *testing.T) {
+			state := &stateData{claims: newClaimStore(slices.Clone(claims), nil, nil)}
+			ready, err := tc.p.isPodReadyForBinding(state)
+			if ready || !errors.Is(err, ErrDeviceBindingFailed) {
+				t.Errorf("got (%v, %v), want (false, ErrDeviceBindingFailed)", ready, err)
+			}
+		})
+		slices.Reverse(claims)
 	}
 }
