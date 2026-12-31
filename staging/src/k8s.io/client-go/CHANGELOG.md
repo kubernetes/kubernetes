@@ -4,6 +4,20 @@ Go API changes are typically not included in the Kubernetes release notes, so
 noteworthy Go API changes *may* be documented here. This is currently not
 *required*, so consult the git history to see all changes.
 
+### Indexer keeps single-key index entries inline
+
+The values of `tools/cache.Indices` changed type from a map of
+`sets.Set[string]` to a map of an unexported `keySet`, which stores a single
+key without allocating a set. The value type was already unexported, and
+client-go only ever constructs `Indices` empty (`cache.Indices{}`) and fills
+it internally, so callers are not expected to be affected. Code that read
+index sets through an `Indices` value must use `Indexer.IndexKeys` or
+`Indexer.ListIndexFuncValues` instead.
+
+```
+- ./tools/cache.index: changed from map[string]k8s.io/apimachinery/pkg/util/sets.Set[string] to map[string]keySet
+```
+
 ### WAS building blocks applyconfigurations moved to scheduling/v1
 
 Workload Aware Scheduling building-block applyconfigurations graduated from
