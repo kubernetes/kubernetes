@@ -1648,6 +1648,11 @@ func Validate_PodGroupSpec(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "CompositePodGroup", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if e := validate.Immutable(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
@@ -1749,6 +1754,11 @@ func Validate_PodGroupSpec(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "TopologyAwareWorkloadScheduling", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "TopologyAwareWorkloadScheduling", true, validate.Immutable).MarkShortCircuit(); len(e) != 0 {
@@ -2136,6 +2146,11 @@ func Validate_PodGroupTemplate(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "TopologyAwareWorkloadScheduling", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if e := validate.Immutable(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
@@ -2833,6 +2848,11 @@ func Validate_WorkloadSpec(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "CompositePodGroup", true, validate.OptionalSlice).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if e := validate.MaxItems(ctx, op, fldPath, obj, oldObj, 8).MarkShortCircuit(); len(e) != 0 {

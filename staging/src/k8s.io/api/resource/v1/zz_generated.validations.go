@@ -3924,6 +3924,11 @@ func Validate_ResourceSliceSpec(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "DRAPartitionableDevicesType", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if earlyReturn {
