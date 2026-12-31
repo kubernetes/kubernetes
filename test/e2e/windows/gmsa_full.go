@@ -201,15 +201,22 @@ var _ = sigDescribe(feature.Windows, "GMSA Full", framework.WithSerial(), framew
 			podName := createPodWithGmsa(ctx, f, serviceAccountName)
 
 			ginkgo.By("getting the ip of GMSA domain")
-			gmsaDomainIP := getGmsaDomainIP(f, podName)
+			var gmsaDomainIP string
+			gomega.Eventually(ctx, func() error {
+				var err error
+				gmsaDomainIP, err = getGmsaDomainIP(f, podName)
+				return err
+			}, 1*time.Minute, 1*time.Second).Should(gomega.Succeed())
 
 			ginkgo.By("checking that file can be read and write from the remote folder successfully")
 			filePath := fmt.Sprintf("\\\\%s\\%s\\write-test-%s.txt", gmsaDomainIP, gmsaSharedFolder, string(uuid.NewUUID())[0:4])
 
 			gomega.Eventually(ctx, func() error {
 				// The filePath is a remote folder, do not change the format of it
-				_, _ = runKubectlExecInNamespace(f.Namespace.Name, podName, "--", "powershell.exe", "-Command", "echo 'This is a test file.' > "+filePath)
-				_, err := runKubectlExecInNamespace(f.Namespace.Name, podName, "powershell.exe", "--", "cat", filePath)
+				if _, err := runKubectlExecInNamespace(f.Namespace.Name, podName, "--", "powershell.exe", "-Command", "echo 'This is a test file.' > "+filePath); err != nil {
+					return err
+				}
+				_, err := runKubectlExecInNamespace(f.Namespace.Name, podName, "--", "cat", filePath)
 				if err != nil {
 					return err
 				}
@@ -535,15 +542,24 @@ func runKubectlExecInNamespace(namespace string, args ...string) (string, error)
 	return e2ekubectl.RunKubectl(namespace, append([]string{"exec", namespaceOption}, args...)...)
 }
 
-func getGmsaDomainIP(f *framework.Framework, podName string) string {
-	output, _ := runKubectlExecInNamespace(f.Namespace.Name, podName, "powershell.exe", "--", "nslookup", gmsaDomain)
+func getGmsaDomainIP(f *framework.Framework, podName string) (string, error) {
+	output, err := runKubectlExecInNamespace(f.Namespace.Name, podName, "--", "nslookup", gmsaDomain)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve GMSA domain %q: %w", gmsaDomain, err)
+	}
+	return parseGmsaDomainIP(output)
+}
+
+func parseGmsaDomainIP(output string) (string, error) {
 	re := regexp.MustCompile(`(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}`)
 	idx := strings.Index(output, gmsaDomain)
+	if idx == -1 {
+		return "", fmt.Errorf("GMSA domain %q not found in nslookup output: %q", gmsaDomain, output)
+	}
 
 	submatchall := re.FindAllString(output[idx:], -1)
 	if len(submatchall) < 1 {
-		framework.Logf("fail to get the ip of the gmsa domain")
-		return ""
+		return "", fmt.Errorf("no IP address found for GMSA domain %q in nslookup output: %q", gmsaDomain, output)
 	}
-	return submatchall[0]
+	return submatchall[0], nil
 }
