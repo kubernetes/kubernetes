@@ -575,8 +575,23 @@ func convertToVersionedKubeletConfig(kc *kubeletconfiginternal.KubeletConfigurat
 	return versioned, nil
 }
 
+// maskSensitiveKubeletConfig returns a deep copy of kc with the sensitive
+// StaticPodURLHeader values (the --manifest-url-header credentials, tagged
+// datapolicy:"token" on the internal type) replaced by "<masked>". The
+// caller's configuration is never modified. Every path that surfaces the
+// effective configuration outside the kubelet process (/configz and the
+// startup log) must go through this helper so the credentials cannot leak
+// through one path while being masked on the other.
+func maskSensitiveKubeletConfig(kc *kubeletconfiginternal.KubeletConfiguration) *kubeletconfiginternal.KubeletConfiguration {
+	safe := kc.DeepCopy()
+	for k := range safe.StaticPodURLHeader {
+		safe.StaticPodURLHeader[k] = []string{"<masked>"}
+	}
+	return safe
+}
+
 func setConfigz(cz *configz.Config, kc *kubeletconfiginternal.KubeletConfiguration) error {
-	versioned, err := convertToVersionedKubeletConfig(kc)
+	versioned, err := convertToVersionedKubeletConfig(maskSensitiveKubeletConfig(kc))
 	if err != nil {
 		return err
 	}
@@ -584,15 +599,10 @@ func setConfigz(cz *configz.Config, kc *kubeletconfiginternal.KubeletConfigurati
 }
 
 // marshalKubeletConfigForLog renders the effective KubeletConfiguration as a human-readable
-// YAML string for startup logging. The output mirrors what /configz serves except the
-// sensitive field StaticPodURLHeader is masked while /configz outputs it.
+// YAML string for startup logging. The output mirrors what /configz serves, including
+// masking of the sensitive StaticPodURLHeader field.
 func marshalKubeletConfigForLog(kc *kubeletconfiginternal.KubeletConfiguration) (string, error) {
-	// Make the config safe for logging without mutating the caller's copy.
-	safe := kc.DeepCopy()
-	for k := range safe.StaticPodURLHeader {
-		safe.StaticPodURLHeader[k] = []string{"<masked>"}
-	}
-	versioned, err := convertToVersionedKubeletConfig(safe)
+	versioned, err := convertToVersionedKubeletConfig(maskSensitiveKubeletConfig(kc))
 	if err != nil {
 		return "", err
 	}

@@ -23,9 +23,12 @@ import (
 	"crypto/mldsa"
 	"crypto/rsa"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/component-base/configz"
 	"k8s.io/kubernetes/cmd/kubelet/app/options"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 )
@@ -693,6 +697,40 @@ func TestMarshalKubeletConfigForLog(t *testing.T) {
 	require.NotContains(t, out, "super-secret-token")
 
 	// The helper must not mutate the caller's config when masking.
+	require.Equal(t, []string{"Bearer super-secret-token"}, kc.StaticPodURLHeader["Authorization"])
+}
+
+// TestSetConfigzMasksStaticPodURLHeader is the regression test for
+// https://github.com/kubernetes/kubernetes/issues/140101: /configz must not
+// serve the --manifest-url-header credential values in cleartext.
+func TestSetConfigzMasksStaticPodURLHeader(t *testing.T) {
+	const name = "test-configz-mask-headers"
+	cz, err := configz.New(name)
+	require.NoError(t, err)
+	t.Cleanup(func() { configz.Delete(name) })
+
+	kc := &kubeletconfiginternal.KubeletConfiguration{
+		StaticPodURL: "https://manifests.example.invalid/static-pods.yaml",
+		StaticPodURLHeader: map[string][]string{
+			"Authorization": {"Bearer super-secret-token"},
+			"X-API-Key":     {"super-secret-api-key"},
+		},
+	}
+	require.NoError(t, setConfigz(cz, kc))
+
+	mux := http.NewServeMux()
+	configz.InstallHandler(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/configz", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	body := rec.Body.String()
+	require.NotContains(t, body, "super-secret-token")
+	require.NotContains(t, body, "super-secret-api-key")
+	require.True(t, strings.Contains(body, "<masked>"), "expected masked header values in /configz body:\n%s", body)
+
+	// Masking must not mutate the caller's config: kubelet still needs the
+	// real headers to fetch the static pod manifest.
 	require.Equal(t, []string{"Bearer super-secret-token"}, kc.StaticPodURLHeader["Authorization"])
 }
 
