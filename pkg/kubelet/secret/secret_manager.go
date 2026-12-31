@@ -24,6 +24,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
@@ -39,7 +40,7 @@ import (
 // secrets or registering/unregistering them via Pods.
 type Manager interface {
 	// Get secret by secret namespace and name.
-	GetSecret(namespace, name string) (*v1.Secret, error)
+	GetSecret(ctx context.Context, namespace, name string) (*v1.Secret, error)
 
 	// WARNING: Register/UnregisterPod functions should be efficient,
 	// i.e. should not block on network operations.
@@ -63,8 +64,8 @@ func NewSimpleSecretManager(kubeClient clientset.Interface) Manager {
 	return &simpleSecretManager{kubeClient: kubeClient}
 }
 
-func (s *simpleSecretManager) GetSecret(namespace, name string) (*v1.Secret, error) {
-	return s.kubeClient.CoreV1().Secrets(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+func (s *simpleSecretManager) GetSecret(ctx context.Context, namespace, name string) (*v1.Secret, error) {
+	return s.kubeClient.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
 func (s *simpleSecretManager) RegisterPod(pod *v1.Pod) {
@@ -81,7 +82,7 @@ type secretManager struct {
 	manager manager.Manager
 }
 
-func (s *secretManager) GetSecret(namespace, name string) (*v1.Secret, error) {
+func (s *secretManager) GetSecret(_ context.Context, namespace, name string) (*v1.Secret, error) {
 	object, err := s.manager.GetObject(namespace, name)
 	if err != nil {
 		return nil, err
@@ -138,6 +139,7 @@ func NewCachingSecretManager(ctx context.Context, kubeClient clientset.Interface
 //     referenced objects that aren't referenced from other registered pods
 //   - every GetObject() returns a value from local cache propagated via watches
 func NewWatchingSecretManager(ctx context.Context, kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
+	logger := klog.FromContext(ctx)
 	listSecret := func(namespace string, opts metav1.ListOptions) (runtime.Object, error) {
 		return kubeClient.CoreV1().Secrets(namespace).List(ctx, opts)
 	}
@@ -158,6 +160,6 @@ func NewWatchingSecretManager(ctx context.Context, kubeClient clientset.Interfac
 	}
 	gr := corev1.Resource("secret")
 	return &secretManager{
-		manager: manager.NewWatchBasedManager(listSecret, watchSecret, newSecret, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getSecretNames),
+		manager: manager.NewWatchBasedManager(logger, listSecret, watchSecret, newSecret, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getSecretNames),
 	}
 }

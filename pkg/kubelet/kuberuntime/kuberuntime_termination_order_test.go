@@ -37,6 +37,7 @@ func TestTerminationOrderingSidecarStopAfterMain(t *testing.T) {
 	synctest.Test(t, testTerminationOrderingSidecarStopAfterMain)
 }
 func testTerminationOrderingSidecarStopAfterMain(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	restartPolicy := v1.ContainerRestartPolicyAlways
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -71,7 +72,7 @@ func testTerminationOrderingSidecarStopAfterMain(t *testing.T) {
 
 	go func() {
 		close(syncChannel) // notifies other goroutine that this goroutine scheduled.
-		sidecarWaitDelay = int64(to.waitForTurn(context.Background(), "init", 30))
+		sidecarWaitDelay = int64(to.waitForTurn(tCtx, "init", 30))
 		to.containerTerminated("init")
 		wg.Done()
 	}()
@@ -79,7 +80,7 @@ func testTerminationOrderingSidecarStopAfterMain(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		<-syncChannel // make sure the other goroutine is scheduled.
-		mainWaitDelay = int64(to.waitForTurn(context.Background(), "main", 0))
+		mainWaitDelay = int64(to.waitForTurn(tCtx, "main", 0))
 		time.Sleep(1 * time.Second)
 		to.containerTerminated("main")
 		wg.Done()
@@ -97,6 +98,7 @@ func TestTerminationOrderingSidecarsInReverseOrder(t *testing.T) {
 	synctest.Test(t, testTerminationOrderingSidecarsInReverseOrder)
 }
 func testTerminationOrderingSidecarsInReverseOrder(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	restartPolicy := v1.ContainerRestartPolicyAlways
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -140,7 +142,7 @@ func testTerminationOrderingSidecarsInReverseOrder(t *testing.T) {
 	var delays sync.Map
 
 	waitAndExit := func(name string) {
-		delay := int64(to.waitForTurn(context.Background(), name, 30))
+		delay := int64(to.waitForTurn(tCtx, name, 30))
 		delays.Store(name, delay)
 		time.Sleep(1250 * time.Millisecond)
 		to.containerTerminated(name)
@@ -202,6 +204,7 @@ func TestTerminationOrderingObeysGrace(t *testing.T) {
 	synctest.Test(t, testTerminationOrderingObeysGrace)
 }
 func testTerminationOrderingObeysGrace(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	restartPolicy := v1.ContainerRestartPolicyAlways
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -246,7 +249,7 @@ func testTerminationOrderingObeysGrace(t *testing.T) {
 
 	waitAndExit := func(name string) {
 		// just a two second grace period which is not long enough for all of the waits to finish
-		delay := int64(to.waitForTurn(context.Background(), name, 2))
+		delay := int64(to.waitForTurn(tCtx, name, 2))
 		delays.Store(name, delay)
 		time.Sleep(1 * time.Second)
 		to.containerTerminated(name)
@@ -389,13 +392,13 @@ func TestTerminationOrderingCancellation(t *testing.T) {
 		{name: "canceled without predecessors", container: "main", cancelBefore: true, gracePeriod: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			ktesting.Init(t).SyncTest("", func(tCtx ktesting.TContext) {
 				pod := newSidecarTerminationTestPod()
 				ordering := newTerminationOrdering(pod, getContainerNames(pod))
 				if tc.mainStopped {
 					ordering.containerTerminated("main")
 				}
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithCancel(tCtx)
 				defer cancel()
 				if tc.cancelBefore {
 					cancel()
@@ -428,14 +431,14 @@ func TestTerminationOrderingCancellation(t *testing.T) {
 }
 
 func TestTerminationOrderingContextDeadline(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	ktesting.Init(t).SyncTest("", func(tCtx ktesting.TContext) {
 		pod := newSidecarTerminationTestPod()
 		ordering := newTerminationOrdering(pod, getContainerNames(pod))
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(tCtx, time.Second)
 		defer cancel()
 		waitTime := ordering.waitForTurn(ctx, "sidecar-1", 100)
-		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-		require.InDelta(t, 1, waitTime, 0.001)
+		require.ErrorIs(tCtx, ctx.Err(), context.DeadlineExceeded)
+		require.InDelta(tCtx, 1, waitTime, 0.001)
 	})
 }
 
