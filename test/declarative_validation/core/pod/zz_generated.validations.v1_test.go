@@ -181,6 +181,9 @@ func init() {
 			"status.extraNodeAllocatableResources[*].limits": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"status.qosClass": {
+				{ErrorType: "FieldValueInvalid", Origin: "immutable"},
+			},
 			"status.volumeStatuses[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},

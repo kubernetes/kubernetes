@@ -1682,7 +1682,39 @@ func Validate_PodStatus(
 	// field corev1.PodStatus.StartTime has no validation
 	// field corev1.PodStatus.InitContainerStatuses has no validation
 	// field corev1.PodStatus.ContainerStatuses has no validation
-	// field corev1.PodStatus.QOSClass has no validation
+
+	{ // field corev1.PodStatus.QOSClass
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodQOSClass,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if e := validate.Immutable(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodStatus) *corev1.PodQOSClass {
+				return &oldObj.QOSClass
+			})
+		errs = append(errs, fn(fldPath.Child("qosClass"), &obj.QOSClass, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodStatus.EphemeralContainerStatuses has no validation
 	// field corev1.PodStatus.Resize has no validation
 	// field corev1.PodStatus.ResourceClaimStatuses has no validation
