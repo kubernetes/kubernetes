@@ -160,6 +160,7 @@ func (a *AdmissionOptions) ApplyTo(
 	genericInitializer := initializer.New(kubeClient, dynamicClient, informers, c.Authorization.Authorizer, features,
 		effectiveVersion, c.DrainedNotify(), discoveryRESTMapper)
 	initializersChain := admission.PluginInitializers{initializer.NewAPIServerIDInitializer(c.APIServerID), genericInitializer}
+	initializersChain = append(initializersChain, destroyInitializer{register: c.AddDestroyFunc})
 	initializersChain = append(initializersChain, pluginInitializers...)
 
 	admissionPostStartHook := func(hookContext server.PostStartHookContext) error {
@@ -258,4 +259,16 @@ func (a *AdmissionOptions) defaultEnabledPluginNames() []string {
 	}
 
 	return defaultOnPluginNames
+}
+
+// destroyInitializer registers the Destroy method of plugins with the server,
+// so that their background goroutines get stopped on shutdown.
+type destroyInitializer struct {
+	register func(destroyFn func())
+}
+
+func (i destroyInitializer) Initialize(plugin admission.Interface) {
+	if d, ok := plugin.(admission.Destroyer); ok {
+		i.register(d.Destroy)
+	}
 }
