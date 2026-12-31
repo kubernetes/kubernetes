@@ -18,7 +18,6 @@ package flowcontrol
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	endpointsrequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -161,7 +160,7 @@ func (cfgCtlr *configController) Handle(ctx context.Context, requestDigest Reque
 	queued := startWaitingTime != time.Time{}
 	if req == nil {
 		if queued {
-			observeQueueWaitTime(ctx, pl.Name, fs.Name, strconv.FormatBool(req != nil), cfgCtlr.clock.Since(startWaitingTime))
+			observeQueueWaitTime(ctx, pl.Name, fs.Name, "false", cfgCtlr.clock.Since(startWaitingTime))
 		}
 		klog.V(7).Infof("Handle(%#+v) => fsName=%q, distMethod=%#+v, plName=%q, isExempt=%v, reject", requestDigest, fs.Name, fs.Spec.DistinguisherMethod, pl.Name, isExempt)
 		return
@@ -178,7 +177,7 @@ func (cfgCtlr *configController) Handle(ctx context.Context, requestDigest Reque
 	}()
 	idle = req.Finish(func() {
 		if queued {
-			observeQueueWaitTime(ctx, pl.Name, fs.Name, strconv.FormatBool(req != nil), cfgCtlr.clock.Since(startWaitingTime))
+			observeQueueWaitTime(ctx, pl.Name, fs.Name, "true", cfgCtlr.clock.Since(startWaitingTime))
 		}
 		metrics.AddDispatch(ctx, pl.Name, fs.Name)
 		fqs.OnRequestDispatched(req)
@@ -192,7 +191,7 @@ func (cfgCtlr *configController) Handle(ctx context.Context, requestDigest Reque
 		execFn()
 	})
 	if queued && !executed {
-		observeQueueWaitTime(ctx, pl.Name, fs.Name, strconv.FormatBool(req != nil), cfgCtlr.clock.Since(startWaitingTime))
+		observeQueueWaitTime(ctx, pl.Name, fs.Name, "false", cfgCtlr.clock.Since(startWaitingTime))
 	}
 	panicking = false
 }
