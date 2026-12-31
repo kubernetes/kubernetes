@@ -183,11 +183,11 @@ func TestQoSContainerCgroup(t *testing.T) {
 		podLevelResourcesEnabled           bool
 	}{
 		{
-			name:               "writes aggregated memory min",
+			name:               "writes memory min for guaranteed requests only",
 			pods:               activeTestPods(),
 			initialGuaranteed:  "",
 			initialBurstable:   "",
-			expectedGuaranteed: strconv.FormatInt(burstableMin.Value()+guaranteedMin.Value(), 10),
+			expectedGuaranteed: strconv.FormatInt(guaranteedMin.Value(), 10),
 			expectedBurstable:  strconv.FormatInt(burstableMin.Value(), 10),
 		},
 		{
@@ -323,7 +323,7 @@ func TestQoSContainerCgroup(t *testing.T) {
 			draNodeAllocatableResourcesEnabled: true,
 			initialGuaranteed:                  "",
 			initialBurstable:                   "",
-			expectedGuaranteed:                 strconv.FormatInt(384*1024*1024, 10), // Guaranteed 128Mi + Burstable (128Mi spec + 128Mi DRA) = 384Mi
+			expectedGuaranteed:                 strconv.FormatInt(128*1024*1024, 10), // Guaranteed 128Mi
 			expectedBurstable:                  strconv.FormatInt(256*1024*1024, 10), // Burstable 128Mi spec + 128Mi DRA = 256Mi
 		},
 		{
@@ -394,7 +394,7 @@ func TestQoSContainerCgroup(t *testing.T) {
 			podLevelResourcesEnabled:           true,
 			initialGuaranteed:                  "",
 			initialBurstable:                   "",
-			expectedGuaranteed:                 strconv.FormatInt(640*1024*1024, 10), // Guaranteed 128Mi + Burstable pod-level 512Mi = 640Mi
+			expectedGuaranteed:                 strconv.FormatInt(128*1024*1024, 10), // Guaranteed 128Mi
 			expectedBurstable:                  strconv.FormatInt(512*1024*1024, 10), // Burstable pod-level 512Mi
 		},
 	}
@@ -603,6 +603,7 @@ func TestQoSContainerManagerUpdateCgroupsMemoryReservationPolicy(t *testing.T) {
 		{
 			name:      "tiered",
 			policy:    kubeletconfig.TieredReservationMemoryReservationPolicy,
+			rootMin:   strconv.FormatInt(guaranteedRequests, 10),
 			rootLow:   strconv.FormatInt(burstableRequests, 10),
 			burstLow:  strconv.FormatInt(burstableRequests, 10),
 			metricMin: float64(guaranteedRequests),
@@ -650,9 +651,7 @@ func TestQoSContainerManagerUpdateCgroupsMemoryReservationPolicy(t *testing.T) {
 			require.NotNil(t, burstConfig, "missing burstable cgroup update")
 			root := rootConfig.ResourceParameters.Unified
 			burst := burstConfig.ResourceParameters.Unified
-			if tc.policy != kubeletconfig.TieredReservationMemoryReservationPolicy {
-				assert.Equal(t, tc.rootMin, root[Cgroup2MemoryMin])
-			}
+			assert.Equal(t, tc.rootMin, root[Cgroup2MemoryMin])
 			assert.Equal(t, tc.rootLow, root[Cgroup2MemoryLow])
 			assert.Equal(t, tc.burstMin, burst[Cgroup2MemoryMin])
 			assert.Equal(t, tc.burstLow, burst[Cgroup2MemoryLow])
