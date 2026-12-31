@@ -619,6 +619,35 @@ func TestTranslateServicePortToTargetPort(t *testing.T) {
 			translated: []string{},
 			err:        true,
 		},
+		{
+			name: "invalid port format with extra colon segments",
+			svc: corev1.Service{
+				Spec: corev1.ServiceSpec{
+					Ports: []corev1.ServicePort{
+						{
+							Port:       9000,
+							TargetPort: intstr.FromInt32(9000),
+						},
+					},
+				},
+			},
+			pod: corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Ports: []corev1.ContainerPort{
+								{
+									ContainerPort: int32(9000),
+								},
+							},
+						},
+					},
+				},
+			},
+			ports:      []string{"9000:80:junk"},
+			translated: nil,
+			err:        true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -837,6 +866,44 @@ func TestConvertPodNamedPortToNumber(t *testing.T) {
 			converted: nil,
 			err:       true,
 		},
+		{
+			name: "invalid port format with extra colon segments",
+			pod: corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Ports: []corev1.ContainerPort{
+								{
+									ContainerPort: int32(9000),
+								},
+							},
+						},
+					},
+				},
+			},
+			ports:     []string{"9000:80:junk"},
+			converted: nil,
+			err:       true,
+		},
+		{
+			name: "invalid port format with trailing colon",
+			pod: corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Ports: []corev1.ContainerPort{
+								{
+									ContainerPort: int32(9000),
+								},
+							},
+						},
+					},
+				},
+			},
+			ports:     []string{"9000:80:"},
+			converted: nil,
+			err:       true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -858,6 +925,69 @@ func TestConvertPodNamedPortToNumber(t *testing.T) {
 		if !reflect.DeepEqual(converted, tc.converted) {
 			t.Errorf("%v: expected %v; got %v", tc.name, tc.converted, converted)
 		}
+	}
+}
+
+func TestSplitPort(t *testing.T) {
+	cases := []struct {
+		name      string
+		port      string
+		local     string
+		remote    string
+		expectErr bool
+	}{
+		{
+			name:   "single port",
+			port:   "80",
+			local:  "80",
+			remote: "80",
+		},
+		{
+			name:   "local and remote port",
+			port:   "9000:80",
+			local:  "9000",
+			remote: "80",
+		},
+		{
+			name:   "random local port",
+			port:   ":80",
+			local:  "",
+			remote: "80",
+		},
+		{
+			name:      "extra colon segment",
+			port:      "9000:80:junk",
+			expectErr: true,
+		},
+		{
+			name:      "trailing extra colon",
+			port:      "9000:80:",
+			expectErr: true,
+		},
+		{
+			name:      "multiple leading colons",
+			port:      "::80",
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote, err := splitPort(tc.port)
+			if tc.expectErr {
+				if err == nil {
+					t.Errorf("expected error for %q, got local=%q remote=%q", tc.port, local, remote)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("unexpected error for %q: %v", tc.port, err)
+				return
+			}
+			if local != tc.local || remote != tc.remote {
+				t.Errorf("expected (%q, %q); got (%q, %q)", tc.local, tc.remote, local, remote)
+			}
+		})
 	}
 }
 
