@@ -1030,15 +1030,6 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 		return nil
 	}
 
-	var podGroupState *podGroupStateData
-	if pl.fts.EnableDRANodeAllocatableResources {
-		var err error
-		podGroupState, err = getPodGroupStateData(cs)
-		if err != nil {
-			return statusError(klog.FromContext(ctx), err)
-		}
-	}
-
 	logger := klog.FromContext(ctx)
 	node := nodeInfo.Node()
 	if pl.fts.EnableDRANodeAllocatableResources && state.extraNodeAllocatableResources != nil {
@@ -1054,130 +1045,207 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 		return nil
 	}
 
-	var sim *preemptionSimulationState
-	var holds *nodeHolds
-	if state.preemption != nil {
-		sim = getPreemptionSimulationState(cs)
-		holds = pl.holdsOnNode(sim, node.Name)
+	if status := pl.filterAllocatedClaims(logger, state, pod, node); status != nil {
+		return status
 	}
+	if pl.fts.EnableDRANodeAllocatableResources {
+		if status := pl.filterNodeAllocatableClaimSharing(logger, cs, state, pod, nodeInfo); status != nil {
+			return status
+		}
+	}
+
+	var allocations []resourceapi.AllocationResult
+	var sim *preemptionSimulationState
+	var simulated *simulatedResult
+	if state.allocator != nil {
+		if state.preemption != nil {
+			sim = getPreemptionSimulationState(cs)
+		}
+		var status *fwk.Status
+		allocations, simulated, status = pl.filterUnallocatedClaims(ctx, state, sim, pod, nodeInfo, nodeExtendedResourceClaim)
+		if status != nil {
+			return status
+		}
+	}
+
+	var extraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
+	if pl.fts.EnableDRANodeAllocatableResources {
+		var status *fwk.Status
+		extraNodeAllocatableResources, status = pl.calculateAndCheckNodeAllocatableResources(ctx, state, pod, nodeInfo, allocations, containerResourceRequestMappings)
+		if status != nil {
+			return status
+		}
+	}
+
+	if simulated != nil {
+		state.preemption.simulatedResults.store(sim, node.Name, simulated)
+	}
+
+	if state.allocator != nil {
+		state.mutex.Lock()
+		state.nodeAllocations[node.Name] = nodeAllocation{
+			allocationResults:                allocations,
+			extendedResourceClaim:            nodeExtendedResourceClaim,
+			containerResourceRequestMappings: containerResourceRequestMappings,
+		}
+		state.mutex.Unlock()
+	}
+
+	if pl.fts.EnableDRANodeAllocatableResources && state.extraNodeAllocatableResources != nil && len(extraNodeAllocatableResources) > 0 {
+		state.extraNodeAllocatableResources.Set(node.Name, Name, extraNodeAllocatableResources)
+	}
+
+	return nil
+}
+
+type claimAvailability int
+
+const (
+	claimAvailable claimAvailability = iota
+	claimUnavailable
+	claimDeallocating
+)
+
+// filterAllocatedClaims checks claims that already have an allocation against
+// node. Any unavailable claims are recorded in state.unavailableClaims for
+// PostFilter before returning.
+func (pl *DynamicResources) filterAllocatedClaims(logger klog.Logger, state *stateData, pod *v1.Pod, node *v1.Node) *fwk.Status {
 	var unavailableClaims []int
 	numDeallocating := 0
 	for index, claim := range state.claims.all() {
-		logger.V(10).Info("filtering based on resource claims of the pod", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
-
-		// This node selector only gets set if the claim is allocated.
-		if nodeSelector := state.informationsForClaim[index].availableOnNodes; nodeSelector != nil && !nodeSelector.Match(node) {
-			logger.V(5).Info("allocation's node selector does not match", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+		switch pl.checkClaimAvailabilityOnNode(logger, state, pod, node, index, claim) {
+		case claimUnavailable:
 			unavailableClaims = append(unavailableClaims, index)
-			continue
-		}
-
-		// Reject a tracked victim claim awaiting deallocation so it isn't
-		// reserved again; PostFilter deallocates it if unused. Because alpha
-		// only tracks pod-owned claims (see AssumeVictim), this mainly catches
-		// a PreBind-preempted victim requeued after Unreserve failed to
-		// deallocate its claim.
-		if claim.Status.Allocation != nil && pl.isVictimClaimSettling(claim) {
-			logger.V(5).Info("claim of preempted pods is being deallocated", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+		case claimDeallocating:
 			unavailableClaims = append(unavailableClaims, index)
 			numDeallocating++
-			continue
-		}
-
-		// The claim is allocated, check whether it requires DRAOptionalNodeOperations feature on the node.
-		if allocationResultRequiresDRAOptionalNodeOperations(claim.Status.Allocation) && !slices.Contains(node.Status.DeclaredFeatures, draoptionalnodeoperations.DRAOptionalNodeOperationsFeatureGate) {
-			logger.V(5).Info("allocation's device requires DRAOptionalNodeOperations feature, but node lacks it", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
-			unavailableClaims = append(unavailableClaims, index)
-			continue
-		}
-
-		// The claim is allocated, check whether it is ready for binding.
-		if claim.Status.Allocation != nil && pl.fts.EnableDRADeviceBindingConditions && pl.fts.EnableDRAResourceClaimDeviceStatus {
-			ready, err := pl.isClaimReadyForBinding(claim)
-			// If the claim is not ready yet (ready false, no error) and binding has timed out
-			// or binding has failed (err non-nil), then the scheduler should consider deallocating this
-			// claim in PostFilter to unblock trying other devices.
-			if err != nil {
-				logger.V(5).Info("Claim failed binding conditions check", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim), "err", err)
-				unavailableClaims = append(unavailableClaims, index)
-			} else if !ready && pl.isClaimTimeout(claim) {
-				logger.V(5).Info("Claim timed out waiting for binding conditions", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
-				unavailableClaims = append(unavailableClaims, index)
-			}
-		}
-
-		// Check if it's a node-allocatable resource claim that is already allocated.
-		if pl.fts.EnableDRANodeAllocatableResources {
-			allocation := claim.Status.Allocation
-			if allocation == nil {
-				// Check if there is a pending allocation from a previous pod in this cycle.
-				allocation = state.informationsForClaim[index].allocation
-			}
-			if allocation == nil {
-				// Not allocated yet, and no pending allocation. Skip.
-				continue
-			}
-			status := pl.validateNodeAllocatableDRAClaimSharing(pod, claim, state, podGroupState, nodeInfo)
-			if status != nil {
-				return status
-			}
 		}
 	}
-	// Use allocator to check the node and cache the result in case that the node is picked.
-	var allocations []resourceapi.AllocationResult
-	var extraNodeAllocatableResources []v1.ExtraNodeAllocatableResource
-	allocationsMap := make(map[types.UID]*resourceapi.AllocationResult)
+	if len(unavailableClaims) == 0 {
+		return nil
+	}
+	// Remember all unavailable claims. This might be observed
+	// concurrently, so we have to lock the state before writing.
+	state.mutex.Lock()
+	if state.unavailableClaims == nil {
+		state.unavailableClaims = sets.New[int]()
+	}
+	state.unavailableClaims.Insert(unavailableClaims...)
+	state.mutex.Unlock()
+
+	if numDeallocating == len(unavailableClaims) {
+		return statusUnschedulableAndUnresolvable(logger, "resourceclaim of preempted pods is being deallocated", "pod", klog.KObj(pod), "node", klog.KObj(node))
+	}
+	return statusUnschedulableAndUnresolvable(logger, "resourceclaim not available on the node", "pod", klog.KObj(pod), "node", klog.KObj(node))
+}
+
+func (pl *DynamicResources) checkClaimAvailabilityOnNode(logger klog.Logger, state *stateData, pod *v1.Pod, node *v1.Node, index int, claim *resourceapi.ResourceClaim) claimAvailability {
+	logger.V(10).Info("filtering based on resource claims of the pod", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+
+	// This node selector only gets set if the claim is allocated or has a
+	// pending PodGroup allocation.
+	if nodeSelector := state.informationsForClaim[index].availableOnNodes; nodeSelector != nil && !nodeSelector.Match(node) {
+		logger.V(5).Info("allocation's node selector does not match", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+		return claimUnavailable
+	}
+
+	if claim.Status.Allocation == nil {
+		return claimAvailable
+	}
+
+	// Reject a tracked victim claim awaiting deallocation so it isn't
+	// reserved again; PostFilter deallocates it if unused. Because alpha
+	// only tracks pod-owned claims (see AssumeVictim), this mainly catches
+	// a PreBind-preempted victim requeued after Unreserve failed to
+	// deallocate its claim.
+	if pl.isVictimClaimSettling(claim) {
+		logger.V(5).Info("claim of preempted pods is being deallocated", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+		return claimDeallocating
+	}
+
+	// Check whether the allocated claim requires DRAOptionalNodeOperations on the node.
+	if allocationResultRequiresDRAOptionalNodeOperations(claim.Status.Allocation) && !slices.Contains(node.Status.DeclaredFeatures, draoptionalnodeoperations.DRAOptionalNodeOperationsFeatureGate) {
+		logger.V(5).Info("allocation's device requires DRAOptionalNodeOperations feature, but node lacks it", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+		return claimUnavailable
+	}
+
+	// Check whether the allocated claim is ready for binding.
+	if pl.fts.EnableDRADeviceBindingConditions && pl.fts.EnableDRAResourceClaimDeviceStatus {
+		ready, err := pl.isClaimReadyForBinding(claim)
+		// If the claim is not ready yet (ready false, no error) and binding has timed out
+		// or binding has failed (err non-nil), then the scheduler should consider deallocating this
+		// claim in PostFilter to unblock trying other devices.
+		if err != nil {
+			logger.V(5).Info("Claim failed binding conditions check", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim), "err", err)
+			return claimUnavailable
+		}
+		if !ready && pl.isClaimTimeout(claim) {
+			logger.V(5).Info("Claim timed out waiting for binding conditions", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+			return claimUnavailable
+		}
+	}
+
+	return claimAvailable
+}
+
+// filterUnallocatedClaims allocates any claims that do not yet have a committed
+// or pending allocation on nodeInfo, returning the allocation results in
+// state.claims.toAllocate() order along with any preemption simulation result
+// to cache once Filter succeeds.
+func (pl *DynamicResources) filterUnallocatedClaims(
+	ctx context.Context,
+	state *stateData,
+	sim *preemptionSimulationState,
+	pod *v1.Pod,
+	nodeInfo fwk.NodeInfo,
+	nodeExtendedResourceClaim *resourceapi.ResourceClaim,
+) ([]resourceapi.AllocationResult, *simulatedResult, *fwk.Status) {
+	logger := klog.FromContext(ctx)
+	node := nodeInfo.Node()
+
+	// Check which claims need to be allocated.
+	//
+	// This replaces the special ResourceClaim for extended resources with one
+	// matching the node.
+	claimsToAllocate := make([]*resourceapi.ResourceClaim, 0, state.claims.len())
+	numToAllocate := 0
+	extendedResourceClaim := state.claims.extendedResourceClaim()
+	for index, claim := range state.claims.toAllocate() {
+		numToAllocate++
+		if claim == extendedResourceClaim && nodeExtendedResourceClaim != nil {
+			claim = nodeExtendedResourceClaim
+		}
+		if pendingAlloc := state.informationsForClaim[index].allocation; pendingAlloc != nil {
+			// Pending PodGroup allocations are not committed on the API server,
+			// so a node lacking DRAOptionalNodeOperations rejects the node with
+			// a per-claim reason rather than recording the claim for PostFilter.
+			if allocationResultRequiresDRAOptionalNodeOperations(pendingAlloc) && !slices.Contains(node.Status.DeclaredFeatures, draoptionalnodeoperations.DRAOptionalNodeOperationsFeatureGate) {
+				return nil, nil, statusUnschedulableAndUnresolvable(logger, fmt.Sprintf("resource claim %s allocation requires DRAOptionalNodeOperations feature on the node", klog.KObj(claim)), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
+			}
+			continue
+		}
+		claimsToAllocate = append(claimsToAllocate, claim)
+	}
+
+	var allocationResult []resourceapi.AllocationResult
 	var simulated *simulatedResult
-	if state.allocator != nil {
+	if len(claimsToAllocate) > 0 {
 		allocCtx := ctx
 		if loggerV := logger.V(5); loggerV.Enabled() {
 			allocCtx = klog.NewContext(allocCtx, klog.LoggerWithValues(logger, "node", klog.KObj(node)))
 		}
-
-		// Apply timeout to the operation?
 		if pl.fts.EnableDRASchedulerFilterTimeout && pl.filterTimeout > 0 {
 			c, cancel := context.WithTimeout(allocCtx, pl.filterTimeout)
 			defer cancel()
 			allocCtx = c
 		}
 
-		// Check which claims need to be allocated.
-		//
-		// This replaces the special ResourceClaim for extended resources with one
-		// matching the node.
-		claimsToAllocate := make([]*resourceapi.ResourceClaim, 0, state.claims.len())
-		// pendingResult holds pending allocations that were made for a previous
-		// Pod in Reserve, but before that allocation is recorded in the status
-		// by PreBind.
-		var pendingResult []resourceapi.AllocationResult
-		// numToAllocate is the number of claims needing an allocation.
-		// freshPositions[i] and pendingPositions[i] record where claimsToAllocate[i]
-		// and pendingResult[i] belong in that list of claims, in claim order.
-		numToAllocate := 0
-		var freshPositions, pendingPositions []int
-		extendedResourceClaim := state.claims.extendedResourceClaim()
-		for index, claim := range state.claims.toAllocate() {
-			position := numToAllocate
-			numToAllocate++
-			if claim == extendedResourceClaim && nodeExtendedResourceClaim != nil {
-				claim = nodeExtendedResourceClaim
-			}
-			if pendingAlloc := state.informationsForClaim[index].allocation; pendingAlloc != nil {
-				if allocationResultRequiresDRAOptionalNodeOperations(pendingAlloc) && !slices.Contains(node.Status.DeclaredFeatures, draoptionalnodeoperations.DRAOptionalNodeOperationsFeatureGate) {
-					logger.V(5).Info("allocation's device requires DRAOptionalNodeOperations feature, but node lacks it", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
-					return statusUnschedulableAndUnresolvable(logger, fmt.Sprintf("resource claim %s allocation requires DRAOptionalNodeOperations feature on the node", klog.KObj(claim)), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaim", klog.KObj(claim))
-				}
-				pendingResult = append(pendingResult, *pendingAlloc)
-				pendingPositions = append(pendingPositions, position)
-				allocationsMap[claim.UID] = state.informationsForClaim[index].allocation
-				continue
-			}
-			claimsToAllocate = append(claimsToAllocate, claim)
-			freshPositions = append(freshPositions, position)
-		}
 		// Allocate against cs's simulated victim releases and device holds,
 		// reusing pass 1's cached result when holds is nil so Reserve keeps it.
-		allocationResult, allocatedState, err := pl.allocate(allocCtx, state, sim, holds, node, claimsToAllocate)
+		holds := pl.holdsOnNode(sim, node.Name)
+		var allocatedState *structured.AllocatedState
+		var err error
+		allocationResult, allocatedState, err = pl.allocate(allocCtx, state, sim, holds, node, claimsToAllocate)
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 			// Timeouts are potentially transient. Return Error
@@ -1186,7 +1254,7 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 			//
 			// The timeout might be caused by ResourceSlices for the node,
 			// so including the node name may help with diagnosing the failure.
-			return statusError(logger, fmt.Errorf("node %s: timed out trying to allocate devices", node.Name), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
+			return nil, nil, statusError(logger, fmt.Errorf("node %s: timed out trying to allocate devices", node.Name), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
 		case errors.Is(err, structured.ErrFailedAllocationOnNode):
 			// Not a fatal error, allocation on other nodes may proceed.
 			// The error is only surfaced if allocation fails on all nodes.
@@ -1195,12 +1263,12 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 			// pool on the node (even from an unrelated driver) is invalid or
 			// incomplete, so preempting a victim in a healthy pool may still
 			// let the pod fit.
-			if len(unavailableClaims) == 0 && pl.preemptionMightHelp(state, pod, nodeInfo, allocatedState) {
-				return statusPreemptionMightHelp(logger, err.Error(), "pod", klog.KObj(pod), "node", klog.KObj(node))
+			if pl.preemptionMightHelp(state, pod, nodeInfo, allocatedState) {
+				return nil, nil, statusPreemptionMightHelp(logger, err.Error(), "pod", klog.KObj(pod), "node", klog.KObj(node))
 			}
-			return statusUnschedulableAndUnresolvable(logger, err.Error(), "pod", klog.KObj(pod), "node", klog.KObj(node))
+			return nil, nil, statusUnschedulableAndUnresolvable(logger, err.Error(), "pod", klog.KObj(pod), "node", klog.KObj(node))
 		case ctx.Err() != nil:
-			return statusUnschedulableAndUnresolvable(logger, fmt.Sprintf("asked by caller to stop allocating devices: %v", context.Cause(ctx)), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
+			return nil, nil, statusUnschedulableAndUnresolvable(logger, fmt.Sprintf("asked by caller to stop allocating devices: %v", context.Cause(ctx)), "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
 		case err != nil:
 			// This should only fail if there is something wrong with the claim or class.
 			// Return an error to abort scheduling of it.
@@ -1212,14 +1280,13 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 			// But we cannot do both. As this shouldn't occur often, aborting like this is
 			// better than the more complicated alternative (return Unschedulable here, remember
 			// the error, then later raise it again later if needed).
-			return statusError(logger, err, "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
-		}
-		// Check for exact length just to be sure. In practice this is all-or-nothing.
-		if len(allocationResult) != len(claimsToAllocate) {
-			if len(unavailableClaims) == 0 && pl.preemptionMightHelp(state, pod, nodeInfo, allocatedState) {
-				return statusPreemptionMightHelp(logger, "cannot allocate all claims", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
+			return nil, nil, statusError(logger, err, "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
+		case len(allocationResult) != len(claimsToAllocate):
+			// Check for exact length just to be sure. In practice this is all-or-nothing.
+			if pl.preemptionMightHelp(state, pod, nodeInfo, allocatedState) {
+				return nil, nil, statusPreemptionMightHelp(logger, "cannot allocate all claims", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
 			}
-			return statusUnschedulableAndUnresolvable(logger, "cannot allocate all claims", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
+			return nil, nil, statusUnschedulableAndUnresolvable(logger, "cannot allocate all claims", "pod", klog.KObj(pod), "node", klog.KObj(node), "resourceclaims", klog.KObjSlice(claimsToAllocate))
 		}
 
 		if sim != nil {
@@ -1228,71 +1295,26 @@ func (pl *DynamicResources) Filter(ctx context.Context, cs fwk.CycleState, pod *
 				heldClaims:        newHeldClaims(claimsToAllocate, allocationResult, extendedResourceClaim, nodeExtendedResourceClaim),
 			}
 		}
-
-		// Reserve and Score consume these results by claim position, so they
-		// must be stored in claim order. Grouping fresh and pending results
-		// instead would assign them to the wrong claims when the two kinds
-		// are mixed.
-		allocations = make([]resourceapi.AllocationResult, numToAllocate)
-		for i, claim := range claimsToAllocate {
-			allocations[freshPositions[i]] = allocationResult[i]
-			allocationsMap[claim.UID] = &allocations[freshPositions[i]]
-		}
-		for i, result := range pendingResult {
-			allocations[pendingPositions[i]] = result
-		}
 	}
 
-	if pl.fts.EnableDRANodeAllocatableResources && len(unavailableClaims) == 0 {
-		var status *fwk.Status
-		extraNodeAllocatableResources, status = pl.calculateAndCheckNodeAllocatableResources(ctx, state, pod, nodeInfo, allocationsMap, containerResourceRequestMappings)
-		if status != nil {
-			return status
+	if len(claimsToAllocate) == numToAllocate {
+		return allocationResult, simulated, nil
+	}
+
+	// Reserve and Score consume these results by claim position, so merge
+	// fresh and pending allocations in state.claims.toAllocate() order.
+	allocations := make([]resourceapi.AllocationResult, 0, numToAllocate)
+	freshIndex := 0
+	for index := range state.claims.toAllocate() {
+		if pendingAlloc := state.informationsForClaim[index].allocation; pendingAlloc != nil {
+			allocations = append(allocations, *pendingAlloc)
+			continue
 		}
+		allocations = append(allocations, allocationResult[freshIndex])
+		freshIndex++
 	}
 
-	// Only record results when Filter succeeds on this node.
-	if simulated != nil && len(unavailableClaims) == 0 {
-		state.preemption.simulatedResults.store(sim, node.Name, simulated)
-	}
-
-	// Store information in state while holding the mutex.
-	if state.allocator != nil || len(unavailableClaims) > 0 {
-		state.mutex.Lock()
-		defer state.mutex.Unlock()
-	}
-
-	if len(unavailableClaims) > 0 {
-		// Remember all unavailable claims. This might be observed
-		// concurrently, so we have to lock the state before writing.
-
-		if state.unavailableClaims == nil {
-			state.unavailableClaims = sets.New[int]()
-		}
-
-		for _, index := range unavailableClaims {
-			state.unavailableClaims.Insert(index)
-		}
-
-		if numDeallocating == len(unavailableClaims) {
-			return statusUnschedulableAndUnresolvable(logger, "resourceclaim of preempted pods is being deallocated", "pod", klog.KObj(pod))
-		}
-		return statusUnschedulableAndUnresolvable(logger, "resourceclaim not available on the node", "pod", klog.KObj(pod))
-	}
-
-	if state.allocator != nil {
-		state.nodeAllocations[node.Name] = nodeAllocation{
-			allocationResults:                allocations,
-			extendedResourceClaim:            nodeExtendedResourceClaim,
-			containerResourceRequestMappings: containerResourceRequestMappings,
-		}
-	}
-
-	if pl.fts.EnableDRANodeAllocatableResources && state.extraNodeAllocatableResources != nil && len(extraNodeAllocatableResources) > 0 {
-		state.extraNodeAllocatableResources.Set(node.Name, Name, extraNodeAllocatableResources)
-	}
-
-	return nil
+	return allocations, simulated, nil
 }
 
 // PostFilter checks whether there are allocated claims that could get
