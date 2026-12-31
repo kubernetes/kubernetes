@@ -467,8 +467,11 @@ func (s *GenericAPIServer) PrepareRun() preparedGenericAPIServer {
 			V3Config: s.openAPIV3Config,
 		}.InstallV3(s.Handler.GoRestfulContainer, s.Handler.NonGoRestfulMux)
 		// Release startup-only OpenAPI schema definitions so they are not retained
-		// for the lifetime of the server.
-		s.openAPIV3Config.Definitions = nil
+		// for the lifetime of the server. Preserve Definitions when GetDefinitions
+		// is nil so callers without a factory function do not lose their map.
+		if s.openAPIV3Config.GetDefinitions != nil {
+			s.openAPIV3Config.Definitions = nil
+		}
 	}
 
 	s.installHealthz()
