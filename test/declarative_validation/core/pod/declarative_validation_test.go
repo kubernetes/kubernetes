@@ -77,7 +77,12 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "tolerations").Index(0).Child("key"), nil, "").WithOrigin("format=k8s-label-key").MarkBeta(),
 				},
 			},
-			"activeDeadlineSeconds valid": {
+			// SetServiceAccountName keeps the deprecated alias in sync with
+		// serviceAccountName, matching what defaulting produces.
+		"deprecatedServiceAccount valid": {
+			input: podtest.MakePod("foo", podtest.SetServiceAccountName("valid-sa")),
+		},
+		"activeDeadlineSeconds valid": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")
 					deadline := int64(30)

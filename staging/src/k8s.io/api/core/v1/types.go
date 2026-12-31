@@ -4626,6 +4626,8 @@ type PodSpec struct {
 	//
 	// Deprecated: Use serviceAccountName instead.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:format=k8s-long-name
 	DeprecatedServiceAccount string `json:"serviceAccount,omitempty" protobuf:"bytes,9,opt,name=serviceAccount"`
 	// automountServiceAccountToken indicates whether a service account token should be automatically mounted.
 	// +optional
