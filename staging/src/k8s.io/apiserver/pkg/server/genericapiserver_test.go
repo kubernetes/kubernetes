@@ -834,3 +834,50 @@ func newGenericAPIServerHandlerChain(t *testing.T, path string, handler http.Han
 	s.Handler.NonGoRestfulMux.Handle(path, handler)
 	return s.Handler
 }
+
+func TestPrepareRunOpenAPIV3DefinitionsLifecycle(t *testing.T) {
+	t.Run("clears definitions when GetDefinitions is set", func(t *testing.T) {
+		s, _, _ := newMaster(t)
+		require.NotNil(t, s.openAPIV3Config)
+		require.NotNil(t, s.openAPIV3Config.GetDefinitions)
+		require.NotNil(t, s.openAPIV3Config.Definitions)
+
+		s.PrepareRun()
+
+		assert.Nil(t, s.openAPIV3Config.Definitions)
+		assert.NotNil(t, s.OpenAPIV3VersionedService)
+	})
+
+	t.Run("preserves definitions when GetDefinitions is nil", func(t *testing.T) {
+		s, _, _ := newMaster(t)
+		require.NotNil(t, s.openAPIV3Config)
+		defs := testGetOpenAPIDefinitions(func(string) spec.Ref { return spec.Ref{} })
+		s.openAPIV3Config.GetDefinitions = nil
+		s.openAPIV3Config.Definitions = defs
+
+		s.PrepareRun()
+
+		assert.NotNil(t, s.openAPIV3Config.Definitions)
+		assert.Equal(t, len(defs), len(s.openAPIV3Config.Definitions))
+	})
+
+	t.Run("shared OpenAPIV3Config across delegation", func(t *testing.T) {
+		delegateCfg, _ := setUp(t)
+		sharedV3Cfg := DefaultOpenAPIV3Config(testGetOpenAPIDefinitions, openapinamer.NewDefinitionNamer(runtime.NewScheme()))
+		sharedV3Cfg.Info.Version = "unversioned"
+		delegateCfg.OpenAPIV3Config = sharedV3Cfg
+		delegate, err := delegateCfg.Complete(nil).New("delegate", NewEmptyDelegate())
+		require.NoError(t, err)
+
+		outerCfg, _ := setUp(t)
+		outerCfg.OpenAPIV3Config = sharedV3Cfg
+		outer, err := outerCfg.Complete(nil).New("outer", delegate)
+		require.NoError(t, err)
+
+		outer.PrepareRun()
+
+		assert.NotNil(t, delegate.OpenAPIV3VersionedService)
+		assert.NotNil(t, outer.OpenAPIV3VersionedService)
+		assert.Nil(t, sharedV3Cfg.Definitions)
+	})
+}
