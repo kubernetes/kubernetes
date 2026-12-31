@@ -19,6 +19,7 @@ limitations under the License.
 package mount
 
 import (
+	"context"
 	"errors"
 )
 
@@ -55,6 +56,26 @@ func (mounter *Mounter) MountSensitiveWithoutSystemd(source string, target strin
 
 // MountSensitiveWithoutSystemdWithMountFlags always returns an error on unsupported platforms
 func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlags(source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
+	return errUnsupported
+}
+
+// MountContext always returns an error on unsupported platforms
+func (mounter *Mounter) MountContext(ctx context.Context, source string, target string, fstype string, options []string) error {
+	return errUnsupported
+}
+
+// MountSensitiveContext always returns an error on unsupported platforms
+func (mounter *Mounter) MountSensitiveContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	return errUnsupported
+}
+
+// MountSensitiveWithoutSystemdContext always returns an error on unsupported platforms
+func (mounter *Mounter) MountSensitiveWithoutSystemdContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string) error {
+	return errUnsupported
+}
+
+// MountSensitiveWithoutSystemdWithMountFlagsContext always returns an error on unsupported platforms
+func (mounter *Mounter) MountSensitiveWithoutSystemdWithMountFlagsContext(ctx context.Context, source string, target string, fstype string, options []string, sensitiveOptions []string, mountFlags []string) error {
 	return errUnsupported
 }
 
