@@ -44,6 +44,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	pkgfeatures "k8s.io/kubernetes/pkg/features"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/config"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 )
 
@@ -123,6 +124,10 @@ func activeTestPods() []*v1.Pod {
 	}
 }
 
+func allSourcesReady() config.SourcesReady {
+	return config.NewSourcesReady(func(sets.Set[string]) bool { return true })
+}
+
 func createTestQOSContainerManager(logger klog.Logger) (*qosContainerManagerImpl, error) {
 	subsystems, err := GetCgroupSubsystems()
 	if err != nil {
@@ -141,6 +146,7 @@ func createTestQOSContainerManager(logger klog.Logger) (*qosContainerManagerImpl
 	}
 
 	qosContainerManager.activePods = activeTestPods
+	qosContainerManager.sourcesReady = allSourcesReady()
 
 	return qosContainerManager, nil
 }
@@ -629,6 +635,7 @@ func TestQoSContainerManagerUpdateCgroupsMemoryReservationPolicy(t *testing.T) {
 				cgroupManager:           fakeCM,
 				cgroupRoot:              cgroupRoot,
 				activePods:              func() []*v1.Pod { return pods },
+				sourcesReady:            allSourcesReady(),
 				memoryReservationPolicy: tc.policy,
 				qosContainersInfo: QOSContainersInfo{
 					Guaranteed: cgroupRoot,
@@ -684,6 +691,8 @@ type fakeCgroupManager struct {
 	created []*CgroupConfig
 	updates []*CgroupConfig
 	exists  bool
+	// cpuShares is what GetCgroupConfig() returns, by cgroupfs name.
+	cpuShares map[string]uint64
 }
 
 // Update() is the observation point for this test.
@@ -732,8 +741,12 @@ func (f *fakeCgroupManager) ReduceCPULimits(_ klog.Logger, _ CgroupName) error {
 	return nil
 }
 func (f *fakeCgroupManager) MemoryUsage(_ CgroupName) (int64, error) { return int64(0), nil }
-func (f *fakeCgroupManager) GetCgroupConfig(_ CgroupName, _ v1.ResourceName) (*ResourceConfig, error) {
-	return nil, nil
+func (f *fakeCgroupManager) GetCgroupConfig(name CgroupName, _ v1.ResourceName) (*ResourceConfig, error) {
+	shares, ok := f.cpuShares[name.ToCgroupfs()]
+	if !ok {
+		return nil, fmt.Errorf("no CPU config for cgroup %v", name)
+	}
+	return &ResourceConfig{CPUShares: &shares}, nil
 }
 func (f *fakeCgroupManager) SetCgroupConfig(_ klog.Logger, _ CgroupName, _ *ResourceConfig) error {
 	return nil
@@ -973,7 +986,7 @@ func TestQOSCPUConfigUpdate(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
-			err = testContainerManager.Start(ctx, func() v1.ResourceList { return v1.ResourceList{} }, testCase.testPods)
+			err = testContainerManager.Start(ctx, func() v1.ResourceList { return v1.ResourceList{} }, testCase.testPods, allSourcesReady())
 
 			if err != nil {
 				t.Fatalf("Start() failed: %s", err)
@@ -1056,6 +1069,118 @@ func TestQOSCPUConfigUpdate(t *testing.T) {
 					maxRetryAttempts, foundGuaranteed, foundBurstable, foundBestEffort,
 				)
 			}
+		})
+	}
+}
+
+func TestQOSCPUConfigUpdateSourcesReady(t *testing.T) {
+	// activeTestPods() has Burstable pods requesting 3 CPUs in total.
+	const podShares = uint64(3 * SharesPerCPU)
+
+	for _, tc := range []struct {
+		name          string
+		sourcesReady  bool
+		readyLate     bool // the sources become ready right after the pods were listed
+		pods          []*v1.Pod
+		currentShares uint64  // 0 means it can't be read
+		wantShares    *uint64 // nil means the current value is kept
+	}{
+		{
+			name:          "not ready, no pods yet: keep",
+			currentShares: podShares,
+		},
+		{
+			name:          "not ready, some pods missing: keep",
+			pods:          activeTestPods(),
+			currentShares: podShares + 1,
+		},
+		{
+			name:          "not ready, pods need more: raise",
+			pods:          activeTestPods(),
+			currentShares: MinShares,
+			wantShares:    new(podShares),
+		},
+		{
+			name:          "ready only after listing the pods: keep",
+			readyLate:     true,
+			currentShares: podShares,
+		},
+		{
+			name:       "not ready, current value unknown: use the known pods",
+			pods:       activeTestPods(),
+			wantShares: new(podShares),
+		},
+		{
+			name:          "ready, pods need less: lower",
+			sourcesReady:  true,
+			pods:          activeTestPods(),
+			currentShares: podShares + 1,
+			wantShares:    new(podShares),
+		},
+		{
+			name:          "ready, no pods: lower to the minimum",
+			sourcesReady:  true,
+			currentShares: podShares,
+			wantShares:    new(uint64(MinShares)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			cgroupRoot := NewCgroupName(RootCgroupName, defaultNodeAllocatableCgroupName)
+			burstableName := NewCgroupName(cgroupRoot, "burstable")
+			fakeCM := &fakeCgroupManager{cpuShares: map[string]uint64{}}
+			if tc.currentShares != 0 {
+				fakeCM.cpuShares[burstableName.ToCgroupfs()] = tc.currentShares
+			}
+			ready := tc.sourcesReady
+			m := &qosContainerManagerImpl{
+				cgroupManager: fakeCM,
+				activePods: func() []*v1.Pod {
+					ready = ready || tc.readyLate
+					return tc.pods
+				},
+				sourcesReady: config.NewSourcesReady(func(sets.Set[string]) bool { return ready }),
+				qosContainersInfo: QOSContainersInfo{
+					Guaranteed: cgroupRoot,
+					Burstable:  burstableName,
+					BestEffort: NewCgroupName(cgroupRoot, "besteffort"),
+				},
+			}
+
+			require.NoError(t, m.UpdateCgroups(logger))
+
+			updates := fakeCM.snapshotUpdates()
+			burstable := findCgroupConfig(updates, m.qosContainersInfo.Burstable)
+			require.NotNil(t, burstable, "missing Burstable cgroup update")
+			assert.Equal(t, tc.wantShares, burstable.ResourceParameters.CPUShares)
+			bestEffort := findCgroupConfig(updates, m.qosContainersInfo.BestEffort)
+			require.NotNil(t, bestEffort, "missing BestEffort cgroup update")
+			assert.Equal(t, new(uint64(MinShares)), bestEffort.ResourceParameters.CPUShares)
+		})
+	}
+}
+
+func TestInitQOSCgroupsCPUShares(t *testing.T) {
+	for _, exists := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exists=%v", exists), func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			fakeCM := &fakeCgroupManager{exists: exists}
+			m := &qosContainerManagerImpl{
+				cgroupManager:           fakeCM,
+				cgroupRoot:              NewCgroupName(RootCgroupName, defaultNodeAllocatableCgroupName),
+				memoryReservationPolicy: kubeletconfig.NoneMemoryReservationPolicy,
+			}
+
+			require.NoError(t, m.initQOSCgroups(logger))
+
+			// A new cgroup starts at the minimum, an existing one keeps its value.
+			configs, want := fakeCM.snapshotCreated(), new(uint64(MinShares))
+			if exists {
+				configs, want = fakeCM.snapshotUpdates(), nil
+			}
+			burstable := findCgroupConfig(configs, m.qosContainersInfo.Burstable)
+			require.NotNil(t, burstable, "missing Burstable cgroup config")
+			assert.Equal(t, want, burstable.ResourceParameters.CPUShares)
 		})
 	}
 }

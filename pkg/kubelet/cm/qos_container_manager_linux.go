@@ -38,6 +38,7 @@ import (
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/config"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 )
@@ -49,7 +50,7 @@ const (
 )
 
 type QOSContainerManager interface {
-	Start(context.Context, func() v1.ResourceList, ActivePodsFunc) error
+	Start(context.Context, func() v1.ResourceList, ActivePodsFunc, config.SourcesReady) error
 	GetQOSContainersInfo() QOSContainersInfo
 	UpdateCgroups(logger klog.Logger) error
 }
@@ -60,6 +61,7 @@ type qosContainerManagerImpl struct {
 	subsystems              *CgroupSubsystems
 	cgroupManager           CgroupManager
 	activePods              ActivePodsFunc
+	sourcesReady            config.SourcesReady
 	getNodeAllocatable      func() v1.ResourceList
 	cgroupRoot              CgroupName
 	qosReserved             map[v1.ResourceName]int64
@@ -99,13 +101,14 @@ func (m *qosContainerManagerImpl) GetQOSContainersInfo() QOSContainersInfo {
 	return m.qosContainersInfo
 }
 
-func (m *qosContainerManagerImpl) Start(ctx context.Context, getNodeAllocatable func() v1.ResourceList, activePods ActivePodsFunc) error {
+func (m *qosContainerManagerImpl) Start(ctx context.Context, getNodeAllocatable func() v1.ResourceList, activePods ActivePodsFunc, sourcesReady config.SourcesReady) error {
 	logger := klog.FromContext(ctx)
 	if err := m.initQOSCgroups(logger); err != nil {
 		return err
 	}
 	m.getNodeAllocatable = getNodeAllocatable
 	m.activePods = activePods
+	m.sourcesReady = sourcesReady
 
 	// update qos cgroup tiers on startup and in periodic intervals
 	// to ensure desired state is in sync with actual state.
@@ -169,6 +172,13 @@ func (m *qosContainerManagerImpl) initQOSCgroups(logger klog.Logger) error {
 
 		// check if it exists
 		if !cm.Exists(containerName) {
+			// Create the Burstable cgroup with the minimum too. Its default weight isn't
+			// based on any pod, and setCPUCgroupConfig doesn't lower it until all pod
+			// sources are ready.
+			if resourceParameters.CPUShares == nil {
+				minShares := uint64(MinShares)
+				resourceParameters.CPUShares = &minShares
+			}
 			if err := cm.Create(logger, containerConfig); err != nil {
 				return fmt.Errorf("failed to create top level %v QOS cgroup : %v", qosClass, err)
 			}
@@ -287,7 +297,10 @@ func (m *qosContainerManagerImpl) setHugePagesForGuaranteed(cgroupConfig *Cgroup
 	return nil
 }
 
-func (m *qosContainerManagerImpl) setCPUCgroupConfig(configs map[v1.PodQOSClass]*CgroupConfig) error {
+func (m *qosContainerManagerImpl) setCPUCgroupConfig(logger klog.Logger, configs map[v1.PodQOSClass]*CgroupConfig) error {
+	// Check this before listing the pods: if the sources become ready in between,
+	// the list can still be incomplete.
+	sourcesReady := m.sourcesReady.AllReady()
 	pods := m.activePods()
 	burstablePodCPURequest := int64(0)
 	reuseReqs := make(v1.ResourceList, 4)
@@ -316,6 +329,17 @@ func (m *qosContainerManagerImpl) setCPUCgroupConfig(configs map[v1.PodQOSClass]
 
 	// set burstable shares based on current observe state
 	burstableCPUShares := MilliCPUToShares(burstablePodCPURequest)
+
+	// After a kubelet restart, activePods doesn't include all running pods until every
+	// source is ready. Don't take CPU weight away from them based on a partial sum.
+	if !sourcesReady {
+		current, err := m.cgroupManager.GetCgroupConfig(m.qosContainersInfo.Burstable, v1.ResourceCPU)
+		if err != nil {
+			logger.Error(err, "Failed to read the current CPU shares, using the pods known so far", "cgroupName", m.qosContainersInfo.Burstable)
+		} else if *current.CPUShares >= burstableCPUShares {
+			return nil
+		}
+	}
 	configs[v1.PodQOSBurstable].ResourceParameters.CPUShares = &burstableCPUShares
 	return nil
 }
@@ -477,7 +501,7 @@ func (m *qosContainerManagerImpl) UpdateCgroups(logger klog.Logger) error {
 	}
 
 	// update the qos level cgroup settings for cpu shares
-	if err := m.setCPUCgroupConfig(qosConfigs); err != nil {
+	if err := m.setCPUCgroupConfig(logger, qosConfigs); err != nil {
 		return err
 	}
 
@@ -549,7 +573,7 @@ func (m *qosContainerManagerNoop) GetQOSContainersInfo() QOSContainersInfo {
 	return QOSContainersInfo{}
 }
 
-func (m *qosContainerManagerNoop) Start(_ context.Context, _ func() v1.ResourceList, _ ActivePodsFunc) error {
+func (m *qosContainerManagerNoop) Start(_ context.Context, _ func() v1.ResourceList, _ ActivePodsFunc, _ config.SourcesReady) error {
 	return nil
 }
 
