@@ -221,7 +221,8 @@ func hasUnexpectedController(claim *v1.PersistentVolumeClaim, set *apps.Stateful
 // hasNonControllerOwner returns true if the pod or set is an owner but not controller of the claim.
 func hasNonControllerOwner(claim *v1.PersistentVolumeClaim, set *apps.StatefulSet, pod *v1.Pod) bool {
 	for _, ownerRef := range claim.GetOwnerReferences() {
-		if ownerRef.UID == set.GetUID() || ownerRef.UID == pod.GetUID() {
+		// A Pod that is not created yet has no UID; an empty-UID ref is not ours.
+		if ownerRef.UID != "" && (ownerRef.UID == set.GetUID() || ownerRef.UID == pod.GetUID()) {
 			if ownerRef.Controller == nil || !*ownerRef.Controller {
 				return true
 			}
@@ -359,9 +360,13 @@ func updateClaimOwnerRefForSetAndPod(logger klog.Logger, claim *v1.PersistentVol
 }
 
 // hasOwnerRef returns true if target has an ownerRef to owner (as its UID).
-// This does not check if the owner is a controller.
+// This does not check if the owner is a controller. An owner without a UID (a Pod not
+// created yet) owns nothing.
 func hasOwnerRef(target, owner metav1.Object) bool {
 	ownerUID := owner.GetUID()
+	if ownerUID == "" {
+		return false
+	}
 	for _, ownerRef := range target.GetOwnerReferences() {
 		if ownerRef.UID == ownerUID {
 			return true
