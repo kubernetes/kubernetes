@@ -49,6 +49,9 @@ var (
 
 	// ErrSecurityProfilePullBackOff - Security profile pull failed, kubelet is backing off the pull
 	ErrSecurityProfilePullBackOff = kubecontainer.ErrSecurityProfilePullBackOff
+
+	// ErrImagePullCanceled - Image pull was canceled, e.g. because the pod is terminating.
+	ErrImagePullCanceled = errors.New("ImagePullCanceled")
 )
 
 // ImageManager provides an interface to manage the lifecycle of images.

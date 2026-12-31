@@ -18,10 +18,14 @@ package images
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -373,13 +377,19 @@ func (m *imageManager) pullImage(ctx context.Context, logPrefix string, objRef *
 	m.logIt(logger, objRef, v1.EventTypeNormal, events.PullingImage, logPrefix, fmt.Sprintf("Pulling image %q", image))
 	startTime := time.Now()
 
-	pullChan := make(chan pullResult)
+	// Buffered so a puller that finishes after we stopped waiting never blocks.
+	pullChan := make(chan pullResult, 1)
 	go m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
 	imagePullResult := <-pullChan
 	if imagePullResult.err != nil {
+		if isCanceledPull(ctx, imagePullResult.err) {
+			logger.V(3).Info("Image pull canceled", "podUID", podUID, "image", image, "err", imagePullResult.err)
+			return "", fmt.Sprintf("image pull for %s was canceled: %v", image, imagePullResult.err), ErrImagePullCanceled
+		}
+
+		msg, err := evalCRIPullErr(image, imagePullResult.err)
 		m.logIt(logger, objRef, v1.EventTypeWarning, events.FailedToPullImage, logPrefix, fmt.Sprintf("Failed to pull image %q: %v", image, imagePullResult.err))
 		m.backOff.Next(backOffKey, m.backOff.Clock.Now())
-		msg, err := evalCRIPullErr(image, imagePullResult.err)
 
 		// Store the actual pull error for providing that information during
 		// the image pull back-off.
@@ -397,6 +407,21 @@ func (m *imageManager) pullImage(ctx context.Context, logPrefix string, objRef *
 	pullSucceeded = true
 
 	return imagePullResult.imageRef, "", nil
+}
+
+// isCanceledPull reports whether the pull failed because our ctx was canceled.
+// Checking ctx.Err() alone is not enough: a pull that failed for a real reason
+// (auth, missing manifest, ...) races with pod deletion canceling the ctx, and
+// would otherwise be misreported as canceled and lose its warning event.
+func isCanceledPull(ctx context.Context, err error) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+
+	// The in-process pullers return ctx.Err() directly when they bail out
+	// before reaching the runtime; the remote runtime surfaces a canceled
+	// RPC as a gRPC status, which does not wrap context.Canceled.
+	return errors.Is(err, context.Canceled) || grpcstatus.Code(err) == codes.Canceled
 }
 
 func evalCRIPullErr(imgRef string, err error) (errMsg string, errRes error) {
