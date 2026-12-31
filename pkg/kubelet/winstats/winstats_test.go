@@ -20,6 +20,7 @@ package winstats
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -154,6 +155,13 @@ func TestGetDirFsInfo(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotZero(t, fsInfo.Capacity)
 	assert.NotZero(t, fsInfo.Available)
+	assert.NotEmpty(t, fsInfo.Device)
+
+	subDir := filepath.Join(dir, "sub")
+	assert.NoError(t, os.MkdirAll(subDir, 0o755))
+	subFsInfo, err := c.GetDirFsInfo(subDir)
+	assert.NoError(t, err)
+	assert.Equal(t, fsInfo.Device, subFsInfo.Device)
 }
 
 func getClient(t *testing.T) Client {

@@ -3348,6 +3348,9 @@ func TestRetryPendingResizesPodLevelResourcesExclusiveCPUs(t *testing.T) {
 // TestRetryPendingAllocationsInfeasibleMetric checks that infeasible rejections are counted only
 // for resizes and report container_resources and pod_resources across all combinations.
 func TestRetryPendingAllocationsInfeasibleMetric(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("InPlacePodVerticalScaling is not currently supported for Windows")
+	}
 	cpu := func(quantity string) v1.ResourceRequirements {
 		return v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse(quantity)}}
 	}
@@ -3416,9 +3419,6 @@ func TestRetryPendingAllocationsInfeasibleMetric(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.skipCustomRejector && goruntime.GOOS == "windows" {
-				t.Skip("InPlacePodVerticalScaling is not currently supported for Windows")
-			}
 			setDynamicContainersGate(t, true)
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, !tc.disableVolumeGate)
