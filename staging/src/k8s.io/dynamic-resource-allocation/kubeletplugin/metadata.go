@@ -227,6 +227,10 @@ func (w *metadataWriter) updateRequestMetadata(
 	if err != nil {
 		return fmt.Errorf("decode existing metadata: %w", err)
 	}
+	// The path has no UID, so the file can belong to a newer claim with the same name.
+	if prev.UID != ref.uid {
+		return fmt.Errorf("metadata of claim %s/%s is for UID %q, not %q", ref.namespace, ref.name, prev.UID, ref.uid)
+	}
 
 	ref.podClaimName = prev.PodClaimName
 
@@ -425,6 +429,8 @@ func (w *metadataWriter) containerFilePath(ref claimRef, requestName string) str
 //
 // The devices slice should match the original PrepareResult for this request,
 // now with their Metadata field populated.
+//
+// An error is returned if the metadata file is for a claim with another UID.
 func (d *Helper) UpdateRequestMetadata(
 	ctx context.Context,
 	claimNamespace, claimName string,
