@@ -710,10 +710,42 @@ func TestGetNewReplicaSetStampsWorkloadAnnotations(t *testing.T) {
 			},
 		},
 		{
+			name:        "delegated mode forwards parent-compositepodgroup annotation to the new ReplicaSet",
+			gateEnabled: true,
+			deploymentMutate: func(d *apps.Deployment) {
+				d.Annotations[apischeduling.WorkloadNameAnnotation] = "parent-workload"
+				d.Annotations[apischeduling.GroupTemplateNameAnnotation] = "parent-pgt-0"
+				d.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = "parent-cpg"
+			},
+			wantAnnotations: func(d *apps.Deployment) map[string]string {
+				return map[string]string{
+					apischeduling.WorkloadNameAnnotation:            "parent-workload",
+					apischeduling.GroupTemplateNameAnnotation:       "parent-pgt-0",
+					apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+				}
+			},
+		},
+		{
+			name:        "delegated mode omits empty parent-compositepodgroup annotation",
+			gateEnabled: true,
+			deploymentMutate: func(d *apps.Deployment) {
+				d.Annotations[apischeduling.WorkloadNameAnnotation] = "parent-workload"
+				d.Annotations[apischeduling.GroupTemplateNameAnnotation] = "parent-pgt-0"
+				d.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = ""
+			},
+			wantAnnotations: func(d *apps.Deployment) map[string]string {
+				return map[string]string{
+					apischeduling.WorkloadNameAnnotation:      "parent-workload",
+					apischeduling.GroupTemplateNameAnnotation: "parent-pgt-0",
+				}
+			},
+		},
+		{
 			name:        "owned mode stamps the generated workload annotations",
 			gateEnabled: true,
 			deploymentMutate: func(d *apps.Deployment) {
 				d.Spec.Scheduling = &apps.DeploymentSchedulingConfiguration{}
+				d.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = "parent-cpg"
 			},
 			wantAnnotations: func(d *apps.Deployment) map[string]string {
 				return map[string]string{
@@ -728,6 +760,7 @@ func TestGetNewReplicaSetStampsWorkloadAnnotations(t *testing.T) {
 			deploymentMutate: func(d *apps.Deployment) {
 				d.Annotations[apischeduling.WorkloadNameAnnotation] = "parent-workload"
 				d.Annotations[apischeduling.GroupTemplateNameAnnotation] = "parent-pgt-0"
+				d.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = "parent-cpg"
 			},
 			wantAnnotations: func(d *apps.Deployment) map[string]string { return nil },
 		},
@@ -771,11 +804,16 @@ func TestGetNewReplicaSetStampsWorkloadAnnotations(t *testing.T) {
 				t.Fatal("no ReplicaSet was created")
 			}
 
-			for _, key := range []string{apischeduling.WorkloadNameAnnotation, apischeduling.GroupTemplateNameAnnotation} {
-				got := createdRS.Annotations[key]
-				want := test.wantAnnotations(d)[key]
-				if got != want {
-					t.Errorf("ReplicaSet annotation %q = %q, want %q", key, got, want)
+			wantAnnotations := test.wantAnnotations(d)
+			for _, key := range []string{
+				apischeduling.WorkloadNameAnnotation,
+				apischeduling.GroupTemplateNameAnnotation,
+				apischeduling.ParentCompositePodGroupAnnotation,
+			} {
+				got, gotOK := createdRS.Annotations[key]
+				want, wantOK := wantAnnotations[key]
+				if gotOK != wantOK || got != want {
+					t.Errorf("ReplicaSet annotation %q = (%q, present=%t), want (%q, present=%t)", key, got, gotOK, want, wantOK)
 				}
 			}
 		})

@@ -40,6 +40,7 @@ import (
 	apischeduling "k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/job/metrics"
+	schedulingutil "k8s.io/kubernetes/pkg/controller/util/scheduling"
 	"k8s.io/kubernetes/pkg/features"
 )
 
@@ -385,7 +386,7 @@ func (jm *Controller) ensureDelegatedPodGroup(ctx context.Context,
 		}
 	}
 
-	template := getPodGroupTemplateByName(parentWorkload, templateName)
+	template := schedulingutil.GetPodGroupTemplateByName(parentWorkload, templateName)
 	if template == nil {
 		logger.V(2).Info("Delegated PodGroupTemplate not found in Workload, will retry",
 			"job", klog.KObj(job), "workload", klog.KObj(parentWorkload), "template", templateName)
@@ -628,35 +629,6 @@ func (jm *Controller) createWorkloadForJob(ctx context.Context, job *batch.Job) 
 	jm.recorder.Eventf(job, v1.EventTypeNormal, "WorkloadCreated",
 		"Created Workload %s for Job %s", created.Name, job.Name)
 	return created, nil
-}
-
-// getPodGroupTemplateByName returns the named PodGroupTemplate from the Workload,
-// or nil if there is none. When the CompositePodGroup feature gate is enabled,
-// it also searches recursively through CompositePodGroupTemplates.
-func getPodGroupTemplateByName(workload *schedulingv1beta1.Workload, name string) *schedulingv1beta1.PodGroupTemplate {
-	for i := range workload.Spec.PodGroupTemplates {
-		if workload.Spec.PodGroupTemplates[i].Name == name {
-			return &workload.Spec.PodGroupTemplates[i]
-		}
-	}
-	if !feature.DefaultFeatureGate.Enabled(features.CompositePodGroup) {
-		return nil
-	}
-	return findPodGroupTemplateInComposites(workload.Spec.CompositePodGroupTemplates, name)
-}
-
-func findPodGroupTemplateInComposites(composites []schedulingv1beta1.CompositePodGroupTemplate, name string) *schedulingv1beta1.PodGroupTemplate {
-	for i := range composites {
-		for j := range composites[i].PodGroupTemplates {
-			if composites[i].PodGroupTemplates[j].Name == name {
-				return &composites[i].PodGroupTemplates[j]
-			}
-		}
-		if tpl := findPodGroupTemplateInComposites(composites[i].CompositePodGroupTemplates, name); tpl != nil {
-			return tpl
-		}
-	}
-	return nil
 }
 
 // newBuilderFromExistingWorkload returns a builder that materializes PodGroups

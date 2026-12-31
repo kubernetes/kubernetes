@@ -3019,6 +3019,7 @@ func TestValidateDelegationAnnotationsCreate(t *testing.T) {
 	schedulingPath := field.NewPath("spec", "scheduling")
 	workloadNamePath := field.NewPath("metadata", "annotations").Key(apischeduling.WorkloadNameAnnotation)
 	templateNamePath := field.NewPath("metadata", "annotations").Key(apischeduling.GroupTemplateNameAnnotation)
+	parentCompositePath := field.NewPath("metadata", "annotations").Key(apischeduling.ParentCompositePodGroupAnnotation)
 	cases := map[string]struct {
 		sched       *apps.DeploymentSchedulingConfiguration
 		annotations map[string]string
@@ -3070,6 +3071,45 @@ func TestValidateDelegationAnnotationsCreate(t *testing.T) {
 			},
 			errs: field.ErrorList{field.Required(templateNamePath, "")},
 		},
+		"delegation annotations with parent-compositepodgroup without scheduling are allowed": {
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+			},
+		},
+		"scheduling with parent-compositepodgroup annotation is rejected": {
+			sched:       basicScheduling(),
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"parent-compositepodgroup annotation alone is rejected": {
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"empty parent-compositepodgroup annotation with delegation annotations is rejected": {
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
+			},
+			errs: field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"empty parent-compositepodgroup annotation alone is rejected": {
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+				field.Invalid(parentCompositePath, nil, ""),
+			},
+		},
 	}
 	ignoreValueAndDetail := cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")
 	for name, tc := range cases {
@@ -3112,6 +3152,7 @@ func TestValidateDelegationAnnotationsUpdate(t *testing.T) {
 	schedulingPath := field.NewPath("spec", "scheduling")
 	workloadNamePath := field.NewPath("metadata", "annotations").Key(apischeduling.WorkloadNameAnnotation)
 	templateNamePath := field.NewPath("metadata", "annotations").Key(apischeduling.GroupTemplateNameAnnotation)
+	parentCompositePath := field.NewPath("metadata", "annotations").Key(apischeduling.ParentCompositePodGroupAnnotation)
 	cases := map[string]struct {
 		old               *apps.DeploymentSchedulingConfiguration
 		update            *apps.DeploymentSchedulingConfiguration
@@ -3188,6 +3229,60 @@ func TestValidateDelegationAnnotationsUpdate(t *testing.T) {
 			errs: field.ErrorList{
 				field.Invalid(workloadNamePath, nil, ""),
 				field.Invalid(templateNamePath, nil, ""),
+			},
+		},
+		"adding parent-compositepodgroup after creation is rejected": {
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs:              field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"changing parent-compositepodgroup is rejected": {
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "other-cpg"},
+			errs:              field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"removing parent-compositepodgroup is rejected": {
+			oldAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs:           field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"adding an empty parent-compositepodgroup is rejected": {
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+			errs:              field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"unchanged parent-compositepodgroup with scheduling is allowed": {
+			old:               basicScheduling(),
+			update:            basicScheduling(),
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+		},
+		"adding scheduling when parent-compositepodgroup is set is rejected": {
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			update:            basicScheduling(),
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs:              field.ErrorList{field.Invalid(schedulingPath, nil, "")},
+		},
+		"adding parent-compositepodgroup when scheduling is set is rejected": {
+			old:               basicScheduling(),
+			update:            basicScheduling(),
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Invalid(parentCompositePath, nil, ""),
+			},
+		},
+		"unchanged standalone parent-compositepodgroup is ratcheted": {
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+		},
+		"unchanged empty parent-compositepodgroup is ratcheted": {
+			oldAnnotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
+			},
+			updateAnnotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
 			},
 		},
 		"changing an unrelated annotation keeps delegation annotations valid": {
