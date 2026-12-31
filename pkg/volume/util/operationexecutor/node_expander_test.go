@@ -141,6 +141,24 @@ func TestNodeExpander(t *testing.T) {
 			expectFinalErrors:        false,
 			expectedStatusSize:       resource.MustParse("2G"),
 		},
+		{
+			// RWX volume already expanded by another node (pvcAlreadyUpdated: status
+			// capacity already at target, resizeStatus cleared). Node expansion on this
+			// node fails with an infeasible error. The node-local failure must NOT
+			// overwrite the already-completed PVC status with NodeResizeInfeasible,
+			// which would strand the PVC and stop the external-resizer from reconciling
+			// it. The resize status must stay cleared.
+			name:                     "RWX volume already expanded by another node, infeasible node expansion must not clobber completed PVC status",
+			pvc:                      addAccessMode(getTestPVC(volumetesting.InfeasibleNodeExpansion, "2G", "2G", "2G", nil), v1.ReadWriteMany),
+			pv:                       getTestPV(volumetesting.InfeasibleNodeExpansion, "2G"),
+			expectError:              true,
+			expectedResizeStatus:     "",
+			expectResizeCall:         true,
+			assumeResizeOpAsFinished: true,
+			expectedReturnValue:      false,
+			expectFinalErrors:        true,
+			expectedStatusSize:       resource.MustParse("2G"),
+		},
 	}
 
 	for i := range tests {

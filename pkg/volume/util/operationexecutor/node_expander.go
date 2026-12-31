@@ -184,9 +184,23 @@ func (ne *NodeExpander) expandOnPlugin() (bool, resource.Quantity, error) {
 			var markFailedError error
 			ne.actualStateOfWorld.MarkVolumeExpansionFailedWithFinalError(ne.vmt.VolumeName)
 			if volumetypes.IsInfeasibleError(resizeErr) || ne.markExpansionInfeasibleOnFailure {
-				ne.pvc, markFailedError = util.MarkNodeExpansionInfeasible(ne.pvc, ne.kubeClient, resizeErr)
-				if markFailedError != nil {
-					klog.Error(ne.vmt.GenerateErrorDetailed("MountVolume.NodeExpandVolume failed to mark node expansion as failed: %v", err).Error())
+				// Only record NodeResizeInfeasible on the shared PVC status when this
+				// node is actually driving the expansion. When pvcAlreadyUpdated is true,
+				// another writer (for an RWX volume, a different node; or the control
+				// plane) has already brought the PVC to its target size and cleared the
+				// resize status. A node-local infeasible failure must not overwrite that
+				// completed status: doing so strands the PVC in NodeResizeInfeasible and
+				// stops the external-resizer from reconciling it (pvcNeedResize is false
+				// once spec == status.capacity). The exception is
+				// markExpansionInfeasibleOnFailure, where the user shrank the PVC and we
+				// deliberately ask the controller to reconcile.
+				if ne.markExpansionInfeasibleOnFailure || !ne.pvcAlreadyUpdated {
+					ne.pvc, markFailedError = util.MarkNodeExpansionInfeasible(ne.pvc, ne.kubeClient, resizeErr)
+					if markFailedError != nil {
+						klog.Error(ne.vmt.GenerateErrorDetailed("MountVolume.NodeExpandVolume failed to mark node expansion as failed: %v", err).Error())
+					}
+				} else {
+					klog.V(3).InfoS("Skipping NodeResizeInfeasible: PVC already expanded to its target size by another writer", "volumeName", ne.vmt.VolumeName)
 				}
 			} else {
 				ne.pvc, markFailedError = util.MarkNodeExpansionFailedCondition(ne.pvc, ne.kubeClient, resizeErr)
