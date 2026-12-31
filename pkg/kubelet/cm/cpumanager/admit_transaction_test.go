@@ -161,6 +161,11 @@ func (s *writeRecordingState) DeletePod(podUID string) {
 	s.State.DeletePod(podUID)
 }
 
+func (s *writeRecordingState) ReleasePod(podUID string, releasedCPUSet cpuset.CPUSet) {
+	s.writes = append(s.writes, "ReleasePod")
+	s.State.ReleasePod(podUID, releasedCPUSet)
+}
+
 func (s *writeRecordingState) SetCPUBaselines(a state.ContainerCPUBaselines) {
 	s.writes = append(s.writes, "SetCPUBaselines")
 	s.State.SetCPUBaselines(a)
