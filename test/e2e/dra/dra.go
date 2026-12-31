@@ -629,6 +629,63 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), func() {
 			gomega.Expect(driver.Nodes[node].GetPreparedResources()).Should(gomega.Equal([]testdriverapp.ClaimID{{Name: newClaim.Name, UID: newClaim.UID}}), "Only new claim should be prepared now because new pod is running.")
 		})
 
+		f.It("blocks pod when claim was allocated again after force-delete", f.WithKubeletMinVersion("1.39"), func(ctx context.Context) {
+			// After a force-delete of the pod, the claim controller
+			// deallocates the claim even though the kubelet has not
+			// unprepared it yet. The scheduler can then allocate the
+			// same claim (same UID) again for another pod. The kubelet
+			// must not reuse the stale prepared state for the new
+			// allocation.
+			claim := b.ExternalClaim()
+			pod1 := b.PodExternal(claim.Name)
+			node := nodes.NodeNames[0]
+			pod1.Spec.NodeSelector = map[string]string{"kubernetes.io/hostname": node}
+			b.Create(f.TContext(ctx), claim, pod1)
+			b.TestPod(f.TContext(ctx), pod1)
+
+			// Fail NodeUnprepareResources to keep the claim prepared.
+			unprepareResources := drautils.MethodInstance{NodeName: node, FullMethod: "/k8s.io.kubelet.pkg.apis.dra.v1.DRAPlugin/NodeUnprepareResources"}
+			driver.Fail(unprepareResources, true)
+			ginkgo.DeferCleanup(driver.Fail, unprepareResources, false)
+
+			ginkgo.By("Force-delete the first pod")
+			forceDelete := metav1.DeleteOptions{GracePeriodSeconds: new(int64(0))}
+			framework.ExpectNoError(f.ClientSet.CoreV1().Pods(f.Namespace.Name).Delete(ctx, pod1.Name, forceDelete))
+
+			ginkgo.By("Wait for the claim to be deallocated")
+			gomega.Eventually(ctx, func(ctx context.Context) (*resourceapi.AllocationResult, error) {
+				c, err := f.ClientSet.ResourceV1().ResourceClaims(f.Namespace.Name).Get(ctx, claim.Name, metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return c.Status.Allocation, nil
+			}).WithTimeout(time.Minute).Should(gomega.BeNil())
+
+			ginkgo.By("Create a second pod, which gets the claim allocated again")
+			pod2 := b.PodExternal(claim.Name)
+			pod2.Spec.NodeSelector = pod1.Spec.NodeSelector
+			b.Create(f.TContext(ctx), pod2)
+
+			expectedEvent := fields.Set{
+				"involvedObject.kind":      "Pod",
+				"involvedObject.name":      pod2.Name,
+				"involvedObject.namespace": pod2.Namespace,
+				"reason":                   events.FailedPrepareDynamicResources,
+			}.AsSelector().String()
+			framework.ExpectNoError(e2eevents.WaitTimeoutForEvent(
+				ctx,
+				f.ClientSet,
+				pod2.Namespace,
+				expectedEvent,
+				"was allocated again while still cached for a previous allocation",
+				framework.PodStartTimeout*2))
+
+			ginkgo.By("Let the kubelet unprepare the old allocation")
+			driver.Fail(unprepareResources, false)
+
+			b.TestPod(f.TContext(ctx), pod2)
+		})
+
 		f.It("DaemonSet with admin access", func(ctx context.Context) {
 			// Ensure namespace has the dra admin label.
 			_, err := f.ClientSet.CoreV1().Namespaces().Apply(ctx,

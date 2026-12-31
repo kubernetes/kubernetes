@@ -48,6 +48,7 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -58,8 +59,10 @@ import (
 	"k8s.io/utils/ptr"
 
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2eevents "k8s.io/kubernetes/test/e2e/framework/events"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 
@@ -324,6 +327,74 @@ var _ = framework.SIGDescribe("node")(framework.WithLabel("DRA"), feature.Dynami
 			ginkgo.By("wait for pod to succeed")
 			err := e2epod.WaitForPodSuccessInNamespace(ctx, f.ClientSet, pod.Name, f.Namespace.Name)
 			framework.ExpectNoError(err)
+		})
+
+		ginkgo.It("must not reuse a prepared claim which was allocated again", func(ctx context.Context) {
+			kubeletPlugin := newKubeletPlugin(ctx, f.ClientSet, f.Namespace.Name, getNodeName(ctx, f), driverName)
+
+			pod1 := createTestObjects(ctx, f.ClientSet, getNodeName(ctx, f), f.Namespace.Name, "draclass", "external-claim", "drasleeppod", false, []string{driverName})
+			ginkgo.By("wait for the first pod to run")
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, f.ClientSet, pod1))
+			gomega.Eventually(kubeletPlugin.GetGRPCCalls).WithTimeout(retryTestTimeout).Should(testdrivergomega.NodePrepareResourcesSucceeded)
+			prepareCalls := func() int {
+				n := 0
+				for _, call := range kubeletPlugin.GetGRPCCalls() {
+					if strings.HasSuffix(call.FullMethod, "/NodePrepareResources") {
+						n++
+					}
+				}
+				return n
+			}
+			preparesBefore := prepareCalls()
+
+			// Simulate a force-deleted pod: the claim is deallocated and allocated
+			// again (same UID, different device and timestamp) for a second pod while
+			// the kubelet still has the first pod and its prepared claim.
+			ginkgo.By("allocate the claim again for a second pod")
+			firstPod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Get(ctx, pod1.Name, metav1.GetOptions{})
+			framework.ExpectNoError(err)
+			secondPod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "drasleeppod2", Namespace: f.Namespace.Name},
+				Spec:       *firstPod.Spec.DeepCopy(),
+			}, metav1.CreateOptions{})
+			framework.ExpectNoError(err)
+			ginkgo.DeferCleanup(f.ClientSet.CoreV1().Pods(f.Namespace.Name).Delete, secondPod.Name, metav1.DeleteOptions{})
+
+			claims := f.ClientSet.ResourceV1().ResourceClaims(f.Namespace.Name)
+			claim, err := claims.Get(ctx, "external-claim", metav1.GetOptions{})
+			framework.ExpectNoError(err)
+			allocation := claim.Status.Allocation.DeepCopy()
+			claim.Status.ReservedFor = nil
+			claim.Status.Allocation = nil
+			claim, err = claims.UpdateStatus(ctx, claim, metav1.UpdateOptions{})
+			framework.ExpectNoError(err)
+			allocation.Devices.Results[0].Device = "other-device"
+			allocation.AllocationTimestamp = new(metav1.NewTime(allocation.AllocationTimestamp.Add(time.Minute)))
+			claim.Status.Allocation = allocation
+			claim.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", Name: secondPod.Name, UID: secondPod.UID}}
+			_, err = claims.UpdateStatus(ctx, claim, metav1.UpdateOptions{})
+			framework.ExpectNoError(err)
+
+			ginkgo.By("check that the second pod does not start and the claim is not reused")
+			gomega.Consistently(ctx, e2epod.Get(f.ClientSet, secondPod)).WithTimeout(podInPendingStateTimeout).Should(e2epod.BeInPhase(v1.PodPending))
+			gomega.Expect(prepareCalls()).To(gomega.Equal(preparesBefore), "kubelet must not call NodePrepareResources while the old entry exists")
+
+			// Pending alone could have other causes, so also wait for the kubelet's rejection event.
+			expectedEvent := fields.Set{
+				"involvedObject.kind":      "Pod",
+				"involvedObject.name":      secondPod.Name,
+				"involvedObject.namespace": secondPod.Namespace,
+				"reason":                   events.FailedPrepareDynamicResources,
+			}.AsSelector().String()
+			framework.ExpectNoError(e2eevents.WaitTimeoutForEvent(ctx, f.ClientSet, secondPod.Namespace, expectedEvent, "was allocated again", retryTestTimeout))
+
+			ginkgo.By("delete the first pod, which releases the old entry")
+			framework.ExpectNoError(e2epod.DeletePodWithWait(ctx, f.ClientSet, firstPod))
+			gomega.Eventually(kubeletPlugin.GetGRPCCalls).WithTimeout(retryTestTimeout).Should(testdrivergomega.NodeUnprepareResourcesSucceeded)
+
+			ginkgo.By("the second pod gets its claim prepared and runs")
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespaceSlow(ctx, f.ClientSet, secondPod.Name, f.Namespace.Name))
+			gomega.Expect(prepareCalls()).To(gomega.BeNumerically(">", preparesBefore))
 		})
 
 		ginkgo.It("must call NodeUnprepareResources for deleted pod", func(ctx context.Context) {
@@ -1643,6 +1714,8 @@ func createTestObjects(ctx context.Context, clientSet kubernetes.Interface, node
 				Results: results,
 				Config:  config,
 			},
+			// The scheduler sets this, too.
+			AllocationTimestamp: new(metav1.Now()),
 		},
 	}
 	_, err = clientSet.ResourceV1().ResourceClaims(namespace).UpdateStatus(ctx, createdClaim, metav1.UpdateOptions{})
