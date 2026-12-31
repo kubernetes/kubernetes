@@ -814,6 +814,31 @@ func TestLazyInformerManager_ensureManagerSet(t *testing.T) {
 	}
 }
 
+func TestNormalizeTrustAnchorsStableOrder(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	factory := informers.NewSharedInformerFactory(fake.NewClientset(), 0)
+	manager, err := NewGAInformerManager(tCtx, factory, 256, 5*time.Minute)
+	require.NoError(t, err)
+	m := manager.(*InformerManager[certificatesv1.ClusterTrustBundle])
+
+	var roots string
+	for i := range 8 {
+		roots += mustMakeRoot(t, fmt.Sprint(i))
+	}
+	ctbList := []*certificatesv1.ClusterTrustBundle{mustMakeGACTB("ctb", "foo.bar/a", nil, roots)}
+
+	want, err := m.normalizeTrustAnchors(ctbList)
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+	for range 10 {
+		got, err := m.normalizeTrustAnchors(ctbList)
+		require.NoError(t, err)
+		if !bytes.Equal(got, want) {
+			t.Fatal("the same manager returned the trust anchors in a different order")
+		}
+	}
+}
+
 // fakeDiscovery inherits DiscoveryInterface(via FakeDiscovery) with some methods serving testing data.
 type fakeDiscovery struct {
 	fakediscovery.FakeDiscovery
