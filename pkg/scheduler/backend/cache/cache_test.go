@@ -2064,18 +2064,20 @@ func buildNodeInfo(node *v1.Node, pods []*v1.Pod, imageStates map[string]*fwk.Im
 
 // buildImageStates creates ImageStateSummary of image from nodes that will be added in cache.
 func buildImageStates(nodes []*v1.Node) map[string]*fwk.ImageStateSummary {
+	imageNodes := make(map[string]sets.Set[string])
 	imageStates := make(map[string]*fwk.ImageStateSummary)
 	for _, item := range nodes {
 		for _, image := range item.Status.Images {
 			for _, name := range image.Names {
 				if state, ok := imageStates[name]; !ok {
-					state = &fwk.ImageStateSummary{
-						Size:  image.SizeBytes,
-						Nodes: sets.New[string](item.Name),
+					imageNodes[name] = sets.New[string](item.Name)
+					imageStates[name] = &fwk.ImageStateSummary{
+						Size:     image.SizeBytes,
+						NumNodes: 1,
 					}
-					imageStates[name] = state
-				} else {
-					state.Nodes.Insert(item.Name)
+				} else if !imageNodes[name].Has(item.Name) {
+					imageNodes[name].Insert(item.Name)
+					state.NumNodes++
 				}
 			}
 		}
@@ -3445,6 +3447,224 @@ func checkImageStateSummary(nodes map[string]*framework.NodeInfo, imageNames ...
 		}
 	}
 	return true
+}
+
+func TestCacheImageStateBitsetAndInterning(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	c := newCache(ctx, time.Second, nil, false, false)
+
+	// Two nodes with identical images in different orders + a duplicate name on n1.
+	n1 := st.MakeNode().Name("n1").Obj()
+	n1.Status.Images = []v1.ContainerImage{
+		{Names: []string{"img-a:1", "img-a:1"}, SizeBytes: 100},
+		{Names: []string{"img-b:1"}, SizeBytes: 200},
+	}
+	n2 := st.MakeNode().Name("n2").Obj()
+	n2.Status.Images = []v1.ContainerImage{
+		{Names: []string{"img-b:1"}, SizeBytes: 200},
+		{Names: []string{"img-a:1"}, SizeBytes: 100},
+	}
+
+	c.AddNode(logger, n1)
+	c.AddNode(logger, n2)
+
+	// Duplicate image name on n1 must not double-count NumNodes.
+	if got := c.imageStates["img-a:1"].summary.NumNodes; got != 2 {
+		t.Fatalf("img-a:1 NumNodes = %d, want 2", got)
+	}
+	if !c.imageStates["img-a:1"].hasNode(c.nodes["n1"].nodeID) || !c.imageStates["img-a:1"].hasNode(c.nodes["n2"].nodeID) {
+		t.Fatalf("expected both n1 and n2 in img-a:1 bitset")
+	}
+	if c.nodes["n1"].imageSet != c.nodes["n2"].imageSet {
+		t.Fatalf("expected identical image sets to share internedImageSet")
+	}
+	if c.nodes["n1"].imageSet.refs != 2 {
+		t.Fatalf("expected internedImageSet refs = 2, got %d", c.nodes["n1"].imageSet.refs)
+	}
+
+	snap := NewEmptySnapshot()
+	if err := c.UpdateSnapshot(logger, snap); err != nil {
+		t.Fatalf("UpdateSnapshot failed: %v", err)
+	}
+	if snap.nodeInfoMap["n1"].ImageStates["img-a:1"] != snap.nodeInfoMap["n2"].ImageStates["img-a:1"] {
+		t.Fatalf("expected snapshot nodes to share immutable *ImageStateSummary pointer")
+	}
+	if snap.nodeInfoMap["n1"].ImageStates["img-a:1"].NumNodes != 2 {
+		t.Fatalf("expected snapshot NumNodes = 2, got %d", snap.nodeInfoMap["n1"].ImageStates["img-a:1"].NumNodes)
+	}
+
+	// StartMutations / EndMutations must preserve ImageStates cleanly.
+	if err := snap.StartMutations(); err != nil {
+		t.Fatalf("StartMutations failed: %v", err)
+	}
+	if snap.nodeInfoMap["n1"].ImageStates["img-a:1"].NumNodes != 2 {
+		t.Fatalf("expected StartMutations snapshot NumNodes = 2")
+	}
+	if err := snap.EndMutations(); err != nil {
+		t.Fatalf("EndMutations failed: %v", err)
+	}
+
+	// Heartbeat UpdateNode with unchanged images must keep imageStateGen unchanged.
+	genBefore := c.imageStateGen
+	n1Heartbeat := n1.DeepCopy()
+	n1Heartbeat.Labels = map[string]string{"hb": "1"}
+	c.UpdateNode(logger, n1, n1Heartbeat)
+	if c.imageStateGen != genBefore {
+		t.Fatalf("expected imageStateGen unchanged on heartbeat update, got %d -> %d", genBefore, c.imageStateGen)
+	}
+
+	// UpdateNode changing images on n1 must decrement img-b:1 and evict old ref.
+	n1Updated := n1Heartbeat.DeepCopy()
+	n1Updated.Status.Images = []v1.ContainerImage{{Names: []string{"img-a:1"}, SizeBytes: 100}}
+	c.UpdateNode(logger, n1Heartbeat, n1Updated)
+	if got := c.imageStates["img-b:1"].summary.NumNodes; got != 1 {
+		t.Fatalf("img-b:1 NumNodes after update = %d, want 1", got)
+	}
+	if c.imageStates["img-b:1"].hasNode(c.nodes["n1"].nodeID) {
+		t.Fatalf("expected n1 removed from img-b:1 bitset")
+	}
+
+	// Out-of-order UpdateNode where oldNode.Images == newNode.Images but cached prevNode.Images differs
+	// must still reconcile from cached prevNode to newNode.
+	n1Target := n1Updated.DeepCopy()
+	n1Target.Status.Images = []v1.ContainerImage{{Names: []string{"img-c:1"}, SizeBytes: 300}}
+	c.UpdateNode(logger, n1Target.DeepCopy(), n1Target)
+	if _, ok := c.nodes["n1"].info.GetImageStates()["img-c:1"]; !ok {
+		t.Fatalf("expected img-c:1 on n1 after out-of-order UpdateNode")
+	}
+	if _, ok := c.nodes["n1"].info.GetImageStates()["img-a:1"]; ok {
+		t.Fatalf("expected stale img-a:1 removed from n1 after out-of-order UpdateNode")
+	}
+
+	// In-place Status.Images mutation followed by UpdateNode(nil, node) must cleanly swap image bits.
+	n1Target.Status.Images = []v1.ContainerImage{{Names: []string{"img-a:1"}, SizeBytes: 100}}
+	c.UpdateNode(logger, nil, n1Target)
+	if _, ok := c.imageStates["img-c:1"]; ok {
+		t.Fatalf("expected img-c:1 evicted after in-place UpdateNode")
+	}
+
+	// Updating to empty Status.Images and ContainerImage with empty Names resets ImageStates.
+	n1EmptyNames := n1Target.DeepCopy()
+	n1EmptyNames.Status.Images = []v1.ContainerImage{{Names: nil, SizeBytes: 100}}
+	c.UpdateNode(logger, n1Target, n1EmptyNames)
+	if len(c.nodes["n1"].info.GetImageStates()) != 0 {
+		t.Fatalf("expected empty ImageStates for ContainerImage with empty Names")
+	}
+	n1NoImages := n1EmptyNames.DeepCopy()
+	n1NoImages.Status.Images = nil
+	c.UpdateNode(logger, n1EmptyNames, n1NoImages)
+	if len(c.nodes["n1"].info.GetImageStates()) != 0 {
+		t.Fatalf("expected empty ImageStates when Status.Images is nil")
+	}
+
+	// Restore img-a:1 on n1, then remove n1 via skeletal delete object and n2 via ghost-pod lifecycle,
+	// verifying full eviction of imageStates/imageSets and clean nodeID recycling.
+	n1Restored := n1NoImages.DeepCopy()
+	n1Restored.Status.Images = []v1.ContainerImage{{Names: []string{"img-a:1"}, SizeBytes: 100}}
+	c.UpdateNode(logger, n1NoImages, n1Restored)
+
+	ghostPod := makeBasePod(t, "n2", "ghost-pod", "0", "0", "", nil)
+	if err := c.AddPod(logger, ghostPod); err != nil {
+		t.Fatalf("AddPod(ghostPod) failed: %v", err)
+	}
+	// Skeletal node delete (no Status.Images) on both n1 and ghost n2.
+	if err := c.RemoveNode(logger, st.MakeNode().Name("n1").Obj()); err != nil {
+		t.Fatalf("RemoveNode(skeletal n1) failed: %v", err)
+	}
+	if err := c.RemoveNode(logger, st.MakeNode().Name("n2").Obj()); err != nil {
+		t.Fatalf("RemoveNode(skeletal ghost n2) failed: %v", err)
+	}
+	if err := c.RemovePod(logger, ghostPod); err != nil {
+		t.Fatalf("RemovePod(ghostPod) failed: %v", err)
+	}
+	if len(c.imageStates) != 0 {
+		t.Fatalf("expected empty imageStates after removing all nodes, got %d", len(c.imageStates))
+	}
+	if len(c.imageSets) != 0 {
+		t.Fatalf("expected empty imageSets after removing all nodes, got %d", len(c.imageSets))
+	}
+
+	// RemoveNode error path (mismatched zone label on delete object) must still clear imageStates
+	// and recycle nodeID cleanly so the next node added does not lose shared images.
+	nZone := st.MakeNode().Name("n-zone").Label(v1.LabelTopologyZone, "zone-a").Obj()
+	nZone.Status.Images = []v1.ContainerImage{{Names: []string{"zone-img:1"}, SizeBytes: 64}}
+	c.AddNode(logger, nZone)
+	nZoneWrong := st.MakeNode().Name("n-zone").Label(v1.LabelTopologyZone, "zone-b").Obj()
+	if err := c.RemoveNode(logger, nZoneWrong); err == nil {
+		t.Fatalf("expected error removing node from wrong zone")
+	}
+	if len(c.imageStates) != 0 || len(c.imageSets) != 0 {
+		t.Fatalf("expected empty imageStates/imageSets after RemoveNode error, got %d/%d", len(c.imageStates), len(c.imageSets))
+	}
+	nAfterErr := st.MakeNode().Name("n-after-err").Obj()
+	nAfterErr.Status.Images = []v1.ContainerImage{{Names: []string{"zone-img:1"}, SizeBytes: 64}}
+	c.AddNode(logger, nAfterErr)
+	if _, ok := c.nodes["n-after-err"].info.GetImageStates()["zone-img:1"]; !ok {
+		t.Fatalf("expected recycled nodeID after RemoveNode error to retain zone-img:1")
+	}
+	if err := c.RemoveNode(logger, nAfterErr); err != nil {
+		t.Fatalf("RemoveNode(n-after-err) failed: %v", err)
+	}
+
+	// Synthetic hash-collision bucket test: two distinct internedImageSets under the same key.
+	nCol1 := st.MakeNode().Name("col-1").Obj()
+	nCol1.Status.Images = []v1.ContainerImage{{Names: []string{"col-img-1"}, SizeBytes: 10}}
+	c.AddNode(logger, nCol1)
+	colKey := c.nodes["col-1"].imageSet.key
+	fakeSummary := &fwk.ImageStateSummary{Size: 20, NumNodes: 1}
+	fakeIS := &internedImageSet{
+		key:     colKey,
+		refs:    1,
+		liveMap: map[string]*fwk.ImageStateSummary{"col-img-fake": fakeSummary},
+	}
+	c.imageSets[colKey] = append([]*internedImageSet{fakeIS}, c.imageSets[colKey]...)
+	nCol2 := st.MakeNode().Name("col-2").Obj()
+	nCol2.Status.Images = []v1.ContainerImage{{Names: []string{"col-img-1"}, SizeBytes: 10}}
+	c.AddNode(logger, nCol2)
+	if c.nodes["col-2"].imageSet != c.nodes["col-1"].imageSet {
+		t.Fatalf("expected matchesImageSet to skip colliding fakeIS and match col-1's imageSet")
+	}
+	if err := c.RemoveNode(logger, nCol1); err != nil {
+		t.Fatalf("RemoveNode(col-1) failed: %v", err)
+	}
+	if err := c.RemoveNode(logger, nCol2); err != nil {
+		t.Fatalf("RemoveNode(col-2) failed: %v", err)
+	}
+	if len(c.imageSets[colKey]) != 1 || c.imageSets[colKey][0] != fakeIS {
+		t.Fatalf("expected releaseImageSet to shrink multi-entry bucket leaving fakeIS")
+	}
+	delete(c.imageSets, colKey)
+
+	// Verify >64-node multi-word bitset boundaries (crossing bits 63/64 and 127/128) and nodeID recycling.
+	const numBoundaryNodes = 130
+	boundaryNodes := make([]*v1.Node, numBoundaryNodes)
+	for i := range numBoundaryNodes {
+		n := st.MakeNode().Name(fmt.Sprintf("bn-%d", i)).Obj()
+		n.Status.Images = []v1.ContainerImage{{Names: []string{"shared:1"}, SizeBytes: 512}}
+		boundaryNodes[i] = n
+		c.AddNode(logger, n)
+	}
+	sharedEntry := c.imageStates["shared:1"]
+	if got := sharedEntry.summary.NumNodes; got != numBoundaryNodes {
+		t.Fatalf("shared:1 NumNodes = %d, want %d", got, numBoundaryNodes)
+	}
+	if sharedEntry.hasNode(9999) || sharedEntry.removeNode(9999) {
+		t.Fatalf("expected out-of-range nodeID 9999 to return false")
+	}
+	for _, idx := range []int{0, 63, 64, 127, 128, 129} {
+		if err := c.RemoveNode(logger, st.MakeNode().Name(boundaryNodes[idx].Name).Obj()); err != nil {
+			t.Fatalf("RemoveNode(%d) failed: %v", idx, err)
+		}
+		recycled := st.MakeNode().Name(fmt.Sprintf("recycled-%d", idx)).Obj()
+		recycled.Status.Images = []v1.ContainerImage{{Names: []string{"shared:1"}, SizeBytes: 512}}
+		c.AddNode(logger, recycled)
+		if _, ok := c.nodes[recycled.Name].info.GetImageStates()["shared:1"]; !ok {
+			t.Fatalf("recycled node %s missing shared:1 in ImageStates", recycled.Name)
+		}
+	}
 }
 
 func setupCacheOf1kNodes30kPods(b *testing.B) Cache {
