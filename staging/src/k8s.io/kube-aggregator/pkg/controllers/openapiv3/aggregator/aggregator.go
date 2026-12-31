@@ -154,6 +154,21 @@ func getGroupVersionStringFromAPIService(apiService v1.APIService) string {
 	return "apis/" + apiService.Spec.Group + "/" + apiService.Spec.Version
 }
 
+// ownGroupVersionDiscovery keeps only the group version registered by the
+// APIService. Aggregated servers also list paths such as "apis" and "version",
+// which belong to the local delegates and must not be routed to them.
+func ownGroupVersionDiscovery(apiService v1.APIService, discovery *handler3.OpenAPIV3Discovery) *handler3.OpenAPIV3Discovery {
+	gv := getGroupVersionStringFromAPIService(apiService)
+	if gv == "" {
+		return discovery
+	}
+	own := &handler3.OpenAPIV3Discovery{Paths: map[string]handler3.OpenAPIV3DiscoveryGroupVersion{}}
+	if item, ok := discovery.Paths[gv]; ok {
+		own.Paths[gv] = item
+	}
+	return own
+}
+
 // UpdateAPIServiceSpec updates all the OpenAPI v3 specs that the APIService serves.
 // It is thread safe.
 func (s *specProxier) UpdateAPIServiceSpec(apiServiceName string) error {
@@ -176,7 +191,7 @@ func (s *specProxier) updateAPIServiceSpecLocked(apiServiceName string) error {
 		if httpStatus == http.StatusNotFound {
 			apiService.isLegacyAPIService = true
 		} else {
-			s.apiServiceInfo[apiServiceName].discovery = gv
+			s.apiServiceInfo[apiServiceName].discovery = ownGroupVersionDiscovery(apiService.apiService, gv)
 			return nil
 		}
 	}
