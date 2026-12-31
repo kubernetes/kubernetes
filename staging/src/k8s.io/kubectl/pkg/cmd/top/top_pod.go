@@ -26,9 +26,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/client-go/discovery"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	resourcehelper "k8s.io/component-helpers/resource"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/metricsutil"
 	"k8s.io/kubectl/pkg/util/completion"
@@ -54,6 +57,7 @@ type TopPodFlags struct {
 	UseProtocolBuffers bool
 	Sum                bool
 	ShowSwap           bool
+	Show               []string
 
 	genericiooptions.IOStreams
 }
@@ -69,6 +73,7 @@ type TopPodOptions struct {
 	NoHeaders       bool
 	Sum             bool
 	ShowSwap        bool
+	Show            []string
 
 	PodClient       corev1client.PodsGetter
 	Printer         *metricsutil.TopCmdPrinter
@@ -78,7 +83,11 @@ type TopPodOptions struct {
 	genericiooptions.IOStreams
 }
 
-const metricsCreationDelay = 2 * time.Minute
+const (
+	metricsCreationDelay = 2 * time.Minute
+	showRequests         = "requests"
+	showLimits           = "limits"
+)
 
 var (
 	topPodLong = templates.LongDesc(i18n.T(`
@@ -147,6 +156,7 @@ func (flags *TopPodFlags) AddFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&flags.UseProtocolBuffers, "use-protocol-buffers", flags.UseProtocolBuffers, "Enables using protocol-buffers to access Metrics API.")
 	cmd.Flags().BoolVar(&flags.Sum, "sum", flags.Sum, "Print the sum of the resource usage")
 	cmd.Flags().BoolVar(&flags.ShowSwap, "show-swap", flags.ShowSwap, "Print pod resources related to swap memory.")
+	cmd.Flags().StringSliceVar(&flags.Show, "show", flags.Show, "Additional resource columns to display.")
 }
 
 // ToOptions converts from CLI inputs to runtime inputs
@@ -161,6 +171,7 @@ func (flags *TopPodFlags) ToOptions(f cmdutil.Factory, args []string) (*TopPodOp
 		Sum:             flags.Sum,
 		ShowSwap:        flags.ShowSwap,
 		IOStreams:       flags.IOStreams,
+		Show:            flags.Show,
 	}
 
 	if len(args) == 1 {
@@ -207,6 +218,30 @@ func (o *TopPodOptions) Validate() error {
 	if len(o.ResourceName) > 0 && (len(o.LabelSelector) > 0 || len(o.FieldSelector) > 0) {
 		return errors.New("only one of NAME or selector can be provided")
 	}
+	if len(o.Show) > 0 && o.Sum {
+		return fmt.Errorf("--show cannot be used with --sum")
+	}
+
+	//deduplicating show values
+	if len(o.Show) > 0 {
+		seen := sets.New[string]()
+		var cols []string
+		for _, col := range o.Show {
+			switch col {
+			case metricsutil.ShowRequests, metricsutil.ShowLimits:
+			default:
+				return fmt.Errorf("unsupported value %q for --show", col)
+			}
+			if seen.Has(col) {
+				continue
+			}
+			seen.Insert(col)
+			cols = append(cols, col)
+		}
+
+		o.Show = cols
+	}
+
 	return nil
 }
 
@@ -266,7 +301,79 @@ func (o TopPodOptions) RunTopPod() error {
 		}
 	}
 
-	return o.Printer.PrintPodMetrics(metrics.Items, o.PrintContainers, o.AllNamespaces, o.NoHeaders, o.SortBy, o.Sum)
+	var podResources map[types.NamespacedName]metricsutil.PodResources
+
+	if len(o.Show) > 0 && len(metrics.Items) > 0 {
+		pods, err := o.getPods(labelSelector, fieldSelector)
+		if err != nil {
+			return err
+		}
+
+		podResources = getPodResources(pods)
+	}
+
+	return o.Printer.PrintPodMetrics(metrics.Items, o.PrintContainers, o.AllNamespaces, o.NoHeaders, o.SortBy, o.Sum, metricsutil.PodMetricsPrintOptions{
+		Show:      o.Show,
+		Resources: podResources,
+	})
+}
+
+func (o TopPodOptions) getPods(labelSelector labels.Selector, fieldSelector fields.Selector) ([]corev1.Pod, error) {
+	ns := o.Namespace
+	if o.AllNamespaces {
+		ns = metav1.NamespaceAll
+	}
+	if o.ResourceName != "" {
+		pod, err := o.PodClient.Pods(ns).Get(context.TODO(), o.ResourceName, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+
+		return []corev1.Pod{*pod}, nil
+	}
+	pods, err := o.PodClient.Pods(ns).List(context.TODO(), metav1.ListOptions{
+		LabelSelector: labelSelector.String(),
+		FieldSelector: fieldSelector.String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return pods.Items, nil
+}
+
+func getPodResources(pods []corev1.Pod) map[types.NamespacedName]metricsutil.PodResources {
+	resources := make(map[types.NamespacedName]metricsutil.PodResources, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		key := types.NamespacedName{
+			Namespace: pod.Namespace,
+			Name:      pod.Name,
+		}
+
+		containers := make(map[string]metricsutil.ResourceRequirements, len(pod.Spec.Containers)+len(pod.Spec.InitContainers))
+		for _, container := range pod.Spec.Containers {
+			containers[container.Name] = metricsutil.ResourceRequirements{
+				Requests: container.Resources.Requests,
+				Limits:   container.Resources.Limits,
+			}
+		}
+		for _, container := range pod.Spec.InitContainers {
+			containers[container.Name] = metricsutil.ResourceRequirements{
+				Requests: container.Resources.Requests,
+				Limits:   container.Resources.Limits,
+			}
+		}
+		resources[key] = metricsutil.PodResources{
+			ResourceRequirements: metricsutil.ResourceRequirements{
+				Requests: resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}),
+				Limits:   resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{}),
+			},
+			Containers: containers,
+		}
+	}
+
+	return resources
 }
 
 func getMetricsFromMetricsAPI(metricsClient metricsclientset.Interface, namespace, resourceName string, allNamespaces bool, labelSelector labels.Selector, metricsAPIAvailable string) (*metricsapi.PodMetricsList, error) {
