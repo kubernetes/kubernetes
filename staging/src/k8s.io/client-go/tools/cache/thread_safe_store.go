@@ -18,6 +18,7 @@ package cache
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -500,7 +501,9 @@ func (c *threadSafeMap) ListIndexFuncValues(indexName string) []string {
 }
 
 func (c *threadSafeMap) GetIndexers() Indexers {
-	return c.index.indexers
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	return maps.Clone(c.index.indexers)
 }
 
 func (c *threadSafeMap) AddIndexers(newIndexers Indexers) error {
