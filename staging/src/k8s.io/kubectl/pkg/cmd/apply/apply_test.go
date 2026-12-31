@@ -2196,6 +2196,79 @@ func TestForceApply(t *testing.T) {
 	}
 }
 
+// Objects with a finalizer are still there for a while after they were deleted.
+func TestForceApplyWaitsForDeletion(t *testing.T) {
+	cmdtesting.InitTestErrorHandler(t)
+	nameRC, currentRC := readAndAnnotateReplicationController(t, filenameRC)
+	pathRC := "/namespaces/test/replicationcontrollers/" + nameRC
+	pathRCList := "/namespaces/test/replicationcontrollers"
+
+	deleted := false
+	getsAfterDelete := 0
+	created := 0
+
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+	tf.UnstructuredClient = &fake.RESTClient{
+		NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			okResponse := &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader(currentRC))}
+			switch p, m := req.URL.Path, req.Method; {
+			case p == pathRC && m == http.MethodGet:
+				if deleted {
+					getsAfterDelete++
+				}
+				if getsAfterDelete > 1 {
+					return &http.Response{StatusCode: http.StatusNotFound, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader(nil))}, nil
+				}
+				return okResponse, nil
+			case p == pathRC && m == http.MethodPatch:
+				statusErr := apierrors.NewInvalid(schema.GroupKind{Kind: "ReplicationController"}, nameRC, nil)
+				bodyBytes, err := json.Marshal(statusErr.Status())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader(bodyBytes))}, nil
+			case p == pathRC && m == http.MethodDelete:
+				deleted = true
+				return okResponse, nil
+			case p == pathRCList && m == http.MethodPost:
+				created++
+				return okResponse, nil
+			default:
+				t.Fatalf("unexpected request: %s %s", m, p)
+				return nil, nil
+			}
+		}),
+	}
+	tf.OpenAPIV3ClientFunc = testingOpenAPISchemas[0].OpenAPIV3ClientFunc
+	tf.Client = tf.UnstructuredClient
+	tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+
+	ioStreams, _, buf, errBuf := genericiooptions.NewTestIOStreams()
+	cmd := NewCmdApply("kubectl", tf, ioStreams)
+	if err := cmd.Flags().Set("filename", filenameRC); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Flags().Set("output", "name"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Flags().Set("force", "true"); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Run(cmd, []string{})
+
+	if created != 1 {
+		t.Errorf("expected the object to be created once after it was deleted, got %d", created)
+	}
+	if expected := "replicationcontroller/" + nameRC + "\n"; buf.String() != expected {
+		t.Errorf("unexpected output: %s\nexpected: %s", buf.String(), expected)
+	}
+	if errBuf.String() != "" {
+		t.Errorf("unexpected error output: %s", errBuf.String())
+	}
+}
+
 func TestDontAllowForceApplyWithServerDryRun(t *testing.T) {
 	expectedError := "error: --dry-run=server cannot be used with --force"
 
