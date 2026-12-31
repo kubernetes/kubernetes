@@ -238,6 +238,15 @@ func (v linuxVolumeQuotaApplier) SetQuotaOnDir(path string, id QuotaID, bytes in
 		return err
 	}
 
+	// Files created in the directory inherit its project ID, so there is nothing
+	// to do if the directory already has the right one, as it does when a volume
+	// is set up again after a restart. Running the command anyway would fail on
+	// ext4 with xfsprogs before 6.17, which tries to set the inheritance flag on
+	// regular files too.
+	if current, err := v.GetQuotaOnDir(path); err == nil && current == id {
+		return nil
+	}
+
 	_, err = runXFSQuotaCommand(v.mountpoint, fmt.Sprintf("project -s -p %s %v", path, id))
 	return err
 }
