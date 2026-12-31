@@ -229,6 +229,16 @@ func TestTopPod(t *testing.T) {
 			expectedErr:    new("No resources found\n"),
 		},
 		{
+			// kubectl top pod -A --field-selector spec.nodeName=NODE when the
+			// metrics API has nothing for that node: the pods are looked up in
+			// all namespaces, not in the namespace of the context.
+			name:           "no resources found in all namespaces with field selector",
+			options:        &TopPodFlags{AllNamespaces: true, FieldSelector: "spec.nodeName=node-a"},
+			extraPaths:     emptyPodListResponse,
+			expectedOutput: new(""),
+			expectedErr:    new("No resources found\n"),
+		},
+		{
 			name:           "no resources found in namespace",
 			extraPaths:     emptyPodListResponse,
 			expectedOutput: new(""),
@@ -423,6 +433,10 @@ func runTopPodTest(t *testing.T, opts runTopPodOpts) (stdout string, stderr stri
 	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
 	ns := scheme.Codecs.WithoutConversion()
 
+	podsPath := "/api/v1/namespaces/" + testNS + "/pods"
+	if opts.options != nil && opts.options.AllNamespaces {
+		podsPath = "/api/v1/pods"
+	}
 	tf.Client = &fake.RESTClient{
 		NegotiatedSerializer: ns,
 		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
@@ -431,7 +445,7 @@ func runTopPodTest(t *testing.T, opts runTopPodOpts) (stdout string, stderr stri
 				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(apibody)))}, nil
 			case "/apis":
 				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: io.NopCloser(bytes.NewReader([]byte(opts.apisBody)))}, nil
-			case "/api/v1/namespaces/" + testNS + "/pods":
+			case podsPath:
 				if opts.extraPaths != nil {
 					return opts.extraPaths(req)
 				}

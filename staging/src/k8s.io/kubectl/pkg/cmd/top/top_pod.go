@@ -328,7 +328,11 @@ func verifyEmptyMetrics(o TopPodOptions, labelSelector labels.Selector, fieldSel
 			return err
 		}
 	} else {
-		pods, err := o.PodClient.Pods(o.Namespace).List(context.TODO(), metav1.ListOptions{
+		ns := o.Namespace
+		if o.AllNamespaces {
+			ns = metav1.NamespaceAll
+		}
+		pods, err := o.PodClient.Pods(ns).List(context.TODO(), metav1.ListOptions{
 			LabelSelector: labelSelector.String(),
 			FieldSelector: fieldSelector.String(),
 		})
