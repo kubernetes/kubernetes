@@ -128,13 +128,14 @@ func dropDisabledWorkloadSpecFields(workloadSpec, oldWorkloadSpec *scheduling.Wo
 }
 
 func dropDisabledPodGroupTemplatesFields(templates, oldTemplates []scheduling.PodGroupTemplate) {
-	m := len(oldTemplates)
+	// The templates are a map keyed by name, so an update can list them in another order.
+	oldTemplatesMap := make(map[string]*scheduling.PodGroupTemplate, len(oldTemplates))
+	for i := range oldTemplates {
+		oldTemplatesMap[oldTemplates[i].Name] = &oldTemplates[i]
+	}
 	for i := range templates {
-		var oldTemplate *scheduling.PodGroupTemplate
-		if i < m {
-			oldTemplate = &oldTemplates[i]
-		}
 		template := &templates[i]
+		oldTemplate := oldTemplatesMap[template.Name]
 		dropDisabledSchedulingConstraintsFields(template, oldTemplate)
 		dropDisabledDRAWorkloadResourceClaimsFields(template, oldTemplate)
 	}

@@ -452,6 +452,7 @@ func TestStrategyUpdate(t *testing.T) {
 			oldObj: func() *scheduling.Workload {
 				workload := workload.DeepCopy()
 				workload.Spec.PodGroupTemplates = append(workload.Spec.PodGroupTemplates, *workload.Spec.PodGroupTemplates[0].DeepCopy())
+				workload.Spec.PodGroupTemplates[1].Name = "baz"
 				workload.Spec.PodGroupTemplates[0].SchedulingConstraints = &scheduling.PodGroupSchedulingConstraints{
 					Topology: []scheduling.TopologyConstraint{{Key: "foo"}},
 				}
@@ -460,6 +461,7 @@ func TestStrategyUpdate(t *testing.T) {
 			newObj: func() *scheduling.Workload {
 				workload := workload.DeepCopy()
 				workload.Spec.PodGroupTemplates = append(workload.Spec.PodGroupTemplates, *workload.Spec.PodGroupTemplates[0].DeepCopy())
+				workload.Spec.PodGroupTemplates[1].Name = "baz"
 				workload.Spec.PodGroupTemplates[0].SchedulingConstraints = &scheduling.PodGroupSchedulingConstraints{
 					Topology: []scheduling.TopologyConstraint{{Key: "foo"}},
 				}
@@ -468,6 +470,7 @@ func TestStrategyUpdate(t *testing.T) {
 			expectWorkload: func() *scheduling.Workload {
 				workload := workload.DeepCopy()
 				workload.Spec.PodGroupTemplates = append(workload.Spec.PodGroupTemplates, *workload.Spec.PodGroupTemplates[0].DeepCopy())
+				workload.Spec.PodGroupTemplates[1].Name = "baz"
 				workload.Spec.PodGroupTemplates[0].SchedulingConstraints = &scheduling.PodGroupSchedulingConstraints{
 					Topology: []scheduling.TopologyConstraint{{Key: "foo"}},
 				}
@@ -478,6 +481,7 @@ func TestStrategyUpdate(t *testing.T) {
 			oldObj: func() *scheduling.Workload {
 				workload := workload.DeepCopy()
 				workload.Spec.PodGroupTemplates = append(workload.Spec.PodGroupTemplates, *workload.Spec.PodGroupTemplates[0].DeepCopy())
+				workload.Spec.PodGroupTemplates[1].Name = "baz"
 				workload.Spec.PodGroupTemplates[0].SchedulingConstraints = &scheduling.PodGroupSchedulingConstraints{
 					Topology: []scheduling.TopologyConstraint{{Key: "foo"}},
 				}
@@ -486,6 +490,7 @@ func TestStrategyUpdate(t *testing.T) {
 			newObj: func() *scheduling.Workload {
 				workload := workload.DeepCopy()
 				workload.Spec.PodGroupTemplates = append(workload.Spec.PodGroupTemplates, *workload.Spec.PodGroupTemplates[0].DeepCopy())
+				workload.Spec.PodGroupTemplates[1].Name = "baz"
 				workload.Spec.PodGroupTemplates[0].SchedulingConstraints = &scheduling.PodGroupSchedulingConstraints{
 					Topology: []scheduling.TopologyConstraint{{Key: "foo"}},
 				}
@@ -494,6 +499,7 @@ func TestStrategyUpdate(t *testing.T) {
 			expectWorkload: func() *scheduling.Workload {
 				workload := workload.DeepCopy()
 				workload.Spec.PodGroupTemplates = append(workload.Spec.PodGroupTemplates, *workload.Spec.PodGroupTemplates[0].DeepCopy())
+				workload.Spec.PodGroupTemplates[1].Name = "baz"
 				workload.Spec.PodGroupTemplates[0].SchedulingConstraints = &scheduling.PodGroupSchedulingConstraints{
 					Topology: []scheduling.TopologyConstraint{{Key: "foo"}},
 				}
