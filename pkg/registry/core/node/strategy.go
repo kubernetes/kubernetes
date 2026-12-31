@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 
@@ -34,6 +35,7 @@ import (
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	pkgstorage "k8s.io/apiserver/pkg/storage"
@@ -221,6 +223,31 @@ func (nodeStatusStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime
 	}
 
 	dropDisabledRuntimeHandlerFeatures(newNode, oldNode)
+	clearInheritedNodeDeclaredFeatures(newNode, oldNode)
+}
+
+var nodeDeclaredFeaturesGAVersion = utilversion.MajorMinor(1, 37)
+
+func clearInheritedNodeDeclaredFeatures(newNode, oldNode *api.Node) {
+	if len(oldNode.Status.DeclaredFeatures) == 0 || !slices.Equal(newNode.Status.DeclaredFeatures, oldNode.Status.DeclaredFeatures) {
+		return
+	}
+	newVersionString := newNode.Status.NodeInfo.KubeletVersion
+	oldVersionString := oldNode.Status.NodeInfo.KubeletVersion
+	if newVersionString == oldVersionString {
+		return
+	}
+	newVersion, err := utilversion.ParseSemantic(newVersionString)
+	if err != nil || !newVersion.LessThan(nodeDeclaredFeaturesGAVersion) {
+		return
+	}
+	oldVersion, err := utilversion.ParseSemantic(oldVersionString)
+	if err != nil || !newVersion.LessThan(oldVersion) {
+		return
+	}
+
+	// A kubelet from before GA may omit declarations and inherit the old list.
+	newNode.Status.DeclaredFeatures = nil
 }
 
 // nodeStatusConfigInUse returns true if node's Status Config is set(used)
