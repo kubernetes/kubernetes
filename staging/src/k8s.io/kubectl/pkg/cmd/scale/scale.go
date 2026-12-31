@@ -222,6 +222,10 @@ func (o *ScaleOptions) Validate() error {
 		return fmt.Errorf("The --current-replicas must specify an integer of -1 or greater")
 	}
 
+	if o.Timeout < 0 {
+		return fmt.Errorf("The --timeout must be greater than or equal to 0")
+	}
+
 	return nil
 }
 
