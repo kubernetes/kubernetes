@@ -214,6 +214,24 @@ func TestBearerToken(t *testing.T) {
 			ExpectedErr:             true,
 			ExpectedProtocolHeaders: []string{"base64url.bearer.authorization.k8s.io.dG9rZW4,dummy"},
 		},
+		"empty subprotocol after trailing comma": {
+			ProtocolHeaders:         []string{"base64url.bearer.authorization.k8s.io.dG9rZW4, "},
+			TokenAuth:               authenticator.TokenFunc(func(ctx context.Context, t string) (*authenticator.Response, bool, error) { return nil, false, nil }),
+			ExpectedUserName:        "",
+			ExpectedOK:              false,
+			ExpectedErr:             true,
+			ExpectedProtocolHeaders: []string{"base64url.bearer.authorization.k8s.io.dG9rZW4, "},
+		},
+		"empty subprotocol segment before valid subprotocol": {
+			ProtocolHeaders: []string{"base64url.bearer.authorization.k8s.io.dG9rZW4, , dummy"},
+			TokenAuth: authenticator.TokenFunc(func(ctx context.Context, t string) (*authenticator.Response, bool, error) {
+				return &authenticator.Response{User: &user.DefaultInfo{Name: "myuser"}}, true, nil
+			}),
+			ExpectedUserName:        "myuser",
+			ExpectedOK:              true,
+			ExpectedErr:             false,
+			ExpectedProtocolHeaders: []string{"dummy"},
+		},
 	}
 
 	for k, tc := range tests {
