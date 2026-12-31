@@ -1,0 +1,119 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: seed-
+  labels:
+    seed: "yes"
+spec:
+  nodeSelector:
+    bench-role: seed
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-0
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-1
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-2
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-3
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-4
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-5
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-6
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-7
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-8
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-9
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-10
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-11
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-12
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-13
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-14
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-15
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-16
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-17
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-18
+      - labelSelector:
+          matchLabels:
+            incoming: "yes"
+        namespaces: ["sched-0"]
+        topologyKey: topology-19
+  containers:
+  - image: registry.k8s.io/pause:3.10.2
+    name: pause
+    resources:
+      requests:
+        cpu: 10m
+        memory: 10Mi
