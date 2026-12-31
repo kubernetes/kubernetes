@@ -486,6 +486,31 @@ __EOF__
 
   kube::test::if_has_string "${output_message}" 'configmap/test created'
 
+  # A server dry-run and diff of the migration show the fields it removes and
+  # leave the object unchanged
+  output_message=$(kubectl "${kube_flags[@]:?}" apply --server-side --dry-run=server -o jsonpath='{.data}' -f - << __EOF__
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test
+data:
+  key: value
+__EOF__
+  )
+  kube::test::if_has_string "${output_message}" '"key":"value"'
+  kube::test::if_has_not_string "${output_message}" 'legacy'
+  output_message=$(kubectl diff "${kube_flags[@]:?}" --server-side -f - << __EOF__ || test $? -eq 1
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test
+data:
+  key: value
+__EOF__
+  )
+  kube::test::if_has_string "${output_message}" '^-  legacy: unused'
+  kube::test::get_object_assert "configmap test" "{{ .data.legacy }}" 'unused'
+
   # Apply the same manifest with --server-side flag, as per server-side-apply migration instructions:
   output_message=$(kubectl "${kube_flags[@]:?}" apply --server-side -f - << __EOF__
 apiVersion: v1
@@ -574,6 +599,119 @@ __EOF__
 
   # clean-up
   kubectl "${kube_flags[@]:?}" delete configmap test
+
+  # Test apply migration of a custom resource with a status subresource and
+  # a defaulted field
+  kubectl "${kube_flags_with_token[@]:?}" create -f - << __EOF__
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: migrations.test.example.com
+spec:
+  group: test.example.com
+  scope: Namespaced
+  names:
+    plural: migrations
+    singular: migration
+    kind: Migration
+    listKind: MigrationList
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              key:
+                type: string
+              legacy:
+                type: string
+              replicas:
+                type: integer
+                default: 1
+          status:
+            type: object
+            properties:
+              phase:
+                type: string
+__EOF__
+  kubectl wait --timeout=30s --for=condition=Established=true crd/migrations.test.example.com "${kube_flags[@]:?}"
+  # The migration preview needs the OpenAPI V3 schema of the group version
+  local tries=5
+  for i in $(seq 1 $tries); do
+    if kubectl get --raw /openapi/v3/apis/test.example.com/v1 "${kube_flags[@]:?}" > /dev/null 2>&1; then
+      break
+    fi
+    echo "${i}: Waiting for OpenAPI V3 of test.example.com/v1"
+    sleep "$i"
+  done
+
+  output_message=$(kubectl "${kube_flags[@]:?}" apply --server-side=false -f - << __EOF__
+apiVersion: test.example.com/v1
+kind: Migration
+metadata:
+  name: test
+spec:
+  key: value
+  legacy: unused
+  replicas: 3
+__EOF__
+  )
+  kube::test::if_has_string "${output_message}" 'migration.test.example.com/test created'
+  kubectl "${kube_flags[@]:?}" patch migrations.test.example.com test --subresource=status --type=merge -p '{"status":{"phase":"old"}}'
+
+  # The server ignores status in an apply to the main resource and defaults
+  # replicas again after the migration removes it
+  output_message=$(kubectl "${kube_flags[@]:?}" apply --server-side --dry-run=server -o jsonpath='{.spec.legacy}/{.spec.replicas}/{.status.phase}' -f - 2>&1 << __EOF__
+apiVersion: test.example.com/v1
+kind: Migration
+metadata:
+  name: test
+spec:
+  key: value
+status:
+  phase: new
+__EOF__
+  )
+  kube::test::if_has_string "${output_message}" '^/1/old$'
+  output_message=$(kubectl diff "${kube_flags[@]:?}" --server-side -f - 2>&1 << __EOF__ || test $? -eq 1
+apiVersion: test.example.com/v1
+kind: Migration
+metadata:
+  name: test
+spec:
+  key: value
+__EOF__
+  )
+  kube::test::if_has_string "${output_message}" '^-  legacy: unused'
+  kube::test::if_has_string "${output_message}" '^-  replicas: 3'
+  kube::test::if_has_string "${output_message}" '^+  replicas: 1'
+  kube::test::if_has_not_string "${output_message}" 'Warning'
+  kube::test::get_object_assert "migrations.test.example.com test" "{{ .spec.legacy }}/{{ .spec.replicas }}" 'unused/3'
+
+  # The real apply gives the same result as the dry run
+  output_message=$(kubectl "${kube_flags[@]:?}" apply --server-side -o jsonpath='{.spec.legacy}/{.spec.replicas}/{.status.phase}' -f - 2>&1 << __EOF__
+apiVersion: test.example.com/v1
+kind: Migration
+metadata:
+  name: test
+spec:
+  key: value
+status:
+  phase: new
+__EOF__
+  )
+  kube::test::if_has_string "${output_message}" '^/1/old$'
+
+  # clean-up
+  kubectl "${kube_flags[@]:?}" delete migrations.test.example.com test
+  kubectl "${kube_flags_with_token[@]:?}" delete customresourcedefinition migrations.test.example.com
 
   ## Test to show that supplying a custom field manager to kubectl apply
   # does not prevent migration from client-side-apply to server-side-apply

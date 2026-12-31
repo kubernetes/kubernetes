@@ -78,6 +78,8 @@ var (
 
 		# Diff file read from stdin
 		cat service.yaml | kubectl diff -f -`))
+
+	warningMigrationPreviewFailed = "Warning: failed to preview the managed fields migration to Server-Side Apply. The diff may not show fields that a real apply removes. Error: %[1]s\n"
 )
 
 // Number of times we try to diff before giving-up
@@ -355,13 +357,22 @@ func (obj InfoObject) Merged() (runtime.Object, error) {
 			Force:        &obj.ForceConflicts,
 			FieldManager: obj.FieldManager,
 		}
-		return helper.Patch(
+		merged, err := helper.Patch(
 			obj.Info.Namespace,
 			obj.Info.Name,
 			types.ApplyPatchType,
 			data,
 			&options,
 		)
+		if err != nil || obj.Live() == nil {
+			return merged, err
+		}
+		migrated, err := apply.PreviewMigration(helper, obj.OpenAPIV3Root, merged, data, obj.FieldManager, obj.ForceConflicts)
+		if err != nil {
+			fmt.Fprintf(obj.ErrOut, warningMigrationPreviewFailed, err.Error()) //nolint:errcheck
+			return merged, nil
+		}
+		return migrated, nil
 	}
 
 	// Build the patcher, and then apply the patch with dry-run, unless the object doesn't exist, in which case we need to create it.
@@ -638,13 +649,11 @@ func (o *DiffOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []str
 		return fmt.Errorf("--force-conflicts only works with --server-side")
 	}
 
-	if !o.ServerSideApply {
-		openAPIV3Client, err := f.OpenAPIV3Client()
-		if err == nil {
-			o.OpenAPIV3Root = openapi3.NewRootAndResources(openAPIV3Client)
-		} else {
-			klog.V(4).Infof("warning: OpenAPI V3 Patch is enabled but is unable to be loaded")
-		}
+	openAPIV3Client, err := f.OpenAPIV3Client()
+	if err == nil {
+		o.OpenAPIV3Root = openapi3.NewRootAndResources(openAPIV3Client)
+	} else {
+		klog.V(4).Infof("warning: OpenAPI V3 Patch is enabled but is unable to be loaded")
 	}
 
 	o.DynamicClient, err = f.DynamicClient()
