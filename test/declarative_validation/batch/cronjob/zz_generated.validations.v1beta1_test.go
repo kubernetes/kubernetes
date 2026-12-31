@@ -213,6 +213,9 @@ func init() {
 			"spec.jobTemplate.spec.template.spec.initContainers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.jobTemplate.spec.template.spec.os.name": {
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.jobTemplate.spec.template.spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},

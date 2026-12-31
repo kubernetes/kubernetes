@@ -54,6 +54,18 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"valid Linux OS": {
+				input: podtest.MakePod("foo", podtest.SetOS(api.Linux)),
+			},
+			"valid Windows OS": {
+				input: podtest.MakePod("foo", podtest.SetOS(api.Windows)),
+			},
+			"unsupported OS": {
+				input: podtest.MakePod("foo", podtest.SetOS("unsupported")),
+				expectedErrs: field.ErrorList{
+					field.NotSupported(field.NewPath("spec", "os"), api.OSName("unsupported"), []api.OSName{api.Linux, api.Windows}).MarkFromImperative(),
+				},
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

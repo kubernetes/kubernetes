@@ -1280,6 +1280,44 @@ func Validate_PodNetwork(
 	return errs
 }
 
+// Validate_PodOS validates an instance of PodOS according
+// to declarative validation rules in the API schema.
+func Validate_PodOS(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodOS) (errs field.ErrorList) {
+
+	{ // field corev1.PodOS.Name
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.OSName,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodOS) *corev1.OSName {
+				return &oldObj.Name
+			})
+		errs = append(errs, fn(fldPath.Child("name"), &obj.Name, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_PodSecurityContext validates an instance of PodSecurityContext according
 // to declarative validation rules in the API schema.
 func Validate_PodSecurityContext(
@@ -1580,7 +1618,37 @@ func Validate_PodSpec(
 	// field corev1.PodSpec.Overhead has no validation
 	// field corev1.PodSpec.TopologySpreadConstraints has no validation
 	// field corev1.PodSpec.SetHostnameAsFQDN has no validation
-	// field corev1.PodSpec.OS has no validation
+
+	{ // field corev1.PodSpec.OS
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodOS,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PodOS(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *corev1.PodOS {
+				return oldObj.OS
+			})
+		errs = append(errs, fn(fldPath.Child("os"), obj.OS, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.HostUsers has no validation
 	// field corev1.PodSpec.SchedulingGates has no validation
 	// field corev1.PodSpec.ResourceClaims has no validation

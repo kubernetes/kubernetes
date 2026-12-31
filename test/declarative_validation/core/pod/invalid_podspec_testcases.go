@@ -59,6 +59,13 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID:     "os_name_required",
+			Tweaks: []podtest.Tweak{podtest.SetOS("")},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("os", "name"), "").MarkAlpha(),
+			},
+		},
+		{
 			ID:     "podNetwork_unsupported_value",
 			Tweaks: []podtest.Tweak{podtest.SetPodNetwork(core.PodNetwork("Bridge"))},
 			ExpectedErrs: field.ErrorList{

@@ -148,6 +148,9 @@ func init() {
 			"spec.initContainers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.os.name": {
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
