@@ -29,6 +29,8 @@ import (
 	"sigs.k8s.io/structured-merge-diff/v7/typed"
 
 	v1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	policyv1beta1 "k8s.io/api/policy/v1beta1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -287,6 +289,63 @@ func TestPatchWithMissingObject(t *testing.T) {
 	assert.True(t, handled)
 	assert.Nil(t, node)
 	assert.EqualError(t, err, `nodes "node-1" not found`)
+}
+
+func newEvictionTestTracker(t *testing.T) (ObjectTracker, ReactionFunc) {
+	logger, _ := ktesting.NewTestContext(t)
+	podsResource := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypes(podsResource.GroupVersion(), &v1.Pod{})
+	codecs := serializer.NewCodecFactory(scheme)
+	tracker := NewObjectTrackerWithLogger(logger, scheme, codecs.UniversalDecoder())
+	tracker.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: "default"}})
+	return tracker, ObjectReaction(tracker)
+}
+
+func TestEvictionSubresourceDeletesPod(t *testing.T) {
+	for _, eviction := range []runtime.Object{
+		&policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: "pod-1"}},
+		&policyv1beta1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: "pod-1"}},
+	} {
+		tracker, reaction := newEvictionTestTracker(t)
+		podsResource := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+		action := NewCreateSubresourceAction(podsResource, "pod-1", "eviction", "default", eviction)
+
+		handled, obj, err := reaction(action)
+		require.NoError(t, err)
+		assert.True(t, handled)
+		assert.Equal(t, eviction, obj)
+
+		_, err = tracker.Get(podsResource, "default", "pod-1", metav1.GetOptions{})
+		assert.True(t, errors.IsNotFound(err), "expected pod to be deleted from the tracker, got: %v", err)
+	}
+}
+
+func TestEvictionSubresourceMissingPod(t *testing.T) {
+	_, reaction := newEvictionTestTracker(t)
+	podsResource := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+	action := NewCreateSubresourceAction(podsResource, "pod-does-not-exist", "eviction", "default",
+		&policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: "pod-does-not-exist"}})
+
+	_, _, err := reaction(action)
+	assert.True(t, errors.IsNotFound(err), "expected not-found error for missing pod, got: %v", err)
+}
+
+func TestEvictionSubresourceDryRun(t *testing.T) {
+	tracker, reaction := newEvictionTestTracker(t)
+	podsResource := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+	eviction := &policyv1.Eviction{
+		ObjectMeta:    metav1.ObjectMeta{Name: "pod-1"},
+		DeleteOptions: &metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}},
+	}
+	action := NewCreateSubresourceAction(podsResource, "pod-1", "eviction", "default", eviction)
+
+	_, _, err := reaction(action)
+	require.NoError(t, err)
+
+	_, err = tracker.Get(podsResource, "default", "pod-1", metav1.GetOptions{})
+	assert.NoError(t, err, "expected dry-run eviction to leave the pod in the tracker")
 }
 
 func TestApplyCreate(t *testing.T) {
