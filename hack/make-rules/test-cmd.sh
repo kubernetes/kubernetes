@@ -126,6 +126,7 @@ EOF
 
   kube::log::status "Starting controller-manager"
   "${THIS_PLATFORM_BIN}/kube-controller-manager" \
+    --secure-port="${SECURE_CTLRMGR_PORT}" \
     --kube-api-content-type="${KUBE_TEST_API_TYPE-}" \
     --cluster-signing-cert-file=hack/testdata/ca/ca.crt \
     --cluster-signing-key-file=hack/testdata/ca/ca.key \
