@@ -14,6 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+function fail()
+{
+    echo "NFS failed to start: $*" >&2
+    exit 1
+}
+
 function start()
 {
 
@@ -45,18 +51,20 @@ function start()
     /usr/sbin/rpcinfo 127.0.0.1 > /dev/null; s=$?
     if [ $s -ne 0 ]; then
        echo "Starting rpcbind"
-       /usr/sbin/rpcbind -w
+       /usr/sbin/rpcbind -w || fail "rpcbind"
     fi
 
-    mount -t nfsd nfsd /proc/fs/nfsd
+    # Print "NFS started" only once the server really serves NFS: tests wait for that message.
+    mountpoint -q /proc/fs/nfsd || mount -t nfsd nfsd /proc/fs/nfsd || fail "mount nfsd"
 
     # -V 3: enable NFSv3
-    /usr/sbin/rpc.mountd -V 3
+    /usr/sbin/rpc.mountd -V 3 || fail "rpc.mountd"
 
-    /usr/sbin/exportfs -r
+    /usr/sbin/exportfs -r || fail "exportfs"
     # -G 10 to reduce grace time to 10 seconds (the lowest allowed)
-    /usr/sbin/rpc.nfsd -G 10 -V 3
-    /usr/sbin/rpc.statd --no-notify
+    /usr/sbin/rpc.nfsd -G 10 -V 3 || fail "rpc.nfsd"
+    /usr/sbin/rpc.statd --no-notify || fail "rpc.statd"
+    /usr/sbin/rpcinfo -t 127.0.0.1 nfs 3 > /dev/null || fail "nfs v3 is not registered with rpcbind"
     echo "NFS started"
 }
 
