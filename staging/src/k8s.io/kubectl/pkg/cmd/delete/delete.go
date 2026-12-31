@@ -296,6 +296,9 @@ func (o *DeleteOptions) Validate() error {
 	if o.Interactive {
 		return fmt.Errorf("--interactive can not be used with --raw")
 	}
+	if o.DryRunStrategy != cmdutil.DryRunNone {
+		return fmt.Errorf("--raw and --dry-run are mutually exclusive")
+	}
 	if len(o.FilenameOptions.Filenames) > 1 {
 		return fmt.Errorf("--raw can only use a single local file or stdin")
 	} else if len(o.FilenameOptions.Filenames) == 1 {

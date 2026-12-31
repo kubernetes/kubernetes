@@ -227,3 +227,32 @@ func TestMissingFilenameError(t *testing.T) {
 		t.Errorf("unexpected exit code: %d", exitCode)
 	}
 }
+
+func TestValidateRawDryRun(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		strategy cmdutil.DryRunStrategy
+		wantErr  string
+	}{
+		{name: "raw", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunNone},
+		{name: "server dry run", strategy: cmdutil.DryRunServer},
+		{name: "raw with client dry run", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunClient, wantErr: "--raw and --dry-run are mutually exclusive"},
+		{name: "raw with server dry run", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunServer, wantErr: "--raw and --dry-run are mutually exclusive"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := NewCreateOptions(genericiooptions.NewTestIOStreamsDiscard())
+			o.Raw = tc.raw
+			o.DryRunStrategy = tc.strategy
+			o.FilenameOptions = resource.FilenameOptions{Filenames: []string{"object.json"}}
+			var got string
+			if err := o.Validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tc.wantErr {
+				t.Errorf("expected error %q, got %q", tc.wantErr, got)
+			}
+		})
+	}
+}

@@ -156,6 +156,9 @@ func (o *CreateOptions) Validate() error {
 		if o.EditBeforeCreate {
 			return fmt.Errorf("--raw and --edit are mutually exclusive")
 		}
+		if o.DryRunStrategy != cmdutil.DryRunNone {
+			return fmt.Errorf("--raw and --dry-run are mutually exclusive")
+		}
 		if len(o.FilenameOptions.Filenames) != 1 {
 			return fmt.Errorf("--raw can only use a single local file or stdin")
 		}

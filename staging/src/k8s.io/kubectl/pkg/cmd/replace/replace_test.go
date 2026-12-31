@@ -25,7 +25,9 @@ import (
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/rest/fake"
+	cmddelete "k8s.io/kubectl/pkg/cmd/delete"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/scheme"
 )
 
@@ -246,5 +248,37 @@ func TestForceReplaceObjectNotFound(t *testing.T) {
 
 	if buf.String() != "replicationcontroller/rc1\n" {
 		t.Errorf("unexpected output: %s", buf.String())
+	}
+}
+
+func TestValidateRawDryRun(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		strategy cmdutil.DryRunStrategy
+		wantErr  string
+	}{
+		{name: "raw", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunNone},
+		{name: "server dry run", strategy: cmdutil.DryRunServer},
+		{name: "raw with client dry run", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunClient, wantErr: "--raw and --dry-run are mutually exclusive"},
+		{name: "raw with server dry run", raw: "/api/v1/namespaces/test/configmaps", strategy: cmdutil.DryRunServer, wantErr: "--raw and --dry-run are mutually exclusive"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := NewReplaceOptions(genericiooptions.NewTestIOStreamsDiscard())
+			o.Raw = tc.raw
+			o.DryRunStrategy = tc.strategy
+			o.DeleteOptions = &cmddelete.DeleteOptions{
+				GracePeriod:     -1,
+				FilenameOptions: resource.FilenameOptions{Filenames: []string{"object.json"}},
+			}
+			var got string
+			if err := o.Validate(); err != nil {
+				got = err.Error()
+			}
+			if got != tc.wantErr {
+				t.Errorf("expected error %q, got %q", tc.wantErr, got)
+			}
+		})
 	}
 }
