@@ -5937,6 +5937,122 @@ func TestSyncJobWithJobBackoffLimitPerIndex(t *testing.T) {
 	}
 }
 
+func TestSyncJobWithJobBackoffLimitPerIndexNamespaceTerminating(t *testing.T) {
+	namespaceTerminatingErr := apierrors.NewForbidden(v1.Resource("pods"), "", errors.New("namespace is being terminated"))
+	namespaceTerminatingErr.ErrStatus.Details.Causes = []metav1.StatusCause{{Type: v1.NamespaceTerminatingCause}}
+
+	testCases := map[string]struct {
+		createErr            error
+		parallelism          int32
+		pods                 []*v1.Pod
+		wantErr              bool
+		wantFinalizerRemoved int
+		wantCreateCalls      int
+		wantActive           int32
+		wantFailed           int32
+	}{
+		"finalizer is kept when the pod creation fails for another reason": {
+			createErr:   errors.New("quota exceeded"),
+			parallelism: 1,
+			pods: []*v1.Pod{
+				buildPod().uid("a").index("0").phase(v1.PodFailed).indexFailureCount("0").trackingFinalizer().Pod,
+			},
+			wantErr:         true,
+			wantCreateCalls: 1,
+		},
+		"finalizer is removed when the namespace is terminating": {
+			createErr:   namespaceTerminatingErr,
+			parallelism: 1,
+			pods: []*v1.Pod{
+				buildPod().uid("a").index("0").phase(v1.PodFailed).indexFailureCount("0").trackingFinalizer().Pod,
+			},
+			wantFinalizerRemoved: 1,
+			wantCreateCalls:      1,
+			wantFailed:           1,
+		},
+		"finalizers are removed for all failed pods, including indexes with no creation attempt": {
+			createErr:   namespaceTerminatingErr,
+			parallelism: 5,
+			pods: []*v1.Pod{
+				buildPod().uid("a").index("0").phase(v1.PodFailed).indexFailureCount("0").trackingFinalizer().Pod,
+				buildPod().uid("b").index("1").phase(v1.PodFailed).indexFailureCount("0").trackingFinalizer().Pod,
+				buildPod().uid("c").index("2").phase(v1.PodFailed).indexFailureCount("0").trackingFinalizer().Pod,
+				buildPod().uid("d").index("3").phase(v1.PodRunning).indexFailureCount("0").trackingFinalizer().Pod,
+			},
+			wantFinalizerRemoved: 3,
+			wantCreateCalls:      controller.SlowStartInitialBatchSize,
+			wantActive:           1,
+			wantFailed:           3,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			client := fake.NewClientset()
+			manager, sharedInformerFactory := newControllerFromClient(ctx, t, client, controller.NoResyncPeriodFunc)
+			fakePodControl := &terminatingNamespacePodControl{createErr: tc.createErr}
+			manager.podControl = fakePodControl
+			manager.podStoreSynced = alwaysReady
+			manager.jobStoreSynced = alwaysReady
+
+			job := newJob(tc.parallelism, 5, math.MaxInt32, batch.IndexedCompletion)
+			job.Spec.BackoffLimitPerIndex = ptr.To[int32](4)
+			var actual *batch.Job
+			manager.updateStatusHandler = func(_ context.Context, job *batch.Job) (*batch.Job, error) {
+				actual = job
+				return job, nil
+			}
+			if err := sharedInformerFactory.Batch().V1().Jobs().Informer().GetIndexer().Add(job); err != nil {
+				t.Fatalf("Failed to add job to the indexer: %v", err)
+			}
+			for i, pod := range tc.pods {
+				pb := podBuilder{Pod: pod}.name(fmt.Sprintf("mypod-%d", i)).job(job)
+				if err := sharedInformerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pb.Pod); err != nil {
+					t.Fatalf("Failed to add pod to the indexer: %v", err)
+				}
+			}
+
+			jobKey := testutil.GetKey(job, t)
+			err := manager.syncJob(ctx, jobKey)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("Unexpected syncJob error: %v, wantErr: %v", err, tc.wantErr)
+			}
+			if got := len(fakePodControl.Patches); got != tc.wantFinalizerRemoved {
+				t.Errorf("Unexpected number of removed finalizers: got %d, want %d", got, tc.wantFinalizerRemoved)
+			}
+			if fakePodControl.CreateCallCount != tc.wantCreateCalls {
+				t.Errorf("Unexpected number of pod creations: got %d, want %d", fakePodControl.CreateCallCount, tc.wantCreateCalls)
+			}
+			if !manager.expectations.SatisfiedExpectations(logger, jobKey) {
+				t.Error("Expectations are not satisfied after the rejected pod creations")
+			}
+			if actual == nil {
+				t.Fatal("Job status was not updated")
+			}
+			if actual.Status.Active != tc.wantActive {
+				t.Errorf("Unexpected number of active pods: got %d, want %d", actual.Status.Active, tc.wantActive)
+			}
+			if actual.Status.Failed != tc.wantFailed {
+				t.Errorf("Unexpected number of failed pods: got %d, want %d", actual.Status.Failed, tc.wantFailed)
+			}
+		})
+	}
+}
+
+// terminatingNamespacePodControl fails pod creations only. Patches keep
+// working, just like in a terminating namespace.
+type terminatingNamespacePodControl struct {
+	controller.FakePodControl
+	createErr error
+}
+
+func (c *terminatingNamespacePodControl) CreatePodsWithGenerateName(ctx context.Context, namespace string, template *v1.PodTemplateSpec, object runtime.Object, controllerRef *metav1.OwnerReference, generateName string) error {
+	if err := c.FakePodControl.CreatePodsWithGenerateName(ctx, namespace, template, object, controllerRef, generateName); err != nil {
+		return err
+	}
+	return c.createErr
+}
+
 func TestSyncJobUpdateRequeue(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	clientset := clientset.NewForConfigOrDie(&restclient.Config{Host: "", ContentConfig: restclient.ContentConfig{GroupVersion: &schema.GroupVersion{Group: "", Version: "v1"}}})

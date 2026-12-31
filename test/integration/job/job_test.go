@@ -1310,6 +1310,68 @@ func TestBackoffLimitPerIndex_DelayedPodDeletion(t *testing.T) {
 	validateJobComplete(ctx, t, clientSet, jobObj)
 }
 
+// TestBackoffLimitPerIndex_NamespaceTerminating tests that the finalizers of
+// failed pods are removed when the namespace is terminating. The replacement
+// pods can never be created then, and namespace deletion waits for the pods to
+// be gone before deleting the Job, so holding on to the finalizers would block
+// the namespace deletion forever.
+func TestBackoffLimitPerIndex_NamespaceTerminating(t *testing.T) {
+	t.Cleanup(setDurationDuringTest(&jobcontroller.DefaultJobPodFailureBackOff, fastPodFailureBackoff))
+
+	closeFn, restConfig, clientSet, ns := setup(t, "backoff-limit-per-index-ns-terminating")
+	t.Cleanup(closeFn)
+	ctx, cancel := startJobControllerAndWaitForCaches(t, restConfig)
+	t.Cleanup(cancel)
+
+	jobObj, err := createJobWithDefaults(ctx, clientSet, ns.Name, &batchv1.Job{
+		Spec: batchv1.JobSpec{
+			Parallelism:          ptr.To[int32](2),
+			Completions:          ptr.To[int32](2),
+			BackoffLimitPerIndex: ptr.To[int32](4),
+			CompletionMode:       completionModePtr(batchv1.IndexedCompletion),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed to create Job: %v", err)
+	}
+	validateJobPodsStatus(ctx, t, clientSet, jobObj, "", podsByStatus{
+		Active:      2,
+		Ready:       ptr.To[int32](0),
+		Terminating: ptr.To[int32](0),
+	})
+	validateIndexedJobPods(ctx, t, clientSet, jobObj, sets.New(0, 1), "", ptr.To(""))
+
+	// The namespace controller is not running, so the namespace remains
+	// terminating and nothing else deletes the Job or its pods.
+	if err := clientSet.CoreV1().Namespaces().Delete(ctx, ns.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("Failed to delete namespace: %v", err)
+	}
+
+	// Fail the indexes one after another, to make sure that a rejected pod
+	// creation doesn't prevent handling of the pods which fail later.
+	for ix := range 2 {
+		pod, err := getActivePodForIndex(ctx, clientSet, jobObj, ix)
+		if err != nil {
+			t.Fatalf("Failed to get active pod for index %d: %v", ix, err)
+		}
+		if err := setJobPhaseForIndex(ctx, clientSet, jobObj, v1.PodFailed, ix); err != nil {
+			t.Fatalf("Failed trying to fail pod with index %d: %v", ix, err)
+		}
+		if err := clientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}); err != nil {
+			t.Fatalf("Failed to delete pod %v: %v", klog.KObj(pod), err)
+		}
+		if err := wait.PollUntilContextTimeout(ctx, waitInterval, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+			_, err := clientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		}); err != nil {
+			t.Fatalf("Pod %v for index %d was not removed from the terminating namespace: %v", klog.KObj(pod), ix, err)
+		}
+	}
+}
+
 // TestBackoffLimitPerIndex_JobPodsCreatedWithExponentialBackoff tests that the
 // pods are recreated with expotential backoff delay computed independently
 // per index. Scenario:
