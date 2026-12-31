@@ -434,6 +434,7 @@ func TestFileBasedImagePullManager_MustAttemptImagePull(t *testing.T) {
 		imageRef              string
 		pulledFiles           []string
 		pullingFiles          []string
+		imageList             []container.Image
 		expectedPullRecord    *kubeletconfiginternal.ImagePulledRecord
 		want                  bool
 		wantPodCredsRequested bool
@@ -460,6 +461,41 @@ func TestFileBasedImagePullManager_MustAttemptImagePull(t *testing.T) {
 			imageRef:              "testimageref",
 			pulledFiles:           []string{"sha256-b3c0cc4278800b03a308ceb2611161430df571ca733122f0a40ac8b9792a9064"},
 			want:                  true,
+			wantPodCredsRequested: true,
+		},
+		{
+			name:            "image exists, record filed under repo digest, pod has no secrets",
+			imagePullPolicy: NeverVerifyPreloadedPullPolicy(),
+			image:           "docker.io/testing/test:latest",
+			imageRef:        "testimageref-digest",
+			pulledFiles:     []string{"sha256-a1baf1fd201b6aa075a67e22917e4acc61441fb0ca392626fa22d3580d8efc85"},
+			imageList: []container.Image{
+				{
+					ID:          "testimageref-digest",
+					RepoDigests: []string{"docker.io/testing/test@sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+				},
+			},
+			want:                  true,
+			wantPodCredsRequested: true,
+		},
+		{
+			name:            "image exists, record filed under repo digest, pod has the recorded secret",
+			imagePullPolicy: NeverVerifyPreloadedPullPolicy(),
+			podSecrets: []kubeletconfiginternal.ImagePullSecret{
+				{
+					UID: "testsecretuid", Namespace: "default", Name: "pull-secret", CredentialHash: "testsecrethash",
+				},
+			},
+			image:       "docker.io/testing/test:latest",
+			imageRef:    "testimageref-digest",
+			pulledFiles: []string{"sha256-a1baf1fd201b6aa075a67e22917e4acc61441fb0ca392626fa22d3580d8efc85"},
+			imageList: []container.Image{
+				{
+					ID:          "testimageref-digest",
+					RepoDigests: []string{"docker.io/testing/test@sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+				},
+			},
+			want:                  false,
 			wantPodCredsRequested: true,
 		},
 		{
@@ -779,6 +815,7 @@ func TestFileBasedImagePullManager_MustAttemptImagePull(t *testing.T) {
 			f := &PullManager{
 				recordsAccessor:     fsRecordAccessor,
 				imagePolicyEnforcer: tt.imagePullPolicy,
+				imageService:        &ctesting.FakeRuntime{ImageList: tt.imageList},
 				intentAccessors:     NewStripedLockSet(10),
 				intentCounters:      &sync.Map{},
 				pulledAccessors:     NewStripedLockSet(10),

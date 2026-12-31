@@ -240,6 +240,20 @@ func (f *PullManager) MustAttemptImagePull(ctx context.Context, image, imageRef 
 		return true, nil
 	}
 
+	// The pulled record is filed under the reference returned by the CRI
+	// PullImage call (usually a digest-pinned reference), while the lookup
+	// above uses the CRI image ID returned by ImageStatus. Those are
+	// different strings for the same image, so the direct lookup can miss
+	// a record the kubelet wrote itself and the image is then mistaken for
+	// a preloaded one. Resolve the record through the repo digests
+	// reported by the runtime before trusting the miss.
+	if pulledRecord == nil && !imagePulledByKubelet {
+		if record := f.getPulledRecordByRepoDigest(ctx, imageRef); record != nil {
+			pulledRecord = record
+			imagePulledByKubelet = true
+		}
+	}
+
 	if !f.imagePolicyEnforcer.RequireCredentialVerificationForImage(image, imagePulledByKubelet) {
 		resultForMetrics = checkResultCredentialPolicyAllowed
 		return false, nil
@@ -326,6 +340,36 @@ func (f *PullManager) MustAttemptImagePull(ctx context.Context, image, imageRef 
 
 	resultForMetrics = checkResultMustAuthenticate
 	return true, nil
+}
+
+// getPulledRecordByRepoDigest looks up an ImagePulledRecord for the image
+// with the given CRI image ID by matching it against the repo digests
+// reported by the runtime. It returns nil when the image has no record
+// under any of its digests or when the image cannot be resolved.
+func (f *PullManager) getPulledRecordByRepoDigest(ctx context.Context, imageRef string) *kubeletconfiginternal.ImagePulledRecord {
+	logger := klog.FromContext(ctx)
+	if f.imageService == nil {
+		return nil
+	}
+	imageObjs, err := f.imageService.ListImages(ctx)
+	if err != nil {
+		logger.Error(err, "failed to list images while resolving a pulled record")
+		return nil
+	}
+	for _, imageObj := range imageObjs {
+		if imageObj.ID != imageRef {
+			continue
+		}
+		for _, digest := range imageObj.RepoDigests {
+			record, exists, err := f.recordsAccessor.GetImagePulledRecord(digest)
+			if err != nil || !exists {
+				continue
+			}
+			return record
+		}
+		return nil
+	}
+	return nil
 }
 
 func (f *PullManager) PruneUnknownRecords(ctx context.Context, imageList []string, until time.Time) {
