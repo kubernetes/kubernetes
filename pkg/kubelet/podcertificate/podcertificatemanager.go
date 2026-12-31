@@ -305,15 +305,33 @@ func NewIssuingManager(logger klog.Logger, kc kubernetes.Interface, podManager P
 	// for us to notice immediately once the certificate is issued.
 	_, _ = m.pcrInformer.AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
-			pcr := obj.(*certificatesv1.PodCertificateRequest)
+			pcr, ok := obj.(*certificatesv1.PodCertificateRequest)
+			if !ok {
+				return
+			}
 			m.queueAllProjectionsForPod(pcr.Spec.PodUID)
 		},
 		UpdateFunc: func(old, new any) {
-			pcr := new.(*certificatesv1.PodCertificateRequest)
+			pcr, ok := new.(*certificatesv1.PodCertificateRequest)
+			if !ok {
+				return
+			}
 			m.queueAllProjectionsForPod(pcr.Spec.PodUID)
 		},
 		DeleteFunc: func(obj any) {
-			pcr := obj.(*certificatesv1.PodCertificateRequest)
+			pcr, ok := obj.(*certificatesv1.PodCertificateRequest)
+			if !ok {
+				tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+				if !ok {
+					utilruntime.HandleErrorWithContext(context.Background(), nil, "Couldn't get object from tombstone", "object", obj)
+					return
+				}
+				pcr, ok = tombstone.Obj.(*certificatesv1.PodCertificateRequest)
+				if !ok {
+					utilruntime.HandleErrorWithContext(context.Background(), nil, "Tombstone contained object that is not a PodCertificateRequest", "object", obj)
+					return
+				}
+			}
 			m.queueAllProjectionsForPod(pcr.Spec.PodUID)
 		},
 	}, cache.HandlerOptions{
