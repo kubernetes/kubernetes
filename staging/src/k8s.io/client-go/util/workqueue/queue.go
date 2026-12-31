@@ -27,10 +27,16 @@ import (
 // Deprecated: Interface is deprecated, use TypedInterface instead.
 type Interface TypedInterface[any]
 
+// TypedInterface is a workqueue. See the package documentation for its
+// ordering and deduplication guarantees.
 type TypedInterface[T comparable] interface {
 	Add(item T)
 	Len() int
+	// Get blocks until an item is available or the queue shuts down.
+	// When shutdown is false, the caller must call Done after processing the item.
 	Get() (item T, shutdown bool)
+	// Done marks an item as processed and requeues it if it was added again
+	// while processing.
 	Done(item T)
 	ShutDown()
 	ShutDownWithDrain()

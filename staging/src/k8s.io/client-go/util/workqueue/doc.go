@@ -24,4 +24,8 @@ limitations under the License.
 //     item to be reenqueued while it is being processed.
 //     In this case it will be processed again.
 //   - Shutdown notifications.
+//
+// Every successful Get must be paired with a Done after processing. If an item
+// is added while it is being processed, Done makes it available for another
+// pass. This applies to delaying and rate-limiting queues as well.
 package workqueue
