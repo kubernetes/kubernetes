@@ -799,8 +799,10 @@ func (ssc *defaultStatefulSetControl) updateStatefulSet(ctx context.Context, set
 	// we terminate the Pod with the largest ordinal that does not match the update revision.
 	for target := len(replicas) - 1; target >= updateMin; target-- {
 
-		// delete the Pod if it is not already terminating and does not match the update revision.
-		if getPodRevision(replicas[target]) != updateRevision.Name && !isTerminating(replicas[target]) {
+		// processReplica already handled terminal Pods, but the cache may not reflect their deletion yet.
+		if getPodRevision(replicas[target]) != updateRevision.Name &&
+			!isTerminating(replicas[target]) &&
+			!isTerminalPhase(replicas[target]) {
 			logger.V(2).Info("Pod of StatefulSet is terminating for update",
 				"statefulSet", klog.KObj(set), "pod", klog.KObj(replicas[target]))
 			if err := ssc.podControl.DeleteStatefulPod(set, replicas[target]); err != nil {
@@ -910,7 +912,8 @@ func updateStatefulSetAfterInvariantEstablished(ctx context.Context, ssc *defaul
 		unavailablePods++
 		if set.Spec.PodManagementPolicy == apps.ParallelPodManagement &&
 			getPodRevision(pod) != updateRevision.Name &&
-			!isTerminating(pod) {
+			!isTerminating(pod) &&
+			!isTerminalPhase(pod) {
 			unavailablePodsNeedingUpdate++
 		}
 	}
@@ -941,7 +944,8 @@ func updateStatefulSetAfterInvariantEstablished(ctx context.Context, ssc *defaul
 			pod := replicas[target]
 			if getPodRevision(pod) != updateRevision.Name &&
 				!isRunningAndAvailable(pod, set.Spec.MinReadySeconds, now) &&
-				!isTerminating(pod) {
+				!isTerminating(pod) &&
+				!isTerminalPhase(pod) {
 				logger.V(2).Info("StatefulSet terminating unavailable Pod for update",
 					"statefulSet", klog.KObj(set), "pod", klog.KObj(pod))
 				if err := ssc.podControl.DeleteStatefulPod(set, pod); err != nil {

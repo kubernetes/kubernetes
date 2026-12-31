@@ -492,9 +492,11 @@ func isTerminating(pod *v1.Pod) bool {
 	return pod.DeletionTimestamp != nil
 }
 
-// isUnavailable returns true if pod is not available or if it is terminating
+// PodGC can mark a Pod as Failed without clearing its Ready condition.
 func isUnavailable(pod *v1.Pod, minReadySeconds int32, now time.Time) bool {
-	return !podutil.IsPodAvailable(pod, minReadySeconds, metav1.Time{Time: now}) || isTerminating(pod)
+	return isTerminalPhase(pod) ||
+		isTerminating(pod) ||
+		!isRunningAndAvailable(pod, minReadySeconds, now)
 }
 
 // allowsBurst is true if the alpha burst annotation is set.
