@@ -131,6 +131,30 @@ func TestSELinuxWarningController_Sync(t *testing.T) {
 			},
 		},
 		{
+			name: "existing pod with fully bound PVC, SELinux type without level",
+			existingPVCs: []*v1.PersistentVolumeClaim{
+				pvcBoundToPV("pv1", "pvc1"),
+			},
+			existingPVs: []*v1.PersistentVolume{
+				pvBoundToPVC("pv1", "pvc1"),
+			},
+			existingPods: []*v1.Pod{
+				pod("pod1", "", nil).withSELinuxType("container_t").withPVC("pvc1", "vol1").build(),
+			},
+			pod:                     cache.ObjectName{Namespace: namespace, Name: "pod1"},
+			csiDriverSELinuxEnabled: true,
+			expectedEvents:          nil,
+			expectedAddedVolumes: []addedVolume{
+				{
+					volumeName:   "fake-plugin/pv1",
+					podKey:       cache.ObjectName{Namespace: namespace, Name: "pod1"},
+					label:        "", // Kubelet does not mount with -o context without a level
+					changePolicy: v1.SELinuxChangePolicyRecursive,
+					csiDriver:    "ebs.csi.aws.com", // The PV is a fake EBS volume
+				},
+			},
+		},
+		{
 			name: "existing pod with inline volume",
 			existingPVCs: []*v1.PersistentVolumeClaim{
 				pvcBoundToPV("pv1", "pvc1"),
@@ -720,6 +744,14 @@ func (b *podBuilder) withPVC(pvcName, volumeName string) *podBuilder {
 		Name:      volumeName,
 		MountPath: "/mnt",
 	})
+	return b
+}
+
+func (b *podBuilder) withSELinuxType(seLinuxType string) *podBuilder {
+	if b.pod.Spec.SecurityContext.SELinuxOptions == nil {
+		b.pod.Spec.SecurityContext.SELinuxOptions = &v1.SELinuxOptions{}
+	}
+	b.pod.Spec.SecurityContext.SELinuxOptions.Type = seLinuxType
 	return b
 }
 

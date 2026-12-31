@@ -19,6 +19,7 @@ package util
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/opencontainers/selinux/go-selinux"
@@ -270,6 +271,14 @@ func GetMountSELinuxLabel(volumeSpec *volume.Spec, effectiveSELinuxContainerLabe
 	}
 
 	info.PluginSupportsSELinuxContextMount = pluginSupportsSELinuxContextMount
+
+	// The container runtime picks a random level for a container without any. Kubelet can't know it in advance and
+	// the container could not access a volume mounted with another one so leave relabeling to the runtime.
+	if !slices.ContainsFunc(effectiveSELinuxContainerLabels, func(opts *v1.SELinuxOptions) bool {
+		return opts != nil && opts.Level != ""
+	}) {
+		return info, nil
+	}
 
 	// Collect all SELinux options from all containers that use this volume.
 	// A set will squash any duplicities.

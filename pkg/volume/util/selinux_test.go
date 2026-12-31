@@ -58,6 +58,9 @@ func TestGetMountSELinuxLabel(t *testing.T) {
 	seLinuxOpts3 := v1.SELinuxOptions{
 		Level: "s0:c345,c678",
 	}
+	seLinuxOptsNoLevel := v1.SELinuxOptions{
+		Type: "container_t",
+	}
 	label1 := "system_u:object_r:container_file_t:s0:c123,c456"
 
 	tests := []struct {
@@ -153,6 +156,35 @@ func TestGetMountSELinuxLabel(t *testing.T) {
 			expectedInfo: SELinuxLabelInfo{
 				SELinuxMountLabel:                 label1, // SELinuxChangePolicy feature is disabled, but the default policy is MountOption anyway
 				SELinuxProcessLabel:               label1, // Pod has a label assigned
+				PluginSupportsSELinuxContextMount: true,
+			},
+		},
+		// Tests with no level
+		{
+			name:                  "label without level",
+			featureGates:          []featuregate.Feature{features.SELinuxChangePolicy, features.SELinuxMount},
+			pluginSupportsSELinux: true,
+			volume:                &volume.Spec{PersistentVolume: pvRWOP},
+			podSecurityContext:    nil,
+			seLinuxOptions:        []*v1.SELinuxOptions{&seLinuxOptsNoLevel},
+			expectError:           false,
+			expectedInfo: SELinuxLabelInfo{
+				SELinuxMountLabel:                 "", // Only the container runtime knows the level
+				SELinuxProcessLabel:               "",
+				PluginSupportsSELinuxContextMount: true,
+			},
+		},
+		{
+			name:                  "multiple labels without level",
+			featureGates:          []featuregate.Feature{features.SELinuxChangePolicy, features.SELinuxMount},
+			pluginSupportsSELinux: true,
+			volume:                &volume.Spec{PersistentVolume: pvRWOP},
+			podSecurityContext:    nil,
+			seLinuxOptions:        []*v1.SELinuxOptions{&seLinuxOptsNoLevel, &seLinuxOptsNoLevel},
+			expectError:           false,
+			expectedInfo: SELinuxLabelInfo{
+				SELinuxMountLabel:                 "", // Only the container runtime knows the levels
+				SELinuxProcessLabel:               "",
 				PluginSupportsSELinuxContextMount: true,
 			},
 		},
