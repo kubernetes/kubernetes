@@ -75654,7 +75654,7 @@ func schema_k8sio_kube_scheduler_config_v1_Plugins(ref common.ReferenceCallback)
 					},
 					"permit": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Permit is a list of plugins that control binding of a Pod. These plugins can prevent or delay binding of a Pod.",
+							Description: "Permit is a list of plugins that control binding of a Pod. These plugins can prevent or delay binding of a Pod. Permit plugins are only called for standalone pods and are skipped for pods scheduled as part of a PodGroup or CompositePodGroup.",
 							Default:     map[string]interface{}{},
 							Ref:         ref(configv1.PluginSet{}.OpenAPIModelName()),
 						},

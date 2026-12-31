@@ -736,6 +736,8 @@ type PostBindPlugin interface {
 
 // PermitPlugin is an interface that must be implemented by "Permit" plugins.
 // These plugins are called before a pod is bound to a node.
+// Permit plugins are only called for standalone pods and are skipped for pods
+// scheduled as part of a PodGroup or CompositePodGroup.
 type PermitPlugin interface {
 	Plugin
 	// Permit is called before binding a pod (and before prebind plugins). Permit
@@ -744,6 +746,7 @@ type PermitPlugin interface {
 	// The pod will also be rejected if the wait timeout or the pod is rejected while
 	// waiting. Note that if the plugin returns "wait", the framework will wait only
 	// after running the remaining plugins given that no other plugin rejects the pod.
+	// Permit is not called for pods scheduled as part of a PodGroup or CompositePodGroup.
 	Permit(ctx context.Context, state CycleState, p *v1.Pod, nodeName string) (*Status, time.Duration)
 }
 

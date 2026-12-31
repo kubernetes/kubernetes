@@ -4216,23 +4216,6 @@ func TestPodGroupPreemptionRespectsWaitingPod(t *testing.T) {
 		preemptor *v1.Pod
 	}{
 		{
-			name: "preemptor without podGroup and victims in podGroup",
-			podGroups: []*schedulingv1beta1.PodGroup{
-				st.MakePodGroup().Name("pg1").Priority(10).MinCount(2).Obj(),
-			},
-			victims: []*v1.Pod{
-				st.MakePod().Name("victim-1").Priority(10).PodGroupName("pg1").
-					Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
-					ZeroTerminationGracePeriod().Obj(),
-				st.MakePod().Name("victim-2").Priority(10).PodGroupName("pg1").
-					Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
-					ZeroTerminationGracePeriod().Obj(),
-			},
-			preemptor: st.MakePod().Name("preemptor").Priority(100).
-				Req(map[v1.ResourceName]string{v1.ResourceCPU: "2", v1.ResourceMemory: "1.5Gi"}).
-				ZeroTerminationGracePeriod().Obj(),
-		},
-		{
 			name: "preemptor in podGroup and victim without podGroup",
 			podGroups: []*schedulingv1beta1.PodGroup{
 				st.MakePodGroup().Name("preemptor-pg").Priority(100).MinCount(1).Obj(),
@@ -4242,24 +4225,6 @@ func TestPodGroupPreemptionRespectsWaitingPod(t *testing.T) {
 					Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
 					ZeroTerminationGracePeriod().Obj(),
 				st.MakePod().Name("victim-2").Priority(10).
-					Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
-					ZeroTerminationGracePeriod().Obj(),
-			},
-			preemptor: st.MakePod().Name("preemptor").Priority(100).PodGroupName("preemptor-pg").
-				Req(map[v1.ResourceName]string{v1.ResourceCPU: "2", v1.ResourceMemory: "1.5Gi"}).
-				ZeroTerminationGracePeriod().Obj(),
-		},
-		{
-			name: "both preemptor and victims in podGroups",
-			podGroups: []*schedulingv1beta1.PodGroup{
-				st.MakePodGroup().Name("victim-pg").Priority(10).MinCount(2).Obj(),
-				st.MakePodGroup().Name("preemptor-pg").Priority(100).MinCount(1).Obj(),
-			},
-			victims: []*v1.Pod{
-				st.MakePod().Name("victim-1").Priority(10).PodGroupName("victim-pg").
-					Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
-					ZeroTerminationGracePeriod().Obj(),
-				st.MakePod().Name("victim-2").Priority(10).PodGroupName("victim-pg").
 					Req(map[v1.ResourceName]string{v1.ResourceCPU: "1", v1.ResourceMemory: "1Gi"}).
 					ZeroTerminationGracePeriod().Obj(),
 			},
@@ -4636,8 +4601,8 @@ func (p *stateVerifierPostFilterPlugin) PodGroupPostFilter(ctx context.Context, 
 
 var _ fwk.PodGroupPostFilterPlugin = &stateVerifierPostFilterPlugin{}
 
-// persistentBlockingPermitPlugin is a Permit plugin that returns Wait on every Permit call for blocked pods without deleting them.
-// This is necessary for PodGroup scheduling where Permit is called twice (during evaluation and prepareForBindingCycle).
+// persistentBlockingPermitPlugin is a Permit plugin that returns Wait on every Permit call for blocked pods without deleting them,
+// preventing preempted victims from binding on immediate retries when backoff is zero.
 type persistentBlockingPermitPlugin struct {
 	podsToBlock map[string]*asyncframework.BlockedPod
 }
