@@ -95,7 +95,10 @@ func (f *fakeAPIs) ReportResult(err error) {
 	f.logger.V(2).Info("ReportResult", "err", err)
 	f.results = append(f.results, err)
 	if f.reportChan != nil {
-		f.reportChan <- struct{}{}
+		select {
+		case f.reportChan <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -231,8 +234,8 @@ func TestNodeSyncResync(t *testing.T) {
 	fake := &fakeAPIs{
 		nodeRet:       nodeWithCIDRRange,
 		resyncTimeout: time.Millisecond,
-		// Allow one extra resync notification to land while the test is
-		// closing the loop down.
+		// Buffer by 1 so the first notification is retained if sent before
+		// the test receives it; subsequent sends are non-blocking.
 		reportChan: make(chan struct{}, 1),
 		logger:     logger,
 	}
