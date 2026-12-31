@@ -21,10 +21,10 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -44,6 +44,25 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/controller"
 )
+
+const maxEvalCacheEntries = 4096
+
+// trackingRegistry wraps a quota.Registry to monotonically track Add/Remove mutations
+// so the controller's lazy ResourceName -> Evaluator cache can invalidate in O(1) without allocations.
+type trackingRegistry struct {
+	quota.Registry
+	version atomic.Uint64
+}
+
+func (r *trackingRegistry) Add(e quota.Evaluator) {
+	r.Registry.Add(e)
+	r.version.Add(1)
+}
+
+func (r *trackingRegistry) Remove(e quota.Evaluator) {
+	r.Registry.Remove(e)
+	r.version.Add(1)
+}
 
 // NamespacedResourcesFunc knows how to discover namespaced resources.
 type NamespacedResourcesFunc func() ([]*metav1.APIResourceList, error)
@@ -100,11 +119,31 @@ type Controller struct {
 	// this lock is acquired to control write access to the monitors and ensures that all
 	// monitors are synced before the controller can process quotas.
 	workerLock sync.RWMutex
+
+	// dirtyLock guards pending targeted replenishment state per quota key.
+	dirtyLock sync.Mutex
+	dirtyGRs  map[string]sets.Set[schema.GroupResource]
+	fullSync  sets.Set[string]
+
+	// evalCacheLock guards lazy memoization of ResourceName -> matching evaluators.
+	evalCacheLock    sync.RWMutex
+	evalCacheVersion uint64
+	evalCacheAll     []quota.Evaluator
+	evalCache        map[v1.ResourceName][]quota.Evaluator
 }
 
 // NewController creates a quota controller with specified options
 func NewController(ctx context.Context, options *ControllerOptions) (*Controller, error) {
 	logger := klog.FromContext(ctx)
+
+	registry := options.Registry
+	if registry != nil {
+		if _, ok := registry.(*trackingRegistry); !ok {
+			tr := &trackingRegistry{Registry: registry}
+			tr.version.Store(1)
+			registry = tr
+		}
+	}
 
 	// build the resource quota controller
 	rq := &Controller{
@@ -126,7 +165,10 @@ func NewController(ctx context.Context, options *ControllerOptions) (*Controller
 			},
 		),
 		resyncPeriod: options.ResyncPeriod,
-		registry:     options.Registry,
+		registry:     registry,
+		dirtyGRs:     make(map[string]sets.Set[schema.GroupResource]),
+		fullSync:     sets.New[string](),
+		evalCache:    make(map[v1.ResourceName][]quota.Evaluator),
 	}
 	// set the synchronization handler
 	rq.syncHandler = rq.syncResourceQuotaFromKey
@@ -216,6 +258,7 @@ func (rq *Controller) enqueueAll(ctx context.Context) {
 			utilruntime.HandleErrorWithContext(ctx, err, "Couldn't get key for object", "object", klog.KObj(rqs[i]))
 			continue
 		}
+		rq.markFullSync(key)
 		rq.queue.Add(key)
 	}
 }
@@ -227,6 +270,7 @@ func (rq *Controller) enqueueResourceQuota(logger klog.Logger, obj interface{}) 
 		logger.Error(err, "Couldn't get key", "object", obj)
 		return
 	}
+	rq.markFullSync(key)
 	rq.queue.Add(key)
 }
 
@@ -238,9 +282,10 @@ func (rq *Controller) addQuota(logger klog.Logger, obj interface{}) {
 	}
 
 	resourceQuota := obj.(*v1.ResourceQuota)
+	rq.markFullSync(key)
 
 	// if we declared an intent that is not yet captured in status (prioritize it)
-	if !apiequality.Semantic.DeepEqual(resourceQuota.Spec.Hard, resourceQuota.Status.Hard) {
+	if !quota.Equals(resourceQuota.Spec.Hard, resourceQuota.Status.Hard) {
 		rq.missingUsageQueue.Add(key)
 		return
 	}
@@ -248,18 +293,127 @@ func (rq *Controller) addQuota(logger klog.Logger, obj interface{}) {
 	// if we declared a constraint that has no usage (which this controller can calculate, prioritize it)
 	for constraint := range resourceQuota.Status.Hard {
 		if _, usageFound := resourceQuota.Status.Used[constraint]; !usageFound {
-			matchedResources := []v1.ResourceName{constraint}
-			for _, evaluator := range rq.registry.List() {
-				if intersection := evaluator.MatchingResources(matchedResources); len(intersection) > 0 {
-					rq.missingUsageQueue.Add(key)
-					return
-				}
+			if len(rq.matchingEvaluatorsForResource(constraint)) > 0 {
+				rq.missingUsageQueue.Add(key)
+				return
 			}
 		}
 	}
 
 	// no special priority, go in normal recalc queue
 	rq.queue.Add(key)
+}
+
+func (rq *Controller) markFullSync(key string) {
+	rq.dirtyLock.Lock()
+	if rq.fullSync == nil {
+		rq.fullSync = sets.New[string]()
+	}
+	rq.fullSync.Insert(key)
+	delete(rq.dirtyGRs, key)
+	rq.dirtyLock.Unlock()
+}
+
+func (rq *Controller) markDirtyGR(key string, gr schema.GroupResource) {
+	rq.dirtyLock.Lock()
+	if rq.fullSync.Has(key) {
+		rq.dirtyLock.Unlock()
+		return
+	}
+	if rq.dirtyGRs == nil {
+		rq.dirtyGRs = make(map[string]sets.Set[schema.GroupResource])
+	}
+	grs := rq.dirtyGRs[key]
+	if grs == nil {
+		grs = sets.New(gr)
+		rq.dirtyGRs[key] = grs
+	} else {
+		grs.Insert(gr)
+	}
+	rq.dirtyLock.Unlock()
+}
+
+func (rq *Controller) consumeDirtyState(key string) (bool, sets.Set[schema.GroupResource]) {
+	rq.dirtyLock.Lock()
+	defer rq.dirtyLock.Unlock()
+	if rq.fullSync.Has(key) {
+		rq.fullSync.Delete(key)
+		delete(rq.dirtyGRs, key)
+		return true, nil
+	}
+	if grs, ok := rq.dirtyGRs[key]; ok {
+		delete(rq.dirtyGRs, key)
+		return false, grs
+	}
+	// Default to full sync when no targeted replenishment state was recorded (e.g. direct syncResourceQuota calls).
+	return true, nil
+}
+
+func (rq *Controller) clearDirtyState(key string) {
+	rq.dirtyLock.Lock()
+	rq.fullSync.Delete(key)
+	delete(rq.dirtyGRs, key)
+	rq.dirtyLock.Unlock()
+}
+
+func (rq *Controller) matchingEvaluatorsForResource(resName v1.ResourceName) []quota.Evaluator {
+	if rq.registry == nil {
+		return nil
+	}
+	tr, tracked := rq.registry.(*trackingRegistry)
+	if !tracked {
+		one := []v1.ResourceName{resName}
+		var matched []quota.Evaluator
+		for _, eval := range rq.registry.List() {
+			if len(eval.MatchingResources(one)) > 0 {
+				matched = append(matched, eval)
+			}
+		}
+		return matched
+	}
+
+	ver := tr.version.Load()
+	rq.evalCacheLock.RLock()
+	if rq.evalCacheVersion == ver {
+		if cached, ok := rq.evalCache[resName]; ok {
+			rq.evalCacheLock.RUnlock()
+			return cached
+		}
+	}
+	rq.evalCacheLock.RUnlock()
+
+	rq.evalCacheLock.Lock()
+	defer rq.evalCacheLock.Unlock()
+
+	ver = tr.version.Load()
+	if rq.evalCacheVersion != ver || rq.evalCache == nil || len(rq.evalCache) >= maxEvalCacheEntries {
+		rq.evalCacheVersion = ver
+		rq.evalCacheAll = rq.registry.List()
+		rq.evalCache = make(map[v1.ResourceName][]quota.Evaluator, 32)
+	} else if cached, ok := rq.evalCache[resName]; ok {
+		return cached
+	}
+
+	one := []v1.ResourceName{resName}
+	var matched []quota.Evaluator
+	for _, eval := range rq.evalCacheAll {
+		if len(eval.MatchingResources(one)) > 0 {
+			matched = append(matched, eval)
+		}
+	}
+	rq.evalCache[resName] = matched
+	return matched
+}
+
+func (rq *Controller) evaluatorMatchesResourceList(gr schema.GroupResource, resources v1.ResourceList) bool {
+	for resName := range resources {
+		for _, eval := range rq.matchingEvaluatorsForResource(resName) {
+			if eval.GroupResource() == gr {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // worker runs a worker thread that just dequeues items, processes them, and marks them done.
@@ -364,6 +518,7 @@ func (rq *Controller) syncResourceQuotaFromKey(ctx context.Context, key string) 
 	}
 	resourceQuota, err := rq.rqLister.ResourceQuotas(namespace).Get(name)
 	if errors.IsNotFound(err) {
+		rq.clearDirtyState(key)
 		logger.Info("Resource quota has been deleted", "key", key)
 		return nil
 	}
@@ -374,53 +529,214 @@ func (rq *Controller) syncResourceQuotaFromKey(ctx context.Context, key string) 
 	return rq.syncResourceQuota(ctx, resourceQuota)
 }
 
-// syncResourceQuota runs a complete sync of resource quota status across all known kinds
+type evalWork struct {
+	eval      quota.Evaluator
+	resources []v1.ResourceName
+}
+
+func cloneResourceList(in v1.ResourceList) v1.ResourceList {
+	out := make(v1.ResourceList, len(in))
+	for k, v := range in {
+		out[k] = v.DeepCopy()
+	}
+	return out
+}
+
+func (rq *Controller) calculateUsageForWork(
+	namespace string,
+	scopes []v1.ResourceQuotaScope,
+	scopeSelector *v1.ScopeSelector,
+	work map[schema.GroupResource]evalWork,
+) (v1.ResourceList, []error) {
+	if len(work) == 0 {
+		return nil, nil
+	}
+	if len(work) == 1 {
+		for _, w := range work {
+			stats, err := w.eval.UsageStats(quota.UsageStatsOptions{
+				Namespace:     namespace,
+				Scopes:        scopes,
+				Resources:     w.resources,
+				ScopeSelector: scopeSelector,
+			})
+			if err != nil {
+				return nil, []error{err}
+			}
+			return stats.Used, nil
+		}
+	}
+	totalResources := 0
+	for _, w := range work {
+		totalResources += len(w.resources)
+	}
+	newUsage := make(v1.ResourceList, totalResources)
+	var errs []error
+	for _, w := range work {
+		stats, err := w.eval.UsageStats(quota.UsageStatsOptions{
+			Namespace:     namespace,
+			Scopes:        scopes,
+			Resources:     w.resources,
+			ScopeSelector: scopeSelector,
+		})
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for k, v := range stats.Used {
+			if existing, ok := newUsage[k]; ok {
+				existing.Add(v)
+				newUsage[k] = existing
+			} else {
+				newUsage[k] = v.DeepCopy()
+			}
+		}
+	}
+	return newUsage, errs
+}
+
+// syncResourceQuota runs a sync of resource quota status across all affected kinds (or all known kinds on full sync)
 func (rq *Controller) syncResourceQuota(ctx context.Context, resourceQuota *v1.ResourceQuota) (err error) {
+	key, keyErr := controller.KeyFunc(resourceQuota)
+	isFullSync := true
+	var dirtyGRs sets.Set[schema.GroupResource]
+	if keyErr == nil {
+		isFullSync, dirtyGRs = rq.consumeDirtyState(key)
+	}
+
 	// quota is dirty if any part of spec hard limits differs from the status hard limits
-	statusLimitsDirty := !apiequality.Semantic.DeepEqual(resourceQuota.Spec.Hard, resourceQuota.Status.Hard)
+	statusLimitsDirty := !quota.Equals(resourceQuota.Spec.Hard, resourceQuota.Status.Hard)
 
 	// dirty tracks if the usage status differs from the previous sync,
 	// if so, we send a new usage with latest status
 	// if this is our first sync, it will be dirty by default, since we need track usage
 	dirty := statusLimitsDirty || resourceQuota.Status.Hard == nil || resourceQuota.Status.Used == nil
 
-	used := v1.ResourceList{}
-	if resourceQuota.Status.Used != nil {
-		used = quota.Add(v1.ResourceList{}, resourceQuota.Status.Used)
-	}
-	hardLimits := quota.Add(v1.ResourceList{}, resourceQuota.Spec.Hard)
+	hardLimits := resourceQuota.Spec.Hard
 
-	var errs []error
-
-	newUsage, err := quota.CalculateUsage(resourceQuota.Namespace, resourceQuota.Spec.Scopes, hardLimits, rq.registry, resourceQuota.Spec.ScopeSelector)
-	if err != nil {
-		// if err is non-nil, remember it to return, but continue updating status with any resources in newUsage
-		errs = append(errs, err)
-	}
-	for key, value := range newUsage {
-		used[key] = value
+	// If any tracked hard limit with an active evaluator is missing from Status.Used, force a full recalculation.
+	if !isFullSync && !dirty {
+		for resName := range hardLimits {
+			if _, ok := resourceQuota.Status.Used[resName]; !ok && len(rq.matchingEvaluatorsForResource(resName)) > 0 {
+				isFullSync = true
+				break
+			}
+		}
 	}
 
-	// ensure set of used values match those that have hard constraints
-	hardResources := quota.ResourceNames(hardLimits)
-	used = quota.Mask(used, hardResources)
-
-	// Create a usage object that is based on the quota resource version that will handle updates
-	// by default, we preserve the past usage observation, and set hard to the current spec
-	usage := resourceQuota.DeepCopy()
-	usage.Status = v1.ResourceQuotaStatus{
-		Hard: hardLimits,
-		Used: used,
+	var work map[schema.GroupResource]evalWork
+	targeted := !isFullSync && !dirty && len(dirtyGRs) > 0
+	if targeted {
+		work = make(map[schema.GroupResource]evalWork, len(dirtyGRs))
+		for resName := range hardLimits {
+			evals := rq.matchingEvaluatorsForResource(resName)
+			if len(evals) == 0 {
+				continue
+			}
+			affected := false
+			for _, eval := range evals {
+				if dirtyGRs.Has(eval.GroupResource()) {
+					affected = true
+					break
+				}
+			}
+			if !affected {
+				continue
+			}
+			// Include every evaluator responsible for resName so shared resource names are always summed accurately.
+			for _, eval := range evals {
+				gr := eval.GroupResource()
+				w := work[gr]
+				w.eval = eval
+				w.resources = append(w.resources, resName)
+				work[gr] = w
+			}
+		}
+	} else {
+		work = make(map[schema.GroupResource]evalWork, len(hardLimits))
+		for resName := range hardLimits {
+			for _, eval := range rq.matchingEvaluatorsForResource(resName) {
+				gr := eval.GroupResource()
+				w := work[gr]
+				w.eval = eval
+				w.resources = append(w.resources, resName)
+				work[gr] = w
+			}
+		}
 	}
 
-	dirty = dirty || !quota.Equals(usage.Status.Used, resourceQuota.Status.Used)
+	newUsage, errs := rq.calculateUsageForWork(
+		resourceQuota.Namespace,
+		resourceQuota.Spec.Scopes,
+		resourceQuota.Spec.ScopeSelector,
+		work,
+	)
+
+	// Fast exit when hard limits and status maps are already initialized and usage is unchanged,
+	// avoiding map cloning and DeepCopy allocations on no-op replenishments and periodic resyncs.
+	if !dirty {
+		hasExtraKeys := len(resourceQuota.Status.Used) > len(hardLimits)
+		if !hasExtraKeys {
+			for k := range resourceQuota.Status.Used {
+				if _, ok := hardLimits[k]; !ok {
+					hasExtraKeys = true
+					break
+				}
+			}
+		}
+		if !hasExtraKeys {
+			usageChanged := false
+			for k, newVal := range newUsage {
+				if _, ok := hardLimits[k]; !ok {
+					continue
+				}
+				oldVal, ok := resourceQuota.Status.Used[k]
+				if !ok || oldVal.Cmp(newVal) != 0 {
+					usageChanged = true
+					break
+				}
+			}
+			if !usageChanged {
+				if len(errs) > 0 && keyErr == nil {
+					rq.markFullSync(key)
+				}
+				return utilerrors.NewAggregate(errs)
+			}
+		}
+	}
+
+	// Build the merged, masked usage map without mutating resourceQuota.Status.Used or newUsage.
+	used := make(v1.ResourceList, len(hardLimits))
+	for k, value := range resourceQuota.Status.Used {
+		if _, ok := hardLimits[k]; ok {
+			used[k] = value.DeepCopy()
+		}
+	}
+	for k, value := range newUsage {
+		if _, ok := hardLimits[k]; ok {
+			used[k] = value.DeepCopy()
+		}
+	}
+
+	dirty = dirty || !quota.Equals(used, resourceQuota.Status.Used)
 
 	// there was a change observed by this controller that requires we update quota
 	if dirty {
+		// Create a usage object that is based on the quota resource version that will handle updates
+		// by default, we preserve the past usage observation, and set hard to the current spec
+		usage := resourceQuota.DeepCopy()
+		usage.Status = v1.ResourceQuotaStatus{
+			Hard: cloneResourceList(hardLimits),
+			Used: used,
+		}
 		_, err = rq.rqClient.ResourceQuotas(usage.Namespace).UpdateStatus(ctx, usage, metav1.UpdateOptions{})
 		if err != nil {
 			errs = append(errs, err)
 		}
+	}
+
+	if len(errs) > 0 && keyErr == nil {
+		// Ensure rate-limited retry performs a complete recalculation to self-heal after errors or conflicts.
+		rq.markFullSync(key)
 	}
 	return utilerrors.NewAggregate(errs)
 }
@@ -452,10 +768,14 @@ func (rq *Controller) replenishQuota(ctx context.Context, groupResource schema.G
 	// only queue those quotas that are tracking a resource associated with this kind.
 	for i := range resourceQuotas {
 		resourceQuota := resourceQuotas[i]
-		resourceQuotaResources := quota.ResourceNames(resourceQuota.Status.Hard)
-		if intersection := evaluator.MatchingResources(resourceQuotaResources); len(intersection) > 0 {
-			// TODO: make this support targeted replenishment to a specific kind, right now it does a full recalc on that quota.
-			rq.enqueueResourceQuota(logger, resourceQuota)
+		if rq.evaluatorMatchesResourceList(groupResource, resourceQuota.Status.Hard) {
+			key, err := controller.KeyFunc(resourceQuota)
+			if err != nil {
+				logger.Error(err, "Couldn't get key", "object", resourceQuota)
+				continue
+			}
+			rq.markDirtyGR(key, groupResource)
+			rq.queue.Add(key)
 		}
 	}
 }
