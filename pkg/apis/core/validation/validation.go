@@ -9806,7 +9806,7 @@ func validateTopologySpreadConstraints(constraints []core.TopologySpreadConstrai
 	for i, constraint := range constraints {
 		subFldPath := fldPath.Index(i)
 		if errs := ValidatePositiveField(int64(constraint.MaxSkew), subFldPath.Child("maxSkew")); len(errs) > 0 {
-			allErrs = append(allErrs, errs...)
+			allErrs = append(allErrs, errs.MarkCoveredByDeclarative()...)
 		}
 		if err := ValidateTopologyKey(subFldPath.Child("topologyKey"), constraint.TopologyKey); err != nil {
 			allErrs = append(allErrs, err)

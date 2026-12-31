@@ -42,6 +42,17 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID: "topologySpreadConstraints_maxSkew_minimum",
+			Tweaks: []podtest.Tweak{podtest.SetTopologySpreadConstraints(
+				core.TopologySpreadConstraint{MaxSkew: 0, TopologyKey: "zone", WhenUnsatisfiable: core.DoNotSchedule},
+				core.TopologySpreadConstraint{MaxSkew: -1, TopologyKey: "region", WhenUnsatisfiable: core.ScheduleAnyway},
+			)},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("topologySpreadConstraints").Index(0).Child("maxSkew"), int32(0), "").WithOrigin("minimum").MarkAlpha(),
+				field.Invalid(fldPath.Child("topologySpreadConstraints").Index(1).Child("maxSkew"), int32(-1), "").WithOrigin("minimum").MarkAlpha(),
+			},
+		},
+		{
 			ID: "securityContext_cgroupOptions_mountMode_notSupported",
 			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
 				c := pod.Spec.Containers[0]

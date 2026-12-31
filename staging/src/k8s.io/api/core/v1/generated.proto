@@ -4986,6 +4986,8 @@ message PodSpec {
   // +listType=map
   // +listMapKey=topologyKey
   // +listMapKey=whenUnsatisfiable
+  // +k8s:alpha(since: "1.39")=+k8s:optional
+  // +k8s:alpha(since: "1.39")=+k8s:eachVal=+k8s:subfield(maxSkew)=+k8s:minimum=1
   repeated TopologySpreadConstraint topologySpreadConstraints = 33;
 
   // setHostnameAsFQDN if true the pod's hostname will be configured as the pod's FQDN, rather than the leaf name (the default).
