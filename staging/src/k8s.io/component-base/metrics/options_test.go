@@ -17,6 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -24,7 +27,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/sets"
 	apimachineryversion "k8s.io/apimachinery/pkg/version"
+	v1 "k8s.io/component-base/metrics/api/v1"
+	"k8s.io/klog/v2"
 )
 
 func TestEnableHiddenMetrics(t *testing.T) {
@@ -272,5 +278,70 @@ func TestDisabledMetrics(t *testing.T) {
 `
 	if err := testutil.GatherAndCompare(registry, strings.NewReader(enabledMetricOutput), "should_be_disabled", "should_be_enabled", disabledMetricsTotal.Name); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestApplyAllowList(t *testing.T) {
+	manifest := filepath.Join(t.TempDir(), "allow-list.yaml")
+	require.NoError(t, os.WriteFile(manifest, []byte("metric1,label1: v1,v2"), 0o600))
+
+	expectedAllowLists := map[string]*MetricLabelAllowList{
+		"metric1": {
+			labelToAllowList: map[string]sets.Set[string]{
+				"label1": sets.New("v1", "v2"),
+			},
+		},
+	}
+
+	tests := []struct {
+		name               string
+		config             v1.MetricsConfiguration
+		expectedAllowLists map[string]*MetricLabelAllowList
+		expectedLog        string
+	}{
+		{
+			name:               "no allow-list configured",
+			expectedAllowLists: map[string]*MetricLabelAllowList{},
+		},
+		{
+			name:               "mapping",
+			config:             v1.MetricsConfiguration{AllowListMapping: map[string]string{"metric1,label1": "v1,v2"}},
+			expectedAllowLists: expectedAllowLists,
+		},
+		{
+			name:               "manifest",
+			config:             v1.MetricsConfiguration{AllowListMappingManifest: manifest},
+			expectedAllowLists: expectedAllowLists,
+		},
+		{
+			name:               "unreadable manifest",
+			config:             v1.MetricsConfiguration{AllowListMappingManifest: filepath.Join(t.TempDir(), "missing.yaml")},
+			expectedAllowLists: map[string]*MetricLabelAllowList{},
+			expectedLog:        "Failed to read allow list manifest",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resetMetricsGlobalState(t)
+			labelValueAllowLists = map[string]*MetricLabelAllowList{}
+			t.Cleanup(func() { labelValueAllowLists = map[string]*MetricLabelAllowList{} })
+
+			var logs bytes.Buffer
+			state := klog.CaptureState()
+			t.Cleanup(state.Restore)
+			klog.LogToStderr(false)
+			klog.SetOutput(&logs)
+
+			Apply(&tc.config)
+			klog.Flush()
+
+			assert.Equal(t, tc.expectedAllowLists, labelValueAllowLists)
+			if tc.expectedLog == "" {
+				assert.Empty(t, logs.String())
+			} else {
+				assert.Contains(t, logs.String(), tc.expectedLog)
+			}
+		})
 	}
 }
