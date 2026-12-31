@@ -28,14 +28,18 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	compbasemetrics "k8s.io/component-base/metrics"
+	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/klog/v2"
 
 	cadvisorapi "github.com/google/cadvisor/lib/model"
+	"github.com/stretchr/testify/require"
 
 	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
+	"k8s.io/kubernetes/pkg/kubelet/metrics"
 )
 
 func NewTestBitMask(sockets ...int) bitmask.BitMask {
@@ -1103,6 +1107,214 @@ func TestCompleteAdmit(t *testing.T) {
 			if !slices.Equal(calls, tc.expected) {
 				t.Errorf("Expected calls %v, got %v", tc.expected, calls)
 			}
+		})
+	}
+}
+
+// alignmentCounters are the counters of the resources aligned to a NUMA node,
+// and of the failures to align them, by scope.
+type alignmentCounters struct {
+	alignedContainers float64
+	alignedPods       float64
+	failedContainers  float64
+	failedPods        float64
+}
+
+func (c alignmentCounters) add(other alignmentCounters) alignmentCounters {
+	return alignmentCounters{
+		alignedContainers: c.alignedContainers + other.alignedContainers,
+		alignedPods:       c.alignedPods + other.alignedPods,
+		failedContainers:  c.failedContainers + other.failedContainers,
+		failedPods:        c.failedPods + other.failedPods,
+	}
+}
+
+func readAlignmentCounters(t *testing.T) alignmentCounters {
+	t.Helper()
+	read := func(counter *compbasemetrics.CounterVec, scope string) float64 {
+		value, err := testutil.GetCounterMetricValue(counter.WithLabelValues(scope, metrics.AlignedNUMANode))
+		if err != nil {
+			t.Fatalf("Cannot read the counter of scope %q: %v", scope, err)
+		}
+		return value
+	}
+	return alignmentCounters{
+		alignedContainers: read(metrics.ContainerAlignedComputeResources, metrics.AlignScopeContainer),
+		alignedPods:       read(metrics.ContainerAlignedComputeResources, metrics.AlignScopePod),
+		failedContainers:  read(metrics.ContainerAlignedComputeResourcesFailure, metrics.AlignScopeContainer),
+		failedPods:        read(metrics.ContainerAlignedComputeResourcesFailure, metrics.AlignScopePod),
+	}
+}
+
+func assertAlignmentCounters(t *testing.T, expected alignmentCounters, step string) {
+	t.Helper()
+	const delta = 0.001
+	got := readAlignmentCounters(t)
+	require.InDelta(t, expected.alignedContainers, got.alignedContainers, delta, "%s: aligned containers", step)
+	require.InDelta(t, expected.alignedPods, got.alignedPods, delta, "%s: aligned pods", step)
+	require.InDelta(t, expected.failedContainers, got.failedContainers, delta, "%s: containers that failed to align", step)
+	require.InDelta(t, expected.failedPods, got.failedPods, delta, "%s: pods that failed to align", step)
+}
+
+// TestAlignmentMetricsOfUpdate checks that an update of a pod is counted in
+// container_aligned_compute_resources_count when it is committed, and not when
+// the Topology Manager admits it: an admitted update can still be rejected by
+// another admit handler, and it is then retried.
+func TestAlignmentMetricsOfUpdate(t *testing.T) {
+	// An unregistered metric silently discards every update and always reads
+	// back zero.
+	metrics.Register()
+
+	numaInfo := &NUMAInfo{
+		Nodes: []int{0, 1},
+		NUMADistances: NUMADistances{
+			0: {10, 11},
+			1: {11, 10},
+		},
+	}
+	cpus := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")}}
+	pod := &v1.Pod{
+		Spec: v1.PodSpec{
+			InitContainers: []v1.Container{{Name: "init", Resources: cpus}},
+			Containers:     []v1.Container{{Name: "c1", Resources: cpus}, {Name: "c2", Resources: cpus}},
+		},
+		Status: v1.PodStatus{QOSClass: v1.PodQOSGuaranteed},
+	}
+	podWithPodLevelResources := pod.DeepCopy()
+	podWithPodLevelResources.Spec.Resources = &v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("6")}}
+
+	alignedHints := []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0), Preferred: true}}
+	notAlignedHints := []TopologyHint{{NUMANodeAffinity: NewTestBitMask(0, 1), Preferred: false}}
+
+	tcases := []struct {
+		name  string
+		scope Scope
+		pod   *v1.Pod
+		hints []TopologyHint
+		// expectedAdmit is whether the Topology Manager admits the pod.
+		expectedAdmit bool
+		// expectedAdmission is the change of the counters expected for one
+		// admission of the pod: committed if the pod is admitted, rejected by
+		// the Topology Manager otherwise.
+		expectedAdmission alignmentCounters
+	}{{
+		name:              "container scope, single-numa-node policy",
+		scope:             NewContainerScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
+		pod:               pod,
+		hints:             alignedHints,
+		expectedAdmit:     true,
+		expectedAdmission: alignmentCounters{alignedContainers: 3},
+	}, {
+		name:              "pod scope, single-numa-node policy",
+		scope:             NewPodScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
+		pod:               pod,
+		hints:             alignedHints,
+		expectedAdmit:     true,
+		expectedAdmission: alignmentCounters{alignedPods: 1},
+	}, {
+		name:              "pod scope, single-numa-node policy, pod-level resources",
+		scope:             NewPodScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
+		pod:               podWithPodLevelResources,
+		hints:             alignedHints,
+		expectedAdmit:     true,
+		expectedAdmission: alignmentCounters{alignedPods: 1},
+	}, {
+		name:          "container scope, restricted policy does not guarantee the alignment",
+		scope:         NewContainerScope(NewRestrictedPolicy(numaInfo, PolicyOptions{})),
+		pod:           pod,
+		hints:         alignedHints,
+		expectedAdmit: true,
+	}, {
+		name:          "pod scope, restricted policy does not guarantee the alignment",
+		scope:         NewPodScope(NewRestrictedPolicy(numaInfo, PolicyOptions{})),
+		pod:           pod,
+		hints:         alignedHints,
+		expectedAdmit: true,
+	}, {
+		name:              "container scope, single-numa-node policy, not aligned",
+		scope:             NewContainerScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
+		pod:               pod,
+		hints:             notAlignedHints,
+		expectedAdmit:     false,
+		expectedAdmission: alignmentCounters{failedContainers: 1},
+	}, {
+		name:              "pod scope, single-numa-node policy, not aligned",
+		scope:             NewPodScope(NewSingleNumaNodePolicy(numaInfo, PolicyOptions{})),
+		pod:               pod,
+		hints:             notAlignedHints,
+		expectedAdmit:     false,
+		expectedAdmission: alignmentCounters{failedPods: 1},
+	}}
+
+	for _, tc := range tcases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
+			logger, ctx := ktesting.NewTestContext(t)
+
+			var completions []string
+			m := &manager{scope: tc.scope}
+			m.AddHintProvider(logger, &mockAdmitTransactionalHintProvider{
+				mockHintProvider: mockHintProvider{th: map[string][]TopologyHint{"resource": tc.hints}},
+				name:             "provider",
+				calls:            &completions,
+			})
+
+			addAttrs := &lifecycle.PodAdmitAttributes{Pod: tc.pod, Operation: lifecycle.AddOperation}
+			updateAttrs := &lifecycle.PodAdmitAttributes{Pod: tc.pod, Operation: lifecycle.UpdateOperation}
+			dryRunAttrs := &lifecycle.PodAdmitAttributes{Pod: tc.pod, Operation: lifecycle.UpdateOperation, DryRun: true}
+			// A rejection by the Topology Manager is counted in Admit, for an
+			// add and for an update.
+			rejection := alignmentCounters{}
+			if !tc.expectedAdmit {
+				rejection = tc.expectedAdmission
+			}
+			expected := readAlignmentCounters(t)
+
+			// CompleteAdmit is not called for an add, so it is counted in Admit.
+			result := m.Admit(ctx, addAttrs)
+			require.Equal(t, tc.expectedAdmit, result.Admit, "add: Admit")
+			expected = expected.add(tc.expectedAdmission)
+			assertAlignmentCounters(t, expected, "add")
+
+			// A later admit handler rejects the update, and it is retried.
+			for range 3 {
+				result = m.Admit(ctx, updateAttrs)
+				require.Equal(t, tc.expectedAdmit, result.Admit, "update: Admit")
+				expected = expected.add(rejection)
+				assertAlignmentCounters(t, expected, "update, admit")
+
+				m.CompleteAdmit(ctx, updateAttrs, lifecycle.AdmitFailure)
+				assertAlignmentCounters(t, expected, "update, complete as failed")
+			}
+
+			// An earlier admit handler rejects the update.
+			// TODO: Do not expect a rejection by the Topology Manager to be
+			// counted in dry run, once #144759 stops counting it.
+			result = m.Admit(ctx, dryRunAttrs)
+			require.Equal(t, tc.expectedAdmit, result.Admit, "update in dry run: Admit")
+			expected = expected.add(rejection)
+			assertAlignmentCounters(t, expected, "update in dry run, admit")
+
+			m.CompleteAdmit(ctx, dryRunAttrs, lifecycle.AdmitFailure)
+			assertAlignmentCounters(t, expected, "update in dry run, complete as failed")
+
+			if tc.expectedAdmit {
+				// Every admit handler admits the update.
+				result = m.Admit(ctx, updateAttrs)
+				require.True(t, result.Admit, "update: Admit")
+				assertAlignmentCounters(t, expected, "update, admit")
+
+				m.CompleteAdmit(ctx, updateAttrs, lifecycle.AdmitSuccess)
+				expected = expected.add(tc.expectedAdmission)
+				assertAlignmentCounters(t, expected, "update, complete as succeeded")
+			}
+
+			// The scope still completes the admission in the hint providers.
+			expectedCompletions := slices.Repeat([]string{"provider:Complete(update, failure)"}, 4)
+			if tc.expectedAdmit {
+				expectedCompletions = append(expectedCompletions, "provider:Complete(update, success)")
+			}
+			require.Equal(t, expectedCompletions, completions, "hint provider completions")
 		})
 	}
 }

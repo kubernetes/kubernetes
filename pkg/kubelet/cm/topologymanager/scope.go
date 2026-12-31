@@ -56,7 +56,9 @@ type Scope interface {
 	// Store is the interface for storing pod topology hints
 	Store
 	// Scope forwards the admission transaction to the hint providers, so it has
-	// the methods of AdmitTransactionalHintProvider.
+	// the methods of AdmitTransactionalHintProvider. A scope that counts the
+	// aligned resources counts those of an update in CompleteAdmit, when the
+	// update is committed, and not in Admit.
 	AdmitTransactionalHintProvider
 }
 
