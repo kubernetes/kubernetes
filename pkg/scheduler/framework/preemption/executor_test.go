@@ -1713,8 +1713,18 @@ func TestPreemptPod(t *testing.T) {
 		name               string
 		addVictimToPrebind bool
 		addVictimToWaiting bool
-		expectCancel       bool
-		expectedActions    []string
+		// trackVictim adds the victim like the scheduling cycle does once the victim passed Permit:
+		// without a function that cancels its binding cycle.
+		trackVictim bool
+		// rejectWaitingVictim rejects the waiting victim before it is preempted, like another plugin would.
+		rejectWaitingVictim bool
+		// markVictimPrebound marks the victim as being past PreBind.
+		markVictimPrebound bool
+		// failVictimBinding fails the binding cycle of the victim before it is preempted.
+		failVictimBinding            bool
+		expectCancel                 bool
+		wantWillProduceDeletionEvent bool
+		expectedActions              []string
 	}{
 		{
 			name:               "victim is in preBind, context should be cancelled",
@@ -1731,11 +1741,45 @@ func TestPreemptPod(t *testing.T) {
 			expectedActions:    []string{},
 		},
 		{
-			name:               "victim is not in waiting/preBind pods, pod should be deleted",
-			addVictimToPrebind: false,
-			addVictimToWaiting: false,
-			expectCancel:       false,
-			expectedActions:    []string{"patch", "delete"},
+			name:                         "victim is not in waiting/preBind pods, pod should be deleted",
+			addVictimToPrebind:           false,
+			addVictimToWaiting:           false,
+			expectCancel:                 false,
+			wantWillProduceDeletionEvent: true,
+			expectedActions:              []string{"patch", "delete"},
+		},
+		{
+			name:            "victim passed Permit and its binding cycle did not reach PreBind, it should be cancelled (no calls to apiserver)",
+			trackVictim:     true,
+			expectedActions: []string{},
+		},
+		{
+			name:                "waiting victim was rejected by someone else and still is in waiting pods, pod should not be deleted",
+			trackVictim:         true,
+			addVictimToWaiting:  true,
+			rejectWaitingVictim: true,
+			expectedActions:     []string{},
+		},
+		{
+			name:              "binding cycle of the victim failed, so it is a pending pod again, pod should not be deleted",
+			trackVictim:       true,
+			failVictimBinding: true,
+			expectedActions:   []string{},
+		},
+		{
+			name:                         "victim is past PreBind, pod should be deleted",
+			trackVictim:                  true,
+			markVictimPrebound:           true,
+			wantWillProduceDeletionEvent: true,
+			expectedActions:              []string{"patch", "delete"},
+		},
+		{
+			name:                         "binding cycle of the victim failed after it was marked as prebound, pod should be deleted",
+			trackVictim:                  true,
+			markVictimPrebound:           true,
+			failVictimBinding:            true,
+			wantWillProduceDeletionEvent: true,
+			expectedActions:              []string{"patch", "delete"},
 		},
 	}
 
@@ -1776,6 +1820,9 @@ func TestPreemptPod(t *testing.T) {
 				}
 				var victimCtx context.Context
 				var cancel context.CancelCauseFunc
+				if tt.trackVictim {
+					schedFramework.AddPodInPreBind(victimPod.UID, nil)
+				}
 				if tt.addVictimToPrebind {
 					victimCtx, cancel = context.WithCancelCause(context.Background())
 					schedFramework.AddPodInPreBind(victimPod.UID, cancel)
@@ -1786,6 +1833,15 @@ func TestPreemptPod(t *testing.T) {
 						t.Fatalf("Failed to add a pod to waiting list")
 					}
 					schedFramework.AddWaitingPod(victimPod, pluginsWaitTime)
+					if tt.rejectWaitingVictim && !schedFramework.RejectWaitingPod(victimPod.UID) {
+						t.Fatalf("Failed to reject the waiting pod")
+					}
+				}
+				if tt.markVictimPrebound && !schedFramework.GetPodInPreBind(victimPod.UID).MarkPrebound() {
+					t.Fatalf("Failed to mark the pod as prebound")
+				}
+				if tt.failVictimBinding {
+					schedFramework.MarkPodBindingFailed(victimPod.UID, errors.New("binding failed"))
 				}
 				pe := NewExecutor(schedFramework, feature.Features{})
 
@@ -1800,8 +1856,8 @@ func TestPreemptPod(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if willProduceDeletionEvent != (!tt.addVictimToPrebind && !tt.addVictimToWaiting) {
-					t.Errorf("PreemptPod() willProduceDeletionEvent = %v, want %v", willProduceDeletionEvent, !tt.addVictimToPrebind && !tt.addVictimToWaiting)
+				if willProduceDeletionEvent != tt.wantWillProduceDeletionEvent {
+					t.Errorf("PreemptPod() willProduceDeletionEvent = %v, want %v", willProduceDeletionEvent, tt.wantWillProduceDeletionEvent)
 				}
 				if tt.expectCancel {
 					if victimCtx.Err() == nil {
@@ -1814,14 +1870,12 @@ func TestPreemptPod(t *testing.T) {
 				}
 
 				// check if the API call was made
-				actions := cs.Actions()
-				if len(actions) != len(tt.expectedActions) {
-					t.Errorf("Expected %d actions, but got %d", len(tt.expectedActions), len(actions))
+				gotActions := []string{}
+				for _, action := range cs.Actions() {
+					gotActions = append(gotActions, action.GetVerb())
 				}
-				for i, action := range actions {
-					if action.GetVerb() != tt.expectedActions[i] {
-						t.Errorf("Expected action %s, but got %s", tt.expectedActions[i], action.GetVerb())
-					}
+				if diff := cmp.Diff(tt.expectedActions, gotActions); diff != "" {
+					t.Errorf("Unexpected actions (-want,+got):\n%s", diff)
 				}
 			})
 		}
@@ -1847,6 +1901,8 @@ func TestPrepareCandidateAsyncActivatesPreemptor(t *testing.T) {
 		addVictimToPrebind          bool
 		addVictimToPrebindOnPreempt bool
 		addVictimToWaiting          bool
+		trackVictim                 bool
+		rejectAndForgetVictim       bool
 		preemptorPodGroupInfo       *framework.PodGroupInfo
 		preemptorPods               []*v1.Pod
 		wantPreemptorActivate       bool
@@ -1865,6 +1921,16 @@ func TestPrepareCandidateAsyncActivatesPreemptor(t *testing.T) {
 			addVictimToPrebind:    true,
 			wantPreemptorActivate: true,
 		},
+		{
+			name:                  "last waiting pod rejected and forgotten by someone else",
+			victimPods:            []*v1.Pod{waitingVictim.DeepCopy()},
+			inMemoryVictim:        waitingVictim.DeepCopy(),
+			trackVictim:           true,
+			addVictimToWaiting:    true,
+			rejectAndForgetVictim: true,
+			wantPreemptorActivate: true,
+		},
+
 		{
 			name:                        "last pod enters preBind during preemption",
 			victimPods:                  []*v1.Pod{preBindVictim.DeepCopy()},
@@ -2009,6 +2075,9 @@ func TestPrepareCandidateAsyncActivatesPreemptor(t *testing.T) {
 
 			var victimCtx context.Context
 			var cancelVictim context.CancelCauseFunc
+			if tt.trackVictim {
+				schedFwk.AddPodInPreBind(tt.inMemoryVictim.UID, nil)
+			}
 			if tt.addVictimToPrebind {
 				victimCtx, cancelVictim = context.WithCancelCause(context.Background())
 				schedFwk.AddPodInPreBind(tt.inMemoryVictim.UID, cancelVictim)
@@ -2019,6 +2088,15 @@ func TestPrepareCandidateAsyncActivatesPreemptor(t *testing.T) {
 					t.Fatalf("Failed to add a pod to waiting list")
 				}
 				schedFwk.AddWaitingPod(tt.inMemoryVictim, pluginsWaitTime)
+			}
+			if tt.rejectAndForgetVictim {
+				if !schedFwk.RejectWaitingPod(tt.inMemoryVictim.UID) {
+					t.Fatal("Failed to reject waiting victim")
+				}
+				if status := schedFwk.WaitOnPermit(ctx, tt.inMemoryVictim); status == nil || !status.IsRejected() {
+					t.Fatalf("WaitOnPermit() = %v, expected rejection", status)
+				}
+				schedFwk.MarkPodBindingFailed(tt.inMemoryVictim.UID, errors.New("binding failed"))
 			}
 
 			executor := NewExecutor(schedFwk, feature.Features{EnableAsyncPreemption: true})
@@ -2082,6 +2160,7 @@ func TestPrepareCandidateAsyncActivatesPreemptor(t *testing.T) {
 			if (tt.addVictimToPrebind || tt.addVictimToPrebindOnPreempt) && (victimCtx == nil || victimCtx.Err() == nil) {
 				t.Fatalf("Expected preBind victim context to be cancelled")
 			}
+
 		})
 	}
 }

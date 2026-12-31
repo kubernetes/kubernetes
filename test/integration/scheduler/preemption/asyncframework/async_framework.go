@@ -321,6 +321,13 @@ func registerBlockBindingPlugin(registry frameworkruntime.Registry, blockBinding
 	return blockingBindPluginName, err
 }
 
+// RegisterDelayedPreemptionPlugin registers a default preemption plugin whose preemption goroutine waits, before
+// it preempts a victim, until the channel stored in preemptionDoneChannels under the preemptor's name is closed.
+// It returns the name of the plugin and a function which returns the plugin once the scheduler created it.
+func RegisterDelayedPreemptionPlugin(registry *frameworkruntime.Registry, preemptionDoneChannels *sync.Map) (string, func() *defaultpreemption.DefaultPreemption, error) {
+	return registerDelayedPreemptionPlugin(registry, preemptionDoneChannels, false)
+}
+
 // registerDelayedPreemptionPlugin register a custom preemption plugin to test async preemption behavior.
 func registerDelayedPreemptionPlugin(registry *frameworkruntime.Registry, preemptionDoneChannels *sync.Map, enableGenericWorkload bool) (string, func() *defaultpreemption.DefaultPreemption, error) {
 	delayedPreemptionPluginName := "delay-preemption"

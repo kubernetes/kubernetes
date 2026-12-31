@@ -377,11 +377,15 @@ type WaitingPod interface {
 	Preempt(pluginName, msg string) bool
 }
 
-// PodInPreBind represents a pod currently in preBind phase.
+// PodInPreBind represents a pod that got a node in a scheduling cycle and is not bound yet.
+// It exists from the moment the pod passes Permit, also when it has to wait there.
+// A pod whose binding cycle failed before it was marked as prebound keeps a canceled
+// PodInPreBind while it is pending.
 type PodInPreBind interface {
 	// CancelPod cancels the context attached to a goroutine running binding cycle of this pod
 	// if the pod is not marked as prebound.
-	// Returns true if the cancel was successfully run.
+	// Returns true if the cancel was successfully run, or if the pod was canceled before,
+	// for example because its binding cycle failed.
 	CancelPod(reason string) bool
 
 	// MarkPrebound marks the pod as prebound, making it impossible to cancel the context of binding cycle
@@ -948,10 +952,13 @@ type Handle interface {
 	// The return value indicates if the pod is waiting or not.
 	RejectWaitingPod(uid types.UID) bool
 
-	// AddPodInPreBind adds a pod to the pods in preBind list.
+	// AddPodInPreBind starts tracking a pod that got a node when cancel is nil,
+	// replacing an entry left by an earlier attempt. With a cancel function, it attaches
+	// the function to the pod's entry, or adds an entry if there is none.
 	AddPodInPreBind(uid types.UID, cancel context.CancelCauseFunc)
 
-	// GetPodInPreBind returns a pod that is in the binding cycle but before it is bound given its UID.
+	// GetPodInPreBind returns a pod that got a node and is not bound, given its UID.
+	// A pod whose binding cycle failed before it was marked as prebound is returned as canceled while it is pending.
 	GetPodInPreBind(uid types.UID) PodInPreBind
 
 	// RemovePodInPreBind removes a pod from the pods in preBind list.
