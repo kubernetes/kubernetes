@@ -28,3 +28,25 @@
   errorType: 'FieldValueNotSupported'
   origin: '*'
   reason: 'cgroupOptions is not allowed in ephemeral containers'
+
+# VolumeAttachment spec is immutable. Updating inlineVolumeSpec.volumeMode is
+# rejected at spec before the nested PersistentVolumeSpec rule can be observed
+# through the REST strategy.
+- apiVersion: storage.k8s.io/v1
+  kind: VolumeAttachment
+  path: spec.source.inlineVolumeSpec.volumeMode
+  errorType: FieldValueInvalid
+  origin: immutable
+  reason: VolumeAttachment spec immutability short-circuits this nested update rule.
+- apiVersion: storage.k8s.io/v1alpha1
+  kind: VolumeAttachment
+  path: spec.source.inlineVolumeSpec.volumeMode
+  errorType: FieldValueInvalid
+  origin: immutable
+  reason: VolumeAttachment spec immutability short-circuits this nested update rule.
+- apiVersion: storage.k8s.io/v1beta1
+  kind: VolumeAttachment
+  path: spec.source.inlineVolumeSpec.volumeMode
+  errorType: FieldValueInvalid
+  origin: immutable
+  reason: VolumeAttachment spec immutability short-circuits this nested update rule.
