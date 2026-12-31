@@ -26,9 +26,11 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1099,4 +1101,141 @@ func assertRecordedConditions(t *testing.T, got, want []recordedCondition) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events = %#v, want %#v", got, want)
 	}
+}
+
+type contextCheckingReporter struct {
+	t        *testing.T
+	delegate drain.ConditionReporter
+	mu       sync.Mutex
+	events   []recordedCondition
+}
+
+func (r *contextCheckingReporter) Report(ctx context.Context, nodeName string, event drain.NodeConditionEvent) error {
+	if err := ctx.Err(); err != nil {
+		r.t.Errorf("Report(%q, %q) received canceled context: %v", nodeName, event, err)
+	}
+	r.mu.Lock()
+	r.events = append(r.events, recordedCondition{node: nodeName, event: event})
+	r.mu.Unlock()
+	return r.delegate.Report(ctx, nodeName, event)
+}
+
+func (r *contextCheckingReporter) recordedEvents() []recordedCondition {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedCondition(nil), r.events...)
+}
+
+func assertDrainFailedCondition(t *testing.T, client *kubernetesfake.Clientset, nodeName string) {
+	t.Helper()
+	updated, err := client.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get(%q) error = %v", nodeName, err)
+	}
+	var sawInProgress, sawDrained bool
+	for _, cond := range updated.Status.Conditions {
+		switch cond.Type {
+		case corev1.NodeDrainInProgress:
+			sawInProgress = true
+			if cond.Status != corev1.ConditionFalse || cond.Reason != "KubectlDrainFailed" {
+				t.Fatalf("node %q DrainInProgress = (%s, %s), want (False, KubectlDrainFailed)", nodeName, cond.Status, cond.Reason)
+			}
+		case corev1.NodeDrained:
+			sawDrained = true
+			if cond.Status != corev1.ConditionFalse || cond.Reason != "KubectlDrainFailed" {
+				t.Fatalf("node %q Drained = (%s, %s), want (False, KubectlDrainFailed)", nodeName, cond.Status, cond.Reason)
+			}
+		}
+	}
+	if !sawInProgress || !sawDrained {
+		t.Fatalf("node %q missing drain conditions: got %#v", nodeName, updated.Status.Conditions)
+	}
+}
+
+func setupDrainFailureConditionTest(t *testing.T, nodeNames ...string) (*DrainCmdOptions, *kubernetesfake.Clientset, *contextCheckingReporter, *bytes.Buffer) {
+	t.Helper()
+	o := newConditionTestOptions(t, nil, nodeNames...)
+	client := o.drainer.Client.(*kubernetesfake.Clientset)
+	reporter := &contextCheckingReporter{
+		t:        t,
+		delegate: drain.NewNodeConditionReporter(client, cmdutil.DryRunNone),
+	}
+	o.drainer.ConditionReporter = reporter
+
+	var errOut bytes.Buffer
+	o.ErrOut = &errOut
+	o.drainer.ErrOut = &errOut
+	o.WarningPrinter = printers.NewWarningPrinter(&errOut, printers.WarningPrinterOptions{})
+	return o, client, reporter, &errOut
+}
+
+func assertInterruptedDrainOutcome(t *testing.T, err error, errOut string, reporter *contextCheckingReporter, client *kubernetesfake.Clientset) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunDrain() error = %v, want context.Canceled", err)
+	}
+	if strings.Contains(errOut, "failed to update drain conditions") {
+		t.Fatalf("unexpected condition warning in stderr:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "node-2") {
+		t.Fatalf("expected remaining node-2 to be listed in stderr:\n%s", errOut)
+	}
+	assertRecordedConditions(t, reporter.recordedEvents(), []recordedCondition{
+		{node: "node-1", event: drain.NodeConditionDrainStarted},
+		{node: "node-1", event: drain.NodeConditionDrainFailed},
+	})
+	assertDrainFailedCondition(t, client, "node-1")
+}
+
+func TestRunDrainCanceledContextReportsDrainFailed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	o, client, reporter, errOut := setupDrainFailureConditionTest(t, "node-1", "node-2")
+	o.drainer.Ctx = nil
+
+	var canceled atomic.Bool
+	client.PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if canceled.CompareAndSwap(false, true) {
+			if o.drainer.Ctx == nil {
+				t.Errorf("expected o.drainer.Ctx to be wired during drain")
+			}
+			cancel()
+			return true, nil, ctx.Err()
+		}
+		return true, nil, o.drainer.Ctx.Err()
+	})
+
+	err := o.RunDrain(ctx)
+	if o.drainer.Ctx != nil {
+		t.Fatalf("expected o.drainer.Ctx to be restored to nil, got %v", o.drainer.Ctx)
+	}
+	assertInterruptedDrainOutcome(t, err, errOut.String(), reporter, client)
+}
+
+func TestRunDrainSignalReportsDrainFailedAndStops(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX signals are not supported on Windows")
+	}
+
+	o, client, reporter, errOut := setupDrainFailureConditionTest(t, "node-1", "node-2")
+
+	var signaled atomic.Bool
+	client.PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if signaled.CompareAndSwap(false, true) {
+			if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+				return true, nil, err
+			}
+			select {
+			case <-o.drainer.Ctx.Done():
+				return true, nil, o.drainer.Ctx.Err()
+			case <-time.After(2 * time.Second):
+				return true, nil, errors.New("timed out waiting for SIGINT to cancel drain context")
+			}
+		}
+		return true, nil, o.drainer.Ctx.Err()
+	})
+
+	err := o.RunDrain(context.Background())
+	assertInterruptedDrainOutcome(t, err, errOut.String(), reporter, client)
 }
