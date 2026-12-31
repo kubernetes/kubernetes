@@ -100,7 +100,7 @@ func RunWithLeaderElection(ctx context.Context, config *rest.Config, newRunnerFn
 				Identity: identity,
 			},
 			config,
-			10,
+			timers.RenewDeadline,
 		)
 		if err != nil {
 			klog.Infof("Error creating resourcelock: %v", err)
