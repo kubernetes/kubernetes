@@ -132,6 +132,22 @@ func Test_isSchedulableAfterNodeChange(t *testing.T) {
 			expectedHint: fwk.Queue,
 		},
 		{
+			name: "node gains a required affinity label without changing zones",
+			pod: st.MakePod().NodeAffinityIn("pool", []string{"workers"}, st.NodeSelectorTypeMatchExpressions).
+				SpreadConstraint(1, "zone", v1.DoNotSchedule, fooSelector, nil, nil, nil, nil).Obj(),
+			oldNode:      st.MakeNode().Name("node-a").Label("zone", "zone1").Obj(),
+			newNode:      st.MakeNode().Name("node-a").Label("zone", "zone1").Label("pool", "workers").Obj(),
+			expectedHint: fwk.Queue,
+		},
+		{
+			name: "node label changes but still matches required affinity",
+			pod: st.MakePod().NodeAffinityIn("pool", []string{"blue", "green"}, st.NodeSelectorTypeMatchExpressions).
+				SpreadConstraint(1, "zone", v1.DoNotSchedule, fooSelector, nil, nil, nil, nil).Obj(),
+			oldNode:      st.MakeNode().Name("node-a").Label("zone", "zone1").Label("pool", "blue").Obj(),
+			newNode:      st.MakeNode().Name("node-a").Label("zone", "zone1").Label("pool", "green").Obj(),
+			expectedHint: fwk.QueueSkip,
+		},
+		{
 			name: "update node with different taints that match all topologySpreadConstraints",
 			pod: st.MakePod().Name("p").
 				SpreadConstraint(1, "zone", v1.DoNotSchedule, fooSelector, nil, nil, nil, nil).
