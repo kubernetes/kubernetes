@@ -67,5 +67,41 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 	}
+	for id, policy := range map[string]core.PullPolicy{"pullPolicy_required": "", "pullPolicy_notSupported": "Invalid"} {
+		tc := PodSpecTestcase{
+			ID: id,
+			Tweaks: []podtest.Tweak{func(pod *core.Pod) {
+				container := podtest.MakeContainer("app")
+				container.ImagePullPolicy = policy
+				pod.Spec.Containers = []core.Container{container}
+				init := podtest.MakeContainer("init")
+				init.ImagePullPolicy = policy
+				pod.Spec.InitContainers = []core.Container{init}
+				debug := podtest.MakeContainer("debug")
+				debug.ImagePullPolicy = policy
+				pod.Spec.EphemeralContainers = []core.EphemeralContainer{{EphemeralContainerCommon: core.EphemeralContainerCommon(debug)}}
+				pod.Spec.Volumes = []core.Volume{{
+					Name:         "data",
+					VolumeSource: core.VolumeSource{Image: &core.ImageVolumeSource{Reference: "example.com/data:v1", PullPolicy: policy}},
+				}}
+			}},
+			ExpectedErrs: field.ErrorList{
+				field.Forbidden(fldPath.Child("ephemeralContainers"), "").MarkFromImperative(),
+			},
+		}
+		for _, path := range []*field.Path{
+			fldPath.Child("containers").Index(0).Child("imagePullPolicy"),
+			fldPath.Child("initContainers").Index(0).Child("imagePullPolicy"),
+			fldPath.Child("ephemeralContainers").Index(0).Child("imagePullPolicy"),
+			fldPath.Child("volumes").Index(0).Child("image", "pullPolicy"),
+		} {
+			if policy == "" {
+				tc.ExpectedErrs = append(tc.ExpectedErrs, field.Required(path, "").MarkAlpha())
+			} else {
+				tc.ExpectedErrs = append(tc.ExpectedErrs, field.NotSupported(path, policy, []core.PullPolicy{core.PullAlways, core.PullIfNotPresent, core.PullNever}).MarkAlpha())
+			}
+		}
+		testcases = append(testcases, tc)
+	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

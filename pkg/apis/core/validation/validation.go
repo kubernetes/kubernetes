@@ -3742,7 +3742,7 @@ func validatePullPolicy(policy core.PullPolicy, fldPath *field.Path) field.Error
 		allErrors = append(allErrors, field.NotSupported(fldPath, policy, sets.List(supportedPullPolicies)))
 	}
 
-	return allErrors
+	return allErrors.MarkCoveredByDeclarative()
 }
 
 var supportedResizeResources = sets.New(core.ResourceCPU, core.ResourceMemory)

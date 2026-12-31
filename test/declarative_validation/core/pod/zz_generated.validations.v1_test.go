@@ -73,6 +73,10 @@ func init() {
 			"spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.containers[*].imagePullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -92,6 +96,10 @@ func init() {
 				{ErrorType: "FieldValueTooLong", Origin: "maxLength"},
 			},
 			"spec.containers[*].securityContext.seccompProfile.type": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.ephemeralContainers[*].imagePullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
@@ -125,6 +133,10 @@ func init() {
 			"spec.evictionResponders[*].priority": {
 				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.initContainers[*].imagePullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.initContainers[*].securityContext.cgroupOptions.mountMode": {
@@ -174,6 +186,10 @@ func init() {
 			},
 			"spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
+			},
+			"spec.volumes[*].image.pullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
 			},
 			"status.extraNodeAllocatableResources[*]": {
 				{ErrorType: "FieldValueDuplicate"},

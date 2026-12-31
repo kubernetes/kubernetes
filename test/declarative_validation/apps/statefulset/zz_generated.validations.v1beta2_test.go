@@ -83,6 +83,10 @@ func init() {
 			"spec.template.spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.template.spec.containers[*].imagePullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.template.spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -102,6 +106,10 @@ func init() {
 				{ErrorType: "FieldValueTooLong", Origin: "maxLength"},
 			},
 			"spec.template.spec.containers[*].securityContext.seccompProfile.type": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.ephemeralContainers[*].imagePullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
@@ -135,6 +143,10 @@ func init() {
 			"spec.template.spec.evictionResponders[*].priority": {
 				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.initContainers[*].imagePullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.template.spec.initContainers[*].securityContext.cgroupOptions.mountMode": {
@@ -187,6 +199,10 @@ func init() {
 			},
 			"spec.template.spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
+			},
+			"spec.template.spec.volumes[*].image.pullPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.volumeClaimTemplates": {
 				{ErrorType: "FieldValueInvalid", Origin: "immutable"},

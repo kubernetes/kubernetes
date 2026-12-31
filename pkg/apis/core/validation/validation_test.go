@@ -8931,7 +8931,7 @@ func TestValidateEphemeralContainers(t *testing.T) {
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].name"},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].image"},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].terminationMessagePolicy"},
-			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].imagePullPolicy"},
+			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].imagePullPolicy", CoveredByDeclarative: true},
 		},
 	}, {
 		"empty Container Name",
@@ -8953,7 +8953,7 @@ func TestValidateEphemeralContainers(t *testing.T) {
 		[]core.EphemeralContainer{
 			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "debug", Image: "image", ImagePullPolicy: "PullThreeTimes", TerminationMessagePolicy: "File"}},
 		},
-		field.ErrorList{{Type: field.ErrorTypeNotSupported, Field: "ephemeralContainers[0].imagePullPolicy"}},
+		field.ErrorList{{Type: field.ErrorTypeNotSupported, Field: "ephemeralContainers[0].imagePullPolicy", CoveredByDeclarative: true}},
 	}, {
 		"TargetContainerName doesn't exist",
 		line(),

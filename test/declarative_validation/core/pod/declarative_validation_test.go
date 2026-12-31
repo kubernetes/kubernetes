@@ -54,6 +54,18 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"valid image pull policies": {
+				input: podtest.MakePod("foo", func(pod *api.Pod) {
+					pod.Spec.Containers[0].ImagePullPolicy = api.PullAlways
+					init := podtest.MakeContainer("init")
+					init.ImagePullPolicy = api.PullNever
+					pod.Spec.InitContainers = []api.Container{init}
+					pod.Spec.Volumes = []api.Volume{
+						{Name: "data", VolumeSource: api.VolumeSource{Image: &api.ImageVolumeSource{Reference: "example.com/data:v1", PullPolicy: api.PullIfNotPresent}}},
+						{Name: "scratch", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{}}},
+					}
+				}),
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},
