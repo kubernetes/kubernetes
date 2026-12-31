@@ -119,6 +119,26 @@ func TestRecycleSlices(t *testing.T) {
 				simpleEndpointSlice("bar-v6", "2001:db8:2222:3333:4444:5555:6666:7777", discovery.AddressTypeIPv6),
 			},
 		},
+	}, {
+		// Slices to be created use generateName, so their names are empty.
+		testName: "unnamed creates for both IP families, 1 IPv6 to delete",
+		startingSlices: &slicesByAction{
+			toCreate: []*discovery.EndpointSlice{
+				simpleEndpointSlice("", "10.1.2.3", discovery.AddressTypeIPv4),
+				simpleEndpointSlice("", "2001:db8:1111:3333:4444:5555:6666:7777", discovery.AddressTypeIPv6),
+			},
+			toDelete: []*discovery.EndpointSlice{
+				simpleEndpointSlice("bar-v6", "2001:db8:2222:3333:4444:5555:6666:7777", discovery.AddressTypeIPv6),
+			},
+		},
+		expectedSlices: &slicesByAction{
+			toCreate: []*discovery.EndpointSlice{
+				simpleEndpointSlice("", "10.1.2.3", discovery.AddressTypeIPv4),
+			},
+			toUpdate: []*discovery.EndpointSlice{
+				simpleEndpointSlice("bar-v6", "2001:db8:1111:3333:4444:5555:6666:7777", discovery.AddressTypeIPv6),
+			},
+		},
 	}}
 
 	for _, tc := range testCases {
