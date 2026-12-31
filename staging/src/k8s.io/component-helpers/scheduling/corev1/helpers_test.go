@@ -652,6 +652,7 @@ func TestFindMatchingUntoleratedTaint(t *testing.T) {
 		taints                      []v1.Taint
 		applyFilter                 taintsFilterFunc
 		expectTolerated             bool
+		expectTaint                 *v1.Taint
 		expectError                 bool
 		enableComparisonOperatorsFG bool
 	}{
@@ -752,6 +753,42 @@ func TestFindMatchingUntoleratedTaint(t *testing.T) {
 			expectTolerated: true,
 		},
 		{
+			description: "multiple taints match the filter, expect the first untolerated taint to be returned",
+			tolerations: []v1.Toleration{
+				{
+					Key:      "tolerated",
+					Operator: "Exists",
+					Effect:   v1.TaintEffectNoSchedule,
+				},
+			},
+			taints: []v1.Taint{
+				{
+					Key:    "filtered",
+					Effect: v1.TaintEffectPreferNoSchedule,
+				},
+				{
+					Key:    "tolerated",
+					Effect: v1.TaintEffectNoSchedule,
+				},
+				{
+					Key:    "first-untolerated",
+					Value:  "1",
+					Effect: v1.TaintEffectNoSchedule,
+				},
+				{
+					Key:    "second-untolerated",
+					Effect: v1.TaintEffectNoSchedule,
+				},
+			},
+			applyFilter:     func(t *v1.Taint) bool { return t.Effect == v1.TaintEffectNoSchedule },
+			expectTolerated: false,
+			expectTaint: &v1.Taint{
+				Key:    "first-untolerated",
+				Value:  "1",
+				Effect: v1.TaintEffectNoSchedule,
+			},
+		},
+		{
 			description: "numeric Gt operator with taint value below threshold, expect not tolerated",
 			tolerations: []v1.Toleration{
 				{
@@ -839,7 +876,10 @@ func TestFindMatchingUntoleratedTaint(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		_, untolerated := FindMatchingUntoleratedTaint(logger, tc.taints, tc.tolerations, tc.applyFilter, tc.enableComparisonOperatorsFG)
+		taint, untolerated := FindMatchingUntoleratedTaint(logger, tc.taints, tc.tolerations, tc.applyFilter, tc.enableComparisonOperatorsFG)
+		if tc.expectTaint != nil && !apiequality.Semantic.DeepEqual(taint, *tc.expectTaint) {
+			t.Errorf("[%s] expect first untolerated taint %+v, got %+v", tc.description, *tc.expectTaint, taint)
+		}
 		if tc.expectTolerated != !untolerated {
 			filteredTaints := []v1.Taint{}
 			for _, taint := range tc.taints {

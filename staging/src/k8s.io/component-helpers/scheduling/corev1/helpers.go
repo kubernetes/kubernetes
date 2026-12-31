@@ -76,27 +76,18 @@ type taintsFilterFunc func(*v1.Taint) bool
 // all the filtered taints, and returns the first taint without a toleration
 // Returns true if there is an untolerated taint
 // Returns false if all taints are tolerated
+// inclusionFilter, if non-nil, selects which taints to consider. It
+// receives a pointer to the original slice element and must not modify
+// the taint.
 func FindMatchingUntoleratedTaint(logger klog.Logger, taints []v1.Taint, tolerations []v1.Toleration, inclusionFilter taintsFilterFunc, enableComparisonOperators bool) (v1.Taint, bool) {
-	filteredTaints := getFilteredTaints(taints, inclusionFilter)
-	for _, taint := range filteredTaints {
-		if !TolerationsTolerateTaint(logger, tolerations, &taint, enableComparisonOperators) {
-			return taint, true
+	for i := range taints {
+		taint := &taints[i]
+		if inclusionFilter != nil && !inclusionFilter(taint) {
+			continue
+		}
+		if !TolerationsTolerateTaint(logger, tolerations, taint, enableComparisonOperators) {
+			return *taint, true
 		}
 	}
 	return v1.Taint{}, false
-}
-
-// getFilteredTaints returns a list of taints satisfying the filter predicate
-func getFilteredTaints(taints []v1.Taint, inclusionFilter taintsFilterFunc) []v1.Taint {
-	if inclusionFilter == nil {
-		return taints
-	}
-	filteredTaints := []v1.Taint{}
-	for _, taint := range taints {
-		if !inclusionFilter(&taint) {
-			continue
-		}
-		filteredTaints = append(filteredTaints, taint)
-	}
-	return filteredTaints
 }
