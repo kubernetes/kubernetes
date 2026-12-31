@@ -593,3 +593,60 @@ func TestDecodeStaticPodRunsDeclarativeValidation(t *testing.T) {
 		t.Errorf("tryDecodePodList: got error %v, want one containing %q", err, wantErr)
 	}
 }
+
+func TestDecodeStaticPodRunsPodStrategy(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "strategy-pod",
+			Namespace: "mynamespace",
+			Labels:    map[string]string{"app": "demo"},
+			Annotations: map[string]string{
+				"container.apparmor.security.beta.kubernetes.io/image": "runtime/default",
+			},
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name:  "image",
+				Image: "test/image",
+			}},
+			Affinity: &v1.Affinity{
+				PodAffinity: &v1.PodAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+						TopologyKey:    "kubernetes.io/hostname",
+						LabelSelector:  &metav1.LabelSelector{},
+						MatchLabelKeys: []string{"app"},
+					}},
+				},
+			},
+		},
+	}
+
+	raw, err := runtime.Encode(clientscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion), pod)
+	if err != nil {
+		t.Fatalf("unexpected encode error: %v", err)
+	}
+
+	defaultFn := func(logger klog.Logger, p *core.Pod) error {
+		return applyDefaults(logger, p, "test.yaml", true, "node1")
+	}
+
+	parsed, out, err := tryDecodeSinglePod(logger, raw, defaultFn)
+	if !parsed || err != nil {
+		t.Fatalf("tryDecodeSinglePod failed: parsed=%v err=%v", parsed, err)
+	}
+
+	if out.Generation != 0 {
+		t.Errorf("expected Generation to remain 0 for static pod, got %d", out.Generation)
+	}
+	if out.Status.QOSClass != "" {
+		t.Errorf("expected Status.QOSClass to remain empty, got %q", out.Status.QOSClass)
+	}
+	if sc := out.Spec.Containers[0].SecurityContext; sc == nil || sc.AppArmorProfile == nil || sc.AppArmorProfile.Type != v1.AppArmorProfileTypeRuntimeDefault {
+		t.Errorf("expected deprecated AppArmor annotation to be synced to SecurityContext.AppArmorProfile, got %+v", sc)
+	}
+	exprs := out.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].LabelSelector.MatchExpressions
+	if len(exprs) != 1 || exprs[0].Key != "app" || exprs[0].Operator != metav1.LabelSelectorOpIn {
+		t.Errorf("expected PodAffinity MatchLabelKeys to be merged into MatchExpressions, got %+v", exprs)
+	}
+}
