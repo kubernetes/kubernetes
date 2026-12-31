@@ -213,7 +213,7 @@ func (imtv *ifModeTagValidator) GetValidations(context Context, tag codetags.Tag
 	return Validations{
 		Deferred: []DeferredGen{
 			Deferred(ParentContext, func() (Validations, error) {
-				return getDiscriminatorValidations(imtv.shared, context)
+				return getDiscriminatorFieldValidations(imtv.shared, context, groupName)
 			}),
 		},
 	}, nil
@@ -246,7 +246,7 @@ func (imtv *ifModeTagValidator) Docs() TagDoc {
 	}
 }
 
-func getDiscriminatorValidations(shared map[string]discriminatorGroups, context Context) (Validations, error) {
+func getDiscriminatorFieldValidations(shared map[string]discriminatorGroups, context Context, groupName string) (Validations, error) {
 	structPath := context.ParentPath.String()
 
 	// Extract the most concrete type possible.
@@ -254,50 +254,42 @@ func getDiscriminatorValidations(shared map[string]discriminatorGroups, context 
 		return Validations{}, nil
 	}
 
+	if groupName == "" {
+		groupName = "default"
+	}
+
 	groups, ok := shared[structPath]
-	if !ok || len(groups) == 0 {
+	if !ok {
 		return Validations{}, nil
 	}
-	// deleting to ensure we don't process the same struct twice.
-	delete(shared, structPath)
-
-	var result Validations
-
-	// Sort group names for deterministic output
-	groupNames := make([]string, 0, len(groups))
-	for name := range groups {
-		groupNames = append(groupNames, name)
+	group, ok := groups[groupName]
+	if !ok {
+		return Validations{}, nil
 	}
-	slices.Sort(groupNames)
-
-	for _, gn := range groupNames {
-		group := groups[gn]
-		if group.discriminatorMember == nil {
-			if len(group.members) > 0 {
-				if gn == "default" {
-					return Validations{}, fmt.Errorf("missing discriminator")
-				}
-				return Validations{}, fmt.Errorf("missing discriminator for group %q", gn)
+	if group.discriminatorMember == nil {
+		if len(group.members) > 0 {
+			if groupName == "default" {
+				return Validations{}, fmt.Errorf("missing discriminator")
 			}
-			continue
+			return Validations{}, fmt.Errorf("missing discriminator for group %q", groupName)
 		}
-		fieldNames := make([]string, 0, len(group.members))
-		for name := range group.members {
-			fieldNames = append(fieldNames, name)
-		}
-		slices.Sort(fieldNames)
-
-		for _, fn := range fieldNames {
-			rules := group.members[fn]
-			v, err := generateMemberFieldValidation(context.ParentType, group, rules)
-			if err != nil {
-				return Validations{}, err
-			}
-			result.Add(v)
-		}
+		return Validations{}, nil
 	}
 
-	return result, nil
+	if context.Member == nil {
+		return Validations{}, nil
+	}
+	fieldName := context.Member.Name
+	rules, ok := group.members[fieldName]
+	if !ok {
+		return Validations{}, nil
+	}
+	// Delete only this field's entry so sibling fields keep their own
+	// ParentContext callbacks and conditional wrappers, while multiple
+	// +k8s:ifMode tags on the same field do not emit duplicate validations.
+	delete(group.members, fieldName)
+
+	return generateMemberFieldValidation(context.ParentType, group, rules)
 }
 
 func generateMemberFieldValidation(structType *types.Type, group *discriminatorGroup, rules *fieldMemberRules) (Validations, error) {

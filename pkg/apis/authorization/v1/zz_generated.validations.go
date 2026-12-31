@@ -940,6 +940,11 @@ func Validate_SelfSubjectAccessReviewSpec(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "ConditionalAuthorization", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if earlyReturn {
@@ -1124,6 +1129,11 @@ func Validate_SubjectAccessReviewSpec(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "ConditionalAuthorization", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if earlyReturn {
@@ -1178,6 +1188,11 @@ func Validate_SubjectAccessReviewStatus(
 				earlyReturn = true
 			}
 			if e := validate.IfOption(ctx, op, fldPath, obj, oldObj, "ConditionalAuthorization", true, validate.OptionalPointer).MarkShortCircuit(); len(e) != 0 {
+				for _, err := range e {
+					if err.Type == field.ErrorTypeInternal {
+						errs = append(errs, err)
+					}
+				}
 				earlyReturn = true
 			}
 			if earlyReturn {

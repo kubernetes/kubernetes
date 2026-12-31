@@ -48,7 +48,8 @@ func mkPkgNames(pkg string, names ...string) []types.Name {
 
 var (
 	fieldPkg            = "k8s.io/apimachinery/pkg/util/validation/field"
-	fieldPkgSymbols     = mkPkgNames(fieldPkg, "ErrorList", "InternalError", "Path")
+	fieldPkgSymbols     = mkPkgNames(fieldPkg, "ErrorList", "ErrorTypeInternal", "InternalError", "Path")
+	libValidationPkg    = "k8s.io/apimachinery/pkg/api/validate"
 	fmtPkgSymbols       = mkPkgNames("fmt", "Errorf", "Fprintln")
 	safePkg             = "k8s.io/apimachinery/pkg/api/safe"
 	safePkgSymbols      = mkPkgNames(safePkg, "Field", "Cast", "Value")
@@ -1656,6 +1657,12 @@ func (g *genValidations) emitCallsToValidators(c *generator.Context, validations
 				sw.Do("; len(e) != 0 {\n", nil)
 				if !isNonError {
 					sw.Do("  errs = append(errs, e...)\n", nil)
+				} else if canEmitInternalError(v) {
+					sw.Do("  for _, err := range e {\n", nil)
+					sw.Do("    if err.Type == $.field.ErrorTypeInternal|raw$ {\n", targs)
+					sw.Do("      errs = append(errs, err)\n", nil)
+					sw.Do("    }\n", nil)
+					sw.Do("  }\n", nil)
 				}
 				sw.Do("  earlyReturn = true\n", nil)
 				sw.Do("}\n", nil)
@@ -1668,9 +1675,21 @@ func (g *genValidations) emitCallsToValidators(c *generator.Context, validations
 				}
 			} else {
 				if isNonError {
-					// Nothing consumes the result, so the call stands alone.
-					emitCall()
-					sw.Do("\n", nil)
+					if canEmitInternalError(v) {
+						sw.Do("if e := ", nil)
+						emitCall()
+						sw.Do("; len(e) != 0 {\n", nil)
+						sw.Do("  for _, err := range e {\n", nil)
+						sw.Do("    if err.Type == $.field.ErrorTypeInternal|raw$ {\n", targs)
+						sw.Do("      errs = append(errs, err)\n", nil)
+						sw.Do("    }\n", nil)
+						sw.Do("  }\n", nil)
+						sw.Do("}\n", nil)
+					} else {
+						// Nothing consumes the result, so the call stands alone.
+						emitCall()
+						sw.Do("\n", nil)
+					}
 				} else {
 					sw.Do("if e := ", nil)
 					emitCall()
@@ -1684,6 +1703,51 @@ func (g *genValidations) emitCallsToValidators(c *generator.Context, validations
 			sw.Do("}()\n", nil)
 		}
 	}
+}
+
+func isForbiddenOptionalCompanion(fn validators.FunctionGen) bool {
+	if fn.TagName == "forbidden" {
+		return true
+	}
+	for _, arg := range fn.Args {
+		switch a := arg.(type) {
+		case validators.WrapperFunction:
+			if isForbiddenOptionalCompanion(a.Function) {
+				return true
+			}
+		case validators.MultiWrapperFunction:
+			if slices.ContainsFunc(a.Functions, isForbiddenOptionalCompanion) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canEmitInternalError reports whether fn (or any wrapped validator it calls)
+// checks a runtime condition/gate/option that can surface field.ErrorTypeInternal,
+// excluding the NonError optional* companion emitted alongside forbidden* (which
+// already surfaces the same InternalError on the non-NonError sibling).
+func canEmitInternalError(fn validators.FunctionGen) bool {
+	if isForbiddenOptionalCompanion(fn) {
+		return false
+	}
+	if !fn.Conditions.Empty() || (fn.Function.Package == libValidationPkg && (fn.Function.Name == "IfInUse" || fn.Function.Name == "IfOption")) {
+		return true
+	}
+	for _, arg := range fn.Args {
+		switch a := arg.(type) {
+		case validators.WrapperFunction:
+			if canEmitInternalError(a.Function) {
+				return true
+			}
+		case validators.MultiWrapperFunction:
+			if slices.ContainsFunc(a.Functions, canEmitInternalError) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // sortIntoCohorts groups the inputs into a list of cohorts. Within each
@@ -1928,6 +1992,12 @@ func (g *genValidations) toGolangSourceDataLiteral(sw *generator.SnippetWriter, 
 				sw.Do("; len(e) != 0 {\n", nil)
 				if !isNonError {
 					sw.Do("  errs = append(errs, e...)\n", nil)
+				} else if canEmitInternalError(fg) {
+					sw.Do("  for _, err := range e {\n", nil)
+					sw.Do("    if err.Type == $.field.ErrorTypeInternal|raw$ {\n", targs)
+					sw.Do("      errs = append(errs, err)\n", nil)
+					sw.Do("    }\n", nil)
+					sw.Do("  }\n", nil)
 				}
 				sw.Do("  earlyReturn = true\n", nil)
 				sw.Do("}\n", nil)
@@ -1941,9 +2011,21 @@ func (g *genValidations) toGolangSourceDataLiteral(sw *generator.SnippetWriter, 
 			} else {
 				// Standard functions append errors to the list.
 				if isNonError {
-					// Nothing consumes the result, so the call stands alone.
-					g.emitFunctionCall(sw, c, fg, "ctx", "op", "fldPath", "obj", "oldObj")
-					sw.Do("\n", nil)
+					if canEmitInternalError(fg) {
+						sw.Do("if e := ", nil)
+						g.emitFunctionCall(sw, c, fg, "ctx", "op", "fldPath", "obj", "oldObj")
+						sw.Do("; len(e) != 0 {\n", nil)
+						sw.Do("  for _, err := range e {\n", nil)
+						sw.Do("    if err.Type == $.field.ErrorTypeInternal|raw$ {\n", targs)
+						sw.Do("      errs = append(errs, err)\n", nil)
+						sw.Do("    }\n", nil)
+						sw.Do("  }\n", nil)
+						sw.Do("}\n", nil)
+					} else {
+						// Nothing consumes the result, so the call stands alone.
+						g.emitFunctionCall(sw, c, fg, "ctx", "op", "fldPath", "obj", "oldObj")
+						sw.Do("\n", nil)
+					}
 				} else {
 					sw.Do("errs = append(errs, ", nil)
 					g.emitFunctionCall(sw, c, fg, "ctx", "op", "fldPath", "obj", "oldObj")

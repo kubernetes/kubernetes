@@ -53,7 +53,7 @@ func init() {
 	RegisterTagValidator(unionMemberTagValidator{shared})
 }
 
-func getUnionValidations(shared map[string]unions, context Context) (Validations, error) {
+func getUnionValidations(shared map[string]unions, context Context, unionName string) (Validations, error) {
 	// unions are keyed by ParentPath for struct fields (ScopeField), or Path for others.
 	structPath := context.ParentPath
 	parentType := context.ParentType
@@ -65,13 +65,18 @@ func getUnionValidations(shared map[string]unions, context Context) (Validations
 		return Validations{}, nil
 	}
 
-	unions := shared[structPath.String()]
-	if len(unions) == 0 {
+	structUnions := shared[structPath.String()]
+	u, ok := structUnions[unionName]
+	if !ok {
 		return Validations{}, nil
 	}
-	delete(shared, structPath.String())
+	// Delete only this union so gating one union does not affect sibling unions on the same struct.
+	delete(structUnions, unionName)
+	if len(structUnions) == 0 {
+		delete(shared, structPath.String())
+	}
 
-	result, err := processUnionValidations(structPath, parentType, unions, unionVariablePrefix,
+	result, err := processUnionValidations(structPath, parentType, unions{unionName: u}, unionVariablePrefix,
 		unionMemberTagName, unionValidator, discriminatedUnionValidator,
 		Emission{field.ErrorTypeInvalid, "union", ""})
 	return result, err
@@ -142,10 +147,12 @@ func (umtv unionMemberTagValidator) GetValidations(context Context, tag codetags
 	if err != nil {
 		return Validations{}, err
 	}
+	unionArg, _ := tag.NamedArg("union")
+	unionName := unionArg.Value
 	return Validations{
 		Deferred: []DeferredGen{
 			Deferred(ParentContext, func() (Validations, error) {
-				return getUnionValidations(umtv.shared, context)
+				return getUnionValidations(umtv.shared, context, unionName)
 			}),
 		},
 	}, nil
