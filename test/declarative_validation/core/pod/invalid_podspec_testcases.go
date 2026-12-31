@@ -66,6 +66,24 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID: "securityContext_fsGroupChangePolicy_notSupported",
+			Tweaks: []podtest.Tweak{podtest.SetSecurityContext(&core.PodSecurityContext{
+				FSGroupChangePolicy: new(core.PodFSGroupChangePolicy("Invalid")),
+			})},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("securityContext", "fsGroupChangePolicy"), core.PodFSGroupChangePolicy("Invalid"), []core.PodFSGroupChangePolicy{}).MarkAlpha(),
+			},
+		},
+		{
+			ID: "securityContext_fsGroupChangePolicy_empty",
+			Tweaks: []podtest.Tweak{podtest.SetSecurityContext(&core.PodSecurityContext{
+				FSGroupChangePolicy: new(core.PodFSGroupChangePolicy("")),
+			})},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("securityContext", "fsGroupChangePolicy"), core.PodFSGroupChangePolicy(""), []core.PodFSGroupChangePolicy{}).MarkAlpha(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

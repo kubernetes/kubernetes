@@ -4669,6 +4669,7 @@ message PodSecurityContext {
   // Valid values are "OnRootMismatch" and "Always". If not specified, "Always" is used.
   // Note that this field cannot be set when spec.os.name is windows.
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
   optional string fsGroupChangePolicy = 9;
 
   // seccompProfile is the seccomp options to use by the containers in this pod.

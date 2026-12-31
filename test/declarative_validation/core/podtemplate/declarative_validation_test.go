@@ -126,5 +126,56 @@ func TestDeclarativeValidateUpdate(t *testing.T) {
 		})
 		updateObj := *mkPodTemplate()
 		meta.RunObjectMetaUpdateTestCases(t, ctx, &updateObj, registry.Strategy, meta.WithStringentFinalizerValidation())
+
+		policyPath := field.NewPath("template", "spec", "securityContext", "fsGroupChangePolicy")
+		testCases := map[string]struct {
+			oldPolicy    *api.PodFSGroupChangePolicy
+			newPolicy    *api.PodFSGroupChangePolicy
+			expectedErrs field.ErrorList
+		}{
+			"fsGroupChangePolicy unchanged valid": {
+				oldPolicy: new(api.FSGroupChangeAlways),
+				newPolicy: new(api.FSGroupChangeAlways),
+			},
+			"fsGroupChangePolicy nil to valid": {
+				oldPolicy: nil,
+				newPolicy: new(api.FSGroupChangeOnRootMismatch),
+			},
+			"fsGroupChangePolicy valid to valid": {
+				oldPolicy: new(api.FSGroupChangeAlways),
+				newPolicy: new(api.FSGroupChangeOnRootMismatch),
+			},
+			"fsGroupChangePolicy valid to nil": {
+				oldPolicy: new(api.FSGroupChangeAlways),
+				newPolicy: nil,
+			},
+			"fsGroupChangePolicy nil to invalid": {
+				oldPolicy: nil,
+				newPolicy: new(api.PodFSGroupChangePolicy("Invalid")),
+				expectedErrs: field.ErrorList{
+					field.NotSupported(policyPath, api.PodFSGroupChangePolicy("Invalid"), []api.PodFSGroupChangePolicy{}).MarkAlpha(),
+				},
+			},
+			"fsGroupChangePolicy valid to empty": {
+				oldPolicy: new(api.FSGroupChangeAlways),
+				newPolicy: new(api.PodFSGroupChangePolicy("")),
+				expectedErrs: field.ErrorList{
+					field.NotSupported(policyPath, api.PodFSGroupChangePolicy(""), []api.PodFSGroupChangePolicy{}).MarkAlpha(),
+				},
+			},
+		}
+		for k, tc := range testCases {
+			t.Run(k, func(t *testing.T) {
+				oldObj := mkPodTemplate(podtest.SetSecurityContext(&api.PodSecurityContext{
+					FSGroupChangePolicy: tc.oldPolicy,
+				}))
+				oldObj.ResourceVersion = "1"
+				newObj := oldObj.DeepCopy()
+				newObj.Template.Spec.SecurityContext = &api.PodSecurityContext{
+					FSGroupChangePolicy: tc.newPolicy,
+				}
+				apitesting.VerifyUpdateValidationEquivalence(t, ctx, newObj, oldObj, registry.Strategy, tc.expectedErrs)
+			})
+		}
 	}
 }

@@ -154,6 +154,9 @@ func init() {
 			"spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},
+			"spec.securityContext.fsGroupChangePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
 			"spec.securityContext.seccompProfile.oci": {
 				{ErrorType: "FieldValueInvalid", Origin: "union"},
 			},

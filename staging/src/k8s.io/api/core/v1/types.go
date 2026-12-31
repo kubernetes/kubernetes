@@ -5255,7 +5255,7 @@ type HostAlias struct {
 // PodFSGroupChangePolicy holds policies that will be used for applying fsGroup to a volume
 // when volume is mounted.
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.39")=+k8s:enum
 type PodFSGroupChangePolicy string
 
 const (
@@ -5390,6 +5390,7 @@ type PodSecurityContext struct {
 	// Valid values are "OnRootMismatch" and "Always". If not specified, "Always" is used.
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	FSGroupChangePolicy *PodFSGroupChangePolicy `json:"fsGroupChangePolicy,omitempty" protobuf:"bytes,9,opt,name=fsGroupChangePolicy"`
 	// seccompProfile is the seccomp options to use by the containers in this pod.
 	// Note that this field cannot be set when spec.os.name is windows.
