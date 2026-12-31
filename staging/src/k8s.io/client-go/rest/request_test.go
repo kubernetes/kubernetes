@@ -2556,19 +2556,20 @@ func TestRequestPreflightCheck(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, verb := range tt.verbs {
-				r := &Request{
-					verb:         verb,
-					namespace:    tt.namespace,
-					resourceName: tt.resourceName,
-					namespaceSet: tt.namespaceSet,
-				}
+				t.Run(verb, func(t *testing.T) {
+					r := &Request{
+						verb:         verb,
+						namespace:    tt.namespace,
+						resourceName: tt.resourceName,
+						namespaceSet: tt.namespaceSet,
+					}
 
-				err := r.requestPreflightCheck()
-				hasErr := err != nil
-				if hasErr == tt.expectsErr {
-					return
-				}
-				t.Errorf("%s: expects error: %v, has error: %v", verb, tt.expectsErr, hasErr)
+					err := r.requestPreflightCheck()
+					hasErr := err != nil
+					if hasErr != tt.expectsErr {
+						t.Errorf("expects error: %v, has error: %v", tt.expectsErr, hasErr)
+					}
+				})
 			}
 		})
 	}
