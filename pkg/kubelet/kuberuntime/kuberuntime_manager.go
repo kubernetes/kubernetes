@@ -581,6 +581,7 @@ const (
 	reasonFailedPostStartHook  containerKillReason = "FailedPostStartHook"
 	reasonRestartAllContainers containerKillReason = "RestartAllContainers"
 	reasonUnknown              containerKillReason = "Unknown"
+	reasonCreatedNeverStarted  containerKillReason = "CreatedNeverStarted"
 )
 
 // containerToKillInfo contains necessary information to kill a container.
@@ -2019,16 +2020,24 @@ func (m *kubeGenericRuntimeManager) computePodActions(ctx context.Context, pod *
 		// need to restart it.
 		if containerStatus == nil || containerStatus.State != kubecontainer.ContainerStateRunning {
 			if kubecontainer.ShouldContainerBeRestarted(logger, &container, pod, podStatus) {
-				if containerStatus != nil && containerStatus.State == kubecontainer.ContainerStateUnknown {
-					// If container is in unknown state, we don't know whether it
-					// is actually running or not, always try killing it before
-					// restart to avoid having 2 running instances of the same container.
+				if containerStatus != nil &&
+					(containerStatus.State == kubecontainer.ContainerStateUnknown ||
+						containerStatus.State == kubecontainer.ContainerStateCreated) {
+					// A container in the unknown state may or may not be running, and a
+					// container in the created state has a live init process that the
+					// runtime is holding at the start gate. Kill either one before
+					// starting a replacement, to avoid two instances of the same
+					// container and to stop the old one outliving every reference to it.
+					reason := reasonUnknown
+					if containerStatus.State == kubecontainer.ContainerStateCreated {
+						reason = reasonCreatedNeverStarted
+					}
 					changes.ContainersToKill[containerStatus.ID] = containerToKillInfo{
 						name:      containerStatus.Name,
 						container: &pod.Spec.Containers[idx],
 						message: fmt.Sprintf("Container is in %q state, try killing it before restart",
 							containerStatus.State),
-						reason: reasonUnknown,
+						reason: reason,
 					}
 				}
 				if unreadyVolName, ready := containerVolumesReady(pod, &container, actuatedPod); !ready {

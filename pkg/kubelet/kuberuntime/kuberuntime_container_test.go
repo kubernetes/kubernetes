@@ -1307,6 +1307,17 @@ func TestKillContainerGracePeriod(t *testing.T) {
 			reason:              reasonLivenessProbe,
 			expectedGracePeriod: mediumGracePeriod,
 		},
+		{
+			name: "created but never started, ignore the pod termination grace period",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					Containers:                    []v1.Container{{Name: "foo"}},
+					TerminationGracePeriodSeconds: &longGracePeriod,
+				},
+			},
+			reason:              reasonCreatedNeverStarted,
+			expectedGracePeriod: minimumGracePeriodInSeconds,
+		},
 	}
 
 	for _, test := range tests {
