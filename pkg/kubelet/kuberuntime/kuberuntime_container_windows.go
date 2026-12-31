@@ -20,6 +20,7 @@ package kuberuntime
 
 import (
 	"context"
+	"fmt"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -31,6 +32,7 @@ import (
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	kubeletevents "k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/types"
+	"k8s.io/kubernetes/pkg/kubelet/util/format"
 	"k8s.io/kubernetes/pkg/kubelet/winstats"
 	"k8s.io/kubernetes/pkg/securitycontext"
 )
@@ -55,6 +57,142 @@ func (m *kubeGenericRuntimeManager) generateContainerResources(ctx context.Conte
 
 // generateUpdatePodSandboxResourcesRequest generates platform specific podsandox resources config for runtime
 func (m *kubeGenericRuntimeManager) generateUpdatePodSandboxResourcesRequest(sandboxID string, pod *v1.Pod, podResources *cm.ResourceConfig) *runtimeapi.UpdatePodSandboxResourcesRequest {
+	return nil
+}
+
+// resizePodInPlacePlatform applies a resize without Linux cgroup accounting on Windows.
+func (m *kubeGenericRuntimeManager) resizePodInPlacePlatform(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, podContainerChanges podActions) (bool, error) {
+	if len(podContainerChanges.ContainersToUpdate[v1.ResourceCPU]) == 0 &&
+		len(podContainerChanges.ContainersToUpdate[v1.ResourceMemory]) == 0 &&
+		len(podContainerChanges.PodCgroupResourcesToUpdate) == 0 {
+		return true, nil
+	}
+
+	decreasingContainerLimits := map[string]int64{}
+	for _, cUpdate := range podContainerChanges.ContainersToUpdate[v1.ResourceMemory] {
+		if cUpdate.desiredContainerResources.memoryLimit == 0 &&
+			cUpdate.currentContainerResources != nil &&
+			cUpdate.currentContainerResources.memoryLimit > 0 {
+			// containerd WithWindowsResources ignores MemoryLimitInBytes == 0 and keeps the old limit.
+			return true, fmt.Errorf("cannot remove memory limit of container %q on Windows", cUpdate.container.Name)
+		}
+		if cUpdate.desiredContainerResources.memoryLimit > 0 &&
+			(cUpdate.currentContainerResources == nil ||
+				cUpdate.currentContainerResources.memoryLimit == 0 ||
+				cUpdate.desiredContainerResources.memoryLimit < cUpdate.currentContainerResources.memoryLimit) {
+			decreasingContainerLimits[cUpdate.container.Name] = cUpdate.desiredContainerResources.memoryLimit + extraNodeAllocatableMemoryLimit(pod, cUpdate.container)
+		}
+	}
+
+	if len(decreasingContainerLimits) > 0 {
+		usage, err := m.runtimeHelper.PodCPUAndMemoryStats(ctx, pod, podStatus)
+		if err != nil {
+			return true, fmt.Errorf("unable to read memory usage for pod %q: %w", format.Pod(pod), err)
+		}
+		for _, cUpdate := range podContainerChanges.ContainersToUpdate[v1.ResourceMemory] {
+			desiredLimit, decreasing := decreasingContainerLimits[cUpdate.container.Name]
+			if !decreasing {
+				continue
+			}
+			var currentUsage uint64
+			found := false
+			if usage != nil {
+				for _, cStats := range usage.Containers {
+					if cStats.Name == cUpdate.container.Name && cStats.Memory != nil && cStats.Memory.UsageBytes != nil {
+						currentUsage = *cStats.Memory.UsageBytes
+						found = true
+						break
+					}
+				}
+			}
+			if !found || currentUsage == 0 {
+				return true, fmt.Errorf("missing or zero container %q memory usage", cUpdate.container.Name)
+			}
+			if currentUsage >= uint64(desiredLimit) {
+				return true, fmt.Errorf("cannot decrease memory limit of container %q to %d: current usage is %d", cUpdate.container.Name, desiredLimit, currentUsage)
+			}
+		}
+	}
+
+	defer m.runtimeHelper.RequestPodReinspect(pod.UID)
+
+	if err := m.updateWindowsPodContainerResources(ctx, pod, v1.ResourceMemory, podContainerChanges.ContainersToUpdate[v1.ResourceMemory]); err != nil {
+		return true, err
+	}
+	if err := m.updateWindowsPodContainerResources(ctx, pod, v1.ResourceCPU, podContainerChanges.ContainersToUpdate[v1.ResourceCPU]); err != nil {
+		return true, err
+	}
+
+	logger := klog.FromContext(ctx)
+	if err := m.actuatedState.SetPodLevelResources(logger, pod.UID, cm.EffectivePodResources(pod)); err != nil {
+		logger.Error(err, "SetPodLevelResources failed", "pod", klog.KObj(pod))
+		return true, err
+	}
+	return true, nil
+}
+
+func (m *kubeGenericRuntimeManager) updateWindowsPodContainerResources(ctx context.Context, pod *v1.Pod, resourceName v1.ResourceName, containersToUpdate []containerToUpdateInfo) error {
+	logger := klog.FromContext(ctx)
+	for _, cInfo := range containersToUpdate {
+		current := cInfo.currentContainerResources
+		if current == nil {
+			current = &resourceRequirements{}
+			cInfo.currentContainerResources = current
+		}
+		var limitChanged bool
+		var prevMemLimit int64
+		switch resourceName {
+		case v1.ResourceMemory:
+			prevMemLimit = current.memoryLimit
+			limitChanged = cInfo.desiredContainerResources.memoryLimit != current.memoryLimit
+		case v1.ResourceCPU:
+			limitChanged = cInfo.desiredContainerResources.cpuLimit != current.cpuLimit
+		}
+		if !limitChanged {
+			// Windows CRI resources only encode CPU and memory limits, so requests-only
+			// resizes update actuated state without sending a no-op HCS Modify call.
+			container := cInfo.container.DeepCopy()
+			switch resourceName {
+			case v1.ResourceMemory:
+				container.Resources.Limits = v1.ResourceList{
+					v1.ResourceCPU:    *resource.NewMilliQuantity(current.cpuLimit, resource.DecimalSI),
+					v1.ResourceMemory: *resource.NewQuantity(cInfo.desiredContainerResources.memoryLimit, resource.BinarySI),
+				}
+				container.Resources.Requests = v1.ResourceList{
+					v1.ResourceCPU:    *resource.NewMilliQuantity(current.cpuRequest, resource.DecimalSI),
+					v1.ResourceMemory: *resource.NewQuantity(cInfo.desiredContainerResources.memoryRequest, resource.BinarySI),
+				}
+			case v1.ResourceCPU:
+				container.Resources.Limits = v1.ResourceList{
+					v1.ResourceCPU:    *resource.NewMilliQuantity(cInfo.desiredContainerResources.cpuLimit, resource.DecimalSI),
+					v1.ResourceMemory: *resource.NewQuantity(current.memoryLimit, resource.BinarySI),
+				}
+				container.Resources.Requests = v1.ResourceList{
+					v1.ResourceCPU:    *resource.NewMilliQuantity(cInfo.desiredContainerResources.cpuRequest, resource.DecimalSI),
+					v1.ResourceMemory: *resource.NewQuantity(current.memoryRequest, resource.BinarySI),
+				}
+			}
+			if err := m.setActuatedContainerResources(logger, pod, container, cInfo.containerType); err != nil {
+				return err
+			}
+			switch resourceName {
+			case v1.ResourceMemory:
+				current.memoryRequest = cInfo.desiredContainerResources.memoryRequest
+			case v1.ResourceCPU:
+				current.cpuRequest = cInfo.desiredContainerResources.cpuRequest
+			}
+			continue
+		}
+
+		if err := m.updatePodContainerResources(ctx, pod, resourceName, []containerToUpdateInfo{cInfo}); err != nil {
+			return err
+		}
+		if resourceName == v1.ResourceMemory && m.recorder != nil {
+			m.recordContainerEvent(ctx, pod, cInfo.container, cInfo.kubeContainerID.ID, v1.EventTypeNormal, kubeletevents.WindowsMemoryLimitApplied,
+				"Updated Windows container %s memory limit from %d to %d bytes",
+				cInfo.container.Name, prevMemLimit, cInfo.desiredContainerResources.memoryLimit)
+		}
+	}
 	return nil
 }
 
