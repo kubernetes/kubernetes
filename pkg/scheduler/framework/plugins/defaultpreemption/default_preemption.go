@@ -593,8 +593,8 @@ func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.Cycle
 	}
 
 	type nodeVictimEval struct {
-		nodeInfo fwk.NodeInfo
-		victims  []fwk.PreemptionVictim
+		nodeInfo  fwk.NodeInfo
+		victimSet fwk.PreemptionVictimSet
 	}
 	rankedNodes := make([]framework.NodeWithRank, 0, len(nodes))
 	evals := make([]nodeVictimEval, 0, len(nodes))
@@ -608,19 +608,19 @@ func (pl *DefaultPreemption) RankNodes(ctx context.Context, cycleState fwk.Cycle
 			continue
 		}
 		evals = append(evals, nodeVictimEval{
-			nodeInfo: nodeInfo,
-			victims:  victims,
+			nodeInfo:  nodeInfo,
+			victimSet: preemptionState.VictimSet(victims),
 		})
 	}
 
 	preemptionManager := pl.fh.PreemptionManager()
 	slices.SortStableFunc(evals, func(a, b nodeVictimEval) int {
-		return preemptionManager.CompareVictimSets(ctx, a.victims, b.victims)
+		return preemptionManager.CompareVictimSets(ctx, a.victimSet, b.victimSet)
 	})
 
 	rank := 0
 	for i := range evals {
-		if i == 0 || preemptionManager.CompareVictimSets(ctx, evals[i-1].victims, evals[i].victims) != 0 {
+		if i == 0 || preemptionManager.CompareVictimSets(ctx, evals[i-1].victimSet, evals[i].victimSet) != 0 {
 			rank++
 		}
 		rankedNodes = append(rankedNodes, framework.NodeWithRank{
@@ -643,10 +643,13 @@ func (pl *DefaultPreemption) Reserve(ctx context.Context, state fwk.CycleState, 
 	}
 	if victims := pl.computeDeltaVictimsOnNode(nodeName, preemptionState); len(victims) > 0 {
 		state.Write(reserveStateKey, &reserveState{condemnedByPod: victims})
-		preemptionState.AddCondemned(victims)
 		// Condemning a victim changes the preemption cost, and with it the rank, of every node
 		// it has pods on. Only a change of other nodes than nodeName has to be reported.
-		if pl.rankInvalidator != nil && hasPodsOnOtherNodes(victims, nodeName) {
+
+		// If condemning victims on nodeName consumes a positive PDB disruption budget, other nodes
+		// sharing that PDB may now violate it, which raises their preemption cost, so invalidate ranks too.
+		consumedPositivePDBBudget := preemptionState.AddCondemned(victims)
+		if pl.rankInvalidator != nil && (hasPodsOnOtherNodes(victims, nodeName) || consumedPositivePDBBudget) {
 			pl.rankInvalidator.InvalidateNodeRanks()
 		}
 	}
