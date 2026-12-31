@@ -1339,6 +1339,23 @@ func TestFieldSelector(t *testing.T) {
 	}
 }
 
+func TestFieldSelectorWithPaths(t *testing.T) {
+	b := newDefaultBuilder().
+		FilenameParam(false, &FilenameOptions{Recursive: false, Filenames: []string{"../../artifacts/guestbook"}}).
+		FieldSelectorParam("metadata.name=redis-master").
+		NamespaceParam("test").DefaultNamespace().
+		Flatten()
+
+	// A field selector cannot filter objects read from files, so it must not be dropped silently.
+	err := b.Do().Err()
+	if err == nil {
+		t.Fatal("unexpected non-error")
+	}
+	if !strings.Contains(err.Error(), "cannot be used when a path is specified") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
 func TestFieldSelectorRequiresKnownTypes(t *testing.T) {
 	b := newDefaultBuilder().
 		FieldSelectorParam("a=b").

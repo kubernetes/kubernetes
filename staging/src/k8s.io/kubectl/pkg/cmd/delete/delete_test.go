@@ -304,6 +304,36 @@ func TestDeleteObject(t *testing.T) {
 	}
 }
 
+func TestDeleteFilenameWithFieldSelector(t *testing.T) {
+	deleteFlags := NewDeleteCommandFlags("")
+	deleteFlags.FieldSelector = ptr.To("metadata.name=other")
+
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+
+	tf.UnstructuredClient = &fake.RESTClient{
+		NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL)
+			return nil, fmt.Errorf("unexpected request")
+		}),
+	}
+
+	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+
+	deleteOptions, err := deleteFlags.ToOptions(nil, streams)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	deleteOptions.Filenames = []string{"../../../testdata/redis-master-controller.yaml"}
+
+	// The selector does not match the object in the file, so nothing may be deleted.
+	err = deleteOptions.Complete(tf, nil, fakecmd())
+	if err == nil || !strings.Contains(err.Error(), "cannot be used when a path is specified") {
+		t.Errorf("expected a field selector error, got: %v", err)
+	}
+}
+
 func TestPreviewResultEqualToResult(t *testing.T) {
 	deleteFlags := NewDeleteCommandFlags("")
 	deleteFlags.Interactive = ptr.To(true)
