@@ -667,6 +667,9 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 		return fmt.Errorf("start dra manager error: %w", err)
 	}
 
+	// Initialize topology manager
+	cm.topologyManager.Start()
+
 	// Initialize CPU manager
 	err := cm.cpuManager.Start(ctx, cpumanager.ActivePodsFunc(activePods), sourcesReady, podStatusProvider, runtimeService, containerMap.Clone())
 	if err != nil {

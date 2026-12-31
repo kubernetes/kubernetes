@@ -168,7 +168,8 @@ var _ = SIGDescribe("Topology Manager Metrics", framework.WithSerial(), feature.
 
 			idFn := makeCustomPairID("scope", "boundary")
 			matchAlignmentMetrics := gstruct.MatchKeys(gstruct.IgnoreExtras, gstruct.Keys{
-				"kubelet_container_aligned_compute_resources_count": gstruct.MatchAllElements(idFn, gstruct.Elements{
+				// the CPU manager reports its own alignment boundaries in the same metric
+				"kubelet_container_aligned_compute_resources_count": gstruct.MatchElements(idFn, gstruct.IgnoreExtras, gstruct.Elements{
 					"container::numa_node": timelessSample(0),
 					"pod::numa_node":       timelessSample(1),
 				}),

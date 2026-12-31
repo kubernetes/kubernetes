@@ -69,6 +69,9 @@ func NewFakeManagerWithPolicy(logger klog.Logger, policy Policy) Manager {
 	}
 }
 
+func (m *fakeManager) Start() {
+}
+
 func (m *fakeManager) GetAffinity(logger klog.Logger, podUID string, containerName string) TopologyHint {
 	logger.Info("GetAffinity", "podUID", podUID, "containerName", containerName)
 	if m.hint == nil {
