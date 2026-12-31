@@ -89,6 +89,7 @@ QUICK_PATTERNS+=(
   "verify-non-mutating-validation.sh"
   "verify-pkg-names.sh"
   "verify-readonly-packages.sh"
+  "verify-selector-docs.py"
   "verify-spelling.sh"
   "verify-staging-client-go.sh"
   "verify-staging-meta-files.sh"
