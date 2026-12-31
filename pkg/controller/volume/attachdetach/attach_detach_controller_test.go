@@ -32,7 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	storagev1listers "k8s.io/client-go/listers/storage/v1"
 	kcache "k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
+	klogtesting "k8s.io/klog/v2/ktesting"
 	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/volume/attachdetach/cache"
@@ -218,6 +222,115 @@ func BenchmarkPopulateActualStateOfWorld(b *testing.B) {
 		if err != nil {
 			b.Fatalf("Run failed with error. Expected: <no error> Actual: <%v>", err)
 		}
+	}
+}
+
+func TestLogsUnmanagedAttachNode(t *testing.T) {
+	const skipped = "Attach/detach controller does not manage volume attachment for this node"
+	const removed = "Controller-managed attach/detach annotation was removed from node"
+	logField := func(entry klogtesting.LogEntry, key string) (any, bool) {
+		for i := 0; i+1 < len(entry.ParameterKVList); i += 2 {
+			if entry.ParameterKVList[i] == key {
+				return entry.ParameterKVList[i+1], true
+			}
+		}
+		return nil, false
+	}
+	for _, tc := range []struct {
+		name        string
+		event       string
+		want        string
+		wantManaged bool
+	}{
+		{name: "startup snapshot followed by initial add", event: "startup", want: skipped},
+		{name: "later add", event: "add", want: skipped},
+		{name: "later add included in startup snapshot", event: "overlap", want: skipped},
+		{name: "later annotated add", event: "managed"},
+		{name: "ordinary update", event: "update"},
+		{name: "annotation removed from managed node", event: "remove", want: removed, wantManaged: true},
+		{name: "annotation removed from unmanaged node", event: "remove", want: removed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := klogtesting.NewLogger(t, klogtesting.NewConfig(klogtesting.BufferLogs(true), klogtesting.Verbosity(2)))
+			node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+			indexer := kcache.NewIndexer(kcache.MetaNamespaceKeyFunc, kcache.Indexers{})
+			if err := indexer.Add(node); err != nil {
+				t.Fatal(err)
+			}
+			adc := &attachDetachController{
+				desiredStateOfWorld:    cache.NewDesiredStateOfWorld(nil),
+				actualStateOfWorld:     cache.NewActualStateOfWorld(nil),
+				nodeLister:             corelisters.NewNodeLister(indexer),
+				volumeAttachmentLister: storagev1listers.NewVolumeAttachmentLister(kcache.NewIndexer(kcache.MetaNamespaceKeyFunc, kcache.Indexers{})),
+			}
+			switch tc.event {
+			case "startup", "overlap":
+				// The startup snapshot reads the current lister, not just the
+				// initial informer list. It can include nodes added later.
+				if tc.event == "overlap" {
+					adc.nodeAdd(logger, node)
+				}
+				if err := adc.populateActualStateOfWorld(logger); err != nil {
+					t.Fatal(err)
+				}
+				if tc.event == "startup" {
+					adc.nodeAdd(logger, node)
+				}
+			case "add":
+				adc.nodeAdd(logger, node)
+			case "managed":
+				node.Annotations = map[string]string{util.ControllerManagedAttachAnnotation: "true"}
+				adc.nodeAdd(logger, node)
+			case "update":
+				adc.nodeUpdate(logger, node.DeepCopy(), node)
+			case "remove":
+				old := node.DeepCopy()
+				old.Annotations = map[string]string{util.ControllerManagedAttachAnnotation: "true"}
+				if tc.wantManaged {
+					adc.nodeAdd(logger, old)
+				}
+				adc.nodeUpdate(logger, old, node)
+				adc.nodeUpdate(logger, node.DeepCopy(), node) // Normal updates do not repeat the notice.
+				if got := adc.desiredStateOfWorld.NodeExists(types.NodeName(node.Name)); got != tc.wantManaged {
+					t.Fatalf("attachment ownership: got %t, want %t", got, tc.wantManaged)
+				}
+			default:
+				t.Fatalf("unknown event %q", tc.event)
+			}
+			var logs []klogtesting.LogEntry
+			for _, entry := range logger.GetSink().(ktesting.Underlier).GetBuffer().Data() {
+				_, hasMissingAnnotation := logField(entry, "missingAnnotation")
+				if entry.Message == skipped || entry.Message == removed || hasMissingAnnotation {
+					logs = append(logs, entry)
+				}
+			}
+			if tc.want == "" {
+				if len(logs) != 0 {
+					t.Fatalf("got %d diagnostic logs, want none: %v", len(logs), logs)
+				}
+				return
+			}
+			if len(logs) != 1 {
+				t.Fatalf("got %d diagnostic logs, want 1: %v", len(logs), logs)
+			}
+			entry := logs[0]
+			if entry.Message != tc.want || entry.Verbosity != 2 {
+				t.Errorf("log: got V(%d) %q, want V(2) %q", entry.Verbosity, entry.Message, tc.want)
+			}
+			checkField := func(key string, want any) {
+				t.Helper()
+				if got, ok := logField(entry, key); !ok || got != want {
+					t.Errorf("log field %q: got %#v (present: %t), want %#v", key, got, ok, want)
+				}
+			}
+			checkField("node", klog.KObj(node))
+			if tc.want == removed {
+				checkField("annotation", util.ControllerManagedAttachAnnotation)
+				checkField("controllerManagesNode", tc.wantManaged)
+			} else {
+				checkField("missingAnnotation", util.ControllerManagedAttachAnnotation)
+			}
+		})
 	}
 }
 

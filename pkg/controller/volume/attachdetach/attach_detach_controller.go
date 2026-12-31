@@ -571,6 +571,11 @@ func (adc *attachDetachController) nodeAdd(logger klog.Logger, obj interface{}) 
 	}
 	nodeName := types.NodeName(node.Name)
 	adc.nodeUpdate(logger, nil, obj)
+	// Log from the add handler only: startup's node lister can include new nodes.
+	if logger.V(2).Enabled() && !adc.desiredStateOfWorld.NodeExists(nodeName) {
+		logger.V(2).Info("Attach/detach controller does not manage volume attachment for this node",
+			"node", klog.KObj(node), "missingAnnotation", volumeutil.ControllerManagedAttachAnnotation)
+	}
 	// kubernetes/kubernetes/issues/37586
 	// This is to workaround the case when a node add causes to wipe out
 	// the attached volumes field. This function ensures that we sync with
@@ -587,6 +592,18 @@ func (adc *attachDetachController) nodeUpdate(logger klog.Logger, oldObj, newObj
 
 	nodeName := types.NodeName(node.Name)
 	adc.addNodeToDswp(node, nodeName)
+	if logger.V(2).Enabled() {
+		oldNode, _ := oldObj.(*v1.Node)
+		if oldNode != nil {
+			_, previouslyAnnotated := oldNode.Annotations[volumeutil.ControllerManagedAttachAnnotation]
+			_, annotated := node.Annotations[volumeutil.ControllerManagedAttachAnnotation]
+			if previouslyAnnotated && !annotated {
+				logger.V(2).Info("Controller-managed attach/detach annotation was removed from node",
+					"node", klog.KObj(node), "annotation", volumeutil.ControllerManagedAttachAnnotation,
+					"controllerManagesNode", adc.desiredStateOfWorld.NodeExists(nodeName))
+			}
+		}
+	}
 	adc.processVolumesInUse(logger, nodeName, node.Status.VolumesInUse)
 }
 
