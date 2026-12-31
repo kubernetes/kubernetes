@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -47,6 +48,7 @@ import (
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/utils/cpuset"
 	"k8s.io/utils/ptr"
@@ -1545,6 +1547,67 @@ func TestGenerateLinuxContainerConfigNamespaces(t *testing.T) {
 			assert.NoError(t, err)
 			if !proto.Equal(tc.want, got.SecurityContext.NamespaceOptions) {
 				t.Errorf("%v: want %q, got %q", t.Name(), tc.want, got.SecurityContext.NamespaceOptions)
+			}
+		})
+	}
+}
+
+func TestApplyPlatformSpecificContainerConfigUserNamespaceMounts(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.runtimeHelper.(*containertest.FakeRuntimeHelper).RuntimeHandlers = map[string]kubecontainer.RuntimeHandler{
+		"": {SupportsUserNamespaces: true},
+	}
+
+	dir := t.TempDir()
+	regularFile := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(regularFile, nil, 0o644))
+	linkToDevice := filepath.Join(dir, "null")
+	require.NoError(t, os.Symlink("/dev/null", linkToDevice))
+	missing := filepath.Join(dir, "missing")
+
+	mounts := func() []*runtimeapi.Mount {
+		return []*runtimeapi.Mount{
+			{ContainerPath: "/dir", HostPath: dir},
+			{ContainerPath: "/file", HostPath: regularFile},
+			{ContainerPath: "/dev-null", HostPath: "/dev/null"},
+			{ContainerPath: "/link-to-dev-null", HostPath: linkToDevice},
+			{ContainerPath: "/missing", HostPath: missing},
+		}
+	}
+	mapped := map[string]bool{"/dir": true, "/file": true, "/dev-null": false, "/link-to-dev-null": false, "/missing": true}
+
+	for _, tc := range []struct {
+		name      string
+		hostUsers *bool
+		wantMaps  bool
+	}{
+		{name: "hostUsers unset", hostUsers: nil, wantMaps: false},
+		{name: "hostUsers true", hostUsers: ptr.To(true), wantMaps: false},
+		{name: "hostUsers false", hostUsers: ptr.To(false), wantMaps: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "12345678", Name: "foo", Namespace: "new"},
+				Spec: v1.PodSpec{
+					HostUsers:  tc.hostUsers,
+					Containers: []v1.Container{{Name: "test"}},
+				},
+			}
+			config := &runtimeapi.ContainerConfig{Mounts: mounts()}
+			require.NoError(t, m.applyPlatformSpecificContainerConfig(tCtx, config, &pod.Spec.Containers[0], pod, nil, "", nil))
+
+			userns := config.Linux.SecurityContext.NamespaceOptions.UsernsOptions
+			for _, mount := range config.Mounts {
+				if !tc.wantMaps || !mapped[mount.ContainerPath] {
+					assert.Empty(t, mount.UidMappings, "UID mappings of %s", mount.ContainerPath)
+					assert.Empty(t, mount.GidMappings, "GID mappings of %s", mount.ContainerPath)
+					continue
+				}
+				require.NotNil(t, userns)
+				assert.Equal(t, userns.Uids, mount.UidMappings, "UID mappings of %s", mount.ContainerPath)
+				assert.Equal(t, userns.Gids, mount.GidMappings, "GID mappings of %s", mount.ContainerPath)
 			}
 		})
 	}

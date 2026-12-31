@@ -66,14 +66,28 @@ func (m *kubeGenericRuntimeManager) applyPlatformSpecificContainerConfig(ctx con
 	config.Linux = cl
 
 	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.UserNamespacesSupport) {
-		if cl.SecurityContext.NamespaceOptions.UsernsOptions != nil {
+		if userns := cl.SecurityContext.NamespaceOptions.UsernsOptions; userns != nil {
+			logger := klog.FromContext(ctx)
 			for _, mount := range config.Mounts {
-				mount.UidMappings = cl.SecurityContext.NamespaceOptions.UsernsOptions.Uids
-				mount.GidMappings = cl.SecurityContext.NamespaceOptions.UsernsOptions.Gids
+				// devtmpfs does not support ID-mapped mounts, so a mapped device node keeps the container from
+				// starting. Device plugins return such mounts from Allocate, where the pod cannot opt out.
+				if isDeviceNode(mount.HostPath) {
+					logger.V(4).Info("Not ID-mapping a mount of a device node", "pod", klog.KObj(pod), "containerName", container.Name, "hostPath", mount.HostPath, "containerPath", mount.ContainerPath)
+					continue
+				}
+				mount.UidMappings = userns.Uids
+				mount.GidMappings = userns.Gids
 			}
 		}
 	}
 	return nil
+}
+
+// isDeviceNode reports whether path is a character or a block device. Symbolic links are followed, as they are
+// when the path is bind-mounted.
+func isDeviceNode(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode()&os.ModeDevice != 0
 }
 
 // generateLinuxContainerConfig generates linux container config for kubelet runtime v1.
