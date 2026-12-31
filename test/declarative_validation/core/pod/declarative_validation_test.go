@@ -107,6 +107,27 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "activeDeadlineSeconds"), int64(2147483648), "").WithOrigin("maximum").MarkAlpha(),
 				},
 			},
+			"preemptionPolicy nil": {
+				input: func() *api.Pod {
+					p := podtest.MakePod("foo")
+					p.Spec.PreemptionPolicy = nil
+					return p
+				}(),
+			},
+			"preemptionPolicy PreemptLowerPriority": {
+				input: func() *api.Pod {
+					p := podtest.MakePod("foo")
+					p.Spec.PreemptionPolicy = new(api.PreemptLowerPriority)
+					return p
+				}(),
+			},
+			"preemptionPolicy Never": {
+				input: func() *api.Pod {
+					p := podtest.MakePod("foo")
+					p.Spec.PreemptionPolicy = new(api.PreemptNever)
+					return p
+				}(),
+			},
 		}
 
 		for _, tc := range InvalidPodSpecTestcases(field.NewPath("spec")) {

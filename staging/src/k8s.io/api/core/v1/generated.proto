@@ -4965,6 +4965,7 @@ message PodSpec {
   // this field. The admission controller populates this field from PriorityClassName.
   // Defaults to PreemptLowerPriority if unset.
   // +optional
+  // +k8s:alpha(since: "1.38")=+k8s:optional
   optional string preemptionPolicy = 31;
 
   // overhead represents the resource overhead associated with running a pod for a given RuntimeClass.

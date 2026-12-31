@@ -4342,8 +4342,6 @@ func ValidatePreemptionPolicy(preemptionPolicy *core.PreemptionPolicy, fldPath *
 	allErrors := field.ErrorList{}
 	switch *preemptionPolicy {
 	case core.PreemptLowerPriority, core.PreemptNever:
-	case "":
-		allErrors = append(allErrors, field.Required(fldPath, ""))
 	default:
 		validValues := []core.PreemptionPolicy{core.PreemptLowerPriority, core.PreemptNever}
 		allErrors = append(allErrors, field.NotSupported(fldPath, preemptionPolicy, validValues))
@@ -4952,7 +4950,7 @@ func ValidatePodSpec(spec *core.PodSpec, podMeta *metav1.ObjectMeta, fldPath *fi
 	}
 
 	if spec.PreemptionPolicy != nil {
-		allErrs = append(allErrs, ValidatePreemptionPolicy(spec.PreemptionPolicy, fldPath.Child("preemptionPolicy"))...)
+		allErrs = append(allErrs, ValidatePreemptionPolicy(spec.PreemptionPolicy, fldPath.Child("preemptionPolicy")).MarkCoveredByDeclarative()...)
 	}
 
 	if spec.Overhead != nil {
