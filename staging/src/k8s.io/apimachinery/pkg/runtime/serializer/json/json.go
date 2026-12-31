@@ -270,6 +270,20 @@ func (s *Serializer) IsStrict() bool {
 func (s *Serializer) unmarshal(into runtime.Object, data, originalData []byte) (strictErrs []error, err error) {
 	// If the deserializer is non-strict, return here.
 	if !s.options.Strict {
+		// Unstructured is a custom unmarshaler that parses the data again, so
+		// unmarshal directly into the object. Lists still need their unmarshaler,
+		// which infers the kind of the items.
+		if u, isUnstructured := into.(runtime.Unstructured); isUnstructured && !u.IsList() {
+			m := map[string]interface{}{}
+			if err := kjson.UnmarshalCaseSensitivePreserveInts(data, &m); err != nil {
+				return nil, err
+			}
+			u.SetUnstructuredContent(m)
+			if len(u.GetObjectKind().GroupVersionKind().Kind) == 0 {
+				return nil, runtime.NewMissingKindErr(string(data))
+			}
+			return nil, nil
+		}
 		if err := kjson.UnmarshalCaseSensitivePreserveInts(data, into); err != nil {
 			return nil, err
 		}
