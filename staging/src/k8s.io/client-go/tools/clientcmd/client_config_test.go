@@ -284,6 +284,25 @@ func createCAValidTestConfig() *clientcmdapi.Config {
 	return config
 }
 
+func TestServiceAccountFilePath(t *testing.T) {
+	testCases := []struct {
+		goos     string
+		filename string
+		want     string
+	}{
+		{goos: "linux", filename: "namespace", want: "/var/run/secrets/kubernetes.io/serviceaccount/namespace"},
+		{goos: "darwin", filename: "namespace", want: "/var/run/secrets/kubernetes.io/serviceaccount/namespace"},
+		{goos: "windows", filename: "namespace", want: "c:/var/run/secrets/kubernetes.io/serviceaccount/namespace"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.goos, func(t *testing.T) {
+			if got := serviceAccountFilePath(tc.goos, tc.filename); got != tc.want {
+				t.Errorf("serviceAccountFilePath(%q, %q) = %q, want %q", tc.goos, tc.filename, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDisableCompression(t *testing.T) {
 	config := createValidTestConfig()
 	clientBuilder := NewNonInteractiveClientConfig(*config, "clean", &ConfigOverrides{
