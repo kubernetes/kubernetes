@@ -115,6 +115,9 @@ func (s *btreeStore) rangePrefix(prefix, continueKey string) iter.Seq2[*Element,
 }
 
 func (s *btreeStore) countPrefix(prefix, continueKey string) (count int) {
+	if prefix == "" && continueKey == "" {
+		return s.tree.Len()
+	}
 	if continueKey == "" {
 		continueKey = prefix
 	}

@@ -347,16 +347,19 @@ func (c *watchCache) waitUntilFreshAndListNonRecursive(ctx context.Context, key 
 	return listResp{ResourceVersion: readResourceVersion, Range: store.SingleElementRange(elem)}, "", nil
 }
 
-// WaitUntilFreshAndList returns list of pointers to `storeElement` objects along
-// with their ResourceVersion and the name of the index, if any, that was used.
+// WaitUntilFreshAndGetKeys returns all keys from a snapshot at least as fresh as resourceVersion.
 func (w *watchCache) WaitUntilFreshAndGetKeys(ctx context.Context, resourceVersion uint64) ([]string, error) {
 	span := tracing.SpanFromContext(ctx)
 	snap, _, err := w.waitAndGetLatestSnapshot(ctx, false, resourceVersion, nil)
 	if err != nil {
 		return nil, err
 	}
+	r := snap.RangePrefix("", "")
 	var keys []string
-	for elem, err := range snap.RangePrefix("", "").All() {
+	if n := r.Count(); n > 0 {
+		keys = make([]string, 0, n)
+	}
+	for elem, err := range r.All() {
 		if err != nil {
 			return nil, err
 		}

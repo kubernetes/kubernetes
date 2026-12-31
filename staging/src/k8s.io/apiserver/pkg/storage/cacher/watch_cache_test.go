@@ -1530,6 +1530,20 @@ func testEventsAfterLocked(t *testing.T, capacity int, eventRVs []uint64, afterR
 	require.Equal(t, expectedRVs, gotRVs)
 }
 
+func TestWaitUntilFreshAndGetKeys(t *testing.T) {
+	wc := newTestWatchCache(2, DefaultEventFreshDuration, &cache.Indexers{})
+	defer wc.Stop()
+
+	keys, err := wc.WaitUntilFreshAndGetKeys(t.Context(), 0)
+	require.NoError(t, err)
+	require.Nil(t, keys)
+
+	require.NoError(t, wc.Replace([]interface{}{makeTestPod("b", 1), makeTestPod("a", 2)}, "2"))
+	keys, err = wc.WaitUntilFreshAndGetKeys(t.Context(), 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"/prefix/ns/a", "/prefix/ns/b"}, keys)
+}
+
 func BenchmarkWaitUntilFreshAndGetKeys(b *testing.B) {
 	for _, size := range []int{1_000, 100_000, 1_000_000} {
 		b.Run(fmt.Sprintf("keys=%d", size), func(b *testing.B) {
