@@ -25,6 +25,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -237,6 +238,41 @@ func warningsForPodSpecAndMeta(fieldPath *field.Path, podSpec *api.PodSpec, meta
 	}
 
 	pods.VisitContainersWithPath(podSpec, fieldPath.Child("spec"), func(c *api.Container, p *field.Path) bool {
+		for _, probe := range []struct {
+			name  string
+			value *api.Probe
+		}{
+			{"livenessProbe", c.LivenessProbe},
+			{"readinessProbe", c.ReadinessProbe},
+			{"startupProbe", c.StartupProbe},
+		} {
+			if probe.value == nil {
+				continue
+			}
+			var port intstr.IntOrString
+			var action string
+			switch {
+			case probe.value.HTTPGet != nil:
+				port, action = probe.value.HTTPGet.Port, "httpGet"
+			case probe.value.TCPSocket != nil:
+				port, action = probe.value.TCPSocket.Port, "tcpSocket"
+			default:
+				continue
+			}
+			if port.Type != intstr.String {
+				continue
+			}
+			for _, declared := range c.Ports {
+				if declared.Name != port.StrVal {
+					continue
+				}
+				if declared.Protocol != "" && declared.Protocol != api.ProtocolTCP {
+					warnings = append(warnings, fmt.Sprintf("%s: named port %q uses %s, but this probe connects over TCP", p.Child(probe.name, action, "port"), port.StrVal, declared.Protocol))
+				}
+				break
+			}
+		}
+
 		// use of container seccomp annotation without accompanying field
 		if c.SecurityContext == nil || c.SecurityContext.SeccompProfile == nil {
 			if _, exists := meta.Annotations[api.SeccompContainerAnnotationKeyPrefix+c.Name]; exists {

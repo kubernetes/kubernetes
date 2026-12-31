@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
@@ -2143,6 +2144,32 @@ func TestCheckForOverLap(t *testing.T) {
 			}
 			if tc.found && !reflect.DeepEqual(result, tc.expected) {
 				t.Errorf("expected %q, got %q", tc.expected, result)
+			}
+		})
+	}
+}
+
+func TestWarningsForProbePortProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		protocol    api.Protocol
+		port        intstr.IntOrString
+		wantWarning bool
+	}{
+		{"udp named port", api.ProtocolUDP, intstr.FromString("health"), true},
+		{"tcp named port", api.ProtocolTCP, intstr.FromString("health"), false},
+		{"default protocol", "", intstr.FromString("health"), false},
+		{"numeric port", api.ProtocolUDP, intstr.FromInt32(8080), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &api.Pod{Spec: api.PodSpec{Containers: []api.Container{{
+				Name:           "app",
+				Ports:          []api.ContainerPort{{Name: "health", ContainerPort: 8080, Protocol: tc.protocol}},
+				ReadinessProbe: &api.Probe{ProbeHandler: api.ProbeHandler{HTTPGet: &api.HTTPGetAction{Port: tc.port}}},
+			}}}}
+			warnings := GetWarningsForPod(context.Background(), pod, nil)
+			if got := len(warnings) != 0; got != tc.wantWarning {
+				t.Errorf("warnings = %v, want warning %t", warnings, tc.wantWarning)
 			}
 		})
 	}
