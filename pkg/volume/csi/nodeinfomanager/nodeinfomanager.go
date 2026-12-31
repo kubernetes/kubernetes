@@ -61,9 +61,9 @@ var (
 	}
 )
 
-// nodeInfoManager contains necessary common dependencies to update node info on both
+// NodeInfoManager contains necessary common dependencies to update node info on both
 // the Node and CSINode objects.
-type nodeInfoManager struct {
+type NodeInfoManager struct {
 	nodeName        types.NodeName
 	nodeID          types.UID
 	volumeHost      volume.VolumeHost
@@ -75,43 +75,12 @@ type nodeInfoManager struct {
 // If no updates is needed, the function must return the same Node object as the input.
 type nodeUpdateFunc func(*v1.Node) (newNode *v1.Node, updated bool, err error)
 
-// Interface implements an interface for managing labels of a node
-type Interface interface {
-	CreateCSINode() (*storagev1.CSINode, error)
-
-	// Updates or Creates the CSINode object with annotations for CSI Migration
-	InitializeCSINodeWithAnnotation() error
-
-	// Record in the cluster the given node information from the CSI driver with the given name.
-	// Concurrent calls to InstallCSIDriver() is allowed, but they should not be intertwined with calls
-	// to other methods in this interface.
-	InstallCSIDriver(driverName string, driverNodeID string, maxVolumeLimit int64, topology map[string]string) error
-
-	// Record in the cluster the node ID of the CSI driver with the given name, whose topology and
-	// volume attachment limit are reported by the CSI controller.
-	InstallCSIDriverRegistration(ctx context.Context, driverName string, driverNodeID string) error
-
-	// UpdateCSIDriver updates CSIDrivers field in the CSINode object, unless the driver is in
-	// DriverRegistrations field in the CSINode object.
-	UpdateCSIDriver(driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error
-
-	// Remove in the cluster node information from the CSI driver with the given name.
-	// Concurrent calls to UninstallCSIDriver() is allowed, but they should not be intertwined with calls
-	// to other methods in this interface.
-	UninstallCSIDriver(driverName string) error
-
-	// UpdateCSINodeStorageHealth updates CSINode.Status.StorageHealth for the given
-	// driver with the provided conditions. Other drivers' entries are preserved.
-	// No-ops if the condition identity set for this driver is unchanged.
-	UpdateCSINodeStorageHealth(ctx context.Context, driverName string, conditions []storagev1.StorageHealthCondition) error
-}
-
-// NewNodeInfoManager initializes nodeInfoManager
+// NewNodeInfoManager initializes NodeInfoManager
 func NewNodeInfoManager(
 	nodeName types.NodeName,
 	volumeHost volume.VolumeHost,
-	migratedPlugins map[string](func() bool)) Interface {
-	return &nodeInfoManager{
+	migratedPlugins map[string](func() bool)) *NodeInfoManager {
+	return &NodeInfoManager{
 		nodeName:        nodeName,
 		volumeHost:      volumeHost,
 		migratedPlugins: migratedPlugins,
@@ -123,7 +92,8 @@ func NewNodeInfoManager(
 // If the CSINode object doesn't yet exist, it will be created.
 // If multiple calls to InstallCSIDriver() are made in parallel, some calls might receive Node or
 // CSINode update conflicts, which causes the function to retry the corresponding update.
-func (nim *nodeInfoManager) InstallCSIDriver(driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error {
+// Concurrent calls are allowed, but they must not be intertwined with calls to other methods.
+func (nim *NodeInfoManager) InstallCSIDriver(ctx context.Context, driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error {
 	if driverNodeID == "" {
 		return fmt.Errorf("error adding CSI driver node info: driverNodeID must not be empty")
 	}
@@ -133,12 +103,12 @@ func (nim *nodeInfoManager) InstallCSIDriver(driverName string, driverNodeID str
 		updateTopologyLabels(topology),
 	}
 
-	err := nim.updateNode(nodeUpdateFuncs...)
+	err := nim.updateNode(ctx, nodeUpdateFuncs...)
 	if err != nil {
 		return fmt.Errorf("error updating Node object with CSI driver node info: %v", err)
 	}
 
-	err = nim.updateCSINode(driverName, driverNodeID, maxAttachLimit, topology, true /* registering */)
+	err = nim.updateCSINode(ctx, driverName, driverNodeID, maxAttachLimit, topology, true /* registering */)
 	if err != nil {
 		return fmt.Errorf("error updating CSINode object with CSI driver node info: %v", err)
 	}
@@ -150,7 +120,7 @@ func (nim *nodeInfoManager) InstallCSIDriver(driverName string, driverNodeID str
 // field in the CSINode object. It keeps the CSIDrivers field and doesn't update the Node object.
 // If the CSINode object doesn't yet exist, it will be created. It returns an error if the API
 // server drops the field.
-func (nim *nodeInfoManager) InstallCSIDriverRegistration(ctx context.Context, driverName string, driverNodeID string) error {
+func (nim *NodeInfoManager) InstallCSIDriverRegistration(ctx context.Context, driverName string, driverNodeID string) error {
 	if driverNodeID == "" {
 		return fmt.Errorf("error adding CSI driver registration: driverNodeID must not be empty")
 	}
@@ -162,24 +132,13 @@ func (nim *nodeInfoManager) InstallCSIDriverRegistration(ctx context.Context, dr
 
 	registration := storagev1.CSINodeDriverRegistration{Name: driverName, NodeID: driverNodeID}
 	var nodeInfo *storagev1.CSINode
-	var updateErrs []error
-	err := wait.ExponentialBackoffWithContext(ctx, updateBackoff, func(ctx context.Context) (bool, error) {
+	err := retry(ctx, func(ctx context.Context) error {
 		var err error
 		nodeInfo, err = nim.tryInstallCSIDriverRegistration(ctx, csiKubeClient, registration)
-		if errors.IsInvalid(err) {
-			return false, err
-		}
-		if err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
+		return err
 	})
-	if errors.IsInvalid(err) {
-		return fmt.Errorf("error updating CSINode object with CSI driver registration: %w", err)
-	}
 	if err != nil {
-		return fmt.Errorf("error updating CSINode object with CSI driver registration: %w; caused by: %w", err, utilerrors.NewAggregate(updateErrs))
+		return fmt.Errorf("error updating CSINode object with CSI driver registration: %w", err)
 	}
 
 	if !slices.Contains(nodeInfo.Spec.DriverRegistrations, registration) {
@@ -188,7 +147,7 @@ func (nim *nodeInfoManager) InstallCSIDriverRegistration(ctx context.Context, dr
 	return nil
 }
 
-func (nim *nodeInfoManager) tryInstallCSIDriverRegistration(
+func (nim *NodeInfoManager) tryInstallCSIDriverRegistration(
 	ctx context.Context,
 	csiKubeClient clientset.Interface,
 	registration storagev1.CSINodeDriverRegistration) (*storagev1.CSINode, error) {
@@ -206,13 +165,13 @@ func (nim *nodeInfoManager) tryInstallCSIDriverRegistration(
 
 	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
-		nodeInfo, err = nim.CreateCSINode()
+		nodeInfo, err = nim.CreateCSINode(ctx)
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	if err = nim.ensureNodeOwnsCSINode(csiKubeClient, nodeInfo); err != nil {
+	if err = nim.ensureNodeOwnsCSINode(ctx, csiKubeClient, nodeInfo); err != nil {
 		return nil, err
 	}
 
@@ -234,8 +193,8 @@ func (nim *nodeInfoManager) tryInstallCSIDriverRegistration(
 
 // UpdateCSIDriver updates CSIDrivers field in the CSINode object, unless the driver is in
 // DriverRegistrations field in the CSINode object.
-func (nim *nodeInfoManager) UpdateCSIDriver(driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error {
-	err := nim.updateCSINode(driverName, driverNodeID, maxAttachLimit, topology, false /* registering */)
+func (nim *NodeInfoManager) UpdateCSIDriver(ctx context.Context, driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error {
+	err := nim.updateCSINode(ctx, driverName, driverNodeID, maxAttachLimit, topology, false /* registering */)
 	if err != nil {
 		return fmt.Errorf("error updating CSINode object with CSI driver node info: %w", err)
 	}
@@ -246,13 +205,14 @@ func (nim *nodeInfoManager) UpdateCSIDriver(driverName string, driverNodeID stri
 // DriverRegistrations fields from the CSINode object.
 // If multiple calls to UninstallCSIDriver() are made in parallel, some calls might receive Node or
 // CSINode update conflicts, which causes the function to retry the corresponding update.
-func (nim *nodeInfoManager) UninstallCSIDriver(driverName string) error {
-	err := nim.uninstallDriverFromCSINode(driverName)
+// Concurrent calls are allowed, but they must not be intertwined with calls to other methods.
+func (nim *NodeInfoManager) UninstallCSIDriver(ctx context.Context, driverName string) error {
+	err := nim.uninstallDriverFromCSINode(ctx, driverName)
 	if err != nil {
 		return fmt.Errorf("error uninstalling CSI driver from CSINode object %v", err)
 	}
 
-	err = nim.updateNode(
+	err = nim.updateNode(ctx,
 		removeNodeIDFromNode(driverName),
 	)
 	if err != nil {
@@ -261,19 +221,38 @@ func (nim *nodeInfoManager) UninstallCSIDriver(driverName string) error {
 	return nil
 }
 
-func (nim *nodeInfoManager) updateNode(updateFuncs ...nodeUpdateFunc) error {
-	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if err := nim.tryUpdateNode(updateFuncs...); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating node: %v; caused by: %v", err, utilerrors.NewAggregate(updateErrs))
+func (nim *NodeInfoManager) updateNode(ctx context.Context, updateFuncs ...nodeUpdateFunc) error {
+	if err := retry(ctx, func(ctx context.Context) error {
+		return nim.tryUpdateNode(ctx, updateFuncs...)
+	}); err != nil {
+		return fmt.Errorf("error updating node: %w", err)
 	}
 	return nil
+}
+
+// retry calls fn until it succeeds, ctx is done, or updateBackoff runs out.
+// Errors of the failed attempts are appended to the returned one, unless an attempt was rejected as
+// invalid: retrying that cannot help, so it is returned alone.
+func retry(ctx context.Context, fn func(context.Context) error) error {
+	var errs []error
+	err := wait.ExponentialBackoffWithContext(ctx, updateBackoff, func(ctx context.Context) (bool, error) {
+		err := fn(ctx)
+		if err == nil {
+			return true, nil
+		}
+		if errors.IsInvalid(err) {
+			return false, err
+		}
+		errs = append(errs, err)
+		return false, nil
+	})
+	if err == nil {
+		return nil
+	}
+	if errors.IsInvalid(err) || len(errs) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w; caused by: %w", err, utilerrors.NewAggregate(errs))
 }
 
 // updateNode repeatedly attempts to update the corresponding node object
@@ -281,7 +260,7 @@ func (nim *nodeInfoManager) updateNode(updateFuncs ...nodeUpdateFunc) error {
 // Because updateFuncs are applied sequentially, later updateFuncs should take into account
 // the effects of previous updateFuncs to avoid potential conflicts. For example, if multiple
 // functions update the same field, updates in the last function are persisted.
-func (nim *nodeInfoManager) tryUpdateNode(updateFuncs ...nodeUpdateFunc) error {
+func (nim *NodeInfoManager) tryUpdateNode(ctx context.Context, updateFuncs ...nodeUpdateFunc) error {
 	nim.lock.Lock()
 	defer nim.lock.Unlock()
 
@@ -294,7 +273,7 @@ func (nim *nodeInfoManager) tryUpdateNode(updateFuncs ...nodeUpdateFunc) error {
 	}
 
 	nodeClient := kubeClient.CoreV1().Nodes()
-	originalNode, err := nodeClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	originalNode, err := nodeClient.Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -460,7 +439,8 @@ func updateTopologyLabels(topology map[string]string) nodeUpdateFunc {
 	}
 }
 
-func (nim *nodeInfoManager) updateCSINode(
+func (nim *NodeInfoManager) updateCSINode(
+	ctx context.Context,
 	driverName string,
 	driverNodeID string,
 	maxAttachLimit int64,
@@ -472,21 +452,16 @@ func (nim *nodeInfoManager) updateCSINode(
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if err := nim.tryUpdateCSINode(csiKubeClient, driverName, driverNodeID, maxAttachLimit, topology, registering); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating CSINode: %v; caused by: %v", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(ctx, func(ctx context.Context) error {
+		return nim.tryUpdateCSINode(ctx, csiKubeClient, driverName, driverNodeID, maxAttachLimit, topology, registering)
+	}); err != nil {
+		return fmt.Errorf("error updating CSINode: %w", err)
 	}
 	return nil
 }
 
-func (nim *nodeInfoManager) tryUpdateCSINode(
+func (nim *NodeInfoManager) tryUpdateCSINode(
+	ctx context.Context,
 	csiKubeClient clientset.Interface,
 	driverName string,
 	driverNodeID string,
@@ -497,16 +472,21 @@ func (nim *nodeInfoManager) tryUpdateCSINode(
 	nim.lock.Lock()
 	defer nim.lock.Unlock()
 
-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
-		nodeInfo, err = nim.CreateCSINode()
+		nodeInfo, err = nim.CreateCSINode(ctx)
 	}
 	if err != nil {
 		return err
 	}
 
-	if err = nim.ensureNodeOwnsCSINode(csiKubeClient, nodeInfo); err != nil {
+	if err = nim.ensureNodeOwnsCSINode(ctx, csiKubeClient, nodeInfo); err != nil {
 		return err
+	}
+
+	if !registering && !installed(nodeInfo, driverName) {
+		// Update landed after the driver is uninstalled, don't add it back.
+		return nil
 	}
 
 	registrations, hasRegistration := withoutDriverRegistration(nodeInfo.Spec.DriverRegistrations, driverName)
@@ -518,66 +498,65 @@ func (nim *nodeInfoManager) tryUpdateCSINode(
 		// The driver switched from the controller-side flow to NodeGetInfo.
 		nodeInfo.Spec.DriverRegistrations = registrations
 	}
-	return nim.installDriverToCSINode(nodeInfo, driverName, driverNodeID, maxAttachLimit, topology, hasRegistration)
+	return nim.installDriverToCSINode(ctx, nodeInfo, driverName, driverNodeID, maxAttachLimit, topology, hasRegistration)
 }
 
-func (nim *nodeInfoManager) InitializeCSINodeWithAnnotation() error {
+func (nim *NodeInfoManager) InitializeCSINodeWithAnnotation() error {
 	csiKubeClient := nim.volumeHost.GetKubeClient()
 	if csiKubeClient == nil {
 		return goerrors.New("error getting CSI client")
 	}
 
-	var lastErr error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if lastErr = nim.tryInitializeCSINodeWithAnnotation(csiKubeClient); lastErr != nil {
-			klog.V(2).Infof("Failed to publish CSINode: %v", lastErr)
-			return false, nil
+	err := retry(context.TODO(), func(ctx context.Context) error {
+		err := nim.tryInitializeCSINodeWithAnnotation(ctx, csiKubeClient)
+		if err != nil {
+			klog.V(2).Infof("Failed to publish CSINode: %v", err)
 		}
-		return true, nil
+		return err
 	})
 	if err != nil {
-		return fmt.Errorf("error updating CSINode annotation: %v; caused by: %v", err, lastErr)
+		return fmt.Errorf("error updating CSINode annotation: %w", err)
 	}
 
 	return nil
 }
 
-func (nim *nodeInfoManager) tryInitializeCSINodeWithAnnotation(csiKubeClient clientset.Interface) error {
+func (nim *NodeInfoManager) tryInitializeCSINodeWithAnnotation(ctx context.Context, csiKubeClient clientset.Interface) error {
 	nim.lock.Lock()
 	defer nim.lock.Unlock()
 
-	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	node, err := csiKubeClient.CoreV1().Nodes().Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
 	nim.nodeID = node.UID
 
-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
 		// CreateCSINode will set the annotation
-		_, err = nim.CreateCSINode()
+		_, err = nim.CreateCSINode(ctx)
 		return err
 	} else if err != nil {
 		return err
 	}
 
-	if err = nim.ensureNodeOwnsCSINode(csiKubeClient, nodeInfo); err != nil {
+	if err = nim.ensureNodeOwnsCSINode(ctx, csiKubeClient, nodeInfo); err != nil {
 		return err
 	}
 
 	annotationModified := setMigrationAnnotation(nim.migratedPlugins, nodeInfo)
 
 	if annotationModified {
-		_, err := csiKubeClient.StorageV1().CSINodes().Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+		_, err := csiKubeClient.StorageV1().CSINodes().Update(ctx, nodeInfo, metav1.UpdateOptions{})
 		return err
 	}
 	return nil
 
 }
 
-// ensureNodeOwnsCSINode will ensure that the current CSINode object is owned by the node represented by this nodeInfoManager.
+// ensureNodeOwnsCSINode will ensure that the current CSINode object is owned by the node represented by this NodeInfoManager.
 // If not, it will delete the existing CSINode object and return an error.
-func (nim *nodeInfoManager) ensureNodeOwnsCSINode(csiKubeClient clientset.Interface, nodeInfo *storagev1.CSINode) error {
+func (nim *NodeInfoManager) ensureNodeOwnsCSINode(ctx context.Context, csiKubeClient clientset.Interface, nodeInfo *storagev1.CSINode) error {
 	owned, csiNodeOwnerID := nim.nodeOwnsCSINode(nodeInfo)
 	if owned {
 		return nil
@@ -585,7 +564,7 @@ func (nim *nodeInfoManager) ensureNodeOwnsCSINode(csiKubeClient clientset.Interf
 
 	// Re-fetch Node UID before deleting in case the Node was recreated with the
 	// same name and nim.nodeID still holds a predecessor Node's UID.
-	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	node, err := csiKubeClient.CoreV1().Nodes().Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -595,16 +574,16 @@ func (nim *nodeInfoManager) ensureNodeOwnsCSINode(csiKubeClient clientset.Interf
 	}
 
 	klog.V(2).Infof("existing CSINode %q is owned by different node (oldNodeID=%q, newNodeID=%q), cleaning up...", nodeInfo.Name, csiNodeOwnerID, nim.nodeID)
-	if err := nim.DeleteCSINode(); err != nil {
+	if err := nim.DeleteCSINode(ctx); err != nil {
 		return fmt.Errorf("error deleting existing CSINode %q: %w", nodeInfo.Name, err)
 	}
 	// Returning now so that the next attempt can create a new CSINode object
 	return fmt.Errorf("CSINode %q was owned by different node (oldNodeID=%q, newNodeID=%q), deleted it", nodeInfo.Name, csiNodeOwnerID, nim.nodeID)
 }
 
-// nodeOwnsCSINode checks if the CSINode object is owned by the node represented by this nodeInfoManager.
+// nodeOwnsCSINode checks if the CSINode object is owned by the node represented by this NodeInfoManager.
 // It also returns the current owner UID.
-func (nim *nodeInfoManager) nodeOwnsCSINode(nodeInfo *storagev1.CSINode) (bool, types.UID) {
+func (nim *NodeInfoManager) nodeOwnsCSINode(nodeInfo *storagev1.CSINode) (bool, types.UID) {
 	var csiNodeOwnerID types.UID
 	var found bool
 	for _, ownerRef := range nodeInfo.OwnerReferences {
@@ -625,14 +604,15 @@ func (nim *nodeInfoManager) nodeOwnsCSINode(nodeInfo *storagev1.CSINode) (bool, 
 	return found, csiNodeOwnerID
 }
 
-func (nim *nodeInfoManager) CreateCSINode() (*storagev1.CSINode, error) {
+// CreateCSINode creates the CSINode object of this node, owned by the Node object.
+func (nim *NodeInfoManager) CreateCSINode(ctx context.Context) (*storagev1.CSINode, error) {
 
 	csiKubeClient := nim.volumeHost.GetKubeClient()
 	if csiKubeClient == nil {
 		return nil, fmt.Errorf("error getting CSI client")
 	}
 
-	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	node, err := csiKubeClient.CoreV1().Nodes().Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -656,17 +636,18 @@ func (nim *nodeInfoManager) CreateCSINode() (*storagev1.CSINode, error) {
 
 	setMigrationAnnotation(nim.migratedPlugins, nodeInfo)
 
-	return csiKubeClient.StorageV1().CSINodes().Create(context.TODO(), nodeInfo, metav1.CreateOptions{})
+	return csiKubeClient.StorageV1().CSINodes().Create(ctx, nodeInfo, metav1.CreateOptions{})
 }
 
-func (nim *nodeInfoManager) DeleteCSINode() error {
+// DeleteCSINode deletes the CSINode object of this node.
+func (nim *NodeInfoManager) DeleteCSINode(ctx context.Context) error {
 
 	csiKubeClient := nim.volumeHost.GetKubeClient()
 	if csiKubeClient == nil {
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	return csiKubeClient.StorageV1().CSINodes().Delete(context.TODO(), string(nim.nodeName), metav1.DeleteOptions{})
+	return csiKubeClient.StorageV1().CSINodes().Delete(ctx, string(nim.nodeName), metav1.DeleteOptions{})
 }
 
 func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *storagev1.CSINode) (modified bool) {
@@ -721,7 +702,8 @@ func keepAllocatableCount(driverInfoSpec storagev1.CSINodeDriver, maxAttachLimit
 
 // installDriverToCSINode adds the driver to CSIDrivers field in the CSINode object. It updates
 // the object if the driver changed, or if nodeInfoModified is true.
-func (nim *nodeInfoManager) installDriverToCSINode(
+func (nim *NodeInfoManager) installDriverToCSINode(
+	ctx context.Context,
 	nodeInfo *storagev1.CSINode,
 	driverName string,
 	driverNodeID string,
@@ -779,11 +761,12 @@ func (nim *nodeInfoManager) installDriverToCSINode(
 	newDriverSpecs = append(newDriverSpecs, driverSpec)
 	nodeInfo.Spec.Drivers = newDriverSpecs
 
-	_, err := csiKubeClient.StorageV1().CSINodes().Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+	_, err := csiKubeClient.StorageV1().CSINodes().Update(ctx, nodeInfo, metav1.UpdateOptions{})
 	return err
 }
 
-func (nim *nodeInfoManager) uninstallDriverFromCSINode(
+func (nim *NodeInfoManager) uninstallDriverFromCSINode(
+	ctx context.Context,
 	csiDriverName string) error {
 
 	csiKubeClient := nim.volumeHost.GetKubeClient()
@@ -791,21 +774,16 @@ func (nim *nodeInfoManager) uninstallDriverFromCSINode(
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
-		if err := nim.tryUninstallDriverFromCSINode(csiKubeClient, csiDriverName); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating CSINode: %v; caused by: %v", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(ctx, func(ctx context.Context) error {
+		return nim.tryUninstallDriverFromCSINode(ctx, csiKubeClient, csiDriverName)
+	}); err != nil {
+		return fmt.Errorf("error updating CSINode: %w", err)
 	}
 	return nil
 }
 
-func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
+func (nim *NodeInfoManager) tryUninstallDriverFromCSINode(
+	ctx context.Context,
 	csiKubeClient clientset.Interface,
 	csiDriverName string) error {
 
@@ -813,7 +791,7 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 	defer nim.lock.Unlock()
 
 	nodeInfoClient := csiKubeClient.StorageV1().CSINodes()
-	nodeInfo, err := nodeInfoClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := nodeInfoClient.Get(ctx, string(nim.nodeName), metav1.GetOptions{})
 	if err != nil && errors.IsNotFound(err) {
 		return nil
 	} else if err != nil {
@@ -837,7 +815,7 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 	if specModified || registrationModified {
 		nodeInfo.Spec.Drivers = drivers
 		nodeInfo.Spec.DriverRegistrations = registrations
-		nodeInfo, err = nodeInfoClient.Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+		nodeInfo, err = nodeInfoClient.Update(ctx, nodeInfo, metav1.UpdateOptions{})
 		if err != nil {
 			return err // do not wrap error
 		}
@@ -850,7 +828,7 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 		return nil
 	}
 	nodeInfo.Status.StorageHealth = storageHealth
-	_, err = nodeInfoClient.UpdateStatus(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+	_, err = nodeInfoClient.UpdateStatus(ctx, nodeInfo, metav1.UpdateOptions{})
 	return err // do not wrap error
 }
 
@@ -882,7 +860,7 @@ func withoutStorageHealth(health []storagev1.StorageHealth, driverName string) (
 // driver with the provided conditions. Other drivers' entries are preserved.
 // No-ops if the status, reason, and volume-capability identities for this driver
 // are unchanged.
-func (nim *nodeInfoManager) UpdateCSINodeStorageHealth(ctx context.Context, driverName string, conditions []storagev1.StorageHealthCondition) error {
+func (nim *NodeInfoManager) UpdateCSINodeStorageHealth(ctx context.Context, driverName string, conditions []storagev1.StorageHealthCondition) error {
 	if !utilfeature.DefaultFeatureGate.Enabled(features.CSIVolumeHealth) {
 		return nil
 	}
@@ -892,21 +870,20 @@ func (nim *nodeInfoManager) UpdateCSINodeStorageHealth(ctx context.Context, driv
 		return goerrors.New("error getting CSI client")
 	}
 
-	var updateErrs []error
-	err := wait.ExponentialBackoffWithContext(ctx, updateBackoff, func(ctx context.Context) (bool, error) {
-		if err := nim.tryUpdateCSINodeStorageHealth(ctx, csiKubeClient, driverName, conditions); err != nil {
-			updateErrs = append(updateErrs, err)
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("error updating CSINode status: %w; caused by: %w", err, utilerrors.NewAggregate(updateErrs))
+	if err := retry(ctx, func(ctx context.Context) error {
+		return nim.tryUpdateCSINodeStorageHealth(ctx, csiKubeClient, driverName, conditions)
+	}); err != nil {
+		return fmt.Errorf("error updating CSINode status: %w", err)
 	}
 	return nil
 }
 
-func (nim *nodeInfoManager) tryUpdateCSINodeStorageHealth(
+func installed(nodeInfo *storagev1.CSINode, driverName string) bool {
+	return slices.ContainsFunc(nodeInfo.Spec.Drivers, func(d storagev1.CSINodeDriver) bool { return d.Name == driverName }) ||
+		slices.ContainsFunc(nodeInfo.Spec.DriverRegistrations, func(r storagev1.CSINodeDriverRegistration) bool { return r.Name == driverName })
+}
+
+func (nim *NodeInfoManager) tryUpdateCSINodeStorageHealth(
 	ctx context.Context,
 	csiKubeClient clientset.Interface,
 	driverName string,
@@ -920,15 +897,13 @@ func (nim *nodeInfoManager) tryUpdateCSINodeStorageHealth(
 		return err
 	}
 
-	if err = nim.ensureNodeOwnsCSINode(csiKubeClient, nodeInfo); err != nil {
+	if err = nim.ensureNodeOwnsCSINode(ctx, csiKubeClient, nodeInfo); err != nil {
 		return err
 	}
 
 	// A probe that started before the driver was uninstalled must not re-add
 	// its health entry. Uninstall holds nim.lock too, so this check is not racy.
-	installed := slices.ContainsFunc(nodeInfo.Spec.Drivers, func(d storagev1.CSINodeDriver) bool { return d.Name == driverName }) ||
-		slices.ContainsFunc(nodeInfo.Spec.DriverRegistrations, func(r storagev1.CSINodeDriverRegistration) bool { return r.Name == driverName })
-	if !installed {
+	if !installed(nodeInfo, driverName) {
 		klog.V(4).InfoS("Skipping storage health update for driver not installed in CSINode", "driver", driverName)
 		return nil
 	}

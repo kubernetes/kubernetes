@@ -19,7 +19,6 @@ package csi
 import (
 	"bytes"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,19 +32,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/mount-utils"
 )
-
-// TestMain starting point for all tests.
-// Surfaces klog flags by default to enable
-// go test -v ./ --args <klog flags>
-func TestMain(m *testing.M) {
-	klog.InitFlags(flag.CommandLine)
-	os.Exit(m.Run())
-}
 
 func makeTestPVWithMountOptions(name string, sizeGig int, driverName, volID string, mountOptions []string) *api.PersistentVolume {
 	pv := makeTestPV(name, sizeGig, driverName, volID)
