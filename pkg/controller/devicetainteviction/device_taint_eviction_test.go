@@ -42,6 +42,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/ktesting"
@@ -2509,6 +2510,58 @@ func testEviction(tCtx ktesting.TContext) {
 			tCtx.ExpectNoError(testPodDeletionsMetrics(controller, 0*time.Second), "pod eviction done")
 		})
 	}
+}
+
+// TestSliceTombstone covers a ResourceSlice deletion which the informer only
+// notices when listing again, so it gets delivered as DeletedFinalStateUnknown.
+// The deleted slice has a higher generation and hides the tainted slice.
+func TestSliceTombstone(t *testing.T) { testSliceTombstone(ktesting.Init(t)) }
+func testSliceTombstone(tCtx ktesting.TContext) {
+	tCtx.Parallel()
+	tCtx.SyncTest("", func(tCtx ktesting.TContext) {
+		sliceOther := slice.DeepCopy()
+		sliceOther.Name += "-other"
+		sliceOther.Spec.Pool.Generation += 100
+		fakeClientset := fake.NewClientset(sliceTainted, sliceOther, inUseClaim, podWithClaimName)
+		tCtx = tCtx.WithClients(nil, nil, fakeClientset, nil)
+
+		// The first ResourceSlice watch is not connected to the object tracker,
+		// so the informer misses the deletion and only sees it after the relist.
+		sliceWatch := watch.NewRaceFreeFake()
+		numSliceWatches := 0
+		fakeClientset.PrependWatchReactor("resourceslices", func(action core.Action) (bool, watch.Interface, error) {
+			numSliceWatches++
+			if numSliceWatches == 1 {
+				return true, sliceWatch, nil
+			}
+			return false, nil, nil
+		})
+		controller := newTestController(tCtx)
+
+		var wg sync.WaitGroup
+		tCtx.Cleanup(func() {
+			tCtx.Log("Waiting for goroutine termination...")
+			wg.Wait()
+		})
+		wg.Go(func() {
+			tCtx.AssertNoError(controller.Run(tCtx, 10 /* workers */), "eviction controller failed")
+		})
+		tCtx.Wait()
+		if controller.hasSynced.Load() <= 0 {
+			tCtx.Fatal("controller should have synced")
+		}
+
+		tCtx.ExpectNoError(fakeClientset.ResourceV1().ResourceSlices().Delete(tCtx, sliceOther.Name, metav1.DeleteOptions{}), "delete slice")
+		sliceWatch.Error(&apierrors.NewResourceExpired("watch expired").ErrStatus)
+		// Long enough for the reflector backoff before the relist.
+		time.Sleep(time.Minute)
+		tCtx.Wait()
+
+		_, err := fakeClientset.CoreV1().Pods(podWithClaimName.Namespace).Get(tCtx, podWithClaimName.Name, metav1.GetOptions{})
+		if !apierrors.IsNotFound(err) {
+			tCtx.Fatalf("Pod should have been evicted, got: %v", err)
+		}
+	})
 }
 
 // TestDeviceTaintRule runs through the full flow of simulating eviction with the None effect,
