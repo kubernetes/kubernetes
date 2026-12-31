@@ -612,6 +612,233 @@ func TestValidateEgressSelectorConfiguration(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:        "grpc-tcp-uds-both-set",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolGRPC,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131"},
+								UDS: &apiserver.UDSTransport{
+									UDSName: "/etc/srv/kubernetes/konnectivity/konnectivity-server.socket",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-empty-host-http",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-empty-host-https-path",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "https:///path"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-missing-port",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-invalid-port-range",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:70000"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-non-numeric-port",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:abc"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-userinfo-rejected",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://user:pass@127.0.0.1:8131"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-query-rejected",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131?a=b"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-force-query-rejected",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131?"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-fragment-rejected",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131#frag"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-path-rejected",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131/proxy"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-http-with-tlsconfig-rejected",
+			expectError: true,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{
+									URL:       "http://127.0.0.1:8131",
+									TLSConfig: &apiserver.TLSConfig{},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:        "httpconnect-ipv6-valid",
+			expectError: false,
+			contents: &apiserver.EgressSelectorConfiguration{
+				EgressSelections: []apiserver.EgressSelection{
+					{
+						Name: "cluster",
+						Connection: apiserver.Connection{
+							ProxyProtocol: apiserver.ProtocolHTTPConnect,
+							Transport: &apiserver.Transport{
+								TCP: &apiserver.TCPTransport{URL: "http://[::1]:8131"},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for _, tc := range testcases {
@@ -624,4 +851,60 @@ func TestValidateEgressSelectorConfiguration(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("indexed error paths", func(t *testing.T) {
+		errs := ValidateEgressSelectorConfiguration(&apiserver.EgressSelectorConfiguration{
+			EgressSelections: []apiserver.EgressSelection{
+				{
+					Name:       "controlplane",
+					Connection: apiserver.Connection{ProxyProtocol: apiserver.ProtocolDirect},
+				},
+				{
+					Name:       "cluster",
+					Connection: apiserver.Connection{ProxyProtocol: apiserver.ProtocolHTTPConnect},
+				},
+				{
+					Name:       "controlplane",
+					Connection: apiserver.Connection{ProxyProtocol: apiserver.ProtocolDirect},
+				},
+			},
+		})
+		if len(errs) != 2 {
+			t.Fatalf("expected 2 errors, got %d: %v", len(errs), errs)
+		}
+		if errs[0].Field != "egressSelections[1].connection.transport" {
+			t.Errorf("expected first field path egressSelections[1].connection.transport, got %q", errs[0].Field)
+		}
+		if errs[1].Field != "egressSelections[2].name" {
+			t.Errorf("expected second field path egressSelections[2].name, got %q", errs[1].Field)
+		}
+	})
+
+	t.Run("https invalid url reports url error separately from missing tlsConfig", func(t *testing.T) {
+		errs := ValidateEgressSelectorConfiguration(&apiserver.EgressSelectorConfiguration{
+			EgressSelections: []apiserver.EgressSelection{
+				{
+					Name: "cluster",
+					Connection: apiserver.Connection{
+						ProxyProtocol: apiserver.ProtocolHTTPConnect,
+						Transport: &apiserver.Transport{
+							TCP: &apiserver.TCPTransport{URL: "https:///path"},
+						},
+					},
+				},
+			},
+		})
+		var sawURL, sawTLS bool
+		for _, err := range errs {
+			if err.Field == "egressSelections[0].connection.url" {
+				sawURL = true
+			}
+			if err.Field == "egressSelections[0].connection.tlsConfig" {
+				sawTLS = true
+			}
+		}
+		if !sawURL || !sawTLS {
+			t.Fatalf("expected both url and tlsConfig errors, got %v", errs)
+		}
+	})
 }
