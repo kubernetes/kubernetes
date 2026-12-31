@@ -303,6 +303,10 @@ func (cm *FakeContainerManager) Updates() <-chan resourceupdates.Update {
 	return nil
 }
 
+func (cm *FakeContainerManager) NodeStatusUpdates() <-chan struct{} {
+	return nil
+}
+
 func (cm *FakeContainerManager) PodHasExclusiveCPUs(_ klog.Logger, _ *v1.Pod) bool {
 	return cm.ExclusiveCPUs
 }

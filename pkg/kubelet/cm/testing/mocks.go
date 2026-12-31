@@ -1412,6 +1412,52 @@ func (_c *MockContainerManager_NewPodContainerManager_Call) RunAndReturn(run fun
 	return _c
 }
 
+// NodeStatusUpdates provides a mock function for the type MockContainerManager
+func (_mock *MockContainerManager) NodeStatusUpdates() <-chan struct{} {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for NodeStatusUpdates")
+	}
+
+	var r0 <-chan struct{}
+	if returnFunc, ok := ret.Get(0).(func() <-chan struct{}); ok {
+		r0 = returnFunc()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(<-chan struct{})
+		}
+	}
+	return r0
+}
+
+// MockContainerManager_NodeStatusUpdates_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NodeStatusUpdates'
+type MockContainerManager_NodeStatusUpdates_Call struct {
+	*mock.Call
+}
+
+// NodeStatusUpdates is a helper method to define mock.On call
+func (_e *MockContainerManager_Expecter) NodeStatusUpdates() *MockContainerManager_NodeStatusUpdates_Call {
+	return &MockContainerManager_NodeStatusUpdates_Call{Call: _e.mock.On("NodeStatusUpdates")}
+}
+
+func (_c *MockContainerManager_NodeStatusUpdates_Call) Run(run func()) *MockContainerManager_NodeStatusUpdates_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockContainerManager_NodeStatusUpdates_Call) Return(valCh <-chan struct{}) *MockContainerManager_NodeStatusUpdates_Call {
+	_c.Call.Return(valCh)
+	return _c
+}
+
+func (_c *MockContainerManager_NodeStatusUpdates_Call) RunAndReturn(run func() <-chan struct{}) *MockContainerManager_NodeStatusUpdates_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // PodHasExclusiveCPUs provides a mock function for the type MockContainerManager
 func (_mock *MockContainerManager) PodHasExclusiveCPUs(logger klog.Logger, pod *v1.Pod) bool {
 	ret := _mock.Called(logger, pod)

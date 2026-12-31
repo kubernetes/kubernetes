@@ -1333,6 +1333,113 @@ func TestFastStatusUpdateOnce(t *testing.T) {
 	}
 }
 
+// devicePluginCM reports a device plugin resource whose device count the test
+// changes while the kubelet runs.
+type devicePluginCM struct {
+	localCM
+	devices atomic.Int64
+}
+
+const testDevicePluginResource v1.ResourceName = "example.com/device"
+
+func (c *devicePluginCM) GetDevicePluginResourceCapacity(_ klog.Logger) (v1.ResourceList, v1.ResourceList, []string) {
+	devices := v1.ResourceList{testDevicePluginResource: *resource.NewQuantity(c.devices.Load(), resource.DecimalSI)}
+	return devices, devices, nil
+}
+
+func TestSyncNodeStatusOnSignal(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+	clock := testKubelet.fakeClock
+	kubelet := testKubelet.kubelet
+	containerManager := &devicePluginCM{
+		localCM: localCM{
+			ContainerManager: cm.NewStubContainerManager(),
+			capacity: v1.ResourceList{
+				v1.ResourceCPU:    *resource.NewMilliQuantity(2000, resource.DecimalSI),
+				v1.ResourceMemory: *resource.NewQuantity(20e9, resource.BinarySI),
+			},
+		},
+	}
+	kubelet.containerManager = containerManager
+	kubelet.setNodeStatusFuncs = kubelet.defaultNodeStatusFuncs()
+	// Only a change of the node can lead to a PATCH within this test.
+	kubelet.nodeStatusReportFrequency = time.Hour
+	kubelet.setCachedMachineInfo(&cadvisorapi.MachineInfo{NumCores: 2, MemoryCapacity: 20e9})
+
+	kubeClient := testKubelet.fakeKubeClient
+	existingNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
+	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*existingNode}}).ReactionChain
+	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+
+	// The first sync reports the node with no devices.
+	kubelet.syncNodeStatus(tCtx)
+	kubeClient.ClearActions()
+
+	ctx, cancel := context.WithCancel(tCtx)
+	updates := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		kubelet.syncNodeStatusOnSignal(ctx, updates, time.Second)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	patches := func() int {
+		n := 0
+		for _, action := range kubeClient.Actions() {
+			if _, ok := action.(core.PatchActionImpl); ok {
+				n++
+			}
+		}
+		return n
+	}
+	waitForDevices := func(want int64) {
+		t.Helper()
+		err := wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+			node, err := kubeClient.CoreV1().Nodes().Get(tCtx, testKubeletHostname, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			got := node.Status.Allocatable[testDevicePluginResource]
+			return got.Value() == want, nil
+		})
+		require.NoError(t, err, "node allocatable of %s never became %d", testDevicePluginResource, want)
+	}
+
+	// A signal is held until a container runtime status check has succeeded.
+	containerManager.devices.Store(2)
+	updates <- struct{}{}
+	require.Never(t, func() bool { return patches() > 0 }, 300*time.Millisecond, 10*time.Millisecond, "no sync before the runtime status is known")
+	require.Len(t, updates, 1, "the held signal stays pending")
+
+	// Once it has, the signal syncs the node status without waiting for the periodic update.
+	kubelet.runtimeState.setRuntimeSync(time.Now())
+	waitForDevices(2)
+	require.Equal(t, 1, patches())
+
+	// A signal that arrives right after a sync waits for the minimum interval.
+	containerManager.devices.Store(1)
+	updates <- struct{}{}
+	require.Eventually(t, clock.HasWaiters, wait.ForeverTestTimeout, 10*time.Millisecond)
+	require.Equal(t, 1, patches(), "no sync before the minimum interval passed")
+	clock.Step(time.Second)
+	waitForDevices(1)
+	require.Equal(t, 2, patches())
+
+	// A signal with nothing changed reads the node but does not patch it.
+	require.Eventually(t, clock.HasWaiters, wait.ForeverTestTimeout, 10*time.Millisecond)
+	updates <- struct{}{}
+	clock.Step(time.Second)
+	// The goroutine waits on the clock again only once it has synced.
+	require.Eventually(t, func() bool { return len(updates) == 0 && clock.HasWaiters() }, wait.ForeverTestTimeout, 10*time.Millisecond)
+	require.Equal(t, 2, patches())
+}
+
 func TestRegisterWithApiServer(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)

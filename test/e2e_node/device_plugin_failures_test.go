@@ -32,7 +32,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	"k8s.io/kubernetes/test/e2e_node/testdeviceplugin"
 )
 
@@ -155,6 +157,47 @@ var _ = SIGDescribe("Device Plugin Failures:", framework.WithNodeConformance(), 
 		plugin.UpdateDevices(devices)
 
 		gomega.Eventually(getNodeResourceValues, nodeStatusUpdateTimeout, f.Timeouts.Poll).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 1, Capacity: 1}))
+	})
+
+	// The node status update frequency is 10s in this suite (the kubelet default),
+	// so these deadlines are only met when a device change triggers the node
+	// status sync.
+	ginkgo.It("will report device health changes in the node status without waiting for the periodic update", framework.WithFeatureGate(features.DevicePluginFastNodeStatusUpdate), func(ctx context.Context) {
+		e2eskipper.SkipUnlessFeatureGateEnabled(features.DevicePluginFastNodeStatusUpdate)
+		fastNodeStatusUpdateTimeout := 3 * time.Second
+
+		// randomizing so tests can run in parallel
+		resourceName := fmt.Sprintf("test.device/%s", f.UniqueName)
+		devices := []*kubeletdevicepluginv1beta1.Device{
+			{ID: "testdevice1", Health: kubeletdevicepluginv1beta1.Healthy},
+			{ID: "testdevice2", Health: kubeletdevicepluginv1beta1.Healthy},
+		}
+		plugin := testdeviceplugin.NewDevicePlugin(nil)
+
+		ginkgo.By("Wait enough for unix socket to be open")
+		time.Sleep(time.Second)
+
+		err := plugin.RegisterDevicePlugin(ctx, f.UniqueName, resourceName, devices)
+		defer plugin.Stop() // should stop even if registration failed
+		gomega.Expect(err).To(gomega.Succeed())
+
+		ginkgo.By("Waiting for the registered devices to be reported")
+		gomega.Eventually(getNodeResourceValues, nodeStatusUpdateTimeout, f.Timeouts.Poll).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 2, Capacity: 2}))
+
+		ginkgo.By("Marking a device unhealthy")
+		devices[1].Health = kubeletdevicepluginv1beta1.Unhealthy
+		plugin.UpdateDevices(devices)
+		gomega.Eventually(getNodeResourceValues, fastNodeStatusUpdateTimeout, 100*time.Millisecond).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 1, Capacity: 2}))
+
+		ginkgo.By("Marking the device healthy again")
+		devices[1].Health = kubeletdevicepluginv1beta1.Healthy
+		plugin.UpdateDevices(devices)
+		gomega.Eventually(getNodeResourceValues, fastNodeStatusUpdateTimeout, 100*time.Millisecond).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 2, Capacity: 2}))
+
+		ginkgo.By("Adding a device")
+		devices = append(devices, &kubeletdevicepluginv1beta1.Device{ID: "testdevice3", Health: kubeletdevicepluginv1beta1.Healthy})
+		plugin.UpdateDevices(devices)
+		gomega.Eventually(getNodeResourceValues, fastNodeStatusUpdateTimeout, 100*time.Millisecond).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 3, Capacity: 3}))
 	})
 
 	ginkgo.It("will set allocatable to zero when a single device became unhealthy, but capacity will stay at 1", func(ctx context.Context) {
