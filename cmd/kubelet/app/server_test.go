@@ -36,8 +36,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	certutil "k8s.io/client-go/util/cert"
+	kubeletconfigv1beta1 "k8s.io/kubelet/config/v1beta1"
 	"k8s.io/kubernetes/cmd/kubelet/app/options"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	syaml "sigs.k8s.io/yaml"
 )
 
 func TestValueOfAllocatableResources(t *testing.T) {
@@ -774,4 +776,27 @@ func TestInitializeTLSSelfSignedKeyAlgorithm(t *testing.T) {
 			verifySelfSignedKey(t, &algorithm, wantKey)
 		})
 	}
+}
+
+func TestWriteConfigTo(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "config.yaml")
+	dropinDir := filepath.Join(dir, "conf.d")
+	outputFile := filepath.Join(dir, "effective.yaml")
+	require.NoError(t, os.Mkdir(dropinDir, 0755))
+	require.NoError(t, os.WriteFile(configFile, []byte("apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nport: 9091\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dropinDir, "10-port.conf"), []byte("apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nport: 9092\nreadOnlyPort: 10255\n"), 0600))
+
+	cmd := NewKubeletCommand(context.Background())
+	cmd.SetArgs([]string{"--config=" + configFile, "--config-dir=" + dropinDir, "--port=9093", "--write-config-to=" + outputFile})
+	require.NoError(t, cmd.Execute())
+
+	data, err := os.ReadFile(outputFile)
+	require.NoError(t, err)
+	var config kubeletconfigv1beta1.KubeletConfiguration
+	require.NoError(t, syaml.Unmarshal(data, &config))
+	require.Equal(t, "kubelet.config.k8s.io/v1beta1", config.APIVersion)
+	require.Equal(t, "KubeletConfiguration", config.Kind)
+	require.EqualValues(t, 9093, config.Port)
+	require.EqualValues(t, 10255, config.ReadOnlyPort)
 }

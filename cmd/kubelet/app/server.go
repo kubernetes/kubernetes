@@ -115,6 +115,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/eviction"
 	evictionapi "k8s.io/kubernetes/pkg/kubelet/eviction/api"
 	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig/configfiles"
+	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig/util/codec"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/server"
 	"k8s.io/kubernetes/pkg/kubelet/stats/pidlimit"
@@ -267,6 +268,17 @@ is checked every 20 seconds (also configurable with a flag).`,
 			// We always validate the local configuration (command line + config file).
 			if err := kubeletconfigvalidation.ValidateKubeletConfiguration(kubeletConfig, utilfeature.DefaultFeatureGate); err != nil {
 				return fmt.Errorf("failed to validate kubelet configuration, error: %w, path: %s", err, kubeletConfig)
+			}
+
+			if kubeletFlags.WriteConfigTo != "" {
+				data, err := codec.EncodeKubeletConfig(kubeletConfig, kubeletconfigv1beta1.SchemeGroupVersion)
+				if err != nil {
+					return fmt.Errorf("encode kubelet configuration: %w", err)
+				}
+				if err := os.WriteFile(kubeletFlags.WriteConfigTo, data, 0600); err != nil {
+					return fmt.Errorf("write kubelet configuration to %q: %w", kubeletFlags.WriteConfigTo, err)
+				}
+				return nil
 			}
 
 			if (kubeletConfig.KubeletCgroups != "" && kubeletConfig.KubeReservedCgroup != "") && (strings.Index(kubeletConfig.KubeletCgroups, kubeletConfig.KubeReservedCgroup) != 0) {
