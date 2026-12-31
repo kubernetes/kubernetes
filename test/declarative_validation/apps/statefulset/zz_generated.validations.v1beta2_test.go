@@ -104,6 +104,10 @@ func init() {
 			"spec.template.spec.containers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.template.spec.containers[*].terminationMessagePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
 				{ErrorType: "FieldValueInvalid", Origin: "union"},
 			},
@@ -120,6 +124,10 @@ func init() {
 				{ErrorType: "FieldValueTooLong", Origin: "maxLength"},
 			},
 			"spec.template.spec.ephemeralContainers[*].securityContext.seccompProfile.type": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.ephemeralContainers[*].terminationMessagePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.template.spec.evictionResponders": {
@@ -156,6 +164,10 @@ func init() {
 				{ErrorType: "FieldValueTooLong", Origin: "maxLength"},
 			},
 			"spec.template.spec.initContainers[*].securityContext.seccompProfile.type": {
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.initContainers[*].terminationMessagePolicy": {
+				{ErrorType: "FieldValueNotSupported"},
 				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.template.spec.podNetwork": {

@@ -399,6 +399,12 @@ func SetContainerRestartPolicyRules(rules ...api.ContainerRestartRule) TweakCont
 	}
 }
 
+func SetContainerTerminationMessagePolicy(policy api.TerminationMessagePolicy) TweakContainer {
+	return func(cnr *api.Container) {
+		cnr.TerminationMessagePolicy = policy
+	}
+}
+
 func MakePodStatus(tweaks ...TweakPodStatus) api.PodStatus {
 	ps := api.PodStatus{}
 

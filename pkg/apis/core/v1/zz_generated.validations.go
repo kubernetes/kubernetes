@@ -384,7 +384,38 @@ func Validate_Container(
 	// field corev1.Container.StartupProbe has no validation
 	// field corev1.Container.Lifecycle has no validation
 	// field corev1.Container.TerminationMessagePath has no validation
-	// field corev1.Container.TerminationMessagePolicy has no validation
+
+	{ // field corev1.Container.TerminationMessagePolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.TerminationMessagePolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_TerminationMessagePolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.Container) *corev1.TerminationMessagePolicy {
+				return &oldObj.TerminationMessagePolicy
+			})
+		errs = append(errs, fn(fldPath.Child("terminationMessagePolicy"), &obj.TerminationMessagePolicy, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.Container.ImagePullPolicy has no validation
 
 	{ // field corev1.Container.SecurityContext
@@ -515,7 +546,38 @@ func Validate_EphemeralContainerCommon(
 	// field corev1.EphemeralContainerCommon.StartupProbe has no validation
 	// field corev1.EphemeralContainerCommon.Lifecycle has no validation
 	// field corev1.EphemeralContainerCommon.TerminationMessagePath has no validation
-	// field corev1.EphemeralContainerCommon.TerminationMessagePolicy has no validation
+
+	{ // field corev1.EphemeralContainerCommon.TerminationMessagePolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.TerminationMessagePolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_TerminationMessagePolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.EphemeralContainerCommon) *corev1.TerminationMessagePolicy {
+				return &oldObj.TerminationMessagePolicy
+			})
+		errs = append(errs, fn(fldPath.Child("terminationMessagePolicy"), &obj.TerminationMessagePolicy, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.EphemeralContainerCommon.ImagePullPolicy has no validation
 
 	{ // field corev1.EphemeralContainerCommon.SecurityContext
@@ -2682,6 +2744,21 @@ func Validate_ServiceAccount(
 	// field corev1.ServiceAccount.Secrets has no validation
 	// field corev1.ServiceAccount.ImagePullSecrets has no validation
 	// field corev1.ServiceAccount.AutomountServiceAccountToken has no validation
+	return errs
+}
+
+var symbolsForTerminationMessagePolicy = sets.New(corev1.TerminationMessageFallbackToLogsOnError, corev1.TerminationMessageReadFile)
+
+// Validate_TerminationMessagePolicy validates an instance of TerminationMessagePolicy according
+// to declarative validation rules in the API schema.
+func Validate_TerminationMessagePolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.TerminationMessagePolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForTerminationMessagePolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
 	return errs
 }
 

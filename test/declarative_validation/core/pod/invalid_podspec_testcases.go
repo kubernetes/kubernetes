@@ -66,6 +66,38 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID: "terminationMessagePolicy_required",
+			Tweaks: []podtest.Tweak{
+				podtest.SetContainers(podtest.MakeContainer("container0", podtest.SetContainerTerminationMessagePolicy(""))),
+				podtest.SetInitContainers(podtest.MakeContainer("initcontainer0", podtest.SetContainerTerminationMessagePolicy(""))),
+				podtest.SetEphemeralContainers(core.EphemeralContainer{
+					EphemeralContainerCommon: core.EphemeralContainerCommon(podtest.MakeContainer("ephemeralcontainer0", podtest.SetContainerTerminationMessagePolicy(""))),
+				}),
+			},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("containers").Index(0).Child("terminationMessagePolicy"), "").MarkAlpha(),
+				field.Required(fldPath.Child("initContainers").Index(0).Child("terminationMessagePolicy"), "").MarkAlpha(),
+				field.Required(fldPath.Child("ephemeralContainers").Index(0).Child("terminationMessagePolicy"), "").MarkAlpha(),
+				field.Forbidden(fldPath.Child("ephemeralContainers"), "").MarkFromImperative(),
+			},
+		},
+		{
+			ID: "terminationMessagePolicy_notSupported",
+			Tweaks: []podtest.Tweak{
+				podtest.SetContainers(podtest.MakeContainer("container0", podtest.SetContainerTerminationMessagePolicy("Invalid"))),
+				podtest.SetInitContainers(podtest.MakeContainer("initcontainer0", podtest.SetContainerTerminationMessagePolicy("Invalid"))),
+				podtest.SetEphemeralContainers(core.EphemeralContainer{
+					EphemeralContainerCommon: core.EphemeralContainerCommon(podtest.MakeContainer("ephemeralcontainer0", podtest.SetContainerTerminationMessagePolicy("Invalid"))),
+				}),
+			},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("containers").Index(0).Child("terminationMessagePolicy"), core.TerminationMessagePolicy("Invalid"), []core.TerminationMessagePolicy{}).MarkAlpha(),
+				field.NotSupported(fldPath.Child("initContainers").Index(0).Child("terminationMessagePolicy"), core.TerminationMessagePolicy("Invalid"), []core.TerminationMessagePolicy{}).MarkAlpha(),
+				field.NotSupported(fldPath.Child("ephemeralContainers").Index(0).Child("terminationMessagePolicy"), core.TerminationMessagePolicy("Invalid"), []core.TerminationMessagePolicy{}).MarkAlpha(),
+				field.Forbidden(fldPath.Child("ephemeralContainers"), "").MarkFromImperative(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

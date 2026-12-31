@@ -917,6 +917,7 @@ message Container {
   // Defaults to File.
   // Cannot be updated.
   // +optional
+  // +k8s:alpha(since: "1.38")=+k8s:required
   optional string terminationMessagePolicy = 20;
 
   // imagePullPolicy is the image pull policy.
@@ -1728,6 +1729,7 @@ message EphemeralContainerCommon {
   // Defaults to File.
   // Cannot be updated.
   // +optional
+  // +k8s:alpha(since: "1.38")=+k8s:required
   optional string terminationMessagePolicy = 20;
 
   // imagePullPolicy is the image pull policy.
