@@ -21,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	openapinamer "k8s.io/apiserver/pkg/endpoints/openapi"
+	apirequest "k8s.io/apiserver/pkg/endpoints/request"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -44,6 +46,9 @@ type AggregatorOptions struct {
 	ServerRunOptions   *genericoptions.ServerRunOptions
 	RecommendedOptions *genericoptions.RecommendedOptions
 	APIEnablement      *genericoptions.APIEnablementOptions
+
+	// LongRunningFunc identifies additional requests that should not time out.
+	LongRunningFunc apirequest.LongRunningRequestCheck
 
 	// ProxyClientCert/Key are the client cert used to identify this proxy. Backing APIServices use
 	// this to confirm the proxy's identity
@@ -141,10 +146,7 @@ func (o AggregatorOptions) RunAggregator(ctx context.Context) error {
 	if err := o.APIEnablement.ApplyTo(&serverConfig.Config, apiserver.DefaultAPIResourceConfigSource(), aggregatorscheme.Scheme); err != nil {
 		return err
 	}
-	serverConfig.LongRunningFunc = filters.BasicLongRunningRequestCheck(
-		sets.NewString("watch", "proxy"),
-		sets.NewString("attach", "exec", "proxy", "log", "portforward"),
-	)
+	serverConfig.LongRunningFunc = longRunningRequestCheck(o.LongRunningFunc)
 	serverConfig.OpenAPIConfig = genericapiserver.DefaultOpenAPIConfig(openapi.GetOpenAPIDefinitions, openapinamer.NewDefinitionNamer(aggregatorscheme.Scheme))
 	serverConfig.OpenAPIConfig.Info.Title = "kube-aggregator"
 	// prevent generic API server from installing the OpenAPI handler. Aggregator server
@@ -177,4 +179,17 @@ func (o AggregatorOptions) RunAggregator(ctx context.Context) error {
 		return err
 	}
 	return prepared.Run(ctx)
+}
+
+func longRunningRequestCheck(additional apirequest.LongRunningRequestCheck) apirequest.LongRunningRequestCheck {
+	defaultCheck := filters.BasicLongRunningRequestCheck(
+		sets.NewString("watch", "proxy"),
+		sets.NewString("attach", "exec", "proxy", "log", "portforward"),
+	)
+	if additional == nil {
+		return defaultCheck
+	}
+	return func(r *http.Request, info *apirequest.RequestInfo) bool {
+		return defaultCheck(r, info) || additional(r, info)
+	}
 }
