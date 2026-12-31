@@ -483,6 +483,9 @@ func (f *FakeRuntime) PullImage(ctx context.Context, image kubecontainer.ImageSp
 
 // UnblockImagePulls unblocks a certain number of image pulls, if BlockImagePulls is true.
 func (f *FakeRuntime) UnblockImagePulls(count int) {
+	f.Lock()
+	defer f.Unlock()
+
 	if f.imagePullTokenBucket != nil {
 		for i := 0; i < count; i++ {
 			select {
@@ -496,6 +499,9 @@ func (f *FakeRuntime) UnblockImagePulls(count int) {
 // SendImagePullError sends an error to a PullImage() call blocked by BlockImagePulls.
 // PullImage() immediately returns after receiving the error.
 func (f *FakeRuntime) SendImagePullError(err error) {
+	f.Lock()
+	defer f.Unlock()
+
 	if f.imagePullErrBucket != nil {
 		select {
 		case f.imagePullErrBucket <- err:
