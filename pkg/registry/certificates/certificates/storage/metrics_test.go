@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/certificate/csr"
 	"k8s.io/component-base/metrics"
@@ -395,7 +396,11 @@ func Test_countCSRDurationMetric(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			finishFunc(nil, tt.success)
+			result := genericregistry.FinishFailed
+			if tt.success {
+				result = genericregistry.FinishSucceeded
+			}
+			finishFunc(nil, result)
 
 			if got := testReq.signer; tt.wantRequested && tt.wantSigner != got {
 				t.Errorf("requested signer: want %v, got %v", tt.wantSigner, got)

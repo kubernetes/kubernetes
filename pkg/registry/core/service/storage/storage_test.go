@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	machineryutilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apiserver/pkg/registry/generic"
+	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	genericregistrytest "k8s.io/apiserver/pkg/registry/generic/testing"
 	"k8s.io/apiserver/pkg/registry/rest"
 	svctest "k8s.io/kubernetes/pkg/api/service/testing"
@@ -6901,6 +6902,146 @@ func TestUpdateDryRun(t *testing.T) {
 				}
 				if !portIsAllocated(t, storage.alloc.serviceNodePorts, createdSvc.Spec.HealthCheckNodePort) {
 					t.Errorf("expected HCNP to still be allocated: %d", createdSvc.Spec.HealthCheckNodePort)
+				}
+			}
+		})
+	}
+}
+
+// TestFinishUnknownKeepsAllocations checks that nothing is released when we
+// don't know if the Service was persisted, so the Service in the storage
+// always has its ClusterIPs and NodePorts allocated.
+func TestFinishUnknownKeepsAllocations(t *testing.T) {
+	type outcome int
+	const (
+		succeeded outcome = iota
+		failed
+		// the write timed out but the Service was persisted
+		unknownPersisted
+		// the write timed out and the Service was not persisted
+		unknownNotPersisted
+	)
+	type step struct {
+		// update changes the Service, nil creates it
+		update  svctest.Tweak
+		outcome outcome
+	}
+
+	testCases := []struct {
+		name  string
+		svc   *api.Service
+		steps []step
+	}{{
+		name:  "create",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, unknownPersisted}},
+	}, {
+		name:  "create not persisted",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, unknownNotPersisted}},
+	}, {
+		name:  "create not persisted and retried",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, unknownNotPersisted}, {nil, succeeded}},
+	}, {
+		name:  "update releases the NodePort",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownNotPersisted}},
+	}, {
+		name:  "update releases the NodePort and is persisted",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownPersisted}},
+	}, {
+		name:  "two updates release the NodePort",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownNotPersisted}, {svctest.SetTypeClusterIP, unknownNotPersisted}},
+	}, {
+		name:  "update releases the NodePort and the retry succeeds",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownNotPersisted}, {svctest.SetTypeClusterIP, succeeded}},
+	}, {
+		name:  "update releases the NodePort and the retry fails",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownNotPersisted}, {svctest.SetTypeClusterIP, failed}},
+	}, {
+		name:  "update allocates a NodePort",
+		svc:   svctest.MakeService("foo", svctest.SetTypeClusterIP),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeNodePort, unknownPersisted}},
+	}, {
+		name:  "two updates allocate a NodePort",
+		svc:   svctest.MakeService("foo", svctest.SetTypeClusterIP),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeNodePort, unknownNotPersisted}, {svctest.SetTypeNodePort, unknownPersisted}},
+	}, {
+		name:  "update releases the NodePort and the next one allocates it again",
+		svc:   svctest.MakeService("foo", svctest.SetTypeNodePort),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownPersisted}, {svctest.SetTypeNodePort, unknownPersisted}},
+	}, {
+		name:  "update releases the ClusterIP",
+		svc:   svctest.MakeService("foo", svctest.SetTypeClusterIP),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeExternalName, unknownNotPersisted}},
+	}, {
+		name:  "update allocates a ClusterIP",
+		svc:   svctest.MakeService("foo", svctest.SetTypeExternalName),
+		steps: []step{{nil, succeeded}, {svctest.SetTypeClusterIP, unknownPersisted}},
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, _, cleanup := newStorage(t, []api.IPFamily{api.IPv4Protocol})
+			defer cleanup()
+			ctx := genericregistrytest.NewNamespaceScopeContext(storage.Store, metav1.NamespaceDefault)
+
+			expectAllocated := func(step int, svc *api.Service) {
+				t.Helper()
+				for _, ip := range svc.Spec.ClusterIPs {
+					if !ipIsAllocated(t, storage.alloc.serviceIPAllocatorsByFamily[familyOf(ip)], ip) {
+						t.Errorf("step %d: expected ClusterIP %s to be allocated", step, ip)
+					}
+				}
+				for _, p := range svc.Spec.Ports {
+					if p.NodePort != 0 && !portIsAllocated(t, storage.alloc.serviceNodePorts, p.NodePort) {
+						t.Errorf("step %d: expected NodePort %d to be allocated", step, p.NodePort)
+					}
+				}
+			}
+
+			// the Service in the storage, nil if it does not exist
+			var stored *api.Service
+			for i, step := range tc.steps {
+				var svc *api.Service
+				var finish genericregistry.FinishFunc
+				var err error
+				if stored == nil {
+					svc = tc.svc.DeepCopy()
+					finish, err = storage.beginCreate(ctx, svc, &metav1.CreateOptions{})
+				} else {
+					svc = stored.DeepCopy()
+					step.update(svc)
+					finish, err = storage.beginUpdate(ctx, svc, stored.DeepCopy(), &metav1.UpdateOptions{})
+				}
+				if err != nil {
+					t.Fatalf("step %d: unexpected error: %v", i, err)
+				}
+
+				switch step.outcome {
+				case succeeded:
+					finish(ctx, genericregistry.FinishSucceeded)
+					stored = svc
+				case failed:
+					finish(ctx, genericregistry.FinishFailed)
+				default:
+					finish(ctx, genericregistry.FinishUnknown)
+					// both the old and the new Service keep what they use
+					if stored != nil {
+						expectAllocated(i, stored)
+					}
+					expectAllocated(i, svc)
+					if step.outcome == unknownPersisted {
+						stored = svc
+					}
+				}
+				if stored != nil {
+					expectAllocated(i, stored)
 				}
 			}
 		})

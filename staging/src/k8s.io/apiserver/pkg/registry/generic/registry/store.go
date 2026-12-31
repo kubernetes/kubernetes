@@ -18,6 +18,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -57,8 +58,24 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// FinishResult tells a FinishFunc how the operation ended.
+type FinishResult string
+
+const (
+	// FinishSucceeded means the operation succeeded.
+	FinishSucceeded FinishResult = "Succeeded"
+	// FinishFailed means the operation failed and nothing was written to the
+	// storage.
+	FinishFailed FinishResult = "Failed"
+	// FinishUnknown means the operation failed but the object may have been
+	// written to the storage, e.g. the write timed out. It is not safe to
+	// undo anything the object may be using.
+	FinishUnknown FinishResult = "Unknown"
+)
+
 // FinishFunc is a function returned by Begin hooks to complete an operation.
-type FinishFunc func(ctx context.Context, success bool)
+// It is called exactly once.
+type FinishFunc func(ctx context.Context, result FinishResult)
 
 // AfterDeleteFunc is the type used for the Store.AfterDelete hook.
 type AfterDeleteFunc func(obj runtime.Object, options *metav1.DeleteOptions)
@@ -543,7 +560,20 @@ func (e *Store) ListPredicate(ctx context.Context, p storage.SelectionPredicate,
 }
 
 // finishNothing is a do-nothing FinishFunc.
-func finishNothing(context.Context, bool) {}
+func finishNothing(context.Context, FinishResult) {}
+
+// isNotPersistedError returns true if the storage error means the object was
+// not written. For any other error, like a timeout, we don't know.
+func isNotPersistedError(err error) bool {
+	return storage.IsExist(err) ||
+		storage.IsNotFound(err) ||
+		storage.IsConflict(err) ||
+		storage.IsInvalidObj(err) ||
+		// The handlers retry the same object without managedFields after
+		// this error, so the first attempt must be reverted.
+		storage.IsRequestTooLarge(err) ||
+		errors.Is(err, storage.ErrResourceVersionSetOnCreate)
+}
 
 // maxNameGenerationCreateAttempts is the maximum number of
 // times create will be attempted when generateName is used
@@ -594,6 +624,8 @@ func (e *Store) createWithGenerateNameRetry(ctx context.Context, obj runtime.Obj
 
 func (e *Store) create(ctx context.Context, obj runtime.Object, createValidation rest.ValidateObjectFunc, options *metav1.CreateOptions) (runtime.Object, error) {
 	var finishCreate FinishFunc = finishNothing
+	// Nothing is written until we call the storage.
+	finishResult := FinishFailed
 
 	// Init metadata as early as possible.
 	if objectMeta, err := meta.Accessor(obj); err != nil {
@@ -612,7 +644,7 @@ func (e *Store) create(ctx context.Context, obj runtime.Object, createValidation
 		}
 		finishCreate = fn
 		defer func() {
-			finishCreate(ctx, false)
+			finishCreate(ctx, finishResult)
 		}()
 	}
 
@@ -641,7 +673,17 @@ func (e *Store) create(ctx context.Context, obj runtime.Object, createValidation
 		return nil, err
 	}
 	out := e.NewFunc()
+	// Don't write if the request is already cancelled or timed out, we would
+	// not know if the object was persisted.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// We don't know if the object is persisted until the storage returns.
+	finishResult = FinishUnknown
 	if err := e.Storage.Create(ctx, key, obj, out, ttl, dryrun.IsDryRun(options.DryRun)); err != nil {
+		if isNotPersistedError(err) {
+			finishResult = FinishFailed
+		}
 		err = storeerr.InterpretCreateError(err, qualifiedResource, name)
 		err = rest.CheckGeneratedNameError(ctx, e.CreateStrategy, err, obj)
 		if !apierrors.IsAlreadyExists(err) {
@@ -664,7 +706,7 @@ func (e *Store) create(ctx context.Context, obj runtime.Object, createValidation
 	// and then make sure the defer doesn't call it again.
 	fn := finishCreate
 	finishCreate = finishNothing
-	fn(ctx, true)
+	fn(ctx, FinishSucceeded)
 
 	if e.AfterCreate != nil {
 		e.AfterCreate(out, options)
@@ -779,7 +821,21 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 	ignoreNotFound := e.UpdateStrategy.AllowCreateOnUpdate(ctx) || forceAllowCreate
 	// deleteObj is only used in case a deletion is carried out
 	var deleteObj runtime.Object
+	// The storage writes the object after the function below returns, so the
+	// Begin hook can only be finished once GuaranteedUpdate returns.
+	var finish FinishFunc = finishNothing
+	// Nothing is written until the function below returns the object.
+	finishResult := FinishFailed
+	defer func() {
+		finish(ctx, finishResult)
+	}()
 	err = e.Storage.GuaranteedUpdate(ctx, key, out, ignoreNotFound, storagePreconditions, func(existing runtime.Object, res storage.ResponseMeta) (runtime.Object, *uint64, error) {
+		// The storage calls this function again if the previous attempt was
+		// not written, e.g. on a conflict.
+		finish(ctx, FinishFailed)
+		finish = finishNothing
+		finishResult = FinishFailed
+
 		existingResourceVersion, err := e.Storage.Versioner().ObjectResourceVersion(existing)
 		if err != nil {
 			return nil, nil, err
@@ -818,17 +874,12 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 				rest.FillObjectMetaSystemFields(objectMeta)
 			}
 
-			var finishCreate FinishFunc = finishNothing
-
 			if e.BeginCreate != nil {
 				fn, err := e.BeginCreate(ctx, obj, newCreateOptionsFromUpdateOptions(options))
 				if err != nil {
 					return nil, nil, err
 				}
-				finishCreate = fn
-				defer func() {
-					finishCreate(ctx, false)
-				}()
+				finish = fn
 			}
 
 			creating = true
@@ -847,12 +898,14 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 			if err != nil {
 				return nil, nil, err
 			}
+			// Don't write if the request is already cancelled or timed out,
+			// we would not know if the object was persisted.
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 
-			// The operation has succeeded.  Call the finish function if there is one,
-			// and then make sure the defer doesn't call it again.
-			fn := finishCreate
-			finishCreate = finishNothing
-			fn(ctx, true)
+			// The storage writes the object after we return.
+			finishResult = FinishUnknown
 
 			return obj, &ttl, nil
 		}
@@ -882,17 +935,12 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 			}
 		}
 
-		var finishUpdate FinishFunc = finishNothing
-
 		if e.BeginUpdate != nil {
 			fn, err := e.BeginUpdate(ctx, obj, existing, options)
 			if err != nil {
 				return nil, nil, err
 			}
-			finishUpdate = fn
-			defer func() {
-				finishUpdate(ctx, false)
-			}()
+			finish = fn
 		}
 
 		if err := rest.BeforeUpdate(e.UpdateStrategy, ctx, obj, existing); err != nil {
@@ -924,12 +972,14 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 		if err != nil {
 			return nil, nil, err
 		}
+		// Don't write if the request is already cancelled or timed out, we
+		// would not know if the object was persisted.
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 
-		// The operation has succeeded.  Call the finish function if there is one,
-		// and then make sure the defer doesn't call it again.
-		fn := finishUpdate
-		finishUpdate = finishNothing
-		fn(ctx, true)
+		// The storage writes the object after we return.
+		finishResult = FinishUnknown
 
 		if int64(ttl) != res.TTL {
 			return obj, &ttl, nil
@@ -940,7 +990,13 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 	if err != nil {
 		// delete the object
 		if err == errEmptiedFinalizers {
+			// The update was not written, finish it before the delete.
+			finish(ctx, FinishFailed)
+			finish = finishNothing
 			return e.deleteWithoutFinalizers(ctx, name, key, deleteObj, storagePreconditions, newDeleteOptionsFromUpdateOptions(options))
+		}
+		if isNotPersistedError(err) {
+			finishResult = FinishFailed
 		}
 		if creating {
 			err = storeerr.InterpretCreateError(err, qualifiedResource, name)
@@ -950,6 +1006,12 @@ func (e *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 		}
 		return nil, false, err
 	}
+
+	// The operation has succeeded.  Call the finish function if there is one,
+	// and then make sure the defer doesn't call it again.
+	fn := finish
+	finish = finishNothing
+	fn(ctx, FinishSucceeded)
 
 	if creating {
 		if e.AfterCreate != nil {

@@ -81,9 +81,9 @@ type counterVecMetric interface {
 
 func countCSRDurationMetric(requested, honored counterVecMetric) genericregistry.BeginUpdateFunc {
 	return func(ctx context.Context, obj, old runtime.Object, options *metav1.UpdateOptions) (genericregistry.FinishFunc, error) {
-		return func(ctx context.Context, success bool) {
-			if !success {
-				return // ignore failures
+		return func(ctx context.Context, result genericregistry.FinishResult) {
+			if result != genericregistry.FinishSucceeded {
+				return // only count updates that were persisted
 			}
 
 			if dryrun.IsDryRun(options.DryRun) {
