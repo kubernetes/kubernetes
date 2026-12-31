@@ -91,7 +91,7 @@ var (
 	// the env variable "GRPC_GO_EXPERIMENTAL_CASE_SENSITIVE_BALANCER_REGISTRIES"
 	// to "false".
 	//
-	// This env varible will be removed in release v1.82.0.
+	// This env variable will be removed in release v1.82.0.
 	CaseSensitiveBalancerRegistries = boolFromEnv("GRPC_GO_EXPERIMENTAL_CASE_SENSITIVE_BALANCER_REGISTRIES", true)
 
 	// XDSAuthorityRewrite indicates whether xDS authority rewriting is enabled.
@@ -132,16 +132,6 @@ var (
 	// TODO: In release v1.82.0, env var will be enabled by default.
 	Enable8KBDefaultHeaderListSize = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_8KB_DEFAULT_HEADER_LIST_SIZE", false)
 
-	// EnableHTTPFramerReadBufferPooling enables the use of the
-	// readyreader.Reader interface to perform non-memory-pinning reads,
-	// provided the underlying net.Conn supports it. This reduces memory usage
-	// when subchannels are idle.
-	//
-	// This environment variable serves as an escape hatch to disable the
-	// feature if unforeseen issues arise, and it will be removed in a future
-	// release.
-	EnableHTTPFramerReadBufferPooling = boolFromEnv("GRPC_GO_EXPERIMENTAL_HTTP_FRAMER_READ_BUFFER_POOLING", true)
-
 	// ControlBufferThrottleLimit is the maximum number of control frames that can
 	// be queued in the control buffer before throttling is applied. The value
 	// must be between 1 and 100,000, and is set to 10,000 by default.
@@ -158,7 +148,7 @@ var (
 	// "GRPC_GO_EXPERIMENTAL_ALTS_MAX_FRAME_SIZE" (min: 4096, max: 512*1024, capped at
 	// 512KiB to match altsWriteBufferMaxSize in
 	// credentials/alts/internal/conn/record.go).
-	ALTSMaxFrameSize = uint64FromEnv("GRPC_GO_EXPERIMENTAL_ALTS_MAX_FRAME_SIZE", 4096, 4096, 512*1024)
+	ALTSMaxFrameSize = uint64FromEnv("GRPC_GO_EXPERIMENTAL_ALTS_MAX_FRAME_SIZE", 64*1024, 4096, 512*1024)
 
 	// EnableReceiveBufferCompaction enables the compaction of data buffers
 	// to reduce the number of buffers in the receive buffer.
@@ -169,6 +159,26 @@ var (
 	//
 	// TODO: Remove this env var once v1.85.0 is released.
 	EnableReceiveBufferCompaction = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_RECEIVE_BUFFER_COMPACTION", true)
+
+	// EnableUnaryRequestCardinalityCheck controls whether the server enforces
+	// the request cardinality check for unary RPCs. When enabled (the
+	// default), the server waits for the client to half-close the stream
+	// before invoking a unary handler, and fails the RPC with an INTERNAL
+	// status if the client sends more than one request message. When
+	// disabled, the server invokes the handler as soon as the first request
+	// message is received, as it did before v1.84.0. It can be disabled by
+	// setting the environment variable
+	// "GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK" to "false".
+	//
+	// This is a temporary escape hatch for clients that do not half-close
+	// unary RPCs correctly; see https://github.com/grpc/grpc-go/issues/9618.
+	// Other gRPC implementations, such as Java, Node.js and Rust, enforce the
+	// same check in the same way, so such clients would not work with servers
+	// written in those languages either. Affected clients should be fixed to
+	// half-close unary RPCs instead of relying on this setting.
+	//
+	// TODO: Remove this env var in release v1.92.0.
+	EnableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK", true)
 )
 
 func boolFromEnv(envVar string, def bool) bool {
