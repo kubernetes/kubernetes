@@ -32,7 +32,6 @@ import (
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 	fwk "k8s.io/kube-scheduler/framework"
 	schedulerapi "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
 const (
@@ -293,22 +292,27 @@ func (h *HTTPExtender) Filter(
 		return nil, nil, nil, errors.New(result.Error)
 	}
 
+	var filteredNames []string
 	if h.nodeCacheCapable && result.NodeNames != nil {
-		nodeResult = make([]fwk.NodeInfo, len(*result.NodeNames))
-		for i, nodeName := range *result.NodeNames {
-			if n, ok := fromNodeName[nodeName]; ok {
-				nodeResult[i] = n
-			} else {
+		filteredNames = *result.NodeNames
+	} else if result.Nodes != nil {
+		filteredNames = make([]string, 0, len(result.Nodes.Items))
+		for i := range result.Nodes.Items {
+			filteredNames = append(filteredNames, result.Nodes.Items[i].Name)
+		}
+	}
+	if filteredNames != nil {
+		// Reuse the snapshot NodeInfo (pods, requested resources) for every
+		// node the extender kept, whichever form the result came back in.
+		nodeResult = make([]fwk.NodeInfo, len(filteredNames))
+		for i, nodeName := range filteredNames {
+			n, ok := fromNodeName[nodeName]
+			if !ok {
 				return nil, nil, nil, fmt.Errorf(
 					"extender %q claims a filtered node %q which is not found in the input node list",
 					h.extenderURL, nodeName)
 			}
-		}
-	} else if result.Nodes != nil {
-		nodeResult = make([]fwk.NodeInfo, len(result.Nodes.Items))
-		for i := range result.Nodes.Items {
-			nodeResult[i] = framework.NewNodeInfo()
-			nodeResult[i].SetNode(&result.Nodes.Items[i])
+			nodeResult[i] = n
 		}
 	}
 
