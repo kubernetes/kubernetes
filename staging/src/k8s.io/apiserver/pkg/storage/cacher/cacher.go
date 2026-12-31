@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"math"
 	"net/http"
 	"reflect"
 	"strings"
@@ -365,11 +366,11 @@ type Cacher struct {
 	// stalledResyncCh wakes background resynchronization when a stalled watcher
 	// drains its input buffer or a resync pass hits maxResyncEvents.
 	stalledResyncCh chan struct{}
-	// nextResyncResourceVersion is the round-robin cursor across stalled watcher
-	// resync passes: watchers at or above this resourceVersion are served before
+	// nextResyncIndex is the round-robin cursor across stalled watcher
+	// resync passes: watchers at or above this index are served before
 	// wrapping around to watchers below it.
-	nextResyncResourceVersion uint64
-	maxResyncEvents           int
+	nextResyncIndex int
+	maxResyncEvents int
 	// blockedWatchers is a list of watchers whose buffer is currently full.
 	blockedWatchers []*cacheWatcher
 	// watchersToStop is a list of watchers that were supposed to be stopped
@@ -612,21 +613,21 @@ func (c *Cacher) resyncWatchers() {
 		return
 	}
 
-	rsyncMinResourceVersion := rsyncMinResourceVersion(stalledWatchersList, c.nextResyncResourceVersion)
+	startIndex := resyncStartIndex(stalledWatchersList, c.nextResyncIndex)
 	stalledWatchers := indexedWatchers{
 		scopeWatchers: make(map[namespacedName]watchersMap),
 		indexWatchers: make(map[string]watchersMap),
 	}
 	skippedWatcher := false
 	for _, watcher := range stalledWatchersList {
-		if watcher.dispatchedResourceVersion < rsyncMinResourceVersion {
+		if watcher.nextHistoryIndex < startIndex {
 			skippedWatcher = skippedWatcher || len(watcher.input) == 0
 			continue
 		}
 		stalledWatchers.addWatcher(watcher)
 	}
 
-	c.resyncStalledWatchersLocked(&stalledWatchers, rsyncMinResourceVersion)
+	c.resyncStalledWatchersLocked(&stalledWatchers, startIndex)
 	if skippedWatcher {
 		c.triggerStalledResync()
 	}
@@ -657,7 +658,12 @@ func (c *Cacher) rsyncInitialWatchersAndReturnStalledLocked() []*cacheWatcher {
 		if len(watcher.input) == cap(watcher.input) {
 			continue
 		}
-		if err := c.watchCache.history.checkResourceVersionLocked(watcher.dispatchedResourceVersion); err != nil {
+		err := c.watchCache.history.checkResourceVersionLocked(watcher.dispatchedResourceVersion)
+		if err == nil && !c.watchCache.history.isIndexValidLocked(watcher.nextHistoryIndex) {
+			// Only part of a transaction may have been evicted.
+			err = errors.NewResourceExpired(fmt.Sprintf("too old resource version: %d (next watch event evicted)", watcher.dispatchedResourceVersion))
+		}
+		if err != nil {
 			c.deleteUnsyncedWatcherLocked(watcher)
 			metrics.TerminatedWatchersCounter.WithLabelValues(c.groupResource.Group, c.groupResource.Resource).Inc()
 			watcher.input <- watcherInput{err: err}
@@ -669,37 +675,29 @@ func (c *Cacher) rsyncInitialWatchersAndReturnStalledLocked() []*cacheWatcher {
 	return stalled
 }
 
-func rsyncMinResourceVersion(candidates []*cacheWatcher, cursorRV uint64) uint64 {
-	if minRV, ok := minDispatchedResourceVersion(candidates, cursorRV); ok {
-		return minRV
-	}
-	minRV, _ := minDispatchedResourceVersion(candidates, 0)
-	return minRV
-}
-
-func minDispatchedResourceVersion(watchers []*cacheWatcher, floorRV uint64) (uint64, bool) {
-	var minRV uint64
-	found := false
+func resyncStartIndex(watchers []*cacheWatcher, cursor int) int {
+	first, next := math.MaxInt, math.MaxInt
 	for _, watcher := range watchers {
-		if watcher.dispatchedResourceVersion < floorRV {
-			continue
-		}
-		if !found || watcher.dispatchedResourceVersion < minRV {
-			minRV = watcher.dispatchedResourceVersion
-			found = true
+		first = min(first, watcher.nextHistoryIndex)
+		if watcher.nextHistoryIndex >= cursor {
+			next = min(next, watcher.nextHistoryIndex)
 		}
 	}
-	return minRV, found
+	if next == math.MaxInt {
+		return first
+	}
+	return next
 }
 
-func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, minResourceVersion uint64) {
+func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, startIndex int) {
 	processedEvents := 0
-	for rawEvent := range c.watchCache.history.eventsAfterLocked(minResourceVersion) {
+	for rawEvent := range c.watchCache.history.eventsFromLocked(startIndex) {
 		if processedEvents >= c.maxResyncEvents {
 			for watcher := range stalledWatchers.allWatchers() {
+				watcher.nextHistoryIndex = max(watcher.nextHistoryIndex, rawEvent.historyIndex)
 				watcher.dispatchedResourceVersion = max(watcher.dispatchedResourceVersion, rawEvent.ResourceVersion-1)
 			}
-			c.nextResyncResourceVersion = rawEvent.ResourceVersion - 1
+			c.nextResyncIndex = rawEvent.historyIndex
 			c.triggerStalledResync()
 			return
 		}
@@ -711,7 +709,7 @@ func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, m
 			if consistency.PanicOnCacheInconsistency {
 				panic(fmt.Sprintf("Failed to access object metadata during stalled watcher resync, resource: %q, resourceVersion: %d, err: %v", c.groupResource, rawEvent.ResourceVersion, err))
 			}
-			c.nextResyncResourceVersion = rawEvent.ResourceVersion
+			c.nextResyncIndex = rawEvent.historyIndex + 1
 			return
 		}
 		namespace := accessor.GetNamespace()
@@ -720,13 +718,15 @@ func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, m
 		var eventToSend *watchCacheEvent
 
 		for watcher := range stalledWatchers.allMatchingWatchers(namespace, name, triggerValues, triggerSupported) {
-			if rawEvent.ResourceVersion <= watcher.dispatchedResourceVersion {
+			if rawEvent.historyIndex < watcher.nextHistoryIndex {
 				continue
 			}
 			if eventToSend == nil {
 				eventToSend = c.prepareEventForDispatch(rawEvent)
 			}
-			if !watcher.nonblockingAddWithResync(eventToSend, c.stalledResyncCh) {
+			if watcher.nonblockingAddWithResync(eventToSend, c.stalledResyncCh) {
+				watcher.nextHistoryIndex = rawEvent.historyIndex + 1
+			} else {
 				stalledWatchers.deleteWatcher(watcher)
 				if stalledWatchers.empty() {
 					break
@@ -734,15 +734,15 @@ func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, m
 			}
 		}
 		if stalledWatchers.empty() {
-			c.nextResyncResourceVersion = rawEvent.ResourceVersion
+			c.nextResyncIndex = rawEvent.historyIndex + 1
 			return
 		}
 	}
 
-	c.nextResyncResourceVersion = 0
+	c.nextResyncIndex = 0
 	for watcher := range stalledWatchers.allWatchers() {
 		watcher.dispatchedResourceVersion = max(watcher.dispatchedResourceVersion, c.watchCache.resourceVersion)
-		watcher.syncedResourceVersion = c.watchCache.resourceVersion
+		watcher.nextHistoryIndex = c.watchCache.history.endIndex
 		c.deleteUnsyncedWatcherLocked(watcher)
 		c.watchers.addWatcher(watcher)
 	}
@@ -959,7 +959,7 @@ func (c *Cacher) watch(ctx context.Context, key string, requestedWatchRV uint64,
 
 func (c *Cacher) registerWatcherLocked(watcher *cacheWatcher, cacheInterval *watchCacheInterval) {
 	watcher.dispatchedResourceVersion = cacheInterval.resourceVersion
-	watcher.syncedResourceVersion = cacheInterval.resourceVersion
+	watcher.initialResourceVersion = cacheInterval.resourceVersion
 	c.watchers.addWatcher(watcher)
 	// Add it to the queue only when the client support watch bookmarks.
 	if watcher.allowWatchBookmarks {
@@ -1367,10 +1367,8 @@ func (c *Cacher) dispatchEvent(event *watchCacheEvent) {
 
 		c.blockedWatchers = c.blockedWatchers[:0]
 		for _, watcher := range c.watchersBuffer {
-			// Skip only the events that the watcher got from the watch cache. The events
-			// of one etcd transaction share a resourceVersion, and the watcher needs
-			// every one of them.
-			if event.ResourceVersion <= watcher.syncedResourceVersion {
+			// The dispatcher can still have events queued that the watcher got from history.
+			if event.ResourceVersion <= watcher.initialResourceVersion || event.historyIndex < watcher.nextHistoryIndex {
 				c.resyncMetrics.SkippedEvents.Inc()
 				continue
 			}
@@ -1593,7 +1591,7 @@ func (c *Cacher) finishDispatching() {
 func (c *Cacher) terminateAllWatchers() {
 	c.Lock()
 	defer c.Unlock()
-	c.nextResyncResourceVersion = 0
+	c.nextResyncIndex = 0
 	c.watchers.terminateAll(c.groupResource, func(watcher *cacheWatcher) {
 		c.stopWatcherLocked(watcher, false)
 	})

@@ -56,6 +56,7 @@ type watchCacheEvent struct {
 	Key             string
 	ResourceVersion uint64
 	RecordTime      time.Time
+	historyIndex    int
 	// timeline carries the shared, pre-fan-out dispatch-lifecycle timestamps of
 	// this event (currently PointCacheReceived). Per-watcher points are filled in
 	// on delivery.

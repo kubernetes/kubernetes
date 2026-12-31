@@ -3398,6 +3398,74 @@ func TestWatchListIsSynchronisedWhenNoEventsFromStoreReceived(t *testing.T) {
 	}, true)
 }
 
+func TestStalledWatcherResyncSameResourceVersion(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, true)
+
+	// Drive dispatch and resync synchronously so the buffer fills at a known event.
+	wc := newTestWatchCache(10, DefaultEventFreshDuration, nil)
+	defer wc.Stop()
+	c := &Cacher{
+		watchCache:       wc.watchCache,
+		clock:            clock.RealClock{},
+		ready:            newReady(clock.RealClock{}),
+		watchers:         indexedWatchers{scopeWatchers: make(map[namespacedName]watchersMap)},
+		unsyncedWatchers: make(watchersMap),
+		resyncMetrics:    metrics.NewResyncMetrics(wc.config.groupResource),
+		maxResyncEvents:  2,
+	}
+	c.ready.setReady()
+
+	slow := &cacheWatcher{id: 1, input: make(chan watcherInput, 1), synced: *newNotifier()}
+	fast := &cacheWatcher{id: 2, input: make(chan watcherInput, 2), synced: *newNotifier()}
+	for _, w := range []*cacheWatcher{slow, fast} {
+		c.registerWatcherLocked(w, &watchCacheInterval{resourceVersion: 1})
+		<-w.input // Consume the initial interval.
+	}
+
+	add := func(name string) *watchCacheEvent {
+		event := &watchCacheEvent{Type: watch.Added, Key: name, ResourceVersion: 2, Object: makeTestPod(name, 2)}
+		wc.history.updateCache(event)
+		wc.resourceVersion = event.ResourceVersion
+		return event
+	}
+	expect := func(w *cacheWatcher, keys ...string) {
+		t.Helper()
+		require.Len(t, w.input, len(keys), "watcher %d: expected %v", w.id, keys)
+		for _, key := range keys {
+			item := <-w.input
+			require.NoError(t, item.err)
+			require.Equal(t, key, item.event.Key, "watcher %d", w.id)
+		}
+	}
+
+	c.dispatchEvent(add("a"))
+	c.dispatchEvent(add("b"))
+	c.dispatchEvent(add("c"))
+	expect(slow, "a")
+	expect(fast, "a", "b")
+
+	// History is ahead of dispatch. The first replay is limited to b and c.
+	add("d")
+	queued := add("e")
+	c.resyncWatchers()
+	expect(slow, "b")
+	expect(fast, "c")
+
+	// Resume at d even though slow is ready for c at the same resource version.
+	c.resyncWatchers()
+	expect(fast, "d", "e")
+
+	// Only the event already replayed from history should be skipped.
+	c.dispatchEvent(queued)
+	c.dispatchEvent(add("f"))
+	expect(fast, "f")
+
+	for _, key := range []string{"c", "d", "e", "f"} {
+		c.resyncWatchers()
+		expect(slow, key)
+	}
+}
+
 func TestStartDispatchingSelectsWatchers(t *testing.T) {
 	nodeNameTrigger := &indexedTriggerFunc{
 		indexName:   "spec.nodeName",
