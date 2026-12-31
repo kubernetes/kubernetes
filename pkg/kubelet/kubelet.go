@@ -2440,7 +2440,17 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 		}
 		return false, nil, err
 	}
-	// Volumes are finished mounting. Make sure actuated state (container resources and volume limits) is initialized.
+	// Volumes are finished mounting. Flush any deferred actuated state updates from the rest of
+	// SyncPod before returning (startContainer also flushes explicitly before CreateContainer).
+	defer func() {
+		if flushErr := kl.actuatedState.Flush(logger); flushErr != nil {
+			logger.Error(flushErr, "Failed to flush actuated pod state checkpoint", "pod", klog.KObj(pod), "podUID", pod.UID)
+			if err == nil && !isTerminal {
+				err = fmt.Errorf("failed to flush actuated pod state: %w", flushErr)
+			}
+		}
+	}()
+	// Make sure actuated state (container resources and volume limits) is initialized.
 	kl.containerRuntime.InitializeActuatedPod(logger, pod, podStatus)
 
 	// Fetch the pull secrets for the pod

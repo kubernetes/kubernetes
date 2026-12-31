@@ -3164,7 +3164,10 @@ func (m *kubeGenericRuntimeManager) ListPodSandboxMetrics(ctx context.Context) (
 }
 
 func (m *kubeGenericRuntimeManager) UpdateActuatedPodLevelResources(logger klog.Logger, actuatedPod *v1.Pod) error {
-	return m.actuatedState.SetPodLevelResources(logger, actuatedPod.UID, actuatedPodLevelResources(actuatedPod))
+	if err := m.actuatedState.SetPodLevelResources(logger, actuatedPod.UID, actuatedPodLevelResources(actuatedPod)); err != nil {
+		return err
+	}
+	return m.actuatedState.Flush(logger)
 }
 
 // isPodResizeInProgress checks whether the actuated resizable resources differ from

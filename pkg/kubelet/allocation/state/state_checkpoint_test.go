@@ -18,10 +18,12 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -558,6 +560,7 @@ func Test_stateCheckpoint_v1PodLevelResources(t *testing.T) {
 			sc, err := tc.newState(logger, testDir, testCheckpoint, nil)
 			require.NoError(t, err)
 			require.NoError(t, sc.SetPodLevelResources(logger, "pod-1", &podResources))
+			require.NoError(t, sc.Flush(logger))
 
 			restored, err := tc.newState(logger, testDir, testCheckpoint, nil)
 			require.NoError(t, err)
@@ -569,4 +572,200 @@ func Test_stateCheckpoint_v1PodLevelResources(t *testing.T) {
 			requireNoDiff(t, tc.wantV1, readLegacyFile(t, file)["pod-1"].PodLevelResources, "pod-level resources in the V1 entries")
 		})
 	}
+}
+
+type hookedCheckpointManager struct {
+	checkpointmanager.CheckpointManager
+	mu          sync.Mutex
+	onCreate    func() error
+	createCount atomic.Int32
+}
+
+func (h *hookedCheckpointManager) CreateCheckpoint(key string, cp checkpointmanager.Checkpoint) error {
+	h.createCount.Add(1)
+	h.mu.Lock()
+	fn := h.onCreate
+	h.mu.Unlock()
+	if fn != nil {
+		if err := fn(); err != nil {
+			return err
+		}
+	}
+	return h.CheckpointManager.CreateCheckpoint(key, cp)
+}
+
+func (h *hookedCheckpointManager) setOnCreate(fn func() error) {
+	h.mu.Lock()
+	h.onCreate = fn
+	h.mu.Unlock()
+}
+
+func Test_stateCheckpoint_DeferWritesAndFlush(t *testing.T) {
+	podA := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-a", Name: "a", Namespace: "ns"}}
+	res100m := requirements("100m", "128Mi")
+	res200m := requirements("200m", "256Mi")
+	diskErr := errors.New("disk full")
+
+	tests := []struct {
+		name               string
+		omitV1PodLevel     bool
+		deferWrites        bool
+		run                func(t *testing.T, logger klog.Logger, sc State, mgr *hookedCheckpointManager)
+		wantCreateCount    int32
+		wantPersistedImage string
+		wantPersistedCPU   string
+	}{
+		{
+			name:           "deferWrites batches mutations into one flush and skips unchanged flushes",
+			omitV1PodLevel: true,
+			deferWrites:    true,
+			run: func(t *testing.T, logger klog.Logger, sc State, mgr *hookedCheckpointManager) {
+				require.NoError(t, sc.SetPod(logger, podA))
+				require.NoError(t, sc.SetContainer(logger, podA.UID, podutil.Containers, v1.Container{Name: "c1", Image: "busybox", Resources: res100m}))
+				require.NoError(t, sc.SetPodVolume(logger, podA.UID, v1.Volume{Name: "v1", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}}))
+				assert.Equal(t, int32(0), mgr.createCount.Load(), "deferred mutations must not write to disk")
+
+				require.NoError(t, sc.Flush(logger))
+				assert.Equal(t, int32(1), mgr.createCount.Load())
+				require.NoError(t, sc.Flush(logger))
+			},
+			wantCreateCount:    1,
+			wantPersistedImage: "busybox",
+		},
+		{
+			name:           "deferWrites retries after transient flush failure",
+			omitV1PodLevel: true,
+			deferWrites:    true,
+			run: func(t *testing.T, logger klog.Logger, sc State, mgr *hookedCheckpointManager) {
+				require.NoError(t, sc.SetContainerResources(logger, podA.UID, "c1", podutil.Containers, res200m))
+				mgr.setOnCreate(func() error { return diskErr })
+				require.ErrorIs(t, sc.Flush(logger), diskErr)
+				assert.Equal(t, int32(1), mgr.createCount.Load())
+
+				mgr.setOnCreate(nil)
+				require.NoError(t, sc.Flush(logger))
+			},
+			wantCreateCount:  2,
+			wantPersistedCPU: "200m",
+		},
+		{
+			name:           "deferWrites=false writes immediately and Flush is a no-op",
+			omitV1PodLevel: false,
+			deferWrites:    false,
+			run: func(t *testing.T, logger klog.Logger, sc State, mgr *hookedCheckpointManager) {
+				require.NoError(t, sc.SetPodLevelResources(logger, podA.UID, &res100m))
+				assert.Equal(t, int32(1), mgr.createCount.Load())
+				require.NoError(t, sc.Flush(logger))
+			},
+			wantCreateCount: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			testDir := getTestDir(t)
+			baseMgr, err := checkpointmanager.NewCheckpointManager(testDir)
+			require.NoError(t, err)
+			mgr := &hookedCheckpointManager{CheckpointManager: baseMgr}
+
+			sc, err := newStateCheckpointWithManager(logger, testDir, mgr, testCheckpoint, nil, tc.omitV1PodLevel, tc.deferWrites)
+			require.NoError(t, err)
+
+			tc.run(t, logger, sc, mgr)
+			assert.Equal(t, tc.wantCreateCount, mgr.createCount.Load())
+
+			if tc.wantPersistedImage != "" || tc.wantPersistedCPU != "" {
+				restored, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+				require.NoError(t, err)
+				if tc.wantPersistedImage != "" {
+					gotCtr, ok := restored.GetContainer(podA.UID, "c1", podutil.Containers)
+					require.True(t, ok)
+					assert.Equal(t, tc.wantPersistedImage, gotCtr.Image)
+				}
+				if tc.wantPersistedCPU != "" {
+					gotRes, ok := restored.GetContainerResources(podA.UID, "c1")
+					require.True(t, ok)
+					assert.True(t, gotRes.Requests.Cpu().Equal(resource.MustParse(tc.wantPersistedCPU)))
+				}
+			}
+		})
+	}
+}
+
+func Test_stateCheckpoint_FlushConcurrent(t *testing.T) {
+	t.Run("waiting flusher retries after failure and persists mid-write mutation", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
+		testDir := getTestDir(t)
+		baseMgr, err := checkpointmanager.NewCheckpointManager(testDir)
+		require.NoError(t, err)
+		mgr := &hookedCheckpointManager{CheckpointManager: baseMgr}
+
+		sc, err := newStateCheckpointWithManager(logger, testDir, mgr, testCheckpoint, nil, true, true)
+		require.NoError(t, err)
+
+		podUID := types.UID("pod-race")
+		require.NoError(t, sc.SetContainerResources(logger, podUID, "c1", podutil.Containers, requirements("100m", "128Mi")))
+
+		writeStarted := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		diskErr := errors.New("transient write failure")
+		var failFirst atomic.Bool
+		failFirst.Store(true)
+		mgr.setOnCreate(func() error {
+			if failFirst.CompareAndSwap(true, false) {
+				close(writeStarted)
+				<-releaseWrite
+				return diskErr
+			}
+			return nil
+		})
+
+		errCh1 := make(chan error, 1)
+		go func() {
+			errCh1 <- sc.Flush(logger)
+		}()
+		<-writeStarted
+
+		errCh2 := make(chan error, 1)
+		go func() {
+			errCh2 <- sc.Flush(logger)
+		}()
+		require.NoError(t, sc.SetContainerResources(logger, podUID, "c1", podutil.Containers, requirements("250m", "256Mi")))
+
+		close(releaseWrite)
+		require.ErrorIs(t, <-errCh1, diskErr)
+		require.NoError(t, <-errCh2, "waiting flusher must retry after first write failed and persist latest state")
+
+		restored, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+		require.NoError(t, err)
+		got, ok := restored.GetContainerResources(podUID, "c1")
+		require.True(t, ok)
+		assert.True(t, got.Requests.Cpu().Equal(resource.MustParse("250m")))
+	})
+
+	t.Run("parallel mutations and flushes stay consistent under race detector", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
+		testDir := getTestDir(t)
+		sc, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				uid := types.UID(fmt.Sprintf("stress-pod-%d", idx%3))
+				assert.NoError(t, sc.SetContainerResources(logger, uid, "c1", podutil.Containers, requirements(fmt.Sprintf("%dm", 100+idx*10), "128Mi")))
+				assert.NoError(t, sc.Flush(logger))
+			}(i)
+		}
+		wg.Wait()
+		require.NoError(t, sc.Flush(logger))
+
+		restored, err := NewActuatedStateCheckpoint(logger, testDir, testCheckpoint, nil)
+		require.NoError(t, err)
+		expected, actual := getPodMap(sc), getPodMap(restored)
+		verifyPodResourceAllocation(t, &expected, &actual, "checkpoint on disk must match in-memory state after concurrent flushes")
+	})
 }

@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -8275,4 +8276,120 @@ func TestSyncLoopIteration_VolumePodSync(t *testing.T) {
 	ok := kl.syncLoopIteration(tCtx, make(chan kubetypes.PodUpdate), kl, make(chan time.Time), make(chan time.Time), make(chan *pleg.PodLifecycleEvent))
 	require.True(t, ok)
 	testKubelet.fakeRuntime.AssertStartedPods([]string{string(pod.UID)})
+}
+
+type trackingActuatedState struct {
+	state.State
+	flushCount atomic.Int32
+	flushErr   error
+}
+
+func (t *trackingActuatedState) Flush(logger klog.Logger) error {
+	t.flushCount.Add(1)
+	if t.flushErr != nil {
+		return t.flushErr
+	}
+	return t.State.Flush(logger)
+}
+
+func TestSyncPod_ActuatedStateFlush(t *testing.T) {
+	writeErr := errors.New("simulated checkpoint flush failure")
+	memLimit := resource.MustParse("256Mi")
+
+	tests := []struct {
+		name             string
+		restartPolicy    v1.RestartPolicy
+		exitedContainer  bool
+		mutateBeforeSync bool
+		flushErr         error
+		wantIsTerminal   bool
+		wantErr          error
+		wantFlushCount   int32
+		wantPersistedMem *resource.Quantity
+	}{
+		{
+			name:             "non-terminal pod flushes deferred updates to disk on exit",
+			restartPolicy:    v1.RestartPolicyAlways,
+			mutateBeforeSync: true,
+			wantIsTerminal:   false,
+			wantFlushCount:   1,
+			wantPersistedMem: &memLimit,
+		},
+		{
+			name:           "non-terminal pod propagates flush error on exit",
+			restartPolicy:  v1.RestartPolicyAlways,
+			flushErr:       writeErr,
+			wantIsTerminal: false,
+			wantErr:        writeErr,
+			wantFlushCount: 1,
+		},
+		{
+			name:            "terminal pod returns early without flushing or failing",
+			restartPolicy:   v1.RestartPolicyNever,
+			exitedContainer: true,
+			flushErr:        writeErr,
+			wantIsTerminal:  true,
+			wantFlushCount:  0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			logger := klog.FromContext(tCtx)
+			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+			defer testKubelet.Cleanup()
+			kl := testKubelet.kubelet
+
+			stateDir := t.TempDir()
+			baseState, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", kuberuntime.KeepOnlyResourceValues)
+			require.NoError(t, err)
+			tracked := &trackingActuatedState{State: baseState, flushErr: tc.flushErr}
+			kl.actuatedState = tracked
+
+			pod := podWithUIDNameNsSpec("pod-flush-uid", "pod-flush", "default", v1.PodSpec{
+				RestartPolicy: tc.restartPolicy,
+				Containers: []v1.Container{{
+					Name:  "c1",
+					Image: "busybox",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("128Mi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: memLimit},
+					},
+				}},
+			})
+			kl.podManager.SetPods([]*v1.Pod{pod})
+
+			if tc.mutateBeforeSync {
+				require.NoError(t, kl.actuatedState.SetContainerResources(logger, pod.UID, "c1", podutil.Containers, pod.Spec.Containers[0].Resources))
+			}
+
+			podStatus := &kubecontainer.PodStatus{ID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}
+			if tc.exitedContainer {
+				podStatus.ContainerStatuses = []*kubecontainer.Status{{
+					ID:       kubecontainer.ContainerID{Type: "test", ID: "c1-id"},
+					Name:     "c1",
+					State:    kubecontainer.ContainerStateExited,
+					ExitCode: 0,
+				}}
+			}
+
+			isTerminal, _, syncErr := kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, podStatus, 0)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, syncErr, tc.wantErr)
+			} else {
+				require.NoError(t, syncErr)
+			}
+			assert.Equal(t, tc.wantIsTerminal, isTerminal)
+			assert.Equal(t, tc.wantFlushCount, tracked.flushCount.Load())
+
+			if tc.wantPersistedMem != nil {
+				reloaded, err := state.NewActuatedStateCheckpoint(logger, stateDir, "actuated_pods_state", kuberuntime.KeepOnlyResourceValues)
+				require.NoError(t, err)
+				gotRes, ok := reloaded.GetContainerResources(pod.UID, "c1")
+				require.True(t, ok)
+				assert.True(t, gotRes.Limits.Memory().Equal(*tc.wantPersistedMem))
+			}
+		})
+	}
 }
