@@ -213,6 +213,9 @@ func init() {
 			"spec.template.spec.initContainers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.template.spec.nodeName": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
+			},
 			"spec.template.spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
