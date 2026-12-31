@@ -22,6 +22,7 @@ https://github.com/openshift/origin/blob/bb340c5dd5ff72718be86fb194dedc0faed7f4c
 */
 
 import (
+	"context"
 	"reflect"
 	"slices"
 	"sort"
@@ -40,6 +41,7 @@ import (
 	etcd3testing "k8s.io/apiserver/pkg/storage/etcd3/testing"
 	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/apis/core"
 	netutils "k8s.io/utils/net"
 )
@@ -74,9 +76,9 @@ func newFakeLeases(t *testing.T, baseKey string, s storage.Interface) *fakeLease
 	}
 }
 
-func (f *fakeLeases) SetKeys(keys []string) error {
+func (f *fakeLeases) SetKeys(ctx context.Context, keys []string) error {
 	for _, ip := range keys {
-		if err := f.UpdateLease(ip); err != nil {
+		if err := f.UpdateLease(ctx, ip); err != nil {
 			return err
 		}
 	}
@@ -330,6 +332,7 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 	}
 	for _, test := range reconcileTests {
 		t.Run(test.testName, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// use the same base key used by the controlplane, but add a random
 			// prefix so we can reuse the etcd instance for subtests independently.
 			// pkg/controlplane/instance.go:268:
@@ -342,7 +345,7 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 			}
 			t.Cleanup(dFunc)
 			fakeLeases := newFakeLeases(t, baseKey, s)
-			err = fakeLeases.SetKeys(test.endpointKeys)
+			err = fakeLeases.SetKeys(tCtx, test.endpointKeys)
 			if err != nil {
 				t.Errorf("unexpected error creating keys: %v", err)
 			}
@@ -350,7 +353,7 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 
 			epAdapter := NewEndpointsAdapter(clientset.CoreV1(), clientset.DiscoveryV1())
 			r := NewLeaseEndpointReconciler(epAdapter, fakeLeases)
-			err = r.ReconcileEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, true)
+			err = r.ReconcileEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, true)
 			if err != nil {
 				t.Errorf("unexpected error reconciling: %v", err)
 			}
@@ -360,7 +363,7 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 				t.Errorf("unexpected error in side effects: %v", err)
 			}
 
-			leases, err := fakeLeases.ListLeases()
+			leases, err := fakeLeases.ListLeases(tCtx)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -420,6 +423,7 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 	}
 	for _, test := range nonReconcileTests {
 		t.Run(test.testName, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// use the same base key used by the controlplane, but add a random
 			// prefix so we can reuse the etcd instance for subtests independently.
 			// pkg/controlplane/instance.go:268:
@@ -432,14 +436,14 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 			}
 			t.Cleanup(dFunc)
 			fakeLeases := newFakeLeases(t, baseKey, s)
-			err = fakeLeases.SetKeys(test.endpointKeys)
+			err = fakeLeases.SetKeys(tCtx, test.endpointKeys)
 			if err != nil {
 				t.Errorf("unexpected error creating keys: %v", err)
 			}
 			clientset := fake.NewSimpleClientset(test.initialState...)
 			epAdapter := NewEndpointsAdapter(clientset.CoreV1(), clientset.DiscoveryV1())
 			r := NewLeaseEndpointReconciler(epAdapter, fakeLeases)
-			err = r.ReconcileEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, false)
+			err = r.ReconcileEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, false)
 			if err != nil {
 				t.Errorf("unexpected error reconciling: %v", err)
 			}
@@ -449,7 +453,7 @@ func TestLeaseEndpointReconciler(t *testing.T) {
 				t.Errorf("unexpected error in side effects: %v", err)
 			}
 
-			leases, err := fakeLeases.ListLeases()
+			leases, err := fakeLeases.ListLeases(tCtx)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -535,6 +539,7 @@ func TestLeaseRemoveEndpoints(t *testing.T) {
 	}
 	for _, test := range stopTests {
 		t.Run(test.testName, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// use the same base key used by the controlplane, but add a random
 			// prefix so we can reuse the etcd instance for subtests independently.
 			// pkg/controlplane/instance.go:268:
@@ -547,7 +552,7 @@ func TestLeaseRemoveEndpoints(t *testing.T) {
 			}
 			t.Cleanup(dFunc)
 			fakeLeases := newFakeLeases(t, baseKey, s)
-			err = fakeLeases.SetKeys(test.endpointKeys)
+			err = fakeLeases.SetKeys(tCtx, test.endpointKeys)
 			if err != nil {
 				t.Errorf("unexpected error creating keys: %v", err)
 			}
@@ -557,7 +562,7 @@ func TestLeaseRemoveEndpoints(t *testing.T) {
 			if !test.apiServerStartup {
 				r.StopReconciling()
 			}
-			err = r.RemoveEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts)
+			err = r.RemoveEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts)
 			// if the ip is not on the endpoints, it must return an storage error and stop reconciling
 			if !slices.Contains(test.endpointKeys, test.ip) {
 				if !storage.IsNotFound(err) {
@@ -572,7 +577,7 @@ func TestLeaseRemoveEndpoints(t *testing.T) {
 				t.Errorf("unexpected error in side effects: %v", err)
 			}
 
-			leases, err := fakeLeases.ListLeases()
+			leases, err := fakeLeases.ListLeases(tCtx)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -652,6 +657,7 @@ func TestApiserverShutdown(t *testing.T) {
 	}
 	for _, test := range reconcileTests {
 		t.Run(test.testName, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// use the same base key used by the controlplane, but add a random
 			// prefix so we can reuse the etcd instance for subtests independently.
 			// pkg/controlplane/instance.go:268:
@@ -664,7 +670,7 @@ func TestApiserverShutdown(t *testing.T) {
 			}
 			t.Cleanup(dFunc)
 			fakeLeases := newFakeLeases(t, baseKey, s)
-			err = fakeLeases.SetKeys(test.endpointKeys)
+			err = fakeLeases.SetKeys(tCtx, test.endpointKeys)
 			if err != nil {
 				t.Errorf("unexpected error creating keys: %v", err)
 			}
@@ -676,25 +682,25 @@ func TestApiserverShutdown(t *testing.T) {
 			if test.shutDownBeforeReconcile {
 				// shutdown apiserver first
 				r.StopReconciling()
-				err = r.RemoveEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts)
+				err = r.RemoveEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts)
 				if err != nil {
 					t.Errorf("unexpected error remove endpoints: %v", err)
 				}
 
 				// reconcile endpoints in another goroutine
-				err = r.ReconcileEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, false)
+				err = r.ReconcileEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, false)
 				if err != nil {
 					t.Errorf("unexpected error reconciling: %v", err)
 				}
 			} else {
 				// reconcile endpoints first
-				err = r.ReconcileEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, false)
+				err = r.ReconcileEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts, false)
 				if err != nil {
 					t.Errorf("unexpected error reconciling: %v", err)
 				}
 
 				r.StopReconciling()
-				err = r.RemoveEndpoints(test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts)
+				err = r.RemoveEndpoints(tCtx, test.serviceName, netutils.ParseIPSloppy(test.ip), test.endpointPorts)
 				if err != nil {
 					t.Errorf("unexpected error remove endpoints: %v", err)
 				}
@@ -705,7 +711,7 @@ func TestApiserverShutdown(t *testing.T) {
 				t.Errorf("unexpected error in side effects: %v", err)
 			}
 
-			leases, err := fakeLeases.ListLeases()
+			leases, err := fakeLeases.ListLeases(tCtx)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}

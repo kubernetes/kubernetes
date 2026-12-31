@@ -29,6 +29,7 @@ import (
 	v1listers "k8s.io/client-go/listers/core/v1"
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/ktesting"
 	netutils "k8s.io/utils/net"
 )
 
@@ -70,12 +71,16 @@ func TestCreateOrUpdateMasterService(t *testing.T) {
 	}
 	for _, test := range createTests {
 		t.Run(test.testName, func(t *testing.T) {
+			ctx := ktesting.Init(t)
 			master := Controller{}
 			fakeClient := fake.NewSimpleClientset()
 			serviceStore := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			master.serviceLister = v1listers.NewServiceLister(serviceStore)
 			master.client = fakeClient
-			master.CreateOrUpdateMasterServiceIfNeeded(test.serviceName, netutils.ParseIPSloppy("1.2.3.4"), test.servicePorts, test.serviceType, false)
+			err := master.CreateOrUpdateMasterServiceIfNeeded(ctx, test.serviceName, netutils.ParseIPSloppy("1.2.3.4"), test.servicePorts, test.serviceType, false)
+			if err != nil {
+				t.Errorf("case %q: unexpected error: %v", test.testName, err)
+			}
 			creates := []core.CreateAction{}
 			for _, action := range fakeClient.Actions() {
 				if action.GetVerb() == "create" {
@@ -356,6 +361,7 @@ func TestCreateOrUpdateMasterService(t *testing.T) {
 	}
 	for _, test := range reconcileTests {
 		t.Run(test.testName, func(t *testing.T) {
+			ctx := ktesting.Init(t)
 			master := Controller{}
 			fakeClient := fake.NewSimpleClientset(test.service)
 			serviceInformer := v1informers.NewServiceInformer(fakeClient, metav1.NamespaceDefault, 12*time.Hour, cache.Indexers{})
@@ -366,7 +372,7 @@ func TestCreateOrUpdateMasterService(t *testing.T) {
 			}
 			master.serviceLister = v1listers.NewServiceLister(serviceStore)
 			master.client = fakeClient
-			err = master.CreateOrUpdateMasterServiceIfNeeded(test.serviceName, netutils.ParseIPSloppy("1.2.3.4"), test.servicePorts, test.serviceType, true)
+			err = master.CreateOrUpdateMasterServiceIfNeeded(ctx, test.serviceName, netutils.ParseIPSloppy("1.2.3.4"), test.servicePorts, test.serviceType, true)
 			if err != nil {
 				t.Errorf("case %q: unexpected error: %v", test.testName, err)
 			}
@@ -424,6 +430,7 @@ func TestCreateOrUpdateMasterService(t *testing.T) {
 	}
 	for _, test := range nonReconcileTests {
 		t.Run(test.testName, func(t *testing.T) {
+			ctx := ktesting.Init(t)
 			master := Controller{}
 			fakeClient := fake.NewSimpleClientset(test.service)
 			master.client = fakeClient
@@ -435,7 +442,7 @@ func TestCreateOrUpdateMasterService(t *testing.T) {
 			}
 			master.serviceLister = v1listers.NewServiceLister(serviceStore)
 
-			err = master.CreateOrUpdateMasterServiceIfNeeded(test.serviceName, netutils.ParseIPSloppy("1.2.3.4"), test.servicePorts, test.serviceType, false)
+			err = master.CreateOrUpdateMasterServiceIfNeeded(ctx, test.serviceName, netutils.ParseIPSloppy("1.2.3.4"), test.servicePorts, test.serviceType, false)
 			if err != nil {
 				t.Errorf("case %q: unexpected error: %v", test.testName, err)
 			}

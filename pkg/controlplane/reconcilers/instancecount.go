@@ -18,6 +18,7 @@ limitations under the License.
 package reconcilers
 
 import (
+	"context"
 	"net"
 	"sync"
 
@@ -64,7 +65,8 @@ func (r *masterCountEndpointReconciler) ValidateIP(ip net.IP) error {
 //   - All apiservers MUST know and agree on the number of apiservers expected
 //     to be running (c.masterCount).
 //   - ReconcileEndpoints is called periodically from all apiservers.
-func (r *masterCountEndpointReconciler) ReconcileEndpoints(serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
+func (r *masterCountEndpointReconciler) ReconcileEndpoints(ctx context.Context, serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
+	logger := klog.FromContext(ctx)
 	r.reconcilingLock.Lock()
 	defer r.reconcilingLock.Unlock()
 
@@ -105,7 +107,7 @@ func (r *masterCountEndpointReconciler) ReconcileEndpoints(serviceName string, i
 			Addresses: []corev1.EndpointAddress{{IP: ip.String()}},
 			Ports:     endpointPorts,
 		}}
-		klog.Warningf("Resetting endpoints for master service %q to %#v", serviceName, e)
+		logger.Info("Resetting endpoints for Kubernetes Service", "service", serviceName, "endpoints", e)
 		_, err = r.epAdapter.Update(metav1.NamespaceDefault, e)
 		return err
 	}
@@ -142,12 +144,12 @@ func (r *masterCountEndpointReconciler) ReconcileEndpoints(serviceName string, i
 		// Reset ports.
 		e.Subsets[0].Ports = endpointPorts
 	}
-	klog.Warningf("Resetting endpoints for master service %q to %v", serviceName, e)
+	logger.Info("Resetting endpoints for Kubernetes Service", "service", serviceName, "endpoints", e)
 	_, err = r.epAdapter.Update(metav1.NamespaceDefault, e)
 	return err
 }
 
-func (r *masterCountEndpointReconciler) RemoveEndpoints(serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort) error {
+func (r *masterCountEndpointReconciler) RemoveEndpoints(_ context.Context, serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort) error {
 	r.reconcilingLock.Lock()
 	defer r.reconcilingLock.Unlock()
 

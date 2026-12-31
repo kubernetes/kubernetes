@@ -22,6 +22,7 @@ https://github.com/openshift/origin/blob/bb340c5dd5ff72718be86fb194dedc0faed7f4c
 */
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"path"
@@ -47,13 +48,13 @@ import (
 // Leases is an interface which assists in managing the set of active masters
 type Leases interface {
 	// ListLeases retrieves a list of the current master IPs
-	ListLeases() ([]string, error)
+	ListLeases(ctx context.Context) ([]string, error)
 
 	// UpdateLease adds or refreshes a master's lease
-	UpdateLease(ip string) error
+	UpdateLease(ctx context.Context, ip string) error
 
 	// RemoveLease removes a master's lease
-	RemoveLease(ip string) error
+	RemoveLease(ctx context.Context, ip string) error
 
 	// Destroy cleans up everything on shutdown.
 	Destroy()
@@ -69,7 +70,8 @@ type storageLeases struct {
 var _ Leases = &storageLeases{}
 
 // ListLeases retrieves a list of the current master IPs from storage
-func (s *storageLeases) ListLeases() ([]string, error) {
+func (s *storageLeases) ListLeases(ctx context.Context) ([]string, error) {
+	logger := klog.FromContext(ctx)
 	ipInfoList := &corev1.EndpointsList{}
 	storageOpts := storage.ListOptions{
 		ResourceVersion:      "0",
@@ -77,7 +79,7 @@ func (s *storageLeases) ListLeases() ([]string, error) {
 		Predicate:            storage.Everything,
 		Recursive:            true,
 	}
-	if err := s.storage.GetList(apirequest.NewDefaultContext(), s.baseKey, storageOpts, ipInfoList); err != nil {
+	if err := s.storage.GetList(apirequest.WithDefaultNamespace(ctx), s.baseKey, storageOpts, ipInfoList); err != nil {
 		return nil, err
 	}
 
@@ -88,16 +90,17 @@ func (s *storageLeases) ListLeases() ([]string, error) {
 		}
 	}
 
-	klog.V(6).Infof("Current master IPs listed in storage are %v", ipList)
+	logger.V(6).Info("Listed control plane lease IPs", "ips", ipList)
 
 	return ipList, nil
 }
 
 // UpdateLease resets the TTL on a master IP in storage
 // UpdateLease will create a new key if it doesn't exist.
-func (s *storageLeases) UpdateLease(ip string) error {
+func (s *storageLeases) UpdateLease(ctx context.Context, ip string) error {
+	logger := klog.FromContext(ctx)
 	key := path.Join(s.baseKey, ip)
-	return s.storage.GuaranteedUpdate(apirequest.NewDefaultContext(), key, &corev1.Endpoints{}, true, nil, func(input kruntime.Object, respMeta storage.ResponseMeta) (kruntime.Object, *uint64, error) {
+	return s.storage.GuaranteedUpdate(apirequest.WithDefaultNamespace(ctx), key, &corev1.Endpoints{}, true, nil, func(input kruntime.Object, respMeta storage.ResponseMeta) (kruntime.Object, *uint64, error) {
 		// just make sure we've got the right IP set, and then refresh the TTL
 		existing := input.(*corev1.Endpoints)
 		existing.Subsets = []corev1.EndpointSubset{
@@ -115,16 +118,16 @@ func (s *storageLeases) UpdateLease(ip string) error {
 		// changing a field.
 		existing.Generation++
 
-		klog.V(6).Infof("Resetting TTL on master IP %q listed in storage to %v", ip, leaseTime)
+		logger.V(6).Info("Refreshing control plane lease TTL", "ip", ip, "ttlSeconds", leaseTime)
 
 		return existing, &leaseTime, nil
 	}, nil)
 }
 
 // RemoveLease removes the lease on a master IP in storage
-func (s *storageLeases) RemoveLease(ip string) error {
+func (s *storageLeases) RemoveLease(ctx context.Context, ip string) error {
 	key := path.Join(s.baseKey, ip)
-	return s.storage.Delete(apirequest.NewDefaultContext(), key, &corev1.Endpoints{}, nil, rest.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+	return s.storage.Delete(apirequest.WithDefaultNamespace(ctx), key, &corev1.Endpoints{}, nil, rest.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
 }
 
 func (s *storageLeases) Destroy() {
@@ -174,7 +177,7 @@ func (r *leaseEndpointReconciler) ValidateIP(ip net.IP) error {
 // expire. ReconcileEndpoints will notice that the endpoints object is
 // different from the directory listing, and update the endpoints object
 // accordingly.
-func (r *leaseEndpointReconciler) ReconcileEndpoints(serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
+func (r *leaseEndpointReconciler) ReconcileEndpoints(ctx context.Context, serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
 	// reconcile endpoints only if apiserver was not shutdown
 	if r.stopReconcilingCalled.Load() {
 		return nil
@@ -187,16 +190,17 @@ func (r *leaseEndpointReconciler) ReconcileEndpoints(serviceName string, ip net.
 	// Refresh the TTL on our key, independently of whether any error or
 	// update conflict happens below. This makes sure that at least some of
 	// the masters will add our endpoint.
-	if err := r.masterLeases.UpdateLease(ip.String()); err != nil {
+	if err := r.masterLeases.UpdateLease(ctx, ip.String()); err != nil {
 		return err
 	}
 
-	return r.doReconcile(serviceName, endpointPorts, reconcilePorts)
+	return r.doReconcile(ctx, serviceName, endpointPorts, reconcilePorts)
 }
 
 // doReconcile can be called from ReconcileEndpoints() or RemoveEndpoints().
 // it is NOT SAFE to call it from multiple goroutines.
-func (r *leaseEndpointReconciler) doReconcile(serviceName string, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
+func (r *leaseEndpointReconciler) doReconcile(ctx context.Context, serviceName string, endpointPorts []corev1.EndpointPort, reconcilePorts bool) error {
+	logger := klog.FromContext(ctx)
 	e, err := r.epAdapter.Get(corev1.NamespaceDefault, serviceName, metav1.GetOptions{})
 	shouldCreate := false
 	if err != nil {
@@ -219,7 +223,7 @@ func (r *leaseEndpointReconciler) doReconcile(serviceName string, endpointPorts 
 	}
 
 	// ... and the list of master IP keys from etcd
-	masterIPs, err := r.masterLeases.ListLeases()
+	masterIPs, err := r.masterLeases.ListLeases(ctx)
 	if err != nil {
 		return err
 	}
@@ -267,7 +271,7 @@ func (r *leaseEndpointReconciler) doReconcile(serviceName string, endpointPorts 
 		e.Subsets[0].Ports = endpointPorts
 	}
 
-	klog.Warningf("Resetting endpoints for master service %q to %v", serviceName, masterIPs)
+	logger.Info("Resetting endpoints for Kubernetes Service", "service", serviceName, "ips", masterIPs)
 	if shouldCreate {
 		if _, err = r.epAdapter.Create(corev1.NamespaceDefault, e); errors.IsAlreadyExists(err) {
 			err = nil
@@ -331,16 +335,16 @@ func checkEndpointSubsetFormatWithLease(e *corev1.Endpoints, expectedIPs []strin
 	return true, ipsCorrect, portsCorrect
 }
 
-func (r *leaseEndpointReconciler) RemoveEndpoints(serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort) error {
+func (r *leaseEndpointReconciler) RemoveEndpoints(ctx context.Context, serviceName string, ip net.IP, endpointPorts []corev1.EndpointPort) error {
 	// Ensure that there will be no race condition with the ReconcileEndpoints.
 	r.reconcilingLock.Lock()
 	defer r.reconcilingLock.Unlock()
 
-	if err := r.masterLeases.RemoveLease(ip.String()); err != nil {
+	if err := r.masterLeases.RemoveLease(ctx, ip.String()); err != nil {
 		return err
 	}
 
-	return r.doReconcile(serviceName, endpointPorts, true)
+	return r.doReconcile(ctx, serviceName, endpointPorts, true)
 }
 
 func (r *leaseEndpointReconciler) StopReconciling() {
