@@ -30,13 +30,13 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/net/http2"
 	"k8s.io/klog/v2"
 	netutils "k8s.io/utils/net"
 )
@@ -135,10 +135,7 @@ func SetTransportDefaults(t *http.Transport) *http.Transport {
 		//nolint:logcheck // Should be rare, not worth converting.
 		klog.Info("HTTP2 has been explicitly disabled")
 	} else if allowsHTTP2(t) {
-		if err := configureHTTP2Transport(t); err != nil {
-			//nolint:logcheck // Should be rare, not worth converting.
-			klog.Warningf("Transport failed http2 configuration: %v", err)
-		}
+		configureHTTP2Transport(t)
 	}
 	return t
 }
@@ -175,10 +172,23 @@ func pingTimeoutSeconds() int {
 	return ret
 }
 
-func configureHTTP2Transport(t *http.Transport) error {
-	t2, err := http2.ConfigureTransports(t)
-	if err != nil {
-		return err
+func configureHTTP2Transport(t *http.Transport) {
+	// http/2 requires a TLS config
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{}
+	}
+	protocols := http.Protocols{}
+	if t.Protocols != nil {
+		protocols = *t.Protocols
+	} else {
+		protocols.SetHTTP1(true)
+	}
+	protocols.SetHTTP2(true)
+	t.Protocols = &protocols
+
+	h2 := http.HTTP2Config{}
+	if t.HTTP2 != nil {
+		h2 = *t.HTTP2
 	}
 	// The following enables the HTTP/2 connection health check added in
 	// https://github.com/golang/net/pull/55. The health check detects and
@@ -188,9 +198,14 @@ func configureHTTP2Transport(t *http.Transport) error {
 	// by default, which caused
 	// https://github.com/kubernetes/client-go/issues/374 and
 	// https://github.com/kubernetes/kubernetes/issues/87615.
-	t2.ReadIdleTimeout = time.Duration(readIdleTimeoutSeconds()) * time.Second
-	t2.PingTimeout = time.Duration(pingTimeoutSeconds()) * time.Second
-	return nil
+	// Preserve existing values if set.
+	if h2.SendPingTimeout == 0 {
+		h2.SendPingTimeout = time.Duration(readIdleTimeoutSeconds()) * time.Second
+	}
+	if h2.PingTimeout == 0 {
+		h2.PingTimeout = time.Duration(pingTimeoutSeconds()) * time.Second
+	}
+	t.HTTP2 = &h2
 }
 
 func allowsHTTP2(t *http.Transport) bool {
@@ -198,14 +213,8 @@ func allowsHTTP2(t *http.Transport) bool {
 		// the transport expressed no NextProto preference, allow
 		return true
 	}
-	for _, p := range t.TLSClientConfig.NextProtos {
-		if p == http2.NextProtoTLS {
-			// the transport explicitly allowed http/2
-			return true
-		}
-	}
-	// the transport explicitly set NextProtos and excluded http/2
-	return false
+	// The transport explicitly set NextProtos; check whether it included http/2
+	return slices.Contains(t.TLSClientConfig.NextProtos, "h2")
 }
 
 type RoundTripperWrapper interface {
