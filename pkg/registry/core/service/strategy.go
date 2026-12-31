@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"reflect"
 
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -163,6 +164,7 @@ func (serviceStatusStrategy) ValidateUpdate(ctx context.Context, obj, old runtim
 // WarningsOnUpdate returns warnings for the given update.
 func (serviceStatusStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
 	svc := obj.(*api.Service)
+	oldSvc := old.(*api.Service)
 	var warnings []string
 
 	if len(svc.Status.LoadBalancer.Ingress) > 0 {
@@ -174,6 +176,7 @@ func (serviceStatusStrategy) WarningsOnUpdate(ctx context.Context, obj, old runt
 		}
 	}
 
+	warnings = append(warnings, metav1validation.GetWarningsForConditions(svc.Status.Conditions, oldSvc.Status.Conditions, field.NewPath("status", "conditions"))...)
 	return warnings
 }
 
