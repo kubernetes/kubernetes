@@ -34,7 +34,6 @@ import (
 	e2epv "k8s.io/kubernetes/test/e2e/framework/pv"
 	e2evolume "k8s.io/kubernetes/test/e2e/framework/volume"
 	storageframework "k8s.io/kubernetes/test/e2e/storage/framework"
-	storageutils "k8s.io/kubernetes/test/e2e/storage/utils"
 	admissionapi "k8s.io/pod-security-admission/api"
 )
 
@@ -145,11 +144,9 @@ func (s *snapshotMetadataStressTestSuite) DefineTests(driver storageframework.Te
 			restoredPVCs: []*v1.PersistentVolumeClaim{},
 			snapshots:    []*storageframework.SnapshotResource{},
 		}
+		// PrepareTest creates the snapshot metadata resources and registers
+		// their cleanup for drivers with CapSnapshotMetadata.
 		stressTest.config = driver.PrepareTest(ctx, f)
-
-		ginkgo.By("Creating snapshot metadata resources")
-		err := storageutils.CreateSnapshotMetadataResources(ctx, f, driverInfo.Name, stressTest.config.DriverNamespace.Name)
-		framework.ExpectNoError(err, "Failed to create snapshot metadata resources")
 
 		createBackupClientResources(ctx, f)
 	}
@@ -279,13 +276,6 @@ func (s *snapshotMetadataStressTestSuite) DefineTests(driver storageframework.Te
 			}(volume)
 		}
 		wg.Wait()
-
-		// Phase 6: Cleanup snapshot metadata resources (always run before asserting errors)
-		if stressTest.config != nil {
-			driverInfo := driver.GetDriverInfo()
-			cleanupErr := storageutils.CleanupSnapshotMetadataResources(ctx, f, driverInfo.Name, stressTest.config.DriverNamespace.Name)
-			errs = append(errs, cleanupErr)
-		}
 
 		framework.ExpectNoError(errors.NewAggregate(errs), "while cleaning up resources")
 	}
