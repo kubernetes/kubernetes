@@ -603,6 +603,39 @@ func TestSyncLoopAbort(t *testing.T) {
 	kubelet.syncLoop(tCtx, ch, kubelet)
 }
 
+func TestSyncPodStartDuration(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	metrics.Register()
+	testKubelet := newTestKubelet(t, false)
+	defer testKubelet.Cleanup()
+	kl := testKubelet.kubelet
+
+	pod := podWithUIDNameNsSpec("12345678", "pod", "ns", v1.PodSpec{
+		Containers: []v1.Container{{Name: "app"}},
+	})
+	pod.Annotations[kubetypes.ConfigFirstSeenAnnotationKey] = kubetypes.NewTimestamp().GetString()
+	kl.podManager.SetPods([]*v1.Pod{pod})
+
+	samples := func() uint64 {
+		t.Helper()
+		histogram, err := testutil.GetHistogramVecFromGatherer(metrics.GetGather(), "kubelet_pod_start_duration_seconds", nil)
+		require.NoError(t, err)
+		return histogram.GetAggregatedSampleCount()
+	}
+	before := samples()
+	status := &kubecontainer.PodStatus{ID: pod.UID}
+	_, _, err := kl.SyncPod(tCtx, kubetypes.SyncPodCreate, pod, nil, status, 0)
+	require.NoError(t, err)
+	assert.Equal(t, before, samples(), "pending pod")
+
+	status.ContainerStatuses = []*kubecontainer.Status{{Name: "app", State: kubecontainer.ContainerStateRunning}}
+	for range 2 {
+		_, _, err := kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, status, 0)
+		require.NoError(t, err)
+		assert.Equal(t, before+1, samples(), "running pod")
+	}
+}
+
 func TestSyncPodsStartPod(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
