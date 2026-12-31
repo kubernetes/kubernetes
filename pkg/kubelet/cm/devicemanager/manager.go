@@ -984,6 +984,10 @@ func (m *ManagerImpl) allocateContainerResources(ctx context.Context, pod *v1.Po
 			m.UpdateAllocatedDevices(logger)
 			allocatedDevicesUpdated = true
 		}
+		if needed == 0 {
+			logger.V(4).Info("Skipping allocation for zero device request", "resourceName", resource, "pod", klog.KObj(pod), "containerName", container.Name)
+			continue
+		}
 		allocDevices, err := m.devicesToAllocate(ctx, podUID, contName, resource, needed, devicesToReuse[resource])
 		if err != nil {
 			return err

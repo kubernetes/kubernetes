@@ -212,6 +212,21 @@ var _ = SIGDescribe("Device Plugin Failures:", framework.WithNodeConformance(), 
 		gomega.Eventually(getNodeResourceValues, devicePluginGracefulTimeout+1*time.Minute, f.Timeouts.Poll).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 0, Capacity: 1}))
 	})
 
+	ginkgo.It("runs a pod requesting zero devices when all devices are unhealthy", func(ctx context.Context) {
+		resourceName := fmt.Sprintf("test.device/%s", f.UniqueName)
+		plugin := testdeviceplugin.NewDevicePlugin(nil)
+		devices := []*kubeletdevicepluginv1beta1.Device{{ID: "testdevice", Health: kubeletdevicepluginv1beta1.Unhealthy}}
+		err := plugin.RegisterDevicePlugin(ctx, f.UniqueName, resourceName, devices)
+		defer plugin.Stop()
+		gomega.Expect(err).To(gomega.Succeed())
+
+		gomega.Eventually(getNodeResourceValues, nodeStatusUpdateTimeout, f.Timeouts.Poll).WithContext(ctx).WithArguments(resourceName).Should(gomega.Equal(ResourceValue{Allocatable: 0, Capacity: 1}))
+
+		pod := e2epod.NewPodClient(f).Create(ctx, createPod(resourceName, 0))
+		gomega.Expect(e2epod.WaitForPodRunningInNamespace(ctx, f.ClientSet, pod)).To(gomega.Succeed())
+		gomega.Expect(plugin.WasCalled("Allocate")).To(gomega.BeFalseBecause("a zero device request must not allocate devices"))
+	})
+
 	ginkgo.It("will lower allocatable to a number of unhealthy devices and then back if they became healthy again", func(ctx context.Context) {
 		// randomizing so tests can run in parallel
 		resourceName := fmt.Sprintf("test.device/%s", f.UniqueName)

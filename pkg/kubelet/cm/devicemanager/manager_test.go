@@ -1199,6 +1199,72 @@ func TestPodContainerDeviceAllocation(t *testing.T) {
 
 }
 
+func TestAllocateZeroDeviceRequest(t *testing.T) {
+	const resourceName = "test.example/device"
+	for _, tc := range []struct {
+		name         string
+		requested    int64
+		registered   bool
+		checkpointed bool
+		stranded     bool
+		healthy      sets.Set[string]
+		wantError    string
+	}{
+		{name: "zero request with no healthy devices", registered: true},
+		{name: "zero request with healthy devices", registered: true, healthy: sets.New[string]("dev1")},
+		{name: "zero request before plugin registration"},
+		{name: "zero request cleans up stranded allocations", registered: true, stranded: true},
+		{name: "checkpointed device with no healthy devices", requested: 1, registered: true, checkpointed: true, wantError: "no healthy devices present"},
+		{name: "checkpointed device before plugin registration", requested: 1, checkpointed: true, wantError: "cannot allocate unregistered device"},
+		{name: "checkpointed healthy device", requested: 1, registered: true, checkpointed: true, healthy: sets.New[string]("dev1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "pod"},
+				Spec: v1.PodSpec{Containers: []v1.Container{{
+					Name: "app",
+					Resources: v1.ResourceRequirements{Limits: v1.ResourceList{
+						v1.ResourceName(resourceName): *resource.NewQuantity(tc.requested, resource.DecimalSI),
+					}},
+				}}},
+			}
+			manager := &ManagerImpl{
+				healthyDevices:   make(map[string]sets.Set[string]),
+				allocatedDevices: map[string]sets.Set[string]{resourceName: sets.New[string]()},
+				podDevices:       newPodDevices(),
+				devicesToReuse:   make(PodReusableDevices),
+				sourcesReady:     &sourcesReadyStub{},
+				activePods:       func() []*v1.Pod { return []*v1.Pod{pod} },
+			}
+			if tc.registered {
+				manager.healthyDevices[resourceName] = tc.healthy
+			}
+			if tc.checkpointed {
+				manager.podDevices.insert("pod", "app", resourceName, constructDevices([]string{"dev1"}), newContainerAllocateResponse())
+			}
+			if tc.stranded {
+				manager.podDevices.insert("deleted-pod", "app", resourceName, constructDevices([]string{"dev1"}), newContainerAllocateResponse())
+				manager.allocatedDevices[resourceName].Insert("dev1")
+			}
+
+			err := manager.Allocate(tCtx, pod, &pod.Spec.Containers[0], lifecycle.AddOperation)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			if !tc.checkpointed {
+				require.Empty(t, manager.podDevices.containerDevices("pod", "app", resourceName))
+				require.Empty(t, manager.allocatedDevices[resourceName])
+			}
+			if tc.stranded {
+				require.Empty(t, manager.podDevices.containerDevices("deleted-pod", "app", resourceName))
+			}
+		})
+	}
+}
+
 func TestPodContainerDeviceToAllocate(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	resourceName1 := "domain1.com/resource1"
