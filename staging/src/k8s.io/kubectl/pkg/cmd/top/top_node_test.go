@@ -51,6 +51,7 @@ func TestTopNode(t *testing.T) {
 		sortBy              string
 		showSwap            bool
 		noSwapOnNodes       bool
+		missingAllocatable  bool
 		nodeIndices         []int // fixture items served by the fakes; nil means all
 		expectedNodes       []string
 		nonExpectedNodes    []string
@@ -92,6 +93,13 @@ func TestTopNode(t *testing.T) {
 			expectedNodes: []string{"node1", "node2", "node3"},
 		},
 		{
+			name:               "swap capacity without allocatable resources",
+			showSwap:           true,
+			missingAllocatable: true,
+			nodeIndices:        []int{0},
+			expectedNodes:      []string{"node1"},
+		},
+		{
 			name:          "nodes without swap",
 			showSwap:      true,
 			noSwapOnNodes: true,
@@ -113,6 +121,9 @@ func TestTopNode(t *testing.T) {
 						}
 						metrics.Items = metricsItems
 						nodes.Items = nodeItems
+					}
+					if testCase.missingAllocatable {
+						nodes.Items[0].Status.Allocatable = nil
 					}
 					if testCase.noSwapOnNodes {
 						for i := range metrics.Items {
@@ -150,6 +161,9 @@ func TestTopNode(t *testing.T) {
 						showSwap:     testCase.showSwap,
 					})
 
+					if testCase.missingAllocatable && strings.Count(result, "<unknown>") != 2 {
+						t.Errorf("expected unknown CPU and memory percentages with a known swap percentage:\n%s", result)
+					}
 					assertTopNodeOutput(t, topNodeAssertion{
 						result:              result,
 						expectedNodes:       testCase.expectedNodes,

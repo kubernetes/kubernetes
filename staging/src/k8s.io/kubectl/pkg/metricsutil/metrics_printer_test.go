@@ -17,6 +17,7 @@ limitations under the License.
 package metricsutil
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -134,6 +135,40 @@ node1   1000m        10%      1024Mi          10%
 			err := top.PrintNodeMetrics(test.nodeMetric, availableResources, test.noHeader, test.sortBy)
 			assert.Equal(t, test.expectedErr, err)
 			assert.Equal(t, test.expectedOutput, out.String())
+		})
+	}
+}
+
+func TestPrintNodeMetricsWithMissingCapacity(t *testing.T) {
+	metrics := []metricsapi.NodeMetrics{{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1"},
+		Usage: v1.ResourceList{
+			v1.ResourceCPU:    resource.MustParse("100m"),
+			v1.ResourceMemory: resource.MustParse("1Gi"),
+		},
+	}}
+	for _, tc := range []struct {
+		name      string
+		available map[string]v1.ResourceList
+		want      []string
+	}{
+		{
+			name:      "node disappeared after fetching metrics",
+			available: map[string]v1.ResourceList{},
+			want:      []string{"node1", "100m", "<unknown>", "1024Mi", "<unknown>"},
+		},
+		{
+			name:      "only memory capacity is available",
+			available: map[string]v1.ResourceList{"node1": {v1.ResourceMemory: resource.MustParse("4Gi")}},
+			want:      []string{"node1", "100m", "<unknown>", "1024Mi", "25%"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, out, _ := genericiooptions.NewTestIOStreams()
+			printer := NewTopCmdPrinter(out, false)
+			err := printer.PrintNodeMetrics(metrics, tc.available, true, "")
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, strings.Fields(out.String()))
 		})
 	}
 }

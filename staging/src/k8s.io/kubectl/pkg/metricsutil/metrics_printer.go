@@ -36,8 +36,9 @@ var (
 const ResourceSwap = "swap"
 
 type ResourceMetricsInfo struct {
-	Name      string
-	Metrics   v1.ResourceList
+	Name    string
+	Metrics v1.ResourceList
+	// Available is nil for rows without percentage columns (pods and containers).
 	Available v1.ResourceList
 }
 
@@ -87,10 +88,15 @@ func (printer *TopCmdPrinter) PrintNodeMetrics(metrics []metricsapi.NodeMetrics,
 	var usage v1.ResourceList
 	for _, m := range metrics {
 		m.Usage.DeepCopyInto(&usage)
+		// Metrics and nodes are fetched separately, so a node may already be gone.
+		available := availableResources[m.Name]
+		if available == nil {
+			available = v1.ResourceList{}
+		}
 		printer.printMetricsLine(w, &ResourceMetricsInfo{
 			Name:      m.Name,
 			Metrics:   usage,
-			Available: availableResources[m.Name],
+			Available: available,
 		}, measuredResources)
 		delete(availableResources, m.Name)
 	}
@@ -169,9 +175,8 @@ func (printer *TopCmdPrinter) printSinglePodMetrics(out io.Writer, m *metricsapi
 		printValue(out, m.Namespace)
 	}
 	printer.printMetricsLine(out, &ResourceMetricsInfo{
-		Name:      m.Name,
-		Metrics:   podMetrics,
-		Available: v1.ResourceList{},
+		Name:    m.Name,
+		Metrics: podMetrics,
 	}, measuredResources)
 }
 
@@ -182,9 +187,8 @@ func (printer *TopCmdPrinter) printSinglePodContainerMetrics(out io.Writer, m *m
 		}
 		printValue(out, m.Name)
 		printer.printMetricsLine(out, &ResourceMetricsInfo{
-			Name:      c.Name,
-			Metrics:   c.Usage,
-			Available: v1.ResourceList{},
+			Name:    c.Name,
+			Metrics: c.Usage,
 		}, measuredResources)
 	}
 }
@@ -241,6 +245,8 @@ func (printer *TopCmdPrinter) printAllResourceUsages(out io.Writer, metrics *Res
 				fraction = float64(quantity.MilliValue()) / float64(available.MilliValue()) * 100
 			}
 			fmt.Fprintf(out, "%d%%\t", int64(fraction))
+		} else if metrics.Available != nil {
+			printValue(out, "<unknown>")
 		}
 	}
 }
@@ -274,9 +280,8 @@ func (printer *TopCmdPrinter) printPodResourcesSum(out io.Writer, total v1.Resou
 		printValue(out, "")
 	}
 	printer.printMetricsLine(out, &ResourceMetricsInfo{
-		Name:      "",
-		Metrics:   total,
-		Available: v1.ResourceList{},
+		Name:    "",
+		Metrics: total,
 	}, measuredResources)
 
 }
