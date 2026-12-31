@@ -51,6 +51,7 @@ import (
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/ktesting"
@@ -2457,6 +2458,160 @@ func TestStatefulSetControlRecreateUpdatePreservesPVC(t *testing.T) {
 				}
 			}
 		})
+}
+
+// setupRecreateStatefulSet turns up a Recreate StatefulSet with 3 replicas and
+// returns it as stored, with the pod of its highest ordinal.
+func setupRecreateStatefulSet(t *testing.T, podManagementPolicy apps.PodManagementPolicyType, policy *apps.StatefulSetPersistentVolumeClaimRetentionPolicy) (*apps.StatefulSet, *v1.Pod, *fakeObjectManager, StatefulSetControlInterface) {
+	t.Helper()
+	set := setupPodManagementPolicy(podManagementPolicy, newStatefulSet(3))
+	set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{Type: apps.RecreateStatefulSetStrategyType}
+	set.Spec.PersistentVolumeClaimRetentionPolicy = policy
+	om, _, ssc := setupController(fake.NewSimpleClientset(set))
+	invariants := assertMonotonicInvariants
+	if podManagementPolicy == apps.ParallelPodManagement {
+		invariants = assertBurstInvariants
+	}
+	if err := scaleUpStatefulSetControl(set, ssc, om, invariants, nil); err != nil {
+		t.Fatalf("Failed to turn up StatefulSet: %v", err)
+	}
+	set, err := om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
+	if err != nil {
+		t.Fatalf("Error getting StatefulSet: %v", err)
+	}
+	last, err := om.podsLister.Pods(set.Namespace).Get(getPodName(set, 2))
+	if err != nil {
+		t.Fatalf("Error getting pod: %v", err)
+	}
+	return set, last, om, ssc
+}
+
+// syncStatefulSetOnce runs one UpdateStatefulSet over the pods currently in the cache.
+func syncStatefulSetOnce(t *testing.T, set *apps.StatefulSet, ssc StatefulSetControlInterface, om *fakeObjectManager) {
+	t.Helper()
+	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
+	if err != nil {
+		t.Fatalf("Error getting label selector: %v", err)
+	}
+	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
+	if err != nil {
+		t.Fatalf("Error listing pods: %v", err)
+	}
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		t.Fatalf("Error syncing StatefulSet: %v", err)
+	}
+}
+
+func assertClaimsHavePodOwnerRef(t *testing.T, om *fakeObjectManager, set *apps.StatefulSet, pod *v1.Pod, want bool) {
+	t.Helper()
+	for _, c := range getPersistentVolumeClaims(set, pod) {
+		claim, err := om.claimsLister.PersistentVolumeClaims(set.Namespace).Get(c.Name)
+		if err != nil {
+			t.Fatalf("Error getting claim %s: %v", c.Name, err)
+		}
+		if got := hasOwnerRef(claim, pod); got != want {
+			t.Errorf("claim %s: has owner ref to pod %s %t, want %t; owner refs %v", claim.Name, pod.Name, got, want, claim.OwnerReferences)
+		}
+	}
+}
+
+// Recreate deletes old-revision pods before processCondemnedPods can see them,
+// so a template change applied with a scale down has to hand the claims of the
+// removed pod to the whenScaled policy itself, also when that pod is already
+// terminating.
+func TestStatefulSetControlRecreateScaleDownAppliesPVCRetentionPolicy(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, true)
+	for _, podManagementPolicy := range []apps.PodManagementPolicyType{apps.OrderedReadyPodManagement, apps.ParallelPodManagement} {
+		for _, terminating := range []bool{false, true} {
+			name := fmt.Sprintf("%s/terminating=%t", podManagementPolicy, terminating)
+			runTestOverPVCRetentionPolicies(t, name, func(t *testing.T, policy *apps.StatefulSetPersistentVolumeClaimRetentionPolicy) {
+				set, last, om, ssc := setupRecreateStatefulSet(t, podManagementPolicy, policy)
+				if terminating {
+					if _, err := om.setPodTerminated(set, getOrdinal(last)); err != nil {
+						t.Fatalf("Error terminating pod %s: %v", last.Name, err)
+					}
+				}
+				set = set.DeepCopy()
+				set.Spec.Template.Spec.Containers[0].Image = "foo"
+				*set.Spec.Replicas--
+				syncStatefulSetOnce(t, set, ssc, om)
+				wantPodOwner := policy != nil && policy.WhenScaled == apps.DeletePersistentVolumeClaimRetentionPolicyType
+				assertClaimsHavePodOwnerRef(t, om, set, last, wantPodOwner)
+			})
+		}
+	}
+}
+
+// A scale down hands the claims of the removed pod to that pod. When the scale
+// down is reverted together with a template change while the pod terminates,
+// Recreate runs instead of processReplica and has to take that owner reference
+// off again, or the claim is garbage collected with the pod.
+func TestStatefulSetControlRecreateRevertedScaleDownKeepsPVC(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, true)
+	for _, podManagementPolicy := range []apps.PodManagementPolicyType{apps.OrderedReadyPodManagement, apps.ParallelPodManagement} {
+		runTestOverPVCRetentionPolicies(t, string(podManagementPolicy), func(t *testing.T, policy *apps.StatefulSetPersistentVolumeClaimRetentionPolicy) {
+			set, last, om, ssc := setupRecreateStatefulSet(t, podManagementPolicy, policy)
+			// Stands in for a delete held up by a finalizer.
+			if _, err := om.setPodTerminated(set, getOrdinal(last)); err != nil {
+				t.Fatalf("Error terminating pod %s: %v", last.Name, err)
+			}
+			set = set.DeepCopy()
+			*set.Spec.Replicas--
+			syncStatefulSetOnce(t, set, ssc, om)
+			wantPodOwner := policy != nil && policy.WhenScaled == apps.DeletePersistentVolumeClaimRetentionPolicyType
+			assertClaimsHavePodOwnerRef(t, om, set, last, wantPodOwner)
+
+			set = set.DeepCopy()
+			set.Spec.Template.Spec.Containers[0].Image = "foo"
+			*set.Spec.Replicas++
+			syncStatefulSetOnce(t, set, ssc, om)
+			assertClaimsHavePodOwnerRef(t, om, set, last, false)
+		})
+	}
+}
+
+// A claim with a foreign controller gets the set's and pod's references scrubbed
+// once and then matches the policy, so syncing while its pod terminates must
+// not repeat the warning on every pass.
+func TestStatefulSetControlRecreateConflictingControllerEventNotRepeated(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetRecreateStrategy, true)
+	set, last, om, ssc := setupRecreateStatefulSet(t, apps.OrderedReadyPodManagement, &apps.StatefulSetPersistentVolumeClaimRetentionPolicy{
+		WhenScaled:  apps.DeletePersistentVolumeClaimRetentionPolicyType,
+		WhenDeleted: apps.DeletePersistentVolumeClaimRetentionPolicyType,
+	})
+	recorder := record.NewFakeRecorder(100)
+	ssc.(*defaultStatefulSetControl).podControl.recorder = recorder
+	for _, c := range getPersistentVolumeClaims(set, last) {
+		claim, err := om.claimsLister.PersistentVolumeClaims(set.Namespace).Get(c.Name)
+		if err != nil {
+			t.Fatalf("Error getting claim %s: %v", c.Name, err)
+		}
+		claim = claim.DeepCopy()
+		claim.OwnerReferences = append(claim.OwnerReferences, metav1.OwnerReference{
+			APIVersion: "example.com/v1", Kind: "Other", Name: "other", UID: "other-uid", Controller: ptr.To(true),
+		})
+		if err := om.claimsIndexer.Update(claim); err != nil {
+			t.Fatalf("Error updating claim %s: %v", claim.Name, err)
+		}
+	}
+	if _, err := om.setPodTerminated(set, getOrdinal(last)); err != nil {
+		t.Fatalf("Error terminating pod %s: %v", last.Name, err)
+	}
+	set = set.DeepCopy()
+	set.Spec.Template.Spec.Containers[0].Image = "foo"
+	*set.Spec.Replicas--
+	for range 5 {
+		syncStatefulSetOnce(t, set, ssc, om)
+	}
+	conflicts := 0
+	for len(recorder.Events) > 0 {
+		if strings.Contains(<-recorder.Events, "ConflictingController") {
+			conflicts++
+		}
+	}
+	if conflicts != 1 {
+		t.Errorf("got %d ConflictingController events over 5 syncs, want 1", conflicts)
+	}
 }
 
 func TestStatefulSetControlRecreateUpdate(t *testing.T) {

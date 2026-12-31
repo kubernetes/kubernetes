@@ -842,6 +842,18 @@ func (ssc *defaultStatefulSetControl) recreateDeleteAndWait(ctx context.Context,
 			// as long as there are pods still with old updateRevision then recreate has not yet completed
 			recreateInProgress.Store(true)
 
+			// While old-revision pods remain, Recreate returns before processCondemnedPods
+			// and processReplica, which keep claims in line with the retention policy, so
+			// reconcile them here. Do it for terminating pods too: a scale down, or its
+			// revert, can land after the delete was issued.
+			if match, err := ssc.podControl.ClaimsMatchRetentionPolicy(ctx, set, allPods[i]); err != nil {
+				return false, err
+			} else if !match {
+				if err := ssc.podControl.UpdatePodClaimForRetentionPolicy(ctx, set, allPods[i]); err != nil {
+					return false, err
+				}
+			}
+
 			if isTerminating(allPods[i]) {
 				return false, nil
 			}
