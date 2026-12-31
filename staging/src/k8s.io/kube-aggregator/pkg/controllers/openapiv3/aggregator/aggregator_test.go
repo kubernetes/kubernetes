@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -187,6 +189,79 @@ func TestV3APIService(t *testing.T) {
 
 	apiServiceNames := specProxier.GetAPIServiceNames()
 	assert.ElementsMatch(t, []string{openAPIV2Converter, apiService.Name}, apiServiceNames)
+}
+
+func TestV3DiscoveryPaths(t *testing.T) {
+	paths := map[string]handler3.OpenAPIV3DiscoveryGroupVersion{
+		"apis":                      {ServerRelativeURL: "/openapi/v3/apis"},
+		"version":                   {ServerRelativeURL: "/openapi/v3/version"},
+		"api/v1":                    {ServerRelativeURL: "/openapi/v3/api/v1"},
+		"apis/group.example.com/v1": {ServerRelativeURL: "/openapi/v3/apis/group.example.com/v1?hash=abc"},
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/openapi/v3" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(handler3.OpenAPIV3Discovery{Paths: paths}); err != nil {
+			t.Error(err)
+		}
+	})
+	service := &v1.ServiceReference{Namespace: "default", Name: "example"}
+	for _, tc := range []struct {
+		name string
+		spec v1.APIServiceSpec
+		want []string
+	}{
+		{
+			name: "v1.group.example.com",
+			spec: v1.APIServiceSpec{Group: "group.example.com", Version: "v1", Service: service},
+			want: []string{"apis/group.example.com/v1"},
+		},
+		{
+			name: "v2.group.example.com",
+			spec: v1.APIServiceSpec{Group: "group.example.com", Version: "v2", Service: service},
+		},
+		{
+			name: "v1.",
+			spec: v1.APIServiceSpec{Version: "v1", Service: service},
+			want: []string{"api/v1"},
+		},
+		{
+			name: "local",
+			want: []string{"apis", "version", "api/v1", "apis/group.example.com/v1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pathHandler := mux.NewPathRecorderMux("aggregator_test")
+			proxier, err := BuildAndRegisterAggregator(Downloader{}, genericapiserver.NewEmptyDelegate(), nil, nil, pathHandler)
+			if err != nil {
+				t.Fatal(err)
+			}
+			apiService := &v1.APIService{Spec: tc.spec}
+			apiService.Name = tc.name
+			proxier.AddUpdateAPIService(handler, apiService)
+			if err := proxier.UpdateAPIServiceSpec(tc.name); err != nil {
+				t.Fatal(err)
+			}
+
+			var discovery handler3.OpenAPIV3Discovery
+			if err := json.Unmarshal(sendReq(t, pathHandler, "/openapi/v3"), &discovery); err != nil {
+				t.Fatal(err)
+			}
+			assert.Len(t, discovery.Paths, len(tc.want))
+			for path, entry := range paths {
+				w := httptest.NewRecorder()
+				pathHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, entry.ServerRelativeURL, nil))
+				if slices.Contains(tc.want, path) {
+					assert.Equal(t, entry, discovery.Paths[path])
+					assert.Equal(t, http.StatusOK, w.Code, path)
+				} else {
+					assert.Equal(t, http.StatusNotFound, w.Code, path)
+				}
+			}
+		})
+	}
 }
 
 func TestV3RootAPIService(t *testing.T) {
