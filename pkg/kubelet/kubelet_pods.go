@@ -1332,8 +1332,10 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 	// pods from previous runs, are not known to the pod worker.
 
 	allPodsByUID := make(sets.Set[types.UID])
+	desiredPodsByUID := make(map[types.UID]*v1.Pod, len(allPods))
 	for _, pod := range allPods {
 		allPodsByUID.Insert(pod.UID)
+		desiredPodsByUID[pod.UID] = pod
 	}
 
 	// Identify the set of pods that have workers, which should be all pods
@@ -1501,6 +1503,21 @@ func (kl *Kubelet) HandlePodCleanups(ctx context.Context) error {
 			killPodOptions := &KillPodOptions{
 				PodTerminationGracePeriodSecondsOverride: &one,
 			}
+			desiredPod, inDesired := desiredPodsByUID[runningPod.ID]
+			if inDesired && kl.podWorkers.IsPodKnownTerminated(runningPod.ID) {
+				logger.V(2).Info("Clean up lingering runtime containers for finished pod", "pod", klog.KObj(desiredPod), "podUID", runningPod.ID, "killPodOptions", killPodOptions)
+				kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
+					UpdateType:     kubetypes.SyncPodKill,
+					RunningPod:     runningPod,
+					KillPodOptions: killPodOptions,
+				})
+				workingPods[runningPod.ID] = PodWorkerSync{
+					State:     TerminatingPod,
+					HasConfig: true,
+					Static:    kubetypes.IsStaticPod(desiredPod),
+				}
+				continue
+			}
 			logger.V(2).Info("Clean up containers for orphaned pod we had not seen before", "podUID", runningPod.ID, "killPodOptions", killPodOptions)
 			kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
 				UpdateType:     kubetypes.SyncPodKill,
@@ -1578,8 +1595,8 @@ func (kl *Kubelet) filterTerminalPodsToDelete(allPods []*v1.Pod, runningRuntimeP
 			// skip the non-terminal pods
 			continue
 		}
-		if _, knownPod := workingPods[pod.UID]; knownPod {
-			// skip pods known to pod workers
+		if _, knownPod := workingPods[pod.UID]; knownPod || kl.podWorkers.IsPodKnownTerminated(pod.UID) {
+			// skip pods known to pod workers or already terminated
 			continue
 		}
 		terminalPodsToDelete[pod.UID] = pod
