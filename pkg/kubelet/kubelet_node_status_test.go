@@ -169,11 +169,12 @@ func (lcm *localCM) GetCapacity(_ klog.Logger, localStorageCapacityIsolation boo
 }
 
 type delegatingNodeLister struct {
+	ctx    context.Context
 	client clientset.Interface
 }
 
 func (l delegatingNodeLister) Get(name string) (*v1.Node, error) {
-	return l.client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
+	return l.client.CoreV1().Nodes().Get(l.ctx, name, metav1.GetOptions{})
 }
 
 func (l delegatingNodeLister) List(selector labels.Selector) (ret []*v1.Node, err error) {
@@ -181,7 +182,7 @@ func (l delegatingNodeLister) List(selector labels.Selector) (ret []*v1.Node, er
 	if selector != nil {
 		opts.LabelSelector = selector.String()
 	}
-	nodeList, err := l.client.CoreV1().Nodes().List(context.Background(), opts)
+	nodeList, err := l.client.CoreV1().Nodes().List(l.ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +191,6 @@ func (l delegatingNodeLister) List(selector labels.Selector) (ret []*v1.Node, er
 }
 
 func TestUpdateNewNodeStatus(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	cases := []struct {
 		desc                string
 		nodeStatusMaxImages int32
@@ -207,6 +207,7 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// generate one more in inputImageList than we configure the Kubelet to report,
 			// or 5 images if unlimited
 			numTestImages := int(tc.nodeStatusMaxImages) + 1
@@ -240,7 +241,7 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 			kubeClient := testKubelet.fakeKubeClient
 			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 			kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+			kubelet.nodeLister = delegatingNodeLister{ctx: tCtx, client: kubeClient}
 			machineInfo := &cadvisorapi.MachineInfo{
 				MachineID:      "123",
 				SystemUUID:     "abc",
@@ -421,7 +422,7 @@ func TestUpdateExistingNodeStatus(t *testing.T) {
 		},
 	}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+	kubelet.nodeLister = delegatingNodeLister{ctx: tCtx, client: kubeClient}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -635,7 +636,7 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 	kubeClient := testKubelet.fakeKubeClient
 	existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+	kubelet.nodeLister = delegatingNodeLister{ctx: tCtx, client: kubeClient}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -862,7 +863,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	kubeClient := testKubelet.fakeKubeClient
 	existingNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+	kubelet.nodeLister = delegatingNodeLister{ctx: tCtx, client: kubeClient}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -1076,7 +1077,6 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 }
 
 func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	cases := []struct {
 		desc                  string
 		existingVolumes       []v1.UniqueVolumeName // volumes to initially populate volumeManager
@@ -1125,6 +1125,7 @@ func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// Setup
 			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 			defer testKubelet.Cleanup()
@@ -1148,7 +1149,7 @@ func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
 
 			kubeClient := testKubelet.fakeKubeClient
 			kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*tc.existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+			kubelet.nodeLister = delegatingNodeLister{ctx: tCtx, client: kubeClient}
 
 			// Execute
 			require.NoError(t, kubelet.updateNodeStatus(tCtx))
@@ -3175,7 +3176,6 @@ func TestCalculateDelay(t *testing.T) {
 }
 
 func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testCases := []struct {
 		name               string
 		featureGateEnabled bool
@@ -3204,6 +3204,7 @@ func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			if !tc.featureGateEnabled {
 				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, utilversion.MustParse("1.36"))
 				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, false)
@@ -3218,7 +3219,7 @@ func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
 			kubeClient := testKubelet.fakeKubeClient
 			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 			kubeClient.ReactionChain = fake.NewClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
+			kubelet.nodeLister = delegatingNodeLister{ctx: tCtx, client: kubeClient}
 			machineInfo := &cadvisorapi.MachineInfo{}
 			kubelet.setCachedMachineInfo(machineInfo)
 
