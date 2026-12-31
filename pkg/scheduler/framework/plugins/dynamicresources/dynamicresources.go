@@ -1420,7 +1420,13 @@ func (pl *DynamicResources) PodGroupPostFilter(
 	}
 
 	podGroupState, err := getPodGroupStateDataFromPodGroupCycleState(state)
-	if err != nil {
+	if errors.Is(err, fwk.ErrNotFound) {
+		// No pod in the group created podGroupState (e.g. a claim-free group
+		// whose placement generation returned no placements). There is
+		// nothing to deallocate; fall through to Unschedulable below so
+		// that later PostFilter plugins (e.g. preemption) still run.
+		podGroupState = nil
+	} else if err != nil {
 		return nil, statusError(logger, err)
 	}
 
