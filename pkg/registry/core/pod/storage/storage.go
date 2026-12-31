@@ -413,6 +413,7 @@ type EphemeralContainersREST struct {
 }
 
 var _ = rest.Patcher(&EphemeralContainersREST{})
+var _ rest.ResetFieldsFilterStrategy = &EphemeralContainersREST{}
 
 // Get retrieves the object from the storage. It is required to support Patch.
 func (r *EphemeralContainersREST) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
@@ -430,6 +431,11 @@ func (r *EphemeralContainersREST) Destroy() {
 	// we don't destroy it here explicitly.
 }
 
+// GetResetFieldsFilter implements rest.ResetFieldsFilterStrategy
+func (r *EphemeralContainersREST) GetResetFieldsFilter() map[fieldpath.APIVersion]fieldpath.Filter {
+	return registrypod.EphemeralContainersStrategy.GetResetFieldsFilter()
+}
+
 // Update alters the EphemeralContainers field in PodSpec
 func (r *EphemeralContainersREST) Update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
 	// We are explicitly setting forceAllowCreate to false in the call to the underlying storage because
@@ -443,6 +449,7 @@ type ResizeREST struct {
 }
 
 var _ = rest.Patcher(&ResizeREST{})
+var _ rest.ResetFieldsFilterStrategy = &ResizeREST{}
 
 // Get retrieves the object from the storage. It is required to support Patch.
 func (r *ResizeREST) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
@@ -458,6 +465,11 @@ func (r *ResizeREST) New() runtime.Object {
 func (r *ResizeREST) Destroy() {
 	// Given that underlying store is shared with REST,
 	// we don't destroy it here explicitly.
+}
+
+// GetResetFieldsFilter implements rest.ResetFieldsFilterStrategy
+func (r *ResizeREST) GetResetFieldsFilter() map[fieldpath.APIVersion]fieldpath.Filter {
+	return registrypod.ResizeStrategy.GetResetFieldsFilter()
 }
 
 // Update alters the resource fields in PodSpec

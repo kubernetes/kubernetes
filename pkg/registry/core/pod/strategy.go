@@ -368,19 +368,11 @@ func (p podEphemeralContainersStrategy) GetResetFieldsFilter() map[fieldpath.API
 
 type podResizeStrategy struct {
 	podStrategy
-
-	resetFieldsFilter fieldpath.Filter
 }
 
 // ResizeStrategy wraps and exports the used podStrategy for the storage package.
 var ResizeStrategy = podResizeStrategy{
 	podStrategy: Strategy,
-	resetFieldsFilter: fieldpath.NewIncludeMatcherFilter(
-		fieldpath.MakePrefixMatcherOrDie("spec", "containers", fieldpath.MatchAnyPathElement(), "resources"),
-		fieldpath.MakePrefixMatcherOrDie("spec", "containers", fieldpath.MatchAnyPathElement(), "resizePolicy"),
-		fieldpath.MakePrefixMatcherOrDie("spec", "initContainers", fieldpath.MatchAnyPathElement(), "resources"),
-		fieldpath.MakePrefixMatcherOrDie("spec", "initContainers", fieldpath.MatchAnyPathElement(), "resizePolicy"),
-	),
 }
 
 // dropNonResizeUpdates discards all changes except for
@@ -485,10 +477,38 @@ func (podResizeStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.
 }
 
 // GetResetFieldsFilter returns a set of fields filter reset by the strategy
-// and should not be modified by the user.
-func (p podResizeStrategy) GetResetFieldsFilter() map[fieldpath.APIVersion]fieldpath.Filter {
+// and should not be modified by the user. It keeps the fields that
+// dropNonResizeUpdates preserves.
+func (podResizeStrategy) GetResetFieldsFilter() map[fieldpath.APIVersion]fieldpath.Filter {
+	field := func(name string, child *fieldpath.SetMatcher) *fieldpath.SetMemberMatcher {
+		return &fieldpath.SetMemberMatcher{
+			Path:  fieldpath.PathElementMatcher{PathElement: fieldpath.PathElement{FieldName: &name}},
+			Child: child,
+		}
+	}
+	// Built as a single matcher because PathElementMatcher.Equals treats two
+	// wildcards as unequal, so merging prefix matchers that share a wildcard
+	// keeps only the first.
+	containers := func(name string) *fieldpath.SetMemberMatcher {
+		return field(name, fieldpath.NewSetMatcher(false, &fieldpath.SetMemberMatcher{
+			Path: fieldpath.MatchAnyPathElement(),
+			Child: fieldpath.NewSetMatcher(false,
+				field("resources", fieldpath.MatchAnySet()),
+				field("resizePolicy", fieldpath.MatchAnySet()),
+			),
+		}))
+	}
+	spec := []*fieldpath.SetMemberMatcher{containers("containers"), containers("initContainers")}
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling) {
+		spec = append(spec, field("resources", fieldpath.MatchAnySet()))
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) {
+		spec = append(spec, field("volumes", fieldpath.MatchAnySet()))
+	}
 	return map[fieldpath.APIVersion]fieldpath.Filter{
-		"v1": p.resetFieldsFilter,
+		"v1": fieldpath.NewIncludeMatcherFilter(
+			fieldpath.NewSetMatcher(false, field("spec", fieldpath.NewSetMatcher(false, spec...))),
+		),
 	}
 }
 
