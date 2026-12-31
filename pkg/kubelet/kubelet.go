@@ -801,6 +801,7 @@ func NewMainKubelet(ctx context.Context,
 		klet.resyncInterval,
 		backOffPeriod,
 		klet.podCache,
+		klet.statusManager,
 		klet.allocationManager,
 		klet, // podRelistSuspender; delegates to klet.pleg, which is created below.
 	)
