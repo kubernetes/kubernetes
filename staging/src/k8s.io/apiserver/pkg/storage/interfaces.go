@@ -171,6 +171,22 @@ func (p *Preconditions) Check(key string, obj runtime.Object) error {
 	return nil
 }
 
+// CreateWithExistingStorage optionally returns the conflicting object from the
+// same transaction as Create. On a key conflict the error is still IsExist,
+// and the returned object may be nil if it could not be read.
+type CreateWithExistingStorage interface {
+	CreateWithExisting(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) (existing runtime.Object, err error)
+}
+
+// CreateWithExisting falls back to Create when the backend cannot return
+// the existing object on a conflict.
+func CreateWithExisting(ctx context.Context, s Interface, key string, obj, out runtime.Object, ttl uint64) (runtime.Object, error) {
+	if creator, ok := s.(CreateWithExistingStorage); ok {
+		return creator.CreateWithExisting(ctx, key, obj, out, ttl)
+	}
+	return nil, s.Create(ctx, key, obj, out, ttl)
+}
+
 // Interface offers a common interface for object marshaling/unmarshaling operations and
 // hides all the storage-related operations behind it.
 type Interface interface {
