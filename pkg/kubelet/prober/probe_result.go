@@ -40,20 +40,8 @@ type probeResultState struct {
 
 func newProbeResultState(probeType probeType, pod *v1.Pod, container v1.Container) probeResultState {
 	w := probeResultState{}
-	basicMetricLabels := metrics.Labels{
-		"probe_type": probeType.String(),
-		"container":  container.Name,
-		"pod":        pod.Name,
-		"namespace":  pod.Namespace,
-		"pod_uid":    string(pod.UID),
-	}
-
-	proberDurationLabels := metrics.Labels{
-		"probe_type": probeType.String(),
-		"container":  container.Name,
-		"pod":        pod.Name,
-		"namespace":  pod.Namespace,
-	}
+	labels := probeMetricLabels{pod.UID, pod.Name, pod.Namespace, container.Name, probeType}
+	basicMetricLabels, proberDurationLabels := labels.prometheusLabels()
 
 	w.proberResultsSuccessfulMetricLabels = deepCopyPrometheusLabels(basicMetricLabels)
 	w.proberResultsSuccessfulMetricLabels["result"] = probeResultSuccessful

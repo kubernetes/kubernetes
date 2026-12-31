@@ -137,7 +137,11 @@ func testID(id string) kubecontainer.ContainerID {
 func getContainerBoundWorker(m *containerBoundManager, podUID types.UID, containerName string, probeType probeType) (*containerBoundWorker, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	w, ok := m.workers[probeKey{podUID, containerName, probeType}]
+	state := m.containers[containerKey{podUID, containerName}]
+	if state == nil {
+		return nil, false
+	}
+	w, ok := state.workers[probeType]
 	return w, ok
 }
 
@@ -509,6 +513,9 @@ func TestContainerBoundManagerRestartStorm(t *testing.T) {
 			container.LivenessProbe.ProbeHandler = v1.ProbeHandler{Exec: &v1.ExecAction{}}
 			pod.Spec.Containers = append(pod.Spec.Containers, container)
 		}
+
+		// A container without probes must not add a tracked instance on either start.
+		pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{Name: "unprobed"})
 
 		start := func(generation string) {
 			for i := range pod.Spec.Containers {
