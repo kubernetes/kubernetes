@@ -77,7 +77,8 @@ func (d *dispatcher) dispatchInvocations(
 	versionedAttributes webhookgeneric.VersionedAttributeAccessor,
 	invocations []generic.PolicyInvocation[*Policy, *PolicyBinding, PolicyEvaluator],
 ) ([]generic.PolicyError, *k8serrors.StatusError) {
-	var lastVersionedAttr *admission.VersionedAttributes
+	var versionedAttr *admission.VersionedAttributes
+	var dirty bool
 
 	reinvokeCtx := a.GetReinvocationContext()
 	var policyReinvokeCtx *policyReinvokeContext
@@ -147,10 +148,18 @@ func (d *dispatcher) dispatchInvocations(
 				len(invocation.Policy.Spec.Mutations), invocation.Policy.Name, len(invocation.Evaluator.Mutators)))
 		}
 
-		versionedAttr, err := versionedAttributes.VersionedAttribute(invocation.Kind)
-		if err != nil {
-			// This should never happen, we pre-warm versoined attribute
-			// accessors before starting the dispatcher
+		if versionedAttr == nil {
+			va, err := versionedAttributes.VersionedAttribute(invocation.Kind)
+			if err != nil {
+				// This should never happen, we pre-warm versioned attribute
+				// accessors before starting the dispatcher
+				return nil, k8serrors.NewInternalError(err)
+			}
+			// Shallow-copy so converting between equivalent GVKs does not
+			// overwrite the cached entry in versionedAttributes.
+			vaCopy := *va
+			versionedAttr = &vaCopy
+		} else if err := admission.ConvertVersionedAttributes(versionedAttr, invocation.Kind, o); err != nil {
 			return nil, k8serrors.NewInternalError(err)
 		}
 
@@ -181,7 +190,6 @@ func (d *dispatcher) dispatchInvocations(
 		// Mutations for a single invocation of a MutatingAdmissionPolicy are evaluated
 		// in order.
 		for mutationIndex := range invocation.Policy.Spec.Mutations {
-			lastVersionedAttr = versionedAttr
 			if versionedAttr.VersionedObject.Object() == nil { // Do not call patchers if there is no object to patch.
 				continue
 			}
@@ -205,6 +213,9 @@ func (d *dispatcher) dispatchInvocations(
 				celmetrics.Metrics.ObserveAdmission(ctx, elapsed, invocation.Policy.Name, invocation.Binding.Name, celmetrics.MutationNoError)
 			}
 		}
+		if versionedAttr.Dirty {
+			dirty = true
+		}
 		if !apiequality.Semantic.DeepEqual(objectBeforeMutations, versionedAttr.VersionedObject.Object()) {
 			// The mutation has changed the object. Prepare to reinvoke all previous mutations that are eligible for re-invocation.
 			policyReinvokeCtx.RequireReinvokingPreviouslyInvokedPlugins()
@@ -215,12 +226,14 @@ func (d *dispatcher) dispatchInvocations(
 		}
 	}
 
-	if lastVersionedAttr != nil && lastVersionedAttr.VersionedObject.Object() != nil && lastVersionedAttr.Dirty {
-		policyReinvokeCtx.RequireReinvokingPreviouslyInvokedPlugins()
-		reinvokeCtx.SetShouldReinvoke()
-		if err := o.GetObjectConvertor().Convert(lastVersionedAttr.VersionedObject.Object(), lastVersionedAttr.Attributes.GetObject(), nil); err != nil {
+	if versionedAttr != nil && versionedAttr.VersionedObject.Object() != nil && versionedAttr.Dirty {
+		if err := o.GetObjectConvertor().Convert(versionedAttr.VersionedObject.Object(), versionedAttr.Attributes.GetObject(), nil); err != nil {
 			return nil, k8serrors.NewInternalError(fmt.Errorf("failed to convert object: %w", err))
 		}
+	}
+	if dirty {
+		policyReinvokeCtx.RequireReinvokingPreviouslyInvokedPlugins()
+		reinvokeCtx.SetShouldReinvoke()
 	}
 
 	return policyErrors, nil

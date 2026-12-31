@@ -24,12 +24,16 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/admission/plugin/policy/matching"
@@ -709,5 +713,256 @@ func fakeSetDefaultForDeployment(obj *appsv1.Deployment) {
 	strategy := &obj.Spec.Strategy
 	if strategy.Type == "" {
 		strategy.Type = appsv1.RollingUpdateDeploymentStrategyType
+	}
+}
+
+type deducedTypeConverterManager struct {
+	converter managedfields.TypeConverter
+}
+
+func (m *deducedTypeConverterManager) GetTypeConverter(_ schema.GroupVersionKind) managedfields.TypeConverter {
+	return m.converter
+}
+
+func (m *deducedTypeConverterManager) Run(_ context.Context) {}
+
+func TestDispatcherEquivalentGVKs(t *testing.T) {
+	hpaV1GVK := autoscalingv1.SchemeGroupVersion.WithKind("HorizontalPodAutoscaler")
+	hpaV1GVR := autoscalingv1.SchemeGroupVersion.WithResource("horizontalpodautoscalers")
+	hpaV2GVK := autoscalingv2.SchemeGroupVersion.WithKind("HorizontalPodAutoscaler")
+	hpaV2GVR := autoscalingv2.SchemeGroupVersion.WithResource("horizontalpodautoscalers")
+
+	scheme := runtime.NewScheme()
+	if err := autoscalingv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := autoscalingv2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheme.AddConversionFunc((*autoscalingv1.HorizontalPodAutoscaler)(nil), (*autoscalingv2.HorizontalPodAutoscaler)(nil), func(a, b interface{}, _ conversion.Scope) error {
+		src := a.(*autoscalingv1.HorizontalPodAutoscaler)
+		dst := b.(*autoscalingv2.HorizontalPodAutoscaler)
+		src.ObjectMeta.DeepCopyInto(&dst.ObjectMeta)
+		if src.Spec.MinReplicas != nil {
+			dst.Spec.MinReplicas = ptr.To(*src.Spec.MinReplicas)
+		} else {
+			dst.Spec.MinReplicas = nil
+		}
+		dst.Spec.MaxReplicas = src.Spec.MaxReplicas
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheme.AddConversionFunc((*autoscalingv2.HorizontalPodAutoscaler)(nil), (*autoscalingv1.HorizontalPodAutoscaler)(nil), func(a, b interface{}, _ conversion.Scope) error {
+		src := a.(*autoscalingv2.HorizontalPodAutoscaler)
+		dst := b.(*autoscalingv1.HorizontalPodAutoscaler)
+		src.ObjectMeta.DeepCopyInto(&dst.ObjectMeta)
+		if src.Spec.MinReplicas != nil {
+			dst.Spec.MinReplicas = ptr.To(*src.Spec.MinReplicas)
+		} else {
+			dst.Spec.MinReplicas = nil
+		}
+		dst.Spec.MaxReplicas = src.Spec.MaxReplicas
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mapper := runtime.NewEquivalentResourceRegistryWithIdentity(func(resource schema.GroupResource) string {
+		if resource.Resource == "horizontalpodautoscalers" {
+			return "/horizontalpodautoscalers"
+		}
+		return ""
+	})
+	mapper.RegisterKindFor(hpaV1GVR, "", hpaV1GVK)
+	mapper.RegisterKindFor(hpaV2GVR, "", hpaV2GVK)
+
+	objectInterfaces := &admission.RuntimeObjectInterfaces{
+		ObjectCreater:            scheme,
+		ObjectTyper:              scheme,
+		ObjectDefaulter:          scheme,
+		ObjectConvertor:          scheme,
+		EquivalentResourceMapper: mapper,
+	}
+
+	hpaRule := func(version string) *admissionregistrationv1.MatchResources {
+		return &admissionregistrationv1.MatchResources{
+			MatchPolicy:       ptr.To(admissionregistrationv1.Equivalent),
+			NamespaceSelector: &metav1.LabelSelector{},
+			ObjectSelector:    &metav1.LabelSelector{},
+			ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+				{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{"autoscaling"},
+							APIVersions: []string{version},
+							Resources:   []string{"horizontalpodautoscalers"},
+						},
+						Operations: []admissionregistrationv1.OperationType{"*"},
+					},
+				},
+			},
+		}
+	}
+
+	applyLabel := func(name, version, key, val string) PolicyHook {
+		return PolicyHook{
+			Policy: mutations(matchConstraints(policy(name), hpaRule(version)), admissionregistrationv1.Mutation{
+				PatchType: admissionregistrationv1.PatchTypeApplyConfiguration,
+				ApplyConfiguration: &admissionregistrationv1.ApplyConfiguration{
+					Expression: `Object{metadata: Object.metadata{labels: {"` + key + `": "` + val + `"}}}`,
+				},
+			}),
+			Bindings: []*admissionregistrationv1.MutatingAdmissionPolicyBinding{{
+				ObjectMeta: metav1.ObjectMeta{Name: name + "-binding"},
+				Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+					PolicyName: name,
+				},
+			}},
+		}
+	}
+
+	testCases := []struct {
+		name        string
+		policyHooks []PolicyHook
+		expect      map[string]string
+	}{
+		{
+			name: "mutations across equivalent GVKs are both preserved",
+			policyHooks: []PolicyHook{
+				applyLabel("policy1", "v1", "policy1", "v1"),
+				applyLabel("policy2", "v2", "policy2", "v2"),
+			},
+			expect: map[string]string{
+				"policy1": "v1",
+				"policy2": "v2",
+			},
+		},
+		{
+			name: "subsequent policy matchConditions see earlier mutation on different equivalent GVK",
+			policyHooks: []PolicyHook{
+				applyLabel("policy1", "v1", "env", "prod"),
+				func() PolicyHook {
+					h := applyLabel("policy2", "v2", "policy2", "matched")
+					h.Policy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{
+						Name:       "need-env-prod",
+						Expression: `object.?metadata.labels["env"].orValue("") == "prod"`,
+					}}
+					return h
+				}(),
+			},
+			expect: map[string]string{
+				"env":     "prod",
+				"policy2": "matched",
+			},
+		},
+		{
+			name: "earlier mutation preserved when later policy on different GVK fails with failurePolicy Ignore",
+			policyHooks: []PolicyHook{
+				applyLabel("policy1", "v1", "policy1", "v1"),
+				func() PolicyHook {
+					p := mutations(matchConstraints(policy("policy2"), hpaRule("v2")), admissionregistrationv1.Mutation{
+						PatchType: admissionregistrationv1.PatchTypeJSONPatch,
+						JSONPatch: &admissionregistrationv1.JSONPatch{
+							Expression: `[JSONPatch{op: "remove", path: "/metadata/labels/missing"}]`,
+						},
+					})
+					p.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
+					return PolicyHook{
+						Policy: p,
+						Bindings: []*admissionregistrationv1.MutatingAdmissionPolicyBinding{{
+							ObjectMeta: metav1.ObjectMeta{Name: "policy2-binding"},
+							Spec: admissionregistrationv1.MutatingAdmissionPolicyBindingSpec{
+								PolicyName: "policy2",
+							},
+						}},
+					}
+				}(),
+			},
+			expect: map[string]string{
+				"policy1": "v1",
+			},
+		},
+		{
+			name: "earlier mutation preserved when later policy on different GVK skips via matchConditions",
+			policyHooks: []PolicyHook{
+				applyLabel("policy1", "v1", "policy1", "v1"),
+				func() PolicyHook {
+					h := applyLabel("policy2", "v2", "policy2", "skipped")
+					h.Policy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{{
+						Name:       "never-matches",
+						Expression: `object.metadata.name == "other"`,
+					}}
+					return h
+				}(),
+			},
+			expect: map[string]string{
+				"policy1": "v1",
+			},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tcManager := &deducedTypeConverterManager{converter: managedfields.NewDeducedTypeConverter()}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientset()
+			err := client.Tracker().Add(&corev1.Namespace{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+				ObjectMeta: metav1.ObjectMeta{Name: "default"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			matcher := matching.NewMatcher(informerFactory.Core().V1().Namespaces().Lister(), client)
+			informerFactory.Start(ctx.Done())
+			informerFactory.WaitForCacheSync(ctx.Done())
+
+			for i, h := range tc.policyHooks {
+				tc.policyHooks[i].Evaluator = compilePolicy(h.Policy)
+			}
+
+			dispatcher := NewDispatcher(fakeAuthorizer{}, matcher, tcManager)
+			if err := dispatcher.Start(ctx); err != nil {
+				t.Fatalf("error starting dispatcher: %v", err)
+			}
+
+			obj := &autoscalingv1.HorizontalPodAutoscaler{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: autoscalingv1.SchemeGroupVersion.String(),
+					Kind:       "HorizontalPodAutoscaler",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "hpa1",
+					Namespace: "default",
+				},
+				Spec: autoscalingv1.HorizontalPodAutoscalerSpec{
+					MaxReplicas: 5,
+				},
+			}
+
+			attrs := admission.NewAttributesRecord(obj, nil, hpaV1GVK, "default", "hpa1", hpaV1GVR, "", admission.Create, &metav1.CreateOptions{}, false, nil)
+			vAttrs := &admission.VersionedAttributes{
+				Attributes:      attrs,
+				VersionedKind:   hpaV1GVK,
+				VersionedObject: admission.NewLazyObject(obj),
+			}
+
+			if err := dispatcher.Dispatch(ctx, vAttrs, objectInterfaces, tc.policyHooks); err != nil {
+				t.Fatalf("error dispatching policy hooks: %v", err)
+			}
+
+			got := vAttrs.VersionedObject.Object().(*autoscalingv1.HorizontalPodAutoscaler)
+			if diff := cmp.Diff(tc.expect, got.Labels); diff != "" {
+				t.Errorf("unexpected labels diff (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
