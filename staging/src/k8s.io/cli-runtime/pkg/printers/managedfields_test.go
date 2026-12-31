@@ -24,8 +24,17 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 )
+
+func unstructuredPod(name string, managedFields ...interface{}) *unstructured.Unstructured {
+	metadata := map[string]interface{}{"name": name}
+	if managedFields != nil {
+		metadata["managedFields"] = managedFields
+	}
+	return &unstructured.Unstructured{Object: map[string]interface{}{"kind": "Pod", "metadata": metadata}}
+}
 
 type testResourcePrinter func(object runtime.Object, writer io.Writer) error
 
@@ -91,16 +100,56 @@ func TestOmitManagedFieldsPrinter(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:     "unstructured pod with managedFields",
+			object:   unstructuredPod("pod1", map[string]interface{}{"manager": "kubectl"}),
+			expected: unstructuredPod("pod1"),
+		},
+		{
+			name: "unstructured list",
+			object: &unstructured.UnstructuredList{
+				Object: map[string]interface{}{"kind": "List"},
+				Items: []unstructured.Unstructured{
+					*unstructuredPod("pod1", map[string]interface{}{"manager": "kubectl"}),
+					*unstructuredPod("pod2"),
+					{Object: map[string]interface{}{"kind": "Pod"}},
+				},
+			},
+			expected: &unstructured.UnstructuredList{
+				Object: map[string]interface{}{"kind": "List"},
+				Items: []unstructured.Unstructured{
+					*unstructuredPod("pod1"),
+					*unstructuredPod("pod2"),
+					{Object: map[string]interface{}{"kind": "Pod"}},
+				},
+			},
+		},
+		{
+			name: "unstructured with items",
+			object: &unstructured.Unstructured{Object: map[string]interface{}{
+				"kind":  "List",
+				"items": []interface{}{unstructuredPod("pod1", map[string]interface{}{"manager": "kubectl"}).Object},
+			}},
+			expected: &unstructured.Unstructured{Object: map[string]interface{}{
+				"kind":  "List",
+				"items": []interface{}{unstructuredPod("pod1").Object},
+			}},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := require.New(t)
+			original := tc.object.DeepCopyObject()
+			called := false
 			delegate := func(o runtime.Object, w io.Writer) error {
+				called = true
 				r.Equal(tc.expected, o)
 				return nil
 			}
 			p := OmitManagedFieldsPrinter{Delegate: testResourcePrinter(delegate)}
 			r.NoError(p.PrintObj(tc.object, nil))
+			r.True(called, "delegate was not called")
+			r.Equal(original, tc.object, "input object was modified")
 		})
 	}
 }
