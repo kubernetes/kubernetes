@@ -1155,7 +1155,8 @@ func reserveFor(claim *resourceapi.ResourceClaim, bindings ...resourceapi.Resour
 // Non-nil is all that matters for the go-cmp comparison.
 // Test cases involving binding conditions must ensure that they
 // have such a non-nil time stamp in their expected claims starting
-// with PreBind because PreBind adds it when the feature is on.
+// with PreBind because PreBind adds it when it allocates the claim
+// and the feature is on.
 func addAllocationTimestamp(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 	claim = claim.DeepCopy()
 	claim.Status.Allocation.AllocationTimestamp = new(metav1.Time)
@@ -1951,13 +1952,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims: []*resourceapi.ResourceClaim{allocatedClaim, otherClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaim, podWithClaimName),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -1970,13 +1970,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims: []*resourceapi.ResourceClaim{allocatedClaim, otherClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithClaimTemplateInStatus)),
+					assumedClaim: reserve(allocatedClaim, podWithClaimTemplateInStatus),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -1991,13 +1990,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims:           []*resourceapi.ResourceClaim{allocatedPodGroupClaim, otherClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedPodGroupClaim, groupedPodWithClaimName)),
+					assumedClaim: reserve(allocatedPodGroupClaim, groupedPodWithClaimName),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -2012,13 +2010,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims:           []*resourceapi.ResourceClaim{allocatedPodGroupClaim, otherClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserveFor(allocatedPodGroupClaim, podGroupReservation)),
+					assumedClaim: reserveFor(allocatedPodGroupClaim, podGroupReservation),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaimByPodGroup.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -2033,13 +2030,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims:           []*resourceapi.ResourceClaim{allocatedPodGroupClaim, otherClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserveFor(allocatedPodGroupClaim, podGroupReservation)),
+					assumedClaim: reserveFor(allocatedPodGroupClaim, podGroupReservation),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaimByPodGroup.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -2627,12 +2623,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims: []*resourceapi.ResourceClaim{allocatedClaimWithGoodTopology},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaimWithGoodTopology, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaimWithGoodTopology, podWithClaimName),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
-							return addAllocationTimestamp(st.FromResourceClaim(in).
+							return st.FromResourceClaim(in).
 								ReservedFor(resourceapi.ResourceClaimConsumerReference{Resource: "pods", Name: podName, UID: types.UID(podUID)}).
-								Obj())
+								Obj()
 						},
 					},
 				},
@@ -2665,12 +2661,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims: []*resourceapi.ResourceClaim{allocatedClaimWithSkipNodeOperations},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaimWithSkipNodeOperations, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaimWithSkipNodeOperations, podWithClaimName),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
-							return addAllocationTimestamp(st.FromResourceClaim(in).
+							return st.FromResourceClaim(in).
 								ReservedFor(resourceapi.ResourceClaimConsumerReference{Resource: "pods", Name: podName, UID: types.UID(podUID)}).
-								Obj())
+								Obj()
 						},
 					},
 				},
@@ -2681,17 +2677,17 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims: []*resourceapi.ResourceClaim{allocatedClaimWithGoodTopology},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaimWithGoodTopology, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaimWithGoodTopology, podWithClaimName),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
-							return addAllocationTimestamp(st.FromResourceClaim(in).
+							return st.FromResourceClaim(in).
 								ReservedFor(resourceapi.ResourceClaimConsumerReference{Resource: "pods", Name: podName, UID: types.UID(podUID)}).
-								Obj())
+								Obj()
 						},
 					},
 				},
 				unreserveAfterBindFailure: &result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaimWithGoodTopology, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaimWithGoodTopology, podWithClaimName),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							out := in.DeepCopy()
@@ -2811,19 +2807,18 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims:           []*resourceapi.ResourceClaim{allocatedPodGroupClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserveFor(allocatedPodGroupClaim, podGroupReservation)),
+					assumedClaim: reserveFor(allocatedPodGroupClaim, podGroupReservation),
 					changes: change{
 						claim: func(in *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							claim := st.FromResourceClaim(in).
 								ReservedFor(podGroupReservation).
 								Obj()
-							claim = addAllocationTimestamp(claim)
 							return claim
 						},
 					},
 				},
 				unreserveAfterBindFailure: &result{
-					assumedClaim: addAllocationTimestamp(reserveFor(allocatedPodGroupClaim, podGroupReservation)),
+					assumedClaim: reserveFor(allocatedPodGroupClaim, podGroupReservation),
 					// The PodGroup is not removed from ReservedFor
 				},
 			},
@@ -3970,13 +3965,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 			claims: []*resourceapi.ResourceClaim{allocatedClaim, otherClaim},
 			want: want{
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithClaimTemplateInStatus)),
+					assumedClaim: reserve(allocatedClaim, podWithClaimTemplateInStatus),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -5067,13 +5061,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					},
 				},
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithClaimReferenceInContainer)),
+					assumedClaim: reserve(allocatedClaim, podWithClaimReferenceInContainer),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -5136,13 +5129,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					},
 				},
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaim, podWithClaimName),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},
@@ -5201,13 +5193,12 @@ func testPlugin(tCtx ktesting.TContext, preemption bool) {
 					},
 				},
 				prebind: result{
-					assumedClaim: addAllocationTimestamp(reserve(allocatedClaim, podWithClaimName)),
+					assumedClaim: reserve(allocatedClaim, podWithClaimName),
 					changes: change{
 						claim: func(claim *resourceapi.ResourceClaim) *resourceapi.ResourceClaim {
 							if claim.Name == claimName {
 								claim = claim.DeepCopy()
 								claim.Status.ReservedFor = inUseClaim.Status.ReservedFor
-								claim = addAllocationTimestamp(claim)
 							}
 							return claim
 						},

@@ -2265,7 +2265,8 @@ func (pl *DynamicResources) bindClaim(ctx context.Context, state *stateData, ind
 			if update.Status.Allocation == nil {
 				return fmt.Errorf("claim %s got deallocated elsewhere in the meantime", klog.KObj(claim))
 			}
-			if update.Status.Allocation.AllocationTimestamp == nil {
+			// status.allocation cannot be modified once set, so only a new allocation gets the time stamp.
+			if allocation != nil && update.Status.Allocation.AllocationTimestamp == nil {
 				update.Status.Allocation.AllocationTimestamp = &metav1.Time{Time: time.Now()}
 			}
 		}
