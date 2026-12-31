@@ -23,6 +23,8 @@ import (
 	"io"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -3210,4 +3212,54 @@ func replicationControllersScaleSubresourceTableObjBody(codec runtime.Codec, rep
 		})
 	}
 	return cmdtesting.ObjBody(codec, table)
+}
+
+func TestWatchEmptyResources(t *testing.T) {
+	emptyFile := filepath.Join(t.TempDir(), "empty.yaml")
+	if err := os.WriteFile(emptyFile, nil, 0600); err != nil {
+		t.Fatalf("failed to create empty file: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		watch     bool
+		watchOnly bool
+	}{
+		{
+			name:  "watch with empty file",
+			watch: true,
+		},
+		{
+			name:      "watch-only with empty file",
+			watchOnly: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			defer tf.Cleanup()
+
+			streams := genericiooptions.NewTestIOStreamsDiscard()
+			o := NewGetOptions("kubectl", streams)
+			o.Watch = tc.watch
+			o.WatchOnly = tc.watchOnly
+			o.Filenames = []string{emptyFile}
+
+			cmd := NewCmdGet("kubectl", tf, streams)
+			if err := o.Complete(tf, cmd, nil); err != nil {
+				t.Fatalf("unexpected Complete error: %v", err)
+			}
+			if err := o.Validate(); err != nil {
+				t.Fatalf("unexpected Validate error: %v", err)
+			}
+			err := o.Run(tf, nil)
+			if err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), "no resources found to watch") {
+				t.Fatalf("expected error containing %q, got %q", "no resources found to watch", err.Error())
+			}
+		})
+	}
 }
