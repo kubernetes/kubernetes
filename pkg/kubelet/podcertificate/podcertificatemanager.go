@@ -452,6 +452,9 @@ func (m *IssuingManager) syncPodProjections(pod *corev1.Pod, enqueueExisting boo
 func (m *IssuingManager) Run(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	logger.Info("podcertificate.IssuingManager starting up")
+
+	defer m.projectionQueue.ShutDown()
+
 	if !cache.WaitForCacheSync(ctx.Done(), m.pcrInformer.HasSynced, m.nodeInformer.HasSynced) {
 		return
 	}
@@ -459,8 +462,6 @@ func (m *IssuingManager) Run(ctx context.Context) {
 	go wait.JitterUntilWithContext(ctx, m.runRefreshPass, 1*time.Minute, 1.0, false)
 	go wait.UntilWithContext(ctx, m.runProjectionProcessor, time.Second)
 	<-ctx.Done()
-
-	m.projectionQueue.ShutDown()
 
 	logger.Info("podcertificate.IssuingManager shut down")
 }
