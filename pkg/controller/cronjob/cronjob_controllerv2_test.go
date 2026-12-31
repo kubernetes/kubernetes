@@ -391,6 +391,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   onTheHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			jobCreationTime:            justAfterThePriorHour(),
 			now:                        justAfterTheHour().Add(time.Minute * time.Duration(shortDead+1)),
 			expectRequeueAfter:         true,
@@ -536,6 +537,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   onTheHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			ranPreviously:              true,
 			jobCreationTime:            justAfterThePriorHour(),
 			now:                        *justAfterTheHour(),
@@ -673,6 +675,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   onTheHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			ranPreviously:              true,
 			stillActive:                true,
 			jobCreationTime:            justAfterThePriorHour(),
@@ -1017,6 +1020,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   everyHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			cronjobCreationTime:        justBeforeThePriorHour(),
 			jobCreationTime:            justBeforeThePriorHour(),
 			now:                        justBeforeTheHour().Add(time.Second * time.Duration(shortDead+1)),
@@ -1074,6 +1078,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   everyHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			ranPreviously:              true,
 			cronjobCreationTime:        justBeforeThePriorHour(),
 			jobCreationTime:            justBeforeThePriorHour(),
@@ -1141,6 +1146,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   everyHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			ranPreviously:              true,
 			stillActive:                true,
 			cronjobCreationTime:        justBeforeThePriorHour(),
@@ -1191,6 +1197,7 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			concurrencyPolicy:          "Allow",
 			schedule:                   everyHour,
 			deadline:                   shortDead,
+			expectedWarnings:           1,
 			ranPreviously:              true,
 			cronjobCreationTime:        justAfterThePriorHour(),
 			lastScheduleTime:           *justAfterTheHour(),
@@ -1409,7 +1416,8 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 			}
 
 			numWarnings := 0
-			for i := 1; i <= len(recorder.Events); i++ {
+			numEvents := len(recorder.Events)
+			for i := 1; i <= numEvents; i++ {
 				e := <-recorder.Events
 				if strings.HasPrefix(e, v1.EventTypeWarning) {
 					numWarnings++
