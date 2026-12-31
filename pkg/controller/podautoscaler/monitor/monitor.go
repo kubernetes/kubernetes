@@ -24,6 +24,7 @@ import (
 
 type ActionLabel string
 type ErrorLabel string
+type ResultLabel string
 
 const (
 	ActionLabelScaleUp   ActionLabel = "scale_up"
@@ -35,12 +36,16 @@ const (
 	// ErrorLabelInternal represents an error from an internal computation or communication with other component.
 	ErrorLabelInternal ErrorLabel = "internal"
 	ErrorLabelNone     ErrorLabel = "none"
+
+	ResultLabelSuccess ResultLabel = "success"
+	ResultLabelError   ResultLabel = "error"
 )
 
 // Monitor records some metrics so that people can monitor HPA controller.
 type Monitor interface {
 	ObserveReconciliationResult(action ActionLabel, err ErrorLabel, duration time.Duration)
 	ObserveMetricComputationResult(action ActionLabel, err ErrorLabel, duration time.Duration, metricType v2.MetricSourceType)
+	ObserveSelectorValidationResult(result ResultLabel, duration time.Duration)
 	ObserveHPAAddition()
 	ObserveHPADeletion()
 	ObserveDesiredReplicas(namespace, hpaName string, desiredReplicas int32)
@@ -63,6 +68,10 @@ func (r *monitor) ObserveReconciliationResult(action ActionLabel, err ErrorLabel
 func (r *monitor) ObserveMetricComputationResult(action ActionLabel, err ErrorLabel, duration time.Duration, metricType v2.MetricSourceType) {
 	MetricComputationTotal.WithLabelValues(string(action), string(err), string(metricType)).Inc()
 	MetricComputationDuration.WithLabelValues(string(action), string(err), string(metricType)).Observe(duration.Seconds())
+}
+
+func (r *monitor) ObserveSelectorValidationResult(result ResultLabel, duration time.Duration) {
+	SelectorValidationDuration.WithLabelValues(string(result)).Observe(duration.Seconds())
 }
 
 // ObserveHPAAddition observes the addition of an HPA object.
