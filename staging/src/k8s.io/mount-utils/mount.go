@@ -150,6 +150,8 @@ type SafeFormatAndMount struct {
 
 	formatSem     chan any
 	formatTimeout time.Duration
+
+	disableReadHead bool
 }
 
 func NewSafeFormatAndMount(mounter Interface, exec utilexec.Interface, opts ...Option) *SafeFormatAndMount {
@@ -177,6 +179,25 @@ func WithMaxConcurrentFormat(n int, timeout time.Duration) Option {
 			mounter.formatSem = make(chan any, n)
 			mounter.formatTimeout = timeout
 		}
+	}
+}
+
+// WithReadHeadDisabled skips the Linux device read probe before confirming
+// if device can be safely formatted.
+//
+// Kubernetes uses blkid for verifying disk format before formatting a block
+// device , but blkid can return same error code 2 for a device it can't read
+// vs a device which is truly unformatted.
+//
+// Reading upto 128KiB from the head of the device before calling blkid allows us to
+// prevent formatting of a device which may not be accessible or readable.
+//
+// Disabling this check should only be done in environment where somehow it isn't
+// possibly to read first 128KiB of the block device and device legitimately
+// needs to be formatted.
+func WithReadHeadDisabled() Option {
+	return func(mounter *SafeFormatAndMount) {
+		mounter.disableReadHead = true
 	}
 }
 

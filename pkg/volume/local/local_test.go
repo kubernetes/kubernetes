@@ -135,41 +135,21 @@ func getPersistentPlugin(t *testing.T) (string, volume.PersistentVolumePlugin) {
 	return tmpDir, plug
 }
 
-func getDeviceMountablePluginWithBlockPath(t *testing.T, isBlockDevice bool) (string, *localVolumePlugin) {
-	var (
-		source string
-		err    error
-	)
-
-	if isBlockDevice && runtime.GOOS == "windows" {
-		// On Windows, block devices are referenced by the disk number, which is validated by the mounter,
-		source = "0"
-	} else {
-		source, err = utiltesting.MkTmpdir("localVolumeTest")
-		if err != nil {
-			t.Fatalf("can't make a temp dir: %v", err)
-		}
-	}
-
+func getDeviceMountablePlugin(t *testing.T, rootDir string, pathToFSType map[string]hostutil.FileType) *localVolumePlugin {
+	t.Helper()
 	plugMgr := volume.VolumePluginMgr{}
-	var pathToFSType map[string]hostutil.FileType
-	if isBlockDevice {
-		pathToFSType = map[string]hostutil.FileType{
-			source: hostutil.FileTypeBlockDev,
-		}
+	if err := plugMgr.InitPlugins(ProbeVolumePlugins(), nil /* prober */, volumetest.NewFakeKubeletVolumeHostWithMounterFSType(t, rootDir, nil, nil, pathToFSType)); err != nil {
+		t.Fatalf("Failed to initialize volume plugins: %v", err)
 	}
-
-	plugMgr.InitPlugins(ProbeVolumePlugins(), nil /* prober */, volumetest.NewFakeKubeletVolumeHostWithMounterFSType(t, source, nil, nil, pathToFSType))
 
 	plug, err := plugMgr.FindDeviceMountablePluginByName(localVolumePluginName)
 	if err != nil {
-		os.RemoveAll(source)
 		t.Fatalf("Can't find the plugin by name")
 	}
 	if plug.GetPluginName() != localVolumePluginName {
 		t.Errorf("Wrong name: %s", plug.GetPluginName())
 	}
-	return source, plug.(*localVolumePlugin)
+	return plug.(*localVolumePlugin)
 }
 
 func getTestVolume(readOnly bool, path string, isBlock bool, mountOptions []string) *volume.Spec {
@@ -254,55 +234,67 @@ func TestInvalidLocalPath(t *testing.T) {
 }
 
 func TestBlockDeviceGlobalPathAndMountDevice(t *testing.T) {
-	// Block device global mount path testing
-	tmpBlockDir, plug := getDeviceMountablePluginWithBlockPath(t, true)
-	defer os.RemoveAll(tmpBlockDir)
-
-	dm, err := plug.newDeviceMounterInternal(plug.host.(volume.KubeletVolumeHost), plug.host.GetMounter(), &testingexec.FakeExec{DisableScripts: true})
-	if err != nil {
-		t.Errorf("Failed to make a new device mounter: %v", err)
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows format-and-mount queries a real disk")
 	}
 
-	pvSpec := getTestVolume(false, tmpBlockDir, false, nil)
+	rootDir := t.TempDir()
+	// The Linux format guard accepts a non-empty disk image, so no loop device is needed.
+	devicePath := filepath.Join(rootDir, "disk.img")
+	if err := os.WriteFile(devicePath, make([]byte, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plug := getDeviceMountablePlugin(t, rootDir, map[string]hostutil.FileType{devicePath: hostutil.FileTypeBlockDev})
+	mounter := plug.host.GetMounter()
+	fakeExec := &testingexec.FakeExec{DisableScripts: true}
+	dm, err := plug.newDeviceMounterInternal(plug.host.(volume.KubeletVolumeHost), mounter, fakeExec)
+	if err != nil {
+		t.Fatalf("Failed to make a new device mounter: %v", err)
+	}
 
-	expectedGlobalPath := filepath.Join(tmpBlockDir, testBlockFormattingToFSGlobalPath)
+	pvSpec := getTestVolume(false, devicePath, false, nil)
+
+	expectedGlobalPath := filepath.Join(rootDir, testBlockFormattingToFSGlobalPath)
 	actualPath, err := dm.GetDeviceMountPath(pvSpec)
 	if err != nil {
-		t.Errorf("Failed to get device mount path: %v", err)
+		t.Fatalf("Failed to get device mount path: %v", err)
 	}
 	if expectedGlobalPath != actualPath {
 		t.Fatalf("Expected device mount global path:%s, got: %s", expectedGlobalPath, actualPath)
 	}
 
-	fmt.Println("expected global path is:", expectedGlobalPath)
-
-	err = dm.MountDevice(pvSpec, tmpBlockDir, expectedGlobalPath, volume.DeviceMounterArgs{})
-	if err != nil {
+	if err := dm.MountDevice(pvSpec, devicePath, actualPath, volume.DeviceMounterArgs{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(actualPath); err != nil {
-		if os.IsNotExist(err) {
-			t.Errorf("DeviceMounter.MountDevice() failed, device mount path not created: %s", actualPath)
-		} else {
-			t.Errorf("DeviceMounter.MountDevice() failed: %v", err)
-		}
+	resolvedPath, err := filepath.EvalSymlinks(actualPath)
+	if err != nil {
+		t.Fatalf("Resolve device mount path: %v", err)
+	}
+	mounts, err := mounter.List()
+	if err != nil {
+		t.Fatalf("List mounts: %v", err)
+	}
+	if len(mounts) != 1 || mounts[0].Device != devicePath || mounts[0].Path != resolvedPath {
+		t.Fatalf("Expected one mount of %q at %q, got %+v", devicePath, resolvedPath, mounts)
 	}
 
-	du, err := plug.newDeviceUnmounterInternal(plug.host.GetMounter(), &testingexec.FakeExec{DisableScripts: true})
+	du, err := plug.newDeviceUnmounterInternal(mounter, fakeExec)
 	if err != nil {
 		t.Fatalf("Create device unmounter error: %v", err)
 	}
 
-	err = du.UnmountDevice(actualPath)
-	if err != nil {
+	if err := du.UnmountDevice(actualPath); err != nil {
 		t.Fatalf("Unmount device error: %v", err)
+	}
+	if _, err := os.Stat(actualPath); !os.IsNotExist(err) {
+		t.Errorf("Expected device mount path %q to be removed, stat returned %v", actualPath, err)
 	}
 }
 
 func TestFSGlobalPathAndMountDevice(t *testing.T) {
 	// FS global path testing
-	tmpFSDir, plug := getDeviceMountablePluginWithBlockPath(t, false)
-	defer os.RemoveAll(tmpFSDir)
+	tmpFSDir := t.TempDir()
+	plug := getDeviceMountablePlugin(t, tmpFSDir, nil)
 
 	dm, err := plug.newDeviceMounterInternal(plug.host.(volume.KubeletVolumeHost), plug.host.GetMounter(), &testingexec.FakeExec{DisableScripts: true})
 	if err != nil {

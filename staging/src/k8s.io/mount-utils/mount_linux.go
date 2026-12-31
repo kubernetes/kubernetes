@@ -571,11 +571,11 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 	options = append(options, "defaults")
 	mountErrorValue := UnknownMountError
 
-	// Check if the disk is already formatted
-	existingFormat, err := mounter.GetDiskFormat(source)
+	guard, err := newFormatGuard(source, mounter.Exec, readOnly)
 	if err != nil {
 		return NewMountError(GetDiskFormatFailed, "failed to get disk format of disk %s: %v", source, err)
 	}
+	existingFormat := guard.format
 
 	// Use 'ext4' as the default
 	if len(fstype) == 0 {
@@ -588,7 +588,6 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 			return NewMountError(UnformattedReadOnly, "cannot mount unformatted disk %s as we are manipulating it in read-only mode", source)
 		}
 
-		// Disk is unformatted so format it.
 		args := []string{source}
 		if fstype == "ext4" || fstype == "ext3" {
 			args = []string{
@@ -604,10 +603,12 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 		}
 		args = append(formatOptions, args...)
 
-		klog.Infof("Disk %q appears to be unformatted, attempting to format as type: %q with options: %v", source, fstype, args)
-
-		output, err := mounter.format(fstype, args)
+		output, err := mounter.format(guard, fstype, args)
 		if err != nil {
+			var mountErr MountError
+			if errors.As(err, &mountErr) && mountErr.Type == GetDiskFormatFailed {
+				return err
+			}
 			// Do not log sensitiveOptions only options
 			sensitiveOptionsLog := sanitizedOptionsForLogging(options, sensitiveOptions)
 			detailedErr := fmt.Sprintf("format of disk %q failed: type:(%q) target:(%q) options:(%q) errcode:(%v) output:(%v) ", source, fstype, target, sensitiveOptionsLog, err, string(output))
@@ -641,7 +642,7 @@ func (mounter *SafeFormatAndMount) formatAndMountSensitive(source string, target
 	return nil
 }
 
-func (mounter *SafeFormatAndMount) format(fstype string, args []string) ([]byte, error) {
+func (mounter *SafeFormatAndMount) format(guard *formatGuard, fstype string, args []string) ([]byte, error) {
 	if mounter.formatSem != nil {
 		done := make(chan struct{})
 		defer close(done)
@@ -661,62 +662,16 @@ func (mounter *SafeFormatAndMount) format(fstype string, args []string) ([]byte,
 		}()
 	}
 
+	// The device or its contents may have changed while waiting for a slot.
+	if err := guard.confirm(mounter.disableReadHead); err != nil {
+		return nil, NewMountError(GetDiskFormatFailed, "cannot confirm %s is unformatted: %v", guard.path, err)
+	}
+	klog.Infof("Disk %q appears to be unformatted, attempting to format as type: %q with options: %v", guard.path, fstype, args)
 	return mounter.Exec.Command("mkfs."+fstype, args...).CombinedOutput()
 }
 
-func getDiskFormat(exec utilexec.Interface, disk string) (string, error) {
-	args := []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", disk}
-	klog.V(4).Infof("Attempting to determine if disk %q is formatted using blkid with args: (%v)", disk, args)
-	dataOut, err := exec.Command("blkid", args...).CombinedOutput()
-	output := string(dataOut)
-	klog.V(4).Infof("Output: %q", output)
-
-	if err != nil {
-		if exit, ok := err.(utilexec.ExitError); ok {
-			if exit.ExitStatus() == 2 {
-				// Disk device is unformatted.
-				// For `blkid`, if the specified token (TYPE/PTTYPE, etc) was
-				// not found, or no (specified) devices could be identified, an
-				// exit code of 2 is returned.
-				return "", nil
-			}
-		}
-		klog.Errorf("Could not determine if disk %q is formatted (%v)", disk, err)
-		return "", err
-	}
-
-	var fstype, pttype string
-
-	lines := strings.Split(output, "\n")
-	for _, l := range lines {
-		if len(l) == 0 {
-			// Ignore empty line.
-			continue
-		}
-		cs := strings.Split(l, "=")
-		if len(cs) != 2 {
-			return "", fmt.Errorf("blkid returns invalid output: %s", output)
-		}
-		// TYPE is filesystem type, and PTTYPE is partition table type, according
-		// to https://www.kernel.org/pub/linux/utils/util-linux/v2.21/libblkid-docs/.
-		if cs[0] == "TYPE" {
-			fstype = cs[1]
-		} else if cs[0] == "PTTYPE" {
-			pttype = cs[1]
-		}
-	}
-
-	if len(pttype) > 0 {
-		klog.V(4).Infof("Disk %s detected partition table type: %s", disk, pttype)
-		// Returns a special non-empty string as filesystem type, then kubelet
-		// will not format it.
-		return "unknown data, probably partitions", nil
-	}
-
-	return fstype, nil
-}
-
-// GetDiskFormat uses 'blkid' to see if the given disk is unformatted
+// GetDiskFormat returns the format detected by blkid. An empty string with
+// no error can mean the disk is unformatted, missing, or unavailable.
 func (mounter *SafeFormatAndMount) GetDiskFormat(disk string) (string, error) {
 	return getDiskFormat(mounter.Exec, disk)
 }
