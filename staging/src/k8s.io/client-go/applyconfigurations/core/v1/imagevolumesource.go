@@ -35,7 +35,7 @@ type ImageVolumeSourceApplyConfiguration struct {
 	// container images in workload controllers like Deployments and StatefulSets.
 	Reference *string `json:"reference,omitempty"`
 	// pullPolicy is the policy for pulling OCI objects. Possible values are:
-	// Always: the kubelet always attempts to pull the reference. Container creation will fail If the pull fails.
+	// Always: the kubelet attempts to pull the reference once per pod. Restarted containers reuse the pulled reference unless it was removed from the node. Container creation will fail if the pull fails.
 	// Never: the kubelet never pulls the reference and only uses a local image or artifact. Container creation will fail if the reference isn't present.
 	// IfNotPresent: the kubelet pulls if the reference isn't already present on disk. Container creation will fail if the reference isn't present and the pull fails.
 	// Defaults to Always if :latest tag is specified, or IfNotPresent otherwise.
