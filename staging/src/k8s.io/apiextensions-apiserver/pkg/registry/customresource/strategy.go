@@ -290,9 +290,8 @@ func (a customResourceStrategy) ValidateUpdate(ctx context.Context, obj, old run
 	errs = append(errs, schemaobjectmeta.Validate(ctx, nil, uNew.Object, a.structuralSchema, false)...)
 
 	// ratcheting validation of x-kubernetes-list-type value map and set
-	if oldErrs := structurallisttype.ValidateListSetsAndMaps(nil, a.structuralSchema, uOld.Object); len(oldErrs) == 0 {
-		errs = append(errs, structurallisttype.ValidateListSetsAndMaps(nil, a.structuralSchema, uNew.Object)...)
-	}
+	// Only lists that were already invalid in the old object are tolerated.
+	errs = append(errs, structurallisttype.ValidateListSetsAndMapsUpdate(nil, a.structuralSchema, uNew.Object, uOld.Object)...)
 
 	// validate x-kubernetes-validations rules
 	if celValidator := a.celValidator; celValidator != nil {
