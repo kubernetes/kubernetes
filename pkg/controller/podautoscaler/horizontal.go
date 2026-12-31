@@ -1210,11 +1210,11 @@ func (a *HorizontalController) storeScaleEvent(behavior *autoscalingv2.Horizonta
 		return // we should not store any event as they will not be used
 	}
 	var oldSampleIndex int
-	var longestPolicyPeriod int32
+	// Both rate limits use events from both directions to reconstruct the replica count
+	// at the start of each policy period.
+	longestPolicyPeriod := max(getLongestPolicyPeriod(behavior.ScaleUp), getLongestPolicyPeriod(behavior.ScaleDown))
 	foundOldSample := false
 	if newReplicas > prevReplicas {
-		longestPolicyPeriod = getLongestPolicyPeriod(behavior.ScaleUp)
-
 		a.scaleUpEventsLock.Lock()
 		defer a.scaleUpEventsLock.Unlock()
 		markScaleEventsOutdated(a.scaleUpEvents[key], longestPolicyPeriod)
@@ -1232,8 +1232,6 @@ func (a *HorizontalController) storeScaleEvent(behavior *autoscalingv2.Horizonta
 			a.scaleUpEvents[key] = append(a.scaleUpEvents[key], newEvent)
 		}
 	} else {
-		longestPolicyPeriod = getLongestPolicyPeriod(behavior.ScaleDown)
-
 		a.scaleDownEventsLock.Lock()
 		defer a.scaleDownEventsLock.Unlock()
 		markScaleEventsOutdated(a.scaleDownEvents[key], longestPolicyPeriod)
@@ -1423,6 +1421,9 @@ func markScaleEventsOutdated(scaleEvents []timestampedScaleEvent, longestPolicyP
 }
 
 func getLongestPolicyPeriod(scalingRules *autoscalingv2.HPAScalingRules) int32 {
+	if scalingRules == nil {
+		return 0
+	}
 	var longestPolicyPeriod int32
 	for _, policy := range scalingRules.Policies {
 		if policy.PeriodSeconds > longestPolicyPeriod {

@@ -5759,6 +5759,7 @@ func TestStoreScaleEvents(t *testing.T) {
 		prevScaleEvents        []timestampedScaleEvent
 		newScaleEvents         []timestampedScaleEvent
 		scalingRules           *autoscalingv2.HPAScalingRules
+		rulesForOtherDirection *autoscalingv2.HPAScalingRules
 		expectedReplicasChange int32
 	}
 	tests := []TestCase{
@@ -5798,6 +5799,20 @@ func TestStoreScaleEvents(t *testing.T) {
 				{5, time.Now(), false},
 			},
 			scalingRules:           generateScalingRules(10, 60, 100, 60, 0),
+			expectedReplicasChange: 0,
+		},
+		{
+			name:          "retain an event within the longer policy period of the opposite direction",
+			replicaChange: 2,
+			prevScaleEvents: []timestampedScaleEvent{
+				{2, time.Now().Add(-60 * time.Second), false},
+			},
+			newScaleEvents: []timestampedScaleEvent{
+				{2, time.Now(), false},
+				{2, time.Now(), false},
+			},
+			scalingRules:           generateScalingRules(2, 15, 0, 0, 0),
+			rulesForOtherDirection: generateScalingRules(1, 120, 0, 0, 0),
 			expectedReplicasChange: 0,
 		},
 		{
@@ -5868,7 +5883,8 @@ func TestStoreScaleEvents(t *testing.T) {
 			var behaviorUp *autoscalingv2.HorizontalPodAutoscalerBehavior
 			if tc.scalingRules != nil {
 				behaviorUp = &autoscalingv2.HorizontalPodAutoscalerBehavior{
-					ScaleUp: tc.scalingRules,
+					ScaleUp:   tc.scalingRules,
+					ScaleDown: tc.rulesForOtherDirection,
 				}
 			}
 			hcUp := HorizontalController{
@@ -5891,6 +5907,7 @@ func TestStoreScaleEvents(t *testing.T) {
 			var behaviorDown *autoscalingv2.HorizontalPodAutoscalerBehavior
 			if tc.scalingRules != nil {
 				behaviorDown = &autoscalingv2.HorizontalPodAutoscalerBehavior{
+					ScaleUp:   tc.rulesForOtherDirection,
 					ScaleDown: tc.scalingRules,
 				}
 			}
