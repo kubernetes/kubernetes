@@ -45,6 +45,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	kubeproxyconfig "k8s.io/kubernetes/pkg/proxy/apis/config"
 	proxymetrics "k8s.io/kubernetes/pkg/proxy/metrics"
+	"k8s.io/kubernetes/pkg/proxy/nodemanager"
 	netutils "k8s.io/utils/net"
 )
 
@@ -170,6 +171,16 @@ func Test_expandNodePortAddressKeywords(t *testing.T) {
 	}
 }
 
+type dummyNodeManager struct {
+	nodemanager.Dummy
+
+	podCIDRs []string
+}
+
+func (d *dummyNodeManager) PodCIDRs() []string {
+	return d.podCIDRs
+}
+
 func Test_checkBadConfig(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -186,6 +197,7 @@ func Test_checkBadConfig(t *testing.T) {
 					NodePortAddresses: []string{"192.168.0.0/24"},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			err: false,
 		},
@@ -199,6 +211,7 @@ func Test_checkBadConfig(t *testing.T) {
 					NodePortAddresses: []string{"192.168.0.0/24", "fd03::/64"},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			err: false,
 		},
@@ -209,6 +222,7 @@ func Test_checkBadConfig(t *testing.T) {
 					NodePortAddresses: []string{},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			err: true,
 		},
@@ -222,6 +236,7 @@ func Test_checkBadConfig(t *testing.T) {
 					NodePortAddresses: []string{"192.168.0.0/24"},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			err: true,
 		},
@@ -235,6 +250,7 @@ func Test_checkBadConfig(t *testing.T) {
 					NodePortAddresses: []string{"192.168.0.0/24"},
 				},
 				PrimaryIPFamily: v1.IPv6Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			err: true,
 		},
@@ -266,6 +282,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 			proxy: &ProxyServer{
 				Config:          &kubeproxyconfig.KubeProxyConfiguration{},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -280,6 +297,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -293,6 +311,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -306,6 +325,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -319,6 +339,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr:   true,
 			ssFatal: false,
@@ -335,6 +356,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					DetectLocalMode: kubeproxyconfig.LocalModeClusterCIDR,
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr:   true,
 			ssFatal: true,
@@ -349,7 +371,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					DetectLocalMode: kubeproxyconfig.LocalModeNodeCIDR,
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
-				podCIDRs:        []string{"10.0.0.0/8"},
+				NodeManager:     &dummyNodeManager{podCIDRs: []string{"10.0.0.0/8"}},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -361,7 +383,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					DetectLocalMode: kubeproxyconfig.LocalModeNodeCIDR,
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
-				podCIDRs:        []string{"10.0.0.0/8", "fd01:2345::/64"},
+				NodeManager:     &dummyNodeManager{podCIDRs: []string{"10.0.0.0/8", "fd01:2345::/64"}},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -373,7 +395,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					DetectLocalMode: kubeproxyconfig.LocalModeNodeCIDR,
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
-				podCIDRs:        []string{"fd01:2345::/64", "10.0.0.0/8"},
+				NodeManager:     &dummyNodeManager{podCIDRs: []string{"fd01:2345::/64", "10.0.0.0/8"}},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -385,7 +407,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					DetectLocalMode: kubeproxyconfig.LocalModeNodeCIDR,
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
-				podCIDRs:        []string{"fd01:2345::/64"},
+				NodeManager:     &dummyNodeManager{podCIDRs: []string{"fd01:2345::/64"}},
 			},
 			ssErr:   true,
 			ssFatal: true,
@@ -402,6 +424,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -415,6 +438,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr:   true,
 			ssFatal: false,
@@ -429,6 +453,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					MetricsBindAddress: "10.0.0.1:9999",
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -440,6 +465,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					MetricsBindAddress: "[fd01:2345::1]:9999",
 				},
 				PrimaryIPFamily: v1.IPv6Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -451,6 +477,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					MetricsBindAddress: "0.0.0.0:9999",
 				},
 				PrimaryIPFamily: v1.IPv6Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -462,6 +489,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					MetricsBindAddress: "10.0.0.1:9999",
 				},
 				PrimaryIPFamily: v1.IPv6Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr:   true,
 			ssFatal: false,
@@ -477,6 +505,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv4Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr: false,
 			dsErr: false,
@@ -490,6 +519,7 @@ func Test_checkBadIPConfig(t *testing.T) {
 					},
 				},
 				PrimaryIPFamily: v1.IPv6Protocol,
+				NodeManager:     &dummyNodeManager{},
 			},
 			ssErr:   true,
 			ssFatal: false,

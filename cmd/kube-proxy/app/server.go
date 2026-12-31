@@ -170,19 +170,16 @@ type ProxyServer struct {
 	Recorder        events.EventRecorder
 	NodeRef         *v1.ObjectReference
 	HealthzServer   *healthcheck.ProxyHealthServer
-	NodeName        string
 	PrimaryIPFamily v1.IPFamily
 	NodeIPs         map[v1.IPFamily]net.IP
 	flagz           flagz.Reader
 
-	podCIDRs    []string // only used for LocalModeNodeCIDR
 	NodeManager nodemanager.NodeManager
-
-	Proxier proxy.Provider
+	Proxier     proxy.Proxier
 }
 
 // newProxyServer creates a ProxyServer based on the given config
-func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfiguration, master string, initOnly bool, flagzReader flagz.Reader) (*ProxyServer, error) {
+func newProxyServer(ctx context.Context, backend proxy.Backend, config *kubeproxyconfig.KubeProxyConfiguration, master string, initOnly bool, flagzReader flagz.Reader) (*ProxyServer, error) {
 	logger := klog.FromContext(ctx)
 
 	s := &ProxyServer{
@@ -208,7 +205,7 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 		metrics.SetShowHidden()
 	}
 
-	s.NodeName, err = nodeutil.GetHostname(config.HostnameOverride)
+	nodeName, err := nodeutil.GetHostname(config.HostnameOverride)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +216,7 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 	}
 
 	// NodeManager makes an informer that selects for the node where this kube-proxy is running
-	s.NodeManager, err = nodemanager.New(ctx, s.Client, s.NodeName, s.Config)
+	s.NodeManager, err = nodemanager.New(ctx, s.Client, nodeName, s.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +230,10 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 	} else {
 		logger.Info("Successfully retrieved NodeIPs", "NodeIPs", s.NodeIPs)
 	}
-	s.podCIDRs = s.NodeManager.PodCIDRs()
+
+	if err := backend.Init(ctx, config, s.NodeManager); err != nil {
+		return nil, fmt.Errorf("could not initialize proxy backend: %w", err)
+	}
 
 	config.NodePortAddresses = expandNodePortAddressKeywords(config.NodePortAddresses, s.NodeIPs)
 
@@ -243,7 +243,7 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 	s.NodeRef = &v1.ObjectReference{
 		APIVersion: "v1",
 		Kind:       "Node",
-		Name:       s.NodeName,
+		Name:       nodeName,
 		Namespace:  "",
 	}
 
@@ -255,16 +255,21 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 	if err != nil {
 		return nil, err
 	}
+	if err := backend.PrivilegedInit(ctx, initOnly); err != nil {
+		return nil, fmt.Errorf("error initializing %q backend: %w", config.Mode, err)
+	}
+	if initOnly {
+		logger.Info("System initialized and --init-only specified")
+		return nil, nil
+	}
 
 	err = checkBadConfig(s)
 	if err != nil {
 		logger.Error(err, "Kube-proxy configuration may be incomplete or incorrect")
 	}
 
-	ipv4Supported, ipv6Supported, dualStackSupported, err := s.platformCheckSupported(ctx)
-	if err != nil {
-		return nil, err
-	} else if (s.PrimaryIPFamily == v1.IPv4Protocol && !ipv4Supported) || (s.PrimaryIPFamily == v1.IPv6Protocol && !ipv6Supported) {
+	ipv4Supported, ipv6Supported, dualStackSupported := backend.IPFamilySupport()
+	if (s.PrimaryIPFamily == v1.IPv4Protocol && !ipv4Supported) || (s.PrimaryIPFamily == v1.IPv6Protocol && !ipv6Supported) {
 		return nil, fmt.Errorf("no support for primary IP family %q", s.PrimaryIPFamily)
 	} else if dualStackSupported {
 		logger.Info("kube-proxy running in dual-stack mode", "primary ipFamily", s.PrimaryIPFamily)
@@ -280,7 +285,7 @@ func newProxyServer(ctx context.Context, config *kubeproxyconfig.KubeProxyConfig
 		logger.Error(err, "Kube-proxy configuration may be incomplete or incorrect")
 	}
 
-	s.Proxier, err = s.createProxier(ctx, config, dualStackSupported, initOnly)
+	s.Proxier, err = backend.NewProxier(ctx, s.Recorder, s.HealthzServer)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +302,7 @@ func checkBadConfig(s *ProxyServer) error {
 	// we can at least take note of whether there is any explicitly-dual-stack
 	// configuration.
 	anyDualStackConfig := false
-	for _, config := range [][]string{s.Config.DetectLocal.ClusterCIDRs, s.Config.NodePortAddresses, s.Config.IPVS.ExcludeCIDRs, s.podCIDRs} {
+	for _, config := range [][]string{s.Config.DetectLocal.ClusterCIDRs, s.Config.NodePortAddresses, s.Config.IPVS.ExcludeCIDRs, s.NodeManager.PodCIDRs()} {
 		if dual, _ := netutils.IsDualStackCIDRStrings(config); dual {
 			anyDualStackConfig = true
 			break
@@ -347,7 +352,7 @@ func checkBadIPConfig(s *ProxyServer, dualStackSupported bool) (err error, fatal
 		}
 	}
 
-	if badCIDRs(s.podCIDRs, badFamily) {
+	if badCIDRs(s.NodeManager.PodCIDRs(), badFamily) {
 		errors = append(errors, fmt.Errorf("cluster is %s but node.spec.podCIDRs contains only IPv%s addresses", clusterType, badFamily))
 		if s.Config.DetectLocalMode == kubeproxyconfig.LocalModeNodeCIDR {
 			// This has always been a fatal error
