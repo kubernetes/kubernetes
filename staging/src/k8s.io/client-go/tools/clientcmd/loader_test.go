@@ -1057,6 +1057,10 @@ func TestDeduplicate(t *testing.T) {
 			src:    []string{"a", "a", "b", "b", "c", "b"},
 			expect: []string{"a", "b", "c"},
 		},
+		{
+			src:    []string{"", "a", "", "b", "c", ""},
+			expect: []string{"a", "b", "c"},
+		},
 	}
 
 	for _, testCase := range testCases {
