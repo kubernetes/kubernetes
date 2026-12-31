@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -153,7 +154,9 @@ func allowHTTP2(nextProtos []string) bool {
 	return false
 }
 
-type fakeAuthInfoResolver struct{}
+type fakeAuthInfoResolver struct {
+	proxy func(*http.Request) (*url.URL, error)
+}
 
 func (f *fakeAuthInfoResolver) ClientConfigFor(server string) (*rest.Config, error) {
 	return &rest.Config{
@@ -165,6 +168,7 @@ func (f *fakeAuthInfoResolver) ClientConfigFor(server string) (*rest.Config, err
 
 func (f *fakeAuthInfoResolver) ClientConfigForService(serviceName, namespace string, port int) (*rest.Config, error) {
 	return &rest.Config{
+		Proxy: f.proxy,
 		TLSClientConfig: rest.TLSClientConfig{
 			ServerName: "example.com",
 		},
@@ -300,6 +304,117 @@ func TestWebhookClientIdleConnectionIPReuse(t *testing.T) {
 			}
 			if callsB := atomic.LoadInt32(&serverBCalls); callsB != tc.expectedServerBCalls {
 				t.Errorf("Expected %d calls to Server B, got %d", tc.expectedServerBCalls, callsB)
+			}
+		})
+	}
+}
+
+// TestWebhookClientServiceProxy tests that no proxy is used for a webhook with a
+// service if either the service name or, with the feature gate, the resolved
+// address is excluded.
+func TestWebhookClientServiceProxy(t *testing.T) {
+	const serviceHost = "test-service.default.svc:443"
+
+	tests := []struct {
+		name              string
+		enableFeatureGate bool
+		excludeName       bool
+		excludeAddress    bool
+		expectProxy       bool
+	}{
+		{
+			name:              "feature gate enabled, service name excluded",
+			enableFeatureGate: true,
+			excludeName:       true,
+		},
+		{
+			name:              "feature gate enabled, resolved address excluded",
+			enableFeatureGate: true,
+			excludeAddress:    true,
+		},
+		{
+			name:              "feature gate enabled, nothing excluded",
+			enableFeatureGate: true,
+			expectProxy:       true,
+		},
+		{
+			name:        "feature gate disabled, service name excluded",
+			excludeName: true,
+		},
+		{
+			name:           "feature gate disabled, resolved address excluded",
+			excludeAddress: true,
+			expectProxy:    true,
+		},
+		{
+			name:        "feature gate disabled, nothing excluded",
+			expectProxy: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WebhookRoundTripLoadBalancing, tc.enableFeatureGate)
+
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(r.Host))
+			}))
+			defer server.Close()
+			serverURL, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var proxyRequests []string
+			proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				proxyRequests = append(proxyRequests, r.Host)
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer proxyServer.Close()
+			proxyURL, err := url.Parse(proxyServer.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cm, err := NewClientManager([]schema.GroupVersion{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm.SetAuthenticationInfoResolver(&fakeAuthInfoResolver{proxy: func(r *http.Request) (*url.URL, error) {
+				if tc.excludeName && r.URL.Host == serviceHost || tc.excludeAddress && r.URL.Host == serverURL.Host {
+					return nil, nil
+				}
+				return proxyURL, nil
+			}})
+			cm.SetServiceResolver(&fakeDynamicServiceResolver{endpoints: []*url.URL{serverURL}})
+
+			client, err := cm.HookClient(ClientConfig{
+				Name:     "test-webhook",
+				CABundle: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}),
+				Service:  &ClientConfigService{Name: "test-service", Namespace: "default", Port: 443},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, err := client.Post().Body([]byte("test")).DoRaw(t.Context())
+			// Wait for the handler before looking at proxyRequests.
+			proxyServer.Close()
+			var expectProxyRequests []string
+			if tc.expectProxy {
+				expectProxyRequests = []string{serviceHost}
+				if tc.enableFeatureGate {
+					expectProxyRequests = []string{serverURL.Host}
+				}
+				if err == nil {
+					t.Error("Expected an error because the proxy refuses the request")
+				}
+			} else if err != nil {
+				t.Errorf("Request failed: %v", err)
+			} else if string(host) != serviceHost {
+				t.Errorf("Expected Host header %q, got %q", serviceHost, host)
+			}
+			if !slices.Equal(expectProxyRequests, proxyRequests) {
+				t.Errorf("Expected proxy requests %q, got %q", expectProxyRequests, proxyRequests)
 			}
 		})
 	}
