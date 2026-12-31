@@ -62,6 +62,11 @@ popd > /dev/null 2>&1
 ret=0
 
 pushd "${KUBE_ROOT}" > /dev/null 2>&1
+  # Clean the nice clean place to match what git will keep
+  git -C "${_kubetmp}" init
+  git -C "${_kubetmp}" add -A
+  git -C "${_kubetmp}" clean -fx
+
   # Test for diffs in go.mod / go.sum / go.work / go.work.sum
   for file in $(git ls-files -cmo --exclude-standard -- ':!:vendor/*' ':(glob)**/go.mod' ':(glob)**/go.sum' ':(glob)**/go.work' ':(glob)**/go.work.sum'); do
     if ! _out="$(diff -Naupr "${file}" "${_kubetmp}/${file}")"; then
@@ -81,6 +86,8 @@ pushd "${KUBE_ROOT}" > /dev/null 2>&1
     echo "${_out}" > vendordiff.patch
     echo "If you're seeing this locally, run the below command to fix your directories:" >&2
     echo "hack/update-vendor.sh" >&2
+    echo "You may also need to clean git-ignored files in vendor:" >&2
+    echo "git clean -fx vendor" >&2
     ret=1
   fi
 
