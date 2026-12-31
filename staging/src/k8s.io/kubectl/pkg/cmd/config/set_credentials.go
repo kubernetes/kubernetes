@@ -213,7 +213,10 @@ func (o setCredentialsOptions) run() error {
 	if !exists {
 		startingStanza = clientcmdapi.NewAuthInfo()
 	}
-	authInfo := o.modifyAuthInfo(*startingStanza)
+	authInfo, err := o.modifyAuthInfo(*startingStanza)
+	if err != nil {
+		return err
+	}
 	config.AuthInfos[o.name] = &authInfo
 
 	if err := clientcmd.ModifyConfig(o.configAccess, *config, true); err != nil {
@@ -223,7 +226,7 @@ func (o setCredentialsOptions) run() error {
 	return nil
 }
 
-func (o *setCredentialsOptions) modifyAuthInfo(existingAuthInfo clientcmdapi.AuthInfo) clientcmdapi.AuthInfo {
+func (o *setCredentialsOptions) modifyAuthInfo(existingAuthInfo clientcmdapi.AuthInfo) (clientcmdapi.AuthInfo, error) {
 	modifiedAuthInfo := existingAuthInfo
 
 	var setToken, setBasic bool
@@ -231,7 +234,11 @@ func (o *setCredentialsOptions) modifyAuthInfo(existingAuthInfo clientcmdapi.Aut
 	if o.clientCertificate.Provided() {
 		certPath := o.clientCertificate.Value()
 		if o.embedCertData.Value() {
-			modifiedAuthInfo.ClientCertificateData, _ = os.ReadFile(certPath)
+			certData, err := os.ReadFile(certPath)
+			if err != nil {
+				return modifiedAuthInfo, fmt.Errorf("could not read %s file %s: %w", clientcmd.FlagCertFile, certPath, err)
+			}
+			modifiedAuthInfo.ClientCertificateData = certData
 			modifiedAuthInfo.ClientCertificate = ""
 		} else {
 			certPath, _ = filepath.Abs(certPath)
@@ -244,7 +251,11 @@ func (o *setCredentialsOptions) modifyAuthInfo(existingAuthInfo clientcmdapi.Aut
 	if o.clientKey.Provided() {
 		keyPath := o.clientKey.Value()
 		if o.embedCertData.Value() {
-			modifiedAuthInfo.ClientKeyData, _ = os.ReadFile(keyPath)
+			keyData, err := os.ReadFile(keyPath)
+			if err != nil {
+				return modifiedAuthInfo, fmt.Errorf("could not read %s file %s: %w", clientcmd.FlagKeyFile, keyPath, err)
+			}
+			modifiedAuthInfo.ClientKeyData = keyData
 			modifiedAuthInfo.ClientKey = ""
 		} else {
 			keyPath, _ = filepath.Abs(keyPath)
@@ -376,7 +387,7 @@ func (o *setCredentialsOptions) modifyAuthInfo(existingAuthInfo clientcmdapi.Aut
 		}
 	}
 
-	return modifiedAuthInfo
+	return modifiedAuthInfo, nil
 }
 
 func (o *setCredentialsOptions) complete(cmd *cobra.Command) error {
