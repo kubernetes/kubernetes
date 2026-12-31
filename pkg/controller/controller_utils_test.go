@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
@@ -1238,6 +1239,78 @@ func TestComputeHash(t *testing.T) {
 		otherHash := ComputeHash(test.template, test.otherCollisionCount)
 
 		assert.NotEqual(t, hash, otherHash, "expected different hashes but got the same: %d", hash)
+	}
+}
+
+func TestPatchNodeTaintsMatchesTwoWayMergePatch(t *testing.T) {
+	legacyPatch := func(t *testing.T, oldNode, newNode *v1.Node) []byte {
+		t.Helper()
+		oldNodeNoRV := oldNode.DeepCopy()
+		oldNodeNoRV.ResourceVersion = ""
+		oldData, err := json.Marshal(oldNodeNoRV)
+		require.NoError(t, err)
+		newNodeClone := oldNode.DeepCopy()
+		newNodeClone.Spec.Taints = newNode.Spec.Taints
+		newData, err := json.Marshal(newNodeClone)
+		require.NoError(t, err)
+		patch, err := strategicpatch.CreateTwoWayMergePatch(oldData, newData, v1.Node{})
+		require.NoError(t, err)
+		return patch
+	}
+	decode := func(t *testing.T, data []byte) map[string]interface{} {
+		t.Helper()
+		out := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal(data, &out))
+		return out
+	}
+
+	now := metav1.NewTime(time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC))
+	taintA := v1.Taint{Key: "a", Value: "1", Effect: v1.TaintEffectNoSchedule}
+	taintB := v1.Taint{Key: "b", Effect: v1.TaintEffectNoExecute, TimeAdded: &now}
+	taintBUpdated := v1.Taint{Key: "b", Value: "2", Effect: v1.TaintEffectNoExecute, TimeAdded: &now}
+
+	baseNode := func(rv string, taints []v1.Taint) *v1.Node {
+		return &v1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "node1",
+				ResourceVersion: rv,
+				Labels:          map[string]string{"zone": "z1"},
+			},
+			Spec: v1.NodeSpec{Taints: taints},
+			Status: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue}},
+				Images:     []v1.ContainerImage{{Names: []string{"img"}, SizeBytes: 1}},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name      string
+		oldTaints []v1.Taint
+		newTaints []v1.Taint
+	}{
+		{name: "add first taint", oldTaints: nil, newTaints: []v1.Taint{taintA}},
+		{name: "add second taint", oldTaints: []v1.Taint{taintA}, newTaints: []v1.Taint{taintA, taintB}},
+		{name: "update taint", oldTaints: []v1.Taint{taintA, taintB}, newTaints: []v1.Taint{taintA, taintBUpdated}},
+		{name: "remove one taint", oldTaints: []v1.Taint{taintA, taintB}, newTaints: []v1.Taint{taintB}},
+		{name: "remove last taint", oldTaints: []v1.Taint{taintA}, newTaints: nil},
+		{name: "remove last taint to empty slice", oldTaints: []v1.Taint{taintA}, newTaints: []v1.Taint{}},
+		{name: "no-op", oldTaints: []v1.Taint{taintA, taintB}, newTaints: []v1.Taint{taintA, taintB}},
+		{name: "no-op empty", oldTaints: nil, newTaints: []v1.Taint{}},
+	}
+	for _, tc := range testCases {
+		for _, rv := range []string{"", "42"} {
+			t.Run(fmt.Sprintf("%s/rv=%q", tc.name, rv), func(t *testing.T) {
+				oldNode := baseNode(rv, tc.oldTaints)
+				newNode := baseNode(rv, tc.newTaints)
+				got, err := nodeTaintsPatchBytes(oldNode, newNode)
+				require.NoError(t, err)
+				want := legacyPatch(t, oldNode, newNode)
+				if diff := cmp.Diff(decode(t, want), decode(t, got)); diff != "" {
+					t.Errorf("patch mismatch (-legacy, +got):\n%s\nlegacy=%s\ngot=%s", diff, want, got)
+				}
+			})
+		}
 	}
 }
 

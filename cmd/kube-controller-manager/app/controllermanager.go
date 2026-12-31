@@ -33,6 +33,7 @@ import (
 	"github.com/spf13/cobra"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -619,6 +620,28 @@ func (c ControllerContext) NewMetricsClient(name string, apiVersionsGetter custo
 	), nil
 }
 
+// trimSharedInformerObject returns the transform for the shared informer
+// factory. It drops Node.Status.Images, which no controller in
+// kube-controller-manager reads, to reduce the size of the Node cache and of
+// every Node copy. Controllers must therefore never write full Node objects
+// from the cache back to the API server. If dropManagedFields is true, it also
+// drops ManagedFields from all objects.
+func trimSharedInformerObject(dropManagedFields bool) cache.TransformFunc {
+	return func(obj interface{}) (interface{}, error) {
+		if node, ok := obj.(*corev1.Node); ok && node.Status.Images != nil {
+			node.Status.Images = nil
+		}
+		if dropManagedFields {
+			if accessor, err := meta.Accessor(obj); err == nil {
+				if accessor.GetManagedFields() != nil {
+					accessor.SetManagedFields(nil)
+				}
+			}
+		}
+		return obj, nil
+	}
+}
+
 // CreateControllerContext creates a context struct containing references to resources needed by the
 // controllers such as the cloud provider and clientBuilder. rootClientBuilder is only used for
 // the shared-informers client and token controller.
@@ -649,7 +672,9 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 		return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
 	}
 
-	sharedInformers := informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
+	sharedInformers := informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(),
+		informers.WithTransform(trimSharedInformerObject(trim != nil)),
+		informers.WithInformerName(informerName))
 
 	metadataClient, err := informerClientBuilder.MetadataClient("metadata-informers")
 	if err != nil {

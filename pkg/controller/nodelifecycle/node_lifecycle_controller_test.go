@@ -18,6 +18,7 @@ package nodelifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	goruntime "runtime"
 	"strings"
@@ -28,11 +29,13 @@ import (
 	coordv1 "k8s.io/api/coordination/v1"
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	appsinformers "k8s.io/client-go/informers/apps/v1"
@@ -2335,7 +2338,7 @@ func TestMonitorNodeHealthRemovesDeletedNodeHealth(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	for _, name := range []string{"node0", "node1"} {
-		if nodeController.nodeHealthMap.getDeepCopy(name) == nil {
+		if nodeController.nodeHealthMap.getCopy(name) == nil {
 			t.Fatalf("expected node health of %s to be recorded", name)
 		}
 	}
@@ -2347,10 +2350,10 @@ func TestMonitorNodeHealthRemovesDeletedNodeHealth(t *testing.T) {
 	if err := nodeController.monitorNodeHealth(tCtx); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if nodeController.nodeHealthMap.getDeepCopy("node0") == nil {
+	if nodeController.nodeHealthMap.getCopy("node0") == nil {
 		t.Errorf("expected node health of node0 to be kept")
 	}
-	if nodeController.nodeHealthMap.getDeepCopy("node1") != nil {
+	if nodeController.nodeHealthMap.getCopy("node1") != nil {
 		t.Errorf("expected node health of deleted node1 to be removed")
 	}
 }
@@ -3987,7 +3990,7 @@ func TestTryUpdateNodeHealth(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			_, savedReadyCondition := controllerutil.GetNodeCondition(nodeController.nodeHealthMap.getDeepCopy(test.node.Name).status, v1.NodeReady)
+			_, savedReadyCondition := controllerutil.GetNodeCondition(nodeController.nodeHealthMap.getCopy(test.node.Name).status, v1.NodeReady)
 			savedStatus := getStatus(savedReadyCondition)
 			currentStatus := getStatus(currentReadyCondition)
 			if !apiequality.Semantic.DeepEqual(currentStatus, savedStatus) {
@@ -4238,5 +4241,86 @@ func TestNewNodeLifecycleControllerValidation(t *testing.T) {
 				t.Fatalf("NewNodeLifecycleController() error = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestPatchNodeConditionsPreconditions(t *testing.T) {
+	ctx := context.Background()
+	liveNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-1",
+			UID:             types.UID("uid-live-1"),
+			ResourceVersion: "11",
+		},
+		Status: v1.NodeStatus{
+			Conditions: []v1.NodeCondition{
+				{Type: v1.NodeReady, Status: v1.ConditionTrue, Reason: "KubeletReady"},
+			},
+			Images: []v1.ContainerImage{
+				{Names: []string{"registry.k8s.io/pause:3.10"}, SizeBytes: 512000},
+			},
+		},
+	}
+
+	kubeClient := fake.NewSimpleClientset(liveNode)
+	var capturedPatches [][]byte
+	kubeClient.PrependReactor("patch", "nodes", func(action testcore.Action) (bool, runtime.Object, error) {
+		patchAction, ok := action.(testcore.PatchAction)
+		if !ok || action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		capturedPatches = append(capturedPatches, append([]byte(nil), patchAction.GetPatch()...))
+		var payload struct {
+			Metadata metav1.ObjectMeta `json:"metadata"`
+		}
+		if err := json.Unmarshal(patchAction.GetPatch(), &payload); err != nil {
+			return true, nil, err
+		}
+		if payload.Metadata.UID != liveNode.UID || payload.Metadata.ResourceVersion != liveNode.ResourceVersion {
+			return true, nil, apierrors.NewConflict(v1.Resource("nodes"), liveNode.Name, fmt.Errorf("optimistic concurrency mismatch: got uid=%q rv=%q", payload.Metadata.UID, payload.Metadata.ResourceVersion))
+		}
+		return false, nil, nil
+	})
+
+	oldConds := []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionTrue, Reason: "KubeletReady"}}
+	newConds := []v1.NodeCondition{{Type: v1.NodeReady, Status: v1.ConditionUnknown, Reason: "NodeStatusUnknown"}}
+
+	// 1. Stale informer snapshot (RV=10 vs live RV=11) must include UID+RV preconditions and conflict.
+	staleInformerNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-1",
+			UID:             types.UID("uid-live-1"),
+			ResourceVersion: "10",
+		},
+	}
+	err := patchNodeConditions(ctx, kubeClient, staleInformerNode, oldConds, newConds)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("expected 409 Conflict for stale ResourceVersion, got: %v", err)
+	}
+
+	// 2. Current snapshot (RV=11, trimmed Status.Images) succeeds and preserves live Status.Images.
+	currentInformerNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-1",
+			UID:             types.UID("uid-live-1"),
+			ResourceVersion: "11",
+		},
+	}
+	if err := patchNodeConditions(ctx, kubeClient, currentInformerNode, oldConds, newConds); err != nil {
+		t.Fatalf("expected patch with matching UID/RV to succeed, got: %v", err)
+	}
+	if len(capturedPatches) != 2 {
+		t.Fatalf("expected 2 status patch calls, got %d", len(capturedPatches))
+	}
+
+	updated, err := kubeClient.CoreV1().Nodes().Get(ctx, "node-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get updated node: %v", err)
+	}
+	if len(updated.Status.Images) != 1 || updated.Status.Images[0].Names[0] != "registry.k8s.io/pause:3.10" {
+		t.Fatalf("expected Status.Images to be preserved after conditions patch, got: %+v", updated.Status.Images)
+	}
+	if len(updated.Status.Conditions) != 1 || updated.Status.Conditions[0].Status != v1.ConditionUnknown {
+		t.Fatalf("expected NodeReady=Unknown after matching conditions patch, got: %+v", updated.Status.Conditions)
 	}
 }
