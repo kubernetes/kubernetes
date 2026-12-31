@@ -133,6 +133,17 @@ func BeforeUpdate(strategy RESTUpdateStrategy, ctx context.Context, obj, old run
 	}
 	objectMeta.SetGeneration(oldMeta.GetGeneration())
 
+	if dm, ok := strategy.(DeclarativeDropFieldsStrategy); ok {
+		var dvConfig DeclarativeValidationConfig
+		if dv, ok := strategy.(DeclarativeValidationStrategy); ok {
+			dvConfig = dv.DeclarativeValidationConfig(ctx, obj, old)
+		}
+		ctx = withVersionedObjectCache(ctx)
+		if err := dm.DropFieldsDeclaratively(ctx, obj, old, operation.Update, dvConfig); err != nil {
+			return errors.NewInternalError(err)
+		}
+	}
+
 	strategy.PrepareForUpdate(ctx, obj, old)
 
 	// Use the existing UID if none is provided
@@ -151,6 +162,7 @@ func BeforeUpdate(strategy RESTUpdateStrategy, ctx context.Context, obj, old run
 	if oldMeta.GetDeletionGracePeriodSeconds() != nil && objectMeta.GetDeletionGracePeriodSeconds() == nil {
 		objectMeta.SetDeletionGracePeriodSeconds(oldMeta.GetDeletionGracePeriodSeconds())
 	}
+
 	errs := ValidateUpdate(ctx, obj, old, strategy)
 	if len(errs) > 0 {
 		RecordDuplicateValidationErrors(ctx, kind.GroupKind(), errs)
