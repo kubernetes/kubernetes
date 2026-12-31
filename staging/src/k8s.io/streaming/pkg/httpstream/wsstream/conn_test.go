@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/net/websocket"
 )
@@ -417,5 +418,35 @@ func TestProtocolSupportsStreamClose(t *testing.T) {
 		if actual != test.expected {
 			t.Errorf("%s: expected (%t), got (%t)", name, test.expected, actual)
 		}
+	}
+}
+
+func TestConnCloseChan(t *testing.T) {
+	conn := NewConn(NewDefaultChannelProtocols([]ChannelType{ReadWriteChannel}))
+	s, addr := newServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conn.Open(w, req)
+	}))
+	defer s.Close()
+
+	client, err := websocket.Dial("ws://"+addr, "", "http://localhost/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	<-conn.ready
+	select {
+	case <-conn.CloseChan():
+		t.Fatal("CloseChan closed while connection is still open")
+	default:
+	}
+
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-conn.CloseChan():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for CloseChan to close after client disconnect")
 	}
 }

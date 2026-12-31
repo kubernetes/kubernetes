@@ -517,15 +517,17 @@ func (pf *PortForwarder) handleConnection(conn net.Conn, port ForwardedPort) {
 	}()
 
 	go func() {
-		// inform server we're not sending any more data after copy unblocks
-		defer dataStream.Close()
-
 		// Copy from the local port to the remote side.
-		if _, err := io.Copy(dataStream, conn); err != nil && !strings.Contains(strings.ToLower(err.Error()), networkClosedError) {
-			runtime.HandleErrorWithLogger(pf.logger, err, "Error copying from local connection to remote stream", "localPort", port.Local, "remotePort", port.Remote)
-			// break out of the select below without waiting for the other copy to finish
-			close(localError)
+		if _, err := io.Copy(dataStream, conn); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), networkClosedError) {
+				runtime.HandleErrorWithLogger(pf.logger, err, "Error copying from local connection to remote stream", "localPort", port.Local, "remotePort", port.Remote)
+				// break out of the select below without waiting for the other copy to finish
+				close(localError)
+			}
+			return
 		}
+		// inform server we're not sending any more data after copy unblocks cleanly
+		_ = dataStream.Close()
 	}()
 
 	// wait for either a local->remote error or for copying from remote->local to finish

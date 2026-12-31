@@ -134,6 +134,7 @@ func handleWebSocketStreams(req *http.Request, w http.ResponseWriter, portForwar
 		streamPair.errorStream.Write(portBytes)
 	}
 	h := &websocketStreamHandler{
+		ctx:         req.Context(),
 		conn:        conn,
 		streamPairs: streamPairs,
 		pod:         podName,
@@ -156,6 +157,7 @@ type websocketStreamPair struct {
 // websocketStreamHandler is capable of processing a single port forward
 // request over a websocket connection
 type websocketStreamHandler struct {
+	ctx         context.Context
 	conn        *wsstream.Conn
 	streamPairs []*websocketStreamPair
 	pod         string
@@ -166,6 +168,23 @@ type websocketStreamHandler struct {
 // run invokes the websocketStreamHandler's forwarder.PortForward
 // function for the given stream pair.
 func (h *websocketStreamHandler) run() {
+	baseCtx := h.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+
+	if h.conn != nil {
+		go func() {
+			select {
+			case <-h.conn.CloseChan():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+
 	wg := sync.WaitGroup{}
 	wg.Add(len(h.streamPairs))
 
@@ -173,15 +192,14 @@ func (h *websocketStreamHandler) run() {
 		p := pair
 		go func() {
 			defer wg.Done()
-			h.portForward(p)
+			h.portForward(ctx, p)
 		}()
 	}
 
 	wg.Wait()
 }
 
-func (h *websocketStreamHandler) portForward(p *websocketStreamPair) {
-	ctx := context.Background()
+func (h *websocketStreamHandler) portForward(ctx context.Context, p *websocketStreamPair) {
 	defer p.dataStream.Close()
 	defer p.errorStream.Close()
 
@@ -190,6 +208,10 @@ func (h *websocketStreamHandler) portForward(p *websocketStreamPair) {
 	klog.V(5).InfoS("Connection done invoking forwarder.PortForward for port", "connection", h.conn, "port", p.port)
 
 	if err != nil {
+		if ctx.Err() != nil {
+			klog.V(5).InfoS("Connection port forwarding aborted", "connection", h.conn, "port", p.port, "err", err)
+			return
+		}
 		msg := fmt.Errorf("error forwarding port %d to pod %s, uid %v: %v", p.port, h.pod, h.uid, err)
 		runtime.HandleError(msg)
 		fmt.Fprint(p.errorStream, msg.Error())

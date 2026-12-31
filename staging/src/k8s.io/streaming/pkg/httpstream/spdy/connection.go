@@ -17,6 +17,7 @@ limitations under the License.
 package spdy
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -26,6 +27,93 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/streaming/pkg/httpstream"
 )
+
+// spdyStream wraps a *spdystream.Stream so that Reset sends RST_STREAM when the
+// write half has already been closed but the remote read half is still open,
+// and Write fails once the stream has been closed or reset.
+type spdyStream struct {
+	*spdystream.Stream
+	mu           sync.Mutex
+	localClosed  bool
+	remoteClosed bool
+	reset        bool
+	peerReset    bool
+}
+
+func newSPDYStream(s *spdystream.Stream) *spdyStream {
+	return &spdyStream{Stream: s}
+}
+
+// checkPeerResetLocked latches peerReset when the underlying stream has been
+// finished by a remote RST_STREAM frame before this side closed or reset it.
+// Caller must hold s.mu.
+func (s *spdyStream) checkPeerResetLocked() bool {
+	if !s.peerReset && !s.localClosed && !s.reset && s.Stream.IsFinished() {
+		s.peerReset = true
+	}
+	return s.peerReset
+}
+
+func (s *spdyStream) Read(p []byte) (int, error) {
+	n, err := s.Stream.Read(p)
+	if err == io.EOF {
+		s.mu.Lock()
+		s.remoteClosed = true
+		s.checkPeerResetLocked()
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *spdyStream) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	localClosed := s.localClosed
+	reset := s.reset
+	peerReset := s.checkPeerResetLocked()
+	s.mu.Unlock()
+	if localClosed {
+		return 0, spdystream.ErrWriteClosedStream
+	}
+	if reset || peerReset {
+		return 0, spdystream.ErrReset
+	}
+	return s.Stream.Write(p)
+}
+
+func (s *spdyStream) Close() error {
+	s.mu.Lock()
+	s.checkPeerResetLocked()
+	s.localClosed = true
+	s.mu.Unlock()
+	return s.Stream.Close()
+}
+
+func (s *spdyStream) Reset() error {
+	s.mu.Lock()
+	sendCancel := s.localClosed && !s.remoteClosed && !s.reset
+	s.checkPeerResetLocked()
+	s.reset = true
+	s.mu.Unlock()
+
+	err := s.Stream.Reset()
+	if sendCancel {
+		// spdystream.Stream.Reset is a no-op on the wire once Close has set
+		// finished=true, so explicitly send Cancel when the remote direction
+		// may still be open.
+		if cancelErr := s.Stream.Cancel(); cancelErr != nil && err == nil {
+			err = cancelErr
+		}
+	}
+	return err
+}
+
+// ResetByPeer reports whether the stream was terminated by a remote RST_STREAM
+// frame before this side closed or reset it.
+func (s *spdyStream) ResetByPeer() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.checkPeerResetLocked()
+}
 
 // connection maintains state about a spdystream.Connection and its associated
 // streams.
@@ -142,8 +230,9 @@ func (c *connection) CreateStream(headers http.Header) (httpstream.Stream, error
 		return nil, err
 	}
 
-	c.registerStream(stream)
-	return stream, nil
+	wrapped := newSPDYStream(stream)
+	c.registerStream(wrapped)
+	return wrapped, nil
 }
 
 // registerStream adds the stream s to the connection's list of streams that
@@ -165,17 +254,18 @@ func (c *connection) CloseChan() <-chan bool {
 // the stream. If newStreamHandler returns an error, the stream is rejected. If not, the
 // stream is accepted and registered with the connection.
 func (c *connection) newSpdyStream(stream *spdystream.Stream) {
+	wrapped := newSPDYStream(stream)
 	replySent := make(chan struct{})
-	err := c.newStreamHandler(stream, replySent)
+	err := c.newStreamHandler(wrapped, replySent)
 	rejectStream := (err != nil)
 	if rejectStream {
 		//nolint:logcheck // Hopefully this never gets triggered.
 		klog.Warningf("Stream rejected: %v", err)
-		stream.Reset()
+		wrapped.Reset()
 		return
 	}
 
-	c.registerStream(stream)
+	c.registerStream(wrapped)
 	stream.SendReply(http.Header{}, rejectStream)
 	close(replySent)
 }

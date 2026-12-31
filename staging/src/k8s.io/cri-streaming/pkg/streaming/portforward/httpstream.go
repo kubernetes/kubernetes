@@ -53,6 +53,7 @@ func handleHTTPStreams(req *http.Request, w http.ResponseWriter, portForwarder P
 	conn.SetIdleTimeout(idleTimeout)
 
 	h := &httpStreamHandler{
+		ctx:                   req.Context(),
 		conn:                  conn,
 		streamChan:            streamChan,
 		streamPairs:           make(map[string]*httpStreamPair),
@@ -102,6 +103,7 @@ func httpStreamReceived(streams chan httpstream.Stream) func(httpstream.Stream, 
 // httpStreamHandler is capable of processing multiple port forward
 // requests over a single httpstream.Connection.
 type httpStreamHandler struct {
+	ctx                   context.Context
 	conn                  httpstream.Connection
 	streamChan            chan httpstream.Stream
 	streamPairsLock       sync.RWMutex
@@ -207,8 +209,16 @@ func (h *httpStreamHandler) requestID(stream httpstream.Stream) string {
 
 // run is the main loop for the httpStreamHandler. It processes new
 // streams, invoking portForward for each complete stream pair. The loop exits
-// when the httpstream.Connection is closed.
+// when the httpstream.Connection is closed, canceling the context passed to
+// active PortForward calls.
 func (h *httpStreamHandler) run() {
+	baseCtx := h.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+
 	klog.V(5).InfoS("Connection waiting for port forward streams", "connection", h.conn)
 Loop:
 	for {
@@ -230,16 +240,26 @@ Loop:
 				utilruntime.HandleError(errors.New(msg))
 				p.printError(msg)
 			} else if complete {
-				go h.portForward(p)
+				go h.portForward(ctx, p)
 			}
 		}
 	}
 }
 
+type peerResetChecker interface {
+	ResetByPeer() bool
+}
+
+func isStreamResetByPeer(stream httpstream.Stream) bool {
+	if checker, ok := stream.(peerResetChecker); ok {
+		return checker.ResetByPeer()
+	}
+	return false
+}
+
 // portForward invokes the httpStreamHandler's forwarder.PortForward
 // function for the given stream pair.
-func (h *httpStreamHandler) portForward(p *httpStreamPair) {
-	ctx := context.Background()
+func (h *httpStreamHandler) portForward(ctx context.Context, p *httpStreamPair) {
 	defer p.dataStream.Close()
 	defer p.errorStream.Close()
 
@@ -251,6 +271,11 @@ func (h *httpStreamHandler) portForward(p *httpStreamPair) {
 	klog.V(5).InfoS("Connection request done invoking forwarder.PortForward for port", "connection", h.conn, "request", p.requestID, "port", portString)
 
 	if err != nil {
+		if isStreamResetByPeer(p.dataStream) || ctx.Err() != nil {
+			klog.V(5).InfoS("Connection request port forwarding aborted", "connection", h.conn, "request", p.requestID, "port", portString, "err", err)
+			p.dataStream.Reset() // nolint:errcheck
+			return
+		}
 		msg := fmt.Errorf("error forwarding port %d to pod %s, uid %v: %v", port, h.pod, h.uid, err)
 		utilruntime.HandleError(msg)
 		fmt.Fprint(p.errorStream, msg.Error())

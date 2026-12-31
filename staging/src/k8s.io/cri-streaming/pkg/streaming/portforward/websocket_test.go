@@ -17,9 +17,18 @@ limitations under the License.
 package portforward
 
 import (
+	"context"
+	"encoding/binary"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/net/websocket"
+	"k8s.io/streaming/pkg/httpstream/wsstream"
 )
 
 func TestV4Options(t *testing.T) {
@@ -97,5 +106,74 @@ func TestV4Options(t *testing.T) {
 		if !reflect.DeepEqual(test.expectedOpts, opts) {
 			t.Errorf("%s: expected options %#v, got %#v", name, test.expectedOpts, err)
 		}
+	}
+}
+
+func TestServeWebSocketPortForwardCancelsContextOnClose(t *testing.T) {
+	pfStarted := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	forwarder := &funcPortForwarder{
+		fn: func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+			close(pfStarted)
+			<-ctx.Done()
+			close(ctxCanceled)
+			return ctx.Err()
+		},
+	}
+
+	serverDone := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(serverDone)
+		opts, err := NewV4Options(req)
+		if err != nil {
+			t.Errorf("NewV4Options failed: %v", err)
+			return
+		}
+		ServePortForward(w, req, forwarder, "pod", "uid", opts, 0, 10*time.Second, SupportedProtocols)
+	}))
+	defer server.Close()
+
+	wsURL := strings.Replace(server.URL, "http://", "ws://", 1) + "?port=8080"
+	cfg, err := websocket.NewConfig(wsURL, "http://127.0.0.1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Protocol = []string{"v4." + wsstream.ChannelWebSocketProtocol}
+	wsConn, err := websocket.DialConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain the two 2-byte port preambles.
+	for range 2 {
+		var msg []byte
+		if err := websocket.Message.Receive(wsConn, &msg); err != nil {
+			t.Fatalf("failed reading preamble: %v", err)
+		}
+		if len(msg) < 3 || binary.LittleEndian.Uint16(msg[1:]) != 8080 {
+			t.Fatalf("unexpected preamble: %v", msg)
+		}
+	}
+
+	select {
+	case <-pfStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PortForward to start")
+	}
+
+	if err := wsConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-ctxCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for WebSocket PortForward context cancellation")
+	}
+
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ServePortForward to return")
 	}
 }

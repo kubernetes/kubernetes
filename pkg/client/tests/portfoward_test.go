@@ -33,10 +33,13 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"k8s.io/apimachinery/pkg/util/proxy"
+	apiserverproxy "k8s.io/apiserver/pkg/util/proxy"
 	restclient "k8s.io/client-go/rest"
 	. "k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 	"k8s.io/cri-streaming/pkg/streaming/portforward"
+	streamhttp "k8s.io/streaming/pkg/httpstream"
 	"k8s.io/streaming/pkg/httpstream/wsstream"
 )
 
@@ -354,5 +357,271 @@ func TestForwardPortsWebSocketV4Framing(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for websocket portforward handler to complete")
+	}
+}
+
+type callbackPortForwarder struct {
+	fn func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error
+}
+
+func (f *callbackPortForwarder) PortForward(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+	return f.fn(ctx, name, uid, port, stream)
+}
+
+func startPortForwarderForTest(t *testing.T, useWebSocketTunnel bool, pf portforward.PortForwarder) (*PortForwarder, uint16, chan struct{}, chan error) {
+	t.Helper()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		portforward.ServePortForward(w, req, pf, "pod", "uid", nil, 0, 10*time.Second, portforward.SupportedProtocols)
+	}))
+	t.Cleanup(backend.Close)
+
+	targetURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dialer streamhttp.Dialer
+	if useWebSocketTunnel {
+		upgradeHandler := proxy.NewUpgradeAwareHandler(targetURL, http.DefaultTransport, false, true, nil)
+		tunnelServer := httptest.NewServer(apiserverproxy.NewTunnelingHandler(upgradeHandler))
+		t.Cleanup(tunnelServer.Close)
+
+		tunnelURL, err := url.Parse(tunnelServer.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dialer, err = NewSPDYOverWebsocketDialerForStreaming(tunnelURL, &restclient.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		transport, upgrader, err := spdy.RoundTripperFor(&restclient.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dialer = spdy.NewDialerForStreaming(upgrader, &http.Client{Transport: transport}, http.MethodPost, targetURL)
+	}
+
+	stopChan := make(chan struct{})
+	readyChan := make(chan struct{})
+	fw, err := NewForStreaming(dialer, []string{":8080"}, stopChan, readyChan, io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doneChan := make(chan error, 1)
+	go func() {
+		doneChan <- fw.ForwardPorts()
+	}()
+	select {
+	case <-fw.Ready:
+	case err := <-doneChan:
+		t.Fatalf("ForwardPorts exited before ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PortForwarder ready")
+	}
+
+	ports, err := fw.GetPorts()
+	if err != nil || len(ports) != 1 {
+		t.Fatalf("GetPorts failed: ports=%v err=%v", ports, err)
+	}
+	return fw, ports[0].Local, stopChan, doneChan
+}
+
+func TestPortForwardHalfCloseAndCancellation(t *testing.T) {
+	for _, useWebSocketTunnel := range []bool{false, true} {
+		mode := "spdy"
+		if useWebSocketTunnel {
+			mode = "websocket-tunnel"
+		}
+		t.Run(mode, func(t *testing.T) {
+			t.Run("half-close delivers delayed reply", func(t *testing.T) {
+				pf := &callbackPortForwarder{
+					fn: func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+						defer stream.Close()
+						data, err := io.ReadAll(stream)
+						if err != nil {
+							return err
+						}
+						// Simulate a server that replies after observing client EOF.
+						time.Sleep(50 * time.Millisecond)
+						_, err = stream.Write(append([]byte("got "), data...))
+						return err
+					},
+				}
+
+				_, localPort, stopChan, doneChan := startPortForwarderForTest(t, useWebSocketTunnel, pf)
+				defer func() {
+					close(stopChan)
+					if err := <-doneChan; err != nil {
+						t.Errorf("ForwardPorts returned unexpected error: %v", err)
+					}
+				}()
+
+				addr, err := net.ResolveTCPAddr("tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn, err := net.DialTCP("tcp", nil, addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+
+				if _, err := conn.Write([]byte("hello")); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+
+				reply, err := io.ReadAll(conn)
+				if err != nil {
+					t.Fatalf("ReadAll failed: %v", err)
+				}
+				if string(reply) != "got hello" {
+					t.Fatalf("expected %q, got %q", "got hello", string(reply))
+				}
+			})
+
+			t.Run("closed client stops writing server without killing port-forwarder", func(t *testing.T) {
+				writingStopped := make(chan error, 1)
+				pf := &callbackPortForwarder{
+					fn: func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+						defer stream.Close()
+						data, err := io.ReadAll(stream)
+						if err != nil {
+							return err
+						}
+						if string(data) == "ping" {
+							_, err = stream.Write([]byte("pong"))
+							return err
+						}
+
+						deadline := time.Now().Add(5 * time.Second)
+						for time.Now().Before(deadline) {
+							if _, err := stream.Write([]byte("line\n")); err != nil {
+								writingStopped <- err
+								return err
+							}
+							select {
+							case <-ctx.Done():
+								writingStopped <- ctx.Err()
+								return ctx.Err()
+							case <-time.After(5 * time.Millisecond):
+							}
+						}
+						err = fmt.Errorf("server kept writing after client closed")
+						writingStopped <- err
+						return err
+					},
+				}
+
+				_, localPort, stopChan, doneChan := startPortForwarderForTest(t, useWebSocketTunnel, pf)
+				defer func() {
+					close(stopChan)
+					if err := <-doneChan; err != nil {
+						t.Errorf("ForwardPorts returned unexpected error: %v", err)
+					}
+				}()
+
+				addr, err := net.ResolveTCPAddr("tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn, err := net.DialTCP("tcp", nil, addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Write([]byte("stream")); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				select {
+				case err := <-writingStopped:
+					if err == nil {
+						t.Fatal("expected writing server to stop with an error")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for writing server to stop after client closed")
+				}
+
+				// PortForwarder must remain healthy for subsequent connections.
+				conn2, err := net.DialTCP("tcp", nil, addr)
+				if err != nil {
+					t.Fatalf("second dial failed: %v", err)
+				}
+				defer conn2.Close()
+				if _, err := conn2.Write([]byte("ping")); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn2.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				reply, err := io.ReadAll(conn2)
+				if err != nil {
+					t.Fatalf("second connection ReadAll failed: %v", err)
+				}
+				if string(reply) != "pong" {
+					t.Fatalf("expected %q, got %q", "pong", string(reply))
+				}
+			})
+
+			t.Run("closing port-forwarder cancels holding server context", func(t *testing.T) {
+				holdingStarted := make(chan struct{})
+				holdingCanceled := make(chan struct{})
+				pf := &callbackPortForwarder{
+					fn: func(ctx context.Context, name string, uid string, port int32, stream io.ReadWriteCloser) error {
+						defer stream.Close()
+						if _, err := io.ReadAll(stream); err != nil {
+							return err
+						}
+						close(holdingStarted)
+						<-ctx.Done()
+						close(holdingCanceled)
+						return ctx.Err()
+					},
+				}
+
+				_, localPort, stopChan, doneChan := startPortForwarderForTest(t, useWebSocketTunnel, pf)
+
+				conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Write([]byte("hold")); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				select {
+				case <-holdingStarted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for holding server to observe EOF")
+				}
+
+				close(stopChan)
+				select {
+				case err := <-doneChan:
+					if err != nil {
+						t.Fatalf("ForwardPorts returned unexpected error: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for ForwardPorts to stop")
+				}
+
+				select {
+				case <-holdingCanceled:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for holding server context cancellation")
+				}
+			})
+		})
 	}
 }
