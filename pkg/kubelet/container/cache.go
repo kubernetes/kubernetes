@@ -49,14 +49,18 @@ type Cache interface {
 	UpdateTime(time.Time)
 }
 
-// ROCache is a read-only interface to the pod status cache. It provides two
-// methods to retrieve the PodStatus: the non-blocking Get() and the blocking
-// GetNewerThan() method.
+// ROCache is a read-only interface to the pod status cache. It provides three
+// methods: the non-blocking Get() and the blocking GetNewerThan() methods to
+// retrieve the PodStatus, and HasSynced() to check if the cache has been
+// populated at least once.
 type ROCache interface {
 	Get(context.Context, types.UID) (*PodStatus, error)
 	// GetNewerThan is a blocking call that only returns the status
 	// when it is newer than the given time.
 	GetNewerThan(context.Context, types.UID, time.Time) (*PodStatus, error)
+	// HasSynced returns true once the cache's global timestamp has been updated
+	// at least once (i.e., the cache has completed an initial population).
+	HasSynced() bool
 }
 
 type data struct {
@@ -110,6 +114,13 @@ func (c *cache) GetNewerThan(ctx context.Context, id types.UID, minTime time.Tim
 	ch := c.subscribe(id, minTime)
 	d := <-ch
 	return d.status, d.err
+}
+
+// HasSynced returns true once UpdateTime has been called at least once.
+func (c *cache) HasSynced() bool {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	return c.timestamp != nil
 }
 
 // Set sets the PodStatus for the pod only if the data is newer than the cache
