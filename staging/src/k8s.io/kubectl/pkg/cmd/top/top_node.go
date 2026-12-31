@@ -73,7 +73,11 @@ var (
 	topNodeLong = templates.LongDesc(i18n.T(`
 		Display resource (CPU/memory) usage of nodes.
 
-		The top-node command allows you to see the resource consumption of nodes.`))
+		The top-node command allows you to see the resource consumption of nodes.
+
+		Memory usage is reported as the working set. On Linux this can include
+		active file cache, so it may exceed the memory shown for application
+		processes by tools such as top.`))
 
 	topNodeExample = templates.Examples(i18n.T(`
 		  # Show metrics for all nodes
