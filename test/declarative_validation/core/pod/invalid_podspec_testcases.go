@@ -67,5 +67,34 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 	}
+	for _, tc := range []struct {
+		field string
+		set   func(core.Container) podtest.Tweak
+	}{
+		{"containers", func(c core.Container) podtest.Tweak { return podtest.SetContainers(c) }},
+		{"initContainers", func(c core.Container) podtest.Tweak { return podtest.SetInitContainers(c) }},
+		{"ephemeralContainers", func(c core.Container) podtest.Tweak {
+			return podtest.SetEphemeralContainers(core.EphemeralContainer{EphemeralContainerCommon: core.EphemeralContainerCommon(c)})
+		}},
+	} {
+		path := fldPath.Child(tc.field).Index(0).Child("name")
+		for _, name := range []string{"", "bad.name"} {
+			id := tc.field + "_name_required"
+			err := field.Required(path, "")
+			if name != "" {
+				id = tc.field + "_name_invalid"
+				err = field.Invalid(path, name, "").WithOrigin("format=k8s-short-name")
+			}
+			errs := field.ErrorList{err.MarkAlpha()}
+			if tc.field == "ephemeralContainers" {
+				errs = append(errs, field.Forbidden(fldPath.Child(tc.field), "").MarkFromImperative())
+			}
+			testcases = append(testcases, PodSpecTestcase{
+				ID:           id,
+				Tweaks:       []podtest.Tweak{tc.set(podtest.MakeContainer(name))},
+				ExpectedErrs: errs,
+			})
+		}
+	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

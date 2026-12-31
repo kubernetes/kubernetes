@@ -54,6 +54,15 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"container name at length limit": {
+				input: podtest.MakePod("foo", podtest.SetContainers(podtest.MakeContainer(strings.Repeat("a", 63)))),
+			},
+			"container name exceeds length limit": {
+				input: podtest.MakePod("foo", podtest.SetContainers(podtest.MakeContainer(strings.Repeat("a", 64)))),
+				expectedErrs: field.ErrorList{
+					field.Invalid(field.NewPath("spec", "containers").Index(0).Child("name"), strings.Repeat("a", 64), "").WithOrigin("format=k8s-short-name").MarkAlpha(),
+				},
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

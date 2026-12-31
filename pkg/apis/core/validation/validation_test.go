@@ -8928,7 +8928,7 @@ func TestValidateEphemeralContainers(t *testing.T) {
 			{EphemeralContainerCommon: core.EphemeralContainerCommon{}},
 		},
 		field.ErrorList{
-			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].name"},
+			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].name", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].image"},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].terminationMessagePolicy"},
 			{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].imagePullPolicy"},
@@ -8939,7 +8939,7 @@ func TestValidateEphemeralContainers(t *testing.T) {
 		[]core.EphemeralContainer{
 			{EphemeralContainerCommon: core.EphemeralContainerCommon{Name: "", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
 		},
-		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].name"}},
+		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "ephemeralContainers[0].name", CoveredByDeclarative: true}},
 	}, {
 		"whitespace padded image name",
 		line(),
@@ -9571,7 +9571,7 @@ func TestValidateContainers(t *testing.T) {
 		"zero-length name",
 		line(),
 		[]core.Container{{Name: "", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
-		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "containers[0].name"}},
+		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "containers[0].name", CoveredByDeclarative: true}},
 	}, {
 		"zero-length-image",
 		line(),
@@ -9581,12 +9581,12 @@ func TestValidateContainers(t *testing.T) {
 		"name > 63 characters",
 		line(),
 		[]core.Container{{Name: strings.Repeat("a", 64), Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
-		field.ErrorList{{Type: field.ErrorTypeInvalid, Field: "containers[0].name"}},
+		field.ErrorList{{Type: field.ErrorTypeInvalid, Field: "containers[0].name", CoveredByDeclarative: true}},
 	}, {
 		"name not a DNS label",
 		line(),
 		[]core.Container{{Name: "a.b.c", Image: "image", ImagePullPolicy: "IfNotPresent", TerminationMessagePolicy: "File"}},
-		field.ErrorList{{Type: field.ErrorTypeInvalid, Field: "containers[0].name"}},
+		field.ErrorList{{Type: field.ErrorTypeInvalid, Field: "containers[0].name", CoveredByDeclarative: true}},
 	}, {
 		"name not unique",
 		line(),
@@ -10306,7 +10306,7 @@ func TestValidateInitContainers(t *testing.T) {
 			ImagePullPolicy:          "IfNotPresent",
 			TerminationMessagePolicy: "File",
 		}},
-		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "initContainers[0].name", BadValue: ""}},
+		field.ErrorList{{Type: field.ErrorTypeRequired, Field: "initContainers[0].name", BadValue: "", CoveredByDeclarative: true}},
 	}, {
 		"name collision with regular container",
 		line(),
