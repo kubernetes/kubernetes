@@ -857,3 +857,72 @@ func TestSetEnvDoubleStdinUsage(t *testing.T) {
 	err = opts.RunEnv()
 	assert.ErrorIs(t, err, resource.StdinMultiUseError)
 }
+
+func TestSetEnvPrefixAppliesToRemovals(t *testing.T) {
+	mockDeployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "nginx"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name:  "nginx",
+							Image: "nginx",
+							Env: []corev1.EnvVar{
+								{Name: "PRE_FOO", Value: "old"},
+								{Name: "FOO", Value: "plain"},
+								{Name: "KEEP", Value: "1"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var patchBody string
+	tf := cmdtesting.NewTestFactory().WithNamespace("test")
+	defer tf.Cleanup()
+	tf.ClientConfigVal = &restclient.Config{ContentConfig: restclient.ContentConfig{GroupVersion: &schema.GroupVersion{Version: ""}}}
+	tf.Client = &fake.RESTClient{
+		GroupVersion:         schema.GroupVersion{Group: "", Version: "v1"},
+		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+		Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			switch p, m := req.URL.Path, req.Method; {
+			case p == "/namespaces/test/deployments/nginx" && m == http.MethodGet:
+				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(mockDeployment)}, nil
+			case p == "/namespaces/test/deployments/nginx" && m == http.MethodPatch:
+				stream, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				bytes, err := io.ReadAll(stream)
+				if err != nil {
+					return nil, err
+				}
+				patchBody = string(bytes)
+				return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(mockDeployment)}, nil
+			default:
+				t.Errorf("unexpected request: %#v\n%#v", req.URL, req)
+				return nil, nil
+			}
+		}),
+	}
+
+	outputFormat := "yaml"
+	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+	opts := NewEnvOptions(streams)
+	opts.Prefix = "PRE_"
+	opts.PrintFlags = genericclioptions.NewPrintFlags("").WithDefaultOutput(outputFormat).WithTypeSetter(scheme.Scheme)
+	opts.Local = false
+	opts.IOStreams = streams
+
+	err := opts.Complete(tf, NewCmdEnv(tf, streams), []string{"deployment", "nginx", "FOO-"})
+	assert.NoError(t, err)
+	assert.NoError(t, opts.Validate())
+	assert.NoError(t, opts.RunEnv())
+
+	// --prefix must apply to removals: FOO- removes PRE_FOO, plain FOO stays.
+	assert.Contains(t, patchBody, `{"$patch":"delete","name":"PRE_FOO"}`)
+	assert.NotContains(t, patchBody, `{"$patch":"delete","name":"FOO"}`)
+}

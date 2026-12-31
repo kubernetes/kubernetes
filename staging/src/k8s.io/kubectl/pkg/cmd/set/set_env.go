@@ -353,6 +353,9 @@ func (o *EnvOptions) RunEnv() error {
 		for i := range env {
 			env[i].Name = fmt.Sprintf("%s%s", o.Prefix, env[i].Name)
 		}
+		for i := range remove {
+			remove[i] = fmt.Sprintf("%s%s", o.Prefix, remove[i])
+		}
 	}
 
 	b := o.builder().
