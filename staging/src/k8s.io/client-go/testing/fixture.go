@@ -655,14 +655,21 @@ func (t *tracker) Apply(gvr schema.GroupVersionResource, applyConfiguration runt
 	value := reflect.ValueOf(obj)
 	value.Elem().Set(reflect.New(value.Type().Elem()).Elem())
 
-	// For backward compatibility with behavior 1.30 and earlier, continue to handle apply
-	// via strategic merge patch (clients may use fake.NewClientset and ManagedFieldObjectTracker
-	// for full field manager support).
 	patch, err := json.Marshal(applyConfiguration)
 	if err != nil {
 		return err
 	}
-	mergedByte, err := strategicpatch.StrategicMergePatch(old, patch, obj)
+	// For backward compatibility with behavior 1.30 and earlier, continue to handle apply
+	// via strategic merge patch (clients may use fake.NewClientset and ManagedFieldObjectTracker
+	// for full field manager support). Unstructured stores the document in a map, so strategic
+	// merge cannot see its fields and returns "unable to find api field in struct Unstructured".
+	// Schemaless apply merges maps and replaces lists, which is JSON merge patch.
+	var mergedByte []byte
+	if _, ok := obj.(runtime.Unstructured); ok {
+		mergedByte, err = jsonpatch.MergePatch(old, patch)
+	} else {
+		mergedByte, err = strategicpatch.StrategicMergePatch(old, patch, obj)
+	}
 	if err != nil {
 		return err
 	}
