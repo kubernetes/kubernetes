@@ -18,6 +18,9 @@ package integration
 
 import (
 	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +31,9 @@ import (
 	"k8s.io/apiextensions-apiserver/test/integration/fixtures"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -222,4 +227,98 @@ func TestApplyCRDuringCRDFinalization(t *testing.T) {
 	})
 	require.NoError(t, err, "timed out waiting for CR apply to be rejected while CRD is deleting")
 	require.ErrorContains(t, applyErr, wantErr)
+}
+
+// TestFinalizerRequeuesOnTerminatingOnlyConflict forces the CRD finalizer's status updates to
+// conflict with writes that only touch the Terminating condition. The finalizer's informer handler
+// filters out Terminating-only changes, so if the finalizer drops a conflicting sync instead of
+// requeueing it, nothing ever wakes it up again and the CRD is stuck terminating forever.
+func TestFinalizerRequeuesOnTerminatingOnlyConflict(t *testing.T) {
+	tearDown, apiExtensionClient, dynamicClient, err := fixtures.StartDefaultServerWithClients(t)
+	require.NoError(t, err)
+	defer tearDown()
+
+	noxuDefinition := fixtures.NewNoxuV1CustomResourceDefinition(apiextensionsv1.ClusterScoped)
+	noxuDefinition, err = fixtures.CreateNewV1CustomResourceDefinition(noxuDefinition, apiExtensionClient, dynamicClient)
+	require.NoError(t, err)
+
+	// Instances make deleteInstances do real work, widening the window between the finalizer's two status writes.
+	noxuResourceClient := newNamespacedCustomResourceClient(testNamespace, dynamicClient, noxuDefinition)
+	for i := 0; i < 5; i++ {
+		_, err := instantiateCustomResource(t, fixtures.NewNoxuInstance(testNamespace, fmt.Sprintf("foo%d", i)), noxuResourceClient, noxuDefinition)
+		require.NoError(t, err)
+	}
+
+	crdClient := apiExtensionClient.ApiextensionsV1().CustomResourceDefinitions()
+	stompCtx, stopStomping := context.WithCancel(t.Context())
+	defer stopStomping()
+
+	var (
+		wg                 sync.WaitGroup
+		stomps             atomic.Int64
+		unexpectedStompErr atomic.Bool
+	)
+	// Server-side apply needs no resourceVersion, so every stomp lands without a Get round trip,
+	// and the finalizer's lister copy is almost always stale by the time it writes.
+	for w := range 4 {
+		wg.Go(func() {
+			for n := 0; stompCtx.Err() == nil; n++ {
+				// Same status/reason the finalizer writes before deleting instances, so only the message differs.
+				patch := fmt.Sprintf(`{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":%q},`+
+					`"status":{"conditions":[{"type":"Terminating","status":"True","reason":"InstanceDeletionInProgress",`+
+					`"message":"stomp %d-%d","lastTransitionTime":%q}]}}`, noxuDefinition.Name, w, n, time.Now().UTC().Format(time.RFC3339))
+				_, err := crdClient.Patch(stompCtx, noxuDefinition.Name, types.ApplyPatchType, []byte(patch),
+					metav1.PatchOptions{FieldManager: "stomper", Force: ptr.To(true)}, "status")
+				if err == nil {
+					stomps.Add(1)
+				} else if errors.IsNotFound(err) {
+					return
+				} else if !errors.IsConflict(err) {
+					t.Logf("unexpected error: %s", err.Error())
+					unexpectedStompErr.Store(true)
+					stopStomping()
+					return
+				}
+			}
+		})
+	}
+
+	// Let the stompers get going so the deletion event lands in the middle of the churn.
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, crdClient.Delete(t.Context(), noxuDefinition.Name, metav1.DeleteOptions{}))
+
+	// Stomp only briefly: every conflicting retry doubles the workqueue backoff (5ms * 2^n), so a long
+	// stomp would push the fixed finalizer's next retry past the poll below. A dropped sync, by contrast,
+	// stays stuck until the informer resync (minutes), so a short stomp still separates the two.
+	time.Sleep(time.Second)
+	stopStomping()
+	wg.Wait()
+	if unexpectedStompErr.Load() {
+		t.FailNow()
+	}
+	t.Logf("stompers landed %d Terminating-only status updates", stomps.Load())
+
+	// Wait for CRD to fully terminate. In previous versions, the terminating-only updates would delay CRDFinalizer until the next resync.
+	// Expect to see termination finish quickly after conflict is resolved.
+	var last *apiextensionsv1.CustomResourceDefinition
+	err = wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, min(30*time.Second, wait.ForeverTestTimeout), true, func(ctx context.Context) (bool, error) {
+		crd, err := crdClient.Get(ctx, noxuDefinition.Name, metav1.GetOptions{})
+		if errors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		last = crd
+		return false, nil
+	})
+	if err != nil {
+		var finalizers []string
+		var conds []apiextensionsv1.CustomResourceDefinitionCondition
+		if last != nil {
+			finalizers, conds = last.Finalizers, last.Status.Conditions
+		}
+		t.Fatalf("CRD %s still present after Terminating-only conflicts (finalizer sync was likely dropped): %v; finalizers=%v conditions=%+v",
+			noxuDefinition.Name, err, finalizers, conds)
+	}
 }
