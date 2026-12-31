@@ -39,6 +39,21 @@ import (
 	"k8s.io/utils/clock"
 )
 
+// reflectorBackoff retries a failed list or watch sooner than the client-go
+// default (800ms with full jitter). The node authorizer graph can lag a pod's
+// binding by a few hundred milliseconds, so the first reads of a new pod's
+// secrets and configmaps may be denied. With the default, the first retry
+// usually comes after Get has stopped waiting (1s), and volume setup reports
+// a spurious "failed to sync" FailedMount. Starting at 100ms fits two or three
+// retries in that second; a lasting failure still backs off to the same cap.
+var reflectorBackoff = wait.Backoff{
+	Duration: 100 * time.Millisecond,
+	Factor:   2.0,
+	Jitter:   1.0,
+	Cap:      30 * time.Second,
+	Steps:    int(30 * time.Second / (100 * time.Millisecond)),
+}
+
 type listObjectFunc func(string, metav1.ListOptions) (runtime.Object, error)
 type watchObjectFunc func(string, metav1.ListOptions) (watch.Interface, error)
 type newObjectFunc func() runtime.Object
@@ -244,6 +259,7 @@ func (c *objectCache) newReflectorLocked(namespace, name string) *objectCacheIte
 			// Bump default 5m MinWatchTimeout to avoid recreating
 			// watches too often.
 			MinWatchTimeout: 30 * time.Minute,
+			Backoff:         &reflectorBackoff,
 		},
 	)
 	item := &objectCacheItem{
