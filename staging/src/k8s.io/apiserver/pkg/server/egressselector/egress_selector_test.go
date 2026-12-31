@@ -19,8 +19,10 @@ package egressselector
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -692,4 +694,402 @@ func (s *testGRPCProxyServer) Proxy(stream client.ProxyService_ProxyServer) erro
 			ConnectID: closePacket.GetCloseRequest().ConnectID,
 		}},
 	})
+}
+
+func startEchoConnectProxy(t *testing.T, listener net.Listener, wantTarget string) {
+	t.Helper()
+
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			t.Errorf("proxy failed to read request: %v", err)
+			return
+		}
+		_ = req.Body.Close()
+		if req.Method != http.MethodConnect {
+			t.Errorf("expected CONNECT method, got %q", req.Method)
+			return
+		}
+		if req.Host != wantTarget {
+			t.Errorf("expected CONNECT target %q, got %q", wantTarget, req.Host)
+			return
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			t.Errorf("proxy failed to write 200 response: %v", err)
+			return
+		}
+		_, _ = io.Copy(conn, br)
+	}()
+}
+
+func TestHTTPConnectPlaintextAndTLS(t *testing.T) {
+	const targetAddr = "webhook.default.svc:443"
+
+	t.Run("http plaintext without TLSConfig", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to listen: %v", err)
+		}
+		startEchoConnectProxy(t, ln, targetAddr)
+
+		cs, err := NewEgressSelector(&apiserver.EgressSelectorConfiguration{
+			EgressSelections: []apiserver.EgressSelection{
+				{
+					Name: "cluster",
+					Connection: apiserver.Connection{
+						ProxyProtocol: apiserver.ProtocolHTTPConnect,
+						Transport: &apiserver.Transport{
+							TCP: &apiserver.TCPTransport{
+								URL: "http://" + ln.Addr().String(),
+							},
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewEgressSelector failed: %v", err)
+		}
+
+		dialer, err := cs.Lookup(Cluster.AsNetworkContext())
+		if err != nil {
+			t.Fatalf("Lookup failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		conn, err := dialer(ctx, "tcp", targetAddr)
+		if err != nil {
+			t.Fatalf("dialer failed: %v", err)
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+
+		const payload = "ping"
+		if _, err := io.WriteString(conn, payload); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if string(buf) != payload {
+			t.Fatalf("expected echoed %q, got %q", payload, string(buf))
+		}
+	})
+
+	t.Run("https with TLSConfig", func(t *testing.T) {
+		tempDir := t.TempDir()
+		certPEM, keyPEM, err := certutil.GenerateSelfSignedCertKey("localhost", []net.IP{net.ParseIP("127.0.0.1")}, nil)
+		if err != nil {
+			t.Fatalf("failed to generate test certs: %v", err)
+		}
+		certPath := filepath.Join(tempDir, "cert.crt")
+		keyPath := filepath.Join(tempDir, "cert.key")
+		if err := os.WriteFile(certPath, certPEM, 0600); err != nil {
+			t.Fatalf("failed to write cert: %v", err)
+		}
+		if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+			t.Fatalf("failed to write key: %v", err)
+		}
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			t.Fatalf("failed to load key pair: %v", err)
+		}
+
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}})
+		if err != nil {
+			t.Fatalf("failed to listen TLS: %v", err)
+		}
+		startEchoConnectProxy(t, ln, targetAddr)
+
+		cs, err := NewEgressSelector(&apiserver.EgressSelectorConfiguration{
+			EgressSelections: []apiserver.EgressSelection{
+				{
+					Name: "cluster",
+					Connection: apiserver.Connection{
+						ProxyProtocol: apiserver.ProtocolHTTPConnect,
+						Transport: &apiserver.Transport{
+							TCP: &apiserver.TCPTransport{
+								URL: "https://" + ln.Addr().String(),
+								TLSConfig: &apiserver.TLSConfig{
+									CABundle:      certPath,
+									ClientCert:    certPath,
+									ClientKey:     keyPath,
+									TLSServerName: "localhost",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewEgressSelector failed: %v", err)
+		}
+
+		dialer, err := cs.Lookup(Cluster.AsNetworkContext())
+		if err != nil {
+			t.Fatalf("Lookup failed: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		conn, err := dialer(ctx, "tcp", targetAddr)
+		if err != nil {
+			t.Fatalf("dialer failed: %v", err)
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+
+		const payload = "ping-tls"
+		if _, err := io.WriteString(conn, payload); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		if string(buf) != payload {
+			t.Fatalf("expected echoed %q, got %q", payload, string(buf))
+		}
+	})
+}
+
+func TestConnectionToDialerCreatorErrors(t *testing.T) {
+	testcases := []struct {
+		name string
+		conn apiserver.Connection
+	}{
+		{
+			name: "httpconnect nil transport",
+			conn: apiserver.Connection{ProxyProtocol: apiserver.ProtocolHTTPConnect},
+		},
+		{
+			name: "httpconnect tcp and uds both set",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131"},
+					UDS: &apiserver.UDSTransport{UDSName: "/tmp/proxy.sock"},
+				},
+			},
+		},
+		{
+			name: "http with tlsConfig",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{
+						URL:       "http://127.0.0.1:8131",
+						TLSConfig: &apiserver.TLSConfig{},
+					},
+				},
+			},
+		},
+		{
+			name: "https without tlsConfig",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "https://127.0.0.1:8131"},
+				},
+			},
+		},
+		{
+			name: "unsupported scheme",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "ftp://127.0.0.1:8131"},
+				},
+			},
+		},
+		{
+			name: "empty host",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://"},
+				},
+			},
+		},
+		{
+			name: "missing port",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1"},
+				},
+			},
+		},
+		{
+			name: "out of range port",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:70000"},
+				},
+			},
+		},
+		{
+			name: "userinfo in url",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://user:pass@127.0.0.1:8131"},
+				},
+			},
+		},
+		{
+			name: "query in url",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131?x=1"},
+				},
+			},
+		},
+		{
+			name: "fragment in url",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131#frag"},
+				},
+			},
+		},
+		{
+			name: "path in url",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131/proxy"},
+				},
+			},
+		},
+		{
+			name: "non-numeric port",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:abc"},
+				},
+			},
+		},
+		{
+			name: "zero port",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolHTTPConnect,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:0"},
+				},
+			},
+		},
+		{
+			name: "grpc nil transport",
+			conn: apiserver.Connection{ProxyProtocol: apiserver.ProtocolGRPC},
+		},
+		{
+			name: "grpc tcp and uds both set",
+			conn: apiserver.Connection{
+				ProxyProtocol: apiserver.ProtocolGRPC,
+				Transport: &apiserver.Transport{
+					TCP: &apiserver.TCPTransport{URL: "http://127.0.0.1:8131"},
+					UDS: &apiserver.UDSTransport{UDSName: "/tmp/proxy.sock"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := connectionToDialerCreator(tc.conn); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	t.Run("getTLSConfig nil", func(t *testing.T) {
+		if _, err := getTLSConfig(nil); err == nil {
+			t.Fatal("expected error for nil TLSConfig, got nil")
+		}
+	})
+}
+
+func TestNewEgressSelectorRejectsDuplicates(t *testing.T) {
+	_, err := NewEgressSelector(&apiserver.EgressSelectorConfiguration{
+		EgressSelections: []apiserver.EgressSelection{
+			{
+				Name:       "controlplane",
+				Connection: apiserver.Connection{ProxyProtocol: apiserver.ProtocolDirect},
+			},
+			{
+				Name:       "ControlPlane",
+				Connection: apiserver.Connection{ProxyProtocol: apiserver.ProtocolDirect},
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for duplicate egress selections, got nil")
+	}
+}
+
+func TestTunnelHTTPConnectRejectsInvalidAddr(t *testing.T) {
+	badAddrs := []struct {
+		name string
+		addr string
+	}{
+		{name: "empty", addr: ""},
+		{name: "missing port", addr: "webhook.default.svc"},
+		{name: "empty port", addr: "webhook.default.svc:"},
+		{name: "empty host", addr: ":443"},
+		{name: "crlf injection", addr: "webhook.default.svc:443 HTTP/1.1\r\nX-Test: 1"},
+		{name: "trailing crlf", addr: "webhook.default.svc:443\r\n"},
+		{name: "space in host", addr: "bad host:443"},
+		{name: "nul byte", addr: "webhook.default.svc:443\x00"},
+	}
+
+	for _, tc := range badAddrs {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, proxyConn := net.Pipe()
+			defer func() {
+				_ = proxyConn.Close()
+			}()
+
+			readCh := make(chan int, 1)
+			go func() {
+				var buf [128]byte
+				n, _ := proxyConn.Read(buf[:])
+				readCh <- n
+			}()
+
+			if _, err := tunnelHTTPConnect(clientConn, "127.0.0.1:8131", tc.addr); err == nil {
+				_ = clientConn.Close()
+				t.Fatalf("expected error for addr %q, got nil", tc.addr)
+			}
+
+			if n := <-readCh; n != 0 {
+				t.Fatalf("expected no bytes written for invalid addr %q, got %d", tc.addr, n)
+			}
+		})
+	}
 }
