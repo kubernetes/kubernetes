@@ -59,6 +59,20 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID:     "runtimeClassName_invalid_format",
+			Tweaks: []podtest.Tweak{podtest.SetRuntimeClassName("invalid/sandbox")},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("runtimeClassName"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+			},
+		},
+		{
+			ID:     "runtimeClassName_empty",
+			Tweaks: []podtest.Tweak{podtest.SetRuntimeClassName("")},
+			ExpectedErrs: field.ErrorList{
+				field.Invalid(fldPath.Child("runtimeClassName"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+			},
+		},
+		{
 			ID:     "podNetwork_unsupported_value",
 			Tweaks: []podtest.Tweak{podtest.SetPodNetwork(core.PodNetwork("Bridge"))},
 			ExpectedErrs: field.ErrorList{

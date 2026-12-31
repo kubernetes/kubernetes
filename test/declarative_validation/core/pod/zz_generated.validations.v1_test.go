@@ -151,6 +151,9 @@ func init() {
 			"spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.runtimeClassName": {
+				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-long-name"},
+			},
 			"spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},

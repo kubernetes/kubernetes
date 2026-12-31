@@ -54,6 +54,15 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"valid runtimeClassName": {
+				input: podtest.MakePod("foo", podtest.SetRuntimeClassName("sandbox.example.com")),
+			},
+			"runtimeClassName too long": {
+				input: podtest.MakePod("foo", podtest.SetRuntimeClassName(strings.Repeat("a", 254))),
+				expectedErrs: field.ErrorList{
+					field.Invalid(field.NewPath("spec", "runtimeClassName"), nil, "").WithOrigin("format=k8s-long-name").MarkAlpha(),
+				},
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},
