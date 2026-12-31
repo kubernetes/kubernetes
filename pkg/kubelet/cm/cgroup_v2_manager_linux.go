@@ -133,7 +133,7 @@ func (c *cgroupV2impl) getCgroupCPUConfig(cgroupPath string) (*ResourceConfig, e
 			cgroupv2CpuMaxFile, cpuLimitAndPeriod, cgroupPath, errScan)
 	}
 	cpuLimit := int64(-1)
-	if cpuLimitStr != Cgroup2MaxCpuLimit {
+	if cpuLimitStr != Cgroup2Max {
 		cpuLimit, err = strconv.ParseInt(cpuLimitStr, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert CPU limit as integer for cgroup %v: %w", cgroupPath, err)

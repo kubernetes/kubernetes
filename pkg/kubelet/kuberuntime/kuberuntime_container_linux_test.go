@@ -560,9 +560,10 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 	pageSize := int64(os.Getpagesize())
 	memoryNodeAllocatable := resource.MustParse(fakeNodeAllocatableMemory)
 
-	calculateMemoryHigh := func(reqVal, limVal int64) int64 {
-		return int64(math.Floor(float64(reqVal)+
+	calculateMemoryHigh := func(reqVal, limVal int64) string {
+		high := int64(math.Floor(float64(reqVal)+
 			(float64(limVal)-float64(reqVal))*float64(*m.memoryThrottlingFactor))/float64(pageSize)) * pageSize
+		return strconv.FormatInt(high, 10)
 	}
 
 	podRequestMemory := resource.MustParse("128Mi")
@@ -734,6 +735,7 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 
 	// Burstable + 256Mi DRA Memory, 64Mi of it per-container overhead (DRA version of pod1)
 	pod9 := pod1.DeepCopy()
+	pod9.Spec.Containers[0].Resources.Requests[v1.ResourceMemory] = resource.MustParse("192Mi")
 	pod9.Status = v1.PodStatus{
 		ExtraNodeAllocatableResources: []v1.ExtraNodeAllocatableResource{
 			{
@@ -756,7 +758,7 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 	type expectedResult struct {
 		memoryMin  int64 // set to -1 if skipped for the pod
 		memoryLow  int64 // set to -1 if skipped for the pod
-		memoryHigh int64 // set to -1 if skipped for the pod
+		memoryHigh string
 	}
 
 	tests := []struct {
@@ -800,14 +802,14 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			},
 		},
 		{
-			name:               "Guaranteed pod (256Mi requests, 256Mi limits) - skip setting memory.high",
+			name:               "Guaranteed pod (256Mi requests, 256Mi limits) - set memory.high to max",
 			pod:                pod4,
 			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
 			draNodeAllocatable: false,
 			expected: &expectedResult{
 				memoryMin:  256 * 1024 * 1024,
 				memoryLow:  -1, // -1 is used to indicate that the setting is omitted
-				memoryHigh: -1, // -1 is used to indicate that the setting is omitted
+				memoryHigh: "max",
 			},
 		},
 		{
@@ -833,14 +835,14 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			},
 		},
 		{
-			name:               "Guaranteed pod with DRA (256Mi requests, 256Mi limits + 256Mi DRA) - skip setting memory.high",
+			name:               "Guaranteed pod with DRA (256Mi requests, 256Mi limits + 256Mi DRA) - set memory.high to max",
 			pod:                pod7,
 			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
 			draNodeAllocatable: true,
 			expected: &expectedResult{
 				memoryMin:  256 * 1024 * 1024,
 				memoryLow:  -1, // -1 is used to indicate that the setting is omitted
-				memoryHigh: -1, // -1 is used to indicate that the setting is omitted
+				memoryHigh: "max",
 			},
 		},
 		{
@@ -855,14 +857,14 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			},
 		},
 		{
-			name:               "Burstable pod with DRA (128Mi requests + 64Mi DRA, 256Mi limits + 256Mi DRA) - set memory.low and memory.high based on DRA-inflated requests and limits",
+			name:               "Burstable pod whose DRA-adjusted request equals the spec limit still gets a numeric memory.high",
 			pod:                pod9,
 			policy:             kubeletconfiginternal.TieredReservationMemoryReservationPolicy,
 			draNodeAllocatable: true,
 			expected: &expectedResult{
 				memoryMin:  -1,
-				memoryLow:  192 * 1024 * 1024,
-				memoryHigh: calculateMemoryHigh(192*1024*1024, 512*1024*1024),
+				memoryLow:  256 * 1024 * 1024,
+				memoryHigh: calculateMemoryHigh(256*1024*1024, 512*1024*1024),
 			},
 		},
 		{
@@ -882,7 +884,7 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			expected: &expectedResult{
 				memoryMin:  -1,
 				memoryLow:  256 * 1024 * 1024,
-				memoryHigh: -1,
+				memoryHigh: "max",
 			},
 		},
 		{
@@ -902,7 +904,7 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			expected: &expectedResult{
 				memoryMin:  256 * 1024 * 1024,
 				memoryLow:  -1,
-				memoryHigh: -1,
+				memoryHigh: "max",
 			},
 		},
 		{
@@ -962,13 +964,14 @@ func TestGenerateContainerConfigWithMemoryQoSEnforced(t *testing.T) {
 			assert.Equal(t, strconv.FormatInt(test.expected.memoryLow, 10), unified["memory.low"], test.name)
 		}
 
-		if test.expected.memoryHigh == -1 {
-			_, exists := unified["memory.high"]
-			assert.False(t, exists, test.name)
-		} else {
-			assert.Equal(t, strconv.FormatInt(test.expected.memoryHigh, 10), unified["memory.high"], test.name)
-		}
+		assert.Equal(t, test.expected.memoryHigh, unified["memory.high"], test.name)
 	}
+
+	t.Run("no limit and no allocatable memory", func(t *testing.T) {
+		m.getNodeAllocatable = func() v1.ResourceList { return nil }
+		resources := m.generateLinuxContainerResources(tCtx, pod3, &pod3.Spec.Containers[0], true)
+		assert.Equal(t, "max", resources.Unified[cm.Cgroup2MemoryHigh])
+	})
 }
 
 func TestGenerateContainerConfigMemoryHighNotSetWhenThrottlingFactorNil(t *testing.T) {
@@ -2629,8 +2632,8 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 				"c2": types.LimitedSwap,
 			},
 			expectedSwapMax: map[string]string{
-				"c1": cm.Cgroup2MaxSwapLimit,
-				"c2": cm.Cgroup2MaxSwapLimit,
+				"c1": cm.Cgroup2Max,
+				"c2": cm.Cgroup2Max,
 			},
 		},
 		{
@@ -2651,7 +2654,7 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 				"c1": types.LimitedSwap,
 			},
 			expectedSwapMax: map[string]string{
-				"c1": cm.Cgroup2MaxSwapLimit,
+				"c1": cm.Cgroup2Max,
 			},
 		},
 		{
@@ -2691,7 +2694,7 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 			},
 			expectedSwapMax: map[string]string{
 				"c1": swapForReq("2Gi"),
-				"c2": cm.Cgroup2MaxSwapLimit,
+				"c2": cm.Cgroup2Max,
 				"c3": swapForReq("1Gi"),
 			},
 		},
@@ -2725,7 +2728,7 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 			},
 			expectedSwapMax: map[string]string{
 				"c1": swapForReq("4Gi"),
-				"c2": cm.Cgroup2MaxSwapLimit,
+				"c2": cm.Cgroup2Max,
 			},
 		},
 		{
@@ -2766,7 +2769,7 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 			expectedSwapMax: map[string]string{
 				"c1":            "0",
 				"c2-limit-only": "0",
-				"c3":            cm.Cgroup2MaxSwapLimit,
+				"c3":            cm.Cgroup2Max,
 			},
 		},
 		{
@@ -2843,13 +2846,13 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 				"debugger":           types.NoSwap,
 			},
 			expectedSwapMax: map[string]string{
-				"init-no-res":        cm.Cgroup2MaxSwapLimit,
+				"init-no-res":        cm.Cgroup2Max,
 				"init-burstable":     swapForReq("512Mi"),
 				"init-guaranteed":    "0",
 				"sidecar-burstable":  swapForReq("1Gi"),
-				"sidecar-no-res":     cm.Cgroup2MaxSwapLimit,
+				"sidecar-no-res":     cm.Cgroup2Max,
 				"sidecar-guaranteed": "0",
-				"app":                cm.Cgroup2MaxSwapLimit,
+				"app":                cm.Cgroup2Max,
 				"debugger":           "0",
 			},
 		},
@@ -2949,7 +2952,7 @@ func TestGenerateLinuxContainerResourcesWithPodLevelSwap(t *testing.T) {
 			},
 			expectedSwapMax: map[string]string{
 				"c1": swapForReq("1Gi"),
-				"c2": cm.Cgroup2MaxSwapLimit,
+				"c2": cm.Cgroup2Max,
 			},
 		},
 		{
@@ -3856,36 +3859,68 @@ func TestContainerMemoryHighSkippedWithPodLevelResources(t *testing.T) {
 		assert.Equal(t, strconv.FormatInt(expectedHigh, 10), actualHigh)
 	})
 
-	// memory.high is skipped when container memory req==limit regardless of pod QoS class.
-	t.Run("burstable pod with container memory req==limit skips memory.high", func(t *testing.T) {
-		burstablePod := &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				UID:       "12345678",
-				Name:      "burstable-test",
-				Namespace: "test",
-			},
-			Spec: v1.PodSpec{
-				Containers: []v1.Container{
-					{
-						Name:  "c1",
-						Image: "busybox",
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: containerRequest,
-							},
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: containerRequest,
-							},
-						},
+	t.Run("resizing a Burstable container request to its limit resets memory.high", func(t *testing.T) {
+		resizedPod := pod.DeepCopy()
+		resizedPod.Spec.Resources = nil
+		container := &resizedPod.Spec.Containers[0]
+		resources := m.generateContainerResources(tCtx, resizedPod, container)
+		before, err := strconv.ParseInt(resources.GetLinux().GetUnified()[cm.Cgroup2MemoryHigh], 10, 64)
+		require.NoError(t, err)
+		require.Greater(t, before, containerRequest.Value())
+		require.Less(t, before, containerLimit.Value())
+
+		container.Resources.Requests[v1.ResourceMemory] = *resource.NewQuantity(containerLimit.Value()-1, resource.BinarySI)
+		resources = m.generateContainerResources(tCtx, resizedPod, container)
+		assert.Equal(t, "max", resources.GetLinux().GetUnified()[cm.Cgroup2MemoryHigh], "the page-rounded threshold falls below the request")
+
+		container.Resources.Requests[v1.ResourceMemory] = containerLimit
+		resources = m.generateContainerResources(tCtx, resizedPod, container)
+		assert.Equal(t, "max", resources.GetLinux().GetUnified()[cm.Cgroup2MemoryHigh])
+	})
+}
+
+// A container resized to request == limit must have memory.high reset to max,
+// exercised through the same generateContainerResources path that
+// UpdateContainerResources uses on resize. Runtimes leave absent Unified keys
+// untouched, so omitting the key would keep the throttle computed for the
+// previous request.
+func TestGenerateLinuxContainerResourcesMemoryHighResetWhenRequestEqualsLimit(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, _, m, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+	m.memoryThrottlingFactor = new(0.9)
+
+	setCgroupVersionDuringTest(cgroupV2)
+	t.Cleanup(func() {
+		setCgroupVersionDuringTest(cgroupV1)
+	})
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MemoryQoS, true)
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "12345678",
+			Name:      "resize-test",
+			Namespace: "test",
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{
+				{
+					Name:  "c1",
+					Image: "busybox",
+					Resources: v1.ResourceRequirements{
+						Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
+						Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("512Mi")},
 					},
 				},
 			},
-		}
-		lcr := m.generateLinuxContainerResources(tCtx, burstablePod, &burstablePod.Spec.Containers[0], true)
-		_, ok := lcr.Unified[cm.Cgroup2MemoryHigh]
-		assert.False(t, ok, "memory.high should NOT be set when container memory req==limit, even if pod is Burstable")
-	})
+		},
+	}
+	resources := m.generateContainerResources(tCtx, pod, &pod.Spec.Containers[0])
+	require.NotNil(t, resources)
+	assert.Equal(t, cm.Cgroup2Max, resources.GetLinux().GetUnified()[cm.Cgroup2MemoryHigh],
+		"memory.high must be reset to max once request equals limit")
 }
+
 func TestConfigureContainerSwapResourcesWorkloadControlled(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WorkloadControlledSwap, true)
