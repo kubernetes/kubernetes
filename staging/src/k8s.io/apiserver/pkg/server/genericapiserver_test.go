@@ -47,6 +47,8 @@ import (
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/discovery"
 	genericapifilters "k8s.io/apiserver/pkg/endpoints/filters"
+	"k8s.io/apiserver/pkg/endpoints/handlers/finisher"
+	"k8s.io/apiserver/pkg/endpoints/handlers/responsewriters"
 	openapinamer "k8s.io/apiserver/pkg/endpoints/openapi"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -820,6 +822,88 @@ func TestWarningWithRequestTimeout(t *testing.T) {
 	if resultGot.err != nil {
 		t.Errorf("Expected no panic, but got: %v", resultGot.err)
 		t.Errorf("Stack Trace: %s", resultGot.stackTrace)
+	}
+}
+
+// statusEncodeNotifier closes encoding when a Status, that is an error response, is about to be
+// written, so a test can record late warnings exactly while the response is written.
+type statusEncodeNotifier struct {
+	runtime.NegotiatedSerializer
+	encoding chan struct{}
+	once     sync.Once
+}
+
+func (n *statusEncodeNotifier) EncoderForVersion(e runtime.Encoder, gv runtime.GroupVersioner) runtime.Encoder {
+	return statusNotifyingEncoder{Encoder: n.NegotiatedSerializer.EncoderForVersion(e, gv), notifier: n}
+}
+
+type statusNotifyingEncoder struct {
+	runtime.Encoder
+	notifier *statusEncodeNotifier
+}
+
+func (e statusNotifyingEncoder) Encode(obj runtime.Object, w io.Writer) error {
+	if _, ok := obj.(*metav1.Status); ok {
+		e.notifier.once.Do(func() { close(e.notifier.encoding) })
+	}
+	return e.Encoder.Encode(obj, w)
+}
+
+// TestWarningsAfterFinishRequestTimeout: once FinishRequest gives up on its context, the handler
+// writes the error Status while the work FinishRequest started keeps recording warnings. Those
+// must not touch the response headers being written. Run with -race.
+func TestWarningsAfterFinishRequestTimeout(t *testing.T) {
+	var workers sync.WaitGroup
+	testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		warning.AddWarning(r.Context(), "", "before the timeout")
+		serializer := &statusEncodeNotifier{NegotiatedSerializer: codecs, encoding: make(chan struct{})}
+		// The handler's context is done before the timeout filter's, as with requestTimeoutUpperBound.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		workers.Add(1)
+		_, err := finisher.FinishRequest(ctx, func() (runtime.Object, error) {
+			defer workers.Done()
+			cancel()
+			// Returning only once the response is being written also makes FinishRequest
+			// return because of the done context.
+			<-serializer.encoding
+			// well below the recorder's truncation limit, after which it stops recording
+			for i := range 20 {
+				warning.AddWarning(ctx, "", fmt.Sprintf("late warning %d", i))
+			}
+			return nil, ctx.Err()
+		})
+		responsewriters.ErrorNegotiated(err, serializer, v1GroupVersion, w, r)
+	})
+	handler := newGenericAPIServerHandlerChain(t, "/test", testHandler)
+
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	defer workers.Wait()
+
+	// The timeout filter's writer locks around Header() and WriteHeader(), which orders some
+	// interleavings; repeat so that the race detector sees an unordered one.
+	for range 10 {
+		request, err := http.NewRequest(http.MethodPost, server.URL+"/test", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		request.Header.Set("Accept", "application/json")
+		response, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatalf("expected server to return an HTTP response: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+
+		if want := http.StatusGatewayTimeout; response.StatusCode != want {
+			t.Errorf("expected server to return %d, but got: %d", want, response.StatusCode)
+		}
+		if got := response.Header.Values("Warning"); len(got) == 0 || got[0] != `299 - "before the timeout"` {
+			t.Errorf("expected the warning recorded before the timeout first, got %q", got)
+		}
 	}
 }
 
