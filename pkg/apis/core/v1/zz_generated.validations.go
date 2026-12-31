@@ -370,7 +370,39 @@ func Validate_Container(
 	// field corev1.Container.Command has no validation
 	// field corev1.Container.Args has no validation
 	// field corev1.Container.WorkingDir has no validation
-	// field corev1.Container.Ports has no validation
+
+	{ // field corev1.Container.Ports
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.ContainerPort,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_ContainerPort); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.Container) []corev1.ContainerPort {
+				return oldObj.Ports
+			})
+		errs = append(errs, fn(fldPath.Child("ports"), obj.Ports, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.Container.EnvFrom has no validation
 	// field corev1.Container.Env has no validation
 	// field corev1.Container.Resources has no validation
@@ -421,6 +453,88 @@ func Validate_Container(
 	// field corev1.Container.Stdin has no validation
 	// field corev1.Container.StdinOnce has no validation
 	// field corev1.Container.TTY has no validation
+	return errs
+}
+
+// Validate_ContainerPort validates an instance of ContainerPort according
+// to declarative validation rules in the API schema.
+func Validate_ContainerPort(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.ContainerPort) (errs field.ErrorList) {
+
+	// field corev1.ContainerPort.Name has no validation
+
+	{ // field corev1.ContainerPort.HostPort
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int32,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.Minimum(ctx, op, fldPath, obj, oldObj, 1).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.Maximum(ctx, op, fldPath, obj, oldObj, 65535).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.ContainerPort) *int32 {
+				return &oldObj.HostPort
+			})
+		errs = append(errs, fn(fldPath.Child("hostPort"), &obj.HostPort, oldVal, oldObj != nil)...)
+	}
+
+	{ // field corev1.ContainerPort.ContainerPort
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int32,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			if e := validate.Minimum(ctx, op, fldPath, obj, oldObj, 1).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.Maximum(ctx, op, fldPath, obj, oldObj, 65535).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.ContainerPort) *int32 {
+				return &oldObj.ContainerPort
+			})
+		errs = append(errs, fn(fldPath.Child("containerPort"), &obj.ContainerPort, oldVal, oldObj != nil)...)
+	}
+
+	// field corev1.ContainerPort.Protocol has no validation
+	// field corev1.ContainerPort.HostIP has no validation
 	return errs
 }
 
@@ -501,7 +615,39 @@ func Validate_EphemeralContainerCommon(
 	// field corev1.EphemeralContainerCommon.Command has no validation
 	// field corev1.EphemeralContainerCommon.Args has no validation
 	// field corev1.EphemeralContainerCommon.WorkingDir has no validation
-	// field corev1.EphemeralContainerCommon.Ports has no validation
+
+	{ // field corev1.EphemeralContainerCommon.Ports
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []corev1.ContainerPort,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_ContainerPort); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.EphemeralContainerCommon) []corev1.ContainerPort {
+				return oldObj.Ports
+			})
+		errs = append(errs, fn(fldPath.Child("ports"), obj.Ports, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.EphemeralContainerCommon.EnvFrom has no validation
 	// field corev1.EphemeralContainerCommon.Env has no validation
 	// field corev1.EphemeralContainerCommon.Resources has no validation

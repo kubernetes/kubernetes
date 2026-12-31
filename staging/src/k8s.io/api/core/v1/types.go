@@ -2622,9 +2622,15 @@ type ContainerPort struct {
 	// If HostNetwork is specified, this must match ContainerPort.
 	// Most containers do not need this.
 	// +optional
+	// +k8s:alpha(since: "1.38")=+k8s:optional
+	// +k8s:alpha(since: "1.38")=+k8s:minimum=1
+	// +k8s:alpha(since: "1.38")=+k8s:maximum=65535
 	HostPort int32 `json:"hostPort,omitempty" protobuf:"varint,2,opt,name=hostPort"`
 	// containerPort is the number of port to expose on the pod's IP address.
 	// This must be a valid port number, 0 < x < 65536.
+	// +k8s:alpha(since: "1.38")=+k8s:required
+	// +k8s:alpha(since: "1.38")=+k8s:minimum=1
+	// +k8s:alpha(since: "1.38")=+k8s:maximum=65535
 	ContainerPort int32 `json:"containerPort" protobuf:"varint,3,opt,name=containerPort"`
 	// protocol is the protocol for port. Must be UDP, TCP, or SCTP.
 	// Defaults to "TCP".
@@ -3294,6 +3300,7 @@ type Container struct {
 	// +listType=map
 	// +listMapKey=containerPort
 	// +listMapKey=protocol
+	// +k8s:alpha(since: "1.38")=+k8s:optional
 	Ports []ContainerPort `json:"ports,omitempty" patchStrategy:"merge" patchMergeKey:"containerPort" protobuf:"bytes,6,rep,name=ports"`
 	// envFrom is the list of sources to populate environment variables in the container.
 	// The keys defined within a source may consist of any printable ASCII characters except '='.
@@ -5684,6 +5691,7 @@ type EphemeralContainerCommon struct {
 	// +listType=map
 	// +listMapKey=containerPort
 	// +listMapKey=protocol
+	// +k8s:alpha(since: "1.38")=+k8s:optional
 	Ports []ContainerPort `json:"ports,omitempty" patchStrategy:"merge" patchMergeKey:"containerPort" protobuf:"bytes,6,rep,name=ports"`
 	// envFrom is the list of sources to populate environment variables in the container.
 	// The keys defined within a source may consist of any printable ASCII characters except '='.

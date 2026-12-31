@@ -67,5 +67,37 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 	}
+	for _, list := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		portsPath := fldPath.Child(list).Index(0).Child("ports")
+		ctr := podtest.MakeContainer("port-test", podtest.SetContainerPorts(
+			core.ContainerPort{Protocol: core.ProtocolTCP},
+			core.ContainerPort{ContainerPort: -1, HostPort: -1, Protocol: core.ProtocolTCP},
+			core.ContainerPort{ContainerPort: 65536, HostPort: 65536, Protocol: core.ProtocolTCP},
+		))
+		tc := PodSpecTestcase{
+			ID: list + "_port_numbers",
+			ExpectedErrs: field.ErrorList{
+				field.Required(portsPath.Index(0).Child("containerPort"), "").MarkAlpha(),
+				field.Invalid(portsPath.Index(1).Child("containerPort"), int32(-1), "").WithOrigin("minimum").MarkAlpha(),
+				field.Invalid(portsPath.Index(1).Child("hostPort"), int32(-1), "").WithOrigin("minimum").MarkAlpha(),
+				field.Invalid(portsPath.Index(2).Child("containerPort"), int32(65536), "").WithOrigin("maximum").MarkAlpha(),
+				field.Invalid(portsPath.Index(2).Child("hostPort"), int32(65536), "").WithOrigin("maximum").MarkAlpha(),
+			},
+		}
+		switch list {
+		case "containers":
+			tc.Tweaks = []podtest.Tweak{podtest.SetContainers(ctr)}
+		case "initContainers":
+			tc.Tweaks = []podtest.Tweak{podtest.SetInitContainers(ctr)}
+		case "ephemeralContainers":
+			tc.Tweaks = []podtest.Tweak{podtest.SetEphemeralContainers(core.EphemeralContainer{EphemeralContainerCommon: core.EphemeralContainerCommon(ctr)})}
+			// Ephemeral containers cannot be created with a pod, and cannot expose ports.
+			tc.ExpectedErrs = append(tc.ExpectedErrs,
+				field.Forbidden(fldPath.Child(list), "").MarkFromImperative(),
+				field.Forbidden(portsPath, "").MarkFromImperative(),
+			)
+		}
+		testcases = append(testcases, tc)
+	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

@@ -83,6 +83,15 @@ func init() {
 			"spec.template.spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.template.spec.containers[*].ports[*].containerPort": {
+				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.containers[*].ports[*].hostPort": {
+				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"spec.template.spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -103,6 +112,15 @@ func init() {
 			},
 			"spec.template.spec.containers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.ephemeralContainers[*].ports[*].containerPort": {
+				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.ephemeralContainers[*].ports[*].hostPort": {
+				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 			},
 			"spec.template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
 				{ErrorType: "FieldValueInvalid", Origin: "union"},
@@ -136,6 +154,15 @@ func init() {
 				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.initContainers[*].ports[*].containerPort": {
+				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.template.spec.initContainers[*].ports[*].hostPort": {
+				{ErrorType: "FieldValueInvalid", Origin: "maximum"},
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 			},
 			"spec.template.spec.initContainers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},

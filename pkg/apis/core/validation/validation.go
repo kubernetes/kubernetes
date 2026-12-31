@@ -2829,15 +2829,15 @@ func validateContainerPorts(ports []core.ContainerPort, fldPath *field.Path) fie
 			}
 		}
 		if port.ContainerPort == 0 {
-			allErrs = append(allErrs, field.Required(idxPath.Child("containerPort"), ""))
+			allErrs = append(allErrs, field.Required(idxPath.Child("containerPort"), "").MarkCoveredByDeclarative())
 		} else {
 			for _, msg := range validation.IsValidPortNum(int(port.ContainerPort)) {
-				allErrs = append(allErrs, field.Invalid(idxPath.Child("containerPort"), port.ContainerPort, msg))
+				allErrs = append(allErrs, invalidContainerPortNumber(idxPath.Child("containerPort"), port.ContainerPort, msg))
 			}
 		}
 		if port.HostPort != 0 {
 			for _, msg := range validation.IsValidPortNum(int(port.HostPort)) {
-				allErrs = append(allErrs, field.Invalid(idxPath.Child("hostPort"), port.HostPort, msg))
+				allErrs = append(allErrs, invalidContainerPortNumber(idxPath.Child("hostPort"), port.HostPort, msg))
 			}
 		}
 		if len(port.Protocol) == 0 {
@@ -2847,6 +2847,15 @@ func validateContainerPorts(ports []core.ContainerPort, fldPath *field.Path) fie
 		}
 	}
 	return allErrs
+}
+
+// IsValidPortNum uses one message for both bounds. Match the corresponding declarative rule.
+func invalidContainerPortNumber(fldPath *field.Path, port int32, msg string) *field.Error {
+	origin := "maximum"
+	if port < 1 {
+		origin = "minimum"
+	}
+	return field.Invalid(fldPath, port, msg).WithOrigin(origin).MarkCoveredByDeclarative()
 }
 
 // ValidateEnv validates env vars

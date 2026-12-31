@@ -54,6 +54,13 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"valid port boundaries and omitted hostPort": {
+				input: podtest.MakePod("foo", podtest.TweakContainers(podtest.SetContainerPorts(
+					api.ContainerPort{ContainerPort: 1, HostPort: 65535, Protocol: api.ProtocolTCP},
+					api.ContainerPort{ContainerPort: 65535, HostPort: 1, Protocol: api.ProtocolUDP},
+					api.ContainerPort{ContainerPort: 80, Protocol: api.ProtocolTCP},
+				))),
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},
