@@ -1814,3 +1814,54 @@ func TestFilterPodsByOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterObjectsByOwnerReplicaSets(t *testing.T) {
+	owner := &metav1.ObjectMeta{Namespace: "ns1", Name: "owner", UID: "abc"}
+	newRS := func(name, ns string, ref *metav1.OwnerReference) *apps.ReplicaSet {
+		rs := &apps.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+		if ref != nil {
+			rs.OwnerReferences = []metav1.OwnerReference{*ref}
+		}
+		return rs
+	}
+	controllerRef := func(name string, uid types.UID) *metav1.OwnerReference {
+		return &metav1.OwnerReference{Kind: "Deployment", Name: name, UID: uid, Controller: new(true)}
+	}
+	all := []*apps.ReplicaSet{
+		newRS("owned", "ns1", controllerRef("owner", "abc")),
+		newRS("other-owner", "ns1", controllerRef("other", "def")),
+		newRS("same-name-other-uid", "ns1", controllerRef("owner", "xyz")),
+		newRS("orphan", "ns1", nil),
+		newRS("not-controller", "ns1", &metav1.OwnerReference{Kind: "Deployment", Name: "owner", UID: "abc"}),
+		newRS("owned-other-ns", "ns2", controllerRef("owner", "abc")),
+		newRS("orphan-other-ns", "ns2", nil),
+	}
+	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, &apps.ReplicaSet{}, 0, cache.Indexers{})
+	if err := AddControllerIndexer(informer); err != nil {
+		t.Fatalf("adding indexer: %v", err)
+	}
+	for _, rs := range all {
+		if err := informer.GetIndexer().Add(rs); err != nil {
+			t.Fatalf("adding ReplicaSet: %v", err)
+		}
+	}
+	got, err := FilterObjectsByOwner[*apps.ReplicaSet](informer.GetIndexer(), owner, "Deployment", true)
+	if err != nil {
+		t.Fatalf("FilterObjectsByOwner: %v", err)
+	}
+	gotNames := sets.New[string]()
+	for _, rs := range got {
+		gotNames.Insert(rs.Name)
+	}
+	// A non-controller ownerReference leaves the ReplicaSet orphaned, as ClaimReplicaSets sees it.
+	want := sets.New("owned", "orphan", "not-controller")
+	if !gotNames.Equal(want) {
+		t.Errorf("FilterObjectsByOwner() = %v, want %v", sets.List(gotNames), sets.List(want))
+	}
+	if len(got) != gotNames.Len() {
+		t.Errorf("FilterObjectsByOwner() returned %d ReplicaSets for %d names, want no duplicates", len(got), gotNames.Len())
+	}
+	if _, err := FilterObjectsByOwner[*apps.ReplicaSet](informer.GetIndexer(), &metav1.ObjectMeta{Namespace: "ns1", Name: "owner"}, "Deployment", true); err == nil {
+		t.Errorf("FilterObjectsByOwner() with no owner UID: want error")
+	}
+}

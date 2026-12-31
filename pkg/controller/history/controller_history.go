@@ -49,45 +49,22 @@ import (
 const ControllerRevisionHashLabel = "controller.kubernetes.io/hash"
 
 // ControllerRevisionControllerIndex is the index name for the ControllerRevision controller index.
-const ControllerRevisionControllerIndex = "controllerRevisionController"
+//
+// Deprecated: use controller.ControllerIndex
+const ControllerRevisionControllerIndex = controller.ControllerIndex
 
 // ControllerRevisionControllerIndexKey returns the index key to locate ControllerRevisions with the specified controller ownerReference.
-// If the ownerReference is specified, the key is "namespace/kind/ownerReference.Name/ownerReference.UID".
-// If the ownerReference is nil, the key is just "namespace" for orphan revisions.
+//
+// Deprecated: use controller.ControllerIndexKey
 func ControllerRevisionControllerIndexKey(namespace string, ownerReference *metav1.OwnerReference) string {
-	if ownerReference == nil {
-		return namespace
-	}
-	return namespace + "/" + ownerReference.Kind + "/" + ownerReference.Name + "/" + string(ownerReference.UID)
+	return controller.ControllerIndexKey(namespace, ownerReference)
 }
 
-// AddControllerRevisionControllerIndexer adds an indexer for ControllerRevision's controllerRef.UID to the given Informer.
-// This indexer is used to efficiently look up ControllerRevisions by their ControllerRef.UID
+// AddControllerRevisionControllerIndexer adds an indexer for ControllerRevision's controllerRef to the given Informer.
+//
+// Deprecated: use controller.AddControllerIndexer
 func AddControllerRevisionControllerIndexer(informer cache.SharedIndexInformer) error {
-	if _, exists := informer.GetIndexer().GetIndexers()[ControllerRevisionControllerIndex]; exists {
-		// indexer already exists, do nothing
-		return nil
-	}
-
-	err := informer.AddIndexers(cache.Indexers{
-		ControllerRevisionControllerIndex: func(obj interface{}) ([]string, error) {
-			cr, ok := obj.(*apps.ControllerRevision)
-			if !ok {
-				return nil, nil
-			}
-			// Get the ControllerRef of the ControllerRevision to check if it's managed by a controller.
-			// Index with a non-nil controller (indicating an owned revision) or a nil controller (indicating an orphan revision).
-			return []string{ControllerRevisionControllerIndexKey(cr.Namespace, metav1.GetControllerOfNoCopy(cr))}, nil
-		},
-	})
-	if err != nil {
-		// It's possible that the indexer was added by another controller between the check and the AddIndexers call.
-		// Check again if the indexer was added by another controller, otherwise return the error.
-		if _, exists := informer.GetIndexer().GetIndexers()[ControllerRevisionControllerIndex]; exists {
-			return nil
-		}
-	}
-	return err
+	return controller.AddControllerIndexer(informer)
 }
 
 // ControllerRevisionName returns the Name for a ControllerRevision in the form prefix-hash. If the length
@@ -229,7 +206,7 @@ type Interface interface {
 // NewHistory returns an instance of Interface that uses client to communicate with the API Server and lister to list
 // ControllerRevisions. This method should be used to create an Interface for all scenarios other than testing.
 // If indexer is not nil, it will be used to optimize ListControllerRevisions and the indexer must have had
-// AddControllerRevisionControllerIndexer called on it.
+// controller.AddControllerIndexer called on it.
 func NewHistory(client clientset.Interface, lister appslisters.ControllerRevisionLister, indexer cache.Indexer) Interface {
 	return &realHistory{client, lister, indexer}
 }
@@ -251,24 +228,15 @@ func (rh *realHistory) ListControllerRevisions(parent metav1.Object, parentKind 
 	var history []*apps.ControllerRevision
 	var err error
 	if rh.indexer != nil {
-		keys := []string{
-			ControllerRevisionControllerIndexKey(parent.GetNamespace(), metav1.NewControllerRef(parent, parentKind)),
-			ControllerRevisionControllerIndexKey(parent.GetNamespace(), nil), // Include orphans
+		owner := &metav1.ObjectMeta{Namespace: parent.GetNamespace(), Name: parent.GetName(), UID: parent.GetUID()}
+		// Include orphans, which the caller may adopt.
+		revisions, err := controller.FilterObjectsByOwner[*apps.ControllerRevision](rh.indexer, owner, parentKind.Kind, true)
+		if err != nil {
+			return nil, err
 		}
-
-		for _, key := range keys {
-			objs, err := rh.indexer.ByIndex(ControllerRevisionControllerIndex, key)
-			if err != nil {
-				return nil, err
-			}
-			for _, obj := range objs {
-				cr, ok := obj.(*apps.ControllerRevision)
-				if !ok {
-					continue
-				}
-				if selector.Matches(labels.Set(cr.Labels)) {
-					history = append(history, cr)
-				}
+		for _, cr := range revisions {
+			if selector.Matches(labels.Set(cr.Labels)) {
+				history = append(history, cr)
 			}
 		}
 	} else {

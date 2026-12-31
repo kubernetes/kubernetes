@@ -1040,3 +1040,36 @@ func generatePodFromRS(rs *apps.ReplicaSet) *v1.Pod {
 		Spec: rs.Spec.Template.Spec,
 	}
 }
+
+// BenchmarkGetReplicaSetsForDeployment syncs one Deployment in a namespace that holds many
+// Deployments, each with a full revision history of ReplicaSets.
+func BenchmarkGetReplicaSetsForDeployment(b *testing.B) {
+	for _, deployments := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("deployments=%d", deployments), func(b *testing.B) {
+			_, ctx := ktesting.NewTestContext(b)
+			f := newFixture(b)
+			var target *apps.Deployment
+			for i := range deployments {
+				d := newDeployment(fmt.Sprintf("d%d", i), 1, nil, nil, nil, map[string]string{"app": fmt.Sprintf("d%d", i)})
+				f.dLister = append(f.dLister, d)
+				for r := range 11 {
+					f.rsLister = append(f.rsLister, newReplicaSet(d, fmt.Sprintf("d%d-rs%d", i, r), 1))
+				}
+				if i == deployments/2 {
+					target = d
+				}
+			}
+			c, _, err := f.newController(ctx)
+			if err != nil {
+				b.Fatalf("error creating Deployment controller: %v", err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rsList, err := c.getReplicaSetsForDeployment(ctx, target)
+				if err != nil || len(rsList) != 11 {
+					b.Fatalf("getReplicaSetsForDeployment() = %d ReplicaSets, %v; want 11", len(rsList), err)
+				}
+			}
+		})
+	}
+}
