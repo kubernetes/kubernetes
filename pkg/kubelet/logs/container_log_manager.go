@@ -152,7 +152,7 @@ func (c *containerLogManager) Start(ctx context.Context) {
 		go c.processQueueItems(ctx, worker)
 	}
 	// Start a goroutine periodically does container log rotation.
-	go wait.Forever(func() {
+	go wait.UntilWithContext(context.WithoutCancel(ctx), func(context.Context) {
 		if err := c.rotateLogs(ctx); err != nil {
 			logger.Error(err, "Failed to rotate container logs")
 		}

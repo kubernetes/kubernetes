@@ -276,7 +276,9 @@ func (m *manager) Start(ctx context.Context, activePods ActivePodsFunc, sourcesR
 	}
 	// Periodically call m.reconcileState() to continue to keep the CPU sets of
 	// all pods in sync with and guaranteed CPUs handed out among them.
-	go wait.Until(func() { m.reconcileState(ctx) }, m.reconcilePeriod, wait.NeverStop)
+	// The loop must stop when ctx is canceled: reconcileState would otherwise
+	// keep running and fail on every CRI call.
+	go wait.UntilWithContext(ctx, func(ctx context.Context) { m.reconcileState(ctx) }, m.reconcilePeriod)
 	return nil
 }
 

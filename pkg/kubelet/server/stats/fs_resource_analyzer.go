@@ -72,7 +72,7 @@ func (s *fsResourceAnalyzer) Start(ctx context.Context) {
 			return
 		}
 		logger.Info("Starting FS ResourceAnalyzer")
-		go wait.Forever(func() { s.updateCachedPodVolumeStats(logger) }, s.calcPeriod)
+		go wait.UntilWithContext(context.WithoutCancel(ctx), func(context.Context) { s.updateCachedPodVolumeStats(logger) }, s.calcPeriod)
 	})
 }
 

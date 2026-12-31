@@ -17,6 +17,7 @@ limitations under the License.
 package certificate
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -53,15 +54,15 @@ import (
 // process parent or the bootstrap credentials an opportunity to retrieve a new initial
 // certificate.
 //
-// stopCh should be used to indicate when the transport is unused and doesn't need
-// to continue checking the manager.
-func UpdateTransport(logger klog.Logger, stopCh <-chan struct{}, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
-	return updateTransport(logger, stopCh, 10*time.Second, clientConfig, clientCertificateManager, exitAfter)
+// ctx should be canceled to indicate when the transport is unused and doesn't need
+// to continue checking the manager. It also provides the logger.
+func UpdateTransport(ctx context.Context, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
+	return updateTransport(ctx, 10*time.Second, clientConfig, clientCertificateManager, exitAfter)
 }
 
 // updateTransport is an internal method that exposes how often this method checks that the
 // client cert has changed.
-func updateTransport(logger klog.Logger, stopCh <-chan struct{}, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
+func updateTransport(ctx context.Context, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
 	if clientConfig.Transport != nil || clientConfig.Dial != nil {
 		return nil, fmt.Errorf("there is already a transport or dialer configured")
 	}
@@ -69,7 +70,7 @@ func updateTransport(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 	d := connrotation.NewDialer((&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
 
 	if clientCertificateManager != nil {
-		if err := addCertRotation(logger, stopCh, period, clientConfig, clientCertificateManager, exitAfter, d); err != nil {
+		if err := addCertRotation(ctx, period, clientConfig, clientCertificateManager, exitAfter, d); err != nil {
 			return nil, err
 		}
 	} else {
@@ -79,7 +80,8 @@ func updateTransport(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 	return d.CloseAll, nil
 }
 
-func addCertRotation(logger klog.Logger, stopCh <-chan struct{}, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration, d *connrotation.Dialer) error {
+func addCertRotation(ctx context.Context, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration, d *connrotation.Dialer) error {
+	logger := klog.FromContext(ctx)
 	tlsConfig, err := restclient.TLSConfigFor(clientConfig)
 	if err != nil {
 		return fmt.Errorf("unable to configure TLS for the rest client: %v", err)
@@ -153,14 +155,16 @@ func addCertRotation(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 	}
 
 	// start long-term check
-	go wait.Until(checkNewCertificateAndRotate, period, stopCh)
+	go wait.UntilWithContext(ctx, func(context.Context) { checkNewCertificateAndRotate() }, period)
 
 	if !hasCert.Load() {
 		// start a faster check until we get the initial certificate
-		go wait.PollUntil(time.Second, func() (bool, error) {
-			checkNewCertificateAndRotate()
-			return hasCert.Load(), nil
-		}, stopCh)
+		go func() {
+			_ = wait.PollUntilContextCancel(ctx, time.Second, false, func(context.Context) (bool, error) {
+				checkNewCertificateAndRotate()
+				return hasCert.Load(), nil
+			})
+		}()
 	}
 
 	clientConfig.Transport = utilnet.SetTransportDefaults(&http.Transport{

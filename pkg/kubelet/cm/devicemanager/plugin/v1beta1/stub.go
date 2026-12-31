@@ -166,7 +166,9 @@ func (m *Stub) Start(ctx context.Context) error {
 	}()
 
 	var lastDialErr error
-	wait.PollImmediate(1*time.Second, 10*time.Second, func() (bool, error) {
+	// To remain consistent with traditional behavior, the context passed into the callback is ignored
+	// because it would force the dial call to finish within the poll timeout.
+	_ = wait.PollUntilContextTimeout(ctx, 1*time.Second, 10*time.Second, true, func( /* ctx intentionally ignored */ context.Context) (bool, error) {
 		var conn *grpc.ClientConn
 		_, conn, lastDialErr = dial(ctx, m.socket)
 		if lastDialErr != nil {
