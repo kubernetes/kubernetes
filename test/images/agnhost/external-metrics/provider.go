@@ -18,6 +18,8 @@ package externalmetrics
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -51,8 +53,8 @@ func buildMetricKey(metricName string, metricLabels map[string]string) string {
 	key := metricName
 	if len(metricLabels) > 0 {
 		var labelPairs []string
-		for k, v := range metricLabels {
-			labelPairs = append(labelPairs, k+"="+v)
+		for _, k := range slices.Sorted(maps.Keys(metricLabels)) {
+			labelPairs = append(labelPairs, k+"="+metricLabels[k])
 		}
 		key = metricName + ":" + strings.Join(labelPairs, ",")
 	}
@@ -117,18 +119,18 @@ func (p *metricProvider) createMetric(metricName string, metricLabels map[string
 	}
 }
 
-// getMetrics returns all metrics matching the given name and label selector
-func (p *metricProvider) getMetrics(metricName string, labelSelector map[string]string) []*externalMetric {
+// getMetrics returns copies of all metrics matching the given name and label selector
+func (p *metricProvider) getMetrics(metricName string, labelSelector map[string]string) []externalMetric {
 	p.externalMetricsLock.RLock()
 	defer p.externalMetricsLock.RUnlock()
 
-	var results []*externalMetric
+	var results []externalMetric
 
 	// If label selector is provided, try exact match first
 	if len(labelSelector) > 0 {
 		key := buildMetricKey(metricName, labelSelector)
 		if metric, exists := p.externalMetrics[key]; exists {
-			results = append(results, metric)
+			results = append(results, *metric)
 			return results
 		}
 	}
@@ -141,7 +143,7 @@ func (p *metricProvider) getMetrics(metricName string, labelSelector map[string]
 
 		// If no label selector, include all metrics with this name
 		if len(labelSelector) == 0 {
-			results = append(results, metric)
+			results = append(results, *metric)
 			continue
 		}
 
@@ -154,14 +156,14 @@ func (p *metricProvider) getMetrics(metricName string, labelSelector map[string]
 			}
 		}
 		if matches {
-			results = append(results, metric)
+			results = append(results, *metric)
 		}
 	}
 
 	// For backward compatibility, also check if metricName exists as a key without labels
 	if len(results) == 0 && len(labelSelector) == 0 {
 		if metric, exists := p.externalMetrics[metricName]; exists {
-			results = append(results, metric)
+			results = append(results, *metric)
 		}
 	}
 
