@@ -435,6 +435,8 @@ func TestRotateLatestLog(t *testing.T) {
 		}
 		testFile, err := os.CreateTemp(dir, "test-rotate-latest-log")
 		require.NoError(t, err)
+		_, err = testFile.WriteString("log line\n")
+		require.NoError(t, err)
 		testFile.Close()
 		defer testFile.Close()
 		testLog := testFile.Name()
@@ -445,6 +447,18 @@ func TestRotateLatestLog(t *testing.T) {
 		assert.Equal(t, test.expectOriginal, err == nil)
 		_, err = os.Stat(rotatedLog)
 		assert.Equal(t, test.expectRotated, err == nil)
+		_, err = os.Stat(rotatedLog + tmpSuffix)
+		assert.True(t, os.IsNotExist(err), "temporary copy should be cleaned up")
+		if test.expectOriginal {
+			content, readErr := os.ReadFile(testLog)
+			require.NoError(t, readErr)
+			assert.Equal(t, "log line\n", string(content))
+		}
+		if test.expectRotated {
+			content, readErr := os.ReadFile(rotatedLog)
+			require.NoError(t, readErr)
+			assert.Equal(t, "log line\n", string(content))
+		}
 		assert.NoError(t, f.AssertCalls([]string{"ReopenContainerLog"}))
 	}
 }
