@@ -317,6 +317,21 @@ func TestJSONInput(t *testing.T) {
 	testJSONPath(pointsTests, false, t)
 }
 
+func TestEscapedBackslashInQuotes(t *testing.T) {
+	var pathsData interface{}
+	err := json.Unmarshal([]byte(`[{"id": "root", "path": "C:\\"}, {"id": "dir", "path": "C:\\dir"}]`), &pathsData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []jsonpathTest{
+		{"double quoted escaped backslash", `{"\\"}`, nil, `\`, false},
+		{"single quoted escaped backslash", `{'\\'}`, nil, `\`, false},
+		{"filter with escaped backslash in double quotes", `{[?(@.path=="C:\\")].id}`, pathsData, "root", false},
+		{"filter with escaped backslash in single quotes", `{[?(@.path=='C:\\')].id}`, pathsData, "root", false},
+	}
+	testJSONPath(tests, false, t)
+}
+
 // TestKubernetes tests some use cases from kubernetes
 func TestKubernetes(t *testing.T) {
 	var input = []byte(`{
