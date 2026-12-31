@@ -52,7 +52,6 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/runner"
 	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
 	netutils "k8s.io/utils/net"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/knftables"
 )
 
@@ -143,75 +142,73 @@ func NewDualStackProxier(
 
 // Proxier is an nftables-based proxy
 type Proxier struct {
-	// ipFamily defines the IP family which this proxier is tracking.
-	ipFamily v1.IPFamily
+	// Kernel interfaces
+	nftables  knftables.Interface
+	conntrack conntrack.Interface
 
-	// endpointsChanges and serviceChanges contains all changes to endpoints and
-	// services that happened since nftables was synced. For a single object,
-	// changes are accumulated, i.e. previous is state from before all of them,
-	// current is state after applying all of those.
-	endpointsChanges *proxy.EndpointsChangeTracker
+	// Service/Endpoint change trackers. These are updated by the
+	// Service/EndpointSlice informers, but have their own internal locks and so don't
+	// require holding the Proxier's mutex.
 	serviceChanges   *proxy.ServiceChangeTracker
+	endpointsChanges *proxy.EndpointsChangeTracker
 
-	mu             sync.Mutex // protects the following fields
-	svcPortMap     proxy.ServicePortMap
-	endpointsMap   proxy.EndpointsMap
-	topologyLabels map[string]string
-	// endpointSlicesSynced, and servicesSynced are set to true
-	// when corresponding objects are synced after startup. This is used to avoid
-	// updating nftables with some partial data after kube-proxy restart.
-	endpointSlicesSynced bool
-	servicesSynced       bool
-	lastFullSync         time.Time
-	needFullSync         bool
-	initialized          atomic.Bool
-	syncRunner           *runner.BoundedFrequencyRunner // governs calls to syncProxyRules
-	syncPeriod           time.Duration
-	flushed              bool
+	// syncRunner governs calls to syncProxyRules
+	syncRunner *runner.BoundedFrequencyRunner
 
-	// These are effectively const and do not need the mutex to be held.
-	nftables       knftables.Interface
-	masqueradeAll  bool
-	masqueradeMark string
-	masqueradeRule string
-	conntrack      conntrack.Interface
-	localDetector  proxyutil.LocalTrafficDetector
-	nodeName       string
-	nodeIP         net.IP
-
-	serviceHealthServer healthcheck.ServiceHealthServer
+	// The proxy-wide healthz server and the HealthCheckNodePort server
 	healthzServer       *healthcheck.ProxyHealthServer
-
-	// nodePortAddresses selects the interfaces where nodePort works.
-	nodePortAddresses *proxyutil.NodePortAddresses
-	// networkInterfacer defines an interface for several net library functions.
-	// Inject for test purpose.
-	networkInterfacer proxyutil.NetworkInterfacer
-
-	// staleChains contains information about chains to be deleted later
-	staleChains map[string]time.Time
-
-	// serviceCIDRs is a comma separated list of ServiceCIDRs belonging to the IPFamily
-	// which proxier is operating on, can be directly consumed by knftables.
-	serviceCIDRs string
-
-	logger         klog.Logger
-	logRateLimiter *rate.Limiter
-
-	clusterIPs          *nftElementStorage
-	serviceIPs          *nftElementStorage
-	firewallIPs         *nftElementStorage
-	noEndpointServices  *nftElementStorage
-	noEndpointNodePorts *nftElementStorage
-	serviceNodePorts    *nftElementStorage
-	hairpinConnections  *nftElementStorage
-
-	// localhostNodePortRejects holds the (proto . port) keys of localhost NodePorts
-	// that kube-proxy rejects rather than serving.
-	localhostNodePortRejects *nftElementStorage
+	serviceHealthServer healthcheck.ServiceHealthServer
 
 	// localhostNodePortProxy handles userspace proxying of NodePorts on localhost
 	localhostNodePortProxy *localnodeportproxy.LocalNodePortProxy
+
+	// logging
+	logger         klog.Logger
+	logRateLimiter *rate.Limiter
+
+	// Fields that exist only to be overridden by unit tests
+	networkInterfacer proxyutil.NetworkInterfacer
+
+	// Configuration
+	ipFamily          v1.IPFamily
+	masqueradeAll     bool
+	masqueradeMark    string
+	masqueradeRule    string
+	localDetector     proxyutil.LocalTrafficDetector
+	nodeName          string
+	nodeIP            net.IP
+	nodePortAddresses *proxyutil.NodePortAddresses
+	syncPeriod        time.Duration
+
+	// All of the fields above are constant after construction time and can be
+	// accessed without any locking. Everything after this point is mutable and may be
+	// accessed from different threads, so they should only be accessed when `mu` is
+	// held.
+	mu sync.Mutex
+
+	// Initialization/sync status
+	initialized          atomic.Bool
+	servicesSynced       bool
+	endpointSlicesSynced bool
+	needFullSync         bool
+	lastFullSync         time.Time
+	flushed              bool
+
+	// Service and Endpoint maps; these are updated from the change trackers at the
+	// start of each sync.
+	svcPortMap   proxy.ServicePortMap
+	endpointsMap proxy.EndpointsMap
+
+	// Topology and ServiceCIDR info, updated by the Node and ServiceCIDR informers
+	topologyLabels map[string]string
+	serviceCIDRs   string
+
+	// cachedElemetns keeps track of set/map elements between syncs, so we can
+	// optimize partial syncs.
+	cachedElements map[string]*nftElementStorage
+
+	persistentChains sets.Set[string]
+	staleChains      map[string]time.Time
 }
 
 // Proxier implements proxy.Provider
@@ -253,37 +250,28 @@ func NewProxier(ctx context.Context,
 	minSyncPeriod := config.MinSyncPeriod.Duration
 
 	proxier := &Proxier{
-		ipFamily:                 ipFamily,
-		svcPortMap:               make(proxy.ServicePortMap),
-		serviceChanges:           proxy.NewServiceChangeTracker(ipFamily, newServiceInfo, nil),
-		endpointsMap:             make(proxy.EndpointsMap),
-		endpointsChanges:         proxy.NewEndpointsChangeTracker(ipFamily, nodeName, newEndpointInfo, nil),
-		needFullSync:             true,
-		syncPeriod:               syncPeriod,
-		nftables:                 nft,
-		masqueradeAll:            config.Linux.MasqueradeAll,
-		masqueradeMark:           masqueradeMark,
-		masqueradeRule:           fmt.Sprintf("mark set mark or %s", masqueradeMark),
-		conntrack:                conntrack.New(),
-		localDetector:            localDetector,
-		nodeName:                 nodeName,
-		nodeIP:                   nodeIP,
-		serviceHealthServer:      serviceHealthServer,
-		healthzServer:            healthzServer,
-		nodePortAddresses:        nodePortAddresses,
-		networkInterfacer:        proxyutil.RealNetwork{},
-		staleChains:              make(map[string]time.Time),
-		logger:                   logger,
-		logRateLimiter:           rate.NewLimiter(rate.Every(24*time.Hour), 1),
-		clusterIPs:               newNFTElementStorage("set", clusterIPsSet),
-		serviceIPs:               newNFTElementStorage("map", serviceIPsMap),
-		firewallIPs:              newNFTElementStorage("map", firewallIPsMap),
-		noEndpointServices:       newNFTElementStorage("map", noEndpointServicesMap),
-		noEndpointNodePorts:      newNFTElementStorage("map", noEndpointNodePortsMap),
-		serviceNodePorts:         newNFTElementStorage("map", serviceNodePortsMap),
-		hairpinConnections:       newNFTElementStorage("set", hairpinConnectionsSet),
-		localhostNodePortRejects: newNFTElementStorage("map", localhostNodePortRejectMap),
+		nftables:  nft,
+		conntrack: conntrack.New(),
+
+		healthzServer:       healthzServer,
+		serviceHealthServer: serviceHealthServer,
+
+		logger:         logger,
+		logRateLimiter: rate.NewLimiter(rate.Every(24*time.Hour), 1),
+
+		networkInterfacer: proxyutil.RealNetwork{},
+
+		ipFamily:          ipFamily,
+		masqueradeAll:     config.Linux.MasqueradeAll,
+		masqueradeMark:    masqueradeMark,
+		masqueradeRule:    fmt.Sprintf("mark set mark or %s", masqueradeMark),
+		localDetector:     localDetector,
+		nodeName:          nodeName,
+		nodeIP:            nodeIP,
+		nodePortAddresses: nodePortAddresses,
+		syncPeriod:        syncPeriod,
 	}
+	proxier.init()
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.KubeProxyNFTablesLocalhostNodePorts) {
 		if useLocalhostNodePortProxy(nodePortAddresses) {
@@ -296,6 +284,29 @@ func NewProxier(ctx context.Context,
 	proxier.syncRunner = runner.NewBoundedFrequencyRunner("sync-runner", proxier.syncProxyRules, minSyncPeriod, syncPeriod, proxyutil.FullSyncPeriod)
 
 	return proxier, nil
+}
+
+func (proxier *Proxier) init() {
+	proxier.needFullSync = true
+
+	proxier.serviceChanges = proxy.NewServiceChangeTracker(proxier.ipFamily, newServiceInfo, nil)
+	proxier.svcPortMap = make(proxy.ServicePortMap)
+	proxier.endpointsChanges = proxy.NewEndpointsChangeTracker(proxier.ipFamily, proxier.nodeName, newEndpointInfo, nil)
+	proxier.endpointsMap = make(proxy.EndpointsMap)
+
+	proxier.cachedElements = map[string]*nftElementStorage{
+		clusterIPsSet:              newNFTElementStorage("set", clusterIPsSet),
+		serviceIPsMap:              newNFTElementStorage("map", serviceIPsMap),
+		firewallIPsMap:             newNFTElementStorage("map", firewallIPsMap),
+		noEndpointServicesMap:      newNFTElementStorage("map", noEndpointServicesMap),
+		noEndpointNodePortsMap:     newNFTElementStorage("map", noEndpointNodePortsMap),
+		serviceNodePortsMap:        newNFTElementStorage("map", serviceNodePortsMap),
+		hairpinConnectionsSet:      newNFTElementStorage("set", hairpinConnectionsSet),
+		localhostNodePortRejectMap: newNFTElementStorage("map", localhostNodePortRejectMap),
+	}
+
+	proxier.persistentChains = sets.New[string]()
+	proxier.staleChains = make(map[string]time.Time)
 }
 
 func useLocalhostNodePortProxy(nodePortAddresses *proxyutil.NodePortAddresses) bool {
@@ -441,6 +452,7 @@ func ensureChain(chain string, tx *knftables.Transaction, createdChains sets.Set
 }
 
 func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
+	// IP-family-specific nftables expressions
 	ipX := "ip"
 	ipvX_addr := "ipv4_addr" //nolint:staticcheck // var name intentionally resembles value
 	matchLocalhost := "ip daddr 127.0.0.0/8"
@@ -452,9 +464,18 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		matchNotLocalhost = "ip6 daddr != ::1"
 	}
 
+	// NodePort connection matching
+	var nodePortMatchExpression []string
+	if proxier.nodePortAddresses.MatchAll() {
+		nodePortMatchExpression = []string{"fib daddr type local", matchNotLocalhost}
+	} else {
+		nodePortMatchExpression = []string{ipX, "daddr", "@", nodePortIPsSet}
+	}
+
 	tx.Add(&knftables.Table{
-		Comment: ptr.To("rules for kube-proxy"),
+		Comment: new("rules for kube-proxy"),
 	})
+	proxier.persistentChains.Clear()
 
 	// Do an extra "add+delete" once to ensure all previous base chains in the table
 	// will be recreated. Otherwise, altering properties (e.g. priority) of these
@@ -474,18 +495,18 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	for _, bc := range nftablesBaseChains {
 		chain := &knftables.Chain{
 			Name:     bc.name,
-			Type:     ptr.To(bc.chainType),
-			Hook:     ptr.To(bc.hook),
-			Priority: ptr.To(bc.priority),
+			Type:     new(bc.chainType),
+			Hook:     new(bc.hook),
+			Priority: new(bc.priority),
 		}
 		tx.Add(chain)
 		tx.Flush(chain)
+		proxier.persistentChains.Insert(bc.name)
 	}
 
 	// Create and flush ordinary chains and add rules jumping to them
-	createdChains := sets.New[string]()
 	for _, c := range nftablesJumpChains {
-		ensureChain(c.dstChain, tx, createdChains, false)
+		ensureChain(c.dstChain, tx, proxier.persistentChains, false)
 		tx.Add(&knftables.Rule{
 			Chain: c.srcChain,
 			Rule: knftables.Concat(
@@ -497,14 +518,14 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 
 	// Ensure all of our other "top-level" chains exist
 	for _, chain := range []string{servicesChain, clusterIPsCheckChain, masqueradingChain} {
-		ensureChain(chain, tx, createdChains, false)
+		ensureChain(chain, tx, proxier.persistentChains, false)
 	}
 
 	// add hairpin-connections set
 	tx.Add(&knftables.Set{
 		Name:    hairpinConnectionsSet,
 		Type:    ipvX_addr + " . " + ipvX_addr + " . inet_proto . inet_service",
-		Comment: ptr.To("service hairpin connections"),
+		Comment: new("service hairpin connections"),
 	})
 
 	// Add the rules in the masquerading chain
@@ -529,7 +550,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Set{
 		Name:    clusterIPsSet,
 		Type:    ipvX_addr,
-		Comment: ptr.To("Active ClusterIPs"),
+		Comment: new("Active ClusterIPs"),
 	})
 
 	// reject traffic to invalid ports of ClusterIPs.
@@ -538,7 +559,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Rule: knftables.Concat(
 			ipX, "daddr", "@", clusterIPsSet, "reject",
 		),
-		Comment: ptr.To("Reject traffic to invalid ports of ClusterIPs"),
+		Comment: new("Reject traffic to invalid ports of ClusterIPs"),
 	})
 
 	// drop traffic to unallocated ClusterIPs.
@@ -549,7 +570,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 				ipX, "daddr", "{", proxier.serviceCIDRs, "}",
 				"drop",
 			),
-			Comment: ptr.To("Drop traffic to unallocated ClusterIPs"),
+			Comment: new("Drop traffic to unallocated ClusterIPs"),
 		})
 	}
 
@@ -559,7 +580,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Set{
 		Name:    nodePortIPsSet,
 		Type:    ipvX_addr,
-		Comment: ptr.To("IPs that accept NodePort traffic"),
+		Comment: new("IPs that accept NodePort traffic"),
 	})
 	if proxier.nodePortAddresses.MatchAll() {
 		tx.Delete(&knftables.Set{
@@ -590,17 +611,17 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Map{
 		Name:    noEndpointServicesMap,
 		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
-		Comment: ptr.To("vmap to drop or reject packets to services with no endpoints"),
+		Comment: new("vmap to drop or reject packets to services with no endpoints"),
 	})
 	tx.Add(&knftables.Map{
 		Name:    noEndpointNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
-		Comment: ptr.To("vmap to drop or reject packets to service nodeports with no endpoints"),
+		Comment: new("vmap to drop or reject packets to service nodeports with no endpoints"),
 	})
 
 	tx.Add(&knftables.Chain{
 		Name:    rejectChain,
-		Comment: ptr.To("helper for @no-endpoint-services / @no-endpoint-nodeports"),
+		Comment: new("helper for @no-endpoint-services / @no-endpoint-nodeports"),
 	})
 	tx.Flush(&knftables.Chain{
 		Name: rejectChain,
@@ -609,6 +630,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		Chain: rejectChain,
 		Rule:  "reject",
 	})
+	proxier.persistentChains.Insert(rejectChain)
 
 	tx.Add(&knftables.Rule{
 		Chain: serviceEndpointsCheckChain,
@@ -617,26 +639,14 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 			"vmap", "@", noEndpointServicesMap,
 		),
 	})
-
-	if proxier.nodePortAddresses.MatchAll() {
-		tx.Add(&knftables.Rule{
-			Chain: nodePortEndpointsCheckChain,
-			Rule: knftables.Concat(
-				matchNotLocalhost,
-				"meta l4proto . th dport",
-				"vmap", "@", noEndpointNodePortsMap,
-			),
-		})
-	} else {
-		tx.Add(&knftables.Rule{
-			Chain: nodePortEndpointsCheckChain,
-			Rule: knftables.Concat(
-				ipX, "daddr", "@", nodePortIPsSet,
-				"meta l4proto . th dport",
-				"vmap", "@", noEndpointNodePortsMap,
-			),
-		})
-	}
+	tx.Add(&knftables.Rule{
+		Chain: nodePortEndpointsCheckChain,
+		Rule: knftables.Concat(
+			nodePortMatchExpression,
+			"meta l4proto . th dport",
+			"vmap", "@", noEndpointNodePortsMap,
+		),
+	})
 
 	// Set up localhost nodeport reject handling
 	tx.Add(&knftables.Map{
@@ -648,7 +658,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 		counter := metrics.LocalhostNodePortRejectedCounterName(protocol)
 		tx.Add(&knftables.Counter{Name: counter})
 		chain := localhostNodePortRejectChainName(protocol)
-		ensureChain(chain, tx, createdChains, false)
+		ensureChain(chain, tx, proxier.persistentChains, false)
 		tx.Add(&knftables.Rule{
 			Chain: chain,
 			Rule:  knftables.Concat("counter name", fmt.Sprintf("%q", counter), "reject"),
@@ -667,10 +677,10 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Map{
 		Name:    firewallIPsMap,
 		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
-		Comment: ptr.To("destinations that are subject to LoadBalancerSourceRanges"),
+		Comment: new("destinations that are subject to LoadBalancerSourceRanges"),
 	})
 
-	ensureChain(firewallCheckChain, tx, createdChains, false)
+	ensureChain(firewallCheckChain, tx, proxier.persistentChains, false)
 	tx.Add(&knftables.Rule{
 		Chain: firewallCheckChain,
 		Rule: knftables.Concat(
@@ -683,12 +693,12 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 	tx.Add(&knftables.Map{
 		Name:    serviceIPsMap,
 		Type:    ipvX_addr + " . inet_proto . inet_service : verdict",
-		Comment: ptr.To("ClusterIP, ExternalIP and LoadBalancer IP traffic"),
+		Comment: new("ClusterIP, ExternalIP and LoadBalancer IP traffic"),
 	})
 	tx.Add(&knftables.Map{
 		Name:    serviceNodePortsMap,
 		Type:    "inet_proto . inet_service : verdict",
-		Comment: ptr.To("NodePort traffic"),
+		Comment: new("NodePort traffic"),
 	})
 
 	if proxier.masqueradeAll {
@@ -698,7 +708,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 				ipX, "daddr", "@", clusterIPsSet,
 				proxier.masqueradeRule,
 			),
-			Comment: ptr.To("masquerade all clusterIP traffic"),
+			Comment: new("masquerade all clusterIP traffic"),
 		})
 	} else if proxier.localDetector.IsImplemented() {
 		// This masquerades off-cluster traffic to a service VIP. The
@@ -713,7 +723,7 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 				proxier.localDetector.IfNotLocalNFT(),
 				proxier.masqueradeRule,
 			),
-			Comment: ptr.To("masquerade clusterIP traffic from outside cluster"),
+			Comment: new("masquerade clusterIP traffic from outside cluster"),
 		})
 	}
 
@@ -724,36 +734,19 @@ func (proxier *Proxier) setupNFTables(tx *knftables.Transaction) {
 			"vmap", "@", serviceIPsMap,
 		),
 	})
-	if proxier.nodePortAddresses.MatchAll() {
-		tx.Add(&knftables.Rule{
-			Chain: servicesChain,
-			Rule: knftables.Concat(
-				"fib daddr type local",
-				matchNotLocalhost,
-				"meta l4proto . th dport",
-				"vmap", "@", serviceNodePortsMap,
-			),
-		})
-	} else {
-		tx.Add(&knftables.Rule{
-			Chain: servicesChain,
-			Rule: knftables.Concat(
-				ipX, "daddr @nodeport-ips",
-				"meta l4proto . th dport",
-				"vmap", "@", serviceNodePortsMap,
-			),
-		})
-	}
+	tx.Add(&knftables.Rule{
+		Chain: servicesChain,
+		Rule: knftables.Concat(
+			nodePortMatchExpression,
+			"meta l4proto . th dport",
+			"vmap", "@", serviceNodePortsMap,
+		),
+	})
 
-	// read or flush containers
-	proxier.clusterIPs.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.serviceIPs.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.firewallIPs.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.noEndpointServices.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.noEndpointNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.serviceNodePorts.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.hairpinConnections.readOrReset(tx, proxier.nftables, proxier.logger)
-	proxier.localhostNodePortRejects.readOrReset(tx, proxier.nftables, proxier.logger)
+	// read or flush sets/maps
+	for _, storage := range proxier.cachedElements {
+		storage.readOrReset(tx, proxier.nftables, proxier.logger)
+	}
 }
 
 // Sync is called to synchronize the proxier state to nftables as soon as possible.
@@ -994,14 +987,6 @@ func servicePortEndpointChainNameBase(servicePortName *proxy.ServicePortName, pr
 	return hashAndTruncate(name)
 }
 
-func isServiceChainName(chainString string) bool {
-	// The chains returned from servicePortChainNameBase and
-	// servicePortEndpointChainNameBase will always have at least one "/" in them.
-	// Since none of our "stock" chain names use slashes, we can distinguish them this
-	// way.
-	return strings.Contains(chainString, "/")
-}
-
 func isAffinitySetName(set string) bool {
 	return strings.HasPrefix(set, servicePortEndpointAffinityNamePrefix)
 }
@@ -1071,9 +1056,9 @@ func (s *nftElementStorage) resetLeftoverKeys() {
 	}
 }
 
-// ensureElem adds elem to the transaction if elem is not present in the container, and updates internal
-// leftoverKeys set to track unused elements.
-func (s *nftElementStorage) ensureElem(tx *knftables.Transaction, elem *knftables.Element) {
+// ensureElement adds elem to the transaction if elem is not present in the container, and
+// updates internal leftoverKeys set to track unused elements.
+func (s *nftElementStorage) ensureElement(tx *knftables.Transaction, elem *knftables.Element) {
 	newKey := joinNFTSlice(elem.Key)
 	newValue := joinNFTSlice(elem.Value)
 	existingValue, exists := s.elements[newKey]
@@ -1105,6 +1090,15 @@ func (s *nftElementStorage) cleanupLeftoverKeys(tx *knftables.Transaction) {
 		delete(s.elements, key)
 	}
 	s.resetLeftoverKeys()
+}
+
+// ensureElement is the proxier-level wrapper around nftElementStorage.ensureElement()
+func (proxier *Proxier) ensureElement(tx *knftables.Transaction, elem *knftables.Element) {
+	name := elem.Set
+	if name == "" {
+		name = elem.Map
+	}
+	proxier.cachedElements[name].ensureElement(tx, elem)
 }
 
 // logFailure logs the transaction and the full table with a rate limit.
@@ -1299,7 +1293,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 			// Add local endpoints to the hairpin set.
 			if epInfo.IsLocal() {
-				proxier.hairpinConnections.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Set: hairpinConnectionsSet,
 					Key: []string{
 						epInfo.IP(),
@@ -1395,12 +1389,12 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		}
 
 		// Capture the clusterIP.
-		proxier.clusterIPs.ensureElem(tx, &knftables.Element{
+		proxier.ensureElement(tx, &knftables.Element{
 			Set: clusterIPsSet,
 			Key: []string{svcInfo.ClusterIP().String()},
 		})
 		if hasInternalEndpoints {
-			proxier.serviceIPs.ensureElem(tx, &knftables.Element{
+			proxier.ensureElement(tx, &knftables.Element{
 				Map: serviceIPsMap,
 				Key: []string{
 					svcInfo.ClusterIP().String(),
@@ -1413,7 +1407,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			})
 		} else {
 			// No endpoints.
-			proxier.noEndpointServices.ensureElem(tx, &knftables.Element{
+			proxier.ensureElement(tx, &knftables.Element{
 				Map: noEndpointServicesMap,
 				Key: []string{
 					svcInfo.ClusterIP().String(),
@@ -1432,7 +1426,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			if hasEndpoints {
 				// Send traffic bound for external IPs to the "external
 				// destinations" chain.
-				proxier.serviceIPs.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceIPsMap,
 					Key: []string{
 						externalIP.String(),
@@ -1448,7 +1442,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Either no endpoints at all (REJECT) or no endpoints for
 				// external traffic (DROP anything that didn't get
 				// short-circuited by the EXT chain.)
-				proxier.noEndpointServices.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointServicesMap,
 					Key: []string{
 						externalIP.String(),
@@ -1472,7 +1466,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		// Capture load-balancer ingress.
 		for _, lbip := range svcInfo.LoadBalancerVIPs() {
 			if hasEndpoints {
-				proxier.serviceIPs.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceIPsMap,
 					Key: []string{
 						lbip.String(),
@@ -1486,7 +1480,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 
 			if usesFWChain {
-				proxier.firewallIPs.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: firewallIPsMap,
 					Key: []string{
 						lbip.String(),
@@ -1504,7 +1498,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			// external traffic (DROP anything that didn't get short-circuited
 			// by the EXT chain.)
 			for _, lbip := range svcInfo.LoadBalancerVIPs() {
-				proxier.noEndpointServices.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointServicesMap,
 					Key: []string{
 						lbip.String(),
@@ -1541,7 +1535,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 			if proxier.rejectsLocalhostNodePort(svcInfo.Protocol()) {
 				rejectChain := localhostNodePortRejectChainName(svcInfo.Protocol())
-				proxier.localhostNodePortRejects.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: localhostNodePortRejectMap,
 					Key: []string{
 						protocol,
@@ -1556,7 +1550,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Jump to the external destination chain.  For better or for
 				// worse, nodeports are not subject to loadBalancerSourceRanges,
 				// and we can't change that.
-				proxier.serviceNodePorts.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: serviceNodePortsMap,
 					Key: []string{
 						protocol,
@@ -1571,7 +1565,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Either no endpoints at all (REJECT) or no endpoints for
 				// external traffic (DROP anything that didn't get
 				// short-circuited by the EXT chain.)
-				proxier.noEndpointNodePorts.ensureElem(tx, &knftables.Element{
+				proxier.ensureElement(tx, &knftables.Element{
 					Map: noEndpointNodePortsMap,
 					Key: []string{
 						protocol,
@@ -1604,7 +1598,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 					Rule: knftables.Concat(
 						proxier.masqueradeRule,
 					),
-					Comment: ptr.To("masquerade"),
+					Comment: new("masquerade"),
 				})
 			} else {
 				// If we are only using same-node endpoints, we can retain the
@@ -1621,7 +1615,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 							proxier.localDetector.IfLocalNFT(),
 							"goto", clusterPolicyChain,
 						),
-						Comment: ptr.To("short-circuit pod traffic"),
+						Comment: new("short-circuit pod traffic"),
 					})
 				}
 
@@ -1634,7 +1628,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						"fib", "saddr", "type", "local",
 						proxier.masqueradeRule,
 					),
-					Comment: ptr.To("masquerade local traffic"),
+					Comment: new("masquerade local traffic"),
 				})
 
 				// Redirect all src-type=LOCAL -> external destination to the
@@ -1646,7 +1640,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						"fib", "saddr", "type", "local",
 						"goto", clusterPolicyChain,
 					),
-					Comment: ptr.To("short-circuit local traffic"),
+					Comment: new("short-circuit local traffic"),
 				})
 			}
 
@@ -1723,7 +1717,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						knftables.DynamicFlag,
 						knftables.TimeoutFlag,
 					},
-					Timeout: ptr.To(time.Duration(svcInfo.StickyMaxAgeSeconds()) * time.Second),
+					Timeout: new(time.Duration(svcInfo.StickyMaxAgeSeconds()) * time.Second),
 				})
 			}
 		}
@@ -1781,15 +1775,17 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	// now, and record the time that they become stale in staleChains so they can be
 	// deleted later.
 	for chain := range existingChains {
-		if isServiceChainName(chain) {
-			if !activeChains.Has(chain) {
-				tx.Flush(&knftables.Chain{
-					Name: chain,
-				})
-				proxier.staleChains[chain] = start
-			} else {
-				delete(proxier.staleChains, chain)
-			}
+		switch {
+		case proxier.persistentChains.Has(chain):
+			continue
+		case activeChains.Has(chain):
+			// No longer stale if it was before.
+			delete(proxier.staleChains, chain)
+		default:
+			tx.Flush(&knftables.Chain{
+				Name: chain,
+			})
+			proxier.staleChains[chain] = start
 		}
 	}
 
@@ -1802,14 +1798,9 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		}
 	}
 
-	proxier.clusterIPs.cleanupLeftoverKeys(tx)
-	proxier.serviceIPs.cleanupLeftoverKeys(tx)
-	proxier.firewallIPs.cleanupLeftoverKeys(tx)
-	proxier.noEndpointServices.cleanupLeftoverKeys(tx)
-	proxier.noEndpointNodePorts.cleanupLeftoverKeys(tx)
-	proxier.serviceNodePorts.cleanupLeftoverKeys(tx)
-	proxier.hairpinConnections.cleanupLeftoverKeys(tx)
-	proxier.localhostNodePortRejects.cleanupLeftoverKeys(tx)
+	for _, storage := range proxier.cachedElements {
+		storage.cleanupLeftoverKeys(tx)
+	}
 
 	// Sync rules.
 	proxier.logger.V(2).Info("Reloading service nftables data",
