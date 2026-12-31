@@ -17,6 +17,7 @@ limitations under the License.
 package helper
 
 import (
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -477,6 +478,53 @@ func TestHasInvalidLabelValueInNodeSelectorTerms(t *testing.T) {
 			got := HasInvalidLabelValueInNodeSelectorTerms(tc.terms)
 			if got != tc.expect {
 				t.Errorf("exepct %v, got %v", tc.expect, got)
+			}
+		})
+	}
+}
+
+func TestIsExtendedResourceName(t *testing.T) {
+	prefix244 := strings.Repeat("a.", 121) + "aa"
+	prefix245 := strings.Repeat("a.", 122) + "a"
+	prefix253 := strings.Repeat("a.", 126) + "a"
+
+	testCases := []struct {
+		name         string
+		resourceName core.ResourceName
+		want         bool
+	}{
+		{name: "valid extended resource", resourceName: "example.com/foo", want: true},
+		{name: "valid minimal extended resource", resourceName: "a/b", want: true},
+		{name: "valid mixed case name with symbols", resourceName: "sub.example.com/My_Resource-1.0", want: true},
+		{name: "valid max prefix length for quota", resourceName: core.ResourceName(prefix244 + "/gpu"), want: true},
+		{name: "valid max name length", resourceName: core.ResourceName("example.com/" + strings.Repeat("a", 63)), want: true},
+		{name: "valid requests domain without dot", resourceName: "requests/foo", want: true},
+		{name: "valid prefix starting with requests without dot", resourceName: "requestsx.example.com/foo", want: true},
+		{name: "valid name starting with requests.", resourceName: "example.com/requests.foo", want: true},
+		{name: "empty", resourceName: "", want: false},
+		{name: "native unprefixed cpu", resourceName: core.ResourceCPU, want: false},
+		{name: "native hugepages", resourceName: core.ResourceHugePagesPrefix + "2Mi", want: false},
+		{name: "native kubernetes.io prefix", resourceName: "kubernetes.io/foo", want: false},
+		{name: "native subdomain kubernetes.io prefix", resourceName: "subdomain.kubernetes.io/foo", want: false},
+		{name: "contains kubernetes.io/ substring", resourceName: "notkubernetes.io/foo", want: false},
+		{name: "requests prefix", resourceName: "requests.example.com/foo", want: false},
+		{name: "empty prefix", resourceName: "/foo", want: false},
+		{name: "empty name", resourceName: "example.com/", want: false},
+		{name: "multiple slashes", resourceName: "example.com/a/b", want: false},
+		{name: "leading dot in prefix", resourceName: ".example.com/foo", want: false},
+		{name: "trailing dot in prefix", resourceName: "example.com./foo", want: false},
+		{name: "leading dash in prefix", resourceName: "-example.com/foo", want: false},
+		{name: "uppercase in prefix", resourceName: "Example.com/foo", want: false},
+		{name: "leading dash in name", resourceName: "example.com/-foo", want: false},
+		{name: "name exceeds max length", resourceName: core.ResourceName("example.com/" + strings.Repeat("a", 64)), want: false},
+		{name: "prefix exceeds max length for quota by 1", resourceName: core.ResourceName(prefix245 + "/gpu"), want: false},
+		{name: "prefix at dns1123 max exceeds quota max", resourceName: core.ResourceName(prefix253 + "/gpu"), want: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsExtendedResourceName(tc.resourceName); got != tc.want {
+				t.Errorf("IsExtendedResourceName(%q) = %v, want %v", tc.resourceName, got, tc.want)
 			}
 		})
 	}
