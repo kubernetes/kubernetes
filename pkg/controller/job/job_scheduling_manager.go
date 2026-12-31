@@ -169,7 +169,7 @@ func (jm *Controller) ensureWorkloadAndPodGroup(ctx context.Context, job *batch.
 		return nil, nil
 	}
 	template := wl.Spec.PodGroupTemplates[0]
-	pg, err := jm.getOrCreatePodGroup(ctx, job, wl, template.Name, canCreatePodGroup(job, pods), true)
+	pg, err := jm.getOrCreatePodGroup(ctx, job, wl, template.Name, "", canCreatePodGroup(job, pods), true)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +344,9 @@ func (jm *Controller) getPodGroup(namespace, name string) (*schedulingv1beta1.Po
 // Job that selects a template in an external Workload, or deletes it while the
 // Job is suspended. The PodGroup references the Workload named by the
 // workload-name annotation and the template named by the group-template-name
-// annotation, and carries only a controller ownerRef to the Job.
+// annotation, attaches to the parent CompositePodGroup named by
+// parent-compositepodgroup when set, and carries only a controller ownerRef to
+// the Job.
 func (jm *Controller) ensureDelegatedPodGroup(ctx context.Context,
 	job *batch.Job, canCreate bool) (*schedulingv1beta1.PodGroup, error) {
 	logger := klog.FromContext(ctx)
@@ -400,7 +402,8 @@ func (jm *Controller) ensureDelegatedPodGroup(ctx context.Context,
 	}
 
 	// The external Workload is never linked as an owner.
-	updatedPG, err := jm.getOrCreatePodGroup(ctx, job, parentWorkload, template.Name, canCreate, false)
+	parentCompositePodGroup := job.Annotations[apischeduling.ParentCompositePodGroupAnnotation]
+	updatedPG, err := jm.getOrCreatePodGroup(ctx, job, parentWorkload, template.Name, parentCompositePodGroup, canCreate, false)
 	if err != nil {
 		return nil, err
 	}
@@ -552,9 +555,11 @@ func podGroupMatchesTemplate(pg *schedulingv1beta1.PodGroup, workloadName, templ
 // getOrCreatePodGroup returns the Job's PodGroup for the Workload's template
 // templateName, looked up by the deterministic name. An object at that name
 // that does not reference the template blocks the Job. A terminating PodGroup
-// is returned as is and pod creation waits for it to go away.
+// is returned as is and pod creation waits for it to go away. When creating a
+// PodGroup, a non-empty parentCompositePodGroup attaches it to that parent
+// CompositePodGroup (delegated mode only).
 func (jm *Controller) getOrCreatePodGroup(ctx context.Context, job *batch.Job,
-	workload *schedulingv1beta1.Workload, templateName string,
+	workload *schedulingv1beta1.Workload, templateName, parentCompositePodGroup string,
 	canCreate, linkWorkloadOwner bool) (*schedulingv1beta1.PodGroup, error) {
 	// The Job UID keeps sibling Jobs that select the same template on
 	// distinct PodGroups.
@@ -571,7 +576,7 @@ func (jm *Controller) getOrCreatePodGroup(ctx context.Context, job *batch.Job,
 		}
 	}
 	if pg == nil && canCreate {
-		return jm.createPodGroup(ctx, job, workload, templateName, linkWorkloadOwner)
+		return jm.createPodGroup(ctx, job, workload, templateName, parentCompositePodGroup, linkWorkloadOwner)
 	}
 	return pg, nil
 }
@@ -673,15 +678,17 @@ func newBuilderFromExistingWorkload(job *batch.Job, workload *schedulingv1beta1.
 // It always carries a controller ownerRef to the Job. When linkWorkloadOwner is
 // true, it gets a non-controller ownerRef to the Workload. BlockOwnerDeletion is
 // left unset so Workload deletion is never blocked by surviving PodGroups.
+// When parentCompositePodGroup is non-empty, the PodGroup is attached to that
+// parent CompositePodGroup (delegated mode only).
 func (jm *Controller) createPodGroup(ctx context.Context, job *batch.Job, workload *schedulingv1beta1.Workload,
-	templateName string, linkWorkloadOwner bool) (*schedulingv1beta1.PodGroup, error) {
+	templateName, parentCompositePodGroup string, linkWorkloadOwner bool) (*schedulingv1beta1.PodGroup, error) {
 	podGroup, err := newBuilderFromExistingWorkload(job, workload).
 		NewPodGroup(workloadbuilder.GeneratePodGroupName(workload.Name, templateName, job.UID), templateName)
 	if err != nil {
 		return nil, err
 	}
-	if parent := job.Annotations[apischeduling.ParentCompositePodGroupAnnotation]; parent != "" {
-		podGroup.Spec.ParentCompositePodGroupName = &parent
+	if parentCompositePodGroup != "" {
+		podGroup.Spec.ParentCompositePodGroupName = &parentCompositePodGroup
 	}
 	if linkWorkloadOwner {
 		podGroup.OwnerReferences = append(podGroup.OwnerReferences, metav1.OwnerReference{

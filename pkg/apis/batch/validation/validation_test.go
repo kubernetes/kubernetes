@@ -2989,6 +2989,63 @@ func TestValidateJobUpdateStatus(t *testing.T) {
 			},
 			cmpopts: cmp.Options{ignoreErrValueDetail},
 		},
+		"unchanged parent-compositepodgroup annotation": {
+			old: batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "abc",
+					Namespace:       metav1.NamespaceDefault,
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						apischeduling.WorkloadNameAnnotation:            "parent-workload",
+						apischeduling.GroupTemplateNameAnnotation:       "workers",
+						apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+					},
+				},
+			},
+			update: batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "abc",
+					Namespace:       metav1.NamespaceDefault,
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						apischeduling.WorkloadNameAnnotation:            "parent-workload",
+						apischeduling.GroupTemplateNameAnnotation:       "workers",
+						apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+					},
+				},
+				Status: batch.JobStatus{Active: 1},
+			},
+		},
+		"changing parent-compositepodgroup annotation": {
+			old: batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "abc",
+					Namespace:       metav1.NamespaceDefault,
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						apischeduling.WorkloadNameAnnotation:            "parent-workload",
+						apischeduling.GroupTemplateNameAnnotation:       "workers",
+						apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+					},
+				},
+			},
+			update: batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "abc",
+					Namespace:       metav1.NamespaceDefault,
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						apischeduling.WorkloadNameAnnotation:            "parent-workload",
+						apischeduling.GroupTemplateNameAnnotation:       "workers",
+						apischeduling.ParentCompositePodGroupAnnotation: "other-cpg",
+					},
+				},
+			},
+			wantErrs: field.ErrorList{
+				{Type: field.ErrorTypeInvalid, Field: field.NewPath("metadata", "annotations").Key(apischeduling.ParentCompositePodGroupAnnotation).String()},
+			},
+			cmpopts: cmp.Options{ignoreErrValueDetail},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -3555,13 +3612,29 @@ func TestValidateCronJobSchedulingUpdate(t *testing.T) {
 		apischeduling.WorkloadNameAnnotation:      "parent-workload",
 		apischeduling.GroupTemplateNameAnnotation: "workers",
 	}
+	delegationWithParent := func(parent string) map[string]string {
+		return map[string]string{
+			apischeduling.WorkloadNameAnnotation:            "parent-workload",
+			apischeduling.GroupTemplateNameAnnotation:       "workers",
+			apischeduling.ParentCompositePodGroupAnnotation: parent,
+		}
+	}
 	workloadNameOnly := map[string]string{apischeduling.WorkloadNameAnnotation: "parent-workload"}
+	parentCompositeOnly := func(parent string) map[string]string {
+		return map[string]string{apischeduling.ParentCompositePodGroupAnnotation: parent}
+	}
 	basic := func() *batch.JobSchedulingConfiguration {
 		return &batch.JobSchedulingConfiguration{SchedulingPolicy: &schedulingv1.WorkloadPodGroupSchedulingPolicy{Basic: &schedulingv1.WorkloadPodGroupBasicSchedulingPolicy{}}}
 	}
 	gang := func(minCount int32) *batch.JobSchedulingConfiguration {
 		return &batch.JobSchedulingConfiguration{SchedulingPolicy: &schedulingv1.WorkloadPodGroupSchedulingPolicy{Gang: &schedulingv1.WorkloadPodGroupGangSchedulingPolicy{MinCount: new(minCount)}}}
 	}
+	minCountPath := field.NewPath("spec", "jobTemplate", "spec", "scheduling", "schedulingPolicy", "gang", "minCount")
+	schedulingPath := field.NewPath("spec", "jobTemplate", "spec", "scheduling")
+	annotationsPath := field.NewPath("spec", "jobTemplate", "metadata", "annotations")
+	workloadNamePath := annotationsPath.Key(apischeduling.WorkloadNameAnnotation)
+	templateNamePath := annotationsPath.Key(apischeduling.GroupTemplateNameAnnotation)
+	parentCompositePath := annotationsPath.Key(apischeduling.ParentCompositePodGroupAnnotation)
 
 	// The CronJob update path does not enforce scheduling immutability
 	// (each Job from a CronJob gets its own Workload/PodGroup, so the handwritten
@@ -3574,7 +3647,7 @@ func TestValidateCronJobSchedulingUpdate(t *testing.T) {
 		update            *batch.JobSchedulingConfiguration
 		oldAnnotations    map[string]string
 		updateAnnotations map[string]string
-		err               *field.Error
+		errs              field.ErrorList
 	}{
 		"unchanged is valid": {
 			old:    basic(),
@@ -3603,7 +3676,7 @@ func TestValidateCronJobSchedulingUpdate(t *testing.T) {
 		"gang minCount above parallelism is rejected": {
 			old:    gang(4),
 			update: gang(16),
-			err:    field.Invalid(field.NewPath("spec", "jobTemplate", "spec", "scheduling", "schedulingPolicy", "gang", "minCount"), nil, ""),
+			errs:   field.ErrorList{field.Invalid(minCountPath, nil, "")},
 		},
 		"changing jobTemplate delegation annotations is allowed": {
 			oldAnnotations: delegation,
@@ -3621,19 +3694,99 @@ func TestValidateCronJobSchedulingUpdate(t *testing.T) {
 			updateAnnotations: map[string]string{
 				apischeduling.WorkloadNameAnnotation: "other-workload",
 			},
-			err: field.Required(field.NewPath("spec", "jobTemplate", "metadata", "annotations").Key(apischeduling.GroupTemplateNameAnnotation), ""),
+			errs: field.ErrorList{field.Required(templateNamePath, "")},
 		},
 		"adding jobTemplate delegation annotations when scheduling is set is rejected": {
 			old:               basic(),
 			update:            basic(),
 			updateAnnotations: delegation,
-			err:               field.Invalid(field.NewPath("spec", "jobTemplate", "spec", "scheduling"), nil, ""),
+			errs:              field.ErrorList{field.Invalid(schedulingPath, nil, "")},
 		},
 		"jobTemplate scheduling and delegation annotations already present are ratcheted": {
 			old:               basic(),
 			update:            basic(),
 			oldAnnotations:    delegation,
 			updateAnnotations: delegation,
+		},
+		"adding jobTemplate parent-compositepodgroup alongside delegation annotations is allowed": {
+			oldAnnotations:    delegation,
+			updateAnnotations: delegationWithParent("parent-cpg"),
+		},
+		"changing jobTemplate parent-compositepodgroup alongside delegation annotations is allowed": {
+			oldAnnotations:    delegationWithParent("parent-cpg"),
+			updateAnnotations: delegationWithParent("other-cpg"),
+		},
+		"removing jobTemplate parent-compositepodgroup while keeping delegation annotations is allowed": {
+			oldAnnotations:    delegationWithParent("parent-cpg"),
+			updateAnnotations: delegation,
+		},
+		"unchanged standalone jobTemplate parent-compositepodgroup is ratcheted": {
+			oldAnnotations:    parentCompositeOnly("parent-cpg"),
+			updateAnnotations: parentCompositeOnly("parent-cpg"),
+		},
+		"unchanged empty jobTemplate parent-compositepodgroup with delegation annotations is ratcheted": {
+			oldAnnotations:    delegationWithParent(""),
+			updateAnnotations: delegationWithParent(""),
+		},
+		"unchanged empty jobTemplate parent-compositepodgroup alone is ratcheted": {
+			oldAnnotations:    parentCompositeOnly(""),
+			updateAnnotations: parentCompositeOnly(""),
+		},
+		"unchanged jobTemplate scheduling with parent-compositepodgroup is ratcheted": {
+			old:               basic(),
+			update:            basic(),
+			oldAnnotations:    parentCompositeOnly("parent-cpg"),
+			updateAnnotations: parentCompositeOnly("parent-cpg"),
+		},
+		"adding empty jobTemplate parent-compositepodgroup onto valid delegation annotations is rejected": {
+			oldAnnotations:    delegation,
+			updateAnnotations: delegationWithParent(""),
+			errs:              field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"changing standalone jobTemplate parent-compositepodgroup without required annotations is rejected": {
+			oldAnnotations:    parentCompositeOnly("parent-cpg"),
+			updateAnnotations: parentCompositeOnly("other-cpg"),
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"adding jobTemplate parent-compositepodgroup when scheduling is set is rejected": {
+			old:               basic(),
+			update:            basic(),
+			updateAnnotations: parentCompositeOnly("parent-cpg"),
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"adding jobTemplate parent-compositepodgroup when scheduling and delegation annotations are already set is rejected": {
+			old:               basic(),
+			update:            basic(),
+			oldAnnotations:    delegation,
+			updateAnnotations: delegationWithParent("parent-cpg"),
+			errs:              field.ErrorList{field.Invalid(schedulingPath, nil, "")},
+		},
+		"adding jobTemplate scheduling when parent-compositepodgroup is set is rejected": {
+			oldAnnotations:    parentCompositeOnly("parent-cpg"),
+			update:            basic(),
+			updateAnnotations: parentCompositeOnly("parent-cpg"),
+			errs:              field.ErrorList{field.Invalid(schedulingPath, nil, "")},
+		},
+		"removing standalone jobTemplate parent-compositepodgroup is allowed": {
+			oldAnnotations: parentCompositeOnly("parent-cpg"),
+		},
+		"removing empty jobTemplate parent-compositepodgroup from delegation annotations is allowed": {
+			oldAnnotations:    delegationWithParent(""),
+			updateAnnotations: delegation,
+		},
+		"removing empty standalone jobTemplate parent-compositepodgroup is allowed": {
+			oldAnnotations: parentCompositeOnly(""),
+		},
+		"completing standalone jobTemplate parent-compositepodgroup with delegation annotations is allowed": {
+			oldAnnotations:    parentCompositeOnly("parent-cpg"),
+			updateAnnotations: delegationWithParent("parent-cpg"),
 		},
 	}
 	ignoreValueAndDetail := cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")
@@ -3644,11 +3797,7 @@ func TestValidateCronJobSchedulingUpdate(t *testing.T) {
 			update := mkCronJob(tc.update, tc.updateAnnotations)
 			update.ResourceVersion = "2"
 			errs := ValidateCronJobUpdate(&update, &old, corevalidation.PodValidationOptions{})
-			var wantErrs field.ErrorList
-			if tc.err != nil {
-				wantErrs = append(wantErrs, tc.err)
-			}
-			if diff := cmp.Diff(wantErrs, errs, ignoreValueAndDetail); diff != "" {
+			if diff := cmp.Diff(tc.errs, errs, ignoreValueAndDetail); diff != "" {
 				t.Errorf("Unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
@@ -3861,6 +4010,55 @@ func TestValidateJobSchedulingUpdate(t *testing.T) {
 			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
 			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
 		},
+		"adding scheduling when parent-compositepodgroup is set is rejected": {
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			update:            basic(),
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs:              field.ErrorList{field.Invalid(schedulingPath, nil, "")},
+		},
+		"adding parent-compositepodgroup when scheduling is set is rejected": {
+			old:               basic(),
+			update:            basic(),
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Invalid(parentCompositePath, nil, ""),
+			},
+		},
+		"adding parent-compositepodgroup when scheduling and delegation annotations are already set is rejected": {
+			old:            basic(),
+			update:         basic(),
+			oldAnnotations: delegation,
+			updateAnnotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+			},
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Invalid(parentCompositePath, nil, ""),
+			},
+		},
+		"unchanged standalone parent-compositepodgroup is ratcheted": {
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+		},
+		"unchanged empty parent-compositepodgroup with delegation annotations is ratcheted": {
+			oldAnnotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
+			},
+			updateAnnotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
+			},
+		},
+		"unchanged empty parent-compositepodgroup alone is ratcheted": {
+			oldAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+			updateAnnotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+		},
 		"changing an unrelated annotation keeps delegation annotations valid": {
 			oldAnnotations: map[string]string{
 				apischeduling.WorkloadNameAnnotation:      "parent-workload",
@@ -3943,6 +4141,7 @@ func TestValidateJobSchedulingGangMinCount(t *testing.T) {
 	minCountPath := field.NewPath("spec", "scheduling", "schedulingPolicy", "gang", "minCount")
 	workloadNamePath := field.NewPath("metadata", "annotations").Key(apischeduling.WorkloadNameAnnotation)
 	templateNamePath := field.NewPath("metadata", "annotations").Key(apischeduling.GroupTemplateNameAnnotation)
+	parentCompositePath := field.NewPath("metadata", "annotations").Key(apischeduling.ParentCompositePodGroupAnnotation)
 
 	cases := map[string]struct {
 		parallelism     *int32
@@ -4070,6 +4269,60 @@ func TestValidateJobSchedulingGangMinCount(t *testing.T) {
 			},
 			errs: field.ErrorList{field.Required(templateNamePath, "")},
 		},
+		"delegation annotations with parent-compositepodgroup without scheduling are allowed": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+			},
+		},
+		"scheduling with parent-compositepodgroup annotation is rejected": {
+			parallelism: new(int32(4)),
+			sched:       basic,
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"scheduling with all delegation annotations including parent-compositepodgroup is rejected": {
+			parallelism: new(int32(4)),
+			sched:       basic,
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+			},
+			errs: field.ErrorList{field.Invalid(schedulingPath, nil, "")},
+		},
+		"parent-compositepodgroup annotation alone is rejected": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"empty parent-compositepodgroup annotation with delegation annotations is rejected": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
+			},
+			errs: field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"empty parent-compositepodgroup annotation alone is rejected": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+				field.Invalid(parentCompositePath, nil, ""),
+			},
+		},
 	}
 	ignoreValueAndDetail := cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")
 	for name, tc := range cases {
@@ -4109,6 +4362,9 @@ func TestValidateCronJobCreateGangMinCount(t *testing.T) {
 	minCountPath := field.NewPath("spec", "jobTemplate", "spec", "scheduling", "schedulingPolicy", "gang", "minCount")
 	schedulingPath := field.NewPath("spec", "jobTemplate", "spec", "scheduling")
 	annotationsPath := field.NewPath("spec", "jobTemplate", "metadata", "annotations")
+	workloadNamePath := annotationsPath.Key(apischeduling.WorkloadNameAnnotation)
+	templateNamePath := annotationsPath.Key(apischeduling.GroupTemplateNameAnnotation)
+	parentCompositePath := annotationsPath.Key(apischeduling.ParentCompositePodGroupAnnotation)
 
 	cases := map[string]struct {
 		parallelism *int32
@@ -4135,7 +4391,7 @@ func TestValidateCronJobCreateGangMinCount(t *testing.T) {
 			annotations: map[string]string{apischeduling.GroupTemplateNameAnnotation: "workers"},
 			errs: field.ErrorList{
 				field.Invalid(schedulingPath, nil, ""),
-				field.Required(annotationsPath.Key(apischeduling.WorkloadNameAnnotation), ""),
+				field.Required(workloadNamePath, ""),
 			},
 		},
 		"jobTemplate delegation annotations without scheduling are allowed": {
@@ -4148,7 +4404,7 @@ func TestValidateCronJobCreateGangMinCount(t *testing.T) {
 		"jobTemplate workload-name annotation alone is rejected": {
 			parallelism: new(int32(4)),
 			annotations: map[string]string{apischeduling.WorkloadNameAnnotation: "parent-workload"},
-			errs:        field.ErrorList{field.Required(annotationsPath.Key(apischeduling.GroupTemplateNameAnnotation), "")},
+			errs:        field.ErrorList{field.Required(templateNamePath, "")},
 		},
 		"jobTemplate empty group-template-name annotation is rejected": {
 			parallelism: new(int32(4)),
@@ -4156,7 +4412,61 @@ func TestValidateCronJobCreateGangMinCount(t *testing.T) {
 				apischeduling.WorkloadNameAnnotation:      "parent-workload",
 				apischeduling.GroupTemplateNameAnnotation: "",
 			},
-			errs: field.ErrorList{field.Required(annotationsPath.Key(apischeduling.GroupTemplateNameAnnotation), "")},
+			errs: field.ErrorList{field.Required(templateNamePath, "")},
+		},
+		"jobTemplate delegation annotations with parent-compositepodgroup without scheduling are allowed": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+			},
+		},
+		"scheduling with jobTemplate parent-compositepodgroup annotation is rejected": {
+			parallelism: new(int32(4)),
+			sched:       gang(2),
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Invalid(schedulingPath, nil, ""),
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"scheduling with all jobTemplate delegation annotations including parent-compositepodgroup is rejected": {
+			parallelism: new(int32(4)),
+			sched:       gang(2),
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg",
+			},
+			errs: field.ErrorList{field.Invalid(schedulingPath, nil, "")},
+		},
+		"jobTemplate parent-compositepodgroup annotation alone is rejected": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+			},
+		},
+		"jobTemplate empty parent-compositepodgroup annotation with delegation annotations is rejected": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{
+				apischeduling.WorkloadNameAnnotation:            "parent-workload",
+				apischeduling.GroupTemplateNameAnnotation:       "workers",
+				apischeduling.ParentCompositePodGroupAnnotation: "",
+			},
+			errs: field.ErrorList{field.Invalid(parentCompositePath, nil, "")},
+		},
+		"jobTemplate empty parent-compositepodgroup annotation alone is rejected": {
+			parallelism: new(int32(4)),
+			annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+			errs: field.ErrorList{
+				field.Required(workloadNamePath, ""),
+				field.Required(templateNamePath, ""),
+				field.Invalid(parentCompositePath, nil, ""),
+			},
 		},
 	}
 	ignoreValueAndDetail := cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")

@@ -47,7 +47,6 @@ import (
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/job/metrics"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/utils/ptr"
 )
 
 // newGangSchedulingJob creates a Job that opts into gang scheduling via
@@ -269,6 +268,40 @@ func TestShouldManageWorkloadForJob(t *testing.T) {
 				Spec: batch.JobSpec{Parallelism: new(int32(4))},
 			},
 			wantMode: managePodGroupOnly,
+		},
+		"standalone Job with only parent-compositepodgroup stays root-managed": {
+			workloadWithJob: true,
+			job: &batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+				},
+				Spec: batch.JobSpec{Parallelism: new(int32(4))},
+			},
+			wantMode: manageBoth,
+		},
+		"Job with spec.scheduling and only parent-compositepodgroup stays root-managed": {
+			workloadWithJob: true,
+			job: &batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+				},
+				Spec: batch.JobSpec{
+					Parallelism: new(int32(4)),
+					Scheduling:  &batch.JobSchedulingConfiguration{},
+				},
+			},
+			wantMode: manageBoth,
+		},
+		"parent-owned Job with only parent-compositepodgroup -> not managed": {
+			workloadWithJob: true,
+			job: &batch.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					OwnerReferences: parentWorkloadOwner,
+					Annotations:     map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
+				},
+				Spec: batch.JobSpec{Parallelism: new(int32(4))},
+			},
+			wantMode: manageNone,
 		},
 	}
 
@@ -696,7 +729,7 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 			}(),
 			wantWorkload: new(false),
 		},
-		"root Job attaches its PodGroup to the parent CompositePodGroup": {
+		"root Job ignores parent-compositepodgroup annotation": {
 			job: func() *batch.Job {
 				j := baseJob.DeepCopy()
 				j.Annotations = map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"}
@@ -704,7 +737,7 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 			}(),
 			wantPodGroup:                true,
 			wantPodGroupName:            podGroupName,
-			wantParentCompositePodGroup: "parent-cpg",
+			wantParentCompositePodGroup: "",
 		},
 		"delegated Job attaches its PodGroup to the parent CompositePodGroup": {
 			job: func() *batch.Job {
@@ -716,6 +749,17 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 			wantPodGroup:                true,
 			wantPodGroupName:            delegatedPodGroupName,
 			wantParentCompositePodGroup: "parent-cpg",
+		},
+		"delegated Job omits empty parent-compositepodgroup annotation": {
+			job: func() *batch.Job {
+				j := delegatedJob.DeepCopy()
+				j.Annotations[apischeduling.ParentCompositePodGroupAnnotation] = ""
+				return j
+			}(),
+			existingWorkloads:           []*schedulingv1beta1.Workload{makeParentWorkload(4)},
+			wantPodGroup:                true,
+			wantPodGroupName:            delegatedPodGroupName,
+			wantParentCompositePodGroup: "",
 		},
 		"creates both Workload and PodGroup when no pods exist": {
 			job:              baseJob,
@@ -1412,8 +1456,12 @@ func TestEnsureWorkloadAndPodGroup(t *testing.T) {
 				if ref := metav1.GetControllerOf(pg); tc.wantUnownedPodGroup && ref != nil {
 					t.Errorf("PodGroup %q gained a controller ownerRef: %+v", pg.Name, ref)
 				}
-				if got := ptr.Deref(pg.Spec.ParentCompositePodGroupName, ""); got != tc.wantParentCompositePodGroup {
-					t.Errorf("PodGroup parentCompositePodGroupName = %q, want %q", got, tc.wantParentCompositePodGroup)
+				if tc.wantParentCompositePodGroup == "" {
+					if pg.Spec.ParentCompositePodGroupName != nil {
+						t.Errorf("PodGroup parentCompositePodGroupName = %q, want nil", *pg.Spec.ParentCompositePodGroupName)
+					}
+				} else if pg.Spec.ParentCompositePodGroupName == nil || *pg.Spec.ParentCompositePodGroupName != tc.wantParentCompositePodGroup {
+					t.Errorf("PodGroup parentCompositePodGroupName = %v, want %q", pg.Spec.ParentCompositePodGroupName, tc.wantParentCompositePodGroup)
 				}
 			} else if pg != nil {
 				t.Errorf("expected nil PodGroup, got %v", pg)
@@ -1523,14 +1571,22 @@ func TestCreatePodGroup(t *testing.T) {
 	templateName := podGroupTemplateName(job)
 
 	testCases := map[string]struct {
-		workloadName      string
-		linkWorkloadOwner bool
-		parentComposite   string
-		wantOwnerRefs     int
+		workloadName        string
+		linkWorkloadOwner   bool
+		jobAnnotations      map[string]string
+		parentComposite     string
+		wantParentComposite string
+		wantOwnerRefs       int
 	}{
 		"root Job links the Workload as a non-controller owner": {
 			workloadName:      "root-workload",
 			linkWorkloadOwner: true,
+			wantOwnerRefs:     2,
+		},
+		"root Job ignores parent-compositepodgroup annotation": {
+			workloadName:      "root-workload-with-parent-annotation",
+			linkWorkloadOwner: true,
+			jobAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: "parent-cpg"},
 			wantOwnerRefs:     2,
 		},
 		"delegated Job does not link the parent-owned Workload": {
@@ -1538,10 +1594,18 @@ func TestCreatePodGroup(t *testing.T) {
 			linkWorkloadOwner: false,
 			wantOwnerRefs:     1,
 		},
-		"parent-compositepodgroup annotation is copied onto the PodGroup": {
-			workloadName:      "composite-workload",
+		"delegated Job attaches PodGroup to parent CompositePodGroup": {
+			workloadName:        "composite-workload",
+			linkWorkloadOwner:   false,
+			parentComposite:     "parent-cpg",
+			wantParentComposite: "parent-cpg",
+			wantOwnerRefs:       1,
+		},
+		"delegated Job omits empty parent-compositepodgroup": {
+			workloadName:      "composite-workload-empty-parent",
 			linkWorkloadOwner: false,
-			parentComposite:   "parent-cpg",
+			jobAnnotations:    map[string]string{apischeduling.ParentCompositePodGroupAnnotation: ""},
+			parentComposite:   "",
 			wantOwnerRefs:     1,
 		},
 	}
@@ -1569,10 +1633,8 @@ func TestCreatePodGroup(t *testing.T) {
 			}
 
 			job := job.DeepCopy()
-			if tc.parentComposite != "" {
-				job.Annotations = map[string]string{apischeduling.ParentCompositePodGroupAnnotation: tc.parentComposite}
-			}
-			pg, err := jm.createPodGroup(ctx, job, workload, templateName, tc.linkWorkloadOwner)
+			job.Annotations = tc.jobAnnotations
+			pg, err := jm.createPodGroup(ctx, job, workload, templateName, tc.parentComposite, tc.linkWorkloadOwner)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -1586,8 +1648,8 @@ func TestCreatePodGroup(t *testing.T) {
 			}
 
 			var parentName *string
-			if tc.parentComposite != "" {
-				parentName = &tc.parentComposite
+			if tc.wantParentComposite != "" {
+				parentName = &tc.wantParentComposite
 			}
 			wantSpec := schedulingv1beta1.PodGroupSpec{
 				ParentCompositePodGroupName: parentName,
