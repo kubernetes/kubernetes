@@ -407,10 +407,22 @@ type KubeletConfiguration struct {
 	// If the lease expires, the node can be considered unhealthy.
 	// The lease is currently renewed every 10s, per KEP-0009. In the future, the lease renewal
 	// interval may be set based on the lease duration.
-	// The field value must be greater than 0.
+	// This value also bounds the timeout of the Kubelet's heartbeat client (used for node status
+	// updates and Lease renewal), so it still applies when enableNodeLease is false.
+	// The field value must be greater than 0. If unset or 0, it defaults to 40; negative values
+	// are rejected. Zero or negative values do not disable the node Lease; set enableNodeLease
+	// to false instead (requires the ExternalNodeLivenessDetection feature gate).
 	// Default: 40
 	// +optional
 	NodeLeaseDurationSeconds int32 `json:"nodeLeaseDurationSeconds,omitempty"`
+	// enableNodeLease controls whether the Kubelet creates and periodically renews
+	// its Node Lease in the kube-node-lease namespace.
+	// Setting this field to false requires the ExternalNodeLivenessDetection feature gate
+	// to be enabled.
+	// Default: true
+	// +featureGate=ExternalNodeLivenessDetection
+	// +optional
+	EnableNodeLease *bool `json:"enableNodeLease,omitempty"`
 	// imageMinimumGCAge is the minimum age for an unused image before it is
 	// garbage collected.
 	// The field value must be greater than 0.

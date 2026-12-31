@@ -271,8 +271,18 @@ type KubeletConfiguration struct {
 	// ignore this frequency and post node status immediately if any change
 	// is detected.
 	NodeStatusReportFrequency metav1.Duration
-	// nodeLeaseDurationSeconds is the duration the Kubelet will set on its corresponding Lease.
+	// nodeLeaseDurationSeconds is the duration the Kubelet will set on its corresponding Lease,
+	// when the node Lease is enabled (see enableNodeLease). It also bounds the timeout of the
+	// Kubelet's heartbeat client, which is used for node status updates as well as Lease renewal,
+	// so it applies even when enableNodeLease is false.
+	// The field value must be greater than 0: 0 means unset and is defaulted to 40, and negative
+	// values are rejected by validation. Neither disables the node Lease; use enableNodeLease instead.
 	NodeLeaseDurationSeconds int32
+	// enableNodeLease controls whether the Kubelet creates and periodically renews
+	// its Node Lease in the kube-node-lease namespace.
+	// +featureGate=ExternalNodeLivenessDetection
+	// +optional
+	EnableNodeLease bool
 	// ImageMinimumGCAge is the minimum age for an unused image before it is
 	// garbage collected.
 	// The field value must be greater than 0.
