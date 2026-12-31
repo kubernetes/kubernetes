@@ -337,6 +337,215 @@ func TestSyncPodIgnoresNotFound(t *testing.T) {
 	verifyActions(t, syncer, []core.Action{getAction()})
 }
 
+func TestSyncPodNotFoundDoesNotFlood(t *testing.T) {
+	t.Run("orphaned pod absent from podManager stops 404 GETs even on forced DeletionTimestamp retries", func(t *testing.T) {
+		logger, ctx := ktesting.NewTestContext(t)
+		now := metav1.Now()
+		pod := getTestPod()
+		pod.DeletionTimestamp = &now
+		otherPod := getTestPod()
+		otherPod.UID = "other-uid"
+		otherPod.Name = "other-foo"
+
+		client := fake.NewSimpleClientset(otherPod)
+		notFoundGets := 0
+		client.PrependReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+			if action.(core.GetAction).GetName() == pod.Name {
+				notFoundGets++
+				return true, nil, errors.NewNotFound(api.Resource("pods"), pod.Name)
+			}
+			return false, nil, nil
+		})
+		syncer := newTestManager(client)
+		syncer.podManager.(mutablePodManager).UpdatePod(pod)
+		syncer.podManager.(mutablePodManager).AddPod(otherPod)
+
+		// While the pod is still in podManager (watch lag), NotFound records the version
+		// so unrelated pod syncs do not cause repeated 404 GETs.
+		syncer.SetPodStatus(logger, pod, v1.PodStatus{Message: "v1"})
+		verifyActions(t, syncer, []core.Action{getAction()})
+		assert.Equal(t, 1, notFoundGets)
+		assert.Equal(t, uint64(1), syncer.apiStatusVersions[kubetypes.MirrorPodUID(pod.UID)])
+
+		syncer.SetPodStatus(logger, otherPod, v1.PodStatus{Message: "other-v1"})
+		verifyActions(t, syncer, []core.Action{getAction(), patchAction()})
+		assert.Equal(t, 1, notFoundGets)
+		otherStatus, ok := syncer.GetPodStatus(otherPod.UID)
+		require.True(t, ok)
+		otherPod.Status = otherStatus
+		syncer.podManager.(mutablePodManager).UpdatePod(otherPod)
+
+		// Once removed from podManager (after API deletion while local termination keeps retrying
+		// on a degraded node), repeated SetPodStatus calls with DeletionTimestamp set bump version
+		// via forceUpdate but must not issue any API GETs.
+		syncer.podManager.(mutablePodManager).RemovePod(pod)
+		for range 3 {
+			syncer.SetPodStatus(logger, pod, v1.PodStatus{Message: "v1"})
+			verifyActions(t, syncer, []core.Action{})
+		}
+		assert.Equal(t, 0, syncer.syncBatch(ctx, false))
+		assert.Equal(t, 0, syncer.syncBatch(ctx, true))
+		verifyActions(t, syncer, []core.Action{})
+		assert.Equal(t, 1, notFoundGets)
+
+		// Even if RemoveOrphanedStatuses clears podStatuses and a retrying pod worker re-inserts
+		// status at version 1, local GetPodStatus stays updated while API sync issues 0 GETs.
+		syncer.RemoveOrphanedStatuses(logger, map[types.UID]bool{otherPod.UID: true})
+		syncer.SetPodStatus(logger, pod, v1.PodStatus{Message: "v2"})
+		cachedStatus, ok := syncer.GetPodStatus(pod.UID)
+		require.True(t, ok)
+		assert.Equal(t, "v2", cachedStatus.Message)
+		verifyActions(t, syncer, []core.Action{})
+		assert.Equal(t, 0, syncer.syncBatch(ctx, true))
+		verifyActions(t, syncer, []core.Action{})
+		assert.Equal(t, 1, notFoundGets)
+
+		// Once RemoveOrphanedStatuses clears podStatuses and no further updates arrive,
+		// periodic sync cleans up apiStatusVersions too.
+		syncer.RemoveOrphanedStatuses(logger, map[types.UID]bool{otherPod.UID: true})
+		assert.Equal(t, 0, syncer.syncBatch(ctx, true))
+		assert.NotContains(t, syncer.apiStatusVersions, kubetypes.MirrorPodUID(pod.UID))
+		assert.Contains(t, syncer.apiStatusVersions, kubetypes.MirrorPodUID(otherPod.UID))
+	})
+
+	t.Run("static pod records mirror pod UID on NotFound and keeps syncing live mirror pod", func(t *testing.T) {
+		logger, ctx := ktesting.NewTestContext(t)
+		staticPod := getTestPod()
+		staticPod.UID = "static-uid"
+		staticPod.Name = "static-foo"
+		staticPod.Annotations = map[string]string{kubetypes.ConfigSourceAnnotationKey: "file"}
+
+		mirrorPod1 := getTestPod()
+		mirrorPod1.UID = "mirror-uid-1"
+		mirrorPod1.Name = staticPod.Name
+		mirrorPod1.Annotations = map[string]string{
+			kubetypes.ConfigSourceAnnotationKey: "api",
+			kubetypes.ConfigMirrorAnnotationKey: "mirror",
+		}
+
+		mirrorPod2 := mirrorPod1.DeepCopy()
+		mirrorPod2.UID = "mirror-uid-2"
+
+		client := fake.NewSimpleClientset(mirrorPod2)
+		returnNotFound := true
+		client.PrependReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+			if returnNotFound {
+				return true, nil, errors.NewNotFound(api.Resource("pods"), staticPod.Name)
+			}
+			return false, nil, nil
+		})
+
+		syncer := newTestManager(client)
+		syncer.podManager.(mutablePodManager).AddPod(staticPod)
+		syncer.podManager.(mutablePodManager).AddPod(mirrorPod1)
+
+		syncer.SetPodStatus(logger, staticPod, v1.PodStatus{Message: "v1"})
+		verifyActions(t, syncer, []core.Action{getAction()})
+		assert.Equal(t, uint64(1), syncer.apiStatusVersions[kubetypes.MirrorPodUID(mirrorPod1.UID)])
+		assert.NotContains(t, syncer.apiStatusVersions, kubetypes.MirrorPodUID(staticPod.UID))
+
+		// Mirror pod UID was marked synced, so non-periodic syncs do not repeat 404 GETs.
+		assert.Equal(t, 0, syncer.syncBatch(ctx, false))
+		verifyActions(t, syncer, []core.Action{})
+
+		// Once a replacement mirror pod with a new UID appears, its status syncs immediately.
+		returnNotFound = false
+		syncer.podManager.(mutablePodManager).RemovePod(mirrorPod1)
+		syncer.podManager.(mutablePodManager).AddPod(mirrorPod2)
+		assert.Equal(t, 1, syncer.syncBatch(ctx, false))
+		verifyActions(t, syncer, []core.Action{getAction(), patchAction()})
+
+		// Periodic sync cleans up the stale mirrorPod1 entry while keeping mirrorPod2.
+		syncedStatus, ok := syncer.GetPodStatus(staticPod.UID)
+		require.True(t, ok)
+		mirrorPod2.Status = syncedStatus
+		syncer.podManager.(mutablePodManager).UpdatePod(mirrorPod2)
+		assert.Equal(t, 0, syncer.syncBatch(ctx, true))
+		assert.NotContains(t, syncer.apiStatusVersions, kubetypes.MirrorPodUID(mirrorPod1.UID))
+		assert.Equal(t, uint64(1), syncer.apiStatusVersions[kubetypes.MirrorPodUID(mirrorPod2.UID)])
+
+		// Removing the static pod while its mirror pod is still present (static pod terminating)
+		// must continue syncing status updates to the live mirror pod.
+		syncer.podManager.(mutablePodManager).RemovePod(staticPod)
+		syncer.SetPodStatus(logger, staticPod, v1.PodStatus{Message: "v2"})
+		verifyActions(t, syncer, []core.Action{getAction(), patchAction()})
+		assert.Equal(t, uint64(2), syncer.apiStatusVersions[kubetypes.MirrorPodUID(mirrorPod2.UID)])
+
+		// Once the mirror pod is also removed from podManager, further updates stop issuing API GETs.
+		syncer.podManager.(mutablePodManager).RemovePod(mirrorPod2)
+		syncer.SetPodStatus(logger, staticPod, v1.PodStatus{Message: "v3"})
+		verifyActions(t, syncer, []core.Action{})
+		assert.Equal(t, 0, syncer.syncBatch(ctx, true))
+		verifyActions(t, syncer, []core.Action{})
+	})
+
+	t.Run("pod still in podManager reconciles on periodic sync after transient NotFound", func(t *testing.T) {
+		logger, ctx := ktesting.NewTestContext(t)
+		pod := getTestPod()
+		client := fake.NewSimpleClientset(pod)
+		returnNotFound := true
+		client.PrependReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+			if returnNotFound {
+				return true, nil, errors.NewNotFound(api.Resource("pods"), pod.Name)
+			}
+			return false, nil, nil
+		})
+
+		syncer := newTestManager(client)
+		syncer.SetPodStatus(logger, pod, v1.PodStatus{Message: "v1"})
+		verifyActions(t, syncer, []core.Action{getAction()})
+
+		// Non-periodic sync does not flood while version is unchanged.
+		assert.Equal(t, 0, syncer.syncBatch(ctx, false))
+		verifyActions(t, syncer, []core.Action{})
+
+		// If NotFound persists on periodic sync, needsReconcile retries once and
+		// re-records the version so non-periodic syncs still do not flood.
+		assert.Equal(t, 1, syncer.syncBatch(ctx, true))
+		verifyActions(t, syncer, []core.Action{getAction()})
+		assert.Equal(t, 0, syncer.syncBatch(ctx, false))
+		verifyActions(t, syncer, []core.Action{})
+
+		// Once the pod is reachable again, periodic sync reconciles the mismatched status.
+		returnNotFound = false
+		assert.Equal(t, 1, syncer.syncBatch(ctx, true))
+		verifyActions(t, syncer, []core.Action{getAction(), patchAction()})
+	})
+
+	t.Run("clears apiStatusVersions when recreated pod UID mismatches after NotFound", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
+		oldPod := getTestPod()
+		oldPod.UID = "old-uid"
+		recreatedPod := getTestPod()
+		recreatedPod.UID = "new-uid"
+
+		client := fake.NewSimpleClientset(recreatedPod)
+		returnNotFound := true
+		client.PrependReactor("get", "pods", func(action core.Action) (bool, runtime.Object, error) {
+			if returnNotFound {
+				return true, nil, errors.NewNotFound(api.Resource("pods"), oldPod.Name)
+			}
+			return false, nil, nil
+		})
+
+		syncer := newTestManager(client)
+		syncer.podManager.(mutablePodManager).AddPod(oldPod)
+
+		syncer.SetPodStatus(logger, oldPod, v1.PodStatus{Message: "v1"})
+		verifyActions(t, syncer, []core.Action{getAction()})
+		assert.Equal(t, uint64(1), syncer.apiStatusVersions[kubetypes.MirrorPodUID(oldPod.UID)])
+
+		// Pod is recreated with a different UID on the apiserver; the next status update
+		// detects the mismatch and clears both podStatuses and apiStatusVersions for oldPod.
+		returnNotFound = false
+		syncer.SetPodStatus(logger, oldPod, v1.PodStatus{Message: "v2"})
+		verifyActions(t, syncer, []core.Action{getAction()})
+		_, ok := syncer.GetPodStatus(oldPod.UID)
+		assert.False(t, ok)
+		assert.NotContains(t, syncer.apiStatusVersions, kubetypes.MirrorPodUID(oldPod.UID))
+	})
+}
+
 func TestSyncPod(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 	syncer := newTestManager(&fake.Clientset{})
@@ -2384,6 +2593,9 @@ func TestDeletePodFinished(t *testing.T) {
 	m.TerminatePod(logger, pod)
 	t.Logf("Expect to see a delete action as the pod is finished (TerminatePod called)")
 	verifyActions(t, m, []core.Action{getAction(), patchAction(), deleteAction()})
+	_, ok := m.GetPodStatus(pod.UID)
+	assert.False(t, ok)
+	assert.NotContains(t, m.apiStatusVersions, kubetypes.MirrorPodUID(pod.UID))
 }
 
 func TestDoNotDeleteMirrorPods(t *testing.T) {

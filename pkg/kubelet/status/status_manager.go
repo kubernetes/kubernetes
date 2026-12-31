@@ -76,7 +76,8 @@ type manager struct {
 	podResizeConditions map[types.UID]podResizeConditions
 	podStatusesLock     sync.RWMutex
 	podStatusChannel    chan struct{}
-	// Map from (mirror) pod UID to latest status version successfully sent to the API server.
+	// Map from (mirror) pod UID to latest status version synced with the API server
+	// (including versions observed as NotFound).
 	// apiStatusVersions must only be accessed from the sync thread.
 	apiStatusVersions map[kubetypes.MirrorPodUID]uint64
 	podDeletionSafety PodDeletionSafetyProvider
@@ -1351,6 +1352,16 @@ func (m *manager) syncBatch(ctx context.Context, all bool) int {
 					continue
 				}
 				uidOfStatus = mirrorUID
+			} else if pod, ok := m.podManager.GetPodByUID(uid); !ok {
+				logger.V(5).Info("Pod does not exist in pod manager; skipping status sync",
+					"podUID", uid,
+					"pod", klog.KRef(status.podNamespace, status.podName))
+				continue
+			} else if kubetypes.IsStaticPod(pod) {
+				logger.V(5).Info("Static pod does not have a corresponding mirror pod; skipping",
+					"podUID", uid,
+					"pod", klog.KRef(status.podNamespace, status.podName))
+				continue
 			}
 
 			// if a new status update has been delivered, trigger an update, otherwise the
@@ -1381,14 +1392,14 @@ func (m *manager) syncBatch(ctx context.Context, all bool) int {
 
 	for _, update := range updatedStatuses {
 		logger.V(5).Info("Sync pod status", "podUID", update.podUID, "statusUID", update.statusUID, "version", update.status.version)
-		m.syncPod(ctx, update.podUID, update.status)
+		m.syncPod(ctx, update.podUID, update.statusUID, update.status)
 	}
 
 	return len(updatedStatuses)
 }
 
 // syncPod syncs the given status with the API server. The caller must not hold the status lock.
-func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPodStatus) {
+func (m *manager) syncPod(ctx context.Context, uid types.UID, statusUID kubetypes.MirrorPodUID, status versionedPodStatus) {
 	logger := klog.FromContext(ctx)
 	// TODO: make me easier to express from client code
 	pod, err := m.kubeClient.CoreV1().Pods(status.podNamespace).Get(ctx, status.podName, metav1.GetOptions{})
@@ -1398,6 +1409,12 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 			"pod", klog.KRef(status.podNamespace, status.podName))
 		// If the Pod is deleted the status will be cleared in
 		// RemoveOrphanedStatuses, so we just ignore the update here.
+		// Record this version so subsequent non-periodic sync cycles do not
+		// keep issuing 404 GETs while the pod is still present in podManager
+		// (e.g., during watch lag or before mirror pod removal). A newer
+		// status version still retries, and periodic sync continues to
+		// reconcile while the pod remains in podManager.
+		m.apiStatusVersions[statusUID] = status.version
 		return
 	}
 	if err != nil {
@@ -1415,6 +1432,7 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 			"oldPodUID", uid,
 			"podUID", translatedUID)
 		m.deletePodStatus(uid)
+		delete(m.apiStatusVersions, statusUID)
 		return
 	}
 
@@ -1462,6 +1480,7 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 		}
 		logger.V(3).Info("Pod fully terminated and removed from etcd", "pod", klog.KObj(pod))
 		m.deletePodStatus(uid)
+		delete(m.apiStatusVersions, kubetypes.MirrorPodUID(pod.UID))
 	}
 }
 
