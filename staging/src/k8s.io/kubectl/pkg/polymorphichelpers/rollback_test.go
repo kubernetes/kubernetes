@@ -18,12 +18,17 @@ package polymorphichelpers
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	appsv1 "k8s.io/api/apps/v1"
+	appsv1beta1 "k8s.io/api/apps/v1beta1"
+	appsv1beta2 "k8s.io/api/apps/v1beta2"
 	corev1 "k8s.io/api/core/v1"
+	extensionsv1beta1 "k8s.io/api/extensions/v1beta1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -393,6 +398,307 @@ func TestRollbackRevisionData(t *testing.T) {
 			}
 			if diff := cmp.Diff(wantPatches, patches); diff != "" {
 				t.Errorf("unexpected patches (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestRollbackRecordedVersion verifies that rollout undo restores a revision
+// through the API version recorded in its controller owner reference, falls
+// back to apps/v1 when that version is no longer served, and reports
+// unsupported versions clearly.
+func TestRollbackRecordedVersion(t *testing.T) {
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
+	newWorkload := func(kind string) runtime.Object {
+		if kind == "DaemonSet" {
+			return &appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "ds-uid"},
+				Spec:       appsv1.DaemonSetSpec{Selector: selector, Template: podTemplate("v2")},
+			}
+		}
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "sts-uid"},
+			Spec:       appsv1.StatefulSetSpec{Selector: selector, Template: podTemplate("v2")},
+		}
+	}
+	// newLegacyObject returns the workload as stored at a legacy API version.
+	newLegacyObject := func(kind, version string, uid types.UID) runtime.Object {
+		objectMeta := metav1.ObjectMeta{Name: "web", Namespace: "default", UID: uid}
+		switch kind + "/" + version {
+		case "DaemonSet/apps/v1beta2":
+			return &appsv1beta2.DaemonSet{ObjectMeta: objectMeta, Spec: appsv1beta2.DaemonSetSpec{Template: podTemplate("v2")}}
+		case "DaemonSet/extensions/v1beta1":
+			return &extensionsv1beta1.DaemonSet{ObjectMeta: objectMeta, Spec: extensionsv1beta1.DaemonSetSpec{Template: podTemplate("v2")}}
+		case "StatefulSet/apps/v1beta1":
+			return &appsv1beta1.StatefulSet{ObjectMeta: objectMeta, Spec: appsv1beta1.StatefulSetSpec{Template: podTemplate("v2")}}
+		case "StatefulSet/apps/v1beta2":
+			return &appsv1beta2.StatefulSet{ObjectMeta: objectMeta, Spec: appsv1beta2.StatefulSetSpec{Template: podTemplate("v2")}}
+		default:
+			return nil
+		}
+	}
+	v1Template := podTemplate("v1")
+	printedV1Template, err := printPodTemplate(&v1Template)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		kind string
+		// recordedVersion and recordedKind are the owner reference of the
+		// selected revision; they default to apps/v1 and kind.
+		recordedVersion string
+		recordedKind    string
+		// served makes fake discovery serve the recorded version's resource.
+		served bool
+		// legacyUID registers the workload at the recorded version with this
+		// UID; empty means the recorded endpoint has no object.
+		legacyUID    string
+		discoveryErr error
+		legacyGetErr error
+		dryRun       cmdutil.DryRunStrategy
+		want         string
+		wantErr      string
+		// wantPatches and wantGets list the resources (group/version,
+		// resource) that receive a PATCH or a GET, in order.
+		wantPatches []string
+		wantGets    []string
+	}{
+		{
+			name:        "DaemonSet apps/v1",
+			kind:        "DaemonSet",
+			want:        rollbackSuccess,
+			wantPatches: []string{"apps/v1, Resource=daemonsets"},
+			wantGets:    []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:        "StatefulSet apps/v1",
+			kind:        "StatefulSet",
+			want:        rollbackSuccess,
+			wantPatches: []string{"apps/v1, Resource=statefulsets"},
+			wantGets:    []string{"apps/v1, Resource=statefulsets"},
+		},
+		{
+			name:            "DaemonSet apps/v1beta2 served",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1beta2",
+			served:          true,
+			legacyUID:       "ds-uid",
+			want:            rollbackSuccess,
+			wantPatches:     []string{"apps/v1beta2, Resource=daemonsets"},
+			wantGets:        []string{"apps/v1, Resource=daemonsets", "apps/v1beta2, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet apps/v1beta2 not served falls back to apps/v1",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1beta2",
+			want:            rollbackSuccess,
+			wantPatches:     []string{"apps/v1, Resource=daemonsets"},
+			wantGets:        []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet extensions/v1beta1 served",
+			kind:            "DaemonSet",
+			recordedVersion: "extensions/v1beta1",
+			served:          true,
+			legacyUID:       "ds-uid",
+			want:            rollbackSuccess,
+			wantPatches:     []string{"extensions/v1beta1, Resource=daemonsets"},
+			wantGets:        []string{"apps/v1, Resource=daemonsets", "extensions/v1beta1, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet extensions/v1beta1 not served falls back to apps/v1",
+			kind:            "DaemonSet",
+			recordedVersion: "extensions/v1beta1",
+			want:            rollbackSuccess,
+			wantPatches:     []string{"apps/v1, Resource=daemonsets"},
+			wantGets:        []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "StatefulSet apps/v1beta1 served",
+			kind:            "StatefulSet",
+			recordedVersion: "apps/v1beta1",
+			served:          true,
+			legacyUID:       "sts-uid",
+			want:            rollbackSuccess,
+			wantPatches:     []string{"apps/v1beta1, Resource=statefulsets"},
+			wantGets:        []string{"apps/v1, Resource=statefulsets", "apps/v1beta1, Resource=statefulsets"},
+		},
+		{
+			name:            "StatefulSet apps/v1beta2 not served falls back to apps/v1",
+			kind:            "StatefulSet",
+			recordedVersion: "apps/v1beta2",
+			want:            rollbackSuccess,
+			wantPatches:     []string{"apps/v1, Resource=statefulsets"},
+			wantGets:        []string{"apps/v1, Resource=statefulsets"},
+		},
+		{
+			name:            "DaemonSet unsupported version",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v9",
+			wantErr:         `recorded for DaemonSet API version "apps/v9"`,
+			wantGets:        []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "StatefulSet unsupported version",
+			kind:            "StatefulSet",
+			recordedVersion: "example.com/v1",
+			wantErr:         `recorded for StatefulSet API version "example.com/v1"`,
+			wantGets:        []string{"apps/v1, Resource=statefulsets"},
+		},
+		{
+			name:         "DaemonSet owner reference kind mismatch",
+			kind:         "DaemonSet",
+			recordedKind: "Deployment",
+			wantErr:      "does not reference a DaemonSet controller",
+			wantGets:     []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet invalid recorded API version",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1/extra",
+			wantErr:         `invalid controller API version "apps/v1/extra"`,
+			wantGets:        []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet legacy endpoint has a different UID",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1beta2",
+			served:          true,
+			legacyUID:       "other-uid",
+			wantErr:         "has a different UID",
+			wantGets:        []string{"apps/v1, Resource=daemonsets", "apps/v1beta2, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet legacy endpoint get fails",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1beta2",
+			served:          true,
+			legacyUID:       "ds-uid",
+			legacyGetErr:    errors.New("legacy endpoint unavailable"),
+			wantErr:         `failed to retrieve DaemonSet "web" using API version "apps/v1beta2"`,
+			wantGets:        []string{"apps/v1, Resource=daemonsets", "apps/v1beta2, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet discovery fails",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1beta2",
+			discoveryErr:    errors.New("discovery forbidden"),
+			wantErr:         `cannot check whether API version "apps/v1beta2" is still served`,
+			wantGets:        []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "DaemonSet client dry-run ignores the recorded version",
+			kind:            "DaemonSet",
+			recordedVersion: "apps/v1beta2",
+			dryRun:          cmdutil.DryRunClient,
+			want:            printedV1Template,
+			wantGets:        []string{"apps/v1, Resource=daemonsets"},
+		},
+		{
+			name:            "StatefulSet client dry-run ignores the recorded version",
+			kind:            "StatefulSet",
+			recordedVersion: "apps/v1beta1",
+			dryRun:          cmdutil.DryRunClient,
+			want:            printedV1Template,
+			wantGets:        []string{"apps/v1, Resource=statefulsets"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := "daemonsets"
+			workloadUID := types.UID("ds-uid")
+			if tc.kind == "StatefulSet" {
+				resource = "statefulsets"
+				workloadUID = "sts-uid"
+			}
+			recordedVersion := tc.recordedVersion
+			if recordedVersion == "" {
+				recordedVersion = "apps/v1"
+			}
+			recordedKind := tc.recordedKind
+			if recordedKind == "" {
+				recordedKind = tc.kind
+			}
+
+			workload := newWorkload(tc.kind)
+			revision := &appsv1.ControllerRevision{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-1",
+					Namespace: "default",
+					Labels:    map[string]string{"app": "web"},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: recordedVersion,
+						Kind:       recordedKind,
+						Name:       "web",
+						UID:        workloadUID,
+						Controller: ptr.To(true),
+					}},
+				},
+				Data:     runtime.RawExtension{Raw: rawData(t, templatePatch(t, "v1"))},
+				Revision: 1,
+			}
+			objects := []runtime.Object{workload, revision}
+			if tc.legacyUID != "" {
+				objects = append(objects, newLegacyObject(tc.kind, recordedVersion, types.UID(tc.legacyUID)))
+			}
+			client := fake.NewClientset(objects...)
+			if tc.served {
+				client.Resources = []*metav1.APIResourceList{{
+					GroupVersion: recordedVersion,
+					APIResources: []metav1.APIResource{{Name: resource, Namespaced: true, Kind: tc.kind}},
+				}}
+			}
+			if tc.discoveryErr != nil {
+				client.PrependReactor("get", "resource", func(action testcore.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.discoveryErr
+				})
+			}
+			if tc.legacyGetErr != nil {
+				client.PrependReactor("get", resource, func(action testcore.Action) (bool, runtime.Object, error) {
+					if action.GetResource().GroupVersion().String() == recordedVersion {
+						return true, nil, tc.legacyGetErr
+					}
+					return false, nil, nil
+				})
+			}
+
+			rollbacker, err := RollbackerFor(schema.GroupKind{Group: "apps", Kind: tc.kind}, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := rollbacker.Rollback(workload, nil, 1, tc.dryRun)
+			var gotErr string
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if tc.wantErr == "" && gotErr != "" {
+				t.Fatalf("Rollback() unexpected error = %q", gotErr)
+			}
+			if tc.wantErr != "" && !strings.Contains(gotErr, tc.wantErr) {
+				t.Errorf("Rollback() error = %q, want substring %q", gotErr, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("Rollback() = %q, want %q", got, tc.want)
+			}
+
+			var patches, gets []string
+			for _, action := range client.Actions() {
+				switch action.GetVerb() {
+				case "patch":
+					patches = append(patches, action.GetResource().String())
+				case "get":
+					if action.GetResource().Resource == resource {
+						gets = append(gets, action.GetResource().String())
+					}
+				}
+			}
+			if diff := cmp.Diff(tc.wantPatches, patches); diff != "" {
+				t.Errorf("unexpected patches (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantGets, gets); diff != "" {
+				t.Errorf("unexpected gets (-want +got):\n%s", diff)
 			}
 		})
 	}
