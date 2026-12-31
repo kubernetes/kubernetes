@@ -934,7 +934,7 @@ func TestStaticPolicyAddWithInPlacePodVerticalScalingExclusiveCPUs(t *testing.T)
 			topologyHint:    &topologymanager.TopologyHint{NUMANodeAffinity: newNUMAAffinity(0, 2), Preferred: true},
 			expErr:          nil,
 			expCPUAlloc:     true,
-			expCSet:         cpuset.New(2, 11),
+			expCSet:         cpuset.New(2, 21),
 		},
 		{
 			description: "Align by socket: false, cpu's are taken strictly from NUMA nodes in hint",
