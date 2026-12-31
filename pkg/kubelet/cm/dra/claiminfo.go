@@ -218,7 +218,7 @@ func (info *ClaimInfo) cdiDevicesAsList(requestName string) []kubecontainer.CDID
 	var cdiDevices []kubecontainer.CDIDevice
 	for _, driverData := range info.DriverState {
 		for _, device := range driverData.Devices {
-			if requestName == "" || len(device.RequestNames) == 0 || slices.Contains(device.RequestNames, requestName) {
+			if deviceUsedByRequest(device, requestName) {
 				for _, cdiDeviceID := range device.CDIDeviceIDs {
 					cdiDevices = append(cdiDevices, kubecontainer.CDIDevice{Name: cdiDeviceID})
 				}
@@ -226,6 +226,27 @@ func (info *ClaimInfo) cdiDevicesAsList(requestName string) []kubecontainer.CDID
 		}
 	}
 	return cdiDevices
+}
+
+// forRequests returns a deep copy without the devices of other requests.
+func (info *ClaimInfo) forRequests(requestNames []string) *ClaimInfo {
+	result := info.DeepCopy()
+	for driverName, driverState := range result.DriverState {
+		driverState.Devices = slices.DeleteFunc(driverState.Devices, func(device state.Device) bool {
+			return !slices.ContainsFunc(requestNames, func(requestName string) bool {
+				return deviceUsedByRequest(device, requestName)
+			})
+		})
+		result.DriverState[driverName] = driverState
+	}
+	return result
+}
+
+// deviceUsedByRequest reports whether the device belongs to the request. An empty
+// requestName stands for the whole claim, and a device without RequestNames
+// belongs to every request.
+func deviceUsedByRequest(device state.Device, requestName string) bool {
+	return requestName == "" || len(device.RequestNames) == 0 || slices.Contains(device.RequestNames, requestName)
 }
 
 // newClaimInfoCache creates a new claim info cache object, pre-populated from a checkpoint (if present).
