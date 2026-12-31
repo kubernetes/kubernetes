@@ -2332,7 +2332,7 @@ func (p *PriorityQueue) NominatedPodsForNode(logger klog.Logger, nodeName string
 	pods := make([]fwk.PodInfo, len(nominatedPods))
 	p.activeQ.underRLock(func(unlockedActiveQ unlockedActiveQueueReader) {
 		for i, np := range nominatedPods {
-			pods[i] = p.nominatedPodToInfo(logger, np, unlockedActiveQ).DeepCopy()
+			pods[i] = np.withResources(p.nominatedPodToInfo(logger, np, unlockedActiveQ)).DeepCopy()
 		}
 	})
 	return pods

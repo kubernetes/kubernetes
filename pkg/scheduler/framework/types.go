@@ -1336,13 +1336,21 @@ func (pi *PodInfo) GetPreferredAntiAffinityTerms() []fwk.WeightedAffinityTerm {
 
 // DeepCopy returns a deep copy of the PodInfo object.
 func (pi *PodInfo) DeepCopy() *PodInfo {
+	cachedResource := pi.cachedResource
+	if cachedResource != nil {
+		podResource := *cachedResource
+		if resource, ok := podResource.Resource.(*Resource); ok {
+			podResource.Resource = resource.Clone()
+		}
+		cachedResource = &podResource
+	}
 	return &PodInfo{
 		Pod:                        pi.Pod.DeepCopy(),
 		RequiredAffinityTerms:      pi.RequiredAffinityTerms,
 		RequiredAntiAffinityTerms:  pi.RequiredAntiAffinityTerms,
 		PreferredAffinityTerms:     pi.PreferredAffinityTerms,
 		PreferredAntiAffinityTerms: pi.PreferredAntiAffinityTerms,
-		cachedResource:             pi.cachedResource,
+		cachedResource:             cachedResource,
 	}
 }
 
