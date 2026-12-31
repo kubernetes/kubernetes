@@ -27,8 +27,10 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
@@ -1762,5 +1764,65 @@ func TestSubPathFileDirTypeSwitchAndCleanContainerSubPaths(t *testing.T) {
 				t.Fatalf("concurrent subpath cleanup failed on iter %d: %v", i, err)
 			}
 		}
+	}
+}
+
+// TestSafeMakeDirRaceKeepsDirsInsideBase verifies that doSafeMakeDir creates
+// directories relative to the validated parent directory fd rather than
+// following a concurrently swapped symlink outside base.
+func TestSafeMakeDirRaceKeepsDirsInsideBase(t *testing.T) {
+	outside := t.TempDir()
+	base := t.TempDir()
+
+	victim := filepath.Join(base, "a")
+	if err := os.Mkdir(victim, 0750); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "a", "b", "c")
+	tmp := filepath.Join(base, ".swap")
+
+	var stop atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			_ = os.Rename(victim, tmp)
+			_ = os.Symlink(outside, victim)
+			_ = os.Remove(victim)
+			_ = os.Rename(tmp, victim)
+		}
+	}()
+	stopSwapper := func() {
+		if !stop.Swap(true) {
+			<-done
+		}
+	}
+	defer stopSwapper()
+
+	duration := 2 * time.Second
+	if testing.Short() {
+		duration = 500 * time.Millisecond
+	}
+	deadline := time.Now().Add(duration)
+	for attempt := 0; time.Now().Before(deadline); attempt++ {
+		_ = os.RemoveAll(filepath.Join(victim, "b"))
+		_ = os.RemoveAll(filepath.Join(tmp, "b"))
+
+		// Errors are expected during the concurrent swap; escaping base is not.
+		_ = doSafeMakeDir(target, base, 0750)
+
+		if _, err := os.Lstat(filepath.Join(outside, "b")); err == nil {
+			t.Fatalf("doSafeMakeDir created %q outside base %q after %d attempts",
+				filepath.Join(outside, "b"), base, attempt+1)
+		}
+	}
+
+	stopSwapper()
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatalf("failed to read outside dir %q: %v", outside, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("doSafeMakeDir created unexpected entries outside base %q: %v", base, entries)
 	}
 }
