@@ -138,6 +138,34 @@ func Validate_Device(
 		errs = append(errs, fn(fldPath.Child("name"), &obj.Name, oldVal, oldObj != nil)...)
 	}
 
+	{ // field Device.CDIDeviceIDs
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *Device) []string {
+				return oldObj.CDIDeviceIDs
+			})
+		errs = append(errs, fn(fldPath.Child("cdiDeviceIDs"), obj.CDIDeviceIDs, oldVal, oldObj != nil)...)
+	}
+
 	{ // field Device.Attributes
 		fn := func(
 			fldPath *field.Path,

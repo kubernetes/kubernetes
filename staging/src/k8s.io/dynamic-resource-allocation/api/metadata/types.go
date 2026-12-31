@@ -91,6 +91,9 @@ type Device struct {
 	// Name is the name of the device within the pool.
 	Name string
 
+	// CDIDeviceIDs are the CDI devices that the driver prepared for this device.
+	CDIDeviceIDs []string
+
 	// Attributes contains device attributes in the same format as a ResourceSlice.
 	// Keys are qualified attribute names (e.g., "model", "resource.k8s.io/pciBusID").
 	Attributes map[resourceapi.QualifiedName]resourceapi.DeviceAttribute
