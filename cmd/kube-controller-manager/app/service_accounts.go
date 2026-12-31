@@ -73,7 +73,7 @@ func newServiceAccountTokenController(
 	tokenController, err := serviceaccountcontroller.NewTokensController(
 		ctx,
 		controllerContext.InformerFactory.Core().V1().ServiceAccounts(),
-		controllerContext.InformerFactory.Core().V1().Secrets(),
+		controllerContext.saTokenSecretInformer(),
 		client,
 		serviceaccountcontroller.TokensControllerOptions{
 			TokenGenerator: tokenGenerator,

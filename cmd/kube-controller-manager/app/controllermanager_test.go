@@ -30,11 +30,15 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/server/healthz"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
+	"k8s.io/client-go/metadata/metadatainformer"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
@@ -43,6 +47,7 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/controller-manager/pkg/clientbuilder"
 	cmfeatures "k8s.io/controller-manager/pkg/features"
+	"k8s.io/controller-manager/pkg/informerfactory"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/kubernetes/cmd/kube-controller-manager/app/config"
 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
@@ -515,5 +520,123 @@ func TestBuildControllersRecoveryOptIn(t *testing.T) {
 		if _, err := BuildControllers(ctx, controllerCtx, descriptors, nil, &healthChecks); err != nil {
 			t.Fatalf("unexpected error building controllers: %v", err)
 		}
+	})
+}
+
+func TestMetadataPreferredInformerFactory(t *testing.T) {
+	typedClient := fakeclientset.NewClientset()
+	sharedInformers := informers.NewSharedInformerFactory(typedClient, 0)
+
+	metaScheme := metadatafake.NewTestScheme()
+	if err := metav1.AddMetaToScheme(metaScheme); err != nil {
+		t.Fatalf("failed to add meta to scheme: %v", err)
+	}
+	metaClient := metadatafake.NewSimpleMetadataClient(metaScheme)
+	metaInformers := metadatainformer.NewSharedInformerFactory(metaClient, 0)
+
+	factory := &metadataPreferredInformerFactory{
+		delegate:        informerfactory.NewInformerFactory(sharedInformers, metaInformers),
+		metadataFactory: metaInformers,
+		metadataOnly:    metadataOnlyGVRs,
+	}
+
+	secretsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	configMapsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	podsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+
+	secInf, err := factory.ForResource(secretsGVR)
+	if err != nil {
+		t.Fatalf("ForResource(secrets) failed: %v", err)
+	}
+	if secInf.Informer().GetIndexer() != metaInformers.ForResource(secretsGVR).Informer().GetIndexer() {
+		t.Fatal("expected v1/secrets to route to metadataInformers")
+	}
+
+	cmInf, err := factory.ForResource(configMapsGVR)
+	if err != nil {
+		t.Fatalf("ForResource(configmaps) failed: %v", err)
+	}
+	if cmInf.Informer().GetIndexer() != metaInformers.ForResource(configMapsGVR).Informer().GetIndexer() {
+		t.Fatal("expected v1/configmaps to route to metadataInformers")
+	}
+
+	podInf, err := factory.ForResource(podsGVR)
+	if err != nil {
+		t.Fatalf("ForResource(pods) failed: %v", err)
+	}
+	if podInf.Informer().GetIndexer() != sharedInformers.Core().V1().Pods().Informer().GetIndexer() {
+		t.Fatal("expected v1/pods to route to typed sharedInformers")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	factory.Start(ctx.Done())
+	defer func() {
+		cancel()
+		sharedInformers.Shutdown()
+		metaInformers.Shutdown()
+	}()
+
+	if synced := sharedInformers.WaitForCacheSync(ctx.Done()); len(synced) != 1 {
+		t.Fatalf("expected only typed Pods informer to be started on sharedInformers, got %d informers: %v", len(synced), synced)
+	}
+}
+
+func TestControllerContextFilteredInformers(t *testing.T) {
+	client := fakeclientset.NewClientset()
+	shared := informers.NewSharedInformerFactory(client, 0)
+	saFiltered := informers.NewSharedInformerFactory(client, 0)
+	bsSecretFiltered := informers.NewSharedInformerFactory(client, 0)
+	bsCMFiltered := informers.NewSharedInformerFactory(client, 0)
+	rootCAFiltered := informers.NewSharedInformerFactory(client, 0)
+
+	t.Run("uses filtered factories when configured", func(t *testing.T) {
+		cc := ControllerContext{
+			InformerFactory:                       shared,
+			saTokenSecretInformerFactory:          saFiltered,
+			bootstrapTokenSecretInformerFactory:   bsSecretFiltered,
+			bootstrapClusterInfoCMInformerFactory: bsCMFiltered,
+			rootCAConfigMapInformerFactory:        rootCAFiltered,
+		}
+		if cc.saTokenSecretInformer().Informer().GetIndexer() != saFiltered.Core().V1().Secrets().Informer().GetIndexer() {
+			t.Fatal("expected saTokenSecretInformer to use saFiltered")
+		}
+		if cc.saTokenSecretInformer().Informer().GetIndexer() == shared.Core().V1().Secrets().Informer().GetIndexer() {
+			t.Fatal("expected saTokenSecretInformer to be distinct from shared InformerFactory")
+		}
+		if cc.bootstrapTokenSecretInformer().Informer().GetIndexer() != bsSecretFiltered.Core().V1().Secrets().Informer().GetIndexer() {
+			t.Fatal("expected bootstrapTokenSecretInformer to use bsSecretFiltered")
+		}
+		if cc.bootstrapClusterInfoConfigMapInformer().Informer().GetIndexer() != bsCMFiltered.Core().V1().ConfigMaps().Informer().GetIndexer() {
+			t.Fatal("expected bootstrapClusterInfoConfigMapInformer to use bsCMFiltered")
+		}
+		if cc.rootCAConfigMapInformer().Informer().GetIndexer() != rootCAFiltered.Core().V1().ConfigMaps().Informer().GetIndexer() {
+			t.Fatal("expected rootCAConfigMapInformer to use rootCAFiltered")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		shutdown := cc.startFilteredInformers(ctx)
+		cancel()
+		shutdown()
+	})
+
+	t.Run("falls back to InformerFactory when filtered factories are nil", func(t *testing.T) {
+		cc := ControllerContext{
+			InformerFactory: shared,
+		}
+		if cc.saTokenSecretInformer().Informer().GetIndexer() != shared.Core().V1().Secrets().Informer().GetIndexer() {
+			t.Fatal("expected nil fallback for saTokenSecretInformer")
+		}
+		if cc.bootstrapTokenSecretInformer().Informer().GetIndexer() != shared.Core().V1().Secrets().Informer().GetIndexer() {
+			t.Fatal("expected nil fallback for bootstrapTokenSecretInformer")
+		}
+		if cc.bootstrapClusterInfoConfigMapInformer().Informer().GetIndexer() != shared.Core().V1().ConfigMaps().Informer().GetIndexer() {
+			t.Fatal("expected nil fallback for bootstrapClusterInfoConfigMapInformer")
+		}
+		if cc.rootCAConfigMapInformer().Informer().GetIndexer() != shared.Core().V1().ConfigMaps().Informer().GetIndexer() {
+			t.Fatal("expected nil fallback for rootCAConfigMapInformer")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		shutdown := cc.startFilteredInformers(ctx)
+		cancel()
+		shutdown()
 	})
 }

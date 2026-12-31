@@ -276,7 +276,7 @@ func newRootCACertificatePublisherController(ctx context.Context, controllerCont
 
 	sac, err := rootcacertpublisher.NewPublisher(
 		ctx,
-		controllerContext.InformerFactory.Core().V1().ConfigMaps(),
+		controllerContext.rootCAConfigMapInformer(),
 		controllerContext.InformerFactory.Core().V1().Namespaces(),
 		client,
 		rootCA,
