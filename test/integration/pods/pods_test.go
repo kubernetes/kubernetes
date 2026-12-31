@@ -186,29 +186,45 @@ func testPodTopologyLabels(t *testing.T, tests []podTopologyTestCase) {
 				t.Errorf("Failed to create node: %v", err)
 			}
 
-			pod := prototypePod()
-			pod.Labels = test.existingPodLabels
-			if pod, err = client.CoreV1().Pods(ns.Name).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-				t.Errorf("Failed to create pod: %v", err)
-			}
+			// The admission plugin reads the Node from its informer cache and
+			// copies no labels when the Node is not there. The cache may not
+			// have the Node yet right after it is created, so bind a new Pod
+			// until the labels are as expected. A Pod can be bound only once,
+			// so every attempt needs its own Pod.
+			var labelsDiff string
+			err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+				var err error
+				pod := prototypePod()
+				pod.Labels = test.existingPodLabels
+				if pod, err = client.CoreV1().Pods(ns.Name).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+					return false, fmt.Errorf("failed to create pod: %w", err)
+				}
 
-			binding := &v1.Binding{
-				ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
-				Target: v1.ObjectReference{
-					Kind: "Node",
-					Name: node.Name,
-				},
-			}
-			if err := client.CoreV1().Pods(pod.Namespace).Bind(ctx, binding, metav1.CreateOptions{}); err != nil {
-				t.Errorf("Failed to bind pod to node: %v", err)
-			}
+				binding := &v1.Binding{
+					ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
+					Target: v1.ObjectReference{
+						Kind: "Node",
+						Name: node.Name,
+					},
+				}
+				if err := client.CoreV1().Pods(pod.Namespace).Bind(ctx, binding, metav1.CreateOptions{}); err != nil {
+					return false, fmt.Errorf("failed to bind pod to node: %w", err)
+				}
 
-			if pod, err = client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
-				t.Errorf("Failed to fetch bound Pod: %v", err)
-			}
+				if pod, err = client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+					return false, fmt.Errorf("failed to fetch bound pod: %w", err)
+				}
 
-			if !apiequality.Semantic.DeepEqual(pod.Labels, test.expectedPodLabels) {
-				t.Errorf("Unexpected label values: %v", cmp.Diff(pod.Labels, test.expectedPodLabels))
+				if !apiequality.Semantic.DeepEqual(pod.Labels, test.expectedPodLabels) {
+					labelsDiff = cmp.Diff(pod.Labels, test.expectedPodLabels)
+					return false, nil
+				}
+				return true, nil
+			})
+			if wait.Interrupted(err) {
+				t.Errorf("Unexpected label values: %v", labelsDiff)
+			} else if err != nil {
+				t.Error(err)
 			}
 		})
 	}
