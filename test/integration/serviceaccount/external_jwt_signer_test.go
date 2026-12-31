@@ -49,9 +49,6 @@ import (
 )
 
 func TestExternalJWTSigningAndAuth(t *testing.T) {
-	// Enable feature gate for external JWT signer.
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ExternalServiceAccountTokenSigner, true)
-
 	// Prep some keys to use with test.
 	key1, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -283,9 +280,6 @@ func TestExternalJWTSigningAndAuth(t *testing.T) {
 }
 
 func TestExternalJWTSigningAndAuthSupportedKeyTypes(t *testing.T) {
-	// Enable feature gate for external JWT signer.
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ExternalServiceAccountTokenSigner, true)
-
 	testCases := []struct {
 		desc           string
 		keyFunc        func() (crypto.PrivateKey, crypto.PublicKey)
@@ -548,9 +542,6 @@ func waitForDataTimestamp(t *testing.T, client kubernetes.Interface, minimumData
 }
 
 func TestDelayedStartForSigner(t *testing.T) {
-	// Enable feature gate for external JWT signer.
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ExternalServiceAccountTokenSigner, true)
-
 	tCtx := ktesting.Init(t)
 	ctx, cancel := context.WithCancel(tCtx)
 	defer cancel()
