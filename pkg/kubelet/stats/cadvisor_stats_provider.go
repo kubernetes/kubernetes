@@ -555,7 +555,8 @@ func isContainerTerminated(info *cadvisorapi.ContainerInfo) bool {
 		iStats := cadvisorInfoToNetworkStats(info)
 		if iStats != nil {
 			for _, iStat := range iStats.Interfaces {
-				if *iStat.RxErrors != 0 || *iStat.TxErrors != 0 || *iStat.RxBytes != 0 || *iStat.TxBytes != 0 {
+				if *iStat.RxErrors != 0 || *iStat.TxErrors != 0 || *iStat.RxBytes != 0 || *iStat.TxBytes != 0 ||
+					(iStat.RxDropped != nil && *iStat.RxDropped != 0) || (iStat.TxDropped != nil && *iStat.TxDropped != 0) {
 					return false
 				}
 			}
