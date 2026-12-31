@@ -16,7 +16,8 @@ limitations under the License.
 
 // This file provides conversion between the v1 and v1alpha1 DRAResourceHealth
 // gRPC APIs together with thin wrappers, modeled after the conversion handling
-// for the main DRA gRPC API (k8s.io/kubelet/pkg/apis/dra/v1beta1/conversion.go).
+// for the former main DRA gRPC API v1beta1:
+// https://github.com/kubernetes/kubernetes/blob/fd2d2fd66ff2fb34dc38711ce1c8b04a1bccd893/staging/src/k8s.io/kubelet/pkg/apis/dra/v1beta1/conversion.go
 //
 // The v1 proto is identical to v1alpha1, so the conversions are mechanical
 // field copies. They exist so that a DRA driver only has to implement the newest

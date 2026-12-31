@@ -46,7 +46,6 @@ import (
 	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
 	drahealthv1alpha1 "k8s.io/kubelet/pkg/apis/dra-health/v1alpha1"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
-	drapbv1beta1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 )
 
@@ -522,18 +521,6 @@ func GRPCStreamInterceptor(interceptor grpc.StreamServerInterceptor) Option {
 	}
 }
 
-// NodeV1beta1 explicitly chooses whether the DRA gRPC API v1beta1
-// gets enabled. True by default.
-//
-// This is used in Kubernetes for end-to-end testing. The default should
-// be fine for DRA drivers.
-func NodeV1beta1(enabled bool) Option {
-	return func(o *options) error {
-		o.nodeV1beta1 = enabled
-		return nil
-	}
-}
-
 // NodeV1 explicitly chooses whether the DRA gRPC API v1
 // gets enabled. True by default.
 //
@@ -874,7 +861,6 @@ type options struct {
 	kubeClient                 kubernetes.Interface
 	serialize                  bool
 	flockDirectoryPath         string
-	nodeV1beta1                bool
 	nodeV1                     bool
 	registrationService        bool
 	draService                 bool
@@ -936,7 +922,6 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 		logger:        klog.Background(),
 		grpcVerbosity: 6, // Logs requests and responses, which can be large.
 		serialize:     true,
-		nodeV1beta1:   true,
 		nodeV1:        true,
 		pluginRegistrationEndpoint: endpoint{
 			dir: KubeletRegistryDir,
@@ -1057,9 +1042,6 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 	if o.nodeV1 {
 		supportedServices = append(supportedServices, drapbv1.DRAPluginService)
 	}
-	if o.nodeV1beta1 {
-		supportedServices = append(supportedServices, drapbv1beta1.DRAPluginService)
-	}
 	// The health service is an add-on: without at least one DRA gRPC API
 	// version the kubelet cannot use the driver, so fail fast before
 	// advertising anything else.
@@ -1114,11 +1096,6 @@ func Start(ctx context.Context, plugin DRAPlugin, opts ...Option) (result *Helpe
 				if o.nodeV1 {
 					logger.V(5).Info("registering v1.DRAPlugin gRPC service")
 					drapbv1.RegisterDRAPluginServer(grpcServer, &nodePluginImplementation{Helper: d})
-				}
-
-				if o.nodeV1beta1 {
-					logger.V(5).Info("registering v1beta1.DRAPlugin gRPC service")
-					drapbv1beta1.RegisterDRAPluginServer(grpcServer, drapbv1beta1.V1ServerWrapper{DRAPluginServer: &nodePluginImplementation{Helper: d}})
 				}
 
 				if o.healthService {

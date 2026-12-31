@@ -103,7 +103,6 @@ func TestStartWithoutDRAAPI(t *testing.T) {
 		RegistrationService(false),
 		DRAService(false),
 		NodeV1(false),
-		NodeV1beta1(false),
 	)
 	require.ErrorContains(t, err, "no supported DRA gRPC API")
 }

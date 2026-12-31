@@ -35,7 +35,6 @@ import (
 	drahealthv1 "k8s.io/kubelet/pkg/apis/dra-health/v1"
 	drahealthv1alpha1 "k8s.io/kubelet/pkg/apis/dra-health/v1alpha1"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
-	drapbv1beta1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -49,9 +48,8 @@ type fakeGRPCServerInterface interface {
 }
 
 type fakeGRPCServer struct {
-	drapbv1beta1.UnimplementedDRAPluginServer
+	drapbv1.UnimplementedDRAPluginServer
 	drahealthv1.UnimplementedDRAResourceHealthServer
-	drapbv1.UnsafeDRAPluginServer
 }
 
 var _ drapbv1.DRAPluginServer = &fakeGRPCServer{}
@@ -108,14 +106,11 @@ func setupGRPCServerWithFake(ctx context.Context, service, addr string, fakeGRPC
 	switch service {
 	case drapbv1.DRAPluginService:
 		drapbv1.RegisterDRAPluginServer(s, fakeGRPCServer)
-	case drapbv1beta1.DRAPluginService:
-		drapbv1beta1.RegisterDRAPluginServer(s, drapbv1beta1.V1ServerWrapper{DRAPluginServer: fakeGRPCServer})
 	case drahealthv1.DRAResourceHealthService:
 		drahealthv1.RegisterDRAResourceHealthServer(s, fakeGRPCServer)
 	default:
 		if service == "" {
 			drapbv1.RegisterDRAPluginServer(s, fakeGRPCServer)
-			drapbv1beta1.RegisterDRAPluginServer(s, drapbv1beta1.V1ServerWrapper{DRAPluginServer: fakeGRPCServer})
 			drahealthv1.RegisterDRAResourceHealthServer(s, fakeGRPCServer)
 		} else {
 			cancel()
@@ -352,21 +347,9 @@ func TestGRPCMethods(t *testing.T) {
 		expectError   string
 	}{
 		{
-			description:   "v1beta1",
-			service:       drapbv1beta1.DRAPluginService,
-			chosenService: drapbv1beta1.DRAPluginService,
-		},
-		{
 			description:   "v1",
 			service:       drapbv1.DRAPluginService,
 			chosenService: drapbv1.DRAPluginService,
-		},
-		{
-			// In practice, such a mismatch between plugin and kubelet should not happen.
-			description:   "mismatch",
-			service:       drapbv1.DRAPluginService,
-			chosenService: drapbv1beta1.DRAPluginService,
-			expectError:   "unknown service k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin",
 		},
 		{
 			// In practice, kubelet wouldn't choose an invalid service.
@@ -538,7 +521,7 @@ func TestPlugin_WatchResources(t *testing.T) {
 	defer teardown()
 
 	draPlugins := NewDRAPluginManager(tCtx, nil, nil, &mockStreamHandler{}, 0)
-	err = draPlugins.add(driverName, addr, drapbv1beta1.DRAPluginService, drahealthv1.DRAResourceHealthService, 5*time.Second)
+	err = draPlugins.add(driverName, addr, drapbv1.DRAPluginService, drahealthv1.DRAResourceHealthService, 5*time.Second)
 	require.NoError(t, err)
 	defer draPlugins.remove(driverName, addr)
 

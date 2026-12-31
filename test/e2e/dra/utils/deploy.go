@@ -317,7 +317,6 @@ func NewDriverInstance(tCtx ktesting.TContext) *Driver {
 		// By default, test with all gRPC APIs.
 		// TODO: should setting this be optional to test the actual helper defaults?
 		NodeV1:         true,
-		NodeV1beta1:    true,
 		HealthV1:       true,
 		HealthV1alpha1: true,
 		// By default, assume that the kubelet supports DRA and that
@@ -417,8 +416,7 @@ type Driver struct {
 	// /var/run/cdi are writable by the current user.
 	IsLocal bool
 
-	NodeV1      bool
-	NodeV1beta1 bool
+	NodeV1 bool
 
 	// HealthV1 and HealthV1alpha1 select which DRAResourceHealth gRPC API
 	// versions the plugin serves. Disabling one mimics drivers which only
@@ -783,7 +781,6 @@ func (d *Driver) SetUp(tCtx ktesting.TContext, kubeletRootDir string, nodes *Nod
 				return d.streamInterceptor(nodename, srv, ss, info, handler)
 			}),
 			kubeletplugin.NodeV1(d.NodeV1),
-			kubeletplugin.NodeV1beta1(d.NodeV1beta1),
 
 			kubeletplugin.RollingUpdate(rollingUpdateUID),
 			kubeletplugin.Serialize(serialize),

@@ -585,7 +585,7 @@ func (pm *DRAPluginManager) ValidatePlugin(_ context.Context, driverName string,
 
 // validateSupportedServices identifies the highest supported gRPC service for
 // NodePrepareResources and NodeUnprepareResources and returns its name
-// (e.g. [drapbv1beta1.DRAPluginService]). An error is returned if the plugin
+// (e.g. [drapbv1.DRAPluginService]). An error is returned if the plugin
 // is unusable.
 func (pm *DRAPluginManager) validateSupportedServices(_ string, supportedServices []string) (string, error) {
 	if len(supportedServices) == 0 {
@@ -594,8 +594,8 @@ func (pm *DRAPluginManager) validateSupportedServices(_ string, supportedService
 
 	// Pick most recent version if available.
 	chosenService := ""
-	for _, service := range supportedServices {
-		if slices.Contains(servicesSupportedByKubelet, service) {
+	for _, service := range servicesSupportedByKubelet {
+		if slices.Contains(supportedServices, service) {
 			chosenService = service
 			break
 		}
