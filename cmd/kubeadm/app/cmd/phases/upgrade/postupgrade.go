@@ -20,6 +20,7 @@ package upgrade
 import (
 	"k8s.io/kubernetes/cmd/kubeadm/app/cmd/options"
 	"k8s.io/kubernetes/cmd/kubeadm/app/cmd/phases/workflow"
+	nodebootstraptoken "k8s.io/kubernetes/cmd/kubeadm/app/phases/bootstraptoken/node"
 	"k8s.io/kubernetes/cmd/kubeadm/app/phases/upgrade"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
@@ -43,6 +44,12 @@ func runPostUpgrade(c workflow.RunData) error {
 	if !ok {
 		return errors.New("post-upgrade phase invoked with an invalid data struct")
 	}
+	if data.IsControlPlaneNode() && !data.DryRun() {
+		if err := nodebootstraptoken.AllowAPIServerToAccessKubeletAPI(data.Client()); err != nil {
+			return errors.Wrap(err, "error allowing API server to access kubelet API")
+		}
+	}
+
 	// PLACEHOLDER: this phase should contain any release specific post-upgrade tasks.
 
 	// Rewrite the kubelet env file without unwanted flags to disk and print the remaining flags instead of dry-running.

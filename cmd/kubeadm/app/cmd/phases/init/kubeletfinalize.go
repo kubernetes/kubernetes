@@ -29,6 +29,7 @@ import (
 	"k8s.io/kubernetes/cmd/kubeadm/app/cmd/phases/workflow"
 	cmdutil "k8s.io/kubernetes/cmd/kubeadm/app/cmd/util"
 	kubeadmconstants "k8s.io/kubernetes/cmd/kubeadm/app/constants"
+	nodebootstraptokenphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/bootstraptoken/node"
 	kubeletphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/kubelet"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
@@ -51,7 +52,7 @@ func NewKubeletFinalizePhase() workflow.Phase {
 			{
 				Name:           "all",
 				Short:          "Run all kubelet-finalize phases",
-				InheritFlags:   []string{options.CfgPath, options.CertificatesDir, options.DryRun},
+				InheritFlags:   []string{options.CfgPath, options.CertificatesDir, options.KubeconfigPath, options.DryRun},
 				Example:        kubeletFinalizePhaseExample,
 				RunAllSiblings: true,
 			},
@@ -61,8 +62,30 @@ func NewKubeletFinalizePhase() workflow.Phase {
 				InheritFlags: []string{options.CfgPath, options.CertificatesDir, options.DryRun},
 				Run:          runKubeletFinalizeEnableClientCertRotation,
 			},
+			{
+				Name:         "allow-apiserver-to-access-kubelet",
+				Short:        "Create RBAC rules that allow the API server kubelet client to access the kubelet API",
+				InheritFlags: []string{options.CfgPath, options.KubeconfigPath, options.DryRun},
+				Run:          runKubeletFinalizeAllowAPIServerToAccessKubeletAPI,
+			},
 		},
 	}
+}
+
+func runKubeletFinalizeAllowAPIServerToAccessKubeletAPI(c workflow.RunData) error {
+	data, ok := c.(InitData)
+	if !ok {
+		return errors.New("kubelet-finalize phase invoked with an invalid data struct")
+	}
+
+	client, err := data.Client()
+	if err != nil {
+		return err
+	}
+	if err := nodebootstraptokenphase.AllowAPIServerToAccessKubeletAPI(client); err != nil {
+		return errors.Wrap(err, "error allowing API server to access kubelet API")
+	}
+	return nil
 }
 
 // runKubeletFinalizeEnableClientCertRotation detects if the kubelet certificate rotation is enabled
