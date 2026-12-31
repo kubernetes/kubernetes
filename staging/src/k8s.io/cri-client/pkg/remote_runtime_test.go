@@ -29,7 +29,10 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/stretchr/testify/assert"
@@ -295,6 +298,80 @@ func TestBuildValidatesRequiredOptions(t *testing.T) {
 		WithEndpoint("unix:///tmp/cri-client-test.sock").
 		Build(ctx)
 	assert.ErrorContains(t, err, "connectionTimeout must be positive")
+}
+
+func TestBuildClosesConnectionOnValidationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func(context.Context, string) error
+	}{
+		{name: "runtime", build: func(ctx context.Context, endpoint string) error {
+			_, err := NewRemoteRuntimeServiceBuilder().
+				WithEndpoint(endpoint).
+				WithConnectionTimeout(defaultConnectionTimeout).
+				Build(ctx)
+			return err
+		}},
+		{name: "image", build: func(ctx context.Context, endpoint string) error {
+			_, err := NewRemoteImageServiceBuilder().
+				WithEndpoint(endpoint).
+				WithConnectionTimeout(defaultConnectionTimeout).
+				Build(ctx)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint, err := fakeremote.GenerateEndpoint()
+			require.NoError(t, err)
+			if runtime.GOOS != "windows" {
+				addr, _, err := util.GetAddressAndDialer(endpoint)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
+						t.Error(err)
+					}
+				})
+			}
+			lis, err := util.CreateListener(endpoint)
+			require.NoError(t, err)
+
+			closed := make(chan struct{})
+			server := grpc.NewServer(grpc.StatsHandler(connectionEndHandler{closed: closed}))
+			kubeapi.RegisterRuntimeServiceServer(server, &kubeapi.UnimplementedRuntimeServiceServer{})
+			kubeapi.RegisterImageServiceServer(server, &kubeapi.UnimplementedImageServiceServer{})
+			t.Cleanup(server.Stop)
+			go func() { _ = server.Serve(lis) }()
+
+			err = tc.build(t.Context(), endpoint)
+			require.ErrorContains(t, err, "validate service connection")
+			require.Equal(t, codes.Unimplemented, status.Code(err))
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("gRPC connection remained open after validation failed")
+			}
+		})
+	}
+}
+
+type connectionEndHandler struct {
+	closed chan<- struct{}
+}
+
+func (connectionEndHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (connectionEndHandler) HandleRPC(context.Context, stats.RPCStats) {}
+
+func (connectionEndHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (h connectionEndHandler) HandleConn(_ context.Context, s stats.ConnStats) {
+	if _, ok := s.(*stats.ConnEnd); ok {
+		close(h.closed)
+	}
 }
 
 func TestNewRemoteRuntimeServiceUnixSocketEndpoint(t *testing.T) {

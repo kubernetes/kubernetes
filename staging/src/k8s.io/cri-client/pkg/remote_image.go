@@ -181,6 +181,7 @@ func (b *RemoteImageServiceBuilder) Build(ctx context.Context) (internalapi.Imag
 	service.useStreaming.Store(b.useStreaming)
 
 	if err := service.validateServiceConnection(ctx, conn, b.endpoint); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("validate service connection: %w", err)
 	}
 
