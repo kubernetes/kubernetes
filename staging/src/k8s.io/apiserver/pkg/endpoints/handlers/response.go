@@ -160,7 +160,12 @@ type watchEncoder struct {
 	eventBuffer runtime.Splice
 
 	currentEmbeddedIdentifier runtime.Identifier
-	identifiers               map[watch.EventType]runtime.Identifier
+	encodings                 map[watch.EventType]watchEventEncoding
+}
+
+type watchEventEncoding struct {
+	identifier runtime.Identifier
+	encode     func(runtime.Object, io.Writer) error
 }
 
 func newWatchEncoder(ctx context.Context, gvr schema.GroupVersionResource, embeddedEncoder runtime.Encoder, encoder runtime.Encoder, framer io.Writer) *watchEncoder {
@@ -180,16 +185,14 @@ func newWatchEncoder(ctx context.Context, gvr schema.GroupVersionResource, embed
 //
 //	the serialized version is cached in that object [not the event itself].
 func (e *watchEncoder) Encode(event watch.Event) error {
-	encodeFunc := func(obj runtime.Object, w io.Writer) error {
-		return e.doEncode(obj, event, w)
-	}
 	if co, ok := event.Object.(runtime.CacheableObject); ok {
-		return co.CacheEncode(e.identifier(event.Type), encodeFunc, e.framer)
+		encoding := e.encodingFor(event.Type)
+		return co.CacheEncode(encoding.identifier, encoding.encode, e.framer)
 	}
-	return encodeFunc(event.Object, e.framer)
+	return e.doEncode(event.Object, event.Type, e.framer)
 }
 
-func (e *watchEncoder) doEncode(obj runtime.Object, event watch.Event, w io.Writer) error {
+func (e *watchEncoder) doEncode(obj runtime.Object, eventType watch.EventType, w io.Writer) error {
 	defer e.buffer.Reset()
 
 	if err := e.embeddedEncoder.Encode(obj, e.buffer); err != nil {
@@ -198,7 +201,7 @@ func (e *watchEncoder) doEncode(obj runtime.Object, event watch.Event, w io.Writ
 
 	// ContentType is not required here because we are defaulting to the serializer type.
 	outEvent := &metav1.WatchEvent{
-		Type:   string(event.Type),
+		Type:   string(eventType),
 		Object: runtime.RawExtension{Raw: e.buffer.Bytes()},
 	}
 
@@ -218,20 +221,24 @@ type watchEncoderIdentifier struct {
 	EventType       string `json:"eventType,omitempty"`
 }
 
-func (e *watchEncoder) identifier(eventType watch.EventType) runtime.Identifier {
-	// We need to take into account that in embeddedEncoder includes table
-	// transformer, then its identifier is dynamic. As a result, whenever
-	// the identifier of embeddedEncoder changes, we need to invalidate the
-	// whole identifiers cache.
-	// TODO(wojtek-t): Can we optimize it somehow?
-	if e.currentEmbeddedIdentifier != e.embeddedEncoder.Identifier() {
-		e.currentEmbeddedIdentifier = e.embeddedEncoder.Identifier()
-		e.identifiers = map[watch.EventType]runtime.Identifier{}
+func (e *watchEncoder) encodingFor(eventType watch.EventType) watchEventEncoding {
+	// Table transformations can change the embedded identifier after the first event.
+	if id := e.embeddedEncoder.Identifier(); e.currentEmbeddedIdentifier != id || e.encodings == nil {
+		e.currentEmbeddedIdentifier = id
+		e.encodings = make(map[watch.EventType]watchEventEncoding)
 	}
-	if _, ok := e.identifiers[eventType]; !ok {
-		e.identifiers[eventType] = e.typeIdentifier(eventType)
+	if encoding, ok := e.encodings[eventType]; ok {
+		return encoding
 	}
-	return e.identifiers[eventType]
+	// Reuse the callback even on cache hits, without retaining the event object.
+	encoding := watchEventEncoding{
+		identifier: e.typeIdentifier(eventType),
+		encode: func(obj runtime.Object, w io.Writer) error {
+			return e.doEncode(obj, eventType, w)
+		},
+	}
+	e.encodings[eventType] = encoding
+	return encoding
 }
 
 func (e *watchEncoder) typeIdentifier(eventType watch.EventType) runtime.Identifier {

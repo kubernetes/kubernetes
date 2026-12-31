@@ -386,6 +386,18 @@ func (f *fakeCachingObject) DeepCopyObject() runtime.Object {
 var _ runtime.CacheableObject = &fakeCachingObject{}
 var _ runtime.Object = &fakeCachingObject{}
 
+func TestWatchEncoderAlternatingEvents(t *testing.T) {
+	var cached, plain bytes.Buffer
+	encoder := newWatchEncoder(t.Context(), schema.GroupVersionResource{}, testCodecV2, testCodecV2, &cached)
+	reference := newWatchEncoder(t.Context(), schema.GroupVersionResource{}, testCodecV2, testCodecV2, &plain)
+	for i, typ := range []watch.EventType{watch.Added, watch.Modified, watch.Deleted, watch.Added, watch.Modified} {
+		obj := &endpointstesting.Simple{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("object-%d", i)}}
+		require.NoError(t, encoder.Encode(watch.Event{Type: typ, Object: &fakeCachingObject{obj: obj}}))
+		require.NoError(t, reference.Encode(watch.Event{Type: typ, Object: obj}))
+		require.Equal(t, plain.String(), cached.String())
+	}
+}
+
 func TestWatchEventSizes(t *testing.T) {
 	metrics.Register()
 	gvr := schema.GroupVersionResource{Group: "group", Version: "version", Resource: "resource"}
