@@ -18,18 +18,99 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/endpoints/responsewriter"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
 )
+
+// Dropped, terminated and aborted requests are recorded from a RequestInfo parsed
+// from the raw request path. Made-up paths must share one series per metric and
+// code, with every label key still present and the per-resource values empty.
+func TestUnvalidatedRequestInfoLabels(t *testing.T) {
+	Register()
+	reset := func() {
+		requestAbortsTotal.Reset()
+		requestCounter.Reset()
+		requestTerminationsTotal.Reset()
+	}
+	reset()
+	t.Cleanup(reset)
+
+	resolver := &request.RequestInfoFactory{
+		APIPrefixes:          sets.NewString("api", "apis"),
+		GrouplessAPIPrefixes: sets.NewString("api"),
+	}
+	for _, tc := range []struct {
+		name    string
+		paths   []string
+		nilInfo bool
+		scope   string
+	}{
+		{
+			name: "unvalidated resource paths",
+			paths: []string{
+				"/apis/first.example/v1/namespaces/ns/widgets/name/status",
+				"/apis/second.example/v2/namespaces/ns/gadgets/name/scale",
+			},
+			scope: "resource",
+		},
+		{
+			name:  "non-resource paths",
+			paths: []string{"/first-path", "/second-path"},
+		},
+		{
+			name:    "missing request info",
+			paths:   []string{"/first-path", "/second-path"},
+			nilInfo: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer reset()
+			for _, path := range tc.paths {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				var info *request.RequestInfo
+				if !tc.nilInfo {
+					var err error
+					info, err = resolver.NewRequestInfo(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				RecordDroppedRequest(req, info, APIServerComponent, false)
+				RecordRequestTermination(req, info, APIServerComponent, http.StatusTooManyRequests)
+				RecordRequestTermination(req, info, APIServerComponent, http.StatusGatewayTimeout)
+				RecordRequestAbort(req, info)
+			}
+			want := fmt.Sprintf(`
+# HELP apiserver_request_aborts_total [ALPHA] Number of requests which apiserver aborted possibly due to a timeout, for each group, version, verb, resource, subresource and scope
+# TYPE apiserver_request_aborts_total counter
+apiserver_request_aborts_total{group="",resource="",scope="%[1]s",subresource="",verb="GET",version=""} 2
+# HELP apiserver_request_terminations_total [ALPHA] Number of requests which apiserver terminated in self-defense.
+# TYPE apiserver_request_terminations_total counter
+apiserver_request_terminations_total{code="429",component="apiserver",group="",resource="",scope="%[1]s",subresource="",verb="GET",version=""} 2
+apiserver_request_terminations_total{code="504",component="apiserver",group="",resource="",scope="%[1]s",subresource="",verb="GET",version=""} 2
+# HELP apiserver_request_total [STABLE] Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="429",component="apiserver",dry_run="",group="",resource="",scope="%[1]s",subresource="",verb="GET",version=""} 2
+`, tc.scope)
+			if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(want),
+				"apiserver_request_aborts_total", "apiserver_request_terminations_total", "apiserver_request_total"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestCleanVerb(t *testing.T) {
 	testCases := []struct {
@@ -398,7 +479,7 @@ func TestRecordDroppedRequests(t *testing.T) {
 			want: `
 			            # HELP apiserver_request_total [STABLE] Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.
 			            # TYPE apiserver_request_total counter
-			            apiserver_request_total{code="429",component="apiserver",dry_run="",group="",resource="pods",scope="cluster",subresource="",verb="LIST",version="v1"} 1
+			            apiserver_request_total{code="429",component="apiserver",dry_run="",group="",resource="",scope="cluster",subresource="",verb="LIST",version=""} 1
 				`,
 		},
 		{
@@ -420,7 +501,7 @@ func TestRecordDroppedRequests(t *testing.T) {
 			want: `
 			            # HELP apiserver_request_total [STABLE] Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.
 			            # TYPE apiserver_request_total counter
-			            apiserver_request_total{code="429",component="apiserver",dry_run="",group="",resource="pods",scope="resource",subresource="",verb="POST",version="v1"} 1
+			            apiserver_request_total{code="429",component="apiserver",dry_run="",group="",resource="",scope="resource",subresource="",verb="POST",version=""} 1
 				`,
 		},
 		{
@@ -445,7 +526,7 @@ func TestRecordDroppedRequests(t *testing.T) {
 			want: `
 			            # HELP apiserver_request_total [STABLE] Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.
 			            # TYPE apiserver_request_total counter
-			            apiserver_request_total{code="429",component="apiserver",dry_run="All",group="batch",resource="jobs",scope="resource",subresource="status",verb="PATCH",version="v1"} 1
+			            apiserver_request_total{code="429",component="apiserver",dry_run="All",group="",resource="",scope="resource",subresource="",verb="PATCH",version=""} 1
 				`,
 		},
 	}
