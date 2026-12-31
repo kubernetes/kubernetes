@@ -135,14 +135,14 @@ func (p *LocalNodePortProxy) SyncNodePorts(desired []NodePortSpec) {
 		l, err := p.newNodePortListener(spec)
 		if err != nil {
 			p.logger.Error(err, "Failed to create localhost nodeport proxy", "protocol", spec.Protocol, "port", spec.NodePort)
-			metrics.LocalhostNodePortListenerCreationFailuresTotal.WithLabelValues(p.family).Inc()
+			metrics.NFTablesLocalhostNodePortListenerCreationFailuresTotal.WithLabelValues(p.family).Inc()
 			continue
 		}
 		p.active[key] = l
 		p.logger.V(4).Info("Created localhost nodeport proxy", "protocol", spec.Protocol, "port", spec.NodePort, "endpoints", len(spec.Endpoints))
 	}
 
-	metrics.LocalhostNodePortListeners.WithLabelValues(p.family).Set(float64(len(p.active)))
+	metrics.NFTablesLocalhostNodePortListeners.WithLabelValues(p.family).Set(float64(len(p.active)))
 }
 
 // nodePortKey identifies this NodePort's listener in the active map.
@@ -159,7 +159,7 @@ func (p *LocalNodePortProxy) Shutdown() {
 		l.shutdown()
 		delete(p.active, key)
 	}
-	metrics.LocalhostNodePortListeners.WithLabelValues(p.family).Set(0)
+	metrics.NFTablesLocalhostNodePortListeners.WithLabelValues(p.family).Set(0)
 }
 
 func (p *LocalNodePortProxy) newNodePortListener(spec *NodePortSpec) (*nodePortListener, error) {

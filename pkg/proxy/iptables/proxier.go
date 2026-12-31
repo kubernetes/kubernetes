@@ -85,40 +85,42 @@ const (
 	// we switch into "large cluster mode" and optimize for iptables
 	// performance over iptables debuggability
 	largeClusterEndpointsThreshold = 1000
+
+	// nfacct-based packet counters
+	ctStateInvalidDroppedPacketsCounter      = "ct_state_invalid_dropped_pkts"
+	localhostNodePortsAcceptedPacketsCounter = "localhost_nps_accepted_pkts"
 )
 
-const sysctlRouteLocalnet = "net/ipv4/conf/all/route_localnet"
 const sysctlNFConntrackTCPBeLiberal = "net/netfilter/nf_conntrack_tcp_be_liberal"
 
-// NewDualStackProxier creates a MetaProxier instance, with IPv4 and IPv6 proxies.
-func NewDualStackProxier(
+// newDualStackProxier creates a MetaProxier instance, with IPv4 and IPv6 proxies.
+func newDualStackProxier(
 	ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
-	ipts map[utiliptables.Protocol]utiliptables.Interface,
+	ipts map[v1.IPFamily]utiliptables.Interface,
+	nfacctRunner nfacct.Interface,
 	sysctl utilsysctl.Interface,
 	localDetectors map[v1.IPFamily]proxyutil.LocalTrafficDetector,
 	nodeName string,
 	nodeIPs map[v1.IPFamily]net.IP,
 	recorder events.EventRecorder,
 	healthzServer *healthcheck.ProxyHealthServer,
-	initOnly bool,
-) (proxy.Provider, error) {
+) (proxy.Proxier, error) {
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := NewProxier(ctx, config, v1.IPv4Protocol, ipts[utiliptables.ProtocolIPv4], sysctl,
+	ipv4Proxier, err := newProxier(ctx, config, v1.IPv4Protocol,
+		ipts[v1.IPv4Protocol], nfacctRunner, sysctl,
 		localDetectors[v1.IPv4Protocol], nodeName, nodeIPs[v1.IPv4Protocol],
-		recorder, healthzServer, initOnly)
+		recorder, healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv4 proxier: %v", err)
 	}
 
-	ipv6Proxier, err := NewProxier(ctx, config, v1.IPv6Protocol, ipts[utiliptables.ProtocolIPv6], sysctl,
+	ipv6Proxier, err := newProxier(ctx, config, v1.IPv6Protocol,
+		ipts[v1.IPv6Protocol], nfacctRunner, sysctl,
 		localDetectors[v1.IPv6Protocol], nodeName, nodeIPs[v1.IPv6Protocol],
-		recorder, healthzServer, initOnly)
+		recorder, healthzServer)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ipv6 proxier: %v", err)
-	}
-	if initOnly {
-		return nil, nil
 	}
 	return metaproxier.NewMetaProxier(ipv4Proxier, ipv6Proxier), nil
 }
@@ -197,26 +199,23 @@ type Proxier struct {
 	networkInterfacer proxyutil.NetworkInterfacer
 
 	logger klog.Logger
-
-	// nfAcctCounters can be used to determine if a counter exist in the nfacct subsystem.
-	nfAcctCounters map[string]bool
 }
 
-// Proxier implements proxy.Provider
-var _ proxy.Provider = &Proxier{}
+// Proxier implements proxy.Proxier
+var _ proxy.Proxier = &Proxier{}
 
-// NewProxier returns a new single-stack IPTables proxier.
-func NewProxier(ctx context.Context,
+// newProxier returns a new single-stack IPTables proxier.
+func newProxier(ctx context.Context,
 	config *kubeproxyconfig.KubeProxyConfiguration,
 	ipFamily v1.IPFamily,
 	ipt utiliptables.Interface,
+	nfacctRunner nfacct.Interface,
 	sysctl utilsysctl.Interface,
 	localDetector proxyutil.LocalTrafficDetector,
 	nodeName string,
 	nodeIP net.IP,
 	recorder events.EventRecorder,
 	healthzServer *healthcheck.ProxyHealthServer,
-	initOnly bool,
 ) (*Proxier, error) {
 	logger := klog.LoggerWithValues(klog.FromContext(ctx), "ipFamily", ipFamily)
 
@@ -224,14 +223,6 @@ func NewProxier(ctx context.Context,
 	nodePortAddresses := proxyutil.NewNodePortAddresses(ipFamily, config.NodePortAddresses)
 	if !nodePortAddresses.ContainsIPv4Loopback() {
 		localhostNodePorts = false
-	}
-	if localhostNodePorts {
-		// Set the route_localnet sysctl we need for exposing NodePorts on loopback addresses
-		// Refer to https://issues.k8s.io/90259
-		logger.Info("Setting route_localnet=1 to allow node-ports on localhost; to change this either disable iptables.localhostNodePorts (--iptables-localhost-nodeports) or set nodePortAddresses (--nodeport-addresses) to filter loopback addresses")
-		if err := proxyutil.EnsureSysctl(sysctl, sysctlRouteLocalnet, 1); err != nil {
-			return nil, err
-		}
 	}
 
 	// Be conservative in what you do, be liberal in what you accept from others.
@@ -243,21 +234,12 @@ func NewProxier(ctx context.Context,
 		logger.Info("nf_conntrack_tcp_be_liberal set, not installing DROP rules for INVALID packets")
 	}
 
-	if initOnly {
-		logger.Info("System initialized and --init-only specified")
-		return nil, nil
-	}
-
 	// Generate the masquerade mark to use for SNAT rules.
 	masqueradeValue := 1 << uint(*config.IPTables.MasqueradeBit)
 	masqueradeMark := fmt.Sprintf("%#08x", masqueradeValue)
 	logger.V(2).Info("Using iptables mark for masquerade", "mark", masqueradeMark)
 
 	serviceHealthServer := healthcheck.NewServiceHealthServer(nodeName, recorder, nodePortAddresses, healthzServer, ipFamily)
-	nfacctRunner, err := nfacct.New()
-	if err != nil {
-		logger.Error(err, "Failed to create nfacct runner, nfacct based metrics won't be available")
-	}
 
 	syncPeriod := config.SyncPeriod.Duration
 	minSyncPeriod := config.MinSyncPeriod.Duration
@@ -292,10 +274,6 @@ func NewProxier(ctx context.Context,
 		networkInterfacer:        proxyutil.RealNetwork{},
 		conntrackTCPLiberal:      conntrackTCPLiberal,
 		logger:                   logger,
-		nfAcctCounters: map[string]bool{
-			metrics.IPTablesCTStateInvalidDroppedNFAcctCounter: false,
-			metrics.LocalhostNodePortAcceptedNFAcctCounter:     false,
-		},
 	}
 
 	logger.V(2).Info("Iptables sync params", "minSyncPeriod", minSyncPeriod, "syncPeriod", syncPeriod, "maxSyncPeriod", proxyutil.FullSyncPeriod)
@@ -414,7 +392,7 @@ func (proxier *Proxier) Sync() {
 	if proxier.healthzServer != nil {
 		proxier.healthzServer.QueuedUpdate(proxier.ipFamily)
 	}
-	metrics.SyncProxyRulesLastQueuedTimestamp.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
+	metrics.SyncProxyRulesLastQueuedTimestampSeconds.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
 	proxier.syncRunner.Run()
 }
 
@@ -426,7 +404,7 @@ func (proxier *Proxier) SyncLoop() {
 	}
 
 	// synthesize "last change queued" time as the informers are syncing.
-	metrics.SyncProxyRulesLastQueuedTimestamp.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
+	metrics.SyncProxyRulesLastQueuedTimestampSeconds.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
 	proxier.syncRunner.Loop(wait.NeverStop)
 
 }
@@ -638,11 +616,11 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		((time.Since(proxier.lastFullSync) > proxyutil.FullSyncPeriod) && !proxier.largeClusterMode)
 
 	defer func() {
-		metrics.SyncProxyRulesLatency.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
+		metrics.SyncProxyRulesDurationSeconds.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
 		if !doFullSync {
-			metrics.SyncPartialProxyRulesLatency.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
+			metrics.SyncPartialProxyRulesDurationSeconds.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
 		} else {
-			metrics.SyncFullProxyRulesLatency.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
+			metrics.SyncFullProxyRulesDurationSeconds.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
 		}
 		proxier.logger.V(2).Info("SyncProxyRules complete", "elapsed", time.Since(start))
 	}()
@@ -658,7 +636,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			proxier.logger.Info("Sync failed", "retryingTime", proxier.syncPeriod)
 			retryError = fmt.Errorf("Sync failed")
 			if !doFullSync {
-				metrics.IPTablesPartialRestoreFailuresTotal.WithLabelValues(string(proxier.ipFamily)).Inc()
+				metrics.SyncProxyRulesIPTablesPartialRestoreFailuresTotal.WithLabelValues(string(proxier.ipFamily)).Inc()
 			}
 			// proxier.serviceChanges and proxier.endpointChanges have already
 			// been flushed, so we've lost the state needed to be able to do
@@ -694,18 +672,6 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			if _, err := proxier.iptables.EnsureRule(ctx, utiliptables.Prepend, jump.table, jump.srcChain, args...); err != nil {
 				proxier.logger.Error(err, "Failed to ensure chain jumps", "table", jump.table, "srcChain", jump.srcChain, "dstChain", jump.dstChain)
 				return
-			}
-		}
-
-		// ensure the nfacct counters
-		if proxier.nfacct != nil {
-			for name := range proxier.nfAcctCounters {
-				if err := proxier.nfacct.Ensure(name); err != nil {
-					proxier.nfAcctCounters[name] = false
-					proxier.logger.Error(err, "Failed to create nfacct counter; the corresponding metric will not be updated", "counter", name)
-				} else {
-					proxier.nfAcctCounters[name] = true
-				}
 			}
 		}
 	}
@@ -1012,14 +978,14 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				// Jump to the external destination chain.  For better or for
 				// worse, nodeports are not subect to loadBalancerSourceRanges,
 				// and we can't change that.
-				if proxier.localhostNodePorts && proxier.ipFamily == v1.IPv4Protocol && proxier.nfAcctCounters[metrics.LocalhostNodePortAcceptedNFAcctCounter] {
+				if proxier.localhostNodePorts && proxier.ipFamily == v1.IPv4Protocol && proxier.nfacct != nil {
 					natRules.Write(
 						"-A", string(kubeNodePortsChain),
 						"-m", "comment", "--comment", svcPortNameString,
 						"-m", protocol, "-p", protocol,
 						"-d", "127.0.0.0/8",
 						"--dport", strconv.Itoa(svcInfo.NodePort()),
-						"-m", "nfacct", "--nfacct-name", metrics.LocalhostNodePortAcceptedNFAcctCounter,
+						"-m", "nfacct", "--nfacct-name", localhostNodePortsAcceptedPacketsCounter,
 						"-j", string(externalTrafficChain))
 				}
 				natRules.Write(
@@ -1323,9 +1289,9 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			"-m", "conntrack",
 			"--ctstate", "INVALID",
 		}
-		if proxier.nfAcctCounters[metrics.IPTablesCTStateInvalidDroppedNFAcctCounter] {
+		if proxier.nfacct != nil {
 			rule = append(rule,
-				"-m", "nfacct", "--nfacct-name", metrics.IPTablesCTStateInvalidDroppedNFAcctCounter,
+				"-m", "nfacct", "--nfacct-name", ctStateInvalidDroppedPacketsCounter,
 			)
 		}
 		rule = append(rule,
@@ -1354,10 +1320,10 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		"-j", "ACCEPT",
 	)
 
-	metrics.IPTablesRulesTotal.WithLabelValues(string(utiliptables.TableFilter), string(proxier.ipFamily)).Set(float64(proxier.filterRules.Lines()))
-	metrics.IPTablesRulesLastSync.WithLabelValues(string(utiliptables.TableFilter), string(proxier.ipFamily)).Set(float64(proxier.filterRules.Lines()))
-	metrics.IPTablesRulesTotal.WithLabelValues(string(utiliptables.TableNAT), string(proxier.ipFamily)).Set(float64(proxier.natRules.Lines() + skippedNatRules.Lines() - deletedChains))
-	metrics.IPTablesRulesLastSync.WithLabelValues(string(utiliptables.TableNAT), string(proxier.ipFamily)).Set(float64(proxier.natRules.Lines() - deletedChains))
+	metrics.SyncProxyRulesIPTablesTotal.WithLabelValues(string(utiliptables.TableFilter), string(proxier.ipFamily)).Set(float64(proxier.filterRules.Lines()))
+	metrics.SyncProxyRulesIPTablesLast.WithLabelValues(string(utiliptables.TableFilter), string(proxier.ipFamily)).Set(float64(proxier.filterRules.Lines()))
+	metrics.SyncProxyRulesIPTablesTotal.WithLabelValues(string(utiliptables.TableNAT), string(proxier.ipFamily)).Set(float64(proxier.natRules.Lines() + skippedNatRules.Lines() - deletedChains))
+	metrics.SyncProxyRulesIPTablesLast.WithLabelValues(string(utiliptables.TableNAT), string(proxier.ipFamily)).Set(float64(proxier.natRules.Lines() - deletedChains))
 
 	// Sync rules.
 	proxier.iptablesData.Reset()
@@ -1389,7 +1355,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		} else {
 			proxier.logger.Error(err, "Failed to execute iptables-restore")
 		}
-		metrics.IPTablesRestoreFailuresTotal.WithLabelValues(string(proxier.ipFamily)).Inc()
+		metrics.SyncProxyRulesIPTablesRestoreFailuresTotal.WithLabelValues(string(proxier.ipFamily)).Inc()
 		return
 	}
 	success = true
@@ -1398,7 +1364,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	for name, lastChangeTriggerTimes := range endpointUpdateResult.LastChangeTriggerTimes {
 		for _, lastChangeTriggerTime := range lastChangeTriggerTimes {
 			latency := metrics.SinceInSeconds(lastChangeTriggerTime)
-			metrics.NetworkProgrammingLatency.WithLabelValues(string(proxier.ipFamily)).Observe(latency)
+			metrics.NetworkProgrammingDurationSeconds.WithLabelValues(string(proxier.ipFamily)).Observe(latency)
 			proxier.logger.V(4).Info("Network programming", "endpoint", klog.KRef(name.Namespace, name.Name), "elapsed", latency)
 		}
 	}
@@ -1408,7 +1374,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	if proxier.healthzServer != nil {
 		proxier.healthzServer.Updated(proxier.ipFamily)
 	}
-	metrics.SyncProxyRulesLastTimestamp.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
+	metrics.SyncProxyRulesLastTimestampSeconds.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
 
 	// Update service healthchecks.  The endpoints list might include services that are
 	// not "OnlyLocal", but the services list will not, and the serviceHealthServer

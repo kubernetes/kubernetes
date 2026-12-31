@@ -28,9 +28,9 @@ import (
 	utiliptables "sigs.k8s.io/iptables-wrappers/pkg/iptables"
 )
 
-// CleanupLeftovers removes all iptables rules and chains created by the Proxier
+// cleanupLeftovers removes all iptables rules and chains created by the Proxier
 // It returns true if an error was encountered. Errors are logged.
-func CleanupLeftovers(ctx context.Context) (encounteredError bool) {
+func cleanupLeftovers(ctx context.Context) (encounteredError bool) {
 	ipts := utiliptables.NewBestEffort(ctx, utiliptables.DetectHostMode)
 	for _, ipt := range ipts {
 		encounteredError = cleanupLeftoversForFamily(ctx, ipt) || encounteredError
@@ -87,7 +87,7 @@ func cleanupLeftoversForFamily(ctx context.Context, ipt utiliptables.Interface) 
 		err = ipt.Restore(ctx, natLines)
 		if err != nil {
 			logger.Error(err, "Failed to execute iptables-restore", "table", utiliptables.TableNAT)
-			metrics.IPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
+			metrics.SyncProxyRulesIPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
 			encounteredError = true
 		}
 	}
@@ -114,7 +114,7 @@ func cleanupLeftoversForFamily(ctx context.Context, ipt utiliptables.Interface) 
 		// Write it.
 		if err := ipt.Restore(ctx, filterLines); err != nil {
 			logger.Error(err, "Failed to execute iptables-restore", "table", utiliptables.TableFilter)
-			metrics.IPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
+			metrics.SyncProxyRulesIPTablesRestoreFailuresTotal.WithLabelValues(string(ipt.Protocol())).Inc()
 			encounteredError = true
 		}
 	}

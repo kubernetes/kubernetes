@@ -25,9 +25,9 @@ import (
 	"sigs.k8s.io/knftables"
 )
 
-// CleanupLeftovers removes all nftables rules and chains created by the Proxier
+// cleanupLeftovers removes all nftables rules and chains created by the Proxier
 // It returns true if an error was encountered. Errors are logged.
-func CleanupLeftovers(ctx context.Context) (encounteredError bool) {
+func cleanupLeftovers(ctx context.Context) (encounteredError bool) {
 	for _, family := range []knftables.Family{knftables.IPv4Family, knftables.IPv6Family} {
 		nft, err := knftables.New(family, kubeProxyTable)
 		if err != nil {

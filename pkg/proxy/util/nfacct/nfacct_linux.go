@@ -33,9 +33,6 @@ import (
 	"k8s.io/kubernetes/pkg/proxy/util"
 )
 
-// MaxLength represents the maximum length allowed for the name in a nfacct counter.
-const MaxLength = 31
-
 // nf netlink nfacct commands, these should strictly match with the ones defined in kernel headers.
 // (definition: https://github.com/torvalds/linux/blob/v6.7/include/uapi/linux/netfilter/nfnetlink_acct.h#L9-L16)
 const (
@@ -170,13 +167,6 @@ func (r *runner) List() ([]*Counter, error) {
 	}
 	return counters, err
 }
-
-var ErrObjectNotFound = errors.New("object not found")
-var ErrObjectAlreadyExists = errors.New("object already exists")
-var ErrNameExceedsMaxLength = fmt.Errorf("object name exceeds the maximum allowed length of %d characters", MaxLength)
-var ErrEmptyName = errors.New("object name cannot be empty")
-var ErrUnexpected = errors.New("unexpected error")
-var ErrNotSupported = errors.New("nfacct sub-system not available")
 
 func handleError(err error) error {
 	switch {

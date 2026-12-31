@@ -31,7 +31,7 @@ import (
 	"k8s.io/kubernetes/pkg/proxy"
 )
 
-// recordingProxier implements proxy.Provider and records each invocation so tests
+// recordingProxier implements proxy.Proxier and records each invocation so tests
 // can assert dual-stack dispatch without a full proxier implementation.
 type recordingProxier struct {
 	mu sync.Mutex
@@ -113,7 +113,7 @@ func (r *recordingProxier) OnServiceCIDRsChanged(cidrs []string) {
 	r.record("OnServiceCIDRsChanged", strings.Join(cidrs, ", "))
 }
 
-var _ proxy.Provider = (*recordingProxier)(nil)
+var _ proxy.Proxier = (*recordingProxier)(nil)
 
 func TestMetaProxier_GenericCallbacksFanOutToBothProxiers(t *testing.T) {
 	ipv4 := &recordingProxier{}

@@ -655,7 +655,7 @@ func TestSyncNodePorts_ListenersGaugeReflectsActiveCount(t *testing.T) {
 
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeProxyNFTablesLocalhostNodePorts, true)
 	proxymetrics.RegisterMetrics(kubeproxyconfig.ProxyModeNFTables)
-	gauge := proxymetrics.LocalhostNodePortListeners.WithLabelValues(string(v1.IPv4Protocol))
+	gauge := proxymetrics.NFTablesLocalhostNodePortListeners.WithLabelValues(string(v1.IPv4Protocol))
 
 	p := NewLocalNodePortProxy(ctx, v1.IPv4Protocol)
 	defer p.Shutdown()
@@ -695,7 +695,7 @@ func TestSyncNodePorts_ListenerCreationFailuresCounter(t *testing.T) {
 
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeProxyNFTablesLocalhostNodePorts, true)
 	proxymetrics.RegisterMetrics(kubeproxyconfig.ProxyModeNFTables)
-	counter := proxymetrics.LocalhostNodePortListenerCreationFailuresTotal.WithLabelValues(string(v1.IPv4Protocol))
+	counter := proxymetrics.NFTablesLocalhostNodePortListenerCreationFailuresTotal.WithLabelValues(string(v1.IPv4Protocol))
 	before, err := testutil.GetCounterMetricValue(counter)
 	if err != nil {
 		t.Fatalf("Failed to read counter: %v", err)

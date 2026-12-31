@@ -84,7 +84,7 @@ func (sct *ServiceChangeTracker) Update(previous, current *v1.Service) bool {
 	if svc == nil {
 		svc = previous
 	}
-	metrics.ServiceChangesTotal.Inc()
+	metrics.SyncProxyRulesServiceChangesTotal.Inc()
 	namespacedName := types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}
 
 	sct.lock.Lock()
@@ -103,7 +103,7 @@ func (sct *ServiceChangeTracker) Update(previous, current *v1.Service) bool {
 	} else {
 		klog.V(4).InfoS("Service updated ports", "service", klog.KObj(svc), "portCount", len(change.current))
 	}
-	metrics.ServiceChangesPending.Set(float64(len(sct.items)))
+	metrics.SyncProxyRulesServiceChangesPending.Set(float64(len(sct.items)))
 	return len(sct.items) > 0
 }
 
@@ -211,7 +211,7 @@ func (sm ServicePortMap) Update(sct *ServiceChangeTracker) UpdateServiceMapResul
 	}
 	// clear changes after applying them to ServicePortMap.
 	sct.items = make(map[types.NamespacedName]*serviceChange)
-	metrics.ServiceChangesPending.Set(0)
+	metrics.SyncProxyRulesServiceChangesPending.Set(0)
 
 	return result
 }

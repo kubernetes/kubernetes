@@ -16,6 +16,11 @@ limitations under the License.
 
 package nfacct
 
+import (
+	"errors"
+	"fmt"
+)
+
 // Counter represents a nfacct accounting object.
 type Counter struct {
 	Name    string
@@ -33,4 +38,53 @@ type Interface interface {
 	Get(name string) (*Counter, error)
 	// List retrieves nfacct counters, it could receive all counters or a subset of them with an unix.EINTR error.
 	List() ([]*Counter, error)
+}
+
+// MaxLength represents the maximum length allowed for the name in a nfacct counter.
+const MaxLength = 31
+
+var ErrObjectNotFound = errors.New("object not found")
+var ErrObjectAlreadyExists = errors.New("object already exists")
+var ErrNameExceedsMaxLength = fmt.Errorf("object name exceeds the maximum allowed length of %d characters", MaxLength)
+var ErrEmptyName = errors.New("object name cannot be empty")
+var ErrUnexpected = errors.New("unexpected error")
+var ErrNotSupported = errors.New("nfacct sub-system not available")
+
+// Fake is a dummy implementation of Interface
+type Fake struct {
+	counters map[string]*Counter
+}
+
+func (f *Fake) Ensure(name string) error {
+	if f.counters[name] == nil {
+		f.counters[name] = &Counter{Name: name, Packets: 0, Bytes: 0}
+	}
+	return nil
+}
+
+func (f *Fake) Add(name string) error {
+	if f.counters[name] != nil {
+		return ErrObjectAlreadyExists
+	}
+	return f.Ensure(name)
+}
+
+func (f *Fake) Get(name string) (*Counter, error) {
+	if counter := f.counters[name]; counter != nil {
+		return counter, nil
+	}
+	return nil, ErrObjectNotFound
+}
+
+func (f *Fake) List() ([]*Counter, error) {
+	counters := make([]*Counter, len(f.counters))
+	for _, counter := range f.counters {
+		counters = append(counters, counter)
+	}
+	return counters, nil
+}
+
+// NewFake creates a new dummy nfacct implementation
+func NewFake() Interface {
+	return &Fake{}
 }
