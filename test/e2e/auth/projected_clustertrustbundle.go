@@ -255,39 +255,60 @@ var _ = SIGDescribe(framework.WithFeatureGate(features.ClusterTrustBundle), fram
 					framework.Failf("failed to create a testing container: %v", err)
 				}
 
-				volumeNotReady := false
+				isExpectedNotReady := func(status v1.PodStatus) (bool, *v1.PodCondition) {
+					readyCond := podutil.GetPodReadyCondition(status)
+					return readyCond != nil &&
+						readyCond.Status == v1.ConditionFalse &&
+						readyCond.Reason == "ContainersNotReady" &&
+						readyCond.Message == "containers with unready status: [projected-ctb-volume-test-0]", readyCond
+				}
+
+				// Wait for the kubelet's first status update. It can take more than 10s on a
+				// busy node, or after the Node authorizer denies the kubelet's first GET.
 				var latestReadyStatus *v1.PodCondition
-				err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 10*time.Second, true, func(waitCtx context.Context) (done bool, err error) {
+				err = wait.PollUntilContextTimeout(ctx, 1*time.Second, framework.PodStartShortTimeout, true, func(waitCtx context.Context) (bool, error) {
 					waitPod, err := f.ClientSet.CoreV1().Pods(pod.Namespace).Get(waitCtx, pod.Name, metav1.GetOptions{})
 					if err != nil {
 						framework.Logf("failed to get pod: %v", err)
 						return false, nil
 					}
 
-					if waitPod.Status.Phase == v1.PodRunning {
-						return true, nil
+					if waitPod.Status.Phase != "" && waitPod.Status.Phase != v1.PodPending {
+						return false, fmt.Errorf("expected the pod to remain pending, but its phase is %s", waitPod.Status.Phase)
 					}
 
-					if latestReadyStatus = podutil.GetPodReadyCondition(waitPod.Status); latestReadyStatus != nil &&
-						latestReadyStatus.Status == v1.ConditionFalse &&
-						latestReadyStatus.Reason == "ContainersNotReady" &&
-						latestReadyStatus.Message == "containers with unready status: [projected-ctb-volume-test-0]" {
-						volumeNotReady = true
+					var notReady bool
+					notReady, latestReadyStatus = isExpectedNotReady(waitPod.Status)
+					return notReady, nil
+				})
+				if err != nil {
+					framework.Failf("expected the pod to not be ready because of a missing volume (err: %v), latest status: %v", err, latestReadyStatus)
+				}
+
+				err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 10*time.Second, false, func(waitCtx context.Context) (bool, error) {
+					waitPod, err := f.ClientSet.CoreV1().Pods(pod.Namespace).Get(waitCtx, pod.Name, metav1.GetOptions{})
+					if err != nil {
+						if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+							return false, nil
+						}
+						framework.Logf("failed to get pod: %v", err)
 						return false, nil
 					}
-					volumeNotReady = false
 
+					if waitPod.Status.Phase != "" && waitPod.Status.Phase != v1.PodPending {
+						return false, fmt.Errorf("expected the pod to remain pending, but its phase is %s", waitPod.Status.Phase)
+					}
+
+					if notReady, readyStatus := isExpectedNotReady(waitPod.Status); !notReady {
+						return false, fmt.Errorf("expected the pod to not be ready because of a missing volume, but its status is different: %v", readyStatus)
+					}
 					return false, nil
 				})
 
-				if err == nil {
-					framework.Fail("expected the pod not to start running, but it did")
+				if ctx.Err() != nil {
+					framework.Failf("test context expired while verifying pod stays unready: %v", ctx.Err())
 				} else if !errors.Is(err, context.DeadlineExceeded) {
-					framework.Failf("expected deadline exceeded, but got: %v", err)
-				}
-
-				if !volumeNotReady {
-					framework.Failf("expected the pod to not be ready because of a missing volume, but its status is different: %v", latestReadyStatus)
+					framework.Failf("expected the pod not to start, but got: %v", err)
 				}
 			})
 		}
