@@ -937,6 +937,70 @@ func TestSortingActivePodsWithRanks(t *testing.T) {
 	}
 }
 
+func TestSortingActivePodsWithRanksIsOrderIndependent(t *testing.T) {
+	now := metav1.Now()
+	ago := func(d time.Duration) metav1.Time { return metav1.NewTime(now.Add(-d)) }
+	readyPod := func(uid string, readySince metav1.Time, restarts int32) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: uid, UID: types.UID(uid), CreationTimestamp: ago(24 * time.Hour)},
+			Spec:       v1.PodSpec{NodeName: "node"},
+			Status: v1.PodStatus{
+				Phase:             v1.PodRunning,
+				Conditions:        []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: readySince}},
+				ContainerStatuses: []v1.ContainerStatus{{RestartCount: restarts}},
+			},
+		}
+	}
+	pendingPod := func(uid string, created metav1.Time) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: uid, UID: types.UID(uid), CreationTimestamp: created},
+			Spec:       v1.PodSpec{NodeName: "node"},
+			Status:     v1.PodStatus{Phase: v1.PodPending},
+		}
+	}
+	// 6000s and 6001s have the same logarithmic rank.
+	testCases := map[string]struct {
+		pods []*v1.Pod
+		want []string
+	}{
+		"ready times with the same logarithmic rank, different restart counts": {
+			pods: []*v1.Pod{
+				readyPod("a", ago(6000*time.Second), 0),
+				readyPod("b", ago(6001*time.Second), 1),
+				readyPod("c", ago(6000*time.Second), 2),
+			},
+			want: []string{"c", "b", "a"},
+		},
+		"creation times with the same logarithmic rank": {
+			pods: []*v1.Pod{
+				pendingPod("x", ago(6000*time.Second)),
+				pendingPod("y", ago(6001*time.Second)),
+				pendingPod("z", ago(6000*time.Second)),
+			},
+			want: []string{"x", "y", "z"},
+		},
+	}
+	permutations := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			for _, perm := range permutations {
+				var pods []*v1.Pod
+				for _, i := range perm {
+					pods = append(pods, tc.pods[i])
+				}
+				sort.Sort(ActivePodsWithRanks{Pods: pods, Rank: make([]int, len(pods)), Now: now})
+				var got []string
+				for _, pod := range pods {
+					got = append(got, pod.Name)
+				}
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("unexpected order for input permutation %v (-want,+got):\n%s", perm, diff)
+				}
+			}
+		})
+	}
+}
+
 func TestNextPodAvailabilityCheck(t *testing.T) {
 	newPodWithReadyCond := func(now metav1.Time, ready bool, beforeSec int) *v1.Pod {
 		conditionStatus := v1.ConditionFalse
