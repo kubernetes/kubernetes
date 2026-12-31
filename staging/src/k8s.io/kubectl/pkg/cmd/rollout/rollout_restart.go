@@ -36,11 +36,22 @@ import (
 	"k8s.io/kubectl/pkg/util/templates"
 )
 
+// RestartFlags directly reflect the information that CLI is gathering via flags.
+type RestartFlags struct {
+	printFlags *genericclioptions.PrintFlags
+
+	labelSelector string
+
+	filenameOptions resource.FilenameOptions
+	genericiooptions.IOStreams
+
+	fieldManager string
+}
+
 // RestartOptions is the start of the data required to perform the operation.  As new fields are added, add them here instead of
 // referencing the cmd.Flags()
 type RestartOptions struct {
-	PrintFlags *genericclioptions.PrintFlags
-	ToPrinter  func(string) (printers.ResourcePrinter, error)
+	ToPrinter func(string) (printers.ResourcePrinter, error)
 
 	Resources []string
 
@@ -76,17 +87,56 @@ var (
 		kubectl rollout restart deployment --selector=app=nginx`)
 )
 
-// NewRolloutRestartOptions returns an initialized RestartOptions instance
-func NewRolloutRestartOptions(streams genericiooptions.IOStreams) *RestartOptions {
-	return &RestartOptions{
-		PrintFlags: genericclioptions.NewPrintFlags("restarted").WithTypeSetter(scheme.Scheme),
+// NewRolloutRestartFlags returns a default RestartFlags
+func NewRolloutRestartFlags(streams genericiooptions.IOStreams) *RestartFlags {
+	return &RestartFlags{
+		printFlags: genericclioptions.NewPrintFlags("restarted").WithTypeSetter(scheme.Scheme),
 		IOStreams:  streams,
 	}
 }
 
+// AddFlags registers flags for the restart command.
+func (flags *RestartFlags) AddFlags(cmd *cobra.Command) {
+	usage := "identifying the resource to get from a server."
+	cmdutil.AddFilenameOptionFlags(cmd, &flags.filenameOptions, usage)
+	cmdutil.AddFieldManagerFlagVar(cmd, &flags.fieldManager, "kubectl-rollout")
+	cmdutil.AddLabelSelectorFlagVar(cmd, &flags.labelSelector)
+	flags.printFlags.AddFlags(cmd)
+}
+
+// ToOptions converts from CLI inputs to runtime inputs.
+func (flags *RestartFlags) ToOptions(f cmdutil.Factory, args []string) (*RestartOptions, error) {
+	namespace, enforceNamespace, err := f.ToRawKubeConfigLoader().Namespace()
+	if err != nil {
+		return nil, err
+	}
+
+	toPrinter := func(operation string) (printers.ResourcePrinter, error) {
+		flags.printFlags.NamePrintFlags.Operation = operation
+		return flags.printFlags.ToPrinter()
+	}
+
+	return &RestartOptions{
+		ToPrinter: toPrinter,
+		IOStreams: flags.IOStreams,
+
+		Resources: args,
+
+		Builder:          f.NewBuilder,
+		Restarter:        polymorphichelpers.ObjectRestarterFn,
+		Namespace:        namespace,
+		EnforceNamespace: enforceNamespace,
+		LabelSelector:    flags.labelSelector,
+
+		FilenameOptions: flags.filenameOptions,
+
+		fieldManager: flags.fieldManager,
+	}, nil
+}
+
 // NewCmdRolloutRestart returns a Command instance for 'rollout restart' sub command
 func NewCmdRolloutRestart(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Command {
-	o := NewRolloutRestartOptions(streams)
+	flags := NewRolloutRestartFlags(streams)
 
 	validArgs := []string{"deployment", "daemonset", "statefulset"}
 
@@ -98,40 +148,16 @@ func NewCmdRolloutRestart(f cmdutil.Factory, streams genericiooptions.IOStreams)
 		Example:               restartExample,
 		ValidArgsFunction:     completion.SpecifiedResourceTypeAndNameCompletionFunc(f, validArgs),
 		Run: func(cmd *cobra.Command, args []string) {
-			cmdutil.CheckErr(o.Complete(f, cmd, args))
+			o, err := flags.ToOptions(f, args)
+			cmdutil.CheckErr(err)
 			cmdutil.CheckErr(o.Validate())
 			cmdutil.CheckErr(o.RunRestart())
 		},
 	}
 
-	usage := "identifying the resource to get from a server."
-	cmdutil.AddFilenameOptionFlags(cmd, &o.FilenameOptions, usage)
-	cmdutil.AddFieldManagerFlagVar(cmd, &o.fieldManager, "kubectl-rollout")
-	cmdutil.AddLabelSelectorFlagVar(cmd, &o.LabelSelector)
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddFlags(cmd)
+
 	return cmd
-}
-
-// Complete completes all the required options
-func (o *RestartOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []string) error {
-	o.Resources = args
-
-	o.Restarter = polymorphichelpers.ObjectRestarterFn
-
-	var err error
-	o.Namespace, o.EnforceNamespace, err = f.ToRawKubeConfigLoader().Namespace()
-	if err != nil {
-		return err
-	}
-
-	o.ToPrinter = func(operation string) (printers.ResourcePrinter, error) {
-		o.PrintFlags.NamePrintFlags.Operation = operation
-		return o.PrintFlags.ToPrinter()
-	}
-
-	o.Builder = f.NewBuilder
-
-	return nil
 }
 
 func (o *RestartOptions) Validate() error {
