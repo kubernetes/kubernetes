@@ -22,6 +22,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/pflag"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apiserver/pkg/server"
+
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/version"
@@ -420,4 +424,20 @@ func TestServerRunOptionsWithShutdownWatchTerminationGracePeriod(t *testing.T) {
 			t.Errorf("expected default of ShutdownWatchTerminationGracePeriod to be zero, but got: %s", options.ShutdownWatchTerminationGracePeriod)
 		}
 	})
+}
+
+func TestMaxListRequestSeatsFlag(t *testing.T) {
+	options := NewServerRunOptionsForComponent("test", newTestRegistry("test"))
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	options.AddUniversalFlags(flags)
+	if err := flags.Parse([]string{"--max-list-request-seats=20"}); err != nil {
+		t.Fatal(err)
+	}
+	config := server.NewConfig(serializer.CodecFactory{})
+	if err := options.ApplyTo(config); err != nil {
+		t.Fatal(err)
+	}
+	if config.MaxListRequestSeats != 20 {
+		t.Errorf("MaxListRequestSeats = %d, want 20", config.MaxListRequestSeats)
+	}
 }
